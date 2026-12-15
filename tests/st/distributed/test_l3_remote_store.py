@@ -34,8 +34,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 HALF = SIZE // 2
@@ -286,6 +285,33 @@ def _build_tensor_remote_store_program():
     return TensorRemoteStore
 
 
+def _make_ring_remote_store_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.arange(SIZE, dtype=torch.float32).reshape(1, SIZE),
+            torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32).reshape(1, SIZE),
+        ]
+    )
+
+
+def _make_subview_low_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.arange(HALF, dtype=torch.float32).reshape(1, HALF),
+            torch.arange(100.0, 100.0 + HALF, dtype=torch.float32).reshape(1, HALF),
+        ]
+    )
+
+
+def _make_subview_high_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.arange(HALF, SIZE, dtype=torch.float32).reshape(1, HALF),
+            torch.arange(100.0 + HALF, 100.0 + SIZE, dtype=torch.float32).reshape(1, HALF),
+        ]
+    )
+
+
 class TestL3RemoteStore:
     """L3 distributed runtime: cross-rank writes via both remote_store forms.
 
@@ -294,116 +320,59 @@ class TestL3RemoteStore:
     value.
     """
 
-    def test_ring_shuffle(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_ring_remote_store_program,
+            name="l3_remote_store_ring_shuffle",
+            inputs={
+                "inputs": st.tensor((2, 1, SIZE), pl.FP32, init=_make_ring_remote_store_inputs),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+        ),
+    )
+    def test_ring_shuffle(self, case_run):
         """Non-atomic overwrite: rank r pushes its input to peer (r + 1) % nranks."""
-        if len(device_ids) < 2:
-            pytest.skip(f"ring remote_store needs 2 devices, got {device_ids}")
+        case_run.assert_passed()
 
-        program = _build_ring_remote_store_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_subview_remote_store_program,
+            name="l3_remote_store_subview_halves",
+            inputs={
+                "inputs_low": st.tensor((2, 1, HALF), pl.FP32, init=_make_subview_low_inputs),
+                "inputs_high": st.tensor((2, 1, HALF), pl.FP32, init=_make_subview_high_inputs),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [
+                    torch.cat([t["inputs_low"][1], t["inputs_high"][1]], dim=1),
+                    torch.cat([t["inputs_low"][0], t["inputs_high"][0]], dim=1),
+                ]
             ),
-        )
-
-        inputs = torch.stack(
-            [
-                torch.arange(SIZE, dtype=torch.float32).reshape(1, SIZE),
-                torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32).reshape(1, SIZE),
-            ]
-        )
-        outputs = torch.zeros((2, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        # outputs[r] = inputs[(r - 1) % nranks] → outputs[0] = inputs[1], etc.
-        expected = torch.stack([inputs[1], inputs[0]])
-        assert torch.allclose(outputs, expected), (
-            f"ring remote_store mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_subview_halves(self, test_config, device_ids):
+        ),
+    )
+    def test_subview_halves(self, case_run):
         """Subview push: each rank writes two half-tiles to disjoint offsets of peer's dst."""
-        if len(device_ids) < 2:
-            pytest.skip(f"subview remote_store needs 2 devices, got {device_ids}")
+        case_run.assert_passed()
 
-        program = _build_subview_remote_store_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        # rank 0 sends low=[0..HALF) and high=[HALF..SIZE) to rank 1's dst at
-        # offsets [0,0] and [0,HALF] — rank 1 ends up with the full sequence.
-        # rank 1 sends low=[100..100+HALF) and high=[100+HALF..100+SIZE) to
-        # rank 0's dst — rank 0 ends up with the shifted sequence.
-        inputs_low = torch.stack(
-            [
-                torch.arange(HALF, dtype=torch.float32).reshape(1, HALF),
-                torch.arange(100.0, 100.0 + HALF, dtype=torch.float32).reshape(1, HALF),
-            ]
-        )
-        inputs_high = torch.stack(
-            [
-                torch.arange(HALF, SIZE, dtype=torch.float32).reshape(1, HALF),
-                torch.arange(100.0 + HALF, 100.0 + SIZE, dtype=torch.float32).reshape(1, HALF),
-            ]
-        )
-        outputs = torch.zeros((2, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs_low, inputs_high, outputs)
-
-        # Each rank's dst is the concatenation of partner's low + high halves.
-        expected_0 = torch.cat([inputs_low[1], inputs_high[1]], dim=1)
-        expected_1 = torch.cat([inputs_low[0], inputs_high[0]], dim=1)
-        expected = torch.stack([expected_0, expected_1])
-        assert torch.allclose(outputs, expected), (
-            f"subview remote_store mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_tensor_level_push_of_computed_value(self, test_config, device_ids):
-        """Tensor-level push: rank r computes ``inp * 2`` and pushes it to its peer.
-
-        Regression cover for issue #2349 — before ``pld.tensor.remote_store``
-        existed, a computed value could not be pushed at all: ``pld.tensor.put``
-        refused the tile it lowers to and ``pld.tile.remote_store`` refused the
-        tensor-level value it starts as.
-        """
-        if len(device_ids) < 2:
-            pytest.skip(f"tensor-level remote_store needs 2 devices, got {device_ids}")
-
-        program = _build_tensor_remote_store_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = torch.stack(
-            [
-                torch.arange(SIZE, dtype=torch.float32).reshape(1, SIZE),
-                torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32).reshape(1, SIZE),
-            ]
-        )
-        outputs = torch.zeros((2, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        # outputs[r] = 2 * inputs[(r - 1) % nranks]
-        expected = torch.stack([inputs[1], inputs[0]]) * 2
-        assert torch.allclose(outputs, expected), (
-            f"tensor-level remote_store mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_tensor_remote_store_program,
+            name="l3_remote_store_tensor_level_push",
+            inputs={
+                "inputs": st.tensor((2, 1, SIZE), pl.FP32, init=_make_ring_remote_store_inputs),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]) * 2.0,
+        ),
+    )
+    def test_tensor_level_push_of_computed_value(self, case_run):
+        """Tensor-level push: rank r computes ``inp * 2`` and pushes it to its peer."""
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

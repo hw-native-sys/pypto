@@ -34,8 +34,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 
@@ -186,81 +185,73 @@ def _build_row_get_program():
     return RowGet
 
 
+def _make_ring_get_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.arange(SIZE, dtype=torch.float32).reshape(1, SIZE),
+            torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32).reshape(1, SIZE),
+        ]
+    )
+
+
+def _make_row_get_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.stack(
+                [
+                    torch.arange(SIZE, dtype=torch.float32),
+                    torch.full((SIZE,), -1.0, dtype=torch.float32),
+                ]
+            ),
+            torch.stack(
+                [
+                    torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32),
+                    torch.full((SIZE,), -2.0, dtype=torch.float32),
+                ]
+            ),
+        ]
+    )
+
+
 class TestL3Get:
     """L3 distributed runtime: cross-rank read via pld.tensor.get."""
 
-    def test_ring_shuffle(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_ring_get_program,
+            name="l3_get_ring_shuffle",
+            inputs={
+                "inputs": st.tensor((2, 1, SIZE), pl.FP32, init=_make_ring_get_inputs),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+        ),
+    )
+    def test_ring_shuffle(self, case_run):
         """Rank r reads peer (r + 1) % nranks into local dst."""
-        if len(device_ids) < 2:
-            pytest.skip(f"ring get needs 2 devices, got {device_ids}")
-
-        program = _build_ring_get_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = torch.stack(
-            [
-                torch.arange(SIZE, dtype=torch.float32).reshape(1, SIZE),
-                torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32).reshape(1, SIZE),
-            ]
-        )
-        outputs = torch.zeros((2, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = torch.stack([inputs[1], inputs[0]])
-        assert torch.allclose(outputs, expected), (
-            f"ring get mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        case_run.assert_passed()
 
 
 class TestL3GetSubregion:
     """L3 distributed runtime: row-offset cross-rank read via pld.tensor.get."""
 
-    def test_row_get(self, test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"row get needs 2 devices, got {device_ids}")
-
-        program = _build_row_get_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_row_get_program,
+            name="l3_get_row_subregion",
+            inputs={
+                "inputs": st.tensor((2, 2, SIZE), pl.FP32, init=_make_row_get_inputs),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [t["inputs"][1, 0].reshape(1, SIZE), t["inputs"][0, 0].reshape(1, SIZE)]
             ),
-        )
-
-        inputs = torch.stack(
-            [
-                torch.stack(
-                    [
-                        torch.arange(SIZE, dtype=torch.float32),
-                        torch.full((SIZE,), -1.0, dtype=torch.float32),
-                    ]
-                ),
-                torch.stack(
-                    [
-                        torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32),
-                        torch.full((SIZE,), -2.0, dtype=torch.float32),
-                    ]
-                ),
-            ]
-        )
-        outputs = torch.zeros((2, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = torch.stack([inputs[1, 0].reshape(1, SIZE), inputs[0, 0].reshape(1, SIZE)])
-        assert torch.allclose(outputs, expected), (
-            f"row get mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        ),
+    )
+    def test_row_get(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

@@ -40,13 +40,14 @@ P=2 and P=4 (skips when fewer devices are available). Tune the skew with
 
 import os
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 SIZE = 64
 MAX_RECV = 4
@@ -249,58 +250,66 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
     return host_orch
 
 
-class TestL3HostTensorAllToAllVReuse:
-    """Repeated-exchange coverage: credits, counts lifetime, window reuse."""
+def _build_reuse_inputs(nr: int, mr: int) -> torch.Tensor:
+    total = nr * mr
+    inputs = torch.zeros((N_CALLS, nr, total, SIZE), dtype=torch.float32)
+    j_mod = torch.arange(SIZE, dtype=torch.float32) % 10
+    for k in range(N_CALLS):
+        for r in range(nr):
+            for d in range(nr):
+                base = d * mr
+                for row in range(mr):
+                    inputs[k, r, base + row, :] = (
+                        float((k + 1) * 100000 + r * 1000 + d * 100 + row * 10) + j_mod
+                    )
+    return inputs
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_repeated_calls_with_skewed_consumers(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host all_to_all_v reuse P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
-        nr = n_ranks
-        mr = MAX_RECV
-        total = nr * mr
+def _build_reuse_send_counts(nr: int, counts: list[list[list[int]]]) -> torch.Tensor:
+    return torch.tensor(counts, dtype=torch.int32).reshape(N_CALLS, nr, nr, 1)
 
-        # Per-call payloads: distinct constant offsets keep every (call, sender,
-        # destination, row) value unique, so a value written by the WRONG
-        # invocation cannot alias a correct one.
-        inputs = torch.zeros((N_CALLS, nr, total, SIZE), dtype=torch.float32)
-        send_counts_in = torch.zeros((N_CALLS, nr, nr, 1), dtype=torch.int32)
-        counts = [_counts_for_call(k, nr, mr) for k in range(N_CALLS)]
+
+def _make_reuse_golden(
+    nr: int,
+    mr: int,
+    counts: list[list[list[int]]],
+) -> Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
+    def _golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        inputs = tensors["inputs"]
+        exp_outputs = torch.zeros_like(tensors["outputs"])
+        exp_recv = torch.zeros_like(tensors["recv_outputs"])
+        exp_scratch = torch.zeros_like(tensors["scratch"])
         for k in range(N_CALLS):
-            for r in range(nr):
-                for d in range(nr):
-                    send_counts_in[k, r, d, 0] = counts[k][r][d]
-                    base = d * mr
-                    for row in range(mr):
-                        for j in range(SIZE):
-                            inputs[k, r, base + row, j] = float(
-                                (k + 1) * 100000 + r * 1000 + d * 100 + row * 10 + j % 10
-                            )
+            for rank in range(nr):
+                expected_spin = _SKEW_PER_CALL[k] * (nr - 1 - rank)
+                exp_scratch[k, rank, SCRATCH_ROWS, 0] = expected_spin
+                if expected_spin > 0:
+                    exp_scratch[k, rank, :SCRATCH_ROWS, 0] = expected_spin - 1
+                for src in range(nr):
+                    n_rows = _effective_rows(counts[k][src][rank], mr)
+                    exp_recv[k, rank, src, 0] = n_rows
+                    base = src * mr
+                    for row in range(n_rows):
+                        exp_outputs[k, rank, base + row, :] = inputs[k, src, rank * mr + row, :]
+        return {
+            "scratch": exp_scratch,
+            "outputs": exp_outputs,
+            "recv_outputs": exp_recv,
+        }
 
-        scratch = torch.zeros((N_CALLS, nr, SCRATCH_ROWS + 1, 1), dtype=torch.int32)
-        outputs = torch.zeros((N_CALLS, nr, total, SIZE), dtype=torch.float32)
-        recv_outputs = torch.zeros((N_CALLS, nr, nr, 1), dtype=torch.int32)
+    return _golden
 
-        compiled = _build_reuse_program(nr, mr).compile(
-            inputs,
-            send_counts_in,
-            scratch,
-            outputs,
-            recv_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0),
-            ),
-        )
-        compiled(
-            inputs,
-            send_counts_in,
-            scratch,
-            outputs,
-            recv_outputs,
-            config=RunConfig(platform=test_config.platform),
-        )
+
+def _make_reuse_comparator(
+    nr: int,
+    mr: int,
+    counts: list[list[list[int]]],
+) -> Callable[[dict[str, torch.Tensor], dict[str, torch.Tensor]], None]:
+    def _compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        outputs = actual["outputs"]
+        recv_outputs = actual["recv_outputs"]
+        scratch = actual["scratch"]
+        exp_outputs = expected["outputs"]
 
         for k in range(N_CALLS):
             for rank in range(nr):
@@ -316,7 +325,7 @@ class TestL3HostTensorAllToAllVReuse:
 
                     base = src * mr
                     for row in range(n_rows):
-                        expected_row = inputs[k, src, rank * mr + row, :]
+                        expected_row = exp_outputs[k, rank, base + row, :]
                         got_row = outputs[k, rank, base + row, :]
                         assert torch.allclose(got_row, expected_row, atol=1e-5), (
                             f"P={nr} call={k} rank={rank} src={src} row={row}: max diff = "
@@ -324,12 +333,6 @@ class TestL3HostTensorAllToAllVReuse:
                             f"invocation likely overwrote this rank's receive window mid-consumption"
                         )
 
-        # The skew fixture itself must have run: consume #1 (the last spinning
-        # one) leaves, in ITS OWN scratch slice, the marker row holding
-        # SPIN*(nr-1-r) and the loop rows holding the last counter minus one;
-        # consume #2 does not spin at all. If these read 0 the skew never
-        # happened and the payload checks above proved nothing about skewed
-        # progress.
         for r in range(nr):
             expected_spin = SPIN * (nr - 1 - r)
             if expected_spin == 0:
@@ -346,6 +349,45 @@ class TestL3HostTensorAllToAllVReuse:
             assert int(scratch[2, r, SCRATCH_ROWS, 0].item()) == 0, (
                 f"P={nr} rank={r}: the last consume must not spin"
             )
+
+    return _compare
+
+
+def _make_reuse_param(nr: int) -> Any:
+    mr = MAX_RECV
+    total = nr * mr
+    counts = [_counts_for_call(k, nr, mr) for k in range(N_CALLS)]
+    return pytest.param(
+        st.case(
+            _build_reuse_program(nr, mr),
+            name=f"l3_host_all_to_all_v_reuse_p{nr}",
+            inputs={
+                "inputs": st.tensor(
+                    (N_CALLS, nr, total, SIZE), pl.FP32, init=lambda: _build_reuse_inputs(nr, mr)
+                ),
+                "send_counts_in": st.tensor(
+                    (N_CALLS, nr, nr, 1),
+                    pl.INT32,
+                    init=lambda: _build_reuse_send_counts(nr, counts),
+                ),
+                "scratch": st.zeros((N_CALLS, nr, SCRATCH_ROWS + 1, 1), pl.INT32),
+                "outputs": st.zeros((N_CALLS, nr, total, SIZE), pl.FP32),
+                "recv_outputs": st.zeros((N_CALLS, nr, nr, 1), pl.INT32),
+            },
+            golden=_make_reuse_golden(nr, mr, counts),
+            compare=_make_reuse_comparator(nr, mr, counts),
+        ),
+        marks=pytest.mark.multi_card(nr),
+        id=str(nr),
+    )
+
+
+class TestL3HostTensorAllToAllVReuse:
+    """Repeated-exchange coverage: credits, counts lifetime, window reuse."""
+
+    @st.cases(_make_reuse_param(2), _make_reuse_param(4))
+    def test_repeated_calls_with_skewed_consumers(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

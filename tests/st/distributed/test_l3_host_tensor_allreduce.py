@@ -10,13 +10,13 @@
 """L3 distributed ST: host-orchestrator ``pld.tensor.allreduce`` builtin dispatch."""
 
 import sys
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 SIZE = 256
 NR = pl.dynamic("NR")
@@ -407,266 +407,195 @@ def _build_host_allreduce_loop(rounds: int = 3):
     return host_orch
 
 
-class TestL3HostTensorAllReduce:
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allreduce(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+_HOST_ALLREDUCE_SUM = _build_host_allreduce_sum()
+_HOST_ALLREDUCE_MAX = _build_host_allreduce_max()
+_HOST_ALLREDUCE_SIGNAL_REUSE = _build_host_allreduce_signal_reuse()
+_HOST_ALLREDUCE_LOOP = _build_host_allreduce_loop(3)
+_FP16_OP_BY_CASE: dict[str, str] = {}
 
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
 
-        host_orch = _build_host_allreduce_sum()
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
+def _make_allreduce_sum_param(n_ranks: int) -> Any:
+    return pytest.param(
+        st.case(
+            _HOST_ALLREDUCE_SUM,
+            name=f"l3_host_allreduce_sum_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor((n_ranks, 1, SIZE), pl.FP32, init=lambda: _make_rank_inputs(n_ranks)),
+                "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: _expected_allreduce(t["inputs"]),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
+
+
+def _make_allreduce_rounds_param(kernel: Any, tag: str, n_ranks: int, rounds: int = 3) -> Any:
+    return pytest.param(
+        st.case(
+            kernel,
+            name=f"l3_host_allreduce_{tag}_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor(
+                    (rounds, n_ranks, 1, SIZE),
+                    pl.FP32,
+                    init=lambda: torch.stack(
+                        [_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)]
+                    ),
                 ),
+                "outputs": st.zeros((rounds, n_ranks, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [_expected_allreduce(t["inputs"][rd]) for rd in range(t["inputs"].shape[0])]
             ),
-        )
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
 
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp32"
+
+def _make_fp16_length_case(size: int) -> st.Case:
+    n_ranks = 2
+    return st.case(
+        _build_host_allreduce(size, dtype=pl.FP16, dtype_bytes=2),
+        name=f"l3_host_allreduce_fp16_len_{size}",
+        inputs={
+            "inputs": st.tensor(
+                (n_ranks, 1, size),
+                pl.FP16,
+                init=lambda: _make_rank_inputs(n_ranks, size, dtype=torch.float16),
+            ),
+            "outputs": st.zeros((n_ranks, 1, size), pl.FP16),
+        },
+        golden=lambda t: _expected_allreduce(t["inputs"]),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+def _make_fp16_op_case(reduce_op: pld.ReduceOp, op_name: str) -> st.Case:
+    n_ranks = 2
+    size = 17
+    case_name = f"l3_host_allreduce_fp16_{op_name}"
+    _FP16_OP_BY_CASE[case_name] = op_name
+    return st.case(
+        _build_host_allreduce(size, dtype=pl.FP16, dtype_bytes=2, reduce_op=reduce_op),
+        name=case_name,
+        inputs={
+            "inputs": st.tensor(
+                (n_ranks, 1, size),
+                pl.FP16,
+                init=lambda: _make_rank_inputs(n_ranks, size, dtype=torch.float16, op_name=op_name),
+            ),
+            "outputs": st.zeros((n_ranks, 1, size), pl.FP16),
+        },
+        golden=lambda t: _expected_allreduce(t["inputs"], op_name),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+def _make_fp32_length_case(size: int) -> st.Case:
+    n_ranks = 2
+    return st.case(
+        _build_host_allreduce(size, dtype=pl.FP32, dtype_bytes=4),
+        name=f"l3_host_allreduce_fp32_len_{size}",
+        inputs={
+            "inputs": st.tensor((n_ranks, 1, size), pl.FP32, init=lambda: _make_rank_inputs(n_ranks, size)),
+            "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
+        },
+        golden=lambda t: _expected_allreduce(t["inputs"]),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+class TestL3HostTensorAllReduce:
+    @st.cases(_make_allreduce_sum_param(2), _make_allreduce_sum_param(4))
+    def test_host_tensor_allreduce(self, case_run):
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp32"
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_allreduce(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"host allreduce P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allreduce_signal_reuse(self, test_config, device_ids, n_ranks):
-        """Reuse ONE signal buffer across 3 back-to-back allreduce calls.
-
-        The self-clearing credit-barrier epilogue restores the signal to all-zero
-        after each call; without it a reused signal carries stale credits and the
-        next call's Ge(1) wait passes spuriously (NPU-visible; sim is sequential).
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        rounds = 3
-        # Each round carries a distinct offset so a stale round-1 result in a
-        # later round (a missed epilogue reset) cannot match the round's golden.
-        inputs = torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros_like(inputs)
-
-        host_orch = _build_host_allreduce_signal_reuse()
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp32"
-        assert variant_dir.is_dir()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        for rd in range(rounds):
-            expected = _expected_allreduce(inputs[rd])
-            assert torch.allclose(outputs[rd], expected), (
-                f"host allreduce signal-reuse round {rd} P={n_ranks} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allreduce_loop(self, test_config, device_ids, n_ranks):
-        """Implicit-signal allreduce inside a ``for`` loop in host_orch.
-
-        SynthesizeAllReduceSignals must accept the call (previously rejected
-        inside a repeating scope), hoist ONE shared signal, and the loop must
-        reuse it round after round (safe via the self-clearing epilogue).
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        rounds = 3
-        # Each round carries a distinct offset so a stale round-1 result in a
-        # later round (a missed epilogue reset on a reused signal) cannot match
-        # the round's golden.
-        inputs = torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros_like(inputs)
-
-        host_orch = _build_host_allreduce_loop(rounds)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp32"
-        assert variant_dir.is_dir()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        for rd in range(rounds):
-            expected = _expected_allreduce(inputs[rd])
-            assert torch.allclose(outputs[rd], expected), (
-                f"host allreduce loop round {rd} P={n_ranks} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
-
-    def test_host_tensor_allreduce_max(self, test_config, device_ids):
-        """Cover a non-default op in the materialized host builtin."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros_like(inputs)
-
-        host_orch = _build_host_allreduce_max()
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce__max__fp32"
-        assert variant_dir.is_dir()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        reduced = inputs.max(dim=0).values
-        expected = torch.stack([reduced] * n_ranks)
-        assert torch.equal(outputs, expected)
-
-    @pytest.mark.parametrize("size", [1, 17, 257, 8193])
-    def test_host_tensor_allreduce_fp16_arbitrary_lengths(self, test_config, device_ids, size):
-        """Cover aligned transfer tails and more than one builtin tile."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _make_rank_inputs(n_ranks, size, dtype=torch.float16)
-        outputs = torch.zeros_like(inputs)
-
-        host_orch = _build_host_allreduce(size, dtype=pl.FP16, dtype_bytes=2)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp16"
-        assert variant_dir.is_dir()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_allreduce(inputs)
-        assert torch.allclose(outputs, expected, rtol=2e-2, atol=2e-2), (
-            f"host FP16 length={size} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize(
-        ("reduce_op", "op_name"),
-        [
-            (pld.ReduceOp.Max, "max"),
-            (pld.ReduceOp.Min, "min"),
-            (pld.ReduceOp.Prod, "prod"),
-        ],
+    @st.cases(
+        _make_allreduce_rounds_param(_HOST_ALLREDUCE_SIGNAL_REUSE, "signal_reuse", 2),
+        _make_allreduce_rounds_param(_HOST_ALLREDUCE_SIGNAL_REUSE, "signal_reuse", 4),
     )
-    def test_host_tensor_allreduce_fp16_reduce_ops(
-        self,
-        test_config,
-        device_ids,
-        reduce_op,
-        op_name,
-    ):
-        """Exercise non-default FP16 reductions through the host builtin."""
-        n_ranks = 2
-        size = 17
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+    def test_host_tensor_allreduce_signal_reuse(self, case_run):
+        """Reuse ONE signal buffer across 3 back-to-back allreduce calls."""
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        inputs = _make_rank_inputs(
-            n_ranks,
-            size,
-            dtype=torch.float16,
-            op_name=op_name,
-        )
-        outputs = torch.zeros_like(inputs)
-
-        host_orch = _build_host_allreduce(
-            size,
-            dtype=pl.FP16,
-            dtype_bytes=2,
-            reduce_op=reduce_op,
-        )
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / f"next_levels/builtin.tensor.allreduce__{op_name}__fp16"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp32"
         assert variant_dir.is_dir()
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
+    @st.cases(
+        _make_allreduce_rounds_param(_HOST_ALLREDUCE_LOOP, "loop", 2),
+        _make_allreduce_rounds_param(_HOST_ALLREDUCE_LOOP, "loop", 4),
+    )
+    def test_host_tensor_allreduce_loop(self, case_run):
+        """Implicit-signal allreduce inside a ``for`` loop in host_orch."""
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        expected = _expected_allreduce(inputs, op_name)
-        assert torch.allclose(outputs, expected, rtol=2e-2, atol=2e-2), (
-            f"host FP16 {op_name} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp32"
+        assert variant_dir.is_dir()
 
-    @pytest.mark.parametrize("size", [17, 257])
-    def test_host_tensor_allreduce_fp32_arbitrary_lengths(self, test_config, device_ids, size):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _HOST_ALLREDUCE_MAX,
+            name="l3_host_allreduce_max_p2",
+            inputs={
+                "inputs": st.tensor((2, 1, SIZE), pl.FP32, init=lambda: _make_rank_inputs(2)),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: _expected_allreduce(t["inputs"], "max"),
+            rtol=0.0,
+            atol=0.0,
+        ),
+    )
+    def test_host_tensor_allreduce_max(self, case_run):
+        """Cover a non-default op in the materialized host builtin."""
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce__max__fp32"
+        assert variant_dir.is_dir()
+
+    @pytest.mark.multi_card(2)
+    @st.cases(*(_make_fp16_length_case(sz) for sz in (1, 17, 257, 8193)))
+    def test_host_tensor_allreduce_fp16_arbitrary_lengths(self, case_run):
+        """Cover aligned transfer tails and more than one builtin tile."""
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce__sum__fp16"
+        assert variant_dir.is_dir()
+
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        _make_fp16_op_case(pld.ReduceOp.Max, "max"),
+        _make_fp16_op_case(pld.ReduceOp.Min, "min"),
+        _make_fp16_op_case(pld.ReduceOp.Prod, "prod"),
+    )
+    def test_host_tensor_allreduce_fp16_reduce_ops(self, case_run):
+        """Exercise non-default FP16 reductions through the host builtin."""
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
+        op_name = _FP16_OP_BY_CASE[case_run.case.name]
+        variant_dir = case_run.work_dir / f"next_levels/builtin.tensor.allreduce__{op_name}__fp16"
+        assert variant_dir.is_dir()
+
+    @pytest.mark.multi_card(2)
+    @st.cases(_make_fp32_length_case(17), _make_fp32_length_case(257))
+    def test_host_tensor_allreduce_fp32_arbitrary_lengths(self, case_run):
         """Cover an odd tail and the first two-chunk FP32 input."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros_like(inputs)
-
-        host_orch = _build_host_allreduce(size, dtype=pl.FP32, dtype_bytes=4)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_allreduce(inputs)
-        assert torch.equal(outputs, expected)
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

@@ -35,13 +35,13 @@ ST coverage: P=2 and P=4 (skips when fewer devices are available).
 """
 
 import sys
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 NR = pl.dynamic("world_size")
@@ -213,68 +213,72 @@ def _build_host_all_to_all_signal_reuse_program():
     return HostTensorAllToAllSignalReuse
 
 
+def _make_all_to_all_param(n_ranks: int) -> Any:
+    return pytest.param(
+        st.case(
+            HostTensorAllToAll,
+            name=f"l3_host_all_to_all_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor(
+                    (n_ranks, n_ranks, SIZE),
+                    pl.FP32,
+                    init=lambda: _make_rank_inputs(n_ranks),
+                ),
+                "outputs": st.zeros((n_ranks, n_ranks, SIZE), pl.FP32),
+            },
+            golden=lambda t: _expected_all_to_all(t["inputs"]),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
+
+
+def _make_all_to_all_reuse_param(n_ranks: int) -> Any:
+    rounds = 2
+    return pytest.param(
+        st.case(
+            _build_host_all_to_all_signal_reuse_program,
+            name=f"l3_host_all_to_all_signal_reuse_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor(
+                    (rounds, n_ranks, n_ranks, SIZE),
+                    pl.FP32,
+                    init=lambda: torch.stack(
+                        [_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)]
+                    ),
+                ),
+                "outputs": st.zeros((rounds, n_ranks, n_ranks, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [_expected_all_to_all(t["inputs"][rd]) for rd in range(t["inputs"].shape[0])]
+            ),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
+
+
 class TestL3HostTensorAllToAll:
     """L3 distributed runtime: HOST-level all-to-all via builtin dispatch."""
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_all_to_all(self, test_config, device_ids, n_ranks):
+    @st.cases(_make_all_to_all_param(2), _make_all_to_all_param(4))
+    def test_host_tensor_all_to_all(self, case_run):
         """Compile and run host-level all-to-all for P in {2, 4}."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host all-to-all P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        compiled = ir.compile(
-            HostTensorAllToAll,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
-
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.all_to_all__fp32"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.all_to_all__fp32"
         assert variant_dir.is_dir(), f"expected {variant_dir}"
         assert (variant_dir / "kernel_config.py").is_file()
 
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_all_to_all(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"host all-to-all P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_all_to_all_signal_reuse(self, test_config, device_ids, n_ranks):
+    @st.cases(_make_all_to_all_reuse_param(2), _make_all_to_all_reuse_param(4))
+    def test_host_tensor_all_to_all_signal_reuse(self, case_run):
         """Reuse ONE signal buffer across 2 back-to-back all_to_all calls."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host all_to_all P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        rounds = 2
-        compiled = ir.compile(
-            _build_host_all_to_all_signal_reuse_program(),
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.all_to_all__fp32"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.all_to_all__fp32"
         assert variant_dir.is_dir()
-
-        # Each round carries a distinct offset so a stale earlier-round result
-        # (a missed epilogue reset) cannot match the round's golden.
-        inputs = torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros((rounds, n_ranks, n_ranks, SIZE), dtype=torch.float32)
-        compiled(inputs, outputs)
-
-        for rd in range(rounds):
-            expected = _expected_all_to_all(inputs[rd])
-            assert torch.allclose(outputs[rd], expected), (
-                f"host all_to_all signal-reuse round {rd} P={n_ranks} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
 
 
 if __name__ == "__main__":
