@@ -30,7 +30,7 @@ the full ``@pl.jit`` lowering pipeline accepts such a kernel.
 
 import pypto.language as pl
 import pytest
-import torch
+from harness import st
 
 B_DYN = pl.dynamic("B_DYN")
 S_DYN = pl.dynamic("S_DYN")
@@ -69,30 +69,35 @@ def cast_3d_dynamic(
     return out
 
 
-class TestFlattenDynamicTile3D:
-    """Lowering-pipeline guard for issue #1578."""
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        cast_3d_dynamic,
+        inputs={
+            # Concrete arg shapes seed specialization; B_DYN/S_DYN stay symbolic,
+            # so the [1, CHUNK, 512] tile keeps a dynamic valid extent at pass time.
+            # S=40 with CHUNK=16 exercises multiple chunks plus a partial tail (16 + 16 + 8).
+            "x": st.zeros((16, 40, 512), pl.BF16),
+            "out": st.zeros((16, 40, 512), pl.FP32),
+        },
+        name="cast_3d_dynamic",
+    ),
+)
+def test_3d_dynamic_tile_now_lowers(case_run: st.CaseRun) -> None:
+    """A user-chunked dynamic >2D tile survives end-to-end lowering and codegen.
 
-    def test_3d_dynamic_tile_now_lowers(self):
-        """A user-chunked dynamic >2D tile survives end-to-end lowering.
+    Flatten lowers the static per-chunk tile to 2D while preserving the
+    dynamic valid tail.
+    """
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
 
-        Flatten lowers the static per-chunk tile to 2D while preserving the
-        dynamic valid tail.
-        """
-        # Concrete arg shapes only seed specialization; B_DYN/S_DYN stay symbolic,
-        # so the [1, CHUNK, 512] tile keeps a dynamic valid extent at pass time.
-        # S=40 with CHUNK=16 exercises multiple chunks plus a partial tail (16 + 16 + 8).
-        x = torch.zeros((16, 40, 512), dtype=torch.bfloat16)
-        out = torch.zeros((16, 40, 512), dtype=torch.float32)
-
-        # Runs the full pass pipeline (no raise). Before the fix, FlattenTileNdTo2D
-        # dropped the dynamic valid_shape when flattening the >2D per-chunk tile.
-        program = cast_3d_dynamic.lower(x, out)
-        assert program is not None, "lower returned None"
-        # The kernel's InCore function survives the pipeline.
-        names = [fn.name for fn in program.functions.values()]
-        assert any("cast_3d_dynamic" in n or "inner" in n for n in names), (
-            f"expected the kernel function in post-pass IR, got {names}"
-        )
+    ptos = sorted(case_run.work_dir.rglob("*.pto"))
+    assert ptos, f"expected emitted .pto under {case_run.work_dir}"
+    assert any("cast_3d_dynamic" in p.stem or "inner" in p.stem for p in ptos), (
+        f"expected the kernel function in emitted PTO files, got {[p.name for p in ptos]}"
+    )
 
 
 if __name__ == "__main__":
