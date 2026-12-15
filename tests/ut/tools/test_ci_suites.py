@@ -217,7 +217,13 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     )
     _write(
         reg_cwd / "tests/st/runtime/vpto/test_reg_interleave_onboard.py",
-        'print("interleave-reg build line 1")\nprint("interleave-reg build line 2")\n',
+        "import pathlib, sys\n"
+        'assert sys.argv[1] == "--build"\n'
+        "out = pathlib.Path(sys.argv[2])\n"
+        "out.mkdir(parents=True, exist_ok=False)\n"
+        '(out / "manifest.json").write_text("{}\\n", encoding="utf-8")\n'
+        'print("interleave-reg build line 1")\n'
+        'print("interleave-reg build line 2")\n',
     )
     _write(reg_cwd / "test_dummy.py", "def test_ok(): pass\n")
     reg_spec = SuiteSpec(
@@ -235,6 +241,7 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
         encoding="utf-8"
     )
     assert not (reg_out / "interleave" / "stale.txt").exists()
+    assert (reg_out / "interleave" / "manifest.json").is_file()
 
     dist_plan = run_suite.build_suite_plan(SUITES["st-a5-dist-optin"], tmp_path / "dist-out")
     assert dist_plan["env"]["ASCEND_PROCESS_LOG_PATH"] == str((tmp_path / "dist-out").resolve() / "ascend")

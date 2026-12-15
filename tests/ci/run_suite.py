@@ -613,7 +613,7 @@ def _prepare_suite_output_dirs(suite: SuiteSpec, resolved_out: Path) -> None:
         (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
     if "vpto_reg_interleave" in suite.prebuild_hooks:
         shutil.rmtree(resolved_out / "interleave", ignore_errors=True)
-        (resolved_out / "interleave").mkdir(parents=True, exist_ok=True)
+        (resolved_out / "reg").mkdir(parents=True, exist_ok=True)
         (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
     if suite.name == "st-a5-dist-optin":
         (resolved_out / "ascend").mkdir(parents=True, exist_ok=True)

@@ -1063,7 +1063,7 @@ class JitKernel:
         parts = [self.entry.__name__]
         if callable(self.inputs):
             parts.append(_callable_cache_tag(self.inputs))
-            return "__".join(parts)
+            return _bound_cache_id("__".join(parts))
         bound = self._static_param_map(self.inputs)
         for name in self.entry.param_names:
             if name not in bound:

@@ -759,6 +759,14 @@ class TestDeclaration:
         work_dir.mkdir()
         assert work_dir.is_dir()
 
+        def long_factory() -> dict[str, Any]:
+            return make_inputs(17)
+
+        long_factory.__name__ = "build_" + ("very_long_callable_inputs_factory_" * 6)
+        cid_callable = JitKernel(many_inputs_entry, inputs=long_factory).cache_id()
+        assert cid_callable.startswith("many_inputs_entry__")
+        assert len(cid_callable.encode("utf-8")) <= 140
+
     def test_for_platform_carries_the_declaration_over(self):
         """``for_platform`` preserves tolerances and existing ``_bound_*`` compile bindings."""
         declared = _jit_case(name="abs_carry", rtol=1e-3, atol=1e-2)
