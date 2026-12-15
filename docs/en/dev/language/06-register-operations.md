@@ -37,6 +37,16 @@ in orchestration code and orchestration scopes inside RegScope are rejected.
 Explicit non-A5 targets are rejected; target checks wait until compilation if no
 target has been selected.
 
+PyPTO checks the VMI lane count when constructing every VecReg and MaskReg.
+The supported counts are 1, 2, 4, 8, 64, 128 and 256. This check also applies
+to inferred results. For example, reinterpreting 64 UINT16 elements as UINT32
+would produce 32 lanes, so IR construction fails. Reinterpreting 128 UINT16
+elements as UINT32 produces a supported 64-lane result.
+
+For a shorter active prefix, use a supported width and an explicit mask,
+such as `pl.reg.active_mask(32, lanes=64)`. A mask on a computation does
+not bound a preceding load. Ensure that the load is safe for the chosen width.
+
 ### Explicit UB barriers
 
 `pl.reg.mem_bar(kind: str) -> None` is a statement-only operation inside a
@@ -77,7 +87,7 @@ Tiles written by `reg.store` instead.
 `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` describes a predicate mask (`MaskReg`).
 The optional third annotation field is the register kind; its default is
 `pl.RegKind.VecReg`. Register values are normally inferred from operations.
-`lanes` is a static positive integer, not a tensor shape or a byte count.
+`lanes` specifies the static number of logical elements in a register.
 
 External Tiles and read-only Scalars are implicit inputs. Registers and local
 Scalars cannot escape their defining region through later uses, function returns,
@@ -102,7 +112,7 @@ described in [VF execution](../codegen/03-vpto-vf-integration.md#required-hardwa
 | `seed` | Required governing MaskReg for comparison; inactive seed lanes produce false result lanes. |
 | `scalar` | Scalar SSA value or numeric literal. Existing SSA dtype must match the required scalar dtype; there is no implicit cast. |
 | `dtype` | A dtype constant such as `pl.FP32`; specifies generator output or conversion destination dtype. |
-| `lanes` | Static positive logical element count, supplied by keyword for generators and loads. |
+| `lanes` | Supported static register width, supplied by keyword for generators and loads. |
 | `pmode` | The default `"zero"` clears inactive lanes. Only `bitwise_xor` also accepts `"merge"`, which requires an explicit mask and preserves `lhs` on inactive lanes. |
 
 `*` in a signature starts keyword-only parameters. Omitted optional masks mean
@@ -371,7 +381,7 @@ read that lane. An optional mask selects which results to keep.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. A squeeze-store scope requires a scalar input. | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i` for `"ascending"` or `base - i` for `"descending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
@@ -465,14 +475,13 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `mask_not(value, control_mask=None)` | Invert the mask. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | Exclusive count of true lanes before each lane of a 64-lane MaskReg | INT32 VecReg, 64 lanes | BOOL |
 
-PTOAS 0.80 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
+PTOAS 0.82 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
 emits `vxor` followed by `vsel` to recover inactive lanes from `lhs`.
 Masked `broadcast` uses `vbrc` followed by a zeroing `vor` with two identical
 operands. Floating-point values pass through same-width integer registers to
 preserve signed zero and NaN payloads. Controlled `mask_not` and `mask_or` apply
-`vand` with the control mask to the result. These sequences can lower to
-multiple instructions. In squeeze-store scopes, physical `vdup`, `pnot` and
-`por` take the governing mask directly, and merging XOR still uses `vsel`.
+`vand` with the control mask to the result. These sequences also apply in
+register scopes containing a squeeze-store stream.
 
 `mask_prefix_sum` computes a count for every lane, including false lanes. For a
 mask starting with `[true, false, true, true]`, the result starts with
@@ -624,12 +633,12 @@ Every supported conversion accepts a `mask` with one predicate per source
 lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
 both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
 governs one BF16 value before adjacent lanes are packed.
-PyPTO normally passes the source predicate directly to `pto.vmi.vcvt`.
-For integer widening and non-saturating integer narrowing, PTOAS v0.79
-uses operations without a predicate operand. PyPTO clears inactive source
-lanes with a predicated bitwise operation before converting. Packed FP4
-encoding also clears inactive BF16 lanes before pairing. Omitting `mask`
-converts all logical lanes.
+PyPTO passes the source predicate directly to `pto.vmi.vcvt` when PTOAS v0.82
+has a masked layout. For integer widening, non-saturating integer narrowing,
+INT8 to FP16, FP16 ↔ BF16, FP32 to BF16 or FP8, FP16 or FP32 to HF8, and
+packed FP4 encoding, PyPTO first clears inactive input bits with a predicated
+`vor`. This preserves active floating-point bit patterns and applies the
+predicate before pairing BF16 lanes. Omitting `mask` converts all logical lanes.
 `convert` requires different source and destination dtypes.
 FP8 and HF8 conversions preserve logical lanes as compact byte values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
@@ -780,14 +789,15 @@ accumulator with `pl.reg.store`; PTOAS determines ordering from memory and SSA
 dependencies. The A5 regression covers both histogram operations with in-place
 128/256-bin updates, including accumulator wraparound.
 
-Grouped-mask geometry consists of positive static integers. The active count
+The positive static group dimensions must multiply to a supported mask width.
+The active count
 is an INDEX scalar or integer literal in `[0, group_size]`; dynamic counts are
 supported and callers must keep them in range. Constant counts are validated.
 These four APIs have no `pmode` argument and access no UB memory themselves.
 
-On A5, dynamic grouped masks require a power-of-two `group_size` and support
-8-, 16-, and 32-bit consumers, including UINT8 histogram inputs. For other
-positive group sizes, pass a constant active count.
+On A5, dynamic grouped masks support 8-, 16-, and 32-bit consumers,
+including UINT8 histogram inputs. Above eight groups,
+PyPTO compares a repeating VMI lane index with the active count.
 
 VF helpers derive typed pointers from one shared UB base and express offsets
 in each Tile's own elements.

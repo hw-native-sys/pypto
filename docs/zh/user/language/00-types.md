@@ -22,7 +22,7 @@ Shape 默认是静态的，在解析期检查。`pl.dynamic()` 让某一维退�
 
 ## 寄存器标注（IR 基础设施）
 
-`pl.Reg[L, dtype]` 描述具有静态正整数逻辑 lane 数 `L` 的寄存器值。
+`pl.Reg[L, dtype]` 描述寄存器值。逻辑 lane 数 `L` 必须是编译期常量，可取 1、2、4、8、64、128 或 256。
 可选第三项为 `pl.RegKind.VecReg`（默认值）或 `pl.RegKind.MaskReg`。
 MaskReg 必须使用 `pl.BOOL`，VecReg 禁止使用 BOOL。例如，
 `pl.Reg[64, pl.FP32]` 和 `pl.Reg[64, pl.BOOL, pl.RegKind.MaskReg]`

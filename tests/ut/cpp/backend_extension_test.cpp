@@ -257,7 +257,7 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
   assert(reg->SupportsRegType(fp32));
   assert(reg->SupportsRegType(RegType(64, DataType::BOOL, RegKind::MaskReg)));
   assert(reg->SupportsRegType(*RegType::GetUReg()));
-  const RegType i64(32, DataType::INT64, RegKind::VecReg);
+  const RegType i64(64, DataType::INT64, RegKind::VecReg);
   assert(!reg->SupportsRegType(i64));
 }
 

@@ -50,6 +50,7 @@ class RegScopeEmitter {
 
  private:
   bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  void EmitRegOp(const ir::CallPtr& call, const ir::VarPtr& result, const std::string& emitter);
   void EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result);
 
   bool TryEmitSqueezeStatusRead(const ir::CallPtr& call, const ir::VarPtr& result);

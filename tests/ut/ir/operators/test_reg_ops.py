@@ -80,7 +80,7 @@ def test_duplicate_highest_rejects_invalid_operands():
         call("duplicate_highest", [vec(), vec()])
     with pytest.raises(ValueError, match="Mask lane mismatch"):
         call("duplicate_highest", [vec(), mask(128)])
-    for lanes in (1, 32, 128):
+    for lanes in (1, 8, 128):
         with pytest.raises(ValueError, match="one full 256-byte register"):
             call("duplicate_highest", [vec(lanes)])
 
@@ -118,15 +118,15 @@ def test_bf16_round_trip_conversion(src, dst, attrs):
 
 @pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
 def test_packed_fp4_load_decode(dtype):
-    src = ir.Var("src", ir.TileType([64], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
-    loaded = call("load", [src, integer(32)], lanes=32)
-    assert reg_type(loaded).lanes == 32  # Packed byte carriers, not nibbles.
+    src = ir.Var("src", ir.TileType([128], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    loaded = call("load", [src, integer(64)], lanes=64)
+    assert reg_type(loaded).lanes == 64  # Packed byte carriers, not nibbles.
     assert reg_type(loaded).dtype == dtype
     decoded = call("convert", [loaded], dtype=DataType.BF16)
-    assert reg_type(decoded).lanes == 64
+    assert reg_type(decoded).lanes == 128
     assert reg_type(decoded).dtype == DataType.BF16
     with pytest.raises(ValueError, match="capacity"):
-        call("load", [src, integer(33)], lanes=32)
+        call("load", [src, integer(65)], lanes=64)
     with pytest.raises(ValueError, match="rounding"):
         call("convert", [loaded], dtype=DataType.BF16, rounding="R")
 
@@ -277,7 +277,7 @@ def test_binary_schema(name):
     result = call(name, [vec(), vec(), mask()], pmode="zero")
     assert reg_type(result).lanes == 64
     with pytest.raises(ValueError, match="lane|shape"):
-        call(name, [vec(), vec(32)])
+        call(name, [vec(), vec(8)])
     with pytest.raises(ValueError, match="dtype"):
         call(name, [vec(), vec(dtype=DataType.INT32)])
     with pytest.raises(ValueError, match="VecReg"):
@@ -468,12 +468,12 @@ def test_dtype_matrix(name, dtype):
     "name,args",
     [
         ("mask_and", [mask(), vec()]),
-        ("mask_or", [mask(), mask(32)]),
+        ("mask_or", [mask(), mask(8)]),
         ("mask_xor", [vec(), vec()]),
         ("mask_not", [vec()]),
-        ("compare", [vec(), vec(), mask(32)]),
-        ("select", [mask(32), vec(), vec()]),
-        ("store", [tile(), integer(0), vec(), mask(32)]),
+        ("compare", [vec(), vec(), mask(8)]),
+        ("select", [mask(8), vec(), vec()]),
+        ("store", [tile(), integer(0), vec(), mask(8)]),
     ],
 )
 def test_mask_kind_lane_rejections(name, args):
@@ -514,9 +514,9 @@ def test_convert_with_source_mask(dst, rounding):
     "source,predicate,dst,diagnostic",
     [
         (vec(), vec(), DataType.INT32, "Expected MaskReg"),
-        (vec(), mask(32), DataType.INT32, "Mask lane mismatch"),
+        (vec(), mask(8), DataType.INT32, "Mask lane mismatch"),
         (vec(), mask(), DataType.UINT32, "Unsupported convert dtype pair"),
-        (vec(dtype=DataType.FP4E2M1X2), mask(32), DataType.BF16, "Mask lane mismatch"),
+        (vec(dtype=DataType.FP4E2M1X2), mask(8), DataType.BF16, "Mask lane mismatch"),
     ],
 )
 def test_convert_rejects_invalid_masks(source, predicate, dst, diagnostic):
@@ -582,10 +582,10 @@ def test_group_broadcast_expands_group_slots():
     assert reg_type(call("group_broadcast", [groups], lanes=64)).lanes == 64
 
 
-@pytest.mark.parametrize(("source_lanes", "lanes"), [(2, 63), (3, 64), (16, 64)])
+@pytest.mark.parametrize(("source_lanes", "lanes"), [(4, 2), (64, 64), (128, 256)])
 def test_group_broadcast_rejects_mismatched_geometry(source_lanes, lanes):
     # The group count must divide the result width, and must itself be an
-    # executable group count: 3 and 16 are neither.
+    # executable group count of at most eight.
     with pytest.raises(ValueError):
         call("group_broadcast", [vec(lanes=source_lanes)], lanes=lanes)
 
@@ -975,7 +975,7 @@ def test_ureg_cannot_be_used_as_a_vector_or_mask():
     [
         (DataType.INT32, 64, "UINT16/UINT32"),
         (DataType.FP32, 64, "UINT16/UINT32"),
-        (DataType.UINT32, 32, "256-byte"),
+        (DataType.UINT32, 8, "256-byte"),
         (DataType.UINT16, 64, "256-byte"),
     ],
 )
@@ -997,7 +997,7 @@ def test_reg_copy_validation():
     with pytest.raises(ValueError, match="dtype mismatch"):
         call("copy", [vec(), vec(dtype=DataType.INT32), mask()])
     with pytest.raises(ValueError, match="lane shape mismatch"):
-        call("copy_mask", [mask(), mask(32)])
+        call("copy_mask", [mask(), mask(8)])
 
 
 def test_index_gen_rejects_unknown_order():

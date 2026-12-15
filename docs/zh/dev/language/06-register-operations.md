@@ -34,6 +34,13 @@ def kernel(
 位于 AIV 函数内。禁止直接在调度代码中使用，也禁止在 RegScope 内嵌套调度作用域。
 显式配置非 A5 目标时拒绝；尚未选定目标时，目标检查延迟到编译阶段。
 
+PyPTO 在构造每个 VecReg 和 MaskReg 时检查 VMI 支持的 lane 数，可取 1、2、4、8、64、128 或 256。
+推导出的结果也受此限制。例如，将 64 个 UINT16 重解释为 UINT32 会得到 32 个 lane，
+因此在构造 IR 时就会报错。将 128 个 UINT16 重解释为 UINT32 时，结果为合法的 64 个 lane。
+
+如果只需激活一段前缀，可在支持的宽度上使用显式掩码，例如 `pl.reg.active_mask(32, lanes=64)`。
+计算掩码不会缩小之前的加载范围，调用方应确保所选宽度的加载安全。
+
 ### 显式 UB 屏障
 
 `pl.reg.mem_bar(kind: str) -> None` 仅允许作为寄存器作用域内的语句，
@@ -69,8 +76,7 @@ with pl.reg_scope(auto_sync=False):
 `pl.Reg[lanes, dtype]` 表示向量寄存器（VecReg）。
 `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` 表示谓词掩码（MaskReg）。
 第三个可选类型注解参数为寄存器种类，默认为 `pl.RegKind.VecReg`。
-通常直接根据操作推导寄存器类型。`lanes` 是静态正整数，表示逻辑元素数量，
-不是张量 shape，也不是字节数。
+通常直接根据操作推导寄存器类型。`lanes` 表示寄存器的静态逻辑元素数量。
 
 外部 Tile 和只读 Scalar 是隐式输入。寄存器与局部 Scalar 不能通过区域外使用、
 函数返回、循环结果、元组或向外部变量赋值逃逸；函数边界递归检查嵌套元组类型。Tile 操作数必须源于区域外；
@@ -92,7 +98,7 @@ with pl.reg_scope(auto_sync=False):
 | `seed` | 比较操作必需的控制掩码；seed 为 false 的 lane，其比较结果为 false。 |
 | `scalar` | Scalar SSA 值或数值字面量。已有 SSA 必须匹配要求的 scalar dtype，不做隐式转换。 |
 | `dtype` | 如 `pl.FP32` 的 dtype 常量，指定生成器输出或转换目标类型。 |
-| `lanes` | 静态正整数逻辑元素数；load 和生成器通过关键字传入。 |
+| `lanes` | 支持的静态寄存器宽度。load 和生成器通过关键字传入。 |
 | `pmode` | 默认值 `"zero"` 将非激活 lane 清零。仅 `bitwise_xor` 还支持 `"merge"`，此时必须显式传入掩码，非激活 lane 保留 `lhs` 的原值。 |
 
 签名中的 `*` 表示之后的参数只能按关键字传入。省略可选 mask 时所有 lane 参与。
@@ -197,7 +203,7 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。含 squeeze-store 流的作用域仅支持标量输入。 | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。 | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 在 `"ascending"` 时为 `base + i`，在 `"descending"` 时为 `base - i`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
@@ -288,13 +294,12 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `mask_not(value, control_mask=None)` | 掩码布尔取反。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | 对 64 lane MaskReg，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
 
-PTOAS 0.80 的 VMI XOR 仅支持将非激活 lane 清零。`pmode="merge"` 先生成
+PTOAS 0.82 的 VMI XOR 仅支持将非激活 lane 清零。`pmode="merge"` 先生成
 `vxor`，再用 `vsel` 从 `lhs` 恢复非激活 lane。带掩码的 `broadcast` 先用
 `vbrc` 广播，再将结果同时作为带掩码的 `vor` 的两个操作数，使非激活 lane 清零。
 浮点值通过等位宽整数寄存器传递，保留零的符号位和 NaN 的载荷。
 受控的 `mask_not` 和 `mask_or` 用 `vand` 将结果与控制掩码相与。
-这些组合可能生成多条指令。在含 squeeze-store 流的作用域中，物理指令
-`vdup`、`pnot` 和 `por` 直接接收控制掩码，合并模式的 XOR 仍使用 `vsel`。
+含 squeeze-store 流的寄存器作用域也使用上述指令组合。
 
 `mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位为
 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
@@ -432,10 +437,10 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
 packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
 BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
-普通跨 dtype 转换将源掩码直接传给 `pto.vmi.vcvt`。
-PTOAS v0.79 对整数拓宽和非饱和整数收窄使用没有谓词操作数的指令。
-PyPTO 在转换前使用带谓词的位运算清零未激活的源 lane。
-Packed FP4 编码也在配对前清零未激活的 BF16 lane。
+当 PTOAS v0.82 支持带掩码的转换布局时，PyPTO 将源掩码直接传给 `pto.vmi.vcvt`。
+对于整数拓宽、非饱和整数收窄、INT8 转 FP16、FP16 与 BF16 互转、FP32 转 BF16
+或 FP8、FP16 或 FP32 转 HF8 以及 packed FP4 编码，PyPTO 先用带谓词的 `vor`
+清零未激活的输入位。这样可以保留激活浮点数的位模式，并在 BF16 配对前应用掩码。
 省略 `mask` 时转换所有逻辑 lane。`convert` 要求源和目标 dtype 不同。
 原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。
@@ -567,12 +572,13 @@ mask，但不据此认定整个缓冲区已初始化或访问区间互不重叠�
 原地写回已读取的累加器区域；PTOAS 根据访存与 SSA 数据依赖确定顺序。
 A5 回归覆盖两个直方图算子的 128/256-bin 原地更新，包括累加器溢出回绕。
 
-分组掩码的组数和组大小必须为正静态整数。每组活动数量为 INDEX 标量或整数字面量，
+分组掩码的组数和组大小必须为正静态整数，两者乘积必须是支持的掩码宽度。
+每组活动数量为 INDEX 标量或整数字面量，
 范围为 `[0, group_size]`。支持动态数量，由调用者保证范围；常量数量会在构造时检查。
 这四个 API 均无 `pmode` 参数，自身不访问 UB 内存。
 
-在 A5 上，动态分组掩码要求 `group_size` 为 2 的幂，支持 8、16 和 32 位元素，
-包括直方图的 UINT8 输入。对于其他正整数组大小，请传入常量活动数量。
+在 A5 上，动态分组掩码支持 8、16 和 32 位元素，包括直方图的 UINT8 输入。
+当组数超过 8 时，PyPTO 将周期性重复的 VMI 组内索引与活动数量比较。
 
 VF helper 支持混合 Tile dtype：
 从同一 UB 基址派生对应类型的指针，偏移按各 Tile 自身的元素位宽计算。

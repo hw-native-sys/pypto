@@ -13,7 +13,9 @@
 // The parameterized compiler test also covers empty/partial masks and BF16.
 module attributes {pto.target_arch = "a5", pto.backend = "vpto"} {
   func.func @interleave(%lhs: !pto.ptr<f32, ub>, %rhs: !pto.ptr<f32, ub>,
-                        %out0: !pto.ptr<f32, ub>, %out1: !pto.ptr<f32, ub>) attributes {pto.aiv} {
+                        %dst0: !pto.ptr<f32, ub>, %dst1: !pto.ptr<f32, ub>) attributes {pto.aiv} {
+    %out0 = pto.assume_divisible %dst0, 32 : !pto.ptr<f32, ub>
+    %out1 = pto.assume_divisible %dst1, 32 : !pto.ptr<f32, ub>
     %zero = arith.constant 0 : index
     %active = arith.constant 8 : index
     pto.vecscope {

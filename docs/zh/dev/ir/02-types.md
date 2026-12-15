@@ -24,8 +24,8 @@ float_type = ir.ScalarType(DataType.FP32)
 ### 寄存器 IR 描述符
 
 `RegType` 直接继承 `Type`，有 `VecReg`、`MaskReg` 和 `UReg` 三种。
-构造 VecReg 和 MaskReg 时使用 `RegType(shape, dtype, kind)`，其中 `shape` 是逻辑 lane 数的
-单个正整数，与物理向量宽度无关。`lanes` 直接返回该整数。`RegKind.VecReg` 禁止
+构造 VecReg 和 MaskReg 时使用 `RegType(shape, dtype, kind)`，其中 `shape` 表示逻辑 lane 数。
+与 VMI 类型一致，允许的值为 1、2、4、8、64、128、256。`lanes` 直接返回该整数。`RegKind.VecReg` 禁止
 `BOOL`，`RegKind.MaskReg` 必须使用 `BOOL`。非法 shape、未知 dtype 和未知 kind 在构造或
 反序列化时立即失败。
 

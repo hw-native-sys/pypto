@@ -243,12 +243,19 @@ def test_bundle_masked_register_conversion(dtype, saturate, tmp_path):
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
     (helper,) = bundle.helpers
     convert = next(line for line in helper.source.splitlines() if "pto.vmi.vcvt" in line)
-    assert "pto.vmi.vcvt %value, %keep" in convert
-    assert "!pto.vmi.vreg<128xf32>, !pto.vmi.mask<128xpred>" in convert
+    if dtype == DataType.BF16:
+        assert '%keep {pmode = "zero"}' in helper.source
+        assert "pto.vmi.vcvt %convert_masked_input " in convert
+        assert "!pto.vmi.mask" not in convert
+    else:
+        assert "pto.vmi.vcvt %value, %keep" in convert
+        assert "!pto.vmi.vreg<128xf32>, !pto.vmi.mask<128xpred>" in convert
     vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
     # 128 FP32 lanes occupy two physical registers, each with a source predicate.
     predicates = re.findall(r"(%[^ ,]+), %[^ ]+ = pto\.plt_b32 ", vpto)
-    conversion_masks = re.findall(r"pto\.vcvt %[^ ,]+, (%[^ ,]+) .*? !pto\.mask<b32>", vpto)
+    assert vpto.count("pto.vcvt ") == 2
+    predicate_op = r"vor %[^ ,]+," if dtype == DataType.BF16 else "vcvt"
+    conversion_masks = re.findall(rf"pto\.{predicate_op} %[^ ,]+, (%[^ ,]+) .*? !pto\.mask<b32>", vpto)
     assert len(predicates) == 2
     assert sorted(conversion_masks) == sorted(predicates)
     compile_vf_bundle(bundle, tmp_path)
@@ -994,12 +1001,17 @@ def test_bufid_replay_checks_manual_tokens_in_the_fifo_caller(tmp_path, pass_ver
         )
         pto.with_suffix(".cpp").unlink(missing_ok=True)
 
-    add_tokens("pto.tmatmul ", "TMATMUL")
+    pto.with_suffix(".cpp").unlink()
     (wrapper,) = (tmp_path / "kernels/aiv").glob("*.cpp")
     assert str(wrapper.relative_to(tmp_path)) in rebuild_kernel_cpp_from_pto(tmp_path)
     cpp = wrapper.read_text()
     store_to_free = cpp[cpp.index("TSTORE(") : cpp.index("TFREE<")]
     assert re.search(r"rls_buf\(PIPE_MTE3, (\d+), 0\);.*?get_buf\(PIPE_V, \1, 0\);", store_to_free, re.DOTALL)
+
+    add_tokens("pto.tmatmul ", "TMATMUL")
+    with pytest.raises(ValueError, match="manual and automatic"):
+        rebuild_kernel_cpp_from_pto(tmp_path)
+    assert wrapper.read_text() == cpp
 
     add_tokens("func.call @__pypto_vf_transfer_aiv_0_tile_adapter(", "TVEC")
     with pytest.raises(
@@ -1069,6 +1081,7 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     assert helper.capture_base_indices == [0, 0, 1]
     assert helper.capture_byte_offsets == [512, 0, 0]
     assert helper.parameter_effects == ["read", "readwrite", "readwrite"]
+    assert "pto.assume_divisible" not in helper.source
     (operands,) = re.findall(rf"func.call @{helper.adapter_symbol}\(([^)]+)\)", bundle.caller_source)
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
@@ -1602,6 +1615,29 @@ def test_mixed_element_memory_captures_preserve_signed_pointer_types():
     assert "pto.castptr %arg0 : !pto.ptr<f32, ub> -> !pto.ptr<si32, ub>" in helper.source
     assert "!pto.vmi.vreg<64xsi32>" in helper.source
     assert helper.parameter_effects == ["read", "read"]
+
+
+@pytest.mark.parametrize("byte_offset", [4, 32])
+def test_vmi_alignment_uses_absolute_capture_address(byte_offset):
+    # A sole capture always has zero relative displacement. That does not
+    # imply alignment for an explicitly addressed input to generate_bundle.
+    builder = IRBuilder()
+    with builder.function("capture_alignment", span=SPAN, type=ir.FunctionType.AIV) as f:
+        value = builder.let(
+            "value",
+            tile.full([64], dtype=DataType.FP32, value=1),
+            type=ir.TileType(
+                [64], DataType.FP32, ir.MemRef("storage", byte_offset, 256), memory_space=ir.MemorySpace.Vec
+            ),
+        )
+        with builder.reg_scope(SPAN):
+            builder.emit_reg(
+                "loaded", "reg.load", [value, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "CaptureAlignment", SPAN))
+    (helper,) = bundle.helpers
+    assert helper.capture_byte_offsets == [0]
+    assert ("pto.assume_divisible %arg0, 32" in helper.source) == (byte_offset == 32)
 
 
 def test_dynamic_physical_capture_address_is_explicitly_rejected():

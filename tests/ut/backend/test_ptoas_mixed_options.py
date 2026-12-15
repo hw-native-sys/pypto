@@ -293,8 +293,7 @@ def test_replay_keeps_manual_bufid_target_check(tmp_path, target):
         pto_rebuild._run_ptoas(binary, path, tmp_path / "edited.cpp")
 
 
-@pytest.mark.parametrize("patched", [False, True])
-def test_replay_rechecks_mixed_manual_ownership_after_edit(tmp_path, monkeypatch, patched):
+def test_replay_rechecks_mixed_manual_ownership_after_edit(tmp_path, monkeypatch):
     flags = ["--enable-bufid_sync", "--pto-level=level3"]
     dynamic = "    pto.get_buf_dyn[#pto.pipe_event_type<TLOAD>, %arg0, 0]"
     static = "    pto.get_buf[#pto.pipe_event_type<TLOAD>, 0, 0]"
@@ -316,19 +315,14 @@ def test_replay_rechecks_mixed_manual_ownership_after_edit(tmp_path, monkeypatch
 
     def emit_ir(binary, source, inspect_flags):
         calls.append(inspect_flags)
-        if "--enable-bufid_sync" not in inspect_flags:
-            return source
-        probe = source if patched else source.replace("    pto.tload", f"{static}\n    pto.tload")
-        return probe
+        return source
 
     monkeypatch.setattr(_ptoas_buffer_sync, "_emit_ir", emit_ir)
-    # One manually inserted static op protects its entire function on v0.79.
-    assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags) == flags
-    assert calls == [["--pto-level=level3"]]
+    with pytest.raises(ValueError, match="manual and automatic"):
+        _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags)
     path.write_text(path.read_text().replace(static + "\n", ""))
-    if patched:
-        assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags) == flags
-    else:
-        with pytest.raises(ValueError, match="only dynamic manual Buffer-IDs"):
-            _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags)
-    assert calls[-1] == ["--pto-arch=a5", "--pto-level=level2", "--enable-bufid_sync"]
+    with pytest.raises(ValueError, match="manual and automatic"):
+        _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags)
+    path.write_text(path.read_text().replace(dynamic + "\n", ""))
+    assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags) == flags
+    assert calls == [["--pto-level=level3"]] * 2
