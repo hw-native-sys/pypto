@@ -222,6 +222,7 @@ def _make_ring_param(n_ranks: int) -> Any:
                 "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
             },
             golden=lambda t: _expected_allreduce(t["inputs"]),
+            atol=1e-8,
         ),
         marks=pytest.mark.multi_card(n_ranks),
         id=str(n_ranks),
@@ -247,6 +248,7 @@ def _make_ring_ragged_param(n_ranks: int, size: int, cores: int = 1, lanes: int 
                 "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
             },
             golden=lambda t: _expected_allreduce(t["inputs"]),
+            atol=1e-8,
         ),
         marks=pytest.mark.multi_card(n_ranks),
         id=f"{n_ranks}-{size}-{cores}-{lanes}",
@@ -274,6 +276,7 @@ def _make_ring_reuse_param(n_ranks: int) -> Any:
             golden=lambda t: torch.stack(
                 [_expected_allreduce(t["inputs"][rd]) for rd in range(t["inputs"].shape[0])]
             ),
+            atol=1e-8,
         ),
         marks=pytest.mark.multi_card(n_ranks),
         id=str(n_ranks),

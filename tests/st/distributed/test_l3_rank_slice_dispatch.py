@@ -38,6 +38,7 @@ import sys
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
+import torch
 from harness import st
 
 N_RANKS = 2
@@ -100,7 +101,11 @@ class TestL3RankSliceDispatch:
             _build_rank_slice_program,
             name="l3_rank_slice_no_dummy",
             inputs={
-                "x": st.randn((N_RANKS, ROWS, COLS), pl.FP32, seed=0),
+                "x": st.tensor(
+                    (N_RANKS, ROWS, COLS),
+                    pl.FP32,
+                    init=lambda: torch.randn((N_RANKS, ROWS, COLS), dtype=torch.float32),
+                ),
                 "y": st.zeros((N_RANKS, ROWS, COLS), pl.FP32),
             },
             golden=lambda t: t["x"] + 1.0,

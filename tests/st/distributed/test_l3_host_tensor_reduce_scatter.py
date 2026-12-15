@@ -191,6 +191,7 @@ def _make_reduce_scatter_reuse_param(n_ranks: int) -> Any:
             golden=lambda t: torch.stack(
                 [_expected_reduce_scatter(t["inputs"][rd], n_ranks) for rd in range(t["inputs"].shape[0])]
             ),
+            atol=1e-8,
         ),
         marks=pytest.mark.multi_card(n_ranks),
         id=str(n_ranks),
@@ -208,6 +209,7 @@ class TestL3HostTensorReduceScatter:
                 "outputs": st.zeros((2, 1, SIZE), pl.FP32),
             },
             golden=lambda t: _expected_reduce_scatter(t["inputs"], 2),
+            atol=1e-8,
         ),
     )
     def test_host_tensor_reduce_scatter(self, case_run):

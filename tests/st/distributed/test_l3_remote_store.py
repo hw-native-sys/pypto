@@ -330,6 +330,7 @@ class TestL3RemoteStore:
                 "outputs": st.zeros((2, 1, SIZE), pl.FP32),
             },
             golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
         ),
     )
     def test_ring_shuffle(self, case_run):
@@ -352,6 +353,7 @@ class TestL3RemoteStore:
                     torch.cat([t["inputs_low"][0], t["inputs_high"][0]], dim=1),
                 ]
             ),
+            atol=1e-8,
         ),
     )
     def test_subview_halves(self, case_run):
@@ -368,6 +370,7 @@ class TestL3RemoteStore:
                 "outputs": st.zeros((2, 1, SIZE), pl.FP32),
             },
             golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]) * 2.0,
+            atol=1e-8,
         ),
     )
     def test_tensor_level_push_of_computed_value(self, case_run):

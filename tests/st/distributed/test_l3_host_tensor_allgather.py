@@ -234,6 +234,7 @@ def _make_allgather_param(n_ranks: int) -> Any:
                 "outputs": st.zeros((n_ranks, 1, n_ranks, SIZE), pl.FP32),
             },
             golden=lambda t: _expected_allgather(t["inputs"], n_ranks),
+            atol=1e-8,
         ),
         marks=pytest.mark.multi_card(n_ranks),
         id=str(n_ranks),
@@ -259,6 +260,7 @@ def _make_allgather_reuse_param(n_ranks: int) -> Any:
             golden=lambda t: torch.stack(
                 [_expected_allgather(t["inputs"][rd], n_ranks) for rd in range(t["inputs"].shape[0])]
             ),
+            atol=1e-8,
         ),
         marks=pytest.mark.multi_card(n_ranks),
         id=str(n_ranks),

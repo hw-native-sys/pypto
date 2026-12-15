@@ -228,6 +228,7 @@ class TestL3WindowSourceSlice:
                 "outputs": st.zeros((2, HALF, W), pl.FP32),
             },
             golden=lambda t: t["inputs"][:, HALF:N, :].clone(),
+            atol=1e-8,
         ),
     )
     def test_window_row_slice_read(self, case_run):
@@ -247,6 +248,7 @@ class TestL3WindowTargetSlice:
                 "outputs": st.zeros((2, N, W), pl.FP32),
             },
             golden=lambda t: t["inputs"].clone(),
+            atol=1e-8,
         ),
     )
     def test_local_stage_into_window_slice(self, case_run):

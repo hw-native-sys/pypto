@@ -226,6 +226,7 @@ class TestL3Get:
                 "outputs": st.zeros((2, 1, SIZE), pl.FP32),
             },
             golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
         ),
     )
     def test_ring_shuffle(self, case_run):
@@ -248,6 +249,7 @@ class TestL3GetSubregion:
             golden=lambda t: torch.stack(
                 [t["inputs"][1, 0].reshape(1, SIZE), t["inputs"][0, 0].reshape(1, SIZE)]
             ),
+            atol=1e-8,
         ),
     )
     def test_row_get(self, case_run):

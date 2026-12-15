@@ -39,6 +39,7 @@ import sys
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
+import torch
 from harness import st
 from pypto.runtime.runner import _dfx_file
 
@@ -86,23 +87,30 @@ def _build_per_rank_program():
     return PerRankAddOne
 
 
+def _rank_input(n_ranks: int):
+    shape = (n_ranks, ROWS, COLS)
+    return st.tensor(shape, pl.FP32, init=lambda: torch.randn(shape, dtype=torch.float32))
+
+
 _CASE_P2 = st.case(
     _build_per_rank_program,
     name="l3_dfx_per_rank_p2",
     inputs={
-        "x": st.randn((2, ROWS, COLS), pl.FP32, seed=2),
+        "x": _rank_input(2),
         "y": st.zeros((2, ROWS, COLS), pl.FP32),
     },
     golden=lambda t: t["x"] + 1.0,
+    atol=1e-8,
 )
 _CASE_P4 = st.case(
     _build_per_rank_program,
     name="l3_dfx_per_rank_p4",
     inputs={
-        "x": st.randn((4, ROWS, COLS), pl.FP32, seed=4),
+        "x": _rank_input(4),
         "y": st.zeros((4, ROWS, COLS), pl.FP32),
     },
     golden=lambda t: t["x"] + 1.0,
+    atol=1e-8,
 )
 _RANKS_BY_CASE = {
     "l3_dfx_per_rank_p2": 2,
@@ -146,10 +154,11 @@ class TestL3DfxPerRank:
             _build_per_rank_program,
             name="l3_dfx_swimlane_p2",
             inputs={
-                "x": st.randn((2, ROWS, COLS), pl.FP32, seed=2),
+                "x": _rank_input(2),
                 "y": st.zeros((2, ROWS, COLS), pl.FP32),
             },
             golden=lambda t: t["x"] + 1.0,
+            atol=1e-8,
         ),
     )
     def test_swimlane_per_rank(self, case_run):

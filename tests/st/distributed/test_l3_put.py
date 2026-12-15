@@ -352,6 +352,7 @@ class TestL3Put:
                 "outputs": st.zeros((2, 1, SIZE), pl.FP32),
             },
             golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
         ),
     )
     def test_ring_shuffle(self, case_run):
@@ -368,6 +369,7 @@ class TestL3Put:
                 "outputs": st.zeros((2, PIPE_ROWS, PIPE_COLS), pl.FP32),
             },
             golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
         ),
     )
     def test_ring_shuffle_pipeline(self, case_run):
@@ -491,6 +493,7 @@ class TestL3PutSubregion:
             golden=lambda t: torch.stack(
                 [t["inputs"][1, 0].reshape(1, SIZE), t["inputs"][0, 0].reshape(1, SIZE)]
             ),
+            atol=1e-8,
         ),
     )
     def test_row_put(self, case_run):
@@ -604,6 +607,7 @@ class TestL3PutChunked:
                 "outputs": st.zeros((2, CHUNK_ROWS, CHUNK_COLS), pl.FP32),
             },
             golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
         ),
     )
     def test_chunked_ring_shuffle(self, case_run):
