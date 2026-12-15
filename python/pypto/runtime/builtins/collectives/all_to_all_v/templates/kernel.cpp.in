@@ -114,14 +114,14 @@ AICORE inline void DropBarrierCredits(__gm__ int32_t *signal_base, int my_rank, 
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
   __gm__ Tensor *input_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
-  __gm__ Tensor *target_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
-  __gm__ Tensor *signal_tensor = reinterpret_cast<__gm__ Tensor *>(args[2]);
-  __gm__ Tensor *send_counts_tensor = reinterpret_cast<__gm__ Tensor *>(args[3]);
+  __gm__ Tensor *send_counts_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
+  __gm__ Tensor *target_tensor = reinterpret_cast<__gm__ Tensor *>(args[2]);
+  __gm__ Tensor *signal_tensor = reinterpret_cast<__gm__ Tensor *>(args[3]);
   __gm__ Tensor *recv_counts_tensor = reinterpret_cast<__gm__ Tensor *>(args[4]);
-  // One context for each remote operand, in target/signal/send-count order.
-  __gm__ CommContext* comm_ctx = reinterpret_cast<__gm__ CommContext*>(args[5]);
-  __gm__ CommContext* signal_ctx = reinterpret_cast<__gm__ CommContext*>(args[6]);
-  __gm__ CommContext* counts_ctx = reinterpret_cast<__gm__ CommContext*>(args[7]);
+  // Contexts follow the distributed tensor parameters in declaration order.
+  __gm__ CommContext* counts_ctx = reinterpret_cast<__gm__ CommContext*>(args[5]);
+  __gm__ CommContext* comm_ctx = reinterpret_cast<__gm__ CommContext*>(args[6]);
+  __gm__ CommContext* signal_ctx = reinterpret_cast<__gm__ CommContext*>(args[7]);
   int nranks = static_cast<int>(comm_ctx->rankNum);
   int32_t block_idx = get_block_idx(args);
   int32_t block_num = get_block_num(args);

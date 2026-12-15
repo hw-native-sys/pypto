@@ -47,7 +47,9 @@ the `CommCtx` arguments the kernel needs (see *ABI* below).
 
 In a CHIP pipeline, pass the data and signal as separate, fully valid,
 contiguous `DistributedTensor` windows. Both are `InOut` parameters. The
-generated AIV task returns the data window for the next task to consume.
+generated AIV task returns `(data, signal)` in parameter order. The public
+operation yields `data`. A later call using the same signal consumes the
+second writeback.
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -134,7 +136,9 @@ def chip_pipeline(self, inp, out, stage, data, signal, counts, recv):
 the collective becomes:
 
 ```python
-data = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv)
+results = self.__builtin_all_to_all_v__fp32(stage, counts, data, signal, recv)
+data = results[0]
+recv = results[2]
 # INT8 (RFC #2521 A1 canonical payload) synthesizes __builtin_all_to_all_v__int8
 # with builtin_template_vars = "dtype_cpp=int8_t"
 ```
@@ -144,23 +148,22 @@ function added to the program:
 
 | Aspect | Value |
 | ------ | ----- |
-| Parameters | `input, target, signal, send_counts, recv_counts` — canonical types, **not** the call site's: `input` / `recv_counts` are declared plain `Tensor`; `target`, `signal`, `send_counts` are `DistributedTensor` |
-| Directions | `In, InOut, InOut, In, InOut` |
-| Body | `return target` — one `ReturnStmt`, never compiled |
+| Parameters | `input, send_counts, target, signal, recv_counts` — canonical types, **not** the call site's: `input` / `recv_counts` are declared plain `Tensor`; `target`, `signal`, `send_counts` are `DistributedTensor` |
+| Directions | `In, In, InOut, InOut, InOut` |
+| Body | `return target, signal, recv_counts` — one `ReturnStmt`, never compiled |
 | Attrs | `builtin_template_dir`, `builtin_template_vars`, `require_contiguous_operands` |
 
 One function is synthesized per variant and shared by every call site of that
 variant.
 
-### Why the body is a `ReturnStmt` and not an empty header
+### Writebacks and the public result
 
-The kernel's implementation is the hand-written builtin source, so the body is
-never codegen'd — an empty header would do for the backend. It is a real
-`ReturnStmt` returning the `target` parameter because the passes that still read
-the function need it: `ReturnParamsExplicit` holds, and
-`MaterializeDistTensorCtx` can resolve the returned `DistributedTensor` back to
-the parameter it writes. Returning `target` also matches the public op's
-window-as-result contract, which keeps the call site a plain rebind.
+The handwritten kernel writes buffers in place. Its IR body returns every
+writable parameter in order, so `MaterializeDistTensorCtx` can trace each
+tuple element to its window. The caller executes the task once and takes
+slot 0 for the public result. It projects auxiliary writebacks when later
+tasks use them. A direct `return` of the collective launches the task and
+returns the original target parameter, preserving `ReturnParamsExplicit`.
 
 ### Shared AllToAllV kernel source
 
@@ -189,9 +192,9 @@ Both rails reach the kernel with the same argument layout:
 
 | Slot | HOST rail | CHIP rail (this pass) |
 | ---- | --------- | --------------------- |
-| `args[0..4]` | `input, target, signal, send_counts, recv_counts` | same |
-| `args[5]` | `CommContext*` | `CommContext*` |
-| `args[6..7]` | signal and send-count contexts | same |
+| `args[0..4]` | `input, send_counts, target, signal, recv_counts` | same |
+| `args[5]` | send-count context | same |
+| `args[6..7]` | target and signal contexts | same |
 
 Neither rail passes a rank-count scalar. The kernel reads
 `CommContext::rankNum`, which is the same number the HOST dispatch used to pass
@@ -202,12 +205,12 @@ the CHIP rail, which cannot compute a rank count at all —
 `pld.system.nranks` has an InCore codegen but no orchestration codegen.
 
 `MaterializeDistTensorCtx` appends one context per remote operand in canonical
-parameter order: target, signal, send counts. Local input and receive counts
+parameter order (send counts, target, signal). Local input and receive counts
 stay plain `Tensor` in the synthesized signature, even when supplied as window
 views. Each context resolves to that operand's own domain; domains need not be
 equal. The caller ensures compatible participants and rank ordering.
 
-Indexed all-to-all-v adds its local index tensor at `args[5]`, moving the three
+Indexed all-to-all-v inserts its local index tensor at `args[2]`, moving the three
 contexts to `args[6..8]`. Its target uses URMA; signal and send counts use MTE.
 
 ### Launch width
@@ -357,7 +360,8 @@ The caller guarantees packed rows when strides are unknown.
 
 The shared AIV wrapper has `(input, target, signal, order)` parameters; all three
 user windows retain DistributedTensor types. Its body invokes the actual CCU
-callee as an effectful statement and returns the target alias. The declaration
+callee as an effectful statement and returns `(target, signal, order)`.
+Successive requests pass the updated order token. The native declaration
 carries `builtin_template_dir/vars`; native source is deduplicated by implementation
 and specialization, independently of wrapper shapes. Codegen resolves the callee
 to the callable's definition ID, shared by HOST `ccu_id` and device requests.

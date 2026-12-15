@@ -224,6 +224,28 @@ def _sole_file(directory, pattern):
     return matches[0]
 
 
+_OPERANDS = ("input", "send_counts", "target", "signal", "recv_counts")
+_INDEXED_OPERANDS = ("input", "send_counts", "index", "target", "signal", "recv_counts")
+
+
+def _assert_exchange_abi(kernel, orchestration, *, indexed=False):
+    operands = _INDEXED_OPERANDS if indexed else _OPERANDS
+    slots = [f"{name}_tensor" for name in operands] + ["counts_ctx", "comm_ctx", "signal_ctx"]
+    reads = re.findall(r"(\w+) = reinterpret_cast<.*?>\(args\[(\d+)\]\);", kernel)
+    assert reads == [(name, str(i)) for i, name in enumerate(slots)]
+    inputs = ["ext_inp", "ext_counts", "ext_index"] if indexed else ["ext_stage", "ext_counts"]
+    packed = re.findall(r"\.add_(input|inout|scalar)\((\w+)\)", orchestration)
+    assert packed == [
+        *(("input", name) for name in inputs),
+        ("inout", "ext_data"),
+        ("inout", "ext_signal"),
+        ("inout", "ext_recv"),
+        ("scalar", "counts_ctx"),
+        ("scalar", "data_ctx"),
+        ("scalar", "signal_ctx"),
+    ]
+
+
 @pytest.mark.parametrize("dtype_name", ["fp32", "int8"])
 def test_both_rails_render_a_byte_identical_builtin_kernel(tmp_path, dtype_name):
     """The two rails' rendered kernel sources must match exactly."""
@@ -242,6 +264,14 @@ def test_both_rails_render_a_byte_identical_builtin_kernel(tmp_path, dtype_name)
         "HOST and CHIP rails must render the same builtin kernel source; a difference means "
         "the two rails no longer share one transport implementation"
     )
+
+    _assert_exchange_abi(chip_kernel.read_text(), _chip_orchestration_sources(chip.output_dir))
+    host_dir = host.output_dir / "next_levels" / _variant_of(dtype_name)
+    entry = _sole_file(host_dir / "orchestration", "*.cpp").read_text()
+    assert re.findall(r"params.add_(?:input|inout)\((\w+)\)", entry) == list(_OPERANDS)
+    assert re.findall(r"params.add_scalar\(orch_args.scalar\((\d+)\)", entry) == ["3", "1", "2"]
+    config = (host_dir / "kernel_config.py").read_text()
+    assert '"signature": [_D.IN, _D.IN, _D.INOUT, _D.INOUT, _D.INOUT]' in config
 
 
 def _chip_orchestration_sources(output_dir) -> str:
@@ -536,9 +566,6 @@ def test_indexed_rejects_host_call(tmp_path, dtype_name):
         )
 
 
-_OPERANDS = ("input", "target", "signal", "send_counts", "recv_counts")
-
-
 def _assert_operand_guards(source: str, kernel: str, operands: tuple[str, ...]) -> None:
     """One chained ``is_contiguous`` check per operand, in order, ahead of the submit."""
     keywords = re.findall(r"(if|\} else if) \(!\w+\.is_contiguous\) \{", source)
@@ -573,7 +600,7 @@ def test_indexed_rail_checks_all_six_operands_before_the_submit(tmp_path):
     _assert_operand_guards(
         _chip_orchestration_sources(result.output_dir),
         "__builtin_indexed_all_to_all_v__fp32",
-        (*_OPERANDS, "index"),
+        _INDEXED_OPERANDS,
     )
 
 
@@ -1223,8 +1250,7 @@ def test_indexed_remote_operands_get_distinct_engine_contexts(tmp_path):
         (result.output_dir / "next_levels").glob("*/kernels/aiv/__builtin_indexed_all_to_all_v__fp32.cpp")
     )
     text = kernel.read_text()
-    assert "signal_ctx = reinterpret_cast<__gm__ CommContext*>(args[7])" in text
-    assert "counts_ctx = reinterpret_cast<__gm__ CommContext*>(args[8])" in text
+    _assert_exchange_abi(text, _chip_orchestration_sources(result.output_dir), indexed=True)
     assert "ExchangeBarrier(signal_ctx, signal_base" in text
     assert "CommRemotePtr(counts_ctx, send_counts_base" in text
 
