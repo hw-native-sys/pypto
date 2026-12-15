@@ -132,7 +132,7 @@ struct HoistedValue {
   bool is_tensor;            ///< Tensor params must precede scalar ones.
   bool expose_param = true;  ///< False for intermediate hoists unused by the surviving body.
   /// A view replacing a dead parent occupies its existing parameter and return slots.
-  std::optional<size_t> writeback_slot = std::nullopt;
+  bool replaces_parent = false;
 };
 
 /// A pure, side-effect-free scalar conditional hoisted to the call site so
@@ -175,8 +175,12 @@ struct GraphPlan {
   /// Parallel to `original_params`: false for original parameters made dead by
   /// hoisting and pruned from both the Graph signature and every call site.
   std::vector<bool> keep_original_param;
-  /// Original parameter index -> index in hoisted for in-place boundary replacements.
-  std::unordered_map<size_t, size_t> writeback_views;
+  /// Both indices are required when an original parameter is replaced.
+  struct WritebackView {
+    size_t hoist_index;
+    size_t return_slot;
+  };
+  std::unordered_map<size_t, WritebackView> writeback_views;
 };
 
 /// Collects scalar variables a Graph body derives from its own scalar params.
@@ -993,7 +997,7 @@ class HoistedValueRewriter : public IRMutator {
  public:
   explicit HoistedValueRewriter(const GraphPlan& plan) : erased_ifs_(plan.hoisted_scalar_if_stmts) {
     for (const auto& [index, view] : plan.writeback_views) {
-      replacement_[plan.original_params[index].get()] = plan.hoisted[view].param;
+      replacement_[plan.original_params[index].get()] = plan.hoisted[view.hoist_index].param;
     }
     for (const auto& h : plan.hoisted) {
       erased_assigns_.insert(h.original.get());
@@ -1090,9 +1094,9 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
   for (size_t i = 0; i < func->params_.size(); ++i) {
     if (i < plan.keep_original_param.size() && !plan.keep_original_param[i]) continue;
     if (auto it = plan.writeback_views.find(i); it != plan.writeback_views.end()) {
-      const auto& view = plan.hoisted[it->second];
+      const auto& view = plan.hoisted[it->second.hoist_index];
       params.push_back(view.param);
-      returns[*view.writeback_slot] = view.param->GetType();
+      returns[it->second.return_slot] = view.param->GetType();
     } else {
       params.push_back(func->params_[i]);
     }
@@ -1106,7 +1110,7 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
   // group — `CoreTaskArgs` requires every tensor argument to precede every
   // scalar one. BuildPlan already orders `hoisted` that way.
   for (const auto& h : plan.hoisted) {
-    if (!h.expose_param || h.writeback_slot) continue;
+    if (!h.expose_param || h.replaces_parent) continue;
     params.push_back(h.param);
     dirs.push_back(h.direction);
   }
@@ -1839,7 +1843,7 @@ class GraphCallSiteChecker : public IRVisitor {
 /// only if every caller uses the SSA result through other tuple projections.
 class GraphResultUses : public IRVisitor {
  public:
-  explicit GraphResultUses(const ProgramPtr& program) : program_(program) {}
+  explicit GraphResultUses(ProgramPtr program) : program_(std::move(program)) {}
 
   [[nodiscard]] bool CanReplace(const std::string& name, size_t slot) const {
     auto it = projected_.find(name);
@@ -1870,7 +1874,9 @@ class GraphResultUses : public IRVisitor {
   }
 
   void VisitVarLike_(const VarPtr& op) override {
-    if (auto it = results_.find(op.get()); it != results_.end()) escaped_.insert(it->second);
+    if (auto it = results_.find(op.get()); it != results_.end()) {
+      escaped_.insert(it->second);
+    }
   }
 
  private:
@@ -2204,8 +2210,8 @@ class GraphResultUses : public IRVisitor {
     const auto* param = func->params_[i].get();
     if (auto it = live_views.find(param); it != live_views.end()) {
       plan.keep_original_param[i] = true;
-      plan.writeback_views.emplace(i, it->second);
-      plan.hoisted[it->second].writeback_slot = unused_slots.at(param);
+      plan.writeback_views.emplace(i, GraphPlan::WritebackView{it->second, unused_slots.at(param)});
+      plan.hoisted[it->second].replaces_parent = true;
     }
   }
 
@@ -2564,19 +2570,19 @@ class CallSiteExtender : public IRMutator {
     for (size_t i = 0; i < old_args.size(); ++i) {
       if (i < plan.keep_original_param.size() && !plan.keep_original_param[i]) continue;
       if (auto it = plan.writeback_views.find(i); it != plan.writeback_views.end()) {
-        const auto& view = plan.hoisted[it->second];
+        const auto& view = plan.hoisted[it->second.hoist_index];
         auto local = local_for.at(view.param.get());
         args.push_back(local);
         // Use the caller's shape symbols and keep Submit's trailing task ID.
-        INTERNAL_CHECK(*view.writeback_slot < result_types.size()) << "Missing Graph writeback slot";
-        result_types[*view.writeback_slot] = local->GetType();
+        INTERNAL_CHECK(it->second.return_slot < result_types.size()) << "Missing Graph writeback slot";
+        result_types[it->second.return_slot] = local->GetType();
       } else {
         args.push_back(old_args[i]);
       }
     }
     if (!result_types.empty()) type = std::make_shared<TupleType>(std::move(result_types));
     for (const auto& h : plan.hoisted) {
-      if (!h.expose_param || h.writeback_slot) continue;
+      if (!h.expose_param || h.replaces_parent) continue;
       args.push_back(local_for.at(h.param.get()));
     }
     for (const auto& hif : plan.hoisted_scalar_ifs) {
@@ -2599,7 +2605,7 @@ class CallSiteExtender : public IRMutator {
       dirs.push_back(old_dirs[i]);
     }
     for (const auto& h : plan.hoisted) {
-      if (!h.expose_param || h.writeback_slot) continue;
+      if (!h.expose_param || h.replaces_parent) continue;
       if (!h.is_tensor) {
         dirs.push_back(ArgDirection::Scalar);
       } else if (h.direction == ParamDirection::InOut) {
