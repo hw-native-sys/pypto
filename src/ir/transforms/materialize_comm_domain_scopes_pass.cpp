@@ -373,7 +373,7 @@ class BufferEngineCollector : public IRVisitor {
     }
     auto global = As<GlobalVar>(op);
     auto callee = global ? program_->GetFunction(global->name_) : nullptr;
-    if (auto roles = GetCollectiveOperandRoles(global ? CollectiveBuiltin(callee) : op)) {
+    if (auto roles = GetCollectiveOperandRoles(op)) {
       for (size_t index : roles->context_args) {
         INTERNAL_CHECK_SPAN(index < args.size(), span) << "Collective is missing a remote operand";
         if (const auto* buffer = Resolve(args[index])) {
@@ -386,8 +386,17 @@ class BufferEngineCollector : public IRVisitor {
       if (!callee || plan == plans_.end()) return;
       INTERNAL_CHECK_SPAN(args.size() == callee->params_.size(), span) << "Invalid call argument count";
       const auto wrapper = ccu_wrappers_.find(global->name_);
+      // Synthesized AIV functions group inputs before writebacks. Use the
+      // signature's remote operands, since the public op has a different order.
+      const auto builtin = GetCollectiveOperandRoles(CollectiveBuiltin(callee));
+      bool needs_urma = builtin && builtin->target_uses_urma;
       for (size_t index : plan->second.dist_param_indices) {
+        // Only the first writable window (target) uses URMA. Counts and
+        // synchronization signals use MTE even when their types coincide.
+        const bool target = needs_urma && callee->param_directions_[index] != ParamDirection::In;
+        if (target) needs_urma = false;
         if (const auto* actual = Resolve(args[index])) {
+          if (builtin) Record(actual, target ? kUrma : kMte);
           callers_[callee->params_[index].get()].push_back(actual);
           // The signal window shares the communicator even though the native
           // definition only consumes the input and target windows.

@@ -133,8 +133,10 @@ template <typename LookupArgCtx>
   for (size_t result_idx = 0; result_idx < result.size(); ++result_idx) {
     const auto& param_idx = indices[result_idx];
     if (!param_idx || *param_idx >= args->size() || *param_idx >= callee->params_.size()) continue;
-    if (!As<DistributedTensorType>(callee->params_[*param_idx]->GetType())) continue;
-    result[result_idx] = lookup_arg_ctx((*args)[*param_idx]);
+    // A kernel may access a window through a local Tensor formal (e.g. receive
+    // counts). Its writeback inherits the actual window's context at the caller.
+    const auto& arg = (*args)[*param_idx];
+    if (As<DistributedTensorType>(arg->GetType())) result[result_idx] = lookup_arg_ctx(arg);
   }
   return result;
 }

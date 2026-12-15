@@ -110,14 +110,7 @@ def test_collective_becomes_a_local_builtin_kernel_call():
 
 
 def test_synthesized_kernel_signature_and_directions():
-    """The kernel is an AIV function carrying the five collective operands.
-
-    ``core_num`` is the public op's 6th argument but is gated (compile-time 1)
-    and dropped by this rail, because a kernel parameter would become a dispatch
-    slot ahead of the CommCtx suffix and shift the shared `kernel.cpp.in`'s
-    fixed ``args[5]`` CommContext read. The ABI stays exactly the HOST rail's
-    entry-built one.
-    """
+    """The launch width stays outside the five tensor arguments and context suffix."""
     result = passes.lower_l2_tensor_collectives()(_build_program())
 
     kernel = _get_func(result, _KERNEL_NAME)
@@ -125,20 +118,14 @@ def test_synthesized_kernel_signature_and_directions():
     assert kernel.func_type == pl.FunctionType.AIV
     assert [p.name_hint for p in kernel.params] == [
         "input",
+        "send_counts",
         "target",
         "signal",
-        "send_counts",
         "recv_counts",
     ]
     # Directions are what orders compute -> collective -> consume once
     # DeriveCallDirections and AutoDeriveTaskDependencies run over the call.
-    assert kernel.param_directions == [
-        ir.ParamDirection.In,
-        ir.ParamDirection.InOut,
-        ir.ParamDirection.InOut,
-        ir.ParamDirection.In,
-        ir.ParamDirection.InOut,
-    ]
+    assert kernel.param_directions == [ir.ParamDirection.In] * 2 + [ir.ParamDirection.InOut] * 3
 
 
 def test_synthesized_kernel_carries_builtin_template_attrs():
@@ -170,27 +157,27 @@ def test_synthesized_kernel_requires_contiguous_operands():
     assert dict(kernel.attrs)[REQUIRE_CONTIGUOUS_OPERANDS_ATTR] is True
 
 
-def test_synthesized_kernel_returns_its_target_parameter():
-    """The kernel returns `target` so the call site stays a plain rebind."""
+def _check_kernel_abi(*kernels):
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    passes.verify_properties(
+        props, ir.Program(list(kernels), "Kernels", kernels[0].span), "LowerL2TensorCollectives"
+    )
+
+
+def test_synthesized_kernel_returns_all_writable_parameters():
+    """Only the first of the three writebacks is visible to the public op."""
     result = passes.lower_l2_tensor_collectives()(_build_program())
 
     kernel = _get_func(result, _KERNEL_NAME)
     assert kernel is not None
     assert isinstance(kernel.body, ir.ReturnStmt)
-    assert len(kernel.body.value) == 1
-    assert isinstance(kernel.body, ir.ReturnStmt)
-    assert kernel.body.value[0] is kernel.params[1]
+    _check_kernel_abi(kernel)
+    assert list(kernel.body.value) == list(kernel.params[2:])
 
 
 def test_one_kernel_is_shared_by_repeated_calls():
-    """Two collectives of the same variant reuse one synthesized function.
-
-    The two exchanges use disjoint signal/count windows: the public op returns
-    only ``target``, so a second exchange re-reading the first's ``signal`` /
-    ``recv_counts`` variable would violate the InOut use discipline (the DSL has
-    no way to rebind them) — a pre-existing property of the op surface, not of
-    this pass.
-    """
+    """Collectives with disjoint windows share the same dtype specialization."""
 
     @pl.program
     class TwoExchanges:
@@ -216,6 +203,82 @@ def test_one_kernel_is_shared_by_repeated_calls():
     assert pipeline is not None
     assert _callee_names(pipeline) == [_KERNEL_NAME, _KERNEL_NAME]
     assert len(result.functions) == 2  # the pipeline plus one shared kernel
+
+
+def test_discarded_exchange_forwards_all_live_writebacks():
+    """A later exchange consumes the same buffers even if the public result was ignored."""
+
+    @pl.program
+    class Reuse:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            stage: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+
+    result = passes.lower_l2_tensor_collectives()(Reuse)
+    pipeline = _get_func(result, "chip_pipeline")
+    assert pipeline is not None and isinstance(pipeline.body, ir.SeqStmts)
+    first, *projections, last = pipeline.body.stmts
+    assert isinstance(first, ir.AssignStmt)
+    assert isinstance(last, ir.EvalStmt) and isinstance(last.expr, ir.Call)
+    assert len(projections) == 3
+    for slot, stmt in enumerate(projections):
+        assert isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.TupleGetItemExpr)
+        assert stmt.value.tuple is first.var and stmt.value.index == slot
+        assert last.expr.args[slot + 2] is stmt.var
+
+
+@pytest.mark.parametrize(
+    ("op", "extra"), [("all_to_all_v", ""), ("indexed_all_to_all_v", ", index, core_num=2")]
+)
+def test_receive_counts_keep_their_window_across_local_writeback(op, extra):
+    """A local-only kernel operand can supply a later task's remote window."""
+    program = pl.parse_program(f"""
+@pl.program
+class ForwardCounts:
+    @pl.function(type=pl.FunctionType.InCore)
+    def consume(self, received: pld.DistributedTensor[[2, 1], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 1], pl.INT32]]) -> pl.Tensor[[2, 1], pl.INT32]:
+        tile = pl.load(received, [0, 0], [2, 1])
+        out = pl.store(tile, [0, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, stage: pl.Tensor[[8, 64], pl.FP32],
+             counts: pld.DistributedTensor[[2, 1], pl.INT32],
+             index: pl.Tensor[[2, 4], pl.INT32],
+             data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
+             recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+             other: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+             out: pl.Out[pl.Tensor[[2, 1], pl.INT32]]):
+        pld.tensor.{op}(stage, data, signal, counts, recv{extra})
+        self.consume(recv, out)
+        pld.tensor.all_to_all_v(stage, data, signal, recv, other)
+""")
+    lowered = passes.lower_l2_tensor_collectives()(program)
+    ir.assert_structural_equal(lowered, pl.parse_program(ir.python_print(lowered, format=False)))
+    result = passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(lowered))
+    chip = _get_func(result, "chip")
+    assert chip is not None
+    exchange, consume, again = _collect_calls(chip.body)
+    kernel = _get_func(result, exchange.op.name)
+    assert kernel is not None
+    assert not isinstance(kernel.params[-4].type, ir.DistributedTensorType)
+    assert sum(isinstance(p.type, ir.CommCtxType) for p in kernel.params) == 3
+    assert isinstance(consume.args[0].type, ir.DistributedTensorType)
+    assert again.args[1] is consume.args[0]
+    recv_ctx = next(p for p in chip.params if p.name_hint == "recv_ctx")
+    assert consume.args[-1] is recv_ctx
+    assert again.args[-3] is recv_ctx
+    assert all(arg is not recv_ctx for arg in exchange.args)
 
 
 def test_collective_embedded_in_a_return_is_lowered():
@@ -245,6 +308,7 @@ def test_collective_embedded_in_a_return_is_lowered():
     assert pipeline is not None
     assert _callee_names(pipeline) == [_KERNEL_NAME]
     assert _get_func(result, _KERNEL_NAME) is not None
+    ir.assert_structural_equal(result, passes.lower_l2_tensor_collectives()(result))
 
 
 def test_incore_collective_is_left_alone():
@@ -274,7 +338,7 @@ def test_incore_collective_is_left_alone():
 
 
 def test_kernel_signature_is_canonical_not_call_site_typed():
-    """`input` / `send_counts` are declared plain Tensor whatever the call passes.
+    """`input` / `recv_counts` are declared plain Tensor whatever the call passes.
 
     Both are Tensor-like on the public op and indistinguishable to the kernel —
     each arrives as a flat `Tensor*`. Copying the first call's types would bake
@@ -643,7 +707,8 @@ def test_chip_allreduce_launch_and_alias(signal_shape, cores):
     assert kernel.param_directions == [ir.ParamDirection.InOut, ir.ParamDirection.InOut]
     assert all(isinstance(p.type, ir.DistributedTensorType) for p in kernel.params)
     assert isinstance(kernel.body, ir.ReturnStmt)
-    assert kernel.body.value[0] is kernel.params[0]
+    _check_kernel_abi(kernel)
+    assert list(kernel.body.value) == list(kernel.params)
     assert dict(kernel.attrs)[REQUIRE_CONTIGUOUS_OPERANDS_ATTR] is True
     pipeline = _get_func(program, "chip_pipeline")
     assert pipeline is not None
@@ -795,7 +860,7 @@ def test_chip_allreduce_reuses_kernel_across_launch_widths():
             self,
             target: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP16]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
-        ) -> pld.DistributedTensor[[SIZE], pl.FP16]:
+        ) -> tuple[pld.DistributedTensor[[SIZE], pl.FP16], pld.DistributedTensor[[NR, 4], pl.INT32]]:
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.collectives.allreduce",
@@ -803,7 +868,7 @@ def test_chip_allreduce_reuses_kernel_across_launch_widths():
                     "require_contiguous_operands": True,
                 }
             )
-            return target
+            return target, signal
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
@@ -814,9 +879,12 @@ def test_chip_allreduce_reuses_kernel_across_launch_widths():
             first = self.__builtin_allreduce__max__fp16(
                 data, signal, attrs={"core_num": pl.const(2, pl.INDEX), "sync_start": True}
             )
-            return self.__builtin_allreduce__max__fp16(
-                first, signal, attrs={"core_num": pl.const(4, pl.INDEX), "sync_start": True}
+            data = first[0]
+            next_signal = first[1]
+            self.__builtin_allreduce__max__fp16(
+                data, next_signal, attrs={"core_num": pl.const(4, pl.INDEX), "sync_start": True}
             )
+            return data
 
     result = passes.lower_l2_tensor_collectives()(Repeated)
     ir.assert_structural_equal(result, Expected)
@@ -961,7 +1029,7 @@ def test_launch_spec_does_not_change_the_kernel_abi():
     """
     single = passes.lower_l2_tensor_collectives()(_build_exchange(4, 4, 1))
     multi = passes.lower_l2_tensor_collectives()(_build_exchange(4, 4, 4))
-    expected = ["input", "target", "signal", "send_counts", "recv_counts"]
+    expected = ["input", "send_counts", "target", "signal", "recv_counts"]
     for program in (single, multi):
         kernel = _get_func(program, _KERNEL_NAME)
         assert kernel is not None
@@ -1078,22 +1146,16 @@ def test_indexed_collective_l2_abi_and_dependency_directions():
     assert kernel is not None
     assert [p.name_hint for p in kernel.params] == [
         "input",
+        "send_counts",
+        "index",
         "target",
         "signal",
-        "send_counts",
         "recv_counts",
-        "index",
     ]
-    assert kernel.param_directions == [
-        ir.ParamDirection.In,
-        ir.ParamDirection.InOut,
-        ir.ParamDirection.InOut,
-        ir.ParamDirection.In,
-        ir.ParamDirection.InOut,
-        ir.ParamDirection.In,
-    ]
+    assert kernel.param_directions == [ir.ParamDirection.In] * 3 + [ir.ParamDirection.InOut] * 3
     assert isinstance(kernel.params[0].type, ir.TensorType)
-    assert isinstance(kernel.params[5].type, ir.TensorType)
+    _check_kernel_abi(kernel)
+    assert isinstance(kernel.params[2].type, ir.TensorType)
     assert kernel.attrs["builtin_template_dir"] == (
         ":pypto.runtime.builtins.collectives.indexed_all_to_all_v"
     )
@@ -1107,11 +1169,11 @@ def test_indexed_collective_l2_abi_and_dependency_directions():
         arg_names.append(arg.name_hint)
     assert arg_names == [
         "inp",
+        "counts",
+        "index",
         "data",
         "signal",
-        "counts",
         "recv",
-        "index",
     ]
     # The public API must also survive printer/parser roundtrip before lowering.
     before = _build_indexed_program()
@@ -1130,8 +1192,8 @@ def test_indexed_collective_lowers_local_receive_counts():
     result = passes.lower_l2_tensor_collectives()(pl.parse_program(source))
     kernel = _get_func(result, "__builtin_indexed_all_to_all_v__fp32")
     assert kernel is not None
-    assert isinstance(kernel.params[4].type, ir.TensorType)
-    assert kernel.param_directions[4] == ir.ParamDirection.InOut
+    assert isinstance(kernel.params[5].type, ir.TensorType)
+    assert kernel.param_directions[5] == ir.ParamDirection.InOut
     assert sum(isinstance(p.type, ir.DistributedTensorType) for p in kernel.params) == 3
 
 
@@ -1150,7 +1212,7 @@ def test_indexed_collective_launches_exact_extra_local_aivs(cores):
 
 
 def test_indexed_strided_index_is_rejected():
-    """The indexed kernel reads its sixth operand, `index`, as dense row-major too, so the
+    """The indexed kernel reads its third operand, `index`, as dense row-major too, so the
     check covers every kernel operand, not only the five the plain op has."""
 
     @pl.program
@@ -1214,10 +1276,18 @@ def _expected_ccu_allgather(ranks, *, calls=1, pitch=None):
         )
         result = ""
         slice_stmt = f"        target = pl.slice(backing, [{ranks}, 64], [0, 0])\n"
-    invoke = (
-        f"        target = self.{wrapper}(data, target, signal, order, "
-        'attrs={"core_num": pl.const(1, pl.INDEX)})\n'
-    )
+    invoke = ""
+    for i in range(calls):
+        signal_arg = "signal" if not i else f"signal_{i}"
+        order_arg = "order" if not i else f"order_{i}"
+        invoke += (
+            f"        results_{i} = self.{wrapper}(data, target, {signal_arg}, {order_arg}, "
+            'attrs={"core_num": pl.const(1, pl.INDEX)})\n'
+            f"        target = results_{i}[0]\n"
+        )
+        if i + 1 < calls:
+            invoke += f"        signal_{i + 1} = results_{i}[1]\n"
+            invoke += f"        order_{i + 1} = results_{i}[2]\n"
     return pl.parse_program(f"""
 @pl.program
 class Expected:
@@ -1229,16 +1299,17 @@ class Expected:
 
     @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
     def {wrapper}(self, data: {row}, target: pl.InOut[{target}], signal: pl.InOut[{signal}],
-                  order: pl.InOut[pl.Tensor[[1], pl.UINT8]]) -> {target}:
+                  order: pl.InOut[pl.Tensor[[1], pl.UINT8]]
+    ) -> tuple[{target}, {signal}, pl.Tensor[[1], pl.UINT8]]:
         pl.func_attr({{"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
                       "buffer_ir_selected": False}})
         self.{native}(data, target)
-        return target
+        return target, signal, order
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip(self, {params}){result}:
         order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
-{slice_stmt}{invoke * calls}        return target
+{slice_stmt}{invoke}        return target
 """)
 
 
@@ -1266,6 +1337,7 @@ def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
     assert len(kernels) == 1
     kernel = kernels[0]
     definition = next(f for f in after.functions.values() if f.func_type == ir.FunctionType.CCU)
+    _check_kernel_abi(kernel, definition)
     assert f"nranks_cpp={ranks},ccu_mode=sched" in definition.attrs["builtin_template_vars"]
     assert kernel.param_directions == [ir.ParamDirection.In] + [ir.ParamDirection.InOut] * 3
     assert all(isinstance(p.type, ir.DistributedTensorType) for p in kernel.params[:3])
@@ -1276,7 +1348,7 @@ def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
     assert len(kernel.params) == 4
     calls = [c for c in _collect_calls(_require_ccu_func(after, "chip").body) if c.op.name == kernel.name]
     assert len(calls) == 2
-    assert calls[0].args[3] is calls[1].args[3]
+    assert calls[0].args[3] is not calls[1].args[3]
     assert all(len(c.args) == 4 for c in calls)
     assert calls[0].attrs["core_num"].value == 1
     after = passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(after))

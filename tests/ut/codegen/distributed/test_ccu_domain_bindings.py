@@ -734,7 +734,7 @@ def test_each_dispatch_uses_its_callable_local_definition_ids(tmp_path, ascend_b
         "other_wrapper",
         list(zip(wrapper.params, wrapper.param_directions, strict=True)),
         wrapper.return_types,
-        ir.SeqStmts([ir.EvalStmt(request, span), ir.ReturnStmt([wrapper.params[1]], span)], span),
+        ir.SeqStmts([ir.EvalStmt(request, span), ir.ReturnStmt([*wrapper.params[1:]], span)], span),
         span,
         type=ir.FunctionType.AIV,
         attrs=wrapper.attrs,
@@ -748,14 +748,17 @@ def test_each_dispatch_uses_its_callable_local_definition_ids(tmp_path, ascend_b
                     ir.GlobalVar(local_wrapper.name), call.args, call.kwargs, call.attrs, call.type, call.span
                 )
                 if shared:
-                    prior = ir.Var("prior_target", call.type, op.span)
+                    previous = ir.Var("previous", call.type, op.span)
+                    stmts: list[ir.Stmt] = [ir.AssignStmt(previous, other, op.span)]
                     args = list(call.args)
-                    args[1] = prior
+                    for i, name in enumerate(("target", "signal", "order")):
+                        value = ir.TupleGetItemExpr(previous, i, op.span)
+                        prior = ir.Var(f"prior_{name}", value.type, op.span)
+                        args[i + 1] = prior
+                        stmts.append(ir.AssignStmt(prior, value, op.span))
                     original = ir.Call(call.op, args, call.kwargs, call.attrs, call.type, call.span)
-                    return ir.SeqStmts(
-                        [ir.AssignStmt(prior, other, op.span), ir.AssignStmt(op.var, original, op.span)],
-                        op.span,
-                    )
+                    stmts.append(ir.AssignStmt(op.var, original, op.span))
+                    return ir.SeqStmts(stmts, op.span)
                 return ir.AssignStmt(op.var, other, op.span)
             return super().visit_assign_stmt(op)
 

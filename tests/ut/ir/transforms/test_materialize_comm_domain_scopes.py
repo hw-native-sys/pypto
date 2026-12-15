@@ -460,12 +460,16 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
             order: pl.InOut[pl.Tensor[[1], pl.UINT8]],
-        ) -> pld.DistributedTensor[[2, 16], pl.BF16]:
+        ) -> tuple[
+            pld.DistributedTensor[[2, 16], pl.BF16],
+            pld.DistributedTensor[[2, 1], pl.INT32],
+            pl.Tensor[[1], pl.UINT8],
+        ]:
             pl.func_attr(
                 {"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather", "buffer_ir_selected": False}
             )
             self.__ccu_allgather_bf16_p2_2_16_sched(data, dst)
-            return dst
+            return dst, sig, order
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def gather(
@@ -475,9 +479,10 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
             order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
-            _gathered = self.__builtin_allgather_ccu__bf16_p2_2_16_sched(
+            results = self.__builtin_allgather_ccu__bf16_p2_2_16_sched(
                 src, dst, sig, order, attrs={"core_num": pl.const(1, pl.INDEX)}
             )
+            _gathered = results[0]
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def transfer(self, dst: pld.DistributedTensor[[1, 16], pl.BF16], src: pl.Tensor[[1, 16], pl.BF16]):
