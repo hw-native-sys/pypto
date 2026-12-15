@@ -34,6 +34,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/buffer_emitter.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/reg_emitter.h"
@@ -170,7 +171,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       << "VF execution requires an A5 AIV function";
   CHECK_SPAN(supported_vf_entries_, scope->span_)
       << "VF execution does not support grouped/peer functions other than one AIC/AIV pair";
-  CHECK_SPAN(cg_.emit_tile_addr_ && !cg_.fs_->core.buffer_ir, scope->span_)
+  CHECK_SPAN(cg_.emit_tile_addr_ && !cg_.buffer_emitter_->IsActive(), scope->span_)
       << "VF execution requires the PyPTO Tile memory planner";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
