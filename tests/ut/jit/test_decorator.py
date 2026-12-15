@@ -86,20 +86,24 @@ def peer_entry_preparation(request, tmp_path):
     return jit.inline(auto_scope=False)(prepare)
 
 
-def _peer_import_names(function: ir.Function) -> list[str]:
-    class PeerImports(ir.IRVisitor):
+def _system_call_attributes(function: ir.Function, op_name: str, attribute: str) -> list:
+    class SystemCalls(ir.IRVisitor):
         def __init__(self):
             super().__init__()
-            self.peers: list[str] = []
+            self.values = []
 
         def visit_call(self, op):
-            if op.op.name == ir.get_op("system.import_peer_buffer").name:
-                self.peers.append(dict(op.kwargs)["peer_func"])
+            if op.op.name == ir.get_op(op_name).name:
+                self.values.append(dict(op.kwargs)[attribute])
             super().visit_call(op)
 
-    imports = PeerImports()
-    imports.visit_stmt(function.body)
-    return imports.peers
+    visitor = SystemCalls()
+    visitor.visit_stmt(function.body)
+    return visitor.values
+
+
+def _peer_import_names(function: ir.Function) -> list[str]:
+    return _system_call_attributes(function, "system.import_peer_buffer", "peer_func")
 
 
 def _called_functions(program: ir.Program, caller: ir.Function) -> list[ir.Function]:
@@ -488,7 +492,10 @@ class TestJitDecoration:
         for cube, vector in pairs:
             assert _peer_import_names(cube) == ([vector.name] if imports_peer else [])
 
-    def test_asymmetric_peer_signatures_bind_both_directions(self, tmp_path):
+    @pytest.mark.parametrize(
+        "vector_decorator", [jit.incore(level=pl.Level.AIV), jit.aiv], ids=["incore", "aiv"]
+    )
+    def test_asymmetric_peer_signatures_bind_both_directions(self, tmp_path, vector_decorator):
         # An external dependency selects the signature planner. The vector
         # shape changes between launches while the Cube has only a scalar.
         native = tmp_path / "prepare.cpp"
@@ -502,12 +509,11 @@ class TestJitDecoration:
             pl.system.reserve_buffer(name="kv", size=1024)
             pl.system.import_peer_buffer(name="scores", peer_func="reader")
 
-        @jit.incore(level=pl.Level.AIV)
         def vector(x: pl.Tensor):
             pl.system.reserve_buffer(name="scores", size=1024)
             pl.system.import_peer_buffer(name="kv", peer_func="cube")
 
-        reader = vector
+        reader = vector_decorator(vector)
 
         @jit.incore(level=pl.Level.CORE_GROUP)
         def group(x: pl.Tensor, n: pl.Scalar[pl.INT32]):
@@ -572,11 +578,181 @@ class TestJitDecoration:
                 group(b, 2048)
             return a, b
 
-        pairs = _group_members(passes.inline_functions()(entry.specialize()))
+        program = passes.inline_functions()(entry.specialize())
+        host = next(f for f in program.functions.values() if f.name == "entry")
+        groups = [f for f in _called_functions(program, host) if f.func_type == ir.FunctionType.Group]
+        pairs = [_called_functions(program, group) for group in groups]
         assert len(pairs) == 2
         assert len({c.name for c, _ in pairs}) == len({v.name for _, v in pairs}) == 2
-        for cube, vector in pairs:
+        for (cube, vector), size in zip(pairs, (1024, 2048), strict=True):
             assert _peer_import_names(cube) == [vector.name]
+            assert _system_call_attributes(vector, "system.reserve_buffer", "size") == [size]
+
+    def test_core_static_branch_only_binds_live_peer_helper(self, peer_entry_preparation):
+        @jit.inline(auto_scope=False)
+        def setup(x: pl.Tensor):
+            pl.system.import_peer_buffer(name="scores", peer_func="consumer")
+            return x
+
+        @jit.incore(level=pl.Level.AIC)
+        def producer(x: pl.Tensor, needs_peer: pl.constexpr):
+            if needs_peer:
+                setup(x)
+
+        @jit.incore(level=pl.Level.AIV)
+        def consumer(x: pl.Out[pl.Tensor]):
+            pl.system.reserve_buffer(name="scores", size=1024)
+            return x
+
+        @jit.incore(level=pl.Level.AIV)
+        def other(x: pl.Out[pl.Tensor]):
+            return x
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def group(x: pl.Out[pl.Tensor], needs_peer: pl.constexpr):
+            producer(x, needs_peer)
+            if needs_peer:
+                return consumer(x)
+            else:
+                return other(x)
+
+        @jit
+        def entry(a: pl.Out[pl.Tensor[[64, 128], pl.BF16]], b: pl.Out[pl.Tensor[[64, 128], pl.BF16]]):
+            a = peer_entry_preparation(a)
+            with pl.spmd(1, sync_start=True):
+                group(a, True)
+            with pl.spmd(1, sync_start=True):
+                group(b, False)
+            return a, b
+
+        pairs = _group_members(passes.inline_functions()(entry.specialize()))
+        assert len(pairs) == 2
+        assert {vector.name: _peer_import_names(cube) for cube, vector in pairs} == {
+            "consumer": ["consumer"],
+            "other": [],
+        }
+
+    @pytest.fixture
+    def reader_peers(self):
+        @jit.incore(level=pl.Level.AIC)
+        def cube(x: pl.Tensor):
+            pl.system.import_peer_buffer(name="scores", peer_func="reader")
+
+        @jit.incore(level=pl.Level.AIV)
+        def vector(x: pl.Tensor):
+            pl.system.reserve_buffer(name="scores", size=1024)
+
+        reader = vector
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def first(x: pl.Tensor):
+            cube(x)
+            reader(x)
+
+        return cube, vector, first
+
+    def test_peer_aliases_are_local_to_the_group(self, reader_peers, peer_entry_preparation):
+        cube, vector, first = reader_peers
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def second(x: pl.Tensor):
+            cube(x)
+            vector(x)
+
+        @jit
+        def entry(x: pl.Out[pl.Tensor[[64, 128], pl.BF16]]):
+            x = peer_entry_preparation(x)
+            with pl.spmd(1, sync_start=True):
+                first(x)
+            with pl.spmd(1, sync_start=True):
+                second(x)
+            return x
+
+        with pytest.raises(ValueError, match="peer_func='reader' does not name a member"):
+            entry.specialize()
+
+    def test_two_launch_aliases_of_one_vector_count_as_one_peer(self, reader_peers, peer_entry_preparation):
+        cube, vector, _ = reader_peers
+        read = vector
+        reader = vector
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def group(x: pl.Tensor):
+            cube(x)
+            read(x)
+            reader(x)
+
+        @jit
+        def entry(x: pl.Out[pl.Tensor[[64, 128], pl.BF16]]):
+            x = peer_entry_preparation(x)
+            with pl.spmd(1, sync_start=True):
+                group(x)
+            return x
+
+        program = entry.specialize()
+        group_fn = next(f for f in program.functions.values() if f.func_type == ir.FunctionType.Group)
+        cube_fn, first, second = _called_functions(program, group_fn)
+        assert first.name == second.name == "vector"
+        assert _peer_import_names(cube_fn) == [second.name]
+
+    def test_static_entry_only_checks_launched_peer_group(self, reader_peers, peer_entry_preparation):
+        cube, _, first = reader_peers
+
+        @jit.incore(level=pl.Level.AIV)
+        def other(x: pl.Tensor):
+            pl.system.reserve_buffer(name="scores", size=1024)
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def second(x: pl.Tensor):
+            cube(x)
+            other(x)
+
+        @jit
+        def entry(x: pl.Out[pl.Tensor[[64, 128], pl.BF16]], use_first: pl.constexpr):
+            x = peer_entry_preparation(x)
+            if use_first:
+                with pl.spmd(1, sync_start=True):
+                    first(x)
+            else:
+                with pl.spmd(1, sync_start=True):
+                    second(x)
+            return x
+
+        program = entry.specialize(use_first=True)
+        host = next(f for f in program.functions.values() if f.name == "entry")
+        (group,) = [f for f in _called_functions(program, host) if f.func_type == ir.FunctionType.Group]
+        assert group.name == "first"
+        cube_fn, vector_fn = _called_functions(program, group)
+        assert _peer_import_names(cube_fn) == [vector_fn.name]
+        with pytest.raises(ValueError, match="peer_func='reader' does not name a member"):
+            entry.specialize(use_first=False)
+
+    @pytest.mark.parametrize("core_type", ["aic", "aiv"])
+    def test_external_single_core_peer(self, tmp_path, core_type):
+        native = tmp_path / "vector.cpp"
+        native.write_text('extern "C" void kernel_entry(long long* args) { (void)args; }\n')
+
+        @jit.extern(core_type=core_type, source=native)
+        def external(x: pl.Tensor) -> None: ...
+
+        reader = external
+
+        @jit.incore(level=pl.Level.AIC if core_type == "aiv" else pl.Level.AIV)
+        def importer(x: pl.Tensor):
+            pl.system.import_peer_buffer(name="scores", peer_func="reader")
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def group(x: pl.Tensor):
+            importer(x)
+            reader(x)
+
+        @jit(auto_scope=False)
+        def entry(x: pl.Tensor[[16, 16], pl.BF16]):
+            with pl.spmd(1):
+                group(x)
+
+        (pair,) = _group_members(entry.specialize())
+        assert _peer_import_names(pair[0]) == [pair[1].name]
 
     def test_unknown_peer_cannot_bind_to_another_group(self):
         @jit.incore(level=pl.Level.AIC)

@@ -2099,8 +2099,14 @@ def _live_peer_plan(
 ) -> _call_binding.VariantPlan:
     """Apply static branch selection to peer discovery without renumbering call sites."""
     targets = plan.call_targets.copy()
-    for key, ctx in zip(plan.order, contexts, strict=True):
-        if not targets[key] or (ctx.level != _ir.Level.CORE_GROUP and ctx.func_type != "inline"):
+    # Visit callers first. A Group in an inactive entry branch is not an
+    # owner, even if the ordinary planner created contexts for its members.
+    reachable = {plan.order[-1]}
+    for key, ctx in zip(reversed(plan.order), reversed(contexts), strict=True):
+        if key not in reachable:
+            targets[key] = {}
+            continue
+        if not targets[key]:
             continue
         # The constexpr planner indexes both arms. Keep the original plan for
         # metadata and call rewriting, which use ordinals from the entire body.
@@ -2112,7 +2118,17 @@ def _live_peer_plan(
             targets[key] = {
                 site: child for site, child in targets[key].items() if calls[site[0]][site[1]] in live
             }
+        reachable.update(targets[key].values())
     return replace(plan, call_targets=targets)
+
+
+def _is_peer_core(function: JITFunction) -> bool:
+    """Match the single-core kinds emitted by the specializer."""
+    return (
+        function._level in (_ir.Level.AIC, _ir.Level.AIV)
+        or function._func_type == "aiv"
+        or function._external_core_type in ("aic", "aiv")
+    )
 
 
 def _launch_edges(
@@ -2121,19 +2137,17 @@ def _launch_edges(
     gen_names: Mapping[_call_binding.VariantKey, str],
     launches: Mapping[_call_binding.VariantKey, set[tuple[str, str]] | None],
 ) -> set[tuple[str, str]] | None:
-    """Limit summaries to two launch sites. Invalid Groups retain downstream diagnostics."""
+    """Collect all aliases for up to two distinct core members."""
     edges: set[tuple[str, str]] = set()
     for (alias, _), callee in plan.call_targets[key].items():
-        if plan.jit_func[callee]._level in (_ir.Level.AIC, _ir.Level.AIV):
+        if _is_peer_core(plan.jit_func[callee]):
             edges.add((gen_names[callee], alias))
         elif callee in launches:
             child = launches[callee]
             if child is None:
                 return None
             edges.update(child)
-        if len(edges) > 2:
-            return None
-    return edges
+    return edges if len({name for name, _ in edges}) <= 2 else None
 
 
 def _peer_groups(
@@ -2142,8 +2156,8 @@ def _peer_groups(
     contexts: list[SpecializeContext],
 ) -> tuple[dict[_call_binding.VariantKey, _PeerScope], _PeerBindings]:
     """Collect member definitions and actual launch aliases in each Group."""
-    # Inline launch wrappers forward at most two (generated name, alias)
-    # edges. Stop at each core, whose own calls only initialize that core.
+    # Inline launch wrappers forward member aliases. Stop at each core,
+    # whose own calls only initialize that core.
     launches: dict[_call_binding.VariantKey, set[tuple[str, str]] | None] = {}
     groups: dict[_call_binding.VariantKey, _PeerScope] = {}
     bindings: _PeerBindings = {}
@@ -2157,10 +2171,20 @@ def _peer_groups(
         if edges and ctx.level == _ir.Level.CORE_GROUP:
             scope = tuple(sorted({name for name, _ in edges}))
             groups[key] = scope
-            local = bindings.setdefault(scope, {})
+            local: dict[str, str | None] = {}
             for name, alias in edges:
                 for symbol in (alias, definitions[name]):
                     local[symbol] = name if local.get(symbol, name) == name else None
+            # A shared pair has identical imports. It can only use symbols
+            # that resolve to the same member at every live launch.
+            if scope in bindings:
+                previous = bindings[scope]
+                local = {
+                    symbol: name if previous[symbol] == name else None
+                    for symbol, name in local.items()
+                    if symbol in previous
+                }
+            bindings[scope] = local
     # Use the allocator's original declaration order for the unqualified
     # symbol even when the two planners traverse their call graphs differently.
     return {key: groups[key] for key in gen_names if key in groups}, bindings
@@ -2177,7 +2201,7 @@ def _peer_scopes(
     dependent: set[_call_binding.VariantKey] = set()
     for key in plan.order:
         function = plan.jit_func[key]
-        if function._func_type != "inline" and function._level not in (_ir.Level.AIC, _ir.Level.AIV):
+        if function._func_type != "inline" and not _is_peer_core(function):
             continue
         if any(child in dependent for child in plan.call_targets[key].values()):
             dependent.add(key)

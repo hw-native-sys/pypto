@@ -1352,9 +1352,12 @@ def is_peer_import(node: ast.Call, py_globals: Mapping[str, Any]) -> bool:
 class _PeerReferenceTransformer(ast.NodeTransformer):
     """Rewrite symbolic peer names after ordinary body specialization."""
 
-    def __init__(self, names: Mapping[str, str | None], py_globals: Mapping[str, Any]) -> None:
+    def __init__(
+        self, names: Mapping[str, str | None], py_globals: Mapping[str, Any], *, ambiguous_scope: bool = False
+    ) -> None:
         self._peer_func_names = names
         self._py_globals = py_globals
+        self._ambiguous_scope = ambiguous_scope
 
     def visit_Call(self, node: ast.Call) -> ast.Call:
         node = cast(ast.Call, self.generic_visit(node))
@@ -1366,6 +1369,8 @@ class _PeerReferenceTransformer(ast.NodeTransformer):
             name = kw.value.value
             if not isinstance(name, str) or not name:
                 continue
+            if self._ambiguous_scope:
+                raise ValueError(f"peer_func={name!r} is ambiguous across groups")
             if name not in self._peer_func_names:
                 raise ValueError(f"peer_func={name!r} does not name a member of this group")
             generated = self._peer_func_names[name]
@@ -1379,10 +1384,12 @@ def remap_peer_references(
     body: list[ast.stmt],
     names: Mapping[str, str | None],
     py_globals: Mapping[str, Any],
+    *,
+    ambiguous_scope: bool = False,
 ) -> None:
     """Resolve Group-local symbols in one additional linear AST walk."""
-    if not names:
+    if not names and not ambiguous_scope:
         return
-    transformer = _PeerReferenceTransformer(names, py_globals)
+    transformer = _PeerReferenceTransformer(names, py_globals, ambiguous_scope=ambiguous_scope)
     for stmt in body:
         transformer.visit(stmt)
