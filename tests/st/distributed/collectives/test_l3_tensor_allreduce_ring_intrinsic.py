@@ -204,6 +204,7 @@ def _build_ring_allreduce_program(
                 },
                 name=f"l3_tensor_ring_allreduce_intrinsic_p{n_ranks}_n{size}",
                 golden=lambda t: _expected_allreduce(t["inputs"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )
@@ -231,6 +232,7 @@ def test_ring_allreduce_intrinsic(case_run):
             },
             name=f"l3_tensor_ring_allreduce_intrinsic_op_{op_name}_p2_n17",
             golden=lambda t, on=op_name: _expected_allreduce(t["inputs"], on),
+            atol=1e-8,
         )
         for reduce_op, op_name in (
             (pld.ReduceOp.Sum, "sum"),

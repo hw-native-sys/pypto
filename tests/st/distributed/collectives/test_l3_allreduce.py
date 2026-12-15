@@ -164,6 +164,7 @@ class AllReduceMesh:
                 },
                 name=f"l3_mesh_allreduce_p{n_ranks}",
                 golden=lambda t: _expected_allreduce(t["inputs"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )

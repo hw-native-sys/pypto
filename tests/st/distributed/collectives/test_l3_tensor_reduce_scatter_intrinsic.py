@@ -146,6 +146,7 @@ def _build_reduce_scatter_program(n_ranks: int, reduce_op):
                 },
                 name=f"l3_tensor_rs_intrinsic_{op_name}_p{n_ranks}",
                 golden=lambda t, op=reduce_op: _expected_reduce_scatter(t["inputs"], op),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )

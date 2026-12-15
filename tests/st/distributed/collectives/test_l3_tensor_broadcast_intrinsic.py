@@ -174,6 +174,7 @@ def _dynamic_broadcast_host(
                 },
                 name=f"l3_tensor_broadcast_intrinsic_p{n_ranks}_n{size}",
                 golden=lambda t: _expected_broadcast(t["inputs"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )
@@ -200,6 +201,7 @@ def test_broadcast_intrinsic(case_run):
         },
         name="l3_tensor_broadcast_intrinsic_dyn_p2_n17",
         golden=lambda t: _expected_broadcast(t["inputs"]),
+        atol=1e-8,
     ),
 )
 def test_broadcast_dynamic_target_shape_runtime(case_run):

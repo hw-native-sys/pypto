@@ -160,6 +160,7 @@ def _build_allgather_in_spmd_program(n_ranks: int, size: int, blocks: int):
                 },
                 name=f"l3_tensor_allgather_intrinsic_p{n_ranks}_n{size}",
                 golden=lambda t: _expected_allgather(t["inputs"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )

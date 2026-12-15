@@ -287,6 +287,7 @@ def _build_reduce_scatter_twice(n_ranks: int):
                 },
                 name=f"l3_signal_reuse_all_to_all_p{n_ranks}",
                 golden=lambda _t, r=n_ranks: _expected_all_to_all(r, SECOND_CALL_OFFSET),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )
@@ -323,6 +324,7 @@ def test_all_to_all_back_to_back(case_run):
                 },
                 name=f"l3_signal_reuse_allgather_p{n_ranks}",
                 golden=lambda _t, r=n_ranks: _expected_allgather(r, SECOND_CALL_OFFSET),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )
@@ -354,6 +356,7 @@ def test_allgather_back_to_back(case_run):
                 },
                 name=f"l3_signal_reuse_reduce_scatter_p{n_ranks}",
                 golden=lambda t: _expected_reduce_scatter(t["seconds"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )

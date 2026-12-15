@@ -127,6 +127,7 @@ def _build_barrier_peer_swap_program(n_ranks: int):
                 },
                 name=f"l3_tensor_barrier_intrinsic_p{n_ranks}",
                 golden=lambda t: _expected_peer_swap(t["inputs"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )

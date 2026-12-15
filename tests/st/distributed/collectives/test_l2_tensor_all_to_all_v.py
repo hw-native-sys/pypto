@@ -319,7 +319,7 @@ def _make_uniform_case(nr: int, core_num: int):
     )
 
 
-_UNIFORM_CASES = [_make_uniform_case(nr, core_num) for nr in (2, 4) for core_num in _CORE_NUMS]
+_UNIFORM_CASES = [_make_uniform_case(nr, core_num) for nr in (2, 4) for core_num in (1, 2, 3, 4)]
 
 
 class TestL2TensorAllToAllV:
@@ -327,7 +327,7 @@ class TestL2TensorAllToAllV:
 
     @st.cases(*_UNIFORM_CASES)
     def test_l2_all_to_all_v(self, case_run):
-        """Compile and run the CHIP-pipeline all_to_all_v for P in {2, 4}, L in {1, 2, 4}.
+        """Compile and run the CHIP-pipeline all_to_all_v for P in {2, 4}, L in {1, 2, 3, 4}.
 
         ``L > 1`` must produce results identical to ``L = 1``: the golden below
         does not depend on ``core_num``.

@@ -199,6 +199,7 @@ def _build_allreduce_program(
                 },
                 name=f"l3_tensor_allreduce_intrinsic_p{n_ranks}_n{size}",
                 golden=lambda t: _expected_allreduce(t["inputs"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )

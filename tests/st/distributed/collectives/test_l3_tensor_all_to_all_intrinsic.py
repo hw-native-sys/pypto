@@ -117,6 +117,7 @@ def _build_all_to_all_program(n_ranks: int, size: int):
                 },
                 name=f"l3_tensor_all_to_all_intrinsic_p{n_ranks}_n{size}",
                 golden=lambda t, s=size: _expected_all_to_all(t["inputs"], s),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )

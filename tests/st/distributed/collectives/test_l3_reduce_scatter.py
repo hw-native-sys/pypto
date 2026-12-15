@@ -166,6 +166,7 @@ class ReduceScatterMesh:
                 },
                 name=f"l3_mesh_reduce_scatter_p{n_ranks}",
                 golden=lambda t: _expected_reduce_scatter(t["inputs"]),
+                atol=1e-8,
             ),
             marks=pytest.mark.multi_card(n_ranks),
         )
