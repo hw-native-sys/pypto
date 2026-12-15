@@ -155,21 +155,35 @@ class TestQuantMxCodegen:
         assert f"TQUANT<{axis}, pto::MxQuantAlg::OcpMxFp8E4M3>" in cpp
 
     @pytest.mark.ptoas_compile
-    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
-    def test_raw_uses_boxed_workspace_storage(self, planner, tmp_path):
+    @pytest.mark.parametrize(
+        "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+    )
+    @pytest.mark.parametrize(
+        ("height", "rows", "cols", "row", "col", "displacement"),
+        [(32, 16, 32, 16, 0, 1024), (16, 16, 16, 0, 16, 512), (32, 16, 16, 0, 16, 512)],
+    )
+    def test_raw_uses_boxed_workspace_storage(
+        self, planner, height, rows, cols, row, col, displacement, tmp_path
+    ):
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def boxed_scratch(self, src: pl.Tensor[[16, 64], pl.BF16], out: pl.Tensor[[16, 64], pl.INT8]):
                 values = pl.tile.load(src, [0, 0], [16, 64])
                 amax: pl.Tile[
-                    [32, 32],
+                    [height, 32],
                     pl.BF16,
                     pl.Mem.Vec,
                     pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major),
+                ] = pl.tile.create([height, 32], pl.BF16, target_memory=pl.Mem.Vec)
+                scales: pl.Tile[
+                    [32, 32],
+                    pl.BF16,
+                    pl.Mem.Vec,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
                 ] = pl.tile.create([32, 32], pl.BF16, target_memory=pl.Mem.Vec)
-                window = pl.tile.slice(amax, [16, 32], [16, 0])
-                scaling = pl.tile.create([1, 128], pl.BF16)
+                window = pl.tile.slice(amax, [rows, cols], [row, col])
+                scaling = pl.tile.slice(scales, [32, 16], [0, 16])
                 quant, _ = pl.tile.quant_mx_raw(values, window, scaling, group_axis=1)
                 pl.tile.store(quant, [0, 0], out)
 
@@ -178,10 +192,14 @@ class TestQuantMxCodegen:
                 _generate_mlir(Program, planner)
             return
         mlir = _generate_mlir(Program, planner)
-        # Rebinding must retain the slice displacement and the known UB alignment.
-        window = re.search(r"%window\w* = pto.alloc_tile addr = (%\w+)", mlir)
-        assert window is not None
-        assert f"tquant_max_static = pto.alloc_tile addr = {window[1]} " in mlir
+        # The slice MemRef uses dense offsets. Measure the physical box displacement
+        # from the parent allocation independently of that logical address.
+        base, end = _allocation_range(mlir, "%amax")
+        start, limit = _allocation_range(mlir, "tquant_max_static")
+        assert (start, limit) == (base + displacement, base + displacement + rows * cols * 2)
+        assert limit <= end
+        scale_base, scale_end = _allocation_range(mlir, "%scales")
+        assert _allocation_range(mlir, "tquant_scaling_static") == (scale_base + 1024, scale_end)
         assert "TQUANT<1, pto::MxQuantAlg::OcpMxFp8E4M3>" in _assemble_a5(mlir, tmp_path)
 
     @pytest.mark.ptoas_compile
