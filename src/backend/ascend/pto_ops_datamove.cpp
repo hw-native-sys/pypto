@@ -1395,6 +1395,40 @@ static StaticValidTileView EmitStaticValidTileView(codegen::PTOCodegen& codegen,
   return {view, static_type};
 }
 
+// A slice MemRef records the dense logical offset, even for boxed Vec tiles.
+// At a whole-box origin, count complete boxes in the parent's storage order.
+static int64_t GetBoxedMxAddress(codegen::PTOCodegen& codegen, const ir::TileTypePtr& tile,
+                                 const std::string& value, const ir::Span& span) {
+  const auto* window = codegen.FindSubviewAncestor(value);
+  const auto& parent = window ? window->source_tile : tile;
+  const auto memref = parent->memref_.value_or(nullptr);
+  const auto base = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr;
+  CHECK_SPAN(base && base->value_ >= 0 && base->value_ % 32 == 0 && !codegen.IsParameterBackedTile(parent) &&
+                 !codegen.UsesSoftwarePipelineViewType(parent) &&
+                 (!window || (window->const_offset && !codegen.IsTileViewName(window->source_ssa))),
+             span)
+      << "Boxed TQUANT scratch requires a static 32-byte aligned local allocation or direct subview";
+  if (!window) return base->value_;
+
+  const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*parent);
+  const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*parent);
+  const auto row = As<ir::ConstInt>(window->row_offset)->value_;
+  const auto col = As<ir::ConstInt>(window->col_offset)->value_;
+  const auto rows = window->source_rows;
+  const auto cols = window->source_cols;
+  const auto bytes = static_cast<int64_t>(parent->dtype_.GetByte());
+  CHECK_SPAN(box && rows > 0 && cols > 0 && rows % box->rows == 0 && cols % box->cols == 0 && row >= 0 &&
+                 row % box->rows == 0 && col >= 0 && col % box->cols == 0 &&
+                 window->view_rows <= rows - row && window->view_cols <= cols - col &&
+                 window->view_rows % box->rows == 0 && window->view_cols % box->cols == 0 && bytes > 0 &&
+                 rows <= (std::numeric_limits<int64_t>::max() - base->value_) / bytes / cols,
+             span)
+      << "Boxed TQUANT scratch must cover whole boxes within a static parent";
+  const int64_t elements = layout.blayout == ir::TileLayout::col_major ? col * rows + row * box->cols
+                                                                       : row * cols + col * box->rows;
+  return base->value_ + elements * bytes;
+}
+
 // TQUANT addresses its write-only scratch by a flat group index (axis1) or
 // by the source row pitch (axis0). Describe those same bytes to PTOAS.
 static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, const ir::ExprPtr& operand,
@@ -1425,13 +1459,13 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   auto type = GetViewSourceType(codegen, operand);
   for (const auto* window = codegen.FindSubviewAncestor(value); window;
        window = codegen.FindSubviewAncestor(window->source_ssa)) {
-    const bool column_major = window->source_type.find("blayout=col_major") != std::string::npos;
-    const bool boxed = window->source_type.find("slayout=none_box") == std::string::npos;
+    const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*window->source_tile);
+    const bool column_major = layout.blayout == ir::TileLayout::col_major;
     // Subviews use whole fractals when boxed. One outer group of rows (or
     // columns in DN) occupies consecutive bytes even for a partial-width cut.
-    const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*tile);
-    const int64_t inner_rows = boxed && box ? box->rows : 1;
-    const int64_t inner_cols = boxed && box ? box->cols : 1;
+    const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*window->source_tile);
+    const int64_t inner_rows = box ? box->rows : 1;
+    const int64_t inner_cols = box ? box->cols : 1;
     const bool contiguous = column_major
                                 ? window->view_rows == window->source_rows || window->view_cols == inner_cols
                                 : window->view_cols == window->source_cols || window->view_rows == inner_rows;
@@ -1448,15 +1482,8 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
     CHECK_SPAN(codegen.EmitTileAddr(), operand->span_)
         << "PTOAS level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or DSA_RP "
            "planner";
-    const auto memref = ir::GetDefinedMemRef(tile);
-    const auto offset = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr;
-    const auto* window = codegen.FindSubviewAncestor(value);
-    CHECK_SPAN(offset && offset->value_ >= 0 && offset->value_ % 32 == 0 &&
-                   !codegen.IsParameterBackedTile(tile) && !codegen.UsesSoftwarePipelineViewType(tile) &&
-                   (!window || (window->const_offset && !codegen.IsTileViewName(window->source_ssa))),
-               operand->span_)
-        << "Boxed TQUANT scratch requires a static 32-byte aligned local allocation or direct subview";
-    const auto address = codegen.GetOrEmitConstant(offset->value_, DataType::INT64);
+    const auto offset = GetBoxedMxAddress(codegen, tile, value, operand->span_);
+    const auto address = codegen.GetOrEmitConstant(offset, DataType::INT64);
     codegen.Emit(target + " = pto.alloc_tile addr = " + address + " : " + target_type);
   }
   return {target, target_type};
@@ -1829,6 +1856,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     codegen::PTOCodegen::SubviewMaterializationInfo mat_info;
     mat_info.source_ssa = src;
     mat_info.source_type = src_type;
+    mat_info.source_tile = source_tile_type;
     mat_info.row_off_ssa = offset_codes[0];
     mat_info.col_off_ssa = offset_codes[1];
     mat_info.row_offset = offset_tuple->elements_[0];

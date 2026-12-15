@@ -630,6 +630,8 @@ class PTOCodegen : public CodegenBase {
   struct SubviewMaterializationInfo {
     std::string source_ssa;
     std::string source_type;
+    /// The parent's layout and allocation determine a boxed window's physical address.
+    ir::TileTypePtr source_tile;
     std::string row_off_ssa;
     std::string col_off_ssa;
     /// Original pure index expressions. Equal expressions can emit different
