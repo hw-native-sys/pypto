@@ -410,6 +410,41 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   auto element_type = [&](DataType dtype) {
     return dtype.IsSignedInt() ? "si" + std::to_string(dtype.GetBit()) : cg_.GetTypeString(dtype);
   };
+  auto derive_pointer = [&](std::string address, DataType from, const Capture& to, int64_t displacement,
+                            size_t index) {
+    const auto dtype = to.tile->dtype_;
+    const auto target = element_type(dtype);
+    const auto bytes = static_cast<int64_t>(dtype.GetByte());
+    CHECK_SPAN(bytes > 0 && displacement >= 0 && displacement % bytes == 0, scope->span_)
+        << "VF capture displacement must align to its element size";
+    if (dtype != from) {
+      auto cast = helper.NewNamedTemp("capture_typed" + std::to_string(index));
+      helper.Emit(cast + " = pto.castptr " + address + " : !pto.ptr<" + element_type(from) +
+                  ", ub> -> !pto.ptr<" + target + ", ub>");
+      address = cast;
+    }
+    if (displacement != 0) {
+      const auto offset = helper.GetOrEmitConstant(displacement / bytes, DataType::INDEX);
+      auto adjusted = helper.NewNamedTemp("capture" + std::to_string(index));
+      helper.Emit(adjusted + " = pto.addptr " + address + ", " + offset + " : <" + target +
+                  ", ub>, index -> <" + target + ", ub>");
+      address = adjusted;
+    }
+    return address;
+  };
+  // All planned Tiles share one local UB parameter. Normally it is aligned.
+  // Explicitly addressed IR may start earlier, e.g. a load at byte 4 and a
+  // masked store at byte 288. Only the latter can establish a 32-byte proof.
+  // A FIFO displacement never proves the address of a runtime slot.
+  constexpr int64_t kBlockBytes = 32;
+  const Capture* aligned_local = nullptr;
+  for (const auto& capture : memory) {
+    if (capture.received.empty() && capture.offset % kBlockBytes == 0 &&
+        (!aligned_local || capture.offset < aligned_local->offset)) {
+      aligned_local = &capture;
+    }
+  }
+  std::string aligned_address;
   std::map<std::string, size_t> base_parameters;
   std::vector<std::string> addresses;
   for (size_t i = 0; i < memory.size(); ++i) {
@@ -429,36 +464,22 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     const int64_t relative = capture.offset - (capture.received.empty() ? base.offset : 0);
     artifact.capture_base_indices.push_back(static_cast<int64_t>(param->second));
     artifact.capture_byte_offsets.push_back(relative);
-    const auto dtype = capture.tile->dtype_;
-    const auto target = element_type(dtype);
-    const auto bytes = static_cast<int64_t>(dtype.GetByte());
-    CHECK_SPAN(bytes > 0 && relative >= 0 && relative % bytes == 0, scope->span_)
-        << "VF capture displacement must align to its element size";
-    std::string address = "%" + argument;
-    if (dtype != base.base_dtype) {
-      auto cast = helper.NewNamedTemp("capture_typed" + std::to_string(i));
-      helper.Emit(cast + " = pto.castptr " + address + " : !pto.ptr<" + element + ", ub> -> !pto.ptr<" +
-                  target + ", ub>");
-      address = cast;
+    if (!capture.received.empty() || !aligned_local || capture.offset < aligned_local->offset) {
+      addresses.push_back(derive_pointer("%" + argument, base.base_dtype, capture, relative, i));
+      continue;
     }
-    if (relative != 0) {
-      const auto offset = helper.GetOrEmitConstant(relative / bytes, DataType::INDEX);
-      auto adjusted = helper.NewNamedTemp("capture" + std::to_string(i));
-      helper.Emit(adjusted + " = pto.addptr " + address + ", " + offset + " : <" + target +
-                  ", ub>, index -> <" + target + ", ub>");
-      address = adjusted;
+    // Preserve the caller-relative manifest above. PTOAS propagates the
+    // shared proof through casts and checks each final access offset.
+    if (aligned_address.empty()) {
+      const auto pointer = derive_pointer("%" + argument, base.base_dtype, *aligned_local,
+                                          aligned_local->offset - base.offset, i);
+      aligned_address = helper.NewNamedTemp("aligned_capture");
+      helper.Emit(aligned_address + " = pto.assume_divisible " + pointer + ", " +
+                  std::to_string(kBlockBytes) + " : !pto.ptr<" + element_type(aligned_local->base_dtype) +
+                  ", ub>");
     }
-    // Unaligned VMI loads inside an append loop can break PTOAS stream
-    // fusion. Only the planned local allocation has a known UB address.
-    // A FIFO displacement cannot prove the alignment of a runtime slot.
-    constexpr int64_t kBlockBytes = 32;
-    if (capture.received.empty() && capture.offset % kBlockBytes == 0) {
-      const auto aligned = helper.NewNamedTemp("aligned_capture");
-      helper.Emit(aligned + " = pto.assume_divisible " + address + ", " + std::to_string(kBlockBytes) +
-                  " : !pto.ptr<" + target + ", ub>");
-      address = aligned;
-    }
-    addresses.push_back(address);
+    addresses.push_back(derive_pointer(aligned_address, aligned_local->base_dtype, capture,
+                                       capture.offset - aligned_local->offset, i));
   }
   for (const auto& call : operands.memory) {
     const auto target = ir::AsVarLike(ir::GetRegMemoryEffect(call).target);

@@ -57,10 +57,15 @@ windows on the same receive share that pointer. The emitter checks that planned
 allocations fall outside each captured pipe reservation. The manifest records
 the pointer parameter for each capture in `capture_base_indices` (−1 for a
 scalar) and its displacement in `capture_byte_offsets`. VMI adds the Tile
-view's element origin once at the memory instruction. For planned local captures
-whose absolute UB byte address is a multiple of 32, PyPTO emits
-`pto.assume_divisible` so PTOAS can prove alignment for masked VMI stores.
-Runtime FIFO slot pointers carry no such assumption.
+view's element origin once at the memory instruction.
+
+For each VF call, PyPTO emits one `pto.assume_divisible` for the shared local
+UB base when its planned byte address is a multiple of 32. Casts and pointer
+offsets reuse the result. If the base is unaligned, the lowest aligned local
+capture can supply the single proof for that address and later addresses.
+Earlier captures keep the original pointer. Runtime FIFO slots and local
+groups with no proven alignment receive no assumption. PTOAS checks the final
+address of each masked VMI store, including the view origin and access offset.
 
 ## Two synchronization boundaries
 
