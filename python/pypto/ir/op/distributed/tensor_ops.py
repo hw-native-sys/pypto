@@ -48,7 +48,8 @@ def alloc_window_buffer(
         size: Per-rank allocation size in bytes (``int`` or scalar
             :class:`ir.Expr`).
         name: Unique buffer identifier, kwarg-only.
-        memory_source: Physical backing, "device" or "host". Host requires URMA resources.
+        memory_source: Physical backing, "device" or "host". The compiler infers
+            workspace requirements from the target and the window's uses.
         init: Non-empty runtime source key for a Host window. Bind rank-ordered binary files or
             contiguous CPU tensors through DistributedWorker(window_sources=...) after compilation.
         span: Optional source span (auto-captured if absent).

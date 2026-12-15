@@ -537,10 +537,11 @@ class DistributedCompiledProgram:
                 _load_orch_entry,
                 _load_required_callbacks,
                 _load_sub_worker_fns,
+                _requires_sdma,
             )
 
             host_entry, alloc_intermediates = _load_orch_entry(self.output_dir)
-            chips, runtime_name, enable_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
+            chips, runtime_name, chip_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
             params, _, _ = self._get_metadata()
             required = _load_required_callbacks(self.output_dir)
             sub_workers = _load_sub_worker_fns(self.output_dir)
@@ -555,7 +556,7 @@ class DistributedCompiledProgram:
                 sub_workers=sub_workers,
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
-                enable_sdma=enable_sdma,
+                enable_sdma=_requires_sdma(host_entry, chip_sdma),
                 _host_tensor_indices=chips.host_tensor_indices,
             )
 
@@ -719,7 +720,7 @@ class DistributedCompiledProgram:
 
         return collect_output_values(coerced, output_indices, return_style=return_style)
 
-    def prepare(
+    def prepare(  # noqa: PLR0913 - callbacks and its alias represent one option
         self,
         config: "RunConfig | None" = None,
         *,
@@ -727,6 +728,7 @@ class DistributedCompiledProgram:
         persistent: bool = False,
         reset_persistent_windows: bool | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: "Sequence[torch.Tensor | ReadOnlyHostTensor] | None" = None,
@@ -776,6 +778,9 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
+            enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
+                created later with ``workspace_engines=("sdma",)``. Any prepared
+                program that requires SDMA also enables it automatically.
             reset_persistent_windows: Whether to restore retained CommDomain
                 windows to zero before every reuse. ``None`` (the default)
                 enables reset in persistent mode. Set to ``False`` only when
@@ -821,6 +826,7 @@ class DistributedCompiledProgram:
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
             window_sources=window_sources,
+            enable_sdma=enable_sdma,
             callbacks=callbacks,
             sub_worker_overrides=sub_worker_overrides,
             inherited_host_tensors=inherited_host_tensors,

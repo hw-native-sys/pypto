@@ -669,6 +669,13 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
     return entry_fn, alloc_fn
 
 
+def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
+    """Combine L2 prefetch and L3 domain requirements before worker startup."""
+    # Older HOST entries have no domain flag. External windows are bound later
+    # and may still need an explicit request from the caller.
+    return chip_sdma or getattr(entry_fn, "_requires_sdma", False) is True
+
+
 def _call_alloc_intermediates(alloc_fn: Any, tensors: dict[str, Any], world_size: int) -> None:
     """Invoke the generated ``_alloc_intermediates``, passing ``world_size`` only if it
     accepts it.
@@ -1849,8 +1856,9 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     dc = compiled._distributed_config
     output_dir = compiled.output_dir
 
-    chip_callables, runtime_name, enable_sdma = _assemble_chip_callables(compiled)
+    chip_callables, runtime_name, chip_sdma = _assemble_chip_callables(compiled)
     entry_fn, alloc_fn = _load_orch_entry(output_dir)
+    enable_sdma = _requires_sdma(entry_fn, chip_sdma)
 
     # Build tensor mapping from parameter names. One-shot inputs are host
     # torch.Tensor objects and must be in shared memory before the fork.
@@ -2065,6 +2073,11 @@ class DistributedWorker(Worker):
     table contents across dispatches. The caller owns
     the files and must keep them open until initialization completes.
 
+    Set ``enable_sdma=True`` to reserve SDMA resources before creating an
+    external A2/A3 Host domain with ``workspace_engines=("sdma",)`` for
+    peer access. The default ``False`` still enables SDMA when any prepared
+    program requires it.
+
     ``inherited_host_tensors`` keeps such a host range alive for the worker's
     lifetime *and* is a caller guarantee about it: listing a tensor asserts that
     its backing is visible across processes — a ``MAP_SHARED`` mapping, whether
@@ -2124,7 +2137,7 @@ class DistributedWorker(Worker):
 
     __test__ = False
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - callbacks and its alias represent one option
         self,
         compiled: DistributedCompiledProgram | Sequence[DistributedCompiledProgram],
         config: RunConfig | None = None,
@@ -2132,6 +2145,7 @@ class DistributedWorker(Worker):
         persistent: bool = False,
         reset_persistent_windows: bool | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
@@ -2230,7 +2244,6 @@ class DistributedWorker(Worker):
             # must exist before ``init()`` forks so the children inherit them.
             runtime_name: str | None = None
             num_sub = 0
-            enable_sdma = False
             # (program, chip_callables, sub_worker_fns) deferred to phase 2 so all
             # registrations happen on one already-constructed worker.
             loaded: list[tuple[DistributedCompiledProgram, dict[str, Any], dict[str, Any]]] = []
@@ -2245,10 +2258,10 @@ class DistributedWorker(Worker):
             consumed_sources: set[str] = set()
             for program_index, prog in enumerate(programs):
                 self._check_compatible(prog, primary)
-                chip_callables, prog_runtime, prog_enable_sdma = _assemble_chip_callables(prog)
+                chip_callables, prog_runtime, chip_sdma = _assemble_chip_callables(prog)
                 runtime_name = self._unify_runtime(runtime_name, prog_runtime)
-                enable_sdma = enable_sdma or prog_enable_sdma
                 entry_fn, alloc_fn = _load_orch_entry(prog.output_dir)
+                enable_sdma = enable_sdma or _requires_sdma(entry_fn, chip_sdma)
                 source_keys = set(getattr(entry_fn, "_window_source_keys", ()))
                 missing_sources = sorted(source_keys - window_sources.keys())
                 if missing_sources:

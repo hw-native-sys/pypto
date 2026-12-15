@@ -1958,6 +1958,43 @@ class TestWorkerConstruction:
         assert patched_setup["construct"].call_args.kwargs["startup_timeout_s"] == 1800.0
         rt.close()
 
+    def test_prepare_enables_sdma_before_transport_selection(self, patched_setup):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a2a3"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+
+        with DistributedCompiledProgram.prepare(compiled, enable_sdma=True):
+            options = patched_setup["construct"].call_args.kwargs
+            assert options["enable_sdma"] is True
+            assert options["use_direct_mpi"] is False
+
+    @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
+    @pytest.mark.parametrize("peer", [False, True], ids=["local", "mapped-peer"])
+    def test_internal_host_domain_sdma_without_prefetch(self, patched_setup, one_shot, peer):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
+
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a2a3"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+        entry = SimpleNamespace(_requires_host_domain=True)
+        if peer:
+            entry._requires_sdma = True
+        patched_setup["load_entry"].return_value = (entry, None)
+
+        if one_shot:
+            _execute_distributed(compiled, [])
+        else:
+            # Only the second program has a Host domain. Its requirements must
+            # affect the shared worker before the transport is chosen.
+            first = _fake_compiled([], [])
+            first.platform = compiled.platform
+            patched_setup["load_entry"].side_effect = [(SimpleNamespace(), None), (entry, None)]
+            with DistributedWorker([first, compiled]):
+                assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (not peer)
+        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is peer
+
     @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
     def test_mpi_startup_error_preserves_cause_and_suggests_mailbox(self, patched_setup, one_shot):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
@@ -5159,6 +5196,46 @@ def test_persistent_domain_identity_includes_source_and_workspace():
     host = DistributedWorker._persistent_domain_spec({**base, "memory_source": "host"})
     urma = DistributedWorker._persistent_domain_spec({**base, "workspace_engines": ("urma",)})
     assert len({device, host, urma}) == 3
+
+
+def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_path):
+    from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
+
+    # remote_load requires mapped peers but does not request a prefetch workspace.
+    param = _ParamInfo("table", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)
+    compiled = _fake_compiled([param], [])
+    compiled.output_dir = tmp_path
+    compiled.platform = "a2a3"
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+    entry, _ = patched_setup["load_entry"].return_value
+    entry._window_requirements = {0: (True, (), "mapped")}
+
+    monkeypatch.setitem(
+        sys.modules, "simpler.comm_domain", SimpleNamespace(normalize_workspace_engines=tuple)
+    )
+    interface = sys.modules["simpler.task_interface"]
+    monkeypatch.setattr(interface, "MAX_TENSOR_DIMS", 5, raising=False)
+    monkeypatch.setattr(interface, "AddressSpace", SimpleNamespace(HOST="host"), raising=False)
+    monkeypatch.setattr(interface, "CommBufferSpec", SimpleNamespace, raising=False)
+    allocate = patched_setup["worker"]._orch.allocate_domain
+    native = allocate.return_value
+    native.ref = MagicMock(owner_instance_id=b"instance", domain_id=1, generation=1)
+    native.freed = False
+    native.release.side_effect = lambda: setattr(native, "freed", True)
+
+    with DistributedWorker(compiled, enable_sdma=True) as worker:
+        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is True
+        with worker.create_comm_domain(
+            members=[0, 1],
+            buffers=[DomainBufferSpec("table", (4,), DataType.FP32)],
+            memory_source="host",
+            workspace_engines=("sdma",),
+            window_sources={"table": [torch.zeros(4), torch.ones(4)]},
+        ) as domain:
+            assert allocate.call_args.kwargs["workspace_engines"] == ("sdma",)
+            worker.submit(compiled, domain.tensor("table")).result()
+            patched_setup["submit_dispatch"].assert_called_once()
 
 
 def _external_window_domain(worker, domain_id):

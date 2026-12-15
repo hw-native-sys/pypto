@@ -233,6 +233,21 @@ def test_export_generated_chip_builds_only_the_selected_entry(tmp_path, fake_run
     )
 
 
+@pytest.mark.parametrize("host_sdma", [False, True], ids=["no-sdma", "host-only"])
+def test_export_host_sdma_without_chip_prefetch(tmp_path, fake_runtime, simpler_elf, host_sdma):
+    _generated(tmp_path, BuildKind.DISTRIBUTED, platform="a2a3")
+    # Neither CHIP uses prefetch. Only the HOST entry can request peer mappings.
+    for config in (tmp_path / "next_levels").glob("*/kernel_config.py"):
+        config.write_text(config.read_text().replace("enable_sdma=True, ", ""))
+    if host_sdma:
+        entry = tmp_path / "orchestration/host_orch.py"
+        entry.write_text(entry.read_text() + "\nentry._requires_sdma = True\n")
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3", BuildKind.DISTRIBUTED)
+
+    exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable()
+    assert exported.enable_sdma is host_sdma
+
+
 def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runtime, monkeypatch):
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _write(

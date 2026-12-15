@@ -13,8 +13,10 @@ to combine them with callbacks that accept one Simpler `MappedArgs` argument.
 Missing callbacks, unknown names, and incompatible signatures are rejected
 before Worker initialization. See `examples/runtime/distributed_callback.py`.
 
-Create a Simpler Worker using the exported runtime, register the CHIP and
-SubWorker callables, and initialize the Worker. Bind the caller's tensors and
+Create a Simpler Worker with `runtime=exported.runtime_name` and
+`enable_sdma=exported.enable_sdma`. The flag covers both CHIP prefetch and
+compiler-owned HOST domains that need SDMA for peer access. Register the CHIP
+and SubWorker callables, then initialize the Worker. Bind the caller's tensors and
 registration handles with `exported.bind(...)` and pass the returned
 orchestration to `worker.run(...)`. Run the optional intermediate allocator
 before initialization when using fork-inherited shared host tensors.
@@ -78,7 +80,7 @@ directly via `DistributedWorker(compiled)`, importable from
 
 | Method | Description |
 | ------ | ----------- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, window_sources=None, callbacks=None, sub_worker_overrides=None, startup_timeout_s=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
@@ -436,7 +438,20 @@ with DistributedWorker([prefill, decode]) as worker:
 
 `members` lists local worker indices in domain-rank order. Bind the resulting
 windows on their creating worker. For the default `memory_source="device"`,
-omit `window_sources` and populate each window with a CHIP task. A5 Host
-asynchronous peer GET requires `workspace_engines=("urma",)` and the native
-runtime's dense member order starting at worker zero. Leaving the domain's
-`with` block waits for accepted work and releases its allocations.
+omit `window_sources` and populate each window with a CHIP task. Leaving the
+domain's `with` block waits for accepted work and releases its allocations.
+
+On A2/A3 with `tensormap_and_ringbuffer`, a peer read such as `pld.tile.remote_load`
+from a window declared with `pld.alloc_window_buffer(..., memory_source="host")`
+automatically requests SDMA for the domain and the worker, even without prefetch.
+
+For an external Host window created after worker startup, a peer read needs two settings.
+Pass `enable_sdma=True` to `DistributedWorker` or `compiled.prepare()` to
+reserve SDMA resources at worker startup. Then pass `workspace_engines=("sdma",)`
+to `create_comm_domain()` to map the peer windows. Ordinary local reads with
+`pl.load` need neither setting. With the default `enable_sdma=False`, the worker still
+enables SDMA if any prepared program requires it.
+
+On A5, asynchronous peer GET from a Host window requires
+`workspace_engines=("urma",)` and the native runtime's dense member order
+starting at worker zero.

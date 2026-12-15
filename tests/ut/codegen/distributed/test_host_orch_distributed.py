@@ -50,6 +50,7 @@ from pypto import codegen, ir
 from pypto.backend import BackendType, pto_backend
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import passes  # match the import path used by ut/conftest.py
+from pypto.runtime import ExecutionMode
 from pypto.runtime.tensor_arg import check_window_capacity
 
 SIZE = 64
@@ -2438,6 +2439,7 @@ def test_host_window_without_urma_uses_domain_context():
     compile(code, "host_domain.py", "exec")
     assert "memory_source=AddressSpace.HOST" in code
     assert "workspace_engines" not in code
+    assert "_requires_sdma" not in code
     assert "__comm_d0.device_context(0)" in code
     assert "host._requires_host_domain = True" in code
     assert "validate_host_domain_runtime" not in code
@@ -2476,6 +2478,54 @@ def test_host_window_initializer_is_only_a_runtime_binding(key, monkeypatch):
     assert '"buf",' in code
     assert ", 68)," in code
     assert "open(" not in code
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "source", "needs_sdma"),
+    [
+        (BackendType.Ascend910, "host", True),
+        (BackendType.Ascend910, "device", False),
+        (BackendType.Ascend950, "host", False),
+    ],
+    indirect=["ascend_backend"],
+)
+def test_internal_peer_read_sdma_default_pipeline(tmp_path, ascend_backend, source, needs_sdma):
+    """A remote load without prefetch requests both domain and worker resources on A2/A3 Host."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def read(
+            self, x: pld.DistributedTensor[[1, 64], pl.FP32], out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]
+        ) -> pl.Tensor[[1, 64], pl.FP32]:
+            peer = 1 - pld.rank(pld.get_comm_ctx(x))
+            tile = pld.tile.remote_load(x, peer, [0, 0], [1, 64])
+            return pl.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self, x: pld.DistributedTensor[[1, 64], pl.FP32], out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]
+        ) -> pl.Tensor[[1, 64], pl.FP32]:
+            return self.read(x, out)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, out: pl.Out[pl.Tensor[[2, 1, 64], pl.FP32]]):
+            buf = pld.alloc_window_buffer(256, memory_source=source)
+            table = pld.window(buf, [1, 64], dtype=pl.FP32)
+            for rank in pl.range(2):
+                self.chip(table, out[rank], worker=rank)
+
+    result = ir.compile(
+        Program,
+        output_dir=str(tmp_path),
+        backend_type=ascend_backend,
+        execution_mode=ExecutionMode.ONBOARD,
+        distributed_config=ir.DistributedConfig(device_ids=[0, 1]),
+        skip_ptoas=True,
+    )
+    code = (result.output_dir / "orchestration" / "host_orch.py").read_text()
+    assert ('workspace_engines=("sdma",)' in code) == needs_sdma
+    assert ("host._requires_sdma = True" in code) == needs_sdma
 
 
 @pytest.mark.parametrize("use_urma", [False, True])
@@ -2552,9 +2602,11 @@ def test_host_local_window_can_share_chip_with_device_peer_access():
     code = _lower(Prog)
     assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
     assert code.count("memory_source=AddressSpace.HOST") == 1
+    assert "sdma" not in code
 
 
-def test_host_collective_allows_peer_mte_before_builtin_lowering():
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+def test_host_collective_allows_peer_mte_before_builtin_lowering(ascend_backend):
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -2572,7 +2624,13 @@ def test_host_collective_allows_peer_mte_before_builtin_lowering():
     code, _ = _lower_host_collectives(Prog)
     compile(code, "host_collective.py", "exec")
     assert "memory_source=AddressSpace.HOST" in code
-    assert "workspace_engines" not in code
+    # A barrier's signal needs mapped peers, even before lowering the builtin.
+    if ascend_backend == BackendType.Ascend910:
+        assert 'workspace_engines=("sdma",)' in code
+        assert "host._requires_sdma = True" in code
+    else:
+        assert "workspace_engines" not in code
+        assert "_requires_sdma" not in code
 
 
 @pytest.mark.parametrize("indexed", [False, True], ids=["all_to_all_v", "indexed_all_to_all_v"])
@@ -2963,7 +3021,8 @@ def test_primitive_remote_engines_default_pipeline(tmp_path, mte_op, local_peer,
         assert code.count('workspace_engines=("urma",)') == 1
 
 
-def test_materialized_scope_splits_when_buffers_gain_distinct_engines():
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+def test_materialized_scope_splits_when_buffers_gain_distinct_engines(ascend_backend):
     before = _primitive_engine_program("get", "put", local_peer=False, same_domain=True, enable_engines=False)
     initial = passes.materialize_comm_domain_scopes()(before)
     host = initial.get_function("host")
@@ -2988,11 +3047,15 @@ def test_materialized_scope_splits_when_buffers_gain_distinct_engines():
     inner = outer.body
     assert isinstance(inner, ir.CommDomainScopeStmt)
     assert list(outer.engines) == ["urma"]
-    assert list(inner.engines) == []
+    # Only the MTE subgroup needs the A2/A3 Host peer mapping.
+    needs_sdma = ascend_backend == BackendType.Ascend910
+    assert list(inner.engines) == (["sdma"] if needs_sdma else [])
     assert outer.slots[0] is original_slots[0]
     assert inner.slots[0] is original_slots[1]
     ir.assert_structural_equal(updated, passes.materialize_comm_domain_scopes()(updated))
     code = _lower(updated)
+    assert code.count('workspace_engines=("sdma",)') == int(needs_sdma)
+    assert ("host._requires_sdma = True" in code) == needs_sdma
     assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
     assert code.count('workspace_engines=("urma",)') == 1
 
