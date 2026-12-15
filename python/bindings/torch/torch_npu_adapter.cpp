@@ -185,6 +185,12 @@ NB_MODULE(_torch_npu, m) {
       .def("native_owner", &StorageLease::NativeOwner)
       .def("validate", &StorageLease::Validate);
   m.def("enqueue", &Enqueue);
+  m.def("retain_stream", [](int64_t stream_id, int32_t device_id) {
+    // Observation can run on the lifecycle thread, whose current stream is unrelated.
+    return nb::cpp_function([stream = CallStream(stream_id, device_id)]() {
+      return reinterpret_cast<uintptr_t>(stream.stream(false));
+    });
+  });
   m.def("caller_stream", [](int64_t stream_id, int32_t device_id) {
     // false avoids draining the host queue before preparation/admission.
     return reinterpret_cast<uintptr_t>(CallStream(stream_id, device_id).stream(false));

@@ -37,6 +37,7 @@ class KernelState(Enum):
 
 
 _generations = itertools.count(1)
+_MAX_PENDING_EAGER = 16
 _NOT_INITIALIZED = (
     "Kernel execution is not initialized; call pypto.torch.init(...) once in this process "
     "before the first kernel call, outside graph capture"
@@ -283,6 +284,13 @@ class _ProcessKernelState:
                     self._warmup_submissions = [
                         ticket for ticket in self._submissions if getattr(ticket, "capture", None) is None
                     ]
+                    # Bound retained frames even if Torch stops dispatching callbacks.
+                    # Only pressure takes the checked blocking path, never graph tickets.
+                    if len(self._warmup_submissions) >= _MAX_PENDING_EAGER and self._worker.defer_observation:
+                        oldest = self._warmup_submissions[0]
+                        self._worker.wait(oldest)
+                        self._submissions.remove(oldest)
+                        self._warmup_submissions.pop(0)
             except BaseException as exc:
                 self._submissions = [
                     ticket for ticket in self._submissions if not getattr(ticket, "retired", False)
@@ -320,6 +328,8 @@ class _ProcessKernelState:
         self._warmup_submissions = [ticket for ticket in pending if getattr(ticket, "capture", None) is None]
         if error is not None:
             raise error
+        if self._worker is not None:
+            self._worker.observe_streams()
 
     def drain(self) -> None:
         """Wait eager work and reclaim destroyed graphs, retaining live graph owners."""
