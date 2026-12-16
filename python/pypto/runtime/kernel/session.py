@@ -137,7 +137,7 @@ def _require_method(owner: Any, name: str, label: str) -> None:
 
 
 def require_runtime() -> Any:
-    """Preserve the shared pin guard, then check the installed public interface.
+    """Preserve the shared pin guard, then check the installed framework interface.
 
     This checks interface availability, not device execution. Native identity is
     checked by check_runtime_pin under its existing missing/skip rules.
@@ -155,6 +155,7 @@ def require_runtime() -> Any:
         "register_device_storage",
         "release_buffer",
         "close",
+        "_close_framework",
         "flush_diagnostics",
     ):
         _require_method(worker, name, "Worker")

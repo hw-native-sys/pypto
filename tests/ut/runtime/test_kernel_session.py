@@ -68,6 +68,9 @@ def public_runtime(monkeypatch):
         def close(self):
             events.append(("close", threading.get_ident()))
 
+        def _close_framework(self):
+            self.close()
+
     class RunHandle:
         done = property(lambda self: True)
 
@@ -255,6 +258,15 @@ def test_capability_guard_rejects_missing_public_contract(public_runtime, monkey
         monkeypatch.delattr(api.Worker, "flush_diagnostics")
     with pytest.raises(NotImplementedError):
         session.require_runtime()
+
+
+def test_missing_close_receipt_rejected_before_worker_creation(public_runtime, monkeypatch):
+    api, _ = public_runtime
+    monkeypatch.delattr(api.Worker, "_close_framework")
+    config = KernelConfig("a2a3", "tensormap_and_ringbuffer", 0)
+    with pytest.raises(NotImplementedError, match=r"Worker\._close_framework"):
+        session._BorrowedWorkerSession(config, _ProcessKernelState())
+    assert api.events == [("pin",)]
 
 
 def test_pin_error_is_not_reclassified_and_old_supported_bit_is_ignored(public_runtime, monkeypatch):
