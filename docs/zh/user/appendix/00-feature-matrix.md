@@ -104,12 +104,12 @@ GM→L2 预取面暴露三种句柄类型。它们由预取 API 产出、由其�
 
 ## 分布式 (`pld`)
 
-分布式命名空间与 `pl` 并列，通过 `pld` 访问。集合通信下沉到哪条通路取决于它写在哪里，而不是某个开关。
+所在函数决定 PyPTO 如何下沉 `pld` 集合通信。
 
 | 通路 | 写在哪里 | 产出什么 |
 | ---- | -------- | -------- |
 | InCore 组合算子 | `@pl.jit.incore` kernel | 在调用方自己的 kernel 内展开为点对点原语 |
-| CHIP / L2 | CHIP 编排体 | 一个合成的 AIV task，在调用方流水线中下发 |
+| CHIP / L2 | CHIP 编排体 | 为受支持的集合通信——`allreduce`、`all_to_all_v`、`indexed_all_to_all_v` 和 CCU `allgather`——合成一个 AIV task；其余集合通信（如 `barrier`）会被拒绝 |
 | HOST 内置 | HOST 编排器 | 预构建的内置集合通信 kernel，由 host 下发 |
 
 | 面 | 入口 |
@@ -119,6 +119,8 @@ GM→L2 预取面暴露三种句柄类型。它们由预取 API 产出、由其�
 | 异步传输 | `pld.tensor.put_async` / `get_async` / `get_async_event`、`pld.tile.put_async` / `get_async` |
 | Session 与事件 | `pld.system.make_session`、`wait_event`、`defer_wait_event`、`get_comm_ctx` |
 | Window | `pld.tensor.window`、`alloc_window_buffer`、`pld.DistributedTensor` |
+
+`pld.tensor.get_async_event` 目前仅提供前端/IR 支持；可运行的带事件 GET 是 `pld.tile.get_async`。
 
 `pld.UrmaCqePolicy`、`pld.AsyncSubmitMode` 与 `pld.CommEngine` 选择每次调用的完成与传输策略；
 哪些形式接受它们见[原语](../distributed/02-primitives.md)。按算子的完整能力表——模式、规约算子、

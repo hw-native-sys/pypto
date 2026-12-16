@@ -310,18 +310,22 @@ pld.tensor.get(dst, peer=1, src=peer_data)
 
 ### 异步 Put 和 Get
 
-tensor 级的异步形式提交传输后立即返回，调用方可以用本地计算与之重叠。它们接受与 `put`/`get`
-相同的 offsets/shape 参数，并用 `engine=` 选择传输通道（默认 `pld.CommEngine.URMA`）。
+在 A5 上，`pld.tensor.put_async` 和 `pld.tensor.get_async` 使用 `pld.CommEngine.URMA`。
+调用方提供 URMA 可访问的内存。两个算子都返回 `dst` 的别名。请在生产者 task 完成后，
+在依赖该生产者的 task 中读取结果。
+
+`dst_offsets`、`src_offsets` 与 `shape` 必须同时提供或同时省略。两端都必须是连续的行主序视图。
+为保证传输区域连续，第一个非单例传输维度**之后**的所有维度必须覆盖两端的完整范围。
+例如，两端形状为 `[4, 4]`、偏移为 `[0, 0]` 时，`[2, 4]` 合法，`[2, 2]` 不合法。
 
 | 名称 | 签名 | 说明 |
 | ---- | ---- | ---- |
 | `put_async` | `(dst: DT, peer: IntLike, src: DT \| Tensor, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT` | 非阻塞地把本地 `src` 写入对端 rank 的 `dst`。完成由所在 task 负责，没有可等待的事件。 |
 | `get_async` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT \| Tensor` | 非阻塞地把对端 rank 的 `src` 读入本地 `dst`，完成同样由所在 task 负责。 |
-| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | 与 `get_async` 相同，但返回完成事件，便于调用方显式安排消费顺序。仅支持整视图的连续传输，不接受 offsets 或 shape。 |
+| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | 对完整的连续视图执行带事件的 GET，不接受偏移或形状。仅前端和 IR 支持。 |
 
-`put_async`/`get_async` 的目的地只能在拥有该传输的 task 完成之后消费。`get_async_event` 的第二个
-返回值就是 tile 级形式返回的同一个 `AsyncEvent`，因此可与 `pld.system.wait_event` 或
-`pld.system.defer_wait_event` 配合使用。
+使用前请查询 `pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`。
+需要执行带事件的 GET 时，请使用带显式 session 的 `pld.tile.get_async`。
 
 ### 分块与流水线约束
 

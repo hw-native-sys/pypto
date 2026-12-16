@@ -111,13 +111,12 @@ API and consumed by its completion calls; a kernel holds them, it does not const
 
 ## Distributed (`pld`)
 
-The distributed namespace is reached as `pld`, beside `pl`. Which rail a collective lowers to
-depends on where it is written, not on a flag.
+The enclosing function determines how PyPTO lowers a `pld` collective.
 
 | Rail | Written in | What it emits |
 | ---- | ---------- | ------------- |
 | InCore composite | an `@pl.jit.incore` kernel | expanded into point-to-point primitives in the caller's own kernel |
-| CHIP / L2 | a CHIP orchestration body | one synthesized AIV task, dispatched in the caller's pipeline |
+| CHIP / L2 | a CHIP orchestration body | one synthesized AIV task for the supported collectives — `allreduce`, `all_to_all_v`, `indexed_all_to_all_v` and CCU `allgather`; residual collectives such as `barrier` are rejected |
 | HOST builtin | a HOST orchestrator | a prebuilt builtin collective kernel, dispatched from the host |
 
 | Surface | Entry points |
@@ -127,6 +126,9 @@ depends on where it is written, not on a flag.
 | Asynchronous transfer | `pld.tensor.put_async` / `get_async` / `get_async_event`, `pld.tile.put_async` / `get_async` |
 | Sessions and events | `pld.system.make_session`, `wait_event`, `defer_wait_event`, `get_comm_ctx` |
 | Windows | `pld.tensor.window`, `alloc_window_buffer`, `pld.DistributedTensor` |
+
+`pld.tensor.get_async_event` is frontend/IR only; `pld.tile.get_async` is the runnable
+event-returning GET.
 
 `pld.UrmaCqePolicy`, `pld.AsyncSubmitMode` and `pld.CommEngine` select the per-call completion
 and transport policies; see [Primitives](../distributed/02-primitives.md) for which forms accept

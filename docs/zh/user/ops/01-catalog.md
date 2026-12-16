@@ -238,7 +238,7 @@ push 与 pop 必须**配对**，且每次 pop 都必须有对应的 `tfree`。�
 | Get | [`pld.tensor.get`][pypto.language.distributed.op.tensor_ops.get] | — | — | — | 所有 GM dtype | `src` 必须是 window-bound。支持分块和流水线 staging。 |
 | Async PUT | `pld.tensor.put_async` | A5 URMA，InCore | — | — | 两端一致的 GM dtype | 返回目标别名，完成责任由发起 task 承担。远端目标必须是窗口，本地源可为普通 GM。 |
 | Async GET | [`pld.tensor.get_async`][pypto.language.distributed.op.tensor_ops.get_async] | A5 URMA，InCore | — | — | 两端一致的 GM dtype | 将远端窗口读入本地 GM。结果是目标的别名，完成责任由发起 task 承担。 |
-| URMA GET Event | `pld.tensor.get_async_event` | A5 URMA，InCore | — | — | 两端一致的 GM dtype | 返回 `(dst_alias, event)`，使用 `pld.system.defer_wait_event`；Tensor RDMA 留待后续。 |
+| URMA GET Event | [`pld.tensor.get_async_event`][pypto.language.distributed.op.tensor_ops.get_async_event] | 仅前端和 IR | — | — | 两端一致的 GM dtype | 对完整的连续视图返回 `(dst_alias, event)`。执行时请使用带 session 的 `pld.tile.get_async`。 |
 | Notify | [`pld.system.notify`][pypto.language.distributed.op.system_ops.notify] | `AtomicAdd` / `Set` | — | — | — | 仅副作用的信号投递。 |
 | Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | 仅副作用的信号阻塞。 |
 | Deferred Wait | [`pld.system.defer_wait`][pypto.language.distributed.op.system_ops.defer_wait] | 仅 `Ge` | — | — | INT32 signal | 注册单调 counter 条件而不让 AIV 自旋；Simpler 保持普通 waiter TaskId 未完成，后续工作使用普通 `deps=[wait_tid]`。 |
