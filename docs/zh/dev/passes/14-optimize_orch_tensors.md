@@ -37,6 +37,10 @@ program_opt = opt_pass(program)
 
 **方案**：将 `Out` 参数合并到对应的 `In` 参数（提升为 `InOut`），移除 `tensor.create`，并重定向 `tile.store` 写入复用的缓冲区。
 
+pass 将提升后的张量移到其余输入之后，同步调整调用实参和按位置记录的属性。
+例如，`step(acc, x, out)` 变成 `step(x, acc)`。复用分析只覆盖赋值语句中的调用，
+因此当同一内核还有 `Submit` 调用或丢弃结果的调用时，pass 会跳过合并。
+
 **优化前**：
 
 ```python

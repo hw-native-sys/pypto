@@ -68,6 +68,11 @@ Group/Spmd wrapper 把自己的形参 1:1 转发给内层 kernel 调用，但它
 
 这确立了一条不变量：**`callee->param_directions_` 是所有 callee 种类的唯一真相源**。下面三个子阶段，以及 `AutoDeriveTaskDependencies`、`CallDirectionsResolved` 验证器和 orchestration codegen，都直接读该字段而不再重算有效方向——这正是让 codegen 保持严格 1-to-1 翻译的关键。验证器会在它检查的每个 program 上重新校验该不变量。
 
+收集缓冲区根之前，pass 会同步更新方向提升后的签名与各调用点。它会重排张量实参、
+更新 `no_dep` 索引，并保持调用方看到的逻辑结果顺序，即使多个输出同型也能正确处理。
+拆分出的 AIC 和 AIV 共用同一份按位置传递的实参，因此向量侧的方向提升也可能改变
+矩阵侧只读张量的位置。
+
 ### 1. 缓冲区根收集
 
 `BufferRootCollector`（定义于 `include/pypto/ir/transforms/utils/buffer_root_collector.h`）遍历函数 body，将每个 `Var*` 映射到拥有其底层缓冲区的 `Var*`，并通过赋值、循环和 call 输出传播根标识。该 pass 还从函数的形参构建 `param_vars` 集合，用于快速判断 *"根是否落在某个函数形参上？"*。

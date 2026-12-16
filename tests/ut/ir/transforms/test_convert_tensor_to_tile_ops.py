@@ -7647,24 +7647,16 @@ class TestWindowSliceIncoreConversion:
                 return result
 
         After = passes.convert_tensor_to_tile_ops()(Before)
-        # After conversion the function has additional params (MemRef for
-        # local_data load).  Verify just the
-        # direction inference: target must be Out (pushed into, never read
-        # back) and signal InOut (notify writes it, wait reads it); local_data
-        # (an original plain-Tensor In param) stays In.
+        # The promoted signal precedes the write-only target.
         after_fn = After["kernel"]
         assert after_fn is not None
-        before_fn = Before["kernel"]
-        assert before_fn is not None
 
-        for i, bp in enumerate(before_fn.params):
-            after_dir = after_fn.param_directions[i]
-            if bp.name_hint == "target":
-                assert after_dir == ir.ParamDirection.Out, f"target must be Out, got {after_dir}"
-            elif bp.name_hint == "signal":
-                assert after_dir == ir.ParamDirection.InOut, f"signal must be InOut, got {after_dir}"
-            elif bp.name_hint == "local_data":
-                assert after_dir == ir.ParamDirection.In, f"local_data must be In, got {after_dir}"
+        assert [param.name_hint for param in after_fn.params] == ["local_data", "signal", "target"]
+        assert after_fn.param_directions == [
+            ir.ParamDirection.In,
+            ir.ParamDirection.InOut,
+            ir.ParamDirection.Out,
+        ]
 
     def test_all_to_all_v_keeps_send_counts_read_only(self):
         """``pld.tensor.all_to_all_v(input, target, signal, send_counts, recv_counts)``
@@ -7695,8 +7687,6 @@ class TestWindowSliceIncoreConversion:
         After = passes.convert_tensor_to_tile_ops()(Before)
         after_fn = After["kernel"]
         assert after_fn is not None
-        before_fn = Before["kernel"]
-        assert before_fn is not None
 
         expected_directions = {
             "inp": ir.ParamDirection.In,
@@ -7705,11 +7695,9 @@ class TestWindowSliceIncoreConversion:
             "signal": ir.ParamDirection.InOut,
             "recv_counts": ir.ParamDirection.InOut,
         }
-        for i, bp in enumerate(before_fn.params):
-            want = expected_directions.get(bp.name_hint)
-            if want is not None:
-                got = after_fn.param_directions[i]
-                assert got == want, f"{bp.name_hint} must be {want}, got {got}"
+        assert {
+            p.name_hint: d for p, d in zip(after_fn.params, after_fn.param_directions)
+        } == expected_directions
 
     def test_reduce_scatter_upgrades_target_and_signal_to_inout(self):
         """``pld.tensor.reduce_scatter(target, signal, op=...)`` upgrades both
@@ -8646,10 +8634,9 @@ class TestRegistryDrivenParamDirections:
 
     @staticmethod
     def _directions(program, func_name="kernel"):
-        before = program[func_name]
         after = passes.convert_tensor_to_tile_ops()(program)[func_name]
-        assert before is not None and after is not None
-        return {param.name_hint: after.param_directions[i] for i, param in enumerate(before.params)}
+        assert after is not None
+        return {param.name_hint: d for param, d in zip(after.params, after.param_directions)}
 
     def test_device_flag_poll_and_payload_store_share_destination(self):
         @pl.program
@@ -8903,6 +8890,72 @@ class TestCalleeDirectionPropagationThroughCarries:
         assert "pl.range(" in text, text
         assert text.count("self.kernel(") == 1, text
         assert "def kernel(" in text and "def main(" in text, text
+
+    def test_promoted_write_reorders_submit_and_preserves_entry(self):
+        """The task gains a writeback before out. The host still returns just out."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                scratch: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                tile = pl.tile.load(x, [0], [64])
+                pl.tile.store(tile, [0], scratch)
+                result = pl.tile.store(tile, [0], out)
+                return result
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                scratch: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                with pl.manual_scope():
+                    first = pl.spmd_submit(
+                        self.kernel, scratch, scale, pl.no_dep(x), out, core_num=2, sync_start=True
+                    )
+                    done = first[1]
+                    second = pl.submit(self.kernel, scratch, scale, x, out, deps=[done])
+                    result = second[0]
+                return result
+
+        after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Before))
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "ConvertTensorToTileOps")
+        kernel, main = after["kernel"], after["main"]
+        assert kernel is not None and main is not None
+        assert [p.name_hint.split("__")[0] for p in kernel.params] == ["x", "scale", "scratch", "out"]
+        assert ir.returned_param_indices(kernel, after) == [2, 3]
+        assert [p.name_hint.split("__")[0] for p in main.params] == ["scratch", "scale", "x", "out"]
+        assert ir.returned_param_indices(main, after) == [3]
+
+        launches = []
+        projections = {}
+
+        class Collector(ir.IRVisitor):
+            def visit_assign_stmt(self, op):
+                if isinstance(op.value, ir.Submit):
+                    launches.append(op)
+                if isinstance(op.value, ir.TupleGetItemExpr):
+                    projections[op.var] = op.value
+                super().visit_assign_stmt(op)
+
+        Collector().visit_stmt(main.body)
+        first, second = launches
+        for launch in launches:
+            assert list(launch.value.args) == [main.params[i] for i in (2, 1, 0, 3)]
+        assert first.value.attrs["arg_direction_overrides"] == [0]
+        assert first.value.sync_start
+        done = projections[second.value.deps[0]]
+        assert done.tuple is first.var and done.index == 2
 
     def test_submitted_arg_upgrades_the_caller_parameter(self):
         """A task launch forwards its arguments exactly as a plain call does.

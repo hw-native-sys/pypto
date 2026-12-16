@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -64,6 +65,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
 namespace ir {
@@ -184,7 +186,7 @@ CallPtr CreateScratchTensor(const ScratchSpec& scratch, const Span& span) {
 
 // The same rewrite handles forwarding inside a Group and per-launch allocation
 // in Graph/Orchestration. The input is SSA with normalized statement bodies.
-class ScratchRewriter : public IRMutator {
+class ScratchRewriter : public WritebackRewriter {
  public:
   ScratchRewriter(const ScratchSpec& scratch, const ScratchBindings& bindings, const FunctionPtr& func)
       : scratch_(scratch), bindings_(bindings), flat_returns_(func->return_types_.size() > 1) {
@@ -205,20 +207,11 @@ class ScratchRewriter : public IRMutator {
 
     auto var = assign->var_;
     if (value->GetType() != assign->value_->GetType()) {
-      const auto tuple = As<TupleType>(var->GetType());
-      auto result = std::make_shared<Var>(var->name_hint_ + "_results", value->GetType(), var->span_);
-      prefix.push_back(std::make_shared<AssignStmt>(result, value, op->span_));
-      if (tuple) {
-        // Rewrite existing projections directly. No binding is needed for
-        // the unused workspace, and Submit's task ID moves one slot right.
-        const bool submit = As<Submit>(value) != nullptr;
-        const auto packed = submit ? As<TupleType>(tuple->types_.front()) : nullptr;
-        const auto data_slots = packed ? packed->types_.size() : tuple->types_.size() - (submit ? 1 : 0);
-        widened_[var.get()] = {result, static_cast<int>(data_slots), packed != nullptr};
-        return SeqStmts::Flatten(std::move(prefix), op->span_);
-      }
-      // A former single tensor result keeps its original SSA identity.
-      value = std::make_shared<TupleGetItemExpr>(result, 0, op->span_);
+      auto types = As<TupleType>(value->GetType());
+      std::vector<int> slots(types ? types->types_.size() - (As<Submit>(value) ? 2 : 1) : 0);
+      std::iota(slots.begin(), slots.end(), 0);
+      value = BindResult(var, value, std::move(slots), prefix);
+      if (!value) return SeqStmts::Flatten(std::move(prefix), op->span_);
     }
     auto updated = MutableCopy(assign);
     updated->value_ = value;
@@ -238,77 +231,17 @@ class ScratchRewriter : public IRMutator {
     return SeqStmts::Flatten(std::move(prefix), op->span_);
   }
 
-  ExprPtr VisitExpr_(const TupleGetItemExprPtr& op) override {
-    auto it = widened_.find(op->tuple_.get());
-    if (it == widened_.end()) return IRMutator::VisitExpr_(op);
-    return it->second.Project(op->index_, op->span_);
-  }
-
-  ExprPtr VisitExpr_(const VarPtr& op) override {
-    auto it = widened_.find(op.get());
-    if (it == widened_.end()) return IRMutator::VisitExpr_(op);
-    // An alias or whole-tuple consumer must still see the old result shape.
-    auto& binding = it->second;
-    if (!binding.logical) {
-      std::vector<ExprPtr> fields;
-      const auto tuple = As<TupleType>(op->GetType());
-      fields.reserve(tuple->types_.size());
-      for (size_t i = 0; i < tuple->types_.size(); ++i) {
-        fields.push_back(binding.Project(static_cast<int>(i), op->span_));
-      }
-      binding.logical = std::make_shared<MakeTuple>(fields, op->span_);
-    }
-    return binding.logical;
-  }
-
   StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
     auto stmt = IRMutator::VisitStmt_(op);
     if (!writeback_ && stmt == op) return stmt;
     auto updated = MutableCopy(As<ReturnStmt>(stmt));
     auto& values = updated->value_;
-    // Flatten even an empty packed return when the workspace is the only writeback.
-    if ((writeback_ || flat_returns_) && values.size() == 1) {
-      if (auto tuple = As<MakeTuple>(values.front())) {
-        values = tuple->elements_;
-      } else if (auto type = As<TupleType>(values.front()->GetType())) {
-        auto packed = values.front();
-        values.clear();
-        values.reserve(type->types_.size() + 1);
-        for (size_t i = 0; i < type->types_.size(); ++i) {
-          values.push_back(std::make_shared<TupleGetItemExpr>(packed, static_cast<int>(i), op->span_));
-        }
-      }
-    }
+    if (writeback_ || flat_returns_) FlattenResults(values, op->span_);
     if (writeback_) values.push_back(param_);
     return updated;
   }
 
  private:
-  struct WidenedResult {
-    VarPtr result;
-    int scratch_slot;
-    bool packed_submit;
-    ExprPtr logical = nullptr;
-    ExprPtr payload = nullptr;
-
-    [[nodiscard]] ExprPtr Project(int index, const Span& span) {
-      // A Submit of a single pl.Tuple used to expose (packed, tid).
-      // Reconstruct that payload only when someone reads it.
-      if (packed_submit && index == 0) {
-        if (payload) return payload;
-        std::vector<ExprPtr> fields;
-        fields.reserve(static_cast<size_t>(scratch_slot));
-        for (int i = 0; i < scratch_slot; ++i) {
-          fields.push_back(std::make_shared<TupleGetItemExpr>(result, i, span));
-        }
-        payload = std::make_shared<MakeTuple>(fields, span);
-        return payload;
-      }
-      const int physical = packed_submit || index == scratch_slot ? scratch_slot + 1 : index;
-      return std::make_shared<TupleGetItemExpr>(result, physical, span);
-    }
-  };
-
   ExprPtr RewriteLaunch(const ExprPtr& value, std::vector<StmtPtr>& prefix) {
     auto call = As<Call>(value);
     auto submit = As<Submit>(value);
@@ -377,7 +310,6 @@ class ScratchRewriter : public IRMutator {
   bool writeback_ = false;
   VarPtr param_;
   int counter_ = 0;
-  std::unordered_map<const Expr*, WidenedResult> widened_;
 };
 
 bool InjectScratchInPlace(std::vector<FunctionPtr>& functions, const ScratchSpec& scratch) {

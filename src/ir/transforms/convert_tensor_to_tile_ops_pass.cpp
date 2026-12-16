@@ -38,6 +38,7 @@
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 #include "src/ir/transforms/tensor_to_tile/internal.h"
+#include "src/ir/transforms/utils/direction_abi.h"
 
 namespace pypto {
 namespace ir {
@@ -175,6 +176,7 @@ Pass ConvertTensorToTileOps() {
         std::vector<ExprPtr> reshape_sources;
       };
       std::unordered_map<std::string, CallerFacts> facts_by_name;
+      std::unordered_set<std::string> called;
       for (const auto& func : functions_phase2b) {
         if (func->ir_stage_ == FunctionIRStage::Buffer || func->func_type_ == FunctionType::InCore) continue;
 
@@ -215,6 +217,7 @@ Pass ConvertTensorToTileOps() {
         };
         CallScanner scanner;
         scanner.VisitStmt(func->body_);
+        for (const auto& call : scanner.calls) called.insert(call->op_->name_);
         f.calls = std::move(scanner.calls);
         f.reshape_sources = std::move(scanner.reshape_sources);
 
@@ -315,6 +318,24 @@ Pass ConvertTensorToTileOps() {
         }
         resolved[index] = true;
         if (new_dirs != func->param_directions_) {
+          // Entry arguments and result aliases are bound by the host using
+          // the original positional signature. Only reflect a promotion when
+          // it can be represented without changing those bindings.
+          if (func->func_type_ == FunctionType::Orchestration && !called.count(func->name_)) {
+            bool seen_write = false;
+            bool seen_out = false;
+            for (size_t i = 0; i < new_dirs.size(); ++i) {
+              if (!AsTensorTypeLike(func->params_[i]->GetType())) continue;
+              if ((seen_write && new_dirs[i] == ParamDirection::In) ||
+                  (seen_out && new_dirs[i] == ParamDirection::InOut) ||
+                  (!func->return_types_.empty() && func->param_directions_[i] == ParamDirection::In &&
+                   new_dirs[i] != ParamDirection::In)) {
+                return;
+              }
+              seen_write |= new_dirs[i] != ParamDirection::In;
+              seen_out |= new_dirs[i] == ParamDirection::Out;
+            }
+          }
           auto updated = MutableCopy(func);
           updated->param_directions_ = std::move(new_dirs);
           func = std::move(updated);
@@ -332,7 +353,8 @@ Pass ConvertTensorToTileOps() {
       func = narrow_loop_carry::NarrowAccCarries(func);
     }
 
-    return std::make_shared<Program>(functions_phase2b, program->name_, program->span_);
+    return RebuildDirectionABI(program,
+                               std::make_shared<Program>(functions_phase2b, program->name_, program->span_));
   };
 
   return CreateProgramPass(pass_func, "ConvertTensorToTileOps", kConvertTensorToTileOpsProperties);

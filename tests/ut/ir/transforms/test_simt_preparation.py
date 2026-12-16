@@ -488,6 +488,11 @@ def test_mixed_kernel_gm_launch_results_resolve_to_cube_parameters(flow, annotat
     dst_type = "pl.Tensor[[16, 16], pl.FP16]" if storage == "direct" else "pl.Tensor[[256], pl.FP16]"
     if annotated:
         dst_type = f"pl.InOut[{dst_type}]"
+    # The explicit InOut case starts in ABI order. The inferred case
+    # exercises moving dst past rhs after the mixed kernel has split.
+    rhs = "rhs: pl.Tensor[[16, 16], pl.FP16]"
+    params = f"{rhs}, dst: {dst_type}" if annotated else f"dst: {dst_type}, {rhs}"
+    dst_index, rhs_index = (2, 1) if annotated else (1, 2)
     initial = (
         "dst" if storage == "direct" else f"pl.tensor.view(dst, [16, 16], layout=pl.TensorLayout.{storage})"
     )
@@ -500,8 +505,8 @@ class Before:
         pl.simt.store(dst, (0, 0), value)
 
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, src: pl.Tensor[[16, 16], pl.FP16], dst: {dst_type},
-               rhs: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    def kernel(self, src: pl.Tensor[[16, 16], pl.FP16], {params},
+               out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                flag: pl.Scalar[pl.INT32]):
         updated = {initial}
 {bodies[flow]}
@@ -545,20 +550,27 @@ class Before:
             aic.span,
             ir.FunctionType.AIC,
         )
-        assert ir.returned_param_indices(probe, after) == [1]
+        assert ir.returned_param_indices(probe, after) == [dst_index]
         assert not views
     else:
         assert len(views) == 1
-        assert views[0].args[0] is aic.params[1]
+        assert views[0].args[0] is aic.params[dst_index]
         ir.assert_structural_equal(views[0].type, borrowed_type)
-    assert loads[1].args[0] is aic.params[2]
+    assert loads[1].args[0] is aic.params[rhs_index]
     assert len(launches(ir.Program([aic], "Cube", aic.span))) == 0
     assert len(launches(ir.Program([aiv], "Vector", aiv.span))) == (2 if flow in ("chain", "if") else 1)
     assert "__FREE_VAR" not in ir.python_print(after)
     ir.verify_structural_bindings(after)
     directed = passes.derive_call_directions()(after)
-    assert function(directed, "kernel_aiv").param_directions[1] == ir.ParamDirection.InOut
-    assert function(directed, "kernel").param_directions[1] == ir.ParamDirection.InOut
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    passes.verify_properties(props, directed, "DeriveCallDirections")
+    # Both halves of a mixed launch consume the same positional payload.
+    for name in ("kernel", "kernel_aic", "kernel_aiv"):
+        member = function(directed, name)
+        assert [p.name_hint.split("__")[0] for p in member.params] == ["src", "rhs", "dst", "out", "flag"]
+        if name != "kernel_aic":
+            assert member.param_directions[2] == ir.ParamDirection.InOut
 
 
 def test_mixed_kernel_preserves_branch_local_gm_views():
