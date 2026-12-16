@@ -619,7 +619,7 @@ chooses saturation. They are not universal flags: only the pairs below accept th
 | UINT32 | INT16 | Must be omitted | Required (True or False) |
 | UINT32 / UINT16 | INT8 | Must be omitted | Required: False |
 
-R rounds to nearest with ties to even; A rounds away from zero; F rounds
+R rounds to nearest with ties to even; A rounds to nearest with ties away from zero; F rounds
 toward negative infinity; C toward positive infinity; Z toward zero and H rounds half up where listed.
 `saturate=True` selects saturation (clamping to the target range);
 `saturate=False` selects non-saturating conversion.
@@ -642,6 +642,65 @@ lanes. Use `interpret_cast(result, dtype=pl.UINT8)` to store the packed bytes.
 
 Raw IR/Builder calls must supply normalized rounding explicitly
 where required; the defaults above are supplied by the DSL wrapper.
+
+## Ascend 950 register boundary cases
+
+These examples apply to active lanes on Ascend 950PR/950DT. Arithmetic examples
+assume INF/NAN mode unless stated otherwise. The `saturate` argument to
+`convert` affects that conversion alone.
+
+### Shifts and integer arithmetic
+
+For `shift_left` and `shift_right`, each lane supplies its own count.
+`shift_lefts` and `shift_rights` take one INT16 count. A negative count reverses
+direction. Right shifts copy the sign bit for signed inputs and insert zeros
+for unsigned inputs. Left shifts insert zeros. When the magnitude exceeds the
+element width, only an effective arithmetic right shift of a negative value
+produces −1. All other results are zero. For INT16, shifting −8 left by −2
+gives −2, left by −17 gives −1 and right by −17 gives 0.
+
+Integer `index_gen` wraps at the dtype boundary. An ascending INT8 sequence
+starting at 126 begins with 126, 127, −128. In non-saturating integer arithmetic,
+`add`, `sub` and `mul` retain the low bits. For example, INT32 MAX + MAX
+gives −2, or MAX with integer saturation enabled. Use `mull` for both halves
+of a 32 × 32 product. For integer `div`, exclude zero divisors and signed
+MIN / −1 from the execution mask if the quotient must be representable.
+
+### Conversion and floating-point results
+
+| Operation | Active lane result |
+| --------- | ------------------ |
+| FP32 to INT32 | For 2.5, `R` gives 2 and `A` gives 3. For −1.7, `Z` gives −1 and `F` gives −2. NaN gives 0 and ±Inf give the corresponding integer limits. |
+| Integer narrowing | Where both modes are supported, saturation clamps and non-saturation keeps the low bits. INT32 32768 to INT16 gives 32767 with saturation and −32768 without it. |
+| FP32 to FP16 with `R` | With saturation, ±Inf become ±65504 and NaN becomes 0. Without saturation, ±Inf and NaN remain special values. Finite-only formats such as FP8E4M3FN cannot encode infinity. |
+| Floating `div` | Nonzero finite values divided by ±0 give signed infinity. Zero divided by zero and infinity divided by infinity give NaN. |
+| `sqrt`, `log`, `exp` | `sqrt(-0)` preserves −0. Negative inputs to `sqrt` or `log` give NaN. `log(±0)` gives −Inf. `exp(-Inf)` gives 0 and `exp(+Inf)` gives +Inf. |
+
+Arithmetic saturation depends on dtype. For example, in saturation mode
+`sqrt(-1)` gives 0 for FP16 and NaN for FP32. See the Ascend C
+[boundary tables](https://gitcode.com/cann/asc-devkit/blob/master/docs/en/api/appendix/reg_vector_compute_interface_boundary_value_summary.md)
+and [conversion modes](https://gitcode.com/cann/asc-devkit/blob/master/docs/en/api/SIMD-API/c_api/reg_compute/reg_convert/rounding_mode.md).
+
+### Paired outputs and indexed UB access
+
+- `mull` clears both halves of an inactive lane. For `intlv` and `dintlv`,
+  mask bit i controls position i in **both outputs** after permutation.
+- `addc`, `addcs`, `subc` and `subcs` return a low 32-bit result and a flag
+  per lane. The execution mask clears inactive results. Use flags only on
+  active lanes. A set flag means carry for addition and no borrow for subtraction.
+  The separate `carry_in` in `addcs` and `subcs` contributes +carry or −(1 − carry).
+- For `gather` and `scatter`, the hardware UB base must be valid and 32-byte
+  aligned even with an empty mask. Account for the Tile view origin and any
+  `base_offset` folded into the pointer. From an aligned FP32 origin, eight
+  elements preserve alignment. Individual indices need only address valid
+  elements. Active addresses must stay within the Tile and usable UB space.
+  The register wraparound rule for `gather_lanes` does not apply.
+- Inactive gathers skip the read and return zero. Inactive scatters skip the
+  write. Duplicate active scatter addresses have an unspecified winner.
+  Order dependent UB accesses with the required memory barrier. For 8-bit
+  data, gather zero-extends to 16 bits (0xff becomes 255). The native 8-bit
+  scatter consumes even physical byte positions. Keep one logical value per
+  index in PyPTO.
 
 ## Extended VMI operations
 

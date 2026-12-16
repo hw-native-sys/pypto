@@ -496,6 +496,13 @@ are distinct from the execution mask. A true subtraction carry indicates no
 borrow. Bind a tuple result before indexing, or unpack it directly. Carry
 individual registers through control-flow joins and loops.
 
+#### Ascend 950 boundary checks
+
+Keep the hardware base of `gather` and `scatter` 32-byte aligned. Mask invalid
+indices at the access itself and keep active scatter indices unique. A negative
+shift count reverses direction. For overflow, special values, conversion and
+paired masks, see [register boundary cases](../../dev/language/06-register-operations.md#ascend-950-register-boundary-cases).
+
 ### 7.4 Conversion, reduction, and rearrangement
 
 #### Numeric conversion
@@ -537,7 +544,7 @@ chooses saturation. They are not universal flags: only the pairs below accept th
 | FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z (DSL default R) | Required (True or False) |
 | FP8E4M3FN / FP8E5M2 | FP16 / BF16 | Must be omitted | Must be omitted |
 
-R rounds to nearest with ties to even; A rounds away from zero; F rounds
+R rounds to nearest with ties to even; A rounds to nearest with ties away from zero; F rounds
 toward negative infinity; C toward positive infinity; Z toward zero and H rounds half up where listed.
 `saturate=True` selects saturation (clamping to the target range);
 `saturate=False` selects non-saturating conversion.

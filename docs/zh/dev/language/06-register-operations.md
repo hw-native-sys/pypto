@@ -419,7 +419,7 @@ with pl.reg_scope():
 | UINT32 | INT16 | 必须省略 | 必需（True 或 False） |
 | UINT32 / UINT16 | INT8 | 必须省略 | 必需：False |
 
-R 为最近偶数舍入；A 为远离零舍入；F 为向负无穷舍入；C 为向正无穷舍入；
+R 为最近偶数舍入；A 为就近舍入，恰好居中时远离零；F 为向负无穷舍入；C 为向正无穷舍入；
 Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围；`saturate=False` 表示非饱和转换。
 所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
@@ -437,6 +437,53 @@ FP8 和 HF8 转换保留逻辑 lane 数并产生紧凑的字节值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
 FP8 和 HF8 算术及直接寄存器存储仍不支持。packed FP4 转换使用原生 VMI `bf16x2`
 表示相邻的两个 BF16 lane。使用 `interpret_cast(result, dtype=pl.UINT8)` 写出 packed FP4 字节。
+
+## Ascend 950 寄存器边界行为
+
+以下示例适用于 Ascend 950PR/950DT 的活跃 lane。除特别说明外，算术示例采用
+INF/NAN 模式。`convert` 的 `saturate` 参数仅作用于本次转换。
+
+### 移位与整数运算
+
+`shift_left` 和 `shift_right` 按 lane 指定移位量，`shift_lefts` 和 `shift_rights`
+共用一个 INT16 移位量。负数表示反向移位。有符号数右移补符号位，无符号数右移和左移均补零。
+当移位量的绝对值超过元素位宽时，只有负数实际执行算术右移才得到 −1，其余情况都得到 0。
+例如，对 INT16 的 −8 左移 −2 位得到 −2，左移 −17 位得到 −1，右移 −17 位得到 0。
+
+整数 `index_gen` 在类型边界回绕。例如 INT8 从 126 递增，前三项为 126、127、−128。
+非饱和整数运算中，`add`、`sub`、`mul` 保留低位。例如 INT32 的 MAX + MAX 得到 −2，
+启用整数饱和时得到 MAX。需要完整的 32 × 32 位乘积时使用 `mull`。
+若要求整数 `div` 的商可表示，应通过执行掩码排除除数为零和有符号 MIN / −1 的情况。
+
+### 转换与浮点结果
+
+| 操作 | 活跃 lane 的结果 |
+| ---- | ---------------- |
+| FP32 转 INT32 | 对 2.5，`R` 得 2，`A` 得 3。对 −1.7，`Z` 得 −1，`F` 得 −2。NaN 得 0，±Inf 分别得到整数上限和下限。 |
+| 整数窄化 | 对支持两种模式的类型对，饱和时截到目标范围，非饱和时保留低位。INT32 的 32768 转 INT16，饱和时得 32767，非饱和时得 −32768。 |
+| FP32 按 `R` 转 FP16 | 饱和时 ±Inf 转为 ±65504，NaN 转为 0。非饱和时保留 ±Inf 和 NaN。FP8E4M3FN 等格式无法表示无穷大。 |
+| 浮点 `div` | 非零有限数除以 ±0 得到带符号的无穷大。零除以零、无穷大除以无穷大均得到 NaN。 |
+| `sqrt`、`log`、`exp` | `sqrt(-0)` 保留 −0。负数的平方根和对数为 NaN。`log(±0)` 为 −Inf。`exp(-Inf)` 为 0，`exp(+Inf)` 为 +Inf。 |
+
+算术饱和结果与类型有关。例如在饱和模式下，`sqrt(-1)` 对 FP16 得到 0，对 FP32 得到 NaN。
+详见 Ascend C [边界值表](https://gitcode.com/cann/asc-devkit/blob/master/docs/zh/api/appendix/reg_vector_compute_interface_boundary_value_summary.md)
+和[转换模式](https://gitcode.com/cann/asc-devkit/blob/master/docs/zh/api/SIMD-API/c_api/reg_compute/reg_convert/rounding_mode.md)。
+
+### 双输出与 UB 索引访存
+
+- `mull` 将非活跃 lane 的高低两半都清零。`intlv` 和 `dintlv` 的第 i 个掩码位
+  同时控制重排后**两个输出**的第 i 个位置。
+- `addc`、`addcs`、`subc`、`subcs` 每个 lane 返回低 32 位和一个标志位。
+  执行掩码将非活跃结果清零。只在活跃 lane 使用标志位。置位对加法表示进位，对减法表示无借位。
+  `addcs` 和 `subcs` 的独立输入 `carry_in` 分别贡献 +carry 和 −(1 − carry)。
+- `gather` 和 `scatter` 的硬件 UB 基址即使在全零掩码下也必须有效且 32 字节对齐。
+  计算基址时要计入 Tile 视图起点及折入指针的 `base_offset`。从对齐的 FP32 起点偏移
+  8 个元素仍对齐。各索引只需指向有效元素。活跃地址必须在 Tile 和实际可用 UB 范围内。
+  `gather_lanes` 的寄存器回绕规则不适用于 UB 访存。
+- 非活跃的 gather 跳过读取并返回零，非活跃的 scatter 跳过写入。多个活跃 scatter
+  写同一地址时，无法确定保留哪个值。存在依赖的 UB 访问需通过相应内存屏障保证顺序。
+  对 8 位数据，gather 零扩展到 16 位（0xff 得到 255）。原生 8 位 scatter
+  使用物理偶数字节位置，PyPTO 仍按每个索引对应一个逻辑值传参。
 
 ## 扩展 VMI 操作
 

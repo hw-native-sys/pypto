@@ -422,6 +422,12 @@ Scalar 参数需要匹配要求的 dtype。`axpy`/`lrelu` 的 Python 标量字�
 
 表中的掩码按输入宽度解释。进借位操作输出的掩码与执行 mask 含义独立，`subc` 的 true 表示无借位。多结果先绑定再投影，或直接拆包。循环携带与控制流合流前需要拆成独立寄存器。
 
+#### Ascend 950 边界检查
+
+`gather` 和 `scatter` 的硬件基址需 32 字节对齐。在访存时用掩码排除无效索引，
+并保证活跃的 scatter 索引互异。负移位量表示反向移位。溢出、特殊值、类型转换与双输出
+掩码详见[寄存器边界行为](../../dev/language/06-register-operations.md#ascend-950-寄存器边界行为)。
+
 ### 7.4 转换、归约与重排
 
 #### 数值转换
@@ -462,7 +468,7 @@ Scalar 参数需要匹配要求的 dtype。`axpy`/`lrelu` 的 Python 标量字�
 | FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
 | FP8E4M3FN / FP8E5M2 | FP16 / BF16 | 必须省略 | 必须省略 |
 
-R 为最近偶数舍入。A 为远离零舍入。F 为向负无穷舍入。C 为向正无穷舍入。
+R 为最近偶数舍入。A 为就近舍入，恰好居中时远离零。F 为向负无穷舍入。C 为向正无穷舍入。
 Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围。`saturate=False` 表示非饱和转换。
 同 dtype 的 DSL 转换在两个可选属性均省略时返回原寄存器。
