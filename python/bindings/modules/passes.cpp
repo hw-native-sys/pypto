@@ -465,7 +465,7 @@ void BindPass(nb::module_& m) {
       .def("get_enable_buffer_ir", &PassContext::GetEnableBufferIR,
            "Whether supported whole kernels use Buffer IR")
       .def("get_enable_fixpipe_store_cast", &PassContext::GetEnableFixpipeStoreCast,
-           "Whether to fold terminal BF16 casts into A5 Acc stores")
+           "Whether to fold terminal BF16 or FP16 casts into A5 Acc stores")
       .def("get_enable_software_pipeline", &PassContext::GetEnableSoftwarePipeline,
            "Get whether eligible pipeline loops use explicit software pipelining")
       .def_static("current_backend", &PassContext::CurrentBackend, nb::rv_policy::reference,
@@ -698,7 +698,7 @@ void BindPass(nb::module_& m) {
              "already-L0-sized and unsupported regimes are left untouched;\n"
              "useful deferred cases emit PerfHint diagnostics.");
   passes.def("fold_fixpipe_store_cast", &pass::FoldFixpipeStoreCast,
-             "Fold terminal BF16 rint casts into compatible Ascend950 Acc stores.");
+             "Fold terminal BF16 or FP16 rint casts into compatible Ascend950 Acc stores.");
   passes.def("canonicalize_tile_slice", &pass::CanonicalizeTileSlice,
              "Create a pass that lowers Mat-resident tile.slice into tile.extract\n\n"
              "A tile.slice whose result tile is Mem.Mat (e.g. a batch-page slice emitted by\n"

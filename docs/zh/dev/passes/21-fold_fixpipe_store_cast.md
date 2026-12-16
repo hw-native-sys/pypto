@@ -1,10 +1,11 @@
 # FoldFixpipeStoreCast Pass
 
-`passes.fold_fixpipe_store_cast()` 将末尾的 FP32 → BF16 `rint` 转换折叠到 Ascend950 无缩放的 Acc → GM 存储中。
+`passes.fold_fixpipe_store_cast()` 将末尾的 FP32 → BF16 或 FP32 → FP16 `rint` 转换
+折叠到 Ascend950 无缩放的 Acc → GM 存储中。
 这是**默认关闭**的实验功能。默认流水线可通过外层 `passes.PassContext` 的
 `enable_fixpipe_store_cast=True` 开启。JIT 缓存会区分该设置。
 
-下文的语料统计和 A5 硬件结果来自以 PyPTO `69912240a` 为基线的 AutoLayout 实验。
+下文的语料统计和 A5 性能结果来自以 PyPTO `69912240a` 为基线的 AutoLayout 实验。
 本次移植和复现命令使用 `main` 的默认流水线。原计时数据仅适用于当时的构建。
 
 该 Ascend 函数级 pass 在切片规范化之后、内存推断插入 Vec 搬运之前运行。
@@ -38,7 +39,7 @@ next_out = tile.store(value, [m0, 0], out)
 ## 适用条件
 
 核心条件是存储能否直接读取**同一份 FP32 Acc 数据**，执行指定的转换，并写入完全相同的 GM 位置。
-从 InCore 函数中的存储开始，沿单次使用的别名和可选的有效行数设置，回溯到显式 BF16 `rint` 转换。
+从 InCore 函数中的存储开始，沿单次使用的别名和可选的有效行数设置，回溯到显式 BF16 或 FP16 `rint` 转换。
 在整个函数内统计使用点，包括循环初始值、循环和分支的产出、返回值和表达式元数据。
 中间允许标量索引运算。遇到其他分块算子、调用、通信或控制流边界就停止回溯。
 跳过显式指定执行位置的作用域。在普通循环和分支内部进行局部分析。
@@ -52,7 +53,7 @@ next_out = tile.store(value, [m0, 0], out)
 - 保持转换几何形状和完整有效列宽。若 `set_validshape` 重复生产者的有效范围，删除该设置。
   缩小完整分块的有效行数之前，先确认整个存储别名链没有其他使用点，再将限制转移到 Acc。
   描述符不变时允许多个读取者。紧凑 Acc 的行数决定块间距，必须保留原始有效行数。
-- 只接受写入稠密 BF16 输出参数的普通无缩放存储。保留两个偏移，包括动态起点。
+- 只接受写入与转换目标类型一致的稠密输出参数的普通无缩放存储。保留两个偏移，包括动态起点。
   目标行步长必须能由 ND 存储接口表示，两个行宽均需为 32 字节的整数倍。动态坐标与原存储一样须在界内。
 - 默认 `round`、显式饱和、分阶段累加、部分有效列、显式缓存策略、ReLU、NZ 和不支持的视图均保留原路径。
   A5 支持本地 BF16 原子加，折叠过程保留原子存储的原路径。A2/A3 不启用转换折叠。
@@ -71,6 +72,12 @@ next_out = tile.store(value, [m0, 0], out)
 同一源码位置在多个入口和特化中只计一次。332 个模型文件中有 436 处显式 BF16 `rint` 调用。
 多数调用的生产者或消费者不匹配。例如 GLM KDA 的 `bf16_matmul` 最后执行 Vector 加法，
 多处索引器的转换结果又被送入另一次类型转换。
+
+在下述 358 个已捕获程序上回放扩展后的 pass，**未发现新增的 FP16 存储折叠机会**。
+70 个 FP32 → FP16 `rint` 实例中，41 个到达存储，涉及 11 处源码位置，均未直接读取累加器。
+Qwen 的 `solve_tril.py` 有 11 处转换用于后续矩阵乘法。默认流水线中的
+`AutoTileMatmulL0` 已将这些转换折叠到 Acc → Mat 搬运中，最终的 FP16 存储也已直接读取 Acc。
+下文的性能数据仅适用于 BF16 输出。
 
 七个模型系列的 440 个入口中有 352 个到达该阶段。清单包含 423 个顶层 JIT 和 host 入口、
 16 个 Qwen 工厂构建和 DeepSeek 视觉工厂。计算覆盖率时，同一入口的不同元数据和
@@ -221,7 +228,11 @@ TaskQueue 任务 `task_20261215_182856_4036624733` 测量**四个投影合计**�
 
 ## 指令约定
 
-`src/backend/ascend/pto_ops_memory.cpp` 的 `CheckAccWriteback` 允许该无缩放类型组合。
+`src/backend/ascend/pto_ops_memory.cpp` 的 `CheckAccWriteback` 与本 pass 共用
+`CubeWritebackSupportsDataType` 判断无缩放类型组合。A5 将 FP32 窄化为 FP16 或 BF16 时，
+分别选择 `F322F16` 或 `F322BF16`。同类型存储无需折叠转换。
+INT32 累加结果的转换以及 FP8 或整数输出需要普通转换未提供的缩放或量化控制。
+
 在 PTO-ISA 版本 `01439aa71c1affc1751d60efa55324978bcfc533` 中，
 A5 `TStore.hpp` 选择 `GetCastPreQuantModeGm<float, bfloat16_t>()`，禁用 ReLU。
 `include/pto/common/arch/register/tstore_common.hpp` 中的 `TStoreAccND` 将
@@ -233,6 +244,8 @@ PyPTO 的转换 API 将非有限数细节交给目标。记录 NaN 位模式并�
 ## 复现数值检查
 
 配置本地构建的扩展、匹配的运行时、固定版本的 PTO-ISA、PTOAS 和 A5 CANN，从仓库根目录分别构建四组。
+以下命令默认生成 BF16。验证 FP16 时请新建目录，每次调用脚本时都加上 `--output-dtype fp16`，
+包括在 TaskQueue 中执行的 `dispatch`。有效行数检查的两个阶段也接受此参数。
 
 ```bash
 source .claude/skills/testing/load-env.sh
@@ -246,8 +259,9 @@ done
 grep -E 'pto\.(tpush_to_aiv|tcvt|tstore)' "$probe_dir"/*/ptoas/windows.pto
 ```
 
-`vector` 应有两次 FP32 推送、两次 RINT/OFF 转换和两次 BF16 Vec 存储。
-其余三组均应无 AIV，直接写出两次 FP32 Acc。目标在 `store` 和 `fold` 中为 BF16，在 `fp32` 中为 FP32。
+`vector` 应有两次 FP32 推送、两次 RINT/OFF 转换和两次 Vec 存储。
+其余三组均应无 AIV，直接写出两次 FP32 Acc。
+`vector`、`store` 和 `fold` 使用所选的输出类型，`fp32` 始终输出 FP32。
 核查生成代码后只通过 TaskQueue 执行，由队列管理设备可见性。
 
 ```bash
@@ -256,7 +270,13 @@ task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
 python "$probe" "$probe_dir" check
 ```
 
-16×64 乘积的 K=16。两个 16×32 窗口的符号不同，每行有标记，两端各有 16 行保护区。
+FP16 检查逐位比较 Vector、直接存储和编译器折叠的 8,192 个字，并用 NumPy 对实测 FP32 乘积舍入。
+NaN 在各路径间逐位比较，另行检查静默位。在使用 PTO-ISA `b226bae3` 的 A5 上，三条路径完全一致。
+1 附近两种奇偶中点、溢出中点 65520 以及 2⁻²⁵、2⁻²⁴ 和 2⁻¹⁴ 边界均保留到转换前。
+实测 FP32 与理想值的 896 处差异来自 NaN 规范化和零和的符号。
+两种输出类型均通过了含保护区的全部 78 项有效行数检查。
+
+对于 BF16，16×64 乘积的 K=16。两个 16×32 窗口的符号不同，每行有标记，两端各有 16 行保护区。
 前六列覆盖 1 + 2⁻⁸ 和 1 + 3 × 2⁻⁸ 两个中点及其前后相邻的 FP32 数。
 中点舍入为 BF16 字 `3f80` 和 `3f82`。有限数溢出边界 `7f7f8000` 舍入为无穷。
 独立整数参考在低半字大于 `8000` 或等于该值且高半字为奇数时向高半字进位。

@@ -1,11 +1,11 @@
 # FoldFixpipeStoreCast Pass
 
-`passes.fold_fixpipe_store_cast()` folds a terminal FP32 → BF16 `rint` cast into
-an unscaled Ascend950 Acc → GM store. It is experimental and **off by default**.
+`passes.fold_fixpipe_store_cast()` folds a terminal FP32 → BF16 or FP32 → FP16
+`rint` cast into an unscaled Ascend950 Acc → GM store. It is experimental and **off by default**.
 Set `enable_fixpipe_store_cast=True` on the enclosing `passes.PassContext` for
 the Default pipeline. The JIT cache distinguishes this setting.
 
-The corpus counts and A5 hardware results below come from the original
+The corpus counts and A5 performance results below come from the original
 AutoLayout experiment on PyPTO base `69912240a`. This port uses the default
 pipeline on `main`. Its reproduction commands use that pipeline, and the
 earlier timings apply only to the original builds.
@@ -47,7 +47,7 @@ next_out = tile.store(value, [m0, 0], out)
 The key question is whether the store can read the **same FP32 Acc value**
 and perform the requested conversion while writing exactly the same GM words.
 Start at the store in an InCore function. Walk backward through single-use
-aliases and an optional row-validity update to an explicit BF16 `rint` cast.
+aliases and an optional row-validity update to an explicit BF16 or FP16 `rint` cast.
 Count uses across the function, including loop initializers, yields, returns
 and expression-valued metadata. Scalar index arithmetic can intervene. Stop
 at another tile operation, a call, communication or a control-flow boundary.
@@ -68,8 +68,8 @@ Skip explicitly placed scopes. Analyze ordinary loop and branch bodies locally.
   exclusive use along the storage alias chain before transferring the row
   limit to Acc. Other readers can share an unchanged descriptor. A compact
   Acc must keep its original valid rows because they determine its pitch.
-- Require a plain unscaled store to a dense BF16 output parameter. Preserve
-  offsets, including dynamic origins. The dense destination stride must fit
+- Require a plain unscaled store to a dense output parameter matching the cast dtype.
+  Preserve offsets, including dynamic origins. The dense destination stride must fit
   the ND store API. Both row widths must span whole 32-byte blocks. Dynamic
   coordinates must be in bounds as for the original store.
 - Keep default `round`, explicit saturation, phased accumulation,
@@ -95,6 +95,14 @@ source locations once across wrappers and specializations. A source scan
 found 436 explicit BF16 `rint` calls in 332 model files. Most have other
 producers or consumers. For example, GLM KDA's `bf16_matmul` finishes with
 a Vector add, and several indexer casts feed another conversion.
+
+Replaying the extended pass on the 358 captured programs below found **no
+additional FP16 store folds**. Of 70 FP32 → FP16 `rint` occurrences, 41 reached
+stores at 11 source locations. None came directly from an accumulator. In
+Qwen's `solve_tril.py`, 11 source casts feed later matrix multiplies. The
+Default pipeline already folds these into Acc → Mat transfers in
+`AutoTileMatmulL0`, and the final FP16 store already reads Acc directly.
+The performance results below cover BF16 outputs only.
 
 Across seven model families, 352 of 440 entry points reached the boundary.
 The inventory includes 423 top-level JIT and host entries, 16 Qwen factory
@@ -281,8 +289,13 @@ End-to-end model latency remains unmeasured.
 
 ## Instruction contract
 
-`CheckAccWriteback` in `src/backend/ascend/pto_ops_memory.cpp` accepts this unscaled type pair.
-At PTO-ISA revision `01439aa71c1affc1751d60efa55324978bcfc533`, the A5
+`CheckAccWriteback` in `src/backend/ascend/pto_ops_memory.cpp` checks the unscaled pair
+with `CubeWritebackSupportsDataType`, the same predicate used by the pass.
+A5 selects `F322F16` or `F322BF16` for FP32 narrowing. A store without a
+conversion needs no cast fold. INT32 conversions and FP8 or integer outputs
+require scale or quantization controls that a plain cast does not supply.
+
+For the BF16 example above, at PTO-ISA revision `01439aa71c1affc1751d60efa55324978bcfc533`, the A5
 `TStore.hpp` overload selects `GetCastPreQuantModeGm<float, bfloat16_t>()` and no ReLU.
 `TStoreAccND` in `include/pto/common/arch/register/tstore_common.hpp` encodes
 `F322BF16` (16 in BiSheng 15.0.5) in Xt bits 29 and 38–34 for `copy_matrix_cc_to_gm`.
@@ -296,6 +309,9 @@ Record NaN words and require bit equality between paths even when payloads are u
 
 Use the locally built extension and matching runtime, pinned PTO-ISA, PTOAS and A5 CANN.
 From the checkout root with those dependencies configured, prepare four separate builds.
+The commands below default to BF16. For FP16 use a fresh directory and append
+`--output-dtype fp16` to each invocation of the probe, including `dispatch`
+inside TaskQueue. The valid-row probe accepts the same option for both stages.
 
 ```bash
 source .claude/skills/testing/load-env.sh
@@ -309,9 +325,10 @@ done
 grep -E 'pto\.(tpush_to_aiv|tcvt|tstore)' "$probe_dir"/*/ptoas/windows.pto
 ```
 
-Check for two FP32 pushes, two RINT/OFF conversions and two BF16 Vec stores in
-`vector`. Expect two direct FP32 Acc stores and no AIV in each other arm,
-with BF16 destinations for `store` and `fold`, FP32 for `fp32`. After inspecting the generated code,
+Check for two FP32 pushes, two RINT/OFF conversions and two Vec stores in
+`vector`. Expect two direct FP32 Acc stores and no AIV in each other arm.
+The `vector`, `store` and `fold` destinations use the selected output dtype.
+The `fp32` destination always uses FP32. After inspecting the generated code,
 run only through TaskQueue, leaving device visibility to the queue.
 
 ```bash
@@ -320,7 +337,16 @@ task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
 python "$probe" "$probe_dir" check
 ```
 
-The 16×64 product uses K=16. Each 16×32 window has a distinct sign, row markers
+For FP16 the probe compares all 8,192 words across Vector, direct store and
+compiler fold against the captured FP32 product rounded with NumPy. It checks
+NaN words across routes and checks the quiet bit separately. The A5 run with
+PTO-ISA `b226bae3` had zero route differences. Both tie parities around 1,
+the overflow midpoint 65520, and the boundaries at 2⁻²⁵, 2⁻²⁴ and 2⁻¹⁴
+survived the producer. The 896 differences from the ideal FP32 sum were
+NaN canonicalization and the sign of a zero sum. All 78 valid-row checks
+passed for each output dtype, including guards.
+
+For BF16, the 16×64 product uses K=16. Each 16×32 window has a distinct sign, row markers
 and 16 guard rows on both ends. The first six columns straddle 1 + 2⁻⁸ and
 1 + 3 × 2⁻⁸ by one FP32 step. The two ties round to BF16 words `3f80` and
 `3f82`. The finite overflow boundary `7f7f8000` rounds to infinity.

@@ -310,7 +310,7 @@ class PassContext {
    * @param enable_software_pipeline Lower eligible pipeline loops to rotating
    *        slots with explicit prefetch (default: false). Requires PyPTO memory
    *        planning and the tile IR pipeline.
-   * @param enable_fixpipe_store_cast Enable experimental A5 BF16 Acc store folding.
+   * @param enable_fixpipe_store_cast Enable experimental A5 BF16 or FP16 Acc store folding.
    */
   explicit PassContext(std::vector<PassInstrumentPtr> instruments,
                        VerificationLevel verification_level = VerificationLevel::Basic,
@@ -400,7 +400,7 @@ class PassContext {
   /** @brief Whether eligible pipeline loops use explicit software pipelining. */
   [[nodiscard]] bool GetEnableSoftwarePipeline() const;
 
-  /// Opt in to the Ascend950 terminal BF16 store fold.
+  /// Opt in to the Ascend950 terminal BF16 or FP16 store fold.
   [[nodiscard]] bool GetEnableFixpipeStoreCast() const { return enable_fixpipe_store_cast_; }
 
   /**

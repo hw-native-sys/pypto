@@ -765,7 +765,7 @@ Pass AutoTileMatmulL0();
  */
 Pass CanonicalizeTileSlice();
 
-/// Fold eligible terminal BF16 cast/store sequences into Ascend950 Acc writeback.
+/// Fold eligible terminal BF16 or FP16 cast/store sequences into Ascend950 Acc writeback.
 Pass FoldFixpipeStoreCast();
 
 /**

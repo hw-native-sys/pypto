@@ -40,6 +40,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto::ir::pass {
 namespace {
@@ -368,13 +369,14 @@ VarPtr AccSource(const VarPtr& source, const StoreFacts& facts) {
   return source;
 }
 
-bool PlainDestination(const CallPtr& store, const TileTypePtr& window, const StoreFacts& facts) {
+bool PlainDestination(const CallPtr& store, const TileTypePtr& window, DataType output_dtype,
+                      const StoreFacts& facts) {
   const auto dst = AsVarLike(store->args_[2]);
   if (!dst || !facts.outputs.count(dst.get())) return false;
   // Exact kind excludes distributed windows, whose storage belongs to another ABI.
   const auto type = As<TensorType>(dst->GetType());
   const auto offsets = As<MakeTuple>(store->args_[1]);
-  if (!type || type->dtype_ != DataType::BF16 || type->memref_ || type->tensor_view_ ||
+  if (!type || type->dtype_ != output_dtype || type->memref_ || type->tensor_view_ ||
       type->shape_.size() != 2 || !offsets || offsets->elements_.size() != 2) {
     return false;
   }
@@ -383,9 +385,9 @@ bool PlainDestination(const CallPtr& store, const TileTypePtr& window, const Sto
   // as the original full store, independent of the launch index expression.
   const auto pitch = Constant(type->shape_[1]);
   // A5 TSTORE requires ND row widths in whole 32-byte blocks.
-  constexpr int64_t kBf16Block = 32 / 2;
-  if (pitch <= 0 || pitch > std::numeric_limits<int32_t>::max() || pitch % kBf16Block != 0 ||
-      Constant(window->shape_[1]) % kBf16Block != 0) {
+  const auto bytes = static_cast<int64_t>(output_dtype.GetByte());
+  if (pitch <= 0 || pitch > std::numeric_limits<int32_t>::max() || (pitch * bytes) % 32 != 0 ||
+      (Constant(window->shape_[1]) * bytes) % 32 != 0) {
     return false;
   }
   for (size_t axis = 0; axis < 2; ++axis) {
@@ -441,7 +443,7 @@ AssignStmtPtr FindCast(const std::vector<StmtPtr>& stmts, size_t index, VarPtr c
       continue;
     }
     if (!IsOp(call, "tile.cast") || call->args_.size() != 1 || call->kwargs_.size() != 2 ||
-        call->GetKwarg<DataType>("target_type") != DataType::BF16 || !IsImplicitSaturationRintCast(call)) {
+        !IsImplicitSaturationRintCast(call)) {
       return nullptr;
     }
     return stmt;
@@ -463,8 +465,11 @@ void PlanStore(const std::vector<StmtPtr>& stmts, size_t index, const StoreFacts
   if (!acc) return;
   const auto tile = As<TileType>(source->GetType());
   const auto converted = As<TileType>(cast->var_->GetType());
-  if (!SameShape(converted, tile) || converted->dtype_ != DataType::BF16 || converted->memref_ ||
-      converted->GetMemorySpace() != MemorySpace::Vec || !PlainDestination(store, tile, facts)) {
+  const auto output_dtype = call->GetKwarg<DataType>("target_type");
+  if (output_dtype == tile->dtype_ || !CubeWritebackSupportsDataType(tile->dtype_, output_dtype) ||
+      !SameShape(converted, tile) || converted->dtype_ != output_dtype || converted->memref_ ||
+      converted->GetMemorySpace() != MemorySpace::Vec ||
+      !PlainDestination(store, tile, output_dtype, facts)) {
     return;
   }
   auto expected = tile_view_semantics::GetEffectiveTileView(*tile);

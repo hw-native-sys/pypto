@@ -25,8 +25,8 @@ def target(request):
     backend.reset_for_testing()
 
 
-def _canonical(arm):
-    return _before_fold(probe.program(arm))
+def _canonical(arm, output_dtype):
+    return _before_fold(probe.program(arm, output_dtype))
 
 
 def _before_fold(program):
@@ -43,9 +43,10 @@ def _statements(program: ir.Program, name: str):
     return func.body.stmts
 
 
-def test_fold_two_windows_and_preserve_properties():
-    before = _canonical("vector")
-    expected = _canonical("store")
+@pytest.mark.parametrize("output_dtype", ["bf16", "fp16"])
+def test_fold_two_windows_and_preserve_properties(output_dtype):
+    before = _canonical("vector", output_dtype)
+    expected = _canonical("store", output_dtype)
     fold = passes.fold_fixpipe_store_cast()
     assert fold.get_required_properties() == passes.canonicalize_tile_slice().get_produced_properties()
     assert fold.get_required_properties() == fold.get_produced_properties()
@@ -79,8 +80,9 @@ def test_scoped_pipeline():
 
 
 @pytest.mark.parametrize("target", [backend.BackendType.Ascend910], indirect=True)
-def test_a2a3_keeps_vector():
-    before = _canonical("vector")
+@pytest.mark.parametrize("output_dtype", ["bf16", "fp16"])
+def test_a2a3_keeps_vector(output_dtype):
+    before = _canonical("vector", output_dtype)
     ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
 
 
@@ -91,19 +93,21 @@ def _epilogue(
     window="",
     col=16,
     extra="",
-    rows=32,
+    row_bounds=(0, 32),
     second="v",
     layout="",
-    row=0,
     destination="y",
+    dtype="BF16",
 ):
+    row, rows = row_bounds
     # Keep the first site fixed while varying a second store in the same block.
     return pl.parse_program(f"""
 @pl.program
 class Program:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
-               x: pl.Out[pl.Tensor[[32, 16], pl.BF16]], y: pl.Out[pl.Tensor[[{rows}, 16], pl.BF16{layout}]]):
+               x: pl.Out[pl.Tensor[[32, 16], pl.BF16]],
+               y: pl.Out[pl.Tensor[[{rows}, 16], pl.{dtype}{layout}]]):
         lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
         rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
         acc = pl.tile.matmul(lhs, rhs)
@@ -111,14 +115,15 @@ class Program:
         u = pl.tile.cast(first, target_type=pl.BF16, mode="rint")
         out1 = pl.tile.store(u, [0, 0], x)
         last = pl.tile.slice(acc, [32, 16], [0, {col}]{window})
-        v = pl.tile.cast(last, target_type=pl.BF16{cast})
+        v = pl.tile.cast(last, target_type=pl.{dtype}{cast})
         {extra}
         out2 = pl.tile.store({second}, [{row}, 0], {destination}{store})
 """)
 
 
-def test_other_geometry():
-    before = _epilogue(store=', attrs={"test": 1}')
+@pytest.mark.parametrize("dtype", ["BF16", "FP16"])
+def test_other_geometry(dtype):
+    before = _epilogue(dtype=dtype, store=', attrs={"test": 1}')
     after = passes.fold_fixpipe_store_cast()(before)
     assert ir.python_print(after).count("tile.cast(") == 0
     assert ir.python_print(after).count("tile.store(") == 2
@@ -128,7 +133,7 @@ def test_other_geometry():
 
 
 def test_store_origin_and_unused_rows_do_not_affect_legality():
-    before = _epilogue(rows=47, row=1)
+    before = _epilogue(row_bounds=(1, 47))
     after = passes.fold_fixpipe_store_cast()(before)
     assert "tile.cast(" not in ir.python_print(after)
     old = _statements(before, "kernel")[-1]
@@ -211,6 +216,10 @@ class Program:
 @pytest.mark.parametrize(
     "kwargs",
     [
+        {"dtype": "FP8E4M3FN"},
+        {"dtype": "INT8"},
+        {"dtype": "FP16", "cast": ', mode="round"'},
+        {"dtype": "FP16", "cast": ', mode="rint", saturation_mode="on"'},
         {"cast": ""},
         {"cast": ', mode="floor"'},
         {"cast": ', mode="rint", saturation_mode="off"'},
@@ -289,8 +298,9 @@ class Program:
 
 
 @pytest.mark.parametrize("case", masked.CASES)
-def test_validity_follows_accumulator_for_all_operand_types(case):
-    before = _before_fold(masked.program(case))
+@pytest.mark.parametrize("output_dtype", ["bf16", "fp16"])
+def test_validity_follows_accumulator_for_all_operand_types(case, output_dtype):
+    before = _before_fold(masked.program(case, output_dtype))
     fold = passes.fold_fixpipe_store_cast()
     after = fold(before)
     assert ir.python_print(before).count("tile.cast(") == 1
@@ -320,19 +330,20 @@ class Program:
     ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
 
 
-def test_dynamic_in_place_reduction():
+@pytest.mark.parametrize("output_dtype", [pl.BF16, pl.FP16])
+def test_dynamic_in_place_reduction(output_dtype):
     @pl.jit
     def reduce_blocks(
         a: pl.Tensor[[32, 64], pl.FP16],
         b: pl.Tensor[[64, 64], pl.FP16],
-        y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+        y: pl.Out[pl.Tensor[[32, 64], output_dtype]],
         steps: pl.Scalar[pl.INDEX],
     ):
         for block in pl.spmd(1, name_hint="dynamic_reduction"):
             acc = pl.create_tensor([32, 64], dtype=pl.FP32)
             for k in pl.range(steps):
                 acc = pl.matmul_acc(acc, a[block : block + 32, :], b[:, :], init_cond=(k == 0))
-            y[:, :] = pl.cast(acc, pl.BF16, mode="rint")
+            y[:, :] = pl.cast(acc, output_dtype, mode="rint")
         return y
 
     before = _before_fold(reduce_blocks.specialize())

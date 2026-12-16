@@ -61,10 +61,11 @@ def compile_native(tmp_path, mlir, *, output_name="writeback.cpp", planner=passe
 
 
 @pytest.mark.parametrize("arm", probe.ARMS)
-def test_two_window_store_cast_routes(tmp_path, arm):
+@pytest.mark.parametrize("output_dtype", ["bf16", "fp16"])
+def test_two_window_store_cast_routes(tmp_path, arm, output_dtype):
     with passes.PassContext([], enable_fixpipe_store_cast=arm == "fold"):
         ir.compile(
-            probe.program(arm),
+            probe.program(arm, output_dtype),
             output_dir=str(tmp_path),
             backend_type=backend.BackendType.Ascend950,
             skip_ptoas=True,
@@ -74,10 +75,10 @@ def test_two_window_store_cast_routes(tmp_path, arm):
     text = pto.read_text()
     stores = [line for line in text.splitlines() if "pto.tstore " in line]
     assert len(stores) == 2
-    destination = "f32" if arm == "fp32" else "bf16"
+    destination = "f32" if arm == "fp32" else {"fp16": "f16", "bf16": "bf16"}[output_dtype]
     for store in stores:
         source, output = store.split("outs(")
-        assert ("loc=vec, dtype=bf16" if arm == "vector" else "loc=acc, dtype=f32") in source
+        assert (f"loc=vec, dtype={destination}" if arm == "vector" else "loc=acc, dtype=f32") in source
         assert f"16x32x{destination}" in output
     count = 2 if arm == "vector" else 0
     assert text.count("pto.tpush_to_aiv(") == text.count("pto.tcvt ") == count
@@ -86,10 +87,11 @@ def test_two_window_store_cast_routes(tmp_path, arm):
 
 @pytest.mark.parametrize("case", masked.CASES)
 @pytest.mark.parametrize("arm", masked.ARMS)
-def test_valid_rows_apply_to_stored_tile(tmp_path, case, arm):
+@pytest.mark.parametrize("output_dtype", ["bf16", "fp16"])
+def test_valid_rows_apply_to_stored_tile(tmp_path, case, arm, output_dtype):
     with passes.PassContext([], enable_fixpipe_store_cast=arm == "fold"):
         ir.compile(
-            masked.program(case),
+            masked.program(case, output_dtype),
             output_dir=str(tmp_path),
             backend_type=backend.BackendType.Ascend950,
             skip_ptoas=True,
@@ -97,7 +99,7 @@ def test_valid_rows_apply_to_stored_tile(tmp_path, case, arm):
         )
     (pto,) = (tmp_path / "kernels").rglob("valid_rows.pto")
     text = pto.read_text()
-    masked.check_writeback(text, arm)
+    masked.check_writeback(text, arm, output_dtype)
     for space in ("left", "acc"):
         (alloc,) = (
             line for line in text.splitlines() if "pto.alloc_tile " in line and f"loc={space}," in line
@@ -186,20 +188,41 @@ class Program:
     assert "pto.tcvt " in pto.read_text()
 
 
-def test_store_cast_reference_and_negative_controls(tmp_path):
-    probe.freeze(tmp_path)
+@pytest.mark.parametrize("output_dtype", ["bf16", "fp16"])
+def test_store_cast_reference_and_negative_controls(tmp_path, output_dtype):
+    probe.freeze(tmp_path, output_dtype)
     with np.load(tmp_path / "fixture.npz") as data:
         ideal, expected = data["ideal"], data["expected"]
-    assert ideal[0, :6].tolist() == [0x3F807FFF, 0x3F808000, 0x3F808001, 0x3F817FFF, 0x3F818000, 0x3F818001]
-    assert expected[0, :6].tolist() == [0x3F80, 0x3F80, 0x3F81, 0x3F81, 0x3F82, 0x3F82]
-    assert expected[0, 7:11].tolist() == [0x7F7F, 0x7F80, 0x7F80, 0x7F80]
-    assert expected[0, 11:16].tolist() == [0, 0, 0, 1, 0x80]
+    if output_dtype == "fp16":
+        assert ideal[0, :6].tolist() == [
+            0x3F800FFF,
+            0x3F801000,
+            0x3F801001,
+            0x3F802FFF,
+            0x3F803000,
+            0x3F803001,
+        ]
+        assert expected[0, :6].tolist() == [0x3C00, 0x3C00, 0x3C01, 0x3C01, 0x3C02, 0x3C02]
+        assert expected[0, 6:11].tolist() == [0x7BFF, 0x7BFF, 0x7C00, 0x7C00, 0x7C00]
+        assert expected[0, 11:18].tolist() == [0, 0, 0, 1, 1, 0x03FF, 0x0400]
+    else:
+        assert ideal[0, :6].tolist() == [
+            0x3F807FFF,
+            0x3F808000,
+            0x3F808001,
+            0x3F817FFF,
+            0x3F818000,
+            0x3F818001,
+        ]
+        assert expected[0, :6].tolist() == [0x3F80, 0x3F80, 0x3F81, 0x3F81, 0x3F82, 0x3F82]
+        assert expected[0, 7:11].tolist() == [0x7F7F, 0x7F80, 0x7F80, 0x7F80]
+        assert expected[0, 11:16].tolist() == [0, 0, 0, 1, 0x80]
     assert expected[0, 32:51].tolist() == (expected[0, :19] | 0x8000).tolist()
     for arm in probe.ARMS:
         outputs = probe.initial(arm)
         outputs[:, probe.GUARD : -probe.GUARD] = np.split(ideal if arm == "fp32" else expected, 2, axis=1)
         np.save(tmp_path / f"{arm}.npy", outputs)
-    probe.check(tmp_path)
+    probe.check(tmp_path, output_dtype)
 
     # Keep the guards in place to prove that payload comparison catches a window swap.
     path = tmp_path / "store.npy"
@@ -214,7 +237,7 @@ def test_store_cast_reference_and_negative_controls(tmp_path):
             corrupt[0, -probe.GUARD - 1, 0] ^= 1
         np.save(path, corrupt)
         with pytest.raises(AssertionError):
-            probe.check(tmp_path)
+            probe.check(tmp_path, output_dtype)
 
     # A shared error can satisfy route equality and the captured FP32 oracle.
     np.save(path, original)
@@ -224,7 +247,7 @@ def test_store_cast_reference_and_negative_controls(tmp_path):
         corrupt[0, probe.GUARD, 11] = 0x3F800000 if arm == "fp32" else 0x3F80
         np.save(path, corrupt)
     with pytest.raises(AssertionError):
-        probe.check(tmp_path)
+        probe.check(tmp_path, output_dtype)
 
 
 def test_direct_pv_writeback(tmp_path):
