@@ -26,8 +26,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 
@@ -113,38 +112,31 @@ def _build_barrier_peer_swap_program(n_ranks: int):
     return BarrierPeerSwapNRank
 
 
-class TestL3TensorBarrierIntrinsic:
-    """L3 distributed runtime: N-rank peer swap via ``pld.tensor.barrier``.
-
-    Validates that the lowered composite produces an on-board result
-    bit-identical to the hand-written ``test_l3_barrier.py`` reference.
-    """
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_barrier_intrinsic(self, test_config, device_ids, n_ranks):
-        """Compile and run peer swap for P=2 or P=4; skip when devices are scarce."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"barrier P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_barrier_peer_swap_program(n_ranks)
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks: _build_barrier_peer_swap_program(r),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _make_rank_inputs(r),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+                },
+                name=f"l3_tensor_barrier_intrinsic_p{n_ranks}",
+                golden=lambda t: _expected_peer_swap(t["inputs"]),
+                atol=1e-8,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_peer_swap(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"barrier intrinsic P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_barrier_intrinsic(case_run):
+    """L3 distributed runtime: N-rank peer swap via ``pld.tensor.barrier``."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

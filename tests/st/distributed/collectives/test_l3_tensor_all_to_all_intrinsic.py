@@ -28,8 +28,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 STAGE_CHUNK = 4096
 
@@ -103,57 +102,38 @@ def _build_all_to_all_program(n_ranks: int, size: int):
     return host_orch
 
 
-class TestL3TensorAllToAllIntrinsic:
-    """L3 distributed runtime: N-rank all-to-all via ``pld.tensor.all_to_all``.
-
-    Validates the push-based composite intrinsic produces a bit-identical
-    rank-ordered personalized exchange.
-    """
-
-    @pytest.mark.parametrize("size", [17, 4097, 65537])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_all_to_all_intrinsic(self, test_config, device_ids, n_ranks, size):
-        """Compile and run mesh all-to-all for P=2 or P=4; skip when devices are scarce.
-
-        SIZE values cover the InCore staging-tile-cap fix: 17 (unaligned,
-        exercises the floor-to-32-byte-aligned-width path — round DOWN, not
-        up, since the stage tile can never exceed the transfer it slides
-        through) and 4097 (one element past the 4096-element/16 KiB
-        chunk-budget boundary for FP32). SIZE=1 is not covered here: below one
-        32-byte alignment unit (8 FP32 elements) there is no stage width that
-        both satisfies pto.alloc_tile's alignment rule and still fits within
-        the transfer, a pre-existing gap this fix does not close. 65537 (the
-        original bug repro size — a [1, 65537] FP32 stage would reserve 256
-        KiB and overflow UB before this fix) requires running WITHOUT
-        --forked: with --forked, this case hangs (blocked in
-        futex_wait_queue, not an error) — this is a pre-existing `--forked`
-        + sim fork()-thread-lock deadlock, unrelated to this fix. Without
-        --forked, all three sizes pass cleanly for every composite in this
-        file.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"all-to-all P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_all_to_all_program(n_ranks, size)
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, n_ranks, size), dtype=torch.float32)
-        compiled = program.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_all_to_all_program(n_ranks, size),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, n_ranks, size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s),
+                    ),
+                    "outputs": st.zeros((n_ranks, n_ranks, size), pl.FP32),
+                },
+                name=f"l3_tensor_all_to_all_intrinsic_p{n_ranks}_n{size}",
+                golden=lambda t, s=size: _expected_all_to_all(t["inputs"], s),
+                atol=1e-8,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
+        for size in (17, 4097, 65537)
+        for n_ranks in (2, 4)
+    ]
+)
+def test_all_to_all_intrinsic(case_run):
+    """Compile and run mesh all-to-all via ``pld.tensor.all_to_all`` for P=2 or P=4.
 
-        expected = _expected_all_to_all(inputs, size)
-        assert torch.allclose(outputs, expected), (
-            f"all-to-all intrinsic P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+    SIZE values cover the InCore staging-tile-cap fix: 17 (unaligned,
+    exercises the floor-to-32-byte-aligned-width path), 4097 (one element
+    past the 4096-element/16 KiB chunk-budget boundary for FP32), and
+    65537 (larger than UB).
+    """
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

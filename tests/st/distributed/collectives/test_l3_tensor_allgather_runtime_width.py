@@ -36,8 +36,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 D = 5120  # token width; 10 KiB per BF16 row
 W_MAX = 5  # capacity, in rows per rank
@@ -130,48 +129,41 @@ def _build_runtime_width_program(n_ranks: int):
     return host_orch
 
 
-class TestL3TensorAllGatherRuntimeWidth:
-    """Runtime-extent composite allgather.
+_RUNTIME_WIDTH_PROGRAMS = {nr: _build_runtime_width_program(nr) for nr in (2, 4)}
+_CASE_RANKS = {f"l3_tensor_allgather_rt_width_p{nr}": nr for nr in (2, 4)}
 
-    One compiled artifact is exercised at three different extents. That is the
-    whole assertion: the program is compiled with no tensors at all -- the shape
-    contract comes from the signature and a dynamic dim needs no value, so the
-    artifact is extent-independent by construction -- and then run at each
-    extent. If ``W`` were baked to a constant at compile time, the second and
-    third runs would fail.
-    """
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_allgather_runtime_width(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_runtime_width_program(n_ranks)
-        compiled = program.compile(
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+@pytest.mark.stages("compile")
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _RUNTIME_WIDTH_PROGRAMS[n_ranks],
+                name=f"l3_tensor_allgather_rt_width_p{n_ranks}",
             ),
+            marks=pytest.mark.multi_card(n_ranks),
+            id=f"p{n_ranks}",
         )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_allgather_runtime_width(case_run, test_config):
+    """Runtime-extent composite allgather reusing one compiled artifact across w in (1, 2, 5)."""
+    case_run.assert_passed()
+    if test_config.codegen_only:
+        return
 
-        # w=1 is under one 16 KiB stage; w=2 is 20 KiB and w=5 is 50 KiB, so
-        # both cross the staging-tile cap and must be chunked at run time.
-        for w in (1, 2, 5):
-            inputs = _make_rank_inputs(n_ranks, w).bfloat16()
-            outputs = torch.zeros((n_ranks, n_ranks, w * D), dtype=torch.bfloat16)
-
-            compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-            expected = _expected_allgather(inputs)
-            # Pure data movement, so the result must be bit-exact: a tolerance
-            # here would hide a partially-written or mis-slid chunk.
-            assert torch.equal(outputs, expected), (
-                f"runtime-width allgather P={n_ranks} w={w}: max diff = "
-                f"{(outputs.float() - expected.float()).abs().max().item()}"
-            )
+    n_ranks = _CASE_RANKS[case_run.case.name]
+    compiled = case_run.compiled
+    for w in (1, 2, 5):
+        inputs = _make_rank_inputs(n_ranks, w).bfloat16()
+        outputs = torch.zeros((n_ranks, n_ranks, w * D), dtype=torch.bfloat16)
+        compiled(inputs, outputs, config=test_config)
+        expected = _expected_allgather(inputs)
+        assert torch.equal(outputs, expected), (
+            f"runtime-width allgather P={n_ranks} w={w}: max diff = "
+            f"{(outputs.float() - expected.float()).abs().max().item()}"
+        )
 
 
 if __name__ == "__main__":
