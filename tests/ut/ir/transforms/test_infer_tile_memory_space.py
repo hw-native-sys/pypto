@@ -3296,14 +3296,9 @@ class MarkerOnlyScalarCall:
         assert rhs_load > loop
         assert "__compiler_tensor_to_tile_mat_bridge" not in printed
 
-    def test_tensor_matmul_k_tiled_lhs_panel_loads_once(self):
-        """A stationary GM->Mat panel survives AutoTile's K-pipeline fanout.
-
-        AutoTileMatmulL0 emits a K-dependent Left extract feeding the single
-        predicated ``matmul_acc`` of the K-loop body. Only the whole-panel
-        GM->Mat load is invariant; the L0 staging remains in the inner
-        pipeline.
-        """
+    @pytest.mark.parametrize("k,split_k", [(256, False), (384, True)], ids=["full-k", "split-k"])
+    def test_tensor_matmul_lhs_panel_loads_once(self, k, split_k):
+        """Hoist the whole GM->Mat panel while staging Left inside either AutoTile pipeline."""
         backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
@@ -3311,12 +3306,12 @@ class MarkerOnlyScalarCall:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                lhs: pl.Tensor[[256, 256], pl.BF16],
-                rhs: pl.Tensor[[256, 256], pl.BF16],
+                lhs: pl.Tensor[[256, k], pl.BF16],
+                rhs: pl.Tensor[[k, 256], pl.BF16],
                 out: pl.Out[pl.Tensor[[256, 256], pl.FP32]],
             ) -> pl.Tensor[[256, 256], pl.FP32]:
                 for n, (acc,) in pl.range(0, 256, 128, init_values=(out,)):
-                    rhs_n = pl.slice(rhs, [256, 128], [0, n])
+                    rhs_n = pl.slice(rhs, [k, 128], [0, n])
                     c_n = pl.matmul(lhs, rhs_n, out_dtype=pl.FP32)
                     acc_next = pl.assemble(acc, c_n, [0, n])
                     result = pl.yield_(acc_next)
@@ -3325,26 +3320,30 @@ class MarkerOnlyScalarCall:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                rhs: pl.Tensor[[256, 256], pl.BF16],
+                rhs: pl.Tensor[[k, 256], pl.BF16],
                 out: pl.Out[pl.Tensor[[256, 256], pl.FP32]],
             ) -> pl.Tensor[[256, 256], pl.FP32]:
-                fresh_lhs = pl.create_tensor([256, 256], dtype=pl.BF16)
+                fresh_lhs = pl.create_tensor([256, k], dtype=pl.BF16)
                 result = self.kernel(fresh_lhs, rhs, out)
                 return result
 
         printed = ir.python_print(self._run_tensor_infer(Before))
         loop = self._line_index(printed, "for n")
         lhs_loads = self._line_indices(printed, "lhs__ssa_v0_mat", "tile.load")
-        lhs_extracts = self._line_indices(printed, "c_n__tile_l0_a", "tile.extract")
+        lhs_extracts = self._line_indices(printed, "pl.Mem.Left", "tile.extract")
         rhs_load = self._line_index(printed, "rhs_n__tile", "tile.load")
+        pipeline = self._line_index(printed, "pl.pipeline(")
         assert len(lhs_loads) == 1
-        assert len(lhs_extracts) == 1, "fixture must exercise K-dependent L0 staging"
-        # The K-loop body is one predicated accumulate; no peeled tile.matmul.
-        assert len(self._line_indices(printed, "tile.matmul(")) == 0
-        assert len(self._line_indices(printed, "tile.matmul_acc(")) == 1
-        assert lhs_loads[0] < loop
-        assert all(index > loop for index in lhs_extracts)
-        assert rhs_load > loop
+        assert len(lhs_extracts) == 1
+        assert lhs_loads[0] < loop < rhs_load < pipeline < lhs_extracts[0]
+        if split_k:
+            # The K-loop body is one predicated accumulate with no peeled tile.matmul.
+            assert "tile.matmul(" not in printed
+            assert len(self._line_indices(printed, "tile.matmul_acc(")) == 1
+        else:
+            assert '"pipeline_double_buffer_c": True' in printed
+            assert len(self._line_indices(printed, "tile.matmul(")) == 1
+            assert "tile.matmul_acc(" not in printed
         assert "__compiler_tensor_to_tile_mat_bridge" not in printed
 
     def test_direct_incore_entry_declines_residency(self):

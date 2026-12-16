@@ -162,8 +162,8 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         enable_pypto_l0c_double_buffer: Stored legacy flag resolved from the
             active ``PassContext``. Its existing key representation is retained
             for compatibility: included for ``PYPTO``, canonicalized to false
-            for ``DSA_RP`` and ``PTOAS``. Automatic dbC is disabled for PYPTO
-            and DSA_RP; PTOAS retains it independently of this value.
+            for ``DSA_RP`` and ``PTOAS``. Automatic L0C selection is independent
+            of this value.
         sync_strategy: Effective PTOAS synchronization policy. Included for both
             in-memory and persistent cache identity; EVENT is the default.
         runtime: Effective Simpler runtime ABI resolved from the active
