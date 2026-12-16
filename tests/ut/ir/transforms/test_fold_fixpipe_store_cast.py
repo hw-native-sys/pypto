@@ -322,6 +322,140 @@ class Program:
     ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
 
 
+@pytest.mark.parametrize("dtype", [pl.BF16, pl.FP16])
+def test_private_workspace_preserves_vector_stores(tmp_path, dtype):
+    @pl.jit(auto_scope=False)
+    def product(
+        a: pl.Tensor[[64, 64], dtype],
+        b: pl.Tensor[[64, 64], dtype],
+        y: pl.Out[pl.Tensor[[64, 64], dtype]],
+    ):
+        workspace = pl.create_tensor([64, 64], dtype=dtype)
+        for worker in pl.spmd(2, name_hint="product_block"):
+            row = worker * 32
+            workspace[row : row + 32, :] = pl.add(a[row : row + 32, :], a[row : row + 32, :])
+            lhs = workspace[row : row + 32, :]
+            product_tile = pl.matmul(lhs, b, out_dtype=pl.FP32)
+            y[row : row + 32, :] = pl.cast(product_tile, dtype, mode="rint")
+        return y
+
+    program = product.specialize()
+    _compile_folded_loop(program, tmp_path, "product_block")
+    (pto,) = tmp_path.rglob("product_block.pto")
+    stores = [line for line in pto.read_text().splitlines() if "pto.tstore " in line]
+    assert len(stores) == 2
+    assert any("loc=vec" in line for line in stores)
+
+
+def _workspace_program(dispatch):
+    # Same dtype and geometry for both writes. Only caller allocation
+    # provenance distinguishes a private workspace from overlapping outputs.
+    body = dispatch.replace("\n", "\n        ")
+    return pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def compute(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+                x: pl.InOut[pl.Tensor[[32, 64], pl.BF16]], y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        scratch = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        written_x = pl.tile.store(scratch, [0, 0], x)
+        reloaded = pl.tile.load(written_x, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+        updated_x = pl.tile.store(reloaded, [0, 0], written_x)
+        product = pl.tile.matmul(lhs, rhs)
+        converted = pl.tile.cast(product, target_type=pl.BF16, mode="rint")
+        written_y = pl.tile.store(converted, [0, 0], y)
+
+    @pl.function(type=pl.FunctionType.Spmd)
+    def launch(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               x: pl.InOut[pl.Tensor[[32, 64], pl.BF16]], y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]):
+        self.compute(a, b, x, y)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+             y: pl.Out[pl.Tensor[[32, 64], pl.BF16]], other: pl.Out[pl.Tensor[[32, 64], pl.BF16]]):
+        scratch = pl.create_tensor([32, 64], dtype=pl.BF16)
+        {body}
+""")
+
+
+@pytest.mark.parametrize(
+    "dispatch,folded",
+    [
+        ("self.launch(a, b, scratch, y)", True),
+        ("self.launch(a, b, y, scratch)", True),
+        (
+            "second = pl.create_tensor([32, 64], dtype=pl.BF16)\n"
+            "self.launch(a, b, scratch, y)\nself.launch(a, b, second, other)",
+            True,
+        ),
+        ("self.launch(a, b, y, other)", False),
+        ("self.launch(a, b, scratch, scratch)", False),
+        ("alias = scratch\nself.launch(a, b, scratch, alias)", False),
+        ("view = pl.slice(scratch, [32, 64], [0, 0])\nself.launch(a, b, scratch, view)", False),
+        (
+            "source = scratch\ntarget = y\nself.launch(a, b, scratch, y)\n"
+            "merged = pl.assemble(target, source, [0, 0])",
+            False,
+        ),
+        ("self.launch(a, b, scratch, y)\nself.launch(a, b, other, other)", False),
+        ("with pl.manual_scope():\n    (), tid = pl.submit(self.launch, a, b, scratch, y)", True),
+        (
+            "self.launch(a, b, scratch, y)\nwith pl.manual_scope():\n"
+            "    (), tid = pl.submit(self.launch, a, b, other, other)",
+            False,
+        ),
+    ],
+)
+def test_independence_requires_every_dispatch(dispatch, folded):
+    before = _workspace_program(dispatch)
+    fold = passes.fold_fixpipe_store_cast()
+    after = fold(before)
+    ir.verify_structural_bindings(after)
+    ir.assert_structural_equal(fold(after), after)
+    if not folded:
+        ir.assert_structural_equal(after, before)
+        return
+    compute = after.get_function("compute")
+    assert compute is not None
+    text = ir.python_print(compute)
+    assert "tile.cast(" not in text
+    assert "pl.tile.store(product," in text
+    assert text.count("pl.tile.store(") == 3
+
+
+def test_user_function_named_like_a_view_cannot_prove_independence():
+    # A GlobalVar can have a dotted name in public IR. Unlike the builtin
+    # reshape, this helper returns its second argument, aliasing the output.
+    program = _workspace_program("self.launch(a, b, scratch, y)")
+    main = program.get_function("main")
+    assert main is not None and isinstance(main.body, ir.SeqStmts)
+    create, launch = main.body.stmts
+    assert isinstance(create, ir.AssignStmt)
+    span = main.span
+    y = main.params[2]
+    fresh = ir.Var("fresh", y.type, span)
+    x = ir.Var("x", y.type, span)
+    out = ir.Var("out", y.type, span)
+    name = "tensor.reshape"
+    helper = ir.Function(
+        name, [x, out], [y.type], ir.ReturnStmt([out], span), span, type=ir.FunctionType.InCore
+    )
+    alias = ir.Call(ir.GlobalVar(name), [fresh, y], y.type, span)
+    body = ir.SeqStmts(
+        [ir.AssignStmt(fresh, create.value, span), ir.AssignStmt(create.var, alias, span), launch], span
+    )
+    params = list(zip(main.params, main.param_directions, strict=True))
+    caller = ir.Function("main", params, [], body, span, type=main.func_type)
+    others = [f for f in program.functions.values() if f.name != "main"]
+    before = ir.Program([helper, *others, caller], "Program", span)
+    ir.verify_structural_bindings(before)
+    # Python cannot round-trip a dotted function definition. Keep IR property verification.
+    with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
+        ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
 @pytest.mark.parametrize("operand", ["y", "written"])
 def test_simt_output_access_keeps_store_on_vector(operand):
     before = pl.parse_program(f"""

@@ -10,7 +10,7 @@ AutoLayout experiment on PyPTO base `69912240a`. This port uses the default
 pipeline on `main`. Its reproduction commands use that pipeline, and the
 earlier timings apply only to the original builds.
 
-The Ascend function pass runs after slice canonicalization and before memory
+The Ascend program pass runs after slice canonicalization and before memory
 inference can introduce a Vec move. It preserves SSAForm, SplitIncoreOrch,
 IncoreTileOps, TileOps2D and NormalizedStmtStructure. The [L0 pass](20-auto_tile_matmul_l0.md)
 shares the rounding and saturation check for Acc → Mat `tinsert`. GM stores need
@@ -77,11 +77,23 @@ Skip explicitly placed scopes. Analyze ordinary loop and branch bodies locally.
   on their existing paths. A5 supports local BF16 atomic adds, but the fold
   leaves atomic stores unchanged. The cast fold is disabled on A2/A3.
 
-Different output parameters can share one GM allocation. Move stores to Cube
-together only when all potentially overlapping writes qualify. A reload of
-the stored value or a SIMT launch accessing the output can observe the order
-of those writes. Keep the original stores in either case. A pinned
-`set_validshape` binding stays intact for `InitMemRef` to validate.
+Different output parameters can share a GM allocation. Keep potentially
+overlapping writes in one group and move them to Cube in source order only
+if all qualify. A reload of a stored value keeps its group on the original
+core. A SIMT tensor access or an unknown write destination blocks the fold
+for the function. A pinned `set_validshape` binding stays intact for
+`InitMemRef` to validate.
+
+The pass checks every `Call` and `Submit` before rewriting any kernel.
+A parameter can form its own group when each caller supplies storage
+independent of every other tensor argument. Track unpinned `tensor.create`
+allocations and propagate proven independence through wrapper parameters.
+Count repeated roots even when they appear through aliases. A slice can
+share storage, and later assembly fusion can replace an allocation with
+a slice. Neither establishes independence. Missing callers, ambiguous
+bindings and cycles leave the affected parameters in the shared group.
+Only `Out` stores are candidates. An independent `InOut` workspace can
+retain its Vector reads and writes while the output moves to Cube.
 
 Store offsets, valid rows and control conditions must be available on Cube.
 A tile read can execute on Vector even when its input starts in Acc. Track
@@ -126,12 +138,15 @@ are a lower bound. The six isolated sites have no confirmed full entry here.
 | Isolated | MX | DeepSeek V4.1 `decode_indexer.py` 1191, 1200 | 2 |
 
 Replaying the pass on 353 entry builds and five helper builds folded
-**6 of 7** entry sites (15 of 16 occurrences) and **6 of 6** isolated sites.
-That covers 12 of 13 locations and 21 of 22 occurrences. The earlier replay
-also folded `vision.py:285`. That kernel writes both the output and an
-`InOut` scratch parameter. The function pass cannot prove that their buffers
-are disjoint, so it now keeps those writes on their original cores.
+**7 of 7** entry sites (16 of 16 occurrences) and **6 of 6** isolated sites.
+That covers all 13 locations and 22 occurrences in the captured IR.
 Each changed program passed structural binding, property and idempotence checks.
+
+At `vision.py:285`, the caller allocates scratch independently of the output.
+After lowering the isolated attention stage, the two FP32 scratch stores
+remain on Vector and the BF16 output comes directly from Acc. On A5,
+both paths produced byte-identical outputs at 20 and 128 rows for seeds
+4889 and 12347. The check covers the attention stage only.
 
 PTO and object disassembly of representative builds showed a direct GM
 writeback and one fewer Vector conversion and push per fold. The AIV kernel
