@@ -143,6 +143,11 @@ def invoke(artifact: Any, frame: Any, config: Any) -> Any:
                 )
                 ticket.capture.retain()
             arguments.validate_storage(frame)
+            if not capturing and session.defer_observation:
+                # Simpler must own deferred observation before native_handle escapes.
+                ticket.framework_owned = session.claim_observation(
+                    ticket.submission, frame.stream, caller_stream
+                )
             native.enqueue(
                 tensors,
                 frame.stream.stream_id,

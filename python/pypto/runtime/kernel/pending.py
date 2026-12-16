@@ -37,6 +37,7 @@ class PendingTicket:
         self.registration = registration
         self.submission: Any = None
         self.capture: CaptureResources | None = None
+        self.framework_owned = False
         self._enqueue_error: BaseException | None = None
         self._enqueue: Callable[[PendingTicket], None] | None = enqueue
         self._synchronize: Callable[[], None] | None = synchronize
@@ -90,13 +91,19 @@ class PendingTicket:
         self.submission = None
         self.retired = True
 
-    def _retire(self, timeout: float | None = None) -> None:
+    def _retire(self, timeout: float | None = None, *, poll: bool = False) -> None:
         with self._retire_lock:
             if self.retired:
                 return
             try:
                 if self.submission is not None:
-                    self.submission.wait(timeout=timeout)
+                    if poll:
+                        # Transfer only this execution, never synchronize a later launch.
+                        self.submission._retire_framework()
+                    elif self.framework_owned:
+                        self.submission._wait_framework(timeout=timeout)
+                    else:
+                        self.submission.wait(timeout=timeout)
             except BaseException as error:
                 try:
                     self._release_if_safe()
@@ -112,7 +119,11 @@ class PendingTicket:
         capture preparation. Its full wait/finalize can synchronize streams,
         so retain the Python ticket and defer that observation until later.
         """
-        return self.retired or self.submission is None or self.submission.done
+        if self.retired or self.submission is None:
+            return True
+        if self.framework_owned:
+            return self.submission._retire_framework()
+        return self.submission.done
 
     def done(self) -> bool:
         if self.retired:
@@ -124,6 +135,9 @@ class PendingTicket:
             # is enqueued. Reclaim prior graph work without waiting for this call.
             self.wait()
             return self.retired
+        if self.framework_owned:
+            self._retire(poll=True)
+            return self.retired
         if self.submission is None or not self.submission.done:
             return False
         try:
@@ -134,6 +148,20 @@ class PendingTicket:
                 raise
             return False
         return self.retired
+
+    def _poll_before_wait(self) -> bool:
+        # Surface a published callback failure before Torch reports a generic
+        # queue error. A failed query alone is not a cleanup proof.
+        try:
+            return self.done()
+        except BaseException as error:
+            if not self.retired:
+                try:
+                    self._retire()
+                except BaseException as cleanup_error:
+                    if cleanup_error is not error:
+                        raise error from cleanup_error
+            raise
 
     def wait(self) -> None:
         if self.retired:
@@ -152,7 +180,9 @@ class PendingTicket:
             if not self.retired:
                 raise RuntimeError("Kernel capture cleanup is incomplete; owners retained")
             return
-        if self.submission is not None and not self.submission.done:
+        if self.framework_owned and self._poll_before_wait():
+            return
+        if self.submission is not None and (self.framework_owned or not self.submission.done):
             assert self._synchronize is not None
             try:
                 self._synchronize()
