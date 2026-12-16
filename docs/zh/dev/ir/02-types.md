@@ -125,7 +125,8 @@ Buffer 类型 dump 使用原生 `pypto.ir.BufferType(...)` 构造表达式，
 算子注册默认为 `OpIRStage::Functional`。内部 buffer 算子显式选择
 `OpIRStage::Buffer` 并调用 `set_internal_only()`。结果数量必须声明：
 零结果要求 `VoidType`，单结果使用原生类型，多结果使用数量匹配的
-`TupleType`。Functional 注册仍按现有契约要求至少一个结果。
+`TupleType`。Functional 注册通常要求至少一个结果。有副作用的 `SystemOp` 和
+`SimtOp` 可以声明零结果并返回 `VoidType`。
 
 每个 buffer 操作数通过 `set_buffer_arg_effect(i, data, metadata)`
 分别声明数据与元数据访问；标量操作数使用 `set_buffer_non_memory_arg(i)`。

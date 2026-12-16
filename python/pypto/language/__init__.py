@@ -45,6 +45,7 @@ from pypto.jit import JITFunction, jit
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import (
     AccPhase,
+    AssertCode,
     AtomicType,
     CachePolicy,
     CompactMode,
@@ -590,6 +591,7 @@ __all__ = [
     "FunctionType",
     "ForKind",
     "AccPhase",
+    "AssertCode",
     "AtomicType",
     "CachePolicy",
     "KernelType",

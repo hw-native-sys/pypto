@@ -130,7 +130,7 @@ const ChipTensor& ext_b = orch_args.tensor(1).ref();
 const ChipTensor& ext_dn = orch_args.tensor(2).ref();
 
 // Phase 5: Internal tensors (from pl.create_tensor — intermediates only)
-// All tensor.create in the same scope are batched into a single alloc_tensors call.
+// Eligible tensor.create calls share an allocation batch at scope entry.
 uint32_t tmp_ci_shapes[2] = {16, 16};
 TensorCreateInfo tmp_ci(tmp_ci_shapes, 2, DataType::FLOAT32);
 TaskOutputTensors alloc_0 = alloc_tensors(tmp_ci);
@@ -168,9 +168,9 @@ SIMPLER_SCOPE() {
 | Type | Source | C++ Construction | Naming |
 | ---- | ------ | ---------------- | ------ |
 | External (ND/DN) | Function parameters | `orch_args.tensor(N).ref()` | `ext_<name>` |
-| Internal | `pl.create_tensor(...)` in function body | `TensorCreateInfo var_ci(...)` + `alloc_tensors(...)` at scope entry | `<name>` (no prefix) |
+| Internal | `pl.create_tensor(...)` in function body | `TensorCreateInfo var_ci(...)` + `alloc_tensors(...)` | `<name>` (no prefix) |
 
-External tensors borrow chip-resident descriptors passed through `ChipTaskArgs`. Internal tensors are pre-allocated at scope entry via `alloc_tensors()` — all `tensor.create` calls within the same scope (function body, for body, if body) are batched into a single `alloc_tensors` invocation. Pre-allocated tensors are then passed to kernels via `add_output(const ChipTensor&)` (OUTPUT_EXISTING overload).
+External tensors borrow chip-resident descriptors passed through `ChipTaskArgs`. Codegen batches eligible `tensor.create` calls at scope entry, up to 16 per `alloc_tensors` call. Allocations that depend on local values or follow a `system.assert` stay in statement order. This includes assertions inside an earlier branch, loop or scope, so a failed guard can report the error before the allocation runs. Pre-allocated tensors are then passed to kernels via `add_output(const ChipTensor&)` (OUTPUT_EXISTING overload).
 
 A create is only hoisted to scope entry when its size is *entry-valid*. A size that reads a value the body itself defines — a plain local, or an `if` / `for` / `while` return_var, whose C++ declaration is emitted where that statement sits — keeps the create in body order instead, so the emitted C++ never uses a name before its declaration. The same rule covers the `__gm_pipe_buffer` placeholder, whose real size is `slot_bytes * core_num` rather than its IR shape.
 
@@ -196,7 +196,7 @@ The `ParamDirection` of each function parameter determines how it appears in tas
 | `InOut` | `pl.InOut[pl.Tensor[...]]` | `params.add_inout(ext_x)` | Read-write |
 | Scalar | `pl.Scalar[...]` | `params.add_scalar(value)` | Scalar constant (separate scalar slot) |
 
-Internal tensors from `tensor.create` are pre-allocated at scope entry via `alloc_tensors()`. When passed to kernels, they use `add_output(const ChipTensor&)` which triggers the OUTPUT_EXISTING overload — the runtime reuses the pre-allocated buffer instead of allocating a new one.
+Internal tensors from `tensor.create` are allocated via `alloc_tensors()`. When passed to kernels, they use `add_output(const ChipTensor&)` which triggers the OUTPUT_EXISTING overload — the runtime reuses the pre-allocated buffer instead of allocating a new one.
 
 ### Scalar Parameter Encoding
 
@@ -792,11 +792,11 @@ mechanisms enforce this, both gated on whether a name is *enclosing-scope-valid*
   Codegen buffers each `SIMPLER_SCOPE(MANUAL)` body and flushes the hoisted
   `alloc_tensors` decls ahead of the block header. The batch is enclosing-scope-
   valid by construction (a create whose shape references a scope-local value is
-  excluded and stays put).
+  excluded and stays put). A create after a possible `system.assert` also stays
+  inside the block. The lifetime verifier rejects uses of that buffer after the block.
 
-Together these make a tensor created before *or* inside the scope and read after
-it resolve to a single enclosing-scope `const ChipTensor& buf = ...;` — the
-after-scope task simply does `add_input(buf)`, with no per-SSA-version alias.
+A task after the block reads an enclosing or hoisted tensor through
+`add_input(buf)`. All SSA versions refer to the same enclosing declaration.
 
 **Tensor carries across AUTO scopes.** An explicit `pl.scope()` may close before
 its enclosing loop's yield. In particular, `LegalizeSpmdLaunches` introduces

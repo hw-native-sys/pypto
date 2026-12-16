@@ -35,7 +35,7 @@ from pypto.ir.op.system_ops import (
 )
 from pypto.ir.utils import _get_span_or_capture
 from pypto.pypto_core import DataType
-from pypto.pypto_core.ir import Call, ConstFloat, ConstInt, Expr, PipeType, Span, STPhase
+from pypto.pypto_core.ir import AssertCode, Call, ConstFloat, ConstInt, Expr, PipeType, Span, STPhase
 
 from ..typing import Array, IntLike, Scalar, Tensor, Tile
 
@@ -767,16 +767,14 @@ def assert_(
     predicate: Scalar | Expr,
     *,
     message: str,
-    code: str = "SIMPLER_ERROR_INVALID_ARGS",
+    code: AssertCode = AssertCode.INVALID_ARGS,
     span: Span | None = None,
 ) -> Call:
-    """Runtime assertion: on a false ``predicate`` at run time, the emitted
-    orchestration calls ``rt_report_fatal(code, message)`` and latches the error
-    (every later submit / scope boundary is turned into a no-op).
+    """Report a fatal orchestration error if the boolean predicate is false.
 
-    Compiler-inserted; typically emitted by lowering passes guarding dynamic
-    launch parameters. Exposed through the DSL surface so printed IR with a
-    ``pl.system.assert_(...)`` call round-trips through the parser.
+    Use as a statement. The call has no SSA result. The runtime latches
+    ``code`` (default ``pl.AssertCode.INVALID_ARGS``) and reports ``message``
+    as literal text.
     """
     pred = predicate.unwrap() if isinstance(predicate, Scalar) else predicate
     return _ir_ops.assert_(pred, message=message, code=code, span=span)

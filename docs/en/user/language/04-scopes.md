@@ -145,6 +145,13 @@ When a hard `pl.system.syncall` is involved, size the launch from the device rat
 from a literal: pass `pl.system.available_cluster_count()` (mixed or cube-only kernels) or
 `pl.system.available_aiv_count()` (vector-only), written inline at the call site.
 
+To guard a runtime launch width in CHIP orchestration, write
+`pl.system.assert_(n > 0, message="n must be positive")` before allocating
+buffers or entering `pl.spmd(n)`. The assertion has no result. A false
+predicate reports `pl.AssertCode.INVALID_ARGS` by default. To report another
+orchestration error, pass a `pl.AssertCode` member such as
+`code=pl.AssertCode.EXPLICIT_ORCH_FATAL`. Strings and integers are rejected.
+
 ### Clusters and AIV lanes
 
 `with pl.cluster():` groups AIC and AIV kernels so they are co-scheduled on the same

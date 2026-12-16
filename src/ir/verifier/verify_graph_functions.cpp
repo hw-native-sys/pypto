@@ -420,15 +420,12 @@ class GraphBodyChecker : public IRVisitor {
   ///
   /// Exact, not an estimate. Codegen collects every eligible `tensor.create` in
   /// the list — an intervening launch does not close the batch — and packs them
-  /// `kAllocTensorsArgs` to an `alloc_tensors`, one recorded node each. Two of
-  /// its three ineligibility rules cannot fire on a Graph that reaches here: a
-  /// shape reading a local is already rejected as non-constant, and an
-  /// already-declared var cannot recur under SSA. The third is resolved through
-  /// the same helper the emitter uses — an injected GM pipe buffer leaves the
-  /// batch when its `core_num` reads a value defined earlier in this list — so
-  /// the two cannot disagree about how many nodes the region has.
+  /// `kAllocTensorsArgs` to an `alloc_tensors`, one recorded node each.
+  /// Creates after a possible assertion and those depending on local values
+  /// stay in statement order and each count as one node.
   void VisitStmt_(const SeqStmtsPtr& op) override {
     size_t batchable = 0;
+    const size_t batch_limit = allocation_barriers_.BatchLimit(op->stmts_);
     std::unordered_set<const Var*> locally_defined;
     for (size_t i = 0; i < op->stmts_.size(); ++i) {
       const auto& stmt = op->stmts_[i];
@@ -437,7 +434,7 @@ class GraphBodyChecker : public IRVisitor {
       if (call && IsAllocation(call)) {
         batched_.insert(stmt.get());
         const bool joins_batch =
-            !alloc_batching::CreateShapeRefsAnyOf(call, locally_defined) &&
+            i < batch_limit && !alloc_batching::CreateShapeRefsAnyOf(call, locally_defined) &&
             (!alloc_batching::IsInjectedGMPipeCreateVar(assign->var_) ||
              alloc_batching::GMPipeCreateJoinsBatch(op->stmts_, i, assign->var_, program_, locally_defined,
                                                     gm_pipe_consumers_));
@@ -722,6 +719,7 @@ class GraphBodyChecker : public IRVisitor {
 
   ProgramPtr program_;
   alloc_batching::GMPipeConsumerIndex gm_pipe_consumers_;
+  alloc_batching::AllocationBarriers allocation_barriers_;
   FunctionPtr func_;
   std::vector<Diagnostic>& diagnostics_;
   graph_replay::ReplayInvariantSet invariant_;

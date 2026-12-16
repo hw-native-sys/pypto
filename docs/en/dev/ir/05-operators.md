@@ -12,6 +12,7 @@ Type-safe operator definitions with automatic type deduction, organized into mod
 | **TensorOp** | TensorType | N-D tensor operations with broadcasting | `src/ir/op/tensor_ops/` |
 | **TileOp** | TileType | Hardware-optimized tile operations | `src/ir/op/tile_ops/` |
 | **BufferOp** | BufferType, VoidType | Internal explicit storage and destination writes | `src/ir/op/buffer_ops/` |
+| **SystemOp** | VoidType | Runtime assertions in CHIP orchestration | `src/ir/op/sync_ops/assert.cpp` |
 | **SyncOp** | UnknownType (barriers); ScalarType (task / launch queries) | Pipeline barriers, synchronization, TaskId and SPMD launch-shape queries | `src/ir/op/sync_ops/` |
 | **CrossCoreOp** | UnknownType/TileType | AIC↔AIV cross-core communication | `src/ir/op/sync_ops/cross_core.cpp` |
 | **PrefetchOp** | Opaque handles | Asynchronous GM→L2 cache prefetch | `src/ir/op/prefetch/prefetch_async.cpp` |
@@ -628,7 +629,9 @@ follow — the restriction `set_flag` / `wait_flag` already carry.
 | `system.task_is_valid` | Test whether a `TASK_ID` value is a valid (non-sentinel) handle | None; sole positional arg is the TaskId Var |
 | `system.available_cluster_count` | This run's MIX cluster (= AIC) count, read from the device. Result `Scalar[INT32]` | None |
 | `system.available_aiv_count` | This run's standalone AIV core count, read from the device. Result `Scalar[INT32]` | None |
-| `system.assert` | Runtime assertion. One `Scalar[BOOL]` predicate; if false at runtime, orchestration codegen emits `rt_report_fatal(code, "%s", message)` and the runtime latches `SIMPLER_ERROR_INVALID_ARGS` so every later submit / scope boundary becomes a no-op. Required kwargs: `message` (string) and `code` (C identifier naming a `SIMPLER_ERROR_*` constant). Used by lowering passes to guard a dynamic launch-parameter value next to the IR expression that computes it (RFC #2521 §12.3). | `message`, `code` |
+| `system.assert` | Checks one `Scalar[BOOL]` in CHIP orchestration. A false predicate reports the selected orchestration error via `rt_report_fatal` before subsequent tensor allocations. The call has zero results (`VoidType`) and must be a statement. | `message` (literal text), `code` (`pl.AssertCode`, default `INVALID_ARGS`) |
+
+Both `pl.system.assert_(ok, message="invalid")` and the IR builder `system.assert_` supply the default code. The underlying IR requires both kwargs. It stores the enum as a checked integer. For example, `code=pl.AssertCode.EXPLICIT_ORCH_FATAL` emits `SIMPLER_ERROR_EXPLICIT_ORCH_FATAL`. The builders reject strings and raw integers.
 
 Explicit flag calls return `UnknownType` and are retained as `EvalStmt(Call)`. `src_pipe` and `dst_pipe` must be distinct concrete `PipeType` values (not `ALL`). Use either a literal `event_id` in `[0, 7]` or one `ScalarType(INDEX)` operand with the same runtime range. Optional `core_type` (`"aic"` / `"aiv"`) is IR metadata for mixed-kernel placement. Codegen emits `pto.set_flag` / `pto.wait_flag`, using
 `_dyn` for INDEX operands even when folded to constants; `pl._dump.call` preserves

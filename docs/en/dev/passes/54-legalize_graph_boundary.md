@@ -292,6 +292,10 @@ tmp__graph_arg0 = pl.tensor.create([ROWS, COLS], pl.FP32)
 acc = layer(a, acc, tmp__graph_arg0)
 ```
 
+An allocation following a possible `system.assert` stays in the region. Moving
+it to the caller would allocate before the guard can report a fatal error.
+Within a statement list, creates after the guard each count as one node.
+
 Recording it in place is *correct* — codegen lowers a create into a batched
 `alloc_tensors` and the runtime records that as a kernel-less node, the same
 shape `submit_dummy_task` records — but the buffer comes off the **graph heap**,

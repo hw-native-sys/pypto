@@ -163,6 +163,7 @@ void OrchestrationStmtCodegen::EmitBatchedAllocTensors(const std::vector<StmtPtr
   };
   std::vector<PendingCreate> creates;
 
+  const size_t batch_limit = allocation_barriers_.BatchLimit(stmts);
   std::unordered_set<const Var*> locally_defined;
 
   for (size_t stmt_idx = 0; stmt_idx < stmts.size(); ++stmt_idx) {
@@ -187,9 +188,13 @@ void OrchestrationStmtCodegen::EmitBatchedAllocTensors(const std::vector<StmtPtr
       continue;
     }
 
-    declared_var_ptrs_.insert(assign->var_.get());
+    // Even when an assertion prevents hoisting, the in-place create needs
+    // the injected pipe's launch-dependent workspace size.
+    bool defer = stmt_idx >= batch_limit;
+    const bool is_pipe = IsInjectedGMPipeCreateVar(assign->var_);
+    if (defer && !is_pipe) continue;
     std::string emit_var = ReserveVarEmitName(assign->var_.get());
-    if (IsInjectedGMPipeCreateVar(assign->var_)) {
+    if (is_pipe) {
       auto create_use = ResolveGMPipeCreateUse(stmts, stmt_idx, assign->var_);
       INTERNAL_CHECK(create_use.has_value())
           << "Internal error: injected gm_pipe_buffer tensor.create is not passed to a callee";
@@ -202,13 +207,13 @@ void OrchestrationStmtCodegen::EmitBatchedAllocTensors(const std::vector<StmtPtr
         size_expr = "static_cast<uint32_t>((" + size_expr + ") * (" + core_num_expr + "))";
       }
       tensor_create_size_expr_by_emit_name_[emit_var] = size_expr;
-      // Keep the create in body order when core_num is computed from a body-local.
-      if (ExprRefsAnyOf(create_use->core_num_node, locally_defined)) {
-        declared_var_ptrs_.erase(assign->var_.get());
-        locally_defined.insert(assign->var_.get());
-        continue;
-      }
+      defer = defer || ExprRefsAnyOf(create_use->core_num_node, locally_defined);
     }
+    if (defer) {
+      locally_defined.insert(assign->var_.get());
+      continue;
+    }
+    declared_var_ptrs_.insert(assign->var_.get());
     creates.push_back({emit_var, call});
     batched_create_stmts_.insert(stmt.get());
     // Even a queued producer is body-local: a later allocation reading its
@@ -233,7 +238,7 @@ void OrchestrationStmtCodegen::EmitBatchedAllocTensors(const std::vector<StmtPtr
   // deep block indent — so a buffer created inside the scope but read by a
   // task placed AFTER it stays in C++ scope. A manual_scope is a scheduling
   // region, not a storage scope: an ``alloc_tensors`` has no scheduling
-  // dependency, so emitting it one level out is semantically inert. The batch
+  // dependency, but must stay after any preceding assertion. The batch
   // is enclosing-scope-valid by construction — ShapeDependsOnLocalVars already
   // excluded any create whose shape references a scope-local value (those fall
   // to the per-op path and stay put). The ``+ 4`` guard restricts this to the

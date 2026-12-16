@@ -14,19 +14,20 @@ rt_report_fatal(<code>, "%s", "<message>"); }``.
 
 import re
 
+import pypto.language as pl
 import pytest
-from _orchestration_codegen_common import _generate_orch_code
-from pypto import DataType, backend, ir
+from _orchestration_codegen_common import _generate_orch_code, _generate_orch_full_pipeline
+from pypto import DataType, backend, ir, passes
 from pypto.backend import BackendType
+from pypto.ir.op import system
 
 SPAN = ir.Span.unknown()
-_SYSTEM_ASSERT = ir.get_op("system.assert").name
 
 
-def _build_assert_program(message: str, code: str = "SIMPLER_ERROR_INVALID_ARGS") -> ir.Program:
+def _build_assert_program(message: str, code: ir.AssertCode = ir.AssertCode.INVALID_ARGS) -> ir.Program:
     """A CHIP orchestration with one BOOL parameter and one system.assert on it."""
     ok = ir.Var("ok", ir.ScalarType(DataType.BOOL), SPAN)
-    assert_call = ir.create_op_call(_SYSTEM_ASSERT, [ok], {"message": message, "code": code}, SPAN)
+    assert_call = system.assert_(ok, message=message, code=code, span=SPAN)
     body = ir.SeqStmts(
         [
             ir.EvalStmt(assert_call, SPAN),
@@ -85,6 +86,75 @@ def test_assert_emits_runtime_fatal_pair():
     backend.set_backend_type(BackendType.Ascend910)
     program = _build_assert_program("core_num must be positive")
     _assert_guard_pair(_generate_orch_code(program), "core_num must be positive")
+
+
+def test_assert_emits_non_default_code():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+    program = _build_assert_program("failed", ir.AssertCode.EXPLICIT_ORCH_FATAL)
+    _assert_guard_pair(_generate_orch_code(program), "failed", "SIMPLER_ERROR_EXPLICIT_ORCH_FATAL")
+
+
+def test_assert_precedes_parameter_sized_allocation():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, n: pl.Scalar[pl.INT32]):
+            pl.system.assert_(n > 0, message="positive")
+            scratch = pl.create_tensor([n], dtype=pl.INT32)
+            scratch = pl.write(scratch, [0], n)
+
+    code = _generate_orch_full_pipeline(Program)
+    assert (
+        code.index("rt_report_fatal(") < code.index("static_cast<uint32_t>(n)") < code.index("alloc_tensors(")
+    )
+
+
+def test_conditional_assert_precedes_later_allocation():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, n: pl.Scalar[pl.INT32]):
+            if n < 4:
+                pl.system.assert_(n > 0, message="positive")
+            scratch = pl.create_tensor([n], dtype=pl.INT32)
+            scratch = pl.write(scratch, [0], n)
+
+    code = _generate_orch_full_pipeline(Program)
+    assert code.index("rt_report_fatal(") < code.index("alloc_tensors(")
+
+
+def test_manual_scope_only_hoists_creates_before_assert():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+        def main(self, ok: pl.Scalar[pl.BOOL]):
+            with pl.manual_scope():
+                early = pl.create_tensor([2], dtype=pl.INT32)
+                pl.system.assert_(ok, message="invalid")
+                late = pl.create_tensor([2], dtype=pl.INT32)
+                _ = pl.read(late, [0])
+            _ = pl.read(early, [0])
+
+    code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert code.index("alloc_tensors(early_ci)") < code.index("SIMPLER_SCOPE(ScopeMode::MANUAL)")
+    assert code.index("rt_report_fatal(") < code.index("alloc_tensors(late_ci)")
+
+
+def test_guarded_allocation_cannot_escape_manual_scope():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+        def main(self, ok: pl.Scalar[pl.BOOL]):
+            with pl.manual_scope():
+                pl.system.assert_(ok, message="invalid")
+                scratch = pl.create_tensor([2], dtype=pl.INT32)
+            _ = pl.read(scratch, [0])
+
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.RuntimeScopeLifetimeValid)
+    diagnostics = passes.PropertyVerifierRegistry.verify(properties, Program)
+    assert any("used after its MANUAL runtime scope has closed" in d.message for d in diagnostics)
 
 
 def test_assert_escapes_quote_in_message():

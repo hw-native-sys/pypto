@@ -25,7 +25,7 @@ from typing import Any, Protocol, TypeVar, overload, runtime_checkable
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import Call, ConstInt, Expr, PipeType, ScalarType, Span, TensorType
+from pypto.pypto_core.ir import AssertCode, Call, ConstInt, Expr, PipeType, ScalarType, Span, TensorType
 
 from ..utils import _get_span_or_capture, _to_make_tuple, resolve_fixpipe_epilogue
 
@@ -1113,7 +1113,7 @@ def assert_(
     predicate: Expr,
     *,
     message: str,
-    code: str = "SIMPLER_ERROR_INVALID_ARGS",
+    code: AssertCode = AssertCode.INVALID_ARGS,
     span: Span | None = None,
 ) -> Call:
     """Build a ``system.assert`` runtime-assertion call.
@@ -1130,10 +1130,10 @@ def assert_(
             message is user data, not a format directive). Escaped before it
             reaches the emitted C++, so ``"``, ``\\`` and control bytes are
             safe.
-        code: C identifier naming a ``SIMPLER_ERROR_*`` constant. Validated at
-            IR construction time.
+        code: Orchestration error to report. Defaults to ``AssertCode.INVALID_ARGS``.
         span: Optional source span (auto-captured if not provided).
     """
+    _check_enum(code, AssertCode, "code", "system.assert")
     actual_span = _get_span_or_capture(span, frame_offset=1)
     return _ir_core.create_op_call(
         "system.assert", [predicate], {"message": message, "code": code}, actual_span

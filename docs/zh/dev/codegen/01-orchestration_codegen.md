@@ -128,7 +128,7 @@ const ChipTensor& ext_b = orch_args.tensor(1).ref();
 const ChipTensor& ext_dn = orch_args.tensor(2).ref();
 
 // 阶段 5：内部张量（来自 pl.create_tensor — 仅中间变量）
-// 同一 scope 中的所有 tensor.create 批量合并为一条 alloc_tensors 调用
+// 在 scope 入口批量分配符合条件的 tensor.create
 uint32_t tmp_ci_shapes[2] = {16, 16};
 TensorCreateInfo tmp_ci(tmp_ci_shapes, 2, DataType::FLOAT32);
 TaskOutputTensors alloc_0 = alloc_tensors(tmp_ci);
@@ -165,9 +165,9 @@ SIMPLER_SCOPE() {
 | 类型 | 来源 | C++ 构造方式 | 命名 |
 | ---- | ---- | ------------ | ---- |
 | 外部（ND/DN） | 函数参数（`In`/`Out`/`InOut`） | `orch_args.tensor(N).ref()` | `ext_<name>` |
-| 内部 | 函数体中的 `pl.create_tensor(...)` | `TensorCreateInfo var_ci(...)` + scope 入口处 `alloc_tensors(...)` | `<name>`（无前缀） |
+| 内部 | 函数体中的 `pl.create_tensor(...)` | `TensorCreateInfo var_ci(...)` + `alloc_tensors(...)` | `<name>`（无前缀） |
 
-外部张量借用通过 `ChipTaskArgs` 传入的设备侧描述符。内部张量在 scope 入口处通过 `alloc_tensors()` 预分配——同一 scope（函数体、for 循环体、if 分支体）中的所有 `tensor.create` 被批量合并为一条 `alloc_tensors` 调用。预分配的张量随后通过 `add_output(const ChipTensor&)`（OUTPUT_EXISTING 重载）传递给核函数。
+外部张量借用通过 `ChipTaskArgs` 传入的设备侧描述符。代码生成器在作用域入口批量处理符合条件的 `tensor.create`，每次 `alloc_tensors` 最多分配 16 个张量。依赖局部值或位于 `system.assert` 之后的分配保持语句顺序。此前分支、循环或作用域中的断言也会阻止提升，以便在分配前报告错误。预分配的张量随后通过 `add_output(const ChipTensor&)`（OUTPUT_EXISTING 重载）传递给核函数。
 
 只有尺寸在 scope 入口处已经可见（entry-valid）的 create 才会被提升到入口。若尺寸读取了函数体自身定义的值——普通局部变量，或 `if` / `for` / `while` 的 return_var（其 C++ 声明在对应语句处才emit）——该 create 会保留在语句顺序上，从而保证生成的 C++ 不会在声明之前使用某个名字。`__gm_pipe_buffer` 占位符同样适用此规则：它的真实尺寸是 `slot_bytes * core_num`，而非其 IR shape。
 
@@ -191,7 +191,7 @@ GM pipe 的分配容量必须等于实际消费内核的每 block 环形缓冲�
 | `InOut` | `pl.InOut[pl.Tensor[...]]` | `params.add_inout(ext_x)` | 读写 |
 | Scalar | `pl.Scalar[...]` | `params.add_scalar(value)` | 标量常量（独立 scalar 槽位） |
 
-来自 `tensor.create` 的内部张量在 scope 入口通过 `alloc_tensors()` 预分配。传递给核函数时，使用 `add_output(const ChipTensor&)` 触发 OUTPUT_EXISTING 重载——运行时复用预分配的缓冲区，而非分配新的。
+来自 `tensor.create` 的内部张量通过 `alloc_tensors()` 预分配。传递给核函数时，使用 `add_output(const ChipTensor&)` 触发 OUTPUT_EXISTING 重载——运行时复用预分配的缓冲区，而非分配新的。
 
 ### 标量参数编码
 
@@ -734,9 +734,9 @@ yield 或存入数组不得被误判为来自已关闭作用域的生产者。�
   → `alloc_tensors`）只是存储预留、没有调度依赖，因此其声明被提升到外层作用域。codegen
   会缓冲每个 `SIMPLER_SCOPE(MANUAL)` 块体，并把提升后的 `alloc_tensors` 声明刷写到块头
   之前。该批次按构造即在外层作用域有效（形状引用了作用域局部值的 create 会被排除并保持
-  原位）。
+  原位）。可能执行的 `system.assert` 之后的分配也留在块内。生命周期验证器会拒绝在块外使用这类缓冲。
 
-二者结合后，无论张量在块之前还是块内部创建、并在块后被读取，都会解析到外层作用域中唯一的
+二者结合后，在块之前创建或被提升的张量在块后被读取时，都会解析到外层作用域中唯一的
 `const ChipTensor& buf = ...;`——块后 task 只需 `add_input(buf)`，不再产生任何按 SSA 版本
 的别名。
 
