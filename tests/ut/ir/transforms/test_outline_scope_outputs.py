@@ -445,9 +445,9 @@ class Before:
     ir.assert_structural_equal(update.params[-1].type, update.return_types[0])
     store = update.body.stmts[-2]
     assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
-    written = store.value.type
-    assert isinstance(written, ir.TensorType) and written.tensor_view is not None
-    assert not written.tensor_view.stride
+    # The full write extends the valid region to all rows, just like y.
+    assert store.value.op.name == ir.get_op("tile.store").name
+    ir.assert_structural_equal(store.value.type, update.params[0].type)
     props = passes.IRPropertySet()
     props.insert(passes.IRProperty.AssignTypeSymmetry)
     props.insert(passes.IRProperty.UseAfterDef)
