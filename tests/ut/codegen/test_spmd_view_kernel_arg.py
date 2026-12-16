@@ -39,10 +39,27 @@ def _setup_backend():
     backend.reset_for_testing()
 
 
-def _write_kernel(tmp_path: Path) -> Path:
-    cpp = tmp_path / "noop.cpp"
-    cpp.write_text(_KERNEL_SRC)
-    return cpp
+@pytest.fixture
+def cpp(tmp_path: Path) -> Path:
+    path = tmp_path / "noop.cpp"
+    path.write_text(_KERNEL_SRC)
+    return path
+
+
+@pytest.fixture
+def copy_kernel(cpp):
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def copy(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    return copy
+
+
+@pytest.fixture
+def fill_kernel(cpp):
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    return fill
 
 
 def _orchestration(tmp_path: Path, entry) -> str:
@@ -59,17 +76,12 @@ def _orchestration(tmp_path: Path, entry) -> str:
     )
 
 
-def test_slice_inside_spmd_is_materialized(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def noop(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
-
+def test_slice_inside_spmd_is_materialized(tmp_path, copy_kernel):
     @pl.jit
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         for i in pl.range(4):
             with pl.spmd(1):
-                out = noop(x[i : i + 1, :], out)
+                out = copy_kernel(x[i : i + 1, :], out)
         return out
 
     source = _orchestration(tmp_path, entry)
@@ -80,16 +92,11 @@ def test_slice_inside_spmd_is_materialized(tmp_path):
     assert forwarded, source
 
 
-def test_dump_tag_follows_materialized_view(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def copy(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
-
+def test_dump_tag_follows_materialized_view(tmp_path, copy_kernel):
     @pl.jit
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         with pl.spmd(1, dumps=[x]):
-            out = copy(x[1:2, :], out)
+            out = copy_kernel(x[1:2, :], out)
         return out
 
     source = _orchestration(tmp_path, entry)
@@ -97,9 +104,7 @@ def test_dump_tag_follows_materialized_view(tmp_path):
     assert view and f".dump({view[1]})" in source, source
 
 
-def test_outer_no_dep_on_materialized_input(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
+def test_outer_no_dep_on_materialized_input(tmp_path, cpp):
     @pl.program
     class NoDep:
         @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
@@ -119,9 +124,7 @@ def test_outer_no_dep_on_materialized_input(tmp_path):
     assert ".add_no_dep(view)" in source, source
 
 
-def test_inner_no_dep_survives_loop_promotion(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
+def test_inner_no_dep_survives_loop_promotion(tmp_path, cpp):
     @pl.program
     class NoDep:
         @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
@@ -144,9 +147,7 @@ def test_inner_no_dep_survives_loop_promotion(tmp_path):
     assert ".add_inout(view)" not in source, source
 
 
-def test_two_local_offsets_have_distinct_bindings(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
+def test_shared_offset_is_emitted_once(tmp_path, cpp):
     @pl.program
     class TwoRows:
         @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
@@ -154,6 +155,7 @@ def test_two_local_offsets_have_distinct_bindings(tmp_path):
             self,
             x: pl.Tensor[[1, 128], pl.FP32],
             y: pl.Tensor[[1, 128], pl.FP32],
+            again: pl.Tensor[[1, 128], pl.FP32],
             out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]],
         ): ...
 
@@ -166,27 +168,27 @@ def test_two_local_offsets_have_distinct_bindings(tmp_path):
         ):
             pl.func_attr({"core_num": 1})
             a = i + 1
-            b = i + 2
+            b = a + 1
             first = x[a : a + 1, :]
             second = x[b : b + 1, :]
-            self.consume(first, second, out)
+            self.consume(first, second, first, out)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def entry(self, x: pl.Tensor[[6, 128], pl.FP32], out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]):
             self.wrapped(x, 1, out)
 
     source = _orchestration(tmp_path, TwoRows)
+    names = re.findall(r"Tensor (\w+) = \w+\.view\(", source)
+    assert len(names) == 2, source
+    assert re.findall(r"\.add_input\((\w+)\)", source) == [names[0], names[1], names[0]], source
+    assert "int64_t b = (a + 1);" in source, source
     for name in ("a", "b"):
-        assert source.count(f"auto {name} = ") == 1, source
+        assert source.count(f"int64_t {name} = ") == 1, source
         assert f"static_cast<uint32_t>({name})" in source, source
 
 
-def test_local_scalar_view_offset_is_resolved(tmp_path):
+def test_local_scalar_view_offset_is_resolved(tmp_path, copy_kernel):
     """A scalar local in the offset is expanded, not emitted as a bare name."""
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def noop(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
     def entry(x: pl.Tensor[[17, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
@@ -194,7 +196,7 @@ def test_local_scalar_view_offset_is_resolved(tmp_path):
             with pl.spmd(1):
                 j = i + 1
                 k = j * j
-                out = noop(x[k : k + 1, :], out)
+                out = copy_kernel(x[k : k + 1, :], out)
         return out
 
     source = _orchestration(tmp_path, entry)
@@ -206,9 +208,7 @@ def test_local_scalar_view_offset_is_resolved(tmp_path):
     assert "static_cast<uint32_t>(k)" in source
 
 
-def test_multiple_local_views_are_forwarded(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
+def test_multiple_local_views_are_forwarded(tmp_path, cpp):
     @pl.program
     class Views:
         @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
@@ -245,9 +245,7 @@ def test_multiple_local_views_are_forwarded(tmp_path):
         assert f"add_input({name})" in source
 
 
-def test_width_changing_view_is_rejected(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
+def test_width_changing_view_is_rejected(tmp_path, cpp):
     @pl.program
     class WidthChange:
         @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
@@ -268,40 +266,31 @@ def test_width_changing_view_is_rejected(tmp_path):
         _orchestration(tmp_path, WidthChange)
 
 
-def test_nested_local_view_is_rejected(tmp_path):
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def consume(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
-
+def test_nested_local_view_is_rejected(tmp_path, copy_kernel):
     @pl.jit
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         with pl.spmd(1):
             rows = x[1:3, :]
-            out = consume(pl.reshape(rows, [1, 256]), out)
+            out = copy_kernel(pl.reshape(rows, [1, 256]), out)
         return out
 
     with pytest.raises((ValueError, RuntimeError), match="another local view"):
         _orchestration(tmp_path, entry)
 
 
-def test_output_view_uses_outer_inout_direction(tmp_path):
+def test_output_view_uses_outer_inout_direction(tmp_path, fill_kernel):
     """The outer launch's direction is kept for a materialized output view.
 
     Inside the wrapper there is no enclosing loop or prior writer, so the
     inner call classifies the argument as OutputExisting. The outer launch
     promotes it to InOut; using the inner direction would drop WAW ordering.
     """
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
     def entry(out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         for i in pl.range(4):
             with pl.spmd(1):
-                _result = fill(out[0:1, :])
+                _result = fill_kernel(out[0:1, :])
         return out
 
     source = _orchestration(tmp_path, entry)
@@ -310,12 +299,8 @@ def test_output_view_uses_outer_inout_direction(tmp_path):
     assert not re.search(r"add_output\(view", source), source
 
 
-def test_input_view_with_escaping_result_is_allowed(tmp_path):
+def test_input_view_with_escaping_result_is_allowed(tmp_path, copy_kernel):
     """A read-only view does not affect the returned Out parameter's alias."""
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def copy(src: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
     def entry(
@@ -323,7 +308,7 @@ def test_input_view_with_escaping_result_is_allowed(tmp_path):
         out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
     ):
         with pl.spmd(1):
-            res = copy(x[0:1, :], out)
+            res = copy_kernel(x[0:1, :], out)
         return res
 
     source = _orchestration(tmp_path, entry)
@@ -331,9 +316,39 @@ def test_input_view_with_escaping_result_is_allowed(tmp_path):
     assert re.search(r"add_input\(view", source), source
 
 
-def test_direct_return_of_transposed_output_is_rejected(tmp_path):
+def test_repeated_dispatch_can_return_parent(tmp_path, cpp):
+    """The kernel writes through a view, but the wrapper explicitly returns its parent."""
+
+    @pl.program
+    class Parent:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def fill(self, row: pl.Out[pl.Tensor[[1, 128], pl.FP32]]) -> pl.Tensor[[1, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(
+            self, x: pl.InOut[pl.Tensor[[4, 128], pl.FP32]], i: pl.Scalar[pl.INDEX]
+        ) -> pl.Tensor[[4, 128], pl.FP32]:
+            pl.func_attr({"core_num": 1})
+            offset = i + 1
+            row = x[offset : offset + 1, :]
+            _part = self.fill(row)
+            return x
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, x: pl.InOut[pl.Tensor[[4, 128], pl.FP32]]) -> pl.Tensor[[4, 128], pl.FP32]:
+            x = self.wrapped(x, 0)
+            x = self.wrapped(x, 1)
+            return x
+
+    source = _orchestration(tmp_path, Parent)
+    offsets = re.findall(r"int64_t (offset\w*) = ", source)
+    assert len(set(offsets)) == 2, source
+    for name in offsets:
+        assert f"static_cast<uint32_t>({name})" in source, source
+
+
+def test_direct_return_of_transposed_output_is_rejected(tmp_path, cpp):
     """A square transpose preserves shape but changes strides. Returning the parent loses them."""
-    cpp = _write_kernel(tmp_path)
 
     @pl.program
     class DirectReturn:
@@ -388,9 +403,8 @@ def test_second_tuple_output_view_is_rejected(tmp_path):
         _orchestration(tmp_path, TupleOutput)
 
 
-def test_packed_view_result_is_rejected(tmp_path):
+def test_packed_view_result_is_rejected(tmp_path, cpp):
     """Packing a view result in a local tuple must preserve its escape path."""
-    cpp = _write_kernel(tmp_path)
 
     @pl.program
     class PackedResult:
@@ -426,17 +440,13 @@ def test_packed_view_result_is_rejected(tmp_path):
         _orchestration(tmp_path, PackedResult)
 
 
-def test_returned_view_preserves_offset(tmp_path):
+def test_returned_view_preserves_offset(tmp_path, fill_kernel):
     """The outliner rebuilds a returned partial view from the writable parent."""
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
     def entry(out: pl.Out[pl.Tensor[[4, 128], pl.FP32]]):
         with pl.spmd(1):
-            part = fill(out[1:2, :])
+            part = fill_kernel(out[1:2, :])
         return part
 
     source = _orchestration(tmp_path, entry)
@@ -444,16 +454,12 @@ def test_returned_view_preserves_offset(tmp_path):
     assert re.search(r"offsets\[2\] = \{1, 0\}", source.split("add_output(view)")[-1]), source
 
 
-def test_readonly_view_of_inout_base_stays_input(tmp_path):
+def test_readonly_view_of_inout_base_stays_input(tmp_path, copy_kernel):
     """A read-only view keeps Input even when the base is InOut.
 
     Copying the outer InOut onto the read slice would register a pure read as
     a write and add spurious ordering.
     """
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def copy(src: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
     def entry(
@@ -462,7 +468,7 @@ def test_readonly_view_of_inout_base_stays_input(tmp_path):
     ):
         for i in pl.range(4):
             with pl.spmd(1):
-                out = copy(x[0:1, :], out)
+                out = copy_kernel(x[0:1, :], out)
         return x, out
 
     source = _orchestration(tmp_path, entry)
@@ -471,12 +477,8 @@ def test_readonly_view_of_inout_base_stays_input(tmp_path):
     assert not re.search(r"add_inout\(view", source), source
 
 
-def test_escaping_view_through_if_yield_is_rejected(tmp_path):
+def test_escaping_view_through_if_yield_is_rejected(tmp_path, fill_kernel):
     """Outlining rejects a conditional result that would need a kernel copy."""
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
     def entry(
@@ -484,7 +486,7 @@ def test_escaping_view_through_if_yield_is_rejected(tmp_path):
         flag: pl.Scalar[pl.INT32],
     ):
         with pl.spmd(1):
-            part = fill(out[1:2, :])
+            part = fill_kernel(out[1:2, :])
             if flag == 1:
                 selected = part
             else:
@@ -495,12 +497,8 @@ def test_escaping_view_through_if_yield_is_rejected(tmp_path):
         _orchestration(tmp_path, entry)
 
 
-def test_control_flow_offset_is_rejected(tmp_path):
+def test_control_flow_offset_is_rejected(tmp_path, copy_kernel):
     """A control-flow result is not emitted at the call site, so reject it."""
-    cpp = _write_kernel(tmp_path)
-
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
-    def noop(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
     def entry(
@@ -514,12 +512,8 @@ def test_control_flow_offset_is_rejected(tmp_path):
                     j = i + 1
                 else:
                     j = i + 2
-                out = noop(x[j : j + 1, :], out)
+                out = copy_kernel(x[j : j + 1, :], out)
         return out
 
     with pytest.raises((ValueError, RuntimeError), match="cannot resolve local value"):
         _orchestration(tmp_path, entry)
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
