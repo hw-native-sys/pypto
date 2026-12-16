@@ -62,6 +62,17 @@ def test_explicit_constant_conversion_builds_typed_scalar(
         bool(scalar)
 
 
+def test_explicit_constant_conversion_follows_dtype_node_kind():
+    int_as_float = to_expr(from_int(7, pl.FP32))
+    assert isinstance(int_as_float, ir.ConstFloat)
+    assert int_as_float.value == 7.0 and int_as_float.dtype == pl.FP32
+    float_as_int = to_expr(from_int(7.0, pl.INT32))
+    assert isinstance(float_as_int, ir.ConstInt)
+    assert float_as_int.value == 7 and float_as_int.dtype == pl.INT32
+    with pytest.raises(TypeError, match="non-integral"):
+        from_int(1.5, pl.INT32)
+
+
 def test_scalar_arithmetic_preserves_typed_operand_and_host_literal_boundary():
     lhs = from_int(7, pl.INT32)
     rhs = from_int(3, pl.INT32)
