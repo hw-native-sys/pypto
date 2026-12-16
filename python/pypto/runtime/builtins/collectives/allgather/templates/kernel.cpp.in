@@ -115,12 +115,15 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   }
 
   // Destination-slice partition. Block `b` of rank `me` owns peers in
-  // [dest_start, dest_end). Slices may be of unequal size when `nranks %
-  // active_blocks != 0` — the last slice holds the remainder. Since every
-  // rank computes the same partition from the same (nranks, active_blocks),
-  // slices are rank-independent. The self-peer is naturally owned by
-  // whichever slice contains my_rank, so the "include self (HCCL identity)"
-  // write is attributed to exactly one block.
+  // [dest_start, dest_end). The bounds are floor-proportional
+  // (`b * nranks / active_blocks`), so when `nranks % active_blocks != 0` the
+  // extra peers are distributed across slices rather than appended to the last
+  // one: (nranks=8, active_blocks=3) yields sizes [2, 3, 3] and
+  // (nranks=6, active_blocks=4) yields [1, 2, 1, 2]. Sizes therefore differ by
+  // at most one. Since every rank computes the same partition from the same
+  // (nranks, active_blocks), slices are rank-independent. The self-peer is
+  // naturally owned by whichever slice contains my_rank, so the "include self
+  // (HCCL identity)" write is attributed to exactly one block.
   int dest_start = static_cast<int>(static_cast<int64_t>(block_idx) * nranks / active_blocks);
   int dest_end =
       static_cast<int>(static_cast<int64_t>(block_idx + 1) * nranks / active_blocks);
