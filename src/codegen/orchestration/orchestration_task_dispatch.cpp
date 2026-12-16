@@ -125,19 +125,18 @@ class LocalDefinitions : public IRVisitor {
   std::unordered_map<const Var*, CallPtr> calls;
   /// Pure scalar expressions that can be emitted at the call site.
   std::unordered_map<const Var*, ExprPtr> scalars;
-  /// Scalar-valued Call results (for example `tensor.dim`); not resolvable here.
-  std::unordered_map<const Var*, CallPtr> scalar_calls;
+  /// SSA definitions precede their uses, including shared dependencies.
+  std::vector<const Var*> scalar_order;
 
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (auto call = As<Call>(op->value_)) {
-      if (As<ScalarType>(op->var_->GetType()) != nullptr) {
-        scalar_calls.emplace(op->var_.get(), std::move(call));
-      } else {
+      if (!As<ScalarType>(op->var_->GetType())) {
         calls.emplace(op->var_.get(), std::move(call));
       }
     } else if (As<ScalarType>(op->var_->GetType()) != nullptr) {
       scalars.emplace(op->var_.get(), op->value_);
+      scalar_order.push_back(op->var_.get());
     }
     IRVisitor::VisitStmt_(op);
   }
@@ -783,13 +782,9 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
           resolvable.insert(outer_uses.var_uses_ordered.begin(), outer_uses.var_uses_ordered.end());
           substitution.emplace(wrapper_func->params_[param_idx].get(), std::move(value));
         }
-        // Collect the scalar locals the view needs, transitively. Each is
-        // emitted once, in discovery order, and the descriptor references its
-        // emitted name: inlining a chain like `a2 = a1 * a1` would double the
-        // expression size at every step. `needed_order` keeps emission
-        // deterministic; iterating the pointer set would not.
+        // Find the transitive dependencies, then emit each once in SSA order.
+        // Inlining repeated operands like a1 * a1 can double expression size at each step.
         std::unordered_set<const Var*> needed;
-        std::vector<const Var*> needed_order;
         std::vector<const Var*> worklist;
         var_collectors::VarDefUseCollector view_uses;
         view_uses.VisitExpr(view_call);
@@ -800,50 +795,35 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
           const auto* var = worklist.back();
           worklist.pop_back();
           if (!needed.insert(var).second) continue;
-          needed_order.push_back(var);
           var_collectors::VarDefUseCollector definition_uses;
           definition_uses.VisitExpr(local_definitions.scalars.at(var));
           for (const auto* used : definition_uses.var_uses_ordered) {
             if (local_definitions.scalars.count(used) > 0) worklist.push_back(used);
           }
         }
-        while (!needed.empty()) {
-          bool progressed = false;
-          for (const Var* var : needed_order) {
-            if (needed.count(var) == 0) continue;
-            const ExprPtr& defined = local_definitions.scalars.at(var);
-            var_collectors::VarDefUseCollector definition_uses;
-            definition_uses.VisitExpr(defined);
-            const bool ready =
-                std::none_of(definition_uses.var_uses_ordered.begin(), definition_uses.var_uses_ordered.end(),
-                             [&](const Var* used) { return needed.count(used) > 0; });
-            if (!ready) continue;
-            auto rhs = transform_utils::Substitute(defined, substitution);
-            var_collectors::VarDefUseCollector rhs_uses;
-            rhs_uses.VisitExpr(rhs);
-            for (const auto* used : rhs_uses.var_uses_ordered) {
-              if (resolvable.count(used) > 0) continue;
-              CHECK_SPAN(false, view_call->span_)
-                  << "Orchestration codegen cannot resolve local value '" << used->name_hint_
-                  << "' used by the view passed to '" << wrapper_func->name_
-                  << "'; bind it before the pl.spmd scope";
-            }
-            // The handle's raw pointer keys emit_name_map_, so retain it for
-            // the codegen instance: a freed address reused by another Var
-            // would resolve to this name without reserving a unique one.
-            auto handle = std::make_shared<Var>(var->name_hint_, var->GetType(), var->span_);
-            retained_synthetic_vars_.push_back(handle);
-            const std::string emit_name = ReserveVarEmitName(handle.get());
-            EmitIndentedLine("auto " + emit_name + " = " + GenerateExprString(rhs) + ";");
-            substitution.emplace(var, handle);
-            resolvable.insert(handle.get());
-            needed.erase(var);
-            progressed = true;
+        for (const Var* var : local_definitions.scalar_order) {
+          if (needed.empty()) break;
+          if (!needed.erase(var)) continue;
+          const ExprPtr& defined = local_definitions.scalars.at(var);
+          auto rhs = transform_utils::Substitute(defined, substitution);
+          var_collectors::VarDefUseCollector rhs_uses;
+          rhs_uses.VisitExpr(rhs);
+          for (const auto* used : rhs_uses.var_uses_ordered) {
+            if (resolvable.count(used) > 0) continue;
+            CHECK_SPAN(false, view_call->span_)
+                << "Orchestration codegen cannot resolve local value '" << used->name_hint_
+                << "' used by the view passed to '" << wrapper_func->name_
+                << "'; bind it before the pl.spmd scope";
           }
-          CHECK_SPAN(progressed, view_call->span_)
-              << "Orchestration codegen cannot resolve a cyclic scalar dependency in the view passed "
-                 "to '"
-              << wrapper_func->name_ << "'; bind it before the pl.spmd scope";
+          // The handle's raw pointer keys emit_name_map_, so retain it for
+          // the codegen instance: a freed address reused by another Var
+          // would resolve to this name without reserving a unique one.
+          auto handle = std::make_shared<Var>(var->name_hint_, var->GetType(), var->span_);
+          retained_synthetic_vars_.push_back(handle);
+          const std::string emit_name = ReserveVarEmitName(handle.get());
+          EmitIndentedLine("auto " + emit_name + " = " + GenerateExprString(rhs) + ";");
+          substitution.emplace(var, handle);
+          resolvable.insert(handle.get());
         }
         auto substituted = As<Call>(transform_utils::Substitute(view_call, substitution));
         INTERNAL_CHECK_SPAN(substituted != nullptr, view_call->span_)

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pypto.language as pl
 import pytest
-from pypto import backend
+from pypto import backend, ir
 from pypto.backend import BackendType
 from pypto.backend.pto_backend import generate
 from pypto.pypto_core import passes
@@ -47,7 +47,10 @@ def _write_kernel(tmp_path: Path) -> Path:
 
 def _orchestration(tmp_path: Path, entry) -> str:
     with passes.PassContext([], runtime=passes.runtime_kind_from_name("host_build_graph")):
-        lowered = entry.lower(config=RunConfig(execution_mode=ExecutionMode.ONBOARD))
+        if isinstance(entry, ir.Program):
+            lowered = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default).run_passes(entry)
+        else:
+            lowered = entry.lower(config=RunConfig(execution_mode=ExecutionMode.ONBOARD))
         files = generate(lowered, str(tmp_path / "codegen"), skip_ptoas=True)
     return next(
         source
@@ -85,7 +88,7 @@ def test_local_scalar_view_offset_is_resolved(tmp_path):
     def noop(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     @pl.jit
-    def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+    def entry(x: pl.Tensor[[17, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         for i in pl.range(4):
             with pl.spmd(1):
                 j = i + 1
@@ -97,9 +100,88 @@ def test_local_scalar_view_offset_is_resolved(tmp_path):
 
     # Each binding is emitted once, in dependency order, and referenced by name;
     # inlining the chain would duplicate `j * j` inside the descriptor.
-    assert source.count("auto j = ") == 1
-    assert source.count("auto k = ") == 1
+    assert len(re.findall(r"(?:auto|int64_t) j = ", source)) == 1
+    assert len(re.findall(r"(?:auto|int64_t) k = ", source)) == 1
     assert "static_cast<uint32_t>(k)" in source
+
+
+def test_multiple_local_views_are_forwarded(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.program
+    class Views:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def consume(
+            self,
+            a: pl.Tensor[[2, 256], pl.FP32],
+            b: pl.Tensor[[128, 4], pl.FP32],
+            c: pl.Tensor[[8, 64], pl.FP32],
+            d: pl.Tensor[[4, 128], pl.FP4E2M1X2],
+            out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+        ) -> pl.Tensor[[1, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(
+            self,
+            x: pl.Tensor[[4, 128], pl.FP32],
+            payload: pl.Tensor[[4, 128], pl.UINT8],
+            out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+        ) -> pl.Tensor[[1, 128], pl.FP32]:
+            with pl.spmd(1):
+                a = pl.reshape(x, [2, 256])
+                b = pl.transpose(x, axis1=0, axis2=1)
+                c = pl.tensor.view(x, [8, 64])
+                d = pl.reinterpret_view(payload, pl.FP4E2M1X2)
+                out = self.consume(a, b, c, d, out)
+            return out
+
+    source = _orchestration(tmp_path, Views)
+    reshapes = re.findall(r"Tensor (\w+) = \w+\.reshape\(", source)
+    transposes = re.findall(r"Tensor (\w+) = \w+\.transpose\(", source)
+    aliases = re.findall(r"(\w+)\.dtype = DataType::FP4E2M1;", source)
+    assert len(reshapes) == 2 and len(transposes) == len(aliases) == 1, source
+    for name in reshapes + transposes + aliases:
+        assert f"add_input({name})" in source
+
+
+def test_width_changing_view_is_rejected(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.program
+    class WidthChange:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def consume(
+            self, x: pl.Tensor[[4, 256], pl.INT16], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]
+        ) -> pl.Tensor[[1, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(
+            self, x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]
+        ) -> pl.Tensor[[1, 128], pl.FP32]:
+            with pl.spmd(1):
+                alias = pl.reinterpret_view(x, pl.INT16)
+                out = self.consume(alias, out)
+            return out
+
+    with pytest.raises((ValueError, RuntimeError), match="only same-shape packed|cannot change"):
+        _orchestration(tmp_path, WidthChange)
+
+
+def test_nested_local_view_is_rejected(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def consume(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+        with pl.spmd(1):
+            rows = x[1:3, :]
+            out = consume(pl.reshape(rows, [1, 256]), out)
+        return out
+
+    with pytest.raises((ValueError, RuntimeError), match="another local view"):
+        _orchestration(tmp_path, entry)
 
 
 def test_output_view_uses_outer_inout_direction(tmp_path):
@@ -148,12 +230,8 @@ def test_input_view_with_escaping_result_is_allowed(tmp_path):
     assert re.search(r"add_input\(view", source), source
 
 
-def test_escaping_view_result_is_rejected(tmp_path):
-    """A kernel result written through a partial view cannot be aliased safely.
-
-    Return lineage stops at narrowing views, so the orchestration would alias
-    the parent tensor and lose the view offset. Reject instead.
-    """
+def test_returned_view_preserves_offset(tmp_path):
+    """The outliner rebuilds a returned partial view from the writable parent."""
     cpp = _write_kernel(tmp_path)
 
     @pl.jit.extern(core_type="aiv", aiv_source=cpp)
@@ -165,8 +243,9 @@ def test_escaping_view_result_is_rejected(tmp_path):
             part = fill(out[1:2, :])
         return part
 
-    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
-        _orchestration(tmp_path, entry)
+    source = _orchestration(tmp_path, entry)
+    assert "add_output(view)" in source
+    assert re.search(r"offsets\[2\] = \{1, 0\}", source.split("add_output(view)")[-1]), source
 
 
 def test_readonly_view_of_inout_base_stays_input(tmp_path):
@@ -188,7 +267,7 @@ def test_readonly_view_of_inout_base_stays_input(tmp_path):
         for i in pl.range(4):
             with pl.spmd(1):
                 out = copy(x[0:1, :], out)
-        return out
+        return x, out
 
     source = _orchestration(tmp_path, entry)
 
@@ -197,13 +276,7 @@ def test_readonly_view_of_inout_base_stays_input(tmp_path):
 
 
 def test_escaping_view_through_if_yield_is_rejected(tmp_path):
-    """A materialized view result routed through an IfStmt yield still escapes.
-
-    Without walking the IfStmt return_vars back to each branch's yielded value,
-    the escape probe would miss the alias; codegen would then accept the view
-    and the return-lineage fallback would bind the returned name to the parent
-    tensor, dropping the view offset.
-    """
+    """Outlining rejects a conditional result that would need a kernel copy."""
     cpp = _write_kernel(tmp_path)
 
     @pl.jit.extern(core_type="aiv", aiv_source=cpp)
@@ -222,7 +295,7 @@ def test_escaping_view_through_if_yield_is_rejected(tmp_path):
                 selected = part
         return selected
 
-    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
+    with pytest.raises((ValueError, RuntimeError), match="result needs a kernel copy"):
         _orchestration(tmp_path, entry)
 
 
