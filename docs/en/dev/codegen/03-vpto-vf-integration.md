@@ -56,8 +56,14 @@ slot pointer through the adapter's `pto.tile_buf_addr`. Dense constant-offset
 windows on the same receive share that pointer. The emitter checks that planned
 allocations fall outside each captured pipe reservation. The manifest records
 the pointer parameter for each capture in `capture_base_indices` (−1 for a
-scalar) and its displacement in `capture_byte_offsets`. VMI adds the Tile
-view's element origin once at the memory instruction.
+scalar) and its displacement in `capture_byte_offsets`.
+
+For VMI helpers, PyPTO emits `pto.assume_divisible` on each reconstructed
+local pointer whose absolute UB byte address is a multiple of 32. A FIFO
+displacement gives no guarantee about the runtime slot address. VMI adds the
+Tile view's element origin once at the memory instruction. PTOAS checks the
+effective address, including that origin and the access offset, when selecting
+a load or verifying a masked store.
 
 ## Two synchronization boundaries
 
@@ -218,7 +224,7 @@ synchronization and optimization.
 
 ## Run the complete examples
 
-Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.80
+Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.81
 or newer, and configure the matching CANN/Bisheng toolchain. Keep runtime pin
 checking enabled. Reserve an idle A5 device before running either command:
 
