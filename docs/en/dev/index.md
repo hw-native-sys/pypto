@@ -16,6 +16,7 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [Code Generation](codegen/index.md) | Lowering IR to PTO-ISA dialect MLIR and to orchestration C++ |
 | [Backend](backend/index.md) | Backend extensions, lowering pipelines and compile drivers |
 | [Debug](debug/index.md) | Lowering IR to an executable PyTorch script for numerical validation |
+| [Rust Frontend](rust/index.md) | The `rust/` workspace and the `pto_ir` typed emission core |
 
 ## Top-level topics
 
