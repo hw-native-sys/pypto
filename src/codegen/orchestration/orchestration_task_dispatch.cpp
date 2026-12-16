@@ -126,7 +126,6 @@ struct WrapperView {
 struct WrapperViewPlan {
   std::unordered_map<const Var*, WrapperView> views;
   std::vector<StmtPtr> definitions;
-  std::vector<size_t> captures;
 };
 
 WrapperViewPlan PlanWrapperViews(const FunctionPtr& wrapper, const CallPtr& inner,
@@ -173,12 +172,9 @@ WrapperViewPlan PlanWrapperViews(const FunctionPtr& wrapper, const CallPtr& inne
       << "'; bind it before the dispatch scope";
   for (const auto& stmt : scalars.hoisted) refs.VisitStmt(stmt);
   for (const auto* var : refs.var_uses_ordered) {
-    if (refs.var_defs.count(var)) continue;
-    auto param = params.find(var);
-    CHECK_SPAN(param != params.end(), inner->span_)
+    CHECK_SPAN(params.count(var) || refs.var_defs.count(var), inner->span_)
         << "Orchestration codegen cannot resolve local value '" << var->name_hint_
         << "'; bind it before the dispatch scope";
-    plan.captures.push_back(param->second);
   }
   plan.definitions.insert(plan.definitions.begin(), scalars.hoisted.begin(), scalars.hoisted.end());
   return plan;
@@ -649,7 +645,9 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
     // Give each dispatch fresh locals and substitute the sequence once.
     // Reuse ordinary assignment codegen for typed scalars and descriptors.
     std::unordered_map<const Var*, ExprPtr> subst;
-    for (size_t index : plan.captures) {
+    // Dynamic dimensions may be referenced only by the descriptor's type.
+    // Seed all wrapper parameters so type and operand remapping agree.
+    for (size_t index = 0; index < wrapper_func->params_.size(); ++index) {
       size_t unused = kNoDir;
       subst.emplace(wrapper_func->params_[index].get(), resolve_outer_arg(index, &unused));
     }
