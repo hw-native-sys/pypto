@@ -286,20 +286,38 @@ permits differs by direction:
 - **PUT** — the destination is the peer's window. The wait means the source tensor may be
   reused; it says nothing to the receiver, which can still read stale or partial data. The
   sender must notify the receiver after the wait, and the receiver must wait for that
-  notification before reading its window:
+  notification before reading its window.
+
+This continues the PUT kernel above: `final` was consumed there and an event may be
+waited on only once, so reuse that wait's BOOL result rather than waiting again. The
+PUT targeted a single `peer`, and the handshake below matches it — both ranks run the
+same kernel, so each notifies the other.
 
 ```python
 ctx = pld.get_comm_ctx(signal)                 # `signal` is a window shared by the domain
-rank, world = pld.rank(ctx), pld.world_size()
+rank = pld.rank(ctx)
+peer = 1 - rank                                # the single peer the PUT above targeted
 
-ready = pld.system.wait_event(final)           # sender: transfer done, src reusable
-for peer in pl.range(world):                   # tell every peer it may read
-    if peer != rank:
-        pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
-for peer in pl.range(world):                   # and wait for theirs before reading mine
-    if peer != rank:
-        pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+if ready:                                      # the PUT landed: the peer may read
+    pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+else:                                          # it did not: say so instead of going silent
+    pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=2, op=pld.NotifyOp.Set)
+
+pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+if pl.read(signal, [peer, 0]) == 1:            # 2 means the peer's PUT did not land
+    values = pl.load(window, [peer, 0], [1, SIZE])
 ```
+
+Publishing a distinct code on failure matters: a sender that stays silent after a failed
+wait leaves the receiver blocked in `pld.system.wait` forever. `Ge` admits both codes, so
+the receiver always wakes and reads the slot to decide.
+
+`pld.rank`, `pld.system.notify` and `pld.system.wait` are InCore-only, so the handshake
+belongs in the same `@pl.jit.incore` kernel as the PUT. To generalize it past two ranks,
+take the count from `pld.nranks(ctx)` — **not** `pld.world_size()`, which the parser
+accepts only in HOST and CLUSTER_0 orchestration. `tests/st/distributed/test_l3_urma_async.py`
+carries both shapes: `rendezvous` for the two-rank form and `rendezvous_readback` for the
+all-ranks form.
 
 The caller is responsible for publishing and completing every NoCqe prefix. To hand a GET or PUT to the task instead, omit all three controls and consume its event with `pld.system.defer_wait_event` in the same branch and loop iteration.
 

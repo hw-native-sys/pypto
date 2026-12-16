@@ -243,20 +243,35 @@ ready = pld.system.wait_event(final)
 - **GET**：目的张量在本 rank，wait 成功后即可读取。
 - **PUT**：目的张量是对端的 window。wait 成功只表示源张量可以复用，并不通知接收方；接收方
   仍可能读到陈旧或不完整的数据。发送方必须在 wait 之后通知接收方，接收方必须等到该通知后
-  才能读取自己的 window：
+  才能读取自己的 window。
+
+下面这段紧接上面的 PUT kernel：`final` 已在那里被消费，一个 event 只能被 wait 一次，
+因此直接复用那次 wait 的 BOOL 结果，不要重复 wait。上面的 PUT 只面向一个 `peer`，这里的
+握手与之对应——两个 rank 运行同一个 kernel，各自通知对方。
 
 ```python
 ctx = pld.get_comm_ctx(signal)                 # signal 是该通信域共享的 window
-rank, world = pld.rank(ctx), pld.world_size()
+rank = pld.rank(ctx)
+peer = 1 - rank                                # 上面 PUT 所面向的那个对端
 
-ready = pld.system.wait_event(final)           # 发送方：传输完成，src 可复用
-for peer in pl.range(world):                   # 通知每个对端可以读取
-    if peer != rank:
-        pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
-for peer in pl.range(world):                   # 读取本地 window 前等待对端通知
-    if peer != rank:
-        pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+if ready:                                      # PUT 已落地：对端可以读取
+    pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+else:                                          # 未落地：上报失败，而不是保持沉默
+    pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=2, op=pld.NotifyOp.Set)
+
+pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+if pl.read(signal, [peer, 0]) == 1:            # 2 表示对端的 PUT 未落地
+    values = pl.load(window, [peer, 0], [1, SIZE])
 ```
+
+失败时也要发布一个可区分的编码：wait 失败后若发送方保持沉默，接收方会永远阻塞在
+`pld.system.wait` 上。`Ge` 对两个编码都成立，因此接收方总会被唤醒，再读取该槽位来判断。
+
+`pld.rank`、`pld.system.notify` 和 `pld.system.wait` 都是 InCore-only，所以这段握手应与
+PUT 处于同一个 `@pl.jit.incore` kernel 中。若要推广到两个以上的 rank，rank 数应取自
+`pld.nranks(ctx)`，**而不是** `pld.world_size()`——后者 parser 仅在 HOST 与 CLUSTER_0
+orchestration 中接受。`tests/st/distributed/test_l3_urma_async.py` 中两种形态都有：
+两 rank 形态见 `rendezvous`，全 rank 形态见 `rendezvous_readback`。
 
 调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 或 PUT 完成责任交给 task，省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
 
