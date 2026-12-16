@@ -279,11 +279,14 @@ class TestL3HostTensorAllGather:
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
 
-        # The builtin collective must join the per-rank comm ordering chain.
         orch_src = (case_run.work_dir / "orchestration" / "host_orch.py").read_text()
+        # The runtime tracks dependencies by storage base. Rows of one tensor would
+        # serialize all ranks, so each rank needs its own allocation to make progress.
         assert re.search(r'_ord"\] = \[torch\.zeros\(.*for _ in range\(', orch_src), (
             "comm ordering token is not a per-rank list of separate allocations"
         )
+        # The builtin submits separately from publish_orch and consume_orch. All three
+        # must carry the same per-rank token or a wait can run before its producer and deadlock.
         submits = [
             line
             for line in orch_src.splitlines()
