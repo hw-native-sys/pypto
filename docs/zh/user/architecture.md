@@ -1,4 +1,4 @@
-# PyPTO 整体架构
+# 一次加法怎样从 Python 跑到昇腾芯片
 
 [第一个测试](first-test.md)里有两个 128 × 128 的张量，`a` 全是 2，`b` 全是 3。输出 `c` 一开始全是 0。**哪一行让它变成了 5？**
 
@@ -7,9 +7,9 @@ compiled = tile_add.compile(a, b, c, config=RunConfig())
 compiled(a, b, c, config=RunConfig())
 ```
 
-是第二行。第一行准备程序，第二行才用这批数据执行它。下图沿着[示例源码](../../../examples/basics/01_hello_world.py)走一遍单芯片程序首次编译和运行的过程。
+是第二行。第一行准备程序，第二行才用这批数据执行它。跟着[示例源码](../../../examples/basics/01_hello_world.py)，看这个单芯片程序怎样完成编译和执行。
 
-![PyPTO 把 Python 函数解析为 IR，分别生成编排代码和核内代码。调用编译好的程序后，Simpler 调度任务，最后用 PyTorch 检查结果。](../../assets/pypto-flow-zh.svg)
+回到[整体架构图](../index.md)，可以分别查看 Python DSL、IR、Pass 优化和 CodeGen。
 
 ## 01　Python 接口，指定读哪里、写哪里
 

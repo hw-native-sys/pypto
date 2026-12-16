@@ -4,7 +4,7 @@
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
 > `execution_mode`。参见[目标映射](../dev/08-entry-points.md#迁移旧-platform-示例)。
 
-[架构图](architecture.md)里的加法先读入两块数据，再相加并写回。这里把这四行缩成一行 `out[:] = pl.add(a, b)`。你只需要指定对哪两个张量做加法，结果写到哪里。编译器负责把数据搬到片上。
+[加法示例](architecture.md)先读入两块数据，再相加并写回。这里把这四行缩成一行 `out[:] = pl.add(a, b)`。你只需要指定对哪两个张量做加法，结果写到哪里。编译器负责把数据搬到片上。
 
 ## 先读懂加法函数
 

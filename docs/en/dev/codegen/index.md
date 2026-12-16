@@ -1,10 +1,9 @@
 # Code Generation
 
-Lowering PyPTO IR to the two artifacts a compiled program consists of: device
-kernels and the host-side orchestration that launches them.
-
-Both generators follow the same design principle — a **strict 1-to-1 mapping** from
-IR to generated code. Anything that needs a decision was already decided by a pass.
+After the passes, the IR for [`out[:] = pl.add(a, b)`](../../user/02-quickstart.md) contains a call and the kernel extracted from the `CORE_GROUP` block.
+PyPTO turns the call into [C++ orchestration code](01-orchestration_codegen.md) that submits the addition task with `a`, `b` and `out`.
+It emits [PTO code](00-pto_codegen.md) for the kernel that loads both tiles, adds them and writes the result to `out`.
+For this example, PTOAS translates the kernel to C++ and PyPTO adds the entry point the [runtime](../../user/execution/01-run.md) calls.
 
 | Page | What it covers |
 | ---- | -------------- |

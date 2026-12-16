@@ -1,26 +1,17 @@
 # 编译与执行入口
 
-每个入口做什么，以及它属于哪一层。
-
-PyPTO 的编译与执行入口比它拥有的概念要多，而且好几个名字横跨抽象层：有六个不同的
-函数叫 `compile`，而 `run` 既是运行时 worker 句柄上的方法，也是 `PassPipeline` 上的
-方法。本页是这份地图——每个入口接受什么、产出什么、什么时候该用它。
+想看中间表示（IR）、编译程序，或用实际数据运行程序，都可以在这里找到对应的入口。
 
 ## 四个层次
 
-每个入口都恰好属于四层中的一层。名字没有表达出它属于哪一层时，混乱就产生了：
+| 层次 | 做什么 |
+| ---- | ------ |
+| 定义 | 写一个 `@pl.jit` 函数，或在 `@pl.program` 类中用 `@pl.function` 定义方法。 |
+| 编译 | 对 JIT 函数调用 `kernel.compile(*args)`，或把 `ir.Program` 传给 `ir.compile(program)`。 |
+| 产物 | 保存返回的 `CompiledProgram` 或 `DistributedCompiledProgram`，方便下次复用。 |
+| 执行 | 直接调用编译好的程序，或通过 worker 派发。 |
 
-```text
-  define              compile                 artifact                execute
-  ────────────────────────────────────────────────────────────────────────────
-  @pl.program  ──┐                        CompiledProgram      ChipWorker.run()
-  @pl.function   ├─>  ir.compile()   ──>   Distributed-        DistributedWorker.run()
-  @pl.jit      ──┘    kernel.compile()     CompiledProgram     compiled(*args)
-                      kernel.lower()  ──>  ir.Program
-```
-
-产物层之下还有一个**装配层（assembly layer）**——把 `.pto` 与 `.cpp` 变成可加载的
-二进制。它是内部实现，没有受支持的入口。
+程序需要二进制文件时，PyPTO 会按需构建或复用，再把它们装配成运行时可以调用的对象。这些步骤由 PyPTO 自动完成。
 
 ## 如何选择入口
 
@@ -28,12 +19,13 @@ PyPTO 的编译与执行入口比它拥有的概念要多，而且好几个名�
 | -------- | ------ | -- |
 | 一个 `@pl.jit` 内核和 NPU 张量 | Eager 入队 | `pypto.torch.init()` 后调用 `kernel(*args, config=...)` |
 | 一个 `@pl.jit` 内核 | 产物，用于反复派发 | `kernel.compile(*args, config=...)` |
-| 一个 `@pl.jit` 内核 | IR，不做 codegen | `kernel.lower(*args)` |
+| 一个 `@pl.jit` 内核 | 解析后、运行 Pass 前的 IR | `kernel.specialize(*args)` |
+| 一个 `@pl.jit` 内核 | 运行 Pass 后、生成代码前的 IR | `kernel.lower(*args, config=...)` |
 | 一个 `@pl.program` 类 | 产物 | `ir.compile(program, ...)` |
 | 一个 `CompiledProgram` | 派发一次 | `compiled(*args, config=...)` |
 | 一个 `CompiledProgram` 和常驻设备的数据 | 派发多次 | `ChipWorker.run(compiled, *args)` |
 | 一个 `DistributedCompiledProgram` | 派发多次 | `compiled.prepare()` → `DistributedWorker.run(...)` |
-| 磁盘上的一个构建目录 | 派发一次，不重新编译 | `CompiledProgram.from_dir(work_dir)(*args, config=...)` |
+| 磁盘上的单芯片构建目录 | 复用已生成的代码，派发一次 | `CompiledProgram.from_dir(work_dir)(*args, config=...)` |
 | 一个 `CompiledProgram` | 计时派发 | `benchmark(compiled, args, ...)` |
 
 ## Torch eager 执行
@@ -43,31 +35,40 @@ PyPTO 的编译与执行入口比它拥有的概念要多，而且好几个名�
 传入，返回值为调用方 Tensor 别名。省略 config 时使用 onboard 编译。直接调用不接受
 `RunConfig`，runtime 配置由进程初始化持有。
 
-`kernel.compile(..., config=RunConfig(...))` 保留 program 语义，不要求 kernel 初始化。
-通过返回的 `CompiledProgram` 显式执行 program，可使用 host Tensor、模拟器或分布式
-执行。PROGRAM 与 KERNEL 共用编译/缓存实现，能力 key 不同。capture/replay 要求先对各 specialization 执行 eager 预热；
-录制和回放由原生 Torch graph 上下文管理。队列顺序、资源生命周期和验证边界见
+使用 `kernel.compile(..., config=RunConfig(...))` 时，无需先调用 `pypto.torch.init()`。
+执行返回的程序时，可以传入主机上的张量，也可以使用模拟器。分布式程序的编译结果是
+`DistributedCompiledProgram`。
+
+PROGRAM 和 KERNEL 共用编译器和缓存实现，缓存键会区分这两种执行方式。
+录制前，先在 eager 模式下预热每个特化版本。Torch graph 上下文负责录制和回放。
+队列顺序、资源生命周期和验证边界见
 [Torch eager kernel 执行](runtime/kernel-mode.md)。
 
 ## 编译
 
-| 入口 | 层 | 位置 |
-| ---- | -- | ---- |
-| `ir.compile` | 编译驱动 | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
-| `JITFunction.compile` | 特化 + 驱动 | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
-| `JITFunction.lower` | 只做特化，止于 `ir.Program` | 同上 |
-| `device_runner._compile_and_assemble` | 装配 | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
-| `device_runner._compile_single_kernel` / `_compile_single_orchestration` | 装配 | 同上 |
-| `KernelCompiler.compile_incore` | 调用 ptoas | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
+| 公开入口 | 做什么 | 源码 |
+| -------- | ------ | ---- |
+| `JITFunction.specialize` | 特化并解析函数，返回运行 Pass 前的 `ir.Program`。 | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
+| `JITFunction.lower` | 特化并解析函数后，继续运行 Pass，返回变换后的 `ir.Program`。 | 同上 |
+| `JITFunction.compile` | 为这次特化编译程序，或复用已有的编译结果。 | 同上 |
+| `ir.compile` | 对 `ir.Program` 运行 Pass 并生成代码，返回编译好的程序。 | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
 
-只有 `ir.compile` 是受支持的入口；表中其余项列在这里，是为了让 traceback 里出现的
-名字能被定位到某一层。它还遮蔽了 Python 内置的 `compile`，因此更推荐
-`from pypto import ir` 后调用 `ir.compile`，而不是直接导入这个名字。它接受的每个
-选项都是关键字参数；`program` 是唯一的位置参数。
+如果想自己为 JIT 函数设置 `ir.compile` 的编译选项，可以把 `kernel.specialize(*args)` 的结果传给它。
+如果传入 `kernel.lower(*args)` 的结果，Pass 就会重复运行一遍。
 
-它的参数在[编译](../user/execution/00-compile.md)中有说明。
+遇到报错时，可以用下表查调用栈中出现的内部函数。
 
-它可能返回的两种产物类型，以及选定分布式那一种的配置，都从 `pypto.ir` 导出：
+| 内部函数 | 做什么 | 源码 |
+| -------- | ------ | ---- |
+| `pto_backend._compile_pto_module` | 对于普通 Tile 核函数，调用 PTOAS 把 `.pto` 转成 C++。 | [`backend/pto_backend.py`](../../../python/pypto/backend/pto_backend.py) |
+| `device_runner._compile_and_assemble` | 构建或复用二进制文件，再装配成运行时可以调用的对象。 | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
+| `device_runner._compile_single_kernel` / `_compile_single_orchestration` | 分别负责单个核函数和编排代码的编译与二进制缓存。 | 同上 |
+| `KernelCompiler.compile_incore` | 在模拟器上使用时，将核函数编译成共享库。在 NPU 上使用时，编译并链接成设备端 ELF 文件。 | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
+
+建议用 `from pypto import ir` 导入模块后调用 `ir.compile`，以免覆盖 Python 内置的 `compile`。
+只有 `program` 可以按位置传入，其余选项都要写参数名，详见[编译](../user/execution/00-compile.md)。
+
+`pypto.ir` 导出了两种编译结果类型和分布式执行的配置类。
 
 ```python
 from pypto.ir import CompiledProgram, DistributedCompiledProgram, DistributedConfig

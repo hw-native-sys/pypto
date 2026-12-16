@@ -1,4 +1,4 @@
-# PyPTO architecture
+# From Python to Ascend with one addition
 
 The [first test](first-test.md) uses two 128 × 128 tensors. Every element of `a` is 2, every element of `b` is 3, and the output `c` starts at zero. **Which line makes the values in `c` change to 5?**
 
@@ -9,7 +9,7 @@ compiled(a, b, c, config=RunConfig())
 
 The second line. The first prepares a program. The second runs it on this batch of data. Follow the [example source](../../../examples/basics/01_hello_world.py) through the first compilation and execution of a single-chip program.
 
-![PyPTO parses Python into IR and generates orchestration and kernel code. Calling the compiled program lets Simpler schedule the work. PyTorch checks the result.](../../assets/pypto-flow-en.svg)
+Use the [architecture map](../index.md) to explore the Python DSL, IR, passes and code generation.
 
 ## 01 Where does the Python code read and write?
 

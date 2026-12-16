@@ -1,29 +1,14 @@
-# Programming Model
+# Python DSL programming model
 
-The abstractions behind a PyPTO program: three levels of description, a compilation
-pipeline that lowers between them, and the memory hierarchy they are all describing.
+In the [tensor addition example](02-quickstart.md), `out[:] = pl.add(a, b)` expresses the computation. PyPTO adds matching elements and writes the results into the caller's output buffer.
 
-> **Prerequisites:** you have compiled the tensor-level examples in
-> [Writing tensor-level kernels](02-quickstart.md). This page explains what they were doing, and introduces
-> the tile level the quickstart deliberately left out.
+## Where does the addition run?
 
-## Concept
+`@pl.jit` marks the entry point. The scope `with pl.at(level=pl.Level.CORE_GROUP):` places the addition on a core group. To call the same computation from several places, define it separately with `@pl.jit.incore`. The orchestration submits tasks and the runtime uses data dependencies to decide when each task can start.
 
-PyPTO asks you to describe a computation at whatever level of control you actually need,
-and lowers everything else for you. The same program can name whole arrays and let the
-compiler place them, or name individual on-chip buffers and move data by hand — usually
-it does both, in different functions.
+Use tensors to write formulas over entire arrays. Use tiles to control how much data to load at a time and where to start reading. The square example below compares the two approaches.
 
-That flexibility rests on a separation that runs through the whole system: **what to
-compute** is described in your Python source, **where it runs** is described by a
-function's type and level, and **when it runs** is decided by the runtime from a task
-graph the compiler derives. Confusing these three is the root of most early
-misunderstandings, so it is worth reading the rest of this page with the distinction in
-mind.
-
-Nothing in a PyPTO program executes when Python runs it. Decorators parse source into
-IR; passes rewrite that IR; code generation emits device kernels and host orchestration;
-the runtime schedules them. Python is the authoring language, not the execution engine.
+To follow the [architecture map](../index.md) through compilation, see how the parser records Python code in the [intermediate representation (IR)](../dev/ir/index.md).
 
 ## Quickstart: the three levels in one program
 
