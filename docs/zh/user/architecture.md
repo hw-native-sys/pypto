@@ -60,9 +60,11 @@ print(tile_add.lower(a, b, c).as_python())
 
 如果这个例子的 `kernels/` 下只有原始 `.pto`，而且缺少 `kernel_config.py`，先检查 `ptoas --version`。JIT 找不到 PTOAS 时会跳过这一步，仍能查看代码。要执行加法，需[准备好工具链](index.md)后重新编译。
 
-## 05　运行时，什么时候可以开始算
+## 05　编译完成后，谁来调度任务？
 
-调用 `compiled(a, b, c, ...)` 后，PyPTO 加载已有的二进制文件，缺少时再构建。运行时 Simpler 按任务间的依赖关系安排执行。这里仅有一个加法任务，默认的 `RunConfig()` 让它在 A2/A3 模拟器上运行。
+到 `compile()` 返回 `CompiledProgram` 时，[架构图](../index.md)里的四个编译阶段就走完了。此时 `c` 里的数还是 0。
+
+调用 `compiled(a, b, c, ...)` 后，PyPTO 按需构建或复用二进制文件，通过[执行接口](execution/01-run.md)把程序交给独立的 [Simpler 运行时](../dev/00-ecosystem.md#simpler-任务运行时)。Simpler 根据依赖关系调度任务。这个程序只有一个加法任务，默认的 `RunConfig()` 让它在 A2/A3 模拟器上运行。
 
 如果下一项任务要读 `c`，就得等加法写完。若有两项任务都只读 `c`、各自写不同的输出，它们就可以同时开始。下一节用[三个核函数、五个任务](execution-models.md)拆开看这个过程。
 
@@ -75,11 +77,11 @@ print(tile_add.lower(a, b, c).as_python())
 
 ## 对照源码
 
-| 图中位置 | 从这里读起 |
+| 示例步骤 | 从这里读起 |
 | -------- | ---------- |
 | 01–02 接口与解析 | [JIT 特化](../../../python/pypto/jit/decorator.py) · [解析器](../../../python/pypto/language/parser/) |
 | 03 编译变换 | [通用 Pass](../../../python/pypto/ir/pass_manager.py) · [昇腾后端](../../../src/backend/ascend/ascend_lowering_passes.cpp) |
 | 04 代码生成 | [编译入口](../../../python/pypto/ir/compile.py) · [编排代码](../../../src/codegen/orchestration/orchestration_codegen.cpp) · [核内代码](../../../src/codegen/pto/pto_codegen.cpp) · [调用 PTOAS](../../../python/pypto/backend/pto_backend.py) |
 | 05–06 执行与验证 | [装配和派发](../../../python/pypto/runtime/device_runner.py) · [加法测试](../../../tests/st/examples/00_hello_world/test_hello_world.py) |
 
-图中使用显式编译。已有 `@pl.program` 时可以把程序直接交给 `ir.compile`。如果要在 PyTorch 的 NPU 流上直接调用核函数，或让多块芯片协作，先看[编译与执行入口](../dev/08-entry-points.md)。
+这个例子使用显式编译。已有 `@pl.program` 时可以把程序直接交给 `ir.compile`。如果要在 PyTorch 的 NPU 流上直接调用核函数，或让多块芯片协作，先看[编译与执行入口](../dev/08-entry-points.md)。

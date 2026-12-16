@@ -12,8 +12,10 @@ or running it with actual data.
 | Artifact | Keep the returned `CompiledProgram` or `DistributedCompiledProgram` for reuse. |
 | Execute | Call the compiled program or dispatch it through a worker. |
 
-When a program needs binaries, PyPTO builds or reuses them and assembles
-the callable for the runtime. You can leave these steps to PyPTO.
+For a single-chip program, PyPTO builds or reuses binaries and hands them to Simpler for execution. Two directories have similar names but different owners.
+
+- [`python/pypto/runtime/`](../../../python/pypto/runtime/) contains PyPTO's Python execution API. It defines `ChipWorker`, which calls Simpler through [`task_interface.py`](../../../python/pypto/runtime/task_interface.py).
+- The top-level `runtime/` directory is a Git submodule of [Simpler](https://github.com/hw-native-sys/simpler). That repository implements the task scheduler.
 
 ## Choosing an entry point
 

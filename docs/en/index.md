@@ -11,9 +11,9 @@ hide:
 
 <div class="pt-intro" markdown="1">
 
-# PyPTO architecture
+# PyPTO compiler architecture
 
-[Setup](user/index.md) · [First test](user/first-test.md) · [Trace an addition](user/architecture.md) · [API reference](api/index.md)
+[Setup](user/index.md) · [First test](user/first-test.md) · [Trace an addition](user/architecture.md) · [API reference](api/index.md) · [Repositories](dev/00-ecosystem.md)
 
 </div>
 
@@ -145,7 +145,7 @@ hide:
 
 <div class="pt-group" markdown="1">
 
-[Runtime lowering](dev/passes/55-materialize_runtime_scopes.md)
+[Task dependencies and scopes](dev/passes/55-materialize_runtime_scopes.md)
 
 [Dependencies](dev/passes/47-auto_derive_task_dependencies.md)
 [Buffer IR](dev/passes/59-lower_tile_to_buffer.md)
@@ -167,7 +167,7 @@ hide:
 [Orchestration](dev/codegen/01-orchestration_codegen.md)
 
 [Arguments](dev/codegen/01-orchestration_codegen.md#parameter-direction)
-[Task submission](dev/codegen/01-orchestration_codegen.md#phase-68-task-submission-and-control-flow)
+[Emit submit calls](dev/codegen/01-orchestration_codegen.md#phase-68-task-submission-and-control-flow)
 [Orchestration C++](dev/codegen/01-orchestration_codegen.md#output-generated-c)
 
 </div>
@@ -176,9 +176,9 @@ hide:
 
 [InCore](dev/codegen/00-pto_codegen.md)
 
+[Op mapping](dev/codegen/00-pto_codegen.md#operator-mappings)
 [PTO IR · .pto](dev/codegen/00-pto_codegen.md#complete-example)
-[PTOAS](dev/00-ecosystem.md#ptoas-pto-assembler-optimizer)
-[Kernel C++](dev/codegen/02-kernel_wrapper.md)
+[Kernel wrapper](dev/codegen/02-kernel_wrapper.md)
 
 </div>
 
@@ -210,7 +210,8 @@ hide:
 
 <div class="pt-strip pt-compile" markdown="1">
 
-[Compilation](user/execution/index.md)
+[Compilation](user/execution/00-compile.md)
+[Entry points](dev/08-entry-points.md#compile)
 [JIT cache](dev/10-jit-cache.md)
 [Artifacts](dev/09-artifact-store.md)
 [IR verifier](dev/passes/99-verifier.md)
@@ -220,32 +221,10 @@ hide:
 <div class="pt-strip pt-backend" markdown="1">
 
 [Ascend backend](dev/backend/00-backend_handler.md)
-[Synchronization](dev/backend/01-sync_resources.md)
-[Capacity](dev/backend/00-backend_handler.md#memory-capacity)
-[PTO ISA](reference/pto-isa/index.md)
-
-</div>
-
-</div>
-
-<div class="pt-run" markdown="1">
-
-<div class="pt-strip pt-runtime" markdown="1">
-
-[Runtime · Simpler](user/execution/01-run.md)
-[Submission](user/tasks/02-submit.md)
-[ChipWorker](user/execution/01-run.md#explicit-dispatch)
-[Distributed](user/distributed/03-execution.md)
-[Torch eager](dev/runtime/kernel-mode.md)
-
-</div>
-
-<div class="pt-strip pt-target" markdown="1">
-
-[Targets](user/appendix/00-feature-matrix.md)
 [AIC / AIV](reference/pto-isa/00-cluster_architecture.md)
 [L1 / L0 / UB](user/language/03-memory.md#the-spaces)
-[Simulator](user/first-test.md)
+[Synchronization](dev/backend/01-sync_resources.md)
+[Capacity](dev/backend/00-backend_handler.md#memory-capacity)
 
 </div>
 
@@ -253,14 +232,14 @@ hide:
 
 <div class="pt-strip pt-tools" markdown="1">
 
-[Diagnostics](user/tools/index.md)
+[Compiler diagnostics](user/tools/index.md)
+[Errors](user/tools/00-debugging.md)
 [Compile time](dev/01-compile-profiling.md)
+[Pass dumps](user/execution/00-compile.md#pass-dumps)
 [IR trace](user/tools/03-ir-trace.md)
 [Memory map](user/tools/02-memory-map.md)
+[Torch codegen](user/tools/01-torch-codegen.md)
 [Precision](user/precision/00-workflow.md)
-[Timeline](user/performance/00-swimlane.md)
-[Kernel trace](user/tools/06-incore-trace.md)
-[Replay](user/tools/05-replay.md)
 
 </div>
 

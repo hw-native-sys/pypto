@@ -6,7 +6,7 @@
 
 Follow a single-chip compilation in the [addition example](../architecture.md). For a `@pl.jit` function, call `kernel.compile(*args)` to specialize the program using the sample shapes and types. If you have a program defined with `@pl.program`, call `ir.compile(program)` directly.
 
-The compiler transforms the IR and generates orchestration and kernel code. For a regular tile kernel, PTOAS translates `.pto` to C++. The returned `CompiledProgram` records the artifact directory and the information needed to dispatch the program. When you call the object, the runtime builds or reuses binaries as needed.
+The compiler transforms the IR and generates orchestration and kernel code. For a regular tile kernel, PTOAS translates `.pto` to C++. The returned `CompiledProgram` records the artifact directory and the information needed to dispatch the program. When you call this object, PyPTO builds or reuses the binaries and passes the assembled program to the Simpler runtime for execution.
 
 ## Compile and inspect the artifacts
 
@@ -94,7 +94,7 @@ want when the question is "which pass changed this".
 | `passes_dump/` | Per-pass IR snapshots, when `dump_passes` asks for them |
 | `ptoas/` | Generated `.pto` per InCore function, beside the `.cpp` ptoas produced |
 | `kernels/` | Kernel C++ sources, or raw `.pto` for regular tile kernels when skipping PTOAS |
-| `orchestration/` | C++ sources that submit tasks |
+| `orchestration/` | C++ code that submits tasks to Simpler |
 | `kernel_config.py` | Orchestration entry and kernel registrations. Skipping PTOAS omits this file for the tile example |
 | `report/perf_hints.log` | Compile-time performance hints ([Performance](../performance/index.md)) |
 | `report/pipeline_profile.*` | Per-stage compile timing, when `profiling=True` |
