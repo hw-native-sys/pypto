@@ -976,7 +976,10 @@ class TestSessionWorkerLease:
             _build_call_config=Mock(),
             output_indices=(),
         )
-        with patch("pypto.runtime.worker._SimplerWorker") as worker:
+        with (
+            patch("pypto.runtime.worker._SimplerWorker") as worker,
+            patch("pypto.runtime.worker._SimplerCallConfig"),
+        ):
             with lease_mod.register_case_with_lease(compiled, config) as handle:
                 handle(1)
             compiled.chip_callable = _BoxedCallable()
