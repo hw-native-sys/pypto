@@ -527,5 +527,56 @@ def test_l2_all_to_all_v_staging_chunks(case_run, test_config):
             assert torch.equal(recv, counts.transpose(0, 1)), f"Counts differ at iteration {iteration}"
 
 
+_DOMAIN_MISMATCH_CASE = pytest.param(
+    st.case(
+        functools.partial(_build_l2_all_to_all_v_program, 4, MAX_RECV, 1),
+        inputs={
+            "inputs": st.tensor((4, 4 * MAX_RECV, SIZE), pl.FP32),
+            "send_counts": st.tensor((4, 4, 1), pl.INT32),
+            ("inputs", "send_counts"): functools.partial(_golden_inputs, 4, MAX_RECV),
+            "outputs": st.zeros((4, 4 * MAX_RECV, SIZE), pl.FP32),
+            "recv_outputs": st.zeros((4, 4, 1), pl.INT32),
+        },
+        golden=lambda tensors: _compute_all_to_all_v_golden(
+            tensors["inputs"], tensors["send_counts"], MAX_RECV
+        ),
+        compare=_make_uniform_compare(4, MAX_RECV),
+        name="l2_all_to_all_v_domain_smaller_than_program",
+    ),
+    marks=pytest.mark.multi_card(2),
+)
+
+
+class TestL2TensorAllToAllVSignalDomain:
+    """The kernel's rejection of a signal that disagrees with its runtime domain."""
+
+    @st.cases(_DOMAIN_MISMATCH_CASE)
+    def test_domain_smaller_than_program_is_rejected(self, case_run):
+        """A program built for four ranks must be rejected on a two-rank domain.
+
+        Every compile-time gate admits it. The deducer ties the signal's row
+        count to ``send_counts``' and both say four, and the CHIP rail only
+        learns the real domain size from ``CommContext::rankNum`` at run time,
+        so no pass can compare the two.
+
+        **Assert on how it fails, not merely that it does.** Without the
+        kernel's guard this case still fails -- but only in golden validation,
+        after running to completion: the exchange indexes the signal with a
+        rank count the window does not have, and the barrier writes past the
+        row it owns. Here that lands inside the rank's own oversized signal
+        allocation and merely corrupts the results; with a window sized to the
+        program it is a write into a peer's memory. A golden mismatch at this
+        case therefore means the launch was admitted and the guard is gone,
+        which is why `not passed` alone would not discriminate.
+        """
+        assert not case_run.passed, (
+            "a communication domain smaller than the program's rank count must be rejected"
+        )
+        assert "golden validation failed" not in str(case_run.error), (
+            "the launch was admitted and produced wrong results rather than being rejected, "
+            f"so the kernel's signal-domain guard is not firing: {case_run.error}"
+        )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", *sys.argv[1:]])
