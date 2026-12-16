@@ -252,3 +252,32 @@ shape.
 
 `pld.tensor.indexed_all_to_all_v` supports L2 orchestration only. Calls directly
 from a HOST orchestrator are rejected before window resolution.
+
+## HOST multi-core allgather partition
+
+`core_num` selects the number of AIV blocks the HOST allgather builtin uses.
+Unlike the broadcast / reduce_scatter builtins — whose blocks partition the
+data-row tile range — allgather's blocks partition the **destination peer
+range**: block `b` of `active_blocks = min(block_num, signal_stride)` owns
+peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)` and pushes this
+rank's chunk into those peers' `target[my_rank, :]`. Slices may be of unequal
+size when `NR % active_blocks != 0`, with the "include self (HCCL identity)"
+push naturally owned by whichever slice contains `my_rank`.
+
+The barrier is symmetric per-block: block `b` publishes on every peer's lane
+`[r, b]` and waits on local `[peer, b]` for every peer; the aggregate across
+blocks `0..active_blocks-1` is "every rank's every block has completed".
+
+`core_num` must be a positive compile-time int no larger than the configured
+backend's AIV core count. InCore calls must keep `core_num == 1`; an InCore
+collective inside a multi-block `pl.spmd` launch is rejected by
+`LowerCompositeOps` at compile time.
+
+The InCore lowering is stricter than the deducer on one point: its barrier
+indexes one cell per rank, so it requires `signal` to be 2D `[NR, 1]`
+(`ValidateMeshSignalShape`). A `[NR, 1]` signal therefore satisfies both paths,
+while a rank-one `[NR]` signal is HOST-only. A signal shaped for ring
+`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on the
+InCore path. On the HOST path it also cannot be shared when `NR != 2`; at
+`NR = 2` that shape equals `[NR, 2]`, which HOST admits only when
+`core_num <= 2`.

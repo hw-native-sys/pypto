@@ -811,29 +811,7 @@ Each rank contributes one row `[1, SIZE]`. The call returns the window-bound `Di
 
 **CCU domains.** Ascend950 (`a5`) supports straight-line CHIP calls on 2–64 ranks with Simpler's domain-binding ABI v2. Input, target and signal must be full, packed ND windows with positive static shapes in the same domain. The signal supplies a task dependency. CCU channels handle the peer handshake. Give each mode its own three windows when both modes run on the same workers. See [CCU lowering and execution](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
 
-**HOST multi-core (`core_num > 1`).** `core_num` selects the number of AIV
-blocks used by the HOST allgather builtin. Unlike the broadcast /
-reduce_scatter builtins — whose blocks partition the data-row tile range —
-allgather's blocks partition the **destination peer range**: block `b` of
-`active_blocks = min(block_num, signal_stride)` owns peers
-`[b * NR / active_blocks, (b + 1) * NR / active_blocks)` and pushes this
-rank's chunk into those peers' `target[my_rank, :]`. Slices may be of
-unequal size when `NR % active_blocks != 0`, with the "include self
-(HCCL identity)" push naturally owned by whichever slice contains
-`my_rank`. The barrier is symmetric per-block: block `b` publishes on
-every peer's lane `[r, b]` and waits on local `[peer, b]` for every
-peer; the aggregate across blocks `0..active_blocks-1` is "every rank's
-every block has completed". `core_num` must be a positive compile-time
-int no larger than the configured backend's AIV core count. InCore calls
-must keep `core_num == 1`; an InCore collective inside a multi-block
-`pl.spmd` launch is rejected by `LowerCompositeOps` at compile time.
-
-**Shape contract.** The deducer compares `target.shape[1]` with
-`local_data.shape[1]` structurally rather than requiring a compile-time
-constant, so a symbol shared by both sides is admissible — including a runtime
-chunk width. The rail form `[TP, width * D]` is therefore valid; `[TP * width,
-D]` is not, and is rejected at IR construction with *"target SIZE must equal
-input SIZE"*.
+**HOST multi-core (`core_num > 1`).** Allgather's blocks partition the **destination peer range**, not the data-row tile range broadcast and reduce_scatter split. `core_num` must be a positive compile-time int no larger than the backend's AIV core count; InCore calls must keep `core_num == 1`. Slice arithmetic, the barrier aggregate and the InCore signal-shape restriction are in [the pass reference](passes/52-lower_host_tensor_collectives.md#host-multi-core-allgather-partition).
 
 **Default shape contract.** The target shape is `[NR, SIZE]`. Its trailing extent must structurally equal the input's trailing extent, including a shared runtime width. For an input row of width `width * D`, use `[TP, width * D]`. IR construction rejects `[TP * width, D]` with *“target SIZE must equal input SIZE”*.
 
@@ -846,15 +824,6 @@ one of **`[NR]`** or **`[NR, signal_stride]`** with `signal_stride` a positive
 constant — the path-specific restrictions above still apply (HOST rank-2 needs
 `signal_stride >= core_num`, InCore requires `[NR, 1]`); and `local_data` and
 `target` must be different buffers — aliasing them is a cross-process data race.
-
-The InCore lowering is stricter than the deducer on one point: its barrier
-indexes one cell per rank, so it requires `signal` to be 2D `[NR, 1]`
-(`ValidateMeshSignalShape`). A `[NR, 1]` signal therefore satisfies both paths,
-while a rank-one `[NR]` signal is HOST-only. A signal shaped for ring
-`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on the
-InCore path. On the HOST path it also cannot be shared when `NR != 2`; at
-`NR = 2` that shape equals `[NR, 2]`, which HOST admits only when
-`core_num <= 2`.
 
 **Default InCore lowering.** `pld.tile.put` handles chunking for static and runtime widths with a bounce buffer of at most 16 KiB. Bind symbolic extents to a kernel scalar, loop variable or physical tensor-shape parameter for PTO codegen. The barrier indexes one cell per rank. Give ring allreduce's `[2*(NR-1), NR]` signal a separate window. See [allreduce chunking](#pldtensorallreduce).
 
