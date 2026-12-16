@@ -36,6 +36,11 @@
 #include "src/codegen/pto/vf_emitter.h"
 
 namespace pypto::codegen {
+
+bool IsBlockBroadcastLoad(const ir::CallPtr& call) {
+  return ir::IsOp(call, "reg.load") && call->GetKwarg<bool>("repeat_block", false);
+}
+
 namespace {
 using namespace ir;  // NOLINT(build/namespaces)
 
@@ -90,7 +95,7 @@ class ScopeOperands : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
-    micro |= IsOp(call, "reg.squeeze_store_init");
+    micro |= IsOp(call, "reg.squeeze_store_init") || IsBlockBroadcastLoad(call);
     if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
     }
@@ -186,11 +191,11 @@ std::string RegScopeEmitter::GetRegTypeString(const ir::RegTypePtr& type) const 
   if (micro_reg_scope_) {
     if (type->GetRegKind() == ir::RegKind::MaskReg) {
       CHECK(type->GetShape() == 64 || type->GetShape() == 128 || type->GetShape() == 256)
-          << "Squeeze-store micro lowering requires 64-, 128- or 256-lane masks";
+          << "Register micro lowering requires 64-, 128- or 256-lane masks";
       return "!pto.mask<b" + std::to_string(2048 / type->GetShape()) + ">";
     }
     CHECK(type->GetShape() == static_cast<int64_t>(256 / type->GetDType().GetByte()))
-        << "Squeeze-store micro lowering requires full 256-byte registers";
+        << "Register micro lowering requires full 256-byte registers";
     return "!pto.vreg<" + std::to_string(type->GetShape()) + "x" + RegisterElement(type->GetDType()) + ">";
   }
   if (type->GetRegKind() == ir::RegKind::MaskReg) {
@@ -320,7 +325,7 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     auto var = AsVarLike(target);
     auto address = reg_addresses_.find(var.get());
     INTERNAL_CHECK_SPAN(address != reg_addresses_.end(), call->span_)
-        << "Internal error: missing squeeze-store memory capture";
+        << "Internal error: missing register memory capture";
     auto tile = As<TileType>(target->GetType());
     const auto element = RegisterElement(tile->dtype_);
     if (tile->tile_view_ && tile->tile_view_->start_offset) {
@@ -378,13 +383,14 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
   }
   if (IsOp(call, "reg.load") || IsOp(call, "reg.store")) {
     CHECK_SPAN(GetKwargOr<int>(call->kwargs_, "block_stride", 0) == 0, call->span_)
-        << "Squeeze-store micro lowering requires contiguous register loads and stores";
+        << "Register micro lowering does not support block_stride";
     const auto base = pointer(args[0], value(args[1]));
     auto tile = As<TileType>(args[0]->GetType());
     auto ptr_type = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
     auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
     if (IsOp(call, "reg.load")) {
-      cg_.Emit(name + " = pto.vlds " + base + "[" + zero + "] : " + ptr_type + ", index -> " +
+      const auto dist = IsBlockBroadcastLoad(call) ? " {dist = \"BRC_BLK\"}" : "";
+      cg_.Emit(name + " = pto.vlds " + base + "[" + zero + "]" + dist + " : " + ptr_type + ", index -> " +
                GetRegTypeString(As<RegType>(call->GetType())));
       bind();
     } else {
@@ -397,7 +403,7 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     return true;
   }
   auto result_reg = As<RegType>(call->GetType());
-  CHECK_SPAN(result_reg, call->span_) << "Unsupported result in squeeze-store micro lowering";
+  CHECK_SPAN(result_reg, call->span_) << "Unsupported result in register micro lowering";
   auto result_type = GetRegTypeString(result_reg);
   if (IsOp(call, "reg.full_mask")) {
     cg_.Emit(name + " = pto.pset_b" + std::to_string(2048 / result_reg->GetShape()) +
@@ -413,16 +419,26 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     cg_.Emit(name + " = " + opcode + " " + value(args[0]) + ", " + value(args[1]) + ", " + value(args[2]) +
              ", \"" + GetStringKwarg(call->kwargs_, "predicate", "") + "\" : " + type(args[0]) + ", " +
              type(args[1]) + ", " + type(args[2]) + " -> " + result_type);
-  } else if (IsOp(call, "reg.add") || IsOp(call, "reg.adds") || IsOp(call, "reg.bitwise_xor")) {
-    const auto opcode = IsOp(call, "reg.add")    ? "pto.vadd"
-                        : IsOp(call, "reg.adds") ? "pto.vadds"
-                                                 : "pto.vxor";
-    auto [mask, mask_type] = governing_mask(result_reg->GetShape(), 2);
+  } else if (IsOp(call, "reg.add") || IsOp(call, "reg.adds") || IsOp(call, "reg.bitwise_xor") ||
+             IsOp(call, "reg.neg") || IsOp(call, "reg.mul") || IsOp(call, "reg.mula")) {
+    // Keep RoPE factors in physical registers from BRC_BLK through the fused
+    // update. VMULA takes the accumulator first, matching reg.mula.
+    const auto opcode = IsOp(call, "reg.bitwise_xor")
+                            ? "pto.vxor"
+                            : "pto.v" + call->op_->name_.substr(std::string("reg.").size());
+    const size_t inputs = IsOp(call, "reg.neg") ? 1 : IsOp(call, "reg.mula") ? 3 : 2;
+    auto [mask, mask_type] = governing_mask(result_reg->GetShape(), inputs);
     const auto lhs = value(args[0]);
+    std::string operands = lhs;
+    std::string types = type(args[0]);
+    for (size_t i = 1; i < inputs; ++i) {
+      operands += ", " + value(args[i]);
+      types += ", " + type(args[i]);
+    }
     const bool merging = IsMergingXor(call);
     const auto computed = merging ? cg_.NewNamedTemp("xor_active") : name;
-    cg_.Emit(computed + " = " + opcode + " " + lhs + ", " + value(args[1]) + ", " + mask + " : " +
-             type(args[0]) + ", " + type(args[1]) + ", " + mask_type + " -> " + result_type);
+    cg_.Emit(computed + " = " + opcode + " " + operands + ", " + mask + " : " + types + ", " + mask_type +
+             " -> " + result_type);
     if (merging) {
       cg_.Emit(name + " = pto.vsel " + computed + ", " + lhs + ", " + mask + " : " + result_type + ", " +
                result_type + ", " + mask_type + " -> " + result_type);
@@ -479,7 +495,7 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     cg_.Emit(name + " = pto.vbitcast " + value(args[0]) + " : " + type(args[0]) + " -> " + result_type);
   } else if (IsOp(call, "reg.broadcast")) {
     CHECK_SPAN(As<ScalarType>(args[0]->GetType()), call->span_)
-        << "Squeeze-store micro broadcast requires a scalar";
+        << "Register micro broadcast requires a scalar";
     if (args.size() == 2) {
       cg_.Emit(name + " = pto.vdup " + value(args[0]) + ", " + value(args[1]) + " : " + type(args[0]) + ", " +
                type(args[1]) + " -> " + result_type);
@@ -544,7 +560,7 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     cg_.Emit(name + " = " + opcode + " " + operands + ", " + control + " : " + types + ", " + control_type +
              " -> " + result_type);
   } else {
-    CHECK_SPAN(false, call->span_) << call->op_->name_ << " is not supported in squeeze-store micro lowering";
+    CHECK_SPAN(false, call->span_) << call->op_->name_ << " is not supported in register micro lowering";
   }
   bind();
   return true;

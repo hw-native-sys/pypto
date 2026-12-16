@@ -51,7 +51,8 @@ class VFOperands : public var_collectors::VarDefUseCollector {
   std::map<const Var*, VarPtr> references;
   bool has_loop = false;
   bool has_branch = false;
-  bool micro = false;
+  bool squeeze = false;
+  bool block_broadcast = false;
   // A squeeze-store stream selects physical lowering for its whole scope,
   // even when its initializer follows the first loop.
   ForStmtPtr needs_micro;
@@ -137,7 +138,8 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     var_collectors::VarDefUseCollector::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
-    micro |= IsOp(call, "reg.squeeze_store_init");
+    squeeze |= IsOp(call, "reg.squeeze_store_init");
+    block_broadcast |= IsBlockBroadcastLoad(call);
     if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
       // VMI adds the view origin when materializing an address. Its scalar
@@ -235,11 +237,11 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   VFOperands operands;
   operands.VisitStmt(scope->body_);
   if (operands.needs_micro) {
-    CHECK_SPAN(operands.micro, operands.needs_micro->span_)
+    CHECK_SPAN(operands.squeeze, operands.needs_micro->span_)
         << "VF pl.range requires a signed scalar carry or a squeeze-store stream; use pl.hardware_loop "
            "for register-only loops";
   }
-  CHECK_SPAN(!operands.has_branch || !operands.micro, scope->span_)
+  CHECK_SPAN(!operands.has_branch || !operands.squeeze, scope->span_)
       << "Runtime branches are unsupported in squeeze-store scopes";
 
   // Collapse SSA store versions to their existing caller view. Memoization
@@ -264,7 +266,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
 
   PTOCodegen helper(cg_.backend_);
   helper.emit_source_loc_ = cg_.emit_source_loc_;
-  helper.reg_emitter_->EnterHelperScope(operands.micro);
+  helper.reg_emitter_->EnterHelperScope(operands.squeeze || operands.block_broadcast);
   helper.fs_->core.current_function = cg_.fs_->core.current_function;
   helper.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
   helper.fs_->core.constants_indent = "    ";
@@ -338,16 +340,19 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
                 start_const->value_ <= (*storage_bytes - view.byte_offset - *view_bytes) / element_bytes)),
           call->span_)
           << "VF C2V view must fit within the received tile";
-      if (access->dtype_ == DataType::FP8E4M3FN && IsOp(call, "reg.load") && call->HasKwarg("block_stride")) {
+      const bool fp8_strided =
+          access->dtype_ == DataType::FP8E4M3FN && IsOp(call, "reg.load") && call->HasKwarg("block_stride");
+      if (fp8_strided || IsBlockBroadcastLoad(call)) {
         // The FIFO slice displacement is recorded on the emitted handle,
         // outside the TileView and MemRef seen by register type deduction.
         // Check the first address and every subsequent slot in the ring.
         const auto offset = ir::As<ir::ConstInt>(call->args_[1]);
         const auto origin = pipe->second.reservation.first % 32 + view.byte_offset % 32 +
-                            (start_const ? start_const->value_ % 32 : 0);
-        CHECK_SPAN(offset && (origin + offset->value_ % 32) % 32 == 0 && pipe->second.slot_size % 32 == 0,
+                            (start_const ? (start_const->value_ % 32) * element_bytes : 0);
+        CHECK_SPAN(offset && (origin + (offset->value_ % 32) * element_bytes) % 32 == 0 &&
+                       pipe->second.slot_size % 32 == 0,
                    call->span_)
-            << "FP8E4M3FN block-strided reg.load requires a 32-byte aligned C2V address in every slot";
+            << "Block reg.load requires a 32-byte aligned C2V address in every slot";
       }
     }
     auto [it, inserted] = captures.emplace(root.get(), arguments.size());

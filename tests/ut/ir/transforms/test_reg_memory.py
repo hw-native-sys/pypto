@@ -307,6 +307,23 @@ def test_strided_load_accepts_uninitialized_gaps():
     initialize(memory_program(writes=(0,), block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2))
 
 
+@pytest.mark.parametrize("active", [7, 8])
+def test_repeat_block_requires_eight_initialized_elements(active):
+    # A masked store writes only a prefix. The repeated load needs every
+    # element of one 32-byte block, even though it returns 64 lanes.
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        storage = pl.tile.create([128], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            mask = pl.reg.active_mask(active, lanes=64)
+            written = pl.reg.store(storage, 8, value, mask)
+            _loaded = pl.reg.load(written, 8, lanes=64, repeat_block=True)
+
+    with pytest.raises(ValueError, match="uninitialized") if active == 7 else nullcontext():
+        initialize(ir.Program([kernel], "RepeatBlock", SPAN))
+
+
 @pytest.mark.parametrize("active, read_gap", [(256, False), (255, False), (256, True)])
 def test_fp8_scale_load_checks_only_initialized_blocks(active, read_gap):
     # Fill the scale bytes via their INT8 alias. The FP8 load must check the

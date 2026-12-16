@@ -208,11 +208,21 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`，目标 Vec Tile。`offset`，起始元素索引。`value`，必需的 VecReg，虽然 Python 默认值为 None。`mask`，可选写掩码。仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`。value 与 Tile dtype 必须一致 |
 
+`repeat_block=True` 要求 FP32 或 UINT32 源数据、`lanes=64` 和静态元素偏移，
+并且不能同时指定 `block_stride`。计入视图和分配偏移后的地址须按 32 字节对齐。
+只读取一个完整且已初始化的块，结果满足 `out[i] = tile[offset + i % 8]`。
+例如在有 16 个元素的 Tile 上，`pl.reg.load(tile, 8, lanes=64, repeat_block=True)`
+将最后八个元素按原顺序重复八次。`group_broadcast` 则在每组内重复单个值。
+
+A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
+该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
+`block_stride` 的读写）放在单独的寄存器作用域中。
+
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**。
-`offset` 的单位为元素。省略 stride 时连续访存。令元素字节数为 `E`、
+`offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、
 块宽为 `B = 32 / E`，活动 lane `i` 访问元素
 `offset + (i // B) * block_stride * B + i % B`。
 跨步读取的每个块都必须完整且已初始化。FP8E4M3FN 跨步读取要求 256 个 lane，

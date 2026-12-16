@@ -125,6 +125,68 @@ def test_bundle_fp8_scale_loads_use_typed_stride(tmp_path):
 
 
 @pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype,element", [(pl.FP32, "float"), (pl.UINT32, "i32")])
+def test_bundle_repeat_block_loads(dtype, element, tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(src: pl.Tensor[[1, 24], dtype]):
+        tile = pl.tile.load(src, [0, 0], [1, 24], target_memory=pl.Mem.Vec)
+        buf = pl.reshape(tile, [24])
+        dst = pl.tile.create([128], dtype, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            first = pl.reg.load(buf, 8, lanes=64, repeat_block=True)
+            last = pl.reg.load(buf, 16, lanes=64, repeat_block=True)
+            updated = pl.reg.store(dst, value=first)
+            _out = pl.reg.store(updated, 64, last)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "RepeatBlock", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    inline = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    for source in (inline, helper.source):
+        loads = [line for line in source.splitlines() if "pto.vlds " in line]
+        assert len(loads) == 2 and all('dist = "BRC_BLK"' in line for line in loads)
+        assert "pto.vmi." not in source and "pto.vgather" not in source
+    compile_vf_bundle(bundle, tmp_path)
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    calls = [line for line in llvm.splitlines() if f"call <64 x {element}> @llvm.hivm.vldsx1." in line]
+    assert len(calls) == 2 and all("i32 15, i32 0" in line for line in calls)
+    # The two RoPE blocks advance by eight words, independent of the 64-lane result.
+    for offset in (8, 16):
+        assert re.search(rf"getelementptr {element}, .*i64 {offset}\b", llvm)
+
+
+@pytest.mark.ptoas_compile
+def test_repeat_block_rope_and_index_mask(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        factors = pl.tile.full([16], pl.FP32, 1.0)
+        indices = pl.tile.full([8], pl.UINT32, 1)
+        data = pl.tile.full([128], pl.FP32, 2.0)
+        dst = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            cos = pl.reg.load(factors, 0, lanes=64, repeat_block=True)
+            sin = pl.reg.load(factors, 8, lanes=64, repeat_block=True)
+            ids = pl.reg.load(indices, lanes=64, repeat_block=True)
+            full = pl.reg.full_mask(lanes=64)
+            valid = pl.reg.compares(ids, 32, full, predicate="lt")
+            x = pl.reg.load(data, lanes=64)
+            y = pl.reg.load(data, 64, lanes=64)
+            acc = pl.reg.mul(x, cos)
+            neg_sin = pl.reg.neg(sin)
+            rotated = pl.reg.mula(acc, y, neg_sin)
+            _out = pl.reg.store(dst, value=rotated, mask=valid)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "BlockConsumers", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.source.count('dist = "BRC_BLK"') == 3
+    assert all(op in helper.source for op in ("pto.vcmps ", "pto.vmul ", "pto.vneg ", "pto.vmula "))
+    compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16, DataType.INT16, DataType.INT32])
 @pytest.mark.parametrize("saturate", [True, False])
 def test_bundle_masked_register_conversion(dtype, saturate, tmp_path):
@@ -972,6 +1034,31 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
     assert bundle.caller_source.count("func.call @__pypto_c2v_release_") == 2
+
+
+@pytest.mark.parametrize("displacement", [8, 1])
+def test_fifo_repeat_block_checks_byte_alignment(displacement):
+    program = fifo_program(
+        f"""
+        window = pl.slice(received, [1, 8], [0, {displacement}])
+        flat = pl.reshape(window, [8])
+        with pl.reg_scope():
+            _values = pl.reg.load(flat, 0, lanes=64, repeat_block=True)
+        pl.tfree_to_aic(received, split=0)
+        """,
+        slot_size=4096,
+        reserved=8192,
+        shape=(1, 1024),
+    )
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(program)
+    if displacement == 1:
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            codegen.PTOCodegen().generate_bundle(program)
+    else:
+        (helper,) = codegen.PTOCodegen().generate_bundle(program).helpers
+        assert helper.capture_byte_offsets == [32]
+        assert 'dist = "BRC_BLK"' in helper.source
 
 
 @pytest.mark.parametrize("displacement", [32, 1])

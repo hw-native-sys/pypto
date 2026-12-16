@@ -623,6 +623,57 @@ def test_block_strided_load_checks_only_accessed_valid_shape():
         call("load", [src, integer(1)], lanes=64, block_stride=2)
 
 
+@pytest.mark.parametrize("dtype", [DataType.FP32, DataType.UINT32])
+def test_repeat_block_reads_one_complete_block(dtype):
+    src = ir.Var("src", ir.TileType([24], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    for offset in (8, 16):
+        loaded = call("load", [src, integer(offset)], lanes=64, repeat_block=True)
+        assert (reg_type(loaded).dtype, reg_type(loaded).lanes) == (dtype, 64)
+        effect = ir.get_reg_memory_effect(loaded)
+        assert effect["access"] == ir.ArgEffect.Read
+        assert (effect["begin"], effect["end"]) == (offset, offset + 8)
+    short = ir.Var("short", ir.TileType([23], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="capacity bounds"):
+        call("load", [short, integer(16)], lanes=64, repeat_block=True)
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        call("load", [src, integer(9)], lanes=64, repeat_block=True)
+
+
+def test_repeat_block_respects_view_and_allocation():
+    base = ir.Var("base", ir.PtrType(), SPAN)
+
+    def load(byte_offset=16, size=48, valid=10):
+        memref = ir.MemRef(base, byte_offset, size, SPAN)
+        view = ir.TileView([valid], [1], integer(2))
+        src = ir.Var("src", ir.TileType([10], DataType.UINT32, memref, view, ir.MemorySpace.Vec), SPAN)
+        return call("load", [src, integer(2)], lanes=64, repeat_block=True)
+
+    # The first address is 16 bytes + (2 + 2) * 4 bytes. Only the final
+    # address needs block alignment. The read ends at the allocation boundary.
+    effect = ir.get_reg_memory_effect(load())
+    assert effect["root"] is base
+    assert (effect["begin"], effect["end"]) == (8, 16)
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        load(byte_offset=12)
+    with pytest.raises(ValueError, match="root capacity"):
+        load(size=47)
+    with pytest.raises(ValueError, match="valid_shape"):
+        load(valid=9)
+
+
+def test_repeat_block_rejects_invalid_load_modes():
+    with pytest.raises(ValueError, match="block_stride"):
+        call("load", [tile(), integer(0)], lanes=64, repeat_block=True, block_stride=1)
+    with pytest.raises(ValueError, match="repeat_block"):
+        call("load", [tile(), integer(0)], lanes=32, repeat_block=True)
+    signed = ir.Var("signed", ir.TileType([64], DataType.INT32, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="FP32 or UINT32"):
+        call("load", [signed, integer(0)], lanes=64, repeat_block=True)
+    dynamic = ir.Var("offset", ir.ScalarType(DataType.INDEX), SPAN)
+    with pytest.raises(ValueError, match="static integer"):
+        call("load", [tile(), dynamic], lanes=64, repeat_block=True)
+
+
 @pytest.mark.parametrize("offset, end", [(256, 2304), (2560, 4608)])
 def test_fp8_scale_load_bounds(offset, end):
     # Eight records have 256 payload bytes and 32 scale bytes each. Dependencies

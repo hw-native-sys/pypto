@@ -26,6 +26,10 @@ namespace pypto::codegen {
 
 class PTOCodegen;
 
+/// A5 BRC_BLK has no VMI equivalent. Select physical registers for the
+/// enclosing scope, since a VMI operation cannot consume a physical value.
+bool IsBlockBroadcastLoad(const ir::CallPtr& call);
+
 class RegScopeEmitter {
  public:
   explicit RegScopeEmitter(PTOCodegen& cg);
