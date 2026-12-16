@@ -1357,9 +1357,8 @@ def benchmark(
         device_id: NPU device index. Defaults to ``RunConfig``'s default.
             Mutually exclusive with *config*. **L2 only** — not accepted for L3
             (device set comes from ``distributed_config.device_ids``).
-        config: Optional :class:`~pypto.runtime.RunConfig`. L2: full control
-            (``aicpu_thread_num``); pass this
-            *or* *platform*/*device_id*, not both. L3: forwarded per dispatch for
+        config: Optional :class:`~pypto.runtime.RunConfig`. L2: pass either
+            *config* or *platform*/*device_id*. L3: forwarded per dispatch for
             ring-sizing overrides (``ring_task_window`` / ``ring_heap`` /
             ``ring_dep_pool``); ``None`` reuses the prepared baseline.
         persistent: L3 only. Reuse retained CommDomains across all warmup and

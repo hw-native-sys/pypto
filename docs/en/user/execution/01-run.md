@@ -168,8 +168,12 @@ in-core code preserves their declared element types.
 | `platform` / `device_id` | Which device, and which artifact the worker will accept |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Runtime ring sizing ([Memory](../performance/05-memory.md)) |
-| `aicpu_thread_num` | AICPU thread count override |
 | `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar caching and profile-guided optimization (PGO) for this dispatch |
+
+The platform selects the AICPU thread count automatically. Omit
+`RunConfig.aicpu_thread_num` in new code. PyPTO accepts this field for
+compatibility and ignores its value. Values other than `None` or `0` trigger
+a `DeprecationWarning`.
 
 Use `RunConfig(calendar_pgo_mode="graph_only")` when Graph phases repeat but
 the surrounding tasks change. The default (`"default"` or `0`) caches and trains

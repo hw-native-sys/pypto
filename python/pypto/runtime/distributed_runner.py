@@ -40,7 +40,7 @@ from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
-from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file
+from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file, _warn_ignored_aicpu_thread_num
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 from .window_sources import normalize_window_sources
 
@@ -934,14 +934,9 @@ def _make_call_config(
 ) -> Any:
     """Build a simpler ``CallConfig`` from the distributed config.
 
-    The ``aicpu_thread_num`` baseline always comes from the
-    program's :class:`DistributedConfig`. When *run_config* is given, its
-    per-task ring-sizing overrides (``ring_task_window`` / ``ring_heap`` /
-    ``ring_dep_pool``, each a scalar or a per-ring list of 4 ints) are overlaid
-    on top, so a single L3 dispatch can size the
-    runtime's ring buffers without mutating the prepared program's shared
-    config. ``None`` (the default) leaves the baseline untouched and the runtime
-    applies its own compile-time default.
+    Simpler chooses the AICPU thread count. Per-dispatch ring sizing
+    (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) comes from *run_config*
+    and leaves the prepared program's shared configuration untouched.
 
     DFX diagnostics (``enable_dump_args`` / ``enable_pmu`` / ``enable_dep_gen``
     / ``enable_scope_stats`` / ``enable_chip_swimlane``) are likewise read from
@@ -975,7 +970,9 @@ def _make_call_config(
     )
 
     call_config = CallConfig()
-    call_config.aicpu_thread_num = dc.aicpu_thread_num
+    _warn_ignored_aicpu_thread_num(
+        dc.aicpu_thread_num or (run_config.aicpu_thread_num if run_config is not None else None)
+    )
     if run_config is not None:
         from .runner import _apply_dispatch_overrides  # noqa: PLC0415
 
@@ -3581,10 +3578,8 @@ class DistributedWorker(Worker):
         """Submit *compiled* on the shared Worker via one bounded frame.
 
         ``config`` is an optional per-dispatch :class:`RunConfig` whose per-task
-        ring sizing and runtime DFX fields apply to this dispatch. When given, a
-        fresh ``CallConfig`` is built from the program's ``aicpu_thread_num``
-        baseline, leaving the prepared shared config untouched. ``None`` also
-        builds a fresh baseline snapshot so an in-flight dispatch never shares
+        ring sizing and runtime DFX fields apply to this dispatch. Each dispatch
+        builds a fresh ``CallConfig`` so an in-flight dispatch never shares
         mutable configuration with its successor. Onboard L3 swimlane capture
         runs a dep-gen graph pass followed by a dep-gen-disabled timing pass on
         the same prepared Worker; mutable arguments are not restored between

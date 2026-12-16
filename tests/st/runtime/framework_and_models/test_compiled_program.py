@@ -229,16 +229,15 @@ class TestManualWorkerExtraction:
         assert isinstance(compiled.runtime_config, dict)
 
     def test_call_config_override_runs(self, test_config):
-        """_build_call_config aicpu_thread_num override is accepted and runs correctly."""
+        """A deprecated thread override warns and leaves scheduling to Simpler."""
         tile_add_128._cache.clear()
         a = torch.full((128, 128), 2.0, dtype=torch.float32)
         b = torch.full((128, 128), 3.0, dtype=torch.float32)
         tile_add_128.compile(a, b, torch.zeros_like(a), config=test_config)
         compiled = _get_cached_compiled(tile_add_128)
-        # 3, not the auto value baked into RUNTIME_CONFIG — otherwise the
-        # assertion cannot tell an applied override from the default.
-        cfg = compiled._build_call_config(test_config, aicpu_thread_num=3)
-        assert cfg.aicpu_thread_num == 3
+        with pytest.warns(DeprecationWarning, match="aicpu_thread_num"):
+            cfg = compiled._build_call_config(test_config, aicpu_thread_num=3)
+        assert not hasattr(cfg, "aicpu_thread_num")
         coerced, _ = _manual_dispatch(compiled, a, b, device_id=test_config.device_id, call_config=cfg)
         assert torch.allclose(coerced[compiled.output_indices[0]], torch.full((128, 128), 5.0))
 

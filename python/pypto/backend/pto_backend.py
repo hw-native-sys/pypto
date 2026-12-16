@@ -1805,7 +1805,6 @@ def _generate_config_file(
     runtime_lines = [
         "RUNTIME_CONFIG = {",
         f'\t"runtime": "{runtime_name}",',
-        '\t"aicpu_thread_num": 0,',
     ]
     if host_tensor_indices:
         runtime_lines.append(f'\t"host_tensor_indices": {host_tensor_indices},')
@@ -1826,7 +1825,6 @@ def _generate_config_file(
     lines = [
         *header,
         f"# Runtime configuration for {runtime_name}.",
-        "# AICPU thread count 0 selects the runtime's architecture default (a2a3: 4; a5: 5).",
         *runtime_lines,
         "ORCHESTRATION = {",
         f'\t"source": str(_ROOT_DIR / "orchestration" / "{orch_func_name}.cpp"),',

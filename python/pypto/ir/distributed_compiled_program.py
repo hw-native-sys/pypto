@@ -170,10 +170,9 @@ class DistributedConfig:
             pipelining scenarios.
         runtime: Simpler runtime flavour. ``"tensormap_and_ringbuffer"`` (default)
             enables the tensor-map helpers and the ring-buffer DMA driver.
-        aicpu_thread_num: Number of AICPU threads allocated to the simpler
-            runtime. ``0`` (default) selects the architecture default (a2a3: 4;
-            a5: 5). Explicit normal-run values must be at least 2 and are
-            validated against the selected platform's limit by the runtime.
+        aicpu_thread_num: Deprecated. Retained for existing configurations and
+            saved artifacts. Simpler selects the thread count automatically
+            and PyPTO warns on nonzero values at dispatch.
     """
 
     device_ids: list[int] = field(default_factory=lambda: [0])

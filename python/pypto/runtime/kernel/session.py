@@ -110,6 +110,8 @@ class KernelConfig:
             raise ValueError(f"Expected a nonnegative kernel device id, got {self.device_id!r}")
         if type(self.aicpu_thread_num) is not int or self.aicpu_thread_num not in (0, 2, 3, 4, 5):
             raise ValueError(f"Expected auto (0) or 2..5 AICPU threads, got {self.aicpu_thread_num!r}")
+        # Legacy thread counts do not affect process Worker identity.
+        object.__setattr__(self, "aicpu_thread_num", 0)
         if self.workspace_budget_bytes is not None and (
             type(self.workspace_budget_bytes) is not int or self.workspace_budget_bytes < 1024
         ):
@@ -186,7 +188,6 @@ def require_runtime() -> Any:
 def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str | Path | None = None) -> Any:
     """Validate the shared runtime config before native initialization claims a mode."""
     cfg = factory()
-    cfg.aicpu_thread_num = config.aicpu_thread_num
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args

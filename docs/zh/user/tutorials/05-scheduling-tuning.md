@@ -84,7 +84,6 @@ python runtime/tools/scope_stats_plot.py <work_dir>/dfx_outputs/scope_stats/scop
 | `ring_task_window` | 在飞任务槽数 | 2 的幂，`>= 4` |
 | `ring_heap` | **字节** | 2 的幂，`>= 1024` |
 | `ring_dep_pool` | 依赖边容量 | `[4, INT32_MAX]` |
-| `aicpu_thread_num` | AICPU 线程数 | 默认沿用编译期的 `RUNTIME_CONFIG` |
 
 ```python
 cfg = RunConfig(platform="a2a3sim", ring_task_window=64, ring_heap=1 << 20)

@@ -140,6 +140,7 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     state = _ProcessKernelState()
     adapter = session._BorrowedWorkerSession(cfg, state)
     caller = threading.get_ident()
+    assert cfg.aicpu_thread_num == 0
     adapter.init(cfg)
     target = object()
     handle = adapter.prepare(target)
@@ -154,7 +155,8 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
         workspace_budget_bytes=4096,
     )
     call_config = adapter.worker.config
-    assert call_config.aicpu_thread_num == 4 and call_config.enable_chip_swimlane == 4
+    assert not hasattr(call_config, "aicpu_thread_num")
+    assert call_config.enable_chip_swimlane == 4
     assert call_config.enable_dep_gen and call_config.output_prefix == str(tmp_path)
     assert (
         call_config.enable_dump_args == 3 and call_config.enable_pmu == 2 and call_config.enable_scope_stats

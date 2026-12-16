@@ -100,7 +100,6 @@ recompiling:
 | `ring_task_window` | In-flight task slots | Power of two, `>= 4` |
 | `ring_heap` | **Bytes** | Power of two, `>= 1024` |
 | `ring_dep_pool` | Dependency-edge capacity | `[4, INT32_MAX]` |
-| `aicpu_thread_num` | AICPU threads | Defaults to the compile-time `RUNTIME_CONFIG` |
 
 ```python
 cfg = RunConfig(platform="a2a3sim", ring_task_window=64, ring_heap=1 << 20)
