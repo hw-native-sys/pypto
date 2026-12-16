@@ -585,8 +585,8 @@ scf.for %i = %c0_index to %c4_index step %c1_index {
   不会乘以槽位的字节数。ptoas 识别下标（`i % 2`）以判断哪些访问可能落在同一槽位，这才是轮转能拿到按槽位的（动态）event id 的原因
   ——第 *i* 轮的 load 由此与第 *i-1* 轮的计算重叠。
 
-PTOAS planner 下，`PlanMultiBufferRegions` 在遍历函数体之前判定适用性；ptoas 无法描述的形态（各槽位 tile 形状
-不一致、各槽位声明的 valid shape 不一致、槽位跨迭代预取、内存空间不属于
+PTOAS planner 下，`MultiBufferEmitter::PlanRegions` 在遍历函数体之前判定适用性。ptoas 无法描述的形态（各槽位 tile 形状不一致、
+各槽位声明的 valid shape 不一致、槽位跨迭代预取、内存空间不属于
 Vec / Mat / Acc、valid shape 是运行期值、某个槽位作为 phi 被带出 `if` 或循环、槽位数不在
 ptoas 的 `[2, 16]` 内）会报 `ValueError` 并指明具体形态，因为回退成逐槽位
 `alloc_tile` 会让 ptoas 有机会把这些槽位规划到同一块内存上。
