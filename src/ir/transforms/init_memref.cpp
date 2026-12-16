@@ -1134,7 +1134,7 @@ class InitMemRefMutator : public IRMutator {
         const auto* source = borrowed_.Find(call->args_[1]);
         CHECK_SPAN(!source || source == borrowed_.Find(call->args_[0]), call->span_)
             << "A2/A3 cannot assemble an L1 Tile FIFO result into another L1 tile. Initialize the pipe "
-               "with gm_slot_tensor, pop a GM entry with tpop_entry_from_aiv, and use tile.gather_row";
+               "with gm_slot_tensor, pop a GM entry with tpop_gm_entry_from_aiv, and use tile.gather_row";
       }
       auto helper = ResolveVFCall(call, program_);
       auto aliases = helper ? VFReturnedArguments(helper, call) : TupleResultAliasOperands(call);

@@ -1,6 +1,7 @@
 # `pl.system`
 
-同步、cache 与跨核原语。多数操作提交任务或通知对端。FIFO 的 acquire 和 pop 返回当前槽的描述符。
+同步、cache 与跨核原语。多数操作提交任务或通知对端。普通 pop 返回本地 Tile。
+申请或弹出 GM 条目时，返回的是当前槽的 Tensor 视图。
 
 流水线屏障统一使用 `pl.system.barrier(pipe=...)`，接受 `pl.PipeType` 的任意成员。
 屏障按流水生效而非按算子生效：它排空该流水上已发出的一切，因此一次搬运由哪条
@@ -83,6 +84,10 @@ MTE2 令牌没有明确的所属核。手动循环使用 `pl.range`，调度器�
 
 ## GM FIFO 条目
 
+普通的 `tpush_to_*` 和 `tpop_from_*` 负责搬运 Tile。使用带 `gm_entry` 的接口时，生产端先用
+`tile.store` 写入 GM 槽，再发布。消费端取得槽的视图后，用 `tile.load` 或 `tile.gather_row`
+把数据读到指定位置。
+
 AIC 和 AIV 初始化时把同一个连续 ND Tensor 传给 `gm_slot_tensor`。每个方向使用独立的 pipe ID
 和环形缓冲区。缓冲区的静态容量至少为 `slot_size * slot_num` 字节。两端的 `slot_size` 和
 实际生效的 `slot_num` 必须一致，单向 pipe 的默认槽数为 8。每条可能执行传输的路径都要先在
@@ -97,21 +102,21 @@ AIC 和 AIV 初始化时把同一个连续 ND Tensor 传给 `gm_slot_tensor`。�
 ```python
 # AIV 生产端
 pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
-entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
 pl.tile.store(lane_tile, [0, 0], entry)
-pl.tpush_to_aic(entry, split=1, id=2)
+pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
 
 # AIC 消费端
 pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
-entry = pl.tpop_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+entry = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
 assembled = pl.tile.gather_row(assembled, entry, [chunk * 32, 0], [0, 0], [32, 512])
-pl.tfree_to_aiv(entry)
+pl.tfree_gm_entry_to_aiv(entry)
 ```
 
 两端的 dtype、split 和 pipe ID 必须匹配。条目形状是当前核看到的静态二维形状。
 按行拆分时（split 1），每个 AIV 的行数为 AIC 的一半，两端的列数一致。每个 AIV 按本 lane
 的形状读写。C2V 使用 `dir_mask=1`、
-`talloc_to_aiv`、`tpush_to_aiv`、`tpop_entry_from_aic` 和 `tfree_to_aic`。
+`talloc_gm_entry_to_aiv`、`tpush_gm_entry_to_aiv`、`tpop_gm_entry_from_aic` 和 `tfree_gm_entry_to_aic`。
 生产端写完再发布，消费端读完再释放槽。通过 tile load、store 或 `gather_row(..., transpose=False)`
 访问条目。转置 gather 的源必须是有 GM 基址指针的 Tensor。
 标量裸指针访问和按列拆分的 GM 条目仍需后端支持。当前 PTO-ISA 的 A5 TALLOC 会在 split 0

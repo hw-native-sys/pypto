@@ -19,7 +19,7 @@
 | FIFO 逻辑 lane | AIV push 1/2、pop 1/2，GM C2V pop 3/4 | 可选 i64 lane，A5 SRAM C2V pop 读取执行该指令的 AIV 自己的 UB | A3 和 A5 | 未实现显式 lane 重载 | [静态 / 动态 lane，4 槽传 12 帧][lane] |
 | 直写 Fixpipe 邮箱 | AIC push 指定 `dst` | FP32 split 1，或 BF16 split 0 指定一个静态 lane | A5 | — | [FP32 分片][fragment]、[BF16 单 lane][mailbox] |
 | L1 → UB DMA | `tile.move(Mat, Vec)` 走 Tile FIFO，后端拒绝 Mat 生产端 | [DMA 降低草案][dma] | 原始 `pto.mte_l1_ub` 在 VPTO 上可降低，启用自动同步的 level-3 EmitC 拒绝该指令 | — | — |
-| 纯 GM Tensor，V2C/C2V | `gm_slot_tensor`、`talloc_to_*`、`tpop_entry_from_*` | 生产端通过条目写入，消费端读完再 TFREE，消费侧无需预留 SRAM | [A3 和 A5 上按行拆分的 PyPTO 内核][gm-ut]、[PTOAS 用例][gm] | — | [校验装入 L1 的全部 65,536 个 BF16 值，以及两个 ID 上六帧往返的结果][gm-st] |
+| 纯 GM Tensor，V2C/C2V | `gm_slot_tensor`、`talloc_gm_entry_to_*`、`tpop_gm_entry_from_*` | 生产端通过条目写入，消费端读完再 TFREE，消费侧无需预留 SRAM | [A3 和 A5 上按行拆分的 PyPTO 内核][gm-ut]、[PTOAS 用例][gm] | — | [校验装入 L1 的全部 65,536 个 BF16 值，以及两个 ID 上六帧往返的结果][gm-st] |
 | 显式块内事件 | `set_intra_block`、`wait_intra_block` | Cube 使用 `e` 或 `e+16`，AIV 使用本地 `e` | 具名操作 | — | [AIV0/AIV1 握手并复用载荷][events] |
 | 显式 Buffer-ID | AIC 上的 `get_buf`、`rls_buf` | M/FIX mode 0，静态 ID 0–31 或动态 INDEX | 静态和动态指令 | — | [一个固定 L0C 窗口、两个交替窗口，各校验 12 帧精确结果][token-st] |
 | 自动 Buffer-ID | 混合核两端初始化时设 `ptoas_buffer_id_sync=True` | 为两端选择 `--enable-bufid_sync`，手工 ID 由作者管理 | [选项测试][opts] | — | — |

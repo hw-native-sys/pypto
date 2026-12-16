@@ -27,6 +27,17 @@ def _generate(program, arch):
     return codegen.PTOCodegen().generate(ir.Program(kernels, "Transfer", lowered.span))
 
 
+def _check_gm_entry_roundtrip(program, producer, consumer):
+    # Push, pop and free share IR ops with tile transfers. The printer must
+    # recover the GM spellings for the descriptor operands to round-trip.
+    printed = program.as_python()
+    assert f"pl.system.talloc_gm_entry_to_{consumer}(" in printed
+    assert f"pl.system.tpush_gm_entry_to_{consumer}(" in printed
+    assert f"pl.system.tpop_gm_entry_from_{producer}(" in printed
+    assert f"pl.system.tfree_gm_entry_to_{producer}(" in printed
+    ir.assert_structural_equal(program, pl.parse_program(printed))
+
+
 def _v2c_program():
     @pl.program
     class Transfer:
@@ -35,10 +46,10 @@ def _v2c_program():
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
             lane = pl.tile.get_subblock_idx()
             for chunk in pl.range(4):
-                entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+                entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
                 data = pl.tile.load(source, [chunk * 32 + lane * 16, 0], [16, 512], target_memory=pl.Mem.Vec)
                 written = pl.tile.store(data, [0, 0], entry)
-                pl.tpush_to_aic(written, split=1, id=2)
+                pl.tpush_gm_entry_to_aic(written, split=1, id=2)
 
         @pl.function(type=pl.FunctionType.AIC)
         def consumer(
@@ -50,9 +61,9 @@ def _v2c_program():
             pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
             assembled = pl.tile.create([128, 512], pl.BF16, target_memory=pl.Mem.Mat)
             for chunk in pl.range(4):
-                entry = pl.tpop_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+                entry = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
                 assembled = pl.tile.gather_row(assembled, entry, [chunk * 32, 0], [0, 0], [32, 512])
-                pl.tfree_to_aiv(entry)
+                pl.tfree_gm_entry_to_aiv(entry)
             factor = pl.tile.load(rhs, [0, 0], [512, 16], target_memory=pl.Mem.Mat)
             right = pl.tile.move(factor, target_memory=pl.Mem.Right)
             for band in pl.range(4):
@@ -66,7 +77,9 @@ def _v2c_program():
 @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
 @pytest.mark.ptoas_compile
 def test_v2c_to_resident_l1(arch, tmp_path):
-    mlir = _generate(_v2c_program(), arch)
+    program = _v2c_program()
+    _check_gm_entry_roundtrip(program, producer="aiv", consumer="aic")
+    mlir = _generate(program, arch)
     assert mlir.count("gm_slot_tensor =") == 2
     assert not any(
         op in mlir
@@ -101,20 +114,21 @@ def test_c2v_global_entry(arch, tmp_path):
         @pl.function(type=pl.FunctionType.AIC)
         def producer(self, slots: pl.Tensor[[64, 32], pl.FP32], a: pl.Tensor[[32, 32], pl.FP16]):
             pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=1, slot_size=4096, slot_num=2, id=4)
-            entry = pl.talloc_to_aiv(shape=[32, 32], dtype=pl.FP32, split=1, id=4)
+            entry = pl.talloc_gm_entry_to_aiv(shape=[32, 32], dtype=pl.FP32, split=1, id=4)
             local = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
             product = pl.tile.matmul(pl.tile.move(local, pl.Mem.Left), pl.tile.move(local, pl.Mem.Right))
             pl.tile.store(product, [0, 0], entry)
-            pl.tpush_to_aiv(entry, split=1, id=4)
+            pl.tpush_gm_entry_to_aiv(entry, split=1, id=4)
 
         @pl.function(type=pl.FunctionType.AIV)
         def receiver(self, slots: pl.Tensor[[64, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=1, slot_size=4096, slot_num=2, id=4)
-            entry = pl.tpop_entry_from_aic(shape=[16, 32], dtype=pl.FP32, split=1, id=4)
+            entry = pl.tpop_gm_entry_from_aic(shape=[16, 32], dtype=pl.FP32, split=1, id=4)
             tile = pl.tile.load(entry, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
             pl.tile.store(tile, [pl.tile.get_subblock_idx() * 16, 0], out)
-            pl.tfree_to_aic(entry)
+            pl.tfree_gm_entry_to_aic(entry)
 
+    _check_gm_entry_roundtrip(Transfer, producer="aic", consumer="aiv")
     mlir = _generate(Transfer, arch)
     assert mlir.count("gm_slot_tensor =") == 2
     assert "pto.talloc_to_aiv" in mlir and "pto.tfree_from_aic(" in mlir
@@ -122,6 +136,24 @@ def test_c2v_global_entry(arch, tmp_path):
     if find_ptoas_binary() is not None:
         cpp = pto_backend._compile_pto_module(mlir, "transfer", str(tmp_path))
         assert "TALLOC<" in cpp and "TFREE<" in cpp
+
+
+@pytest.mark.parametrize(
+    ("tile_op", "gm_op"),
+    [
+        (pl.tpush_to_aic, pl.tpush_gm_entry_to_aic),
+        (pl.tpush_to_aiv, pl.tpush_gm_entry_to_aiv),
+        (pl.tfree_to_aic, pl.tfree_gm_entry_to_aic),
+        (pl.tfree_to_aiv, pl.tfree_gm_entry_to_aiv),
+    ],
+)
+def test_fifo_rejects_mixed_tile_and_gm_entry_apis(tile_op, gm_op):
+    tile = pl.tile.full([16, 16], dtype=pl.FP32, value=1.0)
+    entry = pl.talloc_gm_entry_to_aic(shape=[16, 16], dtype=pl.FP32, split=1)
+    with pytest.raises(TypeError, match=gm_op.__name__):
+        tile_op(entry, split=1)
+    with pytest.raises(TypeError, match=tile_op.__name__):
+        gm_op(tile, split=1)
 
 
 def test_global_entry_rejects_invalid_ring_and_shape():
@@ -133,9 +165,9 @@ def test_global_entry_rejects_invalid_ring_and_shape():
     with pytest.raises(ValueError, match="local_slot_num"):
         pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=512, local_slot_num=1)
     with pytest.raises(ValueError, match="positive static dimensions"):
-        pl.talloc_to_aic(shape=[0, 16], dtype=pl.BF16, split=1)
+        pl.talloc_gm_entry_to_aic(shape=[0, 16], dtype=pl.BF16, split=1)
     with pytest.raises(ValueError, match="split=0 or row split=1"):
-        pl.tpop_entry_from_aiv(shape=[16, 16], dtype=pl.BF16, split=2)
+        pl.tpop_gm_entry_from_aiv(shape=[16, 16], dtype=pl.BF16, split=2)
 
 
 @pytest.mark.parametrize("row_stride", [32, 64])
@@ -155,7 +187,7 @@ def test_global_entry_cannot_publish_an_unacquired_parameter():
         @pl.function(type=pl.FunctionType.AIV)
         def producer(self, slots: pl.Tensor[[32, 32], pl.FP32]):
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=2048, slot_num=2)
-            pl.tpush_to_aic(slots, split=1)
+            pl.tpush_gm_entry_to_aic(slots, split=1)
 
     with pytest.raises(ValueError, match="matching TALLOC"):
         _generate(Invalid, BackendType.Ascend950)
@@ -167,9 +199,9 @@ def test_global_entry_cannot_supply_scalar_store_pointer():
         @pl.function(type=pl.FunctionType.AIV)
         def producer(self, slots: pl.Tensor[[32, 32], pl.FP32]):
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=2048, slot_num=2)
-            entry = pl.talloc_to_aic(shape=[8, 32], dtype=pl.FP32, split=1)
+            entry = pl.talloc_gm_entry_to_aic(shape=[8, 32], dtype=pl.FP32, split=1)
             pl.write(entry, [0, 0], pl.const(1.0, pl.FP32))
-            pl.tpush_to_aic(entry, split=1)
+            pl.tpush_gm_entry_to_aic(entry, split=1)
 
     with pytest.raises(ValueError, match="requires a raw GM pointer"):
         _generate(Invalid, BackendType.Ascend950)
@@ -181,10 +213,10 @@ def _paired_fifo(*, rows=32, cols=512, dtype=pl.BF16, split=1, slot_size=32768, 
         @pl.function(type=pl.FunctionType.AIV)
         def producer(self, slots: pl.InOut[pl.Tensor[[256, 512], pl.BF16]]) -> pl.Tensor[[256, 512], pl.BF16]:
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, id=2)
-            entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+            entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
             data = pl.tile.full([16, 512], dtype=pl.BF16, value=1.0)
             pl.tile.store(data, [0, 0], entry)
-            pl.tpush_to_aic(entry, split=1, id=2)
+            pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
             return slots
 
         @pl.function(type=pl.FunctionType.AIC)
@@ -192,8 +224,8 @@ def _paired_fifo(*, rows=32, cols=512, dtype=pl.BF16, split=1, slot_size=32768, 
             pl.aic_initialize_pipe(
                 gm_slot_tensor=slots, dir_mask=2, slot_size=slot_size, slot_num=slot_num, id=2
             )
-            entry = pl.tpop_entry_from_aiv(shape=[rows, cols], dtype=dtype, split=split, id=2)
-            pl.tfree_to_aiv(entry)
+            entry = pl.tpop_gm_entry_from_aiv(shape=[rows, cols], dtype=dtype, split=split, id=2)
+            pl.tfree_gm_entry_to_aiv(entry)
 
         @pl.function(type=pl.FunctionType.Group)
         def group(self, slots: pl.InOut[pl.Tensor[[256, 512], pl.BF16]]) -> pl.Tensor[[256, 512], pl.BF16]:
@@ -289,8 +321,8 @@ class BadSetup:
     def producer(self, slots: pl.Tensor[[64, 512], pl.BF16], flag: pl.Scalar[pl.BOOL]):
         {setup}
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2)
-        entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1)
-        pl.tpush_to_aic(entry, split=1)
+        entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1)
+        pl.tpush_gm_entry_to_aic(entry, split=1)
 """,
         filename=__file__,
     )
@@ -305,10 +337,10 @@ def test_transposed_fifo_gather_reports_the_source_before_codegen():
         @pl.function(type=pl.FunctionType.AIC)
         def consumer(self, slots: pl.Tensor[[64, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
             pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=2048, slot_num=2)
-            entry = pl.tpop_entry_from_aiv(shape=[16, 32], dtype=pl.FP32, split=1)
+            entry = pl.tpop_gm_entry_from_aiv(shape=[16, 32], dtype=pl.FP32, split=1)
             tile = pl.tile.create([32, 16], pl.FP32, target_memory=pl.Mem.Mat)
             tile = pl.tile.gather_row(tile, entry, [0, 0], [0, 0], [1, 32], transpose=True)
-            pl.tfree_to_aiv(entry)
+            pl.tfree_gm_entry_to_aiv(entry)
             pl.tile.store(tile, [0, 0], out)
 
     backend.reset_for_testing()
@@ -330,7 +362,7 @@ def test_fifo_store_alias_survives_for_while_and_if(tmp_path):
             flag: pl.Scalar[pl.BOOL],
         ):
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
-            entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+            entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
             data = pl.tile.load(source, [0, 0], [8, 512], target_memory=pl.Mem.Vec)
             for k in pl.range(2):
                 entry = pl.tile.store(data, [8 * k, 0], entry)
@@ -342,7 +374,7 @@ def test_fifo_store_alias_survives_for_while_and_if(tmp_path):
                 entry = pl.tile.store(data, [0, 0], entry)
             else:
                 entry = pl.tile.store(data, [8, 0], entry)
-            pl.tpush_to_aic(entry, split=1, id=2)
+            pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
 
     mlir = _generate(Transfer, BackendType.Ascend950)
     assert all(op in mlir for op in ("scf.for", "scf.while", "scf.if"))
@@ -360,19 +392,19 @@ def test_pipeline_stores_fifo_payload_before_publishing(stages):
         def producer(self, slots: pl.Tensor[[64, 512], pl.BF16], source: pl.Tensor[[64, 512], pl.BF16]):
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2)
             for k in pl.pipeline(4, stage=stages):
-                entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1)
+                entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1)
                 data = pl.tile.load(source, [16 * k, 0], [16, 512], target_memory=pl.Mem.Vec)
                 pl.tile.store(data, [0, 0], entry)
-                pl.tpush_to_aic(entry, split=1)
+                pl.tpush_gm_entry_to_aic(entry, split=1)
 
         @pl.function(type=pl.FunctionType.AIV)
         def receiver(self, slots: pl.Tensor[[64, 512], pl.BF16], out: pl.Out[pl.Tensor[[64, 512], pl.BF16]]):
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=1, slot_size=32768, slot_num=2)
             for k in pl.pipeline(4, stage=stages):
-                entry = pl.tpop_entry_from_aic(shape=[16, 512], dtype=pl.BF16, split=1)
+                entry = pl.tpop_gm_entry_from_aic(shape=[16, 512], dtype=pl.BF16, split=1)
                 data = pl.tile.load(entry, [0, 0], [16, 512], target_memory=pl.Mem.Vec)
                 pl.tile.store(data, [16 * k, 0], out)
-                pl.tfree_to_aic(entry)
+                pl.tfree_gm_entry_to_aic(entry)
 
     mlir = _generate(Transfer, BackendType.Ascend950)
     producer = mlir[mlir.index("pto.talloc_to_aic") :]
@@ -387,8 +419,8 @@ def test_v2c_nosplit_matches_target_slot_addressing(tmp_path):
         @pl.function(type=pl.FunctionType.AIV)
         def producer(self, slots: pl.Tensor[[32, 32], pl.FP32]):
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=2048, slot_num=2, nosplit=True)
-            entry = pl.talloc_to_aic(shape=[16, 32], dtype=pl.FP32, split=0)
-            pl.tpush_to_aic(entry, split=0)
+            entry = pl.talloc_gm_entry_to_aic(shape=[16, 32], dtype=pl.FP32, split=0)
+            pl.tpush_gm_entry_to_aic(entry, split=0)
 
     # A5 TALLOC applies a column offset to lane 1 for split=0. A2/A3 keeps
     # both lanes at the unsplit GM base, so the same program may assemble there.
@@ -416,7 +448,7 @@ def test_legacy_a2a3_tile_fifo_assemble_reports_dsl_source():
             factor = pl.tile.load(rhs, [0, 0], [512, 16], target_memory=pl.Mem.Mat)
             pl.tile.store(pl.tile.matmul(left, pl.tile.move(factor, pl.Mem.Right)), [0, 0], out)
 
-    with pytest.raises(ValueError, match="tpop_entry_from_aiv.*tile.gather_row") as exc:
+    with pytest.raises(ValueError, match="tpop_gm_entry_from_aiv.*tile.gather_row") as exc:
         _generate(Legacy, BackendType.Ascend910)
     assert "test_global_fifo_entries.py" in str(exc.value)
 
@@ -442,6 +474,6 @@ def test_a2a3_gather_into_existing_l1_reports_dsl_source():
                 factor = pl.tile.load(rhs, [0, 0], [512, 16], target_memory=pl.Mem.Mat)
                 pl.tile.store(pl.tile.matmul(left, pl.tile.move(factor, pl.Mem.Right)), [0, 0], out)
 
-    with pytest.raises(ValueError, match="tpop_entry_from_aiv.*tile.gather_row") as exc:
+    with pytest.raises(ValueError, match="tpop_gm_entry_from_aiv.*tile.gather_row") as exc:
         _generate(Gather, BackendType.Ascend910)
     assert "test_global_fifo_entries.py" in str(exc.value)

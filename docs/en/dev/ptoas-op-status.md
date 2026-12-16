@@ -315,14 +315,14 @@ output elements outside the valid rectangle.
 | pto.import_reserved_buffer | — | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
 | pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
-| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_to_aiv` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
-| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_to_aic` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
-| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). |
-| pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | Explicit `pl.system.tfree_to_aic` releases the consumed slot for Tile and GM entries |
-| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | Explicit `pl.system.tfree_to_aiv` releases the consumed slot for Tile and GM entries |
+| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_gm_entry_to_aiv` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_gm_entry_to_aic` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). `pl.system.tpush_gm_entry_to_aiv` publishes a filled GM slot. |
+| pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpush_gm_entry_to_aic` publishes a filled GM slot |
+| pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpop_gm_entry_from_aic` returns a GM slot view |
+| pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — | `pl.system.tpop_gm_entry_from_aiv` returns a GM slot view |
+| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aic` (Tile), `pl.system.tfree_gm_entry_to_aic` (GM) |
+| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aiv` (Tile), `pl.system.tfree_gm_entry_to_aiv` (GM) |
 | pto.tpush | TPUSH | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |
 | pto.tpop | TPOP | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |
 | pto.tfree | TFREE | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |

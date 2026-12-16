@@ -53,6 +53,7 @@
 #include "pypto/ir/simt.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/python_printer.h"
@@ -101,6 +102,21 @@ const char* CoreTypeToKernelMember(const std::string& value, bool is_syncall) {
   if (value == "aic") return "AIC";
   if (value == "aiv") return "AIV";
   return nullptr;
+}
+
+// The IR shares transfer ops between tiles and GM descriptors. Recover the
+// explicit GM API when printing so a reparse preserves who moves the data.
+const char* GmEntryDslName(const CallPtr& op) {
+  if (op_predicates::IsTPush(op)) {
+    return IsOp(op, "tile.tpush_to_aic") ? "system.tpush_gm_entry_to_aic" : "system.tpush_gm_entry_to_aiv";
+  }
+  if (op_predicates::IsTPop(op)) {
+    return IsOp(op, "tile.tpop_from_aic") ? "system.tpop_gm_entry_from_aic" : "system.tpop_gm_entry_from_aiv";
+  }
+  if (op_predicates::IsTFree(op)) {
+    return IsOp(op, "system.tfree_to_aic") ? "system.tfree_gm_entry_to_aic" : "system.tfree_gm_entry_to_aiv";
+  }
+  return IsOp(op, "system.talloc_to_aic") ? "system.talloc_gm_entry_to_aic" : "system.talloc_gm_entry_to_aiv";
 }
 
 /// Whether an op's printed DSL spelling needs a trailing underscore.
@@ -650,15 +666,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // Operations are stored with internal names like "tensor.adds" or "tile.matmul"
   // and are printed in parseable format like "pl.tensor.adds"
   std::string op_name = op->op_->name_;
-  // The GM receive shares a transfer opcode with Tile receive, but carries
-  // its static descriptor type in the DSL call rather than in SRAM layout.
-  const auto entry_type = AsTensorTypeLike(op->GetType());
-  const bool global_receive =
-      entry_type && (IsOp(op, "tile.tpop_from_aic") || IsOp(op, "tile.tpop_from_aiv"));
-  const bool global_allocate = IsOp(op, "system.talloc_to_aic") || IsOp(op, "system.talloc_to_aiv");
-  if (global_receive) {
-    op_name = IsOp(op, "tile.tpop_from_aic") ? "system.tpop_entry_from_aic" : "system.tpop_entry_from_aiv";
-  }
+  const bool gm_entry = op_predicates::IsGmFifoEntryOp(op);
+  if (gm_entry) op_name = GmEntryDslName(op);
   const bool gm_init = op->args_.size() == 1 && AsTensorTypeLike(op->args_.front()->GetType()) &&
                        (IsOp(op, "system.aic_initialize_pipe") || IsOp(op, "system.aiv_initialize_pipe"));
   // Keep the direct mailbox transfer behind the same public tpush entry
@@ -1033,7 +1042,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
 
   // Print kwargs as keyword arguments
   bool need_comma = op->args_.size() > (aiv_lane ? 1U : 0U);
-  if ((global_allocate || global_receive) && entry_type) {
+  // Only allocate and pop return a descriptor with an explicit shape and dtype.
+  if (const auto entry_type = gm_entry ? AsTensorTypeLike(op->GetType()) : nullptr) {
     std::ostringstream shape;
     PrintShapeDims(shape, entry_type->shape_);
     stream_ << "shape=[" << shape.str() << "], dtype=" << prefix_ << "."

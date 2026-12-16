@@ -20,10 +20,10 @@ def publish(source: pl.Tensor, slots: pl.Tensor):
     pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
     lane = pl.tile.get_subblock_idx()
     for chunk in pl.pipeline(4, stage=2):
-        entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+        entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
         data = pl.tile.load(source, [chunk * 32 + lane * 16, 0], [16, 512], target_memory=pl.Mem.Vec)
         pl.tile.store(data, [0, 0], entry)
-        pl.tpush_to_aic(entry, split=1, id=2)
+        pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -31,9 +31,9 @@ def consume(slots: pl.Tensor, identity: pl.Tensor, output: pl.Out[pl.Tensor]):
     pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
     assembled = pl.tile.create([128, 512], pl.BF16, target_memory=pl.Mem.Mat)
     for chunk in pl.range(4):
-        entry = pl.tpop_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+        entry = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
         assembled = pl.tile.gather_row(assembled, entry, [chunk * 32, 0], [0, 0], [32, 512])
-        pl.tfree_to_aiv(entry)
+        pl.tfree_gm_entry_to_aiv(entry)
 
     # Read back every column of the assembled NZ tile through legal L1 -> L0
     # extracts. Each identity product fits L0A/B and is exact in FP32.
@@ -100,13 +100,13 @@ def exchange_vector(source: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.O
     lane = pl.tile.get_subblock_idx()
     for frame in pl.range(6):
         row = frame * 32 + lane * 16
-        sent = pl.talloc_to_aic(shape=[16, 32], dtype=pl.BF16, split=1, id=2)
+        sent = pl.talloc_gm_entry_to_aic(shape=[16, 32], dtype=pl.BF16, split=1, id=2)
         value = pl.tile.load(source, [row, 0], [16, 32], target_memory=pl.Mem.Vec)
         pl.tile.store(value, [0, 0], sent)
-        pl.tpush_to_aic(sent, split=1, id=2)
-        received = pl.tpop_entry_from_aic(shape=[16, 32], dtype=pl.FP32, split=1, id=4)
+        pl.tpush_gm_entry_to_aic(sent, split=1, id=2)
+        received = pl.tpop_gm_entry_from_aic(shape=[16, 32], dtype=pl.FP32, split=1, id=4)
         result = pl.tile.load(received, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
-        pl.tfree_to_aic(received)
+        pl.tfree_gm_entry_to_aic(received)
         pl.tile.store(result, [row, 0], out)
     return out
 
@@ -118,13 +118,13 @@ def exchange_cube(weights: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor):
     scale = pl.tile.load(weights, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
     left = pl.tile.move(scale, target_memory=pl.Mem.Left)
     for _ in pl.range(6):
-        received = pl.tpop_entry_from_aiv(shape=[32, 32], dtype=pl.BF16, split=1, id=2)
+        received = pl.tpop_gm_entry_from_aiv(shape=[32, 32], dtype=pl.BF16, split=1, id=2)
         data = pl.tile.load(received, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
-        pl.tfree_to_aiv(received)
+        pl.tfree_gm_entry_to_aiv(received)
         result = pl.tile.matmul(left, pl.tile.move(data, target_memory=pl.Mem.Right))
-        sent = pl.talloc_to_aiv(shape=[32, 32], dtype=pl.FP32, split=1, id=4)
+        sent = pl.talloc_gm_entry_to_aiv(shape=[32, 32], dtype=pl.FP32, split=1, id=4)
         pl.tile.store(result, [0, 0], sent)
-        pl.tpush_to_aiv(sent, split=1, id=4)
+        pl.tpush_gm_entry_to_aiv(sent, split=1, id=4)
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)

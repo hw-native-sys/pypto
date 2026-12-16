@@ -1,7 +1,7 @@
 # `pl.system`
 
 Synchronization, cache and cross-core primitives. Most operations enqueue work or signal a peer.
-FIFO acquire and pop return a descriptor for the current slot.
+Tile pops return a local Tile. GM entry allocation and pop return a Tensor view of the current slot.
 
 Use `pl.system.barrier(pipe=...)` with any `pl.PipeType` member for a pipeline
 barrier. A barrier is pipe-scoped: it drains whatever was issued on that pipe,
@@ -91,6 +91,10 @@ tests used PTOAS 0.79 and the earlier AIV tests used a companion 0.74 build.
 
 ## GM FIFO entries
 
+Use `tpush_to_*` and `tpop_from_*` to transfer tiles. With the `gm_entry` APIs, the producer
+writes the GM slot with `tile.store` and then publishes it. The consumer pops a view and chooses
+where to load the data with `tile.load` or `tile.gather_row`.
+
 Pass the same contiguous ND tensor as `gm_slot_tensor` to both peer initializers. Each direction
 uses its own pipe ID and ring. The ring needs at least `slot_size * slot_num` bytes of static storage.
 Both peers must agree on `slot_size` and the effective `slot_num` (8 by default for a one-way pipe).
@@ -108,22 +112,22 @@ respective kernels. The initialization runs once per peer and the transfer runs 
 ```python
 # AIV producer
 pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
-entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
 pl.tile.store(lane_tile, [0, 0], entry)
-pl.tpush_to_aic(entry, split=1, id=2)
+pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
 
 # AIC consumer
 pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
-entry = pl.tpop_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+entry = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
 assembled = pl.tile.gather_row(assembled, entry, [chunk * 32, 0], [0, 0], [32, 512])
-pl.tfree_to_aiv(entry)
+pl.tfree_gm_entry_to_aiv(entry)
 ```
 
 Use the same dtype, split and pipe ID on both peers. Entry shapes are static 2D shapes local to
 the calling core. With row split 1, each AIV supplies half the AIC row count and the same column count.
 Keep loads and stores at that lane-local shape. For C2V, use `dir_mask=1`,
-`talloc_to_aiv`, `tpush_to_aiv`, `tpop_entry_from_aic` and `tfree_to_aic`. Finish all stores
-before publishing and all reads before releasing a slot. Access the descriptor using a tile load,
+`talloc_gm_entry_to_aiv`, `tpush_gm_entry_to_aiv`, `tpop_gm_entry_from_aic` and `tfree_gm_entry_to_aic`.
+Finish all stores before publishing and all reads before releasing a slot. Access the descriptor using a tile load,
 store or `gather_row(..., transpose=False)`. A transposed gather requires a GM tensor with a raw base
 pointer. Scalar pointer access and column-split GM entries require further backend support.
 A5 V2C requires row split 1 because the pinned A5 TALLOC applies a lane offset for split 0.
