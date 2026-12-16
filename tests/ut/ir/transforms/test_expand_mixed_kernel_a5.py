@@ -6892,7 +6892,7 @@ class Before:
 
 
 def test_direct_c2v_column_copy():
-    """An unpadded column load gathers from the aligned snapshot into independent storage (#3897)."""
+    """An immediate gather owns its result and can release the C2V slot after one use (#3897)."""
 
     @pl.program
     class Before:
@@ -6931,19 +6931,17 @@ def test_direct_c2v_column_copy():
             rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
             acc = pl.matmul(lhs, rhs)
             scratch = pl.store(acc, [0, 0], scratch)
-            snapshot = pl.create_tile([32, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            rows = pl.tile.ci(0, [1, 32], dtype=pl.INT32)
+            offsets = pl.tile.muls(rows, 32)
+            indices = pl.tile.adds(offsets, 7)
+            tmp = pl.create_tile([1, 32], dtype=pl.INT32, target_memory=pl.Mem.Vec)
             payload = pl.move(
                 acc,
                 target_memory=pl.Mem.Vec,
                 blayout=pl.TileLayout.row_major,
                 slayout=pl.TileLayout.none_box,
             )
-            snapshot = pl.tile.assemble(snapshot, payload, [0, 0])
-            rows = pl.tile.ci(0, [1, 32], dtype=pl.INT32)
-            offsets = pl.tile.muls(rows, 32)
-            indices = pl.tile.adds(offsets, 7)
-            tmp = pl.create_tile([1, 32], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-            packed = pl.tile.gather(snapshot, indices, tmp)
+            packed = pl.tile.gather(payload, indices, tmp)
             value = pl.tile.reshape(packed, [32, 1])
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)

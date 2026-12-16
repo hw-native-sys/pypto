@@ -1427,7 +1427,7 @@ void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
 // A row-major subview starts at an arbitrary column. A Vec TMOV from that
 // address to a dense column can misalign both its loads and its 4-byte-stride
 // stores. Gather from the aligned matrix base into one contiguous row.
-CallPtr GatherDirectC2VColumn(const VarPtr& source, const CallPtr& load, const VarPtr& result, int64_t pitch,
+CallPtr GatherDirectC2VColumn(ExprPtr source, const CallPtr& load, const VarPtr& result, int64_t pitch,
                               int64_t height, int64_t valid_rows, std::vector<StmtPtr>& emitted) {
   const auto& span = load->span_;
   auto& registry = OpRegistry::GetInstance();
@@ -1462,6 +1462,9 @@ CallPtr GatherDirectC2VColumn(const VarPtr& source, const CallPtr& load, const V
   auto tmp =
       bind("tmp", registry.Create("tile.create", {shape},
                                   {{"dtype", DataType::INT32}, {"target_memory", MemorySpace::Vec}}, span));
+  // For a single immediate reader, prepare indices before waiting for the
+  // payload. TGATHER produces independent storage and is the slot's last use.
+  if (const auto transfer = As<Call>(source)) source = bind("payload", transfer);
   auto packed = bind("packed", registry.Create("tile.gather", {source, indices, tmp}, span));
   auto column = registry.Create("tile.reshape", {packed, load->args_[2]}, span);
   if (height == valid_rows) return column;
@@ -1470,9 +1473,9 @@ CallPtr GatherDirectC2VColumn(const VarPtr& source, const CallPtr& load, const V
 
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not
 // a GM acquire, so an unused FIFO token cannot order a later MTE2 load.
-// Promote a complete, top-level row-partition write phase to a Vec snapshot:
-// every producer partition crosses through a real boundary move, is assembled
-// into private Vec storage, and releases its FIFO slot before the next pop.
+// Each partition crosses through a real boundary move. A sole adjacent
+// column gather can read one complete payload directly. Otherwise assemble
+// partitions in private Vec storage and free each slot after assembly.
 // Keeping the original stores preserves caller-visible tensor side effects.
 // Consumer loads become independent copies, preserving their snapshot semantics
 // even when a later vector operation overwrites its input tile in place.
@@ -1757,10 +1760,30 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
            "reads; use explicit tile moves or separate producer/consumer tasks for tensor '"
         << origin->name_hint_ << "'";
 
-    VarPtr snapshot;
+    auto is_column_gather = [cols](const GmAccess& read) {
+      const auto type = As<TileType>(read.call->GetType());
+      return type->dtype_ == DataType::FP32 && cols > 1 && IsConstValue(type->shape_[1], 1);
+    };
+    // Only an adjacent, unconditional gather can borrow one whole payload
+    // without retaining a FIFO slot across other transfers or control flow.
+    const bool borrow = phase.stores.size() == 1 && phase.loads.size() == 1 &&
+                        phase.loads.front().top_level && is_column_gather(phase.loads.front()) &&
+                        phase.loads.front().order == phase.stores.front().order + 1;
+    ExprPtr snapshot;
     size_t partition = 0;
     for (const auto& write : phase.stores) {
       const auto& span = write.stmt->span_;
+      // Use ND for the transfer so the Acc tile's NZ layout cannot leak
+      // into the consumer. Boundary lowering turns this move into TPUSH/TPOP.
+      auto transfer = registry.Create("tile.move", {write.call->args_[0]},
+                                      {{"target_memory", MemorySpace::Vec},
+                                       {"blayout", TileLayout::row_major},
+                                       {"slayout", TileLayout::none_box}},
+                                      span);
+      if (borrow) {
+        snapshot = transfer;
+        break;
+      }
       std::vector<StmtPtr> emitted{write.stmt};
       auto bind = [&](const std::string& suffix, const CallPtr& call) {
         auto var = std::make_shared<Var>(origin->name_hint_ + suffix + std::to_string(partition),
@@ -1774,14 +1797,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                  registry.Create("tile.create", {std::make_shared<MakeTuple>(tensor->shape_, span)},
                                  {{"dtype", tensor->dtype_}, {"target_memory", MemorySpace::Vec}}, span));
       }
-      // Explicit ND Vec layout is required: the Acc tile's NZ layout must not
-      // leak into the consumer snapshot. The normal boundary lowering turns
-      // this move into TPUSH/TPOP with the backend's transfer representation.
-      auto payload = bind("_c2v_payload", registry.Create("tile.move", {write.call->args_[0]},
-                                                          {{"target_memory", MemorySpace::Vec},
-                                                           {"blayout", TileLayout::row_major},
-                                                           {"slayout", TileLayout::none_box}},
-                                                          span));
+      auto payload = bind("_c2v_payload", transfer);
       snapshot =
           bind("_c2v_snapshot",
                registry.Create("tile.assemble",
@@ -1809,7 +1825,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                "use explicit tile moves for dynamic or empty valid regions";
         padded |= count != static_value(type->shape_[dim]);
       }
-      if (type->dtype_ == DataType::FP32 && cols > 1 && IsConstValue(type->shape_[1], 1)) {
+      if (is_column_gather(read)) {
         // In-bounds coordinates into the dense ND source must fit i32.
         CHECK_SPAN(rows <= std::numeric_limits<int32_t>::max() / cols, span)
             << "Direct C2V column gather exceeds the INT32 index range";

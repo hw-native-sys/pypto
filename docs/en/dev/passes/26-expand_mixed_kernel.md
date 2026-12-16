@@ -262,9 +262,9 @@ manual V→C push is encountered.
 On backends with direct on-chip C2V transport (A5), an unused FIFO token cannot
 order an independent GM load: the C2V wait runs on PIPE_V, while GM loads run on
 MTE2. `ExpandMixedKernel` therefore promotes a complete static two-dimensional
-row-partition write phase to actual C2V data transfers. Each Acc partition is
-pushed and popped through the ordinary boundary-move lowering, then assembled
-into private Vec storage. The FIFO finalizer frees each payload after assembly,
+row-partition write phase to actual C2V data transfers. The ordinary boundary-move
+lowering pushes and pops each Acc partition. By default, the pass assembles the
+partitions in private Vec storage. The FIFO finalizer frees each payload after assembly,
 so the number of producer partitions is not limited by the ring depth.
 
 Consumer loads, including loads inside loops or branches, copy data from the
@@ -279,7 +279,11 @@ row stride. The pass gathers from the aligned matrix base using element indices
 `(row + i) * width + col`, then reshapes the contiguous `[1, N]` result into
 a column. For a tail with `V` valid rows, it clamps the row indices to
 `row + V - 1` before gathering and restores `valid_shape=[V, 1]`. This keeps
-the temporary row aligned even when only one element is valid.
+the temporary row aligned even when only one element is valid. If a single
+full-matrix store is immediately followed by its only load at the top level,
+the gather reads the received tile directly. The pass prepares indices before
+the pop and frees the FIFO slot after the gather. Other readers use the private
+snapshot so a slot never has to span a loop, branch, or another transfer.
 
 Dynamic or empty consumer valid extents require explicit tile moves. Producer GM stores are
 retained to preserve caller-visible tensor writes; consumer data comes entirely
