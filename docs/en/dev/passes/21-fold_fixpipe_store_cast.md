@@ -47,7 +47,7 @@ next_out = tile.store(value, [m0, 0], out)
 The key question is whether the store can read the **same FP32 Acc value**
 and perform the requested conversion while writing exactly the same GM words.
 Start at the store in an InCore function. Walk backward through single-use
-aliases and an optional row-validity update to an explicit BF16 or FP16 `rint` cast.
+aliases and an optional valid-shape update to an explicit BF16 or FP16 `rint` cast.
 Count uses across the function, including loop initializers, yields, returns
 and expression-valued metadata. Scalar index arithmetic can intervene. Stop
 at another tile operation, a call, communication or a control-flow boundary.
@@ -61,19 +61,24 @@ Skip explicitly placed scopes. Analyze ordinary loop and branch bodies locally.
   or scratch seed. Query backend support using the proven Acc type and keep
   the in-scope SSA value in the store.
 - Require a dense FP32 tile or a zero-copy Acc slice. Verify the physical
-  box boundary, bounds and unchanged column pitch for a slice. A5 PTO-ISA
-  `CheckStaticAcc` limits ND stores to 1–8192 rows and 1–4095 columns.
-- Preserve the cast geometry and full valid width. If `set_validshape`
+  box boundary, bounds and unchanged column pitch for a slice.
+- After tiling, query `AscendFixpipeSpec::SupportsNdStoreShape` for each
+  physical tile. A5 PTO-ISA `CheckStaticAcc` permits 1–8192 rows and
+  1–4095 columns for ND stores. `TStoreAccND` takes the dense destination
+  row stride in elements as a signed 32-bit integer. The pass requires a
+  known positive stride. The 32-byte alignment rule in `CheckStaticVec`
+  applies only to vector stores.
+- Preserve the valid rows and columns. For example, a 32-column Acc tile
+  with 24 valid columns writes 24 elements per row. If `set_validshape`
   repeats the producer's validity, remove it. To narrow a full tile, prove
-  exclusive use along the storage alias chain before transferring the row
-  limit to Acc. Other readers can share an unchanged descriptor. A compact
+  exclusive use along the storage alias chain before transferring the valid
+  shape to Acc. Other readers can share an unchanged descriptor. A compact
   Acc must keep its original valid rows because they determine its pitch.
 - Require a plain unscaled store to a dense output parameter matching the cast dtype.
-  Preserve offsets, including dynamic origins. The dense destination stride must fit
-  the ND store API. Both row widths must span whole 32-byte blocks. Dynamic
-  coordinates must be in bounds as for the original store.
+  Preserve offsets, including dynamic origins. The original store's bounds
+  apply to the valid region, excluding physical padding.
 - Keep default `round`, explicit saturation, phased accumulation,
-  partial columns, explicit cache policies, ReLU, NZ and unsupported views
+  explicit cache policies, ReLU, NZ and unsupported views
   on their existing paths. A5 supports local BF16 atomic adds, but the fold
   leaves atomic stores unchanged. The cast fold is disabled on A2/A3.
 
@@ -95,7 +100,7 @@ bindings and cycles leave the affected parameters in the shared group.
 Only `Out` stores are candidates. An independent `InOut` workspace can
 retain its Vector reads and writes while the output moves to Cube.
 
-Store offsets, valid rows and control conditions must be available on Cube.
+Store offsets, valid extents and control conditions must be available on Cube.
 A tile read can execute on Vector even when its input starts in Acc. Track
 dependencies through arithmetic, casts and loop results. Scalar, array and
 tuple carries can depend on a Vector update in a previous iteration.
@@ -171,6 +176,12 @@ folded both stores. Of the other 42, nine failed shape checks, 28 failed
 code generation and five failed PTOAS subview checks in the baseline.
 This sweep measures compilation coverage only.
 
+On A5, BF16 and FP16 stores matched the vector baseline and the exact reference
+bit for bit, including untouched padding. TaskQueue job `task_20261216_093551_96893816420`
+covered 64 columns at strides 65 and 67. Job `task_20261216_094558_99388523500`
+covered 17, 24 and 33 valid columns on padded products. Job `task_20261216_094223_9833693682`
+limited a full product to 1, 7, 16, 23, 33, 63 and 64 columns at runtime.
+
 ## Valid rows on A5
 
 Use the environment described under [numerical validation](#reproduce-the-legality-check).
@@ -182,9 +193,10 @@ Compare every BF16 word with the FP64 product rounded to BF16 or the sentinel.
 mkdir -p "$PWD/build_output" || exit 1
 rows_dir="$(mktemp -d "$PWD/build_output/fixpipe-rows.XXXXXXXX")" || exit 1
 export rows_dir
-python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" build
+python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" build || exit 1
 task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
-    --run 'python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" dispatch'
+    --run 'python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" dispatch' || exit 1
+python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" check
 ```
 
 TaskQueue job `task_20261215_195120_49940615697` passed all 80 combinations
@@ -333,7 +345,12 @@ Use the locally built extension and matching runtime, pinned PTO-ISA, PTOAS and 
 From the checkout root with those dependencies configured, prepare four separate builds.
 The commands below default to BF16. For FP16 use a fresh directory and append
 `--output-dtype fp16` to each invocation of the probe, including `dispatch`
-inside TaskQueue. The valid-row probe accepts the same option for both stages.
+inside TaskQueue. The valid-row probe accepts the same option for each stage.
+
+Build inputs, references and binaries before requesting a device. Submit only
+`dispatch` to TaskQueue. It loads validated binaries, runs the kernels and saves
+their outputs. Missing binaries fail the run. Run `check` after the queue releases
+the device.
 
 ```bash
 source .claude/skills/testing/load-env.sh
@@ -357,7 +374,7 @@ run only through TaskQueue, leaving device visibility to the queue.
 
 ```bash
 task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
-    --run 'python "$probe" "$probe_dir" dispatch'
+    --run 'python "$probe" "$probe_dir" dispatch' || exit 1
 python "$probe" "$probe_dir" check
 ```
 

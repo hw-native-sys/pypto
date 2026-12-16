@@ -12,13 +12,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
@@ -456,9 +456,7 @@ bool DenseAcc(const TileTypePtr& tile) {
   }
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
   auto expected = tile_view_semantics::GetImplicitTileView(tile->shape_, tile->GetMemorySpace());
-  if (view.valid_shape.size() != 2 || Constant(view.valid_shape[1]) != Constant(tile->shape_[1])) {
-    return false;
-  }
+  if (view.valid_shape.size() != 2) return false;
   expected.valid_shape = view.valid_shape;
   // The store reads the producer's pitch. Normal compact derives it from
   // the original valid rows, which must survive the entire path unchanged.
@@ -472,12 +470,6 @@ VarPtr AccSource(const VarPtr& source, const StoreFacts& facts) {
   if (!source) return nullptr;
   const auto tile = As<TileType>(source->GetType());
   if (!DenseAcc(tile)) return nullptr;
-  // PTO-ISA A5 CheckStaticAcc for ND stores. The physical box geometry
-  // below is independent of these bounds on the instruction's valid extent.
-  const auto rows = Constant(tile->shape_[0]);
-  const auto cols = Constant(tile->shape_[1]);
-  if (rows <= 0 || rows > 8192 || cols <= 0 || cols > 4095) return nullptr;
-
   const auto product = facts.products.find(source.get());
   if (product != facts.products.end()) {
     const auto acc = As<TileType>(product->second->GetType());
@@ -510,6 +502,7 @@ VarPtr AccSource(const VarPtr& source, const StoreFacts& facts) {
   // start at a box boundary. A whole product has no subview restriction.
   const auto window = tile_view_semantics::GetAccumulatorTileGeometry(*tile);
   const auto full = tile_view_semantics::GetAccumulatorTileGeometry(*parent);
+  const auto cols = Constant(tile->shape_[1]);
   const auto col = Constant(offsets->elements_[1]);
   if (!window || !full || window->col_stride != full->col_stride || Constant(offsets->elements_[0]) != 0 ||
       col < 0 || col % full->box.cols != 0 || col > Constant(parent->shape_[1]) - cols) {
@@ -519,7 +512,7 @@ VarPtr AccSource(const VarPtr& source, const StoreFacts& facts) {
 }
 
 bool PlainDestination(const CallPtr& store, const TileTypePtr& window, DataType output_dtype,
-                      const StoreFacts& facts) {
+                      const StoreFacts& facts, const backend::AscendFixpipeSpec& fixpipe) {
   const auto dst = AsVarLike(store->args_[2]);
   if (!dst || !facts.outputs.count(dst.get())) return false;
   // Exact kind excludes distributed windows, whose storage belongs to another ABI.
@@ -529,24 +522,10 @@ bool PlainDestination(const CallPtr& store, const TileTypePtr& window, DataType 
       type->shape_.size() != 2 || !offsets || offsets->elements_.size() != 2) {
     return false;
   }
-  // ND writeback takes the dense GM row stride as an int. Preserve both
-  // offsets verbatim. Dynamic origins have the same in-bounds precondition
-  // as the original full store, independent of the launch index expression.
-  const auto pitch = Constant(type->shape_[1]);
-  // A5 TSTORE requires ND row widths in whole 32-byte blocks.
-  const auto bytes = static_cast<int64_t>(output_dtype.GetByte());
-  if (pitch <= 0 || pitch > std::numeric_limits<int32_t>::max() || (pitch * bytes) % 32 != 0 ||
-      (Constant(window->shape_[1]) * bytes) % 32 != 0) {
-    return false;
-  }
-  for (size_t axis = 0; axis < 2; ++axis) {
-    const auto extent = As<ConstInt>(type->shape_[axis]);
-    const auto origin = As<ConstInt>(offsets->elements_[axis]);
-    const auto size = Constant(window->shape_[axis]);
-    if (origin && origin->value_ < 0) return false;
-    if (extent && (extent->value_ < size || (origin && origin->value_ > extent->value_ - size))) return false;
-  }
-  return true;
+  // tile.store already checks the valid region against the destination.
+  // Preserve its offsets and valid shape. Physical padding need not fit in GM.
+  return fixpipe.SupportsNdStoreShape(Constant(window->shape_[0]), Constant(window->shape_[1]),
+                                      Constant(type->shape_[1]));
 }
 
 // Commit the whole group in source order or keep all writes on their
@@ -623,7 +602,8 @@ void PlanStore(const std::vector<StmtPtr>& stmts, size_t index, const StoreFacts
   if (output_dtype == tile->dtype_ || !CubeWritebackSupportsDataType(tile->dtype_, output_dtype) ||
       !SameShape(converted, tile) || converted->dtype_ != output_dtype || converted->memref_ ||
       converted->GetMemorySpace() != MemorySpace::Vec ||
-      !PlainDestination(store, tile, output_dtype, facts)) {
+      !PlainDestination(store, tile, output_dtype, facts,
+                        target.RequireExtension<backend::AscendFixpipeSpec>())) {
     return;
   }
   auto expected = tile_view_semantics::GetEffectiveTileView(*tile);
@@ -637,7 +617,6 @@ void PlanStore(const std::vector<StmtPtr>& stmts, size_t index, const StoreFacts
   if (const auto& validity = path.validity) {
     if (!facts.CubeAvailable(validity->value_)) return;
     const auto valid = As<Call>(validity->value_);
-    if (Constant(valid->args_[2]) != Constant(tile->shape_[1])) return;
     const std::vector<ExprPtr> shape{valid->args_[1], valid->args_[2]};
     if (tile_view_semantics::ShapeExprListsEquivalent(expected.valid_shape, shape)) {
       path.remove.push_back(validity.get());

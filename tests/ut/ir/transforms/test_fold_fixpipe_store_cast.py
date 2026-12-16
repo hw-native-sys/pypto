@@ -218,7 +218,10 @@ def test_whole_loop_product_with_dynamic_rows_and_column_offset(tmp_path, m, n):
     ir.verify_structural_bindings(inferred)
 
 
-@pytest.mark.parametrize(("width", "col", "folded"), [(96, 32, True), (80, 16, True), (65, 0, False)])
+@pytest.mark.parametrize(
+    ("width", "col", "folded"),
+    [(96, 32, True), (65, 0, True), (67, 1, True), (2**31, 0, False)],
+)
 def test_whole_product_respects_nd_width(width, col, folded):
     before = pl.parse_program(f"""
 @pl.program
@@ -236,6 +239,40 @@ class Program:
     assert ("tile.cast(" not in ir.python_print(after)) == folded
     if not folded:
         ir.assert_structural_equal(after, before)
+
+
+@pytest.mark.parametrize("dtype", [pl.BF16, pl.FP16])
+@pytest.mark.parametrize(("cols", "stride", "origin"), [(17, 17, 0), (24, 35, 1), (33, 35, 1)])
+def test_nd_store_uses_valid_columns_of_padded_product(dtype, cols, stride, origin, tmp_path):
+    @pl.jit
+    def projection(
+        x: pl.Tensor[[16, 16], pl.BF16],
+        w: pl.Tensor[[cols, 16], pl.BF16],
+        out: pl.InOut[pl.Tensor[[16, stride], dtype]],
+    ):
+        for block in pl.spmd(1, name_hint="projection_block"):
+            product = pl.matmul(x[block : block + 16, :], w, b_trans=True, out_dtype=pl.FP32)
+            out[:, origin : origin + cols] = pl.cast(product, target_type=dtype, mode="rint")
+        return out
+
+    program = projection.specialize()
+    before = _before_fold(program)
+    assert "tile.cast(" in ir.python_print(before)
+    after = passes.fold_fixpipe_store_cast()(before)
+    assert "tile.cast(" not in ir.python_print(after)
+    store = next(
+        stmt.value
+        for stmt in _statements(after, "projection_block")
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == ir.get_op("tile.store").name
+    )
+    tile = store.args[0].type
+    assert isinstance(tile, ir.TileType) and tile.tile_view is not None
+    physical, valid = tile.shape[1], tile.tile_view.valid_shape[1]
+    assert isinstance(physical, ir.ConstInt) and physical.value > cols
+    assert isinstance(valid, ir.ConstInt) and valid.value == cols
+    _compile_folded_loop(program, tmp_path, "projection_block")
 
 
 @pytest.mark.parametrize(
@@ -503,7 +540,8 @@ class Program:
 
 
 @pytest.mark.parametrize("other_use", ["", "keep = pl.tile.add(acc, acc)"])
-def test_only_change_private_validity(other_use):
+@pytest.mark.parametrize("valid_cols", [64, 23])
+def test_only_change_private_validity(other_use, valid_cols):
     before = pl.parse_program(f"""
 @pl.program
 class Program:
@@ -518,7 +556,7 @@ class Program:
         value = pl.tile.cast(product, target_type=pl.BF16, mode="rint")
         alias = value
         count = rows + 1
-        valid = pl.tile.set_validshape(alias, count, 64)
+        valid = pl.tile.set_validshape(alias, count, {valid_cols})
         out = pl.tile.store(valid, [0, 0], y)
 """)
     after = passes.fold_fixpipe_store_cast()(before)

@@ -15,10 +15,15 @@ from pathlib import Path
 import pypto.language as pl
 import torch
 from pypto import backend, ir, passes
+from pypto.jit._artifact_manifest import BuildKind
 from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
+from pypto.runtime._prebuilt import prepare_prebuilt
+
+from tests.benchmarks.a5_fixpipe_store_cast import load_probe, require_host
 
 CASES = ("bf16", "fp16", "fp32", "mx", "compact")
 ROWS = (0, 1, 15, 16, 17, 33, 63, 64)
+OUTPUT_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 ARMS = ("vector", "fold")
 
 
@@ -107,6 +112,7 @@ def check_writeback(text: str, arm: str, output_dtype: str = "bf16") -> None:
 
 
 def build(root: Path, case: str, output_dtype: str = "bf16") -> None:
+    require_host()
     target = backend.BackendType.Ascend950
     backend.set_backend_type(target)
     pg = program(case, output_dtype)
@@ -124,10 +130,18 @@ def build(root: Path, case: str, output_dtype: str = "bf16") -> None:
                 output_dir=str(path),
             )
             assert isinstance(compiled, ir.CompiledProgram)
-            compiled.load()
+            prepare_prebuilt(compiled.output_dir, compiled.platform, BuildKind.SINGLE_CHIP)
         text = (path / "ptoas" / "valid_rows.pto").read_text()
         check_writeback(text, arm, output_dtype)
         print("Built", case, arm, flush=True)
+    inputs, product = fixture(case, output_dtype)
+    torch.save(inputs, root / case / "inputs.pt")
+    torch.save(product, root / case / "product.pt")
+
+
+def row_counts(case: str) -> tuple[int, ...]:
+    # Only the compact case uses rows as the MAD input extent, which must be positive.
+    return ROWS[1:] if case == "compact" else ROWS
 
 
 def dispatch(root: Path, case: str, output_dtype: str = "bf16") -> None:
@@ -138,27 +152,41 @@ def dispatch(root: Path, case: str, output_dtype: str = "bf16") -> None:
         execution_mode=ExecutionMode.ONBOARD,
         device_id=int(os.environ["TASK_DEVICE"]),
     )
-    inputs, product = fixture(case, output_dtype)
-    programs = {arm: ir.CompiledProgram.from_dir(root / case / arm) for arm in ARMS}
-    with ChipWorker(config, runtime=programs["vector"].runtime_name):
-        for arm in ARMS:
-            compiled = programs[arm]
-            # Only the compact case uses rows as the MAD input extent. MAD requires
-            # positive M, while a zero-row store after a full product is legal.
-            for n in ROWS[1:] if case == "compact" else ROWS:
-                out = torch.full((96, 160), -4096.0, dtype=product.dtype)
-                expected = out.clone()
-                expected[16 : 16 + n, 16:144] = product[:n]
-                compiled(*inputs, out, n, config=config)
+    inputs = torch.load(root / case / "inputs.pt", weights_only=True)
+    dtype = OUTPUT_DTYPES[output_dtype]
+    programs = {arm: load_probe(root / case / arm) for arm in ARMS}
+    with ChipWorker(config, runtime=programs["vector"].runtime_name) as worker:
+        for arm, compiled in programs.items():
+            for n in row_counts(case):
+                out = torch.full((96, 160), -4096.0, dtype=dtype)
+                worker.run(compiled, *inputs, out, n)
                 torch.save(out, root / case / f"{arm}-{n}.pt")
-                torch.testing.assert_close(out.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0)
-                print("PASS", output_dtype, case, arm, n, flush=True)
+
+
+def _load_result(path: Path, dtype: torch.dtype) -> torch.Tensor:
+    result = torch.load(path, weights_only=True)
+    if result.dtype != dtype:
+        raise ValueError(f"{path.name} has dtype {result.dtype}, expected {dtype}")
+    return result
+
+
+def check(root: Path, case: str, output_dtype: str = "bf16") -> None:
+    require_host()
+    dtype = OUTPUT_DTYPES[output_dtype]
+    product = _load_result(root / case / "product.pt", dtype)
+    for arm in ARMS:
+        for n in row_counts(case):
+            out = _load_result(root / case / f"{arm}-{n}.pt", dtype)
+            expected = torch.full((96, 160), -4096.0, dtype=dtype)
+            expected[16 : 16 + n, 16:144] = product[:n]
+            torch.testing.assert_close(out.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0)
+            print("PASS", output_dtype, case, arm, n, flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("stage", choices=("build", "dispatch"))
+    parser.add_argument("stage", choices=("build", "dispatch", "check"))
     parser.add_argument("cases", nargs="*")
     parser.add_argument("--output-dtype", choices=("bf16", "fp16"), default="bf16")
     parser.add_argument("--device", type=int, help=argparse.SUPPRESS)  # Appended by TaskQueue.
@@ -166,4 +194,6 @@ if __name__ == "__main__":
     for selected in args.cases or CASES:
         if selected not in CASES:
             parser.error(f"unknown case {selected}")
-        (build if args.stage == "build" else dispatch)(args.root, selected, args.output_dtype)
+        {"build": build, "dispatch": dispatch, "check": check}[args.stage](
+            args.root, selected, args.output_dtype
+        )

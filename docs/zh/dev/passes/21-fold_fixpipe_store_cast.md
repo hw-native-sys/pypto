@@ -39,7 +39,7 @@ next_out = tile.store(value, [m0, 0], out)
 ## 适用条件
 
 核心条件是存储能否直接读取**同一份 FP32 Acc 数据**，执行指定的转换，并写入完全相同的 GM 位置。
-从 InCore 函数中的存储开始，沿单次使用的别名和可选的有效行数设置，回溯到显式 BF16 或 FP16 `rint` 转换。
+从 InCore 函数中的存储开始，沿单次使用的别名和可选的有效范围设置，回溯到显式 BF16 或 FP16 `rint` 转换。
 在整个函数内统计使用点，包括循环初始值、循环和分支的产出、返回值和表达式元数据。
 中间允许标量索引运算。遇到其他分块算子、调用、通信或控制流边界就停止回溯。
 跳过显式指定执行位置的作用域。在普通循环和分支内部进行局部分析。
@@ -49,13 +49,17 @@ next_out = tile.store(value, [m0, 0], out)
   若循环次数动态变化，要求对同一循环参数原地累加，初值来自 Acc 或临时分配。
   用已证明的 Acc 类型查询后端能力，改写后的存储仍使用当前作用域中的 SSA 值。
 - 要求稠密 FP32 分块或零拷贝 Acc 切片。切片须满足物理块对齐、范围合法且列间距不变。
+- 分块后，通过 `AscendFixpipeSpec::SupportsNdStoreShape` 查询各物理分块的存储能力。
   A5 PTO-ISA 的 `CheckStaticAcc` 将 ND 存储限制在 1–8192 行、1–4095 列。
-- 保持转换几何形状和完整有效列宽。若 `set_validshape` 重复生产者的有效范围，删除该设置。
-  缩小完整分块的有效行数之前，先确认整个存储别名链没有其他使用点，再将限制转移到 Acc。
+  `TStoreAccND` 以元素为单位，使用 32 位有符号整数表示稠密目标的行步长。
+  该 Pass 要求步长为已知的正数。`CheckStaticVec` 的 32 字节对齐要求仅适用于向量存储。
+- 保留有效行数和列数。例如，32 列的 Acc 分块若只有 24 列有效，每行仅写入 24 个元素。
+  若 `set_validshape` 重复生产者的有效范围，删除该设置。
+  缩小完整分块的有效范围之前，先确认整个存储别名链没有其他使用点，再将限制转移到 Acc。
   描述符不变时允许多个读取者。紧凑 Acc 的行数决定块间距，必须保留原始有效行数。
 - 只接受写入与转换目标类型一致的稠密输出参数的普通无缩放存储。保留两个偏移，包括动态起点。
-  目标行步长必须能由 ND 存储接口表示，两个行宽均需为 32 字节的整数倍。动态坐标与原存储一样须在界内。
-- 默认 `round`、显式饱和、分阶段累加、部分有效列、显式缓存策略、ReLU、NZ 和不支持的视图均保留原路径。
+  原存储的边界检查仅针对有效区域，不含物理填充。
+- 默认 `round`、显式饱和、分阶段累加、显式缓存策略、ReLU、NZ 和不支持的视图均保留原路径。
   A5 支持本地 BF16 原子加，折叠过程保留原子存储的原路径。A2/A3 不启用转换折叠。
 
 不同的输出参数可能共享同一块 GM 存储。将可能重叠的写入归为一组，仅当组内所有写入都符合条件时，
@@ -69,7 +73,7 @@ next_out = tile.store(value, [m0, 0], out)
 因此两者均无法证明独立性。缺少调用点、绑定不明确或存在循环依赖时，相关参数留在共享组中。
 仅折叠写入 `Out` 的存储。独立的 `InOut` 临时缓冲区可以保留 Vector 读写，同时由 Cube 写回输出。
 
-偏移、有效行数和控制条件必须在 Cube 上可用。即使分块暂存于 Acc，内存推断也可能将读取它的标量运算放在 Vector 上。
+偏移、有效范围和控制条件必须在 Cube 上可用。即使分块暂存于 Acc，内存推断也可能将读取它的标量运算放在 Vector 上。
 通过算术、类型转换及循环结果追踪这些依赖。循环携带的标量、数组和元组都可能依赖上一次迭代中的 Vector 更新。
 
 ## PyPTO-Lib 中的优化机会
@@ -128,6 +132,11 @@ GLM 查询吸收、视觉和 MX 评分仍有其他 Vector 运算。视觉线性�
 其余 42 种在基线中已有 9 种未通过形状检查、28 种代码生成失败、5 种未通过 PTOAS 子视图检查。
 这项测试只衡量编译覆盖率。
 
+在 A5 上，BF16 和 FP16 存储结果均与向量基线和精确参考值逐位一致，填充区保持不变。
+TaskQueue 任务 `task_20261216_093551_96893816420` 验证了步长 65 和 67 的 64 列存储。
+任务 `task_20261216_094558_99388523500` 验证了填充乘积的 17、24 和 33 个有效列。
+任务 `task_20261216_094223_9833693682` 在运行时将完整乘积限制为 1、7、16、23、33、63 和 64 列。
+
 ## 有效行数的 A5 测量
 
 按[复现数值检查](#复现数值检查)准备环境。在初始值为 −4096、形状为 96×160 的张量中，
@@ -138,9 +147,10 @@ GLM 查询吸收、视觉和 MX 评分仍有其他 Vector 运算。视觉线性�
 mkdir -p "$PWD/build_output" || exit 1
 rows_dir="$(mktemp -d "$PWD/build_output/fixpipe-rows.XXXXXXXX")" || exit 1
 export rows_dir
-python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" build
+python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" build || exit 1
 task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
-    --run 'python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" dispatch'
+    --run 'python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" dispatch' || exit 1
+python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" check
 ```
 
 TaskQueue 任务 `task_20261215_195120_49940615697` 的 80 种组合全部通过。
@@ -260,7 +270,11 @@ PyPTO 的转换 API 将非有限数细节交给目标。记录 NaN 位模式并�
 
 配置本地构建的扩展、匹配的运行时、固定版本的 PTO-ISA、PTOAS 和 A5 CANN，从仓库根目录分别构建四组。
 以下命令默认生成 BF16。验证 FP16 时请新建目录，每次调用脚本时都加上 `--output-dtype fp16`，
-包括在 TaskQueue 中执行的 `dispatch`。有效行数检查的两个阶段也接受此参数。
+包括在 TaskQueue 中执行的 `dispatch`。有效行数检查的每个阶段也接受此参数。
+
+在申请设备前生成输入、参考值和二进制文件。只将 `dispatch` 提交到 TaskQueue。
+它加载已验证的二进制文件、运行内核并保存输出。缺少二进制文件时直接报错。
+队列释放设备后再运行 `check`。
 
 ```bash
 source .claude/skills/testing/load-env.sh
@@ -283,7 +297,7 @@ grep -E 'pto\.(tpush_to_aiv|tcvt|tstore)' "$probe_dir"/*/ptoas/windows.pto
 
 ```bash
 task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
-    --run 'python "$probe" "$probe_dir" dispatch'
+    --run 'python "$probe" "$probe_dir" dispatch' || exit 1
 python "$probe" "$probe_dir" check
 ```
 

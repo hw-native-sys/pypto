@@ -18,12 +18,29 @@ import numpy as np
 import pypto.language as pl
 import torch
 from pypto import backend, ir, passes
-from pypto.runtime import ExecutionMode, RunConfig
+from pypto.jit._artifact_manifest import BuildKind
+from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
+from pypto.runtime._prebuilt import load_prebuilt, prepare_prebuilt
 
 ROWS = 128
 WIDTH = 32
 GUARD = 16
 ARMS = ("vector", "store", "fp32", "fold")
+
+
+def require_host() -> None:
+    if os.environ.get("TASKQUEUE_INSIDE") == "1":
+        raise RuntimeError("Build fixtures and binaries and check results outside TaskQueue")
+
+
+def load_probe(path: Path) -> ir.CompiledProgram:
+    """Load only validated binaries. CompiledProgram.load() could compile a cache miss."""
+    program = ir.CompiledProgram.from_dir(path)
+    chip, runtime, config = load_prebuilt(path, program.platform, BuildKind.SINGLE_CHIP)["."]
+    # Keep the program's argument binding while bypassing its lazy source build.
+    artifact = program._artifact
+    artifact._chip_callable, artifact._runtime_name, artifact._runtime_config = chip, runtime, config
+    return program
 
 
 def narrow(bits: np.ndarray, output_dtype: str) -> np.ndarray:
@@ -86,6 +103,7 @@ def fixture(output_dtype: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def freeze(root: Path, output_dtype: str = "bf16") -> None:
     """Save immutable inputs and nominal outputs ahead of device execution."""
+    require_host()
     x, w, ideal = fixture(output_dtype)
     expected = narrow(ideal, output_dtype)
     with (root / "fixture.npz").open("xb") as stream:
@@ -121,6 +139,7 @@ def program(arm: str, output_dtype: str = "bf16") -> ir.Program:
 
 
 def build(root: Path, arm: str, output_dtype: str = "bf16") -> None:
+    require_host()
     target = backend.BackendType.Ascend950
     backend.set_backend_type(target)
     with passes.PassContext(
@@ -135,7 +154,7 @@ def build(root: Path, arm: str, output_dtype: str = "bf16") -> None:
             output_dir=str(root / arm),
         )
         assert isinstance(compiled, ir.CompiledProgram)
-        compiled.load()
+        prepare_prebuilt(compiled.output_dir, compiled.platform, BuildKind.SINGLE_CHIP)
     assert compiled.param_names == ["x", "w", "left", "right"] and compiled.has_return
 
 
@@ -156,17 +175,19 @@ def dispatch(root: Path, output_dtype: str = "bf16") -> None:
         execution_mode=ExecutionMode.ONBOARD,
         device_id=int(os.environ["TASK_DEVICE"]),
     )
-    data = np.load(root / "fixture.npz")
-    for arm in ARMS:
-        compiled = ir.CompiledProgram.from_dir(root / arm)
+    with np.load(root / "fixture.npz") as data:
         inputs = [torch.from_numpy(data[key]).view(torch.bfloat16) for key in ("x", "w")]
-        outputs = initial(arm)
-        dtype = (
-            torch.float32 if arm == "fp32" else {"bf16": torch.bfloat16, "fp16": torch.float16}[output_dtype]
-        )
-        compiled(*inputs, *(torch.from_numpy(buf).view(dtype) for buf in outputs), config=config)
-        np.save(root / f"{arm}.npy", outputs)
-    check(root, output_dtype)
+    programs = {arm: load_probe(root / arm) for arm in ARMS}
+    with ChipWorker(config, runtime=programs["vector"].runtime_name) as worker:
+        for arm, compiled in programs.items():
+            outputs = initial(arm)
+            dtype = (
+                torch.float32
+                if arm == "fp32"
+                else {"bf16": torch.bfloat16, "fp16": torch.float16}[output_dtype]
+            )
+            worker.run(compiled, *inputs, *(torch.from_numpy(buf).view(dtype) for buf in outputs))
+            np.save(root / f"{arm}.npy", outputs)
 
 
 def payload(arm: str, outputs: np.ndarray) -> np.ndarray:
@@ -176,6 +197,7 @@ def payload(arm: str, outputs: np.ndarray) -> np.ndarray:
 
 
 def check(root: Path, output_dtype: str = "bf16") -> None:
+    require_host()
     data = np.load(root / "fixture.npz")
     vector, store, acc, fold = (payload(arm, np.load(root / f"{arm}.npy")) for arm in ARMS)
     ideal = data["ideal"]

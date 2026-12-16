@@ -15,6 +15,7 @@ import numpy as np
 import pypto
 import pypto.language as pl
 import pytest
+import torch
 from pypto import backend, codegen, ir
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -89,6 +90,18 @@ def test_two_window_store_cast_routes(tmp_path, arm, output_dtype):
     count = 2 if arm == "vector" else 0
     assert text.count("pto.tpush_to_aiv(") == text.count("pto.tcvt ") == count
     assert text.count("round_mode RINT") == text.count("saturation_mode OFF") == count
+
+
+@pytest.mark.parametrize("mislabeled", ["product.pt", "vector-0.pt"])
+def test_valid_rows_rejects_wrong_saved_dtype(tmp_path, mislabeled):
+    case_dir = tmp_path / "bf16"
+    case_dir.mkdir()
+    # BF16 and FP16 share a word size, so comparing raw bits alone can pass.
+    for name, shape in [("product.pt", (64, 128)), ("vector-0.pt", (96, 160))]:
+        tensor = torch.full(shape, -4096.0, dtype=torch.float16)
+        torch.save(tensor.view(torch.bfloat16) if name == mislabeled else tensor, case_dir / name)
+    with pytest.raises(ValueError, match=rf"{mislabeled} has dtype torch.bfloat16, expected torch.float16"):
+        masked.check(tmp_path, "bf16", "fp16")
 
 
 @pytest.mark.parametrize("case", masked.CASES)
