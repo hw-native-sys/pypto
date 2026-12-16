@@ -198,7 +198,7 @@ DSL 扩展头文件副本。Manifest 保留描述符布局、view 约束、状�
 ### 普通 JIT 自动发现
 
 在普通 `@pl.jit` 中直接调用未配置启动参数的 `@cb.kernel`，
-见[外部 DSL 示例](04-external-kernels.md#dsl-kernelpljit)。
+见[外部 DSL 示例](04-external-kernels.md#外部-dsl-kernelpljit-自动发现)。
 
 AIC、AIV、MIX 均无需注册或编写 `pl.jit.extern` 声明。自动发现从 globals 和 closure
 解析直接调用的名称，支持导入别名。模块属性或绑定方法先赋给名称，再定义 JIT 函数，

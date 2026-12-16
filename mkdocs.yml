@@ -159,6 +159,8 @@ markdown_extensions:
   - toc:
       permalink: true
       toc_depth: 3
+      # Preserve Chinese heading text so links to sections also work on the site.
+      slugify: !!python/name:markdown.extensions.toc.slugify_unicode
   - pymdownx.details
   - pymdownx.highlight:
       anchor_linenums: true
