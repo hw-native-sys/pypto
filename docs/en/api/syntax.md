@@ -40,7 +40,7 @@
 | `pl.parallel` | Mark iterations as parallel in the IR. Use independent output slices when parallelizing a map. |
 | `pl.unroll` | Expand a loop at compile time. Bounds must be integer literals and the trip count must fit the 1024-iteration limit. |
 | `pl.pipeline` | Build a software-pipelined loop. The stage count controls how many iterations are grouped together. |
-| `pl.hardware_loop` | Express a hardware loop inside a register region. |
+| `pl.hardware_loop` | Use `pl.hardware_loop(stop)` inside `pl.reg_scope()` to require a hardware loop over `[0, stop)` with step 1. See the [example and restrictions](../dev/language/01-statements.md#required-hardware-loops). |
 | `pl.while_` | Build a condition-controlled loop with explicit loop-carried values. |
 | `pl.cond` | Specify the continuation condition inside a while_ loop. |
 | `pl.yield_` | Pass values from a loop body to the next iteration or out of a structured region. |

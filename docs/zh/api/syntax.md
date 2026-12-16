@@ -40,7 +40,7 @@
 | `pl.parallel` | 将循环标记为可并行；逐块计算时让各迭代写入独立的输出分片。 |
 | `pl.unroll` | 在编译期展开循环。边界须为整数字面量，迭代次数最多为 1024。 |
 | `pl.pipeline` | 构造软件流水循环，用 stage 指定每组迭代的级数。 |
-| `pl.hardware_loop` | 在寄存器区域中表达硬件循环。 |
+| `pl.hardware_loop` | 在 `pl.reg_scope()` 内用 `pl.hardware_loop(stop)` 要求编译器生成硬件循环，范围为 `[0, stop)`，步长为 1。示例和限制见[强制硬件循环](../dev/language/01-statements.md#强制硬件循环)。 |
 | `pl.while_` | 构造按条件继续执行的循环，可显式携带迭代值。 |
 | `pl.cond` | 在 while_ 循环内指定继续迭代的条件。 |
 | `pl.yield_` | 从循环体传递下轮迭代值，或从结构化区域传出结果。 |

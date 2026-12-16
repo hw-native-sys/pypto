@@ -169,7 +169,7 @@ def on_env(env: Environment, **kwargs: Any) -> Environment:
     header_links = """
         {% if nav and nav.homepage %}
           <a class="pypto-docs-home" href="{{ nav.homepage.url | url }}">
-            {{ '首页' if lang.t('language').startswith('zh') else 'Home' }}
+            {{ nav.homepage.title | e }}
           </a>
         {% endif %}
         {% include "shared/partials/project-switcher.html" %}
