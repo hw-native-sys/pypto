@@ -110,13 +110,10 @@ inline const PassProperties kMaterializeAsyncSessionsProperties{
 //    emitted call gets its argument directions and task edges derived like any
 //    other kernel call — that is what orders compute -> collective -> consume.
 //    That ordering constraint is a pipeline-position fact, not an IRProperty.
-//    The rewrite swaps one call for another within the existing vocabulary, and
-//    the synthesized function returns its InOut `target` parameter through an
-//    explicit ReturnStmt, so nothing is produced or invalidated. The contiguity
-//    check reads each kernel's writeback map off its ReturnStmt, hence the
-//    ReturnParamsExplicit requirement.
+//    FlattenCallExpr lifts collective calls out of returns. NormalizeReturnOrder
+//    makes kernel writebacks explicit for the operand contiguity check.
 inline const PassProperties kLowerL2TensorCollectivesProperties{
-    .required = {IRProperty::ReturnParamsExplicit}};
+    .required = {IRProperty::NoNestedCalls, IRProperty::ReturnParamsExplicit}};
 
 // Rebuild control flow before direction/dependency/runtime-scope analysis.
 // ReturnParamsExplicit supplies the unambiguous return-slot -> parameter map.

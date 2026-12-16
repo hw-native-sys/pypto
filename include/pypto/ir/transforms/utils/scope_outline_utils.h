@@ -174,6 +174,9 @@ class ScopeOutliner : public IRMutator {
                 FunctionType outlined_func_type, std::string name_suffix, ProgramPtr program = nullptr,
                 std::shared_ptr<std::unordered_set<std::string>> reserved_func_names = nullptr);
 
+  /// Outline a complete function with dead tile carries removed before export analysis.
+  StmtPtr OutlineBody(const StmtPtr& body);
+
   [[nodiscard]] const std::vector<FunctionPtr>& GetOutlinedFunctions() const { return outlined_functions_; }
 
  protected:
@@ -451,7 +454,8 @@ class ScopeOutliner : public IRMutator {
   /// enclosing ``InOut`` param.
   [[nodiscard]] std::vector<ParamDirection> InferParamDirections(
       const std::vector<VarPtr>& input_vars, const StmtPtr& body,
-      const std::unordered_set<const Var*>& store_output_set) const;
+      const std::unordered_set<const Var*>& store_output_set,
+      const std::unordered_map<const Var*, const Var*>& storage_roots) const;
 
   std::string func_name_;
   std::unordered_map<const Var*, TypePtr> var_types_;

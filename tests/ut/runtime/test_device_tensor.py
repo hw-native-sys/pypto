@@ -9,6 +9,8 @@
 
 """Unit tests for :class:`pypto.runtime.DeviceTensor` construction and metadata."""
 
+from dataclasses import asdict, replace
+
 import pytest
 import torch
 from pypto.runtime import DeviceTensor, StackedDeviceTensor
@@ -17,6 +19,7 @@ from pypto.runtime import DeviceTensor, StackedDeviceTensor
 class TestDeviceTensorConstruction:
     def test_basic_fp32(self):
         t = DeviceTensor(0x1000, [4, 8], torch.float32)
+        assert not t.is_mpi
         assert t.data_ptr == 0x1000
         assert t.shape == (4, 8)
         assert t.dtype is torch.float32
@@ -93,6 +96,21 @@ class TestDeviceTensorConstruction:
 
 
 class TestDeviceTensorImmutability:
+    def test_pointer_dataclass_round_trip(self):
+        tensor = DeviceTensor(0x1000, (4,), torch.float32)
+        assert DeviceTensor(**asdict(tensor)) == tensor
+        assert replace(tensor, shape=(2, 2)) == DeviceTensor(0x1000, (2, 2), torch.float32)
+
+    def test_mpi_allocations_use_object_identity(self):
+        buffer = object()
+        owner = object()
+        a = DeviceTensor._from_mpi((4,), torch.float32, buffer, 0, owner)
+        b = DeviceTensor._from_mpi((4,), torch.float32, buffer, 0, owner)
+        pointer = DeviceTensor(0x1000, (4,), torch.float32)
+
+        assert a != b
+        assert len({a, b, pointer, DeviceTensor(0x1000, (4,), torch.float32)}) == 3
+
     def test_frozen_data_ptr(self):
         t = DeviceTensor(0x100, [4], torch.float32)
         with pytest.raises((AttributeError, TypeError)):

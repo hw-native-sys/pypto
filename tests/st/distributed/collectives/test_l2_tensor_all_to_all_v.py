@@ -250,10 +250,10 @@ def _golden_inputs(nr: int, mr: int) -> tuple[torch.Tensor, torch.Tensor]:
 class TestL2TensorAllToAllV:
     """L2 managed all_to_all_v: one chip pipeline per rank, no nested dispatch."""
 
-    @pytest.mark.parametrize("core_num", _CORE_NUMS)
+    @pytest.mark.parametrize("core_num", [1, 2, 3, 4])
     @pytest.mark.parametrize("n_ranks", [2, 4])
     def test_l2_all_to_all_v(self, test_config, device_ids, n_ranks, core_num):
-        """Compile and run the CHIP-pipeline all_to_all_v for P in {2, 4}, L in {1, 2, 4}.
+        """Compile and run the CHIP-pipeline all_to_all_v for P in {2, 4}, L in {1, 2, 3, 4}.
 
         ``L > 1`` must produce results identical to ``L = 1``: the golden below
         does not depend on ``core_num``.

@@ -9,6 +9,10 @@ ordinary task inside the caller's own pipeline.
 
 It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 AllGather.
 
+For `pld.tensor.all_to_all_v`, `core_num` can be a compile-time or runtime limit.
+In a recorded Graph, a runtime limit must be available at the Graph boundary. The caller
+computes the admitted block count and includes it in the Graph configuration.
+
 The HOST rail ([`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md))
 solves the same problem one level up, and differently: it fans the collective
 out into one `builtin.tensor.*` chip dispatch *per device*. Each such dispatch is
@@ -30,6 +34,10 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ```text
 ... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
 ```
+
+Run `FlattenCallExpr` and then `NormalizeReturnOrder` before this pass. They lift calls out of
+return expressions and make tensor writebacks explicit, establishing
+`NoNestedCalls` and `ReturnParamsExplicit`.
 
 The position is load-bearing. The emitted call must reach
 [`DeriveCallDirections`](46-derive_call_directions.md) and
@@ -139,7 +147,7 @@ the collective becomes:
 results = self.__builtin_all_to_all_v__fp32(stage, counts, data, signal, recv)
 data = results[0]
 recv = results[2]
-# INT8 (RFC #2521 A1 canonical payload) synthesizes __builtin_all_to_all_v__int8
+# INT8 synthesizes __builtin_all_to_all_v__int8
 # with builtin_template_vars = "dtype_cpp=int8_t"
 ```
 
@@ -196,13 +204,8 @@ Both rails reach the kernel with the same argument layout:
 | `args[5]` | send-count context | same |
 | `args[6..7]` | target and signal contexts | same |
 
-Neither rail passes a rank-count scalar. The kernel reads
-`CommContext::rankNum`, which is the same number the HOST dispatch used to pass
-as `domain_size`: `comm_derive_context` builds a context **per comm domain**, so
-its `rankNum` is that domain's rank count. Dropping the scalar costs one GM load
-at kernel entry and buys a single shared source. It is also the only option on
-the CHIP rail, which cannot compute a rank count at all —
-`pld.system.nranks` has an InCore codegen but no orchestration codegen.
+Both AIV kernels read `rankNum` from the target context. CHIP orchestration uses the signal view's
+static row count for that same value when computing the launch width.
 
 `MaterializeDistTensorCtx` appends one context per remote operand in canonical
 parameter order (send counts, target, signal). Local input and receive counts
@@ -217,28 +220,34 @@ contexts to `args[6..8]`. Its target uses URMA; signal and send counts use MTE.
 
 ### Launch width
 
-`core_num` is the requested block limit `L`. It must be a compile-time constant on this rail, so the pass folds
-the admitted block count `B = CalAllToAllVBlocks(P, L)` itself: `L` while `L < P`, otherwise the largest
-multiple of `P` not exceeding `L`. `P` is the static `NR` of the `[NR, S]` signal.
+`core_num` is the requested block limit `L`, and the admitted block count is
+`B = CalAllToAllVBlocks(P, L)`: `L` while `L < P`, otherwise the largest multiple of `P` not exceeding `L`.
+The caller must provide a signal view with exactly one row per rank in the target communication domain:
 
-- `B == 1` leaves the kernel call untouched.
-- `B > 1` attaches `core_num=B` and `sync_start=True` to the kernel call. The block-aware barrier needs every
-  admitted block resident together, and the runtime rejects an over-capacity sync-start launch instead of
-  part-starting it.
+```text
+P = signal.shape[0]
+B = min(L, (max(L, P) // P) * P)
+```
 
-The launch spec rides the call's attrs, which are not kernel parameters, so the five-operand ABI above is
-unchanged. `B` — never `L` — is what is validated: `signal` must satisfy `S >= B`, so `L=10, P=8` (which
-launches 8 blocks) accepts `S=8`. The HOST rail computes the same `B` in its generated entry; both sites are
-pinned to RFC #2521's worked-example table. `NR` must equal the runtime comm-domain size, because the kernel
-reads the rank count from the `CommContext`.
+Literal limits fold at compile time. For a runtime limit, CHIP orchestration evaluates the formula
+before submitting the kernel. All participating ranks must use the same positive `L` and provide
+`S >= B` columns. Lowering checks the stride for literal limits. For runtime limits, the caller
+must ensure sufficient stride.
+
+The indexed variant (`pld.tensor.indexed_all_to_all_v`) launches exactly its `L` — `B = L`, with no rank
+arithmetic — and accepts the same compile-time or runtime form.
+
+In both cases the launch spec rides the call's attrs, which are not kernel parameters, so the five-operand
+ABI above is unchanged and one binary serves any runtime `L`. The HOST rail computes the same `B` in its
+generated entry.
 
 ### Constraints and diagnostics
 
 | Condition | Diagnostic |
 | --------- | ---------- |
-| `core_num` not a compile-time constant | CHIP AllToAllV requires a compile-time width |
-| `core_num` outside `[1, INT32_MAX]` | rejected — the same bound the HOST rail's entry enforces at runtime |
-| `signal` stride `S < B` | rejected — `B` is the folded block count (see *Launch width*), not the raw `core_num` |
+| compile-time `core_num` outside `[1, INT32_MAX]` | rejected — the same bound the HOST rail's entry enforces at runtime |
+| literal request with `S < B` | rejected during lowering |
+| runtime `core_num` / signal stride | not diagnosed here — dynamic validity is the caller's responsibility; the runtime still rejects an over-capacity sync-start launch at submit |
 | `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
 | collective left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
 
@@ -261,9 +270,11 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 
 ## Current limitations
 
-- **AllToAllV launch width.** CHIP AllToAllV still requires a compile-time
-  `core_num` to fold the admitted block count and check signal capacity.
-  HOST AllToAllV can compute the launch width in its host entry.
+- **Runtime `core_num` validation is deferred.** A non-positive `L` and `S < B` are not
+  diagnosed at compile time, and no runtime guard is emitted in this change. Representing those checks
+  in IR (a side-effecting runtime assertion lowered by common codegen) is a follow-up. Until then the
+  caller owns dynamic validity; a one-sided failure is per-rank — its peers block in the kernel's
+  exchange barrier, whose wait has no timeout, so a malformed request hangs until the watchdog fires.
 - **Operand validation is static apart from contiguity, and aliasing is only partly covered.** The
   `pld.tensor.all_to_all_v` type deducer rejects what the operand types alone
   prove: a non-ND layout, a stride vector that is not the packed one, a
@@ -303,13 +314,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
   `is_contiguous` check per tensor operand ahead of the submit, latching
   `SIMPLER_ERROR_INVALID_ARGS` on the first violation, as a backstop for
   caller-supplied operands: argument packing rejects a non-contiguous host torch
-  tensor, but a prebuilt runtime `Tensor` is checked only there. The other check
-  that would need a runtime form (signal stride `>= B`) is still enforced
-  statically at lowering, where both `S` and the folded `B` are compile-time
-  values.
-- **Rank count.** The kernel reads `CommContext::rankNum`, so an explicit device
-  subset smaller than the context's rank count would be handled differently from
-  the HOST rail, which passes the comm domain's `domain_size`.
+  tensor, but a prebuilt runtime `Tensor` is checked only there. The launch-width capacity check for literal requests is described above.
 - **Domain compatibility is the caller's responsibility.** Remote operands
   use separate contexts, so different domains are supported. Their participants
   and rank ordering must agree with the collective's target domain.
@@ -318,8 +323,8 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` — lowered shape,
   synthesized signature and directions, template attrs, variant sharing,
-  InCore pass-through, launch-spec attachment and block-count fold, capacity check,
-  runtime `core_num` support for AllReduce and rejection for AllToAllV, INT8 variant.
+  InCore pass-through, launch-spec attachment and block-count fold, capacity check, runtime `core_num`
+  width emission and compile-time folding of literal widths, INT8 variant.
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` —
   HOST and CHIP rails render a byte-identical kernel for FP32 and INT8.
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` — the composite rail
@@ -344,7 +349,9 @@ kernel template. Six tensor operands precede CommContext at slot 6. Input,
 index and recv_counts may be local tensors; send_counts must be a window.
 All six operands, `index` included, get the same contiguity check and backstop
 as the plain op (see [Current limitations](#current-limitations)).
-`L` is a positive compile-time exact launch width. All AIVs share local copies
+`L` is a positive exact launch width and may be compile-time or a runtime
+`Scalar[INDEX]`; a dynamic value's validity is the caller's responsibility, as
+on the plain op. All AIVs share local copies
 between remote submission and CQ waits; AIVs beyond P only help local copies.
 Only A5 URMA PER_PEER transport is supported, with one writer per destination.
 Callers must order exchanges sharing queues; reusing the same InOut signal

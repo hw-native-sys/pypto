@@ -2067,7 +2067,7 @@ class TestExtendedCompileMarkersAndDistributedDeclarations:
         assert seen[key_s12]._stage1_only is False
         assert [tc.get_name() for tc, _ in exec_runs] == ["shared_stage1_and_run"]
 
-        # worker_lease evicts resident ChipWorker when execute is absent from stages or under @st.precompile.
+        # A compile-only item needs the session worker only when it requests a case handle.
         lease_flags: list[bool] = []
         monkeypatch.setattr(
             wl, "prepare_item_worker_lease", lambda *, suppress_lease: lease_flags.append(suppress_lease)
@@ -2078,6 +2078,12 @@ class TestExtendedCompileMarkersAndDistributedDeclarations:
                 "test_onboard_s1", ("case_run",), declared=raw_s1, marks=[pytest.mark.stages("compile").mark]
             ),
             _make_filterable_item("test_onboard_pre", ("test_runner",), marks=[st.precompile(case_a).mark]),
+            _make_filterable_item(
+                "test_onboard_handle",
+                ("case_run", "case_handle"),
+                declared=raw_s1,
+                marks=[pytest.mark.stages("compile").mark],
+            ),
             _make_filterable_item(
                 "test_onboard_s12",
                 ("case_run",),
@@ -2091,7 +2097,7 @@ class TestExtendedCompileMarkersAndDistributedDeclarations:
             )
             conf.pytest_runtest_setup(stage_item)
             conf.pytest_runtest_teardown(stage_item)
-        assert lease_flags == [True, True, False]
+        assert lease_flags == [True, True, False, False]
 
 
 if __name__ == "__main__":

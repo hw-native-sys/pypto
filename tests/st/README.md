@@ -525,6 +525,7 @@ The [`conftest.py`](conftest.py) provides useful fixtures:
 - `test_config`: Function-scoped `RunConfig` resolving the current item's active platform, effective compile options (`@pytest.mark.compile(...) > CLI flags`), effective DFX options (`@pytest.mark.dfx(...) > CLI flags`), and any declared `@st.cases(...)` `Case` tolerance overrides (`rtol`, `atol`), matching `test_runner` and `case_run.config`
 - `test_runner`: Function-scoped `TestRunner(test_config)` directly wrapping this item's effective `test_config` (Stage 1 compilation is shared across DFX and non-DFX runs, while Stage 2 DFX execution runs in isolated `<work_dir>/runs/<dfx_tag>/` directories)
 - `case_run`: Runs a declared `@st.cases(...)` `Case` and exposes numeric verification (`case_run.assert_passed()`), effective configuration (`case_run.config`), and per-run DFX artifacts (`case_run.dfx(...)`, `case_run.swimlane()`)
+- Use `case_handle` with `@pytest.mark.stages("compile")` to call a single-chip case repeatedly with different inputs. The harness registers the program once per test and reuses the session worker when eligible. Under `--codegen-only`, the fixture returns `None`.
 - `optimization_strategy`: Current optimization strategy string from `--strategy`
 - `tensor_shape`: Parameterized fixture yielding standard shapes `(64,64)`, `(128,128)`, `(256,256)`
 

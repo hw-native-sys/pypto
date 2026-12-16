@@ -203,7 +203,7 @@ Pass OutlineGraphScopes() {
                                             type_collector.known_names, type_collector.runtime_bindings,
                                             ScopeKind::Graph, FunctionType::Graph, "_graph_", program,
                                             reserved_func_names);
-      auto new_body = outliner.VisitStmt(func->body_);
+      auto new_body = outliner.OutlineBody(func->body_);
 
       // Preserve the parent function type — containing a Graph region says
       // nothing about what the enclosing function is.

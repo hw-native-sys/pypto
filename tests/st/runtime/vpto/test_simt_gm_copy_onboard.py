@@ -168,7 +168,20 @@ def _acceptance(root: Path, device: int | None) -> None:
     (root / "result.json").write_text(json.dumps(report, indent=2))
 
 
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
+@pytest.mark.parametrize(
+    "onboard",
+    [
+        pytest.param(
+            False,
+            id="build",
+            marks=pytest.mark.ci_unscheduled(
+                tier="manual",
+                reason="host-only SIMT compiler cache preflight; covered on hardware by persistent variant",
+            ),
+        ),
+        pytest.param(True, id="persistent"),
+    ],
+)
 def test_simt_gm_copy(onboard: bool) -> None:
     gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
     if os.environ.get(gate) != "1":

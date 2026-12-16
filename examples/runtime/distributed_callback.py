@@ -19,16 +19,16 @@ runtime-bound callback point**:
     def inspect_result(f: pl.Tensor[[128, 128], pl.FP32]):
         ...   # implementation supplied at runtime, NOT here
 
-The implementation is then bound at ``prepare(callbacks={...})``. Forgetting to
-bind it raises ``ValueError`` at prepare time (not silently at dispatch), and
-codegen emits a guard stub that raises if the callback is ever dispatched
-unbound.
+Supply the implementation via ``prepare(callbacks={...})`` or bind the
+exported callbacks before registering them with a caller-owned Simpler Worker.
+Both paths reject missing callbacks before execution.
 
 This script shows:
 
   1. Declaring an abstract ``...``-body SubWorker.
   2. Binding a real closure to it via ``compiled.prepare(callbacks={...})``.
   3. The fail-fast error when a required callback is omitted.
+  4. Running the same callback with Simpler directly.
 
 The pipeline is HOST orchestrator → CHIP add (``f = a + b``) → ``inspect_result``
 callback, mirroring tests/st/distributed/test_l3_distributed.py.
@@ -100,8 +100,8 @@ def show_abstract_flag() -> None:
     print("inspect_result.requires_runtime_binding =", fn.requires_runtime_binding)
 
 
-def run_with_callback() -> None:
-    """Bind a real closure to the abstract callback and dispatch once."""
+def run_with_callback(*, direct: bool = False) -> None:
+    """Bind a real closure through PyPTO prepare or a caller-owned Simpler Worker."""
     from pypto.runtime.distributed_runner import _tensor_from_continuous  # noqa: PLC0415
 
     compiled = ir.compile(
@@ -122,8 +122,32 @@ def run_with_callback() -> None:
         f = _tensor_from_continuous(args[0])
         observed[0] = float(f.reshape(-1)[0].item())
 
-    with compiled.prepare(callbacks={"inspect_result": inspect_result}) as rt:
-        rt(host_a, host_b, host_f)
+    callbacks = {"inspect_result": inspect_result}
+    if direct:
+        from simpler.worker import Worker  # noqa: PLC0415
+
+        assert isinstance(compiled, ir.DistributedCompiledProgram)
+        exported = compiled.get_simpler_callable()
+        sub_workers = exported.bind_sub_workers(callbacks)
+        tensors = dict(zip(exported.parameter_names, (host_a, host_b, host_f), strict=True))
+        with Worker(
+            level=3,
+            platform=PLATFORM,
+            runtime=exported.runtime_name,
+            device_ids=[0],
+            num_sub_workers=len(sub_workers),
+            enable_sdma=exported.enable_sdma,
+            l2_transport="mailbox",
+        ) as worker:
+            chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
+            subs = {name: worker.register(fn) for name, fn in sub_workers.items()}
+            worker.init()
+            worker.run(
+                exported.bind(tensors=tensors, callables=chips, sub_ids=subs, keepalive=[], world_size=1)
+            )
+    else:
+        with compiled.prepare(callbacks=callbacks) as rt:
+            rt(host_a, host_b, host_f)
 
     expected = torch.full((128, 128), 5.0, dtype=torch.float32)
     assert torch.allclose(host_f, expected, rtol=1e-5, atol=1e-5)
@@ -150,4 +174,5 @@ if __name__ == "__main__":
     show_abstract_flag()
     run_with_callback()
     show_missing_binding_error()
+    run_with_callback(direct=True)
     print("OK")

@@ -214,6 +214,16 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
 
 }  // namespace
 
+REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
+  auto& dist_codegen = dynamic_cast<DistributedCodegen&>(codegen);
+  const auto callable = op->GetKwarg<std::string>("chip_callee");
+  const auto [domain_handle, ccu_id] = dist_codegen.ResolveCcuRegistration(op, callable);
+  const auto device = dist_codegen.ResolveRankExpr(op);
+  INTERNAL_CHECK_SPAN(!device.empty(), op->span_) << "CCU registration requires an explicit device";
+  return domain_handle + ".get_or_register_ccu(callables[\"" + callable +
+         "\"], ccu_id=" + std::to_string(ccu_id) + ", worker=" + device + ")";
+}
+
 // ============================================================================
 // pld.tensor.alloc_window_buffer — host-side marker, no runtime emission.
 //

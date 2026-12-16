@@ -175,13 +175,8 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   int32_t peer_of_block = lanes_per_peer > 0 ? block_idx / lanes_per_peer : 0;
   int32_t lane_in_group = lanes_per_peer > 0 ? block_idx % lanes_per_peer : 0;
 
-  // MAX_RECV = target.shape[0] / nranks. target is 2D [NR*MAX_RECV, SIZE] and
-  // nranks is the comm-domain size (dispatch scalar 0), so the block geometry
-  // below is always consistent with the rank count this kernel actually runs
-  // on. Deriving it here instead of baking it at codegen time closes the
-  // dynamic-domain hazard where signal.shape[0] is not tied to the runtime
-  // world size (an over-provisioned signal would otherwise silently change
-  // the per-destination block size).
+  // Each source rank owns MAX_RECV rows in the target window. The caller
+  // sizes the signal view with one row per rank in this target communicator.
   int64_t max_recv = static_cast<int64_t>(target_tensor->shapes[0]) / nranks;
   if (max_recv <= 0) {
     pipe_barrier(PIPE_ALL);

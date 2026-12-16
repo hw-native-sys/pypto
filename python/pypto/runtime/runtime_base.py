@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .device_tensor import DeviceTensor, MpiDeviceTensor, alloc_device_tensor, default_init_prep
+from .device_tensor import DeviceTensor, alloc_device_tensor, default_init_prep
 
 if TYPE_CHECKING:
     from simpler.buffer_export import BufferExport
@@ -247,6 +247,8 @@ class Worker(ABC):
         the exact-key path.
         """
         self._require_ready("dispatch DeviceTensor")
+        if tensor.is_mpi:
+            raise TypeError(f"{label}: this operation requires a pointer-backed DeviceTensor")
         worker_name = type(self).__name__
         if tensor.buffer is None:
             raise TypeError(
@@ -290,7 +292,7 @@ class Worker(ABC):
         init: torch.Tensor | None = None,
         worker_id: int = 0,
         exportable: bool = False,
-    ) -> DeviceTensor | MpiDeviceTensor:
+    ) -> DeviceTensor:
         """Allocate an owned device tensor, optionally initializing it from the host."""
         return self._alloc_pointer_tensor(shape, dtype, init=init, worker_id=worker_id, exportable=exportable)
 
@@ -423,6 +425,8 @@ class Worker(ABC):
                 is now owned by a newer allocation, so a stale handle cannot
                 free the replacement.
         """
+        if t.is_mpi:
+            raise TypeError("free_tensor on Direct MPI DeviceTensor requires its owning L3 worker")
         if t.byte_offset:
             raise ValueError("free_tensor requires the owning allocation, not a view")
         key = (worker_id, t.data_ptr)

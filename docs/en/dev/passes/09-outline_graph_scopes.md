@@ -22,15 +22,14 @@ rather not split up.
 
 Graph scopes use the shared [capture and writeback rules](10-outline_incore_scopes.md).
 The outliner groups tensors by direction (`In`, `InOut`, `Out`) and preserves
-capture order within each group. Scalar slots stay fixed. If a type would
-reference a later parameter, the original capture order is preserved.
+capture order within each group. Scalar slots stay fixed. A forward `tensor.dim` reference resolves to the source parameter's extent.
 An explicit Graph function keeps its declared signature.
 
-When each exported value maps to a distinct writable tensor, a non-void
-Graph returns all writable tensors in parameter order. For example, a Graph
-that returns `(state, scratch, out)` can bind only slots 0 and 2 at the caller.
-A Submit then places the completion ID in slot 3. Fresh, ambiguous or repeated
-results keep their original layout.
+A non-void Graph returns all writable tensors in parameter order. For example,
+a Graph returning `(state, scratch, out)` can bind just slots 0 and 2. A Submit
+then places the completion ID in slot 3. A fresh result gets an explicit
+destination, with the write inside the producing kernel. A writable external
+TaskId array cannot carry recorded IDs across graph replays.
 
 Boundary direction inference follows local buffer aliases, including reshape
 and slice chains and in-place writeback results. Builtin writes and the declared

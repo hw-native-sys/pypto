@@ -193,10 +193,9 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
             "tests/st/runtime/ops/test_quantized_matmul_mx.py",
             "tests/st/runtime/vpto",
         ),
-        keyword_expr="not vpto or persistent or test_reg_extended_onboard",
+        keyword_expr="not vpto or ((onboard or persistent) and not build and not compilation)",
         precompile_workers=16,
         device_workers=4,
-        prebuild_hooks=("vpto_reg_extended",),
         extra_env=(
             ("OMP_NUM_THREADS", "1"),
             ("TORCH_DEVICE_BACKEND_AUTOLOAD", "0"),

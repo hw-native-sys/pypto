@@ -1,7 +1,25 @@
 # 外部 Kernel 契约（内部 v1）
 
-本文是任务 34.1–34.4 和 [RFC #3293](https://github.com/hw-native-sys/pypto/issues/3293) 的接口基线。
-范围是数据交接与可执行 IR，不是公开 provider 注册 API。下文的 CANNBotDSL JIT 集成支持经过校验的 A5 子集。
+本内部契约落实了 [RFC #3293](https://github.com/hw-native-sys/pypto/issues/3293)
+中定义的提供方（provider）与运行时（runtime）的职责边界。应用通过名称调用受支持的
+DSL kernel。Provider 注册接口仅供内部使用。
+
+## 支持矩阵
+
+TMR 指 `tensormap_and_ringbuffer`，HBG 指 `host_build_graph`。只有 HBG 录制
+`@pl.jit.graph` 调用。[TMR 会内联 Graph 函数体](../passes/01-lower_graph_for_runtime.md)，
+逐个提交任务。
+
+| 接入方式 | 平台和运行时 | 核类型 | 录制 Graph | 动态形状与视图 | 缓存复用 |
+| -------- | ------------ | ------ | ---------- | -------------- | -------- |
+| 通过 `external_source` 或 `@pl.jit.extern` 接入[手写 C++](04-external-kernels.md) | A2/A3 或 A5，须有兼容的 kernel 和运行时 | AIC、AIV、MIX | 遵循普通 HBG 规则 | kernel 须处理声明的形状与视图描述符 | JIT 键包含源码及头文件。持久化复用要求依赖可打包 |
+| CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，TMR | AIC、AIV、MIX | 内联 | 静态、紧密连续的 ND，首地址按 64 字节对齐且覆盖完整缓存行 | 进程内导出、JIT 对象、持久化 GENERATED 和 BINARY_READY |
+| CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，HBG | AIC、AIV、MIX | 无条件、单 block，操作数可从合法化后的边界取得 | 静态约束相同，每次回放都检查实际视图 | 产物阶段相同，运行时键独立 |
+| CANNBotDSL 直接桥接 | A5/CCEC，TMR 批量提交 | AIC、AIV、MIX | 不支持 | 动态长度、正步长、最内层步长为 1，检查偏移和冲突 | 导出器可复用结果。`compile_task` 每次都编译 |
+| `ProviderRegistry` + `TMRBridge`（`c_pointer` v1） | A5/CCEC，TMR | AIC、AIV、MIX | 不支持 | ND 1–5 维，ABI 元数据支持动态长度、正步长及偏移 | 完整捕获可复用 PREPARED。JIT 复用另需按内容标识的绑定 |
+
+CANNBotDSL 仅启动一个 block，不使用同步启动。MIX 将一个 AIC 与两个 AIV lane 配对。
+直接降低接口也接受 HBG 目标，`build_submitter` 实现 TMR 批量提交协议。
 
 ## 职责
 
@@ -12,10 +30,32 @@
 | JIT | 参数绑定、特化、效果与返回规范化 | 在通用语义中增加 provider 专用分支 |
 | 执行适配层（Runtime bridge） | 原生 ABI 转换、目标检查、任务完成保证 | 将公开返回等同于所有被写参数 |
 
-实现位于 `python/pypto/jit/external/`；bridge 协议位于
-`python/pypto/backend/external_bridge.py`。导入这些模块不会导入可选 DSL。
-内部注册与捕获已在 `registry.py` 和 `compatibility.py` 实现。
-JIT 已实现调用规范化和签名变体；34.4 将实现原生 wrapper 和运行期绑定检查。
+实现见 `python/pypto/jit/external/` 和 `python/pypto/backend/external_bridge.py`。
+导入这些模块不会加载可选 DSL。
+
+## 迁移与扩展新的 DSL Provider
+
+手写 C++ 继续使用 `external_source` 和 `@pl.jit.extern`。两者均可与自动发现的
+kernel 在同一编排中使用。迁移 DSL 封装时，去掉签名声明和已移除的 `binding=` 参数。
+将未配置启动参数的原生 kernel 绑定到名称，显式传入可写缓冲区并以独立语句调用。
+由编排函数返回更新后的缓冲区。
+
+1. 在内部适配器实现 `JITProvider.discover` 并加入 `discovery._providers`。
+   识别已加载的对象，无需跟踪。返回 `None` 或包含签名、绑定及 constexpr 名称的
+   `JITDeclaration`。如需捕获不可变输入，实现 `CapturingKernelProvider` 并在
+   有明确作用域的 `ProviderRegistry` 中注册。这两个入口相互独立。
+2. 用 `request_from_context` 规范化调用点元数据。为该 `KernelRequest` 生成完全匹配的
+   `PreparedKernel` 并运行 `validate_prepared`。包含访问效果、公开返回、隐藏写回、
+   自持有文件、ABI、执行要求和准确的依赖身份。
+3. 实现 `ContentIdentifiedJITBinding`。在 `prepare_task` 中降低每个变体，
+   用 `prepared_digest`、桥接版本、运行时和二进制策略构成 `task_identity`，
+   在 `attach_task` 中发布同一任务。为无缓存构建保留 `prepare`。缓存中不得保存实际地址。
+4. 用 `validate_target` 校验目标、ABI 和能力。降低为带设备入口和主机校验器的
+   `ExternalTask`。在编排中接入校验器，在每次提交前检查实际绑定，回放时也须检查。
+   落实资源、二进制和完成要求。
+5. 在 `test_provider_jit_binding.py` 的 `discovered_kernel` fixture 中为新 provider
+   新增用例，并运行共享测试验证写回、特化、与 C++ 共存和缓存失效。为新保证添加桥接和
+   设备测试。核心 JIT 语义应独立于 provider 名称。
 
 ## Provider 发现与捕获
 
@@ -81,22 +121,20 @@ parser 不一定能证明它与最初用于指定视图大小的 scalar 相等�
 省略的 layout 规范化为 ND，不支持的常量会明确报错。旧 context 无法证明 stride 和 offset，
 因此分别保留为未约束和运行期绑定。
 
-现有 `__pypto_jit__()` 钩子可返回稳定的 `JITFunction`；发现阶段检查返回类型，
-编译继续由普通 JIT 路径执行。`legacy_builder(ref, target, lower)` 将接收 context 的
-builder 回调转换成 capture/prepare，再显式调用 `lower(PreparedKernel)` 生成旧 builder 结果。
-Provider 不接触实际 context、AST、globals 或 tensor 地址。这是 PR #3231 中 builder 路径的
-适配边界，不安装该 PR 的 runtime wrapper，也不让任意注册对象直接在 JIT 程序中执行。
-将任意注册对象连接到可执行 runtime wrapper，以及真实 DSL 迁移，仍属于后续任务。
+`__pypto_jit__()` 钩子可返回稳定的 `JITFunction`，交给普通编译流程。
+`legacy_builder(ref, target, lower)` 将 context 回调适配到捕获和准备流程，再调用
+传入的 `lower(PreparedKernel)`。Provider 不接触实际 context、AST、globals 或 tensor 地址。
+仅在 registry 中注册不会启用 JIT 自动发现。
 
-## CANNBotDSL 准备阶段（任务 34.5，第一阶段）
+## CANNBotDSL 准备阶段
 
 `pypto.jit.external.providers.cannbotdsl.CANNBotDSLProvider` 通过可选包的公开
 `inspect_kernel`、`export_device` 和 `get_include` API 实现直接调用
-`prepare(kernel, request)`。导入适配器不会导入编译器。本阶段支持 A5/CCEC、
+`prepare(kernel, request)`。导入适配器不会导入编译器。适配器支持 A5/CCEC、
 无默认值的显式位置参数、tensor 和运行时 scalar 描述符，以及命名 constexpr 值。
 Tensor 请求必须采用 ND 布局，明确给出正步长且最内层步长为 1；未约束的步长会被
 拒绝，不会推断为连续布局。共享维度符号保持共享；仅用作长度的符号允许为零，
-用作任一步长的符号最小值为 1，即使该符号同时用作长度。暂不接受编译选项。
+用作任一步长的符号最小值为 1，即使该符号同时用作长度。不支持编译选项。
 
 例如，行步长动态的 `(rows, 32)` tensor 可描述为
 `TensorSpec(("rows", 32), DataType.FP32, strides=("pitch", 1))`。
@@ -127,23 +165,10 @@ DSL 扩展头文件副本。Manifest 保留描述符布局、view 约束、状�
 每个请求都将活动的 Python kernel 传给导出器。导出器可以在进程内复用已验证的编译输入。
 捕获型 registry 需要独立的不可变输入快照。
 
-A5 bridge 支持下述单 block AIC/AIV/MIX 子集的 TMR 直接执行，以及 TMR 和 A5 默认 HBG（`host_build_graph`）上的普通 JIT 自动发现。
-普通 JIT 在确定导出身份后可以复用持久化产物。性能验收需要设备测试。
-
 ### 普通 JIT 自动发现
 
-在普通 `@pl.jit` 中可以直接调用未配置 host launch 的 `@cb.kernel` 对象：
-
-```python
-@cb.kernel
-def native_kernel(x, out):
-    cb.mem_copy(out, x)
-
-@pl.jit
-def pipeline(x: pl.Tensor, out: pl.Out[pl.Tensor]):
-    native_kernel(x, out)
-    return out
-```
+在普通 `@pl.jit` 中直接调用未配置启动参数的 `@cb.kernel`，
+见[外部 DSL 示例](04-external-kernels.md#dsl-kernelpljit)。
 
 AIC、AIV、MIX 均无需注册或编写 `pl.jit.extern` 声明。自动发现从 globals 和 closure
 解析直接调用的名称，支持导入别名。模块属性或绑定方法先赋给名称，再定义 JIT 函数，
@@ -159,12 +184,11 @@ PyPTO 不遍历原生函数体，导入 PyPTO 也不会导入 CANNBotDSL。
 已验证的 MLIR 字节码在进程内缓存。PyPTO 将导出命中、未命中及绕过计入准备阶段统计；
 旧版 API 缺少统计时计为一次绕过和构建。闭包在跟踪时仍是活动对象，因此直接 provider 保留 `complete=False`。
 
-读写方向与
-隐藏 SSA 回写由经过校验的原生导出决定。AIC/AIV/MIX 拓扑也从导出推导，MIX 生成为
+读写方向与隐藏 SSA 写回由经过校验的原生导出决定。AIC/AIV/MIX 拓扑也从导出推导，MIX 生成为
 包含一个 AIC 和双 lane AIV 成员的 Group。调用前后可以使用普通 PyPTO 生产者与消费者。
 
 使用 `compile(..., config=RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD))` 或携带相同配置的普通 JIT 执行，
-运行时可选择 TMR 或 A5 默认 HBG（`host_build_graph`）。绑定暂不支持 `specialize()`/`lower()`；可查看编译后的程序。首版要求正的静态
+运行时可选择 TMR 或 A5 默认 HBG（`host_build_graph`）。绑定不支持 `specialize()`/`lower()`；可查看新编译生成的程序。JIT 要求正的静态
 ND shape、连续紧凑 strides、首元素地址 64 字节对齐，且整个视图占据完整的 64 字节缓存行。
 每次提交前均检查 shape/stride/alignment/存储边界，包括已加载程序的复用；签名不是实际
 存储的证明。启动检查要求单 block 且无同步启动。动态 shape、非连续或非对齐视图会明确失败。
@@ -188,10 +212,6 @@ text-only ELF 准入后记录 `a5-text-only`；读取 READY 时与打包的 kern
 原生视图覆盖完整缓存行，保证逻辑不重叠时也不存在缓存行伪共享。
 逐核串行执行与桥接层入口/出口的流水线排空、状态恢复共同保证 callback 局部资源独占。
 
-A5 系统测试在三种拓扑的真实 matmul/vec kernel 前后加入普通 JIT 计算，并编译、加载和重复
-执行。每次更换输入、用 NaN 填充输出；MIX 消费者同时使用两个原生结果。
-完整输入捕获及性能验收仍为后续工作。
-
 ### A5 AIC/AIV/MIX runtime 路径
 
 `pypto.backend.cannbotdsl_runtime.lower(prepared, target)` 在 `a5/ccec` 的 TMR 或 `host_build_graph` v1 上支持
@@ -200,7 +220,7 @@ AIV 组（MIX）。要求无隐式 workspace，以及与导出器完全一致的
 支持 AIV UB 和 AIC L1/L0A/L0B/L0C 中静态且互不重叠的分配。Bridge 校验整数大小与偏移、
 空间和核的归属、对齐（UB 为 32 字节，Cube 空间为 512 字节）、容量和每个空间的精确最高使用地址。
 容量上限为 UB 248 KiB、L1 512 KiB、L0A/L0B 各 64 KiB、L0C 256 KiB。
-暂不支持动态分配、重叠的分配记录、共享 SSBUF 或其他内存空间。
+不支持动态分配、重叠的分配记录、共享 SSBUF 或其他内存空间。
 未知或更强的要求在编译前被拒绝。每次提交只能包含一个逻辑 block，且不得同步启动。
 
 TMR 持久化 executor 在每个物理核上同步、串行调用 kernel，排队任务也不例外。
@@ -223,13 +243,9 @@ MIX 的两个 AIV lane 复用 AIV 镜像。所有镜像均通过准入后才返�
 能够通过同样的零栈检查；实际栈使用仍然被拒绝。旧 `configure_context` helper 仍拒绝该二进制策略。使用上述 JIT 集成，
 即可在普通编译路径中保留完整的准入要求。
 
-直接 runtime 系统测试覆盖 FP16 Cube matmul（FP32 累加）、SIMD FP32 `(x + y) * x`，
-以及同时执行两个计算流水线的 MIX 任务。MIX 生产任务的每个 AIV lane 负责一个 128 元素 tile。
-独立 SIMD 任务和后续依赖 AIV 任务都在单个 AIV 上处理两个 tile（256 个元素）；依赖任务在整组
-完成后读取 MIX 的两个输出。A5 向量寄存器为 256 字节，因此每个 tile 分两次执行 64 元素的
-寄存器计算。重复执行时更换输入并用 NaN 填充输出，以检测陈旧数据。
-这些用例使用分配的片上 buffer 和真实计算指令，尚不覆盖组内 Cube 到 vector 的 buffer 交接。
-仅编译模式会构建设备和编排二进制；数值验收需要在 A5 设备上运行相同测试。
+直接计算测试使用 FP16 Cube matmul（FP32 累加）和 SIMD FP32 `(x + y) * x`。
+MIX 任务同时执行两条流水线。每个 AIV lane 用两次 64 元素的寄存器运算写入一个
+128 元素的 tile。依赖该任务的 AIV 在整组完成后读取 MIX 的两个输出。
 
 `build_submitter(tasks, function_ids)` 返回拥有所有权的编排头文件。每个任务对应一个
 function-ID 元组，顺序与编译镜像一致；例如 `((10,), (20, 21), (30,))` 表示
@@ -246,16 +262,6 @@ AIC → MIX → AIV 批次。ID 必须非负，不同 task/core 镜像的 ID 必
 批次外的调用，包括 PyPTO 生产者和消费者，仍须自行建立依赖或 GM 隔离。
 应包含返回的 `SourceArtifact.entry`，不要使用固定文件名。Runtime 入口文件名包含
 批次与注册 ID 的摘要，因此多个 submitter 可以共享物化目录和翻译单元。
-
-Host 测试验证 wrapper 排空/恢复顺序、真实 TMR 提交 API 和固定版本 scheduler 的整组完成计数器；
-可选 CCEC 测试将静态及动态 AIC/AIV/MIX
-导出通过完整准入流程。专项 runtime 测试
-`tests/st/runtime/external_kernel/test_cannbotdsl_runtime.py` 构建各拓扑的依赖链和
-AIC → MIX → AIV 链，MIX 测试参与者写入不同缓存行，
-在 A5 上检查重复执行的数值结果。`--codegen-only` 编译设备和编排二进制并构造 callable，
-但不启动设备。两种模式均需要固定版本的 Simpler 包和 CANN 工具链：在构造 callable
-之前，`KernelCompiler` 就已经依赖 `simpler_setup`。`tests/st/codegen` CI 任务不安装
-Simpler 或 CANN，也不运行该直接 runtime 测试。不能据仅编译结果宣称设备完成可见性或性能验收通过。
 
 ### 仅加载 text 的二进制准入
 
@@ -277,14 +283,10 @@ Simpler 或 CANN，也不运行该直接 runtime 测试。不能据仅编译结�
 链接器删除的函数报告不占用预算。编译、报告生成和检查在同一私有构建目录内完成，成功
 或失败都会清理该目录。
 
-此模式支持 A5 AIC/AIV 编译；拒绝模拟器及独立编译的 VPTO helper，因为其栈证据不在本次
-校验范围内。普通编译保留既有行为。该检查验证编译器产物结构，不能证明任意机器码与
-位置无关。它不会启用描述符 JIT 调用、预留本地内存/同步资源、落实批次排序或证明设备
-完成可见性；bridge 仍须在提交前建立这些保证。JIT 产物身份包含该构建策略，READY 保留准入证据。
-直接原生编译路径会对每次构建执行准入检查。
-
-`test_kernel_compiler.py` 覆盖无效二进制和栈报告、失败清理，并在环境可用时使用 CCEC
-编译链接真实 CANNBotDSL 静态/动态导出。这些是二进制准入检查，不代表设备执行验收。
+此可选策略用于 A5 AIC/AIV。模拟器和独立编译的 VPTO helper 缺少所需的栈证据。
+结构检查无法证明位置无关性、资源归属、调度或可见性。JIT 产物键包含该策略，
+READY 保留准入证据。直接编译每次构建都要检查。`test_kernel_compiler.py`
+覆盖无效镜像、栈报告、清理和可选的 CCEC 构建。
 
 ### CANNBotDSL 调用适配器（仅编译）
 
@@ -301,11 +303,8 @@ manifest 与 prepared contract、原生 ABI、执行元数据及源码/头文件
 负零和 NaN payload。Bool 槽位的低字节被规范化为合法的 C++ bool。TMR 限制为
 最多 32 个 tensor、16 个 scalar，以及 1..5 维 tensor；不支持 FP16/BF16 scalar 槽位。
 
-这是可调用头文件，**不是 `ExternalTask` 或可加载的 runtime 入口**：它有意不定义
-`kernel_entry`；上面的公共 runtime bridge 提供入口和执行策略。调用方必须在每次调用时运行绑定
-校验器，并落实保留的资源、缓存行、栈、二进制加载及完成条件。Host C++ 测试实际执行
-参数组装及 offset 处理，可选 CCEC 测试编译真实公开导出；两者均不代表设备执行或
-runtime 完成正确性验收。
+头文件不定义 `kernel_entry`。运行时桥接层提供入口、落实执行策略，并在每次调用时
+运行主机校验器。主机 C++ 测试验证打包和偏移。可选 CCEC 测试编译真实导出。
 
 ### CANNBotDSL 逐次调用绑定校验器（binding checker）
 
@@ -355,13 +354,9 @@ offset、shape、stride 和元素宽度计算各访问 tensor 的保守字节包
 时返回 `false`。一侧输出与另一侧输入共享缓存行也要求串行化。指针 offset 在计算
 缓存行之前应用。
 
-这是调度判定函数，不是锁或提交 API。调用方必须检查所有可能并发的调用对，并在
-返回 `true` 时保证前一调用完成后才开始后一调用；仅检查相邻调用不足以保证安全。
-绑定在执行完成前必须保持不变，存储必须保持有效；绑定变化后必须重新检查。
-返回 `false` 仅证明这一对调用没有 GM 冲突，不证明本地资源、栈/加载要求或完成
-可见性。协议之外的调用也需要依赖或隔离策略。下述批量辅助层将判定结果转换为
-TMR 依赖。JIT 子集则要求视图覆盖完整缓存行，并使用等待任务完成的普通数据依赖；
-任意非连续视图的调度仍不支持。
+须比较所有可能并发的调用对，发生冲突时等待前一调用完成。绑定和存储必须保持有效
+直至执行完成。返回 `false` 仅证明这一对调用没有 GM 冲突。批量辅助层将冲突转化为
+TMR 依赖。普通 JIT 要求视图占据完整缓存行，使用等待任务完成的数据依赖。
 
 ### CANNBotDSL 有序批量提交
 
@@ -384,12 +379,9 @@ ID。辅助层不负责加载 kernel 或授权执行；回调所接入的 runtim
 批次绑定。提交失败、无效或重复任务 ID 会阻止后续提交；已经提交的任务无法回滚，
 因此回调失败不代表批次原子失败。
 
-消费者提交前，所有生产者必须在同一个有效 TMR scope 内保持可引用。绑定必须保持
-不变，底层存储必须存活到执行完成。每次调用重新计算冲突，不缓存依赖实际地址的
-结果。辅助层只约束本批次，其他可能并发的调用仍需独立的依赖或隔离策略。它不证明
-组内安全、资源所有权、栈限制、二进制加载或完成可见性。上述直接 runtime 路径将
-该辅助层与 `TMRBridge.lower`、受检查的编译以及真实 TMR 提交组合，用于支持的子集。
-原生对象自动发现使用相同的受限视图策略。
+消费者提交前，生产者必须在同一有效 TMR scope 内保持可引用。绑定和存储须保持有效
+直到执行完成。每批重新计算冲突，单独为其他并发调用建立顺序或隔离。直接运行时路径
+结合使用该辅助层、经过检查的降低和编译。
 
 ## 请求与编译结果
 
@@ -465,8 +457,39 @@ assert plan.writeback_slots == ((1, 0), (2, 1))
 ```
 
 对公开调用 `state, result = stage(x, state, out)`，内部调用返回更新后的 `state` 和 `out`。
-调用方可使用任一返回值。JIT 已根据计划改写后续 state 使用，并通过现有 inline/存储分析跨边界传播写入。
-运行 pass 前必须将投影落实为 IR；`NormalizeReturnOrder` 后不能继续使用旧的结果序号。
+调用方可使用任一返回值。
+JIT 在解析与 SSA 转换前，将外部调用的公开返回值和隐藏 tensor 写回分别投影到
+现有 IR。公开返回为 void 的调用仍捕获内部更新；inline 和存储分析传播共享存储的
+写入，同时保留 helper 局部名称重绑定的语义。循环与分支中的调用留在原来的执行位置，
+零次循环和未执行分支不会调用 kernel。视图参数仅求值一次。投影须在运行 pass 前落实为 IR，
+因为 `NormalizeReturnOrder` 可能改变结果槽位的编号。
+
+内部 `SpecializeContext.external_contract` 接收已绑定 extern 声明的已准备契约。
+契约的公开返回参数映射必须与声明一致：调用方元数据在此交接之前已推导，
+不一致的映射会被拒绝，避免后续函数使用过期的结果元数据。
+非 void 的 JIT extern 声明先返回全部 InOut 张量，再返回全部 Out 张量。写回结果保留对应实参的描述符，
+包括通过局部别名读取的动态维度。void 声明可以仅在内部传递写回结果。
+
+外部调用须为独立语句，或赋值/return 的完整右值。嵌套表达式、条件、循环迭代器和
+上下文管理器头部中的外部调用会报明确错误，应先将调用结果绑定到局部变量。
+
+## 调用点签名特化
+
+含 extern 的调用图按 constexpr 值、tensor shape/dtype/layout 和 scalar dtype
+特化依赖及普通 helper。等价签名复用生成函数，不同签名生成不同函数。动态维度按
+相等关系规范化，不依赖符号拼写或采样边界；缩短视图的独立运行时维度保持独立。
+省略布局与显式 `ND` 保持区分：前者可继承下游声明，后者优先于下游声明。
+局部分配保留已知布局，包括显式或默认的 `ND`。
+裸 `pl.Scalar` helper/extern 参数从调用点继承类型，显式 scalar 注解保留声明类型。
+字面量、显式类型的 `pl.const`、算术、cast、维度读取及局部 scalar 参数遵循 parser 的 scalar 类型提升规则。
+分支合流仅在两条路径类型一致时保留 scalar 类型。
+传入采样参数时也会携带声明的 scalar dtype；scalar 值不会拆分缓存。
+缺失或不支持的外部参数注解会在诊断中指出函数和参数名称。
+函数和调用索引限定在单次请求内，每个调用者变体执行一次元数据遍历，支持直接传入
+组合的 slice/reshape 表达式，避免为每个调用点重新遍历前缀。
+inline helper 直接返回 extern 调用时，保留与先绑定局部变量再返回相同的结果元数据。
+直接视图参数的返回别名保留元数据，可继续传给后续 JIT 函数。同一未改变的运行时
+长度用于多个切片时共享 extent 符号；scalar 重绑定和不确定的控制流合流使该相等关系失效。
 
 IR 声明根据可写张量参数推导返回别名。非 void 声明先返回全部 InOut 张量，再返回全部 Out 张量，每个位置的 dtype 和形状须匹配。
 参见[已有 extern 返回声明](04-external-kernels.md)。
@@ -484,7 +507,14 @@ IR 声明根据可写张量参数推导返回别名。非 void 声明先返回�
 | 没有许可且重叠未知 | 调用前证明或检查不重叠，否则拒绝 |
 
 缺失/未知访问效果会被拒绝；已知写入但覆盖范围未知可以保守处理。别名许可保证 kernel 内部的安全性，
-不能仅靠任务调度顺序代替。缓存命中后也必须检查实际别名和对齐。
+不能仅靠任务调度顺序代替。对 provider 契约，静态可识别的同根别名和视图在缺少 `AliasPermission` 时会被拒绝，
+但同一父视图坐标系中具有常量区间且可证明互不重叠的一维切片可以通过。未知坐标、
+启用 clamp 的切片、不同父视图以及 reshape 改变的坐标系仍保守处理。
+这包括 tuple/list 解包产生的别名、不可变 tuple 绑定的常量索引投影，
+以及使用关键字传入源张量的视图。
+重绑定更新别名来源；不确定的控制流合流丢弃静态证明。该检查不能证明不同输入缓冲区
+或跨 helper 的参数互不重叠，运行时 bridge 仍须在每次调用（包括缓存命中）检查这些
+情况。既有 extern 保留原有别名策略。
 
 不能把 `ReturnedParamIndices == None` 当作新分配的证据。完整参数返回分析会在改变 view 时停止；
 存储区域分析回答的是另一个问题。必须保留 view 的 shape、stride 和 offset。
@@ -513,95 +543,7 @@ runtime target 字段与 provider 记录采用相同的严格类型校验。支�
 `(str, int)` tuple，名称非空且版本为正整数；不能利用 Python 数值相等规则将 bool 或 float 当作
 有效 ABI 版本。runtime 名称和版本也必须非空。
 
-## 原始设备镜像入口
-
-硬件 kernel（A2/A3 和 A5 的 AIC、AIV）以原始 `.text` 字节加载。
-`kernel_entry` 必须位于非空、可执行 `.text` 段的偏移零处。
-链接参数 `-e kernel_entry` 只选择 ELF 入口元数据，不会移动函数。
-因此，保留了更早的非内联函数的源码 wrapper 即使链接成功，也可能违反加载器 ABI。
-
-PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF；对于源码旁缓存的 ELF，
-也会在提取代码或发布缓存前再次校验。非零入口偏移会报错，并给出入口地址、`.text` 地址
-和偏移。应让链接后的入口位于最前，或移除前面的非内联函数；必须检查最终 ELF，不能仅
-依赖源码顺序。CPU simulator 共享库通过符号解析 `kernel_entry`，不使用此检查。
-
-普通 extern 校验不会施加 VPTO helper 对其他分配段的禁令，例如 AscendC 的 block-local
-存储段。Helper 构建仍执行 VPTO 的附加自包含镜像校验。
-
-可变二进制缓存和 `BINARY_READY` manifest 均使用 schema 4，包括分布式父级和子级
-manifest。硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
-`.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
-仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。旧版预构建产物需从源码重新构建。
-
-## 版本与缓存身份
-
-未知 schema 版本和必需能力触发 `ContractError`。原生 ABI 版本独立于契约和 host runtime ABI。
-新增语义必须显式检查能力，不能根据 provider 名称推断。
-
-`preparation_key` 覆盖规范化签名、常量/选项、目标/工具链、provider/adapter 版本以及源码依赖摘要。
-命名常量和选项的顺序不影响身份；物理参数顺序和 include 搜索顺序影响身份。
-依赖身份不完整时返回 `None`，要求重新 prepare。`prepared_digest` 对已校验结果生成摘要，包含效果、ABI 和执行要求。
-下游可执行产物 key 还须包含 bridge 版本、runtime 和有效构建选项。锁、发布和生命周期复用 `ArtifactStore`。
-
-## 验证证据与限制
-
-`test_external_contract.py` 覆盖两个独立 fake provider、返回/写回计划、不可变请求、诊断、ABI 顺序/单位、
-目标能力检查、身份失效、provider 目录清理后的源码交接、内容完整性及保留 manifest 路径。
-`test_external_ir_semantics.py` 对规范化形式执行往返序列化、默认 pass pipeline 和编排代码生成：
-显式公开返回与隐藏状态写回、inline、零次/多次循环、分支、AIC/AIV/MIX，以及 view 写入到根读取的依赖。
-
-这些是 CPU 编译器检查，不能证明设备数值正确性、重叠执行安全或完整 runtime 完成行为。
-后续接入任务及定向设备测试负责这些验证。已有 extern API 继续使用兼容路径。
-
-`test_external_registry.py` 覆盖惰性加载、匹配歧义、生命周期、不可变捕获、并发加载和
-builder 请求隔离；`test_extern_kernel.py` 中的旧钩子回归执行完整 JIT 编译。
-
-## 调用规范化与签名特化（任务 34.3）
-
-JIT 在解析与 SSA 转换前，将外部调用的公开返回值和隐藏 tensor 写回分别投影到
-现有 IR。公开返回为 void 的调用仍捕获内部更新；inline 和存储分析传播共享存储的
-写入，同时保留 helper 局部名称重绑定的语义。循环与分支中的调用留在原来的执行位置，
-零次循环和未执行分支不会调用 kernel。视图参数仅求值一次。
-
-内部 `SpecializeContext.external_contract` 接收已绑定 extern 声明的已准备契约。
-契约的公开返回参数映射必须与声明一致：调用方元数据在此交接之前已推导，
-不一致的映射会被拒绝，避免后续函数使用过期的结果元数据。
-非 void 的 JIT extern 声明先返回全部 InOut 张量，再返回全部 Out 张量。写回结果保留对应实参的描述符，
-包括通过局部别名读取的动态维度。void 声明可以仅在内部传递写回结果。
-
-外部调用须为独立语句，或赋值/return 的完整右值。嵌套表达式、条件、循环迭代器和
-上下文管理器头部中的外部调用会报明确错误，应先将调用结果绑定到局部变量。
-对 provider 契约，静态可识别的同根别名和视图在缺少 `AliasPermission` 时会被拒绝，
-但同一父视图坐标系中具有常量区间且可证明互不重叠的一维切片可以通过。未知坐标、
-启用 clamp 的切片、不同父视图以及 reshape 改变的坐标系仍保守处理。
-这包括 tuple/list 解包产生的别名、不可变 tuple 绑定的常量索引投影,
-以及使用关键字传入源张量的视图。
-重绑定更新别名来源；不确定的控制流合流丢弃静态证明。该检查不能证明不同输入缓冲区
-或跨 helper 的参数互不重叠，运行时 bridge 仍须在每次调用（包括缓存命中）检查这些
-情况。既有 extern 保留原有别名策略。
-
-含 extern 的调用图按 constexpr 值、tensor shape/dtype/layout 和 scalar dtype
-特化依赖及普通 helper。等价签名复用生成函数，不同签名生成不同函数。动态维度按
-相等关系规范化，不依赖符号拼写或采样边界；缩短视图的独立运行时维度保持独立。
-省略布局与显式 `ND` 保持区分：前者可继承下游声明，后者优先于下游声明。
-局部分配保留已知布局，包括显式或默认的 `ND`。
-裸 `pl.Scalar` helper/extern 参数从调用点继承类型，显式 scalar 注解保留声明类型。
-字面量、显式类型的 `pl.const`、算术、cast、维度读取及局部 scalar 参数遵循 parser 的 scalar 类型提升规则。
-分支合流仅在两条路径类型一致时保留 scalar 类型。
-传入采样参数时也会携带声明的 scalar dtype；scalar 值不会拆分缓存。
-缺失或不支持的外部参数注解会在诊断中指出函数和参数名称。
-函数和调用索引限定在单次请求内，每个调用者变体执行一次元数据遍历，支持直接传入
-组合的 slice/reshape 表达式，避免为每个调用点重新遍历前缀。
-inline helper 直接返回 extern 调用时,保留与先绑定局部变量再返回相同的结果元数据。
-直接视图参数的返回别名保留元数据，可继续传给后续 JIT 函数。同一未改变的运行时
-长度用于多个切片时共享 extent 符号；scalar 重绑定和不确定的控制流合流使该相等关系失效。
-
-`test_external_normalization.py` 从 JIT 源码验证嵌套 inline、控制流、部分写入、
-视图和重绑定的 IR/代码生成，以及签名隔离、嵌套调用和重叠别名诊断。这些是 CPU
-编译器验证，不代表设备数值正确性或安全重叠执行。任意注册对象与可执行 wrapper 的
-连接、原生 ABI 和运行时检查仍由后续任务 34.4/34.5 完成。
-
-## TMR c_pointer 桥接（任务 34.4）
+## TMR c_pointer 桥接
 
 `pypto.backend.tmr_bridge.TMRBridge` 将 `c_pointer` ABI v1 转为 A5/CCEC 的 TMR
 任务入口。目标使用 `RuntimeTarget(runtime="tmr", version="1", ...)`；版本是内部
@@ -632,4 +574,79 @@ DDR 屏障，然后恢复控制状态并关闭 atomic 模式。
 其他明确拒绝的情况包括非 ND 布局、1–5 之外的 rank、FP16/BF16 scalar、其他
 架构/runtime、逻辑 launch context、同步/全驻留启动、runtime 新分配的输出槽及
 录制 Graph 的重放。输出须在提交前已有存储。CPU 测试用固定 runtime 头文件编译并
-执行参数转换和检查；mock 完成指令仅验证顺序，不证明设备可见性，设备验收仍属任务 34.7。
+执行参数转换和检查；mock 完成指令仅验证顺序。设备可见性须通过设备执行验证。
+
+## 原始设备镜像入口
+
+A2/A3 和 A5 上的 AIC 和 AIV 执行链接后 ELF 的 `.text` 字节。
+`kernel_entry` 必须位于非空、可执行 `.text` 段的偏移零处。
+链接参数 `-e kernel_entry` 只选择 ELF 入口元数据，不会移动函数。
+因此，保留了更早的非内联函数的源码 wrapper 即使链接成功，也可能违反加载器 ABI。
+
+PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF；对于源码旁缓存的 ELF，
+也会在提取代码或发布缓存前再次校验。非零入口偏移会报错，并给出入口地址、`.text` 地址
+和偏移。应让链接后的入口位于最前，或移除前面的非内联函数；必须检查最终 ELF，不能仅
+依赖源码顺序。CPU simulator 共享库通过符号解析 `kernel_entry`，不使用此检查。
+
+普通 extern 校验不会施加 VPTO helper 对其他分配段的禁令，例如 AscendC 的 block-local
+存储段。Helper 构建仍执行 VPTO 的附加自包含镜像校验。
+
+可变二进制缓存和 `BINARY_READY` manifest 均使用 schema 4，包括分布式父级和子级
+manifest。硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
+`.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
+仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。旧版预构建产物需从源码重新构建。
+
+## 版本与缓存身份
+
+未知 schema 版本和必需能力触发 `ContractError`。原生 ABI 版本独立于契约和 host runtime ABI。
+新增语义必须显式检查能力，不能根据 provider 名称推断。
+
+`preparation_key` 覆盖规范化签名、常量/选项、目标/工具链、provider/adapter 版本以及源码依赖摘要。
+命名常量和选项的顺序不影响身份；物理参数顺序和 include 搜索顺序影响身份。
+依赖身份不完整时返回 `None`，要求重新 prepare。`prepared_digest` 对已校验结果生成摘要，包含效果、ABI 和执行要求。
+下游可执行产物 key 还须包含 bridge 版本、runtime 和有效构建选项。锁、发布和生命周期复用 `ArtifactStore`。
+
+启用持久化 JIT 时，使用 `CacheConfig(True, cache_dir)` 并确保工具链身份可识别。
+关闭 `save_kernels` 并保持 `save_kernels_dir` 未设置。显式指定输出目录或转储 pass
+会强制重新生成。命中 GENERATED 时恢复打包的源码。
+首次 `load()` 可将其晋级为 BINARY_READY。清空进程内对象后，若命中 READY，
+`load()` 直接从二进制恢复可调用对象。两种命中均可出现 `program is None`。
+通过 [JIT 缓存计数器](../10-jit-cache.md) 区分 `generated_hits`、`ready_hits`、
+`generation_builds`、`binary_builds` 和导出器活动。
+
+## 常见诊断与检查边界
+
+| 症状 | 检查位置与原因 | 处理方法 |
+| ---- | -------------- | -------- |
+| 完整缓存行相关的 `ContractError` 或运行时对齐错误 | JIT 准备时检查大小，提交时检查首元素地址 | 使用正的静态形状和紧密连续的布局。大小和相对对齐基址的起始字节偏移均须为 64 的倍数。偏移一个 BF16 元素即移动两字节 |
+| 重叠或别名许可错误 | 规范化阶段检查已知别名。CANNBotDSL 参数区间相交且至少一个写入时，主机校验器拒绝提交 | 为输入输出提供互不重叠的区域，回放时也须满足 |
+| 无法校验原生 tensor，或 Graph 内存在条件或重复调用 | HBG 无法将操作数或控制流映射到录制边界 | 在边界传入最终视图和标量参数。将分支和循环移到 Graph 外，仅使用一个静态 block |
+| 要求未配置的 kernel | 发现阶段收到已配置的主机启动对象 | 按名称调用原始 `@cb.kernel` 对象 |
+| text-only ELF 或栈检查失败 | CCEC 准入发现入口无效、多余的已分配数据、重定位，或栈证据缺失、用量非零 | 链接时把 `kernel_entry` 放在首位，消除不支持的段和寄存器溢出，重新生成静态零栈报告 |
+| 缺少导出统计或绕过准备缓存 | 可选包缺少 `device_export_cache_info` 或导出缓存已禁用 | 使用 `cannbot-dsl >= 0.8.5`。检查 `CANNBOTDSL_EXPORT_CACHE_DISABLE`、`CANNBOTDSL_CACHE_MEM_DISABLE` 和导出缓存的条目数及字节数上限 |
+| 预构建 schema 不受支持或 `binary_policy` 不一致 | READY 读取器要求 schema 4 且每个 kernel 的策略与配置一致 | 使用当前工具链从源码重建。修改版本号无法恢复 ELF 对齐元数据 |
+
+## 验证证据与限制
+
+| `tests/ut/` 下的测试 | 验证内容 |
+| -------------------- | -------- |
+| `jit/test_external_contract.py` | 不可变请求、访问效果、结果、ABI 单位、能力及源码完整性 |
+| `jit/test_external_registry.py` | 惰性发现、歧义、生命周期、并发捕获和 builder 隔离 |
+| `jit/test_external_normalization.py` | 内联别名、控制流、部分写入、视图和调用点签名 |
+| `jit/test_external_ir_semantics.py` | IR 往返转换、pass、隐藏更新和各拓扑下视图到根张量的依赖 |
+| `jit/test_external_preparation_cache.py` | PREPARED 复用、失效、并发写入、损坏与绕过 |
+| `jit/test_cannbotdsl_provider.py` | 导出校验、描述符打包、绑定检查、冲突排序和 MIX 完成协议 |
+| `jit/test_provider_jit_binding.py` | 模拟与真实 provider 的共享一致性测试、Graph 检查、GENERATED 复用和模拟 READY 晋级 |
+| `jit/test_extern_kernel.py` | C++ 声明、源码和头文件身份、返回契约及旧钩子 |
+| `codegen/test_external_runtime_bridge.py` | 使用固定版本的 TMR 头文件验证生成的 `c_pointer` wrapper 和主机检查 |
+| `runtime/test_prebuilt_artifact.py` | manifest 校验、旧 schema 拒绝和 ELF 对齐保留 |
+
+[A5 系统测试](../../../../tests/st/runtime/external_kernel/test_cannbotdsl_runtime.py)
+需要固定版本的 Simpler 包、CANN 工具链及 CANNBotDSL 公开导出接口。
+`--platform=a5 --codegen-only` 编译设备和编排二进制并加载可调用对象，无需启动 NPU。
+持久化测试需要 `cannbot-dsl >= 0.8.5`，检查 TMR 和 HBG 的 READY 命中、构建计数保持不变及 `a5-text-only` 策略。
+
+在 A5 上去掉 `--codegen-only`，可检查重复执行的直接调用与 JIT AIC/AIV/MIX 链、
+Graph 回放、输入变化及 NaN 填充的输出。缓存测试精确比较冷构建和恢复后的结果，
+并检查 HBG 重新加载后是否拒绝未对齐的 BF16 视图。这些用例不覆盖组内 Cube 到向量核的
+缓冲区交接。缓存计数器反映省去了哪些工作。验证设备可见性须上机执行，评估延迟须实际计时。

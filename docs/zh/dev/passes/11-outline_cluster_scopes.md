@@ -44,11 +44,9 @@ program_outlined = outline_pass(program)
 
 **命名规则**：`{原函数名}_cluster_{计数器}`（例如 `main_cluster_0`）
 
-**参数化显式返回**：与 `OutlineIncoreScopes` 相同，只要某个
-tensor 输出经由参数回写，外提的 Group/Spmd 函数就返回自身参数——store 目标
-直接返回参数，其余输出通过共享的 `return_lineage` 工具追踪；只有 kernel 内
-部分配的输出保留其 SSA 值。这维持 `ReturnParamsExplicit` 不变量，使编排代
-码生成按指针同一性建立返回值到实参的映射。
+Group 和 Spmd 包装函数将调用方提供的输出缓冲区直接传给写入它的内核。
+如果内核已写入局部分配的缓冲区，提取时会把分配移到调用方，再通过 `Out`
+参数传入。Group 内嵌的 Spmd 区域也遵循这一规则。
 
 Group 和 Spmd 包装函数也遵循[捕获与回写规则](10-outline_incore_scopes.md)。
 例如，包装函数写入 `(scratch, a, b)`，作用域外只使用 `a` 和 `b` 时，函数仍返回
@@ -63,11 +61,13 @@ Group 和 Spmd 包装函数也遵循[捕获与回写规则](10-outline_incore_sc
 @pl.program
 class Before:
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.cluster():
             with pl.at(level=pl.Level.CORE_GROUP):
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+        return pl.assemble(dst, y, [0])
 ```
 
 **之后**：
@@ -76,15 +76,21 @@ class Before:
 @pl.program
 class After:
     @pl.function(type=pl.FunctionType.Group)
-    def main_cluster_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main_cluster_0(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP):
-            y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+            y = pl.add(x, x)
+            _stored = pl.assemble(dst, y, [0])
+        return dst
 
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x)
-        return y
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        buf = pl.create_tensor([64], dtype=pl.FP32)
+        y = self.main_cluster_0(x, buf)
+        return pl.assemble(dst, y, [0])
 ```
 
 注意：Cluster 内部的 InCore 作用域在提取的 Group 函数中被保留。可以先运行 `OutlineIncoreScopes` 提取 InCore 作用域再进行聚簇，也可以之后在 Group 函数内提取。

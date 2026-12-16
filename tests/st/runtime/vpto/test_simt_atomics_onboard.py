@@ -9,21 +9,25 @@
 
 """Atomic old values, contention and UB barrier visibility on the public JIT path."""
 
-import json
-import os
-import runpy
 import sys
 from pathlib import Path
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig, runtime
+from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.runtime import ExecutionMode, RunConfig
 
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
+
 pytestmark = pytest.mark.platforms("a5", reason="SIMT atomics require A5")
 ROOT = Path(__file__).resolve().parents[4]
+TRIALS = 3
 
 
 @pl.jit.aiv
@@ -155,7 +159,7 @@ def compile_case(directory: Path, *, entry=atomic_entry):
     )
 
 
-def check_atomics(state, old):
+def check_atomics(state: torch.Tensor, old: torch.Tensor) -> None:
     assert state[0, 0].item() == 528
     assert state[1, 0].item() == 1
     assert state[2, 0].item() == 32
@@ -177,60 +181,38 @@ def check_atomics(state, old):
     assert bool((state[:, 1:] == -777).all())
 
 
-def acceptance(output: Path, device: int | None):
-    compiled = compile_case(output)
-    compiled.load()
-    barrier = compile_case(output / "barrier", entry=barrier_entry)
-    barrier.load()
-    checks = 0
-    if device is not None:
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with runtime.ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            atomic = worker.register(compiled)
-            sync = worker.register(barrier)
-            for _ in range(3):
-                integers = torch.full((6, 32), -777, dtype=torch.int32)
-                integers[:, 0] = torch.tensor([0, 100, -100, -1, 0, 0])
-                floats = integers.float()
-                old_i = torch.full((5, 32), -777, dtype=torch.int32)
-                old_f = old_i.float()
-                old_ub = old_i.clone()
-                ub_out = torch.empty_like(integers)
-                old_ubf, ubf_out = old_f.clone(), floats.clone()
-                atomic(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
-                for state, old in [(integers, old_i), (floats, old_f), (ub_out, old_ub), (ubf_out, old_ubf)]:
-                    check_atomics(state, old)
-                    checks += 1
-                src = torch.full((1, 128), -777, dtype=torch.int32)
-                dst, copied = src.clone(), src.clone()
-                published = src.clone()
-                sync(src, dst, published, copied)
-                torch.testing.assert_close(
-                    dst.flatten(), 2 * ((torch.arange(128, dtype=torch.int32) + 32) % 128)
-                )
-                torch.testing.assert_close(copied.flatten(), torch.arange(128, dtype=torch.int32))
-                checks += 1
-    (output / "result.json").write_text(json.dumps({"checks": checks}))
+@pytest.mark.stages("compile")
+@st.cases(st.case(atomic_entry, name="simt_atomics_contention"))
+def test_simt_atomics_onboard(case_handle) -> None:
+    if case_handle is None:
+        return
+    for _ in range(TRIALS):
+        integers = torch.full((6, 32), -777, dtype=torch.int32)
+        integers[:, 0] = torch.tensor([0, 100, -100, -1, 0, 0])
+        floats = integers.float()
+        old_i = torch.full((5, 32), -777, dtype=torch.int32)
+        old_f = old_i.float()
+        old_ub = old_i.clone()
+        ub_out = torch.empty_like(integers)
+        old_ubf, ubf_out = old_f.clone(), floats.clone()
+        case_handle(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
+        for state, old in [(integers, old_i), (floats, old_f), (ub_out, old_ub), (ubf_out, old_ubf)]:
+            check_atomics(state, old)
 
 
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_atomics(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    command = [sys.executable, Path(__file__).resolve(), "--worker", tmp_path]
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-    support = runpy.run_path(str(ROOT / "tests/ut/backend/vpto_vf_validation/test_validation.py"))
-    support["run"](tmp_path, "atomics", command, timeout=int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600")))
-    result = json.loads((tmp_path / "result.json").read_text())
-    assert result["checks"] == (15 if onboard else 0)
+@pytest.mark.stages("compile")
+@st.cases(st.case(barrier_entry, name="simt_atomics_barrier"))
+def test_simt_barrier_onboard(case_handle) -> None:
+    if case_handle is None:
+        return
+    for _ in range(TRIALS):
+        src = torch.full((1, 128), -777, dtype=torch.int32)
+        dst, copied = src.clone(), src.clone()
+        published = src.clone()
+        case_handle(src, dst, published, copied)
+        torch.testing.assert_close(dst.flatten(), 2 * ((torch.arange(128, dtype=torch.int32) + 32) % 128))
+        torch.testing.assert_close(copied.flatten(), torch.arange(128, dtype=torch.int32))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--worker":
-        acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

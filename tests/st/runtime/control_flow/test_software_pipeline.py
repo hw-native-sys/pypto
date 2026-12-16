@@ -15,6 +15,7 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
+from pypto import ir, passes
 
 from tests.software_pipeline_cases import make_epilogue
 
@@ -121,20 +122,24 @@ def test_runtime_pipeline_preserves_unwritten_rows(case_run: st.CaseRun) -> None
     case_run.assert_passed()
 
 
+def _binary_case(name: str) -> st.Case:
+    return st.case(
+        binary_pipeline,
+        inputs={
+            ("x", "z"): _make_static_pipeline_xz,
+            "y": st.full((_STATIC_CAPACITY, 1024), -777.0, pl.FP32),
+        },
+        name=name,
+        golden=_static_pipeline_golden,
+        rtol=0,
+        atol=0,
+    )
+
+
 @st.cases(
     *[
         pytest.param(
-            st.case(
-                binary_pipeline,
-                inputs={
-                    ("x", "z"): _make_static_pipeline_xz,
-                    "y": st.full((_STATIC_CAPACITY, 1024), -777.0, pl.FP32),
-                },
-                name=f"static_binary_pipeline_sw_{int(software)}",
-                golden=_static_pipeline_golden,
-                rtol=0,
-                atol=0,
-            ),
+            _binary_case(f"static_binary_pipeline_sw_{int(software)}"),
             # The default non-pipelined path uses Buffer IR. Force Tile IR in both
             # variants so numerical differences isolate scheduling and slot reuse.
             marks=pytest.mark.compile(enable_buffer_ir=False, enable_software_pipeline=software),
@@ -145,6 +150,41 @@ def test_runtime_pipeline_preserves_unwritten_rows(case_run: st.CaseRun) -> None
 def test_static_pipeline_reuses_slots_without_touching_tail(case_run: st.CaseRun) -> None:
     """Check two-input slot wraparound and untouched output rows."""
     case_run.assert_passed()
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.compile(memory_planner=passes.MemoryPlanner.PTOAS)
+@pytest.mark.parametrize(
+    "enabled, _st_case",
+    [
+        pytest.param(True, _binary_case("static_binary_pipeline_ptoas_default"), id="default"),
+        pytest.param(
+            False,
+            _binary_case("static_binary_pipeline_ptoas_tile"),
+            id="tile",
+            marks=pytest.mark.compile(enable_buffer_ir=False),
+        ),
+    ],
+)
+def test_ptoas_pipeline_slot_parity(case_run: st.CaseRun, enabled: bool) -> None:
+    """Each input load gets its own three-slot region from LowerPipelineToSlots."""
+    case_run.assert_passed()
+    assert case_run.case.get_memory_planner() == passes.MemoryPlanner.PTOAS
+    assert case_run.case.get_enable_buffer_ir() == enabled
+    work_dir = case_run.work_dir
+    receipt = work_dir / "buffer_ir.msgpack"
+    if enabled:
+        program = ir.deserialize(receipt.read_bytes())
+        assert isinstance(program, ir.Program)
+        (kernel,) = [f for f in program.functions.values() if ir.is_incore_type(f.func_type)]
+        assert kernel.ir_stage == ir.FunctionIRStage.Buffer
+    else:
+        assert not receipt.exists()
+    # Codegen-only runs without PTOAS leave the source under kernels/.
+    (source,) = list((work_dir / "ptoas").glob("*.pto")) or (work_dir / "kernels").rglob("*.pto")
+    regions = [line for line in source.read_text().splitlines() if " = pto.alloc_multi_tile" in line]
+    assert len(regions) == 2
+    assert all(f"count={_STATIC_STAGE}>" in line and " addr = " not in line for line in regions)
 
 
 @st.cases(

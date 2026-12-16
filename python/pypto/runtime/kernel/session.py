@@ -225,10 +225,55 @@ class _BorrowedWorkerSession:
         self._context = self._native.borrow_context(config.device_id)
         self._device_id = config.device_id
         self._generation = state.generation
+        # Only A2/A3 registers native storage owners for early retirement.
+        # DFX needs per-call finalization, and older adapters cannot retain the original stream.
+        self.defer_observation = (
+            config.platform == "a2a3"
+            and not config.any_dfx_enabled()
+            and hasattr(self._native, "retain_stream")
+        )
+        self._streams: dict[int, tuple[Any, Any]] = {}
         self.capture_anchors: dict[int, CaptureResources] = {}
         self.worker: Any = None
         self._dfx_run_seq = itertools.count(1)
         self._owner = _OwnerThread()
+
+    def claim_observation(self, submission: Any, stream: Any, caller_stream: int) -> bool:
+        # Torch may return a fresh Python wrapper for the same stream on each call.
+        # Keep one original owner per binding until explicit observation succeeds.
+        stream_id = stream.stream_id
+        if stream_id not in self._streams:
+            if len(self._streams) >= 16:
+                return False  # Extra streams keep per-call observation until the next drain.
+            self._streams[stream_id] = (stream, self._native.retain_stream(stream_id, self._device_id))
+        owner, resolve = self._streams[stream_id]
+        identity = (self._generation, self._device_id, stream_id, caller_stream)
+        submission._claim_framework_observation(owner, identity, resolve)
+        return True
+
+    @property
+    def has_pending_streams(self) -> bool:
+        return bool(self._streams)
+
+    def observe_streams(self) -> None:
+        if not self._streams:
+            return
+
+        def observe() -> None:
+            self._native.bind_context(self._context)
+            self.worker._observe_framework_submissions()
+
+        try:
+            self._owner.call(observe)
+        except BaseException as error:
+            # Simpler replays the first observation error even after a retry
+            # proves all bindings safe. Only that receipt permits teardown.
+            if error is getattr(self.worker, "_framework_observation_error", None) and not (
+                self.worker._framework_observation_roots
+            ):
+                self._streams.clear()
+            raise
+        self._streams.clear()
 
     def _register_storage(self, lease: Any, base: int, size: int) -> Any:
         # Only A2/A3 supports adoption. A refusal must not downgrade to an address-only source.
