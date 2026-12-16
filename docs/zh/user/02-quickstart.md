@@ -4,34 +4,17 @@
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
 > `execution_mode`。参见[目标映射](../dev/08-entry-points.md#迁移旧-platform-示例)。
 
-编写、编译并查看你的第一批 PyPTO kernel —— 在张量级，数据放置由编译器替你决定。
+[架构图](architecture.md)里的加法先读入两块数据，再相加并写回。这里把这四行缩成一行 `out[:] = pl.add(a, b)`。你只需要指定对哪两个张量做加法，结果写到哪里。编译器负责把数据搬到片上。
 
-> **前置**：PyPTO 已安装且可导入 —— 见[安装](01-installation.md)。
-> 除最后一节外，全部内容在一台仅 `pip install` 过的机器上都能跑 —— 不需要 NPU，也不需要
-> ptoas：`@pl.jit` 会自己检测 ptoas 是否存在并相应调整。
+## 先读懂加法函数
 
-## Concept
+- `@pl.jit` 标记程序入口。编译时，PyPTO 解析函数体，根据张量的形状和类型生成程序。
+- `with pl.at(level=pl.Level.CORE_GROUP):` 圈出在核组上执行的计算。加法要写在这段区域内。
+- `pl.Out` 标明输出参数。调用者提前分配 `out`，执行时函数把结果写入这块内存。如果还要读取里面的旧值，用 `pl.InOut`。
 
-PyPTO 的 kernel 是被**解析**而非被执行的 Python 源码。`@pl.jit` 读取被装饰函数的函数体，把它
-特化成 PyPTO IR；在你编译这份 IR 并派发它之前，什么都不会运行。
+[安装 PyPTO](01-installation.md) 后可以先运行到 `print(...)` 查看产物目录。后面的执行和校验需要 PTOAS 和运行时。仓库测试会把 `__PLATFORM__` 替换为目标平台。手动在 [A2/A3 模拟器](index.md) 上试时，把下面的配置改为 `CFG = RunConfig()`。
 
-本页完全停留在**张量级**：你命名整个数组、对它们施加算子，由编译器决定什么时候把什么放到片上。
-下面**没有任何 `pl.load` 或 `pl.store`**。Tile 级写法 —— 自己命名片上缓冲区、自己搬运数据 ——
-是另一个主题，它是什么、什么时候才需要它，见[编程模型](03-programming-model.md)。
-
-有两个结构性事实贯穿所有示例：
-
-- `@pl.jit` 标记的是一个**芯片级入口**，属于控制面代码。计算属于执行面，所以算子要写在
-  `with pl.at(level=pl.Level.CORE_GROUP):` 里面 —— 这个作用域的含义就是"以下在片上运行"。
-  漏掉它会失败并报 *"Misplaced tensor op ... should be inside InCore block"*。
-- 输出通过 `pl.Out[...]` 参数写回，而不是作为新数组返回。
-
-```python
-import pypto.language as pl
-import torch
-```
-
-## Quickstart：逐元素加法
+## 逐元素加法
 
 <!-- doctest: setup -->
 ```python
@@ -71,25 +54,17 @@ torch.testing.assert_close(out, A + B, rtol=1e-4, atol=1e-4)
 | -- | ---- |
 | `@pl.jit` | 首次编译时把函数体特化成一个 Orchestration 入口 |
 | `a: pl.Tensor[[128, 128], pl.FP32]` | DDR 中一个 128×128 的 FP32 数组。方向默认为 `In` |
-| `out: pl.Out[pl.Tensor[...]]` | **方向**：这个参数是被写的，不是被读的 |
-| `with pl.at(level=pl.Level.CORE_GROUP)` | 标记片上代码块。算子只在这里面合法 |
-| `out = pl.add(a, b)` | 对整个张量做逐元素加。没有偏移、没有形状、没有数据搬运 |
+| `out: pl.Out[pl.Tensor[...]]` | 标明用来写入结果的缓冲区 |
+| `with pl.at(level=pl.Level.CORE_GROUP)` | 指定这段计算交给一个核组执行 |
+| `out[:] = pl.add(a, b)` | 对整个张量逐元素相加，编译器负责搬运数据 |
 | `return out` | 返回被写入的张量 |
 | `add.compile()` | 跑完流水线并返回一个 `CompiledProgram` |
 
-注意这个 kernel 里**没有**什么：没有 tile 类型、没有 `pl.load`、没有 `pl.store`、没有内存空间。
-这些全由编译器的 `ConvertTensorToTileOps` pass 插入 —— 结果可以在
-`compiled.output_dir/passes_dump/` 里看到。
+编译器的 `ConvertTensorToTileOps` 这一步把张量加法改写成 Tile 的读、加、写。想看它补了哪些操作，可以用 `add.lower(A, B, out).as_python()`，也可以[保存每一步的 IR](tools/03-ir-trace.md)。
 
-`pl.Out[...]` 是承重的而非装饰性的：它告诉编译器这块缓冲区会被写，进而决定运行时在调用前是否
-上传、调用后是否下载。每个张量参数都带方向 —— 默认 `In`，或显式的 `pl.Out[...]` /
-`pl.InOut[...]`。
+如果编译时报 `Misplaced tensor op`，先检查加法那一行有没有缩进到 `with pl.at(...)` 里面。
 
-> **为什么 `pl.at` 不是可选的。** 去掉那一行、其余不变，编译会在编排层 codegen 处失败：
-> *"Misplaced tensor op 'tensor.add' in Orchestration function (should be inside InCore
-> block)"*。`@pl.jit` 入口是控制面代码，而这个作用域正是把计算搬到执行面的东西。
-
-## Mechanics
+## 把多个操作写在一起
 
 ### 算子串联
 
@@ -197,21 +172,9 @@ compiled = add.compile()
 print(f"Generated code in: {compiled.output_dir}")
 ```
 
-`compile()` 返回的是 **`CompiledProgram`**，不是路径。`compiled.output_dir` 是一个
-`pathlib.Path`，里面有：
+`add.compile()` 返回一个 `CompiledProgram`。通过 `compiled.output_dir` 可以找到[编译产物](execution/00-compile.md)。先看 `orchestration/` 下提交任务的代码，再看 `kernels/` 下实际处理数据的代码。
 
-```text
-kernels/       生成的设备 kernel，每个 InCore 函数一个
-orchestration/ 生成的主机侧 C++
-ptoas/         .pto（MLIR）及其汇编产物 —— 仅当 ptoas 可用时
-report/        编译期报告，含性能提示
-debug/         一个可直接运行的 `run.py`
-passes_dump/   逐 pass 的 IR 快照
-```
-
-**`compile()` 不需要任何 ptoas 开关。** `@pl.jit` 会自己查这个二进制 —— `$PTOAS_ROOT/ptoas`
-或 `PATH` 上的 `ptoas` —— 不存在时自动跳过汇编步骤。只装了 Python 包的机器照样能拿到 IR 和
-生成的 C++。
+JIT 找不到 PTOAS 时会保留原始 `.pto` 文件。此时可以检查代码，但要先安装 PTOAS 并重新编译才能运行这个例子。默认的 `RunConfig()` 不保存逐步快照，需要时开启 `dump_passes`。
 
 `compile()` 从哪里取形状：
 
@@ -242,21 +205,18 @@ program = add.lower(x, x, x)
 
 ### 读 IR
 
-`JITFunction` 没有 `as_python()`。可以直接读取 `lower()` 返回的 `ir.Program`，也可以读取
-`compile()` 返回的 `CompiledProgram` 中保存的 `program`：
+前面用 `add.lower(x, x, x)` 得到了变换后的 `program`。把它和刚解析出来的程序放在一起看。
 
 ```python
+print(add.specialize(x, x, x).as_python())
 print(program.as_python())
-print(compiled.program.as_python())
 ```
 
-回来的是你那些 jit 函数被特化成的 `@pl.program` 类，这也是看清 `@pl.jit` 到底做了什么最直接的
-方式；在张量级，它还让你看清编译器替你补了什么。对比 `ConvertTensorToTileOps` 前后的 pass
-dump，就能看到 `pl.tensor.add` 变成 tile load、tile add 和 store 的过程。
+先找张量加法，再找编译器补上的 Tile 读入、加法和写回。想看这几步从哪里来，可以对比 `ConvertTensorToTileOps` 前后的 IR 快照。
 
-## 在硬件上运行
+## 在模拟器上运行
 
-> **需要运行时和一块设备或模拟器平台。** 本节以上的所有内容都不需要。
+在[模拟器环境](index.md)中，沿用上面定义的 `add`，把输入换成两个常量张量。
 
 ```python
 import torch
@@ -267,7 +227,7 @@ b = torch.full((128, 128), 3.0, dtype=torch.float32)
 out = torch.zeros((128, 128), dtype=torch.float32)
 
 compiled = add.compile(a, b, out, config=RunConfig())
-compiled(a, b, out, config=RunConfig())          # 编译、缓存、派发
+compiled(a, b, out, config=RunConfig())
 assert torch.allclose(out, a + b, rtol=1e-5, atol=1e-5)
 ```
 
@@ -279,25 +239,23 @@ assert torch.allclose(out, a + b, rtol=1e-5, atol=1e-5)
 
 ## 边界情况
 
-> **致命陷阱：** `@pl.jit` 是**解析**函数体，不是执行它。函数体里的 `print()` 或 `assert`
-> 在运行期永远不会执行，用调试器单步进去看到的是解析过程而不是计算过程。调试请读
-> `compiled.program.as_python()`。
+> 调试时先在 Python 调用端检查输入和输出。想知道编译器怎样理解函数体，可以打印 `add.lower(a, b, out).as_python()`。在 Python 调试器里单步跟踪解析过程，看不到设备上的实际计算。
 
-| Symptom | Likely Cause | Fix |
-| ------- | ------------ | --- |
+| 现象 | 可能的原因 | 处理方法 |
+| ---- | ---------- | -------- |
 | **`Misplaced tensor op ... should be inside InCore block`** | 算子直接写在 `@pl.jit` 函数体里 | 用 `with pl.at(level=pl.Level.CORE_GROUP):` 包起来，或移进 `@pl.jit.incore` 子函数 |
 | **`Parameter 'a' missing type annotation`** | 标注是通过模块级别名写的 | 在签名里内联写 `pl.Tensor[[...], dtype]` |
 | **`Cannot reassign 'out' with a different type`** | 表达式的 dtype 与声明的 `Out` dtype 不一致 | 让它们一致，或把结果绑到一个新名字上 |
 | **`got an unexpected keyword argument 'skip_ptoas'`** | 把 `ir.compile()` 的选项传给了 `compile()` | 编译选项通过 `config=RunConfig(...)` 传 |
 | **输出张量回来时没有变化** | 结果写进了未声明 `pl.Out[...]` 的参数 | 加上方向 |
 | **`lower()` 成功但 `compile()` 失败** | `lower()` 不执行代码生成 | 预期行为 —— 代码生成检查用 `compile()` |
-| **`AttributeError: as_python`** | 在 jit 函数上调用了它 | 它在 IR 上：`compiled.program.as_python()` |
+| **`AttributeError: as_python`** | 在 jit 函数上调用了它 | 用 `add.lower(a, b, out).as_python()` 查看 IR |
 
 `PYPTO_PROG_BUILD_DIR` 是**运行时环境变量** —— `PYPTO_PROG_BUILD_DIR=/tmp/out python kernel.py`
 可以整体改变编译产物位置。请与 `SIMPLER_HOST_STRACE`、`SIMPLER_DFX` 区分开：后两者是运行时的
 **编译期宏**（构建时 `-DXXX=1`），在 shell 里设置无效。
 
-## See Also
+## 延伸阅读
 
 - [安装](01-installation.md) —— 让这些例子能 import 起来。
 - [编程模型](03-programming-model.md) —— 张量 / tile / block 三级、两个面、内存层次与执行模型。
