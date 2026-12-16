@@ -121,23 +121,14 @@ def namespace_exports(prefix: str, names: list[str]) -> list[str]:
     return [n for n in names if n not in excluded]
 
 
-# The async transfer family is intentionally deferred while its runtime support
-# is still being completed. Documenting these as user-facing now risks being
-# rewritten under us. Move each one out of DEFERRED (and into the chapter and
-# catalog) once its support is stable and documented.
-#
-# put_async/get_async: V1 ops, lowered, but their V2 successors are in flight.
-#
-# Tile PUT and tensor event GET still await backend lowering.
-_ASYNC_V1 = "pld async ops -- not documented while runtime support is being completed"
-_ASYNC_V2 = "pld V2 session/event surface -- deferred until the V2 backend batch lands its lowering"
-DEFERRED: dict[str, str] = {
-    "pld.tensor.put_async": _ASYNC_V1,
-    "pld.tensor.get_async": _ASYNC_V1,
-    # V2 session/event surface (merged in #3540).
-    "pld.tensor.get_async_event": _ASYNC_V2,
-    "pld.tile.put_async": _ASYNC_V2,
-}
+# Map of fully qualified pld symbol -> reason it is withheld from the user
+# documentation and catalog until its support lands. Empty today: every
+# exported pld symbol is documented (frontend/IR-only surfaces such as
+# pld.tensor.get_async_event are documented with that status rather than
+# deferred). Keep the map rather than deleting it -- the next partially-landed
+# surface needs the same escape hatch, and an empty dict states the policy more
+# clearly than its absence.
+DEFERRED: dict[str, str] = {}
 
 # pld.tensor names that are permanent language abstractions, not catalog
 # operators: they create/view the window a real operator then acts on.

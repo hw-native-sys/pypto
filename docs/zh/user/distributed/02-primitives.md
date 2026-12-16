@@ -229,6 +229,22 @@ ready = pld.system.wait_event(final)
 
 在 `pld.system.wait_event` 成功后使用两个目的张量。调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 完成责任交给 task，省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
 
+### A5 异步 PUT
+
+`pld.tile.put_async` 是上面 GET 的 PUT 对偶：它在同一种 ISA session 上把本地连续 GM 视图推送到
+远端 window，并同时返回被写入的 window 与其完成事件。
+
+```python
+session = pld.system.make_session(pld.system.get_comm_ctx(window))
+dst = pl.tensor.view(window, [1, SIZE], offsets=[1, 0])
+_after, event = pld.tile.put_async(dst, peer, src, session)
+pld.system.defer_wait_event(event, session)
+```
+
+与 GET 不同，它**不接受** `cqe_policy`、`submit_mode` 或 `batch_size`：PUT 的完成由 Simpler 内部
+注册，因此事件必须用 `pld.system.defer_wait_event` 交给所在 task，而不能在核内等待。该算子需要后端
+emitter，依赖它之前请先用 `pl.capabilities.is_supported("pld.tile.put_async", backend)` 查询。
+
 ## Put 和 Get (`pld.tensor.*`)
 
 单边批量传输——rank A 写入或读取 rank B 的 window，rank B 无需参与传输
@@ -261,6 +277,26 @@ pld.tensor.put(dst, peer=1, src=local_chunk, atomic=pld.AtomicType.Add)
 # src 必须为 window-bound
 pld.tensor.get(dst, peer=1, src=peer_data)
 ```
+
+### 异步 Put 和 Get
+
+tensor 级的异步形式提交传输后立即返回，调用方可以用本地计算与之重叠。它们接受与 `put`/`get`
+相同的 offsets/shape 参数，并用 `engine=` 选择传输通道（默认 `pld.CommEngine.URMA`）。
+`dst_offsets`、`src_offsets` 与 `shape` 必须同时提供。两个端点都必须是 dense row-major 视图，且
+所选区域在两端都必须连续：跳过所有静态的 singleton 前导维后，其余每个传输维都必须覆盖端点的完整
+范围。例如端点为 `[4, 4]` 时，offsets `[0, 0]` 配 shape `[2, 4]` 合法，而 shape `[2, 2]` 会因
+最内层维未覆盖完整范围而被拒绝。
+
+| 名称 | 签名 | 说明 |
+| ---- | ---- | ---- |
+| `put_async` | `(dst: DT, peer: IntLike, src: DT \| Tensor, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT` | 非阻塞地把本地 `src` 写入对端 rank 的 `dst`。完成由所在 task 负责，没有可等待的事件。 |
+| `get_async` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT \| Tensor` | 非阻塞地把对端 rank 的 `src` 读入本地 `dst`，完成同样由所在 task 负责。 |
+| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | 与 `get_async` 相同，但返回完成事件，便于调用方显式安排消费顺序。仅支持整视图的连续传输，不接受 offsets 或 shape。**仅前端/IR 支持——尚无后端 lowering**；使用前请查询 `pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`。 |
+
+`put_async`/`get_async` 的目的地只能在拥有该传输的 task 完成之后消费。`get_async_event` 目前
+仅提供前端/IR 支持，所有后端均不支持；当前可运行的带事件 GET 请使用带显式 session 的
+`pld.tile.get_async`（见 A5 异步 GET）。待 lowering 落地后，它的第二个返回值就是 tile 级形式
+返回的同一个 `AsyncEvent`，可与 `pld.system.wait_event` 或 `pld.system.defer_wait_event` 配合使用。
 
 ### 分块与流水线约束
 

@@ -239,6 +239,9 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 
 | Operation | API | Modes | ReduceOp | Atomic | Supported dtypes | Notes |
 | --------- | --- | ----- | -------- | ------ | ---------------- | ----- |
+| Async Put | [`pld.tensor.put_async`][pypto.language.distributed.op.tensor_ops.put_async] | — | — | — | any GM dtype | Non-blocking one-sided write; completion owned by the enclosing task. `engine=` selects the transport. |
+| Async Get | [`pld.tensor.get_async`][pypto.language.distributed.op.tensor_ops.get_async] | — | — | — | any GM dtype | Non-blocking one-sided read; completion owned by the enclosing task. |
+| Async Get (event) | [`pld.tensor.get_async_event`][pypto.language.distributed.op.tensor_ops.get_async_event] | — | — | — | any GM dtype | As Async Get, but returns the `AsyncEvent`; dense full-view only, no offsets or shape. Frontend/IR only — no backend lowering on any target; check `pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`. Use `pld.tile.get_async` for a runnable event-returning GET. |
 | AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` and `ring` (InCore, CHIP, HOST) | `Sum`, `Max`, `Min`, `Prod` (HOST and CHIP ring only support `Sum`) | — | FP16, FP32 (HOST and CHIP ring only support FP32) | Both HOST modes take a static `core_num`. Both CHIP modes accept a runtime INT16 width and require an explicit signal. |
 | AllGather | [`pld.tensor.allgather`][pypto.language.distributed.op.tensor_ops.allgather] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Push-based. Input and target must be different buffers. |
 | ReduceScatter | [`pld.tensor.reduce_scatter`][pypto.language.distributed.op.tensor_ops.reduce_scatter] | — | `Sum`, `Max`, `Min`, `Prod` (InCore); `Sum` only (HOST builtin) | — | FP32 only (HOST builtin); any GM dtype (InCore) | Every rank stages all NR chunks before the call. |

@@ -222,6 +222,9 @@ push 与 pop 必须**配对**，且每次 pop 都必须有对应的 `tfree`。�
 
 | 操作 | API | 模式 | ReduceOp | Atomic | 支持的 dtype | 说明 |
 | ---- | --- | ---- | -------- | ------ | ------------ | ---- |
+| 异步 Put | [`pld.tensor.put_async`][pypto.language.distributed.op.tensor_ops.put_async] | — | — | — | 任意 GM dtype | 非阻塞单边写；完成由所在 task 负责。`engine=` 选择传输通道。 |
+| 异步 Get | [`pld.tensor.get_async`][pypto.language.distributed.op.tensor_ops.get_async] | — | — | — | 任意 GM dtype | 非阻塞单边读；完成由所在 task 负责。 |
+| 异步 Get（带事件） | [`pld.tensor.get_async_event`][pypto.language.distributed.op.tensor_ops.get_async_event] | — | — | — | 任意 GM dtype | 与异步 Get 相同，但返回 `AsyncEvent`；仅支持整视图，不接受 offsets 或 shape。仅前端/IR 支持——任何目标均无后端 lowering；使用前请查询 `pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`。可运行的带事件 GET 请使用 `pld.tile.get_async`。 |
 | AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` 和 `ring`（InCore、CHIP、HOST） | `Sum`、`Max`、`Min`、`Prod`（HOST 和 CHIP ring 仅支持 `Sum`） | — | FP16、FP32（HOST 和 CHIP ring 仅支持 FP32） | HOST 两种模式均使用静态 `core_num`。CHIP 两种模式均支持运行时 INT16 核数，要求显式传入信号。 |
 | AllGather | [`pld.tensor.allgather`][pypto.language.distributed.op.tensor_ops.allgather] | — | — | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | 推式。输入和 target 必须是不同的 buffer。 |
 | ReduceScatter | [`pld.tensor.reduce_scatter`][pypto.language.distributed.op.tensor_ops.reduce_scatter] | — | `Sum`、`Max`、`Min`、`Prod`（InCore）；仅 `Sum`（HOST builtin） | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | 每个 rank 在调用前将全部 NR 个数据块写入。 |
