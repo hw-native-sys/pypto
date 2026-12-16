@@ -2,6 +2,8 @@
 
 在[张量加法](02-quickstart.md)里，`out[:] = pl.add(a, b)` 这行代码说明要做什么。PyPTO 逐个位置相加，把结果写到调用方传进来的 `out`。
 
+第一次写这个算子，可以从[程序入口与语法](entry-points.md)开始，看看同一个加法分别用 `@pl.jit` 和 `@pl.program` 怎么写。
+
 ## 这段加法交给谁执行？
 
 `@pl.jit` 标记入口函数。`with pl.at(level=pl.Level.CORE_GROUP):` 把加法放在一个核组中。若要在多个地方复用同一段计算，可以用 `@pl.jit.incore` 单独定义核函数。编排代码向运行时 Simpler 提交任务，Simpler 根据数据依赖决定任务什么时候可以开始。

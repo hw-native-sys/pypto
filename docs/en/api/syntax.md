@@ -1,5 +1,7 @@
 # DSL syntax reference
 
+Writing your first operator? [Entry points and syntax](../user/entry-points.md) compares `@pl.jit` and `@pl.program` using the same addition.
+
 ## Functions and data
 
 [Usage and examples](../user/language/01-functions.md)

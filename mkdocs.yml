@@ -215,6 +215,15 @@ nav:
   - Home: en/index.md
   - Python DSL:
       - en/user/03-programming-model.md
+      - Entry points and syntax:
+          - en/user/entry-points.md
+          - en/user/language/00-types.md
+          - en/user/language/02-control-flow.md
+          - en/api/syntax.md
+          - en/user/language/index.md
+          - en/user/language/01-functions.md
+          - en/user/language/05-directives.md
+          - en/user/language/06-syntax.md
       - Getting started:
           - en/user/index.md
           - en/user/first-test.md
@@ -222,14 +231,6 @@ nav:
           - en/user/00-getting_started.md
           - en/user/01-installation.md
           - en/user/04-dev-container.md
-      - Entry points and syntax:
-          - en/api/syntax.md
-          - en/user/language/index.md
-          - en/user/language/01-functions.md
-          - en/user/language/00-types.md
-          - en/user/language/02-control-flow.md
-          - en/user/language/05-directives.md
-          - en/user/language/06-syntax.md
       - Data and operations:
           - en/user/ops/index.md
           - en/user/ops/00-dispatch.md

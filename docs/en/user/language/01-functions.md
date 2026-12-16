@@ -5,24 +5,12 @@ functions call each other.
 
 > **Prerequisites:** [Types](00-types.md).
 
-## Concept
+## Choosing an entry point
 
-A decorator does not wrap your function — it **parses its source**. The body never
-executes as Python. That single fact explains most of what follows: why closure variables
-behave the way they do, why `pl.yield_` is meaningful only inside one, and why an error in a kernel body is reported at parse time with a line number
-rather than at call time with a traceback.
+[Entry points and syntax](../entry-points.md) compares two ways to write the same addition. This page explains how to split a computation across functions.
 
-**`@pl.jit` is how you write PyPTO kernels.** Types come from the arguments at the first
-call, the function specializes, and sub-functions are discovered automatically — you call
-them by name and the decorator finds them. It is what `examples/` uses and what the rest
-of this manual uses.
-
-You will also meet `@pl.function` inside `@pl.program`: a class where each method is one
-IR function and calls between them are written `self.other(...)`. That form is a
-one-to-one transcription of the IR, and it exists mainly for writing compiler test cases,
-where a test needs to state a program's exact shape without ever running it. As a user you
-do not need it — [the section below](#plfunction-and-plprogram) is there for when you
-read a compiler test or a piece of printed IR.
+- `@pl.jit` wraps the entry function in a `JITFunction`. During specialization, PyPTO parses its source and discovers the kernels and helpers it calls.
+- `@pl.program` parses a class into an `ir.Program`. Each `@pl.function` method defines a function. Methods call one another using `self.other(...)`.
 
 ## Quickstart: an entry point and a device kernel
 
@@ -56,15 +44,13 @@ def entry(
 | `add_kernel(a, b, out)` | A plain call; the decorator discovers the callee and wires it in |
 | `out: pl.Out[...]` | Declares the direction, which is how the compiler orders this task |
 
-To read the IR this becomes, call `entry.lower(*args)` for the post-pass `ir.Program`, or
-`entry.compile(*args)` and print `compiled.program.as_python()`.
+Use `print(entry.specialize().as_python())` to see the program before the passes and `print(entry.lower().as_python())` to see it afterwards. All three tensor annotations specify a shape and data type, so this example needs no sample arguments.
 
 ## Mechanics
 
 ### The `@pl.jit` family
 
-Five variants, one per IR function kind, so a single program can span host, chip, and
-core levels:
+These decorators identify entry points, kernels and helpers.
 
 | Decorator | IR target | Use for |
 | --------- | --------- | ------- |
@@ -348,9 +334,7 @@ def good(x: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[64, 64], pl.FP3
     return out
 ```
 
-**2. `JITFunction` has no `as_python()`.** The IR does not exist until a specialization
-does. Call `lower(*args)` for the post-pass `ir.Program`, or `compile(*args)` and read
-`compiled.program.as_python()` for the specialized, pre-pass IR.
+**2. `JITFunction` has no `as_python()` method.** Use `specialize(*args)` for the pre-pass `ir.Program` or `lower(*args)` for the post-pass program. Call `as_python()` on that program.
 
 **3. `compile()` takes the kernel's own arguments, not compile options.** Compile-time
 knobs go through `config=RunConfig(...)`. A stray `compile(skip_ptoas=True)` is bound
@@ -388,25 +372,39 @@ does not apply to it.
 
 ### `@pl.function` and `@pl.program`
 
-You reach for this form when writing a compiler test case, not when writing a kernel. It
-describes the IR one-to-one: the class is the program, each method is a function, and the
-call graph is written out rather than discovered. `@pl.jit` specializes into exactly this
-shape — printing a compiled program shows you `@pl.program` source.
+In the [single-function addition](../entry-points.md#plprogram), the compiler extracts the computation inside `pl.at` into a kernel. To specify both functions before the passes run, set their roles with `type=`. Here `entry` submits a task and `add_kernel` computes the sum.
 
 ```python
+import pypto.language as pl
+
+
 @pl.program
 class Adder:
     @pl.function(type=pl.FunctionType.InCore)
-    def add_kernel(self, a, b, out): ...
+    def add_kernel(
+        self,
+        a: pl.Tensor[[128, 128], pl.FP32],
+        b: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        out[:] = pl.add(a, b)
+        return out
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def entry(self, a, b, out):
-        out = self.add_kernel(a, b, out)     # explicit cross-function call
+    def entry(
+        self,
+        a: pl.Tensor[[128, 128], pl.FP32],
+        b: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        out = self.add_kernel(a, b, out)
         return out
+
+
+print(Adder.as_python())
 ```
 
-Every method takes `self` (it is stripped from the IR), and `Adder` becomes an
-`ir.Program` — not a Python class you can instantiate. `Adder.as_python()` prints it.
+After decoration, `Adder` is an `ir.Program`. The printed program shows both functions and the call between them. The parameter lists omit `self`.
 
 `type=` names the plane each function belongs to:
 
@@ -558,7 +556,7 @@ A hand-written C++ kernel can be called like any other function. See
 | Symptom | Likely cause | Fix |
 | ------- | ------------ | --- |
 | **`Misplaced tensor op ... should be inside InCore block`** | Operators directly in a `@pl.jit` body | Wrap in `with pl.at(level=pl.Level.CORE_GROUP):` or move to `@pl.jit.incore` |
-| **`AttributeError: 'JITFunction' object has no attribute 'as_python'`** | Printing IR that does not exist yet | `f.lower(*args)`, or `f.compile(*args)` then `compiled.program.as_python()` |
+| **`AttributeError: 'JITFunction' object has no attribute 'as_python'`** | Calling `as_python()` on the JIT entry | Use `f.specialize(*args).as_python()` or `f.lower(*args).as_python()` |
 | **`lower()` passes but `compile()` fails** | `lower()` runs no code generation | Expected — use `compile()` to check codegen |
 | **`TypeError: got an unexpected keyword argument`** | A compile option was passed to `compile()`, which binds against the kernel's signature | Pass `config=RunConfig(...)` |
 | **A second top-level kernel is missing from the program** | Plain `@pl.jit` does not discover other `@pl.jit` entries | Use `@pl.jit.host`, or make the callee `.incore` / `.opaque` |
