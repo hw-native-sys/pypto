@@ -388,6 +388,44 @@ def test_second_tuple_output_view_is_rejected(tmp_path):
         _orchestration(tmp_path, TupleOutput)
 
 
+def test_packed_view_result_is_rejected(tmp_path):
+    """Packing a view result in a local tuple must preserve its escape path."""
+    cpp = _write_kernel(tmp_path)
+
+    @pl.program
+    class PackedResult:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def fill(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(
+            self,
+            flag: pl.Scalar[pl.INT32],
+            first: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+            second: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+        ) -> pl.Tuple[pl.Tensor[[128, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+            pl.func_attr({"core_num": 1})
+            transposed = pl.transpose(second, axis1=0, axis2=1)
+            part = self.fill(transposed)
+            if flag == 1:
+                packed = (first, part)
+            else:
+                packed = (first, transposed)
+            return packed
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(
+            self,
+            flag: pl.Scalar[pl.INT32],
+            first: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+            second: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+        ):
+            _result = self.wrapped(flag, first, second)
+
+    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
+        _orchestration(tmp_path, PackedResult)
+
+
 def test_returned_view_preserves_offset(tmp_path):
     """The outliner rebuilds a returned partial view from the writable parent."""
     cpp = _write_kernel(tmp_path)
