@@ -407,6 +407,20 @@ def assemble(
     return _ir_core.create_op_call("tile.assemble", args, kwargs, actual_span)
 
 
+def bind_reserved_mat(
+    address: Expr,
+    shape: Sequence[int | Expr],
+    dtype: DataType,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Bind an L1 tile descriptor to a reserve/import buffer address."""
+    actual_span = _get_span_or_capture(span)
+    return _ir_core.create_op_call(
+        "tile.bind_reserved_mat", [address, _to_make_tuple(shape, actual_span)], {"dtype": dtype}, actual_span
+    )
+
+
 def mark_remote_written(tile: Expr, *, span: Span | None = None) -> Call:
     """Credit a completed peer write to a Vec view without emitting an instruction."""
     return _ir_core.create_op_call("tile.mark_remote_written", [tile], {}, _get_span_or_capture(span))

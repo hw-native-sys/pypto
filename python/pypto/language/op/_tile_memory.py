@@ -386,6 +386,16 @@ def assemble(
     return Tile(expr=call_expr)
 
 
+def bind_reserved_mat(address: Scalar, shape: Sequence[IntLike], dtype: DataType) -> Tile:
+    """Bind a Mat tile to a named L1 reservation in the same core group.
+
+    The Cube reserves the backing bytes and the Vector imports the address.
+    This only constructs a descriptor. The caller must fit the tile into the
+    reservation and synchronize all peer reads and writes.
+    """
+    return Tile(expr=_ir_ops.bind_reserved_mat(address.unwrap(), _normalize_intlike(shape), dtype))
+
+
 def mark_remote_written(tile: Tile) -> Call:
     """Declare the valid region of a Vec tile initialized by a completed peer write.
 
