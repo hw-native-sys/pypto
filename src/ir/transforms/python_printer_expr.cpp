@@ -866,8 +866,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     // the bare form would not round-trip.
     const bool typed_fill =
         (cf || ci) &&
-        (IsOp(op, "tile.full") ||
-         (has_dtype && (fill_dtype != declared_dtype || !fill_kind_matches_dtype)));
+        (IsOp(op, "tile.full") || (has_dtype && (fill_dtype != declared_dtype || !fill_kind_matches_dtype)));
     if (typed_fill) stream_ << prefix_ << ".const(";
     if (cf) {
       stream_ << FormatFloatValue(cf->value_, prefix_);
