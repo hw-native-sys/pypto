@@ -125,6 +125,39 @@ That second row is the one to weigh. If a downstream test compares bitwise, or y
 chasing a numerical discrepancy, split-K makes the answer a moving target. Use it when the
 parallelism is worth more than reproducibility.
 
+## A5 MX
+
+For logical matrices A `[64,128]` and B `[128,256]`, prepare FP8E8M0 scales
+of shapes `[64,4]` and `[4,256]` in the corresponding [layouts](../language/00-types.md#a5-mx).
+For GM inputs, load all four operands into Mat. Passing correctly laid out Mat
+tiles directly to `pl.tile.matmul_mx` lets the compiler insert the moves.
+To control placement, expand that step as follows.
+
+```python
+lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
+rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
+sa = pl.move(sa_mat, target_memory=pl.Mem.LeftScale)
+sb = pl.move(sb_mat, target_memory=pl.Mem.RightScale)
+acc = pl.tile.matmul_mx(lhs, sa, rhs, sb)
+```
+
+The compiler pairs LeftScale with the Left address and RightScale with Right.
+For a scale subtile extracted from a larger Mat panel with `pl.tile.extract`,
+it can bind the destination before writing the scales. Even when scale values
+are loop invariant, reuse requires the scale slot for the current data address
+to retain those values. [Binding rules](../../dev/passes/23-insert_mx_scale_addr.md) · [Explicit moves](../../../../tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py)
+
+| Stage | Call | Additional input |
+| ----- | ---- | ---------------- |
+| First chunk with bias | `pl.tile.matmul_mx_bias(lhs, sa, rhs, sb, bias)` | Move the FP32 `[1,N]` bias from Mat into `pl.Mem.Bias` |
+| Subsequent K chunks | `pl.tile.matmul_mx_acc(acc, lhs, sa, rhs, sb)` | Pass the previous Acc and this chunk's data and scales. Apply bias once. |
+
+Splitting K=128 into two chunks of 64 selects two consecutive scale groups per
+chunk. To mark phases explicitly, pass `acc_phase=pl.AccPhase.Partial` on the
+first chunk and `pl.AccPhase.Final` on the last. Ordinary `matmul_bias` and
+`matmul_acc` omit both MX scales. Match the bias dtype to the accumulator.
+For a single row, use `pl.mx.gemv_mx`, `gemv_mx_bias` or `gemv_mx_acc`.
+
 ## Edge Cases
 
 | Symptom | Likely cause | Fix |

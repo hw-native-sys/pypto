@@ -13,6 +13,52 @@ The old `bar_v()`, `bar_m()`, and `bar_all()` APIs have been removed.
 Directional event handoffs still use a separate
 `set_flag` / `wait_flag` pair; see [pipeline ordering](../user/language/04-scopes.md#cross-lane-ordering-is-yours-too).
 
+## A5 CV
+
+In a mixed kernel, Cube (AIC) and Vector (AIV) exchange tiles through an
+on-chip FIFO. Prefix the calls below with `pl.system.`. The consumer releases
+the slot after its last use so the producer can reuse it.
+
+| Path | Producer sends | Consumer receives | Consumer releases |
+| ---- | -------------- | ----------------- | ----------------- |
+| UB → L1, Vec → Mat | `tpush_to_aic` | `tpop_from_aiv` | `tfree_to_aiv` |
+| L0C → UB, Acc → Vec | `tpush_to_aiv` | `tpop_from_aic` | `tfree_to_aic` |
+
+### FixPipe
+
+For an AIV consuming a matrix product by column, pass the same
+`acc_push_epilogue={"layout": "nz2dn", "quant": "no_convert", "relu": "no_relu"}`
+to both `pl.aic_initialize_pipe` and `pl.aiv_initialize_pipe`. This converts
+the NZ accumulator to a column-major Vec tile. Declare the corresponding
+layout on the consumer. Use `nz2nd` for row-major output. Match slot size,
+slot count and pipe ID on both ends. For a direct write to a specific UB
+buffer, supply `dst` to `tpush_to_aiv` and order the write and read explicitly.
+See the explicit AIV lane section below for parameters.
+
+For quantized FIFO transfers, call `pl.set_quant_scalar` for one coefficient
+or `pl.set_quant_vector` for a [Scaling table](tile.md#a5-fixpipe) before the
+AIC push, using the same pipe ID. Direct writes with `dst` take `pre_quant`
+on the push itself. See [manual FIFO setup](../user/tutorials/03-mixed-kernel.md#a5-fifo)
+for the full slot lifetime.
+
+### Pairing events between AIC and one AIV
+
+`set_intra_block(event_id, pipe=..., core_type=...)` signals completion on
+the producer pipe. `wait_intra_block` waits on the consumer pipe. Events
+signal readiness. The peers agree on data addresses separately.
+In the [single-AIV handshake test](../../../tests/st/runtime/cross_core/test_intra_block.py),
+AIC sends a request on MTE1. The selected AIV waits on MTE2 and acknowledges
+after the MTE3 store completes.
+
+| Selected AIV | Request ID (AIC sends → AIV waits) | Reply ID (AIV sends → AIC waits) |
+| ------------ | ---------------------------------- | -------------------------------- |
+| AIV0 | 4 → 4 | 5 → 5 |
+| AIV1 | 20 → 4 | 5 → 21 |
+
+The example adds 16 to AIV1's local IDs on the AIC side. When sharing a
+block with a FIFO, reserve manual event IDs outside the FIFO's allocation.
+For multiple pipes reusing a slot on one core, see buffer tokens below.
+
 ## A5 manual buffer tokens
 
 Use `pl.system.get_buf(buf_id, pipe=...)` before accessing a reusable slot and

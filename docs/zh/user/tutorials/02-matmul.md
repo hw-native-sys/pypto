@@ -2,7 +2,7 @@
 
 > **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
-> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
+> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#platform)。
 
 第一个跑在 cube 单元上的算子，也是第一个 K 轴装不下的算子。
 
@@ -102,6 +102,36 @@ for ks in pl.parallel(SPLITS):
 | 何时划算 | K 很大，而 M/N 小到单靠它们填不满这些核 |
 
 第二行才是要掂量的。如果下游测试按位比较，或者你正在追一个数值差异，split-K 会让答案变成移动靶。当并行度比可复现性更值钱时再用它。
+
+## A5 MX
+
+假设 A、B 的逻辑形状分别为 `[64,128]` 和 `[128,256]`。按[系数布局](../language/00-types.md#a5-mx)
+准备 FP8E8M0 系数，左侧 `[64,4]`，右侧 `[4,256]`。若从 GM 加载，先把四个
+操作数放在 Mat。将布局正确的四块 Mat Tile 直接传给 `pl.tile.matmul_mx` 时，
+编译器可以插入所需的搬运。若需控制搬运位置，可将这一步展开为以下片段。
+
+```python
+lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
+rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
+sa = pl.move(sa_mat, target_memory=pl.Mem.LeftScale)
+sb = pl.move(sb_mat, target_memory=pl.Mem.RightScale)
+acc = pl.tile.matmul_mx(lhs, sa, rhs, sb)
+```
+
+编译器将 LeftScale 的地址与 Left 配对，RightScale 与 Right 配对。从较大的 Mat
+面板用 `pl.tile.extract` 取系数子块时，编译器可先绑定目标地址，再把系数写入该地址。
+即使循环中系数值不变，复用前仍须确保当前数据地址对应的系数槽位保留了正确的内容。
+[地址绑定规则](../../dev/passes/23-insert_mx_scale_addr.md) · [显式搬运示例](../../../../tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py)
+
+| 计算阶段 | 调用方式 | 额外准备 |
+| -------- | -------- | -------- |
+| 首块带偏置 | `pl.tile.matmul_mx_bias(lhs, sa, rhs, sb, bias)` | 将 FP32 `[1,N]` 偏置从 Mat 搬入 `pl.Mem.Bias` |
+| 后续 K 块 | `pl.tile.matmul_mx_acc(acc, lhs, sa, rhs, sb)` | 传入上一步的 Acc 和本块数据、系数，偏置只加一次 |
+
+例如 K=128 分成两个 64 元素的块，每块取连续两组系数。显式标记累加阶段时，
+首块传 `acc_phase=pl.AccPhase.Partial`，末块传 `pl.AccPhase.Final`。
+普通 `matmul_bias` 和 `matmul_acc` 省去两份 MX 系数，偏置类型与累加器一致。
+单行输入可使用对应的 `pl.mx.gemv_mx`、`gemv_mx_bias` 和 `gemv_mx_acc`。
 
 ## 边界情况
 

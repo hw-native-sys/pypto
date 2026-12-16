@@ -2,7 +2,7 @@
 
 片上各个内存空间、在它们之间搬运数据的算子，以及一块未填满的 tile 在边缘处会发生什么。
 
-> **前置**：[编程模型 § 内存层次](../03-programming-model.md#内存层次)。
+> **前置**：[编程模型 § 内存层次](../03-programming-model.md#_5)。
 
 ## Concept
 
@@ -28,9 +28,9 @@
 
 > 此图为占位，待补一张正式的 Ascend 910 平面图。
 
-六个片上空间是**彼此并列的缓冲区，不是嵌套关系**：`Left` 不是 `Mat` 里的一块区域，`Acc` 也不在 `Right` 里面。数据在它们**之间**搬运，而哪些搬运合法是硬件属性，不是编译器策略。
-
-有一条约束带来了大部分后果，图里也直接看得到：**面向 DDR 的 load 只能落到 `Vec` 或 `Mat`。** 矩阵乘的操作数空间（`Left`、`Right`）和累加器（`Acc`）只能通过从 `Mat` 或 `Vec` 出发的 `pl.move` 到达，或者由 `pl.matmul` 写入 `Acc`。这就是为什么矩阵乘通路是明确的两段式形态，而逐元素代码不是。
+图中的空间各有独立的存储。向量计算通常从 DDR 加载到 Vec。矩阵乘先把数据加载到
+Mat，再将整块或子块送入 Left 和 Right，结果写到 Acc。下文的 A5 数据流图还列出
+MX 系数、偏置和搬出时的量化控制表。
 
 第二个反复出现的概念是**有效形状（valid shape）**。一块 tile 有它分配出来的形状，以及可选的、真正装着有意义数据的更小区域。读到有效区之外的算子看到的是填充值所决定的内容 —— 这正是对部分有效的 tile 做规约时必须刻意选择填充值的原因。
 
@@ -71,10 +71,13 @@ def mm(a: pl.Tensor[[32, 32], pl.FP16],
 | DDR | `pl.Mem.DDR` | 片外全局内存 | 它本身就是 DDR —— `pl.Tensor` 住在这里 |
 | Vec | `pl.Mem.Vec` | 统一缓冲区 | **能** —— `pl.load` 的默认目标 |
 | Mat | `pl.Mem.Mat` | L1 | **能** —— `target_memory=pl.Mem.Mat` |
-| Left | `pl.Mem.Left` | L0A，矩阵乘左操作数 | 不能 —— 只能 `pl.move` |
-| Right | `pl.Mem.Right` | L0B，矩阵乘右操作数 | 不能 —— 只能 `pl.move` |
+| Left | `pl.Mem.Left` | L0A，矩阵乘左操作数 | 不能 —— 从 Mat 搬入 |
+| Right | `pl.Mem.Right` | L0B，矩阵乘右操作数 | 不能 —— 从 Mat 搬入 |
 | Acc | `pl.Mem.Acc` | L0C，矩阵乘累加器 | 不能 —— 由 `pl.matmul` 写入 |
-| Bias | `pl.Mem.Bias` | AIC 核上的 bias 缓冲区 | 不能 —— 只能 `pl.move` |
+| Bias | `pl.Mem.Bias` | AIC 核上的 bias 缓冲区 | 不能 —— 从 Mat 搬入 |
+| LeftScale | `pl.Mem.LeftScale` | A5 左矩阵 MX 系数 | 从 Mat 搬入 |
+| RightScale | `pl.Mem.RightScale` | A5 右矩阵 MX 系数 | 从 Mat 搬入 |
+| Scaling | `pl.Mem.Scaling` | FixPipe 逐列控制表 | 从 Mat 搬入 |
 
 `pl.MemorySpace` 与 `pl.Mem` 是同一个枚举的两个名字。
 
@@ -102,8 +105,8 @@ DDR ──────────► Vec ────────────�
 | 算子 | 方向 | 说明 |
 | ---- | ---- | ---- |
 | `pl.load(tensor, offsets, shape, target_memory=...)` | DDR → Vec / Mat | 默认 `Vec` |
-| `pl.store(tile, offsets, tensor)` | 任意片上空间 → DDR | |
-| `pl.move(tile, target_memory=...)` | 片上 → 片上 | 进入 `Left` / `Right` / `Bias` 的唯一途径 |
+| `pl.store(tile, offsets, tensor)` | Vec 或 Acc → DDR（A5） | |
+| `pl.move(tile, target_memory=...)` | 片上 → 片上 | 例如从 Mat 搬到 Left、Right 或 Bias |
 | `pl.create_tile(shape, dtype, ...)` | — | 分配片上缓冲区 |
 | `pl.create_l1(...)` | — | 显式在 L1 上分配 |
 
@@ -229,6 +232,30 @@ m = pl.row_max(t)                              # pad value decides what the tail
 ### 让数据留在片上
 
 为循环的每一块 tile 重复加载同一个操作数，是最常见的可避免开销。当操作数是循环不变量时把 load 提到循环外；对在 K 轴循环中被反复使用的矩阵乘操作数，优先让它常驻 `Mat`。编译器在这里做与不做什么 —— 缓冲区复用、地址分配 —— 由 [MemoryReuse](../../dev/passes/40-memory_reuse.md) 与 [AllocateMemoryAddr](../../dev/passes/41-allocate_memory_addr.md) 决定；如何驾驭它们见 [内存](../performance/05-memory.md)。
+
+## A5 矩阵数据流
+
+以带偏置的 MX 矩阵乘和可选的逐列量化为例，沿箭头可以看到每个操作数在哪一步被消费。
+图中的 Mat 表示同一 L1 空间中的不同 Tile。
+
+```text
+GM → Mat → Left       ─┐
+GM → Mat → LeftScale  ─┤
+GM → Mat → Right      ─┼→ matmul_mx_bias → Acc ───┐
+GM → Mat → RightScale ─┤                           ├→ FixPipe → GM / Mat / Vec
+GM → Mat → Bias       ─┘       GM → Mat → Scaling ─┘
+
+GM ↔ Vec       Vec → Mat (V2C)       Acc → Vec (C2V)
+```
+
+Ascend950 后端为 Mat 建模 512 KiB，Left 和 Right 各 64 KiB，Acc 为 256 KiB。
+LeftScale、RightScale、Bias 和 Scaling 各有 4 KiB。规划分块时分别计算每个空间内
+同时存活的 Tile，计入布局填充和多缓冲槽位。[后端存储定义](../../../../src/backend/common/soc.cpp)
+
+左、右 MX 系数随对应数据参与矩阵乘。偏置用于初始化输出。Scaling 保存的是
+FixPipe 搬出时读取的控制字。只使用标量量化系数时可省去这张表。
+[矩阵乘操作数](../tutorials/02-matmul.md#a5-mx)和[逐列量化](../../api/tile.md#a5-fixpipe)
+分别给出输入和输出的准备方法。
 
 ## 边界情况
 

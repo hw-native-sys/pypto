@@ -2,7 +2,7 @@
 
 > **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
-> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
+> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#platform)。
 
 cube 与 vector 在同一个作用域内工作，传输由编译器管理。
 
@@ -131,6 +131,23 @@ tile that crosses the cube/vector boundary
 普通未拆分 mix 保留现有全幅隐式通信；本次删除隐式拆半，不删除这条通信路径。
 参见 [TPUSH/TPOP](../../reference/pto-isa/01-tpush_tpop.md) 和
 [ExpandMixedKernel](../../dev/passes/26-expand_mixed_kernel.md)。
+
+## A5 FIFO
+
+在上面的混合计算中，编译器拆分 AIC 和 AIV，按跨核数据依赖生成管道和槽位管理。
+手写两个核函数时，以 AIC 发送、AIV 接收的双槽 FIFO 为例，按以下顺序准备资源。
+
+1. AIV 用 `pl.reserve_buffer(name="c2v", size=2 * slot_size)` 在 UB 预留两个槽位。
+   `slot_size` 以字节计，按接收 Tile 的物理布局和输出类型计算，包含填充。
+2. AIC 用 `pl.import_peer_buffer(name="c2v", peer_func="consumer")` 引用它，
+   其中 `consumer` 是 AIV 函数名。两端分别调用 `pl.aic_initialize_pipe` 和
+   `pl.aiv_initialize_pipe`，匹配 `dir_mask=1`、`slot_num=2`、槽位大小和管道 ID。
+3. AIC 调用 `pl.tpush_to_aiv`，AIV 调用 `pl.tpop_from_aic`。保持 `split` 和
+   `id` 一致。AIV 在最后一次使用后调用 `pl.tfree_to_aic`，生产者才能复用该槽。
+
+反向传输使用 `dir_mask=2`，由 AIC 在 L1 预留接收槽。若直接写入指定 AIV 的 UB，
+则由调用方管理目标地址和就绪事件。参见[核间接口](../../api/system.md#a5-cv)
+及[双端初始化示例](../../../../tests/ut/codegen/test_c2v_fixpipe.py)。
 
 ## 边界情况
 

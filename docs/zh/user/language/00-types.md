@@ -2,11 +2,11 @@
 
 > **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
-> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
+> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#platform)。
 
 PyPTO 程序里每个值都带有类型，说明它住在哪里、元素有多宽。写对注解，就是在告诉编译器该分配什么、允许做什么。
 
-> **前置**：[编程模型 § 内存层次](../03-programming-model.md#内存层次)。
+> **前置**：[编程模型 § 内存层次](../03-programming-model.md#_5)。
 
 ## Concept
 
@@ -239,7 +239,7 @@ C0=8，不改变 tile 的数学值。受支持的 matmul→store 链会自动沿
 Atomic store、FIXPIPE epilogue 选项（`pre_quant`、
 `pre_relu`）、dtype 转换、A5、Vec/Mat 源、动态或部分有效 tile 都会被拒绝。
 完整范围及底层行窗口限制见
-[BlockNzTensorViews](../../dev/passes/17-block_nz_tensor_views.md#accumulator-写回)。
+[BlockNzTensorViews](../../dev/passes/17-block_nz_tensor_views.md#accumulator)。
 
 当一个张量的行不连续时 —— 大缓冲区里的一个窗口、外部传进来的跨步切片 —— 用 `pl.TensorView` 描述它，把 stride 显式写出来，而不是留给推断：
 
@@ -248,6 +248,16 @@ view = pl.TensorView(stride=[1024, 1], layout=pl.TensorLayout.ND, valid_shape=[1
 ```
 
 只要给了 `stride`、`valid_shape`、`pad` 三者之一，`layout=` 就是必填的。`pl.TensorLayout` 是这些布局常量所属的枚举 —— `pl.ND` 就是 `pl.TensorLayout.ND`。
+
+### A5 MX
+
+先按逻辑元素个数计算分组，再选择 GM 排布。以左矩阵 `[64,128]` 为例，沿 K
+连续打包的 FP4 数据占 `[64,64]` 个字节载体，每个载体保存两个数。每 32 个
+逻辑元素共用一个 FP8E8M0 系数，所以系数形状为 `[64,4]`。用载体列数除以 32
+会少算一半。两侧系数均沿 K 分组，右矩阵 `[128,256]` 对应 `[4,256]`。
+
+GM 的布局标签描述已有字节的排布。`pl.tensor.view` 建立别名，底层数据须已按
+该布局准备。搬入后的配对过程见[矩阵乘教程](../tutorials/02-matmul.md#a5-mx)。
 
 `pl.MX_A_ZZ`、`pl.MX_B_NN` 与 `pl.MX_A_ND` 标注 Ascend950 上 MX
 （microscaling）操作数的 **GM scale 张量**。`MX_A_ZZ` 对应左/A 侧 scale pack，

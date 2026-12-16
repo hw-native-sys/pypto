@@ -150,6 +150,28 @@ communication. This change removes implicit halving, not that transport path.
 See [TPUSH/TPOP](../../reference/pto-isa/01-tpush_tpop.md) and
 [ExpandMixedKernel](../../dev/passes/26-expand_mixed_kernel.md).
 
+## A5 FIFO
+
+For the mixed computation above, the compiler splits AIC and AIV work and
+derives pipe setup and slot management from cross-core dependencies. For
+separate hand-written kernels, consider a two-slot FIFO from AIC to AIV.
+
+1. On AIV, call `pl.reserve_buffer(name="c2v", size=2 * slot_size)` to reserve
+   two UB slots. Size each slot in bytes for the received tile's physical
+   layout and output dtype, including padding.
+2. On AIC, call `pl.import_peer_buffer(name="c2v", peer_func="consumer")`
+   where `consumer` names the AIV function. Call `pl.aic_initialize_pipe`
+   and `pl.aiv_initialize_pipe` on the respective peers with matching
+   `dir_mask=1`, `slot_num=2`, slot size and pipe ID.
+3. AIC calls `pl.tpush_to_aiv` and AIV calls `pl.tpop_from_aic`. Match
+   `split` and `id`. After its last use, AIV calls `pl.tfree_to_aic` so
+   the producer can reuse that slot.
+
+For the reverse direction, use `dir_mask=2` and reserve the receiving slots
+in L1 on AIC. For a direct write to one AIV's UB, the caller manages the
+destination and readiness events. See [peer APIs](../../api/system.md#a5-cv)
+and the [paired setup example](../../../../tests/ut/codegen/test_c2v_fixpipe.py).
+
 ## Edge Cases
 
 > **Fatal pitfall:** the ring is sized in whole tiles at the cube/vector boundary. A tile
