@@ -1024,6 +1024,7 @@ def allgather(
     signal: DistributedTensor,
     *,
     engine: CommEngine = CommEngine.Default,
+    core_num: int = 1,
 ) -> DistributedTensor:
     """All-gather: gather data from all ranks (push-based).
 
@@ -1039,9 +1040,10 @@ def allgather(
     plain :class:`pl.Tensor` ``[1, SIZE]`` — both are accepted.  HOST vs InCore
     is a function-context property resolved by the lowering passes.
 
-    **Signal shape:** host builtins accept rank-1 ``[world_size]`` or rank-2
-    ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
-    rank count may be dynamic.
+    **Signal shape:** host builtins require rank-1 ``[world_size]`` (only
+    when ``core_num=1``) or rank-2 ``[world_size, signal_stride]`` with
+    ``signal_stride >= core_num`` (one lane per AIV block). InCore composites
+    take rank-2 ``[nranks, 1]`` -- the rank count may be dynamic.
 
     Ascend950 CHIP BF16 allgather supports ``CCU_SCHED`` for direct peer HBM writes
     and ``CCU_MS`` for CCU MS staging, for 2..64 ranks.
@@ -1057,19 +1059,31 @@ def allgather(
         target: :class:`pld.DistributedTensor` ``[NR, SIZE]`` result window.
             After the call, ``target[src, :]`` holds the chunk from rank
             ``src``.
-        signal: Required window-bound INT32 :class:`pld.DistributedTensor`.
-            The default engine uses it for the barrier. CCU requires ``[NR, 1]``
-            in the selected mode's domain for task ordering. CCU channels
-            provide the cross-rank handshake.
+        signal: Window-bound INT32 :class:`pld.DistributedTensor` barrier
+            tensor. For the default engine, rank-1 ``[world_size]`` or rank-2
+            ``[world_size, signal_stride]`` with ``signal_stride >= core_num``;
+            reusable across calls — see :func:`allreduce` for the shared
+            barrier protocol. CCU engines (``CCU_SCHED`` / ``CCU_MS``) require
+            ``[NR, 1]`` in the selected mode's domain for task ordering; CCU
+            channels provide the cross-rank handshake.
+        core_num: Number of AIV blocks used by a HOST allgather builtin
+            (keyword-only). Must be a positive compile-time Python integer and
+            may not exceed the configured backend's AIV core count. Defaults
+            to 1. The HOST multi-core path partitions the destination peer
+            range across AIV blocks and uses a per-block end barrier.
+            InCore calls must keep this at 1; an InCore collective inside a
+            multi-block :func:`pl.spmd` launch is rejected at compile time.
 
     Returns:
         The ``target`` :class:`pld.DistributedTensor` (window-as-result).
     """
+    core_num = _validate_core_num(core_num, "pld.tensor.allgather")
+
     target_expr, signal_expr = _unwrap_distributed_tensors(
         "pld.tensor.allgather", target=target, signal=signal
     )
     input_expr = _unwrap(local_data)
-    call = _ir_tensor.allgather(input_expr, target_expr, signal_expr, engine=engine)
+    call = _ir_tensor.allgather(input_expr, target_expr, signal_expr, engine=engine, core_num=core_num)
     return DistributedTensor(expr=call)
 
 
@@ -1130,6 +1144,8 @@ def all_to_all(
     input: Tensor | DistributedTensor,
     target: DistributedTensor,
     signal: DistributedTensor,
+    *,
+    core_num: int = 1,
 ) -> DistributedTensor:
     """All-to-all: symmetric personalized exchange (push-based).
 
@@ -1145,9 +1161,10 @@ def all_to_all(
     by an earlier InCore step) rather than the InCore composite's plain
     :class:`pl.Tensor` — both are accepted.
 
-    **Signal shape:** host builtins accept rank-1 ``[world_size]`` or rank-2
-    ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
-    rank count may be dynamic.
+    **Signal shape:** host builtins require rank-1 ``[world_size]`` (only
+    when ``core_num=1``) or rank-2 ``[world_size, signal_stride]`` with
+    ``signal_stride >= core_num`` (one lane per AIV block). InCore composites
+    take rank-2 ``[nranks, 1]`` -- the rank count may be dynamic.
 
     Args:
         input: [NR, SIZE] Tensor or DistributedTensor with per-destination
@@ -1157,18 +1174,29 @@ def all_to_all(
             the result in-place.  After the call,
             ``target[src, :]`` holds the chunk received from rank ``src``.
         signal: :class:`pld.DistributedTensor` [NR, 1] INT32 barrier —
-            rank-1 ``[world_size]`` or rank-2 ``[world_size, 1]``.  Reusable
+            rank-1 ``[world_size]`` or rank-2
+            ``[world_size, signal_stride]`` with
+            ``signal_stride >= core_num``.  Reusable
             across calls — see :func:`allreduce` for the shared barrier
             protocol.
+        core_num: Number of AIV blocks used by a HOST all_to_all builtin
+            (keyword-only). Must be a positive compile-time Python integer and
+            may not exceed the configured backend's AIV core count. Defaults
+            to 1. The HOST multi-core path partitions the destination peer
+            range across AIV blocks and uses a per-block end barrier.
+            InCore calls must keep this at 1; an InCore collective inside a
+            multi-block :func:`pl.spmd` launch is rejected at compile time.
 
     Returns:
         The ``target`` :class:`pld.DistributedTensor` (window-as-result).
     """
+    core_num = _validate_core_num(core_num, "pld.tensor.all_to_all")
+
     target_expr, signal_expr = _unwrap_distributed_tensors(
         "pld.tensor.all_to_all", target=target, signal=signal
     )
     input_expr = _unwrap(input)
-    call = _ir_tensor.all_to_all(input_expr, target_expr, signal_expr)
+    call = _ir_tensor.all_to_all(input_expr, target_expr, signal_expr, core_num=core_num)
     return DistributedTensor(expr=call)
 
 
