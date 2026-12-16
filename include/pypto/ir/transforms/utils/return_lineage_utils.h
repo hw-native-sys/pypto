@@ -36,13 +36,15 @@ class ScopedTraceCache {
  public:
   /// HOST helpers require normalized returns; non-strict queries keep ambiguous identities unknown.
   /// Device writebacks require unanimous parameter identities across returning core branches.
-  explicit ScopedTraceCache(bool require_terminal_returns = false);
+  /// Outlining can inspect inline calls without imposing HOST's control-flow restriction.
+  explicit ScopedTraceCache(bool require_terminal_returns = false, bool trace_inline_calls = false);
   ~ScopedTraceCache();
   ScopedTraceCache(const ScopedTraceCache&) = delete;
   ScopedTraceCache& operator=(const ScopedTraceCache&) = delete;
 
  private:
   bool previous_require_terminal_returns_;
+  bool previous_trace_inline_calls_;
 };
 
 /// Trace the first returned value back to a Param, requiring consensus across device branches.

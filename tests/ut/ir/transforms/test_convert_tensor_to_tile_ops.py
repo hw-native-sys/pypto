@@ -7888,6 +7888,9 @@ class TestConvertCrossCoreSplitOps:
             finder.visit_stmt(scope.body)
             assert finder.found, f"{op_name} missing from the trailing split_aiv region"
 
+    # In the four shard/gather cases below, the store fills ret0__out. The
+    # outlined ABI returns that exact parameter, so the structural comparison
+    # must distinguish it from the store's SSA result (_ret0__store).
     def test_aiv_shard_up_down_lowers_to_tile_aiv_shard(self):
         """``pl.aiv_shard(cube_tensor)`` in an UP_DOWN ``split_aiv`` region lowers to
         ``tile.aiv_shard`` with split axis 0 halved ([128, 128] -> [64, 128]) and Vec
@@ -7935,8 +7938,8 @@ class TestConvertCrossCoreSplitOps:
                 # split= suppressed inside the region; re-stamped from the mode.
                 for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                     res__tile: pl.Tile[[64, 128], pl.FP32, pl.Mem.Vec] = pl.tile.aiv_shard(qk__tile)
-                ret0__store: pl.Tensor[[64, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[64, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         _assert_convert_output_equal(_incore_only(After), _incore_only(Expected))
@@ -7981,8 +7984,8 @@ class TestConvertCrossCoreSplitOps:
                 qk__tile: pl.Tile[[128, 128], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(a_mat, b_mat)
                 for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
                     res__tile: pl.Tile[[128, 64], pl.FP32, pl.Mem.Vec] = pl.tile.aiv_shard(qk__tile)
-                ret0__store: pl.Tensor[[128, 64], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[128, 64], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         _assert_convert_output_equal(_incore_only(After), _incore_only(Expected))
@@ -8020,8 +8023,8 @@ class TestConvertCrossCoreSplitOps:
                 for _ in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                     h__tile: pl.Tile[[128, 128], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x__tile)
                     res__tile: pl.Tile[[256, 128], pl.FP32, pl.Mem.Mat] = pl.tile.aic_gather(h__tile)
-                ret0__store: pl.Tensor[[256, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[256, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         ir.assert_structural_equal(_incore_only(After), _incore_only(Expected))
@@ -8056,8 +8059,8 @@ class TestConvertCrossCoreSplitOps:
                 for _ in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
                     h__tile: pl.Tile[[128, 128], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x__tile)
                     res__tile: pl.Tile[[128, 256], pl.FP32, pl.Mem.Mat] = pl.tile.aic_gather(h__tile)
-                ret0__store: pl.Tensor[[128, 256], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[128, 256], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         ir.assert_structural_equal(_incore_only(After), _incore_only(Expected))

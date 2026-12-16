@@ -132,7 +132,7 @@ Pass OutlineHierarchyScopes() {
                                             type_collector.known_names, type_collector.runtime_bindings,
                                             ScopeKind::Hierarchy, FunctionType::Opaque, "_hierarchy_",
                                             program, reserved_func_names);
-      auto new_body = outliner.VisitStmt(func->body_);
+      auto new_body = outliner.OutlineBody(func->body_);
 
       // Preserve parent function type (don't promote — hierarchy is orthogonal to FunctionType)
       auto new_func = MutableCopy(func);

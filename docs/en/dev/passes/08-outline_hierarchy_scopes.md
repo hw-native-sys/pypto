@@ -72,9 +72,9 @@ program_outlined = outline_pass(program)
    of called or submitted functions. Trace nested results through the original
    scope body because the new inner functions are still being built.
 5. **Bind results**: Apply the shared [capture and writeback rules](10-outline_incore_scopes.md).
-   Group tensor captures by direction when type dependencies allow. If each
-   exported value maps to a distinct writable tensor, return all writable
-   tensors in parameter order. A Call or Submit binds only the requested slots.
+   Group tensor captures by direction and return all writable tensors in
+   parameter order for a non-void scope. Nested scopes share the destination
+   allocated by the outer caller. A Call or Submit binds only the requested slots.
    The Submit completion ID follows the full result tuple. Void scopes stay void.
 6. **Assemble program**: Prepend all outlined functions before the originals
    and return a new `Program`. Parent function types are unchanged.
@@ -120,10 +120,12 @@ resolve to the canonical underlying name. For example,
 @pl.program
 class Before:
     @pl.function  # Opaque function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
             y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+        return pl.assemble(dst, y, [0])
 ```
 
 **After**:
@@ -132,14 +134,20 @@ class Before:
 @pl.program
 class After:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-    def main_host_orch_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+    def main_host_orch_0(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        y = pl.add(x, x)
+        _stored = pl.assemble(dst, y, [0])
+        return dst
 
     @pl.function  # Opaque (unchanged — parent type is preserved)
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        y: pl.Tensor[[64], pl.FP32] = self.main_host_orch_0(x)
-        return y
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        buf = pl.create_tensor([64], dtype=pl.FP32)
+        y = self.main_host_orch_0(x, buf)
+        return pl.assemble(dst, y, [0])
 ```
 
 > **Note:** SubWorker scopes (``role=pl.Role.SubWorker``) are not supported as
@@ -160,12 +168,14 @@ chained names like `main_global_orch_0_host_orch_0`.
 @pl.program
 class Before:
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator):
             y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
             with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-        return z
+        return pl.assemble(dst, z, [0])
 ```
 
 **After**:
@@ -175,21 +185,26 @@ class Before:
 class After:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main_global_orch_0_host_orch_0(
-        self, y: pl.Tensor[[64], pl.FP32]
-    ) -> pl.Tensor[[64], pl.FP32]:
+        self, y: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ):
         z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-        return z
+        _stored = pl.assemble(dst, z, [0])
 
     @pl.function(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator)
-    def main_global_orch_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main_global_orch_0(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        z: pl.Tensor[[64], pl.FP32] = self.main_global_orch_0_host_orch_0(y)
-        return z
+        self.main_global_orch_0_host_orch_0(y, dst)
+        return dst
 
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        z: pl.Tensor[[64], pl.FP32] = self.main_global_orch_0(x)
-        return z
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        buf = pl.create_tensor([64], dtype=pl.FP32)
+        z = self.main_global_orch_0(x, buf)
+        return pl.assemble(dst, z, [0])
 ```
 
 `InCore` scopes nested inside a Hierarchy scope are preserved — they are left

@@ -46,7 +46,7 @@ program_outlined = outline_pass(program)
    的变量）——此时下文的标量输出外提已经移走了调用方自己就能算出的那些 Scalar
 4. **创建函数**：将作用域体提取为新的 `Function(scope_type=InCore)`，其中：
    - 参数 = 按下文所述方向顺序排列的捕获变量
-   - 返回值 = 已证明回写时返回全部可写张量，其他情况保留原有结果
+   - 返回值 = 按顺序返回全部可写张量参数，或无返回值
    - 函数体 = 作用域体
 5. **替换作用域**：将 `InCoreScopeStmt` 替换为：
    - 带有输入参数的提取函数调用
@@ -222,22 +222,25 @@ chip dispatch 实参打标签，于是一个错误的 `InOut` 会把同一个 `p
 推导**调用点**方向——在顺序执行的外层循环内、在同一 root 的前序写者之后，或该
 root 是外层函数的 `InOut` 形参时，把被调函数的 `Out` 重新提升为 `InOut`。
 
-**参数化显式返回**：只要某个 tensor 输出是经由参数回写
-的，外提函数就返回自身的参数而非 SSA 结果变量——store 目标输出直接返回对应
-参数，其余输出通过共享的 `return_lineage` 工具追踪。kernel 内部分配的输出
-保留其 SSA 值。这使编排代码生成只需按指针同一性查表即可建立返回值到参数的
-映射（`ReturnParamsExplicit` 不变量）。
+**张量参数与返回值**。四个作用域提取 pass 都按 `In`、`InOut`、`Out` 对张量分组，
+组内保留首次使用顺序。标量位置不变。如果输入视图的类型通过 `tensor.dim(state, 0)`
+引用后面才声明的参数，类型标注会使用 `state` 的对应维度。调用实参、缓存策略和方向覆盖
+均使用最终参数顺序。
 
-生成的 InCore、Group 和 Spmd 函数将捕获的张量按 `In`、`InOut`、`Out` 分组，
-组内保持首次使用顺序。标量位置不变。若分组会将张量移到其形状引用的参数之前，
-例如将 `view: pl.Tensor[[pl.tensor.dim(state, 0)], pl.FP32]` 中的 `view` 移到
-`state` 前面，则保留原捕获顺序以保证签名能够解析。调用实参、缓存策略和参数方向
-覆盖所用的参数索引均遵循最终顺序。
+提取器沿循环携带值、`if` 两个分支及 Call 或 Submit 的结果追踪 SSA 名字。
+非空返回按顺序包含每个可写张量参数各一次，包括未使用的槽位。重复别名共用一个槽位。
+调用方只绑定需要的槽位，Submit 的任务 ID 位于完整返回元组之后。没有结果的作用域保持 void。
 
-若所有导出值都能解析到互不相同的可写张量参数，函数按声明顺序返回**全部**可写张量
-参数。InCore 的 `IfStmt` 结果要求各分支解析到同一参数。调用方只提取需要的位置，
-即使唯一使用的值位于元组中间或末尾也一样。没有导出值的作用域仍为 void。存在新分配、
-标量、歧义、无法追踪或重复映射的结果时，保留原有返回数量和顺序。
+在内核内，新计算的结果和不同分支对应不同存储的结果会获得新的 `Out` 参数。调用方分配缓冲区，
+生产者在最后一次原地修改后写入缓冲区。同一结果的别名共用该缓冲区。即使底层存储相同，
+不同切片仍各自保留偏移量。内核写出的连续副本保留有效形状、填充方式和布局（包括 NZ 分块宽度），
+步长由目标缓冲区决定。在编排边界，如果调用方能取得视图的全部操作数，就从更新后的父张量
+重建视图，无需在编排层复制数据，并保留别名关系。如果仍需在内核外复制数据（例如合并不同缓冲区，
+或切片偏移量只在作用域内可用），提取器会报错。此时应在 `CORE_GROUP` 作用域内将结果
+写入显式的 `Out` 张量。已有的输出分配移到调用方，在调用前执行。若本次调用会更新某个张量，
+分配所需的形状使用该张量在调用前的值。
+Tile 和寄存器必须留在内核内。
+检查 Tile 是否逃逸之前，提取器会清理无用的循环携带值，并保留活跃的任务完成 ID。
 
 **调用方结果类型**：生成的 Call 或 Submit 的返回类型会把外提函数的新参数替换为调用方实际实参。动态形状与视图表达式（包括 tuple 结果中的表达式）必须引用调用方变量；被调函数签名则保留自身的参数身份。
 
@@ -281,81 +284,34 @@ root 是外层函数的 `InOut` 形参时，把被调函数的 `Out` 重新提�
 
 ## 示例
 
-### 基本提取
+### 新结果与回写并存
 
-**之前**：
-
-```python
-@pl.program
-class Before:
-    @pl.function  # Opaque function
-    def main(self, x: Tensor[[64], FP32]) -> Tensor[[64], FP32]:
-        y = x + 1
-
-        with pl.at(level=pl.Level.CORE_GROUP):  # InCore scope
-            tile = pl.load(y, [0], [64])
-            tile_sq = pl.mul(tile, tile)
-            result_tile = tile_sq + 1
-            result = pl.store(result_tile, [0], x)
-
-        z = result + 2
-        return z
-```
-
-**之后**：
-
-```python
-@pl.program
-class After:
-    @pl.function(type=pl.FunctionType.Orchestration)  # promoted from Opaque
-    def main(self, x: Tensor[[64], FP32]) -> Tensor[[64], FP32]:
-        y = x + 1
-
-        # Scope replaced with call + assignments
-        result = self.main_incore_0(y, x)  # Call outlined function
-
-        z = result + 2
-        return z
-
-    @pl.function(scope_type=InCore)  # Outlined InCore function
-    def main_incore_0(self, y: Tensor[[64], FP32], x: Tensor[[64], FP32]) -> Tensor[[64], FP32]:
-        # Scope body moved here
-        tile = pl.load(y, [0], [64])
-        tile_sq = pl.mul(tile, tile)
-        result_tile = tile_sq + 1
-        result = pl.store(result_tile, [0], x)
-        return x  # store target: returns the param, not `result`
-```
-
-### 多输出
-
-**之前**：
+提取前
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP):
-    a_tile = pl.load(a, [0], [64])
-    b_tile = pl.load(b, [0], [64])
-    c_tile = pl.add(a_tile, b_tile)
-    out_a = pl.store(c_tile, [0], out)
-    out_b = pl.mul(c_tile, 2.0)
-# Both out_a and out_b used after scope
-x = out_a + out_b
+    fresh = pl.add(x, x)
+    updated = pl.assemble(out, x, [0])
 ```
 
-**之后**：
+提取后
 
 ```python
-out_a, out_b = self.main_incore_0(a, b, out)  # Multiple outputs
-x = out_a + out_b
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(
+    self,
+    x: pl.Tensor[[64], pl.FP32],
+    out: pl.Out[pl.Tensor[[64], pl.FP32]],
+    buf: pl.Out[pl.Tensor[[64], pl.FP32]],
+) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+    fresh = pl.add(x, x)
+    _stored = pl.assemble(buf, fresh, [0])
+    _updated = pl.assemble(out, x, [0])
+    return out, buf
 
-# Outlined function:
-def main_incore_0(self, a, b, out):
-    a_tile = pl.load(a, [0], [64])
-    b_tile = pl.load(b, [0], [64])
-    c_tile = pl.add(a_tile, b_tile)
-    out_a = pl.store(c_tile, [0], out)
-    out_b = pl.mul(c_tile, 2.0)
-    return (out, out_b)  # out_a → param `out`; out_b is kernel-local, kept as-is
+
+buf = pl.create_tensor([64], dtype=pl.FP32)
+updated, fresh = self.kernel(x, out, buf)
 ```
 
 ### 在控制流内部写入的写目标（store target）

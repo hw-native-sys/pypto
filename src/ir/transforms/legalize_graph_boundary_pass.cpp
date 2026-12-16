@@ -1667,6 +1667,14 @@ void CheckGraphSignature(const FunctionPtr& func) {
   for (size_t i = 0; i < func->params_.size(); ++i) {
     const auto& param = func->params_[i];
     const auto dir = i < func->param_directions_.size() ? func->param_directions_[i] : ParamDirection::In;
+    // A tensor-only return list cannot expose writes to an external TaskId
+    // array. Those ids belong to the recording and are invalid on replay.
+    if (auto array = As<ArrayType>(param->GetType()); array && array->dtype_ == DataType::TASK_ID) {
+      CHECK_SPAN(dir == ParamDirection::In, param->span_)
+          << "Graph function '" << func->name_
+          << "' writes an external TaskId array. Use explicit graph dependencies and its completion ID "
+             "instead.";
+    }
     if (IsBoundaryScalarType(param->GetType())) {
       CHECK_SPAN(dir == ParamDirection::In, param->span_)
           << "Graph function '" << func->name_ << "' declares scalar parameter '" << param->name_hint_
