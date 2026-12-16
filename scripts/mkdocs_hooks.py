@@ -25,12 +25,15 @@ See https://www.mkdocs.org/user-guide/configuration/#hooks for the hook protocol
 import os
 import posixpath
 import re
-from copy import copy
-from typing import Any
+from functools import lru_cache
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, NamedTuple
 
-from jinja2 import ChoiceLoader, DictLoader, Environment, PrefixLoader
+from jinja2 import ChoiceLoader, DictLoader, Environment, FileSystemLoader, PrefixLoader
 from markdown.extensions.toc import slugify_unicode
 from mkdocs.structure.nav import Navigation
+from mkdocs.utils import get_relative_url
 
 # Matches inline markdown links and images: `[label](target)` / `![alt](target)`,
 # with an optional `"title"` after the target. Group 3 is the target.
@@ -159,18 +162,90 @@ def on_page_markdown(markdown: str, page: Any, config: Any, files: Any) -> str:
     return _REF_DEF.sub(rewrite_ref_def, markdown)
 
 
+class _Topic(NamedTuple):
+    label: str
+    href: str
+    kind: str
+
+
+class _MapReader(HTMLParser):
+    """Read each chapter's links in order from the localized architecture map."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.chapters: list[list[_Topic]] = []
+        self.depth = 0
+        self.kind = ""
+        self.href = ""
+        self.label = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "div":
+            classes = (dict(attrs).get("class") or "").split()
+            if "pt-stage" in classes:
+                self.chapters.append([])
+                self.kind = "chapter"
+            elif not self.depth:
+                return
+            elif "pt-group" in classes or "pt-lane" in classes:
+                self.kind = "group"
+            elif "pt-artifact" in classes:
+                self.kind = "output"
+            self.depth += 1
+        elif self.depth and tag == "a":
+            self.href = dict(attrs).get("href") or ""
+            self.label = ""
+
+    def handle_data(self, data: str) -> None:
+        if self.href:
+            self.label += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "div" and self.depth:
+            self.depth -= 1
+        elif tag == "a" and self.href:
+            self.chapters[-1].append(_Topic(self.label.strip(), self.href, self.kind))
+            self.href = ""
+            if self.kind != "output":
+                self.kind = "topic"
+
+
+@lru_cache(maxsize=2)
+def _chapter_links(home_html: str) -> dict[str, list[_Topic]]:
+    """Use each stage's overview URL as its key, independent of display order."""
+    reader = _MapReader()
+    reader.feed(home_html)
+    reader.close()
+    return {items[0].href: items for items in reader.chapters}
+
+
 def on_page_context(context: dict, page: Any, config: Any, nav: Navigation) -> dict:
-    """Render the sidebar from the current top-level section, including on mobile."""
-    if page.ancestors:
-        section = page.ancestors[-1]
-        module_nav = copy(nav)
-        module_nav.items = section.children
-        context["nav"] = module_nav
+    """Keep one menu per chapter, including links to multiple headings on the same page."""
+    if not page.ancestors or not nav.homepage or not nav.homepage.content:
+        return context
+    section = page.ancestors[-1]
+    overview = get_relative_url(section.children[0].url, nav.homepage.url)
+    topics = _chapter_links(nav.homepage.content)[overview]
+    paths = {topic.href for topic in topics}
+    # Keep pages not featured on the map accessible under their original group.
+    extra = []
+    for group in section.children:
+        if group.is_section:
+            pages = [p for p in group.children if get_relative_url(p.url, nav.homepage.url) not in paths]
+            if pages:
+                extra.append((group.title, pages))
+    context.update(
+        chapter_sections=[item for item in nav.items if item.is_section],
+        chapter=section,
+        chapter_topics=topics[1:],
+        chapter_extra=extra,
+        chapter_path=get_relative_url(page.url, nav.homepage.url),
+    )
     return context
 
 
 def on_env(env: Environment, **kwargs: Any) -> Environment:
-    """Place a locale-relative docs home link beside the header's project menu."""
+    """Load the chapter sidebar and add a locale-relative link to the architecture map."""
     shared = env.loader
     header_links = """
         {% if nav and nav.homepage %}
@@ -182,6 +257,7 @@ def on_env(env: Environment, **kwargs: Any) -> Environment:
     """
     env.loader = ChoiceLoader(
         [
+            FileSystemLoader(Path(__file__).parent / "docs_templates"),
             DictLoader({"partials/project-switcher.html": header_links}),
             PrefixLoader({"shared": shared}),
             shared,
