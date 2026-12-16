@@ -274,10 +274,12 @@ follows the complete tuple. A scope with no results stays void.
 A fresh computation or a branch with conflicting storage roots gets a new
 `Out` parameter. The caller allocates its buffer and the producer writes
 into it after the last in-place write. Aliases of one result share this
-destination. Distinct slices keep separate slots even when they share storage.
-The dense copy keeps the valid shape, padding and layout, including NZ block
-width, and uses the destination's stride. Existing output allocations move
-to the caller. Tiles and registers
+destination. Distinct slices keep their own offsets. A dense kernel copy
+keeps the valid shape, padding and layout, including NZ block width, and
+uses the destination's stride. At an orchestration boundary, the caller
+rebuilds views from the updated parent when all view operands are available
+there. This preserves aliasing without an orchestration-level data copy.
+Existing output allocations move to the caller. Tiles and registers
 must stay inside the kernel. The outliner prunes dead loop carries before
 checking for escaping tiles, preserving live completion IDs.
 

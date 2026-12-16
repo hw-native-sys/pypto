@@ -422,39 +422,50 @@ class Before:
     passes.verify_properties(props, after, "OutlineIncoreScopes")
 
 
-def test_graph_exports_distinct_slices_after_void_write():
-    """Equal-shaped windows share a parent but need different copied results."""
-
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.InCore)
-        def write(self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
-            pl.store(pl.load(x, [0], [8]), [0], dst)
-
-        @pl.function
-        def main(
-            self, x: pl.Tensor[[8], pl.FP32], buf: pl.InOut[pl.Tensor[[16], pl.FP32]]
-        ) -> pl.Tensor[[8], pl.FP32]:
-            with pl.graph("compute"):
-                left = pl.slice(buf, [8], [0])
-                right = pl.slice(buf, [8], [8])
-                self.write(x, right)
-            return pl.add(left, right)
-
-    after = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
-    compute = after.get_function("compute")
-    assert compute is not None and isinstance(compute.body, ir.SeqStmts)
-    # The parent and the two distinct slices each own a writable slot.
-    assert len(compute.return_types) == 3
-    write, first, second = compute.body.stmts[-4:-1]
-    assert isinstance(write, ir.EvalStmt) and isinstance(write.expr, ir.Call)
-    assert write.expr.op.name == "write"
-    sources = []
-    for copy in (first, second):
-        assert isinstance(copy, ir.AssignStmt) and isinstance(copy.value, ir.Call)
-        assert copy.value.op.name == ir.get_op("tensor.assemble").name
-        sources.append(copy.value.args[1])
-    assert sources[0] is not sources[1]
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_graph_exports_distinct_slices_after_void_write(submit):
+    """Replay both views of the updated parent. An orchestration assemble emits no copy."""
+    kernel = """
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+        pl.store(pl.load(x, [0], [8]), [0], dst)
+"""
+    main = """
+    @pl.function
+    def main(self, x: pl.Tensor[[8], pl.FP32],
+             buf: pl.InOut[pl.Tensor[[16], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+"""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+{kernel}
+{main}
+        with pl.graph("compute"){" as done" if submit else ""}:
+            left = pl.slice(buf, [8], [0])
+            right = pl.slice(buf, [8], [8])
+            self.write(x, right)
+        return pl.add(left, right)
+""")
+    launch = "post, done = pl.submit(self.compute, x, buf)" if submit else "post = self.compute(x, buf)"
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+{kernel}
+    @pl.function(type=pl.FunctionType.Graph)
+    def compute(self, x: pl.Tensor[[8], pl.FP32],
+                buf: pl.Out[pl.Tensor[[16], pl.FP32]]) -> pl.Tensor[[16], pl.FP32]:
+        left = pl.slice(buf, [8], [0])
+        right = pl.slice(buf, [8], [8])
+        self.write(x, right)
+        return buf
+{main}
+        {launch}
+        left = pl.slice(post, [8], [0])
+        right = pl.slice(post, [8], [8])
+        return pl.add(left, right)
+""")
+    after = passes.outline_graph_scopes()(passes.convert_to_ssa()(before))
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
 
 
 def test_outline_call_with_early_return():

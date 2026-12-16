@@ -1569,6 +1569,7 @@ class ScopeStorage : public IRVisitor {
   explicit ScopeStorage(ProgramPtr program) : program_(std::move(program)) {}
 
   std::unordered_map<const Var*, const Var*> roots;
+  std::vector<AssignStmtPtr> views;
 
   VarPtr Producer(const VarPtr& var) const {
     auto it = producers_.find(var.get());
@@ -1616,6 +1617,10 @@ class ScopeStorage : public IRVisitor {
         roots.emplace(op->var_.get(), Root(source));
         auto call = As<Call>(op->value_);
         const bool view = call && op_predicates::IsBufferAliasingViewOp(call->op_->name_);
+        if (AsVarLike(op->value_) || (view && (IsOp(call, "tensor.slice") || IsOp(call, "tensor.reshape") ||
+                                               IsOp(call, "tensor.view")))) {
+          views.push_back(op);
+        }
         if (!view && structural_equal(source->GetType(), op->var_->GetType())) {
           producers_.emplace(op->var_.get(), Producer(source));
         }
@@ -1735,6 +1740,8 @@ struct ScopeResults {
   std::unordered_set<const Var*> required_outputs;
   std::vector<std::vector<VarPtr>> bindings;
   std::vector<std::pair<VarPtr, VarPtr>> aliases;
+  std::vector<AssignStmtPtr> caller_views;
+  std::unordered_set<const Var*> view_parents;
 };
 
 struct ScopeAllocation {
@@ -1755,11 +1762,61 @@ void CollectOutputAllocations(const StmtPtr& body, std::vector<ScopeAllocation>&
   }
 }
 
+// Orchestration cannot copy a view with tensor.assemble. Rebuild its
+// descriptor on the caller's post-dispatch parent instead. Prove in SSA
+// order that the whole chain depends only on captured values, then emit
+// just the live chains in definition order. Shared prefixes appear once.
+void PlanCallerViews(const ScopeStorage& storage, const std::unordered_set<const Var*>& local_defs,
+                     const std::unordered_map<const Var*, size_t>& positions,
+                     const std::vector<ParamDirection>& directions, std::vector<std::vector<VarPtr>>& fresh,
+                     ScopeResults& plan) {
+  std::unordered_map<const Var*, VarPtr> parents;
+  for (const auto& def : storage.views) {
+    auto call = As<Call>(def->value_);
+    auto source = AsVarLike(op_predicates::GetBufferAliasSource(def->value_));
+    if (!source) continue;
+    auto parent = parents.find(source.get());
+    auto root = parent == parents.end() ? source : parent->second;
+    if (!positions.count(root.get())) continue;
+    var_collectors::VarDefUseCollector refs;
+    bool replayable = true;
+    for (size_t i = 1; call && i < call->args_.size(); ++i) {
+      replayable &= !transform_utils::ExprContainsCallLike(call->args_[i]);
+      refs.VisitExpr(call->args_[i]);
+    }
+    if (!replayable) continue;
+    auto deps = var_collectors::CollectTypeVars(def->var_->GetType());
+    deps.insert(refs.var_uses.begin(), refs.var_uses.end());
+    if (std::any_of(deps.begin(), deps.end(), [&](const Var* v) { return local_defs.count(v); })) continue;
+    parents.emplace(def->var_.get(), root);
+  }
+  std::unordered_set<const Var*> live;
+  for (auto& group : fresh) {
+    auto producer = storage.Producer(group.front());
+    auto parent = parents.find(producer.get());
+    if (parent == parents.end()) continue;
+    if (directions[positions.at(parent->second.get())] != ParamDirection::In) {
+      plan.view_parents.insert(parent->second.get());
+    }
+    live.insert(producer.get());
+    for (const auto& name : group) {
+      if (name != producer) plan.aliases.emplace_back(name, producer);
+    }
+    group.clear();
+  }
+  for (auto it = storage.views.rbegin(); it != storage.views.rend(); ++it) {
+    if (!live.count((*it)->var_.get())) continue;
+    plan.caller_views.push_back(*it);
+    live.insert(AsVarLike(op_predicates::GetBufferAliasSource((*it)->value_)).get());
+  }
+  std::reverse(plan.caller_views.begin(), plan.caller_views.end());
+}
+
 // Trace against the original body while nested scopes and loop carries are
 // still visible. Each storage root owns one ABI slot, even when several SSA
 // names escape. A value with no such root needs a caller-owned destination.
 ScopeResults PlanScopeResults(const StmtPtr& body, const std::vector<VarPtr>& outputs,
-                              const ProgramPtr& program, const ScopeStorage& storage,
+                              const ProgramPtr& program, const ScopeStorage& storage, bool is_kernel,
                               const std::vector<ScopeAllocation>& allocations,
                               const std::unordered_set<const Var*>& local_defs, std::vector<VarPtr>& inputs,
                               std::vector<ParamDirection>& directions,
@@ -1822,7 +1879,11 @@ ScopeResults PlanScopeResults(const StmtPtr& body, const std::vector<VarPtr>& ou
     return buffer;
   };
 
-  const bool nonvoid = plan.aliases.size() != outputs.size();
+  if (!is_kernel && !fresh.empty()) PlanCallerViews(storage, local_defs, positions, directions, fresh, plan);
+  const bool nonvoid =
+      !plan.view_parents.empty() ||
+      std::any_of(by_root.begin(), by_root.end(), [](const auto& group) { return !group.empty(); }) ||
+      std::any_of(fresh.begin(), fresh.end(), [](const auto& group) { return !group.empty(); });
   for (size_t i = 0; i < roots.size(); ++i) {
     if (i >= captured) {
       // Group/Spmd have no allocator. Even intermediate kernel outputs
@@ -1834,11 +1895,16 @@ ScopeResults PlanScopeResults(const StmtPtr& body, const std::vector<VarPtr>& ou
     } else if (directions[i] == ParamDirection::In || !AsTensorTypeLike(roots[i]->GetType())) {
       continue;
     }
+    if (plan.view_parents.count(roots[i].get()) &&
+        std::find(by_root[i].begin(), by_root[i].end(), roots[i]) == by_root[i].end()) {
+      by_root[i].push_back(roots[i]);
+    }
     if (nonvoid) plan.bindings.push_back(std::move(by_root[i]));
   }
 
   auto& registry = OpRegistry::GetInstance();
   for (auto& group : fresh) {
+    if (group.empty()) continue;
     auto value = storage.Producer(group.front());
     if (!local_defs.count(value.get())) value = group.front();
     const auto& span = value->span_;
@@ -2113,8 +2179,10 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   input_vars.resize(captured);
   input_param_directions.resize(captured);
   OrderTensorCaptures(input_vars, input_param_directions);
-  auto results = PlanScopeResults(scope_body, output_vars, program_, storage, allocations,
-                                  body_collector.var_defs, input_vars, input_param_directions, known_names_);
+  auto results = PlanScopeResults(scope_body, output_vars, program_, storage,
+                                  IsInCoreType(outlined_func_type_), allocations, body_collector.var_defs,
+                                  input_vars, input_param_directions, known_names_);
+  store_output_set.insert(results.view_parents.begin(), results.view_parents.end());
   for (const auto& allocation : results.allocations) RegisterVar(allocation->var_);
 
   // Recursively transform the scope body (handles nested scopes).
@@ -2727,14 +2795,17 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
         std::make_shared<AssignStmt>(allocation->var_, VisitExpr(allocation->value_), allocation->span_));
   }
   sequence.push_back(result);
-  for (const auto& [alias, source] : results.aliases) {
-    sequence.push_back(std::make_shared<AssignStmt>(alias, ResolveCallerBinding(source), op->span_));
-  }
   for (const auto& bindings : result_bindings) {
     for (size_t i = 1; i < bindings.size(); ++i) {
       sequence.push_back(std::make_shared<AssignStmt>(resolve_call_site_var(bindings[i]),
                                                       ResolveCallerBinding(bindings.front()), op->span_));
     }
+  }
+  for (const auto& view : results.caller_views) {
+    sequence.push_back(std::make_shared<AssignStmt>(view->var_, VisitExpr(view->value_), view->span_));
+  }
+  for (const auto& [alias, source] : results.aliases) {
+    sequence.push_back(std::make_shared<AssignStmt>(alias, ResolveCallerBinding(source), op->span_));
   }
   if (sequence.size() > 1) result = SeqStmts::Flatten(std::move(sequence), op->span_);
 
