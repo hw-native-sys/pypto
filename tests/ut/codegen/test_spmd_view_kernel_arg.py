@@ -522,3 +522,7 @@ def test_control_flow_offset_is_rejected(tmp_path, copy_kernel):
 
     with pytest.raises((ValueError, RuntimeError), match="cannot resolve local value"):
         _orchestration(tmp_path, entry)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
