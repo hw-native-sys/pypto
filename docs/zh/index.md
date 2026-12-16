@@ -25,10 +25,10 @@ hide:
 
 <div class="pt-group" markdown="1">
 
-[程序入口与语法](api/syntax.md)
+[程序入口与语法](user/entry-points.md)
 
-[@pl.jit](user/language/01-functions.md)
-[@pl.program](user/language/01-functions.md#plfunction-与-plprogram)
+[@pl.jit](user/entry-points.md#pljit)
+[@pl.program](user/entry-points.md#plprogram)
 [类型与形状](user/language/00-types.md)
 [循环与分支](user/language/02-control-flow.md)
 

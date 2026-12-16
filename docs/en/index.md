@@ -25,10 +25,10 @@ hide:
 
 <div class="pt-group" markdown="1">
 
-[Entry points and syntax](api/syntax.md)
+[Entry points and syntax](user/entry-points.md)
 
-[@pl.jit](user/language/01-functions.md)
-[@pl.program](user/language/01-functions.md#plfunction-and-plprogram)
+[@pl.jit](user/entry-points.md#pljit)
+[@pl.program](user/entry-points.md#plprogram)
 [Types & shapes](user/language/00-types.md)
 [Control flow](user/language/02-control-flow.md)
 

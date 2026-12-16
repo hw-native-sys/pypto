@@ -2,6 +2,8 @@
 
 In the [tensor addition example](02-quickstart.md), `out[:] = pl.add(a, b)` expresses the computation. PyPTO adds matching elements and writes the results into the caller's output buffer.
 
+If this is your first operator, start with [entry points and syntax](entry-points.md) to see the same addition written with `@pl.jit` and `@pl.program`.
+
 ## Where does the addition run?
 
 `@pl.jit` marks the entry point. The scope `with pl.at(level=pl.Level.CORE_GROUP):` places the addition on a core group. To call the same computation from several places, define it separately with `@pl.jit.incore`. The orchestration code submits tasks to the Simpler runtime, which uses data dependencies to decide when each task can start.

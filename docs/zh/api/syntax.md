@@ -1,5 +1,7 @@
 # DSL 语法速查
 
+第一次写算子？先看[程序入口与语法](../user/entry-points.md)，用同一个加法例子比较 `@pl.jit` 和 `@pl.program`。
+
 ## 函数与数据
 
 [用法与示例](../user/language/01-functions.md)
