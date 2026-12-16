@@ -113,8 +113,9 @@ For every MX_A_ZZ or MX_B_NN tensor, the pass rewrites:
 - `TensorType` slots recursively inside parameters, returns, tuples, variables,
   iteration arguments, Calls, and Submits;
 - `tile.load` offsets and shapes into rank-5 coordinates;
-- `tile.store` MX-scale destinations and optional partition shapes into the
-  matching rank-5 coordinates; stores require complete FP8E8M0 16x2 boxes;
+- `tile.store` MX-scale destinations, offsets and partition shapes into matching
+  rank-5 coordinates. When the source IR omits the partition shape, the pass
+  derives it from the tile's valid shape. Stores require complete FP8E8M0 16x2 boxes.
 - physical `valid_shape` arguments to the complete aligned load box while
   preserving a narrowed logical `TileType.valid_shape` as tile metadata;
 - shaped FP8E8M0 `tensor.view` aliases in both ND-to-MX and MX-to-ND directions;

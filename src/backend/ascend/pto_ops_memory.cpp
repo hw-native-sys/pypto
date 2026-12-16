@@ -602,6 +602,9 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                                           partition_type, offset_codes, size_codes, codegen);
   } else {
     // Logical 1D/2D path, including MX views whose packing PTOAS owns.
+    INTERNAL_CHECK_SPAN(tensor_rank <= 2, op->span_)
+        << "Internal error: non-convolution tile.store to a rank-" << tensor_rank
+        << " tensor requires a partition shape from FlattenTileNdTo2D";
     std::string height_dim = "?", width_dim = "?";
     if (auto h = As<ir::ConstInt>(valid_shape[0])) height_dim = std::to_string(h->value_);
     if (auto w = As<ir::ConstInt>(valid_shape[1])) width_dim = std::to_string(w->value_);

@@ -307,6 +307,11 @@ class After:
 
 ### store 的分区窗口
 
+`pl.store(...)` 和 `out = pl.store(...)` 都使用展平前的 tile 有效形状。例如，将 `[2, 16]` reshape 为
+`[2, 1, 16]` 后，即使传输用的 tile 已展平为 2D，分区仍保留中间的维度。对于 rank 大于 2 的目标张量
+（包括分布式张量窗口），`TileOps2D` 要求第 4 个操作数为 `MakeTuple`，其中每个目标轴对应一个尺寸。
+卷积布局可以直接从目标张量获取窗口，无需显式提供该操作数。
+
 `shapes` 操作数是**目标坐标系下的一个 box** —— 每个尺寸都不超过所在轴的 extent，以 store 自身的 offsets 为原点。Codegen 把它转成 `pto.partition_view`，而后者只能表达 box。
 
 当 tile 的每个维度**就是**它所落到的那个张量维度时，"前面补 1 + 接上 tile 各维"正好得到这个 box：张量 `[B, M, N]` 由 `[M, N]` tile 写入，得到 `[1, M, N]`。

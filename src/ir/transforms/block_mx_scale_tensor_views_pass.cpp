@@ -538,6 +538,11 @@ class BlockMxMutator : public IRMutator {
     args[1] = BlockMxTupleArg(args[1], layout, op->span_, /*is_offsets=*/true, facts_, logical_views_);
     if (args.size() == 4) {
       args[3] = BlockMxTupleArg(args[3], layout, op->span_, /*is_offsets=*/false, facts_, logical_views_);
+    } else if (tensor_type->shape_.size() > 2) {
+      // The destination was still 2D during FlattenTileNdTo2D. Blocking it
+      // raises the rank, so the implicit tile window now needs explicit sizes.
+      args.push_back(
+          std::make_shared<MakeTuple>(BlockMxShape(src_view.valid_shape, layout, op->span_), op->span_));
     }
     return args;
   }
