@@ -192,4 +192,30 @@ return 语句列出原生 kernel 更新的缓冲区。在原始 `@pl.function` I
 - 一个 `Group` 必须全为外部 kernel 或全为 DSL kernel —— 不允许在同一 group 中混用外部
   与 DSL 成员。
 
-Provider/bridge 接口基线见[内部外部 kernel 契约](07-external-kernel-contract.md)。
+## 外部 DSL Kernel（`@pl.jit` 自动发现）
+
+在 A5 上，可在 `@pl.jit` 中按名称调用未配置启动参数的 CANNBotDSL kernel。
+即使原生调用没有 Python 返回值，PyPTO 也会自动发现 kernel 并跟踪对 `out` 的写入。
+无需编写 C++ 声明或指定源码路径。
+
+```python
+import cannbotdsl as cb
+import pypto.language as pl
+
+@cb.kernel
+def increment(x, out):
+    for i in cb.range(x.shape[0]):
+        out[i] = x[i] + 1.0
+
+@pl.jit
+def pipeline(x: pl.Tensor[[64], pl.FP32], out: pl.InOut[pl.Tensor[[64], pl.FP32]]):
+    increment(x, out)
+    return out
+```
+
+编译时选择 `BackendType.Ascend950`、`ExecutionMode.ONBOARD` 和 TMR 或
+`host_build_graph`（HBG）运行时。张量须紧密连续，首地址按 64 字节对齐，总字节数为
+64 的倍数。完整示例见 [QK 分数](../../../../examples/a5/cannbotdsl/qk_scores.py)
+和 [PV 上下文](../../../../examples/a5/cannbotdsl/pv_context.py)。
+
+支持矩阵、缓存行为和 provider 接口详见[外部 kernel 契约](07-external-kernel-contract.md)。

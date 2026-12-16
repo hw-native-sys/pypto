@@ -133,7 +133,7 @@ scalar packing are unchanged.
 
 ### Explicit Buffer input
 
-`GenerateBufferFunction` validates explicitly constructed Buffer IR before
+`BufferIREmitter::GenerateFunction` validates explicitly constructed Buffer IR before
 emission. Its GM path supports static, packed ND rank-2 FP16/BF16/FP32/INT32/INT8 Tensor parameters
 and normalized Tensor parameter returns. Tile and Buffer entry preparation maps declared
 parameters to native argument slots in stable tensors-first order and selects

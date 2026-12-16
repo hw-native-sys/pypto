@@ -12,6 +12,7 @@
 import gc
 import hashlib
 import inspect
+import re
 import sys
 import weakref
 from enum import Enum
@@ -24,21 +25,36 @@ from pypto import CacheConfig, backend, cache_stats, passes
 from pypto._identity import ToolchainIdentity
 from pypto.backend import pto_backend
 from pypto.backend.cannbotdsl_jit import CANNBotDSLBinding
+from pypto.backend.external_bridge import RuntimeTarget
+from pypto.backend.tmr_bridge import TMRBridge, publish
 from pypto.jit._source import capture_namespaces
 from pypto.jit.external.compatibility import request_from_context
 from pypto.jit.external.contracts import (
+    ABIParameter,
+    ABIValue,
     Access,
     CompileTarget,
+    Completion,
+    Core,
     Coverage,
+    ExecutionRequirements,
     KernelContract,
+    NativeABI,
+    PreparationIdentity,
+    PreparedKernel,
+    SourceArtifact,
+    SourceFile,
     TensorEffect,
     TensorSpec,
     WritebackBinding,
 )
-from pypto.jit.external.discovery import JITDeclaration, discover_jit
+from pypto.jit.external.discovery import JITDeclaration, JITProvider, discover_jit
+from pypto.jit.external.identity import prepared_digest
+from pypto.jit.external.protocols import ContentIdentifiedJITBinding
 from pypto.jit.external.providers.cannbotdsl import CANNBotDSLProvider
 from pypto.jit.external.validation import ContractError
 from pypto.jit.specializer import TensorMeta, build_specialize_context
+from pypto.pypto_core import ir
 from pypto.runtime import ExecutionMode, RunConfig, _prebuilt
 from pypto.runtime._artifact_sources import read_kernel_config
 
@@ -466,6 +482,255 @@ def test_live_jit_restores_generated_export(cache_target, monkeypatch):
     assert cache_stats().generated_hits == before.generated_hits + 1
     assert cache_stats().preparation_hits == before.preparation_hits + 1
     assert cache_stats().generation_builds == before.generation_builds
+
+
+class _PointerBinding(ContentIdentifiedJITBinding):
+    """A small independent DSL that exports a strided FP32 row via c_pointer v1."""
+
+    increment = 1
+
+    def prepare(self, context, platform, runtime, output_dir):
+        self.attach_task(context, self.prepare_task(context, platform, runtime), output_dir)
+
+    def prepare_task(self, context, platform, runtime):
+        assert runtime == passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+        request = request_from_context(context, CompileTarget(platform, "ccec", "test"))
+        x, out = (p.type for p in request.parameters)
+        assert isinstance(x, TensorSpec) and x == out and x.dtype == pl.FP32 and x.shape[0] == 1
+        source = f"""inline __aicore__ void increment(
+    const __gm__ float* x, uint64_t xo, uint32_t xr, uint32_t xs,
+    __gm__ float* out, uint64_t yo, uint32_t yr, uint32_t ys) {{
+    for (int i = 0; i < {x.shape[1]}; ++i) out[yo + i * ys] = x[xo + i * xs] + {self.increment}.0f;
+}}
+""".encode()
+        digest = hashlib.sha256(source).hexdigest()
+        header = SourceFile("increment.hpp", digest, source)
+        abi = tuple(
+            arg
+            for i in (0, 1)
+            for arg in (
+                ABIParameter(i, ABIValue.DATA_POINTER, 8, 8),
+                ABIParameter(i, ABIValue.OFFSET, 8, 8),
+                ABIParameter(i, ABIValue.STRIDE, 4, 4, axis=0),
+                ABIParameter(i, ABIValue.STRIDE, 4, 4, axis=1),
+            )
+        )
+        prepared = PreparedKernel(
+            request,
+            KernelContract(
+                request.parameters,
+                (TensorEffect(0, Access.READ), TensorEffect(1, Access.WRITE, Coverage.UNKNOWN)),
+                writebacks=(WritebackBinding(1),),
+            ),
+            SourceArtifact((header,), header.path, "increment"),
+            NativeABI("c_pointer", 1, abi),
+            ExecutionRequirements((Core.AIV,), 1, Completion.ENTRY_RETURN),
+            PreparationIdentity("row", "1", "1", digest, True),
+        )
+        target = RuntimeTarget(
+            "tmr",
+            "1",
+            request.target,
+            frozenset({("c_pointer", 1)}),
+            frozenset(
+                {
+                    "core:aiv",
+                    "aiv_lanes:1",
+                    "completion:entry_return_visible",
+                    "tensor_writeback",
+                    "partial_write",
+                }
+            ),
+        )
+        return TMRBridge().lower(prepared, target)
+
+    def task_identity(self, task):
+        return (
+            prepared_digest(task.prepared),
+            task.bridge_version,
+            task.target.runtime,
+            task.target.version,
+            task.binary_policy,
+        )
+
+    def attach_task(self, context, task, output_dir):
+        publish(task, output_dir).configure_context(context)
+
+
+class _PointerProvider(JITProvider):
+    def discover(self, kernel):
+        if isinstance(kernel, _Native):
+            return JITDeclaration(inspect.signature(kernel.__call__), kernel.binding)
+        return None
+
+
+@pytest.fixture(params=["c_pointer", "cannbotdsl"])
+def discovered_kernel(request, monkeypatch):
+    """Return a live kernel and a way to change its export without rebinding it."""
+    backend.reset_for_testing()
+    monkeypatch.setattr("pypto.jit.decorator._ptoas_available", lambda: False)
+    if request.param == "c_pointer":
+        monkeypatch.setattr("pypto.jit.external.discovery._providers", lambda: (_PointerProvider(),))
+        binding = _PointerBinding()
+        return _Native(binding), lambda: setattr(binding, "increment", 2)
+
+    cb = pytest.importorskip("cannbotdsl")
+    if not callable(getattr(cb, "export_device", None)):
+        pytest.skip("installed CANNBotDSL lacks public device export")
+    increment = 1.0
+
+    @cb.kernel
+    def add_row(x, out):
+        for i in cb.range(x.shape[1]):
+            out[0, i] = x[0, i] + increment
+
+    def change_export():
+        nonlocal increment
+        increment = 2.0
+
+    return add_row, change_export
+
+
+def _compile_tmr(entry, cache_config=None):
+    config = RunConfig(
+        backend_type=backend.BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=cache_config or CacheConfig(False),
+    )
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        return entry.compile(config=config)
+
+
+def _external_declarations(compiled):
+    return [f for f in compiled.program.functions.values() if "external_source" in f.attrs]
+
+
+def _orchestration(compiled):
+    (source,) = Path(compiled.output_dir).glob("orchestration/*.cpp")
+    return source.read_text()
+
+
+def test_provider_hidden_writeback_chain(discovered_kernel):
+    native, _ = discovered_kernel
+
+    @pl.jit.incore
+    def producer(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+        return pl.store(pl.tile.adds(pl.load(x, [0, 0], [1, 64]), 1.0), [0, 0], out)
+
+    @pl.jit.incore
+    def consumer(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+        return pl.store(pl.tile.muls(pl.load(x, [0, 0], [1, 64]), 2.0), [0, 0], out)
+
+    @pl.jit
+    def entry(x: pl.Tensor[[1, 64], pl.FP32], out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]):
+        tmp = pl.create_tensor([1, 64], dtype=pl.FP32)
+        tmp = producer(x, tmp)
+        state = pl.create_tensor([1, 64], dtype=pl.FP32)
+        native(tmp, state)
+        out = consumer(state, out)
+        return out
+
+    compiled = _compile_tmr(entry)
+    (external,) = _external_declarations(compiled)
+    assert ir.returned_param_indices(external, compiled.program) == [1]
+    assert external.param_directions[1] == ir.ParamDirection.InOut
+    source = _orchestration(compiled)
+    assert re.findall(r"// Task \d+: (\w+)", source) == ["producer", external.name, "consumer"]
+    # The two storage dependencies must survive the void call and lowering.
+    (produced,) = re.findall(r"params_t0\.add_output\((\w+)\);", source)
+    (written,) = re.findall(r"params_t1\.add_inout\((\w+)\);", source)
+    assert produced != written
+    assert f"params_t1.add_input({produced});" in source
+    (updated,) = re.findall(rf"Tensor (\w+) = {written};", source)
+    assert f"params_t2.add_input({updated});" in source
+    assert source.count("rt_submit_aiv_task(") == 3
+
+
+def test_provider_call_site_specializations(discovered_kernel):
+    native, _ = discovered_kernel
+
+    @pl.jit
+    def entry(
+        x: pl.Tensor[[1, 64], pl.FP32],
+        y: pl.Tensor[[1, 128], pl.FP32],
+        small: pl.InOut[pl.Tensor[[1, 64], pl.FP32]],
+        large: pl.InOut[pl.Tensor[[1, 128], pl.FP32]],
+    ):
+        native(x, small)
+        native(y, large)
+        native(x, small)
+        return small, large
+
+    compiled = _compile_tmr(entry)
+    first, second = _external_declarations(compiled)
+    assert first.attrs["external_source"] != second.attrs["external_source"]
+    assert first.attrs["external_preflight_symbol"] != second.attrs["external_preflight_symbol"]
+    calls = re.findall(r"// Task \d+: (\w+)", _orchestration(compiled))
+    assert set(calls) == {first.name, second.name}
+    assert len(calls) == 3 and calls[0] == calls[2] != calls[1]
+
+
+def test_provider_coexists_with_cpp_extern(tmp_path, discovered_kernel):
+    native, _ = discovered_kernel
+    source = tmp_path / "legacy.cpp"
+    source.write_text('extern "C" void kernel_entry(__gm__ int64_t* args) {}\n')
+
+    @pl.jit.extern(core_type="aiv", source=str(source))
+    def legacy(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(x: pl.Tensor[[1, 64], pl.FP32], out: pl.InOut[pl.Tensor[[1, 64], pl.FP32]]):
+        tmp = pl.create_tensor([1, 64], dtype=pl.FP32)
+        tmp = legacy(x, tmp)
+        native(tmp, out)
+        return out
+
+    compiled = _compile_tmr(entry)
+    declarations = {f.name: f.attrs for f in _external_declarations(compiled)}
+    assert declarations.pop("legacy")["external_source"] == str(source)
+    ((name, attrs),) = declarations.items()
+    assert attrs["external_preflight_symbol"] and Path(attrs["external_source"]).is_file()
+    assert re.findall(r"// Task \d+: (\w+)", _orchestration(compiled)) == ["legacy", name]
+
+
+def test_provider_generated_reuse_and_invalidation(discovered_kernel, cache_target, monkeypatch):
+    native, change_export = discovered_kernel
+    # Supply the pinned runtime headers even when the CPU fixture has no device compiler.
+    runtime = Path(__file__).resolve().parents[3] / "runtime"
+    monkeypatch.setattr(
+        "pypto.runtime._artifact_sources.implicit_extern_include_dirs",
+        lambda *args, **kwargs: ((runtime / "src/common", runtime),),
+    )
+
+    @pl.jit
+    def entry(x: pl.Tensor[[1, 64], pl.FP32], out: pl.InOut[pl.Tensor[[1, 64], pl.FP32]]):
+        native(x, out)
+        return out
+
+    config = CacheConfig(True, cache_target)
+    before = cache_stats()
+    cold = _compile_tmr(entry, config)
+    (external,) = _external_declarations(cold)
+    symbol = external.attrs["external_preflight_symbol"]
+    built = cache_stats()
+    assert built.generation_builds == before.generation_builds + 1
+    entry._artifact_objects.clear()
+    restored = _compile_tmr(entry, config)
+    assert restored.program is None
+    assert cache_stats().generated_hits == built.generated_hits + 1
+    assert cache_stats().generation_builds == built.generation_builds
+    source = _orchestration(restored)
+    assert (
+        source.index("params_t0.add_inout(")
+        < source.index(f"{symbol}(params_t0);")
+        < source.index("rt_submit_aiv_task(")
+    )
+
+    change_export()
+    changed = _compile_tmr(entry, config)
+    assert changed.program is not None
+    assert changed.output_dir != cold.output_dir
+    assert cache_stats().generation_builds == built.generation_builds + 1
 
 
 @pytest.mark.parametrize("persistent", [False, True])

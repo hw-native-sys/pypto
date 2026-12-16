@@ -353,6 +353,12 @@ def kernel_env(monkeypatch, tmp_path):
         def wait(self, ticket):
             ticket.wait()
 
+        def observe_streams(self):
+            pass
+
+        defer_observation = False
+        has_pending_streams = False
+
         def close(self):
             calls.closes.append(self)
 

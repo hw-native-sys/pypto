@@ -82,6 +82,7 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/codegen/pto/buffer_emitter.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
@@ -774,6 +775,7 @@ PTOCodegen::PTOCodegen()
       reg_emitter_(std::make_unique<RegScopeEmitter>(*this)),
       vf_emitter_(std::make_unique<VFEmitter>(*this)),
       simt_emitter_(std::make_unique<SimtEmitter>(*this)),
+      buffer_emitter_(std::make_unique<BufferIREmitter>(*this)),
       backend_(backend::GetBackend()) {
   CHECK(backend_ != nullptr) << "PTOCodegen requires a configured backend";
 }
@@ -783,6 +785,7 @@ PTOCodegen::PTOCodegen(const backend::Backend* backend)
       reg_emitter_(std::make_unique<RegScopeEmitter>(*this)),
       vf_emitter_(std::make_unique<VFEmitter>(*this)),
       simt_emitter_(std::make_unique<SimtEmitter>(*this)),
+      buffer_emitter_(std::make_unique<BufferIREmitter>(*this)),
       backend_(backend) {
   CHECK(backend != nullptr) << "Backend cannot be null";
 }
@@ -888,6 +891,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   if (!scalar_offset_program_) scalar_offset_facts_.reset();
   simt_emitter_->Reset();
   reg_emitter_->Reset();
+  buffer_emitter_->Reset();
   size_t incore_count = 0, aic_count = 0, aiv_count = 0;
   for (const auto& [_, function] : program->functions_) {
     incore_count += ir::IsInCoreType(function->func_type_);
@@ -1149,8 +1153,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   if (simt_emitter_->HasFunctions() || func->func_type_ == ir::FunctionType::AIC) {
     TileProvenanceChecker().Check(func->body_);
   }
-  if (UsesBufferIR(func)) {
-    GenerateBufferFunction(func);
+  if (BufferIREmitter::UsesBufferIR(func)) {
+    buffer_emitter_->GenerateFunction(func);
     return;
   }
   fs_->Reset();
@@ -3535,7 +3539,9 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   if (reg_emitter_->TryEmitCall(call, op->var_)) {
     return;
   }
-  if (fs_->core.buffer_ir && TryEmitBufferCall(call, op->var_)) return;
+  if (buffer_emitter_->TryEmitCall(call, op->var_)) {
+    return;
+  }
   const bool is_set_validshape = ir::IsOp(call, "tile.set_validshape");
   const auto* entry =
       fs_->tile.tile_storage_plan ? fs_->tile.tile_storage_plan->FindTileVarAlloc(op->var_.get()) : nullptr;
@@ -3775,7 +3781,9 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
   if (reg_emitter_->TryEmitCall(op, nullptr)) {
     return;
   }
-  if (fs_->core.buffer_ir && TryEmitBufferCall(op)) return;
+  if (buffer_emitter_->TryEmitCall(op)) {
+    return;
+  }
   const std::string& op_name = op->op_->name_;
 
   CHECK(backend_ != nullptr) << "Backend must not be null; use PTOCodegen(backend) or default backend";

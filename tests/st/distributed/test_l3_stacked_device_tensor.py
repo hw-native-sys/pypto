@@ -42,7 +42,7 @@ import pypto.language.distributed as pld
 import pytest
 import torch
 from pypto.ir import DistributedConfig
-from pypto.runtime import DistributedWorker, MpiDeviceTensor, StackedDeviceTensor
+from pypto.runtime import DeviceTensor, DistributedWorker, StackedDeviceTensor
 
 N_RANKS = 2
 DIM = 128
@@ -215,6 +215,7 @@ class TestL3StackedDeviceTensor:
         if platform not in ("a2a3", "a2a3sim") or len(device_ids) < N_RANKS:
             pytest.skip("requires two A3 devices or simulator ranks")
         import _task_interface  # noqa: PLC0415 - optional Simpler native binding
+        from pypto.runtime.task_interface import device_tensor_to_chip_tensor  # noqa: PLC0415
         from simpler.worker import Worker  # noqa: PLC0415 - required only on the selected platforms
 
         # Check the runtime's API before starting a worker. A regression in
@@ -243,7 +244,9 @@ class TestL3StackedDeviceTensor:
                 range(N_RANKS),
             )
             shard = left.shards[1]
-            assert isinstance(shard, MpiDeviceTensor) and shard.buffer.base == 0
+            assert type(shard) is DeviceTensor and shard.is_mpi and shard.buffer.base == 0
+            with pytest.raises(TypeError, match="ChipTensor requires a device pointer"):
+                device_tensor_to_chip_tensor(shard)
             assert right.shards[1].buffer is not shard.buffer
             a[1, 0].fill_(5)
             worker.copy_to(shard, a[1, 0])

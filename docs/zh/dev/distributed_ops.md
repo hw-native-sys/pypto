@@ -485,9 +485,10 @@ InCore 路径是一个 `pld.tile.put`，其传输形状为运行时计数，通�
 **InCore composite**（`LowerCompositeOps`）：上述原语在芯片内核中被分解为
 `pld.tile.put` + `pld.system.notify`/`wait`。
 
-`core_num` 是请求的 AIV block 上限 `L`——它是一个上限，而非承诺：已准入的 block
-数 `B` 由 entry 的 `CalAllToAllVBlocks(NR, L)` 给出，即当 `L < NR` 时就是 `L` 本身，否则是
-不超过 `L` 的 `NR` 的最大倍数。它是真正的动态参数（`int | Scalar[INDEX]`，与
+`core_num` 是请求的 AIV block 上限 `L`。**同一次交换中，所有参与的 rank 必须传入相同的正整数 `L`。**
+不同次交换可以使用不同的 `L`。设目标通信域的 rank 数为 `P`，当 `L < P` 时，启动块数 `B = L`；
+否则，`B` 为不超过 `L` 的最大 `P` 的倍数。
+它是真正的动态参数（`int | Scalar[INDEX]`，与
 `pld.tensor.remote_store` 的 `peer` 参数模式一致），因此同一个编译产物可服务任意
 `L`，无需重新编译：`L` 与 `B` 都不会进入 builtin 变体名。
 
@@ -521,9 +522,8 @@ block 会触发缓存行写回互相覆盖的缺陷类）。屏障、credit 与�
 完成面仍是 `AtomicAdd(-2)` 的自清零 credit 车道。
 
 InCore 复合路径只接受编译期的 `core_num = 1`，其他取值会被直接拒绝，并在诊断
-信息中指明 CHIP 路径。下文的 CHIP/L2 路径接受编译期的 `core_num`：它在降级时折叠出
-同一个 `B = CalAllToAllVBlocks(P, L)`，并在 `B > 1` 时把它作为启动规格
-（`core_num=B`、`sync_start`）附加到调用上。该路径暂不支持运行期 `core_num`——见
+信息中指明 CHIP 路径。下文的 CHIP/L2 路径两种形式都接受。CHIP 编排取 `P = signal.shape[0]` 计算
+`B = CalAllToAllVBlocks(P, L)`，signal 视图行数须等于目标通信域的 rank 数。字面量上限在降级时折叠，动态上限在提交前计算。详见
 [`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md)。
 
 **CHIP builtin**（`LowerL2TensorCollectives`）：同样的调用写在下一层——CHIP

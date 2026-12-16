@@ -130,9 +130,18 @@ class CollectiveLowerer : public IRMutator {
     return SeqStmts::Flatten(std::move(stmts), op->span_);
   }
 
+  ExprPtr BindPrefix(const std::string& prefix, const ExprPtr& value, const Span& span) {
+    auto var = std::make_shared<Var>(context_.Fresh(prefix), value->GetType(), span);
+    kernel_prefix_.push_back(std::make_shared<AssignStmt>(var, VisitExpr(value), span));
+    return var;
+  }
+
   CollectiveContext& context_;
 
  private:
+  // Statements emitted while lowering the current kernel, consumed by BindResults.
+  std::vector<StmtPtr> kernel_prefix_;
+
   VarPtr BindTuple(const CallPtr& kernel, std::vector<StmtPtr>& stmts) {
     auto results =
         std::make_shared<Var>(context_.Fresh("_collective_results_"), kernel->GetType(), kernel->span_);
@@ -143,6 +152,7 @@ class CollectiveLowerer : public IRMutator {
   StmtPtr BindResults(const CallPtr& call, const CallPtr& kernel, const AssignStmtPtr& assignment) {
     const auto& span = kernel->span_;
     std::vector<StmtPtr> stmts;
+    stmts.swap(kernel_prefix_);
     VarPtr results;
     if (assignment) {
       results = BindTuple(kernel, stmts);
@@ -168,7 +178,7 @@ class CollectiveLowerer : public IRMutator {
       var_remap_[var.get()] = alias;
     }
     if (assignment) var_remap_.erase(assignment->var_.get());
-    if (!results) return std::make_shared<EvalStmt>(VisitExpr(kernel), span);
+    if (!results) stmts.push_back(std::make_shared<EvalStmt>(VisitExpr(kernel), span));
     return SeqStmts::Flatten(std::move(stmts), span);
   }
 };

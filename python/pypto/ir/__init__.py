@@ -46,9 +46,9 @@ from .builder import IRBuilder
 
 # Import high-level API functions
 from .compile import compile
-from .compiled_program import CompiledProgram
+from .compiled_program import CompiledProgram, SimplerCallable
 from .directions import make_call
-from .distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
+from .distributed_compiled_program import DistributedCompiledProgram, DistributedConfig, SimplerHostCallable
 
 # Import roundtrip instrument factory
 from .instruments import make_roundtrip_instrument
@@ -108,6 +108,8 @@ __all__ = [
     "python_print",
     "compile",
     "CompiledProgram",
+    "SimplerCallable",
+    "SimplerHostCallable",
     "DistributedCompiledProgram",
     "DistributedConfig",
     "PassManager",

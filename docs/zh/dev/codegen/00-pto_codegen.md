@@ -115,7 +115,7 @@ PTO codegen 和 wrapper 共享 `collect_tensor_shape_dyn_vars`，确定最后一
 
 ### 显式 Buffer 输入
 
-`GenerateBufferFunction` 在发射前验证显式构造的 Buffer IR。GM 路径支持
+`BufferIREmitter::GenerateFunction` 在发射前验证显式构造的 Buffer IR。GM 路径支持
 物理形状静态、紧密 ND 布局的二维 FP16/BF16/FP32/INT32/INT8 Tensor 参数，以及规范化的 Tensor
 参数返回值。Tile 和 Buffer 共用入口准备逻辑，按 Tensor 在前、其余参数在后的顺序将声明参数映射到原生参数槽，
 保留组内声明顺序，并选择函数体需要的 GM 视图。未使用的 Tensor 仍占用参数槽。Tensor 返回值保留在 IR 中供编排处理别名，不产生原生返回值。
