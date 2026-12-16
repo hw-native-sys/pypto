@@ -156,6 +156,45 @@ def test_bundle_repeat_block_loads(dtype, element, tmp_path):
         assert re.search(rf"getelementptr {element}, .*i64 {offset}\b", llvm)
 
 
+def test_repeat_block_rejects_strided_access_in_same_scope():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        src = pl.tile.full([128], pl.FP32, 1.0)
+        dst = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            x = pl.reg.load(src, lanes=64, block_stride=2)
+            factor = pl.reg.load(src, 120, lanes=64, repeat_block=True)
+            scaled = pl.reg.mul(x, factor)
+            _out = pl.reg.store(dst, value=scaled)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "MixedLoadModes", SPAN))
+    with pytest.raises(ValueError, match="micro lowering does not support block_stride"):
+        codegen.PTOCodegen().generate_bundle(program)
+
+
+@pytest.mark.ptoas_compile
+def test_repeat_block_preserves_strided_load_in_separate_scope(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        src = pl.tile.full([128], pl.FP32, 1.0)
+        dst = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            block = pl.reg.load(src, 120, lanes=64, repeat_block=True)
+            first = pl.reg.store(dst, value=block)
+        with pl.reg_scope():
+            strided = pl.reg.load(src, lanes=64, block_stride=2)
+            _out = pl.reg.store(first, 64, strided)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "SeparateLoadModes", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    physical, virtual = bundle.helpers
+    assert 'dist = "BRC_BLK"' in physical.source
+    assert "pto.vmi.vload " in virtual.source and "arith.constant 2 : i16" in virtual.source
+    compile_vf_bundle(bundle, tmp_path)
+
+
 @pytest.mark.ptoas_compile
 def test_repeat_block_rope_and_index_mask(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
