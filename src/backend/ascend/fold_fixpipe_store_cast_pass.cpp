@@ -20,9 +20,16 @@
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/ir/cast_saturation.h"
+#include "pypto/ir/core_affinity_kind.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
@@ -32,6 +39,7 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::pass {
 namespace {
@@ -409,7 +417,7 @@ AssignStmtPtr FindCast(const std::vector<StmtPtr>& stmts, size_t index, VarPtr c
   // intervene. In particular do not move a read across another tile op,
   // submit, call, synchronization, scope or control-flow boundary.
   while (index && current) {
-    const auto stmt = As<AssignStmt>(stmts[--index]);
+    auto stmt = As<AssignStmt>(stmts[--index]);
     if (!stmt) return nullptr;
     if (stmt->var_ != current) {
       if (!As<ScalarType>(stmt->var_->GetType()) || As<Call>(stmt->value_) || As<Submit>(stmt->value_)) {
@@ -539,8 +547,11 @@ FunctionPtr FoldEpilogue(const FunctionPtr& func) {
     }
   }
   ApplyPlans apply;
-  for (const auto& [out, plan] : plans) {
-    if (plan.stores != facts.output_operands[out]) continue;
+  for (const auto& param : func->params_) {
+    const auto it = plans.find(param.get());
+    if (it == plans.end()) continue;
+    const auto& plan = it->second;
+    if (plan.stores != facts.output_operands[param.get()]) continue;
     for (auto stmt : plan.remove) apply.edits.emplace(stmt, nullptr);
     apply.edits.insert(plan.replace.begin(), plan.replace.end());
   }
