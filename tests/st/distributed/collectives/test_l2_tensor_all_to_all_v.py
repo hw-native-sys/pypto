@@ -61,6 +61,7 @@ Run on hardware via ``task-submit``::
 """
 
 import functools
+import re
 import sys
 
 import pypto.language as pl
@@ -550,32 +551,26 @@ _DOMAIN_MISMATCH_CASE = pytest.param(
 class TestL2TensorAllToAllVSignalDomain:
     """The kernel's rejection of a signal that disagrees with its runtime domain."""
 
+    @pytest.mark.compile(runtime="tensormap_and_ringbuffer")
     @st.cases(_DOMAIN_MISMATCH_CASE)
-    def test_domain_smaller_than_program_is_rejected(self, case_run):
-        """A program built for four ranks must be rejected on a two-rank domain.
+    def test_domain_smaller_than_program_is_rejected(self, capfd, case_run, test_config):
+        """A valid four-rank program must report INVALID_ARGS on a two-rank domain.
 
-        Every compile-time gate admits it. The deducer ties the signal's row
-        count to ``send_counts``' and both say four, and the CHIP rail only
-        learns the real domain size from ``CommContext::rankNum`` at run time,
-        so no pass can compare the two.
-
-        **Assert on how it fails, not merely that it does.** Without the
-        kernel's guard this case still fails -- but only in golden validation,
-        after running to completion: the exchange indexes the signal with a
-        rank count the window does not have, and the barrier writes past the
-        row it owns. Here that lands inside the rank's own oversized signal
-        allocation and merely corrupts the results; with a window sized to the
-        program it is a write into a peer's memory. A golden mismatch at this
-        case therefore means the launch was admitted and the guard is gone,
-        which is why `not passed` alone would not discriminate.
+        Offsets 0 and 1 fit the [4, 1] signal, but the kernel would divide the
+        target into two partitions while the program expects four.
         """
-        assert not case_run.passed, (
-            "a communication domain smaller than the program's rank count must be rejected"
-        )
-        assert "golden validation failed" not in str(case_run.error), (
-            "the launch was admitted and produced wrong results rather than being rejected, "
-            f"so the kernel's signal-domain guard is not firing: {case_run.error}"
-        )
+        if test_config.codegen_only:
+            case_run.assert_passed()
+            return
+
+        assert not case_run.passed, "the mismatched signal domain was admitted"
+        failure = re.search(r"\bfinalize_native_run failed with code (-5|507018)\b", str(case_run.error))
+        assert failure, f"expected a device rejection, got {case_run.error}"
+        if failure[1] == "507018":
+            # Hardware can wrap INVALID_ARGS (-5) in a generic AICPU exception.
+            # Capture the rank diagnostics during case_run to verify the device status.
+            stderr = capfd.readouterr().err
+            assert re.search(r"\bsched_error_code=5 runtime_status=-5\b", stderr), stderr
 
 
 if __name__ == "__main__":
