@@ -88,6 +88,7 @@ store 的 phase、atomic、ReLU 和量化参数保持不变。单独调用 PTOAS
 | ------ | ---- | ---- | -------- |
 | `pl.set_cache_policy(t, policy)` | 所在作用域（scope）内从 `t` 读取 tile 的操作 | `pl.at(...)` / `pl.spmd(...)` body 顶层的一条独立语句 | 张量编程 —— GM 读取是隐式的（`pl.matmul`、`pl.assemble`、切片），没有 load 调用可供标注 |
 | `pl.load(..., cache=policy)` | 单次读取 | load 上的一个 kwarg | Tile 编程 —— 该次访问本来就由你显式写出 |
+| `pl.gather_row(..., cache=policy)` | 单次窗口读取 | 仅限关键字参数 | 直接写入 UB 或 L1 子窗口，为各次 GM 读取选择策略 |
 | `pl.store(..., cache=policy)` | 单次写入 | store 上的一个 kwarg | 显式配置 A5 store 缓存策略 |
 | `pl.tensor.read/write(..., cache=policy)` | 单个 GM 元素 | 标量访问上的关键字参数 | 在 A5 上用 `DEFAULT` 经过标量 DCache，用 `DCACHE_BYPASS` 绕过它 |
 
@@ -210,15 +211,15 @@ IR 源码位置。
 pl.set_cache_policy(b, BYPASS)                 statement, consumed at parse
   -> ScopeStmt.attrs_["cache_policy_vars"]     parse .. pass 9   (Var identity)
   -> Function attr "cache_policy"              pass 9 .. pass 11 (param INDICES)
-  -> tile.load kwarg "cache"                   pass 11 .. codegen
-  -> codegen: `cache_policy` attribute on each emitted `pto.tload`
+  -> tile.load or tile.gather_row "cache"      pass 11 .. codegen
+  -> codegen: A2/A3 `cache_policy` or A5 `l2_hint` on each emitted `pto.tload`
 ```
 
 | 跳 | 载体 | 负载类型 | 写入方 | 消费方 |
 | -- | ---- | -------- | ------ | ------ |
 | 1 | `ScopeStmt.attrs_[kAttrCachePolicyVars]` | `vector<pair<VarPtr, int>>` | DSL parser | [`OutlineIncoreScopes`](../passes/10-outline_incore_scopes.md)（pass 9） |
 | 2 | `Function.attrs_[kAttrCachePolicyParams]` | `vector<pair<int32_t, int>>`，按索引排序 | pass 9 | [`ConvertTensorToTileOps`](../passes/13-convert_tensor_to_tile_ops.md)（pass 11） |
-| 3 | `tile.load` 的 `cache` kwarg | `int`（`ir::CachePolicy`） | pass 11 | PTO codegen |
+| 3 | `tile.load` / `tile.gather_row` 的 `cache` kwarg | `int`（`ir::CachePolicy`） | pass 11 | PTO codegen |
 
 保证这条链路不出错的几点设计考量：
 
@@ -345,7 +346,7 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 
 ### 限制
 
-- 只有 **InCore** kernel 的 load 会接收该声明：把 GM 读取变成 `tile.load` 的是
+- 只有 **InCore** kernel 的 load 会接收该声明：把 GM 读取变成 `tile.load` 或 `tile.gather_row` 的是
   `ConvertTensorToTileOps`，而它变换的是 InCore 函数。请把策略声明在会成为设备 kernel
   的那个作用域上（`CORE_GROUP` 的 `pl.at`，或 `pl.spmd` 内联 body）。
 - 作用域声明管辖的是**读**；A5 的 store 使用显式参数。所有非分配作用域策略都要求张量
@@ -356,14 +357,14 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 | 层次 | 文件 |
 | ---- | ---- |
 | 枚举、attr key | `include/pypto/ir/expr.h`（`CachePolicy`、`kAttrCachePolicyVars`、`kAttrCachePolicyParams`） |
-| Op 注册 | `src/ir/op/tile_ops/memory.cpp`（`tile.load` 的 `.set_attr<int>("cache")`） |
-| DSL | `python/pypto/language/op/tensor_ops.py`（`set_cache_policy`）、`python/pypto/language/op/_tile_memory.py`（`load(cache=...)`） |
+| Op 注册 | `src/ir/op/tile_ops/memory.cpp`, `src/ir/op/tile_ops/paged_gather.cpp`, `src/ir/op/tensor_ops/paged_gather.cpp` |
+| DSL | `python/pypto/language/op/tensor_ops.py`（`set_cache_policy`）、`python/pypto/language/op/_tile_memory.py`（`load(cache=...)`, `gather_row(cache=...)`） |
 | Parser | `python/pypto/language/parser/ast_parser.py`（标记提升 + 各项拒绝） |
 | 外提 | `src/ir/transforms/utils/scope_outline_utils.cpp` |
 | 下沉 | `src/ir/transforms/tensor_to_tile/incore_conversion.cpp` |
 | Printer | `src/ir/transforms/python_printer_stmt.cpp`（`PrintScopeCachePolicyStmts`） |
-| Codegen | `src/backend/ascend/pto_ops_memory.cpp`（`MakeTileLoadCodegenPTO`） |
-| 合成参数 | `src/codegen/pto/pto_codegen.cpp`（`MemRefCollectorVisitor::UsesL2BypassLoad`、签名发射） |
+| Codegen | `src/backend/ascend/pto_ops_memory.cpp` (`GetLoadAttributes`), `src/backend/ascend/pto_ops_datamove.cpp` (`MakeGatherRowCodegenPTO`) |
+| 合成参数 | `src/backend/ascend/ascend_kernel_abi.cpp` (`uses_l2_cache_offset`), `src/codegen/pto/pto_codegen.cpp` |
 | Kernel wrapper | `python/pypto/backend/pto_backend.py`（`_uses_l2_cache_offset`、`_generate_kernel_wrapper`） |
 | 运行时读取入口 | `runtime/src/a2a3/runtime/*/common/intrinsic.h`（`get_l2_cache_offset`）、`runtime/docs/l2-cache-bypass.md` |
 

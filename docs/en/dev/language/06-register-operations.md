@@ -131,7 +131,7 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes, block_stride=None)` | Read `lanes` consecutive elements or whole 32-byte blocks from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T`. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, and FP8E5M2. |
+| `load(tile, offset=0, *, lanes, block_stride=None)` | Read `lanes` consecutive elements or whole 32-byte blocks from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2 and FP8E5M2. |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
@@ -140,6 +140,11 @@ contiguous access. For element size `E` and block width `B = 32 / E`, lane
 `i` addresses element `offset + (i // B) * block_stride * B + i % B`.
 A block-strided load requires `lanes` to be a multiple of `B` and each
 accessed block to be initialized. PTOAS lowers it to `vsldb`.
+For FP8E4M3FN, an explicit stride requires 256 lanes and a statically known
+32-byte aligned address including `MemRef.byte_offset_` and `TileView.start_offset`.
+For 288-byte records ending in 32 scale bytes, `block_stride=9` reads eight
+scale blocks per register. Offsets 256 and 2560 give bounding intervals
+`[256, 2304)` and `[2560, 4608)`. Only the scale bytes need initialization.
 The compiler proves sparse initialization up to 256 blocks or initialized
 intervals per access. A fully initialized bounding interval also proves the
 load safe.

@@ -119,7 +119,7 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T`。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2。 |
+| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`；value 与 Tile dtype 必须一致 |
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
@@ -128,6 +128,10 @@ API 表未列出的 dtype 均不代表已支持。
 `offset + (i // B) * block_stride * B + i % B`。
 跨步 load 要求 `lanes` 为 `B` 的倍数，且实际读取的每个块均已初始化。
 PTOAS 将其降为 `vsldb`。
+FP8E4M3FN 显式指定跨步时要求 256 个 lane，起始地址须静态可知且按 32 字节对齐，
+包括 `MemRef.byte_offset_` 和 `TileView.start_offset`。对于末尾 32 字节为缩放因子的
+288 字节记录，`block_stride=9` 每个寄存器读取八个缩放因子块。偏移 256 和 2560
+对应的包围区间为 `[256, 2304)` 和 `[2560, 4608)`，只要求缩放因子字节已初始化。
 单次访存的稀疏初始化证明最多检查 256 个块或已初始化区间。
 如果整个包围区间已初始化，也能证明读取安全。
 非活动 lane 和块间空隙保留原值。静态边界检查包含最后一个跨步块，初始化检查

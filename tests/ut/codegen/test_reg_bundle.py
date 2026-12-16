@@ -94,6 +94,37 @@ def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
 
 
 @pytest.mark.ptoas_compile
+def test_bundle_fp8_scale_loads_use_typed_stride(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(src: pl.Tensor[[16, 288], pl.FP8E4M3FN]):
+        records = pl.tile.load(src, [0, 0], [16, 288], target_memory=pl.Mem.Vec)
+        dst = pl.tile.create([512], pl.UINT8, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            first = pl.reg.load(records, 256, lanes=256, block_stride=9)
+            second = pl.reg.load(records, 2560, lanes=256, block_stride=9)
+            lo = pl.reg.interpret_cast(first, dtype=pl.UINT8)
+            hi = pl.reg.interpret_cast(second, dtype=pl.UINT8)
+            updated = pl.reg.store(dst, value=lo)
+            _out = pl.reg.store(updated, 256, hi)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "ScaleGroups", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    loads = [line for line in vpto.splitlines() if "pto.vsldb " in line]
+    assert len(loads) == 2 and all("!pto.vreg<256xf8E4M3FN>" in line for line in loads)
+    compile_vf_bundle(bundle, tmp_path)
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    # The packed control word carries stride 9 in its high half. The two
+    # independent bases advance by 8 * 288 bytes without a post-update.
+    calls = [line for line in llvm.splitlines() if "call <256 x i8> @llvm.hivm.vsldb." in line]
+    assert len(calls) == 2 and all(f"i32 {9 << 16}, i32 0" in line for line in calls)
+    for offset in (256, 2560):
+        assert re.search(rf"getelementptr i8, .*i64 {offset}\b", llvm)
+
+
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16, DataType.INT16, DataType.INT32])
 @pytest.mark.parametrize("saturate", [True, False])
 def test_bundle_masked_register_conversion(dtype, saturate, tmp_path):
@@ -464,7 +495,7 @@ def test_unsupported_scalar_capture_reports_source(dtype):
     assert "register_kernel.py" in str(error.value)
 
 
-@pytest.mark.parametrize("control_flow", ["for", "while", "if"])
+@pytest.mark.parametrize("control_flow", ["for", "while"])
 def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     builder = IRBuilder()
     generator = codegen.PTOCodegen()
@@ -472,8 +503,7 @@ def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     # legal diagnostic IR but is outside executable helper admission.
     message = {
         "while": "WhileStmt.*RegScope",
-        "for": "hardware loop lowering requires",
-        "if": "straight-line RegScope",
+        "for": "requires a signed scalar carry",
     }[control_flow]
     with pytest.raises(ValueError, match=message):
         with builder.function("control_flow", span=SPAN, type=ir.FunctionType.AIV) as f:
@@ -481,10 +511,8 @@ def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
                 if control_flow == "for":
                     induction = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
                     context = builder.for_loop(induction, 0, 2, 1, span=SPAN)
-                elif control_flow == "while":
-                    context = builder.while_loop(ir.ConstBool(True, SPAN), span=SPAN)
                 else:
-                    context = builder.if_stmt(ir.ConstBool(True, SPAN), span=SPAN)
+                    context = builder.while_loop(ir.ConstBool(True, SPAN), span=SPAN)
                 with context:
                     builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 64}, SPAN)
         generator.generate_bundle(ir.Program([f.get_result()], "ControlFlow", SPAN))
@@ -1656,7 +1684,98 @@ def test_hardware_loop_bundle_carries_register_values(mask_carry, tmp_path):
     assert "scf.yield" in bundle.helpers[0].source
 
 
-def test_hardware_loop_bundle_rejects_scalar_carries():
+@pytest.mark.ptoas_compile
+def test_vf_signed_range_keeps_first_chunk_branch_and_signed_mask(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(chunks: pl.Scalar[pl.INDEX], valid: pl.Scalar[pl.INT32], fp8: pl.Scalar[pl.BOOL]):
+        dst = pl.tile.full([512], dtype=pl.INT32, value=-1)
+        with pl.reg_scope():
+            pos = pl.reg.index_gen(0, lanes=128, dtype=pl.INT32)
+            full = pl.reg.full_mask(lanes=128)
+            for t, (remaining,) in pl.range(chunks, init_values=(valid,)):
+                active = pl.reg.compares(pos, remaining, full, predicate="lt")
+                _out = pl.reg.store(dst, t * 128, pos, mask=active)
+                if fp8 and t == 0:
+                    _first = pl.reg.store(dst, 384, pos)
+                _final = pl.yield_(remaining - 128)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "SignedRange", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.source.count("pto.vecscope") == helper.source.count("scf.for ") == 1
+    loop = helper.source.split("scf.for ", 1)[1]
+    carry = re.search(r"iter_args\((%\w+) = %\w+\) -> \(i32\)", loop)
+    assert carry and f"conversion_cast {carry[1]} : i32 to si32" in loop
+    assert "pto.vmi.vcmps " in loop and 'cmp = "lt"' in loop
+    assert "arith.andi " in loop and "scf.if " in loop.split("scf.yield", 1)[0]
+    assert f"arith.subi {carry[1]}," in loop and "scf.yield " in loop
+    compile_vf_bundle(bundle, tmp_path)
+    # A signless VMI comparison silently maps negative tails to large unsigned lengths.
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    assert llvm.count("call <256 x i1> @llvm.hivm.vcmp.lt.s.z.v64i32(") == 2
+
+
+@pytest.mark.parametrize("start,step", [(1, 1), (0, 2)])
+def test_vf_signed_range_requires_canonical_bounds(start, step):
+    builder = IRBuilder()
+    with builder.function("bad_range", span=SPAN, type=ir.FunctionType.AIV) as f:
+        length = f.param("length", ir.ScalarType(DataType.INT32), span=SPAN)
+        with builder.reg_scope(SPAN):
+            iv = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
+            with builder.for_loop(iv, start, 9, step) as loop:
+                remaining = loop.iter_arg("remaining", length, span=SPAN)
+                loop.return_var("result", span=SPAN)
+                builder.set_yield([remaining], SPAN)
+    with pytest.raises(ValueError, match="start=0, step=1"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "BadRange", SPAN))
+
+
+@pytest.mark.parametrize("tile_join", [False, True])
+def test_vf_branch_checks_condition_and_results(tile_join):
+    builder = IRBuilder()
+    with builder.function("bad_branch", span=SPAN, type=ir.FunctionType.AIV) as f:
+        condition = f.param("condition", ir.ScalarType(DataType.BOOL if tile_join else DataType.INT32))
+        buf = builder.let("buf", tile.full([64], dtype=DataType.INT32, value=0))
+        with builder.reg_scope(SPAN):
+            with builder.if_stmt(condition, SPAN) as branch:
+                if tile_join:
+                    branch.return_var("out", buf.type, SPAN)
+                    builder.set_yield([buf], SPAN)
+                    branch.else_(SPAN)
+                    builder.set_yield([buf], SPAN)
+                else:
+                    builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 64}, SPAN)
+    with pytest.raises(ValueError, match="VF branch results" if tile_join else "BOOL scalar"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "BadBranch", SPAN))
+
+
+@pytest.mark.parametrize("kind", ["tile", "tensor", "unsigned", "index", "float"])
+def test_vf_range_rejects_unsupported_carries(kind):
+    builder = IRBuilder()
+    with builder.function("bad_carry", span=SPAN, type=ir.FunctionType.AIV) as f:
+        types = {
+            "tile": ir.TileType([64], DataType.INT32, memory_space=ir.MemorySpace.Vec),
+            "tensor": ir.TensorType([64], DataType.INT32),
+            "unsigned": ir.ScalarType(DataType.UINT32),
+            "index": ir.ScalarType(DataType.INDEX),
+            "float": ir.ScalarType(DataType.FP32),
+        }
+        init = f.param("init", types[kind], span=SPAN)
+        length = f.param("length", ir.ScalarType(DataType.INT32), span=SPAN)
+        with builder.reg_scope(SPAN):
+            with builder.for_loop(ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN), 0, 3, 1) as loop:
+                remaining = loop.iter_arg("remaining", length, span=SPAN)
+                extra = loop.iter_arg("extra", init, span=SPAN)
+                loop.return_var("result", span=SPAN)
+                loop.return_var("other", span=SPAN)
+                builder.set_yield([remaining, extra], SPAN)
+    with pytest.raises(ValueError, match="VF range carries"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "BadCarry", SPAN))
+
+
+@pytest.mark.parametrize("dtype", [DataType.INDEX, DataType.INT32])
+def test_hardware_loop_bundle_rejects_scalar_carries(dtype):
     builder = IRBuilder()
     with builder.function("scalar_carry", span=SPAN, type=ir.FunctionType.AIV) as f:
         with builder.reg_scope(SPAN):
@@ -1667,7 +1786,7 @@ def test_hardware_loop_bundle_rejects_scalar_carries():
                 1,
                 hardware_loop_policy=ir.HardwareLoopPolicy.Require,
             ) as loop:
-                carry = loop.iter_arg("carry", ir.ConstInt(0, DataType.INDEX, SPAN), span=SPAN)
+                carry = loop.iter_arg("carry", ir.ConstInt(0, dtype, SPAN), span=SPAN)
                 loop.return_var("result", span=SPAN)
                 builder.set_yield([carry], SPAN)
     with pytest.raises(ValueError, match="register or mask loop-carried values only"):

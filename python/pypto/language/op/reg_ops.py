@@ -71,6 +71,8 @@ def load(
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
     VMI layout lowering selects the physical load distribution.
     With block_stride, read whole 32-byte blocks with a static stride in blocks.
+    A block-strided FP8E4M3FN load requires 256 lanes and a statically known
+    32-byte aligned address, including the Tile view and allocation offsets.
     """
     kwargs = {"lanes": _lanes(lanes)}
     stride = _normalize_reg_block_stride(block_stride)

@@ -1039,6 +1039,60 @@ def test_l2_hints_preserve_results(_cache_case_run):
     assert "__pypto_l2_hint" not in cpp
 
 
+@pl.jit
+def _gather_cache_windows(
+    main_kv: pl.Tensor[[4, 512], pl.INT8],
+    extra_kv: pl.Tensor[[4, 512], pl.INT8],
+    seed: pl.Tensor[[6, 544], pl.INT8],
+    out: pl.Out[pl.Tensor[[6, 544], pl.INT8]],
+) -> pl.Tensor[[6, 544], pl.INT8]:
+    with pl.at(level=pl.Level.CORE_GROUP):
+        buf = pl.load(seed, [0, 0], [6, 544])
+        buf = pl.tile.gather_row(
+            buf,
+            main_kv,
+            [0, 0],
+            [2, 0],
+            [2, 544],
+            valid_shape=[2, 512],
+            cache=pl.CachePolicy.NORMAL_LAST_VICTIM,
+        )
+        buf = pl.tile.gather_row(
+            buf, extra_kv, [2, 0], [0, 0], [2, 544], valid_shape=[2, 512], cache=pl.CachePolicy.NOT_ALLOC_KEEP
+        )
+        out = pl.store(buf, [0, 0], out)
+    return out
+
+
+def _gather_cache_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    # Preserve both the 32-byte pitch gap and the two unaddressed rows.
+    expected = tensors["seed"].clone()
+    expected[:2, :512] = tensors["main_kv"][2:]
+    expected[2:4, :512] = tensors["extra_kv"][:2]
+    return expected
+
+
+@pytest.mark.platforms("a5", "a5sim")
+@st.cases(
+    st.case(
+        _gather_cache_windows,
+        inputs=lambda: {
+            "main_kv": (torch.arange(4 * 512).reshape(4, 512) % 101 + 1).to(torch.int8),
+            "extra_kv": -(torch.arange(4 * 512).reshape(4, 512) % 101 + 1).to(torch.int8),
+            "seed": torch.full((6, 544), 113, dtype=torch.int8),
+            "out": torch.zeros((6, 544), dtype=torch.int8),
+        },
+        name="l2_gather_padded_windows",
+        golden=_gather_cache_golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+)
+def test_gather_row_l2_hints_preserve_padding(case_run: st.CaseRun) -> None:
+    """Two differently hinted GM reads update disjoint windows of one UB tile."""
+    case_run.assert_passed()
+
+
 def _scope_rebind_case(policy, planner, explicit_default):
     override = pl.CachePolicy.DEFAULT if explicit_default else None
 

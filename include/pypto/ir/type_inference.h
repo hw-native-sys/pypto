@@ -283,7 +283,7 @@ std::vector<ValidShapeBoundsError> ValidateValidShapeBounds(const std::vector<Ex
  * verifier has nothing to inspect.
  *
  * @param args Operand list, 5 or 6 entries
- * @param kwargs Operator kwargs, read for ``transpose``
+ * @param kwargs Operator kwargs, read for ``transpose`` and the per-load ``cache`` policy
  * @param op_name Operator name used in diagnostics
  */
 void CheckGatherRowOperands(const std::vector<ExprPtr>& args,

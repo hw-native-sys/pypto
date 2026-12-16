@@ -49,7 +49,7 @@ class KernelAbiVisitor : public ir::IRVisitor {
         ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num");
     abi_.uses_subblock_param |=
         ir::IsOp(call, "tile.get_subblock_idx") || ir::IsOp(call, "buffer.get_subblock_idx");
-    if (!abi_.uses_l2_bypass_load && ir::IsOp(call, "tile.load")) {
+    if (!abi_.uses_l2_bypass_load && (ir::IsOp(call, "tile.load") || ir::IsOp(call, "tile.gather_row"))) {
       abi_.uses_l2_bypass_load =
           static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)) == ir::CachePolicy::kBypass;
     }

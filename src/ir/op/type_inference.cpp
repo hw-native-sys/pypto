@@ -510,6 +510,10 @@ void ValidateDmaInnerStride(const TensorTypePtr& tensor, const Span& span, const
 void CheckGatherRowOperands(const std::vector<ExprPtr>& args,
                             const std::vector<std::pair<std::string, std::any>>& kwargs,
                             const std::string& op_name) {
+  const auto cache = GetKwargOr<int>(kwargs, "cache", 0);
+  CHECK_SPAN(IsTileCachePolicy(cache), args[1]->span_)
+      << op_name << " requires a tile load CachePolicy, got " << cache
+      << ". DCACHE_BYPASS applies only to scalar tensor.read/write";
   auto shapes = As<MakeTuple>(args[4]);
   CHECK(shapes) << "The operator " << op_name << " requires shapes to be a literal tuple, but got "
                 << args[4]->TypeName();

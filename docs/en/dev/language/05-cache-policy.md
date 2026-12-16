@@ -103,6 +103,7 @@ path; forced Buffer lowering rejects unsupported transfer policies.
 | ------- | ----------- | ---------- | -------- |
 | `pl.set_cache_policy(t, policy)` | tile loads from `t` in the enclosing scope | a standalone statement at the top level of a `pl.at(...)` / `pl.spmd(...)` body | Tensor programming — the GM reads are implicit (`pl.matmul`, `pl.assemble`, slicing) and there is no load call to annotate |
 | `pl.load(..., cache=policy)` | one read | a kwarg on the load | Tile programming — you already name the access |
+| `pl.gather_row(..., cache=policy)` | one window read | keyword only | Set the GM policy for each transfer directly into a UB or L1 subwindow |
 | `pl.store(..., cache=policy)` | one write | a kwarg on the store | Explicit A5 store cache control |
 | `pl.tensor.read/write(..., cache=policy)` | one GM element | a keyword on a scalar access | Read or write through the A5 scalar DCache with `DEFAULT`, or bypass it with `DCACHE_BYPASS` |
 
@@ -236,15 +237,15 @@ a reason; none of them is interchangeable with the others.
 pl.set_cache_policy(b, BYPASS)                 statement, consumed at parse
   -> ScopeStmt.attrs_["cache_policy_vars"]     parse .. pass 9   (Var identity)
   -> Function attr "cache_policy"              pass 9 .. pass 11 (param INDICES)
-  -> tile.load kwarg "cache"                   pass 11 .. codegen
-  -> codegen: `cache_policy` attribute on each emitted `pto.tload`
+  -> tile.load or tile.gather_row "cache"      pass 11 .. codegen
+  -> codegen: A2/A3 `cache_policy` or A5 `l2_hint` on each emitted `pto.tload`
 ```
 
 | Hop | Carrier | Payload type | Written by | Consumed by |
 | --- | ------- | ------------ | ---------- | ----------- |
 | 1 | `ScopeStmt.attrs_[kAttrCachePolicyVars]` | `vector<pair<VarPtr, int>>` | DSL parser | [`OutlineIncoreScopes`](../passes/10-outline_incore_scopes.md) (pass 9) |
 | 2 | `Function.attrs_[kAttrCachePolicyParams]` | `vector<pair<int32_t, int>>`, sorted by index | pass 9 | [`ConvertTensorToTileOps`](../passes/13-convert_tensor_to_tile_ops.md) (pass 11) |
-| 3 | `tile.load` kwarg `cache` | `int` (`ir::CachePolicy`) | pass 11 | PTO codegen |
+| 3 | `tile.load` / `tile.gather_row` kwarg `cache` | `int` (`ir::CachePolicy`) | pass 11 | PTO codegen |
 
 Design notes that keep the chain honest:
 
@@ -388,7 +389,7 @@ an error that names both versions.
 ### Limits
 
 - Only an **InCore** kernel's loads pick the declaration up:
-  `ConvertTensorToTileOps` is what turns GM reads into `tile.load`, and it
+  `ConvertTensorToTileOps` is what turns GM reads into `tile.load` or `tile.gather_row`. It
   transforms InCore functions. Declare the policy on the scope that becomes the
   device kernel (a `CORE_GROUP` `pl.at`, or a `pl.spmd` inline body).
 - Scope declarations govern **reads**; per-store policies are supported on A5.
@@ -399,14 +400,14 @@ an error that names both versions.
 | Layer | File |
 | ----- | ---- |
 | Enum, attr keys | `include/pypto/ir/expr.h` (`CachePolicy`, `kAttrCachePolicyVars`, `kAttrCachePolicyParams`) |
-| Op registration | `src/ir/op/tile_ops/memory.cpp` (`tile.load` `.set_attr<int>("cache")`) |
-| DSL | `python/pypto/language/op/tensor_ops.py` (`set_cache_policy`), `python/pypto/language/op/_tile_memory.py` (`load(cache=...)`) |
+| Op registration | `src/ir/op/tile_ops/memory.cpp`, `src/ir/op/tile_ops/paged_gather.cpp`, `src/ir/op/tensor_ops/paged_gather.cpp` |
+| DSL | `python/pypto/language/op/tensor_ops.py` (`set_cache_policy`), `python/pypto/language/op/_tile_memory.py` (`load(cache=...)`, `gather_row(cache=...)`) |
 | Parser | `python/pypto/language/parser/ast_parser.py` (marker hoisting + rejections) |
 | Outlining | `src/ir/transforms/utils/scope_outline_utils.cpp` |
 | Lowering | `src/ir/transforms/tensor_to_tile/incore_conversion.cpp` |
 | Printer | `src/ir/transforms/python_printer_stmt.cpp` (`PrintScopeCachePolicyStmts`) |
-| Codegen | `src/backend/ascend/pto_ops_memory.cpp` (`MakeTileLoadCodegenPTO`) |
-| Synthetic param | `src/codegen/pto/pto_codegen.cpp` (`MemRefCollectorVisitor::UsesL2BypassLoad`, signature emission) |
+| Codegen | `src/backend/ascend/pto_ops_memory.cpp` (`GetLoadAttributes`), `src/backend/ascend/pto_ops_datamove.cpp` (`MakeGatherRowCodegenPTO`) |
+| Synthetic param | `src/backend/ascend/ascend_kernel_abi.cpp` (`uses_l2_cache_offset`), `src/codegen/pto/pto_codegen.cpp` |
 | Kernel wrapper | `python/pypto/backend/pto_backend.py` (`_uses_l2_cache_offset`, `_generate_kernel_wrapper`) |
 | Runtime accessor | `runtime/src/a2a3/runtime/*/common/intrinsic.h` (`get_l2_cache_offset`), `runtime/docs/l2-cache-bypass.md` |
 

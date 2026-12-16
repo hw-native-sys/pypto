@@ -141,6 +141,21 @@ int64_t BlockStrideExtent(DataType dtype, int64_t lanes, int stride, const Span&
   return (last / block) * stride * block + tail;
 }
 
+void CheckFp8StridedLoad(const TileType& tile, const ExprPtr& offset, int lanes) {
+  // A typed E4M3 VSLDB reads eight complete blocks into one physical register.
+  CHECK_SPAN(lanes == 256, offset->span_)
+      << "FP8E4M3FN block-strided reg.load requires 256 lanes, got " << lanes;
+  // All three offsets count bytes for FP8. Reduce before adding to avoid
+  // overflow, and check the address actually used for the first block.
+  const auto origin = tile.tile_view_ ? tile.tile_view_->start_offset : nullptr;
+  const auto base = tile.memref_ ? (*tile.memref_)->byte_offset_ : nullptr;
+  const auto alignment = Constant(offset, "FP8 load offset") % 32 +
+                         (origin ? Constant(origin, "FP8 View offset") % 32 : 0) +
+                         (base ? Constant(base, "FP8 MemRef offset") % 32 : 0);
+  CHECK_SPAN(alignment % 32 == 0, offset->span_)
+      << "FP8E4M3FN block-strided reg.load requires a 32-byte aligned address";
+}
+
 TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_destination = false,
                    bool native_decode = false, int block_stride = 0) {
   auto t = As<TileType>(args[0]->GetType());
@@ -623,7 +638,11 @@ REGISTER_OP("reg.load")
       const bool has_stride =
           std::any_of(k.begin(), k.end(), [](const auto& kwarg) { return kwarg.first == "block_stride"; });
       if (has_stride) {
-        CHECK_SPAN(Supported(tile->dtype_), a[0]->span_) << "Unsupported block-strided load dtype";
+        if (tile->dtype_ == DataType::FP8E4M3FN) {
+          CheckFp8StridedLoad(*tile, a[1], lanes);
+        } else {
+          CHECK_SPAN(Supported(tile->dtype_), a[0]->span_) << "Unsupported block-strided load dtype";
+        }
         const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
         // VSLDB operates in whole 32-byte blocks. Bound all bytes of every
         // active block instead of assuming an element mask protects a tail.

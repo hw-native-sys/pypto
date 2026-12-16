@@ -62,9 +62,22 @@ with pl.reg_scope():
 
 在设备执行上下文中使用，例如 InCore AIV 函数或混合核的 AIV 部分。可用 `pl.at(level=pl.Level.CORE_GROUP)` 建立设备执行上下文。作用域内可以使用外部 Vec Tile 和只读 Scalar。寄存器和作用域内定义的 Scalar 仅在该作用域内有效。寄存器作用域不能嵌套，也不能直接用于编排。
 
+### 在 `pl.range` 中传递有符号状态
+
+在 RegScope 中使用 `pl.range(chunks, init_values=(valid_len,))` 传递 INT32 或 INT64 长度。
+循环从 0 开始，步长为 1。以每块 128 个索引为例，长度和位置都使用 INT32。先用 `pl.reg.compares` 将各 lane 的位置与当前剩余长度比较，
+再用 `pl.yield_(remaining - 128)` 传递下一轮的长度。剩余长度为负时，所有 lane 都被屏蔽。
+调用方应保证计算不超出有符号类型的范围。使用 INT64 计数时，应先确认余量在 INT32 范围内，再转换为向量元素类型。
+零次循环保留初值。如果空解码段仍需写出一个全部屏蔽的块，
+传入 `chunks=1` 和 `valid_len=0`。
+
+可在同一个 VF 内用标量 BOOL 条件（如 `if fp8 and t == 0`）执行首块检查。
+分支可以返回标量、VecReg 或 MaskReg。逐 lane 选择使用掩码。分支合流和循环携带值均不支持 Tile 或 Tensor。
+含有 squeeze-store 的作用域不支持运行时分支。
+
 ### `pl.hardware_loop(stop, *, init_values=None)`
 
-在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递 VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。连续写出的对齐状态用第 7.5 节的顺序 `pl.range` 模式。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持运行时分支和 `while`。
+在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递 VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。连续写出的对齐状态用第 7.5 节的顺序 `pl.range` 模式。硬件循环体不支持运行时分支。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持 `while`。
 
 [控制流](02-control-flow.md) · [硬件循环约束](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 
@@ -194,13 +207,17 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes)` | `tile`，`Vec` 空间中的源 Tile。`offset`，起始元素索引，支持 INDEX Scalar 或整数字面量。读取连续 `lanes` 个元素。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2 |
+| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`，目标 Vec Tile。`offset`，起始元素索引。`value`，必需的 VecReg，虽然 Python 默认值为 None。`mask`，可选写掩码。仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`。value 与 Tile dtype 必须一致 |
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**。
-`offset` 的单位仍是元素。省略时保留连续写入行为。令元素字节数为 `E`、
-块宽为 `B = 32 / E`，活动 lane `i` 写入元素
+`offset` 的单位为元素。省略 stride 时连续访存。令元素字节数为 `E`、
+块宽为 `B = 32 / E`，活动 lane `i` 访问元素
 `offset + (i // B) * block_stride * B + i % B`。
+跨步读取的每个块都必须完整且已初始化。FP8E4M3FN 跨步读取要求 256 个 lane，
+计入视图和分配偏移后的起始地址须静态可知且按 32 字节对齐。
+例如 `pl.reg.load(records, 256, lanes=256, block_stride=9)`
+从连续八条 288 字节记录中分别读取末尾的 32 字节。
 非活动 lane 和块间空隙保留原值。静态边界检查包含最后一个跨步块，初始化检查
 仅认可实际写入的活动块。调用方保证动态 offset 在范围内。省略掩码时所有 lane 均生效。例如
 `pl.reg.store(dst, 16, values, mask, block_stride=16)` 将 128 个 BF16 lane

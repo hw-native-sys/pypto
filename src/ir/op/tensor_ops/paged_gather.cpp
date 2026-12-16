@@ -288,6 +288,7 @@ REGISTER_OP("tensor.gather_row")
                   "Optional runtime transfer extent [r, c] within shapes (TupleType of ScalarType). "
                   "May be a runtime Scalar[INDEX]; defaults to shapes.")
     .set_attr<bool>("transpose")
+    .set_attr<int>("cache")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorGatherRowType(args, kwargs, "tensor.gather_row");

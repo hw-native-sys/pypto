@@ -184,6 +184,7 @@ REGISTER_OP("tile.gather_row")
                   "Optional transfer extent [r, c] within shapes (TupleType of ScalarType). "
                   "Ordinary layouts may use runtime Scalar[INDEX] values; defaults to shapes.")
     .set_attr<bool>("transpose")
+    .set_attr<int>("cache")
     .set_output_reuses_input(0)
     // DPS: loads a GM window into a sub-region of `dst`; the rest of the
     // accumulator tile passes through, so the prior content is read.

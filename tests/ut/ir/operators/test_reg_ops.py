@@ -623,6 +623,40 @@ def test_block_strided_load_checks_only_accessed_valid_shape():
         call("load", [src, integer(1)], lanes=64, block_stride=2)
 
 
+@pytest.mark.parametrize("offset, end", [(256, 2304), (2560, 4608)])
+def test_fp8_scale_load_bounds(offset, end):
+    # Eight records have 256 payload bytes and 32 scale bytes each. Dependencies
+    # span the intervening payloads up to the last byte of the eighth scale.
+    def load(size, lanes=256):
+        src = ir.Var("src", ir.TileType([size], DataType.FP8E4M3FN, memory_space=ir.MemorySpace.Vec), SPAN)
+        return call("load", [src, integer(offset)], lanes=lanes, block_stride=9)
+
+    loaded = load(end)
+    assert (reg_type(loaded).dtype, reg_type(loaded).lanes) == (DataType.FP8E4M3FN, 256)
+    effect = ir.get_reg_memory_effect(loaded)
+    assert (effect["begin"], effect["end"]) == (offset, end)
+    with pytest.raises(ValueError, match="capacity bounds"):
+        load(end - 1)
+    with pytest.raises(ValueError, match="256 lanes"):
+        load(end, lanes=255)
+
+
+@pytest.mark.parametrize("base, origin, offset", [(1, 0, 256), (0, 1, 256), (0, 0, 255)])
+def test_fp8_scale_load_checks_effective_address(base, origin, offset):
+    memref = ir.MemRef(ir.Var("base", ir.PtrType(), SPAN), base, 4608, SPAN)
+    view = ir.TileView([2304], [1], integer(origin))
+    src = ir.Var("src", ir.TileType([2304], DataType.FP8E4M3FN, memref, view, ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        call("load", [src, integer(offset)], lanes=256, block_stride=9)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+def test_other_encoded_loads_remain_contiguous(dtype):
+    src = ir.Var("src", ir.TileType([2304], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="Unsupported block-strided load dtype"):
+        call("load", [src, integer(256)], lanes=256, block_stride=9)
+
+
 def test_schema_fixture_declares_scope_and_future_emitter():
     for name in ("load", "store", "add", "full_mask", "mask_not", "convert"):
         spec = ir.get_reg_op_spec(f"reg.{name}")

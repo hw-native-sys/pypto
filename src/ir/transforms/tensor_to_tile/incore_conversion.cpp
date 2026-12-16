@@ -399,7 +399,7 @@ void AppendCachePolicyKwarg(const ExprPtr& src, const CachePolicyByParam& polici
 }
 
 /**
- * @brief Stamp the declared policy onto a ``tile.load`` already in the body.
+ * @brief Stamp the declared policy onto a load or gather already in the body.
  *
  * A hand-written (or earlier-pass) load of a declared tensor must honour the
  * declaration exactly as a synthesised one does, unless it states its own
@@ -408,9 +408,14 @@ void AppendCachePolicyKwarg(const ExprPtr& src, const CachePolicyByParam& polici
  * launches a task through a ``GlobalVar`` callee and can never carry a tile op.
  */
 CallPtr StampCachePolicyOnLoad(const CallPtr& call, const CachePolicyByParam& policies) {
-  if (policies.empty() || !IsOp(call, "tile.load") || call->args_.empty()) return nullptr;
+  if (policies.empty()) return nullptr;
+  // Gather's operand 0 is its on-chip destination. Only the GM source
+  // contributes a read policy, before or after tensor-to-tile conversion.
+  const bool gather = IsOp(call, "tile.gather_row") || IsOp(call, "tensor.gather_row");
+  const size_t source = gather ? 1 : 0;
+  if ((!gather && !IsOp(call, "tile.load")) || call->args_.size() <= source) return nullptr;
   auto kwargs = call->kwargs_;
-  AppendCachePolicyKwarg(call->args_[0], policies, &kwargs);
+  AppendCachePolicyKwarg(call->args_[source], policies, &kwargs);
   // Unchanged when the source carries no declaration, or when the load already
   // states its own ``cache=``.
   if (kwargs.size() == call->kwargs_.size()) return nullptr;
@@ -1185,10 +1190,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
     return transform_utils::AppendInTrailingScope(result->WithYieldValues(std::move(values)), appended);
   }
 
-  /// Honour a ``pl.set_cache_policy`` declaration on a ``tile.load`` that was
-  /// already in the body (user-written, or produced by an earlier pass) rather
-  /// than synthesised here. Hooked on the generic Call visit so the loads a
-  /// converter emits in its own prologue are covered too.
+  /// Honour ``pl.set_cache_policy`` on explicit loads and gathers as well
+  /// as loads a converter emits in its own prologue.
   ExprPtr VisitExpr_(const CallPtr& op) override {
     // Qualified with IRMutator: TypePropagatingMutator declares only the
     // IterArg overload, which hides the base Call one from name lookup.

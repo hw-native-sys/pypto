@@ -1069,17 +1069,47 @@ z = pl.tile.add(out, out)
     assert helper.source.count("pto.vmi.vadd") == int(flag < 0 and has_else)
 
 
-def test_vf_binding_keeps_runtime_dependent_branch_restriction():
+def test_vf_binding_rejects_runtime_branch_inside_required_loop():
     source = program("""
 with pl.reg_scope():
     value = pl.reg.load(src, lanes=64)
-    if n > 0:
-        unused = pl.reg.store(dst, value=value)
+    for i in pl.hardware_loop(2):
+        if n > i:
+            unused = pl.reg.store(dst, offset=i * 64, value=value)
 z = pl.tile.add(dst, dst)
 """)
     result = PassManager.get_strategy().run_passes(source)
-    with pytest.raises(ValueError, match="supports straight-line RegScope"):
+    with pytest.raises(ValueError, match="Runtime branches inside pl.hardware_loop"):
         codegen.PTOCodegen().generate_bundle(result)
+
+
+@pytest.mark.parametrize("chunks", [0, 1, 2])
+def test_vf_binding_preserves_signed_range_on_empty_and_short_inputs(chunks):
+    source = program(f"""
+length = pl.cast(n, pl.INT32)
+with pl.reg_scope():
+    for i, (remaining,) in pl.range({chunks}, init_values=(length,)):
+        value = pl.reg.load(src, lanes=64)
+        if n > 0 and i == 0:
+            selected = pl.reg.add(value, value)
+        else:
+            selected = pl.reg.sub(value, value)
+        pos = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
+        mask = pl.reg.compares(pos, remaining, pl.reg.full_mask(lanes=64), predicate="lt")
+        unused = pl.reg.store(dst, i * 64, selected, mask=mask)
+        final = pl.yield_(remaining - 64)
+    tail = pl.reg.broadcast(final, lanes=64, dtype=pl.INT32)
+    observed = pl.reg.interpret_cast(tail, dtype=pl.FP32)
+    out = pl.reg.store(dst, 0, observed)
+z = pl.tile.add(out, out)
+""")
+    result = PassManager.get_strategy().run_passes(source)
+    (helper,) = codegen.PTOCodegen().generate_bundle(result).helpers
+    # Zero trips forward the initializer. One trip can remove the loop, but
+    # the runtime first-chunk test must survive in the same helper.
+    assert ("scf.for " in helper.source) == (chunks > 1)
+    assert ("scf.if " in helper.source) == (chunks > 0)
+    assert helper.source.count("pto.vmi.vstore ") == 1 + int(chunks > 0)
 
 
 @pytest.mark.parametrize("count", [0, 1])
@@ -1137,7 +1167,7 @@ with pl.reg_scope():
 z = pl.tile.add(dst, dst)
 """)
     result = PassManager.get_strategy().run_passes(source)
-    with pytest.raises(ValueError, match="hardware loop lowering requires canonical integer loops"):
+    with pytest.raises(ValueError, match="requires a signed scalar carry"):
         codegen.PTOCodegen().generate_bundle(result)
 
 

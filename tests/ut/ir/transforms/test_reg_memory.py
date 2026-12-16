@@ -307,6 +307,32 @@ def test_strided_load_accepts_uninitialized_gaps():
     initialize(memory_program(writes=(0,), block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2))
 
 
+@pytest.mark.parametrize("active, read_gap", [(256, False), (255, False), (256, True)])
+def test_fp8_scale_load_checks_only_initialized_blocks(active, read_gap):
+    # Fill the scale bytes via their UINT8 alias. The FP8 load must check the
+    # very last byte and leave the skipped payloads uninitialized.
+    ib = IRBuilder()
+    with ib.function("scale_blocks", span=SPAN, type=ir.FunctionType.AIV) as f:
+        storage = ib.let("storage", tile.create([4608], DataType.UINT8, ir.MemorySpace.Vec))
+        with ib.reg_scope(SPAN):
+            value = ib.emit_reg(
+                "value",
+                "reg.broadcast",
+                [ir.ConstInt(1, DataType.UINT8, SPAN)],
+                {"lanes": 256, "dtype": DataType.UINT8},
+            )
+            mask = ib.emit_reg(
+                "mask", "reg.active_mask", [ir.ConstInt(active, DataType.INDEX, SPAN)], {"lanes": 256}
+            )
+            ib.emit_reg_store("written", storage, value, offset=2560, mask=mask, block_stride=9)
+        scales = ib.let("scales", tile.reinterpret_view(storage, DataType.FP8E4M3FN))
+        _read(ib, scales, offset=2560, lanes=256, stride=9)
+        if read_gap:
+            _read(ib, scales, offset=2592, lanes=1)
+    with pytest.raises(ValueError, match="uninitialized") if active < 256 or read_gap else nullcontext():
+        initialize(ir.Program([f.get_result()], "ScaleBlocks", SPAN))
+
+
 @pytest.mark.parametrize("rows, first_row, lanes", [(8, 0, 64), (512, 300, 16)])
 def test_strided_load_accepts_all_valid_rows_of_partially_loaded_tile(rows, first_row, lanes):
     @pl.function(type=pl.FunctionType.AIV)

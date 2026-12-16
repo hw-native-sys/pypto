@@ -17,7 +17,7 @@ namespace.
 
 from collections.abc import Sequence
 
-from pypto.pypto_core.ir import Expr
+from pypto.pypto_core.ir import CachePolicy, Expr
 
 from ..typing import IntLike, Scalar
 
@@ -27,4 +27,15 @@ def _normalize_intlike(seq: Sequence[IntLike]) -> list[int | Expr]:
     return [elem.unwrap() if isinstance(elem, Scalar) else elem for elem in seq]
 
 
-__all__ = ["_normalize_intlike"]
+def _tile_read_cache_policy(cache: CachePolicy | None, op_name: str) -> int | None:
+    """Keep omission distinct from an explicit DEFAULT that overrides a scope."""
+    if cache is None:
+        return None
+    # The IR printer also spells DEFAULT and BYPASS as plain integer IDs.
+    # Reject bool and unrelated IntEnums before they lose their type.
+    if type(cache) not in (CachePolicy, int):
+        raise TypeError(f"{op_name} cache must be CachePolicy, got {type(cache).__name__}")
+    return int(cache)
+
+
+__all__ = ["_normalize_intlike", "_tile_read_cache_policy"]
