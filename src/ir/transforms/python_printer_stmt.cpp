@@ -374,7 +374,17 @@ bool IRPythonPrinter::PrintScopeNoDepsAttr(const ScopeStmtPtr& op) {
 }
 
 bool IRPythonPrinter::PrintScopeDepsAttr(const ScopeStmtPtr& op) {
-  return PrintScopeVarListKwarg(op, kAttrManualDepEdges, "deps");
+  bool printed = PrintScopeVarListKwarg(op, kAttrManualDepEdges, "deps");
+  if (PrintScopeVarListKwarg(op, kAttrResourceDeps, "resource_deps")) printed = true;
+  if (op->HasAttr(kAttrCalendarPort)) {
+    stream_ << ", calendar_port=" << std::quoted(op->GetAttr<std::string>(kAttrCalendarPort));
+    if (op->HasAttr("calendar_cost")) {
+      stream_ << ", calendar_cost=";
+      PrintAttrValue(op->GetAttr<std::vector<int32_t>>("calendar_cost"), op->span_);
+    }
+    printed = true;
+  }
+  return printed;
 }
 
 // One ``<indent>pl.set_cache_policy(<tensor>, pl.CachePolicy.<NAME>)`` line per

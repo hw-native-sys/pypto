@@ -247,7 +247,8 @@ class MaterializeTensorStridesMutator : public IRMutator {
     new_attrs.reserve(op->attrs_.size());
     bool attrs_changed = false;
     for (const auto& [k, v] : op->attrs_) {
-      if (k == kAttrManualDepEdges || k == kAttrCompilerManualDepEdges || k == kAttrDumpVars) {
+      if (k == kAttrManualDepEdges || k == kAttrResourceDeps || k == kAttrCompilerManualDepEdges ||
+          k == kAttrDumpVars) {
         if (const auto* edges = std::any_cast<std::vector<VarPtr>>(&v)) {
           std::vector<VarPtr> new_edges;
           new_edges.reserve(edges->size());

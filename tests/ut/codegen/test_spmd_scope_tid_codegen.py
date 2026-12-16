@@ -738,10 +738,6 @@ class TestSpmdScopeTaskIdCodegen:
         assert hbg.count("params_t0.launch_spec.set_phase_anchor(true);") == 1
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 @pytest.mark.parametrize(("scope", "capture"), [("spmd", False), ("spmd", True), ("cluster_spmd", False)])
 def test_dispatch_scope_hoists_scalar_argument_conversions(tmp_path, scope, capture):
     """A dispatch wrapper must receive scalar conversions as caller inputs."""
@@ -773,3 +769,55 @@ class ScalarDispatch:
         assert "rt_submit_aiv_task" in cpp
     finally:
         backend.reset_for_testing()
+
+
+def test_calendar_resource_predecessor_is_separate_from_completion():
+    """A protected Mesh must not become a completion prerequisite of Gather."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            a: pl.Tensor[[4, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+        ) -> pl.Tensor[[4, 16], pl.FP32]:
+            with pl.spmd(
+                4, sync_start=True, calendar_port="fused_peer_exchange", calendar_cost=(8, 2, 3, 9)
+            ) as mesh:
+                row = pl.tile.get_block_idx()
+                pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+            with pl.spmd(3, calendar_port="publish_peers") as published:
+                row = pl.tile.get_block_idx()
+                pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+            with pl.spmd(4, deps=[published], resource_deps=[mesh, None], calendar_port="gather_peers"):
+                row = pl.tile.get_block_idx()
+                pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+            return out
+
+    pipeline = TestSpmdScopeTaskIdCodegen
+    # Exercise the normal round-trip instruments and binary serialization
+    # before selecting the backend at code generation.
+    outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(P))
+    clustered = passes.outline_cluster_scopes()(outlined)
+    transformed = passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(clustered))
+    restored = ir.deserialize(ir.serialize(transformed))
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        code = pipeline._codegen(restored)
+    assert code.count("rt_submit_task_with_resource_deps(") == 1, code
+    assert code.count("pypto_bind_port(") == 3, code
+    assert "rt_register_communication(task, ports, count)" in code
+    assert "CalendarRole::fused_peer_exchange, 1, 8, 2, 3, 9)" in code
+    assert "CalendarRole::publish_peers, 0, 0, 0, 0, 0)" in code
+    assert "params_t0.launch_spec.set_require_sync_start(true)" in code
+    assert "params_t2.set_dependencies(params_t2_deps, params_t2_deps_count)" in code
+    for index, deps in [(0, "resource_deps"), (1, "deps")]:
+        alias = re.search(rf"TaskId (\w+) = task_{index}_outs\.task_id\(\);", code)
+        assert alias, code
+        assert f"params_t2_{deps}[params_t2_{deps}_count++] = {alias[1]};" in code
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

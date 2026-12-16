@@ -304,6 +304,10 @@ class DistributedCodegen : public CodegenBase {
   std::map<std::vector<ir::VarPtr>, std::string> ccu_binding_tables_;
   std::unordered_map<const ir::Var*, std::vector<std::string>> ccu_tables_after_registration_;
   std::unordered_map<const ir::Var*, ir::CommDomainScopeStmtPtr> allocation_domains_;
+  // Annotated CHIP entries are valid only in a complete rank loop. While that
+  // loop is active, codegen stages members without touching the worker DAG.
+  std::set<std::string> calendar_entries_;
+  std::string calendar_loop_var_;
   ir::ProgramPtr program_;
   CodeEmitter emitter_;
 

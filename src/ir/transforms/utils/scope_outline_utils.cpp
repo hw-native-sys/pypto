@@ -2571,6 +2571,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   //     as ``pl.no_dep(t)`` wrappers at explicit kernel call sites.
   VarPtr scope_task_id_var = op->GetAttr<VarPtr>(kAttrTaskIdVar);
   std::vector<VarPtr> scope_dep_edges = op->GetAttr<std::vector<VarPtr>>(kAttrManualDepEdges);
+  auto resource_deps = op->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps);
+  auto calendar_port = op->GetAttr<std::string>(kAttrCalendarPort);
   std::vector<VarPtr> scope_no_dep_vars = op->GetAttr<std::vector<VarPtr>>(kAttrArgDirOverrideVars);
   // Scope-level selective-dump carrier (from ``pl.dump_tag`` at parse, an
   // explicit / round-trip ``dumps=`` list, or the inline-call ``dump_vars``
@@ -2624,7 +2626,9 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // without ``as tid`` gets a synthetic (unused) TaskId Var; DCE keeps the
   // Submit itself alive (task launches are effectful) and codegen skips the
   // unconsumed trailing tuple element.
-  if ((!scope_dep_edges.empty() || scope_allow_early_resolve || scope_predicate) && !scope_task_id_var) {
+  if ((!scope_dep_edges.empty() || !resource_deps.empty() || !calendar_port.empty() ||
+       scope_allow_early_resolve || scope_predicate) &&
+      !scope_task_id_var) {
     scope_task_id_var = std::make_shared<Var>(GenerateFreshSSAName("tid"),
                                               std::make_shared<ScalarType>(DataType::TASK_ID), op->span_);
     var_types_[scope_task_id_var.get()] = scope_task_id_var->GetType();
@@ -2727,6 +2731,11 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     }
     if (scope_calendar_hash) {
       submit_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
+    }
+    if (!resource_deps.empty()) submit_attrs.emplace_back(kAttrResourceDeps, std::move(resource_deps));
+    if (!calendar_port.empty()) submit_attrs.emplace_back(kAttrCalendarPort, std::move(calendar_port));
+    if (op->HasAttr("calendar_cost")) {
+      submit_attrs.emplace_back("calendar_cost", op->GetAttr<std::vector<int32_t>>("calendar_cost"));
     }
     if (scope_prestage_roots) submit_attrs.emplace_back(kAttrPrestageRoots, true);
     // Launch spec in the first-class Submit fields — the same shape

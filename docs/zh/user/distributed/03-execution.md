@@ -32,6 +32,27 @@ HOST 通信域访问远端窗口时的 SDMA 需求。注册 CHIP 和 SubWorker �
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
 `python examples/runtime/export_host_orchestration.py`。
 
+## Calendar 整组通信
+
+带 `calendar_port` 的 CHIP 任务要求 A5 `host_build_graph`。在 HOST 上用一个从零开始、
+步长为一的循环，每个 rank 调用一次 CHIP 入口，并声明 `worker=rank`。所有通信域须使用
+相同的有序 Worker 列表。PyPTO 收集各卡实参后提交一次整组调用。运行时检查成员完整性，
+用底层 Buffer 身份保护窗口复用。入口返回前须完成数据消费与信号复位。循环重复执行时，
+每次都会创建独立的逻辑轮次。
+
+| 端口 | block 与通信对象 |
+| ---- | ---------------- |
+| `fused_peer_exchange` | 必须使用 `sync_start=True`。前 N−1 个 block 按 rank 顺序跳过自身，分别发布给其他卡。所有 block 等待其他所有卡。 |
+| `publish_peers` 和 `gather_peers` | N−1 个 block 向其他卡发布。Gather 的第 r 个 block 等待第 r 张卡，本卡除外。 |
+| `publish_all` 和 `gather_all` | N 个 block 向所有卡发布，包括本卡。每个 Gather block 等待所有卡。 |
+
+同类发布再次开始前，须完成一对发布和 Gather 的声明。保留本卡发布到 Gather 的完成边，
+各卡使用相同的逻辑顺序，先发布数据再通知。未校准时仅做安全排程。如需联合性能选表，
+为每个端口提供已验证的 `calendar_cost=(prefix, tail, transit, margin)`，单位为周期。
+模型 1 使用等待前的本地工作、等待后的本地工作、发布传输时间以及覆盖残差和换表成本的整组上界。
+独立发布任务的 prefix 和 tail 须为零，接收任务的 transit 须为零。融合任务将 prefix 同时用于
+发布和抵达。整组取最大的 margin。设备或形状变化后须重新校准。
+
 ## 向 Simpler 导出 CHIP callable
 
 `compiled.get_simpler_callable("chip_entry")` 返回具名的 `ChipCallable`、

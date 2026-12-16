@@ -24,6 +24,33 @@ The caller owns placement, buffers, communication domains, and cleanup.
 Run the complete example with
 `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
 
+## Grouped Calendar communication
+
+A CHIP task with `calendar_port` requires A5 `host_build_graph`. Call the CHIP
+entry once per rank from a single HOST loop starting at zero, with step one
+and `worker=rank`. All communication domains must list the same ordered workers.
+PyPTO collects all arguments and submits one group. The runtime checks the
+complete member set and uses the backing buffer identities to protect window
+reuse. The entry must finish consuming the data and resetting signals before
+it returns. Each run through the loop creates fresh logical rounds.
+
+| Port | Block and peer mapping |
+| ---- | ---------------------- |
+| `fused_peer_exchange` | Use `sync_start=True`. The first N−1 blocks publish to peers in rank order skipping self. All blocks wait for all other ranks. |
+| `publish_peers` and `gather_peers` | N−1 blocks publish to other ranks. Gather block r waits for rank r unless local. |
+| `publish_all` and `gather_all` | N blocks publish to all ranks including self. Every gather block waits for every rank. |
+
+Pair each split publish with one matching gather before another publish of the
+same kind. Keep a completion edge from publication to gather. Use the same
+logical order on every rank and publish data before signaling. Leave ports
+uncalibrated for safety-only planning. To opt into joint performance selection,
+supply verified `calendar_cost=(prefix, tail, transit, margin)` cycle counts on
+every port. Model 1 uses the local pre-wait work, post-wait work, publisher
+transit and a group-wide bound on residual error plus plan-switch costs.
+Use zero prefix and tail for split publishers and zero transit for receivers.
+A fused task uses its prefix for both publication and arrival. The group takes
+the largest declared margin. Recalibrate when device or workload shape changes.
+
 ## Export a CHIP callable to Simpler
 
 `compiled.get_simpler_callable("chip_entry")` returns the named

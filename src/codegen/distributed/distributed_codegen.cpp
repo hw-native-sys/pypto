@@ -43,6 +43,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
@@ -63,6 +64,27 @@ namespace codegen {
 // is name-mangling-friendly while ``name=`` stays a stable runtime tag.
 namespace {
 constexpr const char kCommDomainHandlePrefix[] = "__";
+
+// The port is a property of this orchestration instance, independent of the
+// kernel selected after inlining, deduplication or role splitting.
+class CalendarPortFinder : public ir::IRVisitor {
+ public:
+  bool found = false;
+
+ protected:
+  void VisitExpr_(const ir::CallPtr& op) override {
+    found |= op->HasAttr(ir::kAttrCalendarPort);
+    IRVisitor::VisitExpr_(op);
+  }
+  void VisitExpr_(const ir::SubmitPtr& op) override {
+    found |= op->HasAttr(ir::kAttrCalendarPort);
+    IRVisitor::VisitExpr_(op);
+  }
+  void VisitStmt_(const ir::SpmdScopeStmtPtr& op) override {
+    found |= op->HasAttr(ir::kAttrCalendarPort);
+    IRVisitor::VisitStmt_(op);
+  }
+};
 
 std::string HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) {
   return std::string(kCommDomainHandlePrefix) + scope->name_hint_;
@@ -130,6 +152,14 @@ std::string DistributedCodegen::Generate(const ir::ProgramPtr& program,
   ir::return_lineage::ScopedTraceCache return_cache(/*require_terminal_returns=*/true);
 
   program_ = program;
+  calendar_entries_.clear();
+  calendar_loop_var_.clear();
+  for (const auto& [_, function] : program->functions_) {
+    if (function->func_type_ != ir::FunctionType::Orchestration) continue;
+    CalendarPortFinder finder;
+    finder.VisitStmt(function->body_);
+    if (finder.found) calendar_entries_.insert(function->name_);
+  }
   emitter_.Clear();
   workers_.clear();
   orchestrators_.clear();
@@ -335,6 +365,9 @@ void DistributedCodegen::EmitImports() {
   // namespacing half is a no-op when DFX is off.
   emitter_.EmitLine("from pypto.runtime.distributed_runner import add_chip_tensor_arg, _submit_chip");
   emitter_.EmitLine("from pypto.runtime.distributed_runner import prepare_rank_column");
+  if (!calendar_entries_.empty()) {
+    emitter_.EmitLine("from pypto.runtime.distributed_runner import submit_chip_group");
+  }
 }
 
 void DistributedCodegen::EmitExternalWindowArgs(const ir::FunctionPtr& func) {
@@ -1200,6 +1233,28 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   current_expr_value_ = "";
 
   const auto seq = op->body_->stmts_;
+  // Only accept a single top-level annotated dispatch per rank. The runtime
+  // verifies that all participating domains agree with the resulting order.
+  bool calendar_loop = false;
+  for (const auto& stmt : seq->stmts_) {
+    auto assign = ir::As<ir::AssignStmt>(stmt);
+    auto eval = ir::As<ir::EvalStmt>(stmt);
+    if (!assign && !eval) continue;
+    auto call = ir::transform_utils::AsCallOrSubmitView(assign ? assign->value_ : eval->expr_);
+    if (!call || !ir::As<ir::GlobalVar>(call->op_) || !calendar_entries_.count(call->op_->name_)) continue;
+    CHECK_SPAN(
+        !calendar_loop && calendar_loop_var_.empty() && op->iter_args_.empty() && start == "0" && step == "1",
+        op->span_)
+        << "Calendar communication requires one rank-indexed dispatch per iteration";
+    calendar_loop = true;
+    calendar_loop_var_ = loop_var;
+    emitter_.EmitLine("__calendar_members = []");
+  }
+  auto finish_group = [&]() {
+    if (!calendar_loop) return;
+    emitter_.EmitLine("submit_chip_group(orch, config, __calendar_members, " + stop + ")");
+    calendar_loop_var_.clear();
+  };
   const auto dispatch =
       op->iter_args_.empty() && start == "0" && step == "1" ? RankLoopDispatch(seq) : nullptr;
   auto gv = dispatch ? std::dynamic_pointer_cast<const ir::GlobalVar>(dispatch->op_) : nullptr;
@@ -1226,6 +1281,7 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   if (columns.empty()) {
     EmitLoop("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):", op->iter_args_,
              op->body_, op->return_vars_);
+    finish_group();
     return;
   }
   emitter_.EmitLine("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):");
@@ -1251,6 +1307,7 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   VisitStmt(seq->stmts_.back());
   rank_wire_args_.clear();
   emitter_.DecreaseIndent();
+  finish_group();
 }
 
 void DistributedCodegen::VisitStmt_(const ir::WhileStmtPtr& op) {
@@ -1504,6 +1561,7 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       << "pl.submit(...) in distributed HOST orchestration only supports next-level CHIP dispatches; "
          "submit same-level SubWorker calls directly instead";
   CHECK_SPAN(!submit || (!submit->core_num_.has_value() && !submit->sync_start_ &&
+                         !submit->HasAttr(ir::kAttrResourceDeps) && !submit->HasAttr(ir::kAttrCalendarPort) &&
                          !submit->allow_early_resolve_ && !submit->predicate_.has_value()),
              call->span_)
       << "Distributed HOST pl.submit(...) supports explicit deps only; core_num, sync_start, "
@@ -1536,6 +1594,12 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   // arg emit) and the trailing ``worker=<r>`` kwarg on ``submit_next_level``.
   // Empty string means no ``device=`` was set — comm-less L3 dispatch path.
   std::string rank_expr = ResolveRankExpr(call);
+  const bool grouped = calendar_entries_.count(callee->name_) > 0;
+  CHECK_SPAN(!grouped || (!calendar_loop_var_.empty() && rank_expr == calendar_loop_var_), call->span_)
+      << "Calendar communication requires a complete rank loop with worker=rank";
+  CHECK_SPAN(calendar_loop_var_.empty() || grouped, call->span_)
+      << "Separate other worker calls from a Calendar rank loop";
+  std::string calendar_slots;
 
   // Every comm domain whose window buffers this dispatch references, in first-reference
   // order and deduplicated. One ordering token is appended per domain below.
@@ -1603,6 +1667,11 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
         }
         domain = HandleVarForScope(scope);
         slot = "\"" + SanitizeName(window->name_hint_) + "\"";
+      }
+      if (grouped) {
+        // INPUT describes local tensor access. A peer can still publish into
+        // that window. Protect mutable window backings across the entire Run.
+        calendar_slots += "(" + domain + ", " + slot + "), ";
       }
       emitter_.EmitLine(ta_var + ".add_tensor(" + domain + "[" + rank_expr + "].buffers[" + slot +
                         "].tensor(shapes=" + FormatShapeTuple(dist_type->shape_) + ", dtype=DataType." +
@@ -1805,16 +1874,27 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     }
     emitter_.EmitLine("_keep.append(" + ta_var + ")");
     const std::string worker_arg = rank_expr.empty() ? "None" : rank_expr;
-    std::string ccu_config;
+    std::string ccu_bindings;
     // SubmitToCallView carries both binding attrs through to this common dispatch path.
     if (call->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       const auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker);
-      ccu_config = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + worker_arg + "]";
+      ccu_bindings = ccu_binding_tables_.at(regs) + "[" + worker_arg + "]";
     } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
-      ccu_config = ", ccu_bindings=" + FormatCcuBindings(regs);
+      ccu_bindings = FormatCcuBindings(regs);
     }
-    const std::string submit_expr = "_submit_chip(orch, callables[\"" + callee->name_ + "\"], " + ta_var +
-                                    ", config, " + worker_arg + ccu_config + ")";
+    std::string submit_expr;
+    if (grouped) {
+      CHECK_SPAN(!calendar_slots.empty(), call->span_)
+          << "A Calendar group requires declared communication windows";
+      const auto bindings = ccu_bindings.empty() ? "None" : ccu_bindings;
+      submit_expr = "__calendar_members.append((callables[\"" + callee->name_ + "\"], " + ta_var + ", " +
+                    worker_arg + ", [" + calendar_slots + "], " + bindings + "))";
+      CHECK_SPAN(!submit, call->span_) << "A grouped Calendar dispatch cannot expose a per-rank TaskHandle";
+    } else {
+      const auto ccu_config = ccu_bindings.empty() ? "" : ", ccu_bindings=" + ccu_bindings;
+      submit_expr = "_submit_chip(orch, callables[\"" + callee->name_ + "\"], " + ta_var + ", config, " +
+                    worker_arg + ccu_config + ")";
+    }
     if (submit) {
       // The producer TaskId is the LAST element of the Submit's own return
       // tuple (the parser builds ``TupleType([*callee returns, Scalar[TASK_ID]])``).

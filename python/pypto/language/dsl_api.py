@@ -15,8 +15,15 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union, cast, overload
 
 if TYPE_CHECKING:
+    from typing_extensions import TypedDict, Unpack
+
     from pypto.language.typing import Array, Tensor, Tile
     from pypto.pypto_core import ir
+
+    class _CalendarOptions(TypedDict, total=False):
+        calendar_port: str
+        calendar_cost: tuple[int, int, int, int]
+
 
 from pypto.language.typing.scalar import Scalar
 from pypto.pypto_core import ir as _ir
@@ -972,9 +979,11 @@ def spmd(
     name_hint: str = "",
     optimizations: list[Optimization] | None = None,
     deps: list[Any] | None = None,
+    resource_deps: list[Any] | None = None,
     allow_early_resolve: bool = False,
     predicate: Any = None,
     dumps: list[Any] | None = None,
+    **calendar: Unpack[_CalendarOptions],
 ) -> SpmdContext:
     """Dispatch a kernel with SPMD (Single Program Multiple Data) multi-block execution.
 
@@ -1049,6 +1058,18 @@ def spmd(
         name_hint: Optional name hint for the outlined function.
         optimizations: Optional list literal containing only ``pl.split(mode)``
             entries (the parser inspects the AST).
+        resource_deps: Optional placement-only TaskIds. The Host Calendar protects
+            these tasks from core starvation. This does not wait for completion.
+        **calendar: Optional keywords for grouped Host Calendar execution.
+            ``calendar_port`` specifies the communication role.
+            Use ``fused_peer_exchange`` with synchronous start, or a paired
+            ``publish_peers`` / ``gather_peers`` or ``publish_all`` / ``gather_all``.
+            ``calendar_cost`` supplies verified model-1 cycle calibration for this port
+            as (prefix, tail, transit, margin). In a fused exchange the prefix
+            must cover both sending blocks up to publication and all receiving
+            blocks up to the wait. The margin covers group prediction error
+            and switching cost. Omit for safety-only planning when these
+            quantities are unknown or the blocks need different prefixes.
         deps: Optional explicit producer-edge list (TaskId Vars and/or ``None``
             sentinels), accepted on all three forms. Lowered to the outlined
             Submit's ``manual_dep_edges``; codegen packs it into a

@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import inspect
+import itertools
 import json
 import logging
 import math
@@ -1254,6 +1255,75 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     # reset per run, permanent now that a prepared worker carries it across
     # runs. The marker already at ``d{k}`` is overwritten by the next submit.
     idx_map[rank_label] = k + 1
+    return handle
+
+
+# Logical epochs cover repeated calls through persistent workers. Buffer
+# generations change only when the backing allocation itself is reinitialized.
+_calendar_epochs = itertools.count(1)
+_CalendarMember = tuple[Any, Any, int, list[tuple[Any, str]], list[Any] | None]
+
+
+def _calendar_group(members: list[_CalendarMember], size: int) -> dict[str, Any]:
+    workers = [member[2] for member in members]
+    if len(workers) != size or not 2 <= size <= 64 or len(set(workers)) != size:
+        raise ValueError("Calendar workers must cover each rank exactly once")
+    if not members[0][3]:
+        raise ValueError("Calendar communication requires declared windows")
+    primary = members[0][3][0][0]
+    storage: dict[tuple[int, int, int], bool] = {}
+    expected = [(id(domain), name) for domain, name in members[0][3]]
+    for _, _, worker, slots, _ in members:
+        if [(id(domain), name) for domain, name in slots] != expected:
+            raise ValueError("Calendar members must share their communication windows")
+        for domain, name in slots:
+            if list(domain.workers) != workers:
+                raise ValueError("Calendar workers must match domain rank order")
+            # An entire backing allocation is one canonical slot. This covers
+            # aliases and subviews across domains without comparing GM pointers.
+            buffer = domain[worker].buffers[name]
+            identity = buffer.identity
+            key = (int.from_bytes(identity.owner_instance_id, "big"), identity.buffer_id, identity.generation)
+            # Local reads can alias remote publications. Shared read leases
+            # are sound only when the actual backing forbids all writers.
+            storage[key] = buffer.access.name != "READ" or storage.get(key, False)
+    epoch = next(_calendar_epochs)
+    return {
+        "version": 1,
+        "workers": workers,
+        "domain": primary.domain_id,
+        "generation": primary.generation,
+        "storage": [(*key, 0, write, epoch) for key, write in storage.items()],
+        "completion_covers_reset": True,
+    }
+
+
+def submit_chip_group(orch: Any, config: Any, members: list[_CalendarMember], size: int) -> Any:
+    """Submit a complete rank loop once. Rejection must not advance DFX indices."""
+    descriptor = _calendar_group(members, size)
+    callable_id = members[0][0]
+    if any(member[0] is not callable_id for member in members):
+        raise ValueError("A Calendar rank loop must dispatch one CHIP entry")
+    bindings = {worker: regs or [] for _, _, worker, _, regs in members}
+    indices = getattr(orch, "_dfx_dispatch_idx", {})
+    if config.output_prefix:
+        for worker in descriptor["workers"]:
+            label = _dfx_rank_label(worker)
+            path = Path(config.output_prefix) / label / f"d{indices.get(label, 0)}"
+            _record_dispatch_program(orch, callable_id, path)
+    handle = orch.submit_next_level_group(
+        callable_id,
+        [member[1] for member in members],
+        config,
+        workers=descriptor["workers"],
+        ccu_bindings=bindings if any(bindings.values()) else None,
+        calendar_group=descriptor,
+    )
+    if config.output_prefix:
+        for worker in descriptor["workers"]:
+            label = _dfx_rank_label(worker)
+            indices[label] = indices.get(label, 0) + 1
+        orch._dfx_dispatch_idx = indices
     return handle
 
 
