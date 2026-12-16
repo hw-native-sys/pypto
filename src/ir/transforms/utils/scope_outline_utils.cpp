@@ -1540,9 +1540,13 @@ void OrderTensorCaptures(std::vector<VarPtr>& inputs, std::vector<ParamDirection
 // just those forward references to the extent the descriptor would read.
 class CaptureTypeResolver : public IRMutator {
  public:
-  TypePtr Declare(const VarPtr& input) {
-    auto type = RemapTypeViaVisitor(input->GetType());
-    declared_.insert(input.get());
+  TypePtr Declare(const VarPtr& input, const VarPtr& binding) {
+    // A previous dispatch can materialize a strided view into compact storage.
+    // Use its actual type, but keep references in the original body's namespace
+    // until all captures are substituted with fresh parameters.
+    auto type = RemapTypeViaVisitor(binding->GetType());
+    declared_.emplace(input.get(), input);
+    declared_.emplace(binding.get(), input);
     return type;
   }
 
@@ -1554,11 +1558,16 @@ class CaptureTypeResolver : public IRMutator {
     }
     return IRMutator::VisitExpr_(call);
   }
-  ExprPtr VisitExpr_(const VarPtr& var) override { return var; }
-  ExprPtr VisitExpr_(const IterArgPtr& var) override { return var; }
+  ExprPtr VisitExpr_(const VarPtr& var) override {
+    auto it = declared_.find(var.get());
+    return it == declared_.end() ? var : it->second;
+  }
+  ExprPtr VisitExpr_(const IterArgPtr& var) override {
+    return VisitExpr_(std::static_pointer_cast<const Var>(var));
+  }
 
  private:
-  std::unordered_set<const Var*> declared_;
+  std::unordered_map<const Var*, VarPtr> declared_;
 };
 
 // Index aliases and writebacks together in SSA order. Two slices of the
@@ -2248,8 +2257,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   std::vector<VarPtr> input_params;
   std::unordered_map<const Var*, VarPtr> var_substitution_map;
   for (const auto& input_var : input_vars) {
-    auto param_var =
-        std::make_shared<Var>(input_var->name_hint_, capture_types.Declare(input_var), op->span_);
+    auto param_var = std::make_shared<Var>(
+        input_var->name_hint_, capture_types.Declare(input_var, ResolveCallerBinding(input_var)), op->span_);
     input_params.push_back(param_var);
     // input_var.get() is the body pointer (var_objects_ is identity), so the
     // substitution reaches the actual use-site in the scope body.
@@ -2305,6 +2314,32 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     }
     [[nodiscard]] const std::unordered_map<const Expr*, ExprPtr>& GetVarRemap() const { return var_remap_; }
     TypePtr RemapType(const TypePtr& type) { return RemapTypeViaVisitor(type); }
+
+   protected:
+    ExprPtr VisitExpr_(const CallPtr& op) override {
+      auto value = IRMutator::VisitExpr_(op);
+      if (!IsOp(op, "tile.store") || op->args_.size() < 3) return value;
+      auto store = As<Call>(value);
+      if (structural_equal(op->args_[2]->GetType(), store->args_[2]->GetType())) return value;
+      // The new destination supplies the stride. The store may also extend
+      // its valid region, so copying the destination type is insufficient.
+      const auto& deduce = OpRegistry::GetInstance().GetEntry("tile.store").GetDeduceType();
+      return std::make_shared<Call>(store->op_, store->args_, store->kwargs_, store->attrs_,
+                                    deduce(store->args_, store->kwargs_), store->span_);
+    }
+
+    StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+      auto stmt = As<AssignStmt>(IRMutator::VisitStmt_(op));
+      // StoreEvalToAssignMutator also binds aliases of explicit store results.
+      if ((!IsOp(As<Call>(stmt->value_), "tile.store") && !AsVarLike(stmt->value_)) ||
+          !AsTensorTypeLike(stmt->var_->GetType()) ||
+          structural_equal(stmt->var_->GetType(), stmt->value_->GetType())) {
+        return stmt;
+      }
+      auto var = std::make_shared<Var>(stmt->var_->name_hint_, stmt->value_->GetType(), stmt->var_->span_);
+      var_remap_[op->var_.get()] = var;
+      return std::make_shared<AssignStmt>(var, stmt->value_, stmt->span_);
+    }
   };
   TrackingSubstituteMutator subst_mutator(var_substitution_map);
   // Remap annotations even for parameters that are only used through types.

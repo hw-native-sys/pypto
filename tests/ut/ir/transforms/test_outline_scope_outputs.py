@@ -423,6 +423,39 @@ class Before:
 
 
 @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_recapture_materialized_slice(submit):
+    """A later kernel must address the compact copy, including when it updates the slice."""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function
+    def main(self, x: pl.Tensor[[16, 64], pl.FP32, pl.TensorView(stride=[64, 1])],
+             y: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="compute"):
+            result = pl.tensor.slice(x, [16, 32], [0, 0], [8, 32])
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="update"){" as done" if submit else ""}:
+            pl.store(pl.load(y, [0, 0], [16, 32]), [0, 0], result)
+        return result
+""")
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    compute = after.get_function("compute")
+    update = after.get_function("update")
+    assert compute is not None and update is not None and isinstance(update.body, ir.SeqStmts)
+    ir.assert_structural_equal(compute.return_types[0], update.params[-1].type)
+    ir.assert_structural_equal(update.params[-1].type, update.return_types[0])
+    store = update.body.stmts[-2]
+    assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
+    written = store.value.type
+    assert isinstance(written, ir.TensorType) and written.tensor_view is not None
+    assert not written.tensor_view.stride
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.AssignTypeSymmetry)
+    props.insert(passes.IRProperty.UseAfterDef)
+    props.insert(passes.IRProperty.SSAForm)
+    passes.verify_properties(props, after, "OutlineIncoreScopes")
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
 def test_graph_exports_distinct_slices_after_void_write(submit):
     """Replay both views of the updated parent. An orchestration assemble emits no copy."""
     kernel = """
