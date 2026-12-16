@@ -7888,6 +7888,9 @@ class TestConvertCrossCoreSplitOps:
             finder.visit_stmt(scope.body)
             assert finder.found, f"{op_name} missing from the trailing split_aiv region"
 
+    # In the four shard/gather cases below, the store fills ret0__out. The
+    # outlined ABI returns that exact parameter, so the structural comparison
+    # must distinguish it from the store's SSA result (_ret0__store).
     def test_aiv_shard_up_down_lowers_to_tile_aiv_shard(self):
         """``pl.aiv_shard(cube_tensor)`` in an UP_DOWN ``split_aiv`` region lowers to
         ``tile.aiv_shard`` with split axis 0 halved ([128, 128] -> [64, 128]) and Vec

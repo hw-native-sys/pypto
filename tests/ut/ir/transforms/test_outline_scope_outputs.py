@@ -344,5 +344,111 @@ def test_cluster_forwards_internal_storage_without_an_extra_copy():
         passes.verify_properties(properties, program, "scope output propagation")
 
 
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_fresh_aliases_share_only_their_own_slot(submit):
+    """The alias and the independent add have identical types and different storage."""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function
+    def main(self, x: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="compute"){" as done" if submit else ""}:
+            value = pl.add(x, x)
+            alias = value
+            other = pl.add(x, x)
+        return pl.add(pl.add(value, alias), other)
+""")
+    launch = "pl.submit(self.compute, x, buf, second)" if submit else "self.compute(x, buf, second)"
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def compute(self, x: pl.Tensor[[8], pl.FP32], buf: pl.Out[pl.Tensor[[8], pl.FP32]],
+                second: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        value = pl.add(x, x)
+        _stored = pl.assemble(buf, value, [0])
+        alias = value
+        other = pl.add(x, x)
+        _stored2 = pl.assemble(second, other, [0])
+        return buf, second
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+        buf = pl.create_tensor([8], dtype=pl.FP32)
+        second = pl.create_tensor([8], dtype=pl.FP32)
+        results = {launch}
+        value = results[0]
+        other = results[1]
+        {"done = results[2]" if submit else ""}
+        alias = value
+        return pl.add(pl.add(value, alias), other)
+""")
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_export_view_after_store(submit):
+    """A store through a sibling alias must precede the copy to compact caller storage."""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function
+    def main(self, x: pl.InOut[pl.Tensor[[16, 64], pl.FP32, pl.TensorView(stride=[64, 1])]],
+             y: pl.Tensor[[16, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="compute"){" as done" if submit else ""}:
+            result = pl.tensor.slice(x, [16, 32], [0, 0], [8, 32])
+            alias = result
+            pl.store(pl.load(y, [0, 0], [16, 32]), [0, 0], alias)
+        return pl.add(result, y)
+""")
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    compute = after.get_function("compute")
+    assert compute is not None and isinstance(compute.body, ir.SeqStmts)
+    store, copy = compute.body.stmts[-3:-1]
+    assert isinstance(store, ir.EvalStmt) and isinstance(store.expr, ir.Call)
+    assert store.expr.op.name == ir.get_op("tile.store").name
+    assert isinstance(copy, ir.AssignStmt) and isinstance(copy.value, ir.Call)
+    assert copy.value.op.name == ir.get_op("tensor.assemble").name
+    # Keep the valid extent, but the new allocation has no gap between rows.
+    output = compute.params[-1].type
+    assert isinstance(output, ir.TensorType) and output.tensor_view is not None
+    assert not output.tensor_view.stride
+    assert [dim.value for dim in output.tensor_view.valid_shape if isinstance(dim, ir.ConstInt)] == [8, 32]
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.AssignTypeSymmetry)
+    props.insert(passes.IRProperty.SSAForm)
+    passes.verify_properties(props, after, "OutlineIncoreScopes")
+
+
+def test_outline_call_with_early_return():
+    """A local call's ambiguous return does not impose distributed HOST restrictions."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Opaque)
+        def pick(
+            self, x: pl.Tensor[[8], pl.FP32], y: pl.Tensor[[8], pl.FP32], cond: pl.Scalar[pl.BOOL]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            if cond:
+                return x
+            return y
+
+        @pl.function
+        def main(
+            self, x: pl.Tensor[[8], pl.FP32], y: pl.Tensor[[8], pl.FP32], cond: pl.Scalar[pl.BOOL]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="compute"):
+                tmp = self.pick(x, y, cond)
+                result = pl.add(tmp, y)
+            return result
+
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+    compute = after.get_function("compute")
+    assert compute is not None and len(compute.return_types) == 1
+    assert compute.param_directions[-1] == ir.ParamDirection.Out
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

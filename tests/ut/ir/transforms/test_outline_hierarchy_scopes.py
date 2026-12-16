@@ -262,9 +262,7 @@ class TestOutlineHierarchyScopes:
         ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
 
     def test_outline_multiple_inputs(self):
-        """A scope that reads two outer variables produces a 2-param outlined
-        function; the captured Vars are the call args in first-use order
-        (source: input_vars built from body_collector.var_uses_ordered)."""
+        """Two captured inputs in first-use order precede the output parameter."""
 
         @pl.program
         class Before:

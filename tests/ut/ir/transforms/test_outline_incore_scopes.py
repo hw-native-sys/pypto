@@ -1795,7 +1795,7 @@ class TestOutlineSubmitTaskId:
         carries ``tid0`` in its first-class ``deps_`` field (folded from the
         scope's ``manual_dep_edges`` attr because ``task_id_var`` is set;
         scope_outline_utils.h:896-901). The Expected expresses this as
-        ``pl.submit(self.main_incore_1, y, deps=[tid0])``.
+        ``pl.submit(self.main_incore_1, y, z_out, deps=[tid0])``.
         """
 
         @pl.program

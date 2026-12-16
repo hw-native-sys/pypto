@@ -273,7 +273,11 @@ follows the complete tuple. A scope with no results stays void.
 
 A fresh computation or a branch with conflicting storage roots gets a new
 `Out` parameter. The caller allocates its buffer and the producer writes
-into it. Existing output allocations move to the caller. Tiles and registers
+into it after the last in-place write. Aliases of one result share this
+destination. Distinct slices keep separate slots even when they share storage.
+The dense copy keeps the valid shape, padding and layout, including NZ block
+width, and uses the destination's stride. Existing output allocations move
+to the caller. Tiles and registers
 must stay inside the kernel. The outliner prunes dead loop carries before
 checking for escaping tiles, preserving live completion IDs.
 

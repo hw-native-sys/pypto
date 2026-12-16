@@ -454,7 +454,8 @@ class ScopeOutliner : public IRMutator {
   /// enclosing ``InOut`` param.
   [[nodiscard]] std::vector<ParamDirection> InferParamDirections(
       const std::vector<VarPtr>& input_vars, const StmtPtr& body,
-      const std::unordered_set<const Var*>& store_output_set) const;
+      const std::unordered_set<const Var*>& store_output_set,
+      const std::unordered_map<const Var*, const Var*>& storage_roots) const;
 
   std::string func_name_;
   std::unordered_map<const Var*, TypePtr> var_types_;
