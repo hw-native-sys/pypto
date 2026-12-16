@@ -1060,10 +1060,11 @@ def spmd(
             entries (the parser inspects the AST).
         resource_deps: Optional placement-only TaskIds. The Host Calendar protects
             these tasks from core starvation. This does not wait for completion.
-        calendar_port: Communication role for grouped Host Calendar execution.
+        **calendar: Optional keywords for grouped Host Calendar execution.
+            ``calendar_port`` specifies the communication role.
             Use ``fused_peer_exchange`` with synchronous start, or a paired
             ``publish_peers`` / ``gather_peers`` or ``publish_all`` / ``gather_all``.
-        calendar_cost: Optional verified model-1 cycle calibration for this port
+            ``calendar_cost`` supplies verified model-1 cycle calibration for this port
             as (prefix, tail, transit, margin). In a fused exchange the prefix
             must cover both sending blocks up to publication and all receiving
             blocks up to the wait. The margin covers group prediction error
