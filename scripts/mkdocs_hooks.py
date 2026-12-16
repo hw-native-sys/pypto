@@ -29,6 +29,7 @@ from copy import copy
 from typing import Any
 
 from jinja2 import ChoiceLoader, DictLoader, Environment, PrefixLoader
+from markdown.extensions.toc import slugify_unicode
 from mkdocs.structure.nav import Navigation
 
 # Matches inline markdown links and images: `[label](target)` / `![alt](target)`,
@@ -90,6 +91,11 @@ def _code_spans(markdown: str) -> list[tuple[int, int]]:
     if open_at is not None:
         spans.append((open_at, len(markdown)))
     return spans
+
+
+def on_config(config: Any) -> None:
+    """Keep Chinese text in heading IDs so section links match the Markdown."""
+    config.mdx_configs["toc"]["slugify"] = slugify_unicode
 
 
 def on_page_markdown(markdown: str, page: Any, config: Any, files: Any) -> str:
