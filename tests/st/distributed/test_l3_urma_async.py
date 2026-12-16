@@ -2148,6 +2148,7 @@ def _build_controlled_put(*, nocqe_prefix: bool):
 
     @pl.jit.incore
     def rendezvous(
+        # Ordering-only input: run the rendezvous after the preceding data writer.
         dep: pl.Tensor[[2, SIZE], pl.FP32],
         signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
     ) -> pld.DistributedTensor[[2, 1], pl.INT32]:
@@ -2160,6 +2161,7 @@ def _build_controlled_put(*, nocqe_prefix: bool):
     @pl.jit.incore
     def controlled_put(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
+        # Ordering-only input: both ranks must finish initialization before PUT.
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[2, SIZE], pl.FP32]],
@@ -2170,6 +2172,9 @@ def _build_controlled_put(*, nocqe_prefix: bool):
         flat_src = pl.tensor.view(inp, [SIZE])
         flat_dst = pl.tensor.view(data, [2 * SIZE])
         if nocqe_prefix:
+            # Keep the prefix and Final on the same session and peer so the Final
+            # covers this queue's NoCqe writes. With batch_size omitted, the prefix
+            # stays staged until DeferAndSubmit publishes it with the last quarter.
             for index in pl.unroll(3):
                 src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
                 dst = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + index * quarter])
@@ -2195,6 +2200,9 @@ def _build_controlled_put(*, nocqe_prefix: bool):
             if not ok:
                 scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
         else:
+            # The first PUT stages one request below 8. The second call compares
+            # its threshold of 2 with the queue's accumulated count and publishes
+            # both requests. Issue both before waiting: a wait never flushes work.
             left = pl.tensor.view(flat_dst, [half], offsets=[SIZE])
             first = pl.tensor.view(flat_src, [half], offsets=[0])
             _, e1 = pld.tile.put_async(
@@ -2214,6 +2222,7 @@ def _build_controlled_put(*, nocqe_prefix: bool):
     @pl.jit.incore
     def readback(
         data: pl.Tensor[[2, SIZE], pl.FP32],
+        # Ordering-only input: the peer must finish PUT before local readback.
         done: pld.DistributedTensor[[2, 1], pl.INT32],
         out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     ) -> pl.Tensor[[1, SIZE], pl.FP32]:
