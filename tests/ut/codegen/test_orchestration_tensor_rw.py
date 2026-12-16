@@ -1021,6 +1021,7 @@ class TestTensorReadWriteOffsetCodegen:
                 bias: pl.Tensor[[64, 64], pl.FP32],
                 out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
+                pl.system.assert_(pl.system.available_cluster_count() >= 4, message="need four clusters")
                 with pl.spmd(4):
                     out = self.kernel(a, b, bias, out)
                 return out
@@ -1028,6 +1029,7 @@ class TestTensorReadWriteOffsetCodegen:
         transformed = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(SpmdGMPipeProgram)
 
         code = _generate_orch_code(transformed)
+        assert code.index("rt_report_fatal(") < code.index("alloc_tensors(gm_pipe_buffer_")
         assert "params_t0.launch_spec.set_block_num(4);" in code
         assert re.search(
             r"gm_pipe_buffer_\d+_ci_shapes\[1\]\s*=\s*\{static_cast<uint32_t>\(\(\d+\) \* \(4\)\)\};",

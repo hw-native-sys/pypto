@@ -31,6 +31,7 @@
 #include "pypto/codegen/orchestration/orchestration_analysis.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/assert_code.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -559,20 +560,19 @@ void OrchestrationStmtCodegen::VisitStmt_(const EvalStmtPtr& eval) {
     // style, so use ``"%s"`` and pass the escaped message as a C++ string
     // literal — otherwise a ``%`` inside the message would be consumed as a
     // format directive and ``"`` / ``\`` / newlines would break compilation.
-    // ``code`` is a C identifier (the IR op validates this on construction) so
-    // it can be interpolated verbatim. The runtime latches the fatal and turns
-    // every later submit / scope boundary into a no-op, so no return is emitted
-    // (this dispatch may sit inside a scope with a non-void return type).
+    // The runtime latches the fatal. No return is needed, even inside a
+    // scope with a non-void return type.
     if (IsOp(call, "system.assert")) {
       INTERNAL_CHECK_SPAN(call->args_.size() == 1, eval->span_)
           << "Internal error: system.assert expects exactly 1 predicate argument, got " << call->args_.size();
       INTERNAL_CHECK_SPAN(call->HasKwarg("code") && call->HasKwarg("message"), eval->span_)
           << "Internal error: system.assert reached codegen without the required 'code' and 'message' kwargs";
       const std::string pred_expr = GenerateExprString(call->args_[0]);
-      const std::string code = call->GetKwarg<std::string>("code");
+      const std::string code = AssertCodeName(call->GetKwarg<int>("code"));
       const std::string message = call->GetKwarg<std::string>("message");
       EmitIndentedLine("if (!(" + pred_expr + ")) {");
-      EmitIndentedLine("    rt_report_fatal(" + code + ", \"%s\", " + QuoteCppString(message) + ");");
+      EmitIndentedLine("    rt_report_fatal(SIMPLER_ERROR_" + code + ", \"%s\", " + QuoteCppString(message) +
+                       ");");
       EmitIndentedLine("}");
       return;
     }

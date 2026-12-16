@@ -138,6 +138,11 @@ torch.testing.assert_close(out, X + Y, rtol=1e-4, atol=1e-4)
 
 当涉及硬 `pl.system.syncall` 时，请按设备实际规模而非字面量来定启动规模：传 `pl.system.available_cluster_count()`（混合或纯 cube kernel）或 `pl.system.available_aiv_count()`（纯 vector kernel），并在调用点内联书写。
 
+在 CHIP 编排中检查运行时启动规模时，请在分配缓冲区或进入 `pl.spmd(n)` 前写入
+`pl.system.assert_(n > 0, message="n must be positive")`。断言没有返回值。
+若谓词为假，默认报告 `pl.AssertCode.INVALID_ARGS`。如需报告其他编排错误，请传入
+`pl.AssertCode` 枚举成员，例如 `code=pl.AssertCode.EXPLICIT_ORCH_FATAL`。字符串和整数均不被接受。
+
 ### Cluster 与 AIV lane
 
 `with pl.cluster():` 把 AIC 与 AIV kernel 归组，让它们在同一个物理 cluster 上协同调度，产生一个 `Group` 函数。
