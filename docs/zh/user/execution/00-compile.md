@@ -6,7 +6,7 @@
 
 从[加法示例](../architecture.md)看一次单芯片编译。你可以从 `@pl.jit` 函数调用 `kernel.compile(*args)`，让前端按样例参数的形状和类型生成 IR。已有 `@pl.program` 定义的程序时，直接调用 `ir.compile(program)`。
 
-接下来，编译器改写 IR，分别生成编排代码和核内代码。对普通 Tile 核函数，PTOAS 把 `.pto` 转成 C++。编译返回的 `CompiledProgram` 记录产物目录和执行所需的信息。调用这个对象时，运行时会按需构建或复用二进制文件。
+接下来，编译器改写 IR，分别生成编排代码和核内代码。对普通 Tile 核函数，PTOAS 把 `.pto` 转成 C++。编译返回的 `CompiledProgram` 记录产物目录和执行所需的信息。调用这个对象时，PyPTO 会按需构建或复用二进制文件，再把装配好的程序交给运行时 Simpler 执行。
 
 ## 编译并查看产物
 
@@ -89,7 +89,7 @@ assert compiled.param_names == ["a", "b", "out"]
 | `passes_dump/` | 逐 pass 的 IR 快照（当 `dump_passes` 要求时） |
 | `ptoas/` | 每个 InCore 函数的 `.pto`，旁边是 ptoas 产出的 `.cpp` |
 | `kernels/` | 核函数的 C++ 源码。跳过 PTOAS 时，普通 Tile 核函数只保留 `.pto` |
-| `orchestration/` | 负责提交任务的 C++ 源码 |
+| `orchestration/` | 向 Simpler 提交任务的 C++ 代码 |
 | `kernel_config.py` | 编排入口和核函数注册信息。普通 Tile 示例跳过 PTOAS 时不生成此文件 |
 | `report/perf_hints.log` | 编译期性能提示（[性能](../performance/index.md)） |
 | `report/pipeline_profile.*` | 逐阶段编译计时（当 `profiling=True`） |

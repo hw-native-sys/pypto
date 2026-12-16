@@ -11,7 +11,10 @@
 | 产物 | 保存返回的 `CompiledProgram` 或 `DistributedCompiledProgram`，方便下次复用。 |
 | 执行 | 直接调用编译好的程序，或通过 worker 派发。 |
 
-程序需要二进制文件时，PyPTO 会按需构建或复用，再把它们装配成运行时可以调用的对象。这些步骤由 PyPTO 自动完成。
+以单芯片程序为例，PyPTO 按需构建或复用二进制文件，再把它们交给 Simpler 调度执行。读源码时要区分两个目录。
+
+- [`python/pypto/runtime/`](../../../python/pypto/runtime/) 是 PyPTO 的 Python 执行接口。`ChipWorker` 在这里定义，通过 [`task_interface.py`](../../../python/pypto/runtime/task_interface.py) 调用 Simpler。
+- 仓库根目录下的 `runtime/` 是 [Simpler](https://github.com/hw-native-sys/simpler) 的 Git 子模块。任务调度器由该仓库实现。
 
 ## 如何选择入口
 

@@ -60,9 +60,11 @@ PyPTO emits the orchestration directly in C++. For the kernel, PyPTO emits a `.p
 
 If this example leaves only raw `.pto` files in `kernels/` and no `kernel_config.py`, check `ptoas --version`. When the JIT cannot find PTOAS, it skips that step and still lets you inspect the code. To run the addition, [set up the toolchain](index.md) and recompile.
 
-## 05 When can the runtime start work?
+## 05 Who schedules tasks after compilation?
 
-When you call `compiled(a, b, c, ...)`, PyPTO loads existing binaries or builds them as needed. The Simpler runtime schedules tasks according to their dependencies. Here there is only one addition task. With the default `RunConfig()` it runs on the A2/A3 simulator.
+When `compile()` returns a `CompiledProgram`, all four stages in the [compiler diagram](../index.md) have finished. The values in `c` are still zero.
+
+When you call `compiled(a, b, c, ...)`, PyPTO builds or reuses the binaries. Its [execution API](execution/01-run.md) hands the program to [Simpler](../dev/00-ecosystem.md#simpler-task-runtime), a separate runtime that schedules tasks according to their dependencies. Here there is only one addition task. With the default `RunConfig()` it runs on the A2/A3 simulator.
 
 A task that reads `c` has to wait for the addition to finish writing it. If two subsequent tasks both read `c` and write separate outputs, they can start together. The next section follows [three kernels and five tasks](execution-models.md) through this decision.
 
@@ -75,11 +77,11 @@ The example checks the entire output with `torch.allclose(c, a + b, rtol=1e-5, a
 
 ## Follow the source
 
-| Diagram | Start here |
-| ------- | ---------- |
+| Example steps | Start here |
+| ------------- | ---------- |
 | 01–02 Python and parsing | [JIT specialization](../../../python/pypto/jit/decorator.py) · [Parser](../../../python/pypto/language/parser/) |
 | 03 Compiler passes | [Common passes](../../../python/pypto/ir/pass_manager.py) · [Ascend passes](../../../src/backend/ascend/ascend_lowering_passes.cpp) |
 | 04 Code generation | [Compiler driver](../../../python/pypto/ir/compile.py) · [Orchestration](../../../src/codegen/orchestration/orchestration_codegen.cpp) · [Kernel](../../../src/codegen/pto/pto_codegen.cpp) · [PTOAS integration](../../../python/pypto/backend/pto_backend.py) |
 | 05–06 Execution and verification | [Assembly and dispatch](../../../python/pypto/runtime/device_runner.py) · [Addition test](../../../tests/st/examples/00_hello_world/test_hello_world.py) |
 
-The diagram shows explicit compilation. If you already have a `@pl.program`, pass it directly to `ir.compile`. For direct calls on a PyTorch NPU stream or execution across chips, see [compile and execution entry points](../dev/08-entry-points.md).
+This example uses explicit compilation. If you already have a `@pl.program`, pass it directly to `ir.compile`. For direct calls on a PyTorch NPU stream or execution across chips, see [compile and execution entry points](../dev/08-entry-points.md).

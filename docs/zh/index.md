@@ -11,9 +11,9 @@ hide:
 
 <div class="pt-intro" markdown="1">
 
-# PyPTO 架构图
+# PyPTO 编译器架构
 
-[环境准备](user/index.md) · [运行第一个算子](user/first-test.md) · [跟着加法读源码](user/architecture.md) · [API 参考](api/index.md)
+[环境准备](user/index.md) · [运行第一个算子](user/first-test.md) · [跟着加法读源码](user/architecture.md) · [API 参考](api/index.md) · [仓库分工](dev/00-ecosystem.md)
 
 </div>
 
@@ -145,7 +145,7 @@ hide:
 
 <div class="pt-group" markdown="1">
 
-[依赖与运行时适配](dev/passes/55-materialize_runtime_scopes.md)
+[任务依赖与作用域](dev/passes/55-materialize_runtime_scopes.md)
 
 [依赖推导](dev/passes/47-auto_derive_task_dependencies.md)
 [Buffer IR](dev/passes/59-lower_tile_to_buffer.md)
@@ -167,7 +167,7 @@ hide:
 [编排 <small>Orchestration</small>](dev/codegen/01-orchestration_codegen.md)
 
 [参数映射](dev/codegen/01-orchestration_codegen.md#参数方向)
-[任务提交](dev/codegen/01-orchestration_codegen.md#阶段-68任务提交与控制流)
+[生成提交代码](dev/codegen/01-orchestration_codegen.md#阶段-68任务提交与控制流)
 [编排 C++](dev/codegen/01-orchestration_codegen.md#输出生成的-c)
 
 </div>
@@ -176,9 +176,9 @@ hide:
 
 [核内 <small>InCore</small>](dev/codegen/00-pto_codegen.md)
 
+[指令映射](dev/codegen/00-pto_codegen.md#操作映射)
 [PTO IR · .pto](dev/codegen/00-pto_codegen.md#完整示例)
-[PTOAS](dev/00-ecosystem.md#ptoas-pto-汇编器与优化器)
-[核函数 C++](dev/codegen/02-kernel_wrapper.md)
+[核函数封装](dev/codegen/02-kernel_wrapper.md)
 
 </div>
 
@@ -210,7 +210,8 @@ hide:
 
 <div class="pt-strip pt-compile" markdown="1">
 
-[编译管理](user/execution/index.md)
+[编译管理](user/execution/00-compile.md)
+[编译入口](dev/08-entry-points.md#编译)
 [JIT 缓存](dev/10-jit-cache.md)
 [产物存储](dev/09-artifact-store.md)
 [IR 校验](dev/passes/99-verifier.md)
@@ -220,32 +221,10 @@ hide:
 <div class="pt-strip pt-backend" markdown="1">
 
 [昇腾后端](dev/backend/00-backend_handler.md)
-[指令同步](dev/backend/01-sync_resources.md)
-[内存容量](dev/backend/00-backend_handler.md#内存容量)
-[PTO ISA](reference/pto-isa/index.md)
-
-</div>
-
-</div>
-
-<div class="pt-run" markdown="1">
-
-<div class="pt-strip pt-runtime" markdown="1">
-
-[运行时 · Simpler](user/execution/01-run.md)
-[任务派发](user/tasks/02-submit.md)
-[ChipWorker](user/execution/01-run.md#显式派发)
-[多卡执行](user/distributed/03-execution.md)
-[PyTorch 直调](dev/runtime/kernel-mode.md)
-
-</div>
-
-<div class="pt-strip pt-target" markdown="1">
-
-[执行目标](user/appendix/00-feature-matrix.md)
 [AIC / AIV](reference/pto-isa/00-cluster_architecture.md)
 [L1 / L0 / UB](user/language/03-memory.md#各个空间)
-[模拟器](user/first-test.md)
+[指令同步](dev/backend/01-sync_resources.md)
+[内存容量](dev/backend/00-backend_handler.md#内存容量)
 
 </div>
 
@@ -253,14 +232,14 @@ hide:
 
 <div class="pt-strip pt-tools" markdown="1">
 
-[调试与分析](user/tools/index.md)
+[编译调试与分析](user/tools/index.md)
+[错误诊断](user/tools/00-debugging.md)
 [编译耗时](dev/01-compile-profiling.md)
+[Pass dump](user/execution/00-compile.md#pass-dump)
 [IR 追踪](user/tools/03-ir-trace.md)
 [内存分布](user/tools/02-memory-map.md)
+[Torch 代码生成](user/tools/01-torch-codegen.md)
 [精度排查](user/precision/00-workflow.md)
-[任务时间线](user/performance/00-swimlane.md)
-[核内追踪](user/tools/06-incore-trace.md)
-[运行回放](user/tools/05-replay.md)
 
 </div>
 
