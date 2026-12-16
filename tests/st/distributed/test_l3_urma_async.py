@@ -2210,6 +2210,50 @@ def _build_controlled_get(*, nocqe_prefix: bool):
     return controlled_get
 
 
+def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str):
+    """Build the plain-GM PUT cases, including source reuse after a successful wait."""
+    repeated_put = gather_pattern == "repeat"
+    readonly_put = gather_pattern == "readonly"
+    alias_put = gather_pattern == "alias"
+    wait_put = gather_pattern == "wait"
+
+    @pl.jit.incore
+    def gather_put_from_scratch(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+    ) -> tuple[pl.Tensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[window_rows, SIZE], pl.FP32]]:
+        ctx = pld.get_comm_ctx(data)
+        session = pld.system.make_session(ctx)
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
+        peer = 1 - pld.rank(ctx)
+        if readonly_put:
+            src = inp
+        else:
+            src = pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], scratch)
+        if alias_put:
+            transfer_src = pl.tensor.view(src, [1, SIZE], offsets=[0, 0])
+        else:
+            transfer_src = src
+        _, event = pld.tile.put_async(dst, peer, transfer_src, session)
+        if wait_put:
+            # Reuse the source on the issuing AIV as soon as the PUT succeeds.
+            # The peer must still see the original payload, never this sentinel.
+            ok = pld.system.wait_event(event)
+            if ok:
+                scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        else:
+            pld.system.defer_wait_event(event, session)
+        if repeated_put:
+            dst_next = pl.tensor.view(data, [1, SIZE], offsets=[2, 0])
+            _, next_event = pld.tile.put_async(dst_next, peer, src, session)
+            pld.system.defer_wait_event(next_event, session)
+        return scratch, data
+
+    return gather_put_from_scratch
+
+
 def _build_local_async(case: str, gather_pattern: str = "store"):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     registered_dst = case == "scatter_get_registered_dst"
@@ -2217,8 +2261,6 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     gather_from_scratch = case == "gather_put_plain_src"
     gather = gather_from_scratch or case == "gather_put_registered_src"
     repeated_put = gather_pattern == "repeat"
-    readonly_put = gather_pattern == "readonly"
-    alias_put = gather_pattern == "alias"
     window_rows = 3 if repeated_put else (2 if registered_dst or gather else 1)
     output_rows = 2 if repeated_put else 1
     readback_row = window_rows - output_rows
@@ -2306,32 +2348,7 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
         pld.system.defer_wait_event(event, session)
         return data
 
-    @pl.jit.incore
-    def gather_put_from_scratch(
-        inp: pl.Tensor[[1, SIZE], pl.FP32],
-        ready: pld.DistributedTensor[[2, 1], pl.INT32],
-        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
-    ) -> tuple[pl.Tensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[window_rows, SIZE], pl.FP32]]:
-        ctx = pld.get_comm_ctx(data)
-        session = pld.system.make_session(ctx)
-        dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
-        peer = 1 - pld.rank(ctx)
-        if readonly_put:
-            src = inp
-        else:
-            src = pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], scratch)
-        if alias_put:
-            transfer_src = pl.tensor.view(src, [1, SIZE], offsets=[0, 0])
-        else:
-            transfer_src = src
-        _, event = pld.tile.put_async(dst, peer, transfer_src, session)
-        pld.system.defer_wait_event(event, session)
-        if repeated_put:
-            dst_next = pl.tensor.view(data, [1, SIZE], offsets=[2, 0])
-            _, next_event = pld.tile.put_async(dst_next, peer, src, session)
-            pld.system.defer_wait_event(next_event, session)
-        return scratch, data
+    gather_put_from_scratch = _build_gather_put_from_scratch(window_rows, gather_pattern)
 
     @pl.jit.incore
     def readback(
@@ -2469,6 +2486,8 @@ def _check_gather_put_payloads(
             scratch.fill_(-17)
             outputs.zero_()
             worker(inputs, scratch, outputs, config=run_config)
+            if pattern == "wait":
+                assert torch.all(scratch == -1), "PUT wait failed or the source was not reused"
             torch.testing.assert_close(
                 outputs,
                 inputs.flip(0).expand_as(outputs),
@@ -2479,9 +2498,9 @@ def _check_gather_put_payloads(
 
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
-@pytest.mark.parametrize("pattern", ["readonly", "repeat", "alias"])
+@pytest.mark.parametrize("pattern", ["readonly", "repeat", "alias", "wait"])
 def test_gather_put_payload_control(test_config, device_ids, pattern):
-    """Check peer payloads from read-only, aliased, and repeatedly read GM."""
+    """Check peer payloads across source aliasing, repeated reads and reuse after a native wait."""
     _check_gather_put_payloads(test_config, device_ids, "plain", f"gather-{pattern}", pattern=pattern)
 
 

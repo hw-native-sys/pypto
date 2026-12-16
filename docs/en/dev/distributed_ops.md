@@ -51,7 +51,7 @@ exist for their cross-rank effect, not for an SSA value a consumer reads.
 
 See [Async transfer validation](distributed_async.md) for the supported transfer matrix, usage pattern, ABI notes and failure diagnostics.
 
-### Explicit PUT and GET completion (frontend and IR)
+### Explicit PUT and GET completion
 
 | Operation | Result |
 | --------- | ------ |
@@ -70,9 +70,17 @@ window parameter, even when the host places both windows in the same domain.
 The compiler may remove duplicate `make_session` calls for the same engine and
 originating window; this does not change the one-event-per-submission
 completion contract.
-For tensor GET, call `wait_event(event)` or `defer_wait_event(event)`. For tile PUT and GET,
-wait and defer also accept the session that submitted the transfer. An in-kernel wait returns success to the caller. Deferring hands completion
-to the task so its consumers can use the destination after logical completion. On A5 TMR, tile GETs consumed by `wait_event` use native PTOAS Scatter GET and wait. Those consumed by `defer_wait_event` use Simpler's combined submission and completion registration. Each waitable GET requires exactly one completion in its branch and loop iteration. A5 TMR lowers tile PUT with `defer_wait_event` through Simpler Gather PUT. Tensor event GET has frontend and IR support only.
+
+On A5 TMR, complete each waitable tile PUT or GET event exactly once in the same
+branch and loop iteration. Both completion operations accept an optional second
+argument naming the submitting session.
+
+- `wait_event(event)` waits on the native Gather PUT or Scatter GET event in the
+  current kernel and returns a success flag.
+- `defer_wait_event(event)` lets Simpler register completion with the issuing task.
+  Dependent tasks can use the result after that task retires.
+
+For tensor GET, both completion operations take just the event. Support is limited to the frontend and IR.
 
 One session can fetch from different peers. In the example below, both GET events are consumed by `defer_wait_event`, so Simpler registers their completion with the issuing task. Dependent tasks can consume both destinations after that task retires.
 
