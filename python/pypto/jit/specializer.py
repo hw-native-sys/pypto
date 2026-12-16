@@ -233,9 +233,9 @@ class SpecializeContext:
     # derive the equivalent result plan from their validated declaration.
     external_contract: KernelContract | None = None
     # Original peer definition/alias -> generated name in the owning Group.
-    # None marks a shared function whose groups bind that name differently.
+    # None marks a symbol that cannot identify a unique member of the pair.
     peer_func_names: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
-    # A shared function reached by distinct peer sets diagnoses actual imports.
+    # Retain the positional slot for callers building contexts directly.
     peer_func_scope_ambiguous: bool = False
     external_preflight_source: str = ""
     external_preflight_symbol: str = ""
@@ -3150,7 +3150,7 @@ def build_specialize_context(  # noqa: PLR0913 — pass-through assembler; each 
             function, which happens when a dep is compiled once per
             ``pl.constexpr`` value it is called with.
         peer_func_names: Symbolic peer names resolved within the owning Group.
-        peer_func_scope_ambiguous: Whether distinct peer sets reach this function.
+        peer_func_scope_ambiguous: Legacy flag for externally constructed contexts.
 
     Dynamic dims live inside ``tensor_meta`` as :class:`DynDim` entries —
     no separate set is passed in.

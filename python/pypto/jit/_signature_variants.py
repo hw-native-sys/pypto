@@ -32,11 +32,8 @@ if TYPE_CHECKING:
 
 
 _PeerScopeResolver = Callable[
-    [_call_binding.VariantPlan, Mapping[_call_binding.VariantKey, str]],
-    tuple[
-        dict[_call_binding.VariantKey, Mapping[str, str | None]],
-        set[_call_binding.VariantKey],
-    ],
+    [_call_binding.VariantPlan, Mapping[_call_binding.VariantKey, str], list[SpecializeContext]],
+    list[SpecializeContext],
 ]
 
 
@@ -292,9 +289,6 @@ def build_contexts(
         },
         submitted={variant_keys[i] for i in submitted},
     )
-    peer_names, ambiguous_peer_scopes = resolve_peers(
-        peer_plan, {variant_keys[i]: name for i, name in names.items()}
-    )
     contexts: list[SpecializeContext] = []
     for variant_id in order:
         variant = variants[variant_id]
@@ -315,8 +309,6 @@ def build_contexts(
                 dep_names=list(first),
                 dep_func_names=first,
                 dep_call_variants=targets,
-                peer_func_names=peer_names.get(variant_keys[variant_id], {}),
-                peer_func_scope_ambiguous=variant_keys[variant_id] in ambiguous_peer_scopes,
                 auto_scope=function._auto_scope,
                 external_core_type=function._external_core_type,
                 external_aic_source=function._external_aic_source,
@@ -334,4 +326,4 @@ def build_contexts(
             )
         )
         contexts[-1].external_binding = function._external_binding
-    return contexts
+    return resolve_peers(peer_plan, {variant_keys[i]: name for i, name in names.items()}, contexts)
