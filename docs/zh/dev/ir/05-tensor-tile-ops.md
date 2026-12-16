@@ -161,6 +161,11 @@ A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验
 `pl.store(tile, offsets, out, ...)` 和 `pl.tile.store(tile, offsets, out, ...)` 都生成
 `pto.tstore` 并返回 `out`。源 tile 所在的存储区和目标元素类型决定写回方式。
 
+对于非分形 Vec 矩阵，`tile.load` 保留 GM 布局。ND 按行加载，DN 按列加载。
+如果写回、显式 Vec 搬移或逐元素运算需要另一种布局，
+[ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md) 会重新排列数据并保留逻辑坐标。
+`tile.transpose_view` 操作本身仍然是零拷贝视图。
+
 | 源和量化参数 | Ascend 910（A2/A3） | Ascend 950（A5） |
 | ------------ | ------------------- | ---------------- |
 | Vec DMA | 支持等位宽搬运，NZ 按完整分形块写回 | NZ 还支持原生 8 位浮点类型 |

@@ -177,6 +177,11 @@ The A2/A3 ISA also supports
 `pl.store(tile, offsets, out, ...)` and `pl.tile.store(tile, offsets, out, ...)` both emit
 `pto.tstore` and return `out`. The source memory and the destination dtype select the transfer.
 
+For flat Vec matrices, `tile.load` preserves the GM layout. ND loads are row-major and DN loads
+are column-major. When a store, an explicit Vec move or an elementwise operation requires the
+other layout, [ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md) reorders the
+data while preserving logical coordinates. The `tile.transpose_view` operation itself stays zero-copy.
+
 | Source and control | Ascend 910 (A2/A3) | Ascend 950 (A5) |
 | ------------------ | ------------------ | --------------- |
 | Vec DMA | Equal-width transfers, including whole NZ boxes | Also supports native 8-bit floating-point types in NZ |

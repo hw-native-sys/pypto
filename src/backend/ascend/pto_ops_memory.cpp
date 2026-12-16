@@ -48,6 +48,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/acc_nz_store.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -455,6 +456,12 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
 
   auto tensor_type = AsTensorTypeLike(output_tensor->GetType());
   INTERNAL_CHECK_SPAN(tensor_type, op->span_) << "tile.store output_tensor must have TensorType";
+
+  // Direct codegen can bypass ResolveBackendOpLayouts. Never emit an
+  // incompatible TSTORE even when frontend capability checks were disabled.
+  CHECK_SPAN(!ir::FlatVecStoreRepair(*tile_type, *tensor_type), op->span_)
+      << "Vec tile.store requires matching ND/DN layouts. Run ResolveBackendOpLayouts "
+         "or transpose the tile into the destination layout before storing";
 
   const bool nz_destination =
       ir::tensor_view_semantics::GetTensorLayout(*tensor_type) == ir::TensorLayout::NZ;
@@ -1313,6 +1320,16 @@ static OpSupportResult CheckStoreSupport(const Backend& backend, AscendPtoTarget
   if (atomic.status != OpSupportStatus::Supported) return atomic;
   if (!src || !src->GetMemorySpace()) {
     return {OpSupportStatus::Unknown, "tile.store requires a resolved source tile"};
+  }
+  if (ir::FlatVecStoreRepair(*src, *dst)) {
+    // Frontend verification precedes layout repair. Defer pairs that can
+    // still be legalized, then check the actual pair again at emission.
+    if (!ir::CanTransposeFlatVec(src->dtype_)) {
+      return {OpSupportStatus::Unsupported, "Vec tile.store cannot convert ND/DN layouts for " +
+                                                src->dtype_.ToString() +
+                                                ". Use a destination matching the source layout"};
+    }
+    return {OpSupportStatus::Unknown, "Vec tile.store requires ND/DN conversion before lowering"};
   }
   const bool nz = dst->tensor_view_ && dst->tensor_view_->layout == ir::TensorLayout::NZ;
   if (nz &&

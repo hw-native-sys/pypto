@@ -4843,6 +4843,9 @@ def test_pto_codegen_tensor_view_aliases_input_base_ptr():
 
     mlir_code = _generate_mlir(program)
     lines = _get_mlir_lines(mlir_code)
+    assert "blayout=col_major" in _single_line(lines, "pto.tload ")
+    assert "blayout=col_major" in _single_line(lines, "pto.tstore ")
+    assert "pto.ttrans " not in mlir_code
     view_line = _single_line(lines, "pto.make_tensor_view %arg0, shape = [%c16_index, %c8_index]")
     assert "strides = [%c1_index, %c16_index]" in view_line
     assert "{layout = #pto.layout<dn>}" in view_line
@@ -5174,8 +5177,14 @@ def test_pto_codegen_tensor_view_shape_and_layout():
     func = ir.Function("kernel", [src, out], [result_var.type], body, span, ir.FunctionType.InCore)
     program = ir.Program([func], "TensorViewShapeLayoutTest", span)
 
-    mlir_code = _generate_mlir(program)
+    with pytest.raises(ValueError, match="Vec tile.store requires matching ND/DN layouts"):
+        _generate_mlir(program)
+
+    mlir_code = _generate_mlir(passes.resolve_backend_op_layouts()(program))
     lines = _get_mlir_lines(mlir_code)
+    assert "blayout=col_major" in _single_line(lines, "pto.tload ")
+    assert "blayout=row_major" in _single_line(lines, "pto.tstore ")
+    assert mlir_code.count("pto.ttrans ") == 1
     view_line = _single_line(lines, "pto.make_tensor_view %arg0, shape = [%c4_index, %c8_index]")
     assert "strides = [%c1_index, %c4_index]" in view_line
     assert "{layout = #pto.layout<dn>}" in view_line

@@ -41,6 +41,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -299,6 +300,11 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
         layout = TileLayoutSpec::ND();
       }
     }
+  } else if (source_is_dn && target_memory_opt == MemorySpace::Vec &&
+             IsMatrixTransferShape(shapes_tuple->elements_)) {
+    // A Vec matrix load preserves the GM byte order. Leave physical vectors
+    // to the singleton transfer path, where ND and DN have identical bytes.
+    layout = TileLayoutSpec::DN();
   } else {
     // An unresolved load also needs the shape default until memory inference
     // retargets it. FP4 packs pairs along the GM axis even for a single carrier.

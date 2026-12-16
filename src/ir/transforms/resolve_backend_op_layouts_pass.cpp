@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,12 +30,16 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
+#include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -74,16 +79,9 @@ bool IsRowMajor(const TileTypePtr& tile_type) {
   return !tile_type || tile_view_semantics::GetEffectiveTileLayout(*tile_type).IsRowMajor();
 }
 
-ExprPtr MakeShapeTuple(const std::vector<ExprPtr>& dims, const Span& span) {
-  return std::make_shared<MakeTuple>(dims, span);
-}
-
 CallPtr CreateReshapeCall(const ExprPtr& input, const std::vector<ExprPtr>& shape, const Span& span) {
-  auto expr =
-      OpRegistry::GetInstance().Create("tile.reshape", {input, MakeShapeTuple(shape, span)}, {}, span);
-  auto call = As<Call>(expr);
-  INTERNAL_CHECK_SPAN(call, span) << "ResolveBackendOpLayouts: tile.reshape must produce a Call";
-  return call;
+  return OpRegistry::GetInstance().Create("tile.reshape",
+                                          {input, tile_conversion_utils::MakeShapeTuple(shape, span)}, span);
 }
 
 std::vector<ExprPtr> MakeRowVectorShape(const TileTypePtr& tile_type) {
@@ -170,8 +168,51 @@ std::vector<ExprPtr> ExpectedRepairedResultShape(const TileTypePtr& result_tile_
   return result_tile_type->shape_;
 }
 
+std::optional<TileLayout> StoreRepair(const CallPtr& call) {
+  if (!IsOp(call, "tile.store") || call->args_.size() < 3) return std::nullopt;
+  const auto src = As<TileType>(call->args_[0]->GetType());
+  const auto dst = AsTensorTypeLike(call->args_[2]->GetType());
+  if (!src || !dst) return std::nullopt;
+  return FlatVecStoreRepair(*src, *dst);
+}
+
+// If all uses are direct stores, reuse the repaired ND result for ND
+// destinations. Preserve the original layout for DN destinations. Other
+// users (including aliases and yields) may mutate or escape the tile.
+class StoreUses : public IRVisitor {
+ public:
+  struct Counts {
+    size_t total = 0;
+    size_t stores = 0;
+    size_t nd_stores = 0;
+  };
+
+  Counts Get(const VarPtr& var) const {
+    auto it = uses_.find(var.get());
+    return it == uses_.end() ? Counts{} : it->second;
+  }
+
+ private:
+  std::unordered_map<const Var*, Counts> uses_;
+  void VisitVarLike_(const VarPtr& var) override { ++uses_[var.get()].total; }
+  void VisitStmt_(const AssignStmtPtr& op) override { VisitValue(op->value_); }
+  void VisitStmt_(const EvalStmtPtr& op) override { VisitValue(op->expr_); }
+  void VisitValue(const ExprPtr& value) {
+    if (auto call = As<Call>(value); call && IsOp(call, "tile.store") && !call->args_.empty()) {
+      if (auto arg = AsVarLike(call->args_[0])) {
+        auto& uses = uses_[arg.get()];
+        ++uses.stores;
+        if (StoreRepair(call) == TileLayout::row_major) ++uses.nd_stores;
+      }
+    }
+    VisitExpr(value);
+  }
+};
+
 class BackendLayoutRepairMutator : public IRMutator {
  public:
+  explicit BackendLayoutRepairMutator(const StoreUses& uses) : uses_(uses) {}
+
   std::string NextTempName(const std::string& base, const std::vector<std::string>& qualifiers) {
     return auto_name::BuildName(auto_name::GetBaseName(base), qualifiers, "tmp",
                                 static_cast<int>(temp_var_id_++));
@@ -183,8 +224,31 @@ class BackendLayoutRepairMutator : public IRMutator {
       return IRMutator::VisitStmt_(op);
     }
 
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+    std::vector<StmtPtr> rewritten;
+    if (auto store = RepairStore(call, rewritten)) {
+      auto replacement = MutableCopy(op);
+      replacement->value_ = store;
+      rewritten.push_back(replacement);
+      return MakeSeqOrSingle(std::move(rewritten), op->span_);
+    }
+
     auto result_tile_type = As<TileType>(op->var_->GetType());
+    // A user-written Vec move with a layout change needs the same permutation
+    // as an implicit repair. Leave copies and cross-memory routes untouched.
+    if (IsOp(call, "tile.move") && !call->args_.empty() && result_tile_type &&
+        IsFlatVecMatrix(*result_tile_type)) {
+      const auto src = As<TileType>(call->args_[0]->GetType());
+      const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
+      if (src && IsFlatVecMatrix(*src) &&
+          !tile_view_semantics::GetEffectiveTileLayout(*src).SameOrder(target_layout)) {
+        auto replacement = MutableCopy(op);
+        replacement->value_ = ConvertFlatVec(call->args_[0], target_layout.blayout, rewritten, call->span_);
+        rewritten.push_back(replacement);
+        return MakeSeqOrSingle(std::move(rewritten), op->span_);
+      }
+    }
+
+    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
     if (!layout_spec || !NeedsRepair(call, result_tile_type, *layout_spec)) {
       return IRMutator::VisitStmt_(op);
     }
@@ -197,57 +261,18 @@ class BackendLayoutRepairMutator : public IRMutator {
     const std::vector<ExprPtr> expected_result_shape =
         ExpectedRepairedResultShape(result_tile_type, restoration_reshapes_result);
 
-    std::vector<StmtPtr> rewritten;
-    std::vector<ExprPtr> new_args;
     CallPtr repaired_call;
-
-    // Try the cheap column-vector reshape first, then fall back to a
-    // shape-preserving tile.move when the operator's result shape did not
-    // survive it (see ExpectedRepairedResultShape).
+    // Try the cheap column-vector reshape first, then retry without
+    // reshaping if the operation changed its result extent.
     for (const bool allow_vector_reshape : {true, false}) {
       rewritten.clear();
-      new_args = call->args_;
-
-      for (size_t i = 0; i < layout_spec->input_layouts.size() && i < call->args_.size(); ++i) {
-        const auto& required_layout = layout_spec->input_layouts[i];
-        if (!RequiresRowMajor(required_layout)) {
-          continue;
-        }
-
-        auto tile_type = As<TileType>(call->args_[i]->GetType());
-        if (!tile_type || IsRowMajor(tile_type)) {
-          continue;
-        }
-
-        auto repair_var_name =
-            NextTempName(op->var_->name_hint_, {auto_name::RowMajorQualifier(), auto_name::ArgQualifier(i)});
-        if (allow_vector_reshape && IsColumnVectorColMajor(tile_type)) {
-          auto reshape_call = CreateReshapeCall(call->args_[i], MakeRowVectorShape(tile_type), call->span_);
-          auto reshape_var = std::make_shared<Var>(repair_var_name, reshape_call->GetType(), call->span_);
-          rewritten.push_back(std::make_shared<AssignStmt>(reshape_var, reshape_call, op->span_));
-          new_args[i] = reshape_var;
-          continue;
-        }
-
-        auto move_call = CreateLayoutMoveCall(call->args_[i], GetRepairTargetMemory(tile_type),
-                                              TileLayoutSpec::ND(), call->span_);
-        auto move_var = std::make_shared<Var>(repair_var_name, move_call->GetType(), call->span_);
-        rewritten.push_back(std::make_shared<AssignStmt>(move_var, move_call, op->span_));
-        new_args[i] = move_var;
-      }
-
-      auto repaired_expr =
-          OpRegistry::GetInstance().Create(call->op_->name_, new_args, call->kwargs_, call->span_);
-      repaired_call = As<Call>(repaired_expr);
-      INTERNAL_CHECK_SPAN(repaired_call, call->span_)
-          << "ResolveBackendOpLayouts: repaired consumer must remain a Call";
-
+      repaired_call = RepairInputs(call, *layout_spec, op->var_->name_hint_, allow_vector_reshape, rewritten);
       auto repaired_result = As<TileType>(repaired_call->GetType());
       if (!repaired_result ||
           tile_view_semantics::ShapeExprListsEquivalent(repaired_result->shape_, expected_result_shape)) {
         break;
       }
-      // The tile.move round has no shortcut left to drop, so a mismatch there
+      // The second round has no shortcut left to drop, so a mismatch there
       // is the operator disagreeing with its own declared result -- a bug in
       // the layout declaration, not something the pass can repair.
       INTERNAL_CHECK_SPAN(allow_vector_reshape, call->span_)
@@ -259,12 +284,23 @@ class BackendLayoutRepairMutator : public IRMutator {
     }
 
     if (NeedsOutputRepair(result_tile_type, *layout_spec)) {
+      // Type deduction on the rebuilt call may leave its memory unspecified.
+      // Memory inference has already run, so keep the resolved Vec space.
+      const bool flat = IsFlatVecMatrix(*result_tile_type);
+      if (flat) repaired_call = InVec(repaired_call);
       auto row_major_var = std::make_shared<Var>(NextTempName(op->var_->name_hint_, {"row_major"}),
                                                  repaired_call->GetType(), call->span_);
       rewritten.push_back(std::make_shared<AssignStmt>(row_major_var, repaired_call, op->span_));
 
       CallPtr restore_call;
-      if (IsColumnVector(result_tile_type)) {
+      if (flat) {
+        const auto uses = uses_.Get(op->var_);
+        if (!result_tile_type->memref_ && uses.stores == uses.total && uses.nd_stores > 0) {
+          nd_results_.emplace(op->var_.get(), row_major_var);
+          if (uses.nd_stores == uses.total) return MakeSeqOrSingle(std::move(rewritten), op->span_);
+        }
+        restore_call = ConvertFlatVec(row_major_var, TileLayout::col_major, rewritten, call->span_);
+      } else if (IsColumnVector(result_tile_type)) {
         restore_call = CreateReshapeCall(row_major_var, result_tile_type->shape_, call->span_);
       } else {
         const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
@@ -289,48 +325,112 @@ class BackendLayoutRepairMutator : public IRMutator {
       return IRMutator::VisitStmt_(op);
     }
 
+    std::vector<StmtPtr> rewritten;
+    if (auto store = RepairStore(call, rewritten)) {
+      auto replacement = MutableCopy(op);
+      replacement->expr_ = store;
+      rewritten.push_back(replacement);
+      return MakeSeqOrSingle(std::move(rewritten), op->span_);
+    }
     auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
     if (!layout_spec || !NeedsInputRepair(call, *layout_spec)) {
       return IRMutator::VisitStmt_(op);
     }
 
-    std::vector<StmtPtr> rewritten;
-    std::vector<ExprPtr> new_args = call->args_;
-
-    for (size_t i = 0; i < layout_spec->input_layouts.size() && i < call->args_.size(); ++i) {
-      const auto& required_layout = layout_spec->input_layouts[i];
-      if (!RequiresRowMajor(required_layout)) {
-        continue;
-      }
-      auto tile_type = As<TileType>(call->args_[i]->GetType());
-      if (!tile_type || IsRowMajor(tile_type)) {
-        continue;
-      }
-      auto repair_var_name = NextTempName("layout_fix", {"row_major", "arg" + std::to_string(i)});
-      if (IsColumnVectorColMajor(tile_type)) {
-        auto reshape_call = CreateReshapeCall(call->args_[i], MakeRowVectorShape(tile_type), call->span_);
-        auto reshape_var = std::make_shared<Var>(repair_var_name, reshape_call->GetType(), call->span_);
-        rewritten.push_back(std::make_shared<AssignStmt>(reshape_var, reshape_call, op->span_));
-        new_args[i] = reshape_var;
-        continue;
-      }
-
-      auto move_call = CreateLayoutMoveCall(call->args_[i], GetRepairTargetMemory(tile_type),
-                                            TileLayoutSpec::ND(), call->span_);
-      auto move_var = std::make_shared<Var>(repair_var_name, move_call->GetType(), call->span_);
-      rewritten.push_back(std::make_shared<AssignStmt>(move_var, move_call, op->span_));
-      new_args[i] = move_var;
-    }
-
-    auto repaired_expr =
-        OpRegistry::GetInstance().Create(call->op_->name_, new_args, call->kwargs_, call->span_);
     auto replacement = MutableCopy(op);
-    replacement->expr_ = repaired_expr;
+    replacement->expr_ = RepairInputs(call, *layout_spec, "layout_fix", true, rewritten);
     rewritten.push_back(std::move(replacement));
     return MakeSeqOrSingle(std::move(rewritten), op->span_);
   }
 
  private:
+  static CallPtr InVec(const CallPtr& call) {
+    auto type = CloneTypeWithMemRef(call->GetType(), std::nullopt, MemorySpace::Vec);
+    return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
+  }
+
+  static VarPtr Bind(const CallPtr& call, const std::string& name, std::vector<StmtPtr>& stmts) {
+    auto var = std::make_shared<Var>(name, call->GetType(), call->span_);
+    stmts.push_back(std::make_shared<AssignStmt>(var, call, call->span_));
+    return var;
+  }
+
+  // A same-shape Vec TMOV copies bytes in linear order. To change their
+  // order while preserving logical coordinates, pair a zero-copy swap of
+  // axes with a physical transpose. TTRANS requires row-major operands, so
+  // the view goes before it for DN -> ND and after it for ND -> DN.
+  CallPtr ConvertFlatVec(ExprPtr input, TileLayout target, std::vector<StmtPtr>& stmts, const Span& span) {
+    auto& registry = OpRegistry::GetInstance();
+    auto type = As<TileType>(input->GetType());
+    CHECK_SPAN(CanTransposeFlatVec(type->dtype_), span)
+        << "Vec ND/DN conversion requires unpacked 8-, 16- or 32-bit elements, got "
+        << type->dtype_.ToString();
+    if (target == TileLayout::row_major) {
+      input = Bind(registry.Create("tile.transpose_view", {input}, span), NextTempName("layout", {"view"}),
+                   stmts);
+      type = As<TileType>(input->GetType());
+    }
+    // FlattenTileNdTo2D has already run. Supply the source-shaped scratch
+    // operand explicitly so every planner sees its lifetime and storage.
+    auto create = tile_conversion_utils::CreateTransposeScratch(*type, span);
+    auto tmp = Bind(create, NextTempName("layout", {"scratch"}), stmts);
+    auto transposed = InVec(registry.Create(
+        "tile.transpose", {input, MakeIndexConst(0, span), MakeIndexConst(1, span), tmp}, span));
+    if (target == TileLayout::row_major) return transposed;
+    auto data = Bind(transposed, NextTempName("layout", {"transposed"}), stmts);
+    return registry.Create("tile.transpose_view", {data}, span);
+  }
+
+  CallPtr RepairInputs(const CallPtr& call, const backend::BackendTileLayoutSpec& spec,
+                       const std::string& base, bool allow_vector_reshape, std::vector<StmtPtr>& stmts) {
+    auto args = call->args_;
+    // Repeated operands such as add(x, x) share one conversion. Keep the
+    // cache local to this call so writes between statements stay visible.
+    std::unordered_map<const Var*, VarPtr> converted;
+    for (size_t i = 0; i < spec.input_layouts.size() && i < args.size(); ++i) {
+      if (!RequiresRowMajor(spec.input_layouts[i])) continue;
+      const auto type = As<TileType>(args[i]->GetType());
+      if (!type || IsRowMajor(type)) continue;
+
+      const auto src = AsVarLike(args[i]);
+      if (auto it = converted.find(src.get()); it != converted.end()) {
+        args[i] = it->second;
+        continue;
+      }
+      const auto name = NextTempName(base, {auto_name::RowMajorQualifier(), auto_name::ArgQualifier(i)});
+      CallPtr repair;
+      if (allow_vector_reshape && IsColumnVectorColMajor(type)) {
+        repair = CreateReshapeCall(args[i], MakeRowVectorShape(type), call->span_);
+      } else if (IsFlatVecMatrix(*type)) {
+        repair = ConvertFlatVec(args[i], TileLayout::row_major, stmts, call->span_);
+      } else {
+        repair =
+            CreateLayoutMoveCall(args[i], GetRepairTargetMemory(type), TileLayoutSpec::ND(), call->span_);
+      }
+      auto result = Bind(repair, name, stmts);
+      if (src) converted.emplace(src.get(), result);
+      args[i] = result;
+    }
+    return OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
+  }
+
+  CallPtr RepairStore(const CallPtr& call, std::vector<StmtPtr>& stmts) {
+    auto target = StoreRepair(call);
+    if (!target) return nullptr;
+    auto store = MutableCopy(call);
+    const auto& source = call->args_[0];
+    auto nd = nd_results_.find(AsVarLike(source).get());
+    if (nd != nd_results_.end()) {
+      store->args_[0] = nd->second;
+    } else {
+      auto converted = ConvertFlatVec(source, *target, stmts, call->span_);
+      store->args_[0] = Bind(converted, NextTempName("layout", {"store"}), stmts);
+    }
+    return store;
+  }
+
+  const StoreUses& uses_;
+  std::unordered_map<const Var*, VarPtr> nd_results_;
   size_t temp_var_id_ = 0;
 };
 
@@ -342,7 +442,9 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
     return func;
   }
 
-  BackendLayoutRepairMutator mutator;
+  StoreUses uses;
+  uses.VisitStmt(func->body_);
+  BackendLayoutRepairMutator mutator(uses);
   auto new_body = mutator.VisitStmt(func->body_);
   if (new_body.get() == func->body_.get()) {
     return func;

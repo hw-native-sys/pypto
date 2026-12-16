@@ -448,8 +448,80 @@ class Before:
         finally:
             backend.reset_for_testing()
 
+    def test_flat_exp_stores_reuse_both_layouts(self):
+        """Keep the partial extent and use the row-major result directly for the ND store."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                a: pl.Tensor[[16, 32], pl.FP32],
+                nd: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+                dn: pl.Out[
+                    pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]
+                ],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                result: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                pl.store(result, [0, 0], nd)
+                pl.store(result, [0, 0], dn)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                a: pl.Tensor[[16, 32], pl.FP32],
+                nd: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+                dn: pl.Out[
+                    pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]
+                ],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                row = pl.tile.transpose_view(v)
+                tmp = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                x: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(row, 0, 1, tmp)
+                y: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x)
+                tmp2 = pl.tile.create([32, 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                z: pl.Tile[[16, 32], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(y, 0, 1, tmp2)
+                restored = pl.tile.transpose_view(z)
+                pl.store(y, [0, 0], nd)
+                pl.store(restored, [0, 0], dn)
+
+        after = _run_pass(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_explicit_flat_layout_move_permutes_bytes(self):
+        """A Vec copy cannot implement a change in matrix order."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                y = pl.tile.move(v, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major)
+                pl.store(y, [0, 0], out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                row = pl.tile.transpose_view(v)
+                tmp = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                y: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(row, 0, 1, tmp)
+                pl.store(y, [0, 0], out)
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
     def test_rewrites_matrix_exp_through_row_major_move(self):
-        """`tile.exp` on a non-vector col_major tile should be repaired through `tile.move`."""
+        """`tile.exp` on a boxed col_major tile still uses `tile.move`."""
 
         @pl.program
         class Before:
