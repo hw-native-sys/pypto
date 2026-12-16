@@ -1576,19 +1576,25 @@ class ScopeStorage : public IRVisitor {
     return it == producers_.end() ? var : it->second;
   }
 
-  const Stmt* WriteAfter(const VarPtr& var) const {
+  const Stmt* WriteAfter(const VarPtr& var, bool is_kernel) const {
     auto def = definitions_.find(var.get());
     INTERNAL_CHECK_SPAN(def != definitions_.end(), var->span_) << "Missing definition for outlined output";
     auto write = last_write_.find(Root(var));
-    return write != last_write_.end() && write->second.order > def->second.order ? write->second.stmt
-                                                                                 : def->second.stmt;
+    const auto& site =
+        write != last_write_.end() && write->second.order > def->second.order ? write->second : def->second;
+    // Orchestration tensor.assemble does not copy data. A nested kernel
+    // can materialize a result only if the write stays inside that kernel.
+    CHECK_SPAN(is_kernel || site.in_kernel, var->span_)
+        << "Cannot export '" << var->name_hint_ << "' from an orchestration scope: "
+        << "the result needs a kernel copy. Write it to an explicit Out tensor inside a CORE_GROUP scope.";
+    return site.stmt;
   }
 
   void VisitStmt(const StmtPtr& stmt) override {
     auto saved = current_;
     // A conditional write must be observed on both paths, a loop write
     // after the last iteration, and a gathered cube tile outside split AIV.
-    if (!barrier_) current_ = {stmt.get(), ++order_};
+    if (!barrier_) current_ = {stmt.get(), ++order_, in_kernel_};
     const bool saved_barrier = barrier_;
     barrier_ |= As<ControlFlowStmt>(stmt) || As<SplitAivScopeStmt>(stmt);
     IRVisitor::VisitStmt(stmt);
@@ -1597,6 +1603,12 @@ class ScopeStorage : public IRVisitor {
   }
 
  protected:
+  void VisitStmt_(const InCoreScopeStmtPtr& op) override {
+    const bool saved = std::exchange(in_kernel_, true);
+    IRVisitor::VisitStmt_(op);
+    in_kernel_ = saved;
+  }
+
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
     for (const auto& arg : op->iter_args_) {
       if (auto seed = AsVarLike(arg->initValue_)) roots.emplace(arg.get(), Root(seed));
@@ -1687,8 +1699,10 @@ class ScopeStorage : public IRVisitor {
   struct Location {
     const Stmt* stmt = nullptr;
     size_t order = 0;
+    bool in_kernel = false;
   };
   Location current_;
+  bool in_kernel_ = false;
   size_t order_ = 0;
   bool barrier_ = false;
   ProgramPtr program_;
@@ -1912,6 +1926,7 @@ ScopeResults PlanScopeResults(const StmtPtr& body, const std::vector<VarPtr>& ou
     auto tensor = As<TensorType>(value->GetType());
     CHECK_SPAN(tensor, span) << "Cannot allocate a fresh distributed output '" << value->name_hint_
                              << "' in the caller. Provide an explicit output window.";
+    const auto* site = storage.WriteAfter(value, is_kernel);
     auto shape = tile_conversion_utils::MakeShapeTuple(tensor->shape_, span);
     auto layout = tensor->tensor_view_ ? tensor->tensor_view_->layout : TensorLayout::ND;
     auto create =
@@ -1930,7 +1945,7 @@ ScopeResults PlanScopeResults(const StmtPtr& body, const std::vector<VarPtr>& ou
     auto offsets = tile_conversion_utils::MakeZeroOffsets(tensor->shape_.size(), span);
     auto write = registry.Create("tensor.assemble", {buffer, value, offsets}, span);
     auto stored = make_var(value, "store", write->GetType());
-    writer.writes[storage.WriteAfter(value)].push_back(std::make_shared<AssignStmt>(stored, write, span));
+    writer.writes[site].push_back(std::make_shared<AssignStmt>(stored, write, span));
   }
   if (!plan.allocations.empty()) {
     plan.body = writer.VisitStmt(body);
@@ -2481,6 +2496,13 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
                                                   outlined_level, outlined_role, std::move(outlined_attrs));
   outlined_functions_.push_back(outlined_func);
 
+  // Rewrite both the allocation type and its shape expression with the
+  // incoming bindings. Creating result projections later renames store
+  // targets, which cannot be referenced before this dispatch.
+  std::vector<StmtPtr> sequence;
+  sequence.reserve(results.allocations.size() + 1 + results.aliases.size());
+  for (const auto& allocation : results.allocations) sequence.push_back(VisitStmt(allocation));
+
   // Build the call site in the parent function
   auto global_var = std::make_shared<GlobalVar>(outlined_func_name);
   std::vector<ExprPtr> call_args;
@@ -2739,13 +2761,12 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     return CreateFreshStoreTargetVar(ext_it->second, op->span_);
   };
 
-  // A materialized slice no longer has the parent buffer's row stride.
-  // Bind every escaping name to the actual compact result type and redirect
-  // subsequent caller uses, including uses in a later outlined scope.
+  // The caller's result type reflects both compact storage and any earlier
+  // dispatch that rebound a shape operand. Redirect subsequent uses of local
+  // outputs to that type. Captured store targets get their own SSA rename.
   for (size_t i = 0; i < result_bindings.size(); ++i) {
     for (const auto& value : result_bindings[i]) {
-      auto tensor = AsTensorTypeLike(value->GetType());
-      if (tensor && tensor->tensor_view_ && !tensor->tensor_view_->stride.empty() &&
+      if (!store_output_set.count(value.get()) &&
           !structural_equal(value->GetType(), effective_return_types[i])) {
         var_remap_[value.get()] =
             std::make_shared<Var>(value->name_hint_, effective_return_types[i], value->span_);
@@ -2787,14 +2808,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     result = std::make_shared<SeqStmts>(stmts, op->span_);
   }
 
-  // Caller-owned storage must exist before the dispatch. Bind extra SSA
-  // aliases after it without adding tuple slots or duplicating projections.
-  std::vector<StmtPtr> sequence;
-  sequence.reserve(results.allocations.size() + 1 + results.aliases.size());
-  for (const auto& allocation : results.allocations) {
-    sequence.push_back(
-        std::make_shared<AssignStmt>(allocation->var_, VisitExpr(allocation->value_), allocation->span_));
-  }
+  // Bind extra SSA aliases without adding tuple slots or duplicate projections.
   sequence.push_back(result);
   for (const auto& bindings : result_bindings) {
     for (size_t i = 1; i < bindings.size(); ++i) {

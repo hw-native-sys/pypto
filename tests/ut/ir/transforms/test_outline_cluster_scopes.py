@@ -34,8 +34,8 @@ def _launch_calls(func):
 class TestOutlineClusterScopes:
     """Test OutlineClusterScopes pass."""
 
-    def test_outline_simple_cluster_scope(self):
-        """Test outlining a simple Cluster scope into a Group function."""
+    def test_reject_cluster_copy_outside_kernel(self):
+        """Group dispatch cannot copy a computed tensor into an output buffer."""
 
         @pl.program
         class Before:
@@ -47,28 +47,8 @@ class TestOutlineClusterScopes:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 return pl.assemble(destination, y, [0])
 
-        @pl.program
-        class Expected:
-            @pl.function(type=pl.FunctionType.Group)
-            def main_cluster_0(
-                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
-            ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                _y_stored = pl.assemble(y_out, y, [0])
-                return y_out
-
-            @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
-            ) -> pl.Tensor[[64], pl.FP32]:
-                y_out = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x, y_out)
-                return pl.assemble(destination, y, [0])
-
-        Before = passes.convert_to_ssa()(Before)
-        Expected = passes.convert_to_ssa()(Expected)
-        After = passes.outline_cluster_scopes()(Before)
-        ir.assert_structural_equal(After, Expected)
+        with pytest.raises(ValueError, match="explicit Out"):
+            passes.outline_cluster_scopes()(passes.convert_to_ssa()(Before))
 
     def test_outline_cluster_with_incore(self):
         """Test outlining a Cluster scope containing an InCore scope."""
@@ -118,9 +98,11 @@ class TestOutlineClusterScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.cluster():
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.cluster():
-                    z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
                 return pl.assemble(destination, z, [0])
 
         @pl.program
@@ -129,16 +111,18 @@ class TestOutlineClusterScopes:
             def main_cluster_0(
                 self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                _y_stored = pl.assemble(y_out, y, [0])
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    _y_stored = pl.assemble(y_out, y, [0])
                 return y_out
 
             @pl.function(type=pl.FunctionType.Group)
             def main_cluster_1(
                 self, y: pl.Tensor[[64], pl.FP32], z_out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                _z_stored = pl.assemble(z_out, z, [0])
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
+                    _z_stored = pl.assemble(z_out, z, [0])
                 return z_out
 
             @pl.function
@@ -366,8 +350,9 @@ class TestOutlineClusterScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.cluster():
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                    z: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                        z: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
                 w: pl.Tensor[[64], pl.FP32] = pl.add(y, z)
                 return pl.assemble(destination, w, [0])
 
@@ -382,10 +367,11 @@ class TestOutlineClusterScopes:
                 y_out: pl.Out[pl.Tensor[[64], pl.FP32]],
                 z_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                _y_stored = pl.assemble(y_out, y, [0])
-                z: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
-                _z_stored = pl.assemble(z_out, z, [0])
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    _y_stored = pl.assemble(y_out, y, [0])
+                    z: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
+                    _z_stored = pl.assemble(z_out, z, [0])
                 return y_out, z_out
 
             @pl.function
@@ -1153,9 +1139,11 @@ class TestOutlineClusterScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.cluster(name_hint="grp"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.cluster(name_hint="grp"):
-                    z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
                 return pl.assemble(destination, z, [0])
 
         @pl.program
@@ -1164,8 +1152,9 @@ class TestOutlineClusterScopes:
             def grp(
                 self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                _y_stored = pl.assemble(y_out, y, [0])
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    _y_stored = pl.assemble(y_out, y, [0])
                 return y_out
 
             # Second "grp" collides -> deduplicated to "grp_0".
@@ -1173,8 +1162,9 @@ class TestOutlineClusterScopes:
             def grp_0(
                 self, y: pl.Tensor[[64], pl.FP32], z_out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                _z_stored = pl.assemble(z_out, z, [0])
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
+                    _z_stored = pl.assemble(z_out, z, [0])
                 return z_out
 
             @pl.function

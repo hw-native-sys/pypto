@@ -172,7 +172,8 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 return pl.assemble(destination, y, [0])
 
         @pl.program
@@ -181,8 +182,9 @@ class TestOutlineGraphScopes:
             def layer(
                 self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                _y_stored = pl.assemble(y_out, y, [0])
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    _y_stored = pl.assemble(y_out, y, [0])
                 return y_out
 
             @pl.function
@@ -262,7 +264,8 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 return pl.assemble(destination, y, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
@@ -288,7 +291,8 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 return pl.assemble(destination, y, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
@@ -453,9 +457,11 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.graph("layer"):
-                    z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
                 return pl.assemble(destination, z, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
@@ -474,7 +480,8 @@ class TestOutlineGraphScopes:
             ) -> pl.Tensor[[64], pl.FP32]:
                 for _ in pl.range(4):
                     with pl.graph("layer"):
-                        x = pl.add(x, x)
+                        with pl.at(level=pl.Level.CORE_GROUP):
+                            x = pl.add(x, x)
                 return pl.assemble(destination, x, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))

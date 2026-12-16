@@ -496,5 +496,68 @@ def test_outline_call_with_early_return():
     assert compute.param_directions[-1] == ir.ParamDirection.Out
 
 
+@pytest.mark.parametrize("graph", [True, False], ids=["graph", "hierarchy"])
+@pytest.mark.parametrize("merge", [True, False], ids=["distinct_buffers", "local_offset"])
+def test_reject_orchestration_copy(graph, merge):
+    """Neither an ambiguous buffer nor a view with local operands can be replayed by the caller."""
+    scope = 'pl.graph("layer")' if graph else 'pl.at(level=pl.Level.HOST, name_hint="layer")'
+    branch = """
+            if cond:
+                result = pl.yield_(x)
+            else:
+                result = pl.yield_(y)
+"""
+    view = """
+            offset = start + 1
+            result = pl.slice(x, [8], [offset])
+"""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function
+    def main(self, x: pl.Tensor[[16], pl.FP32], y: pl.Tensor[[16], pl.FP32],
+             cond: pl.Scalar[pl.BOOL], start: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[{16 if merge else 8}], pl.FP32]:
+        with {scope}:
+{branch if merge else view}
+        return result
+""")
+    outline = passes.outline_graph_scopes() if graph else passes.outline_hierarchy_scopes()
+    ssa = passes.convert_to_ssa()(before)
+    with pytest.raises(ValueError, match="explicit Out"):
+        outline(ssa)
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+@pytest.mark.parametrize("seed", [False, True], ids=["initial", "previous_result"])
+def test_output_allocation_reads_pre_dispatch_shape(submit, seed):
+    """Use the latest incoming state, even if an earlier dispatch has rebound it."""
+    previous = """
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="seed"):
+            first = pl.load(x, [0, 0], [8, 32])
+            pl.store(first, [0, 0], state)
+"""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function
+    def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+        state = pl.create_tensor([8, 32], pl.FP32)
+{previous if seed else ""}
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="write"){" as done" if submit else ""}:
+            tile = pl.load(x, [0, 0], [8, 32])
+            pl.store(tile, [0, 0], state)
+            tmp = pl.create_tensor([pl.tensor.dim(state, 0), 32], pl.FP32)
+            tmp = pl.store(tile, [0, 0], tmp)
+        return tmp
+""")
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.UseAfterDef)
+    props.insert(passes.IRProperty.AssignTypeSymmetry)
+    props.insert(passes.IRProperty.SSAForm)
+    passes.verify_properties(props, after, "OutlineIncoreScopes")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -1023,7 +1023,8 @@ def test_plain_graph_local_task_id_assignment_does_not_export_a_task_id():
             with pl.manual_scope():
                 ready = pl.system.task_dummy(deps=[])
                 with pl.graph("recording") as done:
-                    out = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        out = pl.add(x, x)
                     inner = pl.system.task_dummy(deps=[])
                     ready = inner
                     pl.system.task_dummy(deps=[ready])
@@ -1036,8 +1037,9 @@ def test_plain_graph_local_task_id_assignment_does_not_export_a_task_id():
         def recording(
             self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
         ) -> pl.Tensor[[64], pl.FP32]:
-            result = pl.add(x, x)
-            _stored = pl.assemble(dst, result, [0])
+            with pl.at(level=pl.Level.CORE_GROUP):
+                result = pl.add(x, x)
+                _stored = pl.assemble(dst, result, [0])
             inner = pl.system.task_dummy(deps=[])
             recorded_ready = inner
             pl.system.task_dummy(deps=[recorded_ready])

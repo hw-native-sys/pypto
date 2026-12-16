@@ -271,7 +271,7 @@ tensor parameter exactly once, including unused slots. Repeated aliases
 share one slot. The caller binds the requested slots and any Submit task ID
 follows the complete tuple. A scope with no results stays void.
 
-A fresh computation or a branch with conflicting storage roots gets a new
+Inside a kernel, a fresh computation or a branch with conflicting storage roots gets a new
 `Out` parameter. The caller allocates its buffer and the producer writes
 into it after the last in-place write. Aliases of one result share this
 destination. Distinct slices keep their own offsets. A dense kernel copy
@@ -279,7 +279,11 @@ keeps the valid shape, padding and layout, including NZ block width, and
 uses the destination's stride. At an orchestration boundary, the caller
 rebuilds views from the updated parent when all view operands are available
 there. This preserves aliasing without an orchestration-level data copy.
-Existing output allocations move to the caller. Tiles and registers
+If a result still needs a copy outside a kernel (for example, a merge of
+distinct buffers or a slice with a scope-local offset), outlining fails.
+Write that result to an explicit `Out` tensor inside a `CORE_GROUP` scope.
+Existing output allocations move to the caller before dispatch, so their
+shapes use the incoming values of any tensors updated by the dispatch. Tiles and registers
 must stay inside the kernel. The outliner prunes dead loop carries before
 checking for escaping tiles, preserving live completion IDs.
 
