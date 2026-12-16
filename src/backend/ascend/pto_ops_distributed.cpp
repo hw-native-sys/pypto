@@ -1434,6 +1434,22 @@ static std::string MakeUrmaSessionCodegenPTO(const CallPtr& op, codegen::Codegen
 }
 
 constexpr char kSessionRef[] = R"(!emitc.opaque<"pto::comm::AsyncSession&">)";
+// EmitC variables require an EmitC-compatible type. Both adapters use the ISA event by value.
+constexpr char kUrmaEvent[] = R"(!emitc.opaque<"pto::comm::AsyncEvent">)";
+
+// Work around PTOAS #1817: EmitC can fold a single-use func.call into its consumer, even across
+// control flow. Anchor both results: sinking the event reorders submissions, and sinking the wait
+// into a loop that reads its success flag can skip or repeat it. A statement assignment fixes the
+// evaluation point without adding a fence or changing the adapter ABI.
+static std::string EmitUrmaCallResult(codegen::PTOCodegen& cg, const std::string& call,
+                                      const std::string& type, const std::string& initializer) {
+  const auto value = cg.NewTemp();
+  const auto result = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
+  cg.Emit(value + " = " + call);
+  cg.Emit(result + " = \"emitc.variable\"() {value = " + initializer + "} : () -> " + type);
+  cg.Emit("emitc.assign " + value + " : " + type + " to " + result + " : " + type);
+  return result;
+}
 
 static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string& session) {
   // PTOAS lowers a native session in an external function signature by value.
@@ -1534,10 +1550,10 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
                                             DataType::UINT32);
     args += ", " + policy + ", " + mode_arg + ", " + batch;
   }
-  const std::string native_signature = signature + " -> !pto.async_event<urma>";
+  const std::string native_signature = signature + " -> " + kUrmaEvent;
   cg.RegisterUrmaAdapter(name, native_signature);
-  const auto event = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
-  cg.Emit(event + " = func.call @" + name + "(" + args + ") : " + native_signature);
+  EmitUrmaCallResult(cg, "func.call @" + name + "(" + args + ") : " + native_signature, kUrmaEvent,
+                     R"(#emitc.opaque<"{}">)");
   return "";
 }
 
@@ -1547,12 +1563,11 @@ static std::string MakeWaitEventCodegenPTO(const CallPtr& op, codegen::CodegenBa
       << "Native wait_event requires an event and its submitting session after lowering";
   const auto event = cg.GetExprAsCode(op->args_[0]);
   const auto session = cg.GetExprAsCode(op->args_[1]);
-  const auto done = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
   const auto session_ref = EmitUrmaSessionRef(cg, session);
-  const std::string signature = std::string("(!pto.async_event<urma>, ") + kSessionRef + ") -> i1";
+  const auto signature = std::string("(") + kUrmaEvent + ", " + kSessionRef + ") -> i1";
   cg.RegisterUrmaAdapter("pypto_urma_wait_event", signature);
-  cg.Emit(done + " = func.call @pypto_urma_wait_event(" + event + ", " + session_ref + ") : " + signature);
-  cg.SetCurrentExprValue(done);
+  const auto call = "func.call @pypto_urma_wait_event(" + event + ", " + session_ref + ") : " + signature;
+  cg.SetCurrentExprValue(EmitUrmaCallResult(cg, call, "i1", "false"));
   return "";
 }
 

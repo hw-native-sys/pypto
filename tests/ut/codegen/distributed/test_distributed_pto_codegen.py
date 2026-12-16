@@ -2712,6 +2712,25 @@ def test_controlled_scatter_routes_each_submission_and_wait():
     assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 4), (2, 2, 2**32 - 1)]
 
 
+def _urma_native_event_pairs(
+    mlir: str, direction: str
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Compare each wait's event slot and session with the submission that populated them."""
+    refs = dict(re.findall(r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : !pto.async_session", mlir))
+    slots = dict(re.findall(r"emitc\.assign (%\w+) : \S+ to (%\w+) :", mlir))
+    submits = [
+        (slots[event], refs[ref])
+        for event, ref in re.findall(
+            rf"(%\w+) = func.call @pypto_urma_native_{direction}_f32\(%\w+, %\w+, (%\w+),", mlir
+        )
+    ]
+    waits = [
+        (slot, refs[ref])
+        for slot, ref in re.findall(r"func.call @pypto_urma_wait_event\((%\w+), (%\w+)\)", mlir)
+    ]
+    return submits, waits
+
+
 def test_default_scatter_wait_uses_submitting_session():
     # The two sessions take their contexts from *different* remote windows. They were once
     # both built on `src`'s context, which made them interchangeable: MaterializeAsyncSessions
@@ -2744,17 +2763,7 @@ def test_default_scatter_wait_uses_submitting_session():
             pl.write(out, [0], pl.read(dst, [0]) + pl.read(second, [0]))
 
     mlir = _generate_mlir_a5(P)
-    refs = dict(re.findall(r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : !pto.async_session", mlir))
-    submits = [
-        (event, refs[ref])
-        for event, ref in re.findall(
-            r"(%\w+) = func.call @pypto_urma_native_get_f32\(%\w+, %\w+, (%\w+),", mlir
-        )
-    ]
-    waits = [
-        (event, refs[ref])
-        for event, ref in re.findall(r"func.call @pypto_urma_wait_event\((%\w+), (%\w+)\)", mlir)
-    ]
+    submits, waits = _urma_native_event_pairs(mlir, "get")
     assert len(submits) == 2 and submits[0][1] != submits[1][1]
     assert waits == submits[::-1]
     assert mlir.count("pto.cmo.cacheinvalid all") == 1
@@ -2796,8 +2805,57 @@ def _mixed_gather_put_program():
     return P
 
 
+def _urma_wait_before_loop_program():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            window: pld.DistributedTensor[[64], pl.FP32],
+            src: pl.Tensor[[32], pl.FP32],
+            dst: pl.InOut[pl.Tensor[[32], pl.FP32]],
+            log: pl.InOut[pl.Tensor[[2], pl.INT32]],
+            n: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(window))
+            send_to = pl.tensor.view(window, [32], offsets=[0])
+            fetch_from = pl.tensor.view(window, [32], offsets=[32])
+            sent = pld.tile.put_async(send_to, 1, src, session)[1]
+            fetched = pld.tile.get_async(dst, 1, fetch_from, session)[1]
+            put_ok = pld.system.wait_event(sent)
+            get_ok = pld.system.wait_event(fetched, session)
+            for i in pl.range(n):
+                if put_ok and get_ok:
+                    pl.write(log, [i], 99)
+
+    return P
+
+
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("program_factory", [_controlled_scatter_program, _mixed_gather_put_program])
+def test_urma_native_calls_stay_before_success_flag_loop(tmp_path):
+    """Only the flag reads may repeat. Even for n=0 both requests must post before either wait."""
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+
+    backend.reset_for_testing()
+    ir.compile(_urma_wait_before_loop_program(), output_dir=str(tmp_path), backend_type=BackendType.Ascend950)
+    # PTOAS #1817 can sink a single-use call into its consumer even when the .pto order is correct.
+    body = (tmp_path / "ptoas/kernel.cpp").read_text().split("void kernel(", 1)[1]
+    calls = re.findall(r"\b(pypto_urma_native_\w+|pypto_urma_wait_event|for)\s*\(", body)
+    assert calls == [
+        "pypto_urma_native_put_f32",
+        "pypto_urma_native_get_f32",
+        "pypto_urma_wait_event",
+        "pypto_urma_wait_event",
+        "for",
+    ]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "program_factory",
+    [_controlled_scatter_program, _mixed_gather_put_program, _urma_wait_before_loop_program],
+)
 def test_urma_native_wait_compiles_with_a5_runtime(tmp_path, program_factory):
     if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
         pytest.skip("Requires PTOAS, CANN and PTO-ISA for A5 kernel compilation")
@@ -3251,11 +3309,9 @@ def test_urma_gather_put_wait_event_uses_submitting_session():
     """Both wait forms consume their own native event. Only the last PUT belongs to Simpler."""
     mlir = _generate_mlir_a5(_mixed_gather_put_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
-    refs = dict(re.findall(r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : !pto.async_session", mlir))
-    submits = re.findall(r"(%\w+) = func.call @pypto_urma_native_put_f32\(%\w+, %\w+, (%\w+),", mlir)
-    waits = re.findall(r"func.call @pypto_urma_wait_event\((%\w+), (%\w+)\)", mlir)
-    assert len(submits) == 2
-    assert [(event, refs[ref]) for event, ref in submits] == [(event, refs[ref]) for event, ref in waits]
+    submits, waits = _urma_native_event_pairs(mlir, "put")
+    assert len(submits) == 2 and submits[0][0] != submits[1][0]
+    assert submits == waits
     assert mlir.count("func.call @pypto_urma_gather_put_f32") == 1
     assert "pypto_urma_native_get_" not in mlir
 
