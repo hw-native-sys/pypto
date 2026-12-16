@@ -422,6 +422,41 @@ class Before:
     passes.verify_properties(props, after, "OutlineIncoreScopes")
 
 
+def test_graph_exports_distinct_slices_after_void_write():
+    """Equal-shaped windows share a parent but need different copied results."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def write(self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+            pl.store(pl.load(x, [0], [8]), [0], dst)
+
+        @pl.function
+        def main(
+            self, x: pl.Tensor[[8], pl.FP32], buf: pl.InOut[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            with pl.graph("compute"):
+                left = pl.slice(buf, [8], [0])
+                right = pl.slice(buf, [8], [8])
+                self.write(x, right)
+            return pl.add(left, right)
+
+    after = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
+    compute = after.get_function("compute")
+    assert compute is not None and isinstance(compute.body, ir.SeqStmts)
+    # The parent and the two distinct slices each own a writable slot.
+    assert len(compute.return_types) == 3
+    write, first, second = compute.body.stmts[-4:-1]
+    assert isinstance(write, ir.EvalStmt) and isinstance(write.expr, ir.Call)
+    assert write.expr.op.name == "write"
+    sources = []
+    for copy in (first, second):
+        assert isinstance(copy, ir.AssignStmt) and isinstance(copy.value, ir.Call)
+        assert copy.value.op.name == ir.get_op("tensor.assemble").name
+        sources.append(copy.value.args[1])
+    assert sources[0] is not sources[1]
+
+
 def test_outline_call_with_early_return():
     """A local call's ambiguous return does not impose distributed HOST restrictions."""
 

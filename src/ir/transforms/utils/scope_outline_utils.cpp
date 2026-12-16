@@ -1701,22 +1701,31 @@ class OutputWriter : public IRMutator {
     var_remap_.emplace(allocation.get(), destination);
   }
 
-  StmtPtr VisitStmt(const StmtPtr& stmt) override {
-    auto rewritten = IRMutator::VisitStmt(stmt);
+ protected:
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    if (var_remap_.count(op->var_.get()) && IsOp(As<Call>(op->value_), "tensor.create")) {
+      return SeqStmts::Flatten({}, op->span_);
+    }
+    return AppendWrites(op, IRMutator::VisitStmt_(op));
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return AppendWrites(op, IRMutator::VisitStmt_(op)); }
+  StmtPtr VisitStmt_(const IfStmtPtr& op) override { return AppendWrites(op, IRMutator::VisitStmt_(op)); }
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    return AppendWrites(op, IRMutator::VisitLoopStmt_(op));
+  }
+  StmtPtr VisitStmt_(const SplitAivScopeStmtPtr& op) override {
+    return AppendWrites(op, IRMutator::VisitStmt_(op));
+  }
+
+ private:
+  StmtPtr AppendWrites(const StmtPtr& stmt, const StmtPtr& rewritten) {
     auto it = writes.find(stmt.get());
     if (it == writes.end()) return rewritten;
     std::vector<StmtPtr> result{rewritten};
     for (const auto& write : it->second) result.push_back(IRMutator::VisitStmt(write));
     writes.erase(it);
     return SeqStmts::Flatten(std::move(result), stmt->span_);
-  }
-
- protected:
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    if (var_remap_.count(op->var_.get()) && IsOp(As<Call>(op->value_), "tensor.create")) {
-      return SeqStmts::Flatten({}, op->span_);
-    }
-    return IRMutator::VisitStmt_(op);
   }
 };
 
@@ -1845,9 +1854,9 @@ ScopeResults PlanScopeResults(const StmtPtr& body, const std::vector<VarPtr>& ou
       // layout (including NZ c0), but never reuse the source storage stride.
       auto view = *tensor->tensor_view_;
       view.stride.clear();
-      auto typed = MutableCopy(create);
-      typed->type_ = std::make_shared<TensorType>(tensor->shape_, tensor->dtype_, std::nullopt, view);
-      create = typed;
+      auto dense = std::make_shared<TensorType>(tensor->shape_, tensor->dtype_, std::nullopt, view);
+      create =
+          std::make_shared<Call>(create->op_, create->args_, create->kwargs_, create->attrs_, dense, span);
     }
     auto buffer = allocate(value, create);
     plan.bindings.push_back(std::move(group));
