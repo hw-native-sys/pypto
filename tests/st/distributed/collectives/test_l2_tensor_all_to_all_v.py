@@ -61,6 +61,7 @@ Run on hardware via ``task-submit``::
 """
 
 import functools
+import re
 import sys
 
 import pypto.language as pl
@@ -550,32 +551,32 @@ _DOMAIN_MISMATCH_CASE = pytest.param(
 class TestL2TensorAllToAllVSignalDomain:
     """The kernel's rejection of a signal that disagrees with its runtime domain."""
 
+    @pytest.mark.compile(runtime="tensormap_and_ringbuffer")
     @st.cases(_DOMAIN_MISMATCH_CASE)
-    def test_domain_smaller_than_program_is_rejected(self, case_run):
-        """A program built for four ranks must be rejected on a two-rank domain.
+    def test_domain_smaller_than_program_is_rejected(self, capfd, case_run, test_config):
+        """A valid four-rank program must report INVALID_ARGS on a two-rank domain.
 
-        Every compile-time gate admits it. The deducer ties the signal's row
-        count to ``send_counts``' and both say four, and the CHIP rail only
-        learns the real domain size from ``CommContext::rankNum`` at run time,
-        so no pass can compare the two.
-
-        **Assert on how it fails, not merely that it does.** Without the
-        kernel's guard this case still fails -- but only in golden validation,
-        after running to completion: the exchange indexes the signal with a
-        rank count the window does not have, and the barrier writes past the
-        row it owns. Here that lands inside the rank's own oversized signal
-        allocation and merely corrupts the results; with a window sized to the
-        program it is a write into a peer's memory. A golden mismatch at this
-        case therefore means the launch was admitted and the guard is gone,
-        which is why `not passed` alone would not discriminate.
+        Offsets 0 and 1 fit the [4, 1] signal, but the kernel would divide the
+        target into two partitions while the program expects four.
         """
-        assert not case_run.passed, (
-            "a communication domain smaller than the program's rank count must be rejected"
+        if test_config.codegen_only:
+            case_run.assert_passed()
+            return
+
+        assert not case_run.passed, "the mismatched signal domain was admitted"
+        # Simpler uses classified errors on A2/A3 and short codes on A5.
+        invalid_args = 100801 if test_config.platform in {"a2a3", "a2a3sim"} else 5
+        failure = re.search(
+            rf"\bfinalize_native_run failed with code (-{invalid_args}|507018)\b", str(case_run.error)
         )
-        assert "golden validation failed" not in str(case_run.error), (
-            "the launch was admitted and produced wrong results rather than being rejected, "
-            f"so the kernel's signal-domain guard is not firing: {case_run.error}"
-        )
+        assert failure, f"expected a device rejection, got {case_run.error}"
+        if failure[1] == "507018":
+            # A generic AICPU exception only proves rejection when the rank
+            # diagnostic identifies INVALID_ARGS as the underlying error.
+            stderr = capfd.readouterr().err
+            assert re.search(
+                rf"\bsched_error_code={invalid_args} runtime_status=-{invalid_args}\b", stderr
+            ), stderr
 
 
 if __name__ == "__main__":
