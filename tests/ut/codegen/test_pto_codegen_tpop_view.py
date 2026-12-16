@@ -753,7 +753,7 @@ class Program:
     [(32, 32, pl.INT32), (16, 8, pl.INT32), (16, 1, pl.INT64), (16, 7, pl.INDEX)],
 )
 def test_direct_c2v_column_codegen(tmp_path: Path, height: int, valid: int, index_dtype):
-    """A5 column loads must gather into an aligned row, including short tails (#3897)."""
+    """A single A5 column reader can pack a row directly from its live C2V slot (#3897)."""
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
@@ -794,6 +794,7 @@ def test_direct_c2v_column_codegen(tmp_path: Path, height: int, valid: int, inde
     assert "dtype=f32, rows=32, cols=32" in gather
     assert f"dtype=f32, rows=1, cols={height}," in gather
     assert "pto.tmov " not in body
+    assert "pto.tinsert " not in body
     if valid < height:
         assert body.index("pto.tmins") < body.index("pto.tgather")
         assert "pto.set_validshape" in body
@@ -802,7 +803,7 @@ def test_direct_c2v_column_codegen(tmp_path: Path, height: int, valid: int, inde
         # even when its per-row vector loads and stores violate UB alignment.
         aiv = (tmp_path / "kernels" / "aiv" / "kernel_aiv.cpp").read_text()
         consumer = aiv.split("TPOP<", 1)[1]
-        assert consumer.index("TFREE<") < consumer.index("TGATHER(")
+        assert consumer.index("TGATHER(") < consumer.index("TFREE<")
         assert "TMOV(" not in consumer
 
 
