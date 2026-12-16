@@ -719,6 +719,11 @@ inline std::vector<std::pair<std::string, std::any>> WithArgDirectionOverridesAt
  */
 inline constexpr const char* kAttrManualDepEdges = "manual_dep_edges";
 
+// Placement-only references are SSA-bearing Var lists, like compiler dependency
+// attrs. Never merge them into Submit::deps_ or the runtime completion DAG.
+inline constexpr const char* kAttrResourceDeps = "resource_deps";
+inline constexpr const char* kAttrCalendarPort = "calendar_port";
+
 /**
  * @brief Marks an outlined InCore function as a dedicated deferred waiter.
  *

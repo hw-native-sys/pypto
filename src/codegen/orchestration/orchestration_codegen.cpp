@@ -703,6 +703,69 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   oss << "__attribute__((visibility(\"default\")))\n";
   oss << "void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {\n";
 
+  // Round ids are invocation-local. Increment at run time so repeated calls in a
+  // loop use distinct instances. Split publishers and gathers are explicitly
+  // paired within their protocol, even if other communication intervenes.
+  if (stmt_codegen.HasCalendarPorts()) {
+    oss << R"cpp(
+      enum class CalendarRole {
+        fused_peer_exchange,
+        publish_peers,
+        gather_peers,
+        publish_all,
+        gather_all
+      };
+      uint32_t pypto_round = 0, pypto_peer_round = 0, pypto_all_round = 0;
+      auto pypto_bind_port = [&](TaskId task, int blocks, CalendarRole role, uint32_t model, uint32_t prefix,
+                                 uint32_t tail, uint32_t transit, uint32_t margin) {
+        const uint32_t rank = rt_calendar_rank(), n = rt_calendar_size();
+        const bool fused = role == CalendarRole::fused_peer_exchange;
+        const bool all = role == CalendarRole::publish_all || role == CalendarRole::gather_all;
+        const bool recv = role == CalendarRole::gather_peers || role == CalendarRole::gather_all;
+        uint32_t& pending = all ? pypto_all_round : pypto_peer_round;
+        if (n < 2 || n > 64 || rank >= n || blocks <= 0 || (!fused && (recv != (pending != 0))) ||
+            (fused && uint32_t(blocks) < n - 1) || (!recv && !fused && uint32_t(blocks) != n - !all) ||
+            (recv && !all && uint32_t(blocks) != n) || (!recv && pypto_round == UINT32_MAX)) {
+          rt_register_communication(task, nullptr, 1);
+          return;
+        }
+        const uint32_t round = recv ? pending : ++pypto_round;
+        if (!fused) pending = recv ? 0 : round;
+        const uint64_t members = UINT64_MAX >> (64 - n);
+        const uint32_t window = fused ? 1 : (all ? 3 : 2);
+        CalendarPort ports[65];
+        uint32_t count = 0;
+        auto add = [&](uint32_t kind, uint32_t first, uint32_t width, uint64_t peers) {
+          ports[count++] = CalendarPort{round,
+                                        kind,
+                                        first,
+                                        width,
+                                        1,
+                                        window,
+                                        members,
+                                        peers,
+                                        round - 1,
+                                        model,
+                                        prefix,
+                                        kind == CALENDAR_RECEIVE ? tail : 0,
+                                        kind == CALENDAR_RECEIVE ? 0 : transit,
+                                        margin};
+        };
+        if (!recv || !all) {
+          for (uint32_t peer = 0; peer < n; ++peer) {
+            if (!all && peer == rank) continue;
+            const uint32_t block = peer - (!recv && !all && peer > rank);
+            add(recv ? CALENDAR_RECEIVE : (fused ? CALENDAR_FUSED_PUBLISH : CALENDAR_PUBLISH), block, 1,
+                uint64_t{1} << peer);
+          }
+        }
+        if (fused || (recv && all)) {
+          add(CALENDAR_RECEIVE, 0, uint32_t(blocks), all ? members : members ^ (uint64_t{1} << rank));
+        }
+        rt_register_communication(task, ports, count);
+      };
+    )cpp";
+  }
   // Selective vs. full tensor dump is no longer requested from the orch body.
   // simpler#953 removed the ``enable_dump_tensor_selective()`` toggle: the
   // runtime now latches the dump level (off / partial / full) host-side at

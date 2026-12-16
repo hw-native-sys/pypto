@@ -3060,5 +3060,38 @@ def test_materialized_scope_splits_when_buffers_gain_distinct_engines(ascend_bac
     assert code.count('workspace_engines=("urma",)') == 1
 
 
+def test_calendar_ports_collect_one_complete_rank_loop():
+    """Joining already-submitted waits can strand a peer before it is admitted."""
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_orch(
+            self,
+            data: pld.DistributedTensor[[SIZE], pl.FP32],
+            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
+        ) -> pl.Tensor[[SIZE], pl.FP32]:
+            with pl.spmd(2, sync_start=True, calendar_port="fused_peer_exchange"):
+                offset = pl.tile.get_block_idx() * 32
+                out = pl.store(pl.load(data, [offset], [32]), [offset], out)
+            return out
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, outputs: pl.Out[pl.Tensor[[2, SIZE], pl.FP32]]) -> pl.Tensor[[2, SIZE], pl.FP32]:
+            buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            for r in pl.range(pld.world_size()):
+                data = pld.window(buf, [SIZE], dtype=pl.FP32)
+                out_r = outputs[r]
+                self.chip_orch(data, out_r, worker=r)
+            return outputs
+
+    code = _lower(Prog)
+    assert code.count("submit_chip_group(") == 1, code
+    assert "_submit_chip(" not in code
+    assert re.search(r"__calendar_members = \[\]\s+for \w+ in range\(", code), code
+    assert code.index("__calendar_members.append") < code.index("submit_chip_group(")
+    compile(code, "host_orch.py", "exec")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

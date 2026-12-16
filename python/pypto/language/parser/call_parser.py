@@ -259,7 +259,7 @@ class CallParser:
         allowed_kwargs = {"attrs"}
         is_graph_callee = func_obj is None or func_obj.func_type == ir.FunctionType.Graph
         if as_submit:
-            allowed_kwargs.add("deps")
+            allowed_kwargs.update({"deps", "resource_deps", "calendar_port", "calendar_cost"})
             allowed_kwargs.add("dumps")
             allowed_kwargs.add("allow_early_resolve")
             allowed_kwargs.add("predicate")
@@ -397,6 +397,7 @@ class CallParser:
         explicit_dump_vars: list[ir.Var] = []
         if as_submit:
             user_dep_vars = self.dispatch.parse_submit_deps_kwarg(method_name, keywords, span)
+            extra_attrs.update(self.dispatch.parse_calendar_attrs(method_name, keywords, span))
             explicit_dump_vars = self.dispatch.parse_submit_dumps_kwarg(method_name, args, keywords, span)
         else:
             explicit_dump_vars = self.extract_dump_vars_from_attrs(method_name, args, keywords, span)
@@ -933,6 +934,15 @@ class CallParser:
         if attrs_dict is None:
             return
         for key_node in attrs_dict.keys:
+            if isinstance(key_node, ast.Constant) and key_node.value in (
+                "resource_deps",
+                "calendar_port",
+                "calendar_cost",
+            ):
+                raise ParserTypeError(
+                    f"Pass {key_node.value}= as a dispatch keyword instead of a machine attribute",
+                    span=span,
+                )
             if isinstance(key_node, ast.Constant) and key_node.value == "manual_dep_edges":
                 raise ParserTypeError(
                     f"attrs={{'manual_dep_edges': ...}} is not accepted on a call to '{method_name}'",

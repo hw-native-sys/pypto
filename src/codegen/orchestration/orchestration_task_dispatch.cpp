@@ -154,7 +154,49 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
   for (const auto& line : pre_lines) {
     cg.EmitIndentedLine(line);
   }
+  if (call->HasAttr(kAttrResourceDeps)) {
+    std::vector<DepEdge> resources;
+    for (const auto& var : call->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps)) {
+      resources.push_back({var, /*user_written=*/true});
+    }
+    const std::string array = task_var + "_resource_deps";
+    if (cg.EmitDependencyArray(call, resources, array)) {
+      // An optional loop-carried TaskId can be invalid at iteration zero.
+      // No empty resource list or invalid placeholder crosses the ABI.
+      const std::string mixed = "mixed_" + std::to_string(cg.task_counter_);
+      submit_expr = array + "_count ? rt_submit_task_with_resource_deps(" + mixed + ", " + task_var + ", " +
+                    array + ", " + array + "_count) : " + submit_expr;
+    }
+  }
+  const std::string outs = "task_" + std::to_string(cg.task_counter_) + "_outs";
   cg.EmitTaskSubmitAndBind(submit_expr, capture_outputs);
+  if (call->HasAttr(kAttrCalendarPort)) {
+    const std::string port = call->GetAttr<std::string>(kAttrCalendarPort);
+    CHECK_SPAN(port == "fused_peer_exchange" || port == "publish_peers" || port == "gather_peers" ||
+                   port == "publish_all" || port == "gather_all",
+               call->span_)
+        << "Unknown Calendar port " << port;
+    CHECK_SPAN(port != "fused_peer_exchange" || launch_sync_start, call->span_)
+        << "A fused peer exchange requires sync_start=True";
+    std::string calibration = "0, 0, 0, 0, 0";
+    if (call->HasAttr("calendar_cost")) {
+      const auto values = call->GetAttr<std::vector<int32_t>>("calendar_cost");
+      CHECK_SPAN(
+          values.size() == 4 && std::all_of(values.begin(), values.end(), [](int32_t n) { return n >= 0; }),
+          call->span_)
+          << "Calendar model 1 requires non-negative prefix, tail, transit and margin cycle counts";
+      CHECK_SPAN((port != "publish_peers" && port != "publish_all") || (!values[0] && !values[1]),
+                 call->span_)
+          << "Split publications are timed from completion and require zero prefix and tail";
+      CHECK_SPAN((port != "gather_peers" && port != "gather_all") || !values[2], call->span_)
+          << "A Calendar receive port must not include publisher transit";
+      calibration = "1";
+      for (int32_t cycles : values) calibration += ", " + std::to_string(cycles);
+    }
+    cg.has_calendar_ports_ = true;
+    cg.EmitIndentedLine("pypto_bind_port(" + outs + ".task_id(), " + task_var +
+                        ".launch_spec.block_num(), CalendarRole::" + port + ", " + calibration + ");");
+  }
 }
 
 // Map an IR ArgDirection directly to the runtime Arg::add_* method name.
@@ -943,6 +985,11 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
   plan.call = call;
   plan.launch_core_num = launch_core_num;
   plan.launch_sync_start = launch_sync_start;
+  if (call->HasAttr(kAttrResourceDeps) || call->HasAttr(kAttrCalendarPort)) {
+    CHECK_SPAN(ir::IsHostBuildGraph(runtime_) && !graph_tensor_slots_, call->span_)
+        << "Calendar placement and communication require an ordinary host_build_graph task";
+    plan.launch_phase_anchor = call->HasAttr(kAttrCalendarPort);
+  }
   // All lanes share one launch spec. A synchronous publisher needs an anchor
   // even when no lane defers completion. A5 Calendar uses it to avoid ordering
   // independent branches across a peer wait, including inside recorded Graphs.
@@ -954,7 +1001,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
     AppendExternalPreflight(plan, kernel);
   }
   plan.submit_expr = submit_expr;
-  plan.capture_outputs = capture_outputs;
+  plan.capture_outputs = capture_outputs || call->HasAttr(kAttrCalendarPort);
   return plan;
 }
 
@@ -977,12 +1024,17 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
 /// core is simply unused. Non-dual-AIV kernels keep `rt_submit_{aic,aiv}_task`,
 /// which dispatches across independent cores.
 OrchestrationStmtCodegen::SubmitEmission OrchestrationStmtCodegen::BuildSingleKernelSubmit(
-    CoreType core_type, const FunctionPtr& kernel_func, int func_id, const std::string& task_var) {
-  if (core_type == CoreType::VECTOR && RequiresDualAivDispatch(kernel_func)) {
+    const CallPtr& call, CoreType core_type, const FunctionPtr& kernel_func, int func_id,
+    const std::string& task_var) {
+  const bool dual = core_type == CoreType::VECTOR && RequiresDualAivDispatch(kernel_func);
+  if (dual || call->HasAttr(kAttrResourceDeps)) {
     const std::string mixed_var = "mixed_" + std::to_string(task_counter_);
     const std::string id = std::to_string(func_id);
+    const std::string lanes = core_type == CoreType::CUBE
+                                  ? id + ", INVALID_KERNEL_ID, INVALID_KERNEL_ID"
+                                  : "INVALID_KERNEL_ID, " + id + ", " + (dual ? id : "INVALID_KERNEL_ID");
     return {"rt_submit_task(" + mixed_var + ", " + task_var + ")",
-            {"MixedKernels " + mixed_var + " = {INVALID_KERNEL_ID, " + id + ", " + id + "};"}};
+            {"MixedKernels " + mixed_var + " = {" + lanes + "};"}};
   }
   return {CoreTypeToSubmitPrefix(core_type) + std::to_string(func_id) + ", " + task_var + ")", {}};
 }
@@ -991,7 +1043,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildDirect
     const CallPtr& call, const FunctionPtr& callee_func, const std::string& callee_name, CoreType core_type,
     int func_id, std::vector<ParamEntry>&& params, bool capture_plain_task_id) {
   std::string task_var = CurrentTaskVarName();
-  auto submit = BuildSingleKernelSubmit(core_type, callee_func, func_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, core_type, callee_func, func_id, task_var);
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, callee_func);
   TaskDispatchPlan plan = BuildTaskDispatchPlan(
       "// Task " + std::to_string(task_counter_) + ": " + callee_name, call, std::move(params),
@@ -1070,7 +1122,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildSpmdCa
   CheckWrapperNeedsNoContiguityGuard(kernel_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, spmd_func);
-  auto submit = BuildSingleKernelSubmit(core_type, kernel_func, func_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, core_type, kernel_func, func_id, task_var);
   return BuildTaskDispatchPlan("// Spmd " + spmd_func->name_ + ": " + callee_name, call, std::move(params),
                                launch_core_num, launch_sync_start, submit.expr,
                                ShouldCaptureTaskOutputs(call, capture_plain_task_id),
@@ -1083,7 +1135,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildAivOnl
   CheckWrapperNeedsNoContiguityGuard(aiv_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, launch_func);
-  auto submit = BuildSingleKernelSubmit(CoreType::VECTOR, aiv_func, aiv_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, CoreType::VECTOR, aiv_func, aiv_id, task_var);
   return BuildTaskDispatchPlan("// Group " + group_name + ": AIV-only SPMD", call, std::move(params),
                                launch_core_num, launch_sync_start, submit.expr,
                                ShouldCaptureTaskOutputs(call, capture_plain_task_id),
@@ -1163,6 +1215,8 @@ void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, con
 /// TaskId escapes. The Graph itself is never registered as an AICore kernel.
 void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const FunctionPtr& callee_func,
                                                      bool capture_plain_task_id) {
+  CHECK_SPAN(!call->HasAttr(kAttrResourceDeps) && !call->HasAttr(kAttrCalendarPort), call->span_)
+      << "Calendar placement and communication cannot cross a Graph boundary";
   auto params = BuildTaskParams(call, callee_func);
   const std::string task_var = CurrentTaskVarName();
 

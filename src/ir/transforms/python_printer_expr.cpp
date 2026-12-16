@@ -1273,6 +1273,23 @@ void IRPythonPrinter::VisitExpr_(const SubmitPtr& op) {
     stream_ << "]";
   }
 
+  auto resources = op->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps);
+  if (!resources.empty()) {
+    stream_ << ", resource_deps=[";
+    for (size_t i = 0; i < resources.size(); ++i) {
+      if (i > 0) stream_ << ", ";
+      VisitExpr(resources[i]);
+    }
+    stream_ << "]";
+  }
+  if (op->HasAttr(kAttrCalendarPort)) {
+    stream_ << ", calendar_port=" << std::quoted(op->GetAttr<std::string>(kAttrCalendarPort));
+    if (op->HasAttr("calendar_cost")) {
+      stream_ << ", calendar_cost=";
+      PrintAttrValue(op->GetAttr<std::vector<int32_t>>("calendar_cost"), op->span_);
+    }
+  }
+
   // ``dumps=[...]`` — emitted in arg order so the round-trip recovers the same
   // dump_vars vector (the parser builds it in arg order too). Only emitted when
   // non-empty, mirroring ``deps=``. Strict parse validation guarantees every
@@ -1340,6 +1357,7 @@ void IRPythonPrinter::VisitExpr_(const SubmitPtr& op) {
   std::vector<const std::pair<std::string, std::any>*> generic_attrs;
   for (const auto& kv : op->attrs_) {
     const std::string& k = kv.first;
+    if (k == kAttrResourceDeps || k == kAttrCalendarPort || k == "calendar_cost") continue;
     if (k == kAttrDumpVars || k == kAttrCalendarHash) continue;  // emitted as dumps=/calendar_hash=
     if (k == kAttrArgDirections) continue;                       // bespoke emitter below
     generic_attrs.push_back(&kv);

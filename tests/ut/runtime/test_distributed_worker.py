@@ -51,6 +51,7 @@ from pypto.runtime.distributed_runner import (
     DistributedWorker,
     ReadOnlyHostTensor,
     _assemble_chip_callables,
+    _CalendarMember,
     _ChipCallables,
     _clear_dfx_dispatch_dirs,
     _collect_l3_swimlane,
@@ -62,6 +63,7 @@ from pypto.runtime.distributed_runner import (
     _submit_dispatch,
     add_chip_tensor_arg,
     prepare_rank_column,
+    submit_chip_group,
     validate_host_domain_runtime,
 )
 from pypto.runtime.runner import RunConfig
@@ -5701,6 +5703,47 @@ def test_mpi_stacked_initialization_overlaps_and_close_drains(patched_setup, mon
     assert sorted(call.kwargs["worker_id"] for call in release.call_args_list) == [0, 1]
     assert not rt._mpi_initializing
     assert not rt._mpi_tensors
+
+
+def test_calendar_group_validates_before_submit_and_keeps_dfx(tmp_path):
+    worker_ids = [0, 1]
+    domain = MagicMock(workers=worker_ids, domain_id=11, generation=3)
+    contexts = {}
+    for worker in worker_ids:
+        identity = SimpleNamespace(owner_instance_id=b"12345678", buffer_id=worker + 5, generation=2)
+        contexts[worker] = SimpleNamespace(
+            buffers={"window": SimpleNamespace(identity=identity, access=SimpleNamespace(name="READWRITE"))}
+        )
+    domain.__getitem__.side_effect = contexts.__getitem__
+    orch = MagicMock(_dfx_dispatch_idx={}, _dfx_chip_names={})
+    config = SimpleNamespace(output_prefix=str(tmp_path))
+    members: list[_CalendarMember] = [
+        ("chip", f"args{worker}", worker, [(domain, "window")], [worker]) for worker in worker_ids
+    ]
+    with pytest.raises(ValueError, match="workers"):
+        submit_chip_group(orch, config, members[::-1], 2)
+    orch.submit_next_level_group.assert_not_called()
+    submit_chip_group(orch, config, members, 2)
+    orch.submit_next_level.assert_not_called()
+    orch.submit_next_level_group.assert_called_once()
+    args, kwargs = orch.submit_next_level_group.call_args
+    assert args == ("chip", ["args0", "args1"], config)
+    assert kwargs["workers"] == worker_ids
+    assert kwargs["ccu_bindings"] == {0: [0], 1: [1]}
+    group = kwargs["calendar_group"]
+    assert group["domain"] == 11 and group["generation"] == 3
+    assert len(group["storage"]) == 2
+    assert all(use[4] for use in group["storage"])
+    assert orch._dfx_dispatch_idx == {"rank0": 1, "rank1": 1}
+    # A rejected attempt leaves the physical buffers protected and must
+    # not consume DFX directories or fall back to individual submits.
+    orch.submit_next_level_group.side_effect = RuntimeError("binding rejected")
+    with pytest.raises(RuntimeError, match="binding rejected"):
+        submit_chip_group(orch, config, members, 2)
+    attempted = orch.submit_next_level_group.call_args.kwargs["calendar_group"]
+    assert attempted["storage"][0][-1] > group["storage"][0][-1]
+    assert orch._dfx_dispatch_idx == {"rank0": 1, "rank1": 1}
+    orch.submit_next_level.assert_not_called()
 
 
 if __name__ == "__main__":

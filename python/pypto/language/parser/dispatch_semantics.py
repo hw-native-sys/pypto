@@ -487,8 +487,45 @@ class DispatchSemantics:
             buf_var = self.services.builder.let("_submit_deps_buf", upd_call, span=span)
         return buf_var
 
-    def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
+    def parse_calendar_attrs(
         self, method_name: str, keywords: list[ast.keyword], span: ir.Span
+    ) -> dict[str, Any]:
+        """Keep placement references independent from readiness and predicate validation."""
+        attrs: dict[str, Any] = {}
+        resources = self.parse_submit_deps_kwarg(method_name, keywords, span, key="resource_deps")
+        if resources:
+            attrs["resource_deps"] = resources
+        port = next((kw for kw in keywords if kw.arg == "calendar_port"), None)
+        if port is not None:
+            roles = ("fused_peer_exchange", "publish_peers", "gather_peers", "publish_all", "gather_all")
+            if not isinstance(port.value, ast.Constant) or port.value.value not in roles:
+                raise ParserSyntaxError(f"calendar_port must be one of {roles}", span=span)
+            attrs["calendar_port"] = port.value.value
+        cost = next((kw.value for kw in keywords if kw.arg == "calendar_cost"), None)
+        if cost is not None:
+            if port is None or not isinstance(cost, (ast.List, ast.Tuple)) or len(cost.elts) != 4:
+                raise ParserSyntaxError(
+                    "calendar_cost requires calendar_port and (prefix, tail, transit, margin) in cycles",
+                    span=span,
+                )
+            values: list[int] = []
+            for item in cost.elts:
+                if (
+                    not isinstance(item, ast.Constant)
+                    or type(item.value) is not int
+                    or not 0 <= item.value < 2**31
+                ):
+                    raise ParserTypeError("calendar_cost requires non-negative int32 cycle counts", span=span)
+                values.append(item.value)
+            attrs["calendar_cost"] = values
+        if attrs and self.regions.is_inside_scope(ir.ScopeKind.Cluster):
+            raise ParserSyntaxError(
+                "Calendar metadata requires a standalone dispatch outside pl.cluster()", span=span
+            )
+        return attrs
+
+    def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
+        self, method_name: str, keywords: list[ast.keyword], span: ir.Span, *, key: str = "deps"
     ) -> list[ir.Var]:
         """Extract the optional ``deps=[tid1, tid2]`` kwarg on a ``pl.submit(...)`` call.
 
@@ -514,7 +551,7 @@ class DispatchSemantics:
 
         Returns an empty list when ``deps=`` is absent.
         """
-        deps_kw = next((kw for kw in keywords if kw.arg == "deps"), None)
+        deps_kw = next((kw for kw in keywords if kw.arg == key), None)
         if deps_kw is None:
             return []
 
@@ -535,7 +572,7 @@ class DispatchSemantics:
                     ast_entries.append(elt)
         else:
             raise ParserTypeError(
-                f"'{method_name}' deps= must be a list / tuple / comprehension of TaskId values",
+                f"'{method_name}' {key}= must be a list / tuple / comprehension of TaskId values",
                 span=self.services.span_tracker.get_span(deps_kw.value),
                 hint="Use deps=[tid] where tid is a TaskId from a prior "
                 "`_, tid = pl.submit(...)`, a loop iter_arg, `arr[i]` on a TASK_ID array, "
@@ -562,7 +599,7 @@ class DispatchSemantics:
                 # form rather than silently re-shaping the user's intent.
                 if is_array_var and needs_desugar:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got array entry "
                         f"'{ast.unparse(elt)}' after a per-element / comprehension entry)",
                         span=elt_span,
@@ -576,7 +613,7 @@ class DispatchSemantics:
             if is_per_element_task_id_read(expr):
                 if saw_whole_array:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got per-element entry "
                         f"'{ast.unparse(elt)}' after a whole-array entry)",
                         span=elt_span,
@@ -587,7 +624,7 @@ class DispatchSemantics:
                 needs_desugar = True
                 continue
             raise ParserTypeError(
-                f"'{method_name}' deps= entries must be a TaskId variable, "
+                f"'{method_name}' {key}= entries must be a TaskId variable, "
                 f"a TASK_ID array element (e.g. `arr[i]`), or None — "
                 f"got '{ast.unparse(elt)}'",
                 span=elt_span,

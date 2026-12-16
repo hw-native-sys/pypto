@@ -123,6 +123,7 @@ FunctionPtr UnwrapNestedSpmd(const FunctionPtr& group_func, SpmdLaunchSpec* spec
       // miscompiling.
       INTERNAL_CHECK_SPAN(
           op->GetAttr<VarPtr>(kAttrTaskIdVar) == nullptr && !op->HasAttr(kAttrManualDepEdges) &&
+              !op->HasAttr(kAttrResourceDeps) && !op->HasAttr(kAttrCalendarPort) &&
               !op->GetAttr<bool>("allow_early_resolve", false) && !op->HasAttr(kAttrPredicate),
           op->span_)
           << "Internal error: a pl.spmd() nested inside pl.cluster() cannot carry a producer "

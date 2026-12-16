@@ -529,10 +529,25 @@ def test_scope_predicate_for_form():
     assert _pred_const(predicate).value == 0
 
 
-def test_scope_predicate_operand_producer_must_be_in_deps():
-    """Same contract as the call form: omitting deps= is caught."""
+@pytest.mark.parametrize("deps_src", ["", "resource_deps=[g_tid], "])
+def test_scope_predicate_operand_producer_must_be_in_deps(deps_src):
+    """A placement edge cannot establish visibility of the predicate tensor."""
     with pytest.raises(ParserSyntaxError, match="produced by the task"):
-        _scope_program("rc[0, 0] > 0", deps_src="")
+        _scope_program("rc[0, 0] > 0", deps_src=deps_src)
+
+
+@pytest.mark.parametrize(
+    ("option", "error", "message"),
+    [
+        ("resource_deps=[rc]", ParserTypeError, "resource_deps="),
+        ("calendar_port='unknown'", ParserSyntaxError, "calendar_port must be"),
+        ("calendar_cost=(1, 2, 3, 4)", ParserSyntaxError, "requires calendar_port"),
+        ("calendar_port='publish_all', calendar_cost=(0, 0, 3, True)", ParserTypeError, "cycle counts"),
+    ],
+)
+def test_invalid_calendar_metadata(option, error, message):
+    with pytest.raises(error, match=message):
+        _scope_program(deps_src=f"deps=[g_tid], {option}, ")
 
 
 def test_scope_predicate_rejected_inside_cluster():

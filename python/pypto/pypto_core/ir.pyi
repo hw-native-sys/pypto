@@ -1575,6 +1575,9 @@ class Submit(Expr):
     """Cross-task dependencies — each entry is a ``Scalar[TASK_ID]`` or
     ``Array[N, TASK_ID]`` Var."""
 
+    resource_deps: Final[Sequence[Var]]
+    """Placement-only TaskIds, stored in ``attrs["resource_deps"]`` and independent of ``deps``."""
+
     core_num: Final[Expr | None]
     """SPMD block count (``pl.spmd_submit``). ``None`` for a plain
     ``pl.submit`` (single-block launch)."""
@@ -2517,7 +2520,9 @@ class ScopeStmt(Stmt):
     attrs: Final[Mapping[str, Any]]
     """Scope-level attributes. Reserved keys: ``task_id_var`` (a ``Var`` of dtype
     ``TASK_ID`` populated by ``with pl.at(...) as tid:``) and ``manual_dep_edges``
-    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``)."""
+    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``).
+    SPMD scopes also support ``resource_deps`` (placement-only TaskIds) and ``calendar_port``
+    (cross-rank communication role)."""
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         """ScopeStmt is abstract — construct an InCoreScopeStmt, ClusterScopeStmt,

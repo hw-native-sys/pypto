@@ -194,7 +194,8 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       //   - kAttrArgDirections             -> vector<ArgDirection>
       //   - kAttrArgDirectionOverrides     -> vector<int32_t>
       //   - kSimtBlockDimsAttr            -> vector<int32_t> (derived helper metadata)
-      //   - kAttrManualDepEdges /
+      //   - kAttrResourceDeps /
+      //     kAttrManualDepEdges /
       //     kAttrCompilerManualDepEdges /
       //     kAttrArgDirOverrideVars /
       //     kAttrDumpVars                  -> vector<VarPtr>
@@ -202,7 +203,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       // payloads (e.g. ``manual_dep_edges=[1]``) and fail later in codegen
       // instead of raising at parse time.
       auto seq = nb::cast<nb::sequence>(item.second);
-      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr) {
+      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr || key == "calendar_cost") {
         std::vector<int32_t> idxs;
         for (auto elem : seq) {
           if (nb::isinstance<nb::bool_>(elem) || !nb::isinstance<nb::int_>(elem)) {
@@ -216,8 +217,9 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
           idxs.push_back(static_cast<int32_t>(v));
         }
         kwargs.emplace_back(key, std::move(idxs));
-      } else if (key == kAttrManualDepEdges || key == kAttrCompilerManualDepEdges ||
-                 key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
+      } else if (key == kAttrResourceDeps || key == kAttrManualDepEdges ||
+                 key == kAttrCompilerManualDepEdges || key == kAttrArgDirOverrideVars ||
+                 key == kAttrDumpVars) {
         std::vector<VarPtr> vars;
         for (auto elem : seq) {
           if (!nb::isinstance<Var>(elem)) {
@@ -1645,6 +1647,11 @@ void BindIR(nb::module_& m) {
       },
       "Resolved per-argument call-site directions (empty list when not yet derived). "
       "Stored under attrs['arg_directions'].");
+
+  submit_class.def_prop_ro(
+      "resource_deps",
+      [](const SubmitPtr& self) { return self->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps); },
+      "Placement-only TaskId references, stored as the resource_deps attribute.");
 
   submit_class.def_prop_ro(
       "kwargs", [kwargs_to_pydict](const SubmitPtr& self) { return kwargs_to_pydict(self->kwargs_); },
