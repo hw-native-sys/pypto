@@ -121,6 +121,79 @@ def test_buffered_store_retains_overlap_cost_on_partial_grid():
     assert costs[0] == costs[1]
 
 
+@pytest.mark.parametrize("capacity_delta", [-1, 0])
+def test_direct_store_odd_inner_tail_capacity(capacity_delta):
+    """Three moving Left tiles per sweep need two main and two replicated tail slots."""
+    cfg = _default_config(384, 384, 128)
+    cfg.allow_a_stationary = cfg.allow_b_stationary = cfg.allow_double_buffer_c = True
+    cfg.price_direct_store_edges = cfg.model_direct_store_buffering = True
+    cfg.l0a_bytes = 4 * 128 * 128 * cfg.bytes_a + capacity_delta
+    result = passes.l0_tile_chooser.choose_l0_tile(cfg)
+    assert result.double_buffer_c
+    assert (result.m, result.n, result.k) == (128, 128, 128)
+    assert (result.stationarity == passes.l0_tile_chooser.Stationarity.OutputStationary) == (
+        capacity_delta == 0
+    )
+
+
+def test_buffered_store_charges_peeled_windows_without_overlap():
+    """Only the four interior windows contribute to the pipeline, leaving five exposed stores."""
+    cfg = _default_config(80, 176, 16)
+    cfg.min_m = 32
+    cfg.min_n = cfg.max_n = 64
+    cfg.l0a_bytes = 2 * 32 * 16 * cfg.bytes_a
+    cfg.allow_double_buffer_c = True
+    cfg.price_direct_store_edges = True
+    cfg.model_direct_store_buffering = True
+    result = passes.l0_tile_chooser.choose_l0_tile(cfg)
+    assert (result.m, result.n, result.k) == (32, 64, 16)
+    assert result.double_buffer_c
+    # Nine MADs at 21 + 2*4 cycles. The last column has six FP32 fractals,
+    # and its odd part (3) costs two extra burst passes per valid row.
+    drain = 9 * 164 + 80 * (3 * 4.45 + 2 * 2.6)
+    assert result.estimated_cost_cycles == round(drain + (9 - 3) * 29)
+
+
+@pytest.mark.parametrize(("issue_cycles", "buffered"), [(33, True), (34, False)])
+def test_uniform_direct_store_must_recover_extra_issues(issue_cycles, buffered):
+    """Uniform pricing favors 13 narrow writes over seven padded writes in both cases."""
+    cfg = _default_config(32, 208, 48)
+    cfg.min_m = 32
+    cfg.l0c_bytes = 32 * 112 * cfg.bytes_c
+    cfg.bw_a = cfg.bw_b = 1000.0
+    cfg.bw_drain = 10.0
+    cfg.drain_fixed_cycles = float(issue_cycles)
+    cfg.allow_double_buffer_c = True
+    uniform = passes.l0_tile_chooser.choose_l0_tile(cfg)
+    assert uniform.double_buffer_c and (uniform.m, uniform.n) == (32, 16)
+
+    # Seven 32x32 MADs cost 7 * (21 + 2*2*3) = 231 cycles. The buffered
+    # schedule exposes one 32x16 MAD (27 cycles). Six extra issues at 34
+    # cycles consume the entire 204-cycle saving, so keep the single buffer.
+    cfg.model_direct_store_buffering = True
+    result = passes.l0_tile_chooser.choose_l0_tile(cfg)
+    assert result.double_buffer_c == buffered
+    assert (result.m, result.n, result.k) == (32, 16 if buffered else 32, 48)
+
+
+def test_direct_store_prefers_single_c_when_buffered_cost_ties():
+    """A single-C B-stationary candidate is visited after buffered output-stationary."""
+    cfg = _default_config(192, 512, 64)
+    cfg.allow_a_stationary = cfg.allow_b_stationary = cfg.allow_double_buffer_c = True
+    cfg.price_direct_store_edges = True
+    # Equalize the six buffered stores and the three single-buffered stores after rounding.
+    cfg.drain_fixed_cycles = 440.6
+    buffered = passes.l0_tile_chooser.choose_l0_tile(cfg)
+    assert buffered.double_buffer_c
+    assert (buffered.m, buffered.n) == (64, 256)
+
+    cfg.model_direct_store_buffering = True
+    single = passes.l0_tile_chooser.choose_l0_tile(cfg)
+    assert single.estimated_cost_cycles == buffered.estimated_cost_cycles
+    assert not single.double_buffer_c
+    assert (single.m, single.n) == (64, 512)
+
+
 def _capacities_ok(
     m: int, n: int, k: int, cfg, dba: bool = True, dbb: bool = True, dbc: bool = False
 ) -> bool:

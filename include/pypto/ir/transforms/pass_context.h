@@ -298,8 +298,7 @@ class PassContext {
    *        DsaRP replaces MemoryReuse with in-tree capacity-constrained DSA-RP.
    *        PtoAS skips PyPTO address allocation so ptoas PlanMemory owns it.
    * @param enable_pypto_l0c_double_buffer Legacy compatibility flag (default:
-   *        false). This flag does not enable automatic dbC for PyPTO or DsaRP;
-   *        PtoAS retains its existing automatic selection independently of it.
+   *        false). Automatic L0C selection is independent of this flag.
    *        Explicit buffering declarations are preserved.
    * @param runtime Which Simpler runtime ABI to target (default:
    *        TensorMapAndRingBuffer). Passes that must legalize IR for a specific

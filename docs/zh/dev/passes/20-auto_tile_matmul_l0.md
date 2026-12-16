@@ -1,9 +1,8 @@
 # AutoTileMatmulL0 Pass
 
-PYPTO 与 DSA_RP 禁用自动 L0C 双缓冲，包括旧版
-`enable_pypto_l0c_double_buffer=True` 开关。这两个 planner 使用完整 L0C 容量
-选择最佳 single-C tile。为保持 native allocator 兼容性，PTOAS 保留原有的
-自动 dbC 选择，且不受旧版开关影响。显式缓冲属性及其 lowering 保持不变。
+对于符合条件且将 FP32 结果直接写回 GM 的 BF16 矩阵乘，PYPTO 会比较 L0C 单缓冲和双缓冲。
+DSA_RP 使用单缓冲。为兼容原生分配器，PTOAS 保留原有搜索策略。
+旧版 `enable_pypto_l0c_double_buffer` 开关不影响选择。显式缓冲属性保持不变。
 
 针对静态 2D `tile.matmul`、`tile.matmul_acc` 与 `tile.matmul_bias` 进行 L0 切分：从当前 backend 的 L0 容量中挑选 L0 tile 形状 `(m, n, k)`，并把调用改写成一个 2 阶段流水化的 K-loop，每个迭代用 `tile.extract` 从 Mat 抽取 Left/Right 操作数。容量检查采用累加器在 L0C 中的物理占用，而不只是逻辑形状。该物理占用超过 L0c 时，本 pass 会对新的普通或带 bias 的 matmul，或前端规范的 split-K create/pipeline/store 链做 M/N 切分。
 
@@ -190,7 +189,7 @@ auto rebuilt = transform_utils::RebuildRegisteredCall(
 
 K 调度生成保留重建的 MAD 属性，包括重映射到各规范输出 tile 的 seed 引用。仅 K 分块的结果替换也会重映射保留消费者中表达式值的关键字引用。
 
-`ChooseL0Tile` 通过**穷举式 roofline 搜索**挑选 L0 GEMM tile，而非闭式公式。对每个合法且对齐的 `(m, n, k)`（每维都是 `AscendL0Spec::fractal_alignment` 的倍数，L0C 预算按 `AlignUp(m, l0c_align_m) × n` 计算），它以核心 cycle 估算 wall-clock 并返回最小者：
+`ChooseL0Tile` 通过**穷举式 roofline 搜索**对 L0 GEMM 调度排序，再应用缓冲策略。合法的 `(m, n, k)` 每维均按 `AscendL0Spec::fractal_alignment` 对齐，L0C 预算按 `AlignUp(m, l0c_align_m) × n` 计算。模型以核心周期估算耗时。
 
 - 当 FIXPIPE 从 L0C 写回的开销暴露在外（单 L0C）时，`wall ≈ max(C_load, C_mad) + C_drain`；
 - 当 drain 被计算掩盖（L0C 双缓冲，`T` 个输出 tile）时，`wall ≈ max(C_load, C_mad, C_drain) + min(compute, C_drain) / T`。其中 `+ min(…)/T` 是流水线的**填充/排空气泡**——第一个 tile 的计算（或最后一个 tile 的 drain）没有可重叠的对象，因此理想的全掩盖 `T·max` roofline 会少算一个 tile 的非主导流水（两个输出 tile 时为较小流水的 50%，在 2×2 网格上约为 25%）。这可避免在小网格上过度选择 dbC=2。
@@ -199,7 +198,17 @@ K 调度生成保留重建的 MAD 属性，包括重映射到各规范输出 til
 
 对于从 FP32 累加器直接写入 NZ 全局内存的路径，AutoTile 使用目标平台的 NZ 写入带宽估计（A2/A3 的初始值为 122 B/周期）。其他目的地沿用目标平台的通用排出带宽（A2/A3 为 118 B/周期）。对于下文所述的完整静态浮点输出，A2/A3 对每行每次额外突发传输的开销估计为 NZ 0.65 周期、ND 2.6 周期。NZ 系数通过在 910B2 上比较 48 × 80 和 64 × 160 两种输出尺寸的 L0 调度得到。每行开销下限、指令发射开销以及与下一分块的重叠仍按上式计算。操作数流量从 Mat（L1）开始计费。如果不同的 GM 布局在 L0 循环前生成相同的 Mat 分块，则输入加载成本的变化对所有候选调度相同。
 
-在 A2/A3 上，当矩阵乘的两个输入同为 BF16、FP16 或 FP32，且 FP32 输出的有效形状等于完整静态形状并直接写入 ND 或 NZ 全局内存时，单累加器缓冲调度按实际写回窗口累加代价。每个边界窗口计一次指令开销，行代价和分形代价按该窗口的实际行数和列宽计算。双缓冲的重叠估算仍使用统一分块尺寸。
+在 A2/A3 上，当矩阵乘的两个输入同为 BF16、FP16 或 FP32，且 FP32 输出的有效形状等于完整静态形状并直接写入 ND 或 NZ 全局内存时，单累加器缓冲调度按实际写回窗口累加代价。每个边界窗口计一次指令开销，行代价和分形代价按该窗口的实际行数和列宽计算。PYPTO 对符合条件的 BF16 双缓冲写回也采用这一计价方式。
+当网格存在尾块时，记总块数为 `T = ceil(M/m) · ceil(N/n)`，完整块数为 `F = floor(M/m) · floor(N/n)`。
+只有完整矩形区域进入流水线，其中 `F - 1` 对相邻块各能隐藏 `min(compute/T, 单个完整块的写回代价)` 个周期。
+单独处理的尾块承担全部写回代价。A5 和 PTOAS 对候选分块排序时沿用统一分块尺寸估算。
+
+在 A5 上，PYPTO 分别选出最优的单缓冲和双缓冲方案。若双缓冲增加写回次数，
+还要检查节省的未被掩盖的计算时间能否抵消新增写回指令的固定开销。
+两种方案写回的有效数据量相同，因此这一步不计入填充或分块宽度变化带来的估算传输收益。
+若单缓冲写回 `S` 次，双缓冲写回 `T > S` 次，须满足
+`compute_buffered - overlap + (T - S) · drain_fixed < compute_single`。
+重叠时间只计入上述 `F - 1` 对相邻完整块。若不满足条件，PYPTO 保留原单缓冲分块和循环顺序。
 
 搜索覆盖**设计空间（design space）** `P = (m, n, k, stationarity, dbC)`：
 
@@ -213,14 +222,22 @@ K 调度生成保留重建的 MAD 属性，包括重映射到各规范输出 til
 （`k == K`），由 `BuildFullKPipelined` 的 `ForKind::Sequential` 外层循环实现；
 若外层流水化，则需要两倍的满 L0 预算。
 
-**按 planner 区分的自动 dbC 策略。** 对 PYPTO 与 DSA_RP，
-`AutoTileMatmulL0` 在调用 `ChooseL0Tile` 前设置
-`allow_double_buffer_c=false`，不受保存的旧版开关影响。这两个 planner
-搜索真正的 single-C 设计空间，而不是在半容量下选定 tile 后删除缓冲。
-PTOAS 保留 `allow_double_buffer_c=true`：强制原有链式 matmul 使用
-single-C 会暴露 native Left 内存打包限制。保留原有候选枚举可避免这项编译
-回归，但不修复 allocator，也不证明 dbC 有性能收益。
-所有 planner 仍禁用已有 L0 流水线的自动识别。
+### 各 planner 的 L0C 自动选择策略
+
+- PYPTO 仅对新建累加器的 `tile.matmul` 考虑双缓冲。两个 BF16 输入须在同一语句序列中加载到 Mat，
+  完整的静态 FP32 结果须由唯一的 ND store 直接写回 GM。已有的 `pl.pipeline` 可能复制内层尾块，
+  使其与两个累加器同时存活，因此 PYPTO 在这类循环内保留单累加器。单缓冲候选始终可使用全部 L0C 容量。
+  双缓冲候选须能容纳两个物理 Acc 分块，覆盖完整 K，内层循环至少有两次完整迭代，
+  且估计代价严格低于最优单缓冲方案。代价相同时保留单缓冲。FP32 输入、带偏置的矩阵乘、
+  调用方提供的累加器、已有归约循环及 Mat 中间结果均保持原有调度。
+- DSA_RP 仅搜索单缓冲候选。
+- PTOAS 保留原有搜索策略，避免链式矩阵乘出现原生 Left 内存打包回归。
+
+所有 planner 均保留已有流水线的显式缓冲属性，不自动添加新属性。
+
+当两个输出轴均采用流水线，且内层完整分块数为奇数时，降低过程可能将两份尾块提取操作
+都移到内层主循环之前。若外层至少有两次完整迭代，PYPTO 会检查 L0A 或 L0B 能否同时容纳
+四个移动操作数分块。外层顺序执行时无需复制尾块，仍可使用两个累加器。
 
 在保留此策略后，原有 BF16 `(256x256 @ 256x256) @ 256x64` 链仍会暴露
 **PTOAS A5 已有的限制**：一个 64 KiB Left 生产者缓冲结束使用后，消费者
@@ -230,10 +247,10 @@ single-C 会暴露 native Left 内存打包限制。保留原有候选枚举可�
 系统测试仅排除 PTOAS 的 A5/A5 模拟器组合，A2/A3 PTOAS 覆盖恢复。
 本策略不修复 PTOAS 分配器，也不更改数值工作负载。
 
-chooser API 仍保留 dbC 设计点，供显式代价模型查询使用；公式和硬件常数不变。
-显式缓冲 IR 仍沿用现有 lowering 路径。不同的物理 slot 本身不能证明 FIXPIPE
-drain 与计算重叠，也不能证明所选 tile 形状具有性能优势。本策略不对显式缓冲
-性能作出新的承诺。
+显式查询代价模型时，双缓冲默认使用统一分块尺寸。启用 `allow_double_buffer_c` 后，
+设置 `model_direct_store_buffering` 可在代价相同时优先选择单缓冲，并检查新增写回的开销。
+同时设置 `price_direct_store_edges` 时，排序直接计入实际边界窗口的代价，无需再做统一分块尺寸下的检查。
+显式缓冲仍沿用原有 lowering。仅分配不同的物理槽位不能证明写回与计算发生了重叠。
 
 > **这是模型驱动的 tile 选择变更，并非行为中立的重构。** roofline 目标替换了此前以流量最小化为目标的闭式 chooser，因此对 MAD-bound 形状所选的 `(m, n, k)` 与之前不同。代表性形状的前后 tile 在 `test_l0_tile_chooser.py::TestL0TilingRooflineMigration` 中固定下来。
 

@@ -78,7 +78,7 @@ move. All are keyword-only — only `program` is positional.
 | `profiling` | `False` | Per-stage compile timing into `report/pipeline_profile.{txt,json}` |
 | `distributed_config` | `None` | Compile a HOST-level program per rank ([Distributed](../distributed/index.md)) |
 | `analyze_auto_scopes_for_deps` | `False` | Compiler-derived dependencies for AUTO scopes |
-| `enable_pypto_l0c_double_buffer` | `None` | Legacy flag; automatic dbC is disabled for PYPTO/DSA_RP, retained for PTOAS independently of this flag |
+| `enable_pypto_l0c_double_buffer` | `None` | Legacy flag. Automatic L0C selection is independent of this value. PYPTO compares one and two accumulators for eligible BF16 matmuls with direct FP32 stores. |
 | `emit_source_loc` | `None` | Carry DSL source locations into the emitted `.pto` |
 | `dump_ptoas_passes` | `False` | Also dump ptoas's own pass IR |
 | `runtime` | `None` | Simpler runtime ABI to target — `TENSORMAP_AND_RINGBUFFER` or `HOST_BUILD_GRAPH`. This selects the execution path for [Graph fragments](../language/01-functions.md). `None` inherits the active `PassContext`. The worker must match it |

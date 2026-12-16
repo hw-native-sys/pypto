@@ -125,8 +125,8 @@ def resolve_enable_pypto_l0c_double_buffer() -> bool:
     Like ``resolve_memory_planner``, this flag is most often set by wrapping a
     call in ``with PassContext([], enable_pypto_l0c_double_buffer=True)``, which
     ``ir.compile()`` inherits. ``RunConfig`` does not carry this PassContext-only
-    flag, so the active context is the only source. Automatic dbC is disabled
-    for PYPTO and DSA_RP; PTOAS retains it independently of this value.
+    flag, so the active context is the only source. Automatic L0C selection
+    is independent of this value.
     Existing cache-key handling is retained for compatibility.
     """
     ctx = _passes.PassContext.current()
@@ -222,8 +222,9 @@ def compile_option_identity(
 
     Preserve the established ordering and ABI stamps used by persistent AST
     keys. The frontend adds source provenance and scalar/dependency contracts.
-    The legacy dbC flag retains its compatibility representation even though
-    current PYPTO/DSA_RP lowering disables automatic double buffering.
+    The legacy dbC flag stays in the key for compatibility. It does not control
+    scheduling. PYPTO considers double buffering for eligible BF16 matmuls with
+    a direct FP32 store to ND global memory. DSA_RP uses a single accumulator.
     """
     effective_pypto_dbc = enable_pypto_l0c_double_buffer and memory_planner in (
         None,

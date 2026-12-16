@@ -270,8 +270,23 @@ bool PipelinedRowsOuter(int m, int n, const L0TileConfig& cfg, Stationarity stat
          (stat == Stationarity::kOutputStationary && OSHoldsHoldA(m, n, cfg));
 }
 
-int64_t PipelinedInnerFullTiles(int m, int n, const L0TileConfig& cfg, Stationarity stat) {
-  return PipelinedRowsOuter(m, n, cfg, stat) ? cfg.N / n : cfg.M / m;
+bool CanDoubleBufferC(int m, int n, const L0TileConfig& cfg, Stationarity stat) {
+  const bool rows_outer = PipelinedRowsOuter(m, n, cfg, stat);
+  const int inner = rows_outer ? cfg.N / n : cfg.M / m;
+  if (inner < 2) return false;  // Partial edge tiles run outside the pipeline.
+
+  // Only output-stationary grids pipeline both axes. LowerPipelineLoops
+  // splices an odd inner tail into each outer stage. CanonicalizeIOOrder can
+  // hoist both tail extracts above the inner pair, keeping four moving
+  // panels live. A one-trip outer loop cannot duplicate the tail.
+  const int outer = rows_outer ? cfg.M / m : cfg.N / n;
+  if (!cfg.model_direct_store_buffering || stat != Stationarity::kOutputStationary || outer < 2 ||
+      inner % 2 == 0) {
+    return true;
+  }
+  const auto moving = rows_outer ? BoxedExtent(n, cfg.box_align_n) : BoxedExtent(m, cfg.box_align_m);
+  const uint64_t capacity = rows_outer ? cfg.l0b_bytes / cfg.bytes_b : cfg.l0a_bytes / cfg.bytes_a;
+  return moving && *moving <= capacity / 4 / cfg.K;
 }
 
 // L1->L0 load cost (cycles). The MTE1 pipe is shared, so A and B loads serialize;
@@ -357,11 +372,11 @@ double StoreWindowCycles(int m, int n, const L0TileConfig& cfg) {
   return cfg.drain_fixed_cycles + static_cast<double>(m) * per_row;
 }
 
-double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) {
+double DrainCycles(int m, int n, const L0TileConfig& cfg, bool price_edges) {
   const int tail_m = cfg.M % m;
   const int tail_n = cfg.N % n;
   const double full = StoreWindowCycles(m, n, cfg);
-  if (!cfg.price_direct_store_edges || double_buffer_c || (tail_m == 0 && tail_n == 0)) {
+  if (!price_edges || (tail_m == 0 && tail_n == 0)) {
     return static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n)) * full;
   }
   const int full_m = cfg.M / m;
@@ -371,6 +386,35 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) 
   if (tail_m) cycles += full_n * StoreWindowCycles(tail_m, n, cfg);
   if (tail_m && tail_n) cycles += StoreWindowCycles(tail_m, tail_n, cfg);
   return cycles;
+}
+
+// BuildFullKPipelined emits one complete rectangle followed by straight-line
+// edges. Only adjacent full tiles can hide a store. The padded compute cost
+// already includes the edge tiles, so use the average over the entire grid.
+double FullTileOverlap(int m, int n, double compute, const L0TileConfig& cfg) {
+  const double tiles = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
+  const int full_m = cfg.M / m;
+  const int full_n = cfg.N / n;
+  const double full = static_cast<double>(full_m) * full_n;
+  return std::max(0.0, full - 1) * std::min(compute / tiles, StoreWindowCycles(m, n, cfg));
+}
+
+// Uniform-width pricing can credit a narrower tile for avoiding padding or
+// irregular bursts on stores that actually write only the valid rectangle.
+// Both schedules write the same output bytes. Before adding stores, require
+// the exposed compute saving alone to cover their extra FIXPIPE issue cost.
+// Keep the original ranking within each buffering mode.
+bool CoversExtraStores(const Candidate& single, const Candidate& buffered, const L0TileConfig& cfg) {
+  if (cfg.price_direct_store_edges) return true;  // WallCycles already prices the actual stores.
+  const auto stores = [&](const Candidate& c) { return CeilDiv(cfg.M, c.m) * CeilDiv(cfg.N, c.n); };
+  const int64_t extra = stores(buffered) - stores(single);
+  if (extra <= 0) return true;
+  const auto compute = [&](const Candidate& c) {
+    return std::max(c.load_cycles, static_cast<double>(MadCycles(c.m, c.n, c.k, cfg)));
+  };
+  const double work = compute(buffered);
+  const double exposed = work - FullTileOverlap(buffered.m, buffered.n, work, cfg);
+  return exposed + static_cast<double>(extra) * cfg.drain_fixed_cycles < compute(single);
 }
 
 // Roofline wall in cycles. With a single L0C (drain_hidden=false) the FIXPIPE
@@ -393,13 +437,18 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) 
 int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
   const double compute = std::max(LoadCycles(m, n, k, cfg, r) * ReductionRepetitions(cfg),
                                   static_cast<double>(MadCycles(m, n, k, cfg)));
-  const double drain = DrainCycles(m, n, cfg, r.dbc);
-  double wall;
+  // The direct-store model compares both schedules at the same window sizes.
+  // Backends without calibrated edge costs keep the uniform estimate.
+  const bool price_edges = cfg.price_direct_store_edges && (!r.dbc || cfg.model_direct_store_buffering);
+  const double drain = DrainCycles(m, n, cfg, price_edges);
+  double wall = compute + drain;
   if (r.dbc) {
-    const double num_tiles = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
-    wall = std::max(compute, drain) + std::min(compute, drain) / num_tiles;
-  } else {
-    wall = compute + drain;
+    if (price_edges && (cfg.M % m != 0 || cfg.N % n != 0)) {
+      wall -= FullTileOverlap(m, n, compute, cfg);
+    } else {
+      const double num_tiles = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
+      wall = std::max(compute, drain) + std::min(compute, drain) / num_tiles;
+    }
   }
   // Guard the float->int cast: a non-finite or out-of-exact-range wall would be UB.
   // Given the validated positive bandwidths and aligned-bounded dims this never fires.
@@ -473,11 +522,8 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
 // is a true exhaustive search over the regime's tile shapes, not (m, n) with a
 // largest-k shortcut.
 //
-// require_inner_pair: only tiles with at least two full interior iterations on
-//   the moving inner axis are considered. BuildFullKPipelined attaches the dbC
-//   marker to that loop only, so the stationary outer axis may have one tile.
-//   Use floor division here: a peeled partial-boundary tile is emitted outside
-//   the pipeline and cannot provide the second ping/pong stage.
+// regime.dbc: the moving inner loop must provide a full pipeline pair and
+//   the direct-store schedule must also fit any replicated tail extracts.
 // require_full_k: only tiles that reduce K in a single pass (k == K) are
 //   considered -- needed for the operand-stationary routes (A/B held across K)
 //   and for the dbC=2 ping-pong (realized only by the full-K pipelined emitter).
@@ -489,7 +535,7 @@ std::optional<Candidate> MakeCandidate(int m, int n, int k, const L0TileConfig& 
 // runs once per matmul op (matmul ops are O(N)), so the pass stays linear in
 // the IR.
 std::optional<Candidate> EnumerateBest(const L0TileConfig& cfg, const Regime& regime, int64_t A0, int64_t B0,
-                                       int64_t C0, bool require_inner_pair, bool require_full_k) {
+                                       int64_t C0, bool require_full_k) {
   const int64_t m_min = AlignUp(static_cast<int64_t>(cfg.min_m), cfg.align_m);
   const int64_t n_min = AlignUp(static_cast<int64_t>(cfg.min_n), cfg.align_n);
   const int64_t m_hi =
@@ -517,8 +563,7 @@ std::optional<Candidate> EnumerateBest(const L0TileConfig& cfg, const Regime& re
     const int64_t n_max = std::min<int64_t>(n_hi, C0 / physical_m);
     for (int64_t n = n_min; n <= n_max; n += cfg.align_n) {
       if (n < cfg.N && n % cfg.n_origin_alignment != 0) continue;
-      if (require_inner_pair &&
-          PipelinedInnerFullTiles(static_cast<int>(m), static_cast<int>(n), cfg, regime.stat) < 2) {
+      if (regime.dbc && !CanDoubleBufferC(static_cast<int>(m), static_cast<int>(n), cfg, regime.stat)) {
         continue;
       }
       for (const int k : EnumerateLegalKs(static_cast<int>(m), static_cast<int>(n), cfg, A0, B0)) {
@@ -663,9 +708,7 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   //    objective couples m, n, k non-separably (the BW-weighted load-optimal
   //    aspect m:n = bytes_b*BW_A : bytes_a*BW_B = 2:1 for BF16 trades against the
   //    per-tile MAD head and ceil waste), so we score every legal tile.
-  std::optional<Candidate> best =
-      EnumerateBest(cfg, base_regime, A0, B0, C0_base, /*require_inner_pair=*/false,
-                    /*require_full_k=*/false);
+  std::optional<Candidate> best = EnumerateBest(cfg, base_regime, A0, B0, C0_base, /*require_full_k=*/false);
   // Explore the rest of the design space when the baseline tiles or has no
   // legal candidate. A full [M, N, K] tile that fits one L0C is "already L0-sized":
   // the caller skips tiling, so no richer algorithm (operand-stationary, dbC=2)
@@ -675,6 +718,9 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   // the simpler, earlier regime -- the baseline first).
   const bool is_tiled = !best || !(best->m == cfg.M && best->n == cfg.N && best->k == cfg.K);
   if (is_tiled && !cfg.independent_output_tiles) {
+    // Direct stores compare the two winners after all stationarity regimes
+    // have been scored. Other callers keep the original enumeration tie order.
+    std::optional<Candidate> buffered;
     std::vector<Stationarity> stats = {Stationarity::kOutputStationary};
     if (cfg.allow_a_stationary) stats.push_back(Stationarity::kAStationary);
     if (cfg.allow_b_stationary) stats.push_back(Stationarity::kBStationary);
@@ -694,15 +740,14 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
         // full-K emitter and at least two full iterations of its moving inner
         // loop. The stationary outer axis may contain a single tile.
         const bool require_full_k = !is_os || r.dbc;
-        const bool require_inner_pair = r.dbc;
-        auto cand = EnumerateBest(cfg, r, a0, b0, c0, require_inner_pair, require_full_k);
-        // Cross-regime tie policy: a non-baseline regime is adopted only on a
-        // STRICTLY lower wall, so an equal-wall A/B-stationary or dbC=2 candidate
-        // never displaces the already-scored output-stationary baseline. This is
-        // a deterministic "prefer the simpler lowering" rule, not enumeration
-        // order. (Within a regime, Better() applies the full lexicographic key.)
-        if (cand && (!best || cand->cost_cycles < best->cost_cycles)) best = cand;
+        auto cand = EnumerateBest(cfg, r, a0, b0, c0, require_full_k);
+        auto& winner = cfg.model_direct_store_buffering && r.dbc ? buffered : best;
+        if (cand && (!winner || cand->cost_cycles < winner->cost_cycles)) winner = cand;
       }
+    }
+    if (buffered &&
+        (!best || (buffered->cost_cycles < best->cost_cycles && CoversExtraStores(*best, *buffered, cfg)))) {
+      best = buffered;
     }
   }
 

@@ -262,7 +262,7 @@ class PassManager:
         # run_passes requires it to match the planner that selected this recipe.
         # Otherwise, the pass list could retain legacy planning passes while
         # execution requests a different allocation route. AutoTile also uses
-        # the active planner to retain automatic dbC only for PTOAS.
+        # the active planner to select eligible L0C buffering schedules.
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
         if backend is None and ctx is not None:
