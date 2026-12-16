@@ -1787,7 +1787,8 @@ void PlanCallerViews(const ScopeStorage& storage, const std::unordered_set<const
     if (!replayable) continue;
     auto deps = var_collectors::CollectTypeVars(def->var_->GetType());
     deps.insert(refs.var_uses.begin(), refs.var_uses.end());
-    if (std::any_of(deps.begin(), deps.end(), [&](const Var* v) { return local_defs.count(v); })) continue;
+    const auto is_local = [&](const Var* var) { return local_defs.count(var) != 0; };
+    if (std::any_of(deps.begin(), deps.end(), is_local)) continue;
     parents.emplace(def->var_.get(), root);
   }
   std::unordered_set<const Var*> live;
