@@ -912,6 +912,10 @@ class InlineCallsMutator : public IRMutator {
           var_collectors::CollectTypeVars(call->GetType()).empty()) {
         return call;
       }
+      // tile.create's only operand is a static shape. The base mutator already
+      // remapped the slot index and view expressions in its result type. Inferring
+      // from the shape and kwargs again would lose the declared layout or valid region.
+      if (IsOp(call, "tile.create")) return call;
       type = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_)->GetType();
     }
     // Some ops infer UnknownType and rely on an explicit result annotation.

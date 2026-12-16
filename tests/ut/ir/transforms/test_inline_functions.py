@@ -2073,6 +2073,68 @@ class TestInlineTileArgumentContracts:
 class TestInlineFunctionsDynamicTypes:
     """Inlined tensor types must reference the caller's values and dimensions."""
 
+    def test_tile_create_preserves_mx_layout_with_runtime_slot(self):
+        """A dynamic slot selects storage without changing the NN layout required by RightScale."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Inline)
+            def next_slot(self, i: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                return i + 1
+
+            @pl.function(type=pl.FunctionType.AIC)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                k = self.next_slot(i)
+                _page: pl.Tile[
+                    [128, 160],
+                    pl.FP8E8M0,
+                    pl.MemRef("scales", slots=2)[k % 2],
+                    pl.Mem.Mat,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
+                ] = pl.tile.create([128, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIC)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                k = i + 1
+                _page: pl.Tile[
+                    [128, 160],
+                    pl.FP8E8M0,
+                    pl.MemRef("scales", slots=2)[k % 2],
+                    pl.Mem.Mat,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
+                ] = pl.tile.create([128, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+
+        after = passes.inline_functions()(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(passes.convert_to_ssa()(after), passes.convert_to_ssa()(Expected))
+
+    def test_tile_create_remaps_inline_valid_shape(self):
+        """A cloned allocation must keep its valid extent and bind it to the caller's expression."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Inline)
+            def allocate(self, rows: pl.Scalar[pl.INDEX]):
+                _scratch: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[rows, 64])] = (
+                    pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)
+                )
+
+            @pl.function(type=pl.FunctionType.AIV)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                self.allocate(i + 1)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIV)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                _scratch: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[i + 1, 64])] = (
+                    pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)
+                )
+
+        ir.assert_structural_equal(passes.inline_functions()(Before), Expected)
+
     def test_dynamic_tpop_preserves_declared_result_type(self):
         """Unknown op inference must retain the remapped explicit tile type."""
         formal_rows = pl.dynamic("FORMAL_ROWS")
