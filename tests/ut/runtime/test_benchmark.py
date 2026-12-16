@@ -1247,7 +1247,6 @@ def test_benchmark_l3_dispatches_via_distributed_worker():
     assert compiled.prepare_config is None
     assert compiled.prepare_kwargs == {
         "persistent": False,
-        "reset_persistent_windows": None,
     }
     # The parser is told this is a distributed run.
     assert parse.call_args.kwargs == {"rounds": 2, "warmup": 1, "distributed": True}
@@ -1272,7 +1271,6 @@ def test_benchmark_l3_forwards_persistent_options():
             rounds=1,
             warmup=0,
             persistent=True,
-            reset_persistent_windows=False,
         )
 
     assert rt.register_calls == 1
@@ -1280,7 +1278,6 @@ def test_benchmark_l3_forwards_persistent_options():
     assert chip_ctor.call_count == 0
     assert compiled.prepare_kwargs == {
         "persistent": True,
-        "reset_persistent_windows": False,
     }
 
 
@@ -1298,18 +1295,9 @@ def test_benchmark_l3_rejects_platform_device_id():
             benchmark(_FakeDistributedCompiled(rt), [MagicMock()], rounds=1, warmup=0, device_id=2)
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"persistent": True},
-        {"reset_persistent_windows": True},
-        {"reset_persistent_windows": False},
-    ],
-)
-def test_benchmark_l2_rejects_persistent_options(kwargs):
-    """Persistent controls, including explicit ``False``, do not apply to L2."""
-    with pytest.raises(ValueError, match="apply only to an L3"):
-        benchmark(_compiled_mock(), [MagicMock()], rounds=1, warmup=0, **kwargs)
+def test_benchmark_l2_rejects_persistent():
+    with pytest.raises(ValueError, match="applies only to an L3"):
+        benchmark(_compiled_mock(), [MagicMock()], rounds=1, warmup=0, persistent=True)
 
 
 def test_benchmark_l3_capture_wraps_prepare(span_root):

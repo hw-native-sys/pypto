@@ -24,6 +24,18 @@ The caller owns placement, buffers, communication domains, and cleanup.
 Run the complete example with
 `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
 
+Newly generated HOST entries reuse internal communication domains across
+runs on the same Worker. For these entries, construct the local L3 Worker
+with `l2_transport="mailbox"` to expose rank-local window handles.
+Simpler checks the name, members and layout on each run. When independent
+programs share a Worker, give each program with internal domains a distinct
+nonempty `domain_prefix` in `exported.bind(...)`, e.g. `"decode:"` for
+`decode:comm_d0`. Omit `domain_prefix` for programs without internal domains.
+The default `exported.bind(..., persistent=True)` preserves window contents.
+Reset signals or use epochs before reuse. Release the handle after its Runs
+finish or let the Worker close it. Pass `persistent=False` to release at Run
+completion. Recompile older HOST artifacts before use.
+
 ## Export a CHIP callable to Simpler
 
 `compiled.get_simpler_callable("chip_entry")` returns the named
@@ -80,7 +92,7 @@ directly via `DistributedWorker(compiled)`, importable from
 
 | Method | Description |
 | ------ | ----------- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
@@ -104,7 +116,7 @@ Simpler runtime supports it and the optional `mpi4py` package is installed. Earl
 tensors carry a Buffer handle and logical `worker_id`. Use them with
 `rt.copy_to(device, host)`, `rt.copy_from(host, device)`, and
 `rt.free_tensor(device)`. The host endpoint for these copies is a contiguous CPU tensor.
-Workloads using inherited host tensors, external window sources or requirements,
+Workloads using inherited host tensors, generated internal domains, external window sources or requirements,
 SubWorkers, or SDMA use mailbox and return pointer-backed tensors.
 Code that previously checked `MpiDeviceTensor` can check `tensor.is_mpi`
 instead. Read `tensor.data_ptr` only for a pointer-backed tensor.
@@ -120,11 +132,9 @@ or a host pointer and pass the byte count explicitly.
   still needs its own `config=`. The prewarm only pays off when the
   *first* dispatch's sizing matches the pre-warmed one — see
   `docs/en/dev/05-runtime-ring-sizing.md` § arena prewarm.
-- **`persistent=True`** — retains CommDomain windows for the worker's
-  entire lifetime instead of allocating/releasing them on every dispatch.
-  Pairs with **`reset_persistent_windows`**, which controls whether
-  retained windows are zeroed between requests (a correctness-vs-overhead
-  trade-off). See `docs/en/dev/06-persistent-l3.md`.
+- **`persistent=True`** retains CommDomains and their contents across Runs.
+  The program manages signal reuse and data validity. By default, Simpler
+  releases domains at Run completion. See `docs/en/dev/06-persistent-l3.md`.
 - **`extra_compiled`** — see "Several Programs on One Worker" below.
 - **`startup_timeout_s`** — optionally overrides Simpler's positive finite
   startup-readiness deadline for the forked worker hierarchy. Leave it as
@@ -404,11 +414,8 @@ Pass `window_sources={"engram_l1": shard_files}` to `compiled.prepare()` or
 `DistributedWorker` for a window declared with `memory_source="host", init="engram_l1"`.
 Open the files **after compilation**, in domain rank order. Initialization reads each
 file from offset zero, restores its position, and copies the logical window size.
-The caller owns the files. With `persistent=True`, initialization runs once; Host
-and Device windows are both zeroed before reuse by default. Set
-`reset_persistent_windows=False` to preserve the loaded table and manage the state
-of all reused communication buffers yourself. Resetting a domain does not rerun
-its initializer.
+The caller owns the files. With `persistent=True`, initialization runs once per
+allocation. Both Host and Device windows preserve their contents across Runs.
 See [Host DDR windows](../../dev/passes/50-materialize_comm_domain_scopes.md)
 for the full lifecycle and error contract.
 

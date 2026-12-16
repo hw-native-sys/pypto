@@ -109,8 +109,7 @@ def initialized_host_program(
 
 @pytest.mark.platforms("a5")
 @pytest.mark.parametrize("source_kind", ["file", "tensor"])
-@pytest.mark.parametrize("reset", [None, False, True])
-def test_host_domain_runtime_file_initialization(test_config, device_ids, tmp_path, source_kind, reset):
+def test_host_domain_runtime_file_initialization(test_config, device_ids, tmp_path, source_kind):
     if len(device_ids) < 2:
         pytest.skip("Host initialization smoke test requires two A5 devices")
     expected = torch.arange(128, dtype=torch.float32).reshape(2, 1, 64)
@@ -134,9 +133,7 @@ def test_host_domain_runtime_file_initialization(test_config, device_ids, tmp_pa
                 path = tmp_path / f"rank{rank}.bin"
                 path.write_bytes(expected[rank].numpy().tobytes())
                 sources.append(stack.enter_context(path.open("rb")))
-        with DistributedWorker(
-            compiled, persistent=True, reset_persistent_windows=reset, window_sources={"engram_l1": sources}
-        ) as worker:
+        with DistributedWorker(compiled, persistent=True, window_sources={"engram_l1": sources}) as worker:
             worker(outputs)
             assert torch.equal(outputs, expected)
             for source in sources:
@@ -146,8 +143,7 @@ def test_host_domain_runtime_file_initialization(test_config, device_ids, tmp_pa
                     source.close()
             outputs.fill_(-1)
             worker(outputs)
-            expected_reuse = expected if reset is False else torch.zeros_like(expected)
-            assert torch.equal(outputs, expected_reuse)
+            assert torch.equal(outputs, expected)
 
 
 if __name__ == "__main__":

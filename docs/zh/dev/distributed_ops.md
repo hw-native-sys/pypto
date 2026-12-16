@@ -221,7 +221,7 @@ cell 上 —— set 可能会覆盖已经被推高的计数器。
 | 约束 | 原因 |
 | ---- | ---- |
 | 同一个 signal 不能在 mesh（`[NR, 1]`）和 ring（`[2*(NR-1), NR]`）allreduce 之间共享 | mesh 寻址 `[rank, 0]`；ring 寻址 `[row, rank]` —— 形状不匹配，在降级时检查 |
-| 调用在中途被中止（错误/超时）会留下 signal 为非零 | 信用泄漏；在下一次 dispatch 之前通过 host 端重置（`reset_persistent_windows`）恢复 |
+| 调用在中途被中止（错误/超时）会留下 signal 为非零 | 确认未完成的任务已停止后，重新建域再复用信号 |
 
 由于协议是调用局部的，InCore 集合通信支持 rank 间一致执行的 `for` / `while` /
 `if` —— 每次调用都是封闭循环，因此相同的编译期 `expected` 值在每次迭代中复用。

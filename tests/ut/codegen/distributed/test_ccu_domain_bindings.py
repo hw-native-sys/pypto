@@ -116,16 +116,23 @@ def test_mixed_ccu_modes_split_domains_with_the_same_workers(tmp_path):
     host = (tmp_path / "orchestration/host_orch.py").read_text()
     tree = ast.parse(host)
     modes = {}
-    for block in (node for node in ast.walk(tree) if isinstance(node, ast.With)):
-        context = block.items[0]
-        assert isinstance(context.context_expr, ast.Call)
-        engines = next(kw.value for kw in context.context_expr.keywords if kw.arg == "workspace_engines")
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)):
+            continue
+        spec = node.value
+        if not (
+            isinstance(spec, ast.Call)
+            and isinstance(spec.func, ast.Attribute)
+            and spec.func.attr == "get_or_allocate_domain"
+        ):
+            continue
+        engines = next(kw.value for kw in spec.keywords if kw.arg == "workspace_engines")
         assert isinstance(engines, ast.Call)
         ccu = next(kw.value for kw in engines.keywords if kw.arg == "ccu")
         assert isinstance(ccu, ast.Call)
         mode = next(kw.value for kw in ccu.keywords if kw.arg == "mode")
-        assert isinstance(context.optional_vars, ast.Name) and isinstance(mode, ast.Constant)
-        modes[context.optional_vars.id] = mode.value
+        assert isinstance(mode, ast.Constant)
+        modes[node.targets[0].id] = mode.value
     assert sorted(modes.values()) == ["ms", "sched"]
 
     registers = {
@@ -217,7 +224,7 @@ def _assert_local_bindings(source):
 
     def execute(stmts, env):
         for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.With)):
+            if isinstance(stmt, ast.FunctionDef):
                 execute(stmt.body, env)
             elif isinstance(stmt, ast.For):
                 assert isinstance(stmt.iter, ast.Call) and isinstance(stmt.iter.func, ast.Name)
@@ -282,9 +289,9 @@ def test_overlapping_domains_codegen(tmp_path, submit):
     ast.parse(host)
     assert host.count(".get_or_register_ccu(") == 7
     assert host.count("ccu_bindings=[") == 3
-    assert "workers=[0, 1]" in host
-    assert "workers=[1, 2]" in host
-    assert "workers=[0, 1, 2]" in host
+    assert "members=[0, 1]" in host
+    assert "members=[1, 2]" in host
+    assert "members=[0, 1, 2]" in host
     assert "ccu_bindings=[_ccu_registration_0, _ccu_registration_1]" in host
     assert "ccu_bindings=[_ccu_registration_2, _ccu_registration_3, _ccu_registration_4]" in host
     assert "ccu_bindings=[_ccu_registration_5, _ccu_registration_6]" in host

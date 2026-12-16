@@ -71,7 +71,7 @@ enum class ScopeKind : uint8_t {  // Lexical/execution scope classification.
   Hierarchy = 3,                  ///< Distributed hierarchy scope (uses level_/role_ on ScopeStmt)
   Spmd = 4,                       ///< SPMD dispatch scope (core_num/sync_start on ScopeStmt)
   Runtime = 5,                    ///< Runtime orchestration scope (SIMPLER_SCOPE wrapper, manual on/off)
-  CommDomain = 6,                 ///< CommDomain scope (with orch.allocate_domain(...) wrapper)
+  CommDomain = 6,                 ///< CommDomain scope for HOST window buffers
   SplitAiv = 7,  ///< Explicit AIV-split region (pl.split_aiv, nestable in loops/conditionals)
   Graph = 8,     ///< Recordable orchestration region (pl.graph, outlined into a Graph function)
   Reg = 9        ///< Lexical region for register values; no captures/results fields.
@@ -1293,10 +1293,9 @@ using RuntimeScopeStmtPtr = std::shared_ptr<const RuntimeScopeStmt>;
  * @brief CommDomain scope: an HCCL window-buffer allocation region.
  *
  * Wraps the use sites of a set of ``pld.alloc_window_buffer`` slots that share
- * a dispatch device-coverage descriptor. Codegen lowers each instance to a
- * ``with orch.allocate_domain(name=..., workers=..., window_size=...,
- * buffers=[CommBufferSpec(...)]) as __comm_d<n>:`` block at the top of the
- * host orchestration function, then emits ``body_`` inside that block.
+ * a dispatch device-coverage descriptor. Codegen acquires the domain before
+ * emitting ``body_``. The generated HOST entry reuses the Worker's domain
+ * unless the caller supplies a scoped allocation policy.
  *
  * ``devices_`` is the ascending-sorted set of worker indices into
  * ``DistributedConfig.device_ids`` covered by the scope. An empty vector
