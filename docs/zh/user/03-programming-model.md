@@ -91,11 +91,9 @@ kernels/aiv/square_tile.cpp
 函数本身就已经被放在核上了。单函数 kernel 没有子函数来承载这个放置，所以要用
 `with pl.at(level=pl.Level.CORE_GROUP):` 就地开作用域 —— 见[编写张量级 kernel](02-quickstart.md)。
 
-快速上手完全停留在张量级 —— `out = pl.add(a, b)`，一个 `pl.load` 都不出现 —— 所以上面的
-`square_tensor` 就是你已经熟悉的那个样子，`square_tile` 才是往下走的那一步。Block 级用于指明
-哪个核做什么：多 block 派发、cluster 作用域、AIC/AIV 混合 kernel。
+和[张量级加法](02-quickstart.md)里的 `out[:] = pl.add(a, b)` 一样，`square_tensor` 只写计算公式。`square_tile` 还显式写出了数据的读入和写回。多个核要分工时，再用 Block 级的写法指定每个核负责哪一部分。
 
-## Mechanics
+## 核之间怎样分工
 
 ### 控制面与执行面
 

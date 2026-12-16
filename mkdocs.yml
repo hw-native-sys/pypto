@@ -191,6 +191,7 @@ nav:
       - en/user/index.md
       - en/user/first-test.md
   - Programming Guide:
+      - en/user/architecture.md
       - en/user/execution-models.md
       - en/user/02-quickstart.md
       - en/user/03-programming-model.md

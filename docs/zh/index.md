@@ -64,9 +64,9 @@ def add(a: pl.Tensor,
 
 ### 编程指南
 
-理解 Orchestrator 与 InCore、VF 与 SIMD，以及核间 SPMD 与 MPMD 编程。
+跟着一次加法，看 PyPTO 怎样编译程序、派发任务、写回结果。
 
-[了解编程模型 →](user/execution-models.md)
+[看整体架构图 →](user/architecture.md)
 
 </div>
 
@@ -115,7 +115,7 @@ def add(a: pl.Tensor,
 
 面向 Ascend 950 的向量寄存器编程，支持通道掩码及逐通道算术。
 
-[寄存器算子参考 →](dev/language/06-register-operations.md)
+[寄存器算子参考 →](user/language/07-reg-scope.md)
 
 </div>
 
@@ -126,7 +126,7 @@ def add(a: pl.Tensor,
 
 在 AIV kernel 内表达线程级计算，处理不规则的数据访问和控制流。
 
-[SIMT 编程 →](user/language/04-scopes.md)
+[SIMT 编程 →](user/language/08-simt-scope.md)
 
 </div>
 </div>

@@ -102,10 +102,7 @@ does not need it: an `.incore` function is already placed on a core. A single-fu
 kernel has no sub-function to carry that placement, so it opens the scope inline with
 `with pl.at(level=pl.Level.CORE_GROUP):` — see [Writing tensor-level kernels](02-quickstart.md).
 
-The quickstart stays entirely at tensor level — `out = pl.add(a, b)`, with no `pl.load` in
-sight — so `square_tensor` above is the shape you already know. `square_tile` is the step
-down. Block level is for saying which core does what: multi-block dispatch, cluster
-scopes, mixed AIC/AIV kernels.
+Like `out[:] = pl.add(a, b)` in the [tensor example](02-quickstart.md), `square_tensor` gives the formula. The `square_tile` version also spells out the loads and store. Use block-level constructs to divide work across cores.
 
 ## Mechanics
 

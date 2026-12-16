@@ -64,9 +64,9 @@ Prepare the environment and run a vector addition test on the simulator.
 
 ### Programming guide
 
-Orchestrator and InCore, VF and SIMD, and SPMD and MPMD across cores.
+Follow one addition from Python through compilation, task dispatch and the final write.
 
-[Explore programming models →](user/execution-models.md)
+[Explore the architecture →](user/architecture.md)
 
 </div>
 
@@ -115,7 +115,7 @@ Explicit tile loads, stores, matrix and vector computation, and memory placement
 
 Express Ascend 950 vector operations on registers, including masks and lane-wise arithmetic.
 
-[Register reference →](dev/language/06-register-operations.md)
+[Register reference →](user/language/07-reg-scope.md)
 
 </div>
 
@@ -126,7 +126,7 @@ Express Ascend 950 vector operations on registers, including masks and lane-wise
 
 Write thread-level computation inside an AIV kernel for irregular access and control flow.
 
-[SIMT programming →](user/language/04-scopes.md)
+[SIMT programming →](user/language/08-simt-scope.md)
 
 </div>
 </div>
