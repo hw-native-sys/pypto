@@ -264,6 +264,25 @@ def test_unresolved_store_waits_for_tile_memory_inference():
         assert not ir.check_backend_support(_program(ir.EvalStmt(call, _SPAN), (tile, dst)), target)
 
 
+@pytest.mark.parametrize("dtype", [pl.FP32, pl.INT64, pl.fp4e2m1x2])
+def test_vec_store_layout_mismatch_requires_lowering(dtype):
+    view = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.none_box)
+    tile = ir.Var(
+        "value", ir.TileType([32, 16], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec), _SPAN
+    )
+    dst = ir.Var("out", ir.TensorType([32, 16], dtype), _SPAN)
+    call = ir.op.tile.store(tile, [0, 0], dst)
+    for target in _TARGETS:
+        # Capability verification runs before layout repair. A 32-bit tile
+        # can still be transposed. TTRANS excludes 64-bit elements and packed FP4.
+        result = target.check_op_support(call)
+        expected = (
+            backend.OpSupportStatus.Unknown if dtype == pl.FP32 else backend.OpSupportStatus.Unsupported
+        )
+        assert result.status == expected
+        assert "tile.store" in result.reason and "ND" in result.reason and "DN" in result.reason
+
+
 def test_compile_and_explicit_backend_verification(tmp_path):
     @pl.program
     class Tokens:
