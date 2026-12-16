@@ -69,12 +69,205 @@ def _invoke(env, prepared, *, x=None, out=None):
     return frame
 
 
-def test_eager_dfx_destinations(eager_env, tmp_path):
+@pytest.fixture
+def observation(eager_env, monkeypatch):
+    env = eager_env
+    roots = {}
+
+    def retain(stream_id, device):
+        assert (stream_id, device) == (env.stream_id, env.device)
+        raw = env.rts_stream
+        return lambda: raw
+
+    def claim(token, owner, identity, resolve):
+        assert not token.consumed
+        assert identity == (env.state.generation, env.device, owner.stream_id, token.caller_stream)
+        if resolve() != token.caller_stream:
+            raise RuntimeError("original stream changed")
+        assert roots.setdefault(identity, (owner, resolve))[0] is owner
+
+    def retire(token):
+        if token.error:
+            raise token.error
+        if not token.run or not token.run.complete:
+            return False
+        token.safe = True
+        token.keepalive = ()
+        return True
+
+    def observe(worker):
+        assert env.state._worker.on_owner_thread()
+        for identity, (_, resolve) in roots.items():
+            assert resolve() == identity[-1]
+        roots.clear()
+        env.events.append("observe")
+
+    api = env.api.PreparedSubmission
+    monkeypatch.setattr(env.native, "retain_stream", retain, raising=False)
+    monkeypatch.setattr(api, "_claim_framework_observation", claim, raising=False)
+    monkeypatch.setattr(api, "_retire_framework", retire, raising=False)
+    monkeypatch.setattr(api, "_wait_framework", api.wait, raising=False)
+    monkeypatch.setattr(env.api.Worker, "_observe_framework_submissions", observe, raising=False)
+    return roots
+
+
+def test_retire_completed_without_waiting_for_successor(eager_env, observation, prepared):
+    env = eager_env
+    env.queued = False
+    _invoke(env, prepared)
+    _invoke(env, prepared)
+    first, successor = env.state._submissions
+    # A stream-wide wait for the completed call would also block on its unfinished successor.
+    env.runs[0].complete = True
+    env.stream_id, env.rts_stream = 8, 67890
+    _invoke(env, prepared)
+    assert first.retired and not first._owners
+    assert not successor.retired and successor._owners
+    assert "wait" not in env.events and "synchronize" not in env.events
+    assert len(observation) == 2
+    env.state.drain()
+    assert not observation and not env.state._submissions
+    assert env.events.count("observe") == 1
+    env.state.close()
+
+
+def test_failed_poll_retries_checked_wait(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    env.run_queue()
+    ticket = env.state._submissions[0]
+
+    def fail():
+        raise RuntimeError("completion query failed")
+
+    # A failed query gives no cleanup proof; close must still try a checked wait.
+    monkeypatch.setattr(ticket.submission, "_retire_framework", fail)
+    with pytest.raises(RuntimeError, match="completion query failed"):
+        env.state.close()
+    assert ticket.retired and not observation
+    assert env.events.index("wait") < env.events.index("observe") < env.events.index("close")
+
+
+def test_retirement_keeps_original_error_when_cleanup_fails(eager_env, observation, prepared):
+    env = eager_env
+    _invoke(env, prepared)
+    env.run_queue()
+    ticket = env.state._submissions[0]
+    # Cleanup can fail independently, but must not replace the original execution error.
+    ticket.submission.error = ValueError("execution failed")
+    ticket.submission.safe = True
+    env.buffers[0].close_error = RuntimeError("release failed")
+    with pytest.raises(ValueError, match="execution failed") as caught:
+        ticket.done()
+    assert str(caught.value.__cause__) == "release failed"
+    assert not ticket.retired and ticket._owners
+    env.buffers[0].close_error = None
+    with pytest.raises(ValueError, match="execution failed"):
+        env.state.close()
+    assert ticket.retired and all(b.closed for b in env.buffers)
+
+
+def test_changed_stream_mapping_refuses_enqueue(eager_env, observation, prepared):
+    env = eager_env
+    _invoke(env, prepared)
+    # Reuse the logical ID with a different RTS handle while the original binding is live.
+    env.rts_stream += 1
+    with pytest.raises(RuntimeError, match="original stream changed"):
+        _invoke(env, prepared)
+    assert len(env.queue) == len(env.state._submissions) == len(observation) == 1
+    env.state.close()
+    assert not observation and all(b.closed for b in env.buffers)
+
+
+def test_capture_defers_warmup_owner_release(eager_env, observation, prepared):
+    env = eager_env
+    _invoke(env, prepared)
+    env.run_queue()
+    warmup = env.state._submissions[0]
+    env.capture = 42
+    with pytest.raises(RuntimeError, match="still pending"):
+        _invoke(env, prepared)
+    # Capture needs the native lane free, but finalizing Python owners can synchronize
+    # the recording stream. Retain them until cleanup outside capture.
+    env.runs[0].complete = True
+    _invoke(env, prepared)
+    assert warmup._owners and not warmup.retired
+    assert not env.state._submissions[-1].framework_owned
+    assert "synchronize" not in env.events and "observe" not in env.events
+    env.run_queue()
+    env.capture = False
+    env.models[42].destroyed = True
+    env.state.close()
+    assert warmup.retired and not observation
+
+
+def test_empty_drain_reports_deferred_stream_error(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    env.run_queue()
+    env.runs[0].complete = True
+    # A later admission can retire the last ticket before preparation fails.
+    env.rts_stream = 0
+    with pytest.raises(ValueError, match="nonzero"):
+        _invoke(env, prepared)
+    assert not env.state._submissions and observation
+
+    def fail():
+        raise RuntimeError("late stream error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.workers[0], "_observe_framework_submissions", fail)
+        with pytest.raises(RuntimeError, match="late stream error"):
+            env.state.drain()
+        with pytest.raises(RuntimeError, match="late stream error"):
+            env.state.close()
+        assert "close" not in env.events
+    assert observation and env.state.state is KernelState.FAILED
+    env.state.close()
+    assert not observation
+
+
+def test_close_reports_sticky_error_after_binding_cleanup(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    worker = env.workers[0]
+    error = RuntimeError("previous observation failed")
+    worker._framework_observation_roots = observation
+    worker._framework_observation_error = error
+
+    def observe():
+        # Simpler can replay an earlier error even after proving every binding safe.
+        observation.clear()
+        raise error
+
+    monkeypatch.setattr(worker, "_observe_framework_submissions", observe)
+    with pytest.raises(RuntimeError, match="previous observation failed"):
+        env.state.close()
+    assert env.state.state is KernelState.CLOSED and not observation
+
+
+def test_backpressure_keeps_unpublished_owners_bounded(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    monkeypatch.setattr("pypto.runtime.kernel.context._MAX_PENDING_EAGER", 2)
+    _invoke(env, prepared)
+    _invoke(env, prepared)
+    oldest, second = env.state._submissions
+    assert not env.runs and oldest._owners and second._owners
+    # Only the third admission exceeds the bound and must synchronize the oldest callback.
+    _invoke(env, prepared)
+    assert oldest.retired and second._owners and len(env.state._submissions) == 2
+    assert env.synchronized_streams == [7]
+    env.state.close()
+    assert not observation and all(b.closed for b in env.buffers)
+
+
+def test_eager_dfx_destinations(eager_env, tmp_path, observation):
     prepared = _prepare(eager_env, tmp_path, enable_dump_args="full", output_dir=tmp_path)
     for _ in range(2):
         _invoke(eager_env, prepared)
     eager_env.run_queue()
     configs = [e[3] for e in eager_env.events if isinstance(e, tuple) and e[0] == "submit"]
+    assert not observation
     dirs = [tmp_path / "run_000001", tmp_path / "run_000002"]
     assert [cfg.output_prefix for cfg in configs] == [str(path) for path in dirs]
     assert all(path.is_dir() for path in dirs)
@@ -351,11 +544,16 @@ def test_unknown_native_failure_retains_owners_and_original_error(eager_env, pre
     assert env.state.state is KernelState.FAILED and "close" not in env.events
 
 
-def test_failed_queue_cancels_discarded_submissions(eager_env, prepared):
+@pytest.mark.parametrize("framework", [False, True])
+def test_failed_queue_cancels_discarded_submissions(eager_env, tmp_path, framework, request):
     env = eager_env
+    if framework:
+        request.getfixturevalue("observation")
+    prepared = _prepare(env, tmp_path)
     _invoke(env, prepared)
     _invoke(env, prepared)
     first, discarded = env.state._submissions
+    assert first.framework_owned is framework
     error = env.submit_error = ValueError("native submit failed")
     env.run_queue()
     assert not discarded.submission.consumed and not env.queue
