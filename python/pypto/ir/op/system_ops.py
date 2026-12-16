@@ -861,7 +861,8 @@ def aic_initialize_pipe(  # noqa: PLR0913
     Args:
         c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
         v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
-        gm_slot_tensor: Contiguous caller-owned GM storage covering every slot.
+        gm_slot_tensor: Contiguous caller-owned 2D GM tensor in ND layout.
+            Its dtype must match the entries and its storage must cover every slot.
         dir_mask: Direction mask for pipe
         slot_size: Size of each pipe slot
         slot_num: Optional ring-buffer slot count. Omit to let PTOAS pick its
@@ -926,7 +927,8 @@ def aiv_initialize_pipe(  # noqa: PLR0913
     Args:
         c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
         v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
-        gm_slot_tensor: Contiguous caller-owned GM storage covering every slot.
+        gm_slot_tensor: Contiguous caller-owned 2D GM tensor in ND layout.
+            Its dtype must match the entries and its storage must cover every slot.
         dir_mask: Direction mask for pipe
         slot_size: Size of each pipe slot
         slot_num: Optional ring-buffer slot count. Omit to let PTOAS pick its

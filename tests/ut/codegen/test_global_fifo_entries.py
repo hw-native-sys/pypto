@@ -170,6 +170,47 @@ def test_global_entry_rejects_invalid_ring_and_shape():
         pl.tpop_gm_entry_from_aiv(shape=[16, 16], dtype=pl.BF16, split=2)
 
 
+@pytest.mark.parametrize("shape", [[1024], [2, 32, 16]])
+def test_global_ring_requires_two_dimensions(shape):
+    slots = ir.Var("slots", ir.TensorType(shape, pl.BF16), ir.Span.unknown())
+    with pytest.raises(ValueError, match=rf"gm_slot_tensor.*2D.*rank {len(shape)}"):
+        pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=1024, slot_num=2)
+
+
+def test_global_entry_allocation_requires_ring_dtype():
+    @pl.program
+    class Invalid:
+        @pl.function(type=pl.FunctionType.AIV)
+        def producer(self, slots: pl.Tensor[[64, 16], pl.BF16]):
+            pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=1024, slot_num=2, id=2)
+            entry = pl.talloc_gm_entry_to_aic(shape=[16, 16], dtype=pl.FP16, split=1, id=2)
+            pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    with pytest.raises(ValueError, match="pipe 2.*entry dtype FP16.*gm_slot_tensor dtype BF16") as error:
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Invalid)
+    assert "test_global_fifo_entries.py" in str(error.value)
+
+
+def test_global_pipe_requires_same_ring_dtype_across_branches():
+    @pl.program
+    class Invalid:
+        @pl.function(type=pl.FunctionType.AIV)
+        def producer(
+            self, a: pl.Tensor[[64, 16], pl.FP16], b: pl.Tensor[[64, 16], pl.BF16], flag: pl.Scalar[pl.BOOL]
+        ):
+            if flag:
+                pl.aiv_initialize_pipe(gm_slot_tensor=a, dir_mask=2, slot_size=1024, slot_num=2)
+            else:
+                pl.aiv_initialize_pipe(gm_slot_tensor=b, dir_mask=2, slot_size=1024, slot_num=2)
+            entry = pl.talloc_gm_entry_to_aic(shape=[16, 16], dtype=pl.BF16, split=1)
+            pl.tpush_gm_entry_to_aic(entry, split=1)
+
+    with pytest.raises(ValueError, match="matching gm_slot_tensor dtype"):
+        _generate(Invalid, BackendType.Ascend910)
+
+
 @pytest.mark.parametrize("row_stride", [32, 64])
 def test_global_ring_storage_is_dense(row_stride):
     view = ir.TensorView(stride=[row_stride, 1], layout=ir.TensorLayout.ND)
@@ -248,7 +289,7 @@ def _paired_fifo(*, rows=32, cols=512, dtype=pl.BF16, split=1, slot_size=32768, 
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        ({"dtype": pl.FP32, "cols": 256}, "entry dtype, shape and split"),
+        ({"dtype": pl.FP32, "cols": 256}, "pipe 2.*entry dtype FP32.*gm_slot_tensor dtype BF16"),
         ({"rows": 16, "cols": 1024}, "entry dtype, shape and split"),
         ({"split": 0}, "entry dtype, shape and split"),
         ({"slot_size": 16384}, "slot_size"),

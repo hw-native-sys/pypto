@@ -270,7 +270,18 @@ struct GmPipeContract {
 };
 using GmPipeContracts = std::map<int, GmPipeContract>;
 
+DataType GetGmRingDtype(const CallPtr& init) {
+  const auto slots = AsTensorTypeLike(init->args_.front()->GetType());
+  INTERNAL_CHECK_SPAN(slots, init->span_) << "GM FIFO initializer requires a tensor";
+  return slots->dtype_;
+}
+
 void CheckGmRingConfig(const CallPtr& first, const CallPtr& next, int id) {
+  const auto first_dtype = GetGmRingDtype(first);
+  const auto next_dtype = GetGmRingDtype(next);
+  CHECK_SPAN(first_dtype == next_dtype, next->span_)
+      << "GM FIFO pipe " << id << " requires matching gm_slot_tensor dtype, got "
+      << DataTypeToString(first_dtype) << " and " << DataTypeToString(next_dtype);
   const int direction = first->GetKwarg<int>("dir_mask");
   CHECK_SPAN(next->GetKwarg<int>("dir_mask") == direction, next->span_)
       << "GM FIFO pipe " << id << " requires matching dir_mask";
@@ -363,6 +374,11 @@ class GmPipeContractCollector : public IRVisitor {
     const auto type = AsTensorTypeLike(call->GetType());
     if (!type) return;
     CHECK_SPAN(type->shape_.size() == 2, call->span_) << "GM FIFO entry requires a static 2D shape";
+    auto& pipe = pipes_.at(id);
+    const auto ring_dtype = GetGmRingDtype(pipe.init);
+    CHECK_SPAN(type->dtype_ == ring_dtype, call->span_)
+        << "GM FIFO pipe " << id << " entry dtype " << DataTypeToString(type->dtype_)
+        << " must match gm_slot_tensor dtype " << DataTypeToString(ring_dtype);
     const auto rows = TryGetNonNegativeConstInt(type->shape_[0]);
     const auto cols = TryGetNonNegativeConstInt(type->shape_[1]);
     const int split = call->GetKwarg<int>("split", 0);
@@ -371,7 +387,7 @@ class GmPipeContractCollector : public IRVisitor {
                call->span_)
         << "GM FIFO entry requires positive static dimensions within the slot extent";
     const auto layout = std::make_tuple(type->dtype_, *rows * lanes, *cols, split);
-    auto& saved = pipes_.at(id).entry_layout;
+    auto& saved = pipe.entry_layout;
     CHECK_SPAN(!saved || *saved == layout, call->span_)
         << "GM FIFO pipe " << id << " requires matching entry dtype, shape and split";
     saved = layout;

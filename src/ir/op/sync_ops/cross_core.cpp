@@ -67,6 +67,8 @@ TypePtr DeduceInitializePipeType(const std::vector<ExprPtr>& args,
   if (args.size() == 1) {
     const auto slots = AsTensorTypeLike(args.front()->GetType());
     CHECK_SPAN(slots, args.front()->span_) << "gm_slot_tensor must be a GM Tensor";
+    CHECK_SPAN(slots->shape_.size() == 2, args.front()->span_)
+        << "gm_slot_tensor must be a 2D tensor to match GM FIFO entries, got rank " << slots->shape_.size();
     const auto dir = GetIntKwarg(kwargs, "dir_mask", 0);
     CHECK_SPAN(dir == 1 || dir == 2, args.front()->span_)
         << "gm_slot_tensor requires a unidirectional pipe (dir_mask=1 or 2)";

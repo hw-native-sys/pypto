@@ -95,8 +95,10 @@ Use `tpush_to_*` and `tpop_from_*` to transfer tiles. With the `gm_entry` APIs, 
 writes the GM slot with `tile.store` and then publishes it. The consumer pops a view and chooses
 where to load the data with `tile.load` or `tile.gather_row`.
 
-Pass the same contiguous ND tensor as `gm_slot_tensor` to both peer initializers. Each direction
-uses its own pipe ID and ring. The ring needs at least `slot_size * slot_num` bytes of static storage.
+Pass the same contiguous 2D tensor in ND layout as `gm_slot_tensor` to both peer initializers.
+The ring and its entries must have the same dtype. Their shapes may differ because the ring
+holds multiple slots. Each direction uses its own pipe ID and ring. The ring needs at least
+`slot_size * slot_num` bytes of static storage.
 Both peers must agree on `slot_size` and the effective `slot_num` (8 by default for a one-way pipe).
 Initialize each pipe once, outside loops, on every path that reaches a transfer.
 The producer marks the ring as read-write at task submission. To reuse it in another launch, declare
