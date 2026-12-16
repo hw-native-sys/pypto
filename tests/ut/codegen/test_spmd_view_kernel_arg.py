@@ -208,7 +208,10 @@ def test_local_scalar_view_offset_is_resolved(tmp_path, copy_kernel):
     assert "static_cast<uint32_t>(k)" in source
 
 
-def test_multiple_local_views_are_forwarded(tmp_path, cpp):
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_multiple_local_views_are_forwarded(tmp_path, cpp, dynamic):
+    rows = pl.dynamic("rows") if dynamic else 4
+
     @pl.program
     class Views:
         @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
@@ -217,7 +220,8 @@ def test_multiple_local_views_are_forwarded(tmp_path, cpp):
             a: pl.Tensor[[2, 256], pl.FP32],
             b: pl.Tensor[[128, 4], pl.FP32],
             c: pl.Tensor[[8, 64], pl.FP32],
-            d: pl.Tensor[[4, 128], pl.FP4E2M1X2],
+            d: pl.Tensor[[rows, 128], pl.FP4E2M1X2],
+            n: pl.Scalar[pl.INDEX],
             out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
         ) -> pl.Tensor[[1, 128], pl.FP32]: ...
 
@@ -225,15 +229,16 @@ def test_multiple_local_views_are_forwarded(tmp_path, cpp):
         def entry(
             self,
             x: pl.Tensor[[4, 128], pl.FP32],
-            payload: pl.Tensor[[4, 128], pl.UINT8],
+            payload: pl.Tensor[[rows, 128], pl.UINT8],
             out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
         ) -> pl.Tensor[[1, 128], pl.FP32]:
+            n = pl.tensor.dim(payload, 0)
             with pl.spmd(1):
                 a = pl.reshape(x, [2, 256])
                 b = pl.transpose(x, axis1=0, axis2=1)
                 c = pl.tensor.view(x, [8, 64])
                 d = pl.reinterpret_view(payload, pl.FP4E2M1X2)
-                out = self.consume(a, b, c, d, out)
+                out = self.consume(a, b, c, d, n, out)
             return out
 
     source = _orchestration(tmp_path, Views)
