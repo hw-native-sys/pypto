@@ -1048,6 +1048,9 @@ def _gather_cache_windows(
 ) -> pl.Tensor[[6, 544], pl.INT8]:
     with pl.at(level=pl.Level.CORE_GROUP):
         buf = pl.load(seed, [0, 0], [6, 544])
+        # Finish the sentinel DMA before the two partial writes reuse its UB
+        # addresses. The two gathers write disjoint rows and can run together.
+        pl.system.barrier(pipe=pl.PipeType.MTE2)
         buf = pl.tile.gather_row(
             buf,
             main_kv,
