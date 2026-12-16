@@ -751,12 +751,11 @@ def _case_lengths(case: str) -> tuple[int, ...]:
 
 @pytest.mark.stages("compile")
 @st.cases(*[st.case(_program(c), name=f"reg_extended_{c}") for c in CASES])
-def test_reg_extended_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+def test_reg_extended_onboard(case_run: st.CaseRun, case_handle) -> None:
     case = case_run.case.name.removeprefix("reg_extended_")
     _check_emitted_vpto(case, case_run.work_dir)
-    if vpto_worker is None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     strided = case.startswith("block_stride")
     for repeat in range(2):
         data = _inputs(case, repeat)
@@ -766,7 +765,7 @@ def test_reg_extended_onboard(case_run: st.CaseRun, vpto_worker) -> None:
             actual = torch.from_numpy(_initial(case, data).reshape(1, -1))
             if strided:
                 actual = actual.view(torch.bfloat16)
-            handle(src, actual, n)
+            case_handle(src, actual, n)
             observed = actual.view(torch.uint16).numpy()[0] if strided else actual.numpy()[0]
             label = f"{case}, repeat={repeat}, n={n}"
             if case == "float32":

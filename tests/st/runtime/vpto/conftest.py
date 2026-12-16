@@ -16,7 +16,6 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from pypto.runtime import ChipWorker
 
 _VPTO_DIR = Path(__file__).resolve().parent
 
@@ -184,14 +183,3 @@ def vpto_test_output(
         # directory would make a suite run reuse or overwrite another case's evidence.
         output = tempfile.mkdtemp(prefix=f"{request.node.name}-", dir=vpto_onboard_session)
         monkeypatch.setenv("PYPTO_VPTO_RUNTIME_OUTPUT", output)
-
-
-@pytest.fixture
-def vpto_worker(case_run, test_config):
-    """Keep one worker alive while a Stage 1 artifact is exercised with changing arguments."""
-    case_run.assert_passed()
-    if test_config.codegen_only:
-        yield None
-        return
-    with ChipWorker(config=test_config, runtime=case_run.compiled.runtime_name) as worker:
-        yield worker

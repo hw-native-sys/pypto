@@ -961,6 +961,34 @@ class TestSessionWorkerLease:
         finally:
             mod.shutdown_worker_lease()
 
+    def test_registered_cases_share_worker_and_rotate_between_cases(self, lease_mod):
+        from pypto.backend import BackendType  # noqa: PLC0415
+        from pypto.runtime import ExecutionMode  # noqa: PLC0415
+
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+        config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
+        compiled = SimpleNamespace(
+            platform="a5",
+            runtime_name="tensormap_and_ringbuffer",
+            runtime_config={},
+            chip_callable=_BoxedCallable(),
+            _build_orch_args=lambda *args, worker: (args, [], False),
+            _build_call_config=Mock(),
+            output_indices=(),
+        )
+        with patch("pypto.runtime.worker._SimplerWorker") as worker:
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(1)
+            compiled.chip_callable = _BoxedCallable()
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(2)
+                handle(3)
+            assert worker.call_count == 1
+            assert worker.return_value.register.call_count == 2
+            assert worker.return_value.run.call_count == mgr.dispatch_count == 3
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            assert mgr.active_worker is None and mgr.rotation_count == 1
+
     def test_exitstack_reuse_rotation_callable_retention_and_eviction(self, lease_mod, tmp_path):
         from pypto.runtime import ChipWorker  # noqa: PLC0415
 

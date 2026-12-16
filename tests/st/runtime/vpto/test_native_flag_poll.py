@@ -83,14 +83,13 @@ def _make_poll_kernel(core: Any):
         for core in (pl.Level.AIC, pl.Level.AIV)
     ]
 )
-def test_persistent_scalar_flag_poll(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is None:
+def test_persistent_scalar_flag_poll(case_handle) -> None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     for payload in PAYLOADS:
         flags = torch.zeros(3, dtype=torch.int32)
         result = torch.full((2,), -99, dtype=torch.int32)
-        handle(flags, result, payload)
+        case_handle(flags, result, payload)
         assert result.tolist() == [0, payload]
         assert flags.tolist() == [1, payload, 1]
 

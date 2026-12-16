@@ -505,12 +505,11 @@ _EXTENDED_CASE_SPECS = {
 
 @pytest.mark.stages("compile")
 @st.cases(*[st.case(_static_program(*spec), name=name) for name, spec in _STATIC_CASE_SPECS.items()])
-def test_static_alias_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+def test_static_alias_onboard(case_run: st.CaseRun, case_handle) -> None:
     kind, offset = _STATIC_CASE_SPECS[case_run.case.name]
-    _audit_static_alias_artifact(case_run.work_dir, kind, offset, codegen_only=vpto_worker is None)
-    if vpto_worker is None:
+    _audit_static_alias_artifact(case_run.work_dir, kind, offset, codegen_only=case_handle is None)
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     for repeat in range(_STATIC_REPEATS):
         out = torch.arange(384, dtype=torch.float32).reshape(1, 384) + repeat * 100
         out[:, :32] = -777
@@ -528,18 +527,17 @@ def test_static_alias_onboard(case_run: st.CaseRun, vpto_worker) -> None:
         else:
             view[:, :64] = first
             view[:, offset : offset + 64] = second
-        handle(out, first, second)
+        case_handle(out, first, second)
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-def _run_masked_alias(case_run: st.CaseRun, worker, spec: tuple[str, int, bool, bool]) -> None:
+def _run_masked_alias(case_run: st.CaseRun, handle, spec: tuple[str, int, bool, bool]) -> None:
     kind, offset, reverse, split = spec
     _audit_masked_alias_artifact(
-        case_run.work_dir, kind, offset, name=case_run.case.name, codegen_only=worker is None
+        case_run.work_dir, kind, offset, name=case_run.case.name, codegen_only=handle is None
     )
-    if worker is None:
+    if handle is None:
         return
-    handle = worker.register(case_run.compiled)
     for repeat in range(3):
         for n in MASK_LENGTHS:
             out = torch.arange(704, dtype=torch.float32).reshape(1, 704) + repeat * 100
@@ -553,14 +551,14 @@ def _run_masked_alias(case_run: st.CaseRun, worker, spec: tuple[str, int, bool, 
 
 @pytest.mark.stages("compile")
 @st.cases(*[st.case(_masked_program(*spec), name=name) for name, spec in _COMPLEX_CASE_SPECS.items()])
-def test_complex_masked_alias_onboard(case_run: st.CaseRun, vpto_worker) -> None:
-    _run_masked_alias(case_run, vpto_worker, _COMPLEX_CASE_SPECS[case_run.case.name])
+def test_complex_masked_alias_onboard(case_run: st.CaseRun, case_handle) -> None:
+    _run_masked_alias(case_run, case_handle, _COMPLEX_CASE_SPECS[case_run.case.name])
 
 
 @pytest.mark.stages("compile")
 @st.cases(*[st.case(_masked_program(*spec), name=name) for name, spec in _EXTENDED_CASE_SPECS.items()])
-def test_extended_masked_alias_onboard(case_run: st.CaseRun, vpto_worker) -> None:
-    _run_masked_alias(case_run, vpto_worker, _EXTENDED_CASE_SPECS[case_run.case.name])
+def test_extended_masked_alias_onboard(case_run: st.CaseRun, case_handle) -> None:
+    _run_masked_alias(case_run, case_handle, _EXTENDED_CASE_SPECS[case_run.case.name])
 
 
 @pytest.mark.ci_unscheduled(

@@ -284,15 +284,14 @@ def _make_bits() -> torch.Tensor:
 
 @pytest.mark.stages("compile")
 @st.cases(st.case(math_entry, name="simt_math_all_valids"))
-def test_simt_math_onboard(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is None:
+def test_simt_math_onboard(case_handle) -> None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     src, bits = _make_src(), _make_bits()
     for valid in VALID_LENGTHS:
         floats = torch.full((25, 64), -777, dtype=torch.float32)
         integers = torch.full((16, 64), -777, dtype=torch.int32)
-        handle(src, bits, floats, integers, valid)
+        case_handle(src, bits, floats, integers, valid)
         check_results(src, bits, floats, integers, valid)
 
 

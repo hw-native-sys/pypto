@@ -77,9 +77,8 @@ from harness.core.test_runner import (  # noqa: E402
     start_pipeline,
 )
 
-# ``case_run`` is re-exported here so pytest discovers it session-wide;
-# the tests themselves import only ``harness.st``.
-from harness.st import case_run  # noqa: E402,F401
+# Re-export the case fixtures so pytest discovers them session-wide.
+from harness.st import case_handle, case_run  # noqa: E402,F401
 from pypto import LogLevel  # noqa: E402
 from pypto._target import _parse_platform  # noqa: E402
 from pypto.ir.pass_manager import OptimizationStrategy  # noqa: E402
@@ -1763,9 +1762,8 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     item carries that platform instead of falling back to the first CLI id.
     """
     direct = _direct_argnames(metafunc.function)
-    # ``case_run`` reaches the runner and is function-scoped, so ``@st.cases(...)``
-    # tests expand over the matrix just like tests taking ``test_runner`` directly.
-    if not direct & {"test_runner", "case_run"}:
+    # Both case fixtures reach the function-scoped runner.
+    if not direct & {"test_runner", "case_run", "case_handle"}:
         return
     if "platform" in metafunc.fixturenames:
         return
@@ -1888,7 +1886,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
             or item_dfx.any()
             or item_platform.endswith("sim")
             or has_precompile
-            or "execute" not in item_stages
+            or ("execute" not in item_stages and "case_handle" not in fixture_set)
             or item.get_closest_marker("multi_card") is not None
             or item.get_closest_marker("isolated_process") is not None
             or item.get_closest_marker("forked") is not None

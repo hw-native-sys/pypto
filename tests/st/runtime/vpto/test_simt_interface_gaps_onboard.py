@@ -423,9 +423,9 @@ def test_simt_interface_gaps_onboard(case_run: st.CaseRun) -> None:
 
 @pytest.mark.stages("compile")
 @st.cases(st.case(remainder_entry, name="simt_interface_remainder"))
-def test_simt_remainder_onboard(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is not None:
-        check_remainders(vpto_worker.register(case_run.compiled))
+def test_simt_remainder_onboard(case_handle) -> None:
+    if case_handle is not None:
+        check_remainders(case_handle)
 
 
 if __name__ == "__main__":

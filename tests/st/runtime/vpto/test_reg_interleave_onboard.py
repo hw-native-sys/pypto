@@ -152,7 +152,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 @pytest.fixture(autouse=True)
 def _require_prepared_binary(case_run: st.CaseRun, test_config, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Guard the first load in vpto_worker without blocking other Stage 1 compilations."""
+    """Guard the first load in case_handle without blocking other Stage 1 compilations."""
     if test_config.codegen_only:
         return
     from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
@@ -169,11 +169,10 @@ def _require_prepared_binary(case_run: st.CaseRun, test_config, monkeypatch: pyt
 
 
 @pytest.mark.stages("compile")
-def test_reg_interleave_onboard(case_run: st.CaseRun, vpto_worker, dtype: str, lanes: int, mode: str) -> None:
+def test_reg_interleave_onboard(case_run: st.CaseRun, case_handle, dtype: str, lanes: int, mode: str) -> None:
     _check_emitted_vpto(case_run.work_dir)
-    if vpto_worker is None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     counts = (lanes,) if mode == "omitted" else (0, 1, lanes // 2, lanes - 1, lanes)
     for repeat in range(2):
         data = _inputs(dtype, repeat)
@@ -181,7 +180,7 @@ def test_reg_interleave_onboard(case_run: st.CaseRun, vpto_worker, dtype: str, l
         for active in counts:
             expected = _golden(data, lanes, active)
             actual = torch.from_numpy(np.full((1, 2048), 0x5A, dtype=data.dtype))
-            handle(src, actual, active)
+            case_handle(src, actual, active)
             # Compare raw bits across all four results and the untouched guard regions.
             np.testing.assert_array_equal(
                 actual.numpy().reshape(-1), expected, err_msg=f"repeat={repeat}, active={active}"

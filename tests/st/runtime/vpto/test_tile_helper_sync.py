@@ -125,11 +125,10 @@ def _check_multiple_helpers_codegen(directory: Path) -> None:
 
 @pytest.mark.stages("compile")
 @st.cases(st.case(dispatch, name="multiple_helpers_and_tile_operation"))
-def test_multiple_helpers_and_tile_operation_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+def test_multiple_helpers_and_tile_operation_onboard(case_run: st.CaseRun, case_handle) -> None:
     _check_multiple_helpers_codegen(case_run.work_dir)
-    if vpto_worker is None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     indices = torch.arange(1088, dtype=torch.float32).reshape(1, 1088)
     for repeat in range(3):
         lhs = indices.remainder(31) * 0.25 - 4 + repeat
@@ -138,7 +137,7 @@ def test_multiple_helpers_and_tile_operation_onboard(case_run: st.CaseRun, vpto_
             out = torch.full_like(lhs, -777)
             expected = out.clone()
             expected[:, 32 : 32 + n] = (2 * lhs + rhs)[:, 32 : 32 + n]
-            handle(lhs, rhs, out, n)
+            case_handle(lhs, rhs, out, n)
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 

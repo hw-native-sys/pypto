@@ -183,10 +183,9 @@ def check_atomics(state: torch.Tensor, old: torch.Tensor) -> None:
 
 @pytest.mark.stages("compile")
 @st.cases(st.case(atomic_entry, name="simt_atomics_contention"))
-def test_simt_atomics_onboard(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is None:
+def test_simt_atomics_onboard(case_handle) -> None:
+    if case_handle is None:
         return
-    atomic = vpto_worker.register(case_run.compiled)
     for _ in range(TRIALS):
         integers = torch.full((6, 32), -777, dtype=torch.int32)
         integers[:, 0] = torch.tensor([0, 100, -100, -1, 0, 0])
@@ -196,22 +195,21 @@ def test_simt_atomics_onboard(case_run: st.CaseRun, vpto_worker) -> None:
         old_ub = old_i.clone()
         ub_out = torch.empty_like(integers)
         old_ubf, ubf_out = old_f.clone(), floats.clone()
-        atomic(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
+        case_handle(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
         for state, old in [(integers, old_i), (floats, old_f), (ub_out, old_ub), (ubf_out, old_ubf)]:
             check_atomics(state, old)
 
 
 @pytest.mark.stages("compile")
 @st.cases(st.case(barrier_entry, name="simt_atomics_barrier"))
-def test_simt_barrier_onboard(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is None:
+def test_simt_barrier_onboard(case_handle) -> None:
+    if case_handle is None:
         return
-    sync = vpto_worker.register(case_run.compiled)
     for _ in range(TRIALS):
         src = torch.full((1, 128), -777, dtype=torch.int32)
         dst, copied = src.clone(), src.clone()
         published = src.clone()
-        sync(src, dst, published, copied)
+        case_handle(src, dst, published, copied)
         torch.testing.assert_close(dst.flatten(), 2 * ((torch.arange(128, dtype=torch.int32) + 32) % 128))
         torch.testing.assert_close(copied.flatten(), torch.arange(128, dtype=torch.int32))
 

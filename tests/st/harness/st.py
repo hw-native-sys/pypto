@@ -37,7 +37,7 @@ directly without executing PyTorch code at collection time or under
 ``--codegen-only``.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -372,12 +372,26 @@ def case_run(_st_case: Case, test_runner: Any, test_config: RunConfig) -> CaseRu
     )
 
 
+@pytest.fixture
+def case_handle(case_run: CaseRun, test_config: RunConfig) -> Iterator[Callable[..., Any] | None]:
+    """Bind a single-chip compile-stage case for repeated calls with test-supplied inputs."""
+    from harness.worker_lease import register_case_with_lease  # noqa: PLC0415
+
+    case_run.assert_passed()
+    if test_config.codegen_only:
+        yield None
+        return
+    with register_case_with_lease(case_run.compiled, test_config) as handle:
+        yield handle
+
+
 __all__ = [
     "Case",
     "CaseRun",
     "TensorDescriptor",
     "arange",
     "case",
+    "case_handle",
     "case_run",
     "cases",
     "empty",

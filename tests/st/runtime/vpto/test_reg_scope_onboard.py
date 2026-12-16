@@ -110,10 +110,10 @@ def _prepare(directory: Path):
 
 @pytest.mark.stages("compile")
 @st.cases(st.case(dispatch, name="reg_scope_add_all_lengths"))
-def test_reg_scope_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+def test_reg_scope_onboard(case_run: st.CaseRun, case_handle) -> None:
     _check_reg_scope_codegen(case_run.work_dir)
-    if vpto_worker is not None:
-        _numerics(vpto_worker, case_run.compiled, subtract=False, stage="prepared")
+    if case_handle is not None:
+        _numerics(case_handle, subtract=False, stage="prepared")
 
 
 def test_reg_scope_persistent_cache_relocation(tmp_path: Path, test_config: RunConfig) -> None:

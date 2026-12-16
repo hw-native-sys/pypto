@@ -213,19 +213,18 @@ def check_compaction(
     st.case(collective_entry, name="simt_collectives_warp"),
     st.case(while_collective_entry, name="simt_collectives_while"),
 )
-def test_simt_collectives(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is None:
+def test_simt_collectives(case_run: st.CaseRun, case_handle) -> None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     for active in ACTIVE_COUNTS:
         if case_run.case.name == "simt_collectives_warp":
             integers = torch.full((11, 64), -777, dtype=torch.int32)
             floats = torch.full((7, 64), -777, dtype=torch.float32)
-            handle(integers, floats, active)
+            case_handle(integers, floats, active)
             check_results(integers, floats, active)
         else:
             dst = torch.full((64,), -777, dtype=torch.int32)
-            handle(dst, active)
+            case_handle(dst, active)
             expected = torch.full_like(dst, -777)
             for warp in range(2):
                 expected[warp * 32 : warp * 32 + active] = torch.arange(active) - (active - 1)
@@ -237,17 +236,16 @@ def test_simt_collectives(case_run: st.CaseRun, vpto_worker) -> None:
     st.case(_COMPACTION_MODULE["compact"], inputs={"USE_BALLOT": True}, name="simt_compaction_ballot"),
     st.case(_COMPACTION_MODULE["compact"], inputs={"USE_BALLOT": False}, name="simt_compaction_scan"),
 )
-def test_simt_compaction(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is None:
+def test_simt_compaction(case_handle) -> None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     for flags in compaction_inputs():
         original = flags.clone()
         for valid in COMPACTION_VALIDS:
             indices = torch.full((2, 32), -777, dtype=torch.int32)
             counts = torch.full((2,), -777, dtype=torch.int32)
             ranks = torch.full((64,), -777, dtype=torch.int32)
-            handle(flags, indices, counts, ranks, valid)
+            case_handle(flags, indices, counts, ranks, valid)
             check_compaction(flags, indices, counts, ranks, valid)
             torch.testing.assert_close(flags, original, rtol=0, atol=0)
 

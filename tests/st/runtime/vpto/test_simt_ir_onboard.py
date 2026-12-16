@@ -227,11 +227,11 @@ def _variants(output: Path, case: str):
 
 @pytest.mark.stages("compile")
 @st.cases(st.case(copy_entry, name="simt_ir_gm"), st.case(gather_entry, name="simt_ir_ub"))
-def test_simt_ir_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+def test_simt_ir_onboard(case_run: st.CaseRun, case_handle) -> None:
     case_kind = "gm" if case_run.case.name == "simt_ir_gm" else "ub"
     _check_simt_ir_codegen(case_run.work_dir, case_kind)
-    if vpto_worker is not None:
-        _numerics(vpto_worker, case_run.compiled, case_kind)
+    if case_handle is not None:
+        _numerics(case_handle, case_kind)
 
 
 @pytest.mark.stages("compile")
@@ -239,15 +239,14 @@ def test_simt_ir_onboard(case_run: st.CaseRun, vpto_worker) -> None:
     st.case(_get_row_example()["row_update"], inputs={"USE_SIMT": True}, name="simt_row_update_simt"),
     st.case(_get_row_example()["row_update"], inputs={"USE_SIMT": False}, name="simt_row_update_simd"),
 )
-def test_simt_row_update_onboard(case_run: st.CaseRun, vpto_worker) -> None:
-    if vpto_worker is None:
+def test_simt_row_update_onboard(case_handle) -> None:
+    if case_handle is None:
         return
-    handle = vpto_worker.register(case_run.compiled)
     for repeat in range(3):
         for valid in ROW_VALIDS:
             args = row_inputs(repeat)
             inputs = [arg.clone() for arg in args[:3]]
-            handle(*args, valid)
+            case_handle(*args, valid)
             check_row_update(args, valid)
             for actual, original in zip(args[:3], inputs, strict=True):
                 torch.testing.assert_close(actual, original, rtol=0, atol=0)
@@ -264,12 +263,12 @@ def test_simt_row_update_onboard(case_run: st.CaseRun, vpto_worker) -> None:
         for x, y, z in STRIDED_DIMS
     ]
 )
-def test_simt_strided_onboard(case_run: st.CaseRun, tmp_path: Path, vpto_worker) -> None:
+def test_simt_strided_onboard(case_run: st.CaseRun, tmp_path: Path, case_handle) -> None:
     helpers = list((case_run.work_dir / "vpto").rglob("*.pto"))
     assert len(helpers) == 1
     target = re.findall(r"pto\.simt_launch @([\w]+)<<<", helpers[0].read_text())
     assert len(target) == 1
-    if vpto_worker is None:
+    if case_handle is None:
         return
     cache_dir = case_run.work_dir / "cache"
     (binary,) = cache_dir.glob("incore_*.bin")
@@ -279,20 +278,18 @@ def test_simt_strided_onboard(case_run: st.CaseRun, tmp_path: Path, vpto_worker)
 
     example = _get_strided_example()
     dims = tuple(case_run.case.inputs[axis] for axis in ("X", "Y", "Z"))
-    handle = vpto_worker.register(case_run.compiled)
     for repeat in range(2):
         for valid in STRIDED_LENGTHS:
             src, dst, tags = example["inputs"](repeat)
             original = src.clone()
             expected, expected_tags = example["expected_outputs"](src, dst, tags, valid, dims)
-            handle(src, dst, tags, valid)
+            case_handle(src, dst, tags, valid)
             torch.testing.assert_close(src, original, rtol=0, atol=0)
             torch.testing.assert_close(dst, expected, rtol=0, atol=0)
             torch.testing.assert_close(tags, expected_tags, rtol=0, atol=0)
 
 
-def _numerics(worker: ChipWorker, compiled: CompiledProgram, case: str) -> int:
-    handle = worker.register(compiled)
+def _numerics(handle, case: str) -> int:
     checks = 0
     for repeat in range(3):
         for n in LENGTHS:
@@ -344,10 +341,10 @@ def test_simt_ir_persistent_cache_relocation(case: str, tmp_path: Path, test_con
     )
     checks = 0
     with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-        checks += _numerics(worker, compiled, case)
+        checks += _numerics(worker.register(compiled), case)
         for stage, compiled in variants:
             stages.append(stage)
-            checks += _numerics(worker, compiled, case)
+            checks += _numerics(worker.register(compiled), case)
     assert stages == ["cold", "warm", "relocated"]
     assert checks == 63
 
