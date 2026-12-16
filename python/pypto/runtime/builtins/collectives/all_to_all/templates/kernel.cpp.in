@@ -27,6 +27,11 @@
 #define __aicore__ [aicore]
 #endif
 
+// Keep this after the qualifier fallbacks so hardware builds retain the
+// [aicore] entry annotation while using simpler's logical SPMD context.
+// get_block_idx/get_block_num come from here.
+#include "intrinsic.h"
+
 namespace {
 
 static constexpr int64_t kTileCount = 256;
@@ -41,6 +46,11 @@ AICORE inline __gm__ T *CommRemotePtr(__gm__ CommContext *ctx, __gm__ T *local_p
 
 }  // namespace
 
+// multi-block all_to_all with per-destination-slice partition
+// and per-block end barrier. Same topology as the sibling allgather kernel —
+// only the Phase 1 TPUT source address differs (per-destination offset vs.
+// one shared row). See the allgather kernel for the full partition /
+// barrier correctness argument.
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
   __gm__ Tensor *input_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
   __gm__ Tensor *target_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
@@ -56,6 +66,31 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
   int my_rank = static_cast<int>(comm_ctx->rankId);
 
+  // block coordinates + lane clamp.
+  int32_t block_idx = get_block_idx(args);
+  int32_t block_num = get_block_num(args);
+  if (block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
+    pipe_barrier(PIPE_ALL);
+    return;
+  }
+
+  int64_t signal_stride = 1;
+  if (signal_tensor->ndims >= 2) {
+    signal_stride = static_cast<int64_t>(signal_tensor->shapes[1]);
+  }
+  if (signal_stride <= 0) {
+    pipe_barrier(PIPE_ALL);
+    return;
+  }
+
+  int32_t active_blocks = block_num < static_cast<int32_t>(signal_stride)
+                              ? block_num
+                              : static_cast<int32_t>(signal_stride);
+  if (block_idx >= active_blocks) {
+    pipe_barrier(PIPE_ALL);
+    return;
+  }
+
   int64_t row_numel = 1;
   for (uint32_t dim = 1; dim < target_tensor->ndims; ++dim) {
     row_numel *= static_cast<int64_t>(target_tensor->shapes[dim]);
@@ -65,11 +100,14 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     return;
   }
 
-  // `input` and `target` are two DISTINCT windows. `input` is read-only here
-  // (this rank's own outgoing staging, populated by an earlier stage_step)
-  // and is NEVER the destination of any incoming TPUT. `target` is
-  // write-only here (every incoming push lands in it) plus the final result
-  // read back by the caller.
+  int dest_start = static_cast<int>(static_cast<int64_t>(block_idx) * nranks / active_blocks);
+  int dest_end =
+      static_cast<int>(static_cast<int64_t>(block_idx + 1) * nranks / active_blocks);
+  if (dest_start >= dest_end) {
+    dest_start = 0;
+    dest_end = 0;
+  }
+
   __gm__ {{dtype_cpp}} *input_local =
       reinterpret_cast<__gm__ {{dtype_cpp}} *>(input_tensor->buffer.addr) + input_tensor->start_offset;
   __gm__ {{dtype_cpp}} *target =
@@ -82,11 +120,6 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   using Global = pto::GlobalTensor<{{dtype_cpp}}, ShapeDyn, StrideDyn, pto::Layout::ND>;
   using TileData = pto::Tile<pto::TileType::Vec, {{dtype_cpp}}, 1, kTileCount, pto::BLayout::RowMajor, -1, -1>;
 
-  // Cap the tile at the row width (and kTileCount). TPUT's single-shot path
-  // TLOADs/TSTOREs by Tile::GetValidCol(), NOT GlobalTensor shape — a 256-col
-  // tile with a 64-col transfer over-reads/overwrites adjacent window rows
-  // (stage↔data adjacency), which matched the OWN_STAGE flake under P=4.
-  // LowerTensorAllToAllRule sizes the stage tile to [1, SIZE] for the same reason.
   int tile_cols = static_cast<int>(row_numel < kTileCount ? row_numel : kTileCount);
   TileData send_tile(1, tile_cols);
   TASSIGN(send_tile, 0x10000);
@@ -95,9 +128,11 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
   // ==================================================================
   // Phase 1: push — input[dest,:] → peer dest's target[my_rank,:].
-  // Include self (HCCL identity). Barriers match MakePutCodegenPTO / PTOAS#872.
+  // Each dest gets a DIFFERENT input row (per-destination chunk), unlike
+  // allgather where every dest gets the SAME row. Per-destination-slice
+  // partition: this block only pushes to peers in [dest_start, dest_end).
   // ==================================================================
-  for (int dest = 0; dest < nranks; ++dest) {
+  for (int dest = dest_start; dest < dest_end; ++dest) {
     int64_t src_row_offset = static_cast<int64_t>(dest) * row_numel;
     __gm__ {{dtype_cpp}} *remote_row = CommRemotePtr(comm_ctx, target + self_row_offset, dest);
 
@@ -119,29 +154,28 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   }
 
   // ==================================================================
-  // Phase 2: barrier — notify peers and wait for all (NotifyOp::AtomicAdd).
+  // Phase 2: per-block end barrier — see allgather kernel for correctness
+  // argument. Topology is identical.
   // ==================================================================
   pipe_barrier(PIPE_ALL);
   dsb(DSB_DDR);
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == my_rank) continue;
-    __gm__ int32_t *remote_signal = CommRemotePtr(signal_ctx, signal_base + my_rank, peer);
+    __gm__ int32_t *remote_signal =
+        CommRemotePtr(signal_ctx, signal_base + static_cast<int64_t>(my_rank) * signal_stride + block_idx, peer);
     pto::comm::Signal sig(remote_signal);
     pto::comm::TNOTIFY(sig, static_cast<int32_t>(1), pto::comm::NotifyOp::AtomicAdd);
   }
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == my_rank) continue;
-    pto::comm::Signal sig(signal_base + peer);
+    pto::comm::Signal sig(signal_base + static_cast<int64_t>(peer) * signal_stride + block_idx);
     pto::comm::TWAIT(sig, static_cast<int32_t>(1), pto::comm::WaitCmp::GE);
   }
 
-  // Self-clearing epilogue: each peer's AtomicAdd(+1) left its cell satisfied;
-  // a local self-notify (TNOTIFY on a local address is the same st_atomic the
-  // remote path uses) restores every cell to 0 so the signal is reusable
-  // across calls.
+  // Self-clearing epilogue.
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == my_rank) continue;
-    pto::comm::Signal self_sig(signal_base + peer);
+    pto::comm::Signal self_sig(signal_base + static_cast<int64_t>(peer) * signal_stride + block_idx);
     pto::comm::TNOTIFY(self_sig, static_cast<int32_t>(-1), pto::comm::NotifyOp::AtomicAdd);
   }
   pipe_barrier(PIPE_ALL);
