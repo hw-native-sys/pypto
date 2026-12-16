@@ -315,17 +315,24 @@ get(dst, peer=B, src, ...)   this rank: dst (Out) <--read---  peer B: src (In)
 
 The tensor-level async forms submit the transfer and return without waiting, so the caller can
 overlap it with local compute. They take the same offsets/shape arguments as `put`/`get` and
-select the transport with `engine=` (`pld.CommEngine.URMA` by default).
+select the transport with `engine=` (`pld.CommEngine.URMA` by default). `dst_offsets`,
+`src_offsets` and `shape` must be supplied together. Both endpoints must be dense row-major
+views, and the selected region must be contiguous on both endpoints: after any leading
+statically-singleton dimensions, every remaining transfer dimension must span the endpoint's
+full extent. For example, on `[4, 4]` endpoints, offsets `[0, 0]` with shape `[2, 4]` is valid,
+while shape `[2, 2]` is rejected because the inner dimension does not span its full extent.
 
 | Name | Signature | Description |
 | ---- | --------- | ----------- |
 | `put_async` | `(dst: DT, peer: IntLike, src: DT \| Tensor, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT` | Write local `src` into peer rank's `dst` without blocking. Completion is owned by the enclosing task; there is no event to wait on. |
 | `get_async` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT \| Tensor` | Read peer rank's `src` into local `dst` without blocking, with completion owned by the enclosing task. |
-| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | As `get_async`, but returns the completion event so the caller can order consumption explicitly. Dense full-view transfer only — it takes no offsets or shape. |
+| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | As `get_async`, but returns the completion event so the caller can order consumption explicitly. Dense full-view transfer only — it takes no offsets or shape. **Frontend/IR only — no backend lowering yet**; check `pl.capabilities.is_supported("pld.tensor.get_async_event", backend)` before use. |
 
 Consume the destination of `put_async`/`get_async` only after the task that owns the transfer has
-completed. `get_async_event`'s second result is the same `AsyncEvent` the tile-level forms return,
-so it pairs with `pld.system.wait_event` or `pld.system.defer_wait_event`.
+completed. `get_async_event` is frontend/IR only today and unsupported by all backends; for a
+runnable event-returning GET use `pld.tile.get_async` with a session (see Asynchronous GET on A5).
+Once lowered, its second result is the same `AsyncEvent` the tile-level forms return and will pair
+with `pld.system.wait_event` or `pld.system.defer_wait_event`.
 
 ### Chunking and Pipelining Constraints
 

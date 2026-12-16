@@ -130,10 +130,10 @@ def test_deferred_symbols_are_namespace_qualified(monkeypatch: pytest.MonkeyPatc
     """A deferred pld symbol must not exempt a same-named API in another namespace.
 
     ``is_deferred`` matches the fully qualified name only, so an entry never
-    exempts the same bare name elsewhere. ``pld.tile.put_async`` was the original
-    negative case; it is now deferred in its own right, so the check uses
-    ``pld.tensor.put``, which shares a prefix with a deferred entry but is a
-    different, documented operator.
+    exempts the same bare name elsewhere. The check installs a synthetic entry
+    on ``pld.tensor.put_async`` (originally pinned as a live deferral) and
+    asserts that unrelated spellings sharing its name or prefix are not treated
+    as deferred.
 
     ``pld.put_async`` is deliberately *not* deferred: ``distributed.__all__``
     exports no such short alias, and a deferral for a name nothing exports would
