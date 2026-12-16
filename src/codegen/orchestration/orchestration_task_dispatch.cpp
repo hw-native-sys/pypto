@@ -201,7 +201,6 @@ class InnerResultEscapeProbe : public IRVisitor {
 
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (IsInnerCall(op->value_)) result_vars_.insert(op->var_.get());
     RecordValueAliases(op->var_.get(), op->value_);
     IRVisitor::VisitStmt_(op);
   }
@@ -244,14 +243,17 @@ class InnerResultEscapeProbe : public IRVisitor {
   }
 
  private:
-  // Add every Var-like source reachable from `value` as a backward alias of
-  // `dst`. A tuple projection aliases the tuple itself; the walk from
-  // return_vars re-reads the inner-call projection if one exists.
+  // Follow tuple construction through both assignments and control-flow yields.
+  // A call's operands are dependencies, not necessarily aliases of its result.
   void RecordValueAliases(const Var* dst, const ExprPtr& value) {
     if (auto rhs = AsVarLike(value)) {
       aliases_.emplace(dst, rhs.get());
+    } else if (auto tuple = As<MakeTuple>(value)) {
+      for (const auto& item : tuple->elements_) RecordValueAliases(dst, item);
     } else if (auto element = As<TupleGetItemExpr>(value)) {
-      if (auto tuple = AsVarLike(element->tuple_)) aliases_.emplace(dst, tuple.get());
+      RecordValueAliases(dst, element->tuple_);
+    } else if (IsInnerCall(value)) {
+      result_vars_.insert(dst);
     }
   }
 
