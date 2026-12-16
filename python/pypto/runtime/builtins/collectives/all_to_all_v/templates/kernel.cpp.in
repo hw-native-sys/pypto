@@ -161,7 +161,9 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   // returns immediately rather than calling ExchangeBarrier. Every rank
   // computes the same `active_blocks`: both `signal_stride` (a tensor shape)
   // and the launch's `block_num` are uniform.
-  int64_t signal_stride = signal_tensor->ndims == 1 ? 1 : static_cast<int64_t>(signal_tensor->shapes[1]);
+  // Rank 2 is guaranteed: the deducer requires a 2D [NR, S] signal and the
+  // domain check above rejects any other rank before this point.
+  int64_t signal_stride = static_cast<int64_t>(signal_tensor->shapes[1]);
   int32_t active_blocks =
       block_num < static_cast<int32_t>(signal_stride) ? block_num : static_cast<int32_t>(signal_stride);
   if (block_idx >= active_blocks) {
