@@ -80,6 +80,107 @@ def test_slice_inside_spmd_is_materialized(tmp_path):
     assert forwarded, source
 
 
+def test_dump_tag_follows_materialized_view(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def copy(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+        with pl.spmd(1, dumps=[x]):
+            out = copy(x[1:2, :], out)
+        return out
+
+    source = _orchestration(tmp_path, entry)
+    view = re.search(r"\.add_input\((\w+)\)", source)
+    assert view and f".dump({view[1]})" in source, source
+
+
+def test_outer_no_dep_on_materialized_input(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.program
+    class NoDep:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def consume(self, x: pl.Tensor[[1, 128], pl.FP32], out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]): ...
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(self, x: pl.Tensor[[4, 128], pl.FP32], out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]):
+            pl.func_attr({"core_num": 1})
+            row = x[1:2, :]
+            self.consume(row, out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, x: pl.Tensor[[4, 128], pl.FP32], out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]):
+            self.wrapped(pl.no_dep(x), out)
+
+    source = _orchestration(tmp_path, NoDep)
+    assert ".add_no_dep(view)" in source, source
+
+
+def test_inner_no_dep_survives_loop_promotion(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.program
+    class NoDep:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def fill(self, out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]): ...
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(self, out: pl.InOut[pl.Tensor[[4, 128], pl.FP32]]) -> pl.Tensor[[4, 128], pl.FP32]:
+            pl.func_attr({"core_num": 1})
+            row = out[1:2, :]
+            self.fill(pl.no_dep(row))
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, out: pl.InOut[pl.Tensor[[4, 128], pl.FP32]]):
+            for _ in pl.range(4):
+                out = self.wrapped(out)
+
+    source = _orchestration(tmp_path, NoDep)
+    assert ".add_no_dep(view)" in source, source
+    assert ".add_inout(view)" not in source, source
+
+
+def test_two_local_offsets_have_distinct_bindings(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.program
+    class TwoRows:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def consume(
+            self,
+            x: pl.Tensor[[1, 128], pl.FP32],
+            y: pl.Tensor[[1, 128], pl.FP32],
+            out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]],
+        ): ...
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(
+            self,
+            x: pl.Tensor[[6, 128], pl.FP32],
+            i: pl.Scalar[pl.INDEX],
+            out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]],
+        ):
+            pl.func_attr({"core_num": 1})
+            a = i + 1
+            b = i + 2
+            first = x[a : a + 1, :]
+            second = x[b : b + 1, :]
+            self.consume(first, second, out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, x: pl.Tensor[[6, 128], pl.FP32], out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]):
+            self.wrapped(x, 1, out)
+
+    source = _orchestration(tmp_path, TwoRows)
+    for name in ("a", "b"):
+        assert source.count(f"auto {name} = ") == 1, source
+        assert f"static_cast<uint32_t>({name})" in source, source
+
+
 def test_local_scalar_view_offset_is_resolved(tmp_path):
     """A scalar local in the offset is expanded, not emitted as a bare name."""
     cpp = _write_kernel(tmp_path)
@@ -228,6 +329,63 @@ def test_input_view_with_escaping_result_is_allowed(tmp_path):
     source = _orchestration(tmp_path, entry)
 
     assert re.search(r"add_input\(view", source), source
+
+
+def test_direct_return_of_transposed_output_is_rejected(tmp_path):
+    """A square transpose preserves shape but changes strides. Returning the parent loses them."""
+    cpp = _write_kernel(tmp_path)
+
+    @pl.program
+    class DirectReturn:
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def fill(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+            pl.func_attr({"core_num": 1})
+            transposed = pl.transpose(out, axis1=0, axis2=1)
+            return self.fill(transposed)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]):
+            _part = self.wrapped(out)
+
+    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
+        _orchestration(tmp_path, DirectReturn)
+
+
+def test_second_tuple_output_view_is_rejected(tmp_path):
+    @pl.program
+    class TupleOutput:
+        @pl.function(type=pl.FunctionType.AIV)
+        def fill(
+            self,
+            first: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+            second: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+        ) -> pl.Tuple[pl.Tensor[[128, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+            return (first, second)
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(
+            self,
+            first: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+            second: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+        ) -> pl.Tuple[pl.Tensor[[128, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+            pl.func_attr({"core_num": 1})
+            transposed = pl.transpose(second, axis1=0, axis2=1)
+            result = self.fill(first, transposed)
+            return result
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(
+            self,
+            first: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+            second: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+        ):
+            _result = self.wrapped(first, second)
+
+    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
+        _orchestration(tmp_path, TupleOutput)
 
 
 def test_returned_view_preserves_offset(tmp_path):
