@@ -151,6 +151,8 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   using Global = pto::GlobalTensor<{{dtype_cpp}}, ShapeDyn, StrideDyn, pto::Layout::ND>;
   using TileData = pto::Tile<pto::TileType::Vec, {{dtype_cpp}}, 1, kTileCount, pto::BLayout::RowMajor, -1, -1>;
 
+  // Single-shot TPUT sizes its load and store from Tile::GetValidCol(). A 64-column
+  // GlobalTensor view with 256 valid tile columns would read and overwrite adjacent rows.
   int tile_cols = static_cast<int>(row_numel < kTileCount ? row_numel : kTileCount);
   TileData send_tile(1, tile_cols);
   TASSIGN(send_tile, 0x10000);
