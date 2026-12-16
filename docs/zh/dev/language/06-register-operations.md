@@ -468,15 +468,15 @@ PyPTO 直接生成带 mask 的 interleave。`intlv`/`dintlv` 两个输出的非�
 均为零，活动 BF16 值保持原始位模式。省略 mask 时，所有 lane 均活动，并保留融合机会。
 
 `tests/st/runtime/vpto/test_reg_interleave_onboard.py` 检查显式和省略 mask 时的两个输出，
-包括原始位模式和保护区域。默认运行覆盖不短于单个物理寄存器的向量。
+包括原始位模式和保护区域。`@st.cases` 用例矩阵（`test_reg_interleave_onboard`）覆盖不短于单个物理寄存器的向量。
 短向量已用 PTOAS v0.77 通过编译检查，A5 数值验证仍待完成。
-可用 `--lanes 8` 执行定向硬件回归。先在不占卡时构建，再在 A5 上执行产物：
+先在不占卡时准备产物，再在 A5 上执行保存的产物：
 
 ```bash
-task-submit --no-device --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --build build/interleave'
+python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py \
+  --platform=a5 --collect-only -q --prepared-cases=build/interleave --precompile-workers=16
 task-submit --device auto --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --worker build/interleave "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py --platform=a5 --prepared-cases=build/interleave --device="$TASK_DEVICE" -v'
 ```
 
 ```python

@@ -9,18 +9,21 @@
 
 """Public JIT regressions for ND atomics and nested observable expressions."""
 
-import json
-import os
-import runpy
 import sys
 from pathlib import Path
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig, runtime
+from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.runtime import ExecutionMode, RunConfig
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="Native SIMT atomics require A5")
 ROOT = Path(__file__).resolve().parents[4]
@@ -148,56 +151,47 @@ def compile_case(directory: Path):
     )
 
 
-def acceptance(output: Path, device: int | None):
-    compiled = compile_case(output)
-    compiled.load()
-    checks = 0
-    if device is not None:
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with runtime.ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            kernel = worker.register(compiled)
-            src = torch.full((2, 3, 32), -777, dtype=torch.int32)
-            src[1, 2, 7] = 10
-            dst = torch.full_like(src, -999)
-            buf = torch.zeros(14, dtype=torch.int32)
-            old = torch.full((23,), -777, dtype=torch.int32)
-            kernel(src, dst, buf, old)
-            expected = src.clone()
-            expected[1, 2, 7] = 20
-            torch.testing.assert_close(dst, expected, rtol=0, atol=0)
-            torch.testing.assert_close(
-                old,
-                torch.tensor(
-                    [10, 11, 5, 9, 7, -1, -2, 2, 1, 0, 1, 1, 1, 2, 3, 3, 3, 13, 5, 100, 3, 100, 3],
-                    dtype=torch.int32,
-                ),
-            )
-            torch.testing.assert_close(
-                buf, torch.tensor([2, 3, 2, 1, 1, 1, 2, 1, 2, 2, 2, 2, 2, 2], dtype=torch.int32)
-            )
-            checks = 3
-    (output / "result.json").write_text(json.dumps({"checks": checks}))
+def _make_src() -> torch.Tensor:
+    src = torch.full((2, 3, 32), -777, dtype=torch.int32)
+    src[1, 2, 7] = 10
+    return src
 
 
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_atomic_regressions(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    command = [sys.executable, Path(__file__).resolve(), "--worker", tmp_path]
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-    support = runpy.run_path(str(ROOT / "tests/ut/backend/vpto_vf_validation/test_validation.py"))
-    support["run"](
-        tmp_path, "atomic_regressions", command, timeout=int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600"))
+def _regression_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    expected_dst = tensors["src"].clone()
+    expected_dst[1, 2, 7] = 20
+    expected_old = torch.tensor(
+        [10, 11, 5, 9, 7, -1, -2, 2, 1, 0, 1, 1, 1, 2, 3, 3, 3, 13, 5, 100, 3, 100, 3],
+        dtype=torch.int32,
     )
-    assert json.loads((tmp_path / "result.json").read_text())["checks"] == (3 if onboard else 0)
+    expected_buf = torch.tensor([2, 3, 2, 1, 1, 1, 2, 1, 2, 2, 2, 2, 2, 2], dtype=torch.int32)
+    return {
+        "dst": expected_dst,
+        "buf": expected_buf,
+        "old": expected_old,
+    }
+
+
+def _regression_case() -> st.Case:
+    return st.case(
+        regression_entry,
+        inputs={
+            "src": st.tensor((2, 3, 32), pl.INT32, init=_make_src),
+            "dst": st.full((2, 3, 32), -999, pl.INT32),
+            "buf": st.zeros((14,), pl.INT32),
+            "old": st.full((23,), -777, pl.INT32),
+        },
+        name="simt_atomic_regressions",
+        golden=_regression_golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+@st.cases(_regression_case())
+def test_simt_atomic_regressions_onboard(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--worker":
-        acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

@@ -116,8 +116,7 @@ def _prepare(directory: Path):
     return compiled
 
 
-def _numerics(worker, compiled, *, subtract: bool, stage: str) -> None:
-    handle = worker.register(compiled)
+def _numerics(handle, *, subtract: bool, stage: str) -> None:
     indices = torch.arange(1088, dtype=torch.float32).reshape(1, 1088)
     for repeat in range(3):
         lhs = indices.remainder(31) * 0.25 - 4 + repeat
@@ -247,9 +246,9 @@ def _acceptance(output: Path, device_id: int, prepare=_prepare) -> None:
     # Build before opening a device; one persistent worker serves all four stages.
     stage, compiled = next(variants)
     with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-        _numerics(worker, compiled, subtract=False, stage=stage)
+        _numerics(worker.register(compiled), subtract=False, stage=stage)
         for stage, compiled in variants:
-            _numerics(worker, compiled, subtract=stage in ("changed", "relocated"), stage=stage)
+            _numerics(worker.register(compiled), subtract=stage in ("changed", "relocated"), stage=stage)
     (output / "result.json").write_text(
         json.dumps(
             {
@@ -262,6 +261,10 @@ def _acceptance(output: Path, device_id: int, prepare=_prepare) -> None:
     )
 
 
+@pytest.mark.ci_unscheduled(
+    tier="manual",
+    reason="host-only compiler cache preflight; covered on hardware by test_persistent_vpto_onboard",
+)
 def test_production_build_cache_relocation() -> None:
     if os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") != "1":
         pytest.skip("Opt in with PYPTO_RUN_VPTO_VF_VALIDATION=1")
