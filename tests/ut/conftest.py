@@ -664,6 +664,9 @@ def eager_env(monkeypatch):
         def close(self):
             env.events.append("close")
 
+        def _close_framework(self):
+            env.events.append("close")
+
     class Buffer:
         def __init__(self, address, nbytes, location):
             self.address, self.nbytes, self.location = address, nbytes, location
