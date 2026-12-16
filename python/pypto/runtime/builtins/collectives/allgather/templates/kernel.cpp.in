@@ -49,8 +49,12 @@ AICORE inline __gm__ T *CommRemotePtr(__gm__ CommContext *ctx, __gm__ T *local_p
 // multi-block allgather with per-destination-slice partition
 // and per-block end barrier. Multi-block topology
 // convention for a2a_v (symmetric per-block lane publish/wait) but adapts
-// the partition axis to "contiguous slice of destination peers" since
-// allgather has no in-row chunking (one TPUT per peer). When core_num=1,
+// the partition axis to "contiguous slice of destination peers". The two
+// axes coexist: the partition decides which peers a block serves, and inside
+// each peer the row is still walked in tile_cols-wide chunks, one TPUT per
+// chunk, so a row wider than kTileCount issues several. Peers are the
+// partition axis because every block sends the same local row, so splitting
+// by destination leaves each block's source contiguous. When core_num=1,
 // active_blocks=1 and block_idx=0 reduces the kernel to the single-block
 // behavior bit-identical to the single-block implementation.
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {

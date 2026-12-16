@@ -216,3 +216,13 @@ signal 可复用（对自清理的 host builtin 而言）：这些 kernel 会在
 
 `pld.tensor.indexed_all_to_all_v` 仅支持 L2 编排，直接在 HOST 编排器中调用
 会在窗口解析之前被拒绝。
+
+## HOST 多核 allgather 分区
+
+`core_num` 选择 HOST allgather builtin 使用的 AIV block 数。与 broadcast / reduce_scatter 的 block 按 data-row 的 tile 范围分区不同，allgather 的 block 按**目的端 peer 范围**分区：`active_blocks = min(block_num, signal_stride)` 中的 block `b` 拥有 peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)`，仅向其切片内的对端推送本 rank 的分块。当 `NR % active_blocks != 0` 时切片大小可以不等，"包含自身（HCCL identity）" 的 push 自然归属于含有 `my_rank` 的切片所对应的 block。barrier 采用对称 per-block 拓扑：block `b` 在每个对端的 lane `[r, b]` 发布，并在本地 `[peer, b]` 上等待每个对端；跨 blocks `0..active_blocks-1` 的聚合证明"每个 rank 的每个 block 均已完成"。`core_num` 必须是正的编译期 int，且不超过所配置 backend 的 AIV 核数。InCore 调用必须保持 `core_num == 1`；位于多 block `pl.spmd` launch 中的 InCore collective 会被 `LowerCompositeOps` 在编译期拒绝。
+
+InCore 下降在一点上比推导器更严格：其屏障按 rank 索引一格，因此要求 `signal`
+为二维 `[NR, 1]`（`ValidateMeshSignalShape`）。所以 `[NR, 1]` 同时满足两条路径，
+而一维 `[NR]` 仅适用于 HOST。为 ring `allreduce` 设计的信号（`[2*(NR-1), NR]`）
+在 InCore 路径上不能与本集合通信算子共用；在 HOST 路径上也不能共用当 `NR != 2`；
+在 `NR = 2` 时该形状等于 `[NR, 2]`，HOST 仅在 `core_num <= 2` 时接受。
