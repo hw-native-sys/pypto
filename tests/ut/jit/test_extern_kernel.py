@@ -148,6 +148,78 @@ def test_mixed_extern_can_dispatch_both_aiv_lanes(tmp_path):
     assert "MixedKernels mixed_0 = {0, 1, 1}" in generated
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("core_type", ["mixed", "aic", "aiv"])
+def test_spmd_extern_layer_slice(tmp_path, ascend_backend, core_type):
+    """The launch must pass the selected layer, including its offset and reduced rank (#3895)."""
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(
+        core_type=core_type,
+        source=cpp,
+        aic_source=cpp,
+        aiv_source=cpp,
+        dual_aiv_dispatch=core_type == "mixed",
+    )
+    def apply_layer(x: pl.Tensor, w: pl.Tensor, y: pl.Out[pl.Tensor]): ...
+
+    @pl.jit
+    def entry(
+        x: pl.Tensor[[16, 128], pl.FP32],
+        w: pl.Tensor[[3, 16, 128], pl.FP32],
+        y: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ):
+        for layer in pl.range(3):
+            with pl.spmd(1, name_hint="proj"):
+                apply_layer(x, w[layer], y)
+        return y
+
+    entry.compile(
+        config=RunConfig(backend_type=ascend_backend, codegen_only=True, save_kernels_dir=str(tmp_path))
+    )
+    code = (tmp_path / "orchestration" / "entry.cpp").read_text()
+    # Follow the actual second input to its definition, independent of the JIT's temporary name.
+    x_arg, view = re.findall(r"params_t0\.add_input\((\w+)\);", code)
+    assert x_arg == "ext_x"
+    assert f"{view}_offsets[3] = {{static_cast<uint32_t>(layer), 0, 0}};" in code
+    assert f"Tensor {view}_view = ext_w.view({view}_shapes, {view}_offsets);" in code
+    assert f"{view}.ndims = 2;" in code
+    for axis in range(2):
+        assert f"{view}.shapes[{axis}] = {view}_view.shapes[{axis + 1}];" in code
+        assert f"{view}.strides[{axis}] = {view}_view.strides[{axis + 1}];" in code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_spmd_extern_sibling_slices_with_dependencies(tmp_path, ascend_backend):
+    """Two views of one weight tensor need distinct argument slots on the same Submit."""
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="mixed", aic_source=cpp, aiv_source=cpp)
+    def project(a: pl.Tensor, b: pl.Tensor, y: pl.Out[pl.Tensor]): ...
+
+    @pl.jit
+    def entry(w: pl.Tensor[[3, 16, 128], pl.FP32], y: pl.Out[pl.Tensor[[16, 128], pl.FP32]]):
+        with pl.spmd(1) as tid:
+            first = w[0]
+            second = w[1]
+            project(first, second, y)
+        with pl.spmd(1, deps=[tid]):
+            project(w[1], w[2], y)
+        return y
+
+    entry.compile(
+        config=RunConfig(backend_type=ascend_backend, codegen_only=True, save_kernels_dir=str(tmp_path))
+    )
+    code = (tmp_path / "orchestration" / "entry.cpp").read_text()
+    for task in range(2):
+        inputs = re.findall(rf"params_t{task}\.add_input\((\w+)\);", code)
+        assert len(inputs) == 2
+        for layer, view in enumerate(inputs, start=task):
+            assert f"{view}_offsets[3] = {{{layer}, 0, 0}};" in code
+    assert "task_0_outs.task_id()" in code
+    assert "params_t1.set_dependencies(" in code
+
+
 @pytest.mark.parametrize("core_type", ["aic", "aiv"])
 def test_dual_aiv_dispatch_requires_mixed_extern(tmp_path, core_type):
     cpp = _write_kernel(tmp_path)

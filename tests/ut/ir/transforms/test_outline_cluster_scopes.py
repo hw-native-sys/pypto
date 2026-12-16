@@ -240,6 +240,48 @@ class TestOutlineClusterScopes:
         After = passes.outline_cluster_scopes()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_dispatch_hoists_only_caller_computable_slices(self):
+        """Keep a data-dependent offset local even when its parent slice can move (#3895)."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], index: pl.Tensor[[1], pl.INT32], i: pl.Scalar[pl.INDEX]
+            ):
+                with pl.cluster():
+                    offset = i * 2
+                    pair = pl.slice(x, [2, 32], [offset, 0])
+                    fixed = pl.slice(pair, [1, 32], [1, 0])
+                    row = pl.read(index, [0])
+                    selected = pl.slice(pair, [1, 32], [row, 0])
+                    _sum = pl.add(fixed, selected)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Group)
+            def main_cluster_0(
+                self,
+                index: pl.Tensor[[1], pl.INT32],
+                pair: pl.Tensor[[2, 32], pl.FP32],
+                fixed: pl.Tensor[[1, 32], pl.FP32],
+            ):
+                row = pl.read(index, [0])
+                selected = pl.slice(pair, [1, 32], [row, 0])
+                _sum = pl.add(fixed, selected)
+
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], index: pl.Tensor[[1], pl.INT32], i: pl.Scalar[pl.INDEX]
+            ):
+                offset = i * 2
+                pair = pl.slice(x, [2, 32], [offset, 0])
+                fixed = pl.slice(pair, [1, 32], [1, 0])
+                self.main_cluster_0(index, pair, fixed)
+
+        after = passes.outline_cluster_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+
     def test_outline_cluster_in_orchestration_function(self):
         """Test that Cluster scopes in Orchestration functions are also outlined."""
 
