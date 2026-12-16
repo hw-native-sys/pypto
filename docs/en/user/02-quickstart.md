@@ -4,7 +4,7 @@
 > compatibility. They emit `DeprecationWarning`; new code should use
 > `backend_type` and `execution_mode`. See the [target mapping](../dev/08-entry-points.md#legacy-platform-examples).
 
-The addition in the [architecture diagram](architecture.md) loads two tiles, adds them and stores the result. Here you can write those four lines as `out[:] = pl.add(a, b)`. You name the two tensors to add and the destination. The compiler handles the transfers to and from on-chip memory.
+The [addition example](architecture.md) loads two tiles, adds them and stores the result. Here you can write those four lines as `out[:] = pl.add(a, b)`. You name the two tensors to add and the destination. The compiler handles the transfers to and from on-chip memory.
 
 ## Read the addition function
 

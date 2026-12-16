@@ -11,4 +11,4 @@ python -m pytest -v --forked --platform=a2a3sim \
 
 测试框架编译并执行 kernel，再将输出与 PyTorch 的 `a + b` 比较。预期每个元素都是 5，pytest 摘要显示 `1 passed`。
 
-下一步，看[整体架构图](architecture.md)，跟着这次加法了解编译器和运行时分别做了什么。
+下一步，看[整体架构图](../index.md)，跟着这次加法了解编译器和运行时分别做了什么。

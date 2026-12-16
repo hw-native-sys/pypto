@@ -1,6 +1,6 @@
 # How three kernels become five tasks
 
-In the [architecture diagram](architecture.md), **orchestration** decides which kernels to call and passes them tensors. **InCore** code describes what a kernel does with its inputs. Each time the orchestrator submits a kernel for execution, it creates a **task**.
+In the [architecture diagram](../index.md), **orchestration** decides which kernels to call and passes them tensors. **InCore** code describes what a kernel does with its inputs. Each time the orchestrator submits a kernel for execution, it creates a **task**.
 
 ## Follow one element through the program
 

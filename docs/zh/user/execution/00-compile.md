@@ -4,7 +4,7 @@
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
 > `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
 
-沿着[架构图](../architecture.md)看一次单芯片编译。你可以从 `@pl.jit` 函数调用 `kernel.compile(*args)`，让前端按样例参数的形状和类型生成 IR。已有 `@pl.program` 定义的程序时，直接调用 `ir.compile(program)`。
+从[加法示例](../architecture.md)看一次单芯片编译。你可以从 `@pl.jit` 函数调用 `kernel.compile(*args)`，让前端按样例参数的形状和类型生成 IR。已有 `@pl.program` 定义的程序时，直接调用 `ir.compile(program)`。
 
 接下来，编译器改写 IR，分别生成编排代码和核内代码。对普通 Tile 核函数，PTOAS 把 `.pto` 转成 C++。编译返回的 `CompiledProgram` 记录产物目录和执行所需的信息。调用这个对象时，运行时会按需构建或复用二进制文件。
 

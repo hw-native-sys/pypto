@@ -11,4 +11,4 @@ python -m pytest -v --forked --platform=a2a3sim \
 
 The test harness compiles and executes the kernel, then compares its output against the PyTorch expression `a + b`. Each element should equal 5 and the pytest summary should report `1 passed`.
 
-Next, follow this addition through the compiler and runtime in the [architecture diagram](architecture.md).
+Next, follow this addition through the compiler and runtime in the [architecture map](../index.md).

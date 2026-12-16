@@ -1,9 +1,9 @@
 # 代码生成
 
-把 PyPTO IR lower 成已编译程序的两类产物：设备侧 kernel，以及启动它们的主机侧编排代码。
-
-两个生成器遵循同一条设计原则 —— 从 IR 到生成代码的**严格 1:1 映射**。任何需要做决策的
-地方，都已由某个 pass 决定完毕。
+经过编译变换，[加法示例](../../user/02-quickstart.md)里的 `out[:] = pl.add(a, b)` 在 IR 中分成了两部分，一处调用和从 `CORE_GROUP` 区域提取出的核函数。
+PyPTO 把调用写成 [C++ 编排代码](01-orchestration_codegen.md)，负责提交加法任务，传入 `a`、`b` 和 `out`。
+PyPTO 还会为核函数生成 [PTO 代码](00-pto_codegen.md)，负责读入两个数据块、逐元素相加，再写回 `out`。
+在这个例子里，PTOAS 把核内代码转成 C++，PyPTO 再为它补上[运行时](../../user/execution/01-run.md)调用的入口。
 
 | 页面 | 内容 |
 | ---- | ---- |

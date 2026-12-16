@@ -4,7 +4,7 @@
 > compatibility. They emit `DeprecationWarning`; new code should use
 > `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
 
-Follow a single-chip compilation in the [architecture diagram](../architecture.md). For a `@pl.jit` function, call `kernel.compile(*args)` to specialize the program using the sample shapes and types. If you have a program defined with `@pl.program`, call `ir.compile(program)` directly.
+Follow a single-chip compilation in the [addition example](../architecture.md). For a `@pl.jit` function, call `kernel.compile(*args)` to specialize the program using the sample shapes and types. If you have a program defined with `@pl.program`, call `ir.compile(program)` directly.
 
 The compiler transforms the IR and generates orchestration and kernel code. For a regular tile kernel, PTOAS translates `.pto` to C++. The returned `CompiledProgram` records the artifact directory and the information needed to dispatch the program. When you call the object, the runtime builds or reuses binaries as needed.
 
