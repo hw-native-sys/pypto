@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -61,6 +62,7 @@
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/tpop_tfree_finalizer.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -1422,13 +1424,57 @@ void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
   seeds.insert(producer->var_.get());
 }
 
+// A row-major subview starts at an arbitrary column. A Vec TMOV from that
+// address to a dense column can misalign both its loads and its 4-byte-stride
+// stores. Gather from the aligned matrix base into one contiguous row.
+CallPtr GatherDirectC2VColumn(const VarPtr& source, const CallPtr& load, const VarPtr& result, int64_t pitch,
+                              int64_t height, int64_t valid_rows, std::vector<StmtPtr>& emitted) {
+  const auto& span = load->span_;
+  auto& registry = OpRegistry::GetInstance();
+  auto bind = [&](const std::string& suffix, const CallPtr& call) {
+    auto var = std::make_shared<Var>(result->name_hint_ + "_c2v_" + suffix, call->GetType(), span);
+    emitted.push_back(std::make_shared<AssignStmt>(var, call, span));
+    return var;
+  };
+  const auto offsets = As<MakeTuple>(load->args_[1]);
+  INTERNAL_CHECK_SPAN(offsets && offsets->elements_.size() == 2, span) << "Expected 2D load offsets";
+  auto i32 = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INT32, span); };
+  auto coordinate = [&](const ExprPtr& expr) -> ExprPtr {
+    if (const auto value = As<ConstInt>(expr)) return i32(value->value_);
+    return MaybeCast(expr, DataType::INT32, span);
+  };
+  const auto row = coordinate(offsets->elements_[0]);
+  const auto col = coordinate(offsets->elements_[1]);
+  const auto one = MakeIndexConst(1, span);
+  const auto count = MakeIndexConst(valid_rows, span);
+  const auto shape = tile_conversion_utils::MakeShapeTuple({one, MakeIndexConst(height, span)}, span);
+  auto rows = bind("rows", registry.Create("tile.ci", {row, shape},
+                                           {{"dtype", DataType::INT32}, {"descending", false}}, span));
+  if (height != valid_rows) {
+    // Keep the physical row block-aligned even for a one-element tail.
+    // Redirect padding lanes to the last valid row before gathering, then
+    // hide those lanes from consumers with the original valid shape.
+    auto last = MakeAdd(row, i32(valid_rows - 1), span);
+    rows = bind("bounded", registry.Create("tile.minimums", {rows, last}, span));
+  }
+  auto bases = bind("bases", registry.Create("tile.muls", {rows, i32(pitch)}, span));
+  auto indices = bind("indices", registry.Create("tile.adds", {bases, col}, span));
+  auto tmp =
+      bind("tmp", registry.Create("tile.create", {shape},
+                                  {{"dtype", DataType::INT32}, {"target_memory", MemorySpace::Vec}}, span));
+  auto packed = bind("packed", registry.Create("tile.gather", {source, indices, tmp}, span));
+  auto column = registry.Create("tile.reshape", {packed, load->args_[2]}, span);
+  if (height == valid_rows) return column;
+  return registry.Create("tile.set_validshape", {bind("column", column), count, one}, span);
+}
+
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not
 // a GM acquire, so an unused FIFO token cannot order a later MTE2 load.
 // Promote a complete, top-level row-partition write phase to a Vec snapshot:
 // every producer partition crosses through a real boundary move, is assembled
 // into private Vec storage, and releases its FIFO slot before the next pop.
 // Keeping the original stores preserves caller-visible tensor side effects.
-// Consumer loads become copies of slices, preserving their snapshot semantics
+// Consumer loads become independent copies, preserving their snapshot semantics
 // even when a later vector operation overwrites its input tile in place.
 // This analysis is O(N log N): two IR walks, indexed SSA roots, and one sort
 // per disjoint tensor's partition list. No element-sized coverage bitmap.
@@ -1762,6 +1808,18 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
             << "Direct C2V promotion requires positive static consumer valid extents; "
                "use explicit tile moves for dynamic or empty valid regions";
         padded |= count != static_value(type->shape_[dim]);
+      }
+      if (type->dtype_ == DataType::FP32 && cols > 1 && IsConstValue(type->shape_[1], 1)) {
+        // In-bounds coordinates into the dense ND source must fit i32.
+        CHECK_SPAN(rows <= std::numeric_limits<int32_t>::max() / cols, span)
+            << "Direct C2V column gather exceeds the INT32 index range";
+        std::vector<StmtPtr> emitted;
+        auto copy = GatherDirectC2VColumn(snapshot, read.call, assign->var_, cols,
+                                          static_value(type->shape_[0]), static_value(valid[0]), emitted);
+        emitted.push_back(std::make_shared<AssignStmt>(
+            assign->var_, transform_utils::PreserveCallAttrs(read.call, copy), span));
+        replacements[read.stmt.get()] = MakeBody(emitted, span);
+        continue;
       }
       auto valid_tuple = normalize_index_tuple(std::make_shared<MakeTuple>(valid, span));
       auto slice = registry.Create(
