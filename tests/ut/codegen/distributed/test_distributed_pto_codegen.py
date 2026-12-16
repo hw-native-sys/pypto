@@ -2778,7 +2778,27 @@ def test_scatter_no_cqe_without_final_still_submits():
     assert "func.call @pypto_urma_wait_event" not in mlir
 
 
-def test_controlled_scatter_compiles_with_a5_runtime(tmp_path):
+def _mixed_gather_put_program():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, dst: pld.DistributedTensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            after, first = pld.tile.put_async(dst, 1, src, session)
+            pld.system.wait_event(first)
+            after, second = pld.tile.put_async(after, 1, src, session)
+            pld.system.wait_event(second, session)
+            _, last = pld.tile.put_async(after, 1, src, session)
+            pld.system.defer_wait_event(last)
+
+    return P
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("program_factory", [_controlled_scatter_program, _mixed_gather_put_program])
+def test_urma_native_wait_compiles_with_a5_runtime(tmp_path, program_factory):
     if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
         pytest.skip("Requires PTOAS, CANN and PTO-ISA for A5 kernel compilation")
     pytest.importorskip("simpler_setup")
@@ -2786,8 +2806,8 @@ def test_controlled_scatter_compiles_with_a5_runtime(tmp_path):
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
-    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_controlled_scatter_program())
-    source = tmp_path / "scatter_get.cpp"
+    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program_factory())
+    source = tmp_path / "native_wait.cpp"
     source.write_text(generate(program, str(tmp_path))["kernels/aiv/kernel.cpp"])
     assert KernelCompiler("a5").compile_incore(
         str(source), runtime_name="tensormap_and_ringbuffer", pto_isa_root=os.environ["PTO_ISA_ROOT"]
@@ -3227,21 +3247,17 @@ def test_urma_gather_put_dynamic_size_cannot_wrap_before_validation():
     assert mlir.count("arith.minui") == 2
 
 
-def test_urma_gather_put_wait_event_has_no_backend_lowering():
-    """Simpler owns Gather PUT completion, including when Scatter GET has native wait support."""
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self, dst: pld.DistributedTensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]
-        ):
-            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
-            _, event = pld.tile.put_async(dst, 1, src, session)
-            pld.system.wait_event(event)
-
-    with pytest.raises(ValueError, match="Gather PUT requires defer_wait_event"):
-        _generate_mlir_a5(P)
+def test_urma_gather_put_wait_event_uses_submitting_session():
+    """Both wait forms consume their own native event. Only the last PUT belongs to Simpler."""
+    mlir = _generate_mlir_a5(_mixed_gather_put_program())
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    refs = dict(re.findall(r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : !pto.async_session", mlir))
+    submits = re.findall(r"(%\w+) = func.call @pypto_urma_native_put_f32\(%\w+, %\w+, (%\w+),", mlir)
+    waits = re.findall(r"func.call @pypto_urma_wait_event\((%\w+), (%\w+)\)", mlir)
+    assert len(submits) == 2
+    assert [(event, refs[ref]) for event, ref in submits] == [(event, refs[ref]) for event, ref in waits]
+    assert mlir.count("func.call @pypto_urma_gather_put_f32") == 1
+    assert "pypto_urma_native_get_" not in mlir
 
 
 if __name__ == "__main__":

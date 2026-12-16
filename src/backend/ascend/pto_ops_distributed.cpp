@@ -1491,14 +1491,14 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const auto mode = op->GetAttr<std::string>(ir::kAttrTileTransferCompletionMode);
   INTERNAL_CHECK_SPAN(mode == ir::kCompletionModeWait || mode == ir::kCompletionModeDefer, op->span_)
       << "missing tile transfer completion mode";
-  // Simpler registers Gather PUT completion internally and returns no native event.
-  CHECK_SPAN(!is_put || mode == ir::kCompletionModeDefer, op->span_)
-      << "Gather PUT requires defer_wait_event on A5";
   const bool native = mode == ir::kCompletionModeWait;
-  const auto* adapter = is_put ? "pypto_urma_gather_put_" : "pypto_urma_scatter_get_";
-  const auto name = (native ? "pypto_urma_native_get_" : adapter) + suffix;
+  const auto* put_adapter = native ? "pypto_urma_native_put_" : "pypto_urma_gather_put_";
+  const auto* get_adapter = native ? "pypto_urma_native_get_" : "pypto_urma_scatter_get_";
+  const auto name = (is_put ? put_adapter : get_adapter) + suffix;
+  // Only native GET exposes CQE, submission and batch controls. PUT always posts immediately.
+  const bool has_controls = native && !is_put;
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
-                         ptr + ", " + ptr + ", i64, i64" + (native ? ", ui32, ui32, ui32)" : ")");
+                         ptr + ", " + ptr + ", i64, i64" + (has_controls ? ", ui32, ui32, ui32)" : ")");
 
   const auto scratch = cg.FindFunctionParam(kUrmaScatterScratchParam);
   INTERNAL_CHECK_SPAN(scratch, op->span_) << kind << " requires materialized GM descriptor scratch";
@@ -1523,15 +1523,17 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
     return "";
   }
 
-  const auto policy =
-      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
-  const auto mode_arg =
-      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
-  const auto batch =
-      cg.GetOrEmitConstant(op->HasKwarg("batch_size") ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
-                                                      : static_cast<int64_t>(UINT32_MAX),
-                           DataType::UINT32);
-  args += ", " + policy + ", " + mode_arg + ", " + batch;
+  if (has_controls) {
+    const auto policy =
+        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
+    const auto mode_arg =
+        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
+    const auto batch = cg.GetOrEmitConstant(op->HasKwarg("batch_size")
+                                                ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
+                                                : static_cast<int64_t>(UINT32_MAX),
+                                            DataType::UINT32);
+    args += ", " + policy + ", " + mode_arg + ", " + batch;
+  }
   const std::string native_signature = signature + " -> !pto.async_event<urma>";
   cg.RegisterUrmaAdapter(name, native_signature);
   const auto event = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
