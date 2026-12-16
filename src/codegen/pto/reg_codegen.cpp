@@ -140,6 +140,7 @@ RegScopeEmitter::RegScopeEmitter(PTOCodegen& cg) : cg_(cg) {}
 
 void RegScopeEmitter::Reset() {
   reg_addresses_.clear();
+  squeeze_status_addresses_.clear();
   reg_tuple_values_.clear();
   inside_reg_scope_ = false;
   micro_reg_scope_ = false;
@@ -294,6 +295,7 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
   inside_reg_scope_ = false;
   micro_reg_scope_ = false;
   reg_addresses_.clear();
+  squeeze_status_addresses_.clear();
   reg_tuple_values_.clear();
   for (const auto& local : operands.locals) cg_.fs_->core.var_to_mlir.erase(local.get());
 }
@@ -337,6 +339,7 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
 
   if (IsOp(call, "reg.squeeze_store_status")) {
     const auto base = pointer(args[1], cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX));
+    squeeze_status_addresses_[result.get()] = base;
     const auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INT32);
     cg_.Emit("pto.sprsts \"AR\", " + base + "[" + zero + "] : !pto.ptr<ui32, ub>, i32");
     cg_.BindVarToMlir(result, value(args[1]));
@@ -550,10 +553,39 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
   return true;
 }
 
+bool RegScopeEmitter::TryEmitSqueezeStatusRead(const ir::CallPtr& call, const ir::VarPtr& result) {
+  INTERNAL_CHECK_SPAN(call->args_.size() == 2, call->span_) << "tile.read requires a Tile and indices";
+  auto tile = ir::AsVarLike(call->args_[0]);
+  auto address = squeeze_status_addresses_.find(tile.get());
+  if (address == squeeze_status_addresses_.end()) return false;
+
+  // SPRSTS initializes just the first UINT32 at the view origin. Load from
+  // that address at the read site so intervening barriers stay before the load.
+  auto indices = ir::As<ir::MakeTuple>(call->args_[1]);
+  auto type = ir::As<ir::TileType>(tile->GetType());
+  INTERNAL_CHECK_SPAN(indices && type && indices->elements_.size() == type->shape_.size(), call->span_)
+      << "tile.read requires one index per Tile dimension";
+  for (const auto& expr : indices->elements_) {
+    auto index = ir::As<ir::ConstInt>(expr);
+    CHECK_SPAN(index && index->value_ == 0, call->span_)
+        << "Reading squeeze_store_status in the same RegScope requires constant indices for the first word";
+  }
+  const auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+  const auto name = cg_.NewNamedTemp(result ? result->name_hint_ : "status_bytes");
+  cg_.Emit(name + " = pto.load " + address->second + "[" + zero + "] : !pto.ptr<ui32, ub>, index -> ui32");
+  if (result) {
+    cg_.BindVarToMlir(result, name);
+  } else {
+    cg_.SetCurrentExprValue(name);
+  }
+  return true;
+}
+
 bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& result) {
   // Assignment RHS expressions also include scalar arithmetic and plain aliases.
   // Let the normal emitter handle these instead of dereferencing a failed cast.
   if (!call) return false;
+  if (inside_reg_scope_ && ir::IsOp(call, "tile.read")) return TryEmitSqueezeStatusRead(call, result);
   auto& registry = ir::OpRegistry::GetInstance();
   if (!registry.IsRegistered(call->op_->name_)) return false;
   const auto& entry = registry.GetEntry(call->op_->name_);
