@@ -201,13 +201,13 @@ bool MayReturnView(const WrapperViewPlan& plan, const CallPtr& call, const Funct
   bool unknown = false;
   for (size_t i = 0; i < slots.size(); ++i) {
     if (!AsTensorTypeLike(slots[i])) continue;
-    if (i >= returned.size() || !returned[i]) {
+    const auto slot = i < returned.size() ? returned[i] : std::nullopt;
+    if (!slot) {
       unknown = true;
       continue;
     }
-    size_t slot = *returned[i];
-    INTERNAL_CHECK_SPAN(slot < call->args_.size(), call->span_) << "Internal error: invalid return slot";
-    if (is_view(slot)) return true;
+    INTERNAL_CHECK_SPAN(*slot < call->args_.size(), call->span_) << "Internal error: invalid return slot";
+    if (is_view(*slot)) return true;
   }
   if (unknown) {
     INTERNAL_CHECK_SPAN(kernel->param_directions_.size() == call->args_.size(), call->span_)
