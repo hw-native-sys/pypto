@@ -146,8 +146,10 @@ offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
 
-`load` 读取请求的全部 lane。后续操作的 mask 可以丢弃不需要的结果，但整个读取范围
-都必须位于已初始化的 `valid_shape` 内。例如，从偏移 32 加载 64 个 lane 时，
+`load` 读取请求的全部 lane。后续操作的 mask 只决定使用哪些结果。
+对于编译期已知的范围，PyPTO 会根据 `valid_shape` 检查读取位置。偏移或边界为动态值时，
+调用方需确保实际读取的每个元素都在有效范围内且已初始化。
+例如，从偏移 32 加载 64 个 lane 时，
 即使后续只写入 32 个 lane，仍会读取第 32 至 95 号元素。
 需要按 lane 屏蔽内存读取时，请使用带 mask 的 `gather`。
 
@@ -316,7 +318,7 @@ seed 与比较输入、输出具有相同 lane 数。
 `mask_not` 和 `mask_or` 接受可选的 `control_mask`，未选中的 lane 返回 false。
 掩码逻辑操作不接受 `pmode`。`select` 根据掩码逐 lane 从两个值操作数中选择结果。
 
-`gather_lanes` 通过 PTOAS `vselr` 在寄存器内选择元素。A5 按物理寄存器能容纳的
+`gather_lanes` 在寄存器内选择元素。A5 按物理寄存器能容纳的
 元素数对索引取模。8、16、32 位元素的模数分别为 256、128、64。
 例如，FP32 的索引 65 选中 lane 1。较短的逻辑向量不会改变模数。
 使用的结果必须来自已定义的源 lane。在无用结果影响输出或归约前，用 mask 将其屏蔽。
@@ -466,8 +468,6 @@ INF/NAN 模式。`convert` 的 `saturate` 参数仅作用于本次转换。
 | `sqrt`、`log`、`exp` | `sqrt(-0)` 保留 −0。负数的平方根和对数为 NaN。`log(±0)` 为 −Inf。`exp(-Inf)` 为 0，`exp(+Inf)` 为 +Inf。 |
 
 算术饱和结果与类型有关。例如在饱和模式下，`sqrt(-1)` 对 FP16 得到 0，对 FP32 得到 NaN。
-详见 Ascend C [边界值表](https://gitcode.com/cann/asc-devkit/blob/master/docs/zh/api/appendix/reg_vector_compute_interface_boundary_value_summary.md)
-和[转换模式](https://gitcode.com/cann/asc-devkit/blob/master/docs/zh/api/SIMD-API/c_api/reg_compute/reg_convert/rounding_mode.md)。
 
 ### 双输出与 UB 索引访存
 

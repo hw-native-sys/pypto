@@ -72,7 +72,8 @@ def load(
     to suppress individual reads.
 
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
-    VMI layout lowering selects the physical load distribution.
+    PyPTO checks known bounds against valid_shape. For dynamic offsets or
+    bounds, the caller must ensure every read is valid and initialized.
     With block_stride, read whole 32-byte blocks with a static stride in blocks.
     """
     kwargs = {"lanes": _lanes(lanes)}
@@ -602,7 +603,7 @@ def compares(
 
 
 def gather_lanes(value: Reg | ir.Expr, indices: Reg | ir.Expr) -> Reg:
-    """Permute register lanes using PTOAS vselr without accessing memory.
+    """Select lanes within a register without accessing memory.
 
     Index storage width and lane count must match the source. On A5, indices wrap
     modulo the physical register capacity (256, 128 or 64 elements for

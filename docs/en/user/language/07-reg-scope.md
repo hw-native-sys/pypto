@@ -267,8 +267,10 @@ Offsets count **elements**, not bytes. Static offsets must be nonnegative and th
 whole accessed footprint must fit the Tile capacity, including for masked
 stores (`[offset, offset + lanes)` for contiguous stores).
 
-`load` reads every requested lane. A mask on a later operation can discard
-unwanted values, but the entire read must fit within initialized `valid_shape`.
+`load` reads every requested lane. A later mask only controls which results are used.
+PyPTO checks the read against `valid_shape` where the bounds are known at
+compile time. For dynamic offsets or bounds, the caller must ensure that
+every accessed element is in bounds and initialized.
 For example, a 64-lane load at offset 32 reads elements 32 through 95 even
 when a subsequent store writes only 32 lanes. Use `gather` with a mask to
 suppress individual memory reads.
@@ -454,7 +456,7 @@ seed has the same lane count as its input and result.
 outside it. Mask logic operations do not accept `pmode`. For each lane,
 `select` uses its mask to choose between its two value operands.
 
-`gather_lanes` uses PTOAS `vselr` to select elements within a register.
+`gather_lanes` selects elements within a register.
 On A5, indices wrap modulo the physical register capacity in elements
 (256 for 8-bit, 128 for 16-bit, 64 for 32-bit). For example, index 65
 selects lane 1 for FP32. A shorter logical vector does not change the modulus.
