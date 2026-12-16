@@ -66,7 +66,10 @@ def load(
     lanes: int,
     block_stride: int | None = None,
 ) -> Reg:
-    """Read initialized elements from a Vec Tile.
+    """Read all requested lanes from initialized Vec Tile storage.
+
+    A later mask only controls how the results are used. Use masked gather
+    to suppress individual reads.
 
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
     VMI layout lowering selects the physical load distribution.
@@ -551,10 +554,12 @@ def compares(
 
 
 def gather_lanes(value: Reg | ir.Expr, indices: Reg | ir.Expr) -> Reg:
-    """Permute lanes as result[i] = value[indices[i]] using PTOAS vselr.
+    """Permute register lanes using PTOAS vselr without accessing memory.
 
-    Index storage width and lane count must match the source. Runtime indices
-    must be within the source lane range. Only physical vselr lane counts apply.
+    Index storage width and lane count must match the source. On A5, indices wrap
+    modulo the physical register capacity (256, 128 or 64 elements for
+    8-, 16- or 32-bit data). Only consume results that select defined source
+    lanes. Mask unused results before they affect an output or reduction.
     """
     return Reg(_call("gather_lanes", [_expr(value), _expr(indices)]))
 

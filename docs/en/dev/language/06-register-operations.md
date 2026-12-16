@@ -161,8 +161,15 @@ budget does not restrict the store's lane count or change its generated writes.
 
 Offsets count **elements**, not bytes. Static offsets must be nonnegative and the
 whole accessed footprint must fit the Tile capacity, including for masked
-stores (`[offset, offset + lanes)` for contiguous stores). Static loads must lie inside initialized `valid_shape`; a later
-mask cannot protect an uninitialized load. One-dimensional Tiles are directly
+stores (`[offset, offset + lanes)` for contiguous stores).
+
+`load` reads every requested lane. A mask on a later operation can discard
+unwanted values, but the entire read must fit within initialized `valid_shape`.
+For example, a 64-lane load at offset 32 reads elements 32 through 95 even
+when a subsequent store writes only 32 lanes. Use `gather` with a mask to
+suppress individual memory reads.
+
+One-dimensional Tiles are directly
 supported. Multidimensional Tiles require an explicit contiguous row-major View;
 padded, boxed or compact layouts are rejected except the BF16 NZ RowPlusOne
 store described below. Encoded FP4/FP8 loads also accept an implicit contiguous
@@ -447,7 +454,7 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `compare(lhs, rhs, seed, *, predicate)` | Compare same-type vectors under required `seed`. `predicate` chooses the comparison. | BOOL MaskReg with input lanes | `C` |
 | `compares(value, scalar, seed, *, predicate)` | Compare each lane to `scalar`, whose dtype matches `value`, under required `seed`. | BOOL MaskReg with input lanes | `C` |
 | `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. At least one branch is a VecReg. A scalar branch broadcasts to its dtype and lane count. | VecReg | `F + I` and BF16 |
-| `gather_lanes(value, indices)` | Lane `i` is `value[indices[i]]`. `indices` is an integer vector with the same storage width and lanes as `value`; runtime indices must be within source lanes. | VecReg | `F + I`, with lane restrictions below |
+| `gather_lanes(value, indices)` | Permute register lanes. Integer indices must match the element width and lane count of `value`. | VecReg | `F + I`, with lane restrictions below |
 | `copy(dst, src, mask)` | Select `src` on active lanes and `dst` on inactive lanes. Vectors have the same dtype and lane count, and the mask matches that count. | VecReg | `T` |
 | `copy_mask(src_mask, control_mask)` | Copy source predicate bits selected by a same-lane control mask and clear other bits. | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
@@ -501,8 +508,13 @@ seed has the same lane count as its input and result.
 outside it. Mask logic operations do not accept `pmode`. For each lane,
 `select` uses its mask to choose between its two value operands.
 
-`gather_lanes` maps to PTOAS `vselr`, a register permutation, and does not access
-memory. Its supported source/index lane counts depend on element storage width:
+`gather_lanes` uses PTOAS `vselr` to select elements within a register.
+On A5, indices wrap modulo the physical register capacity in elements
+(256 for 8-bit, 128 for 16-bit, 64 for 32-bit). For example, index 65
+selects lane 1 for FP32. A shorter logical vector does not change the modulus.
+Ensure each result you use selects a defined source lane. Mask off unused
+results before they can affect an output or a reduction. Register selection
+does not access memory. The supported logical lane counts are listed below.
 
 | Element width | Supported lanes | Index dtypes |
 | ------------- | --------------- | ------------ |

@@ -145,7 +145,12 @@ PTOAS 将 BF16 跨步写入降为 `vsstb`。例如
 offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
-静态 load 必须位于已初始化的 `valid_shape` 内，后续 mask 不能保护未初始化读取。
+
+`load` 读取请求的全部 lane。后续操作的 mask 可以丢弃不需要的结果，但整个读取范围
+都必须位于已初始化的 `valid_shape` 内。例如，从偏移 32 加载 64 个 lane 时，
+即使后续只写入 32 个 lane，仍会读取第 32 至 95 号元素。
+需要按 lane 屏蔽内存读取时，请使用带 mask 的 `gather`。
+
 一维 Tile 可直接使用；多维 Tile 需要显式连续行优先 View。除下文 BF16 NZ
 RowPlusOne 写入外，拒绝带 padding、boxed 或 compact 的布局。FP4/FP8
 加载也接受隐式连续二维 View。View 起始 offset 计入地址计算和底层分配边界检查。
@@ -264,7 +269,7 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `compare(lhs, rhs, seed, *, predicate)` | 在必需的 `seed` 控制下比较同类型向量；`predicate` 指定比较关系。 | 与输入同 lane 的 BOOL MaskReg | `C` |
 | `compares(value, scalar, seed, *, predicate)` | 在必需的 `seed` 控制下，将每个 lane 与同 dtype 的 `scalar` 比较。 | 与输入同 lane 的 BOOL MaskReg | `C` |
 | `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。至少一个分支为 VecReg。标量分支按向量的 dtype 和 lane 数广播。 | VecReg | `F + I` 及 BF16 |
-| `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量；运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
+| `gather_lanes(value, indices)` | 在寄存器内重排元素。整数索引的元素位宽和 lane 数必须与 `value` 一致。 | VecReg | `F + I`，另有下表的 lane 限制 |
 | `copy(dst, src, mask)` | 活动 lane 取 `src`，其余取 `dst`。两个向量的 dtype 和 lane 数相同，mask 与向量 lane 数匹配。 | VecReg | `T` |
 | `copy_mask(src_mask, control_mask)` | 复制同 lane 数的控制 mask 选中的源谓词，并清零其他位。 | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
@@ -311,8 +316,11 @@ seed 与比较输入、输出具有相同 lane 数。
 `mask_not` 和 `mask_or` 接受可选的 `control_mask`，未选中的 lane 返回 false。
 掩码逻辑操作不接受 `pmode`。`select` 根据掩码逐 lane 从两个值操作数中选择结果。
 
-`gather_lanes` 对应 PTOAS `vselr`，在寄存器内重排元素，不访问内存。
-支持的源向量与索引 lane 数取决于元素存储位宽：
+`gather_lanes` 通过 PTOAS `vselr` 在寄存器内选择元素。A5 按物理寄存器能容纳的
+元素数对索引取模。8、16、32 位元素的模数分别为 256、128、64。
+例如，FP32 的索引 65 选中 lane 1。较短的逻辑向量不会改变模数。
+使用的结果必须来自已定义的源 lane。在无用结果影响输出或归约前，用 mask 将其屏蔽。
+寄存器内选择不访问内存。下表列出支持的逻辑 lane 数。
 
 | 元素位宽 | 支持的 lane 数 | 索引 dtype |
 | -------- | -------------- | ---------- |
