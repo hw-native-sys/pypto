@@ -1097,7 +1097,7 @@ with pl.reg_scope():
         pos = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
         mask = pl.reg.compares(pos, remaining, pl.reg.full_mask(lanes=64), predicate="lt")
         unused = pl.reg.store(dst, i * 64, selected, mask=mask)
-        final = pl.yield_(remaining - 64)
+        final = pl.yield_(remaining - pl.const(64, pl.INT32))
     tail = pl.reg.broadcast(final, lanes=64, dtype=pl.INT32)
     observed = pl.reg.interpret_cast(tail, dtype=pl.FP32)
     out = pl.reg.store(dst, 0, observed)

@@ -66,7 +66,7 @@ def _process_indices(
 
             stored = pl.reg.store(dst, t * 128, small)
             _both = pl.reg.store(stored, t * 128 + 64, large)
-            _final = pl.yield_(remaining - 128)
+            _final = pl.yield_(remaining - pl.const(128, pl.INT32))
     pl.store(pl.reshape(dst, [1, 448]), [0, 0], out)
     return out
 

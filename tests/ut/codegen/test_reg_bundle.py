@@ -909,7 +909,7 @@ def test_bufid_replay_checks_manual_tokens_in_the_fifo_caller(tmp_path, pass_ver
     assert wrapper.read_text() == cpp
 
 
-def fifo_program(body, *, slot_size=1024, reserved=2048):
+def fifo_program(body, *, slot_size=1024, reserved=2048, shape=(4, 64), dtype="FP32"):
     return parse_program(
         f"""
 @pl.program
@@ -918,7 +918,7 @@ class FIFO:
     def main(self, n: pl.Scalar[pl.INDEX]):
         buffer = pl.reserve_buffer(name="c2v", size={reserved}, base=0)
         pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_size}, slot_num=2)
-        received = pl.tpop_from_aic(shape=[4, 64], dtype=pl.FP32, split=0)
+        received = pl.tpop_from_aic(shape={list(shape)}, dtype=pl.{dtype}, split=0)
 """
         + textwrap.indent(textwrap.dedent(body), "        ")
     )
@@ -972,6 +972,33 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
     assert bundle.caller_source.count("func.call @__pypto_c2v_release_") == 2
+
+
+@pytest.mark.parametrize("displacement", [32, 1])
+def test_fifo_fp8_scale_load_checks_slice_alignment(displacement):
+    # A borrowed FIFO slice has no MemRef. Its displacement becomes known
+    # to the VF emitter separately from the aligned register load offset.
+    program = fifo_program(
+        f"""
+        window = pl.slice(received, [1, 2304], [0, {displacement}])
+        with pl.reg_scope():
+            _scales = pl.reg.load(window, 256, lanes=256, block_stride=9)
+        pl.tfree_to_aic(received, split=0)
+        """,
+        slot_size=4096,
+        reserved=8192,
+        shape=(1, 4096),
+        dtype="FP8E4M3FN",
+    )
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(program)
+    if displacement == 1:
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            codegen.PTOCodegen().generate_bundle(program)
+    else:
+        (helper,) = codegen.PTOCodegen().generate_bundle(program).helpers
+        assert helper.capture_byte_offsets == [displacement]
+        assert "pto.vmi.vload " in helper.source
 
 
 @pytest.mark.parametrize(
@@ -1697,7 +1724,7 @@ def test_vf_signed_range_keeps_first_chunk_branch_and_signed_mask(tmp_path):
                 _out = pl.reg.store(dst, t * 128, pos, mask=active)
                 if fp8 and t == 0:
                     _first = pl.reg.store(dst, 384, pos)
-                _final = pl.yield_(remaining - 128)
+                _final = pl.yield_(remaining - pl.const(128, pl.INT32))
 
     with passes.PassContext([]):
         program = passes.init_mem_ref()(ir.Program([kernel], "SignedRange", SPAN))
@@ -1714,6 +1741,17 @@ def test_vf_signed_range_keeps_first_chunk_branch_and_signed_mask(tmp_path):
     # A signless VMI comparison silently maps negative tails to large unsigned lengths.
     llvm = (tmp_path / "helper_0.ll").read_text()
     assert llvm.count("call <256 x i1> @llvm.hivm.vcmp.lt.s.z.v64i32(") == 2
+
+
+def test_vf_signed_range_rejects_index_yield():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(valid: pl.Scalar[pl.INT32]):
+        with pl.reg_scope():
+            for t, (remaining,) in pl.range(3, init_values=(valid,)):
+                _final = pl.yield_(pl.cast(remaining, pl.INDEX) - t)
+
+    with pytest.raises(ValueError, match="must match the signed carry dtype"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([kernel], "WrongYield", SPAN))
 
 
 @pytest.mark.parametrize("start,step", [(1, 1), (0, 2)])

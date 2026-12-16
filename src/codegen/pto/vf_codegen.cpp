@@ -75,7 +75,8 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     // Keep a signed remainder in its own SCF iter_arg. Using the induction
     // variable's index type would lose the signed comparison on short tails.
     bool signed_state = false;
-    for (const auto& arg : loop->iter_args_) {
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      const auto& arg = loop->iter_args_[i];
       if (As<RegType>(arg->GetType())) continue;
       CHECK_SPAN(!required && !in_hardware_loop_, loop->span_)
           << "VF hardware loops support register or mask loop-carried values only";
@@ -83,6 +84,17 @@ class VFOperands : public var_collectors::VarDefUseCollector {
       CHECK_SPAN(scalar && (scalar->dtype_ == DataType::INT32 || scalar->dtype_ == DataType::INT64),
                  loop->span_)
           << "VF range carries must be signed INT32/INT64 scalars, vector registers or masks";
+      // Direct bundle generation can bypass the general type checker. SCF
+      // cannot yield an index expression into an i32 or i64 carry.
+      const auto same_dtype = [&](const ExprPtr& value) {
+        auto type = As<ScalarType>(value->GetType());
+        return type && type->dtype_ == scalar->dtype_;
+      };
+      CHECK_SPAN(i < loop->body_->yield_values_.size() && i < loop->return_vars_.size() &&
+                     same_dtype(arg->initValue_) && same_dtype(loop->body_->yield_values_[i]) &&
+                     same_dtype(loop->return_vars_[i]),
+                 loop->span_)
+          << "VF range initializer, yield and result must match the signed carry dtype";
       signed_state = true;
     }
     if (!required && !signed_state && !needs_micro) needs_micro = loop;
@@ -326,6 +338,17 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
                 start_const->value_ <= (*storage_bytes - view.byte_offset - *view_bytes) / element_bytes)),
           call->span_)
           << "VF C2V view must fit within the received tile";
+      if (access->dtype_ == DataType::FP8E4M3FN && IsOp(call, "reg.load") && call->HasKwarg("block_stride")) {
+        // The FIFO slice displacement is recorded on the emitted handle,
+        // outside the TileView and MemRef seen by register type deduction.
+        // Check the first address and every subsequent slot in the ring.
+        const auto offset = ir::As<ir::ConstInt>(call->args_[1]);
+        const auto origin = pipe->second.reservation.first % 32 + view.byte_offset % 32 +
+                            (start_const ? start_const->value_ % 32 : 0);
+        CHECK_SPAN(offset && (origin + offset->value_ % 32) % 32 == 0 && pipe->second.slot_size % 32 == 0,
+                   call->span_)
+            << "FP8E4M3FN block-strided reg.load requires a 32-byte aligned C2V address in every slot";
+      }
     }
     auto [it, inserted] = captures.emplace(root.get(), arguments.size());
     if (inserted) {

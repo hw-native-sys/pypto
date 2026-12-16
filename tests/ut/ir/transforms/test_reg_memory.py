@@ -309,17 +309,17 @@ def test_strided_load_accepts_uninitialized_gaps():
 
 @pytest.mark.parametrize("active, read_gap", [(256, False), (255, False), (256, True)])
 def test_fp8_scale_load_checks_only_initialized_blocks(active, read_gap):
-    # Fill the scale bytes via their UINT8 alias. The FP8 load must check the
+    # Fill the scale bytes via their INT8 alias. The FP8 load must check the
     # very last byte and leave the skipped payloads uninitialized.
     ib = IRBuilder()
     with ib.function("scale_blocks", span=SPAN, type=ir.FunctionType.AIV) as f:
-        storage = ib.let("storage", tile.create([4608], DataType.UINT8, ir.MemorySpace.Vec))
+        storage = ib.let("storage", tile.create([4608], DataType.INT8, ir.MemorySpace.Vec))
         with ib.reg_scope(SPAN):
             value = ib.emit_reg(
                 "value",
                 "reg.broadcast",
-                [ir.ConstInt(1, DataType.UINT8, SPAN)],
-                {"lanes": 256, "dtype": DataType.UINT8},
+                [ir.ConstInt(1, DataType.INT8, SPAN)],
+                {"lanes": 256, "dtype": DataType.INT8},
             )
             mask = ib.emit_reg(
                 "mask", "reg.active_mask", [ir.ConstInt(active, DataType.INDEX, SPAN)], {"lanes": 256}

@@ -776,7 +776,7 @@ def test_reg_extended_onboard(case_run: st.CaseRun, case_handle) -> None:
 
 @pl.jit.incore
 def _load_fp8_scales(
-    src: pl.Tensor[[16, 288], pl.UINT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
+    src: pl.Tensor[[16, 288], pl.INT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
 ) -> pl.Tensor[[2, 256], pl.UINT8]:
     raw = pl.load(src, [0, 0], [16, 288], target_memory=pl.Mem.Vec)
     records = pl.reinterpret_view(raw, pl.FP8E4M3FN)
@@ -794,7 +794,7 @@ def _load_fp8_scales(
 
 @pl.jit
 def _fp8_scales(
-    src: pl.Tensor[[16, 288], pl.UINT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
+    src: pl.Tensor[[16, 288], pl.INT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
 ) -> pl.Tensor[[2, 256], pl.UINT8]:
     return _load_fp8_scales(src, out)
 
@@ -812,7 +812,7 @@ def test_fp8_scale_load_onboard(case_run: st.CaseRun, case_handle) -> None:
     records = torch.full((16, 288), 255, dtype=torch.uint8)
     records[:, 256:] = (torch.arange(512) % 255).reshape(16, 32).to(torch.uint8)
     actual = torch.full((2, 256), 255, dtype=torch.uint8)
-    case_handle(records, actual)
+    case_handle(records.view(torch.int8), actual)
     torch.testing.assert_close(actual, records[:, 256:].reshape(2, 256), rtol=0, atol=0)
 
 

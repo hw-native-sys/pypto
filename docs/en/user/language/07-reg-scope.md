@@ -90,7 +90,8 @@ RegScopes cannot nest or run directly in orchestration.
 Use `pl.range(chunks, init_values=(valid_len,))` inside a RegScope to carry
 an INT32 or INT64 length. Start at zero and step by one. For 128 indices per
 chunk, use INT32 for both the length and the lane positions. Compare them with
-`pl.reg.compares`, then use `pl.yield_(remaining - 128)`. A negative
+`pl.reg.compares`, then use `pl.yield_(remaining - pl.const(128, pl.INT32))`.
+The typed decrement keeps the result in INT32. A negative
 remainder masks all lanes. Keep the arithmetic within the signed dtype.
 Cast an INT64 remainder to INT32 only when it fits the vector element type.
 Zero trips leave the initial value unchanged. For an empty decode segment

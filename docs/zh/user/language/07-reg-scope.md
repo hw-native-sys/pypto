@@ -66,7 +66,8 @@ with pl.reg_scope():
 
 在 RegScope 中使用 `pl.range(chunks, init_values=(valid_len,))` 传递 INT32 或 INT64 长度。
 循环从 0 开始，步长为 1。以每块 128 个索引为例，长度和位置都使用 INT32。先用 `pl.reg.compares` 将各 lane 的位置与当前剩余长度比较，
-再用 `pl.yield_(remaining - 128)` 传递下一轮的长度。剩余长度为负时，所有 lane 都被屏蔽。
+再用 `pl.yield_(remaining - pl.const(128, pl.INT32))` 传递下一轮的长度。显式指定减数类型可保持 INT32 结果。
+剩余长度为负时，所有 lane 都被屏蔽。
 调用方应保证计算不超出有符号类型的范围。使用 INT64 计数时，应先确认余量在 INT32 范围内，再转换为向量元素类型。
 零次循环保留初值。如果空解码段仍需写出一个全部屏蔽的块，
 传入 `chunks=1` 和 `valid_len=0`。
