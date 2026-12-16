@@ -62,7 +62,7 @@ from . import log_config as _log_config
 from . import shmem_gloo
 from .bench import BenchmarkStats, TraceInvocation, TraceSpan, benchmark
 from .comm_domain import CommDomain, DomainBufferSpec, DomainTensor
-from .device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
+from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_runner import (
     DistributedRunHandle,
     DistributedWorker,
@@ -113,7 +113,6 @@ __all__ = [
     "TraceSpan",
     "ChipWorker",
     "DeviceTensor",
-    "MpiDeviceTensor",
     "StackedDeviceTensor",
     "DistributedWorker",
     "CommDomain",

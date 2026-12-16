@@ -23,39 +23,62 @@ The cases below vary the config the single specialization runs with:
     per-iteration fillpad is a no-op
 """
 
+import pypto.language as pl
 import pytest
 import torch
 from examples.kernels.dyn_valid_shape import BLOCK_COL, N_ROW, dyn_valid_shape_loop
+from harness import st
 
 # sij_buf holds N_ROW rows = 2 blocks of Q_TILE.
 N_BLOCKS = 2
 
 
-class TestLoopDynValidShape:
-    """Lowering smoke for the loop + if/else valid_shape selection."""
+def _ragged_tail_cfg() -> torch.Tensor:
+    return torch.tensor([N_BLOCKS, 48, BLOCK_COL], dtype=torch.int64)
 
-    def test_ragged_tail(self):
-        """Last block partial (48) -- the if/else takes its ``is_last`` branch."""
-        sij_buf = torch.zeros((N_ROW, BLOCK_COL), dtype=torch.float32)
-        out = torch.zeros((N_ROW, BLOCK_COL), dtype=torch.float32)
-        cfg = torch.tensor([N_BLOCKS, 48, BLOCK_COL], dtype=torch.int64)
-        program = dyn_valid_shape_loop.lower(sij_buf, cfg, out)
-        # Post-pass program must be non-empty and well-formed.
-        assert program is not None
-        assert len(program.functions) >= 1, (
-            f"expected >= 1 function in post-pass IR, got {len(program.functions)}"
-        )
 
-    def test_uniform_blocks(self):
-        """Every block full (= BLOCK_COL) -- fillpad is a no-op on all iterations."""
-        sij_buf = torch.zeros((N_ROW, BLOCK_COL), dtype=torch.float32)
-        out = torch.zeros((N_ROW, BLOCK_COL), dtype=torch.float32)
-        cfg = torch.tensor([N_BLOCKS, BLOCK_COL, BLOCK_COL], dtype=torch.int64)
-        program = dyn_valid_shape_loop.lower(sij_buf, cfg, out)
-        assert program is not None
-        assert len(program.functions) >= 1, (
-            f"expected >= 1 function in post-pass IR, got {len(program.functions)}"
-        )
+def _uniform_blocks_cfg() -> torch.Tensor:
+    return torch.tensor([N_BLOCKS, BLOCK_COL, BLOCK_COL], dtype=torch.int64)
+
+
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        dyn_valid_shape_loop,
+        inputs={
+            "sij_buf": st.zeros((N_ROW, BLOCK_COL), pl.FP32),
+            "cfg": st.tensor((3,), pl.INT64, init=_ragged_tail_cfg),
+            "output": st.zeros((N_ROW, BLOCK_COL), pl.FP32),
+        },
+        name="dyn_valid_shape_loop_ragged_tail",
+    ),
+)
+def test_ragged_tail(case_run: st.CaseRun) -> None:
+    """Last block partial (48) -- the if/else takes its ``is_last`` branch."""
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    assert sorted(case_run.work_dir.rglob("*.pto")), f"expected emitted .pto under {case_run.work_dir}"
+
+
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        dyn_valid_shape_loop,
+        inputs={
+            "sij_buf": st.zeros((N_ROW, BLOCK_COL), pl.FP32),
+            "cfg": st.tensor((3,), pl.INT64, init=_uniform_blocks_cfg),
+            "output": st.zeros((N_ROW, BLOCK_COL), pl.FP32),
+        },
+        name="dyn_valid_shape_loop_uniform_blocks",
+    ),
+)
+def test_uniform_blocks(case_run: st.CaseRun) -> None:
+    """Every block full (= BLOCK_COL) -- fillpad is a no-op on all iterations."""
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    assert sorted(case_run.work_dir.rglob("*.pto")), f"expected emitted .pto under {case_run.work_dir}"
 
 
 if __name__ == "__main__":

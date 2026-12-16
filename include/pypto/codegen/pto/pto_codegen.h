@@ -48,6 +48,7 @@ namespace codegen {
 class RegScopeEmitter;
 class VFEmitter;
 class SimtEmitter;
+class BufferIREmitter;
 struct TensorParameterView;
 struct TileAllocSpec;
 
@@ -995,6 +996,7 @@ class PTOCodegen : public CodegenBase {
   friend class RegScopeEmitter;
   friend class VFEmitter;
   friend class SimtEmitter;
+  friend class BufferIREmitter;
 
   /// Shared implementation for `EmitCastToI32` / `EmitCastToI64`.
   std::string EmitCastToInt(const ir::ExprPtr& expr, const std::string& mlir_name, unsigned target_bits,
@@ -1010,17 +1012,6 @@ class PTOCodegen : public CodegenBase {
                                                                     bool* has_undefined_path = nullptr) const;
   void ValidateFixpipeWritebackShapes() const;
   void ValidateFixpipeInsertShapes() const;
-
-  // Experimental direct emission for explicitly constructed Buffer IR. This
-  // path never enters Tile/MemRef allocation or handle discovery.
-  static bool UsesBufferIR(const ir::FunctionPtr& func);
-  void GenerateBufferFunction(const ir::FunctionPtr& func);
-  bool TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& result = nullptr);
-  std::string BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs, const ir::ExprPtr& destination,
-                                  const std::string& attributes = "");
-  std::string BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
-                                  const std::vector<ir::ExprPtr>& destinations,
-                                  const std::string& attributes = "");
 
   /**
    * @brief Collect deterministic GM slot buffer byte offsets for frontend pipe ids in a module.
@@ -1165,6 +1156,7 @@ class PTOCodegen : public CodegenBase {
   std::unique_ptr<RegScopeEmitter> reg_emitter_;
   std::unique_ptr<VFEmitter> vf_emitter_;
   std::unique_ptr<SimtEmitter> simt_emitter_;
+  std::unique_ptr<BufferIREmitter> buffer_emitter_;
 
   // Module-level output stream (persists across functions)
   std::ostringstream stream_;

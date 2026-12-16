@@ -38,7 +38,7 @@ import torch
 
 from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
-from .device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
+from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
 from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
@@ -550,7 +550,9 @@ def add_chip_tensor_arg(
 
 def _assemble_chip_callables(
     compiled: DistributedCompiledProgram,
-) -> tuple[dict[str, Any], str, bool]:
+    *,
+    prefer_prebuilt: bool = False,
+) -> tuple[_ChipCallables, str, bool]:
     """Build a ChipCallable for each chip-level task under ``next_levels/{name}/``.
 
     Driven entirely by the on-disk layout — each ``next_levels/{name}/`` that
@@ -562,9 +564,8 @@ def _assemble_chip_callables(
     artifact_runtime = vars(compiled).get("_artifact_runtime")
     from ._prebuilt import BINARY_MANIFEST, BuildKind, load_prebuilt  # noqa: PLC0415
 
-    ready_entry = (
-        any(p.is_distributed for p in (vars(compiled).get("_param_infos") or ()))
-        and (compiled.output_dir / BINARY_MANIFEST).is_file()
+    ready_entry = (compiled.output_dir / BINARY_MANIFEST).is_file() and (
+        prefer_prebuilt or any(p.is_distributed for p in (vars(compiled).get("_param_infos") or ()))
     )
     if artifact_runtime is not None or ready_entry:
         chips = (
@@ -666,6 +667,13 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
 
     alloc_fn = getattr(orch_module, "_alloc_intermediates", None)
     return entry_fn, alloc_fn
+
+
+def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
+    """Combine L2 prefetch and L3 domain requirements before worker startup."""
+    # Older HOST entries have no domain flag. External windows are bound later
+    # and may still need an explicit request from the caller.
+    return chip_sdma or getattr(entry_fn, "_requires_sdma", False) is True
 
 
 def _call_alloc_intermediates(alloc_fn: Any, tensors: dict[str, Any], world_size: int) -> None:
@@ -889,7 +897,7 @@ def _bind_sub_workers(
 ) -> dict[str, Any]:
     """Bind user callbacks onto the codegen-loaded SubWorker set (by name).
 
-    Each callback replaces the generated module for an existing SubWorker.
+    Each callback implements an abstract SubWorker or overrides a concrete one.
 
     - Unknown names are rejected: binding a name the program does not declare
       would register an unused callable while the orchestrator kept calling the
@@ -899,11 +907,12 @@ def _bind_sub_workers(
       prepare time, rather than at dispatch.
     """
     callbacks = callbacks or {}
-    unknown = sorted(set(callbacks) - set(loaded))
+    declared = loaded.keys() | required
+    unknown = sorted(callbacks.keys() - declared)
     if unknown:
         raise ValueError(
             f"callbacks names {unknown} are not sub-workers of this program. "
-            f"Available sub-workers: {sorted(loaded)}."
+            f"Available sub-workers: {sorted(declared)}."
         )
     missing = sorted(required - set(callbacks))
     if missing:
@@ -1701,7 +1710,7 @@ def _make_dispatch_orchestration(
     # binds ``pld.system.world_size()`` to this kwarg uniformly across comm
     # and comm-less paths.
 
-    def orch_fn(orch: Any, args: Any, _unused_cfg: Any) -> None:
+    def orch_fn(orch: Any, args: Any, cfg: Any) -> None:
         # Install the per-card DFX dispatch counter. On a prepared or persistent
         # worker the child survives across runs, so ``dfx_dispatch_idx`` is the
         # worker-owned dict and its numbering continues (the child's
@@ -1720,7 +1729,7 @@ def _make_dispatch_orchestration(
         entry_fn(
             orch,
             args,
-            call_config,
+            cfg if call_config is None else call_config,
             tensors=tensors,
             callables=chip_cids,
             sub_ids=sub_ids,
@@ -1847,8 +1856,9 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     dc = compiled._distributed_config
     output_dir = compiled.output_dir
 
-    chip_callables, runtime_name, enable_sdma = _assemble_chip_callables(compiled)
+    chip_callables, runtime_name, chip_sdma = _assemble_chip_callables(compiled)
     entry_fn, alloc_fn = _load_orch_entry(output_dir)
+    enable_sdma = _requires_sdma(entry_fn, chip_sdma)
 
     # Build tensor mapping from parameter names. One-shot inputs are host
     # torch.Tensor objects and must be in shared memory before the fork.
@@ -2063,6 +2073,11 @@ class DistributedWorker(Worker):
     table contents across dispatches. The caller owns
     the files and must keep them open until initialization completes.
 
+    Set ``enable_sdma=True`` to reserve SDMA resources before creating an
+    external A2/A3 Host domain with ``workspace_engines=("sdma",)`` for
+    peer access. The default ``False`` still enables SDMA when any prepared
+    program requires it.
+
     ``inherited_host_tensors`` keeps such a host range alive for the worker's
     lifetime *and* is a caller guarantee about it: listing a tensor asserts that
     its backing is visible across processes — a ``MAP_SHARED`` mapping, whether
@@ -2122,7 +2137,7 @@ class DistributedWorker(Worker):
 
     __test__ = False
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - callbacks and its alias represent one option
         self,
         compiled: DistributedCompiledProgram | Sequence[DistributedCompiledProgram],
         config: RunConfig | None = None,
@@ -2130,6 +2145,7 @@ class DistributedWorker(Worker):
         persistent: bool = False,
         reset_persistent_windows: bool | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
@@ -2144,7 +2160,7 @@ class DistributedWorker(Worker):
         self._device_buffers: dict[tuple[int, int], Any] = {}
         self._mpi_tensor_owner = object()
         self._mpi_tensor_cv = threading.Condition()
-        self._mpi_tensors: dict[int, MpiDeviceTensor] = {}
+        self._mpi_tensors: dict[int, DeviceTensor] = {}
         self._mpi_initializing: set[int] = set()
         if l2_transport not in (None, "mailbox"):
             raise ValueError(
@@ -2228,7 +2244,6 @@ class DistributedWorker(Worker):
             # must exist before ``init()`` forks so the children inherit them.
             runtime_name: str | None = None
             num_sub = 0
-            enable_sdma = False
             # (program, chip_callables, sub_worker_fns) deferred to phase 2 so all
             # registrations happen on one already-constructed worker.
             loaded: list[tuple[DistributedCompiledProgram, dict[str, Any], dict[str, Any]]] = []
@@ -2243,10 +2258,10 @@ class DistributedWorker(Worker):
             consumed_sources: set[str] = set()
             for program_index, prog in enumerate(programs):
                 self._check_compatible(prog, primary)
-                chip_callables, prog_runtime, prog_enable_sdma = _assemble_chip_callables(prog)
+                chip_callables, prog_runtime, chip_sdma = _assemble_chip_callables(prog)
                 runtime_name = self._unify_runtime(runtime_name, prog_runtime)
-                enable_sdma = enable_sdma or prog_enable_sdma
                 entry_fn, alloc_fn = _load_orch_entry(prog.output_dir)
+                enable_sdma = enable_sdma or _requires_sdma(entry_fn, chip_sdma)
                 source_keys = set(getattr(entry_fn, "_window_source_keys", ()))
                 missing_sources = sorted(source_keys - window_sources.keys())
                 if missing_sources:
@@ -2822,7 +2837,7 @@ class DistributedWorker(Worker):
         init: torch.Tensor | None = None,
         worker_id: int = 0,
         exportable: bool = False,
-    ) -> DeviceTensor | MpiDeviceTensor:
+    ) -> DeviceTensor:
         """Allocate on a logical chip, with an address-free tensor for MPI."""
         if not self._uses_direct_mpi:
             return self._alloc_pointer_tensor(
@@ -2854,7 +2869,7 @@ class DistributedWorker(Worker):
                 raise RuntimeError("DistributedWorker.alloc_tensor() called while closing")
             handle = allocate_simpler_buffer(self._w, nbytes, worker_id=target)
             try:
-                tensor = MpiDeviceTensor(shape, dtype, handle, worker_id, self._mpi_tensor_owner)
+                tensor = DeviceTensor._from_mpi(shape, dtype, handle, worker_id, self._mpi_tensor_owner)
             except BaseException:
                 release_simpler_buffer(self._w, handle, worker_id=target)
                 raise
@@ -2866,7 +2881,7 @@ class DistributedWorker(Worker):
             self._initialize_mpi_tensor(tensor, init)
         return tensor
 
-    def _initialize_mpi_tensor(self, tensor: MpiDeviceTensor, init: torch.Tensor) -> None:
+    def _initialize_mpi_tensor(self, tensor: DeviceTensor, init: torch.Tensor) -> None:
         # The in-progress entry protects this allocation across staging and
         # the native copy while other ranks can initialize their own buffers.
         uploaded = False
@@ -2883,7 +2898,7 @@ class DistributedWorker(Worker):
                     except Exception:  # noqa: BLE001 - preserve the upload error; close can retry the buffer
                         logger.exception("Failed to release the MPI tensor after initialization failed")
 
-    def _require_mpi_tensor(self, tensor: MpiDeviceTensor, worker_id: int | None = None) -> None:
+    def _require_mpi_tensor(self, tensor: DeviceTensor, worker_id: int | None = None) -> None:
         with self._mpi_tensor_cv:
             if (
                 tensor._owner is not self._mpi_tensor_owner
@@ -2896,9 +2911,9 @@ class DistributedWorker(Worker):
                     f"owning logical rank {tensor.worker_id}, got worker_id={worker_id!r}"
                 )
 
-    def free_tensor(self, t: DeviceTensor | MpiDeviceTensor, *, worker_id: int | None = None) -> None:
+    def free_tensor(self, t: DeviceTensor, *, worker_id: int | None = None) -> None:
         """Release an owning tensor and leave borrowed views to their owner."""
-        if isinstance(t, DeviceTensor):
+        if not t.is_mpi:
             super().free_tensor(t, worker_id=0 if worker_id is None else worker_id)
             return
         with self._mpi_tensor_cv:
@@ -2920,16 +2935,21 @@ class DistributedWorker(Worker):
             release_simpler_buffer(self._w, t.buffer, worker_id=self._rank_to_worker[t.worker_id])
             del self._mpi_tensors[key]
 
-    def _mpi_copy_extent(
+    def _prepare_mpi_copy(
         self,
-        tensor: MpiDeviceTensor,
+        tensor: DeviceTensor,
         host: int | torch.Tensor,
         device_offset: int,
         host_offset: int,
         nbytes: int | None,
         worker_id: int | None,
-    ) -> tuple[int, int]:
+    ) -> tuple[Any, int, int]:
+        if not tensor.is_mpi:
+            raise TypeError("Pointer-backed copies require the allocation pointer and byte count")
         self._require_mpi_tensor(tensor, worker_id)
+        buffer = tensor.buffer
+        if buffer is None:
+            raise RuntimeError("Direct MPI DeviceTensor has no allocation Buffer")
         if not isinstance(host, torch.Tensor):
             raise TypeError(
                 f"MPI device tensor copies require a host torch.Tensor, got {type(host).__name__}"
@@ -2954,7 +2974,7 @@ class DistributedWorker(Worker):
                 f"got nbytes={nbytes!r}, host_offset={host_offset}, host_nbytes={host_nbytes}, "
                 f"device_offset={device_offset}, device_nbytes={device_nbytes}"
             )
-        return host.data_ptr(), nbytes
+        return buffer, host.data_ptr(), nbytes
 
     def free(self, ptr: int, *, worker_id: int = 0) -> None:
         """Release a pointer previously returned by :meth:`malloc`."""
@@ -3156,7 +3176,7 @@ class DistributedWorker(Worker):
 
     def copy_to(
         self,
-        dst_dev_ptr: int | MpiDeviceTensor,
+        dst_dev_ptr: int | DeviceTensor,
         src_host_ptr: int | torch.Tensor,
         nbytes: int | None = None,
         *,
@@ -3166,12 +3186,11 @@ class DistributedWorker(Worker):
     ) -> None:
         """Upload bytes using local pointers or an MPI tensor and a host tensor."""
         self._require_open("copy_to")
-        if isinstance(dst_dev_ptr, MpiDeviceTensor):
+        if isinstance(dst_dev_ptr, DeviceTensor):
             # Keep the source tensor alive until the host staging copy finishes.
-            src_address, nbytes = self._mpi_copy_extent(
+            dst, src_address, nbytes = self._prepare_mpi_copy(
                 dst_dev_ptr, src_host_ptr, dst_offset, src_offset, nbytes, worker_id
             )
-            dst = dst_dev_ptr.buffer
         else:
             dst = self._device_buffer(dst_dev_ptr, 0 if worker_id is None else worker_id, "copy_to")
             src_address = src_host_ptr
@@ -3211,7 +3230,7 @@ class DistributedWorker(Worker):
     def copy_from(
         self,
         dst_host_ptr: int | torch.Tensor,
-        src_dev_ptr: int | MpiDeviceTensor,
+        src_dev_ptr: int | DeviceTensor,
         nbytes: int | None = None,
         *,
         dst_offset: int = 0,
@@ -3220,12 +3239,11 @@ class DistributedWorker(Worker):
     ) -> None:
         """Read bytes back using local pointers or a host tensor and an MPI tensor."""
         self._require_open("copy_from")
-        if isinstance(src_dev_ptr, MpiDeviceTensor):
+        if isinstance(src_dev_ptr, DeviceTensor):
             # The destination tensor owns the storage for the final host copy.
-            dst_address, nbytes = self._mpi_copy_extent(
+            src, dst_address, nbytes = self._prepare_mpi_copy(
                 src_dev_ptr, dst_host_ptr, src_offset, dst_offset, nbytes, worker_id
             )
-            src = src_dev_ptr.buffer
         else:
             src = self._device_buffer(src_dev_ptr, 0 if worker_id is None else worker_id, "copy_from")
             dst_address = dst_host_ptr
@@ -3357,13 +3375,13 @@ class DistributedWorker(Worker):
             if not 0 <= w < world:
                 raise ValueError(f"worker id {w} out of range [0, {world}) (world_size from device_ids)")
 
-        shards: list[DeviceTensor | MpiDeviceTensor] = []
+        shards: list[DeviceTensor] = []
         try:
             # Upload the shards concurrently: each one targets a different chip
             # worker, so the H2D transfers overlap instead of running back-to-back
             # at single-chip bandwidth (the device-memory bindings release the GIL,
             # and Simpler serializes provenance-guarded device ops per worker).
-            def _upload_shard(i: int, w: int) -> DeviceTensor | MpiDeviceTensor:
+            def _upload_shard(i: int, w: int) -> DeviceTensor:
                 return self.alloc_tensor(
                     tuple(host.shape[1:]),
                     host.dtype,
@@ -3371,7 +3389,7 @@ class DistributedWorker(Worker):
                     worker_id=w,
                 )
 
-            futures: dict[Future[DeviceTensor | MpiDeviceTensor], int] = {}
+            futures: dict[Future[DeviceTensor], int] = {}
             errors: list[BaseException] = []
             with ThreadPoolExecutor(max_workers=len(ids)) as pool:
                 for i, w in enumerate(ids):
@@ -3385,7 +3403,7 @@ class DistributedWorker(Worker):
             # Leaving the pool joined every submitted task, so this only collects
             # results. Every future is drained even once the group has failed —
             # dropping one would strand a live device buffer with no owner.
-            uploaded: dict[int, DeviceTensor | MpiDeviceTensor] = {}
+            uploaded: dict[int, DeviceTensor] = {}
             for future, index in futures.items():
                 try:
                     uploaded[index] = future.result()
@@ -3459,7 +3477,7 @@ class DistributedWorker(Worker):
             raise ValueError(f"host dtype {host.dtype} does not match stacked dtype {stacked.dtype}")
         self._require_copy_host_tensor(host, "copy_stacked_from(host=...)")
         for i, (shard, w) in enumerate(zip(stacked.shards, stacked.worker_ids, strict=True)):
-            if isinstance(shard, MpiDeviceTensor):
+            if shard.is_mpi:
                 self.copy_from(host[i], shard, worker_id=w)
                 continue
             # `_device_buffer` accepts the allocation base only, not an interior
@@ -3528,7 +3546,7 @@ class DistributedWorker(Worker):
 
         if isinstance(arg, StackedDeviceTensor):
             for shard_index, (shard, worker_id) in enumerate(zip(arg.shards, arg.worker_ids, strict=True)):
-                if isinstance(shard, MpiDeviceTensor):
+                if shard.is_mpi:
                     self._require_mpi_tensor(shard, worker_id)
                 else:
                     self._require_owned_resident_tensor(
@@ -3537,11 +3555,11 @@ class DistributedWorker(Worker):
                         worker_id=worker_id,
                     )
             _validate_stacked_tensor(arg, info)
-        elif isinstance(arg, MpiDeviceTensor):
-            self._require_mpi_tensor(arg)
-            _validate_device_tensor(arg, info)
         elif isinstance(arg, DeviceTensor):
-            self._require_owned_resident_tensor(arg, f"Parameter {info.name!r}")
+            if arg.is_mpi:
+                self._require_mpi_tensor(arg)
+            else:
+                self._require_owned_resident_tensor(arg, f"Parameter {info.name!r}")
             _validate_device_tensor(arg, info)
         elif isinstance(arg, torch.Tensor):
             if not arg.is_shared():

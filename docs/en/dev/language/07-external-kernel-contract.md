@@ -1,8 +1,26 @@
 # External Kernel Contract (Internal v1)
 
-This is the interface baseline for tasks 34.1–34.4 and [RFC #3293](https://github.com/hw-native-sys/pypto/issues/3293).
-It defines data exchange and executable IR prototypes, not a public provider
-registration API. The CANNBotDSL JIT integration below supports a checked A5 subset.
+This internal contract implements the provider and runtime boundaries described
+in [RFC #3293](https://github.com/hw-native-sys/pypto/issues/3293). Applications
+call supported DSL kernels by name. Provider registration is internal.
+
+## Support Matrix
+
+TMR means `tensormap_and_ringbuffer`. HBG means `host_build_graph`. Only HBG
+records `@pl.jit.graph` calls. [TMR inlines Graph bodies](../passes/01-lower_graph_for_runtime.md)
+and submits the individual tasks.
+
+| Integration | Platform and runtime | Cores | Recorded Graph | Dynamic shapes and views | Cache reuse |
+| ----------- | -------------------- | ----- | -------------- | ------------------------ | ----------- |
+| [Hand-written C++](04-external-kernels.md) via `external_source` or `@pl.jit.extern` | A2/A3 or A5 with a compatible kernel and runtime | AIC, AIV, MIX | Ordinary HBG rules | Kernel must handle declared shapes and view descriptors | JIT keys include source and headers. Persistent reuse requires packageable dependencies |
+| CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, TMR | AIC, AIV, MIX | Inlined | Static packed ND, 64-byte alignment and whole lines | In-process export, JIT object, persistent GENERATED and BINARY_READY |
+| CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, HBG | AIC, AIV, MIX | Unconditional, single block, operands available at the legalized boundary | Same static constraints, actual views checked at every replay | Same artifact stages, separate runtime key |
+| Direct CANNBotDSL bridge | A5/CCEC, TMR batch submission | AIC, AIV, MIX | No | Dynamic extents and positive strides with unit inner stride, checked offsets and conflicts | Exporter may reuse work. `compile_task` compiles each time |
+| `ProviderRegistry` + `TMRBridge` (`c_pointer` v1) | A5/CCEC, TMR | AIC, AIV, MIX | No | ND rank 1–5, dynamic extents, positive strides and offsets with ABI metadata | PREPARED for complete captures. JIT reuse requires a separate content binding |
+
+CANNBotDSL launches one block without synchronized start. MIX pairs one AIC
+with both AIV lanes. The direct lowering API also accepts an HBG target, while
+`build_submitter` implements the TMR batch protocol.
 
 ## Responsibilities
 
@@ -13,11 +31,38 @@ registration API. The CANNBotDSL JIT integration below supports a checked A5 sub
 | JIT | Binding, specialization and effect/result normalization | Provider-specific branches in generic semantics |
 | Runtime bridge | Native ABI conversion, target checks, task completion | Reinterpreting public returns as all written arguments |
 
-The implementation lives in `python/pypto/jit/external/`; the bridge protocol is
-in `python/pypto/backend/external_bridge.py`. Importing either does not import an
-optional DSL. Internal registration and capture are implemented in `registry.py` and
-`compatibility.py`. Call normalization and signature variants are implemented in the JIT;
-the TMR bridge and runtime binding checks are described below.
+See `python/pypto/jit/external/` and `python/pypto/backend/external_bridge.py`.
+Importing these modules leaves optional DSLs unloaded.
+
+## Migration & Extending with a New DSL Provider
+
+Keep `external_source` and `@pl.jit.extern` for hand-written C++. Both remain
+supported alongside discovered kernels in one orchestration. To migrate a DSL
+wrapper, drop its signature stub and any use of the retired `binding=` API. Bind
+the unconfigured native kernel to a name, pass the writable buffers explicitly
+and call it as a statement. Return the updated buffers from the orchestration.
+
+1. Implement `JITProvider.discover` in an internal adapter and include it in
+   `discovery._providers`. Recognize already-loaded objects without tracing.
+   Return `None` or a `JITDeclaration` with a signature, binding and constexpr
+   names. For immutable input capture, implement `CapturingKernelProvider` and
+   register it with a scoped `ProviderRegistry`. These entry points are independent.
+2. Normalize call-site metadata with `request_from_context`. Produce a
+   `PreparedKernel` for that exact `KernelRequest` and run `validate_prepared`.
+   Include effects, public returns, hidden writebacks, owned files, ABI,
+   execution requirements and a truthful dependency identity.
+3. Implement `ContentIdentifiedJITBinding`. Lower each variant in `prepare_task`,
+   key `task_identity` on `prepared_digest`, bridge version, runtime and binary
+   policy, and publish the same task in `attach_task`. Keep `prepare` for
+   uncached builds. Never retain live addresses in cached data.
+4. Validate the target, ABI and capabilities with `validate_target`. Lower to
+   an `ExternalTask` with a device entry and a host checker. Attach the checker
+   to orchestration and validate actual bindings before every submission,
+   including replay. Enforce resource, binary and completion requirements.
+5. Add a fixture case for the new provider to `discovered_kernel` in
+   `test_provider_jit_binding.py` and run the shared tests for writeback,
+   specialization, C++ coexistence and invalidation. Add bridge and device
+   tests for new guarantees. Keep core JIT semantics independent of provider names.
 
 ## Provider discovery and capture
 
@@ -99,27 +144,23 @@ Omitted layouts normalize to ND, while unsupported constants fail explicitly.
 Strides remain unconstrained and offsets
 runtime-bound because the legacy context cannot prove those values.
 
-Existing `__pypto_jit__()` hooks may return a stable `JITFunction`; discovery checks
-the return type and leaves compilation to the ordinary JIT path. `legacy_builder(ref,
-target, lower)` adapts a context-based builder callback to capture/prepare, then calls
-an explicitly supplied `lower(PreparedKernel)` to produce the legacy builder result.
-The provider never sees the live context, AST, globals or tensor addresses. This is
-an adapter boundary for the builder path in PR #3231; it does not install that PR's
-runtime wrappers or make arbitrary registered objects executable in JIT programs.
-Connecting arbitrary registered objects to executable runtime wrappers and real DSL
-migration remain subsequent tasks.
+The `__pypto_jit__()` hook can return a stable `JITFunction` for ordinary
+compilation. `legacy_builder(ref, target, lower)` adapts a context callback to
+capture and preparation, then calls the supplied `lower(PreparedKernel)`.
+The provider receives no live context, AST, globals or tensor addresses.
+Registry membership alone does not enable JIT discovery.
 
-## CANNBotDSL preparation (task 34.5, first stage)
+## CANNBotDSL preparation
 
 `pypto.jit.external.providers.cannbotdsl.CANNBotDSLProvider` implements direct
 `prepare(kernel, request)` using the optional package's public `inspect_kernel`,
 `export_device` and `get_include` APIs. Importing the adapter does not import the
-compiler. This stage supports A5/CCEC, explicit positional parameters, tensor and
+compiler. The adapter supports A5/CCEC, explicit positional parameters, tensor and
 runtime scalar descriptors, and named constexpr values. Tensor requests must use
 ND layout with explicit positive strides and innermost stride 1; unconstrained
 strides are rejected rather than assumed contiguous. Shared dimension symbols
 remain shared. Extent-only symbols admit zero; symbols used in any stride have
-minimum 1, including when also used as an extent. Compiler options are not yet accepted.
+minimum 1, including when also used as an extent. Compiler options are unsupported.
 
 For example, a `(rows, 32)` tensor whose row stride is dynamic is described as
 `TensorSpec(("rows", 32), DataType.FP32, strides=("pitch", 1))`. A runtime-bound
@@ -160,25 +201,10 @@ CANN SDK headers remain a consumer toolchain dependency. Each request calls the
 exporter with the live Python kernel. The exporter can reuse verified compiler
 input in process. The capture-aware registry requires a separate immutable input snapshot.
 
-The A5 bridge supports direct TMR execution and automatic ordinary JIT discovery
-on TMR or A5 default HBG (`host_build_graph`) for single-block AIC/AIV/MIX kernels.
-The ordinary JIT path can reuse persistent artifacts after identifying the export.
-Performance acceptance requires device tests.
-
 ### Ordinary JIT discovery
 
-Call an unconfigured `@cb.kernel` object directly inside ordinary `@pl.jit`:
-
-```python
-@cb.kernel
-def native_kernel(x, out):
-    cb.mem_copy(out, x)
-
-@pl.jit
-def pipeline(x: pl.Tensor, out: pl.Out[pl.Tensor]):
-    native_kernel(x, out)
-    return out
-```
+Call an unconfigured `@cb.kernel` directly inside ordinary `@pl.jit` as in the
+[external DSL example](04-external-kernels.md#external-dsl-kernels-automatic-pljit-discovery).
 
 No registration or `pl.jit.extern` declaration is required for AIC, AIV, or MIX.
 Discovery resolves bare names from globals and closures, including imported aliases.
@@ -207,7 +233,7 @@ member. Ordinary PyPTO producers and consumers can surround the call.
 
 Use `compile(..., config=RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD))` or ordinary JIT execution
 with that configuration and either TMR or A5 default HBG (`host_build_graph`). `specialize()` and `lower()`
-are currently unsupported for these bindings; inspect the compiled program instead. This first JIT subset requires positive
+are unsupported for these bindings. Inspect the program from a fresh compile. JIT requires positive
 static ND shapes, packed strides, a 64-byte-aligned first element, and an extent
 that occupies whole 64-byte cache lines. Shape/stride/alignment/bounds checks run
 before every submission, including loaded-program reuse; a signature is not
@@ -217,8 +243,8 @@ synchronized start. Unaligned or strided views and dynamic shapes fail explicitl
 For HBG, compile inside `with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):`.
 An unconditional native call inside a recorded Graph must take its tensor operands from the
 legalized Graph boundary and launch a single static block. Scalars must be Graph arguments
-or literals. Pass the final view as a Graph
-argument if its descriptor would otherwise exist only in the recorder. PyPTO projects the
+or literals. Pass the final view as a Graph argument if its descriptor
+would otherwise exist only in the recorder. PyPTO projects the
 device argument order onto the boundary and checks the actual views before every Graph
 submission, including cache hits. For conditional or repeated native calls, put the condition
 or loop around the Graph invocation. The ordered direct batch submitter uses TMR.
@@ -242,10 +268,6 @@ Explicit `allow_early_resolve=True` hints cannot override this requirement.
 Whole-cache-line native views ensure logical non-overlap also excludes cache-line
 false sharing. Per-core serialization and the bridge's entry/exit drain and
 state restoration retain callback-local resource exclusivity.
-
-The A5 system tests compile and load ordinary JIT chains around real matmul and
-vector kernels for all three topologies. They reuse each loaded program with
-changed inputs and NaN outputs; the MIX consumer uses both native results.
 
 ### A5 AIC/AIV/MIX runtime path
 
@@ -287,20 +309,13 @@ headers from the compiler's selected CANN SDK, retains owned source through
 compilation, and requires text-only ELF admission and static zero-stack reports.
 Text-only compilation omits optional frame-pointer bookkeeping so spill-free
 SIMD VF calls can satisfy the same zero-stack check; actual stack use remains rejected.
-The legacy `configure_context` helper still rejects this binary policy. Use the
+The `configure_context` helper rejects this binary policy. Use the
 JIT integration above to carry admission requirements through ordinary compilation.
 
-The direct runtime system tests include FP16 Cube matmul with FP32 accumulation,
-SIMD FP32 `(x + y) * x`, and a MIX task executing both pipelines. In the MIX
-producer, each AIV lane owns one 128-element tile. The standalone SIMD task and
-the dependent AIV each process two tiles (256 elements) on one AIV; the dependent
-task consumes both MIX outputs after whole-group completion. Each tile uses two
-64-element register operations because an A5 vector register holds 256 bytes.
-Repeated runs change inputs and poison outputs to expose stale data.
-These cases exercise allocated on-chip buffers and real compute instructions;
-they do not yet test intra-group Cube-to-vector buffer handoffs. Compile-only
-mode builds both device and orchestration binaries; numerical acceptance requires
-running the same tests on an A5 device.
+The direct compute tests use FP16 Cube matmul with FP32 accumulation and SIMD
+FP32 `(x + y) * x`. A MIX task runs both pipelines. Each AIV lane writes a
+128-element tile using two 64-element register operations. The dependent AIV
+consumes both MIX outputs after whole-group completion.
 
 `build_submitter(tasks, function_ids)` returns an owned orchestration header.
 Pass one function-ID tuple per task, in the same order as its compiled images;
@@ -322,19 +337,6 @@ and consumers.
 Include the returned `SourceArtifact.entry` rather than a fixed filename. Runtime
 entry filenames include a digest of the batch and registration IDs, so multiple
 submitters can share one materialization directory and translation unit.
-
-Host tests exercise the wrapper's drain/restore order and actual TMR submission
-API plus the pinned scheduler's whole-group completion counter; optional CCEC
-tests compile static/dynamic AIC/AIV/MIX exports through admission.
-The focused runtime test `tests/st/runtime/external_kernel/test_cannbotdsl_runtime.py`
-builds dependent chains of each topology and an AIC → MIX → AIV chain, checking
-repeated numerical results on A5. MIX test participants write separate cache lines.
-`--codegen-only` compiles device and orchestration binaries and constructs
-callables without launching a device. Both modes require the pinned Simpler
-package and CANN toolchain: `KernelCompiler` uses `simpler_setup` even before
-callable construction. The `tests/st/codegen` CI job does not install Simpler or
-CANN and does not run this direct-runtime test. Compile-only results do not
-establish device completion visibility or performance acceptance.
 
 ### Text-only binary admission
 
@@ -365,19 +367,12 @@ stack reservation contract. Reports for functions discarded by the linker do
 not consume a budget. Compilation, report generation and checking happen in the
 same private build directory, which is removed on success or failure.
 
-This mode supports A5 AIC/AIV compilation and rejects simulation and separately
-compiled VPTO helpers, whose stack evidence is not covered. Ordinary compilation
-keeps its existing behavior. The check validates compiler-produced binary
-structure; it does not prove arbitrary machine code position-independent.
-It does not enable descriptor JIT calls, reserve local memory/synchronization
-resources, enforce batch ordering or establish device completion visibility.
-The bridge establishes those guarantees before submission. The JIT artifact key
-includes the build policy and READY retains admission evidence. Direct native
-compilation performs admission for each build.
-
-`test_kernel_compiler.py` covers invalid images and stack reports, failure cleanup,
-and real CANNBotDSL static/dynamic exports compiled and linked with CCEC when
-available. These are binary admission checks, not device execution acceptance.
+This opt-in policy applies to A5 AIC/AIV. Simulation and separately compiled
+VPTO helpers lack the required stack evidence. Structural checks cannot prove
+position independence, resource ownership, scheduling or visibility. The JIT
+artifact key includes the policy and READY retains admission evidence. Direct
+compilation checks every build. `test_kernel_compiler.py` covers invalid images,
+stack reports, cleanup and optional CCEC builds.
 
 ### CANNBotDSL call adapter (compile-only)
 
@@ -398,13 +393,9 @@ scalars preserve signed zero and NaN payloads. Bool slots normalize the low byte
 to a valid C++ bool. TMR limits are 32 tensors, 16 scalars and tensor rank 1..5;
 FP16/BF16 scalar slots are not supported.
 
-This is a callable header, **not an `ExternalTask` or a loadable runtime entry**:
-it deliberately defines no `kernel_entry`. The shared runtime bridge above supplies
-that entry and the required execution policy. Its caller must run the binding checker on every invocation and meet
-the retained resource, cache-line, stack, binary-loading and completion
-requirements. Host C++ tests execute packing and offset handling; optional
-CCEC tests compile real public exports. Neither establishes device execution
-or runtime completion correctness.
+The header defines no `kernel_entry`. The runtime bridge supplies the entry,
+enforces the execution policy and runs the host checker for every invocation.
+Host C++ tests exercise packing and offsets. Optional CCEC tests compile real exports.
 
 ### CANNBotDSL per-invocation binding checker
 
@@ -467,17 +458,11 @@ Moving the second view to `0x2040` returns `false` when their other accesses are
 independent. A write sharing a line with the other invocation's input also
 requires serialization. Pointer offsets are applied before computing lines.
 
-This is a scheduling predicate, not a lock or submission API. A consumer must
-compare every potentially concurrent pair and enforce completion-before-start
-ordering whenever it returns `true`. Checking only neighboring calls is
-insufficient. Bindings must stay unchanged and their storage must stay alive
-until execution completes; changes require another check. A `false` result
-proves only this pair's GM non-conflict and says nothing about local resources,
-stack/loading requirements or completion visibility. Calls outside this protocol
-also require a dependency or isolation policy. The batch helper below converts
-these predicates into TMR dependencies. The JIT subset instead requires
-whole-cache-line views and completion-based ordinary data dependencies; arbitrary
-strided-view scheduling remains unsupported.
+Compare every potentially concurrent pair and order conflicts by completion.
+Bindings and storage must stay valid until execution completes. A negative
+result proves only GM non-conflict for that pair. The batch helper converts
+conflicts to TMR dependencies. Ordinary JIT uses whole-line views and
+completion-based data dependencies.
 
 ### CANNBotDSL ordered batch submission
 
@@ -507,16 +492,10 @@ The callback must not retain these temporary pointers or mutate batch bindings.
 A failed/invalid or reused task ID stops subsequent submission. Already submitted
 tasks cannot be rolled back; a callback failure is not an atomic batch failure.
 
-All producers must remain referenceable in the same active TMR scope until
-consumers are submitted. Bindings must stay fixed and backing storage must
-survive execution. Every invocation recomputes conflicts; no address-dependent
-result is cached. The helper orders only this batch: other potentially concurrent
-calls need separate ordering or isolation. It does not prove intra-group safety,
-resource ownership, stack limits, binary loading or completion visibility by
-itself. The direct runtime path described above composes this helper with
-`TMRBridge.lower`, checked compilation and actual TMR submission for the supported
-subset. Automatic JIT discovery uses the restricted
-view policy above.
+Keep producers referenceable in the same active TMR scope until submission
+of their consumers. Keep bindings and storage alive until completion. Recompute
+conflicts for every batch and order or isolate other concurrent calls separately.
+The direct runtime combines this helper with checked lowering and compilation.
 
 ## Requests and prepared kernels
 
@@ -606,7 +585,7 @@ assert plan.writeback_slots == ((1, 0), (2, 1))
 ```
 
 For `state, result = stage(x, state, out)`, the internal call returns updated
-`state` and `out`. The caller can consume either result. The JIT now emits
+`state` and `out`. The caller can consume either result. The JIT emits
 those projections and writeback assignments before parsing and SSA conversion.
 Existing inline and storage analysis propagate writes through aliases while keeping
 helper-local name rebindings local. Void public calls still capture hidden updates.
@@ -726,7 +705,7 @@ Supported ABI entries must be `(str, int)` tuples in a frozenset, with nonempty
 names and positive integer versions; booleans and floats cannot authorize an ABI
 through Python's numeric equality. Runtime name and version must be nonempty.
 
-## TMR c_pointer bridge (task 34.4)
+## TMR c_pointer bridge
 
 `pypto.backend.tmr_bridge.TMRBridge` lowers `c_pointer` ABI version 1 for
 `RuntimeTarget(runtime="tmr", version="1", ...)`, targeting A5/CCEC. This is an
@@ -763,17 +742,17 @@ inherited HF32 mode on AIC cores; AIV preserves that control bit. It drains pipe
 writes back caches and applies the DDR barrier before returning, then restores control
 state with atomics disabled.
 
-This c_pointer path rejects descriptor ABIs; the dedicated runtime path handles the
-supported CANNBotDSL subset. Other unsupported cases fail explicitly: non-ND layouts, ranks outside
+The `c_pointer` path rejects descriptor ABIs. CANNBotDSL uses its own bridge.
+The `c_pointer` bridge also rejects non-ND layouts, ranks outside
 1–5, FP16/BF16 scalars, other architectures/runtimes, logical launch context,
 synchronized/full-resident launches, runtime-allocated output slots and recorded
 Graph replay. Allocate output storage before submitting. CPU tests compile and execute
-argument conversion and checks against pinned TMR headers; mocked completion intrinsics
-verify sequencing, not device visibility. Device acceptance remains task 34.7.
+argument conversion and checks against pinned TMR headers. Mocked completion
+intrinsics verify sequencing. Visibility requires device execution.
 
 ## Raw device-image entry
 
-Hardware kernels (A2/A3 and A5, AIC and AIV) are loaded as raw `.text` bytes.
+On A2/A3 and A5, AIC and AIV execute the `.text` bytes of the linked ELF.
 `kernel_entry` must be at offset zero of a nonempty executable `.text` section.
 The linker option `-e kernel_entry` selects ELF entry metadata; it does not move
 the function. A source wrapper that retains an earlier out-of-line function can
@@ -811,25 +790,51 @@ fingerprints validated output, including effects, ABI and execution requirements
 A downstream executable key must additionally cover bridge version, runtime and
 effective build options. Reuse `ArtifactStore` for locking, publication and leases.
 
-## Validation evidence and limits
+For a persistent JIT request, use `CacheConfig(True, cache_dir)` with an
+identifiable toolchain. Leave `save_kernels` disabled and `save_kernels_dir`
+unset. An explicit output directory or a pass dump forces regeneration.
+A GENERATED hit restores packaged sources. The first `load()` can promote
+them to BINARY_READY. After clearing process-local objects, a READY hit restores
+the callable from binaries on `load()`. Both hits can have `program is None`.
+Use [JIT cache counters](../10-jit-cache.md) to distinguish `generated_hits`,
+`ready_hits`, `generation_builds` and `binary_builds` from exporter activity.
 
-`test_external_contract.py` covers two independent fake providers, result/writeback
-planning, immutable requests, diagnostics, ABI order/units, target capability gates
-and identity invalidation, source handoff after provider directory cleanup, payload
-integrity and reserved manifest paths. `test_external_ir_semantics.py` checks normalized forms
-through round-trip serialization, the default pass pipeline and orchestration
-code generation: explicit public return plus hidden state writeback, inline,
-zero/multi-trip loops, branches, AIC/AIV/MIX and a view-to-root dependency.
+## Common Diagnostics & Enforcement Boundaries
 
-`test_external_registry.py` covers lazy loading, ambiguous selection, lifetimes,
-immutable captures, concurrent loading and builder request isolation. The legacy
-hook regression in `test_extern_kernel.py` runs a full JIT compile.
+| Symptom | Where and why | Remedy |
+| ------- | ------------- | ------ |
+| `ContractError` about whole cache lines or a runtime alignment error | JIT checks size at preparation and the first element at submission | Use packed positive static shapes and a 64-byte multiple for size and starting byte offset from an aligned base. One BF16 element shifts the address by two bytes |
+| Overlap or alias permission error | Normalization catches known aliases. The host checker rejects intersecting CANNBotDSL argument intervals if either writes | Supply disjoint input and output regions, including on replay |
+| Cannot validate a native tensor, conditional or repeated Graph call | HBG cannot project operands or control flow onto the recorded boundary | Pass the final view and scalar arguments at the boundary. Move branches and loops outside the Graph and use one static block |
+| Expected an unconfigured kernel | Discovery received a configured host launch | Call the original `@cb.kernel` object by name |
+| Text-only ELF or stack rejection | CCEC admission found an invalid entry, extra allocated data, relocations or missing/nonzero stack evidence | Link `kernel_entry` first, remove unsupported sections and spills, and regenerate static zero-stack reports |
+| Missing export statistics or preparation bypass | The optional package lacks `device_export_cache_info` or export caching is disabled | Use `cannbot-dsl >= 0.8.5`. Check `CANNBOTDSL_EXPORT_CACHE_DISABLE`, `CANNBOTDSL_CACHE_MEM_DISABLE` and the export cache entry and byte limits |
+| Unsupported prebuilt schema or inconsistent `binary_policy` | The READY reader requires schema 4 and matching per-kernel policy | Rebuild from source with the current toolchain. Editing a version number cannot restore ELF alignment metadata |
 
-`test_external_normalization.py` starts from JIT source and exercises hidden writes
-through nested inline helpers, control flow, partial-write contracts, views, local
-rebindings, signature variants, and unsupported nested-call/overlap diagnostics.
+## Validation Evidence & Limits
 
-These are CPU compiler checks. They do not establish numerical device correctness,
-safe overlapping execution, or full
-runtime completion behavior. Those require the subsequent integration tasks and
-focused device tests. Existing extern APIs continue to use their compatibility path.
+| Tests under `tests/ut/` | What they check |
+| ----------------------- | --------------- |
+| `jit/test_external_contract.py` | Immutable requests, effects, results, ABI units, capabilities and source integrity |
+| `jit/test_external_registry.py` | Lazy discovery, ambiguity, lifetimes, concurrent capture and builder isolation |
+| `jit/test_external_normalization.py` | Inline aliases, control flow, partial writes, views and call-site signatures |
+| `jit/test_external_ir_semantics.py` | IR round trips, passes, hidden updates and view-to-root dependencies across topologies |
+| `jit/test_external_preparation_cache.py` | PREPARED reuse, invalidation, concurrent writers, corruption and bypasses |
+| `jit/test_cannbotdsl_provider.py` | Export validation, descriptor packing, binding checks, conflict ordering and MIX completion protocol |
+| `jit/test_provider_jit_binding.py` | Shared fake and real provider conformance, Graph checks, GENERATED reuse and simulated READY promotion |
+| `jit/test_extern_kernel.py` | C++ declarations, source and include identity, return contracts and legacy hooks |
+| `codegen/test_external_runtime_bridge.py` | Generated `c_pointer` wrappers and host checks against pinned TMR headers |
+| `runtime/test_prebuilt_artifact.py` | Manifest validation, obsolete schema rejection and ELF alignment preservation |
+
+[The A5 system suite](../../../../tests/st/runtime/external_kernel/test_cannbotdsl_runtime.py)
+requires the pinned Simpler package, CANN toolchain and public CANNBotDSL export.
+`--platform=a5 --codegen-only` builds device and orchestration binaries and loads
+callables without launching an NPU. The persistent test requires `cannbot-dsl >= 0.8.5` and checks a READY hit on
+TMR and HBG, unchanged build counters and the `a5-text-only` policy.
+
+On A5, omit `--codegen-only` to check repeated direct and JIT AIC/AIV/MIX chains,
+Graph replay, changed inputs and NaN-filled outputs. The cache test compares
+cold and restored results exactly and checks rejection of a misaligned BF16
+view after HBG reload. These cases do not cover intra-group Cube-to-vector
+buffer handoffs. Cache counters show work avoided. Device visibility and
+latency require device runs and timing measurements, respectively.

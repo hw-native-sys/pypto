@@ -661,9 +661,11 @@ TypePtr DeduceTensorAllToAllVTypeImpl(const std::vector<ExprPtr>& args,
   // (a Scalar[INDEX] Expr), not a compile-time-only kwarg, so a fully dynamic
   // request can flow through IR: only a statically-known ConstInt is
   // range-checked here, exactly as no other dynamic scalar argument in this
-  // op (e.g. send_counts' runtime values) is compile-time-checked either. A
-  // dynamic core_num's positivity is validated at the runtime entry instead.
-  // The InCore composite rail requires a compile-time core_num == 1;
+  // op (e.g. send_counts' runtime values) is compile-time-checked either.
+  // Dynamic validity — including positivity — is the caller's responsibility:
+  // on the CHIP rail a non-positive value is not launched, while the HOST
+  // entry validates it at runtime. The InCore composite rail requires a
+  // compile-time core_num == 1;
   // LowerCompositeOps enforces that, so this deducer only rejects a
   // statically-provable non-positive value no rail could ever honour.
   CheckAllToAllVCoreNumType(args.back(), "pld.tensor.all_to_all_v");
@@ -910,7 +912,8 @@ REGISTER_OP("pld.tensor.all_to_all_v")
     .add_argument("target",
                   "Window-bound DistributedTensor [NR*MAX_RECV, SIZE] — staging area for exchange (InOut)")
     .add_argument("signal",
-                  "Window-bound INT32 DistributedTensor [NR, 1] used as a credit-based cross-rank "
+                  "Window-bound INT32 DistributedTensor [NR, S] with one row per rank in the target domain, "
+                  "used as a credit-based cross-rank "
                   "barrier (InOut); reusable across sequential calls and rank-uniform InCore "
                   "for/while loops (zero-initialise once; do not reset). HOST orchestrators reject "
                   "such loops because loop-carried comm-domain window lifetime management is not modeled")
@@ -924,8 +927,8 @@ REGISTER_OP("pld.tensor.all_to_all_v")
                   "Window-bound INT32 DistributedTensor [NR, 1] — after the barrier, "
                   "recv_counts[src, 0] holds how many rows src sent to this rank (InOut)")
     .add_argument("core_num",
-                  "Scalar[INDEX] requested AIV block limit L (a maximum, not a promise — the "
-                  "admitted block count B is computed at the entry from L)")
+                  "Scalar[INDEX] requested AIV block limit L. All participating ranks must pass the same "
+                  "positive L for each exchange. The entry computes the admitted block count B.")
     .no_memory_spec()
     // stays read-only.
     // Composite collective — the data destination is overwritten, not updated:
@@ -1467,7 +1470,8 @@ REGISTER_OP("builtin.tensor.all_to_all_v")
     .add_argument("target",
                   "Window-bound DistributedTensor [NR*MAX_RECV, SIZE] result window (TPUT destination)")
     .add_argument("signal",
-                  "Window-bound INT32 DistributedTensor [NR, 1] credit-based barrier — +1/+1 rounds "
+                  "Window-bound INT32 DistributedTensor [NR, S] with one row per rank in the target domain; "
+                  "credit-based barrier — +1/+1 rounds "
                   "with wait thresholds 1 and 2, then AtomicAdd(-2) per slot; zero-init once, never reset")
     .add_argument("send_counts",
                   "Window-bound INT32 DistributedTensor [NR] or [NR, 1] — rows to send to each "
@@ -1477,8 +1481,8 @@ REGISTER_OP("builtin.tensor.all_to_all_v")
                   "Window-bound INT32 DistributedTensor [NR, 1] — after the barrier, "
                   "recv_counts[src, 0] holds how many rows src sent to this rank (InOut)")
     .add_argument("core_num",
-                  "Scalar[INDEX] requested AIV block limit L (a maximum, not a promise — the "
-                  "admitted block count B is computed at the entry from L)")
+                  "Scalar[INDEX] requested AIV block limit L. All participating ranks must pass the same "
+                  "positive L for each exchange. The entry computes the admitted block count B.")
     .set_attr<DataType>("dtype")
     .no_memory_spec()
     .set_internal_only(true)

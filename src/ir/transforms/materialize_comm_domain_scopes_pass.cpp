@@ -25,6 +25,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/comm.h"
@@ -39,6 +42,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
@@ -229,7 +233,7 @@ EngineUses EnginesFor(const BufferEngines& engines, const Var* buffer) {
 
 CommEngine EngineForDomain(const EngineUses& uses, const EngineUses& combined) {
   // Only a local-only slot may inherit the sole engine in its coverage group.
-  // With mixed coverage it joins MTE's default (no-workspace) domain.
+  // With mixed coverage it joins the default domain with the MTE slots.
   const auto& required = uses.any() ? uses : combined;
   if (required.count() == 1) {
     if (required[kUrma]) return CommEngine::kURMA;
@@ -237,6 +241,17 @@ CommEngine EngineForDomain(const EngineUses& uses, const EngineUses& combined) {
     if (required[kCcuMs]) return CommEngine::kCCU_MS;
   }
   return CommEngine::kDefault;
+}
+
+// MTE describes the access. On some targets Simpler needs SDMA to map the peer
+// addresses for that access. Decide per physical domain after grouping so a
+// local-only Host domain never inherits a Device window's peer requirement.
+bool NeedsHostSdma(const std::vector<WindowBufferPtr>& slots, const BufferEngines& engines) {
+  if (slots.front()->memory_source_ != "host" || !backend::BackendConfig::IsConfigured()) return false;
+  const auto* spec = PassContext::CurrentBackend()->GetExtension<backend::AscendTargetSpec>();
+  return spec && spec->memory.requires_sdma_for_host_peers &&
+         std::any_of(slots.begin(), slots.end(),
+                     [&](const auto& slot) { return EnginesFor(engines, slot->base_.get()).test(kMte); });
 }
 
 /// A host-orchestration function in PyPTO is declared as either
@@ -969,13 +984,18 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
         auto engines = updated->engines_;
         const bool had_urma = std::find(engines.begin(), engines.end(), "urma") != engines.end();
         const bool had_ccu = std::find(engines.begin(), engines.end(), "ccu") != engines.end();
+        const bool host = updated->slots_.front()->memory_source_ == "host";
+        const bool had_host_sdma = host && std::find(engines.begin(), engines.end(), "sdma") != engines.end();
         const auto first = groups.front().first;
         if (groups.size() == 1 && (first == CommEngine::kURMA) == had_urma &&
-            (!had_ccu || IsCcuEngine(first))) {
+            NeedsHostSdma(updated->slots_, engines_) == had_host_sdma && (!had_ccu || IsCcuEngine(first))) {
           return updated;
         }
         engines.erase(std::remove(engines.begin(), engines.end(), "urma"), engines.end());
         engines.erase(std::remove(engines.begin(), engines.end(), "ccu"), engines.end());
+        // Explicit Device workspaces can belong to opaque kernels. Only
+        // recompute the Host mapping requirement for each new subgroup.
+        if (had_host_sdma) engines.erase(std::remove(engines.begin(), engines.end(), "sdma"), engines.end());
         // A previously bound CCU scope can now contain slots for another engine.
         // Carry the CCU workspace and mode only onto its new CCU subgroups.
         auto attrs = updated->attrs_;
@@ -997,6 +1017,7 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
           scope->attrs_ = attrs;
           const auto engine = groups[i].first;
           if (engine == CommEngine::kURMA) scope->engines_.emplace_back("urma");
+          if (NeedsHostSdma(scope->slots_, engines_)) scope->engines_.emplace_back("sdma");
           if (IsCcuEngine(engine) && had_ccu) {
             scope->engines_.emplace_back("ccu");
             scope->attrs_.emplace_back(kAttrCcuMode, std::string(CcuModeName(engine)));
@@ -1214,10 +1235,12 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
   for (size_t i = pending.size(); i-- > 0;) {
     auto& g = pending[i];
     std::string name_hint = "comm_d" + std::to_string(i);
+    std::vector<std::string> workspaces;
+    if (g.uses_urma) workspaces.emplace_back("urma");
+    if (NeedsHostSdma(g.slots, engines)) workspaces.emplace_back("sdma");
     new_body = std::make_shared<const CommDomainScopeStmt>(
         g.desc.ToDevices(), std::move(g.slots), std::move(name_hint), new_body, g.span,
-        std::vector<std::string>{}, std::vector<std::pair<std::string, std::any>>{},
-        g.uses_urma ? std::vector<std::string>{"urma"} : std::vector<std::string>{});
+        std::vector<std::string>{}, std::vector<std::pair<std::string, std::any>>{}, std::move(workspaces));
   }
 
   if (new_body.get() == func->body_.get()) return func;

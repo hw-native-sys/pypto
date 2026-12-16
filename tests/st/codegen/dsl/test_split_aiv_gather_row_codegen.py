@@ -32,14 +32,11 @@ Unit coverage of (1) lives in
 guard that the admitted region survives all the way through PTO codegen.
 """
 
-from pathlib import Path
-
+import pypto.language as pl
 import pytest
-
-torch = pytest.importorskip("torch")
-
-import pypto.language as pl  # noqa: E402
-from pypto.runtime import RunConfig  # noqa: E402
+import torch
+from harness import st
+from pypto.runtime import RunConfig
 
 POOL_ROWS, HEAD_DIM = 16384, 512
 ROWS, HALF, Q_ROWS = 128, 64, 16
@@ -71,6 +68,10 @@ def sparse_kv_qk(
     return out
 
 
+def _make_sparse_idx() -> torch.Tensor:
+    return ((torch.arange(ROWS, dtype=torch.int64) * 977) % (POOL_ROWS - ROWS)).to(torch.int32)
+
+
 def test_per_lane_gather_row_lowers_to_split_aiv_kernels():
     """The region lowers to an AIV lane that gathers into a HALF UB tile and pushes
     it, and an AIC that pops the FULL tile — no GM staging, no manual barrier."""
@@ -93,36 +94,28 @@ def test_per_lane_gather_row_lowers_to_split_aiv_kernels():
     assert "size=262144" in aic
 
 
-def test_per_lane_gather_row_compiles_to_pto(tmp_path: Path):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        sparse_kv_qk,
+        inputs={
+            "pool": st.randn((POOL_ROWS, HEAD_DIM), pl.BF16, seed=0),
+            "idx": st.tensor((ROWS,), pl.INT32, init=_make_sparse_idx),
+            "q": st.randn((Q_ROWS, HEAD_DIM), pl.BF16, seed=1),
+            "out": st.empty((Q_ROWS, ROWS), pl.FP32),
+        },
+        name="sparse_kv_qk",
+    ),
+)
+def test_per_lane_gather_row_compiles_to_pto(case_run: st.CaseRun) -> None:
     """The lowered kernel survives PTO codegen and emits a .pto."""
-    dump_dir = tmp_path / "split_aiv_gather_row_codegen"
-
-    cfg = RunConfig(
-        platform="a2a3",
-        codegen_only=True,
-        save_kernels=True,
-        save_kernels_dir=str(dump_dir),
-    )
-    # PTO codegen writes the .pto before the downstream kernel-compilation step
-    # (simpler_setup), which is absent in the codegen-only CI env. Capture any
-    # such post-codegen failure — the guard below is on the emitted .pto, which
-    # materializes first.
-    compile_error: Exception | None = None
-    try:
-        sparse_kv_qk.compile(
-            torch.randn(POOL_ROWS, HEAD_DIM, dtype=torch.bfloat16),
-            ((torch.arange(ROWS, dtype=torch.int64) * 977) % (POOL_ROWS - ROWS)).to(torch.int32),
-            torch.randn(Q_ROWS, HEAD_DIM, dtype=torch.bfloat16),
-            torch.empty(Q_ROWS, ROWS, dtype=torch.float32),
-            config=cfg,
-        )
-    except Exception as e:  # noqa: BLE001 - see comment above
-        compile_error = e
-
-    ptos = sorted(dump_dir.rglob("*.pto"))
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    ptos = sorted(case_run.work_dir.rglob("*.pto"))
     assert ptos, (
-        f"codegen emitted no .pto under {dump_dir} for a per-lane gather_row split_aiv region; "
-        f"compile raised before .pto materialized: {compile_error!r}"
+        f"codegen emitted no .pto under {case_run.work_dir} for a per-lane gather_row split_aiv region"
     )
 
 

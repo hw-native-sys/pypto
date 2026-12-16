@@ -63,7 +63,6 @@ struct PTOCodegen::MultiBufferRegion {
 /// Per-function mutable state, reset before emitting each Tile or Buffer function.
 struct PTOCodegen::FunctionState {
   struct EmitCoreState {
-    bool buffer_ir = false;
     std::ostringstream constants_section;
     std::ostringstream body_section;
     std::string constants_indent;  ///< Fixed indent for constants_section (set once per function)
@@ -80,7 +79,6 @@ struct PTOCodegen::FunctionState {
     std::set<const ir::Expr*> unsigned_slot_remainders;
 
     void Reset() {
-      buffer_ir = false;
       constants_section.str("");
       constants_section.clear();
       body_section.str("");
