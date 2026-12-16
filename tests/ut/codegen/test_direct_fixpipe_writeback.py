@@ -7,6 +7,8 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 import subprocess
+import sys
+from pathlib import Path
 from textwrap import indent
 
 import numpy as np
@@ -18,6 +20,10 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.diagnostics import InvalidOperationError
 from pypto.pypto_core import passes
+
+if __name__ == "__main__":
+    # Running the file directly puts only its own directory on the import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tests.benchmarks import a5_fixpipe_store_cast as probe
 from tests.benchmarks import a5_fixpipe_valid_rows as masked
@@ -105,6 +111,39 @@ def test_valid_rows_apply_to_stored_tile(tmp_path, case, arm, output_dtype):
             line for line in text.splitlines() if "pto.alloc_tile " in line and f"loc={space}," in line
         )
         assert ("compact=1" in alloc) == (case == "compact")
+
+
+@pytest.mark.parametrize("direction", ["Out", "InOut"])
+def test_overlapping_parameters_keep_both_writes_on_vector(tmp_path, direction):
+    # Callers can bind both formals to the same GM allocation. The second
+    # write must stay after the first even though only its rounding matches.
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def ordered(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+                x: pl.{direction}[pl.Tensor[[32, 64], pl.BF16]],
+                y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        product = pl.tile.matmul(lhs, rhs)
+        first = pl.tile.cast(product, target_type=pl.BF16, mode="floor")
+        written_x = pl.tile.store(first, [0, 0], x)
+        last = pl.tile.cast(product, target_type=pl.BF16, mode="rint")
+        written_y = pl.tile.store(last, [0, 0], y)
+""")
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=False,
+        )
+    (pto,) = (tmp_path / "kernels").rglob("ordered.pto")
+    stores = [line for line in pto.read_text().splitlines() if "pto.tstore " in line]
+    assert len(stores) == 2
+    assert all("loc=vec" in line for line in stores)
 
 
 def test_store_cast_keeps_vector_when_store_result_is_read(tmp_path):

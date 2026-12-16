@@ -39,7 +39,7 @@ next_out = tile.store(value, [m0, 0], out)
   Both **destination** column offsets stay zero. This removes 384 KiB of logical FP32
   transfers per invocation. Both versions write 192 KiB to GM.
 - **C** compiles the original with the pass enabled. Both sites qualify
-  independently. Only the store source changes. The slice, output SSA binding, offsets,
+  together. Only the store source changes. The slice, output SSA binding, offsets,
   attributes, spans and order survive. Removing the dead cast is idempotent.
 
 ## Eligibility
@@ -77,13 +77,16 @@ Skip explicitly placed scopes. Analyze ordinary loop and branch bodies locally.
   on their existing paths. A5 supports local BF16 atomic adds, but the fold
   leaves atomic stores unchanged. The cast fold is disabled on A2/A3.
 
-Require every use of the **same output** and its aliases to be an eligible
-write or a direct forwarding of the buffer. Reloading a store result would
-create a cross-core read, so the write stays on Vector. Store offsets, valid
-rows and control conditions must be available on Cube. A scalar read from
-a tile can run on Vector after memory inference even when the input starts
-in Acc. Track these dependencies through arithmetic and casts. Independent
-outputs can still fold in a kernel that retains Vector work.
+Different output parameters can share one GM allocation. Move stores to Cube
+together only when all potentially overlapping writes qualify. A reload of
+the stored value or a SIMT launch accessing the output can observe the order
+of those writes. Keep the original stores in either case. A pinned
+`set_validshape` binding stays intact for `InitMemRef` to validate.
+
+Store offsets, valid rows and control conditions must be available on Cube.
+A tile read can execute on Vector even when its input starts in Acc. Track
+dependencies through arithmetic, casts and loop results. Scalar, array and
+tuple carries can depend on a Vector update in a previous iteration.
 
 ## PyPTO-Lib opportunities
 
@@ -122,11 +125,13 @@ are a lower bound. The six isolated sites have no confirmed full entry here.
 | Isolated | MX with partial validity | DeepSeek V4.1 `gemm.py` 92 | 1 |
 | Isolated | MX | DeepSeek V4.1 `decode_indexer.py` 1191, 1200 | 2 |
 
-Replaying the pass on the 353 entry builds and five helper builds increased
-coverage from 3 to **7 of 7** observed entry sites (8 to 16 of 16 occurrences)
-and from zero to **6 of 6** isolated sites. This covers all 13 locations
-and 22 occurrences in the two-dimensional store survey. Each changed program passed structural
-binding, property and idempotence checks.
+Replaying the pass on 353 entry builds and five helper builds folded
+**6 of 7** entry sites (15 of 16 occurrences) and **6 of 6** isolated sites.
+That covers 12 of 13 locations and 21 of 22 occurrences. The earlier replay
+also folded `vision.py:285`. That kernel writes both the output and an
+`InOut` scratch parameter. The function pass cannot prove that their buffers
+are disjoint, so it now keeps those writes on their original cores.
+Each changed program passed structural binding, property and idempotence checks.
 
 PTO and object disassembly of representative builds showed a direct GM
 writeback and one fewer Vector conversion and push per fold. The AIV kernel
@@ -159,7 +164,9 @@ to −4096. Inputs are exact multiples of 1/8. The MX scale factors cancel.
 Compare every BF16 word with the FP64 product rounded to BF16 or the sentinel.
 
 ```bash
-export rows_dir="$(mktemp -d "$PWD/build_output/fixpipe-rows.XXXXXXXX")"
+mkdir -p "$PWD/build_output" || exit 1
+rows_dir="$(mktemp -d "$PWD/build_output/fixpipe-rows.XXXXXXXX")" || exit 1
+export rows_dir
 python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" build
 task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
     --run 'python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" dispatch'
@@ -316,7 +323,9 @@ inside TaskQueue. The valid-row probe accepts the same option for both stages.
 ```bash
 source .claude/skills/testing/load-env.sh
 export PYTHONPATH="$PWD/python:$PWD/runtime:$PWD/runtime/python:$PWD:$PYTHONPATH"
-export probe_dir="$(mktemp -d "$PWD/build_output/fixpipe.XXXXXXXX")"
+mkdir -p "$PWD/build_output" || exit 1
+probe_dir="$(mktemp -d "$PWD/build_output/fixpipe.XXXXXXXX")" || exit 1
+export probe_dir
 export probe=tests/benchmarks/a5_fixpipe_store_cast.py
 python "$probe" "$probe_dir" freeze
 for arm in vector store fp32 fold; do

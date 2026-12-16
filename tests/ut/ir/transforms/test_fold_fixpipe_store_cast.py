@@ -9,9 +9,17 @@
 
 """Legality and placement of the opt-in Ascend950 GM writeback fold."""
 
+import sys
+from pathlib import Path
+
 import pypto.language as pl
 import pytest
 from pypto import backend, ir, passes
+from pypto.backend._ptoas_locate import find_ptoas_binary
+
+if __name__ == "__main__":
+    # Running the file directly puts only its own directory on the import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from tests.benchmarks import a5_fixpipe_store_cast as probe
 from tests.benchmarks import a5_fixpipe_valid_rows as masked
@@ -35,6 +43,21 @@ def _before_fold(program):
         if step.get_name() == "CanonicalizeTileSlice":
             return program
     pytest.fail("Missing slice canonicalization")
+
+
+def _compile_folded_loop(program, tmp_path, name):
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=find_ptoas_binary() is None,
+            dump_passes=False,
+        )
+    (pto,) = tmp_path.rglob(f"{name}.pto")
+    text = pto.read_text()
+    assert "pto.tcvt " not in text
+    assert any("loc=acc, dtype=f32" in line for line in text.splitlines() if "pto.tstore " in line)
 
 
 def _statements(program: ir.Program, name: str):
@@ -144,7 +167,7 @@ def test_store_origin_and_unused_rows_do_not_affect_legality():
 
 
 @pytest.mark.parametrize(("m", "n"), [(16, 256), (32, 48), (80, 32)])
-def test_whole_loop_product_with_dynamic_rows_and_column_offset(m, n):
+def test_whole_loop_product_with_dynamic_rows_and_column_offset(tmp_path, m, n):
     rows = pl.dynamic("rows")
 
     @pl.jit
@@ -168,7 +191,9 @@ def test_whole_loop_product_with_dynamic_rows_and_column_offset(m, n):
             y[row : row + m, col : col + n] = pl.cast(acc, pl.BF16, mode="rint")
         return y
 
-    before = _before_fold(projection.specialize())
+    program = projection.specialize()
+    _compile_folded_loop(program, tmp_path, "projection_block")
+    before = _before_fold(program)
     fold = passes.fold_fixpipe_store_cast()
     after = fold(before)
     assert ir.python_print(before).count("tile.cast(") == 1
@@ -236,11 +261,10 @@ class Program:
         {"extra": "sent = pl.tile.move(last, target_memory=pl.Mem.Vec)"},
     ],
 )
-def test_ineligible_store_does_not_block_an_independent_output(kwargs):
+def test_ineligible_store_preserves_order_across_potentially_aliased_outputs(kwargs):
     before = _epilogue(**kwargs)
     after = passes.fold_fixpipe_store_cast()(before)
-    assert ir.python_print(after).count("tile.cast(") == 1
-    assert _statements(before, "kernel")[-1] is _statements(after, "kernel")[-1]
+    ir.assert_structural_equal(after, before)
     ir.verify_structural_bindings(after)
 
 
@@ -257,16 +281,91 @@ def test_preserve_shared_values_and_ordered_writes(kwargs):
     ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
 
 
-def test_metadata_retains_its_operand_but_allows_other_fold():
+def test_metadata_retains_its_operand_and_preserves_store_order():
     before = _epilogue(store=', attrs={"dumps": [u]}')
     after = passes.fold_fixpipe_store_cast()(before)
-    assert ir.python_print(after).count("tile.cast(") == 1
+    ir.assert_structural_equal(after, before)
     body = _statements(after, "kernel")
     first_cast, last_store = body[4], body[-1]
     assert isinstance(first_cast, ir.AssignStmt) and isinstance(last_store, ir.AssignStmt)
     assert isinstance(last_store.value, ir.Call)
     assert last_store.value.attrs["dumps"][0] is first_cast.var
     ir.verify_structural_bindings(after)
+
+
+@pytest.mark.parametrize(("stop", "update"), [("2", "row"), ("count", "i")])
+@pytest.mark.parametrize("limit_rows", [False, True])
+def test_vector_dependent_array_carry_keeps_store_on_vector(stop, update, limit_rows):
+    valid = "limited = pl.tile.set_validshape(value, index, 64)" if limit_rows else ""
+    source, offset = ("limited", "0") if limit_rows else ("value", "index")
+    before = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               idx: pl.Tensor[[1, 16], pl.INT32], y: pl.Out[pl.Tensor[[64, 64], pl.BF16]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        indices = pl.tile.load(idx, [0, 0], [1, 16], target_memory=pl.Mem.Vec)
+        row = pl.tile.read(indices, [0, 0])
+        count = pl.cast(row, pl.INDEX)
+        seed = pl.array.create(1, pl.INT32)
+        for i, (carry,) in pl.range({stop}, init_values=(seed,)):
+            updated = pl.array.update_element(carry, 0, {update})
+            result = pl.yield_(updated)
+        index = pl.cast(pl.array.get_element(result, 0), pl.INDEX)
+        value = pl.tile.cast(acc, target_type=pl.BF16, mode="rint")
+        {valid}
+        written = pl.tile.store({source}, [{offset}, 0], y)
+""")
+    ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
+@pytest.mark.parametrize("operand", ["y", "written"])
+def test_simt_output_access_keeps_store_on_vector(operand):
+    before = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.SIMT)
+    def update(self, dst: pl.InOut[pl.Tensor[[32, 64], pl.BF16]]):
+        pl.simt.store(dst, (0, 0), pl.const(1.0, pl.BF16))
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        product = pl.tile.matmul(lhs, rhs)
+        value = pl.tile.cast(product, target_type=pl.BF16, mode="rint")
+        written = pl.tile.store(value, [0, 0], y)
+        updated = pl.simt.launch(self.update, {operand}, block_dims=(32, 1, 1), result_param_indices=(0,))
+        return updated
+""")
+    ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+def test_pinned_validity_binding_survives_for_alias_validation(rows):
+    before = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        product = pl.tile.matmul(lhs, rhs)
+        value = pl.tile.cast(product, target_type=pl.BF16, mode="rint")
+        valid: pl.Tile[[32, 64], pl.BF16, pl.MemRef("pinned"), pl.Mem.Vec] = pl.tile.set_validshape(
+            value, {rows}, 64
+        )
+        written = pl.tile.store(valid, [0, 0], y)
+""")
+    after = passes.fold_fixpipe_store_cast()(before)
+    ir.assert_structural_equal(after, before)
+    with pytest.raises(ValueError, match="different or unproven address"):
+        passes.init_mem_ref()(passes.infer_tile_memory_space()(after))
 
 
 @pytest.mark.parametrize("other_use", ["", "keep = pl.tile.add(acc, acc)"])
@@ -331,7 +430,7 @@ class Program:
 
 
 @pytest.mark.parametrize("output_dtype", [pl.BF16, pl.FP16])
-def test_dynamic_in_place_reduction(output_dtype):
+def test_dynamic_in_place_reduction(tmp_path, output_dtype):
     @pl.jit
     def reduce_blocks(
         a: pl.Tensor[[32, 64], pl.FP16],
@@ -346,7 +445,9 @@ def test_dynamic_in_place_reduction(output_dtype):
             y[:, :] = pl.cast(acc, output_dtype, mode="rint")
         return y
 
-    before = _before_fold(reduce_blocks.specialize())
+    program = reduce_blocks.specialize()
+    _compile_folded_loop(program, tmp_path, "dynamic_reduction")
+    before = _before_fold(program)
     after = passes.fold_fixpipe_store_cast()(before)
     assert ir.python_print(before).count("tile.cast(") == 1
     assert "tile.cast(" not in ir.python_print(after)

@@ -33,7 +33,7 @@ next_out = tile.store(value, [m0, 0], out)
 - **B** 在私有副本中仅将两条赋值的右侧改为 `acc[:, 0:h]` 和 `acc[:, h : 2 * h]`。
   两个 `tile.store` 直接读取 Acc 窗口，目标列偏移都保留为零。每次调用减少 384 KiB 的 FP32 传输，
   两条路径均向 GM 写入 192 KiB。
-- **C** 对原始代码开启折叠。两个位置分别满足条件。仅替换存储源，
+- **C** 对原始代码开启折叠。两个位置均满足条件。仅替换存储源，
   保留切片、输出 SSA 绑定、偏移、属性、源码位置和顺序。删除失去用途的转换后再次运行结果不变。
 
 ## 适用条件
@@ -58,11 +58,12 @@ next_out = tile.store(value, [m0, 0], out)
 - 默认 `round`、显式饱和、分阶段累加、部分有效列、显式缓存策略、ReLU、NZ 和不支持的视图均保留原路径。
   A5 支持本地 BF16 原子加，折叠过程保留原子存储的原路径。A2/A3 不启用转换折叠。
 
-只有**同一个输出**及其别名的所有使用点都为可折叠的写入或纯转发时才一起改写。
-重新加载写入后的结果会引入跨核读取，因此保留原来的 Vector 存储。
+不同的输出参数可能共享同一块 GM 存储。只有所有可能重叠的写入都符合条件时，才将它们一起移到 Cube。
+重新加载存储结果或通过 SIMT 启动访问输出时，写入顺序会影响结果，因此保留原来的存储。
+带显式内存绑定的 `set_validshape` 也须保留，以便 `InitMemRef` 验证。
+
 偏移、有效行数和控制条件必须在 Cube 上可用。即使分块暂存于 Acc，内存推断也可能将读取它的标量运算放在 Vector 上。
-这些标量通过算术或类型转换传递时仍受此限制。
-即使内核还有其他 Vector 运算，也可以折叠相互独立的输出。
+通过算术、类型转换及循环结果追踪这些依赖。循环携带的标量、数组和元组都可能依赖上一次迭代中的 Vector 更新。
 
 ## PyPTO-Lib 中的优化机会
 
@@ -95,8 +96,10 @@ constexpr 特化只计一次。353 个成功构建中有 7,439 个 InCore 函数
 | 独立回放 | MX 且部分有效 | DeepSeek V4.1 `gemm.py` 92 | 1 |
 | 独立回放 | MX | DeepSeek V4.1 `decode_indexer.py` 1191、1200 | 2 |
 
-回放 353 个入口构建和 5 个独立构建后，覆盖的入口位置从 3 处增至 **7/7**，候选实例从 8 个增至 16/16。
-独立回放中从零增至 **6/6**，合计覆盖上述二维存储范围内的全部 13 个源码位置和 22 个候选实例。
+回放 353 个入口构建和 5 个独立构建后，入口位置覆盖 **6/7**（15/16 个候选实例），
+独立回放覆盖 **6/6**，合计覆盖 13 个源码位置中的 12 个、22 个候选实例中的 21 个。
+早期回放还折叠了 `vision.py:285`。该内核同时写入输出与 `InOut` 临时缓冲区，
+函数级 pass 无法证明两者的存储互不重叠，因此现在保留这些写入原来的执行核。
 所有改写过的程序均通过结构绑定、属性和幂等性检查。
 
 代表性构建的 PTO 与目标文件反汇编显示，每次折叠都产生直接写回 GM 的指令，并消除一次 Vector 转换和一次推送。
@@ -122,7 +125,9 @@ GLM 查询吸收、视觉和 MX 评分仍有其他 Vector 运算。视觉线性�
 逐字检查 BF16 结果，应等于舍入为 BF16 的 FP64 乘积或保护值。
 
 ```bash
-export rows_dir="$(mktemp -d "$PWD/build_output/fixpipe-rows.XXXXXXXX")"
+mkdir -p "$PWD/build_output" || exit 1
+rows_dir="$(mktemp -d "$PWD/build_output/fixpipe-rows.XXXXXXXX")" || exit 1
+export rows_dir
 python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" build
 task-submit --device auto --device-num 1 --max-time 300 --timeout 0 \
     --run 'python tests/benchmarks/a5_fixpipe_valid_rows.py "$rows_dir" dispatch'
@@ -250,7 +255,9 @@ PyPTO 的转换 API 将非有限数细节交给目标。记录 NaN 位模式并�
 ```bash
 source .claude/skills/testing/load-env.sh
 export PYTHONPATH="$PWD/python:$PWD/runtime:$PWD/runtime/python:$PWD:$PYTHONPATH"
-export probe_dir="$(mktemp -d "$PWD/build_output/fixpipe.XXXXXXXX")"
+mkdir -p "$PWD/build_output" || exit 1
+probe_dir="$(mktemp -d "$PWD/build_output/fixpipe.XXXXXXXX")" || exit 1
+export probe_dir
 export probe=tests/benchmarks/a5_fixpipe_store_cast.py
 python "$probe" "$probe_dir" freeze
 for arm in vector store fp32 fold; do

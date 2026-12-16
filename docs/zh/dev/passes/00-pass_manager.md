@@ -486,8 +486,12 @@ from pypto.pypto_core import passes
 pm = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
 result = pm.run_passes(program)
 
-# With verification via PassContext
-with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.AFTER)]):
+# Ascend950 captures the opt-in setting when the manager is constructed.
+with passes.PassContext(
+    [passes.VerificationInstrument(passes.VerificationMode.AFTER)],
+    enable_fixpipe_store_cast=True,
+):
+    pm = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
     result = pm.run_passes(program)
 ```
 

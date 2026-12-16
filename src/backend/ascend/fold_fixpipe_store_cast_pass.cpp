@@ -82,9 +82,9 @@ class StoreFacts final : public IRVisitor {
   std::unordered_map<const Var*, VarPtr> products;
   std::unordered_map<const Var*, const Var*> aliases;
   std::unordered_map<const Var*, const Var*> outputs;
-  // Every operand use of an output buffer must be an eligible store
-  // destination. A read through the returned SSA name also belongs to it.
-  std::unordered_map<const Var*, size_t> output_operands;
+  // Tensor parameters have no noalias guarantee. Count all potentially
+  // conflicting accesses together, including uses of returned SSA aliases.
+  size_t output_operands = 0;
   std::vector<SeqStmtsPtr> blocks;
 
   bool CubeAvailable(const ExprPtr& expr) const { return !unavailable_.count(expr.get()); }
@@ -93,9 +93,7 @@ class StoreFacts final : public IRVisitor {
   // inside an expression consumes it, including nested tuples and submits.
   void VisitExpr(const ExprPtr& expr) override {
     const auto* parent = parent_;
-    if (parent) {
-      if (auto out = Output(expr)) ++output_operands[out];
-    }
+    if (parent && Output(expr)) ++output_operands;
     parent_ = expr.get();
     IRVisitor::VisitExpr(expr);
     parent_ = parent;
@@ -142,8 +140,7 @@ class StoreFacts final : public IRVisitor {
     if (left == right) {
       if (left) outputs.emplace(result.get(), left);
     } else {
-      if (left) ++output_operands[left];
-      if (right) ++output_operands[right];
+      ++output_operands;
     }
   }
 
@@ -177,18 +174,22 @@ class StoreFacts final : public IRVisitor {
   void VisitStmt_(const ForStmtPtr& loop) override {
     const auto first_block = blocks.size();
     for (const auto& arg : loop->iter_args_) {
-      // A scalar carry can depend on a Vector update on the back edge.
-      if (As<ScalarType>(arg->GetType())) unavailable_.insert(arg.get());
       VisitExpr(arg->initValue_);
+      // Scalar, array and tuple carries can all hide Vector updates on
+      // the back edge. Only buffer carries have separate provenance checks.
+      const auto type = arg->GetType();
+      if ((!As<TileType>(type) && !As<TensorType>(type)) || !CubeAvailable(arg->initValue_)) {
+        unavailable_.insert(arg.get());
+      }
       RememberAlias(arg, arg->initValue_);
     }
     for (const auto& [key, value] : loop->attrs_) {
       ForEachAttrExpr(value, [this](const ExprPtr& expr) { VisitExpr(expr); });
     }
     IRVisitor::VisitStmt_(loop);
-    if (!CubeAvailable(loop->start_) || !CubeAvailable(loop->stop_) || !CubeAvailable(loop->step_)) {
-      blocks.resize(first_block);
-    }
+    const bool cube_bounds =
+        CubeAvailable(loop->start_) && CubeAvailable(loop->stop_) && CubeAvailable(loop->step_);
+    if (!cube_bounds) blocks.resize(first_block);
     const auto start = As<ConstInt>(loop->start_);
     const auto stop = As<ConstInt>(loop->stop_);
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
@@ -198,7 +199,9 @@ class StoreFacts final : public IRVisitor {
       --uses[loop->iter_args_[i].get()];
       const auto& value = loop->body_->yield_values_[i];
       MergeOutputs(result, loop->iter_args_[i], value);
-      if (As<ScalarType>(result->GetType())) unavailable_.insert(result.get());
+      if (!cube_bounds || !CubeAvailable(loop->iter_args_[i]) || !CubeAvailable(value)) {
+        unavailable_.insert(result.get());
+      }
       const auto yielded = AsVarLike(value);
       if (!yielded) continue;
       aliases.emplace(result.get(), yielded.get());
@@ -213,7 +216,7 @@ class StoreFacts final : public IRVisitor {
   void VisitStmt_(const WhileStmtPtr& loop) override {
     for (const auto& arg : loop->iter_args_) {
       VisitExpr(arg->initValue_);
-      if (auto out = Output(arg->initValue_)) ++output_operands[out];
+      if (Output(arg->initValue_)) ++output_operands;
     }
     IRVisitor::VisitStmt_(loop);
     for (const auto& result : loop->return_vars_) unavailable_.insert(result.get());
@@ -241,6 +244,16 @@ class StoreFacts final : public IRVisitor {
     }
   }
 
+  void VisitStmt_(const SimtLaunchStmtPtr& launch) override {
+    // Launch operands have no parent Call. A SIMT helper can read or
+    // overwrite GM on Vector, including through a post-store SSA name.
+    for (const auto& arg : launch->args_) {
+      if (As<TensorType>(arg->GetType())) ++output_operands;
+    }
+    IRVisitor::VisitStmt_(launch);
+    for (const auto& result : launch->results_) unavailable_.insert(result.get());
+  }
+
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     definitions.emplace(stmt->var_.get(), stmt->value_);
     VisitExpr(stmt->value_);
@@ -259,6 +272,11 @@ class StoreFacts final : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& call) override {
+    // A store outside the tracked Out aliases (e.g. through an InOut
+    // parameter) can still write the same allocation.
+    if (IsOp(call, "tile.store") && call->args_.size() >= 3 && !Output(call->args_[2])) {
+      ++output_operands;
+    }
     // Scalar computation must survive the Cube/Vector split. Before memory
     // inference a tile input can still move to Vec, even from Acc, so the
     // producer's current placement cannot prove a tile read runs on Cube.
@@ -400,8 +418,8 @@ bool PlainDestination(const CallPtr& store, const TileTypePtr& window, DataType 
   return true;
 }
 
-// A plan belongs to one output. If an output also has an incompatible store,
-// keep its writes on their original core so no ordering edge is lost.
+// Commit the whole group in source order or keep all writes on their
+// original cores. Moving only some writes could reorder overlapping stores.
 struct Plan {
   std::vector<const AssignStmt*> remove;
   std::vector<std::pair<const AssignStmt*, AssignStmtPtr>> replace;
@@ -438,6 +456,10 @@ AssignStmtPtr FindCast(const std::vector<StmtPtr>& stmts, size_t index, VarPtr c
     if (!call || !LookupOpEntry(call->op_) || !call->attrs_.empty()) return nullptr;
     if (!path.validity && IsOp(call, "tile.set_validshape") && call->args_.size() == 3 &&
         call->kwargs_.empty()) {
+      // InitMemRef must still validate a user-pinned alias against its
+      // source, even when the validity update itself would be redundant.
+      const auto type = As<TileType>(stmt->var_->GetType());
+      if (!type || type->memref_) return nullptr;
       path.validity = stmt;
       current = AsVarLike(call->args_[0]);
       continue;
@@ -541,26 +563,21 @@ FunctionPtr FoldEpilogue(const FunctionPtr& func) {
     if (func->param_directions_[i] == ParamDirection::Out) facts.outputs.emplace(param, param);
   }
   facts.VisitFunction(func);
-  std::unordered_map<const Var*, Plan> plans;
+  Plan plan;
   for (const auto& block : facts.blocks) {
     const auto& stmts = block->stmts_;
     for (size_t i = 0; i < stmts.size(); ++i) {
       const auto stmt = As<AssignStmt>(stmts[i]);
       const auto store = stmt ? As<Call>(stmt->value_) : nullptr;
       if (!IsOp(store, "tile.store") || !LookupOpEntry(store->op_) || store->args_.size() != 3) continue;
-      if (auto out = facts.Output(store->args_[2])) PlanStore(stmts, i, facts, *target, plans[out]);
+      PlanStore(stmts, i, facts, *target, plan);
     }
   }
+  if (plan.stores == 0 || plan.stores != facts.output_operands) return func;
   ApplyPlans apply;
-  for (const auto& param : func->params_) {
-    const auto it = plans.find(param.get());
-    if (it == plans.end()) continue;
-    const auto& plan = it->second;
-    if (plan.stores != facts.output_operands[param.get()]) continue;
-    for (auto stmt : plan.remove) apply.edits.emplace(stmt, nullptr);
-    apply.edits.insert(plan.replace.begin(), plan.replace.end());
-  }
-  return apply.edits.empty() ? func : apply.VisitFunction(func);
+  for (auto stmt : plan.remove) apply.edits.emplace(stmt, nullptr);
+  apply.edits.insert(plan.replace.begin(), plan.replace.end());
+  return apply.VisitFunction(func);
 }
 
 }  // namespace
