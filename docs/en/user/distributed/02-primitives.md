@@ -279,7 +279,29 @@ _, final = pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.U
 ready = pld.system.wait_event(final)
 ```
 
-Consume the destinations after `pld.system.wait_event` succeeds. The caller is responsible for publishing and completing every NoCqe prefix. To hand a GET or PUT to the task instead, omit all three controls and consume its event with `pld.system.defer_wait_event` in the same branch and loop iteration.
+A successful `pld.system.wait_event` completes on the **issuing** rank, and what that
+permits differs by direction:
+
+- **GET** — the destination is this rank's own tensor, so read it as soon as the wait succeeds.
+- **PUT** — the destination is the peer's window. The wait means the source tensor may be
+  reused; it says nothing to the receiver, which can still read stale or partial data. The
+  sender must notify the receiver after the wait, and the receiver must wait for that
+  notification before reading its window:
+
+```python
+ctx = pld.get_comm_ctx(signal)                 # `signal` is a window shared by the domain
+rank, world = pld.rank(ctx), pld.world_size()
+
+ready = pld.system.wait_event(final)           # sender: transfer done, src reusable
+for peer in pl.range(world):                   # tell every peer it may read
+    if peer != rank:
+        pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+for peer in pl.range(world):                   # and wait for theirs before reading mine
+    if peer != rank:
+        pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+```
+
+The caller is responsible for publishing and completing every NoCqe prefix. To hand a GET or PUT to the task instead, omit all three controls and consume its event with `pld.system.defer_wait_event` in the same branch and loop iteration.
 
 ## Put and Get (`pld.tensor.*`)
 

@@ -238,7 +238,27 @@ _, final = pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.U
 ready = pld.system.wait_event(final)
 ```
 
-在 `pld.system.wait_event` 成功后使用目的张量。调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 或 PUT 完成责任交给 task，省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
+`pld.system.wait_event` 成功只代表**发起方**这一侧完成，两个方向的含义不同：
+
+- **GET**：目的张量在本 rank，wait 成功后即可读取。
+- **PUT**：目的张量是对端的 window。wait 成功只表示源张量可以复用，并不通知接收方；接收方
+  仍可能读到陈旧或不完整的数据。发送方必须在 wait 之后通知接收方，接收方必须等到该通知后
+  才能读取自己的 window：
+
+```python
+ctx = pld.get_comm_ctx(signal)                 # signal 是该通信域共享的 window
+rank, world = pld.rank(ctx), pld.world_size()
+
+ready = pld.system.wait_event(final)           # 发送方：传输完成，src 可复用
+for peer in pl.range(world):                   # 通知每个对端可以读取
+    if peer != rank:
+        pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+for peer in pl.range(world):                   # 读取本地 window 前等待对端通知
+    if peer != rank:
+        pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+```
+
+调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 或 PUT 完成责任交给 task，省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
 
 ## Put 和 Get (`pld.tensor.*`)
 
