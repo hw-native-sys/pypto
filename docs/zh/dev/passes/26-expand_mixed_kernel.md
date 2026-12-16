@@ -226,8 +226,15 @@ C2V 等待位于 PIPE_V，而 GM load 位于 MTE2。因此本 Pass 将完整、�
 对于带 padding 的尾块，Pass 只将各维均为正的静态有效区域复制到原物理形状的新 tile 中，
 再恢复其有效形状。ND `TINSERT` 会检查源 tile 的两个物理维度。由于 `tile.slice` 在原生
 代码中保留快照的物理行列数，只要其中一维超过目标，Pass 就先用 `tile.extract` 将多列窗口
-复制到紧凑的独立 tile 中。单列窗口保留原有的列主序复制路径。动态或空的
-消费者有效区域需要显式 tile move。生产侧 GM store 保留，以维持调用方可见
+复制到紧凑的独立 tile 中。
+
+从多列快照读取 FP32 `[N, 1]` 时，逐行搬运可能因列偏移导致源地址未对齐，也可能因目标行跨度
+只有 4 字节导致写地址未对齐。本 Pass 从对齐的矩阵基址按元素索引 `(row + i) * width + col` 执行
+gather，再将连续的 `[1, N]` 结果 reshape 为列向量。对于只有 `V` 行有效的尾块，本 Pass
+在 gather 前将行索引上限设为 `row + V - 1`，再恢复 `valid_shape=[V, 1]`。即使只有一个
+有效元素，中间的行向量仍满足对齐约束。
+
+动态或空的消费者有效区域需要显式 tile move。生产侧 GM store 保留，以维持调用方可见
 的张量写入；消费者的数据完全来自 C2V，不依赖这些 GM store。Pass 不插入流水线 barrier 或
 set/wait 指令。
 

@@ -747,5 +747,64 @@ class Program:
         assert cpp.index(f"TRESHAPE({view}, {source});") < cpp.index(f"{view}.SetValidShape(")
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("height", "valid", "index_dtype"),
+    [(32, 32, pl.INT32), (16, 8, pl.INT32), (16, 1, pl.INT64), (16, 7, pl.INDEX)],
+)
+def test_direct_c2v_column_codegen(tmp_path: Path, height: int, valid: int, index_dtype):
+    """A5 column loads must gather into an aligned row, including short tails (#3897)."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[32, 32], pl.BF16],
+            b: pl.Tensor[[32, 32], pl.BF16],
+            scratch: pl.InOut[pl.Tensor[[32, 32], pl.FP32]],
+            out: pl.Out[pl.Tensor[[valid, 1], pl.FP32]],
+            row: pl.Scalar[index_dtype],
+            col: pl.Scalar[index_dtype],
+        ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[valid, 1], pl.FP32]]:
+            left = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            right = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(left, target_memory=pl.Mem.Left)
+            rhs = pl.move(right, target_memory=pl.Mem.Right)
+            acc = pl.matmul(lhs, rhs)
+            scratch = pl.store(acc, [0, 0], scratch)
+            value = pl.load(scratch, [row, col], [height, 1], valid_shape=[valid, 1])
+            result = pl.add(value, 1.0)
+            out = pl.store(result, [0, 0], out)
+            return scratch, out
+
+    has_ptoas = find_ptoas_binary() is not None
+    ir.compile(
+        Program,
+        output_dir=str(tmp_path),
+        backend_type=BackendType.Ascend950,
+        dump_passes=False,
+        skip_ptoas=not has_ptoas,
+    )
+    mlir = (tmp_path / ("ptoas" if has_ptoas else "kernels") / "kernel.pto").read_text()
+    body = _function_body(mlir, "kernel_aiv")
+    (gather,) = [line for line in body.splitlines() if "pto.tgather ins(" in line]
+    assert "dtype=f32, rows=32, cols=32" in gather
+    assert f"dtype=f32, rows=1, cols={height}," in gather
+    assert "pto.tmov " not in body
+    if valid < height:
+        assert body.index("pto.tmins") < body.index("pto.tgather")
+        assert "pto.set_validshape" in body
+    if has_ptoas:
+        # A row-major subview -> column-major TMOV can return correct numbers
+        # even when its per-row vector loads and stores violate UB alignment.
+        aiv = (tmp_path / "kernels" / "aiv" / "kernel_aiv.cpp").read_text()
+        consumer = aiv.split("TPOP<", 1)[1]
+        assert consumer.index("TFREE<") < consumer.index("TGATHER(")
+        assert "TMOV(" not in consumer
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
