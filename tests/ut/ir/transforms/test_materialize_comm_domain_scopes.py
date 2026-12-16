@@ -469,7 +469,11 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             pl.Tensor[[1], pl.UINT8],
         ]:
             pl.func_attr(
-                {"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather", "buffer_ir_selected": False}
+                {
+                    "builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
+                    "buffer_ir_selected": False,
+                    "deferred_completion_waiter": True,
+                }
             )
             self.__ccu_allgather_bf16_p2_2_16_sched(data, dst)
             return dst, sig, order

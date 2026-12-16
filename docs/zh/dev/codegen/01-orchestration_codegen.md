@@ -568,6 +568,8 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 可选参数 `runtime` 指定 Simpler 运行时 ABI。省略时使用当前 `PassContext` 的运行时，若无上下文则使用默认的
 `tensormap_and_ringbuffer`。在 `host_build_graph` 下，带有 `deferred_completion_waiter` 属性的内核在提交时设置
 `may_defer`，Graph 函数体内的提交也遵循此规则。
+在 `CCU_SCHED` 和 `CCU_MS` 两种模式下，CCU allgather 降级时都会给 AIV 包装函数加上该属性。
+包装函数向运行时注册 CCU 的 DONE 事件，任务可以在包装函数返回后才完成。
 
 对发布或等待对端信号的任务，HBG 还会设置 `launch_spec.set_phase_anchor(true)`。
 代码生成器检查各个实际调度的内核是否调用 `pld.system.notify`、`pld.system.wait` 或
