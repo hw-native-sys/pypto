@@ -42,7 +42,14 @@ def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
 
 
 def put_async(
-    dst: DistributedTensor, peer: IntLike, src: Tensor, session: AsyncSession
+    dst: DistributedTensor,
+    peer: IntLike,
+    src: Tensor,
+    session: AsyncSession,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
 ) -> tuple[DistributedTensor, AsyncEvent]:
     """Build a single-peer PUT from a dense local GM view to a remote window.
 
@@ -59,12 +66,23 @@ def put_async(
         peer: Rank receiving the transfer.
         src: Local GM source with the same shape and dtype as dst.
         session: AIV-local URMA session created by pld.system.make_session.
+        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: Native queue publication policy. Wait does not publish deferred work.
+        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
 
     Returns:
         The destination alias and its completion event. Complete the event exactly once.
     """
     (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
-    call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session))
+    call = _ir_tile.put_async(
+        dst_expr,
+        _unwrap(peer),
+        _unwrap(src),
+        _unwrap(session),
+        cqe_policy=cqe_policy,
+        submit_mode=submit_mode,
+        batch_size=batch_size,
+    )
     return _wrap_async_transfer_result(dst, call)
 
 

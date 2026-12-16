@@ -3446,14 +3446,6 @@ def test_tile_put_async_returns_dst_alias_and_event():
     assert isinstance(call.type.types[1], ir.AsyncEventType)
 
 
-def test_tile_get_rejects_batch_size_above_int_max():
-    span = ir.Span.unknown()
-    dst = _make_tensor_var("dst", [32], DataType.FP32, span)
-    src = _make_distributed_tensor_var("src", [32], DataType.FP32, span)
-    with pytest.raises(ValueError, match="INT32_MAX"):
-        dist_tile_ops.get_async(dst, 1, src, _make_session(span), batch_size=1 << 31, span=span)
-
-
 def test_tile_put_async_requires_session_handle():
     """The session operand must be a handle even when the peer is a valid rank."""
     span = ir.Span.unknown()
@@ -3472,8 +3464,7 @@ def test_tile_async_rejects_engine_kwarg(operation):
     remote = _make_distributed_tensor_var("remote", [16, 64], DataType.FP16, span)
     local = _make_tensor_var("local", [16, 64], DataType.FP16, span)
     dst, src = (remote, local) if operation == "pld.tile.put_async" else (local, remote)
-    diagnostic = "no kwargs" if operation == "pld.tile.put_async" else "Unknown kwarg 'engine'"
-    with pytest.raises(ValueError, match=diagnostic):
+    with pytest.raises(ValueError, match="Unknown kwarg 'engine'"):
         ir.create_op_call(
             operation,
             [dst, ir.ConstInt(1, DataType.INT32, span), src, session],
@@ -3482,6 +3473,7 @@ def test_tile_async_rejects_engine_kwarg(operation):
         )
 
 
+@pytest.mark.parametrize("operation", ["pld.tile.put_async", "pld.tile.get_async"])
 @pytest.mark.parametrize(
     "controls,message",
     [
@@ -3491,17 +3483,53 @@ def test_tile_async_rejects_engine_kwarg(operation):
         ({"batch_size": -1}, "nonnegative"),
     ],
 )
-def test_tile_get_validates_raw_submission_controls(controls, message):
+def test_tile_async_validates_raw_submission_controls(operation, controls, message):
     span = ir.Span.unknown()
-    dst = _make_tensor_var("dst", [32], DataType.FP32, span)
-    src = _make_distributed_tensor_var("src", [32], DataType.FP32, span)
+    remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
+    local = _make_tensor_var("local", [32], DataType.FP32, span)
+    dst, src = (remote, local) if operation == "pld.tile.put_async" else (local, remote)
     with pytest.raises(ValueError, match=message):
         ir.create_op_call(
-            "pld.tile.get_async",
+            operation,
             [dst, ir.ConstInt(1, DataType.INT32, span), src, _make_session(span)],
             controls,
             span,
         )
+
+
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_tile_async_builder_encodes_submission_controls(direction):
+    span = ir.Span.unknown()
+    remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
+    local = _make_tensor_var("local", [32], DataType.FP32, span)
+    dst, src = (remote, local) if direction == "put" else (local, remote)
+    builder = getattr(dist_tile_ops, f"{direction}_async")
+    call = builder(
+        dst,
+        1,
+        src,
+        _make_session(span),
+        cqe_policy=ir.UrmaCqePolicy.NoCqe,
+        submit_mode=ir.AsyncSubmitMode.Defer,
+        batch_size=4,
+        span=span,
+    )
+    assert call.kwargs == {
+        "cqe_policy": int(ir.UrmaCqePolicy.NoCqe),
+        "submit_mode": int(ir.AsyncSubmitMode.Defer),
+        "batch_size": 4,
+    }
+
+
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_tile_async_rejects_batch_size_above_int_max(direction):
+    span = ir.Span.unknown()
+    remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
+    local = _make_tensor_var("local", [32], DataType.FP32, span)
+    dst, src = (remote, local) if direction == "put" else (local, remote)
+    builder = getattr(dist_tile_ops, f"{direction}_async")
+    with pytest.raises(ValueError, match="INT32_MAX"):
+        builder(dst, 1, src, _make_session(span), batch_size=1 << 31, span=span)
 
 
 def test_tile_put_async_requires_peer_on_submission():

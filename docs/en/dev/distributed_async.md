@@ -33,12 +33,15 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 
 `pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
 
-For native GET submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
+For native GET and Gather PUT submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
 
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
 
-`pld.tile.put_async(dst, peer, src, session)` submits one Gather PUT immediately with its own CQE.
+`pld.tile.put_async(dst, peer, src, session)` submits one Gather PUT and accepts the same per-call
+`cqe_policy`, `submit_mode`, and `batch_size` controls as GET on the native wait path.
+The native Gather PUT adapter maps those controls without a runtime-indexed enum table, so it does
+not inherit the A5 `.rodata` lookup defect tracked by issue #3808.
 Choose one completion operation per event. With `pld.system.wait_event(event)` or
 `pld.system.wait_event(event, session)`, the issuing AIV waits on the native
 `TPUT_ASYNC` event. A successful wait lets the kernel reuse `src`. The receiver
