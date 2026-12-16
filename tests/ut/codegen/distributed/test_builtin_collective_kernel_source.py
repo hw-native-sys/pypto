@@ -1797,5 +1797,44 @@ def test_ccu_multi_callable_entries_and_shape_deduplication(tmp_path):
         assert len(tokens) == count and len(set(tokens)) == 1
 
 
+def test_exchange_rejects_a_disagreeing_signal_domain_before_notifying(tmp_path):
+    """Reject mismatched domains and row counts before any peer notification.
+
+    Too few rows can put a barrier write outside the signal window. Extra rows
+    let the writes fit but give the program and kernel different ``max_recv`` values.
+    """
+    chip = _compile(_build_chip_rail_program(), tmp_path, "chip_signal_domain_guard")
+    kernel = (
+        chip.output_dir / "next_levels" / "chip_pipeline" / "kernels" / "aiv" / _l2_kernel_of("fp32")
+    ).read_text()
+
+    # Ignore references in comments and helper definitions above kernel_entry.
+    code = "\n".join(line for line in kernel.splitlines() if not line.lstrip().startswith("//"))
+    entry_at = code.find("void kernel_entry")
+    assert entry_at != -1, "expected a kernel_entry in the rendered exchange kernel"
+    body = code[entry_at:]
+
+    guard = body.find("signal_ctx->rankNum != comm_ctx->rankNum")
+    assert guard != -1, "the exchange kernel must compare the signal and data communication domains"
+    assert "signal_tensor->shapes[0]) != nranks" in body, (
+        "the exchange kernel must require the signal row count to equal the domain size"
+    )
+    assert "SIMPLER_ERROR_INVALID_ARGS" in body, (
+        "a rejected launch must surface an error, not return silently with the target unexchanged"
+    )
+
+    # Every signal write is reached through one of these two helpers, so
+    # ordering the guard ahead of their call sites covers all of them. That
+    # premise is asserted rather than assumed: a TNOTIFY issued straight from
+    # the body would be a third path this test would otherwise not see.
+    assert "TNOTIFY(" not in body, (
+        "kernel_entry notifies a peer directly; the guard no longer covers every signal write"
+    )
+    for notifier in ("ExchangeBarrier(", "DropBarrierCredits("):
+        where = body.find(notifier)
+        assert where != -1, f"expected {notifier} to be called from kernel_entry"
+        assert guard < where, f"the signal-domain guard must precede {notifier}"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
