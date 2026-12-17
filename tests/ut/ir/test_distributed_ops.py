@@ -23,6 +23,7 @@ After the MemRef-mirror redesign:
 """
 
 from importlib import resources
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pypto
@@ -33,6 +34,8 @@ from pypto import DataType, ir
 from pypto.ir.op.distributed import system_ops as dist_system_ops
 from pypto.ir.op.distributed import tensor_ops as dist_tensor_ops
 from pypto.ir.op.distributed import tile_ops as dist_tile_ops
+from pypto.language.ambient import reset_active_frame, set_active_frame
+from pypto.language.diagnostics import InvalidOperationError
 from pypto.language.distributed.op import system_ops as dsl_dist_system
 from pypto.language.distributed.op import tensor_ops as dsl_dist_tensor
 from pypto.language.distributed.op import tensor_ops as dsl_tensor_ops
@@ -89,6 +92,125 @@ def test_alloc_window_buffer_returns_ptr_type():
     assert call.kwargs["name"] == "buf"
     # No dtype kwarg on the op surface — alloc is dtype-agnostic.
     assert "dtype" not in call.kwargs
+
+
+@pytest.mark.parametrize("shape_form", [False, True])
+@pytest.mark.parametrize("with_attrs", [False, True])
+def test_executed_window_allocation_binds_name_and_preserves_storage(shape_form, with_attrs):
+    """Executed allocation defers naming without losing host backing or source metadata."""
+    attrs = {"test_tag": "allocation"} if with_attrs else None
+    allocate = cast(Any, pld.tensor.alloc_window_buffer)
+    if shape_form:
+        buffer = allocate([8, 16], dtype=pl.INT32, memory_source="host", init="data", attrs=attrs)
+    else:
+        buffer = allocate(512, memory_source="host", init="data", attrs=attrs)
+    other = pld.tensor.alloc_window_buffer(512)
+    original = buffer.unwrap()
+    other_call = other.unwrap()
+    assert isinstance(original, ir.Call)
+    assert isinstance(other_call, ir.Call)
+    assert original.kwargs["name"] != other_call.kwargs["name"]
+    rebound = getattr(buffer, "__trace_bind__")(None, "buffer")
+    call = rebound.unwrap()
+    assert isinstance(call, ir.Call)
+    assert call.kwargs == {**original.kwargs, "name": "buffer"}
+    assert ir.structural_equal(call.args[0], original.args[0])
+    assert ir.structural_equal(call.type, original.type)
+    assert str(call.span) == str(original.span)
+    assert dict(call.attrs) == (attrs or {})
+    assert not hasattr(rebound, "__trace_bind__")
+    assert original.kwargs["name"] != "buffer"
+
+
+def test_executed_window_explicit_name_needs_no_bind_hook():
+    buffer = pld.tensor.alloc_window_buffer(512, name="buffer")
+    call = buffer.unwrap()
+    assert isinstance(call, ir.Call)
+    assert call.kwargs["name"] == "buffer"
+    assert not hasattr(buffer, "__trace_bind__")
+
+
+@pytest.mark.parametrize("operation", [pld.world_size, pld.num_workers])
+@pytest.mark.parametrize("inside_device", [False, True])
+def test_executed_topology_query_respects_frame_scope(operation, inside_device):
+    token = set_active_frame(SimpleNamespace(is_inside_device_scope=lambda: inside_device))
+    try:
+        if inside_device:
+            with pytest.raises(InvalidOperationError, match="not inside InCore / SPMD scopes"):
+                operation()
+        else:
+            assert isinstance(operation().unwrap(), ir.Call)
+    finally:
+        reset_active_frame(token)
+
+
+@pytest.mark.parametrize(
+    "module, namespace", [(pld.system, "system"), (pld.tensor, "tensor"), (pld.tile, "tile")]
+)
+def test_executed_unknown_distributed_operation_identifies_namespace(module, namespace):
+    with pytest.raises(AttributeError, match=rf"pld\.{namespace}\.unknown_operation"):
+        getattr(module, "unknown_operation")
+    assert not hasattr(module, "unknown_operation")
+
+
+def test_executed_notify_preserves_call_site_attrs():
+    buffer = pld.tensor.alloc_window_buffer(32, name="signal_buffer")
+    signal = pld.tensor.window(buffer, [2, 4], dtype=pl.INT32)
+    call = pld.system.notify(signal, 1, [0, 0], 1, op=pld.NotifyOp.Set, attrs={"core_placement": "aiv"})
+    assert call.attrs["core_placement"] == "aiv"
+    assert call.kwargs["op"] == pld.NotifyOp.Set
+
+
+@pytest.mark.parametrize("kind", ["tensor", "tile"])
+def test_executed_remote_store_routes_staged_values_and_attrs(kind):
+    """The unified boundary preserves the typed source and distributed destination."""
+    buffer = pld.alloc_window_buffer(4096, name="buffer")
+    target = cast(Any, pld.window)(buffer, [64, 32], dtype=pl.FP16, attrs={"test_tag": "window"})
+    source = pl.tensor.create([32, 16], pl.FP16) if kind == "tensor" else pl.tile.create([32, 16], pl.FP16)
+    ctx = cast(Any, pld.get_comm_ctx)(target, attrs={"test_tag": "context"})
+    peer = pld.rank(ctx)
+    remote_store = cast(Any, pld.remote_store)
+    token = set_active_frame(object())
+    try:
+        call = remote_store(source, target, peer, [0, 0], attrs={"test_tag": "distributed"})
+    finally:
+        reset_active_frame(token)
+    assert isinstance(call, ir.Call)
+    assert call.op.name == ir.get_op(f"pld.{kind}.remote_store").name
+    assert call.args[0] is source.unwrap()
+    assert call.args[1] is target.unwrap()
+    assert call.args[2] is peer.unwrap()
+    assert call.attrs["test_tag"] == "distributed"
+    assert isinstance(ctx, pld.CommCtx)
+    assert isinstance(target, pld.DistributedTensor)
+    target_call, ctx_call = target.unwrap(), ctx.unwrap()
+    assert isinstance(target_call, ir.Call)
+    assert isinstance(ctx_call, ir.Call)
+    assert target_call.attrs["test_tag"] == "window"
+    assert ctx_call.attrs["test_tag"] == "context"
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("namespace", ["system", "tensor", "tile", "unified"])
+def test_executed_distributed_errors_use_shared_operation_boundary(namespace, traced):
+    """Every distributed surface classifies user errors only in an active trace."""
+    buffer = pld.alloc_window_buffer(4096, name="buffer")
+    target = pld.window(buffer, [64, 32], dtype=pl.FP16)
+    token = set_active_frame(object()) if traced else None
+    try:
+        error_type = InvalidOperationError if traced else (TypeError, ValueError)
+        with pytest.raises(error_type):
+            if namespace == "system":
+                cast(Any, pld.system.rank)("invalid")
+            elif namespace == "tensor":
+                cast(Any, pld.tensor.alloc_window_buffer)([8, 16])
+            elif namespace == "tile":
+                cast(Any, pld.tile.remote_load)(target, 0, 0, [32, 16])
+            else:
+                cast(Any, pld.remote_store)("invalid", target, 0, [0, 0])
+    finally:
+        if token is not None:
+            reset_active_frame(token)
 
 
 def test_alloc_window_buffer_requires_non_empty_name():

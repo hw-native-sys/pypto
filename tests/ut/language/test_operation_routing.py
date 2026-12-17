@@ -77,6 +77,19 @@ def test_marker_rejects_call_shape_before_emission():
         marker(1, device=0)
 
 
+def test_orchestrator_marker_accepts_worker_and_canonicalizes_device():
+    def kernel(value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+        return value
+
+    marker = Marker(kernel, role=ir.Role.Orchestrator)
+    worker_call = marker(1, worker=2).unwrap()
+    device_call = marker(1, device=3).unwrap()
+    assert dict(worker_call.attrs)["worker"].value == 2
+    assert dict(device_call.attrs)["worker"].value == 3
+    with pytest.raises(TypeError, match="only one of worker= or device="):
+        marker(1, worker=2, device=3)
+
+
 def test_marker_resolves_postponed_shaped_direction_annotation():
     rows = 8
 

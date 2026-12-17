@@ -120,8 +120,8 @@ class Marker:
         # The function-classification facts + the derived role: an explicit
         # role wins; else the function type derives it — Orchestration →
         # Orchestrator, else SubWorker (the C++ Function's own derivation in
-        # function.h). The ``device=`` dispatch kwarg on a
-        # sub-kernel call is legal exactly when this effective role is
+        # function.h). The ``worker=`` dispatch kwarg, plus its deprecated
+        # ``device=`` alias, is legal exactly when this effective role is
         # Orchestrator (the AST's ``_reject_unknown_call_kwargs`` checks the
         # callee's IR Function role, which the AST derives the same way).
         self._effective_role = (
@@ -285,24 +285,31 @@ class Marker:
         Pure construction: the caller's Frame bind / expression-statement
         hook collects the node. Guardrails, span-pointed (the parser frontend's
         call-kwarg discipline): ``attrs=`` is always legal (call-site
-        metadata); ``device=`` only when the callee is an Orchestrator (the
-        dispatch-device surface); every other keyword is loud — the AST
+        metadata); ``worker=`` and its deprecated ``device=`` alias are
+        accepted only when the callee is an Orchestrator (the dispatch
+        placement surface); every other keyword is loud — the AST
         rejects the same set (``_reject_unknown_call_kwargs``). Arg-count
         mismatch and host args are loud (``unwrap`` is a facade-only
         operation).
         """
         attrs: dict[str, Any] | None = kwargs.pop("attrs", None)
+        worker = kwargs.pop("worker", None)
         device = kwargs.pop("device", None)
+        if worker is not None and device is not None:
+            raise TypeError(
+                f"call to '{self.name}': pass only one of worker= or device= for dispatch placement"
+            )
         if kwargs:
             raise TypeError(
                 f"call to '{self.name}': keyword arguments are not accepted on a "
                 f"sub-kernel call (parser-aligned — pass all arguments positionally); "
-                f"only attrs= and (for an Orchestrator callee) device= are legal, "
+                f"only attrs= and (for an Orchestrator callee) worker= or device= are legal, "
                 f"got {sorted(kwargs)}"
             )
-        if device is not None and self._effective_role != ir.Role.Orchestrator:
+        placement = worker if worker is not None else device
+        if placement is not None and self._effective_role != ir.Role.Orchestrator:
             raise TypeError(
-                f"call to '{self.name}': device= is only legal when the callee "
+                f"call to '{self.name}': worker= or device= is only legal when the callee "
                 f"is an Orchestrator (its effective role is {self._effective_role})"
             )
         if len(args) != len(self.params):
@@ -336,10 +343,11 @@ class Marker:
             # element-wise), so ``attrs={"predicate": gate[0] > 0}`` carries
             # the comparison Expr the passes read.
             call_attrs = normalize_call_attrs(attrs, f"call to '{self.name}'")
-        if device is not None:
-            device_expr = _device_expr(device, self.name)
+        if placement is not None:
+            placement_keyword = "worker" if worker is not None else "device"
+            placement_expr = _device_expr(placement, self.name, placement_keyword)
             call_attrs = call_attrs or {}
-            call_attrs["device"] = device_expr
+            call_attrs["worker"] = placement_expr
         # The dedicated ``pl.no_dep`` marker wins over a round-trip
         # ``attrs=`` dict (the AST's setdefault discipline: dedicated params
         # override generic attrs; the two sources are mutually exclusive in
@@ -408,12 +416,12 @@ def _host_call_arg(arg: Any, param_type: ir.Type, callee: str) -> ir.Expr:
         ) from None
 
 
-def _device_expr(device: Any, callee: str) -> ir.Expr:
-    """Lift the ``device=`` dispatch value to an ``ir.Expr`` at the op-arg
+def _device_expr(device: Any, callee: str, keyword: str = "device") -> ir.Expr:
+    """Lift a dispatch placement value to an ``ir.Expr`` at the op-arg
     boundary: a Scalar unwraps; a raw ``ir.Expr`` passes; a host
     int/bool literal lifts to a typed constant via the canonical rule
     (int→INDEX — matching the AST parser's literal dtype and the unroll
-    pass's loop-var substitution, so a ``device=r`` loop-var round-trips;
+    pass's loop-var substitution, so a ``worker=r`` loop-var round-trips;
     bool→ConstBool). The AST is permissive about the value form
     (any IR expression works — the comm-collection pass inspects the
     resolved expression)."""
@@ -423,7 +431,7 @@ def _device_expr(device: Any, callee: str) -> ir.Expr:
         return getattr(device, "unwrap")()
     if isinstance(device, ir.Expr):
         return device
-    return coerce_host_scalar(device, f"call to '{callee}'", "device=")
+    return coerce_host_scalar(device, f"call to '{callee}'", f"{keyword}=")
 
 
 def _call_facade(

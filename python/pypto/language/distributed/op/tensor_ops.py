@@ -42,9 +42,11 @@ site singular.
 
 from collections.abc import Callable, Sequence
 from functools import wraps
-from typing import ParamSpec, TypeVar, overload
+from itertools import count
+from typing import Any, ParamSpec, TypeVar, overload
 
 from pypto.ir.op.distributed import tensor_ops as _ir_tensor
+from pypto.language.op._validation import normalize_call_attrs
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Ptr
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import DataType
@@ -55,6 +57,26 @@ from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
 
 _ALLREDUCE_SIGNAL_MISSING = object()
+_WINDOW_BUFFER_NAMES = count()
+
+
+def _make_alloc_name_bind(call_expr: _ir.Call) -> Any:
+    """Replace the allocation placeholder when the frame supplies its binding name."""
+
+    def _alloc_name_bind(ctx: Any, name: str) -> Ptr:
+        del ctx
+        return Ptr(
+            expr=_ir.Call(
+                call_expr.op,
+                call_expr.args,
+                {**call_expr.kwargs, "name": name},
+                dict(call_expr.attrs),
+                call_expr.type,
+                call_expr.span,
+            )
+        )
+
+    return _alloc_name_bind
 
 
 def _validate_chunk(chunk_rows: int, chunk_cols: int, op_name: str) -> None:
@@ -186,7 +208,12 @@ def _compute_window_buffer_bytes(shape: list[int | Expr], dtype: DataType) -> in
 
 @overload
 def alloc_window_buffer(
-    size: IntLike, *, name: str = "", memory_source: str = "device", init: str | None = None
+    size: IntLike,
+    *,
+    name: str = "",
+    memory_source: str = "device",
+    init: str | None = None,
+    attrs: dict[str, object] | None = None,
 ) -> Ptr: ...
 
 
@@ -198,6 +225,7 @@ def alloc_window_buffer(
     name: str = "",
     memory_source: str = "device",
     init: str | None = None,
+    attrs: dict[str, object] | None = None,
 ) -> Ptr: ...
 
 
@@ -208,6 +236,7 @@ def alloc_window_buffer(  # type: ignore[no-redef]
     name: str = "",
     memory_source: str = "device",
     init: str | None = None,
+    attrs: dict[str, object] | None = None,
 ) -> Ptr:
     """Declare a per-rank HCCL window-buffer in a comm-domain scope slot.
 
@@ -250,7 +279,9 @@ def alloc_window_buffer(  # type: ignore[no-redef]
         name: Unique buffer identifier. The parser injects this from the LHS
             of the surrounding assignment
             (``buf = pld.tensor.alloc_window_buffer(...)``); users **must not**
-            pass it explicitly.
+            pass it explicitly. Executed calls use a unique placeholder until
+            the frame's bind hook supplies the assignment name.
+        attrs: Call-site metadata preserved through assignment-name binding.
 
     Returns:
         A :class:`pl.Ptr` wrapping the underlying ``ir.Call`` of result type
@@ -270,15 +301,12 @@ def alloc_window_buffer(  # type: ignore[no-redef]
        allocated buffer.
 
     Raises:
-        ValueError: If ``name`` is empty (the parser must have injected it).
         ValueError: If ``size`` is a sequence but ``dtype`` is not provided.
         ValueError: If ``size`` is scalar but ``dtype`` is provided.
     """
-    if not name:
-        raise ValueError(
-            "pld.tensor.alloc_window_buffer must appear as the RHS of a simple assignment "
-            "(its result must be bound to a named variable)"
-        )
+    awaiting_lhs_name = not name
+    if awaiting_lhs_name:
+        name = f"_window_buf_{next(_WINDOW_BUFFER_NAMES)}"
 
     if isinstance(size, (list, tuple)):
         if dtype is None:
@@ -291,7 +319,12 @@ def alloc_window_buffer(  # type: ignore[no-redef]
         call = _ir_tensor.alloc_window_buffer(
             _unwrap(byte_size), name=name, memory_source=memory_source, init=init
         )
-        return Ptr(expr=call)
+        if attrs is not None:
+            call = _ir.set_call_attrs(call, normalize_call_attrs(attrs, "pld.tensor.alloc_window_buffer"))
+        facade = Ptr(expr=call)
+        if awaiting_lhs_name:
+            facade.__trace_bind__ = _make_alloc_name_bind(call)  # type: ignore[attr-defined]
+        return facade
 
     if dtype is not None:
         raise ValueError(
@@ -300,7 +333,12 @@ def alloc_window_buffer(  # type: ignore[no-redef]
         )
 
     call = _ir_tensor.alloc_window_buffer(_unwrap(size), name=name, memory_source=memory_source, init=init)
-    return Ptr(expr=call)
+    if attrs is not None:
+        call = _ir.set_call_attrs(call, normalize_call_attrs(attrs, "pld.tensor.alloc_window_buffer"))
+    facade = Ptr(expr=call)
+    if awaiting_lhs_name:
+        facade.__trace_bind__ = _make_alloc_name_bind(call)  # type: ignore[attr-defined]
+    return facade
 
 
 def window(
@@ -1455,3 +1493,14 @@ __all__ = [
     "reduce_scatter",
     "window",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Identify the distributed namespace when an operation is unknown."""
+    raise AttributeError(f"pld.tensor.{name} is not a known distributed operation")
+
+
+# Share the operation boundary with the single-device DSL.
+from pypto.language.op._validation import wrap_module_ops  # noqa: E402
+
+wrap_module_ops(__name__)
