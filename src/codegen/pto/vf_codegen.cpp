@@ -116,6 +116,8 @@ class VFOperands : public var_collectors::VarDefUseCollector, public RegTileAlia
       CHECK_SPAN(As<ScalarType>(type) || IsVecRegType(type) || IsMaskRegType(type) || As<TileType>(type),
                  result->span_)
           << "VF branch results must be scalars, vector registers, masks or aliases of a captured Tile";
+      // Caller alias binding needs results even when the VF has no later use.
+      references.emplace(result.get(), result);
     }
     RecordTileBranch(branch);
     has_branch = true;
