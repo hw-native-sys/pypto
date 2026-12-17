@@ -655,6 +655,17 @@ with pl.reg_scope():
 The example reads from an initialized 256-element UINT32 Vec Tile `src`.
 It appends 9 selected elements per iteration for a total of 36, filling
 `dst[7:43]` in a contiguous UINT32 Vec Tile with at least 43 elements.
+
+To read the byte count in the same RegScope, create a contiguous UINT32 Vec
+Tile `status` of shape `[8]` before entering the scope. After the flush, call
+`counts = pl.reg.squeeze_store_status(written, status)`, then read the first
+word with `nbytes = pl.tile.read(counts, [0])`. With `auto_sync=False`, insert
+`pl.reg.mem_bar("VST_LD")` between those two calls.
+
+Here `nbytes` is 144 (36 elements × 4 bytes). Use one zero index per dimension.
+For a status Tile of shape `[2, 8]`, use `pl.tile.read(counts, [0, 0])`.
+You can also read `counts` after the scope.
+
 The current backend requires at least one of the value and mask inputs to vary across iterations of a
 repeated step. Steps within the same scope must have
 distinguishable value or mask producers. See the supported operation subset

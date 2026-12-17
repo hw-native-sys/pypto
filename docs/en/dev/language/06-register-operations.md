@@ -240,11 +240,14 @@ contiguous UINT32 Vec Tile to `pl.reg.squeeze_store_status`. The count is in
 **bytes appended** and excludes the initial offset. An empty stream writes zero.
 The operation writes just the first word at the status view origin. Call
 `squeeze_store_status` in the same straight-line block as the flush, before
-initializing the next stream. The scalar read can occur later.
+initializing the next stream.
 
-With the default `auto_sync=True`, PTOAS determines which barriers to insert.
-In a manually synchronized scope, the kernel author can express the native
-flush, status store and scalar load ordering explicitly.
+You can read the first word of the returned status Tile inside the same VF
+or after the scope as shown above. Inside the VF, `pl.tile.read(status, [0])`
+lowers to `pto.load` from the same `!pto.ptr<ui32, ub>` address that
+`pto.sprsts "AR"` writes. This applies the status view origin exactly once.
+With `auto_sync=True`, PTOAS inserts `VST_LD` between the status store and
+the scalar load. With `auto_sync=False`, insert the barrier explicitly.
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -254,7 +257,7 @@ with pl.reg_scope(auto_sync=False):
     pl.reg.mem_bar("VST_VLD")
     status = pl.reg.squeeze_store_status(written, status)
     pl.reg.mem_bar("VST_LD")
-nbytes = pl.tile.read(status, [0])
+    nbytes = pl.tile.read(status, [0])
 ```
 
 The destination is a Tile, not a pointer. Only `init` accepts `offset`: it is

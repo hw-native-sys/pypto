@@ -662,6 +662,11 @@ def kernel(dst: pl.Tile[{shape}, pl.UINT32, pl.MemorySpace.Vec, {view}]):
         ("other = pl.reg.squeeze_store_init(dst)", "cannot nest"),
         ("observed = pl.reg.load(dst, lanes=64)", "Flush"),
         ("observed = pl.reg.gather(dst, value, keep)", "Flush"),
+        (
+            "observed = pl.cast(pl.tile.read(dst, [0]), pl.INT16)\n"
+            "        written = pl.reg.squeeze_store_flush(ureg, dst)",
+            "Flush the squeeze stream",
+        ),
         ("pass", "must be flushed"),
         ("return", "ReturnStmt is not supported"),
         ("if True:\n            written = pl.reg.squeeze_store_flush(ureg, dst)", "conditionals"),

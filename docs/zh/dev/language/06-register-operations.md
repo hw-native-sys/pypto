@@ -609,10 +609,13 @@ nbytes = pl.tile.read(status, [0])
 使用 `pl.reg.squeeze_store_status` 读取硬件追加计数。第一个参数取最近一次
 flush 的返回值，第二个参数取连续的 UINT32 Vec Tile。计数单位为**本次追加的字节数**，
 不包含初始偏移，空流写入零。该操作仅更新状态视图起点的一个字。请在与 flush 相同的
-顺序代码块中调用 `squeeze_store_status`，再初始化下一条流。标量读取可以稍后执行。
+顺序代码块中调用 `squeeze_store_status`，再初始化下一条流。
 
-默认 `auto_sync=True` 时，由 PTOAS 决定插入哪些屏障。手动同步时，可用以下写法
-显式表达原生内核中 flush、状态写入和标量读取之间的顺序。
+可以在同一个 VF 内读取返回的状态 Tile 的第一个字，也可以像上例一样在作用域外读取。
+在 VF 内，编译器将 `pl.tile.read(status, [0])` 降低为 `pto.load`，从
+`pto.sprsts "AR"` 写入的同一 `!pto.ptr<ui32, ub>` 地址读取，确保状态视图的起始偏移
+只计算一次。默认 `auto_sync=True` 时，PTOAS 在状态写入和标量读取之间插入
+`VST_LD` 屏障。使用 `auto_sync=False` 时，需要显式插入该屏障。
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -622,7 +625,7 @@ with pl.reg_scope(auto_sync=False):
     pl.reg.mem_bar("VST_VLD")
     status = pl.reg.squeeze_store_status(written, status)
     pl.reg.mem_bar("VST_LD")
-nbytes = pl.tile.read(status, [0])
+    nbytes = pl.tile.read(status, [0])
 ```
 
 目标参数是 Tile，不是指针。只有 `init` 接收 `offset`，它在初始化时求值一次，
