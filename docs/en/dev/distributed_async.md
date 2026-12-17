@@ -31,6 +31,12 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 
 ## Explicit-session Scatter GET and Gather PUT on A5 TMR
 
+`pld.tensor.get_async_event(dst, peer, src, session=s)` and
+`pld.tensor.put_async_event(dst, peer, src, session=s)` use the same A5 emitters as their Tile counterparts.
+Build `s` from the remote endpoint (GET source or PUT destination). Each operation returns a destination
+alias and one event. The Tensor calls use default controls and accept dense, equal-shaped GM views
+of the same dtype. Lowering uses their offsets directly and preserves one completion owner per event.
+
 `pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
 
 For native GET and Gather PUT submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.

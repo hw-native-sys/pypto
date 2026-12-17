@@ -203,6 +203,18 @@ def test_rdma_rejects_plain_local_tensor(direction, local):
         PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
 
 
+@pytest.mark.parametrize("direction", ["get", "put"])
+def test_tensor_event_rejects_rdma_session(direction):
+    text = _program_source(direction).replace(
+        f"pld.tile.{direction}_async(dst, peer, src, session)",
+        f"pld.tensor.{direction}_async_event(dst, peer, src, session=session)",
+    )
+    if direction == "put":
+        text = text.replace("get_comm_ctx(src)", "get_comm_ctx(dst)")
+    with pytest.raises((ValueError, Error), match="Tensor events require an URMA session"):
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
+
+
 def test_rdma_rejects_wrong_explicit_session():
     text = _program_source().replace(
         "pld.system.defer_wait_event(event, session)",

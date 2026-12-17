@@ -259,6 +259,8 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 | Notify | [`pld.system.notify`][pypto.language.distributed.op.system_ops.notify] | `AtomicAdd` / `Set` | — | — | — | Side-effect-only signal deposit. |
 | Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | Side-effect-only signal block. |
 | Deferred Wait | [`pld.system.defer_wait`][pypto.language.distributed.op.system_ops.defer_wait] | `Ge` only | — | — | INT32 signal | Register a monotonic counter condition without spinning the AIV; Simpler keeps the ordinary waiter TaskId incomplete and later work uses ordinary `deps=[wait_tid]`. |
+| GET event | [`pld.tensor.get_async_event`][pypto.language.distributed.op.tensor_ops.get_async_event] | `session` | — | — | Dense GM | A5 URMA. Create the session from the source window. |
+| PUT event | [`pld.tensor.put_async_event`][pypto.language.distributed.op.tensor_ops.put_async_event] | `session` | — | — | Dense GM | A5 URMA. Create the session from the destination window. |
 | Async GET | `pld.tile.get_async` | `cqe_policy`, `submit_mode`, `batch_size` | — | — | Dense GM | A5 single-peer Scatter GET with in-kernel wait or task completion. |
 | Async PUT | `pld.tile.put_async` | `cqe_policy`, `submit_mode`, `batch_size` | — | — | Dense GM | A5 single-peer Gather PUT with in-kernel wait or task completion. |
 | Remote Load | [`pld.tile.remote_load`][pypto.language.distributed.op.tile_ops.remote_load] | — | — | — | Any (tile) | Tile-level cross-rank load. |

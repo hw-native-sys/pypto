@@ -30,9 +30,8 @@
  *     pld.tensor.get_async(dst, peer, src, dst_offsets, src_offsets, shape,
  *                          *, engine: int) -> dst
  *
- * The op is deliberately **not** lowered in this slice: ``ConvertTensorToTileOps``
- * learns the async form in the following pass PR. Until then, tests exercise the
- * IR contract only.
+ * Event-returning Tensor and Tile GETs instead take an explicit session and
+ * share the A5 Scatter lowering for dense GM views.
  *
  * Verifier:
  *
@@ -167,7 +166,7 @@ REGISTER_OP("pld.tensor.get_async_event")
     .add_argument("dst", "Local GM destination tensor")
     .add_argument("peer", "Remote rank")
     .add_argument("src", "Remote window-bound source tensor")
-    .set_attr<int>("engine")
+    .add_argument("session", "URMA session for the source communication domain")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .no_memory_spec()
     .set_output_arity(2)
@@ -175,12 +174,14 @@ REGISTER_OP("pld.tensor.get_async_event")
     .set_arg_effect(0, ArgEffect::ReadWrite)
     .set_arg_effect(1, ArgEffect::Read)
     .set_arg_effect(2, ArgEffect::Read)
+    .set_mutable_session_arg(3)
     .set_write_channel(WriteChannel::Dma)
     .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
       const std::string name = "pld.tensor.get_async_event";
-      CHECK(args.size() == 3) << name << " requires (dst, peer, src)";
+      CHECK(args.size() == 4) << name << " requires (dst, peer, src, session)";
+      CHECK(kwargs.empty()) << name << " takes a session instead of per-transfer controls";
       ValidateGetEndpoints(args, name, true);
-      comm_op::ValidateAsyncEngine(kwargs, name);
+      CHECK(IsA<AsyncSessionType>(args[3]->GetType())) << name << " expects an AsyncSession";
       return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});
     });
 

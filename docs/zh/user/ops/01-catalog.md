@@ -242,6 +242,8 @@ push 与 pop 必须**配对**，且每次 pop 都必须有对应的 `tfree`。�
 | Notify | [`pld.system.notify`][pypto.language.distributed.op.system_ops.notify] | `AtomicAdd` / `Set` | — | — | — | 仅副作用的信号投递。 |
 | Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | 仅副作用的信号阻塞。 |
 | Deferred Wait | [`pld.system.defer_wait`][pypto.language.distributed.op.system_ops.defer_wait] | 仅 `Ge` | — | — | INT32 signal | 注册单调 counter 条件而不让 AIV 自旋；Simpler 保持普通 waiter TaskId 未完成，后续工作使用普通 `deps=[wait_tid]`。 |
+| GET 事件 | [`pld.tensor.get_async_event`][pypto.language.distributed.op.tensor_ops.get_async_event] | `session` | — | — | 连续 GM | A5 URMA。使用源窗口创建 session。 |
+| PUT 事件 | [`pld.tensor.put_async_event`][pypto.language.distributed.op.tensor_ops.put_async_event] | `session` | — | — | 连续 GM | A5 URMA。使用目标窗口创建 session。 |
 | 异步 GET | `pld.tile.get_async` | `cqe_policy`、`submit_mode`、`batch_size` | — | — | 连续 GM | A5 单 peer Scatter GET，支持核内等待或 task 完成。 |
 | 异步 PUT | `pld.tile.put_async` | `cqe_policy`、`submit_mode`、`batch_size` | — | — | 连续 GM | A5 单 peer Gather PUT，支持核内等待或 task 完成。 |
 | Remote Load | [`pld.tile.remote_load`][pypto.language.distributed.op.tile_ops.remote_load] | — | — | — | 任意（tile） | Tile 级跨 rank 加载。 |

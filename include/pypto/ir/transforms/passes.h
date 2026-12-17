@@ -285,7 +285,7 @@ Pass MaterializeCommDomainScopes();
  * on a different physical lane. Declining to merge is always correct, so both rules err that
  * way. See ``materialize_async_sessions_pass.cpp`` for the exact anchor-visibility rules.
  *
- * A second stage then stamps each tile submission's completion mode and gives an event-only
+ * A second stage then stamps each submission's completion mode and gives an event-only
  * ``pld.system.wait_event`` the session its transfer was issued on. Both are IR-visible
  * rewrites, so a caller running this pass gets more than duplicate removal.
  */

@@ -26,6 +26,12 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 ## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
 
+`pld.tensor.get_async_event(dst, peer, src, session=s)` 和
+`pld.tensor.put_async_event(dst, peer, src, session=s)` 与对应的 Tile 算子共用 A5 代码生成路径。
+使用远端操作数（GET 的源或 PUT 的目标）创建 `s`。两者都返回目标别名和一个事件。
+Tensor 接口使用默认提交策略，要求两端为形状和数据类型相同的连续 GM 视图。
+降低时直接使用视图偏移，每个事件仅由一个完成操作负责。
+
 `pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
 原生 GET 和 Gather PUT 提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。

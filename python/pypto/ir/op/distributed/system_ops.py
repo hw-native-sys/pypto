@@ -63,7 +63,7 @@ def wait_event(event: Expr, session: Expr | None = None, *, span: Span | None = 
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -80,7 +80,7 @@ def defer_wait_event(event: Expr, session: Expr | None = None, *, span: Span | N
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:

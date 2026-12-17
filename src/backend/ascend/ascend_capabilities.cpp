@@ -357,8 +357,8 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
       return result;
     });
   }
-  for (const auto* name :
-       {"pld.tensor.put_async", "pld.tensor.get_async", "pld.tile.put_async", "pld.tile.get_async"}) {
+  for (const auto* name : {"pld.tensor.put_async", "pld.tensor.get_async", "pld.tensor.put_async_event",
+                           "pld.tensor.get_async_event", "pld.tile.put_async", "pld.tile.get_async"}) {
     backend.RegisterOpSupportRule(name, [&backend, name](const auto&) {
       auto result = Unsupported(backend, name);
       if (!backend.GetExtension<AscendUrmaSpec>()) {
@@ -367,8 +367,8 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
       return result;
     });
   }
-  for (const auto* name : {"pld.tensor.get_async_event", "pld.system.make_session", "pld.system.wait_event",
-                           "pld.system.defer_wait_event"}) {
+  for (const auto* name :
+       {"pld.system.make_session", "pld.system.wait_event", "pld.system.defer_wait_event"}) {
     backend.RegisterOpSupportRule(name, [&backend, name](const auto&) { return Unsupported(backend, name); });
   }
   for (const auto* name : {"tile.sin", "tile.cos", "tile.select", "tile.scatter_update", "tile.aiv_shard",

@@ -65,7 +65,7 @@ and the existing parameter/return contracts.
 | `TensorViewCanonical` | TensorView canonicality verified (weak: empty stride ok; strict: requires materialization, RFC #1300 §2.2) |
 | `ArrayNotEscaped` | ArrayType never appears as a function parameter or return type |
 | `CommDomainScopesMaterialized` | Host_orch bodies wrapped in CommDomainScopeStmts, `pld.tensor.window` result types carry `DistributedTensorType::window_buffer_` back-references |
-| `AsyncSessionsMaterialized` | Explicit async transfer and completion session operands refer to an earlier `make_session` result in the same function; after `MaterializeAsyncSessions`, submissions also carry a completion mode matching their event's consumer, tile waits name their submitting session, and a transfer's remote endpoint matches its session's window |
+| `AsyncSessionsMaterialized` | Explicit async transfer and completion session operands refer to an earlier `make_session` result in the same function; after `MaterializeAsyncSessions`, submissions also carry a completion mode matching their event's consumer, waits name their submitting session, and a transfer's remote endpoint matches its session's window |
 | `DistTensorCtxMaterialized` | No `pld.system.get_comm_ctx` survives outside host orchestration; every chip-orchestration / device communication context is an explicit CommCtxType SSA value traceable to a parameter |
 | `RuntimeScopesMaterialized` | Orchestration functions carry explicit RuntimeScopeStmt nodes, so codegen emits no implicit `SIMPLER_SCOPE()` wrappers |
 | `AssignTypeSymmetry` | Every singly-defined Var has `structural_equal(var->GetType(), value->GetType())` on its defining AssignStmt (memref excluded as an allocation detail; a pre-SSA rebind has no single defining value) |
