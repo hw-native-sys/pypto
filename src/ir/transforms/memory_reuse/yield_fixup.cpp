@@ -330,6 +330,14 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
     const auto& body = loop->body_;
 
+    // Equivalent Vec results can seed multiple carries. An empty loop
+    // forwarding every argument in place never writes the shared storage.
+    if (fixup_if_stmts_ && body->stmts_->stmts_.empty() &&
+        std::equal(body->yield_values_.begin(), body->yield_values_.end(), loop->iter_args_.begin(),
+                   loop->iter_args_.end())) {
+      return PatchIterArgsAndReturnVars(loop, body);
+    }
+
     // Check each (iter_arg, yield_value) pair for MemRef mismatch.
     // Use initValue's MemRef as the target because codegen maps iter_arg to initValue's buffer,
     // and MemoryReuse may have updated initValue's MemRef without updating iter_arg's.

@@ -323,8 +323,11 @@ physical address for ptoas `PlanMemory`. See
 - The pass copies protected results before sibling transfers can overwrite
   their sources. Each read extends the lifetime of the shared destination.
   Before a loop updates overlapping results independently, the pass isolates
-  the affected carries. It also isolates a loop input if an older handle
-  remains live after the loop. Under automatic synchronization, a compatible
+  the affected carries. An empty loop that yields each carry unchanged can
+  keep shared storage. If a loop input remains live after the loop, the pass
+  isolates its carry. Conditional results inside the loop that inherited the
+  carry's storage follow it before the pass checks for later reads.
+  Under automatic synchronization, a compatible
   private gather allocation yielded once can hold the result, with a copy in
   the then arm. With manual synchronization, both arms copy into fresh storage.
 - On the legacy `PTOAS` path, if both branches yield the same tile byte window

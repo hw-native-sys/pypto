@@ -3132,8 +3132,10 @@ class RetypeApplier : public IRMutator {
 
   explicit RetypeApplier(std::map<VarPtr, TypePtr> rewrites,
                          std::map<const IterArg*, VarPtr> initializers = {},
-                         std::map<const Stmt*, std::vector<StmtPtr>> entries = {})
-      : rewrites_(std::move(rewrites)),
+                         std::map<const Stmt*, std::vector<StmtPtr>> entries = {},
+                         bool refresh_vec_joins = false)
+      : refresh_vec_joins_(refresh_vec_joins),
+        rewrites_(std::move(rewrites)),
         initializers_(std::move(initializers)),
         entries_(std::move(entries)) {}
 
@@ -3200,6 +3202,19 @@ class RetypeApplier : public IRMutator {
       var_substitution_[op->var_] = new_var;
       return IRMutator::VisitStmt_(op);
     }
+    // A bare rename can itself be the then value. Follow its moved source
+    // before visiting the join, just as for an aliasing view.
+    if (refresh_vec_joins_) {
+      auto sub = var_substitution_.find(AsVarLike(op->value_));
+      if (sub != var_substitution_.end()) {
+        auto tile = GetTileTypeWithMemRef(sub->second->GetType());
+        if (tile && tile->GetMemorySpace() == MemorySpace::Vec) {
+          auto alias = std::make_shared<Var>(op->var_->name_hint_, tile, op->var_->span_);
+          var_substitution_[op->var_] = alias;
+          return std::make_shared<AssignStmt>(alias, sub->second, op->span_);
+        }
+      }
+    }
     if (auto followed = FollowRetargetedViewInput(op)) return followed;
     return IRMutator::VisitStmt_(op);
   }
@@ -3263,6 +3278,9 @@ class RetypeApplier : public IRMutator {
       }
     }
     auto visited = IRMutator::VisitStmt_(op);
+    if (refresh_vec_joins_ && visited != op) {
+      return RefreshInheritedVecResults(op, As<IfStmt>(visited));
+    }
     if (!after_reuse_) return visited;
     return RefreshAccumulatorIfResults(As<IfStmt>(visited), [&](size_t i, const VarPtr& result) {
       var_substitution_[op->return_vars_[i]] = result;
@@ -3351,7 +3369,36 @@ class RetypeApplier : public IRMutator {
   }
 
  private:
+  // InitMemRef gives a provisional result the then value's MemRef. If loop
+  // isolation moves that value, keep the result attached to it until the
+  // observation check selects the final destination. Independently bound
+  // results must retain their own descriptors.
+  StmtPtr RefreshInheritedVecResults(const IfStmtPtr& original, const IfStmtPtr& branch) {
+    std::shared_ptr<IfStmt> updated;
+    const auto& before = original->then_body_->yield_values_;
+    const auto& after = branch->then_body_->yield_values_;
+    for (size_t i = 0; i < original->return_vars_.size() && i < before.size(); ++i) {
+      const auto& result = original->return_vars_[i];
+      if (before[i] == after[i] || result != branch->return_vars_[i]) continue;
+      auto tile = GetTileTypeWithMemRef(result->GetType());
+      auto source = GetTileTypeWithMemRef(before[i]->GetType());
+      auto moved = GetTileTypeWithMemRef(after[i]->GetType());
+      if (!SameKnownTileMemorySpace(tile, source) || tile->GetMemorySpace() != MemorySpace::Vec ||
+          !SameKnownTileMemorySpace(tile, moved) || GetDefinedMemRef(tile) != GetDefinedMemRef(source) ||
+          SamePhysicalWindow(GetDefinedMemRef(tile), GetDefinedMemRef(moved))) {
+        continue;
+      }
+      auto type = CloneTypeWithMemRef(tile, GetDefinedMemRef(moved));
+      auto replacement = std::make_shared<Var>(result->name_hint_, type, result->span_);
+      if (!updated) updated = MutableCopy(branch);
+      updated->return_vars_[i] = replacement;
+      var_substitution_[result] = replacement;
+    }
+    return updated ? updated : branch;
+  }
+
   bool after_reuse_ = false;
+  bool refresh_vec_joins_;
   std::map<VarPtr, TypePtr> rewrites_;
   std::map<VarPtr, VarPtr> var_substitution_;
   std::map<const IterArg*, VarPtr> initializers_;
@@ -3422,7 +3469,7 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
                    protect_vec_joins);
     if (!isolation.initializers.empty()) {
       RetypeApplier applier(std::move(isolation.rewrites), std::move(isolation.initializers),
-                            std::move(isolation.entries));
+                            std::move(isolation.entries), protect_vec_joins);
       new_body = applier.VisitStmt(new_body);
       new_body = InsertAllocsIntoBody(new_body, isolation.allocations);
       new_body = NormalizeIdentityCopyBuffersBeforeYieldFixup(new_body);

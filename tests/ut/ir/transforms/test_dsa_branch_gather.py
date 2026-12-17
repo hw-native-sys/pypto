@@ -634,8 +634,8 @@ class Observed:
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("order", ["rst", "str", "srt"])
 @pytest.mark.parametrize("rows", [16, 40])
-@pytest.mark.parametrize("update", [False, True])
-def test_repeated_vec_mapping_fits_in_any_order(ascend_backend, planner, order, rows, update):
+@pytest.mark.parametrize("carry", ["none", "identity", "update"])
+def test_repeated_vec_mapping_fits_in_any_order(ascend_backend, planner, order, rows, carry):
     # Five 40 KiB allocations exceed the A2/A3 Vec limit. Four fit.
     names = ",".join(order)
     values = ",".join("b" if name == "r" else "c" for name in order)
@@ -644,6 +644,10 @@ def test_repeated_vec_mapping_fits_in_any_order(ascend_backend, planner, order, 
     doubled = pl.tile.add(one, one)
     cleared = pl.tile.sub(two, two)
     u,v = pl.yield_(doubled,cleared)"""
+    if carry == "identity":
+        loop = """for j, (one,two) in pl.range(2, init_values=(s,t)):
+    u,v = pl.yield_(one,two)"""
+    has_loop = carry != "none"
     before = pl.parse_program(f"""@pl.program
 class Repeated:
     @pl.function(type=pl.FunctionType.AIV)
@@ -658,9 +662,9 @@ class Repeated:
                 c = pl.load(x,[{2 * rows},0],[{rows},256],target_memory=pl.Mem.Vec)
                 {names} = pl.yield_({values})
             v0 = pl.store(r,[0,0],out)
-{indent(loop if update else "", " " * 12)}
-            v1 = pl.store({"u" if update else "s"},[{rows},0],v0)
-            v2 = pl.store({"v" if update else "t"},[{2 * rows},0],v1)
+{indent(loop if has_loop else "", " " * 12)}
+            v1 = pl.store({"u" if has_loop else "s"},[{rows},0],v0)
+            v2 = pl.store({"v" if has_loop else "t"},[{2 * rows},0],v1)
         return out
 """)
     with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
@@ -668,10 +672,14 @@ class Repeated:
     branch = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.IfStmt))
     outputs = dict(zip(order, branch.return_vars, strict=True))
     assert ir.MemRef.same_allocation(_memref(outputs["s"]), _memref(outputs["t"]))
-    if update:
+    if has_loop:
         nested = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.ForStmt))
         first, second = (_memref(arg) for arg in nested.iter_args)
         assert isinstance(first.byte_offset_, ir.ConstInt) and isinstance(second.byte_offset_, ir.ConstInt)
+        if carry == "identity":
+            assert first.byte_offset_.value == second.byte_offset_.value
+            assert not nested.body.stmts.stmts
+            return
         assert abs(first.byte_offset_.value - second.byte_offset_.value) >= rows * 256 * 4
         return
     assert branch.else_body is not None
@@ -686,6 +694,50 @@ class Repeated:
         ref = _memref(stmt.var)
         assert isinstance(ref.byte_offset_, ir.ConstInt)
         assert ref.byte_offset_.value + ref.size_ <= 4 * rows * 256 * 4
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("source", ["", "alias = v", "alias = pl.tile.slice(v, [1, 8], [0, 0])"])
+def test_vec_join_preserves_isolated_carry(ascend_backend, planner, source):
+    before = pl.parse_program(f"""@pl.program
+class Isolated:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, x: pl.Tensor[[2, 8], pl.INT32], p: pl.Scalar[pl.BOOL],
+             out: pl.Out[pl.Tensor[[4, 8], pl.INT32]]) -> pl.Tensor[[4, 8], pl.INT32]:
+        a = pl.load(x, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
+        for i, (v,) in pl.range(2, init_values=(a,)):
+            {source}
+            if p:
+                r = pl.yield_({"alias" if source else "v"})
+            else:
+                b = pl.load(x, [1, 0], [1, 8], target_memory=pl.Mem.Vec)
+                r = pl.yield_(b)
+            o0 = pl.store(r, [0, 0], out)
+            o1 = pl.store(v, [1, 0], o0)
+            doubled = pl.tile.add(v, v)
+            z = pl.yield_(doubled)
+        o2 = pl.store(z, [2, 0], out)
+        return pl.store(a, [3, 0], o2)
+""")
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+    # The final read of a forces a private carry. On the else path r must
+    # leave that carry intact for both the second store and the backedge.
+    loop = _main_loop(program)
+    branch = next(stmt for stmt in loop.body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    stores = [
+        stmt.value
+        for stmt in loop.body.stmts.stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    ]
+    assert len(stores) == 2
+    joined, carry = (_memref(store.args[0]) for store in stores)
+    assert ir.MemRef.same_allocation(joined, _memref(branch.return_vars[0]))
+    assert ir.MemRef.same_allocation(carry, _memref(loop.iter_args[0]))
+    assert isinstance(joined.byte_offset_, ir.ConstInt) and isinstance(carry.byte_offset_, ir.ConstInt)
+    assert abs(joined.byte_offset_.value - carry.byte_offset_.value) >= 32
 
 
 if __name__ == "__main__":
