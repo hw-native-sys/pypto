@@ -2712,6 +2712,86 @@ def test_controlled_scatter_routes_each_submission_and_wait():
     assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 4), (2, 2, 2**32 - 1)]
 
 
+def _controlled_gather_put_program():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            after, _prefix = pld.tile.put_async(
+                dst,
+                1,
+                src,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                submit_mode=pld.AsyncSubmitMode.Defer,
+                batch_size=4,
+            )
+            final = pld.tile.put_async(
+                after,
+                1,
+                src,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.Final,
+                submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+            )
+            pld.system.wait_event(final[1])
+            _, event = pld.tile.put_async(after, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    return P
+
+
+def test_controlled_gather_put_routes_each_submission_and_wait():
+    mlir = _generate_mlir_a5(_controlled_gather_put_program())
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    assert mlir.count("func.call @pypto_urma_native_put_f32") == 2
+    assert mlir.count("func.call @pypto_urma_wait_event") == 1
+    assert mlir.count("func.call @pypto_urma_gather_put_f32") == 1
+    values = {name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : i32", mlir)}
+    constants = {
+        name: values[source]
+        for name, source in re.findall(
+            r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : i32 to ui32", mlir
+        )
+    }
+    controls = re.findall(r"func.call @pypto_urma_native_put_f32\([^)]*, (%\w+), (%\w+), (%\w+)\)", mlir)
+    assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 4), (2, 2, 2**32 - 1)]
+
+
+def test_controlled_gather_put_adapter_maps_controls_without_rodata_tables():
+    from pypto.backend.pto_backend import _generate_urma_transfer_adapter  # noqa: PLC0415
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    try:
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            _controlled_gather_put_program()
+        )
+        func = program.get_function("kernel")
+        assert func is not None
+        adapter = _generate_urma_transfer_adapter(func)
+    finally:
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+    assert "pypto_urma_native_put_f32" in adapter
+    assert "uint32_t policy, uint32_t mode, uint32_t batch_size" in adapter
+    assert (
+        "pypto_urma_gather_put<true>(args, comm, session, scratch, dst, src, bytes, peer, "
+        "policy, mode, batch_size)" in adapter
+    )
+    assert (
+        "pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer, 0, 0, UINT32_MAX);"
+        in adapter
+    )
+    assert "policies[" not in adapter
+    assert "modes[" not in adapter
+
+
 def _urma_native_event_pairs(
     mlir: str, direction: str
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
@@ -2912,7 +2992,10 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
     assert "pypto_urma_gather_put_f32" in adapter
-    assert "pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);" in adapter
+    assert (
+        "pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer, 0, 0, UINT32_MAX);"
+        in adapter
+    )
     # A native GET can leave Final or deferred submission selected on the shared session.
     assert adapter.index("pypto_urma_set_deferred_defaults(session);") < adapter.index(
         "send_request_entry(async, UrmaTput("

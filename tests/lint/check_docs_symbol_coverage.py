@@ -128,7 +128,7 @@ def namespace_exports(prefix: str, names: list[str]) -> list[str]:
 #
 # put_async/get_async: V1 ops, lowered, but their V2 successors are in flight.
 #
-# Tile PUT and tensor event GET still await backend lowering.
+# Tile PUT is documented with its V2 controls; tensor event GET still awaits backend lowering.
 _ASYNC_V1 = "pld async ops -- not documented while runtime support is being completed"
 _ASYNC_V2 = "pld V2 session/event surface -- deferred until the V2 backend batch lands its lowering"
 DEFERRED: dict[str, str] = {
@@ -136,7 +136,6 @@ DEFERRED: dict[str, str] = {
     "pld.tensor.get_async": _ASYNC_V1,
     # V2 session/event surface (merged in #3540).
     "pld.tensor.get_async_event": _ASYNC_V2,
-    "pld.tile.put_async": _ASYNC_V2,
 }
 
 # pld.tensor names that are permanent language abstractions, not catalog

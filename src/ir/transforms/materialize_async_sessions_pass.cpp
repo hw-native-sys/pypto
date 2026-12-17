@@ -225,11 +225,11 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
 ///   - `GetMutableSessionArg()` names the operand whose session state a submission may
 ///     change — declared today by `pld.tile.get_async` and `pld.tile.put_async`.
 ///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tile.get_async`
-///     registers exactly `cqe_policy`, `submit_mode` and `batch_size`, so this is the same
-///     notion of "controlled" the async-handle verifier uses to force `wait_event`
-///     (`type_check_pass.cpp`), and the two cannot drift apart. Testing a hand-picked
-///     subset of the three would miss `cqe_policy`, which alone is enough to make
-///     `can_submit` reject the session.
+///     and `pld.tile.put_async` register exactly `cqe_policy`, `submit_mode` and
+///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
+///     uses to force `wait_event` (`type_check_pass.cpp`), and the two cannot drift apart.
+///     Testing a hand-picked subset of the three would miss `cqe_policy`, which alone is
+///     enough to make `can_submit` reject the session.
 /// A submission op added later is covered without editing this pass, and an op carrying an
 /// unrelated kwarg is merely excluded — declining to merge is always correct.
 class ControlledSessionCollector : public IRVisitor {

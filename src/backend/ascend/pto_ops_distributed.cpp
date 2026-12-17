@@ -1511,8 +1511,8 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const auto* put_adapter = native ? "pypto_urma_native_put_" : "pypto_urma_gather_put_";
   const auto* get_adapter = native ? "pypto_urma_native_get_" : "pypto_urma_scatter_get_";
   const auto name = (is_put ? put_adapter : get_adapter) + suffix;
-  // Only native GET exposes CQE, submission and batch controls. PUT always posts immediately.
-  const bool has_controls = native && !is_put;
+  // Native PUT and GET submissions carry per-call CQE, submission and batch controls.
+  const bool has_controls = native;
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
                          ptr + ", " + ptr + ", i64, i64" + (has_controls ? ", ui32, ui32, ui32)" : ")");
 
