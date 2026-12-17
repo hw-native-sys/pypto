@@ -1446,7 +1446,6 @@ CallPtr GatherDirectC2VColumn(ExprPtr source, const CallPtr& load, const VarPtr&
   const auto row = coordinate(offsets->elements_[0]);
   const auto col = coordinate(offsets->elements_[1]);
   const auto one = MakeIndexConst(1, span);
-  const auto count = MakeIndexConst(valid_rows, span);
   const auto shape = tile_conversion_utils::MakeShapeTuple({one, MakeIndexConst(height, span)}, span);
   auto rows = bind("rows", registry.Create("tile.ci", {row, shape},
                                            {{"dtype", DataType::INT32}, {"descending", false}}, span));
@@ -1466,9 +1465,13 @@ CallPtr GatherDirectC2VColumn(ExprPtr source, const CallPtr& load, const VarPtr&
   // payload. TGATHER produces independent storage and is the slot's last use.
   if (const auto transfer = As<Call>(source)) source = bind("payload", transfer);
   auto packed = bind("packed", registry.Create("tile.gather", {source, indices, tmp}, span));
-  auto column = registry.Create("tile.reshape", {packed, load->args_[2]}, span);
-  if (height == valid_rows) return column;
-  return registry.Create("tile.set_validshape", {bind("column", column), count, one}, span);
+  if (height != valid_rows) {
+    // Only the owning tile can be narrowed. Reshape carries [1, valid_rows]
+    // into the column view as [valid_rows, 1].
+    const auto count = MakeIndexConst(valid_rows, span);
+    packed = bind("valid", registry.Create("tile.set_validshape", {packed, one, count}, span));
+  }
+  return registry.Create("tile.reshape", {packed, load->args_[2]}, span);
 }
 
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not

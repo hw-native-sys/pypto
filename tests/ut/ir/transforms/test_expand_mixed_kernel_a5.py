@@ -6994,8 +6994,8 @@ class Program:
         indices = pl.tile.adds(offsets, {col})
         tmp = pl.create_tile([1, 16], dtype=pl.INT32, target_memory=pl.Mem.Vec)
         packed = pl.tile.gather(snapshot, indices, tmp)
-        column = pl.tile.reshape(packed, [16, 1])
-        {result} = pl.tile.set_validshape(column, 8, 1)
+        valid = pl.tile.set_validshape(packed, 1, 8)
+        {result} = pl.tile.reshape(valid, [16, 1])
 """
     before = pl.parse_program(prefix + loads + suffix)
     props = passes.IRPropertySet()
