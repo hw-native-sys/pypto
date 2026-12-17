@@ -431,12 +431,13 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     artifact.capture_base_indices.push_back(static_cast<int64_t>(param->second));
     artifact.capture_byte_offsets.push_back(relative);
     const auto dtype = capture.tile->dtype_;
-    const auto target = element_type(dtype);
+    // Keep the Tile ABI typed and reinterpret E8M0 only inside the VF.
+    const auto target = element_type(dtype == DataType::FP8E8M0 ? DataType::UINT8 : dtype);
     const auto bytes = static_cast<int64_t>(dtype.GetByte());
     CHECK_SPAN(bytes > 0 && relative >= 0 && relative % bytes == 0, scope->span_)
         << "VF capture displacement must align to its element size";
     std::string address = "%" + argument;
-    if (dtype != base.base_dtype) {
+    if (target != element) {
       auto cast = helper.NewNamedTemp("capture_typed" + std::to_string(i));
       helper.Emit(cast + " = pto.castptr " + address + " : !pto.ptr<" + element + ", ub> -> !pto.ptr<" +
                   target + ", ub>");

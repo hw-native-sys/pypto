@@ -163,7 +163,7 @@ bool TransferDType(DataType dtype) {
   if (dtype.IsInt()) return dtype.GetBit() == 8 || dtype.GetBit() == 16 || dtype.GetBit() == 32;
   return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
          dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 || dtype == DataType::HF8 ||
-         dtype.IsPackedFp4();
+         dtype == DataType::FP8E8M0 || dtype.IsPackedFp4();
 }
 
 enum class DirectAccess { None, Load, Store };

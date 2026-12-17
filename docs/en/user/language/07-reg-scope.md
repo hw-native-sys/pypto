@@ -262,8 +262,8 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN, FP8E5M2, HF8, FP4E2M1X2, FP4E1M2X2 |
-| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T` + FP8E4M3FN, FP8E5M2, HF8, FP4E2M1X2, FP4E1M2X2. Match the value and Tile dtypes. |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN, FP8E5M2, FP8E8M0, HF8, FP4E2M1X2, FP4E1M2X2 |
+| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T` + FP8E4M3FN, FP8E5M2, FP8E8M0, HF8, FP4E2M1X2, FP4E1M2X2. Match the value and Tile dtypes. |
 
 `repeat_block=True` requires FP32 or UINT32, `lanes=64` and a static element
 offset. Omit `block_stride` in this mode. The address including view and
@@ -309,6 +309,9 @@ loads and stores only.
 For packed FP4, both `offset` and `lanes` count **byte carriers**, not individual
 nibbles. FP8 loads count elements. For raw UINT8 FP4 payload, create a
 same-shape packed FP4 Tile alias with `tile.reinterpret_view` before loading.
+
+FP8E8M0 loads and stores preserve the scale bits through unsigned byte lanes.
+The Tile and register retain the FP8E8M0 dtype. Each lane carries one scale.
 
 Direct loads and stores accept full 2D Vec NZ views with 512-byte fractals,
 zero origin and implicit panel pitch. Rows must be a multiple of 16 and
@@ -570,7 +573,7 @@ Same-dtype DSL conversion returns the original register if both optional
 attributes are omitted. Other dtype pairs are rejected.
 FP8 conversions preserve logical lanes as compact FP8 values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
-an integer Tile. Both FP8 formats, HF8 and packed FP4 support direct stores to matching Tiles.
+an integer Tile. All three FP8 formats, HF8 and packed FP4 support direct stores to matching Tiles.
 FP8 and HF8 arithmetic remain unsupported.
 Decoding packed FP4 produces two BF16 lanes per byte carrier.
 

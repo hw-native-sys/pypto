@@ -100,7 +100,7 @@ def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     "dtype,pitch",
     [
         ("FP8E4M3FN", 17),
-        *((dtype, 16) for dtype in ("FP8E4M3FN", "FP8E5M2", "HF8", "FP4E2M1X2", "FP4E1M2X2")),
+        *((dtype, 16) for dtype in ("FP8E4M3FN", "FP8E5M2", "FP8E8M0", "HF8", "FP4E2M1X2", "FP4E1M2X2")),
     ],
 )
 def test_bundle_encoded_physical_nz_roundtrip(dtype, pitch, tmp_path):
@@ -128,6 +128,12 @@ def kernel(src: pl.Tensor[[1, 256], pl.{dtype}]):
         )
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
     (helper,) = bundle.helpers
+    if dtype == "FP8E8M0":
+        inline = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+        for source in (inline, helper.source):
+            assert "!pto.ptr<!pto.f8E8M0, ub> -> !pto.ptr<ui8, ub>" in source
+            assert "!pto.vmi.vreg<256xui8>" in source
+            assert "pto.vmi.vcvt" not in source
     assert f"arith.constant {pitch} : i16" in helper.source
     compile_vf_bundle(bundle, tmp_path)
     llvm = (tmp_path / "helper_0.ll").read_text()

@@ -131,6 +131,14 @@ def test_packed_fp4_load_decode(dtype):
         call("convert", [loaded], dtype=DataType.BF16, rounding="R")
 
 
+def test_e8m0_transfer_preserves_scale_type():
+    scale = ir.Var("scale", ir.TileType([256], DataType.FP8E8M0, memory_space=ir.MemorySpace.Vec), SPAN)
+    loaded = call("load", [scale, integer(0)], lanes=256)
+    assert reg_type(loaded).dtype == DataType.FP8E8M0
+    with pytest.raises(ValueError, match="Store dtype mismatch"):
+        call("store", [scale, integer(0), vec(256, DataType.UINT8)])
+
+
 def test_load_rejects_removed_dist():
     src = ir.Var("src", ir.TileType([64], DataType.FP4E2M1X2, memory_space=ir.MemorySpace.Vec), SPAN)
     with pytest.raises(ValueError, match="dist"):
@@ -888,6 +896,7 @@ def test_memory_generator_dtype_matrix_before_codegen(name, dtype):
         supported |= {
             DataType.FP8E4M3FN,
             DataType.FP8E5M2,
+            DataType.FP8E8M0,
             DataType.HF8,
             DataType.FP4E2M1X2,
             DataType.FP4E1M2X2,

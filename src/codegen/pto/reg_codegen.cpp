@@ -58,6 +58,8 @@ std::string RegisterElement(DataType dtype) {
   if (dtype == DataType::BF16) return "bf16";
   if (dtype == DataType::FP8E4M3FN) return "f8E4M3FN";
   if (dtype == DataType::FP8E5M2) return "f8E5M2";
+  // PTOAS cannot lower native E8M0 VMI transfers. Keep the scale bits in byte lanes.
+  if (dtype == DataType::FP8E8M0) return "ui8";
   if (dtype == DataType::HF8) return "!pto.hif8";
   if (dtype == DataType::FP4E2M1X2) return "!pto.f4E2M1x2";
   if (dtype == DataType::FP4E1M2X2) return "!pto.f4E1M2x2";
@@ -283,8 +285,8 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
     }
     // Tile storage uses signless integers, while VMI requires pointer and
     // register element types to agree, including explicit signedness.
-    if (inserted && tile->dtype_.IsSignedInt()) {
-      auto typed = cg_.NewNamedTemp(external->name_hint_ + "_signed_ptr");
+    if (inserted && (tile->dtype_.IsSignedInt() || tile->dtype_ == DataType::FP8E8M0)) {
+      auto typed = cg_.NewNamedTemp(external->name_hint_ + "_typed_ptr");
       cg_.Emit(typed + " = pto.castptr " + it->second + " : !pto.ptr<" + cg_.GetTypeString(tile->dtype_) +
                ", ub> -> !pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>");
       it->second = typed;
