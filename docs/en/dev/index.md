@@ -28,7 +28,7 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [Runtime DFX Flags](03-runtime-dfx.md) | The five runtime diagnostic sub-features exposed through `RunConfig` |
 | [Replaying an Existing `build_output`](03-runtime-replay.md) | Re-run, edit, and re-measure a compiled build directory without recompiling |
 | [Simulator Trace Cleaning](04-simulator-trace-cleaning.md) | Converting MindStudio Insight binary dumps into readable traces |
-| [Per-Task Ring Sizing](05-runtime-ring-sizing.md) | The three ring-size overrides on `RunConfig` and when to tune them |
+| [Worker Ring Sizing](05-runtime-ring-sizing.md) | How to set ring capacities for one-shot runs and reusable workers |
 | [Persistent L3 execution](06-persistent-l3.md) | Reusing one worker across prepared distributed programs |
 | [Memory Map](07-memory-map.md) | Rendering a pass dump into an interactive HTML map of on-chip memory |
 | [Compile and Execution Entry Points](08-entry-points.md) | Every compile and execution entry point, the layer it belongs to, and when to reach for it |

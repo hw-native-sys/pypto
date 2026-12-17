@@ -327,6 +327,13 @@ def register_case_with_lease(compiled: CompiledProgram, config: RunConfig) -> It
     mgr = _active_manager
     runtime = compiled.runtime_name
     enable_sdma = bool(compiled.runtime_config.get("enable_sdma", False))
+    # Session workers use default capacities. A case that sizes the rings needs
+    # its own worker for all its dispatches, even when its device matches.
+    if mgr is not None and any(
+        value is not None for value in (config.ring_task_window, config.ring_heap, config.ring_dep_pool)
+    ):
+        mgr.evict()
+        mgr = None
     if mgr is None or not mgr._can_reuse(config.platform, config.dfx_options()):
         with ChipWorker(config=config, runtime=runtime, enable_sdma=enable_sdma) as worker:
             with worker.register(compiled) as handle:

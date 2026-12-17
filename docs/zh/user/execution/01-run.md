@@ -148,8 +148,12 @@ handle 受 CANN 自身约束。
 | ---- | ---- |
 | `platform` / `device_id` | 用哪块设备，以及 worker 会接受哪种产物 |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
-| `ring_task_window` / `ring_heap` / `ring_dep_pool` | 运行时环的尺寸（[内存](../performance/05-memory.md)） |
+| `ring_task_window` / `ring_heap` / `ring_dep_pool` | Worker 启动时固定的[环形缓冲区容量](../performance/05-memory.md) |
 | `calendar_pgo_mode` | 本次调度的 A5 Host Build Graph（HBG）Calendar 缓存与性能反馈优化（PGO）策略 |
+
+一次性执行时，通过 `config` 传入容量。复用 Worker 时，在 `ChipWorker(config=...)`
+或 `compiled.prepare(config=...)` 中设置容量。后续调用可省略容量或重复传入相同值，
+传入不同值会触发 `ValueError`。
 
 平台自动选择 AICPU 线程数。新代码请省略 `RunConfig.aicpu_thread_num`。
 为兼容旧代码，PyPTO 仍接受该字段，但忽略其值。传入 `None` 或 `0` 以外的值

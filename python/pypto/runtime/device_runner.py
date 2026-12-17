@@ -49,7 +49,7 @@ import torch
 from pypto._external_source import external_source_digest, kernel_binary_cache_path
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
-from . import _callable_identity, _device_image, _vpto
+from . import _callable_identity, _device_image, _ring_config, _vpto
 from ._binary_cache import (
     BinaryCacheContext,
     binary_context_lock,
@@ -861,9 +861,8 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             (``scope_stats/scope_stats.jsonl``). Mirrors
             ``--enable-scope-stats``.
         config: Optional per-dispatch :class:`pypto.runtime.RunConfig`.
-            Its Calendar PGO mode and ring-sizing overrides
-            are copied to ``CallConfig`` before worker
-            prewarm and dispatch. Existing explicit arguments above retain
+            Calendar PGO applies per dispatch. Ring sizes configure a new
+            worker or must match an active one. Explicit arguments above retain
             their current behavior and precedence.
         runtime_env: Optional per-example environment variable overrides.
             Applied around the device ``run`` call. When an active
@@ -943,6 +942,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         if active is not None:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
+            _ring_config.check_compatible(active._config, config)
             wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
             active._run_chip(chip_callable, wire_args, cfg)
             return
@@ -950,6 +950,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         # lock ChipWorker.init() does -- see _device_init_lock's rationale.
         from ._execution_mode import claim_program_mode  # noqa: PLC0415
 
+        runtime_capacities = _ring_config.build_runtime_env(config)
         claim_program_mode()
         with _device_init_lock:
             worker = Worker(
@@ -959,10 +960,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
                 runtime=runtime_name,
                 enable_sdma=enable_sdma,
             )
-            # Prewarm with this dispatch's own config so the single run below hits the
-            # prebuilt runtime-arena cache instead of paying the ~800ms cold build
-            # inside the timed dispatch. No-op without a prebuilt arena.
-            worker.init(prewarm_config=cfg)
+            worker.init(runtime_env=runtime_capacities)
         try:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 

@@ -126,12 +126,10 @@ reports the underlying error and suggests the same mailbox option for local
 execution. For mailbox copies with a device pointer, use a contiguous CPU tensor
 or a host pointer and pass the byte count explicitly.
 
-- **`config`** — an optional `RunConfig` used *only* to pre-warm the
-  runtime arena cache for a given ring sizing, so the first dispatch
-  skips its ~800 ms cold build. It is **not retained**: every dispatch
-  still needs its own `config=`. The prewarm only pays off when the
-  *first* dispatch's sizing matches the pre-warmed one — see
-  `docs/en/dev/05-runtime-ring-sizing.md` § arena prewarm.
+- **`config`** sets [ring capacities](../../dev/05-runtime-ring-sizing.md)
+  for every program on this worker. Pass a `RunConfig` to `compiled.prepare`.
+  Later dispatches can omit the ring fields or repeat the same sizes. Prepare
+  a new worker to change them. Pass diagnostics and Calendar mode at dispatch.
 - **`persistent=True`** retains CommDomains and their contents across Runs.
   The program manages signal reuse and data validity. By default, Simpler
   releases domains at Run completion. See `docs/en/dev/06-persistent-l3.md`.

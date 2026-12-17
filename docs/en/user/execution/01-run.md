@@ -167,8 +167,12 @@ in-core code preserves their declared element types.
 | ----- | ------ |
 | `platform` / `device_id` | Which device, and which artifact the worker will accept |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
-| `ring_task_window` / `ring_heap` / `ring_dep_pool` | Runtime ring sizing ([Memory](../performance/05-memory.md)) |
+| `ring_task_window` / `ring_heap` / `ring_dep_pool` | [Ring capacities](../performance/05-memory.md) fixed at worker startup |
 | `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar caching and profile-guided optimization (PGO) for this dispatch |
+
+For one-shot execution, pass ring sizes in `config`. For reuse, set them on
+`ChipWorker(config=...)` or `compiled.prepare(config=...)`. Later calls can
+omit the sizes or repeat them. A conflicting size raises `ValueError`.
 
 The platform selects the AICPU thread count automatically. Omit
 `RunConfig.aicpu_thread_num` in new code. PyPTO accepts this field for

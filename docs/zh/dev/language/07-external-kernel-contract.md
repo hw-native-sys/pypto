@@ -580,13 +580,15 @@ DDR 屏障，然后恢复控制状态并关闭 atomic 模式。
 
 A2/A3 和 A5 上的 AIC 和 AIV 执行链接后 ELF 的 `.text` 字节。
 `kernel_entry` 必须位于非空、可执行 `.text` 段的偏移零处。
-链接参数 `-e kernel_entry` 只选择 ELF 入口元数据，不会移动函数。
-因此，保留了更早的非内联函数的源码 wrapper 即使链接成功，也可能违反加载器 ABI。
+PyPTO 使用 `-ffunction-sections` 编译真机调用方，让入口函数独占一个输入段。
+它通过 `-T` 将 Simpler SDK 提供的链接脚本传给 `ld.lld`。脚本将
+`.text.kernel_entry` 放在输出段 `.text` 中所有其他代码之前。
+`-e kernel_entry` 设置 ELF 入口地址。对于大型映像，单靠符号排序可能会让
+其他代码排在入口之前。
 
-PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF；对于源码旁缓存的 ELF，
-也会在提取代码或发布缓存前再次校验。非零入口偏移会报错，并给出入口地址、`.text` 地址
-和偏移。应让链接后的入口位于最前，或移除前面的非内联函数；必须检查最终 ELF，不能仅
-依赖源码顺序。CPU simulator 共享库通过符号解析 `kernel_entry`，不使用此检查。
+PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF，也会在提取代码
+或发布缓存前再次校验源码旁缓存的 ELF。非零入口偏移会报错，并给出入口地址、
+`.text` 地址和偏移。CPU 模拟器共享库通过符号解析 `kernel_entry`，跳过此检查。
 
 普通 extern 校验不会施加 VPTO helper 对其他分配段的禁令，例如 AscendC 的 block-local
 存储段。Helper 构建仍执行 VPTO 的附加自包含镜像校验。

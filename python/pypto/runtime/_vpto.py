@@ -22,11 +22,6 @@ PTOAS_FLAGS = (
     "--vmi-fastmath=false",
     "--vmi-layout-max-frontier-entries=512",
 )
-# Tile operations can leave out-of-line functions before kernel_entry in the
-# caller object. Separate their sections so the linker can put the entry first;
-# the persistent loader starts at byte zero of the final .text payload.
-CALLER_FLAGS = ("-ffunction-sections",)
-LINK_SYMBOL_ORDER = ("kernel_entry",)
 
 LLVM_IR_FLAG = "--emit-vpto-llvm-ir"
 DEVICE_OBJECT_FLAG = "--emit-vpto-device-object"

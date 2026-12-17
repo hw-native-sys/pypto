@@ -81,7 +81,7 @@
 | ---- | -------- |
 | 混合 kernel（AIC + AIV 同一函数） | [LowerAutoVectorSplit](../dev/passes/25-lower_auto_vector_split.md)、[ExpandMixedKernel](../dev/passes/26-expand_mixed_kernel.md)、[TPUSH/TPOP](../reference/pto-isa/01-tpush_tpop.md) |
 | 性能提示与诊断 | [诊断](../dev/passes/92-diagnostics.md)、[编译性能剖析](../dev/01-compile-profiling.md) |
-| Ring sizing | [逐任务 Ring Sizing](../dev/05-runtime-ring-sizing.md) |
+| Ring sizing | [Worker 的环形缓冲区定容](../dev/05-runtime-ring-sizing.md) |
 | 外部 C++ kernel | [集成手写 C++ Kernel](../dev/language/04-external-kernels.md) |
 
 ## 另请参阅

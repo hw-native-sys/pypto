@@ -30,11 +30,7 @@ from pypto.runtime import ChipWorker, RunConfig
 @pytest.fixture
 def fake_simpler_worker():
     """Patch ``simpler.worker.Worker`` so ChipWorker construction does not touch a device."""
-    with (
-        patch("pypto.runtime.worker._SimplerWorker") as cls,
-        # init() builds a prewarm CallConfig; patch the cache so no simpler import happens.
-        patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
-    ):
+    with patch("pypto.runtime.worker._SimplerWorker") as cls:
         instance = MagicMock()
         cls.return_value = instance
         yield instance
@@ -43,10 +39,7 @@ def fake_simpler_worker():
 @pytest.fixture
 def fake_worker_cls():
     """Patch and expose the simpler worker constructor for capability assertions."""
-    with (
-        patch("pypto.runtime.worker._SimplerWorker") as cls,
-        patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
-    ):
+    with patch("pypto.runtime.worker._SimplerWorker") as cls:
         yield cls
 
 
@@ -88,15 +81,21 @@ class TestLevelGuard:
 class TestLifecycleIdempotency:
     def test_auto_init_on_construction(self, fake_simpler_worker):
         ChipWorker(config=RunConfig(platform="a2a3sim"))
-        fake_simpler_worker.init.assert_called_once()
+        fake_simpler_worker.init.assert_called_once_with(runtime_env=None)
 
-    def test_init_prewarms_arena_cache(self, fake_simpler_worker):
-        ChipWorker(config=RunConfig(platform="a2a3sim"))
-        # init() builds the prebuilt runtime-arena so the first dispatch doesn't
-        # pay the ~800ms cold build. Sizing is the runtime's own default (a bare
-        # CallConfig): dispatch takes ring sizing from the per-call RunConfig, so
-        # prewarming this worker's config would build an arena nobody asks for.
-        assert fake_simpler_worker.init.call_args.kwargs["prewarm_config"] is not None
+    def test_init_uses_snapshot_of_ring_capacities(self, fake_simpler_worker, fake_runtime_env):
+        config = RunConfig(ring_heap=[4096, 2048, 0, 0], ring_task_window=64)
+        worker = ChipWorker(config=config, auto_init=False)
+        # A delayed init must still use the worker's original configuration.
+        assert isinstance(config.ring_heap, list)
+        config.ring_heap[0] = 8192
+        config.ring_task_window = 128
+        worker.init()
+        runtime_env = fake_simpler_worker.init.call_args.kwargs["runtime_env"]
+        assert runtime_env.ring_heap == [4096, 2048, 0, 0]
+        assert runtime_env.ring_task_window == 64
+        assert runtime_env.ring_dep_pool == 0
+        worker.close()
 
     def test_init_idempotent(self, fake_simpler_worker):
         w = ChipWorker(config=RunConfig(platform="a2a3sim"))  # first init
@@ -328,6 +327,24 @@ class TestExecuteOnDeviceReuse:
                 )
         worker_cls.assert_not_called()
         kernel_env.state.close()
+
+    def test_reuse_rejects_changed_ring_capacity(self, fake_simpler_worker):
+        from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
+
+        with (
+            ChipWorker(),
+            patch("pypto.runtime.device_runner.CallConfig", MagicMock),
+            pytest.raises(ValueError, match="ring_heap"),
+        ):
+            _execute_on_device(
+                MagicMock(),
+                [],
+                platform="a2a3sim",
+                runtime_name="tensormap_and_ringbuffer",
+                device_id=0,
+                config=RunConfig(ring_heap=4096),
+            )
+        fake_simpler_worker.run.assert_not_called()
 
     def test_reuse_skips_init_and_close(self, fake_simpler_worker):
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415

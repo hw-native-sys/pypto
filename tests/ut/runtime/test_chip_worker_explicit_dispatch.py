@@ -25,11 +25,7 @@ from pypto.runtime import ChipWorker, RegistrationHandle, RunConfig
 @pytest.fixture
 def fake_simpler_worker():
     """Patch ``simpler.worker.Worker`` so ChipWorker construction does no I/O."""
-    with (
-        patch("pypto.runtime.worker._SimplerWorker") as cls,
-        # init() builds a prewarm CallConfig; patch the cache so no simpler import happens.
-        patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
-    ):
+    with patch("pypto.runtime.worker._SimplerWorker") as cls:
         instance = MagicMock()
         instance.register.side_effect = lambda cc: 100 + id(cc) % 100  # deterministic cid
         instance.aicpu_dlopen_count = 0
@@ -197,6 +193,18 @@ def test_handle_call_dispatches(fake_simpler_worker):
     h(1, 2, 3)
     assert fake_simpler_worker.run.call_count == 1
     w.close()
+
+
+def test_handle_inherits_ring_capacity_and_rejects_changes(fake_simpler_worker, fake_runtime_env):
+    config = RunConfig(ring_heap=4096)
+    with ChipWorker(config=config) as worker:
+        handle = worker.register(_fake_compiled())
+        handle(1, 2, 3)
+        handle(1, 2, 3, config=RunConfig(ring_heap=[4096] * 4))
+        config.ring_heap = 8192
+        with pytest.raises(ValueError, match="ring_heap"):
+            handle(1, 2, 3, config=config)
+    assert fake_simpler_worker.run.call_count == 2
 
 
 def test_handle_unregister_marks_closed(fake_simpler_worker):
