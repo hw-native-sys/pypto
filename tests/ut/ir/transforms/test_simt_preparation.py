@@ -500,7 +500,7 @@ class Before:
         self.vec(a{arg}, b)
 """)
     if case != "compatible":
-        with pytest.raises(Error, match="Mixed Group .*shared argument layout"):
+        with pytest.raises(ValueError, match="Mixed Group .*shared argument layout"):
             passes.derive_call_directions()(before)
         return
 

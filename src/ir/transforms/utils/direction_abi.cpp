@@ -119,7 +119,13 @@ Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPt
     occupied[by_param[param]] = true;
     slots.push_back(by_param[param]);
   }
-  if (types.size() != layout.writable.size() || !std::is_sorted(slots.begin(), slots.end())) {
+  // A packed tuple can already be in physical order. Still expose the
+  // proven parameters so flat call-site lineage can follow both slots.
+  const bool explicit_tuple = packed && types.size() > 1 &&
+                              std::all_of(layout.explicit_elements.begin(), layout.explicit_elements.end(),
+                                          [](bool known) { return known; });
+  if (explicit_tuple || types.size() != layout.writable.size() ||
+      !std::is_sorted(slots.begin(), slots.end())) {
     layout.slots = std::move(slots);
   }
   return layout;
@@ -202,7 +208,8 @@ class DirectionRewriter : public WritebackRewriter {
           if (!layout_->explicit_elements.empty() && layout_->explicit_elements[i]) {
             // Keep the original computation, but expose the parameter itself
             // after flattening a packed writeback (ReturnParamsExplicit).
-            if (!AsVarLike(value) && !As<TupleGetItemExpr>(value)) {
+            auto projection = As<TupleGetItemExpr>(value);
+            if (!AsVarLike(value) && !(projection && AsVarLike(projection->tuple_))) {
               auto var =
                   std::make_shared<Var>("writeback_" + std::to_string(i), value->GetType(), value->span_);
               prefix.push_back(std::make_shared<AssignStmt>(var, value, value->span_));
@@ -307,8 +314,9 @@ ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& upd
   Layouts layouts;
   for (const auto& [gv, func] : updated->functions_) {
     auto before = original->GetFunction(func->name_);
-    if (fixed_entries.count(func->name_) || !before || before->param_directions_ == func->param_directions_)
+    if (fixed_entries.count(func->name_) || !before || before->param_directions_ == func->param_directions_) {
       continue;
+    }
     auto layout = Plan(updated, func, before, TensorOrder(func, IdentityOrder(func)));
     if (!std::is_sorted(layout.order.begin(), layout.order.end()) || layout.slots.has_value()) {
       layouts.emplace(func->name_, std::move(layout));
@@ -337,8 +345,8 @@ ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& upd
     }
     const auto& lhs = members[0].inner_callee;
     const auto& rhs = members[1].inner_callee;
-    if (!layouts.count(group->name_) && !layouts.count(lhs->name_) && !layouts.count(rhs->name_)) continue;
-
+    // Record unchanged pairs too. A member reused by a later Group
+    // cannot acquire a different order after this pair has been checked.
     // Stable bucketing by one member breaks ties for the other. If that
     // order is not canonical for both, their direction constraints conflict.
     const auto identity = IdentityOrder(group);

@@ -2549,9 +2549,13 @@ class Expected:
         self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
     ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
         with pl.manual_scope():
-            first = pl.submit(self.group, b, a, attrs={{"arg_directions": [pl.adir.inout, pl.adir.output_existing]}})
+            first = pl.submit(
+                self.group, b, a, attrs={{"arg_directions": [pl.adir.inout, pl.adir.output_existing]}}
+            )
             done = first[2]
-            second = pl.submit(self.group, b, a, deps=[done], attrs={{"arg_directions": [pl.adir.inout, pl.adir.inout]}})
+            second = pl.submit(
+                self.group, b, a, deps=[done], attrs={{"arg_directions": [pl.adir.inout, pl.adir.inout]}}
+            )
             {"results = (second[1], second[0])" if packed else ""}
             x = {"results[0]" if packed else "second[1]"}
             y = {"results[1]" if packed else "second[0]"}
@@ -2652,7 +2656,13 @@ class Before:
         after = passes.derive_call_directions()(ir.Program([write, group, direct], "Direct", forward.span))
         wrapper = after["forward"]
         assert wrapper is not None
-        assert ir.python_print(wrapper).count("self.group(") == 1
+        assert isinstance(wrapper.body, ir.SeqStmts)
+        launch, projection, ret = wrapper.body.stmts
+        assert isinstance(launch, ir.AssignStmt) and isinstance(launch.value, ir.Call)
+        assert launch.value.op.name == "group"
+        assert isinstance(projection, ir.AssignStmt) and isinstance(projection.value, ir.TupleGetItemExpr)
+        assert projection.value.tuple is launch.var and projection.value.index == 1
+        assert isinstance(ret, ir.ReturnStmt)
         assert ir.returned_param_indices(wrapper, after) == [1, 2]
 
     def test_first_writeback_preserves_empty_tuple_payload(self):
