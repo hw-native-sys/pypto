@@ -161,8 +161,17 @@ budget does not restrict the store's lane count or change its generated writes.
 
 Offsets count **elements**, not bytes. Static offsets must be nonnegative and the
 whole accessed footprint must fit the Tile capacity, including for masked
-stores (`[offset, offset + lanes)` for contiguous stores). Static loads must lie inside initialized `valid_shape`; a later
-mask cannot protect an uninitialized load. One-dimensional Tiles are directly
+stores (`[offset, offset + lanes)` for contiguous stores).
+
+`load` reads every requested lane. A later mask only controls which results are used.
+PyPTO checks the read against `valid_shape` where the bounds are known at
+compile time. For dynamic offsets or bounds, the caller must ensure that
+every accessed element is in bounds and initialized.
+For example, a 64-lane load at offset 32 reads elements 32 through 95 even
+when a subsequent store writes only 32 lanes. Use `gather` with a mask to
+suppress individual memory reads.
+
+One-dimensional Tiles are directly
 supported. Multidimensional Tiles require an explicit contiguous row-major View;
 padded, boxed or compact layouts are rejected except the BF16 NZ RowPlusOne
 store described below. Encoded FP4/FP8 loads also accept an implicit contiguous
@@ -447,7 +456,7 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `compare(lhs, rhs, seed, *, predicate)` | Compare same-type vectors under required `seed`. `predicate` chooses the comparison. | BOOL MaskReg with input lanes | `C` |
 | `compares(value, scalar, seed, *, predicate)` | Compare each lane to `scalar`, whose dtype matches `value`, under required `seed`. | BOOL MaskReg with input lanes | `C` |
 | `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. At least one branch is a VecReg. A scalar branch broadcasts to its dtype and lane count. | VecReg | `F + I` and BF16 |
-| `gather_lanes(value, indices)` | Lane `i` is `value[indices[i]]`. `indices` is an integer vector with the same storage width and lanes as `value`; runtime indices must be within source lanes. | VecReg | `F + I`, with lane restrictions below |
+| `gather_lanes(value, indices)` | Permute register lanes. Integer indices must match the element width and lane count of `value`. | VecReg | `F + I`, with lane restrictions below |
 | `copy(dst, src, mask)` | Select `src` on active lanes and `dst` on inactive lanes. Vectors have the same dtype and lane count, and the mask matches that count. | VecReg | `T` |
 | `copy_mask(src_mask, control_mask)` | Copy source predicate bits selected by a same-lane control mask and clear other bits. | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
@@ -501,8 +510,13 @@ seed has the same lane count as its input and result.
 outside it. Mask logic operations do not accept `pmode`. For each lane,
 `select` uses its mask to choose between its two value operands.
 
-`gather_lanes` maps to PTOAS `vselr`, a register permutation, and does not access
-memory. Its supported source/index lane counts depend on element storage width:
+`gather_lanes` selects elements within a register.
+On A5, indices wrap modulo the physical register capacity in elements
+(256 for 8-bit, 128 for 16-bit, 64 for 32-bit). For example, index 65
+selects lane 1 for FP32. A shorter logical vector does not change the modulus.
+Ensure each result you use selects a defined source lane. Mask off unused
+results before they can affect an output or a reduction. Register selection
+does not access memory. The supported logical lane counts are listed below.
 
 | Element width | Supported lanes | Index dtypes |
 | ------------- | --------------- | ------------ |
@@ -607,7 +621,7 @@ chooses saturation. They are not universal flags: only the pairs below accept th
 | UINT32 | INT16 | Must be omitted | Required (True or False) |
 | UINT32 / UINT16 | INT8 | Must be omitted | Required: False |
 
-R rounds to nearest with ties to even; A rounds away from zero; F rounds
+R rounds to nearest with ties to even; A rounds to nearest with ties away from zero; F rounds
 toward negative infinity; C toward positive infinity; Z toward zero and H rounds half up where listed.
 `saturate=True` selects saturation (clamping to the target range);
 `saturate=False` selects non-saturating conversion.
@@ -630,6 +644,63 @@ lanes. Use `interpret_cast(result, dtype=pl.UINT8)` to store the packed bytes.
 
 Raw IR/Builder calls must supply normalized rounding explicitly
 where required; the defaults above are supplied by the DSL wrapper.
+
+## Ascend 950 register boundary cases
+
+These examples apply to active lanes on Ascend 950PR/950DT. Arithmetic examples
+assume INF/NAN mode unless stated otherwise. The `saturate` argument to
+`convert` affects that conversion alone.
+
+### Shifts and integer arithmetic
+
+For `shift_left` and `shift_right`, each lane supplies its own count.
+`shift_lefts` and `shift_rights` take one INT16 count. A negative count reverses
+direction. Right shifts copy the sign bit for signed inputs and insert zeros
+for unsigned inputs. Left shifts insert zeros. When the magnitude exceeds the
+element width, only an effective arithmetic right shift of a negative value
+produces −1. All other results are zero. For INT16, shifting −8 left by −2
+gives −2, left by −17 gives −1 and right by −17 gives 0.
+
+Integer `index_gen` wraps at the dtype boundary. An ascending INT8 sequence
+starting at 126 begins with 126, 127, −128. In non-saturating integer arithmetic,
+`add`, `sub` and `mul` retain the low bits. For example, INT32 MAX + MAX
+gives −2, or MAX with integer saturation enabled. Use `mull` for both halves
+of a 32 × 32 product. For integer `div`, exclude zero divisors and signed
+MIN / −1 from the execution mask if the quotient must be representable.
+
+### Conversion and floating-point results
+
+| Operation | Active lane result |
+| --------- | ------------------ |
+| FP32 to INT32 | For 2.5, `R` gives 2 and `A` gives 3. For −1.7, `Z` gives −1 and `F` gives −2. NaN gives 0 and ±Inf give the corresponding integer limits. |
+| Integer narrowing | Where both modes are supported, saturation clamps and non-saturation keeps the low bits. INT32 32768 to INT16 gives 32767 with saturation and −32768 without it. |
+| FP32 to FP16 with `R` | With saturation, ±Inf become ±65504 and NaN becomes 0. Without saturation, ±Inf and NaN remain special values. Finite-only formats such as FP8E4M3FN cannot encode infinity. |
+| Floating `div` | Nonzero finite values divided by ±0 give signed infinity. Zero divided by zero and infinity divided by infinity give NaN. |
+| `sqrt`, `log`, `exp` | `sqrt(-0)` preserves −0. Negative inputs to `sqrt` or `log` give NaN. `log(±0)` gives −Inf. `exp(-Inf)` gives 0 and `exp(+Inf)` gives +Inf. |
+
+Arithmetic saturation depends on dtype. For example, in saturation mode
+`sqrt(-1)` gives 0 for FP16 and NaN for FP32.
+
+### Paired outputs and indexed UB access
+
+- `mull` clears both halves of an inactive lane. For `intlv` and `dintlv`,
+  mask bit i controls position i in **both outputs** after permutation.
+- `addc`, `addcs`, `subc` and `subcs` return a low 32-bit result and a flag
+  per lane. The execution mask clears inactive results. Use flags only on
+  active lanes. A set flag means carry for addition and no borrow for subtraction.
+  The separate `carry_in` in `addcs` and `subcs` contributes +carry or −(1 − carry).
+- For `gather` and `scatter`, the hardware UB base must be valid and 32-byte
+  aligned even with an empty mask. Account for the Tile view origin and any
+  `base_offset` folded into the pointer. From an aligned FP32 origin, eight
+  elements preserve alignment. Individual indices need only address valid
+  elements. Active addresses must stay within the Tile and usable UB space.
+  The register wraparound rule for `gather_lanes` does not apply.
+- Inactive gathers skip the read and return zero. Inactive scatters skip the
+  write. Duplicate active scatter addresses have an unspecified winner.
+  Order dependent UB accesses with the required memory barrier. For 8-bit
+  data, gather zero-extends to 16 bits (0xff becomes 255). The native 8-bit
+  scatter consumes even physical byte positions. Keep one logical value per
+  index in PyPTO.
 
 ## Extended VMI operations
 

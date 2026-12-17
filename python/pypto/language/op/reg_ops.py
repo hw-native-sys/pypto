@@ -66,10 +66,14 @@ def load(
     lanes: int,
     block_stride: int | None = None,
 ) -> Reg:
-    """Read initialized elements from a Vec Tile.
+    """Read all requested lanes from initialized Vec Tile storage.
+
+    A later mask only controls how the results are used. Use masked gather
+    to suppress individual reads.
 
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
-    VMI layout lowering selects the physical load distribution.
+    PyPTO checks known bounds against valid_shape. For dynamic offsets or
+    bounds, the caller must ensure every read is valid and initialized.
     With block_stride, read whole 32-byte blocks with a static stride in blocks.
     """
     kwargs = {"lanes": _lanes(lanes)}
@@ -138,7 +142,10 @@ def duplicate_highest(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None) -
 def index_gen(
     base: Scalar | ir.Expr | int | float, *, lanes: int, dtype: DataType, order: str = "ascending"
 ) -> Reg:
-    """Generate `base + i` (ascending) or `base - i` (descending) at lane i."""
+    """Generate `base + i` (ascending) or `base - i` (descending) at lane i.
+
+    On Ascend 950, integer sequences wrap at the dtype boundary.
+    """
     return Reg(_call("index_gen", [_expr(base, dtype)], lanes=_lanes(lanes), dtype=dtype, order=order))
 
 
@@ -218,28 +225,41 @@ def _binary(name: str, lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Ex
 def add(
     lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero"
 ) -> Reg:
-    """Apply add to identical Vec registers; masked inactive lanes become zero."""
+    """Apply add to identical Vec registers; masked inactive lanes become zero.
+
+    On Ascend 950, non-saturating integer overflow keeps the low bits.
+    """
     return _binary("add", lhs, rhs, mask, pmode)
 
 
 def sub(
     lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero"
 ) -> Reg:
-    """Apply sub to identical Vec registers; masked inactive lanes become zero."""
+    """Apply sub to identical Vec registers; masked inactive lanes become zero.
+
+    On Ascend 950, non-saturating integer overflow keeps the low bits.
+    """
     return _binary("sub", lhs, rhs, mask, pmode)
 
 
 def mul(
     lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero"
 ) -> Reg:
-    """Apply mul to identical Vec registers; masked inactive lanes become zero."""
+    """Apply mul to identical Vec registers; masked inactive lanes become zero.
+
+    On Ascend 950, non-saturating integer overflow keeps the low bits.
+    """
     return _binary("mul", lhs, rhs, mask, pmode)
 
 
 def div(
     lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero"
 ) -> Reg:
-    """Apply div to identical Vec registers; masked inactive lanes become zero."""
+    """Apply div to identical Vec registers; masked inactive lanes become zero.
+
+    Mask zero integer divisors and signed MIN / -1. In Ascend 950 INF/NAN
+    mode, floating 0/0 and infinity/infinity produce NaN.
+    """
     return _binary("div", lhs, rhs, mask, pmode)
 
 
@@ -269,6 +289,11 @@ def convert(
 
     A source MaskReg can zero inactive lanes for any supported conversion.
     Each packed FP4 carrier corresponds to two consecutive BF16 lanes.
+
+    For FP32 to INT32, Z truncates toward zero and R breaks ties to even.
+    On Ascend 950, NaN converts to zero and infinities to integer limits.
+    Saturating integer narrowing clamps to the target range. Non-saturating
+    integer narrowing keeps the low bits. Check the supported dtype pairs.
     """
     expr = _expr(value)
     if not isinstance(expr.type, ir.RegType) or expr.type.kind != ir.RegKind.VecReg:
@@ -410,17 +435,26 @@ def relu(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str 
 
 
 def exp(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero") -> Reg:
-    """Apply exp lane-wise; inactive masked lanes become zero."""
+    """Apply exp lane-wise; inactive masked lanes become zero.
+
+    In Ascend 950 INF/NAN mode, exp(-Inf) is zero and exp(+Inf) is +Inf.
+    """
     return _unary("exp", value, mask, pmode)
 
 
 def log(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero") -> Reg:
-    """Apply log lane-wise; inactive masked lanes become zero."""
+    """Apply log lane-wise; inactive masked lanes become zero.
+
+    In Ascend 950 INF/NAN mode, negative inputs give NaN and either zero gives -Inf.
+    """
     return _unary("log", value, mask, pmode)
 
 
 def sqrt(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero") -> Reg:
-    """Apply sqrt lane-wise; inactive masked lanes become zero."""
+    """Apply sqrt lane-wise; inactive masked lanes become zero.
+
+    In Ascend 950 INF/NAN mode, negative inputs give NaN and -0 stays -0.
+    """
     return _unary("sqrt", value, mask, pmode)
 
 
@@ -457,14 +491,24 @@ def bitwise_xor(
 def shift_left(
     lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero"
 ) -> Reg:
-    """Apply shift_left to same-type integer registers with optional predication."""
+    """Apply shift_left to same-type integer registers with optional predication.
+
+    On Ascend 950, negative counts reverse direction. Beyond the element
+    width the result is zero, except that an effective signed right shift
+    of a negative value yields -1.
+    """
     return _binary("shift_left", lhs, rhs, mask, pmode)
 
 
 def shift_right(
     lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero"
 ) -> Reg:
-    """Apply shift_right to same-type integer registers with optional predication."""
+    """Apply shift_right to same-type integer registers with optional predication.
+
+    On Ascend 950, negative counts reverse direction. Beyond the element
+    width the result is zero, except that an effective signed right shift
+    of a negative value yields -1.
+    """
     return _binary("shift_right", lhs, rhs, mask, pmode)
 
 
@@ -525,6 +569,10 @@ def shift_lefts(
 
     Literal scalars are normalized; existing SSA scalars are never cast.
     Scalar shifts require INT16 amounts, emitted as signless i16.
+
+    On Ascend 950, negative counts reverse direction. Beyond the element
+    width the result is zero, except that an effective signed right shift
+    of a negative value yields -1.
     """
     return _scalar("shift_lefts", value, scalar, mask, pmode)
 
@@ -536,6 +584,10 @@ def shift_rights(
 
     Literal scalars are normalized; existing SSA scalars are never cast.
     Scalar shifts require INT16 amounts, emitted as signless i16.
+
+    On Ascend 950, negative counts reverse direction. Beyond the element
+    width the result is zero, except that an effective signed right shift
+    of a negative value yields -1.
     """
     return _scalar("shift_rights", value, scalar, mask, pmode)
 
@@ -551,10 +603,12 @@ def compares(
 
 
 def gather_lanes(value: Reg | ir.Expr, indices: Reg | ir.Expr) -> Reg:
-    """Permute lanes as result[i] = value[indices[i]] using PTOAS vselr.
+    """Select lanes within a register without accessing memory.
 
-    Index storage width and lane count must match the source. Runtime indices
-    must be within the source lane range. Only physical vselr lane counts apply.
+    Index storage width and lane count must match the source. On A5, indices wrap
+    modulo the physical register capacity (256, 128 or 64 elements for
+    8-, 16- or 32-bit data). Only consume results that select defined source
+    lanes. Mask unused results before they affect an output or reduction.
     """
     return Reg(_call("gather_lanes", [_expr(value), _expr(indices)]))
 
@@ -691,7 +745,7 @@ def mull(
     """Multiply INT32/UINT32 vectors and return (low, high) 32-bit halves.
 
     Requires 64, 128, or 256 lanes. Both results retain input signedness;
-    inactive lanes are zero."""
+    inactive lanes are zero in both halves."""
     return _pair("mull", [_expr(lhs), _expr(rhs), _expr(mask)], pmode=pmode)
 
 
@@ -704,9 +758,9 @@ def intlv(
 ) -> tuple[Reg, Reg]:
     """Interleave two matching even-length vectors; return (low, high).
 
-    Each result has the input lane count and dtype. With a mask, inactive
-    lanes are zero. Omitting the mask rearranges all lanes without clearing
-    either result."""
+    Each result has the input lane count and dtype. Mask bit i clears lane i
+    in both outputs when false, after rearrangement. Omitting the mask
+    rearranges all lanes without clearing either result."""
     args = [_expr(lhs), _expr(rhs)]
     if mask is not None:
         args.append(_expr(mask))
@@ -722,9 +776,9 @@ def dintlv(
 ) -> tuple[Reg, Reg]:
     """Deinterleave two matching even-length vectors; return (even, odd).
 
-    Each result has the input lane count and dtype. With a mask, inactive
-    lanes are zero. Omitting the mask rearranges all lanes without clearing
-    either result."""
+    Each result has the input lane count and dtype. Mask bit i clears lane i
+    in both outputs when false, after rearrangement. Omitting the mask
+    rearranges all lanes without clearing either result."""
     args = [_expr(lhs), _expr(rhs)]
     if mask is not None:
         args.append(_expr(mask))
@@ -739,7 +793,8 @@ def addc(
     """Add INT32/UINT32 vectors; return (result, carry_mask).
 
     Carry masks have the same lane count as the INT32/UINT32 vectors.
-    For subtraction, a true carry bit means no borrow.
+    The execution mask clears inactive results. Consume flags only on active
+    lanes, where a set flag means carry.
     """
     return _pair("addc", [_expr(lhs), _expr(rhs), _expr(mask)])
 
@@ -752,7 +807,8 @@ def subc(
     """Subtract INT32/UINT32 vectors; return (result, not_borrow_mask).
 
     Carry masks have the same lane count as the INT32/UINT32 vectors.
-    For subtraction, a true carry bit means no borrow.
+    The execution mask clears inactive results. Consume flags only on active
+    lanes, where a set flag means no borrow.
     """
     return _pair("subc", [_expr(lhs), _expr(rhs), _expr(mask)])
 
@@ -766,7 +822,8 @@ def addcs(
     """Add lhs + rhs + carry_in; return (result, carry_mask).
 
     Carry masks have the same lane count as the INT32/UINT32 vectors.
-    For subtraction, a true carry bit means no borrow.
+    The execution mask clears inactive results. Consume flags only on active
+    lanes, where a set flag means carry.
     """
     return _pair("addcs", [_expr(lhs), _expr(rhs), _expr(carry_in), _expr(mask)])
 
@@ -780,7 +837,8 @@ def subcs(
     """Subtract lhs - rhs - (1 - carry_in); return (result, not_borrow_mask).
 
     Carry masks have the same lane count as the INT32/UINT32 vectors.
-    For subtraction, a true carry bit means no borrow.
+    The execution mask clears inactive results. Consume flags only on active
+    lanes, where a set flag means no borrow.
     """
     return _pair("subcs", [_expr(lhs), _expr(rhs), _expr(carry_in), _expr(mask)])
 
@@ -801,6 +859,10 @@ def gather(
     INT8/UINT8 sources are zero-extended
     to INT16/UINT16 respectively. The caller must ensure active indices are
     in bounds and initialized; the mask suppresses inactive memory accesses.
+
+    On Ascend 950 the UB instruction base must be valid and 32-byte aligned.
+    Include any view and base offsets folded into the pointer. Active indices
+    must stay within the Tile and usable UB space. They do not wrap.
     """
     args = [_expr(tile), _expr(offsets), _expr(mask)]
     if isinstance(base_offset, bool):
@@ -825,6 +887,11 @@ def scatter(
     Values must match the Tile dtype. Value, offsets and mask lane counts must
     agree. Active indices must be in bounds and pairwise distinct. Unwritten
     elements retain their previous contents; valid_shape is not enlarged.
+
+    On Ascend 950 the UB instruction base must be valid and 32-byte aligned.
+    Include any view and base offsets folded into the pointer. Duplicate active
+    addresses have no defined winner. Order dependent UB accesses with a barrier.
+    Native byte scatter reads even physical bytes. Supply one value per index.
     """
     args = [_expr(tile), _expr(offsets), _expr(value), _expr(mask)]
     if isinstance(base_offset, bool):

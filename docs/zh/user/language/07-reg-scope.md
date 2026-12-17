@@ -212,7 +212,14 @@ API 表未列出的 dtype 均不代表已支持。
 offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
-静态 load 必须位于已初始化的 `valid_shape` 内，后续 mask 不能保护未初始化读取。
+
+`load` 读取请求的全部 lane。后续操作的 mask 只决定使用哪些结果。
+对于编译期已知的范围，PyPTO 会根据 `valid_shape` 检查读取位置。偏移或边界为动态值时，
+调用方需确保实际读取的每个元素都在有效范围内且已初始化。
+例如，从偏移 32 加载 64 个 lane 时，
+即使后续只写入 32 个 lane，仍会读取第 32 至 95 号元素。
+需要按 lane 屏蔽内存读取时，请使用带 mask 的 `gather`。
+
 一维 Tile 可直接使用。多维 Tile 需要显式连续行优先 View。除下文 BF16 NZ
 RowPlusOne 写入外，拒绝带 padding、boxed 或 compact 的布局。FP4/FP8
 加载也接受隐式连续二维 View。View 起始 offset 计入地址计算和底层分配边界检查。
@@ -338,7 +345,7 @@ A5 VF 仅能捕获整数、FP32 和 INDEX 类型的运行时标量。
 | `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。至少一个分支为 VecReg。标量分支按向量的 dtype 和 lane 数广播。 | VecReg | `F + I` 及 BF16 |
 | `copy(dst, src, mask)` | 活动 lane 取 `src`，其余取 `dst`。两个向量的 dtype 和 lane 数相同，mask 与向量 lane 数匹配。 | VecReg | `T` |
 | `copy_mask(src_mask, control_mask)` | 复制同 lane 数的控制 mask 选中的源谓词，并清零其他位。 | BOOL MaskReg | BOOL |
-| `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量。运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
+| `gather_lanes(value, indices)` | 在寄存器内重排元素。整数索引的元素位宽和 lane 数必须与 `value` 一致。 | VecReg | `F + I`，另有下表的 lane 限制 |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
 | `mask_or(lhs, rhs, control_mask=None)` | 对 lane 数相同的掩码做布尔 OR。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |
@@ -380,7 +387,11 @@ seed 与比较输入、输出具有相同 lane 数。
 `mask_not` 和 `mask_or` 接受可选的 `control_mask`，未选中的 lane 返回 false。
 掩码逻辑操作不接受 `pmode`。`select` 根据掩码逐 lane 从两个值操作数中选择结果。
 
-`gather_lanes` 在寄存器内重排元素。源向量与索引的 lane 数取决于元素存储位宽。
+`gather_lanes` 在寄存器内选择元素。A5 按物理寄存器能容纳的
+元素数对索引取模。8、16、32 位元素的模数分别为 256、128、64。
+例如，FP32 的索引 65 选中 lane 1。较短的逻辑向量不会改变模数。
+使用的结果必须来自已定义的源 lane。在无用结果影响输出或归约前，用 mask 将其屏蔽。
+寄存器内选择不访问内存。下表列出支持的逻辑 lane 数。
 
 | 元素位宽 | 支持的 lane 数 | 索引 dtype |
 | -------- | -------------- | ---------- |
@@ -412,6 +423,12 @@ Scalar 参数需要匹配要求的 dtype。`axpy`/`lrelu` 的 Python 标量字�
 | `dintlv(lhs, rhs, mask=None)` | 解交织后的 `(even, odd)`。lane 数必须为偶数 |
 
 表中的掩码按输入宽度解释。进借位操作输出的掩码与执行 mask 含义独立，`subc` 的 true 表示无借位。多结果先绑定再投影，或直接拆包。循环携带与控制流合流前需要拆成独立寄存器。
+
+#### Ascend 950 边界检查
+
+`gather` 和 `scatter` 的硬件基址需 32 字节对齐。在访存时用掩码排除无效索引，
+并保证活跃的 scatter 索引互异。负移位量表示反向移位。溢出、特殊值、类型转换与双输出
+掩码详见[寄存器边界行为](../../dev/language/06-register-operations.md#ascend-950-寄存器边界行为)。
 
 ### 7.4 转换、归约与重排
 
@@ -453,7 +470,7 @@ Scalar 参数需要匹配要求的 dtype。`axpy`/`lrelu` 的 Python 标量字�
 | FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
 | FP8E4M3FN / FP8E5M2 | FP16 / BF16 | 必须省略 | 必须省略 |
 
-R 为最近偶数舍入。A 为远离零舍入。F 为向负无穷舍入。C 为向正无穷舍入。
+R 为最近偶数舍入。A 为就近舍入，恰好居中时远离零。F 为向负无穷舍入。C 为向正无穷舍入。
 Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围。`saturate=False` 表示非饱和转换。
 同 dtype 的 DSL 转换在两个可选属性均省略时返回原寄存器。

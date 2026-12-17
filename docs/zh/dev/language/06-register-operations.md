@@ -145,7 +145,14 @@ PTOAS 将 BF16 跨步写入降为 `vsstb`。例如
 offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
-静态 load 必须位于已初始化的 `valid_shape` 内，后续 mask 不能保护未初始化读取。
+
+`load` 读取请求的全部 lane。后续操作的 mask 只决定使用哪些结果。
+对于编译期已知的范围，PyPTO 会根据 `valid_shape` 检查读取位置。偏移或边界为动态值时，
+调用方需确保实际读取的每个元素都在有效范围内且已初始化。
+例如，从偏移 32 加载 64 个 lane 时，
+即使后续只写入 32 个 lane，仍会读取第 32 至 95 号元素。
+需要按 lane 屏蔽内存读取时，请使用带 mask 的 `gather`。
+
 一维 Tile 可直接使用；多维 Tile 需要显式连续行优先 View。除下文 BF16 NZ
 RowPlusOne 写入外，拒绝带 padding、boxed 或 compact 的布局。FP4/FP8
 加载也接受隐式连续二维 View。View 起始 offset 计入地址计算和底层分配边界检查。
@@ -264,7 +271,7 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `compare(lhs, rhs, seed, *, predicate)` | 在必需的 `seed` 控制下比较同类型向量；`predicate` 指定比较关系。 | 与输入同 lane 的 BOOL MaskReg | `C` |
 | `compares(value, scalar, seed, *, predicate)` | 在必需的 `seed` 控制下，将每个 lane 与同 dtype 的 `scalar` 比较。 | 与输入同 lane 的 BOOL MaskReg | `C` |
 | `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。至少一个分支为 VecReg。标量分支按向量的 dtype 和 lane 数广播。 | VecReg | `F + I` 及 BF16 |
-| `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量；运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
+| `gather_lanes(value, indices)` | 在寄存器内重排元素。整数索引的元素位宽和 lane 数必须与 `value` 一致。 | VecReg | `F + I`，另有下表的 lane 限制 |
 | `copy(dst, src, mask)` | 活动 lane 取 `src`，其余取 `dst`。两个向量的 dtype 和 lane 数相同，mask 与向量 lane 数匹配。 | VecReg | `T` |
 | `copy_mask(src_mask, control_mask)` | 复制同 lane 数的控制 mask 选中的源谓词，并清零其他位。 | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
@@ -311,8 +318,11 @@ seed 与比较输入、输出具有相同 lane 数。
 `mask_not` 和 `mask_or` 接受可选的 `control_mask`，未选中的 lane 返回 false。
 掩码逻辑操作不接受 `pmode`。`select` 根据掩码逐 lane 从两个值操作数中选择结果。
 
-`gather_lanes` 对应 PTOAS `vselr`，在寄存器内重排元素，不访问内存。
-支持的源向量与索引 lane 数取决于元素存储位宽：
+`gather_lanes` 在寄存器内选择元素。A5 按物理寄存器能容纳的
+元素数对索引取模。8、16、32 位元素的模数分别为 256、128、64。
+例如，FP32 的索引 65 选中 lane 1。较短的逻辑向量不会改变模数。
+使用的结果必须来自已定义的源 lane。在无用结果影响输出或归约前，用 mask 将其屏蔽。
+寄存器内选择不访问内存。下表列出支持的逻辑 lane 数。
 
 | 元素位宽 | 支持的 lane 数 | 索引 dtype |
 | -------- | -------------- | ---------- |
@@ -411,7 +421,7 @@ with pl.reg_scope():
 | UINT32 | INT16 | 必须省略 | 必需（True 或 False） |
 | UINT32 / UINT16 | INT8 | 必须省略 | 必需：False |
 
-R 为最近偶数舍入；A 为远离零舍入；F 为向负无穷舍入；C 为向正无穷舍入；
+R 为最近偶数舍入；A 为就近舍入，恰好居中时远离零；F 为向负无穷舍入；C 为向正无穷舍入；
 Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围；`saturate=False` 表示非饱和转换。
 所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
@@ -429,6 +439,51 @@ FP8 和 HF8 转换保留逻辑 lane 数并产生紧凑的字节值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
 FP8 和 HF8 算术及直接寄存器存储仍不支持。packed FP4 转换使用原生 VMI `bf16x2`
 表示相邻的两个 BF16 lane。使用 `interpret_cast(result, dtype=pl.UINT8)` 写出 packed FP4 字节。
+
+## Ascend 950 寄存器边界行为
+
+以下示例适用于 Ascend 950PR/950DT 的活跃 lane。除特别说明外，算术示例采用
+INF/NAN 模式。`convert` 的 `saturate` 参数仅作用于本次转换。
+
+### 移位与整数运算
+
+`shift_left` 和 `shift_right` 按 lane 指定移位量，`shift_lefts` 和 `shift_rights`
+共用一个 INT16 移位量。负数表示反向移位。有符号数右移补符号位，无符号数右移和左移均补零。
+当移位量的绝对值超过元素位宽时，只有负数实际执行算术右移才得到 −1，其余情况都得到 0。
+例如，对 INT16 的 −8 左移 −2 位得到 −2，左移 −17 位得到 −1，右移 −17 位得到 0。
+
+整数 `index_gen` 在类型边界回绕。例如 INT8 从 126 递增，前三项为 126、127、−128。
+非饱和整数运算中，`add`、`sub`、`mul` 保留低位。例如 INT32 的 MAX + MAX 得到 −2，
+启用整数饱和时得到 MAX。需要完整的 32 × 32 位乘积时使用 `mull`。
+若要求整数 `div` 的商可表示，应通过执行掩码排除除数为零和有符号 MIN / −1 的情况。
+
+### 转换与浮点结果
+
+| 操作 | 活跃 lane 的结果 |
+| ---- | ---------------- |
+| FP32 转 INT32 | 对 2.5，`R` 得 2，`A` 得 3。对 −1.7，`Z` 得 −1，`F` 得 −2。NaN 得 0，±Inf 分别得到整数上限和下限。 |
+| 整数窄化 | 对支持两种模式的类型对，饱和时截到目标范围，非饱和时保留低位。INT32 的 32768 转 INT16，饱和时得 32767，非饱和时得 −32768。 |
+| FP32 按 `R` 转 FP16 | 饱和时 ±Inf 转为 ±65504，NaN 转为 0。非饱和时保留 ±Inf 和 NaN。FP8E4M3FN 等格式无法表示无穷大。 |
+| 浮点 `div` | 非零有限数除以 ±0 得到带符号的无穷大。零除以零、无穷大除以无穷大均得到 NaN。 |
+| `sqrt`、`log`、`exp` | `sqrt(-0)` 保留 −0。负数的平方根和对数为 NaN。`log(±0)` 为 −Inf。`exp(-Inf)` 为 0，`exp(+Inf)` 为 +Inf。 |
+
+算术饱和结果与类型有关。例如在饱和模式下，`sqrt(-1)` 对 FP16 得到 0，对 FP32 得到 NaN。
+
+### 双输出与 UB 索引访存
+
+- `mull` 将非活跃 lane 的高低两半都清零。`intlv` 和 `dintlv` 的第 i 个掩码位
+  同时控制重排后**两个输出**的第 i 个位置。
+- `addc`、`addcs`、`subc`、`subcs` 每个 lane 返回低 32 位和一个标志位。
+  执行掩码将非活跃结果清零。只在活跃 lane 使用标志位。置位对加法表示进位，对减法表示无借位。
+  `addcs` 和 `subcs` 的独立输入 `carry_in` 分别贡献 +carry 和 −(1 − carry)。
+- `gather` 和 `scatter` 的硬件 UB 基址即使在全零掩码下也必须有效且 32 字节对齐。
+  计算基址时要计入 Tile 视图起点及折入指针的 `base_offset`。从对齐的 FP32 起点偏移
+  8 个元素仍对齐。各索引只需指向有效元素。活跃地址必须在 Tile 和实际可用 UB 范围内。
+  `gather_lanes` 的寄存器回绕规则不适用于 UB 访存。
+- 非活跃的 gather 跳过读取并返回零，非活跃的 scatter 跳过写入。多个活跃 scatter
+  写同一地址时，无法确定保留哪个值。存在依赖的 UB 访问需通过相应内存屏障保证顺序。
+  对 8 位数据，gather 零扩展到 16 位（0xff 得到 255）。原生 8 位 scatter
+  使用物理偶数字节位置，PyPTO 仍按每个索引对应一个逻辑值传参。
 
 ## 扩展 VMI 操作
 
