@@ -27,6 +27,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser import parse_program
 from pypto.runtime import ExecutionMode, pto_isa_include_dir
 from pypto.runtime._vpto import REG_SPILL_GUARD_FLAG, ptoas_flags_for_source
@@ -92,6 +93,39 @@ def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     # The second physical load advances by stride * lanes per register.
     assert f"arith.constant {lanes} : index" in vpto
     compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("pitch", [16, 17])
+def test_bundle_fp8_physical_nz_roundtrip(pitch, tmp_path):
+    compact = ", compact=pl.CompactMode.row_plus_one" if pitch == 17 else ""
+    kernel = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel(src: pl.Tensor[[1, 256], pl.FP8E4M3FN]):
+    data = pl.tile.load(src, [0, 0], [1, 256], target_memory=pl.Mem.Vec)
+    nz: pl.Tile[
+        [16, 256], pl.FP8E4M3FN, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512{compact}),
+    ] = pl.tile.create([16, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        x = pl.reg.load(data, lanes=256)
+        written = pl.reg.store(nz, 480, x, block_stride={pitch})
+        y = pl.reg.load(written, 480, lanes=256, block_stride={pitch})
+        out = pl.reg.store(data, 0, y)
+"""
+    )
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            ir.Program([kernel], "FP8NZ", SPAN)
+        )
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert f"arith.constant {pitch} : i16" in helper.source
+    compile_vf_bundle(bundle, tmp_path)
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    assert re.search(r"getelementptr i8, .*i64 480", llvm)
+    for op in ("vsstb", "vsldb"):
+        assert re.search(rf"call .*@llvm\.hivm\.{op}\.v256i8\(.*i32 {pitch << 16},", llvm)
 
 
 @pytest.mark.ptoas_compile

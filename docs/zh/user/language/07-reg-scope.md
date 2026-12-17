@@ -209,7 +209,7 @@ API 表未列出的 dtype 均不代表已支持。
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
 | `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
-| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`，目标 Vec Tile。`offset`，起始元素索引。`value`，必需的 VecReg，虽然 Python 默认值为 None。`mask`，可选写掩码。仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`。value 与 Tile dtype 必须一致 |
+| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`，目标 Vec Tile。`offset`，起始元素索引。`value`，必需的 VecReg，虽然 Python 默认值为 None。`mask`，可选写掩码。仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T` + FP8E4M3FN。value 与 Tile dtype 必须一致 |
 
 `repeat_block=True` 要求 FP32 或 UINT32 源数据、`lanes=64` 和静态元素偏移，
 并且不能同时指定 `block_stride`。计入视图和分配偏移后的地址须按 32 字节对齐。
@@ -241,24 +241,27 @@ offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
 静态 load 必须位于已初始化的 `valid_shape` 内，后续 mask 不能保护未初始化读取。
-一维 Tile 可直接使用。多维 Tile 需要显式连续行优先 View。除下文 BF16 NZ
-RowPlusOne 写入外，拒绝带 padding、boxed 或 compact 的布局。FP4/FP8
-加载也接受隐式连续二维 View。View 起始 offset 计入地址计算和底层分配边界检查。
+连续的一维和二维 Vec Tile 可使用隐式视图。更高维度要求显式连续行优先视图。
+视图起点计入分配边界检查。下文的 NZ 规则仅适用于直接 load 和 store。
 
-#### 原生编码加载与带 padding 的 NZ 写入
+#### 原生编码加载与 NZ 物理读写
 
 对于 packed FP4，`offset` 和 `lanes` 均以**字节载体**为单位，每个载体包含两个
 FP4 值。FP8 加载按元素计数。若 FP4 数据存储于 UINT8 Tile，先通过
 `tile.reinterpret_view` 创建同形状的 packed FP4 Tile 别名。
 
-BF16 Vec NZ Tile 选择 `compact=pl.CompactMode.row_plus_one` 时，要求逻辑
-形状 `[rows, cols]` 静态、全量有效，且两维均为 16 的倍数。View 的
-`start_offset` 必须为零或省略。实际分配
-`(rows + 1) * cols * 2` 字节。可直接写入，
-`reg.store(nz, row * 16 + panel * (rows + 1) * 16, value, mask, block_stride=rows + 1)`。
-offset 是**物理 BF16 元素索引**，不是逻辑 ND 索引。每个 32 字节块落在下一个
-NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指向 padding 行。
-该布局仍不支持普通 load 或连续 store。A5 AIV 的 `tile.assemble` 可将有效 NZ 数据搬入标准 Mat NZ Tile，跳过源 padding。
+直接 load 和 store 支持全量有效的二维 Vec NZ 视图，要求 512 字节分形、零起点和隐式面板间距。
+行数须为 16 的倍数，列数须为 `B = 32 / element_bytes` 的倍数。物理元素偏移须按 32 字节对齐。
+跨面板访问同一行时，起点为 `row * B`，普通 NZ 使用 `block_stride=rows`，
+RowPlusOne 使用 `rows + 1`。后者每个面板额外分配一个块，支持 BF16、FP32 和 FP8E4M3FN。
+对于 [16, 256] 的 FP8E4M3FN Tile，`reg.store(nz, row * 32, value, block_stride=17)`
+在 4352 字节的存储中跨八个面板写入 256 个元素。
+
+静态访问也可使用连续或其他步长，所有访问块都须避开填充行。
+RowPlusOne 使用动态偏移时步长须等于面板间距，调用方负责保证对齐、范围和避开填充行。
+对于 BF16，A5 AIV 的 `tile.assemble` 可将有效数据搬入标准 Mat NZ Tile，跳过源填充行。
+
+下表为 BF16 RowPlusOne 的示例。
 
 | 逻辑形状 | Vec 字节数 | block_stride |
 | -------- | ---------: | -----------: |
@@ -489,7 +492,7 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 
 FP8 转换保留逻辑 lane 数并产生紧凑的 FP8 值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
-FP8 算术和直接寄存器存储仍不支持。packed FP4 解码后，每个载体产生两个 BF16 lane。
+FP8E4M3FN 还可直接写入同类型 Tile。FP8 算术仍不支持。packed FP4 解码后，每个载体产生两个 BF16 lane。
 
 #### 归约与分组广播
 

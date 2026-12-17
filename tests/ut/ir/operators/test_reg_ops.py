@@ -166,14 +166,63 @@ def test_row_plus_one_store_physical_bounds(rows, cols):
     assert isinstance(stored_type, ir.TileType)
     assert stored_type.tile_view is not None
     assert stored_type.tile_view.compact == ir.CompactMode.row_plus_one
-    with pytest.raises(ValueError, match=r"rows \+ 1"):
+    with pytest.raises(ValueError, match="padding"):
         call("store", [dst, integer(0), value], block_stride=rows)
     with pytest.raises(ValueError, match="padding"):
         call("store", [dst, integer(rows * 16), value], block_stride=rows + 1)
     with pytest.raises(ValueError, match="capacity"):
         call("store", [dst, integer(offset + (rows + 1) * 16), value], block_stride=rows + 1)
-    with pytest.raises(ValueError, match="RowPlusOne"):
-        call("load", [dst, integer(0)], lanes=64)
+    assert reg_type(call("load", [dst, integer(0)], lanes=64)).lanes == 64
+    with pytest.raises(ValueError, match="padding"):
+        call("load", [dst, integer((rows - 1) * 16)], lanes=64)
+
+
+@pytest.mark.parametrize("dtype,block", [(DataType.FP8E4M3FN, 32), (DataType.BF16, 16), (DataType.FP32, 8)])
+@pytest.mark.parametrize("padded", [False, True])
+def test_physical_nz_access(dtype, block, padded):
+    pitch = 17 if padded else 16
+    view = ir.TileView(
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        compact=ir.CompactMode.row_plus_one if padded else ir.CompactMode.null,
+    )
+    buf = ir.Var(
+        "buf", ir.TileType([16, 8 * block], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    lanes = block * 8
+    value = vec(lanes, dtype)
+    for row in range(16):
+        offset = row * block
+        load = call("load", [buf, integer(offset)], lanes=lanes, block_stride=pitch)
+        store = call("store", [buf, integer(offset), value], block_stride=pitch)
+        for op in (load, store):
+            effect = ir.get_reg_memory_effect(op)
+            assert effect["begin"] == offset
+            assert effect["end"] == (row + 7 * pitch + 1) * block
+    # A contiguous vector in the first panel is legal, even with a padded pitch.
+    call("store", [buf, integer(0), value])
+    with pytest.raises(ValueError, match="aligned"):
+        call("store", [buf, integer(1), value], block_stride=pitch)
+    with pytest.raises(ValueError, match="capacity"):
+        call("store", [buf, integer(pitch * block), value], block_stride=pitch)
+    if padded:
+        for op in ("load", "store"):
+            args = [buf, integer(0)] + ([value] if op == "store" else [])
+            kwargs = {"lanes": lanes} if op == "load" else {}
+            with pytest.raises(ValueError, match="padding"):
+                call(op, args, block_stride=16, **kwargs)
+
+
+@pytest.mark.parametrize("options", [{"start_offset": 16}, {"valid_shape": [15, 128]}, {"stride": [128, 1]}])
+def test_physical_nz_rejects_unsupported_views(options):
+    view = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, **options)
+    buf = ir.Var(
+        "buf", ir.TileType([16, 128], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    with pytest.raises(ValueError, match="full 2D"):
+        call("load", [buf, integer(0)], lanes=128, block_stride=16)
+    with pytest.raises(ValueError, match="full 2D"):
+        call("store", [buf, integer(0), vec(128, DataType.BF16)], block_stride=16)
 
 
 @pytest.mark.parametrize("start_offset", [None, 0])
@@ -243,15 +292,15 @@ def test_broadcast_one_lane_register_reduction():
         call("broadcast", [reduced], lanes=64, dtype=DataType.INT32)
 
 
-def test_fp8_conversion_requires_byte_reinterpretation_for_register_store():
+def test_fp8_conversion_can_store_directly_or_reinterpret_as_bytes():
     fp8 = DataType.FP8E4M3FN
     converted = call("convert", [vec()], dtype=fp8, rounding="R", saturate=False)
     fp8_tile = ir.Var("fp8", ir.TileType([64], fp8, memory_space=ir.MemorySpace.Vec), SPAN)
     loaded = call("load", [fp8_tile, integer(0)], lanes=64)
     assert reg_type(loaded).dtype == fp8
     assert reg_type(call("convert", [loaded], dtype=DataType.FP32)).lanes == 64
-    with pytest.raises(ValueError, match="dtype"):
-        call("store", [fp8_tile, integer(0), converted])
+    stored = call("store", [fp8_tile, integer(0), converted])
+    ir.assert_structural_equal(stored.type, fp8_tile.type)
     as_bytes = call("interpret_cast", [converted], dtype=DataType.UINT8)
     assert reg_type(as_bytes).dtype == DataType.UINT8
     assert reg_type(as_bytes).lanes == 64
@@ -836,6 +885,8 @@ def test_memory_generator_dtype_matrix_before_codegen(name, dtype):
     supported = _ORDINARY_DTYPES | ({DataType.BF16} if name != "index_gen" else set())
     if name == "load":
         supported |= {DataType.FP8E4M3FN, DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2}
+    elif name == "store":
+        supported |= {DataType.FP8E4M3FN}
     if dtype not in supported:
         with pytest.raises(ValueError, match="dtype|type|BF16"):
             construct()
