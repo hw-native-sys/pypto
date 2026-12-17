@@ -2522,7 +2522,8 @@ def test_syncall_scalar_publication_and_partial_write_acquire():
     _assert_comm_equal(Before, Expected)
 
 
-def test_syncall_tile_store_uses_one_fence():
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+def test_syncall_tile_store_uses_one_fence(ascend_backend):
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
@@ -4538,6 +4539,50 @@ def test_opaque_write_partial_marker_completion():
     after = _apply(Before)
     ir.assert_structural_equal(after, Expected)
     ir.assert_structural_equal(_apply(after), after)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_a5_mte3_store_and_signal_notification_have_no_hard_syncall_release(ascend_backend):
+    @pl.program
+    class Mesh:
+        @pl.function(type=pl.FunctionType.AIV)
+        def only_dma(
+            self,
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            stats: pl.Tensor[[1, 64], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.system.notify(signal, peer, [0, 0], 1, op=pld.NotifyOp.AtomicAdd)
+            row = pl.tile.full([1, 64], dtype=pl.FP32, value=1.0)
+            pl.store(row, [0, 0], stats)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Mesh, Mesh)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_a5_hbg_dma_only_comm_elides_whole_cache_dcci(ascend_backend):
+    @pl.program
+    class MeshPull:
+        @pl.function(type=pl.FunctionType.AIV)
+        def pull_only(
+            self,
+            window: pld.DistributedTensor[[8, 64], pl.BF16],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            stats: pl.Tensor[[1, 64], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.system.notify(signal, peer, [0, 0], 1, op=pld.NotifyOp.AtomicAdd)
+            pld.system.wait(signal, [0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            _peer_tile = pld.tile.remote_load(
+                window, peer, [0, 0], [1, 64], cache=pl.CachePolicy.NOT_ALLOC_KEEP
+            )
+            row = pl.tile.full([1, 64], dtype=pl.FP32, value=1.0)
+            pl.store(row, [0, 0], stats)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            _after = pl.load(stats, [0, 0], [1, 64])
+
+    _assert_comm_equal(MeshPull, MeshPull, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
 
 
 if __name__ == "__main__":

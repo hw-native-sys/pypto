@@ -360,6 +360,12 @@ static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenB
   std::ostringstream tload;
   tload << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(" << tile_buf << " : "
         << tile_buf_type << ")";
+  if (auto hint = pto_ops_detail::GetPtoL2Hint(op, codegen.GetBackend(), false)) {
+    tload << " {l2_hint = #pto.load_l2_hint<" << *hint << ">}";
+  } else {
+    CHECK_SPAN(op->GetKwarg<int>("cache", 0) == static_cast<int>(ir::CachePolicy::kDefault), op->span_)
+        << "pld.tile.remote_load cache policy is only supported on A5";
+  }
   codegen.Emit(tload.str());
   return "";
 }

@@ -7,6 +7,9 @@ slice——一步环形移位的两个侧面。
 
 **建议阅读顺序（Suggested reading order）：** 01 → 02 → 03 → 04 → **05** → 06 — 本页为步骤 05。
 
+在 A5 上可指定 `cache=pl.CachePolicy.NOT_ALLOC_KEEP`，直接读取对端窗口到本地
+Tile，避免分配 L2 缓存行。生产者仍需在通知读端之前发布窗口数据。
+
 ## 思路（The idea）
 
 window 是对称的：你可以到达*任何* rank 的 slice，而不仅是自己的。

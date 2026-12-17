@@ -88,7 +88,7 @@ for access and invalidation choices.
 ## Cross-core publication at `system.syncall`
 
 Both hard and soft barriers can hand GM data from one core to another.
-The same rules apply to AIV-only, AIC-only and mixed participants.
+The pending writes and barrier mode determine the required markers.
 
 | Writes reaching the barrier | Markers immediately before `syncall` |
 | --------------------------- | ------------------------------------ |
@@ -134,7 +134,7 @@ The structural part of the pass places the following publication and signal mark
   unregistered user function whose body is not analysed here (no single
   addressable region): a conservative **whole-GM** `system.cacheinvalid()` +
   `system.fence`;
-- **after each signal wait** — a **whole-GM** `system.cacheinvalid` (the consume-side
+- **after a signal wait that requires cache maintenance** — a **whole-GM** `system.cacheinvalid` (the consume-side
   invalidate before the next cacheable read). **Batched**: a run of consecutive
   waits, or a *pure wait-loop* (a `for`/`while` whose body — through `if`/`seq`
   nesting — contains only waits **and at least one**, e.g. the mesh composite's

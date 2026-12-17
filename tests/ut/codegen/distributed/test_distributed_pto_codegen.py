@@ -1026,6 +1026,36 @@ def test_remote_load_uses_comm_layout_constants():
     assert any("%c2_i64" in line for line in divsi_lines), kernel
 
 
+@pytest.mark.parametrize("cache", [pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.BYPASS])
+def test_remote_load_applies_a5_streaming_cache_policy(cache):
+    """The attached A5 cache hint must reach the peer-view load."""
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            data: pld.DistributedTensor[[2, 64], pl.BF16],
+            out: pl.Out[pl.Tensor[[1, 64], pl.BF16]],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            tile = pld.tile.remote_load(
+                data,
+                peer,
+                [0, 0],
+                [1, 64],
+                cache=cache,
+            )
+            return pl.store(tile, [0, 0], out)
+
+    kernel = _split_module(_generate_mlir_a5(P))["kernel"]
+    peer_loads = [line for line in kernel.splitlines() if "pto.tload" in line and "_peer_pview" in line]
+    assert len(peer_loads) == 1, kernel
+    assert "l2_hint = #pto.load_l2_hint<not_alloc_keep>" in peer_loads[0]
+    with pytest.raises(ValueError, match="only supported on A5"):
+        _generate_mlir(P)
+
+
 def test_remote_load_peer_view_preserves_explicit_tensor_view_layout_and_strides():
     """remote_load reuses explicit TensorView metadata for the peer view."""
 

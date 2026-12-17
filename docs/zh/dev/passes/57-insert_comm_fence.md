@@ -65,7 +65,7 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 
 ## 在 `system.syncall` 处跨核发布数据
 
-硬屏障和软屏障均可用于核间 GM 数据交接。仅 AIV、仅 AIC 以及 AIC/AIV 混合参与时均采用相同规则。
+硬屏障和软屏障均可用于核间 GM 数据交接。待发布写入和屏障模式决定所需的标记。
 
 | 到达屏障时的写入状态 | 紧邻 `syncall` 之前的标记 |
 | -------------------- | ------------------------- |
@@ -100,7 +100,7 @@ A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）
   标量 `tensor.write`：只插一条 `system.fence`；
 - **每个不透明发布写之后** —— 一个 `Submit`，或对未注册用户函数（其函数体不在本 pass 内分析,
   没有单一可寻址区域）的调用：保守地插一条**全 GM** `system.cacheinvalid()` + `system.fence`；
-- **每个信号等待之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
+- **需要缓存维护的信号等待之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
   的失效）。**会做批量合并**：连续的一段 wait，或一个**纯 wait 循环**（`for`/`while` 的循环体
   经 `if`/`seq` 嵌套后只含 wait **且至少含一条**，例如 mesh composite 的
   `for src: if src != me: wait(...)`），在 wait 之间不会有任何内存访问，因此只在循环/序列
