@@ -267,10 +267,10 @@ stats = benchmark(compiled, [a, b, c], rounds=100, warmup=3,
 print(stats.device_wall_us_median, stats.device_wall_us_min, len(stats.samples))
 ```
 
-Pass `platform=` / `device_id=` for the common case, or a full `RunConfig` via
-`config=` for `aicpu_thread_num` control (not both). Aggregates are
-exposed under both `device_wall_us_*` and shorter `device_us_*` names, with
-`samples` aliasing the raw `device_wall_us` list.
+For L2, use `platform=` and `device_id=` for a simple benchmark. To customize
+ring sizes, pass a `RunConfig` via `config=` and omit both arguments.
+Aggregates are exposed under both `device_wall_us_*` and shorter `device_us_*`
+names, with `samples` aliasing the raw `device_wall_us` list.
 
 `compiled` does not have to come from a fresh compile: `CompiledProgram.from_dir(work_dir)`
 rebuilds a benchmarkable program from an existing build directory, so you can

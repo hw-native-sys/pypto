@@ -61,6 +61,7 @@ from pypto._target import (
 )
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassDumpLevel
+from pypto.ir.utils import caller_warning_stacklevel
 from pypto.pypto_core.passes import AutoSyncStrategy, DiagnosticCheckSet, DiagnosticPhase, MemoryPlanner
 
 from .device_tensor import DeviceTensor
@@ -361,11 +362,8 @@ class RunConfig:
             there.  Use a path from a previous run
             (e.g. ``build_output/<name>_<ts>_<random>/data``) to reuse existing golden
             data, or specify a new path to persist data to a fixed location.
-        aicpu_thread_num: Optional per-invocation override of the AICPU
-            thread count. ``None`` (default) defers to the value baked
-            into ``kernel_config.py``'s ``RUNTIME_CONFIG`` at compile
-            time (which itself may be unset, in which case the simpler
-            runtime default applies).
+        aicpu_thread_num: Deprecated. Simpler selects the AICPU thread count
+            automatically. Nonzero values are ignored with a deprecation warning.
         calendar_pgo_mode: Per-dispatch A5 HBG Calendar caching and PGO.
             ``"default"`` (0) covers all phases, ``"graph_only"`` (1) covers
             Graph phases only, and ``"disabled"`` (2) skips caching, sampling
@@ -1354,6 +1352,16 @@ def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOpti
         call_config.runtime_env.ring_dep_pool = options.ring_dep_pool
 
 
+def _warn_ignored_aicpu_thread_num(value: int | None) -> None:
+    """Keep older configurations readable without writing the removed native field."""
+    if value not in (None, 0):
+        warnings.warn(
+            "aicpu_thread_num is deprecated and ignored. Simpler chooses the AICPU thread count.",
+            DeprecationWarning,
+            stacklevel=caller_warning_stacklevel(),
+        )
+
+
 # Reached only through function-scope lazy imports (pyright's unused analysis
 # discounts cross-module references to private symbols).
 def _build_call_config(  # pyright: ignore[reportUnusedFunction]
@@ -1365,10 +1373,8 @@ def _build_call_config(  # pyright: ignore[reportUnusedFunction]
 ) -> Any:
     """Translate a pypto :class:`RunConfig` into a simpler ``CallConfig``.
 
-    Precedence for ``aicpu_thread_num``: explicit *override* >
-    ``run_config`` field > ``runtime_config`` baked into
-    ``kernel_config.py``. When all three are unset the field is left
-    untouched on ``CallConfig`` so the simpler runtime's own default applies.
+    Legacy AICPU thread counts may still appear in callers and saved artifacts.
+    Simpler selects its own thread count for each run.
 
     DFX flags are copied straight from *run_config*; *dfx_dir* — when given —
     becomes ``output_prefix``. Callers that enable DFX flags are responsible
@@ -1382,10 +1388,12 @@ def _build_call_config(  # pyright: ignore[reportUnusedFunction]
     cfg = CallConfig()
     options = run_config.run_options()
 
-    at = aicpu_thread_num_override if aicpu_thread_num_override is not None else options.aicpu_thread_num
-    at = at if at is not None else runtime_config.get("aicpu_thread_num")
-    if at is not None:
-        cfg.aicpu_thread_num = at
+    legacy_threads = aicpu_thread_num_override
+    if legacy_threads is None:
+        legacy_threads = options.aicpu_thread_num
+    if legacy_threads is None:
+        legacy_threads = runtime_config.get("aicpu_thread_num")
+    _warn_ignored_aicpu_thread_num(legacy_threads)
 
     # Already a normalized collection level (0-4), so it lands on the runtime's
     # ``int32_t`` field verbatim rather than through the setter's bool shortcut.
@@ -1860,20 +1868,14 @@ def _execute_compiled(  # noqa: PLR0913
             post-run converter is invoked.
         level: Hierarchy level. Forwarded to :func:`_execute_on_device`,
             which currently only supports ``2``.
-        aicpu_thread_num: Optional override of the AICPU thread count.
-            When ``None`` (default), the value baked into
-            ``kernel_config.py``'s ``RUNTIME_CONFIG`` is used; if that is
-            also unset, simpler's runtime default applies. A
-            caller-supplied value takes precedence over ``RUNTIME_CONFIG``.
+        aicpu_thread_num: Deprecated and ignored. Simpler selects the thread count.
         analyze_auto_scopes_for_deps: Compile-side compatibility option.
             Accepted here so callers that reuse one config dictionary for
             compile and execute can pass it through safely. It has no effect
             after the program has already been compiled.
         config: Optional per-dispatch :class:`RunConfig`. Its Calendar PGO mode
-            and ring sizing are forwarded to ``CallConfig``. The existing
-            explicit ``platform``, ``device_id``, ``dfx``, and
-            ``aicpu_thread_num`` arguments keep their current behavior and
-            precedence.
+            and ring sizing are forwarded to ``CallConfig``. Explicit ``platform``,
+            ``device_id`` and ``dfx`` arguments take precedence.
 
     Device results are written back into the host tensors in *args* in
     place; per-run timing is no longer returned — read it from the runtime's
@@ -1907,10 +1909,9 @@ def _execute_compiled(  # noqa: PLR0913
         work_dir = Path(artifact_runtime.run_directory)
     enable_sdma = bool(runtime_config.get("enable_sdma", False))
 
-    # Caller-supplied values take precedence over the RUNTIME_CONFIG baked
-    # into kernel_config.py. When neither is provided, the simpler runtime's
-    # own default applies (and is validated against device capacity).
-    effective_aicpu_thread_num = (
+    if aicpu_thread_num is None and config is not None:
+        aicpu_thread_num = config.aicpu_thread_num
+    _warn_ignored_aicpu_thread_num(
         aicpu_thread_num if aicpu_thread_num is not None else runtime_config.get("aicpu_thread_num")
     )
 
@@ -1928,7 +1929,6 @@ def _execute_compiled(  # noqa: PLR0913
             runtime_name,
             device_id,
             level=level,
-            aicpu_thread_num=effective_aicpu_thread_num,
             enable_sdma=enable_sdma,
             host_tensor_indices=runtime_config.get("host_tensor_indices", ()),
             output_prefix=str(dfx_dir) if dfx_dir is not None else None,
@@ -1956,7 +1956,6 @@ def _execute_compiled(  # noqa: PLR0913
                 "device_id": device_id,
                 "dfx_dir": str(dfx_dir),
                 "level": level,
-                "aicpu_thread_num": effective_aicpu_thread_num,
                 "calendar_pgo_mode": config.calendar_pgo_mode if config is not None else 0,
                 "ring_overrides": {
                     "ring_task_window": config.ring_task_window if config is not None else None,
@@ -1988,8 +1987,7 @@ def _execute_compiled(  # noqa: PLR0913
 _EXECUTE_COMPILED_DEPRECATION = (
     "pypto.runtime.execute_compiled is deprecated; reconstruct the artifact and "
     "call it: ir.CompiledProgram.from_dir(work_dir)(*args, config=cfg). Fold this "
-    "call's explicit platform / device_id / dfx / aicpu_thread_num into cfg first "
-    "-- on the artifact path a supplied config is the sole source of all four. "
+    "call's explicit platform / device_id / dfx into cfg first. "
     "The directory-driven function will be removed in a future release."
 )
 
@@ -2011,9 +2009,9 @@ def execute_compiled(  # noqa: PLR0913
     :meth:`pypto.ir.CompiledProgram.from_dir` rebuilds the same handle from the
     same directory and dispatches it through the same code path. **The two
     disagree on precedence, so the migration is not a plain rename.** Here, an
-    explicit ``platform`` / ``device_id`` / ``dfx`` / ``aicpu_thread_num`` wins
-    and ``config`` supplies only the ring overrides. On the artifact path a
-    supplied ``config`` is the sole source of all four — including ``platform``,
+    explicit ``platform`` / ``device_id`` / ``dfx`` wins and ``config`` supplies
+    only the ring overrides. On the artifact path a supplied ``config`` is
+    the sole source of all three, including ``platform``,
     which then shadows ``from_dir(platform=...)``. Since ``RunConfig.platform``
     defaults to ``"a2a3sim"``, dropping the explicit arguments would silently
     move the run to the simulator. Fold them into the config instead::
@@ -2030,9 +2028,9 @@ def execute_compiled(  # noqa: PLR0913
         )
         ir.CompiledProgram.from_dir(work_dir)(*args, config=cfg)
 
-    ``dfx`` and ``aicpu_thread_num`` have no separate spelling on that path:
-    the DFX toggles and ``aicpu_thread_num`` are already ``RunConfig`` fields,
-    read fresh on every dispatch. The target passed to
+    The runtime reads the DFX toggles from ``RunConfig`` on every dispatch.
+    Omit the deprecated ``aicpu_thread_num`` argument. Simpler selects the
+    thread count automatically. The target passed to
     ``from_dir(backend_type=..., execution_mode=...)`` applies to a call made
     *without* a config.
 

@@ -1372,7 +1372,8 @@ def test_backend_materializes_builtin_next_level_files(tmp_path):
     assert ".expected_arg_count = 6" in entry_cpp
 
     kernel_config = files[f"{base}/kernel_config.py"]
-    assert '"aicpu_thread_num": 0' in kernel_config
+    assert '"runtime": "tensormap_and_ringbuffer"' in kernel_config
+    assert "aicpu_thread_num" not in kernel_config
     assert '"function_name": "aicpu_orchestration_entry"' in kernel_config
     assert '"signature": [_D.INOUT, _D.INOUT]' in kernel_config
     assert '"block_dim"' not in kernel_config
@@ -2350,7 +2351,9 @@ def test_host_collective_builtin_template_package_exists(package_name, variant):
     assert templates.is_dir(), f"missing templates/ for {package_name}"
     for name in ("entry.cpp.in", "kernel.cpp.in", "kernel_config.py.in"):
         assert (templates / name).is_file(), f"missing {name} in {package_name}"
-    assert '"aicpu_thread_num": 0' in (templates / "kernel_config.py.in").read_text()
+    kernel_config = (templates / "kernel_config.py.in").read_text()
+    assert '"runtime": "{{runtime}}"' in kernel_config
+    assert "aicpu_thread_num" not in kernel_config
     assert (root / "__init__.py").is_file(), f"missing __init__.py in {package_name}"
     assert variant.startswith("builtin.tensor."), variant
 

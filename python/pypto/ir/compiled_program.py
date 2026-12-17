@@ -622,7 +622,7 @@ class _RuntimeFacade:
 
     @property
     def runtime_config(self) -> dict[str, Any]:
-        """``RUNTIME_CONFIG`` dict from ``kernel_config.py`` (e.g. ``aicpu_thread_num``)."""
+        """``RUNTIME_CONFIG`` dict from ``kernel_config.py`` (e.g. ``enable_sdma``)."""
         self._ensure_runtime_loaded()
         assert self._runtime_config is not None
         return self._runtime_config
@@ -1043,9 +1043,8 @@ class CompiledProgram(_RuntimeFacade):
     ) -> Any:
         """Translate a pypto :class:`RunConfig` into a simpler ``CallConfig``.
 
-        Precedence for ``aicpu_thread_num``: explicit kwarg > ``config``
-        field > ``runtime_config`` baked into ``kernel_config.py``. When
-        all three are unset, the simpler runtime's own default applies.
+        Simpler selects the thread count automatically. Legacy nonzero
+        ``aicpu_thread_num`` settings are ignored with a deprecation warning.
 
         DFX flags are copied straight from ``config``; ``dfx_dir`` (when
         given) becomes ``output_prefix``. Callers that enable DFX flags

@@ -202,11 +202,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   if (core_num.has_value()) {
     codegen.Emit(ta_var + ".add_scalar(" + std::to_string(*core_num) + ")");
   }
-  // Route through ``_submit_chip`` — the wrapper every CHIP dispatch uses — so
-  // this dispatch carries the run's DFX ``output_prefix`` and gets its
-  // per-dispatch ``rank{w}/d{k}`` program marker. A fresh ``CallConfig()`` here
-  // copied only ``aicpu_thread_num``, which dropped every DFX field and bypassed
-  // the marker, leaving the builtin collective's swimlane anonymous.
+  // _submit_chip preserves the run's DFX output_prefix and assigns the
+  // rank{w}/d{k} marker that identifies this collective in the swimlane.
   codegen.Emit("_keep.append(" + ta_var + ")");
   codegen.Emit("_submit_chip(orch, callables[\"" + variant + "\"], " + ta_var + ", config, " + rank_expr +
                ")");

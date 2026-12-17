@@ -137,10 +137,10 @@ constraints during preflight. Invalid configuration, missing capabilities and st
 runtime identity also fail during preflight. Internal/runtime exceptions retain
 their original types.
 
-The configuration includes AICPU threads, ring task-window/heap/dependency-pool sizing
-and an optional `workspace_budget_bytes`. Ring scalars broadcast to four scope-depth
-rings. The workspace budget follows the public Worker's minimum of 1024 bytes and
-excludes borrowed tensor storage.
+The platform selects the AICPU thread count automatically. You can configure the
+ring task window, heap, dependency pool and optional `workspace_budget_bytes`.
+Scalar ring settings apply to all four scope depths. The workspace budget follows
+the public Worker's minimum of 1024 bytes and excludes borrowed tensor storage.
 
 `pypto.torch.init()` supports five diagnostic families for eager Kernel execution.
 `enable_chip_swimlane` selects a timing level, `enable_dump_args` selects an argument dump mode

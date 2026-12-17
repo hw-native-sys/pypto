@@ -14,9 +14,8 @@ path (`compiled(...)` / `CompiledProgram.from_dir(...)` / `ChipWorker.run()`) an
 The runtime keeps its task-launch resources in *ring buffers*. Each override
 maps 1:1 to a field on Simpler's `CallConfig.runtime_env` and is sized **per
 task submission** — per `compiled(...)` / `rt.run()` call — so different submissions of
-the same kernel can use different ring sizes. On the L3 path the override is
-applied per dispatch on top of the program's `DistributedConfig` baseline
-(`aicpu_thread_num`) and reaches every chip in that dispatch.
+the same kernel can use different ring sizes. On the L3 path, each override
+applies to every chip in the dispatch.
 
 ## Field matrix
 

@@ -37,6 +37,9 @@ def init(  # noqa: PLR0913
     The default A2/A3 platform accepts both runtimes. For A5, pass
     ``platform="a5", runtime="host_build_graph"`` explicitly.
 
+    The deprecated ``aicpu_thread_num`` argument is ignored. Simpler selects
+    the thread count automatically.
+
     On A5 HBG, ``calendar_pgo_mode`` sets Calendar caching and PGO for all eager
     calls. It accepts the same names or integers as ``RunConfig.calendar_pgo_mode``.
 
@@ -62,6 +65,7 @@ def init(  # noqa: PLR0913
     from pypto.runtime.kernel import session  # noqa: PLC0415
     from pypto.runtime.kernel.context import get_process_kernel_state  # noqa: PLC0415
     from pypto.runtime.kernel.session import KernelConfig, make_call_config  # noqa: PLC0415
+    from pypto.runtime.runner import _warn_ignored_aicpu_thread_num  # noqa: PLC0415
 
     from . import interop, launch, shutdown  # noqa: PLC0415
 
@@ -85,6 +89,7 @@ def init(  # noqa: PLR0913
         ring_dep_pool=ring_dep_pool,
         workspace_budget_bytes=workspace_budget_bytes,
     )
+    _warn_ignored_aicpu_thread_num(aicpu_thread_num)
     # Validate static settings before importing optional framework/runtime modules.
     framework = interop._load_torch_npu()
     current = framework.npu.current_device()
