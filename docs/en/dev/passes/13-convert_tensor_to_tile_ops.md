@@ -231,6 +231,21 @@ reshape and a child writes to that buffer, the pass infers InOut to retain
 the incoming data. An explicit Out declaration still describes output-only
 storage.
 
+After inference, the pass orders tensor parameters as `In`, `InOut`, then
+`Out`. Scalars and communication contexts keep their positions. For a non-void
+signature with one result per writable tensor, each newly writable parameter
+also gets a result. The pass traces the original results to their storage and
+updates `Call` and `Submit` together. For example, promoting `tmp` to `Out`
+changes `f(tmp, x, out) -> out` to `f(x, tmp, out) -> (tmp, out)`. A caller that
+previously read the only result now reads slot 1. A Submit's task ID moves to
+slot 2.
+
+The host binds an uncalled orchestration entry by position. The pass keeps
+its declared directions when a promotion would reorder its arguments or
+add public results. Even when a promotion preserves the argument order,
+the entry returns its results in the authored order. Internal launches
+still use their inferred directions.
+
 ## Where a Bridged Load Lands
 
 An operand listed in a conversion's `input_reqs` reaches the converter as a tile:

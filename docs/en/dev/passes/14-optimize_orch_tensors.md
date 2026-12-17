@@ -37,6 +37,12 @@ The pass applies five patterns in sequence. Each pattern sees the results of the
 
 **Solution**: Merge the `Out` param into the corresponding `In` param (promoted to `InOut`), remove the `tensor.create`, and redirect `tile.store` to write into the reused buffer.
 
+The pass moves the promoted tensor after the remaining inputs and updates
+the call arguments and their positional attributes together. For example,
+`step(acc, x, out)` becomes `step(x, acc)`. A sibling `Submit` or discarded
+call to the same kernel prevents this merge because the reuse analysis only
+covers assigned calls.
+
 **Before**:
 
 ```python
@@ -53,6 +59,10 @@ for i in pl.range(N, init_values=[init_buf]):
     result: pl.Tensor = self.incore_fn(iter_arg)  # InOut param (reuses iter-arg buffer)
     pl.yield_(result)
 ```
+
+If any call marks an output as `no_dep`, the pass skips reuse for that
+callee. The accumulator still depends on its previous writer, even when
+a freshly allocated output needs no dependency.
 
 ### Pattern 2: Assemble Parent Strides (AssembleParentStridesOptimizer)
 

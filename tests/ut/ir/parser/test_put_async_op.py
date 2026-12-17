@@ -196,7 +196,8 @@ class P:
         for stmt in _iter_stmts(kernel.body)
         if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint.startswith("result_ctx")
     )
-    assert ctx.value is kernel.params[-2]  # dst_ctx, followed by src_ctx
+    assert kernel.params[1].name_hint.startswith("dst")
+    assert ctx.value is kernel.params[-1]  # src_ctx, followed by dst_ctx
 
 
 @pytest.mark.parametrize("op", ["pld.tensor.get_async_event", "pld.tile.get_async", "pld.tile.put_async"])

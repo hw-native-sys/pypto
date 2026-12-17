@@ -2813,6 +2813,13 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
               new_param_directions.end());
   UpgradeWrittenTensorParamDirections(new_stmts, new_params, new_param_directions);
 
+  // Do not infer a public return signature from a store through a partial
+  // or reshaped view. Keep the unannotated body and its store intact.
+  if (func->return_types_.empty() && added_outputs.empty() &&
+      std::any_of(outputs.begin(), outputs.end(), [](const auto& output) { return !output.storage_index; })) {
+    new_return_types.clear();
+  }
+
   auto new_body = SeqStmts::Flatten(std::move(new_stmts), span);
   auto attrs = EraseCachePolicyAttr(func->attrs_);
   if (mutator.HasRowQuant()) attrs.emplace_back(kTensorRowQuantVectorsAttr, true);

@@ -2278,7 +2278,7 @@ def test_get_async_plain_tensor_result_preserves_base_pointer():
     # Reusing the result must retain both dst's pointer and src's communication context.
     for call in calls:
         args = call.split("(", 1)[1].split(")", 1)[0].split(", ")
-        assert args[:4] == ["%__pypto_deferred_raw_args", "%arg2", "%arg0", "%arg1"], mlir
+        assert args[:4] == ["%__pypto_deferred_raw_args", "%arg2", "%arg1", "%arg0"], mlir
 
 
 def test_put_async_subregion_offsets_are_bytes_not_elements():
