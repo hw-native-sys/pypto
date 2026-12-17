@@ -1488,6 +1488,9 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
                 "platform": platform,
                 "device_id": device_id,
                 "dfx_dir": str(dfx_dir),
+                "ring_overrides": _ring_config.capture_overrides(
+                    platform=platform, device_id=device_id, runtime=runtime_name, require_sdma=enable_sdma
+                ),
                 "level": 2,
             },
             dfx_dir,
@@ -1920,19 +1923,6 @@ def _execute_compiled(  # noqa: PLR0913
         # cross the process boundary, so the child rebuilds zero tensors of the
         # recorded shapes plus the exact scalars (graph is structural).
         assert dfx_dir is not None  # swimlane-on implies dfx.any() -> dfx_dir set
-        from .worker import ChipWorker  # noqa: PLC0415
-
-        active = ChipWorker.current(
-            level=level,
-            platform=platform,
-            device_id=device_id,
-            runtime=runtime_name,
-            require_sdma=enable_sdma,
-        )
-        ring_config = config
-        if active is not None:
-            _ring_config.check_compatible(active._config, config)
-            ring_config = active._config
         run_id = uuid.uuid4().hex
         _capture_deps_subprocess(
             {
@@ -1945,9 +1935,14 @@ def _execute_compiled(  # noqa: PLR0913
                 "dfx_dir": str(dfx_dir),
                 "level": level,
                 "calendar_pgo_mode": config.calendar_pgo_mode if config is not None else 0,
-                "ring_overrides": {
-                    name: getattr(ring_config, name, None) for name in _ring_config.RING_FIELDS
-                },
+                "ring_overrides": _ring_config.capture_overrides(
+                    level=level,
+                    platform=platform,
+                    device_id=device_id,
+                    runtime=runtime_name,
+                    require_sdma=enable_sdma,
+                    config=config,
+                ),
             },
             dfx_dir,
             run_id,

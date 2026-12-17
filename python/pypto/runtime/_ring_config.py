@@ -74,3 +74,24 @@ def check_compatible(initial: "RunConfig | None", requested: "RunConfig | None")
                 f"{name} is fixed at worker initialization. Expected {expected}, got {actual}. "
                 "Create a new worker to change its capacity."
             )
+
+
+def capture_overrides(  # noqa: PLR0913
+    *,
+    platform: str,
+    device_id: int,
+    runtime: str,
+    require_sdma: bool,
+    level: int = 2,
+    config: "RunConfig | None" = None,
+) -> dict[str, int | list[int] | tuple[int, ...] | None]:
+    """Use the timing pass's worker capacities in the separate dependency process."""
+    from .worker import ChipWorker  # noqa: PLC0415
+
+    active = ChipWorker.current(
+        level=level, platform=platform, device_id=device_id, runtime=runtime, require_sdma=require_sdma
+    )
+    if active is not None:
+        check_compatible(active._config, config)
+        config = active._config
+    return {name: getattr(config, name, None) for name in RING_FIELDS}
