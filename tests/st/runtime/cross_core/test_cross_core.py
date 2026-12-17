@@ -31,6 +31,7 @@ import pytest
 import torch
 from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from pypto import ir
 from pypto.pypto_core.passes import MemoryPlanner
 
 M = 32
@@ -329,7 +330,7 @@ def c2v_nosplit(
     return c
 
 
-def _c2v_receive_wrap_case(dynamic_wait):
+def _c2v_receive_wrap_case(dynamic_wait, planner, enabled):
     @pl.jit.incore(level=pl.Level.AIC)
     def cube(x: pl.Tensor[[48, 16], pl.FP16]):
         peer = pl.import_peer_buffer(name="ring", peer_func="vector")
@@ -374,8 +375,10 @@ def _c2v_receive_wrap_case(dynamic_wait):
         x = tensors["x"].float()
         return 2 * (x @ x[:16])
 
-    name = "c2v_receive_wrap_dynamic_wait" if dynamic_wait else "c2v_receive_wrap_plain"
-    return st.case(
+    variant = "dynamic_wait" if dynamic_wait else "plain"
+    mode = "default" if enabled else "tile"
+    name = f"c2v_receive_wrap_{variant}_{planner.name.lower()}_{mode}"
+    case = st.case(
         main,
         inputs={
             "x": st.randn((48, 16), torch.float16, seed=0),
@@ -384,12 +387,77 @@ def _c2v_receive_wrap_case(dynamic_wait):
         name=name,
         golden=golden,
     )
+    options = {} if enabled else {"enable_buffer_ir": False}
+    return pytest.param(
+        planner, enabled, case, id=name, marks=pytest.mark.compile(memory_planner=planner, **options)
+    )
+
+
+def _fifo_calls(body: ir.Stmt, name: str) -> list[ir.Call]:
+    """Inspect a single straight-line region so one lane cannot mask a missing release in the other."""
+    op = ir.get_op(name)
+    calls = []
+    for stmt in ir.flatten_to_stmts(body):
+        if isinstance(stmt, ir.AssignStmt):
+            expr = stmt.value
+        elif isinstance(stmt, ir.EvalStmt):
+            expr = stmt.expr
+        else:
+            continue
+        if isinstance(expr, ir.Call) and expr.op.name == op.name:
+            calls.append(expr)
+    return calls
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
-@st.cases(_c2v_receive_wrap_case(False), _c2v_receive_wrap_case(True))
-def test_c2v_receive_wrap(case_run):
+@pytest.mark.parametrize(
+    "planner, enabled, _st_case",
+    [
+        _c2v_receive_wrap_case(dynamic_wait, planner, enabled)
+        for dynamic_wait in (False, True)
+        for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
+        for enabled in (True, False)
+    ],
+)
+def test_c2v_receive_wrap(test_runner, _cache_case_run, planner, enabled):
+    """Compare three transfers through two local slots against the same golden in both IR modes."""
+    case_run, work_dir = _cache_case_run
     case_run.assert_passed()
+    assert test_runner.config.memory_planner == case_run.case.get_memory_planner() == planner
+    assert case_run.case.get_enable_buffer_ir() == enabled
+    receipt = work_dir / "buffer_ir.msgpack"
+    if not enabled:
+        assert not receipt.exists()
+        return
+
+    # The harness permits whole-group fallback. Require the executed FIFO to use Buffer IR.
+    program = ir.deserialize(receipt.read_bytes())
+    assert isinstance(program, ir.Program)
+    (cube,) = [f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC]
+    (vector,) = [f for f in program.functions.values() if f.func_type == ir.FunctionType.AIV]
+    for endpoint in (cube, vector):
+        assert endpoint.ir_stage == ir.FunctionIRStage.Buffer
+        assert endpoint.params[-1].name_hint == "__gm_pipe_buffer"
+        assert endpoint.param_directions[-1] == ir.ParamDirection.Out
+
+    (init,) = _fifo_calls(vector.body, "system.aiv_initialize_pipe")
+    assert init.kwargs["local_slot_num"] == 2
+    assert len(_fifo_calls(cube.body, "buffer.peer_push")) == 3
+    # The secondary lane replays empty receives but still owes all three FIFO credits.
+    assert vector.attrs["dual_aiv_dispatch"]
+    branch = ir.flatten_to_stmts(vector.body)[-1]
+    assert isinstance(branch, ir.IfStmt) and branch.has_else()
+    for lane, extent in ((branch.then_body.stmts, 16), (branch.else_body.stmts, 0)):
+        pops = _fifo_calls(lane, "buffer.peer_pop")
+        assert len(pops) == 3
+        for pop in pops:
+            valid = pop.args[1]
+            assert isinstance(valid, ir.MakeTuple) and len(valid.elements) == 2
+            assert all(isinstance(dim, ir.ConstInt) and dim.value == extent for dim in valid.elements)
+        assert len(_fifo_calls(lane, "buffer.peer_free")) == 3
+        result = ir.flatten_to_stmts(lane)[-1]
+        assert isinstance(result, ir.ReturnStmt)
+        assert result.value[-1].same_as(vector.params[-1])
 
 
 class C2VNoSplitTest(PTOTestCase):
