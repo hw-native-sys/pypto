@@ -607,6 +607,8 @@ def test_hbg_chip_collective_anchors_native_peer_barriers(tmp_path):
         chip = _compile(_build_chip_rail_program(), tmp_path, "chip_hbg")
     source = _chip_orchestration_sources(chip.output_dir)
     assert source.index(".launch_spec.set_phase_anchor(true);") < source.index("rt_submit_aiv_task")
+    # This synchronous exchange only needs the peer barrier anchor.
+    assert "set_may_defer" not in source
 
 
 def test_multi_block_chip_rail_still_renders_the_shared_kernel(tmp_path):
@@ -1539,8 +1541,16 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
     assert "{{" not in wrapper + module
     orch = _sole_file(root / "orchestration", "*.cpp").read_text()
     assert orch.count("rt_submit_aiv_task") == 2
-    # Each CCU mission synchronizes with the other ranks via NotifyWait.
-    assert orch.count("set_phase_anchor") == (2 if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else 0)
+    if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH:
+        # Each launch registers CCU DONE after acquiring an async context.
+        # The peer NotifyWait also requires an independent phase anchor.
+        for task in ("params_t0", "params_t1"):
+            submit = orch.index(f"rt_submit_aiv_task(0, {task})")
+            assert orch.index(f"{task}.launch_spec.set_may_defer(true);") < submit
+            assert orch.index(f"{task}.launch_spec.set_phase_anchor(true);") < submit
+    else:
+        assert "set_may_defer" not in orch
+        assert "set_phase_anchor" not in orch
     if host:
         host_source = (output / "orchestration/host_orch.py").read_text()
         assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
