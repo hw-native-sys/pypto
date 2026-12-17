@@ -62,6 +62,12 @@ store 由 `pl.store` 的参数控制，不继承作用域声明。
 作用域读取策略会跟随 `pl.assemble` 和 `pl.store` 返回的 GM 目标句柄；
 后续 load 显式指定的策略仍然优先。
 
+在 A5 上，`pl.tile.load(..., prefetch=True)` 即使返回的 Tile 未被使用，也会保留
+用于 L2 预取的搬运。调用方应指定 `target_memory=pl.Mem.Mat`，并显式选择
+`NORMAL_FIRST_VICTIM`、`NORMAL_LAST_VICTIM` 或 `NORMAL_PERSISTENT` 作为
+分配缓存行的策略。该操作发起常规的 GM 到 Mat 搬运，调用方需通过 MTE2
+同步保证搬运已完成，再使用预取的数据。其他未使用的 load 仍可被死代码消除移除。
+
 **接入方式：** IR 在 `cache` kwarg 中保存语义整数。A2/A3 保留 PTOAS 原有的
 `cache_policy` 属性和运行时 offset 操作数。A5 在搬运操作本身携带按方向区分的可选原生属性：
 
