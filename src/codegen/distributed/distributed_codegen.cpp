@@ -952,6 +952,9 @@ void DistributedCodegen::EmitEntryMarker(const std::string& func_name) {
   // name, so renaming the @pl.jit.host orchestrator no longer breaks dispatch
   // (issue #1678). Keep the attribute name in sync with `_ENTRY_MARKER` in
   // python/pypto/runtime/distributed_runner.py.
+  const std::string wrap_name = func_name + "_wrap_static_rank_entry";
+  emitter_.EmitLine("from pypto.runtime.prepared_decode import static_rank_host_entry as " + wrap_name);
+  emitter_.EmitLine(func_name + " = " + wrap_name + "(" + func_name + ")");
   emitter_.EmitLine(func_name + "._pypto_distributed_entry = True");
   emitter_.EmitLine("");
 }

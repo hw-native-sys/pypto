@@ -92,7 +92,7 @@ directly via `DistributedWorker(compiled)`, importable from
 
 | Method | Description |
 | ------ | ----------- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, static_rank_orchestration=False, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
@@ -135,6 +135,9 @@ or a host pointer and pass the byte count explicitly.
 - **`persistent=True`** retains CommDomains and their contents across Runs.
   The program manages signal reuse and data validity. By default, Simpler
   releases domains at Run completion. See `docs/en/dev/06-persistent-l3.md`.
+- **`static_rank_orchestration=True`** enables descriptor replay for an
+  eligible primary program. Requires `persistent=True`. See
+  [Static rank descriptor replay](../../dev/06-persistent-l3.md#static-rank-descriptor-replay).
 - **`extra_compiled`** — see "Several Programs on One Worker" below.
 - **`startup_timeout_s`** — optionally overrides Simpler's positive finite
   startup-readiness deadline for the forked worker hierarchy. Leave it as

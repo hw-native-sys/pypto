@@ -22,7 +22,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, overload
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, cast, overload
 
 import torch
 
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
 
     from pypto.runtime._artifact_runtime import ArtifactRuntime
     from pypto.runtime.distributed_runner import DistributedWorker, ReadOnlyHostTensor
+    from pypto.runtime.prepared_decode import PreparedDecode, ReplayMode
     from pypto.runtime.runner import RunConfig
 
 
@@ -90,6 +91,13 @@ class SimplerHostCallable:
     runtime_name: str
     enable_sdma: bool
     _host_tensor_indices: Mapping[str, frozenset[int]] = field(repr=False)
+    _replay_parameters: tuple[_ParamInfo, ...] = field(default=(), repr=False)
+
+    def prepare_static_rank(self) -> "PreparedDecode":
+        """Create a reusable plan for this HOST entry, or report why it is ineligible."""
+        from pypto.runtime.prepared_decode import load  # noqa: PLC0415 -- optional runtime
+
+        return cast("PreparedDecode", load(self._replay_parameters, self.entry, strict=True))
 
     def bind_sub_workers(
         self, callbacks: Mapping[str, Callable[..., None]] | None = None
@@ -103,7 +111,7 @@ class SimplerHostCallable:
 
         return _bind_sub_workers(dict(self.sub_workers), dict(callbacks or {}), set(self.required_callbacks))
 
-    def bind(
+    def bind(  # noqa: PLR0913 -- caller-owned HOST bindings and replay selection.
         self,
         *,
         tensors: dict[str, Any],
@@ -114,6 +122,8 @@ class SimplerHostCallable:
         persistent: bool = True,
         domain_prefix: str = "",
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        replay_plan: "PreparedDecode | None" = None,
+        replay_mode: "ReplayMode" = "auto",
     ) -> Callable[..., None]:
         """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
 
@@ -123,13 +133,17 @@ class SimplerHostCallable:
         When programs share a Worker, give each program with internal domains
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
-        to release domains at Run completion.
+        to release domains at Run completion. Supply a plan from
+        :meth:`prepare_static_rank` to select automatic capture/reuse, force
+        capture, or require replay through the same entry.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
             _ChipCallables,
             _make_dispatch_orchestration,
         )
 
+        if replay_plan is not None and not persistent:
+            raise ValueError("Static rank replay requires persistent=True")
         missing_chips = self.chip_callables.keys() - callables.keys()
         missing_subs = (self.sub_workers.keys() | self.required_callbacks) - sub_ids.keys()
         if missing_chips or missing_subs:
@@ -151,6 +165,8 @@ class SimplerHostCallable:
             persistent=persistent,
             domain_prefix=domain_prefix,
             window_sources=window_sources,
+            replay_plan=replay_plan,
+            replay_mode=replay_mode,
         )
 
 
@@ -565,6 +581,7 @@ class DistributedCompiledProgram:
                 runtime_name=runtime_name,
                 enable_sdma=_requires_sdma(host_entry, chip_sdma),
                 _host_tensor_indices=chips.host_tensor_indices,
+                _replay_parameters=tuple(params),
             )
 
         from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime
@@ -727,12 +744,13 @@ class DistributedCompiledProgram:
 
         return collect_output_values(coerced, output_indices, return_style=return_style)
 
-    def prepare(  # noqa: PLR0913 - callbacks and its alias represent one option
+    def prepare(  # noqa: PLR0913 -- worker configuration and explicit replay opt-in.
         self,
         config: "RunConfig | None" = None,
         *,
         extra_compiled: Sequence["DistributedCompiledProgram"] = (),
         persistent: bool = False,
+        static_rank_orchestration: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
@@ -785,6 +803,11 @@ class DistributedCompiledProgram:
             enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
                 created later with ``workspace_engines=("sdma",)``. Any prepared
                 program that requires SDMA also enables it automatically.
+            static_rank_orchestration: Enable descriptor replay for the primary
+                program. Its tensor bindings must determine one independent
+                local chip submission per rank in rank order. Requires
+                ``persistent=True``.
+                Ineligible artifacts and runtimes report why and use ordinary HOST dispatch.
             callbacks: Bind a callable to a SubWorker by name — e.g. a real
                 sampling closure. Abstract SubWorkers (declared with a ``...``
                 body) are runtime-bound callback points and MUST be supplied
@@ -823,6 +846,7 @@ class DistributedCompiledProgram:
             [self, *extra_compiled],
             config,
             persistent=persistent,
+            static_rank_orchestration=static_rank_orchestration,
             window_sources=window_sources,
             enable_sdma=enable_sdma,
             callbacks=callbacks,

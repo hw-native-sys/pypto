@@ -52,6 +52,55 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
 模式与普通模式遵循相同的有界异步分发约定：PyPTO 最多发布两个 metadata frame，
 实际可重叠的 device run 数量由 backend 协商出的 depth 决定。
 
+## 静态 rank 描述符重放
+
+对张量绑定稳定的程序，可在准备 worker 时启用描述符重放。首轮构建并采集描述符，
+后续绑定一致时直接复用。
+
+```python
+with compiled.prepare(persistent=True, static_rank_orchestration=True) as rt:
+    rt(*args)  # Build and capture the rank descriptors.
+    rt(*args)  # Reuse them with the same bindings.
+```
+
+直接使用 Simpler Worker 的上层编排同样可以调用导出的 HOST 入口。每套独立的张量绑定
+可以使用单独的计划，每轮选择对应的计划。以下示例的 handle 由调用方在 Worker 上注册，
+`config` 是该调用方的 Simpler `CallConfig`。
+
+```python
+exported = compiled.get_simpler_callable()
+plan_a = exported.prepare_static_rank()
+plan_b = exported.prepare_static_rank()
+
+def submit(tensors, plan, mode):
+    callback = exported.bind(
+        tensors=tensors,
+        callables=registered_chips,
+        sub_ids={},
+        keepalive=[],
+        world_size=worker_count,
+        replay_plan=plan,
+        replay_mode=mode,
+    )
+    simpler_worker.run(callback, config=config)
+
+submit(tensors_a, plan_a, "capture")
+submit(tensors_b, plan_b, "capture")
+submit(tensors_a, plan_a, "replay")
+submit(tensors_b, plan_b, "replay")
+```
+
+默认的 `"auto"` 模式会为新绑定采集计划。显式 `"replay"` 在提交任何 CHIP 工作前要求
+匹配 Worker、已注册的 CHIP handle、张量视图和仍存活的通信域。重放会为本轮登记
+通信域使用并传入当前配置。Direct MPI 与指针型常驻张量均可识别为绑定。若 Simpler
+拒绝保存任务参数（例如当前固定版本的远端 sidecar），PyPTO 会报告原因并使用普通提交。
+
+静态子集支持基础视图、生成的 rank 列保护逻辑、稳定的程序自有通信域，以及按 rank 顺序
+为每个 rank 构建一份可保存的 CHIP 参数。HOST 写入（例如 `pl.assemble`）、标量参数、
+外部或带初始化器的通信窗、SubWorker 和 DFX 走普通 HOST 路径并报告原因。
+显式创建计划时，若产物不满足要求或 Simpler 缺少 `TaskArgs.snapshot_for_replay()`，
+会直接报错。旧 HOST 产物需要重新生成才能在入口使用重放。
+
 ## Runtime 依赖
 
 PyPTO 使用 `Worker.submit()` 提交请求，在关闭 Worker 前等待所有未完成的派发结束。
