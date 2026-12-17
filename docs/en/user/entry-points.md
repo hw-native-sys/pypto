@@ -1,3 +1,8 @@
+---
+hide:
+  - footer
+---
+
 # Entry points and syntax
 
 **Start with `@pl.jit` when writing your first operator.** To add two tensors, write a function that describes the calculation. Give PyPTO two input tensors and a place to write the result. It can read the shapes and data types from those tensors.
@@ -112,4 +117,8 @@ Both paths give the compiler an `ir.Program`. You can print it before optimizati
 
 You can still use `@pl.jit` when you know the dimensions in advance. If you specify the shape and data type of every tensor in the signature, you can compile this addition with `add.compile()`. The choice depends on whether you want PyPTO to discover the program from the functions you call or you want to specify the full program structure yourself.
 
-Next, read [types and shapes](language/00-types.md). For other decorators, see [functions and programs](language/01-functions.md) or the [syntax reference](../api/syntax.md).
+Next, read [types and shapes](guide/dsl-basics.md). For other decorators, see [functions and programs](language/01-functions.md) or the [syntax reference](../api/syntax.md).
+
+---
+
+[Previous Python DSL](guide/dsl.md) · [Architecture](../index.md) · [Next Types and shapes](guide/dsl-basics.md)

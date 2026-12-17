@@ -83,6 +83,11 @@ plugins:
           build: true
           nav_translations:
             Home: 首页
+            Compiler tools: 编译与调试
+            Reading generated code: 读懂生成代码
+            Following the passes: 跟读 Pass
+            Reading IR: 读懂 IR
+            Writing a kernel: 编写算子
             Python DSL: Python DSL
             Getting started: 入门与环境准备
             Entry points and syntax: 程序入口与语法
@@ -214,9 +219,17 @@ extra:
 nav:
   - Home: en/index.md
   - Python DSL:
-      - en/user/03-programming-model.md
-      - Entry points and syntax:
+      - en/user/guide/dsl.md
+      - Writing a kernel:
           - en/user/entry-points.md
+          - en/user/guide/dsl-basics.md
+          - en/user/guide/dsl-data.md
+          - en/user/guide/dsl-parallel.md
+          - en/user/guide/dsl-memory.md
+          - en/user/guide/dsl-tasks.md
+          - en/user/guide/dsl-distributed.md
+      - Entry points and syntax:
+          - en/user/03-programming-model.md
           - en/user/language/00-types.md
           - en/user/language/02-control-flow.md
           - en/api/syntax.md
@@ -304,8 +317,14 @@ nav:
           - en/user/appendix/00-feature-matrix.md
           - en/user/appendix/01-faq.md
   - IR:
-      - en/dev/ir/index.md
+      - en/user/guide/ir.md
+      - Reading IR:
+          - en/user/guide/ir-frontend.md
+          - en/user/guide/ir-structure.md
+          - en/user/guide/ir-semantics.md
+          - en/user/guide/ir-compare.md
       - JIT specialization and parsing:
+          - en/dev/ir/index.md
           - en/dev/08-entry-points.md
           - en/dev/ir/07-parser.md
           - en/dev/ir/06-builder.md
@@ -329,8 +348,15 @@ nav:
           - en/dev/index.md
           - en/dev/00-ecosystem.md
   - Passes:
-      - en/dev/passes/index.md
+      - en/user/guide/passes.md
+      - Following the passes:
+          - en/user/guide/pass-common.md
+          - en/user/guide/pass-lowering.md
+          - en/user/guide/pass-layout.md
+          - en/user/guide/pass-memory.md
+          - en/user/guide/pass-deps.md
       - Pass manager and common transformations:
+          - en/dev/passes/index.md
           - en/dev/passes/00-pass_manager.md
           - en/dev/passes/01-lower_graph_for_runtime.md
           - en/dev/passes/01-outline_simt_scopes.md
@@ -410,8 +436,19 @@ nav:
           - en/dev/07-ir-lower-trace.md
           - en/dev/07-memory-map.md
   - CodeGen:
-      - en/dev/codegen/index.md
+      - en/user/guide/codegen.md
+      - Reading generated code:
+          - en/user/guide/cg-orchestration.md
+          - en/user/guide/cg-incore.md
+          - en/user/guide/cg-artifacts.md
+          - en/user/guide/cg-extensions.md
+      - Compiler tools:
+          - en/user/guide/build.md
+          - en/user/guide/ascend.md
+          - en/user/guide/debug.md
+          - en/user/guide/check.md
       - Orchestration and kernels:
+          - en/dev/codegen/index.md
           - en/dev/codegen/01-orchestration_codegen.md
           - en/dev/codegen/00-pto_codegen.md
           - en/dev/codegen/02-kernel_wrapper.md

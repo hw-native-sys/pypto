@@ -1,3 +1,8 @@
+---
+hide:
+  - footer
+---
+
 # 程序入口与语法
 
 **第一次写算子，先用 `@pl.jit`。** 比如要把两个张量相加，你写一个函数说明怎么算，给它两份输入和一块输出空间，PyPTO 就能从这些张量里读出形状和数据类型。
@@ -112,4 +117,8 @@ torch.testing.assert_close(out, a + b)
 
 如果你事先就知道尺寸，也可以继续用 `@pl.jit`。给所有张量写全形状和数据类型后，这个加法函数可以直接用 `add.compile()` 编译。选哪种写法，关键在于你想让 PyPTO 从函数调用中整理出程序，还是想自己指定完整的程序结构。
 
-下一节看[类型与形状](language/00-types.md)。要查其他装饰器，可以打开[函数与程序](language/01-functions.md)或[语法速查](../api/syntax.md)。
+下一节看[类型与形状](guide/dsl-basics.md)。要查其他装饰器，可以打开[函数与程序](language/01-functions.md)或[语法速查](../api/syntax.md)。
+
+---
+
+[上一页 Python DSL](guide/dsl.md) · [架构图](../index.md) · [下一页 类型与形状](guide/dsl-basics.md)
