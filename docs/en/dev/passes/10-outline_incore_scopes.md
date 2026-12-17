@@ -203,7 +203,8 @@ can only err towards `InOut`.
 When a loop yields the same storage it received, carrying the buffer does not
 read its contents. Reads through the loop result still count, including an
 inline slice consumed by another operation. If the seed and yield cannot be
-traced to the same buffer, both remain on the read path.
+traced to the same buffer on every iteration, both remain on the read path.
+Two carries can start from the same buffer and diverge on a later iteration.
 
 Two keys are excluded: `dump_vars` and `arg_direction_overrides_vars` name a
 tensor as bookkeeping (dump marking, `NoDep` opt-out) rather than accessing it.

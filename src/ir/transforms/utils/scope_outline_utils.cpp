@@ -1638,13 +1638,15 @@ class ScopeStorage : public IRVisitor {
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       const auto& result = op->return_vars_[i];
       definitions_[result.get()] = current_;
-      // A zero-trip loop returns the seed. Only propagate storage when the
-      // yielded value also names that buffer, including through nested loops.
+      // Equal seed roots do not imply equal carries on later iterations.
+      // Accept only this carry or its invariant seed, including their aliases.
+      const auto& arg = op->iter_args_[i];
+      auto seed = AsVarLike(arg->initValue_);
       auto yielded = AsVarLike(op->body_->yield_values_[i]);
-      auto seed = roots.find(op->iter_args_[i].get());
-      if (yielded && AsTensorTypeLike(result->GetType()) && seed != roots.end() &&
-          seed->second == Root(yielded)) {
-        roots.emplace(result.get(), seed->second);
+      if (!seed || !yielded || !AsTensorTypeLike(result->GetType())) continue;
+      const auto* origin = CarryOrigin(yielded);
+      if (origin == arg.get() || origin == CarryOrigin(seed)) {
+        RecordAlias(result, seed);
       }
     }
   }
@@ -1658,7 +1660,7 @@ class ScopeStorage : public IRVisitor {
     if (op->var_ && AsTensorTypeLike(op->var_->GetType())) {
       definitions_[op->var_.get()] = current_;
       if (auto source = AliasSource(op->value_)) {
-        roots.emplace(op->var_.get(), Root(source));
+        RecordAlias(op->var_, source);
         auto call = As<Call>(op->value_);
         const bool view = call && op_predicates::IsBufferAliasingViewOp(call->op_->name_);
         if (AsVarLike(op->value_) || (view && (IsOp(call, "tensor.slice") || IsOp(call, "tensor.reshape") ||
@@ -1686,6 +1688,20 @@ class ScopeStorage : public IRVisitor {
   }
 
  private:
+  // Unlike storage roots, alias chains stop at each loop argument. A nested
+  // loop that forwards its argument resumes the enclosing chain at its seed.
+  std::unordered_map<const Var*, const Var*> carry_origins_;
+
+  const Var* CarryOrigin(const VarPtr& var) const {
+    auto it = carry_origins_.find(var.get());
+    return it == carry_origins_.end() ? var.get() : it->second;
+  }
+
+  void RecordAlias(const VarPtr& var, const VarPtr& source) {
+    roots.emplace(var.get(), Root(source));
+    carry_origins_.emplace(var.get(), CarryOrigin(source));
+  }
+
   const Var* Root(const VarPtr& var) const {
     auto it = roots.find(var.get());
     return it == roots.end() ? var.get() : it->second;

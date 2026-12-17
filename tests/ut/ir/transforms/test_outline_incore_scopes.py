@@ -1392,6 +1392,32 @@ class Expected:
         assert directions["dst"] == ir.ParamDirection.Out
         assert directions["state"] == ir.ParamDirection.InOut
 
+    def test_loop_result_does_not_follow_another_changing_carry(self):
+        """After two iterations the first result names replacement, not the shared seed."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    for i, (a, b) in pl.range(2, init_values=(seed, seed)):
+                        first, second = pl.yield_(b, replacement)
+                    updated = pl.assemble(first, src, [0])
+
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        callee = after.get_function("main_incore_0")
+        assert callee is not None
+        directions = {
+            param.name_hint.split("__ssa_v")[0]: direction
+            for param, direction in zip(callee.params, callee.param_directions, strict=True)
+        }
+        assert directions["seed"] == ir.ParamDirection.In
+
     def test_loop_with_different_yield_keeps_seed_read(self):
         """A zero-trip loop can still expose the seed when the back edge changes storage."""
 
