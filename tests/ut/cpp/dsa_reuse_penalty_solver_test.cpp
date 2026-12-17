@@ -14,8 +14,10 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -56,7 +58,7 @@ void TestFeasiblePackingAndTemporalConflict() {
           "solver result must pass independent validation");
 }
 
-void TestNoFitDoesNotProveInfeasibility() {
+void TestExactFallbackRecoversGreedyMiss() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 16, {}}};
   problem.buffers = {
@@ -65,15 +67,36 @@ void TestNoFitDoesNotProveInfeasibility() {
   };
 
   // Independently verified strict witness. Canonical greedy's bounded order
-  // set misses it; kNoFit therefore means search failure, not infeasibility.
+  // set misses it, so the exact fallback must recover a feasible placement.
   dsa::DsaSolution witness;
   witness.offsets = {{0, 4}, {1, 10}, {2, 0}, {3, 0}, {4, 0}, {5, 2}};
   Require(dsa::ValidateSolution(problem, witness).empty(),
           "strict witness must prove that the characterization instance fits");
 
   const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
-  Require(result.status == dsa::SolveStatus::kNoFit && !result.solution.has_value(),
-          "bounded canonical greedy is expected to miss the strict witness");
+  Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
+          "exact fallback must recover a witness missed by canonical greedy");
+  Require(result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
+          "the characterization instance must exercise a complete exact fallback");
+  Require(dsa::ValidateSolution(problem, RequireSolution(result, "expected exact solution")).empty(),
+          "exact fallback witness must pass independent validation");
+}
+
+void TestExactFallbackReportsBudgetExhaustion() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 16, {}}};
+  problem.buffers = {
+      {0, 6, 2, 0, {3, 5}}, {1, 6, 2, 0, {2, 7}}, {2, 4, 4, 0, {4, 5}},
+      {3, 8, 4, 0, {0, 3}}, {4, 2, 2, 0, {5, 7}}, {5, 1, 1, 0, {5, 10}},
+  };
+
+  const dsa::CanonicalGreedyOptions options{0, 4, 1};
+  const dsa::DsaResult result = dsa::CanonicalGreedySolver(options).Solve(problem);
+  Require(result.status == dsa::SolveStatus::kSearchExhausted && !result.solution.has_value(),
+          "a truncated exact fallback must not report a false capacity failure");
+  Require(result.statistics.exact_fallback_used && !result.statistics.exact_search_complete &&
+              result.statistics.exact_candidates_evaluated == 1,
+          "search-exhaustion statistics must expose the bounded fallback");
 }
 
 void TestExplicitHardSeparation() {
@@ -91,6 +114,49 @@ void TestExplicitHardSeparation() {
   Require(OffsetOf(RequireSolution(result, "expected solution"), 0) !=
               OffsetOf(RequireSolution(result, "expected solution"), 1),
           "explicit separation must prevent address reuse");
+}
+
+void TestSameBaseOrDisjointPlacement() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 96, {}}};
+  problem.buffers = {
+      {0, 64, 32, 0, {0, 2}},
+      {1, 48, 32, 0, {2, 4}},
+  };
+  problem.same_base_or_disjoint = {{0, 1}};
+
+  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
+          "same-base in-place reuse must fit when unequal extents cannot fit disjointly");
+  const dsa::DsaSolution& solution = RequireSolution(result, "expected solution");
+  Require(OffsetOf(solution, 0) == OffsetOf(solution, 1),
+          "same-base-or-disjoint relation must permit unequal extents at one base");
+  Require(dsa::ValidateSolution(problem, solution).empty(),
+          "same-base in-place placement must pass independent validation");
+
+  dsa::DsaSolution corrupted = solution;
+  corrupted.offsets[1] = 32;
+  Require(!dsa::ValidateSolution(problem, corrupted).empty(),
+          "independent validation must reject staggered overlap");
+}
+
+void TestSameBaseHoleInBlockedRange() {
+  // A larger buffer lands at 4. The smaller one can fit only at exactly
+  // that base, even though 2 is aligned and outside the reserved prefix.
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 12, {{0, 2}}}};
+  problem.buffers = {{0, 8, 4, 0, {0, 1}}, {1, 6, 2, 0, {1, 2}}};
+  problem.same_base_or_disjoint = {{0, 1}};
+  const dsa::CanonicalGreedySolver solver;
+  const auto shared = solver.Solve(problem);
+  Require(shared.statistics.first_fit_seed_feasible && !shared.statistics.exact_fallback_used,
+          "first fit must preserve the single legal base");
+  const auto& solution = RequireSolution(shared, "expected a shared base");
+  Require(OffsetOf(solution, 0) == 4 && OffsetOf(solution, 1) == 4, "expected equal nonzero bases");
+
+  problem.separations = {{1, 0}};
+  Require(solver.Solve(problem).status == dsa::SolveStatus::kNoFit,
+          "a mandatory separation must block even the equal base");
 }
 
 void TestWeightedPenaltyAvoidance() {
@@ -118,6 +184,64 @@ void TestWeightedPenaltyAvoidance() {
           "independent objective evaluation must match the solver result");
 }
 
+void TestReusePenaltyContributions() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 64, {}}};
+  problem.buffers = {{9, 32, 8, 0, {0, 1}}, {3, 32, 8, 0, {1, 2}}, {17, 16, 8, 0, {2, 3}}};
+  problem.reuse_penalties = {{9, 3, 2},
+                             {9, 3, 7, {{{0, 8}, {0, 8}}, {{4, 12}, {4, 12}}}},
+                             {9, 3, 11, {{{16, 24}, {0, 8}}}},
+                             {3, 17, 5}};
+  Require(dsa::ValidateProblem(problem).empty(), "the weighted whole and window records must be valid");
+
+  // At a shared base both seven-weight alternatives overlap and charge once. The
+  // eleven-weight window stays inactive even though its allocation roots overlap.
+  const dsa::DsaSolution shared{{{9, 0}, {3, 0}, {17, 32}}};
+  Require(dsa::ValidateSolution(problem, shared).empty(), "the shared-base placement must be valid");
+  Require(dsa::EvaluateReusePenaltyContributions(problem, shared) == std::vector<uint64_t>{2, 7, 0, 0} &&
+              dsa::EvaluateObjective(problem, shared).reuse_cost == 9,
+          "per-record contributions must agree with the objective and exclude touching ranges");
+
+  // Shifting buffer 3 turns off both seven-weight alternatives and activates
+  // the differently oriented eleven-weight window and the last whole edge.
+  const dsa::DsaSolution shifted{{{9, 0}, {3, 16}, {17, 32}}};
+  Require(dsa::ValidateSolution(problem, shifted).empty(), "the shifted placement must be valid");
+  Require(dsa::EvaluateReusePenaltyContributions(problem, shifted) == std::vector<uint64_t>{2, 0, 11, 5} &&
+              dsa::EvaluateObjective(problem, shifted).reuse_cost == 18,
+          "contributions must preserve record order and paired window orientation");
+}
+
+void TestPenaltyFreeRetryPreservesGeometryOrders() {
+  // The penalty changes the seed order for shuffled restarts. Only a
+  // geometry-derived order fits this chain without exact search.
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 196608, {}}};
+  problem.buffers = {{0, 90112, 32, 0, {5, 8}},
+                     {1, 73728, 32, 0, {7, 14}},
+                     {2, 65536, 32, 0, {13, 18}},
+                     {3, 81920, 32, 0, {15, 24}},
+                     {4, 73728, 32, 0, {21, 24}}};
+  dsa::CanonicalGreedyOptions options;
+  options.exact_search_candidate_budget = 0;
+  const dsa::CanonicalGreedySolver solver(options);
+  const auto baseline = solver.Solve(problem);
+  // Full-span windows use a different soft-neighbor representation.
+  const dsa::ReusePenalty whole{0, 2, 1};
+  const dsa::ReusePenalty windowed{0, 2, 7, {{{0, 90112}, {0, 65536}}}};
+  for (const auto& penalty : {whole, windowed}) {
+    problem.reuse_penalties = {penalty};
+    Require(dsa::ValidateSolution(problem, RequireSolution(baseline, "geometry alone must fit")).empty(),
+            "the new preference must leave the baseline placement feasible");
+    const auto priced = solver.Solve(problem);
+    const auto& solution = RequireSolution(priced, "geometry-only orders must recover feasible placement");
+    Require(!priced.statistics.exact_fallback_used && dsa::ValidateSolution(problem, solution).empty(),
+            "constructive retry must succeed with a valid placement");
+    Require(priced.objective.reuse_cost == dsa::EvaluateObjective(problem, solution).reuse_cost &&
+                priced.objective.reuse_cost == penalty.weight,
+            "retry must still charge the original penalty");
+  }
+}
+
 void TestCapacityNoFit() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 128, {}}};
@@ -130,6 +254,8 @@ void TestCapacityNoFit() {
   const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
   Require(result.status == dsa::SolveStatus::kNoFit && !result.solution.has_value(),
           "three co-live 64-byte buffers cannot fit in 128 bytes");
+  Require(result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
+          "kNoFit must be backed by a complete exact search");
 }
 
 void TestAlignmentAndReservedRanges() {
@@ -313,15 +439,158 @@ void TestIndependentValidationRejectsCorruption() {
           "independent validation must reject misalignment");
 }
 
+void TestPairedWindowsFollowTheirBuffers() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 64, {}}};
+  problem.buffers = {{3, 32, 4, 0, {2, 4}}, {9, 32, 4, 0, {0, 2}}};
+  problem.reuse_penalties = {{9, 3, 1, {{{0, 4}, {16, 20}}}}};
+  // Brute force every feasible pair of aligned placements, independently
+  // translating both stored windows. The roots overlap at all three sample
+  // placements (0,0), (16,0), (20,0), but only the middle one is charged.
+  for (uint64_t old_base = 0; old_base <= 32; old_base += 4) {
+    for (uint64_t next_base = 0; next_base <= 32; next_base += 4) {
+      const uint64_t wanted = old_base < next_base + 20 && next_base + 16 < old_base + 4;
+      const dsa::DsaSolution solution{{{9, old_base}, {3, next_base}}};
+      Require(dsa::EvaluateObjective(problem, solution).reuse_cost == wanted,
+              "window geometry must agree with independent translation");
+    }
+  }
+}
+
+void TestWindowAlternativesKeepPathEndpointsPaired() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 320, {}}};
+  problem.buffers = {{0, 160, 32, 0, {0, 1}}, {1, 96, 32, 0, {1, 2}}};
+  problem.reuse_penalties = {{0, 1, 1, {{{0, 32}, {0, 32}}, {{128, 160}, {64, 96}}}}};
+  Require(dsa::ValidateProblem(problem).empty(), "paired path windows must form a valid problem");
+  for (uint64_t base = 0; base <= 128; base += 32) {
+    const uint64_t expected = (base == 0 || base == 64) ? 1 : 0;
+    Require(dsa::EvaluateObjective(problem, {{{0, 0}, {1, base}}}).reuse_cost == expected,
+            "only endpoints from the same path may activate a charge");
+  }
+}
+
+void TestAlignedWindowBoundaryCanAvoidCostInsideAnotherBuffer() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 40, {{0, 8}}}};
+  problem.buffers = {{11, 32, 4, 0, {0, 1}}, {3, 16, 4, 0, {1, 2}}};
+  problem.reuse_penalties = {{11, 3, 1, {{{0, 7}, {0, 4}}}}};
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  const auto& solution = RequireSolution(result, "paired windows fit next to the reserved address range");
+  Require(dsa::ValidateSolution(problem, solution).empty(), "placement must respect the reservation");
+  Require(OffsetOf(solution, 11) == 8 && OffsetOf(solution, 3) == 16 && result.objective.reuse_cost == 0,
+          "solver must align the window exit at 15 rather than use the full root end at 40");
+  Require(result.objective.total_peak == 40 && result.objective.max_peak == 40,
+          "cost avoidance inside the larger allocation must preserve its peak");
+}
+
+void TestWindowAlternativesChargeOnceAndAvoidCounterOverflow() {
+  const uint64_t max = std::numeric_limits<uint64_t>::max();
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 40, {{0, 8}}}};
+  problem.buffers = {{11, 32, 4, 0, {0, 1}}, {3, 16, 4, 0, {1, 2}}};
+  problem.reuse_penalties = {{11, 3, max, {{{0, 4}, {0, 4}}, {{0, 4}, {0, 4}}, {{16, 20}, {0, 4}}}}};
+  Require(dsa::ValidateProblem(problem).empty(), "one group may have the maximum representable weight");
+  for (uint64_t position = 8; position <= 24; position += 4) {
+    const dsa::DsaSolution sample{{{11, 8}, {3, position}}};
+    Require(
+        dsa::EvaluateObjective(problem, sample).reuse_cost == ((position == 8 || position == 24) ? max : 0),
+        "a repeated view activates one charge and disjoint activation domains have a zero-cost gap");
+  }
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  Require(result.objective.reuse_cost == 0 &&
+              OffsetOf(RequireSolution(result, "maximum-weight group must preserve feasible placements"),
+                       3) == 12,
+          "scanning two domains of one large group must not overflow");
+}
+
+void TestWindowValidationAndRelaxationPreserveGeometry() {
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 64, {}}};
+  problem.buffers = {{0, 32, 4, 0, {0, 1}}, {1, 32, 4, 0, {1, 2}}, {2, 32, 4, 0, {2, 3}}};
+  problem.separations = {{0, 1}, {1, 2}};
+  problem.reuse_penalties = {{1, 0, 4, {{{16, 20}, {0, 4}}}}, {0, 1, 2}};
+  const auto relaxed = dsa::RelaxSeparationsToPenalties(problem, {{1, 2}, {1, 0}, {0, 1}}, 1);
+  Require(relaxed.separations.empty() && relaxed.reuse_penalties.size() == 3 &&
+              dsa::ValidateProblem(relaxed).empty(),
+          "relaxing the same pair and an unrelated pair preserves the window group and combines only whole "
+          "records");
+  Require(dsa::EvaluateObjective(relaxed, {{{0, 0}, {1, 0}, {2, 0}}}).reuse_cost == 4,
+          "both pipeline penalties and the original whole record activate without window overlap");
+  Require(dsa::EvaluateObjective(relaxed, {{{0, 16}, {1, 0}, {2, 0}}}).reuse_cost == 8,
+          "shifting one root additionally activates its preserved, independently oriented window group");
+
+  problem.reuse_penalties.front().windows.front().first = {1, 33};
+  Require(!dsa::ValidateProblem(problem).empty(), "a window cannot extend beyond its allocation");
+  problem.reuse_penalties.front().windows.front().first = {4, 4};
+  Require(!dsa::ValidateProblem(problem).empty(), "an empty half-open window is invalid");
+}
+
+bool SharesByte(const dsa::DsaSolution& placement, const dsa::ReusePenalty& penalty) {
+  const auto first = OffsetOf(placement, penalty.first);
+  const auto second = OffsetOf(placement, penalty.second);
+  for (const auto& window : penalty.windows) {
+    for (uint64_t x = window.first.begin; x < window.first.end; ++x) {
+      for (uint64_t y = window.second.begin; y < window.second.end; ++y) {
+        if (first + x == second + y) return true;
+      }
+    }
+  }
+  return false;
+}
+
+void TestPairedWindowByteOracle() {
+  // Enumerate individual byte addresses independently of the solver's
+  // translated boundary arithmetic, including reversed operand order.
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 16, {}}};
+  problem.buffers = {{0, 6, 1, 0, {0, 1}}, {1, 4, 1, 0, {1, 2}}};
+  problem.reuse_penalties = {{0, 1, 3, {{{0, 2}, {1, 4}}, {{3, 6}, {0, 3}}}}, {1, 0, 5, {{{1, 2}, {2, 6}}}}};
+  for (uint64_t a = 0; a <= 10; ++a) {
+    for (uint64_t b = 0; b <= 12; ++b) {
+      const dsa::DsaSolution placement{{{0, a}, {1, b}}};
+      std::vector<uint64_t> expected;
+      uint64_t total = 0;
+      for (const auto& penalty : problem.reuse_penalties) {
+        expected.push_back(SharesByte(placement, penalty) ? penalty.weight : 0);
+        total += expected.back();
+      }
+      Require(dsa::EvaluateReusePenaltyContributions(problem, placement) == expected,
+              "paired contributions must match the shared bytes");
+      Require(dsa::EvaluateObjective(problem, placement).reuse_cost == total,
+              "independent records must add exactly once per active record");
+    }
+  }
+}
+
+void TestWindowTranslationAtMaximumAddress() {
+  const auto max = std::numeric_limits<uint64_t>::max();
+  dsa::DsaProblem problem;
+  problem.pools = {{0, max, {{0, max - 63}}}};
+  problem.buffers = {{0, 63, 1, 0, {0, 1}}, {1, 32, 16, 0, {1, 2}}};
+  problem.reuse_penalties = {{0, 1, 1, {{{0, 63}, {0, 1}}}}};
+  const auto result = dsa::CanonicalGreedySolver().Solve(problem);
+  const auto& solution = RequireSolution(result, "the aligned candidate past UINT64_MAX is discarded");
+  Require(OffsetOf(solution, 0) == max - 63 && OffsetOf(solution, 1) == max - 63,
+          "the shared near-maximum base still fits");
+  Require(result.objective.reuse_cost == 1 && result.objective.max_peak == max,
+          "a valid translated endpoint at UINT64_MAX must not be lost to overflow");
+}
+
 }  // namespace
 
 int main() {
   try {
     TestFeasiblePackingAndTemporalConflict();
-    TestNoFitDoesNotProveInfeasibility();
+    TestExactFallbackRecoversGreedyMiss();
+    TestExactFallbackReportsBudgetExhaustion();
     TestExplicitHardSeparation();
+    TestSameBaseOrDisjointPlacement();
+    TestSameBaseHoleInBlockedRange();
     TestWeightedPenaltyAvoidance();
+    TestReusePenaltyContributions();
     TestCapacityNoFit();
+    TestPenaltyFreeRetryPreservesGeometryOrders();
     TestAlignmentAndReservedRanges();
     TestDeterministicResult();
     TestSecondaryPeakObjective();
@@ -330,6 +599,13 @@ int main() {
     TestRelaxedPairCanRemainInactive();
     TestPipelineRelaxationIgnoresLifetimeConflict();
     TestIndependentValidationRejectsCorruption();
+    TestPairedWindowsFollowTheirBuffers();
+    TestWindowAlternativesKeepPathEndpointsPaired();
+    TestAlignedWindowBoundaryCanAvoidCostInsideAnotherBuffer();
+    TestWindowAlternativesChargeOnceAndAvoidCounterOverflow();
+    TestWindowValidationAndRelaxationPreserveGeometry();
+    TestPairedWindowByteOracle();
+    TestWindowTranslationAtMaximumAddress();
   } catch (const std::exception& error) {
     std::cerr << "DSA-RP solver test failed: " << error.what() << '\n';
     return 1;

@@ -557,7 +557,8 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   const dsa::CanonicalGreedySolver solver;
   dsa::DsaProblem solved_problem = prepared.strict_problem;
   dsa::DsaResult result = solver.Solve(solved_problem);
-  if (result.status == dsa::SolveStatus::kNoFit && !prepared.pipeline_pairs.empty()) {
+  if ((result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted) &&
+      !prepared.pipeline_pairs.empty()) {
     solved_problem = dsa_adapter::RelaxPipelineIntent(prepared);
     result = solver.Solve(solved_problem);
   }

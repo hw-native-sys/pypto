@@ -108,26 +108,38 @@ so recognition and solver graph construction are quadratic in the worst case.
 This documented complexity exception is confined to the opt-in `DSA_RP`
 planner; the default planner is unchanged.
 
-Canonical greedy tries offset zero, reserved-range ends, and aligned tops of
-already placed hard or soft neighbors. For each buffer it chooses the candidate
-with the lowest incremental penalty, then the lowest address. It evaluates
-several deterministic orders and retains a feasible penalty-blind first-fit
-placement as an incumbent. Every selected placement is checked by an
-independent validator before writeback.
+The standalone solver also accepts two kinds of input that the current IR
+adapter does not yet produce. A same-base-or-disjoint pair can share a start
+address even if its sizes differ. Any staggered overlap is illegal. Other
+hard constraints still apply. A weighted penalty can specify pairs of byte
+windows relative to the two buffer bases. If any pair overlaps after
+placement, the record contributes its weight once. Separate records add.
+An empty window list selects whole-buffer overlap.
 
-Pipeline intent uses a strict-then-soft policy:
+Canonical greedy tries aligned boundaries of legal base ranges and penalty
+windows. Within each order it minimizes incremental penalty, then address.
+Across orders it minimizes reuse cost, then total peak and maximum pool peak.
+A feasible first-fit placement remains a candidate throughout. If all priced
+orders fail, the solver retries with penalties disabled, including orders
+generated independently of the weights. It scores a recovered placement
+with the original penalties.
 
-1. Run the bounded canonical-greedy search with every requested cross-stage
-   pipeline separation hard.
-2. If that search finds no fitting placement—this is not a proof that the
-   strict mathematical problem is infeasible—relax only pairs whose sole hard
-   reason is pipeline intent, add unit reuse penalties for them, and search
-   again.
-3. If the selected placement overlaps a relaxed pair, emit the
-   `PH-DSA-001` performance diagnostic. All semantic and target-hazard
-   separations remain hard. If the relaxed bounded search also finds no fit,
-   report a compile-time OOM/no-fit error; this remains a search failure, not
-   an infeasibility certificate.
+If no constructive order fits, a backtracking search tries aligned addresses
+until it finds a feasible placement, rules out every placement in a pool
+(`kNoFit`), or reaches the candidate budget (`kSearchExhausted`). The default
+limit is 100,000 candidates across all pools per solve. This fallback seeks
+feasibility only. The allocator validates every selected placement before
+writeback.
+
+Pipeline intent uses a strict-then-soft policy.
+
+1. Run the solver with all requested pipeline separations hard.
+2. On either `kNoFit` or `kSearchExhausted`, relax only separations whose
+   sole reason is pipeline intent, add unit reuse penalties and solve again.
+3. Emit the `PH-DSA-001` performance diagnostic if the selected placement
+   overlaps a relaxed pair. Semantic and target-hazard separations stay hard.
+   If the relaxed search also fails, the diagnostic distinguishes proven
+   infeasibility of that allocation problem from budget exhaustion.
 
 > **Toolchain requirement:** `DSA_RP` relies on ptoas InsertSync recognizing
 > physical range overlap across distinct allocation roots. Use a modern ptoas
@@ -240,7 +252,8 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 - Tests DSA-RP geometry, capacity, hard constraints, penalty activation,
   deterministic canonical-greedy placement, and independent validation
 - Tests exact pre-solver recognized-edge sets as well as their final placement geometry
-- Characterizes that canonical-greedy `kNoFit` is a bounded-search result, not an infeasibility proof
+- Checks paired byte costs, equal-base legality, geometry retries and the distinction between
+  a proved no-fit and an exhausted search budget
 
 ## Allocation Policy
 

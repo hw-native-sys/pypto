@@ -34,12 +34,12 @@ namespace dsa {
  * constraints are hard. A reuse penalty is activated when two lifetime-
  * compatible buffers occupy overlapping byte ranges.
  *
- * For R configured orders, the constructive search runs in
- * O(R * n^2 log n): each buffer considers O(n) canonical boundary offsets,
- * while hard-range feasibility and soft-overlap scoring are indexed. The
- * input hard/soft relation graph can itself contain O(n^2) edges. This is a
- * storage-allocation algorithm over tens to low hundreds of buffers, not a
- * nested traversal over PyPTO IR.
+ * For n buffers, R configured orders, W paired windows and a bounded
+ * number of reserved ranges per pool, constructive search takes
+ * O(R * (n^2 + W) log(n + W)). Each order sweeps sorted hard and soft
+ * boundaries. The explicit conflict graph can itself have O(n^2) edges.
+ * If every constructive order fails, a feasibility-only fallback tests at
+ * most the configured number of aligned candidates across all pools.
  */
 
 using BufferId = uint32_t;
@@ -78,10 +78,31 @@ struct Separation {
   BufferId second = 0;
 };
 
+/**
+ * @brief Allow two buffers to use the same base address or disjoint ranges.
+ *
+ * This represents an operation-supported in-place choice. Same-base reuse can
+ * have unequal extents, as for a safe narrowing cast. Staggered overlap is
+ * forbidden because it can overwrite an unread part of an operand.
+ */
+struct SameBaseOrDisjoint {
+  BufferId first = 0;
+  BufferId second = 0;
+};
+
+/// One pair of half-open byte ranges in the two allocation coordinate systems.
+struct PairedReuseWindow {
+  AddressRange first;
+  AddressRange second;
+};
+
 struct ReusePenalty {
   BufferId first = 0;
   BufferId second = 0;
   uint64_t weight = 0;
+  /// Empty uses both whole allocations. Otherwise this record charges its
+  /// weight once if any of the paired windows overlaps after translation.
+  std::vector<PairedReuseWindow> windows{};
 };
 
 struct DsaProblem {
@@ -89,6 +110,7 @@ struct DsaProblem {
   std::vector<Buffer> buffers;
   std::vector<Separation> separations;
   std::vector<ReusePenalty> reuse_penalties;
+  std::vector<SameBaseOrDisjoint> same_base_or_disjoint{};
 };
 
 struct DsaSolution {
@@ -109,10 +131,12 @@ struct ObjectiveValue {
 
 enum class SolveStatus {
   kFeasible,
-  // The bounded constructive search found no capacity-fitting placement. This
-  // is not a mathematical infeasibility proof.
+  // Complete exact fallback proved that no capacity-fitting placement exists.
   kNoFit,
   kInvalidProblem,
+  // The constructive search failed and the exact fallback reached its fixed
+  // work budget before proving feasibility or infeasibility.
+  kSearchExhausted,
 };
 
 struct SolverStatistics {
@@ -121,6 +145,9 @@ struct SolverStatistics {
   size_t selected_order = 0;
   bool first_fit_seed_feasible = false;
   bool selected_first_fit_seed = false;
+  uint64_t exact_candidates_evaluated = 0;
+  bool exact_fallback_used = false;
+  bool exact_search_complete = false;
 };
 
 struct DsaResult {
@@ -134,13 +161,14 @@ struct DsaResult {
 struct CanonicalGreedyOptions {
   uint64_t seed = 0;
   size_t random_restarts = 4;
+  uint64_t exact_search_candidate_budget = 100000;
 };
 
 /**
  * @brief Deterministic canonical greedy solver for the PyPTO DSA-RP model.
  *
- * For each buffer, the solver tests offset zero, every reserved-range end, and
- * the aligned tops of placed hard or soft neighbors. It rejects candidates
+ * For each buffer, the solver tests offset zero, aligned ends of forbidden
+ * base ranges and soft overlap boundaries. It rejects candidates
  * that violate hard constraints or capacity, then chooses the minimum
  * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
  * incident-weight orders plus deterministic seeded restarts.
@@ -148,6 +176,11 @@ struct CanonicalGreedyOptions {
  * A capacity-fitting penalty-blind first-fit result is retained as an
  * incumbent. Consequently, canonical greedy never discards a placement known
  * to fit merely because one of its locally greedy orders gets stuck.
+ * If all priced orders fail, the solver retries without soft costs, including
+ * orders generated independently of those costs. It scores any recovered
+ * placement with the original objective. If no incumbent exists, backtracking
+ * explores every aligned address up to a fixed candidate budget. It either
+ * returns a witness, proves no fit, or reports search exhaustion explicitly.
  */
 class CanonicalGreedySolver {
  public:
@@ -178,6 +211,10 @@ class CanonicalGreedySolver {
  * @brief Recompute activated reuse cost and per-pool peaks from geometry.
  */
 [[nodiscard]] ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& solution);
+
+/// Return the weight charged by each reuse penalty, in problem order.
+[[nodiscard]] std::vector<uint64_t> EvaluateReusePenaltyContributions(const DsaProblem& problem,
+                                                                      const DsaSolution& solution);
 
 /**
  * @brief Replace selected hard separations with weighted soft penalties.
