@@ -376,9 +376,11 @@ class AsyncHandleChecker : public IRVisitor {
       return outer_pending_on_loop_exit || !pending_transfers.empty();
     }
   };
-  Region* region_ = nullptr;
+  Region region_{};
   StmtPtr statement_;
   void Report(const Span& span, const std::string& message);
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override;
+  void CheckPending(const Span& span);
   void CheckExit(const StmtPtr& stmt);
   void VisitStmt_(const ReturnStmtPtr& stmt) override {
     IRVisitor::VisitStmt_(stmt);
@@ -400,30 +402,33 @@ void AsyncHandleChecker::Report(const Span& span, const std::string& message) {
 }
 
 void AsyncHandleChecker::VisitStmt(const StmtPtr& stmt) {
-  // The direct statement children of an if are its arms, and of a loop its body.
-  // Other statement containers (e.g. SeqStmts) preserve the current region.
   auto parent = std::exchange(statement_, stmt);
-  const bool loop_body = IsA<LoopStmt>(parent);
-  if (!parent || loop_body || IsA<IfStmt>(parent)) {
-    // Return can leave all ancestors. Break and continue leave only regions inside the innermost loop.
-    Region region{
-        region_ && region_->PendingOnReturn(), !loop_body && region_ && region_->PendingOnLoopExit(), {}};
-    auto* outer = std::exchange(region_, &region);
-    IRVisitor::VisitStmt(stmt);
-    if (!region.pending_transfers.empty()) {
-      Report(stmt->span_,
-             "an async transfer event requires exactly one wait_event or defer_wait_event "
-             "in the same branch and loop iteration");
-    }
-    region_ = outer;
-  } else {
-    IRVisitor::VisitStmt(stmt);
-  }
+  IRVisitor::VisitStmt(stmt);
   statement_ = std::move(parent);
+  if (!statement_) CheckPending(stmt->span_);  // End of the function body.
+}
+
+void AsyncHandleChecker::VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+  // A yield executes in its arm or iteration. Before FlattenCallExpr, the yield
+  // itself may contain wait_event, so keep the child's pending set through it.
+  // A return exits all ancestors. Break and continue stop at the innermost loop.
+  Region child{region_.PendingOnReturn(), !IsA<LoopStmt>(statement_) && region_.PendingOnLoopExit(), {}};
+  auto outer = std::exchange(region_, std::move(child));
+  IRVisitor::VisitControlFlowBody(body);
+  CheckPending(body->span_);
+  region_ = std::move(outer);
+}
+
+void AsyncHandleChecker::CheckPending(const Span& span) {
+  if (!region_.pending_transfers.empty()) {
+    Report(span,
+           "an async transfer event requires exactly one wait_event or defer_wait_event "
+           "in the same branch and loop iteration");
+  }
 }
 
 void AsyncHandleChecker::CheckExit(const StmtPtr& stmt) {
-  if (IsA<ReturnStmt>(stmt) ? region_->PendingOnReturn() : region_->PendingOnLoopExit()) {
+  if (IsA<ReturnStmt>(stmt) ? region_.PendingOnReturn() : region_.PendingOnLoopExit()) {
     Report(stmt->span_,
            "control flow can exit before the wait_event or defer_wait_event for an async "
            "transfer");
@@ -454,7 +459,7 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
       op->GetKwarg<int>("cqe_policy", 0) != static_cast<int>(UrmaCqePolicy::NoCqe)) {
     auto assign = As<AssignStmt>(statement_);
     if (assign && assign->value_ == op) {
-      region_->pending_transfers.insert(assign->var_.get());
+      region_.pending_transfers.insert(assign->var_.get());
     } else {
       mismatch("requires a bound event for wait_event or defer_wait_event");
     }
@@ -502,7 +507,7 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
     mismatch("cannot consume a NoCqe event");
     return;
   }
-  if (!region_->pending_transfers.erase(AsVarLike(producer.identity).get())) {
+  if (!region_.pending_transfers.erase(AsVarLike(producer.identity).get())) {
     mismatch("requires a preceding, unconsumed async transfer event in the same branch and loop iteration");
   }
   if (IsOp(op, "pld.system.defer_wait_event")) {

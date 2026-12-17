@@ -362,6 +362,35 @@ class P:
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])
+@pytest.mark.parametrize("api", ["tensor", "tile"])
+@pytest.mark.parametrize("region", ["branch", "loop"])
+@pytest.mark.parametrize("local", [True, False])
+def test_wait_in_yield_belongs_to_its_region(ascend_backend, direction, api, region, local):
+    # FlattenCallExpr normally moves a yielded call into the body. A standalone
+    # provenance check must give the same answer on SSA before flattening.
+    if region == "branch":
+        header = "if peer > 0:"
+        tail = "\nelse:\n    ok = pl.yield_(peer == 0)"
+    else:
+        header = "initial = peer == 0\nfor i, (prior,) in pl.range(0, peer, 1, init_values=(initial,)):"
+        tail = ""
+    submit = f"{header}\n    SUBMIT" if local else f"SUBMIT\n{header}"
+    body = f"{submit}\n    ok = pl.yield_(pld.system.wait_event(event)){tail}"
+    program = pl.parse_program(_transfer_kernel(direction, body, api))
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.AsyncHandleProvenance)
+    diagnostics = passes.PropertyVerifierRegistry.verify(properties, passes.convert_to_ssa()(program))
+    if local:
+        assert not diagnostics
+        _verify_async_handles(program)
+    else:
+        # Neither an untaken arm nor a zero-trip loop can retire an outer event.
+        assert any("same branch" in d.message for d in diagnostics)
+        with pytest.raises(Error, match="same branch"):
+            _verify_async_handles(program)
+
+
+@pytest.mark.parametrize("direction", ["get", "put"])
 def test_verifier_rejects_completion_on_a_different_session(ascend_backend, direction):
     """RFC #3304's fourth V2 acceptance case, for the one combination the suite misses.
 
