@@ -181,6 +181,28 @@ def test_build_args_spec_rejects_unknown_type(tmp_path):
         _build_args_spec(["not an arg"], tmp_path)  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
 
 
+def test_ring_conflict_rejected_before_staging_capture_inputs(tmp_path, monkeypatch, stub_device_runner):
+    active = MagicMock()
+    active._config = _runner.RunConfig(ring_heap=4096)
+    monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", lambda **kwargs: active)
+    capture = MagicMock()
+    monkeypatch.setattr(_runner, "_capture_deps_subprocess", capture)
+
+    with pytest.raises(ValueError, match="ring_heap"):
+        _runner._execute_compiled(
+            tmp_path,
+            [torch.ones(4)],
+            platform="a2a3",
+            device_id=0,
+            dfx=DfxOptions(enable_chip_swimlane=True),
+            config=_runner.RunConfig(ring_heap=8192),
+        )
+
+    assert not list((tmp_path / "dfx_outputs").glob("*.pt"))
+    capture.assert_not_called()
+    stub_device_runner._execute_on_device.assert_not_called()
+
+
 def test_golden_capture_inherits_active_worker_capacities(tmp_path, monkeypatch, stub_device_runner):
     active = MagicMock()
     active._config = _runner.RunConfig(ring_heap=2**30, ring_task_window=[16, 32, 64, 128])
