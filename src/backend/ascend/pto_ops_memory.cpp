@@ -69,6 +69,7 @@ using ir::ExprPtr;
 using ir::ScalarType;
 using ir::TensorType;
 using ir::Var;
+using pto_ops_detail::GetPtoL2Hint;
 
 using pto_ops_detail::AsPto;
 using pto_ops_detail::BeginNonEmptyRegion;
@@ -96,7 +97,8 @@ static std::string MakeStoreFPCodegenPTO(const std::string& pto_op_name, const C
 
 // Select native PTO enum spellings from the semantic frontend policy after
 // choosing the target. PTOAS owns encodings, target/path checks and ISA emission.
-static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend& backend, bool store) {
+std::optional<std::string> pto_ops_detail::GetPtoL2Hint(const CallPtr& op, const Backend& backend,
+                                                        bool store) {
   const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
   const auto support = CheckAscendCachePolicySupport(backend, policy, store);
   CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
