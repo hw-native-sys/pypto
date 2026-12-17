@@ -163,11 +163,12 @@ class TestL3SelfNotifyCreditReset:
     @pytest.mark.platforms("a2a3sim")
     @pytest.mark.stages("compile")
     @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
-    def test_exported_host_reuses_worker_domain(self, case_run, test_config, device_ids):
+    def test_exported_host_reuses_worker_domain(self, case_run, test_config):
         """A caller-owned Worker retains the self-clearing window until release or close."""
         from simpler.worker import Worker  # noqa: PLC0415
 
-        exported = case_run.compiled.get_simpler_callable()
+        compiled = case_run.compiled
+        exported = compiled.get_simpler_callable()
         outputs = torch.empty((2, 1, 1), dtype=torch.int32).share_memory_()
         tensors = {exported.parameter_names[0]: outputs}
         if exported.alloc_intermediates is not None:
@@ -177,7 +178,7 @@ class TestL3SelfNotifyCreditReset:
             level=3,
             platform=test_config.platform,
             runtime=exported.runtime_name,
-            device_ids=device_ids[:2],
+            device_ids=compiled._distributed_config.device_ids,
             l2_transport="mailbox",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
