@@ -227,6 +227,8 @@ ok = pld.system.wait_event(fetched)
 
 PUT 使用 `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`，由发起传输的 AIV 处理 `sent`。
 每次调用返回目标的别名和一个待完成的事件。两端视图必须连续，形状和数据类型相同。
+显式指定步长时，必须使用行优先 ND 紧密排列的静态步长，即使某一维的长度为 1 也不例外。
+例如，形状为 `[1, 32]` 的视图要求步长为 `[32, 1]`。
 本地端可以是普通 GM。在同一 AIV 上，可以为该窗口的不同 peer 和视图复用 session。
 
 每个事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
