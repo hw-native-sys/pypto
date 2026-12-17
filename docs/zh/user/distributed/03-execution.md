@@ -75,7 +75,8 @@ runtime 名称和原生签名中记录的参数方向。单 CHIP 的 `CompiledPr
 若上述任一条件不满足，或底层 Simpler orchestrator 不支持分组提交，HOST 编排代码
 会自动回退为逐 rank 独立提交。
 
-若组成员覆盖同一底层缓冲区中重叠的视图，同一 worker 上较早的单次派发仍是该组的前驱。
+若较早或较晚的派发属于某个组，且同一 worker 上两次写入的视图在同一底层缓冲区重叠，
+较晚的纯写入会等待较早的写入完成。
 
 ## DistributedWorker
 

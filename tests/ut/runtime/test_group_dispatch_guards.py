@@ -61,15 +61,30 @@ class MixedDispatches:
         self,
         seed: pl.Tensor[[1, 16], pl.FP32],
         gate: pl.Tensor[[1, 16], pl.FP32],
+        independent: pl.Tensor[[1, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[1, 1, 16], pl.FP32]],
         group: pl.InOut[pl.Tensor[[2, 1, 16], pl.FP32]],
+        initial: pl.InOut[pl.Tensor[[2, 1, 16], pl.FP32]],
         slow_out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
+        group_first: pl.Scalar[pl.BOOL],
+        second_group: pl.Scalar[pl.BOOL],
     ):
         self.slow(seed, slow_out, worker=0)
-        self.first(gate, first[0], worker=0)
-        for rank in pl.range(2):
-            row = pl.slice(group, [1, 1, 16], [rank, 0, 0], drop_dims=[0])
-            self.grouped(gate, row, worker=rank)
+        if group_first:
+            for rank in pl.range(2):
+                initial_row = pl.slice(initial, [1, 1, 16], [rank, 0, 0], drop_dims=[0])
+                self.first(gate, initial_row, worker=rank)
+            if second_group:
+                for rank in pl.range(2):
+                    group_row = pl.slice(group, [1, 1, 16], [rank, 0, 0], drop_dims=[0])
+                    self.grouped(independent, group_row, worker=rank)
+            else:
+                self.grouped(independent, first[0], worker=0)
+        else:
+            self.first(gate, first[0], worker=0)
+            for rank in pl.range(2):
+                row = pl.slice(group, [1, 1, 16], [rank, 0, 0], drop_dims=[0])
+                self.grouped(gate, row, worker=rank)
 
 
 @pytest.fixture(scope="module")
@@ -87,13 +102,15 @@ def compiled_mixed(tmp_path_factory):
     )
 
 
-def _run_case(compiled, tmp_path, *, group_offset, dfx=True):
+def _run_case(compiled, tmp_path, *, group_offset, dfx=True, group_first=False, second_group=False):
     seed = torch.zeros((1, 16), dtype=torch.float32).share_memory_()
     gate = torch.zeros((1, 16), dtype=torch.float32).share_memory_()
     storage = torch.zeros(48, dtype=torch.float32).share_memory_()
     first = storage[:16].view(1, 1, 16)
     group = storage[group_offset : group_offset + 32].view(2, 1, 16)
-    args = [seed, gate, first, group, gate]
+    independent = torch.ones((1, 16), dtype=torch.float32).share_memory_()
+    initial = storage[:32].view(2, 1, 16)
+    args = [seed, gate, independent, first, group, initial, gate, group_first, second_group]
     parameters = compiled._get_metadata()[0]
     tensors = {param.name: value for param, value in zip(parameters, args, strict=True)}
     module = _load_generated_module(compiled.output_dir / "orchestration/host_orch.py")
@@ -126,6 +143,10 @@ def _run_case(compiled, tmp_path, *, group_offset, dfx=True):
             orch.submit_sub(sub["gate"], gate_args)
             try:
                 entry(orch, _args, _cfg)
+                if group_first:
+                    # Keep the first group blocked on slow while any independent
+                    # later submission can become runnable on both workers.
+                    time.sleep(0.25)
             finally:
                 release.touch()
 
@@ -172,3 +193,18 @@ def test_adjacent_single_group_labels_follow_actual_order(compiled_mixed, tmp_pa
         capture_dir = tmp_path / "captures" / f"rank{meta['chip_rank']}" / f"d{meta['local_capture_index']}"
         labels = json.loads((capture_dir / "name_map.json").read_text())
         assert labels["callable_id_to_name"] == {"0": expected[actual]}
+
+
+@pytest.mark.parametrize("second_group", [False, True], ids=["then-single", "then-group"])
+def test_group_before_overlapping_write_preserves_output(compiled_mixed, tmp_path, second_group):
+    storage, _ = _run_case(
+        compiled_mixed, tmp_path, group_offset=0, dfx=False, group_first=True, second_group=second_group
+    )
+    # The first group writes 2 to both rows. The later dispatch writes 3 to
+    # rank 0 alone or to both ranks, depending on its submission form.
+    rank1_value = 3.0 if second_group else 2.0
+    assert storage.tolist() == [3.0] * 16 + [rank1_value] * 16 + [0.0] * 16
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

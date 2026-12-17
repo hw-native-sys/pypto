@@ -103,8 +103,8 @@ Grouped dispatch activates when both compile-time and runtime checks hold:
 If any check fails, or the Simpler orchestrator does not support group
 submission, the HOST code falls back to submitting each iteration individually.
 
-An earlier single dispatch on the same worker remains a predecessor when a
-group member overwrites an overlapping view of the same backing buffer.
+When either dispatch belongs to a group, a pure output waits for earlier
+writes on the same worker if their views overlap in the same backing buffer.
 
 ## DistributedWorker
 
