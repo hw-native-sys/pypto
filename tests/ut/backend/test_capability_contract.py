@@ -23,7 +23,6 @@ _ROOT = Path(__file__).resolve().parents[3]
 _SPAN = ir.Span("capability_example.py", 12, 4)
 _INTERNAL_LOWERING = frozenset(
     {
-        ir.get_op("tile.bind_reserved_mat").name,
         ir.get_op("tile.bind_scale_addr").name,
         ir.get_op("tile.tget_scale_addr").name,
     }
@@ -135,6 +134,11 @@ def test_matrix_and_filters_follow_native_backend():
     assert caps.supported_backends(pl.rem, param="high_precision") == tuple(_TARGETS)
     assert caps.get_contract(pl.reg.add).name == "pl.reg.add"
     assert caps.get_contract(pl.simt.load).name == "pl.simt.load"
+    assert caps.get_contract(pl.tile.bind_reserved_mat) is caps.get_contract("pl.tile.bind_reserved_mat")
+    assert caps.is_supported(pl.tile.bind_reserved_mat, backend.BackendType.Ascend950)
+    assert caps.is_supported("pl.tile.bind_reserved_mat", backend.BackendType.Ascend950)
+    assert not caps.is_supported(pl.tile.bind_reserved_mat, backend.BackendType.Ascend910)
+    assert not caps.is_supported("pl.tile.bind_reserved_mat", backend.BackendType.Ascend910)
     assert caps.get_contract(pld.tensor.indexed_all_to_all_v) == caps.get_contract(
         "pld.tensor.indexed_all_to_all_v"
     )
