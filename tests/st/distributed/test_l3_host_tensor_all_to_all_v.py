@@ -62,13 +62,14 @@ ST coverage: P=2 and P=4 (skips when fewer devices are available).
 """
 
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 SIZE = 64
 MAX_RECV = 4
@@ -203,156 +204,172 @@ def _build_host_all_to_all_v_program(n_ranks: int, max_recv: int):
     return host_orch
 
 
+def _effective_rows(count: int, max_recv: int) -> int:
+    """Rows actually transferred and published: ``clamp(count, 0, MAX_RECV)``."""
+    return max(0, min(count, max_recv))
+
+
+def _build_a2av_inputs(
+    nr: int,
+    mr: int,
+    counts: list[list[int]],
+    *,
+    fill_full_slot: bool = False,
+    salt: int = 0,
+) -> torch.Tensor:
+    total = nr * mr
+    inputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
+    j_mod = torch.arange(SIZE, dtype=torch.float32) % 10
+    for r in range(nr):
+        for d in range(nr):
+            n_fill = mr if fill_full_slot else counts[r][d]
+            base = d * mr
+            for k in range(n_fill):
+                inputs[r, base + k, :] = float(salt + r * 1000 + d * 100 + k * 10) + j_mod
+    return inputs
+
+
+def _build_a2av_counts_tensor(nr: int, counts: list[list[int]]) -> torch.Tensor:
+    return torch.tensor(counts, dtype=torch.int32).reshape(nr, nr, 1)
+
+
+def _make_a2av_golden(
+    nr: int,
+    mr: int,
+    raw_counts: list[list[int]],
+) -> Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
+    def _golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        inputs = tensors["inputs"]
+        exp_outputs = torch.zeros_like(tensors["outputs"])
+        exp_recv = torch.zeros_like(tensors["recv_outputs"])
+        for rank in range(nr):
+            for src in range(nr):
+                n_rows = _effective_rows(raw_counts[src][rank], mr)
+                exp_recv[rank, src, 0] = n_rows
+                base = src * mr
+                for k in range(n_rows):
+                    exp_outputs[rank, base + k, :] = inputs[src, rank * mr + k, :]
+        return {"outputs": exp_outputs, "recv_outputs": exp_recv}
+
+    return _golden
+
+
+def _make_a2av_comparator(
+    nr: int,
+    mr: int,
+    raw_counts: list[list[int]],
+    *,
+    check_zero_tail: bool,
+    label: str,
+) -> Callable[[dict[str, torch.Tensor], dict[str, torch.Tensor]], None]:
+    def _compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        outputs = actual["outputs"]
+        recv_outputs = actual["recv_outputs"]
+        exp_outputs = expected["outputs"]
+        for rank in range(nr):
+            for src in range(nr):
+                n_rows = _effective_rows(raw_counts[src][rank], mr)
+                got_count = int(recv_outputs[rank, src, 0].item())
+                assert got_count == n_rows, (
+                    f"{label} P={nr} rank={rank} src={src}: recv_counts={got_count} "
+                    f"!= clamped({raw_counts[src][rank]}) = {n_rows}"
+                )
+                base = src * mr
+                for k in range(n_rows):
+                    expected_row = exp_outputs[rank, base + k, :]
+                    got_row = outputs[rank, base + k, :]
+                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
+                        f"{label} P={nr} rank={rank} src={src} row={k}: "
+                        f"max diff = {(got_row - expected_row).abs().max().item()}"
+                    )
+                if check_zero_tail:
+                    for k in range(n_rows, mr):
+                        got_row = outputs[rank, base + k, :]
+                        assert torch.all(got_row == 0.0), (
+                            f"{label} P={nr} rank={rank} src={src} row={k}: an untransferred row is "
+                            f"not zero — the HOST transfer is not bounded by the runtime count "
+                            f"(got {got_row[:4].tolist()}...)"
+                        )
+
+    return _compare
+
+
+def _make_default_a2av_param(nr: int) -> Any:
+    mr = MAX_RECV
+    total = nr * mr
+    counts = [[nr - d for d in range(nr)] for _ in range(nr)]
+    return pytest.param(
+        st.case(
+            _build_host_all_to_all_v_program(nr, mr),
+            name=f"l3_host_all_to_all_v_p{nr}",
+            inputs={
+                "inputs": st.tensor(
+                    (nr, total, SIZE), pl.FP32, init=lambda: _build_a2av_inputs(nr, mr, counts)
+                ),
+                "send_counts": st.tensor(
+                    (nr, nr, 1), pl.INT32, init=lambda: _build_a2av_counts_tensor(nr, counts)
+                ),
+                "outputs": st.zeros((nr, total, SIZE), pl.FP32),
+                "recv_outputs": st.zeros((nr, nr, 1), pl.INT32),
+            },
+            golden=_make_a2av_golden(nr, mr, counts),
+            compare=_make_a2av_comparator(nr, mr, counts, check_zero_tail=False, label="default"),
+        ),
+        marks=pytest.mark.multi_card(nr),
+        id=str(nr),
+    )
+
+
+def _make_wide_a2av_param(nr: int) -> Any:
+    mr = WIDE_MAX_RECV
+    total = nr * mr
+    counts = [[((r + 2 * d) * 4) % (mr + 1) for d in range(nr)] for r in range(nr)]
+    # The point of this case: at least one transfer must exceed one tile.
+    assert any(counts[r][d] * SIZE > _KTILE_COUNT for r in range(nr) for d in range(nr))
+    return pytest.param(
+        st.case(
+            _build_host_all_to_all_v_program(nr, mr),
+            name=f"l3_host_all_to_all_v_wide_p{nr}",
+            inputs={
+                "inputs": st.tensor(
+                    (nr, total, SIZE), pl.FP32, init=lambda: _build_a2av_inputs(nr, mr, counts)
+                ),
+                "send_counts": st.tensor(
+                    (nr, nr, 1), pl.INT32, init=lambda: _build_a2av_counts_tensor(nr, counts)
+                ),
+                "outputs": st.zeros((nr, total, SIZE), pl.FP32),
+                "recv_outputs": st.zeros((nr, nr, 1), pl.INT32),
+            },
+            golden=_make_a2av_golden(nr, mr, counts),
+            compare=_make_a2av_comparator(nr, mr, counts, check_zero_tail=False, label="wide"),
+        ),
+        marks=pytest.mark.multi_card(nr),
+        id=str(nr),
+    )
+
+
 class TestL3HostTensorAllToAllV:
     """L3 distributed runtime: HOST-level variable-size all-to-all via builtin dispatch."""
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_all_to_all_v(self, test_config, device_ids, n_ranks):
+    @st.cases(_make_default_a2av_param(2), _make_default_a2av_param(4))
+    def test_host_tensor_all_to_all_v(self, case_run):
         """Compile and run host-level all_to_all_v for P in {2, 4}.
 
         Each rank sends ``n_ranks - dest`` rows to each destination (variable,
         runtime-dependent counts) — same golden pattern as the InCore-only ST
         (``test_l3_tensor_all_to_all_v_intrinsic.py``).
         """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        nr = n_ranks
-        mr = MAX_RECV
-        total = nr * mr
-
-        host_orch = _build_host_all_to_all_v_program(nr, mr)
-
-        # Rank r sends to dest d: rows dest*mr+k for k=0..n_rows-1.
-        # Value = r*1000 + d*100 + k*10 + j%10 (same formula as the InCore ST).
-        # The TPUT transfers only [n_rows, SIZE] per destination — rows beyond
-        # n_rows are never pushed. The receiver uses recv_counts to identify the
-        # valid rows; the rest of its capacity slot stays unwritten.
-        inputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        send_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        for r in range(nr):
-            for d in range(nr):
-                n_rows = nr - d  # variable send count, same golden formula as the InCore ST
-                send_counts[r, d, 0] = n_rows
-                base = d * mr
-                for k in range(n_rows):
-                    for j in range(SIZE):
-                        inputs[r, base + k, j] = float(r * 1000 + d * 100 + k * 10 + j % 10)
-
-        outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
-
-        compiled = host_orch.compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.all_to_all_v__fp32"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.all_to_all_v__fp32"
         assert variant_dir.is_dir(), f"expected {variant_dir}"
         assert (variant_dir / "kernel_config.py").is_file()
 
-        compiled(inputs, send_counts, outputs, recv_outputs, config=RunConfig(platform=test_config.platform))
-
-        # Rank rank receives from src the chunk that src sent to dest=rank.
-        for rank in range(nr):
-            for src in range(nr):
-                n_rows = int(send_counts[src, rank, 0].item())
-                assert int(recv_outputs[rank, src, 0].item()) == n_rows, (
-                    f"P={nr} rank={rank} src={src}: recv_counts="
-                    f"{int(recv_outputs[rank, src, 0].item())} != expected send_counts={n_rows}"
-                )
-                base = src * mr
-                for k in range(n_rows):
-                    expected_row = inputs[src, rank * mr + k, :]
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
-                        f"P={nr} rank={rank} src={src} row={k}: "
-                        f"max diff = {(got_row - expected_row).abs().max().item()}"
-                    )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_all_to_all_v_blocks_beyond_one_tile(self, test_config, device_ids, n_ranks):
-        """Payload blocks wider than the kernel's one-tile staging window.
-
-        K1 pushes with ONE ``TPUT`` per destination and relies on ``TPUT_IMPL``
-        to re-chunk the flat ``rows * SIZE`` block internally against the
-        staging tile (``kTileCount = 256``). The default cases top out at
-        ``4 * 64 = 256`` elements -- exactly one tile -- so a truncating
-        regression would stay invisible there. ``WIDE_MAX_RECV = 16`` with the
-        counts matrix below yields blocks of 0, 256, 512, 768 and 1024 elements:
-        exact tile multiples and non-multiple tails (e.g. 15 rows = 960
-        elements = 3 tiles + 192) alike.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        nr = n_ranks
-        mr = WIDE_MAX_RECV
-        total = nr * mr
-        counts = [[((r + 2 * d) * 4) % (mr + 1) for d in range(nr)] for r in range(nr)]
-        # The point of this case: at least one transfer must exceed one tile.
-        assert any(counts[r][d] * SIZE > _KTILE_COUNT for r in range(nr) for d in range(nr))
-
-        # Same payload formula as the default case; blocks up to 15 rows.
-        inputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        send_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        for r in range(nr):
-            for d in range(nr):
-                n_rows = counts[r][d]
-                send_counts[r, d, 0] = n_rows
-                base = d * mr
-                for k in range(n_rows):
-                    for j in range(SIZE):
-                        inputs[r, base + k, j] = float(r * 1000 + d * 100 + k * 10 + j % 10)
-
-        outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
-
-        compiled = _build_host_all_to_all_v_program(nr, mr).compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        compiled(inputs, send_counts, outputs, recv_outputs, config=RunConfig(platform=test_config.platform))
-
-        for rank in range(nr):
-            for src in range(nr):
-                n_rows = counts[src][rank]
-                assert int(recv_outputs[rank, src, 0].item()) == n_rows, (
-                    f"P={nr} rank={rank} src={src}: recv_counts="
-                    f"{int(recv_outputs[rank, src, 0].item())} != expected {n_rows}"
-                )
-                base = src * mr
-                for k in range(n_rows):
-                    expected_row = inputs[src, rank * mr + k, :]
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
-                        f"P={nr} rank={rank} src={src} row={k} "
-                        f"({n_rows} rows = {n_rows * SIZE} elements, > one tile): "
-                        f"max diff = {(got_row - expected_row).abs().max().item()}"
-                    )
-
-
-def _effective_rows(count: int, max_recv: int) -> int:
-    """Rows actually transferred and published: ``clamp(count, 0, MAX_RECV)``."""
-    return max(0, min(count, max_recv))
+    @st.cases(_make_wide_a2av_param(2), _make_wide_a2av_param(4))
+    def test_host_all_to_all_v_blocks_beyond_one_tile(self, case_run):
+        """Payload blocks wider than the kernel's one-tile staging window."""
+        case_run.assert_passed()
 
 
 # Deliberately duplicated from the InCore ST
@@ -368,6 +385,35 @@ _SKEW_CASES = {
 }
 
 
+def _make_skew_a2av_param(nr: int, case_name: str) -> Any:
+    mr = MAX_RECV
+    total = nr * mr
+    raw = _SKEW_CASES[case_name](nr, mr)
+    salt = (sorted(_SKEW_CASES).index(case_name) + 1) * 100000 + nr * 10000
+    return pytest.param(
+        st.case(
+            _build_host_all_to_all_v_program(nr, mr),
+            name=f"l3_host_all_to_all_v_skew_{case_name}_p{nr}",
+            inputs={
+                "inputs": st.tensor(
+                    (nr, total, SIZE),
+                    pl.FP32,
+                    init=lambda: _build_a2av_inputs(nr, mr, raw, fill_full_slot=True, salt=salt),
+                ),
+                "send_counts": st.tensor(
+                    (nr, nr, 1), pl.INT32, init=lambda: _build_a2av_counts_tensor(nr, raw)
+                ),
+                "outputs": st.zeros((nr, total, SIZE), pl.FP32),
+                "recv_outputs": st.zeros((nr, nr, 1), pl.INT32),
+            },
+            golden=_make_a2av_golden(nr, mr, raw),
+            compare=_make_a2av_comparator(nr, mr, raw, check_zero_tail=True, label=f"case={case_name}"),
+        ),
+        marks=pytest.mark.multi_card(nr),
+        id=f"{nr}-{case_name}",
+    )
+
+
 class TestL3HostTensorAllToAllVSkew:
     """HOST-rail boundary coverage: 0, 1, capacity, over-capacity, negative counts.
 
@@ -375,101 +421,13 @@ class TestL3HostTensorAllToAllVSkew:
     ``collectives/test_l3_tensor_all_to_all_v_intrinsic.py`` — same counts, same
     golden — so a wire divergence between the rails surfaces as a golden
     mismatch in one file or the other.
-
-    Every ``(rank, src)`` pair is checked on all three counts — ``recv_counts``,
-    the payload rows, and the surplus-row tail — including the self slot. The
-    self slot was excluded once (#2546) because the rank's own staged input
-    surfaced there even when nothing was transferred, but that was the undefined
-    tail of the write-only ``out`` buffer, not the window; the consume loop now
-    mirrors the whole window into ``out``, so the tail check is meaningful on
-    every pair.
     """
 
-    @pytest.mark.parametrize("case", sorted(_SKEW_CASES))
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_all_to_all_v_skewed_counts(self, test_config, device_ids, n_ranks, case):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        nr = n_ranks
-        mr = MAX_RECV
-        total = nr * mr
-        raw = _SKEW_CASES[case](nr, mr)
-
-        # Fill every destination's FULL capacity slot so an over-send would be
-        # visible as written padding rows below. ``salt`` keeps each
-        # (case, n_ranks) payload unique: window memory is not zero-initialised
-        # and persists across tests in the same process, so an unwritten row can
-        # otherwise hold the identical pattern an earlier test wrote — which is
-        # indistinguishable from a real over-send and fails spuriously.
-        salt = (sorted(_SKEW_CASES).index(case) + 1) * 100000 + nr * 10000
-        inputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        send_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        for r in range(nr):
-            for d in range(nr):
-                send_counts[r, d, 0] = raw[r][d]
-                base = d * mr
-                for k in range(mr):
-                    for j in range(SIZE):
-                        inputs[r, base + k, j] = float(salt + r * 1000 + d * 100 + k * 10 + j % 10)
-
-        outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
-
-        compiled = _build_host_all_to_all_v_program(nr, mr).compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0),
-            ),
-        )
-        compiled(inputs, send_counts, outputs, recv_outputs, config=RunConfig(platform=test_config.platform))
-
-        for rank in range(nr):
-            for src in range(nr):
-                n_rows = _effective_rows(raw[src][rank], mr)
-
-                got_count = int(recv_outputs[rank, src, 0].item())
-                assert got_count == n_rows, (
-                    f"P={nr} case={case} rank={rank} src={src}: recv_counts={got_count} "
-                    f"!= clamped({raw[src][rank]}) = {n_rows}"
-                )
-
-                base = src * mr
-                for k in range(n_rows):
-                    expected_row = inputs[src, rank * mr + k, :]
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
-                        f"P={nr} case={case} rank={rank} src={src} row={k}: "
-                        f"max diff = {(got_row - expected_row).abs().max().item()}"
-                    )
-
-                # The sender's surplus rows must never arrive. `outputs` now
-                # mirrors the whole window (the consume loop copies the tail
-                # rows too), so this inspects window content rather than an
-                # unwritten region of a write-only `pl.Out` buffer.
-                #
-                # Asserted as exactly zero: the runtime zeroes a comm-domain
-                # window at allocation, before the handle is published to peers
-                # (``aclrtMemset`` in ``comm_hccl.cpp``'s ``alloc_domain``), so
-                # a row no TPUT ever wrote must still read 0. Every payload is
-                # ``salt + ...`` with ``salt > 0``, so a transferred row can
-                # never be mistaken for an untouched one.
-                #
-                # The self slot is no longer skipped. It was excluded because
-                # the rank's own staged input showed up here even when nothing
-                # was transferred (#2546) — but that was the undefined `out`
-                # tail, not the window.
-                for k in range(n_rows, mr):
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.all(got_row == 0.0), (
-                        f"P={nr} case={case} rank={rank} src={src} row={k}: an untransferred row is "
-                        f"not zero — the HOST transfer is not bounded by the runtime count "
-                        f"(got {got_row[:4].tolist()}...)"
-                    )
+    @st.cases(
+        *(_make_skew_a2av_param(nr, case_name) for nr in (2, 4) for case_name in sorted(_SKEW_CASES)),
+    )
+    def test_host_all_to_all_v_skewed_counts(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

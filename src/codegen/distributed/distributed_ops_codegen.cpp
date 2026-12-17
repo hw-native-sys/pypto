@@ -202,11 +202,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   if (core_num.has_value()) {
     codegen.Emit(ta_var + ".add_scalar(" + std::to_string(*core_num) + ")");
   }
-  // Route through ``_submit_chip`` — the wrapper every CHIP dispatch uses — so
-  // this dispatch carries the run's DFX ``output_prefix`` and gets its
-  // per-dispatch ``rank{w}/d{k}`` program marker. A fresh ``CallConfig()`` here
-  // copied only ``aicpu_thread_num``, which dropped every DFX field and bypassed
-  // the marker, leaving the builtin collective's swimlane anonymous.
+  // _submit_chip preserves the run's DFX output_prefix and assigns the
+  // rank{w}/d{k} marker that identifies this collective in the swimlane.
   codegen.Emit("_keep.append(" + ta_var + ")");
   codegen.Emit("_submit_chip(orch, callables[\"" + variant + "\"], " + ta_var + ", config, " + rank_expr +
                ")");
@@ -228,8 +225,8 @@ REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
 // pld.tensor.alloc_window_buffer — host-side marker, no runtime emission.
 //
 // The alloc op is consumed at compile time by ``MaterializeCommDomainScopes``; the
-// resulting ``WindowBuffer`` metadata is emitted by ``EmitCommDomainAllocations``
-// as part of the ``orch.allocate_domain(buffers=[CommBufferSpec(...), ...])``
+// resulting ``WindowBuffer`` metadata is emitted as part of the domain's
+// ``buffers=[CommBufferSpec(...), ...]``
 // spec list wrapping the host_orch body. The host_orch.py module never needs
 // to reach for the IR-level alloc op again — chip dispatch reads the device
 // wire view from ``__comm_d0[r].buffers["<name>"].tensor(...)`` instead. Returning

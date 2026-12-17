@@ -40,7 +40,7 @@ from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
-from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file
+from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file, _warn_ignored_aicpu_thread_num
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 from .window_sources import normalize_window_sources
 
@@ -78,7 +78,7 @@ def validate_host_domain_runtime(orch: Any, *, initialized: bool = False) -> Non
     """Check Host APIs once while loading an artifact, before constructing a worker.
 
     Generated entries carry capability metadata; dispatch only binds sources and
-    requests domains. Accepting an instance also supports older generated entries.
+    requests domains.
     """
     required = {"memory_source", "workspace_engines"}
     if initialized:
@@ -93,27 +93,6 @@ def validate_host_domain_runtime(orch: Any, *, initialized: bool = False) -> Non
             )
 
 
-def _resolve_persistent_window_reset(persistent: bool, reset_persistent_windows: bool | None) -> bool:
-    """Resolve the retained-window reset policy.
-
-    Args:
-        persistent: Whether CommDomains are retained across dispatches.
-        reset_persistent_windows: Explicit reset override. ``None`` enables
-            reset only when persistent execution is enabled.
-
-    Returns:
-        Whether retained windows should be reset before reuse.
-
-    Raises:
-        ValueError: If reset is explicitly enabled without persistent execution.
-    """
-    if reset_persistent_windows is None:
-        return persistent
-    if reset_persistent_windows and not persistent:
-        raise ValueError("DistributedWorker reset_persistent_windows=True requires persistent=True")
-    return reset_persistent_windows
-
-
 @dataclass
 class _DispatchFrame:
     """One of two reusable, pre-fork dispatch metadata frames."""
@@ -123,7 +102,6 @@ class _DispatchFrame:
     in_use: bool = False
     tensors: dict[str, Any] = field(default_factory=dict[str, Any])
     keepalive: list[Any] = field(default_factory=list[Any])
-    cleanup: list[Callable[[], None]] = field(default_factory=list[Callable[[], None]])
     handle: DistributedRunHandle | None = None
     abandoned: bool = False
 
@@ -131,7 +109,6 @@ class _DispatchFrame:
         self.external_domains = ()
         self.tensors.clear()
         self.keepalive.clear()
-        self.cleanup.clear()
         self.handle = None
         self.in_use = False
         self.abandoned = False
@@ -281,16 +258,8 @@ class DistributedRunHandle:
         worker = self._worker
         frame = self._frame
         # Simpler can publish a terminal error without confirming cancellation.
-        # Its whole-worker close then owns physical reclamation, including reset buffers.
+        # Whole-worker close owns physical reclamation in that case.
         abandoned = getattr(native_handle, "_finalization_abandoned", False) is True
-        if worker is not None and frame is not None and not abandoned:
-            try:
-                worker._run_dispatch_cleanup(frame.cleanup)
-            except BaseException as exc:  # noqa: BLE001 - cleanup is part of terminal publication
-                if error is None:
-                    error = exc
-                elif error.__context__ is None:
-                    error.__context__ = exc
         if error is None and self._postprocess is not None:
             try:
                 self._postprocess()
@@ -319,22 +288,6 @@ class DistributedRunHandle:
             timeout: Maximum wait in seconds. ``None`` waits without a deadline.
         """
         self.result(timeout)
-
-
-class _RetainedDomainLease:
-    """Context-manager view that keeps its physical CommDomain alive."""
-
-    def __init__(self, handle: Any) -> None:
-        """Wrap a retained CommDomain handle without taking release ownership."""
-        self._handle = handle
-
-    def __enter__(self) -> Any:
-        """Return the retained CommDomain handle to generated orchestration."""
-        return self._handle
-
-    def __exit__(self, *_exc: Any) -> bool:
-        """Leave the generated scope without releasing the retained handle."""
-        return False
 
 
 # Reached only through function-scope lazy imports (pyright's unused analysis
@@ -727,6 +680,12 @@ def _load_required_callbacks(output_dir: Path) -> set[str]:
     return set(json.loads(manifest.read_text()))
 
 
+def _uses_internal_domains(entry_fn: Any) -> bool:
+    # Generated scopes index local rank contexts. MPI domains instead require
+    # a request opened outside Worker.run() and use member-based addressing.
+    return getattr(entry_fn, "_has_internal_domains", False) is True
+
+
 def _default_l3_direct_mpi(platform: str, runtime_name: str, num_sub: int, enable_sdma: bool) -> bool:
     return (
         platform in ("a2a3", "a2a3sim")
@@ -934,14 +893,9 @@ def _make_call_config(
 ) -> Any:
     """Build a simpler ``CallConfig`` from the distributed config.
 
-    The ``aicpu_thread_num`` baseline always comes from the
-    program's :class:`DistributedConfig`. When *run_config* is given, its
-    per-task ring-sizing overrides (``ring_task_window`` / ``ring_heap`` /
-    ``ring_dep_pool``, each a scalar or a per-ring list of 4 ints) are overlaid
-    on top, so a single L3 dispatch can size the
-    runtime's ring buffers without mutating the prepared program's shared
-    config. ``None`` (the default) leaves the baseline untouched and the runtime
-    applies its own compile-time default.
+    Simpler chooses the AICPU thread count. Per-dispatch ring sizing
+    (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) comes from *run_config*
+    and leaves the prepared program's shared configuration untouched.
 
     DFX diagnostics (``enable_dump_args`` / ``enable_pmu`` / ``enable_dep_gen``
     / ``enable_scope_stats`` / ``enable_chip_swimlane``) are likewise read from
@@ -975,7 +929,9 @@ def _make_call_config(
     )
 
     call_config = CallConfig()
-    call_config.aicpu_thread_num = dc.aicpu_thread_num
+    _warn_ignored_aicpu_thread_num(
+        dc.aicpu_thread_num or (run_config.aicpu_thread_num if run_config is not None else None)
+    )
     if run_config is not None:
         from .runner import _apply_dispatch_overrides  # noqa: PLC0415
 
@@ -1693,7 +1649,7 @@ def _is_simpler_tensor(arg: Any) -> bool:
     return isinstance(arg, Tensor)
 
 
-def _make_dispatch_orchestration(
+def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and execution options
     entry_fn: Any,
     tensors: dict[str, Any],
     chip_cids: dict[str, Any],
@@ -1702,6 +1658,8 @@ def _make_dispatch_orchestration(
     device_nums: int,
     keepalive: list[Any],
     *,
+    persistent: bool = False,
+    domain_prefix: str = "",
     dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
 ) -> Callable[..., None]:
@@ -1709,6 +1667,12 @@ def _make_dispatch_orchestration(
     # ``world_size`` is the only worker-level scalar the entry needs; codegen
     # binds ``pld.system.world_size()`` to this kwarg uniformly across comm
     # and comm-less paths.
+
+    domain_args: dict[str, Any] = {}
+    if _uses_internal_domains(entry_fn):
+        domain_args.update(persistent=persistent, domain_prefix=domain_prefix)
+    elif domain_prefix:
+        raise ValueError("domain_prefix requires a HOST entry with internal domains")
 
     def orch_fn(orch: Any, args: Any, cfg: Any) -> None:
         # Install the per-card DFX dispatch counter. On a prepared or persistent
@@ -1735,6 +1699,7 @@ def _make_dispatch_orchestration(
             sub_ids=sub_ids,
             _keep=keepalive,
             world_size=device_nums,
+            **domain_args,
             **({"_window_sources": window_sources} if window_sources else {}),
         )
 
@@ -1752,6 +1717,8 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
     keepalive: list[Any],
     *,
     entry_args: TaskArgs | None = None,
+    persistent: bool = False,
+    domain_prefix: str = "",
     dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
 ) -> Any:
@@ -1764,6 +1731,8 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
         call_config,
         device_nums,
         keepalive,
+        persistent=persistent,
+        domain_prefix=domain_prefix,
         dfx_dispatch_idx=dfx_dispatch_idx,
         window_sources=window_sources,
     )
@@ -1904,6 +1873,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 runtime_name,
                 num_sub,
                 enable_sdma=enable_sdma,
+                use_direct_mpi=False if _uses_internal_domains(entry_fn) else None,
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
             # Prewarm with this dispatch's own config so the single run below hits
@@ -2068,10 +2038,9 @@ class DistributedWorker(Worker):
 
     ``window_sources`` maps compiled Host-window ``init`` keys to open binary
     files or contiguous CPU tensors in domain rank order. Sources are copied only
-    when creating a domain. Host and Device windows both follow ``persistent``
-    and ``reset_persistent_windows``. Disable reset explicitly to retain loaded
-    table contents across dispatches. The caller owns
-    the files and must keep them open until initialization completes.
+    when creating a domain. With ``persistent=True``, both Host and Device windows
+    retain their contents across dispatches. The program manages signal reuse.
+    The caller owns the files and must keep them open until initialization completes.
 
     Set ``enable_sdma=True`` to reserve SDMA resources before creating an
     external A2/A3 Host domain with ``workspace_engines=("sdma",)`` for
@@ -2143,7 +2112,6 @@ class DistributedWorker(Worker):
         config: RunConfig | None = None,
         *,
         persistent: bool = False,
-        reset_persistent_windows: bool | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
@@ -2168,7 +2136,6 @@ class DistributedWorker(Worker):
             )
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
         window_sources = normalize_window_sources(window_sources)
-        reset_persistent_windows = _resolve_persistent_window_reset(persistent, reset_persistent_windows)
         inherited, self._inherited_host_spans = self._resolve_inherited_host_tensors(inherited_host_tensors)
         self._inherited_host_tensors = inherited
         # `is_shared()` is kept as a one-way signal: True confirms a torch-managed shared
@@ -2203,10 +2170,7 @@ class DistributedWorker(Worker):
         # Dispatch IDs restart on a new worker, even if it shares an output directory.
         self._swimlane_session = f"session-{uuid.uuid4().hex}"
         self._swimlane_session_dirs: set[Path] = set()
-        self._reset_persistent_windows = reset_persistent_windows
         self._persistent_error: BaseException | None = None
-        self._persistent_error_reported = False
-        self._persistent_domains_by_program: dict[str, dict[str, tuple[tuple[Any, ...], Any]]] = {}
         self._init_external_domains()
         self._dispatch_cv = threading.Condition()
         self._dispatch_frames = [_DispatchFrame(slot_id) for slot_id in range(2)]
@@ -2291,13 +2255,8 @@ class DistributedWorker(Worker):
                     "call_config": _make_call_config(prog._distributed_config),
                     "param_infos": tuple(infos),
                     "device_nums": len(prog._distributed_config.device_ids),
-                    "persistent_id": f"p{program_index}",
+                    "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
                 }
-                if self._persistent and "_domain_provider" not in inspect.signature(entry_fn).parameters:
-                    raise ValueError(
-                        "persistent distributed execution requires regenerated host orchestration "
-                        "with the internal _domain_provider hook"
-                    )
                 loaded.append((prog, chip_callables, sub_worker_fns))
 
             unused_sources = sorted(window_sources.keys() - consumed_sources)
@@ -2320,7 +2279,10 @@ class DistributedWorker(Worker):
                 and _default_l3_direct_mpi(primary.platform, runtime_name, num_sub, enable_sdma)
                 and not inherited
                 and not window_sources
-                and not any(state["window_requirements"] for state in self._states.values())
+                and not any(
+                    state["window_requirements"] or _uses_internal_domains(state["entry_fn"])
+                    for state in self._states.values()
+                )
             )
             self._w = _construct_worker(
                 self.dc,
@@ -2412,10 +2374,6 @@ class DistributedWorker(Worker):
                     raise RuntimeError("DistributedWorker has an abandoned native run; close the worker")
                 frame = next((candidate for candidate in self._dispatch_frames if not candidate.in_use), None)
                 if frame is not None:
-                    if frame.cleanup:
-                        raise RuntimeError(
-                            "DistributedWorker dispatch frame retained stale cleanup callbacks"
-                        )
                     dispatch_id = self._next_dispatch_id
                     self._next_dispatch_id += 1
                     return frame, dispatch_id
@@ -2429,28 +2387,11 @@ class DistributedWorker(Worker):
             except BaseException:  # noqa: BLE001 - the handle owner still observes its cached outcome
                 pass
 
-    @staticmethod
-    def _run_dispatch_cleanup(cleanup: list[Callable[[], None]]) -> None:
-        """Run and consume terminal callbacks, preserving the first failure."""
-        first_error: BaseException | None = None
-        while cleanup:
-            callback = cleanup.pop()
-            try:
-                callback()
-            except BaseException as exc:  # noqa: BLE001 - every cleanup must still be attempted
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
-
     def _release_unpublished_dispatch_frame(self, frame: _DispatchFrame) -> None:
         """Return a frame whose submission failed before handle publication."""
-        try:
-            self._run_dispatch_cleanup(frame.cleanup)
-        finally:
-            with self._dispatch_cv:
-                frame.clear()
-                self._dispatch_cv.notify_all()
+        with self._dispatch_cv:
+            frame.clear()
+            self._dispatch_cv.notify_all()
 
     def _discard_unsubmitted_dispatch_handle(
         self,
@@ -2497,7 +2438,6 @@ class DistributedWorker(Worker):
         """Retire the handle and retain an unfenced frame until native teardown."""
         if error is not None and self._persistent and self._persistent_error is None:
             self._persistent_error = error
-            self._persistent_error_reported = True
         with self._dispatch_cv:
             self._active_dispatch_handles.discard(handle)
             if frame.handle is handle:
@@ -2523,224 +2463,16 @@ class DistributedWorker(Worker):
             first_error.__context__ = error
         return first_error
 
-    @staticmethod
-    def _persistent_domain_spec(kwargs: dict[str, Any]) -> tuple[Any, ...]:
-        """Build a stable identity tuple for one generated CommDomain request."""
-        buffers = tuple(
-            (buffer.name, buffer.dtype, int(buffer.count), int(buffer.nbytes))
-            for buffer in kwargs.get("buffers", ())
-        )
-        engines = cast("Mapping[str, object] | Sequence[str]", kwargs.get("workspace_engines", ()))
-        engine_spec = (
-            tuple(sorted(engines.items())) if isinstance(engines, Mapping) else tuple(sorted(engines))
-        )
-        return (
-            tuple(int(worker) for worker in kwargs["workers"]),
-            int(kwargs["window_size"]),
-            buffers,
-            str(
-                getattr(kwargs.get("memory_source", "device"), "name", kwargs.get("memory_source", "device"))
-            ).lower(),
-            engine_spec,
-            tuple(getattr(kwargs.get("initializer"), "bindings", ())),
-        )
-
-    def _reset_persistent_domains(
-        self,
-        orch: Any,
-        domains: dict[str, tuple[tuple[Any, ...], Any]],
-        reset_buffers: dict[int, Any],
-    ) -> None:
-        """Restore all retained communication buffers to zero, regardless of backing.
-
-        Device windows use staged zero buffers; Host windows are zeroed through
-        their CPU mappings while Simpler holds its submit lock.
-        """
-        for domain_name, (spec, handle) in domains.items():
-            _workers, window_nbytes, buffer_specs, memory_source, *_resource_spec = spec
-            for worker_id in handle.workers:
-                actual_window_size = int(handle[worker_id].actual_window_size)
-                # Physical mappings can be rounded up to the platform's allocation
-                # granularity. Named buffers cover only the requested extent.
-                if actual_window_size < int(window_nbytes):
-                    raise RuntimeError(
-                        f"persistent CommDomain {domain_name!r} window on worker {worker_id} is too small: "
-                        f"{actual_window_size} < {window_nbytes}"
-                    )
-            for buffer_name, _dtype, _count, buffer_nbytes in buffer_specs:
-                nbytes = int(buffer_nbytes)
-                for worker_id in handle.workers:
-                    dst_buffer = handle[worker_id].buffers[buffer_name]
-                    if int(dst_buffer.nbytes) != nbytes:
-                        raise RuntimeError(
-                            f"persistent CommDomain buffer {buffer_name!r} changed size: "
-                            f"{dst_buffer.nbytes} != {nbytes}"
-                        )
-                    if memory_source == "host":
-                        # Each named buffer's shm covers the whole rank window.
-                        # Apply its offset and leave physical padding untouched.
-                        offset, _ = handle.buffer_range(buffer_name)
-                        with dst_buffer.shm.buf[offset : offset + nbytes] as target:
-                            if len(target) != nbytes:
-                                raise RuntimeError(
-                                    f"persistent Host buffer {buffer_name!r} mapping is too small: "
-                                    f"{len(target)} < {nbytes}"
-                                )
-                            if nbytes:
-                                ctypes.memset(ctypes.addressof(ctypes.c_char.from_buffer(target)), 0, nbytes)
-                    else:
-                        orch.copy_to(dst_buffer, reset_buffers[nbytes])
-
-    def _prepare_persistent_reset_buffers(
-        self,
-        domains: dict[str, tuple[tuple[Any, ...], Any]],
-        reset_buffers: dict[int, Any],
-    ) -> None:
-        """Stage zeros for Device windows; Host windows need no staging allocation."""
-        for domain_name, (spec, _handle) in domains.items():
-            _workers, window_nbytes, buffer_specs, memory_source, *_resource_spec = spec
-            named_nbytes = sum(int(buffer_spec[3]) for buffer_spec in buffer_specs)
-            if named_nbytes != int(window_nbytes):
-                raise RuntimeError(
-                    f"persistent CommDomain {domain_name!r} reset requires named buffers "
-                    "to cover its window: "
-                    f"named bytes {named_nbytes} != window size {window_nbytes}"
-                )
-            if memory_source == "host":
-                continue
-            for _name, _dtype, _count, buffer_nbytes in buffer_specs:
-                nbytes = int(buffer_nbytes)
-                if nbytes in reset_buffers:
-                    continue
-                zero_buffer = self._w.create_buffer(nbytes)
-                reset_buffers[nbytes] = zero_buffer
-                ctypes.memset(int(zero_buffer.base), 0, nbytes)
-
-    def _release_persistent_reset_buffers(self, reset_buffers: dict[int, Any]) -> None:
-        """Release request-local reset buffers after the run callback unlocks."""
-        first_error: BaseException | None = None
-        for buffer in reset_buffers.values():
-            try:
-                self._w.release_buffer(buffer)
-            except BaseException as exc:  # noqa: BLE001 - best-effort release of every staging buffer
-                if first_error is None:
-                    first_error = exc
-        reset_buffers.clear()
-        if first_error is not None:
-            raise first_error
-
-    def _release_persistent_domains(
-        self,
-        domains_by_program: dict[str, dict[str, tuple[tuple[Any, ...], Any]]],
-    ) -> None:
-        """Release retained domains after the last request run-fence."""
-        handles = [
-            handle
-            for program_domains in reversed(tuple(domains_by_program.values()))
-            for _spec, handle in reversed(tuple(program_domains.values()))
-        ]
-        for handle in handles:
-            handle.release()
-        not_freed = [handle for handle in handles if not bool(getattr(handle, "freed", False))]
-        if not_freed:
-            names = ", ".join(repr(handle.name) for handle in not_freed)
-            raise RuntimeError(f"persistent CommDomain release did not free: {names}")
-
-    def _submit_persistent(
-        self,
-        state: dict[str, Any],
-        tensors: dict[str, Any],
-        call_config: Any,
-        keepalive: list[Any],
-        cleanup: list[Callable[[], None]],
-    ) -> Any:
-        """Submit one persistent request directly through Simpler."""
-        self._raise_persistent_error()
-        domains_by_program = self._persistent_domains_by_program
-        program_id = str(state["persistent_id"])
-        program_domains = domains_by_program.get(program_id)
-        reset_buffers: dict[int, Any] = {}
-
-        def release_reset_buffers() -> None:
-            self._release_persistent_reset_buffers(reset_buffers)
-
-        # Buffer creation is direct control and must happen before Simpler
-        # enters the serialized graph callback. Its release is registered on
-        # the PyPTO dispatch frame and therefore runs only after the async
-        # native handle reaches a terminal state (or submission is rejected).
-        cleanup.append(release_reset_buffers)
-        if program_domains and self._reset_persistent_windows:
-            self._prepare_persistent_reset_buffers(program_domains, reset_buffers)
-
-        def run_request(
-            orch: Any,
-            _args: Any,
-            _config: Any,
-        ) -> None:
-            def domain_provider(**kwargs: Any) -> _RetainedDomainLease:
-                generated_name = str(kwargs["name"])
-                program_domains = domains_by_program.setdefault(program_id, {})
-                spec = self._persistent_domain_spec(kwargs)
-                existing = program_domains.get(generated_name)
-                if existing is not None and spec != existing[0]:
-                    raise ValueError(
-                        f"persistent CommDomain {generated_name!r} changed specification "
-                        f"for program {program_id}"
-                    )
-                # Reuse through the public API on every request: Simpler must
-                # attach the retained domain to this run's completion fence,
-                # including when its physical allocation already exists.
-                runtime_kwargs = dict(kwargs)
-                runtime_kwargs["name"] = f"{program_id}:{generated_name}"
-                runtime_kwargs["members"] = runtime_kwargs.pop("workers")
-                runtime_kwargs["retain_after_run"] = True
-                handle = orch.get_or_allocate_domain(**runtime_kwargs)
-                program_domains[generated_name] = (spec, handle)
-                return _RetainedDomainLease(handle)
-
-            program_domains = domains_by_program.get(program_id)
-            if program_domains and self._reset_persistent_windows:
-                self._reset_persistent_domains(orch, program_domains, reset_buffers)
-            _reset_dfx_dispatch_state(orch, state["chip_cids"], dispatch_idx=self._dfx_dispatch_idx)
-            state["entry_fn"](
-                orch,
-                _args,
-                call_config,
-                tensors=tensors,
-                callables=state["chip_cids"],
-                sub_ids=state["sub_ids"],
-                _keep=keepalive,
-                world_size=state["device_nums"],
-                _domain_provider=domain_provider,
-                **({"_window_sources": state["window_sources"]} if state["window_sources"] else {}),
-            )
-
-        try:
-            if "entry_args" in state:
-                return self._w.submit(run_request, state["entry_args"])
-            return self._w.submit(run_request)
-        except Exception as exc:
-            self._persistent_error = exc
-            self._persistent_error_reported = True
-            raise
-
-    def _raise_persistent_error(self) -> None:
-        """Raise the terminal persistent failure and mark it as delivered."""
-        if self._persistent_error is not None:
-            self._persistent_error_reported = True
-            raise self._persistent_error
-
     def _submit_prepared_native(
         self,
         state: dict[str, Any],
         tensors: dict[str, Any],
         call_config: Any,
         keepalive: list[Any],
-        cleanup: list[Callable[[], None]],
     ) -> Any:
-        """Submit through either the ordinary or persistent prepared path."""
-        if self._persistent:
-            return self._submit_persistent(state, tensors, call_config, keepalive, cleanup)
+        """Delegate domain allocation and lifetime to the generated HOST entry and Simpler."""
+        if self._persistent_error is not None:
+            raise self._persistent_error
         # The prepared worker reuses one child across submits, so the DFX
         # dispatch counter must continue across runs like the child's own
         # capture counter does.
@@ -2753,6 +2485,8 @@ class DistributedWorker(Worker):
             call_config,
             state["device_nums"],
             keepalive,
+            persistent=self._persistent,
+            domain_prefix=state["domain_prefix"],
             dfx_dispatch_idx=self._dfx_dispatch_idx,
             window_sources=state["window_sources"],
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
@@ -2769,16 +2503,13 @@ class DistributedWorker(Worker):
         """Install or recover the native handle for one published frame."""
         accepted_before = self._accepted_native_handles()
         try:
-            handle._native_handle = self._submit_prepared_native(
-                state, tensors, call_config, frame.keepalive, frame.cleanup
-            )
+            handle._native_handle = self._submit_prepared_native(state, tensors, call_config, frame.keepalive)
         except BaseException as exc:
             if handle._native_handle is None:
                 handle._native_handle = self._recover_accepted_native_handle(accepted_before)
             if handle._native_handle is None:
                 if self._persistent and self._persistent_error is None:
                     self._persistent_error = exc
-                    self._persistent_error_reported = True
                 self._discard_unsubmitted_dispatch_handle(handle, frame)
             raise
 
@@ -3581,10 +3312,8 @@ class DistributedWorker(Worker):
         """Submit *compiled* on the shared Worker via one bounded frame.
 
         ``config`` is an optional per-dispatch :class:`RunConfig` whose per-task
-        ring sizing and runtime DFX fields apply to this dispatch. When given, a
-        fresh ``CallConfig`` is built from the program's ``aicpu_thread_num``
-        baseline, leaving the prepared shared config untouched. ``None`` also
-        builds a fresh baseline snapshot so an in-flight dispatch never shares
+        ring sizing and runtime DFX fields apply to this dispatch. Each dispatch
+        builds a fresh ``CallConfig`` so an in-flight dispatch never shares
         mutable configuration with its successor. Onboard L3 swimlane capture
         runs a dep-gen graph pass followed by a dep-gen-disabled timing pass on
         the same prepared Worker; mutable arguments are not restored between
@@ -3775,22 +3504,9 @@ class DistributedWorker(Worker):
                 self._mpi_tensor_cv.wait_for(lambda: not self._mpi_initializing)
             first_error: BaseException | None = None
             if first_attempt:
-                if self._persistent_error is not None and not self._persistent_error_reported:
-                    first_error = self._remember_close_error(first_error, self._persistent_error)
-                    self._persistent_error_reported = True
-
                 drain_error = self._drain_dispatch_handles()
                 if drain_error is not None:
                     first_error = self._remember_close_error(first_error, drain_error)
-
-                # A failed native run may have abandoned its per-run finalizer. In
-                # that case keep retained domains globally reachable for the
-                # underlying Worker's whole-tree cleanup.
-                if self._persistent and self._persistent_error is None:
-                    try:
-                        self._release_persistent_domains(self._persistent_domains_by_program)
-                    except BaseException as exc:  # noqa: BLE001 - preserve primary error and continue
-                        first_error = self._remember_close_error(first_error, exc)
 
                 # DeviceTensor frees use the still-live simpler control path.
                 try:
@@ -3850,7 +3566,6 @@ class DistributedWorker(Worker):
         self._inherited_host_spans = ()
         with self._named_host_buffer_mu:
             self._named_host_buffers.clear()
-        self._persistent_domains_by_program.clear()
         if self._close_complete:
             self._device_buffers.clear()
         return first_error

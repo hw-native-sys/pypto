@@ -270,7 +270,10 @@ class CcuLowerer : public lower_l2::CollectiveLowerer {
           std::vector<TypePtr>{params[1]->GetType(), params[2]->GetType(), params[3]->GetType()}, body, span,
           FunctionType::AIV, std::nullopt, std::nullopt,
           std::vector<std::pair<std::string, std::any>>{
-              {kAttrBuiltinTemplateDir, std::string(kCcuAllGatherTemplate)}, {kAttrBufferIrSelected, false}});
+              {kAttrBuiltinTemplateDir, std::string(kCcuAllGatherTemplate)},
+              {kAttrBufferIrSelected, false},
+              // The AIV wrapper registers CCU DONE before triggering the mission.
+              {kAttrDeferredCompletionWaiter, true}});
     }
     return std::make_shared<Call>(
         std::make_shared<GlobalVar>(name),

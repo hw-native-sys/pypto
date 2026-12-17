@@ -119,15 +119,30 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T`。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2。 |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`；value 与 Tile dtype 必须一致 |
 
+`repeat_block=True` 要求 FP32 或 UINT32 源数据、`lanes=64` 和静态元素偏移，
+并且不能同时指定 `block_stride`。计入视图和分配偏移后的地址须按 32 字节对齐。
+只读取一个完整且已初始化的块，结果满足 `out[i] = tile[offset + i % 8]`。
+内存效果记录的读取范围为 `[offset, offset + 8)`，A5 使用一条
+`pto.vlds`（`BRC_BLK`）将这八个元素按原顺序重复八次。
+相邻块的元素偏移相差 8。
+
+A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
+该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
+`block_stride` 的读写）放在单独的寄存器作用域中。
+
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
-`offset` 的单位为元素。省略 stride 时连续访存。令元素字节数为 `E`、
+`offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、
 块宽为 `B = 32 / E`，lane `i` 访问元素
 `offset + (i // B) * block_stride * B + i % B`。
 跨步 load 要求 `lanes` 为 `B` 的倍数，且实际读取的每个块均已初始化。
 PTOAS 将其降为 `vsldb`。
+FP8E4M3FN 显式指定跨步时要求 256 个 lane，起始地址须静态可知且按 32 字节对齐，
+包括 `MemRef.byte_offset_` 和 `TileView.start_offset`。对于末尾 32 字节为缩放因子的
+288 字节记录，`block_stride=9` 每个寄存器读取八个缩放因子块。偏移 256 和 2560
+对应的包围区间为 `[256, 2304)` 和 `[2560, 4608)`，只要求缩放因子字节已初始化。
 单次访存的稀疏初始化证明最多检查 256 个块或已初始化区间。
 如果整个包围区间已初始化，也能证明读取安全。
 非活动 lane 和块间空隙保留原值。静态边界检查包含最后一个跨步块，初始化检查
@@ -609,10 +624,13 @@ nbytes = pl.tile.read(status, [0])
 使用 `pl.reg.squeeze_store_status` 读取硬件追加计数。第一个参数取最近一次
 flush 的返回值，第二个参数取连续的 UINT32 Vec Tile。计数单位为**本次追加的字节数**，
 不包含初始偏移，空流写入零。该操作仅更新状态视图起点的一个字。请在与 flush 相同的
-顺序代码块中调用 `squeeze_store_status`，再初始化下一条流。标量读取可以稍后执行。
+顺序代码块中调用 `squeeze_store_status`，再初始化下一条流。
 
-默认 `auto_sync=True` 时，由 PTOAS 决定插入哪些屏障。手动同步时，可用以下写法
-显式表达原生内核中 flush、状态写入和标量读取之间的顺序。
+可以在同一个 VF 内读取返回的状态 Tile 的第一个字，也可以像上例一样在作用域外读取。
+在 VF 内，编译器将 `pl.tile.read(status, [0])` 降低为 `pto.load`，从
+`pto.sprsts "AR"` 写入的同一 `!pto.ptr<ui32, ub>` 地址读取，确保状态视图的起始偏移
+只计算一次。默认 `auto_sync=True` 时，PTOAS 在状态写入和标量读取之间插入
+`VST_LD` 屏障。使用 `auto_sync=False` 时，需要显式插入该屏障。
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -622,7 +640,7 @@ with pl.reg_scope(auto_sync=False):
     pl.reg.mem_bar("VST_VLD")
     status = pl.reg.squeeze_store_status(written, status)
     pl.reg.mem_bar("VST_LD")
-nbytes = pl.tile.read(status, [0])
+    nbytes = pl.tile.read(status, [0])
 ```
 
 目标参数是 Tile，不是指针。只有 `init` 接收 `offset`，它在初始化时求值一次，

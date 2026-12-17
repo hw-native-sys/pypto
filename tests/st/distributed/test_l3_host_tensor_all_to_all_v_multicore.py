@@ -59,15 +59,18 @@ element-count split, i.e. mid-cache-line - only the aligned `SplitAligned` split
 keeps every non-empty lane's TPUT 32-byte aligned.
 """
 
+import functools
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
+from harness import st
 from pypto.runtime import RunConfig
 
 SIZE = 64
@@ -433,6 +436,10 @@ def _make_inputs(n_ranks: int, max_recv: int, round_offset: float = 0.0) -> torc
     return inputs
 
 
+def _make_reuse_inputs(n_ranks: int, max_recv: int, rounds: int) -> torch.Tensor:
+    return torch.stack([_make_inputs(n_ranks, max_recv, round_offset=rd * 10000.0) for rd in range(rounds)])
+
+
 def _make_send_counts(n_ranks: int) -> torch.Tensor:
     """Rank r sends ``nr - d`` rows to destination d — variable, runtime-dependent."""
     nr = n_ranks
@@ -441,6 +448,120 @@ def _make_send_counts(n_ranks: int) -> torch.Tensor:
         for d in range(nr):
             send_counts[r, d, 0] = nr - d
     return send_counts
+
+
+def _compute_single_round_golden(
+    inputs: torch.Tensor, send_counts: torch.Tensor, signal_outputs: torch.Tensor, mr: int
+) -> dict[str, torch.Tensor]:
+    nr = inputs.shape[0]
+    expected_out = torch.zeros_like(inputs)
+    expected_recv = torch.zeros_like(send_counts)
+    for rank in range(nr):
+        for src in range(nr):
+            n_rows = int(send_counts[src, rank, 0].item())
+            expected_recv[rank, src, 0] = n_rows
+            base = src * mr
+            for k in range(n_rows):
+                expected_out[rank, base + k, :] = inputs[src, rank * mr + k, :]
+    return {
+        "outputs": expected_out,
+        "recv_outputs": expected_recv,
+        "signal_outputs": torch.zeros_like(signal_outputs),
+    }
+
+
+def _compute_reuse_golden(
+    inputs: torch.Tensor, send_counts: torch.Tensor, mr: int
+) -> dict[str, torch.Tensor]:
+    rounds, nr = inputs.shape[0], inputs.shape[1]
+    expected_out = torch.zeros_like(inputs)
+    expected_recv = torch.zeros((rounds, nr, nr, 1), dtype=torch.int32)
+    for rd in range(rounds):
+        for rank in range(nr):
+            for src in range(nr):
+                n_rows = int(send_counts[src, rank, 0].item())
+                expected_recv[rd, rank, src, 0] = n_rows
+                base = src * mr
+                for k in range(n_rows):
+                    expected_out[rd, rank, base + k, :] = inputs[rd, src, rank * mr + k, :]
+    return {"outputs": expected_out, "recv_outputs": expected_recv}
+
+
+def _make_mc_comparator(
+    nr: int, mr: int, core_num: int, signal_stride: int
+) -> Callable[[dict[str, torch.Tensor], dict[str, torch.Tensor]], None]:
+    admitted = _admitted_blocks(nr, core_num)
+    label = f"P={nr} L={core_num} B={admitted} stride={signal_stride}"
+
+    def _compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        outputs = actual["outputs"]
+        recv_outputs = actual["recv_outputs"]
+        signal_outputs = actual["signal_outputs"]
+        exp_outputs = expected["outputs"]
+        exp_recv = expected["recv_outputs"]
+
+        for rank in range(nr):
+            for src in range(nr):
+                n_rows = int(exp_recv[rank, src, 0].item())
+                assert int(recv_outputs[rank, src, 0].item()) == n_rows, (
+                    f"{label}: rank={rank} src={src}: recv_counts="
+                    f"{int(recv_outputs[rank, src, 0].item())} != expected={n_rows}"
+                )
+                base = src * mr
+                for k in range(n_rows):
+                    expected_row = exp_outputs[rank, base + k, :]
+                    got_row = outputs[rank, base + k, :]
+                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
+                        f"{label}: rank={rank} src={src} row={k}: "
+                        f"max diff = {(got_row - expected_row).abs().max().item()}"
+                    )
+
+        # Every lane the kernel used must be back to zero: the credit epilogue
+        # drops both credits per lane, so zero proves the owning block started
+        # and completed. Lanes >= admitted are untouched and read zero too, so
+        # this asserts the used range only.
+        for rank in range(nr):
+            for peer in range(nr):
+                if peer == rank:
+                    continue
+                used = signal_outputs[rank, peer, :admitted]
+                assert torch.all(used == 0), (
+                    f"{label}: receiver={rank} sender={peer} lane not self-cleared: "
+                    f"got {signal_outputs[rank, peer].tolist()}"
+                )
+
+    return _compare
+
+
+def _make_reuse_comparator(
+    nr: int, mr: int, core_num: int, signal_stride: int, rounds: int = 2
+) -> Callable[[dict[str, torch.Tensor], dict[str, torch.Tensor]], None]:
+    admitted = _admitted_blocks(nr, core_num)
+    label = f"reuse P={nr} L={core_num} B={admitted} stride={signal_stride}"
+
+    def _compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        outputs = actual["outputs"]
+        recv_outputs = actual["recv_outputs"]
+        exp_outputs = expected["outputs"]
+        exp_recv = expected["recv_outputs"]
+        for rd in range(rounds):
+            for rank in range(nr):
+                for src in range(nr):
+                    n_rows = int(exp_recv[rd, rank, src, 0].item())
+                    assert int(recv_outputs[rd, rank, src, 0].item()) == n_rows, (
+                        f"{label} round {rd}: rank={rank} src={src}: recv_counts="
+                        f"{int(recv_outputs[rd, rank, src, 0].item())}, expected {n_rows}"
+                    )
+                    base = src * mr
+                    for k in range(n_rows):
+                        expected_row = exp_outputs[rd, rank, base + k, :]
+                        got_row = outputs[rd, rank, base + k, :]
+                        assert torch.allclose(got_row, expected_row, atol=1e-5), (
+                            f"{label} round {rd}: rank={rank} src={src} row={k}: "
+                            f"got {got_row[:4]}, expected {expected_row[:4]}"
+                        )
+
+    return _compare
 
 
 def _snapshot_logs() -> tuple[Path | None, dict[Path, int]]:
@@ -471,171 +592,119 @@ def _new_log_lines(root: Path | None, before: dict[Path, int]) -> list[str]:
     return lines
 
 
+_CASE_META: dict[str, tuple[int, int, int]] = {}
+
+
+def _make_mc_case(n_ranks: int, core_num: int, signal_stride: int, name_suffix: str) -> st.Case:
+    mr = MAX_RECV
+    total = n_ranks * mr
+    case_name = f"l3_host_all_to_all_v_mc_{name_suffix}"
+    _CASE_META[case_name] = (n_ranks, core_num, signal_stride)
+    return st.case(
+        functools.partial(_build_host_all_to_all_v_multicore_program, n_ranks, mr, core_num, signal_stride),
+        name=case_name,
+        inputs={
+            "inputs": st.tensor(
+                (n_ranks, total, SIZE), pl.FP32, init=functools.partial(_make_inputs, n_ranks, mr)
+            ),
+            "send_counts": st.tensor(
+                (n_ranks, n_ranks, 1), pl.INT32, init=functools.partial(_make_send_counts, n_ranks)
+            ),
+            "outputs": st.zeros((n_ranks, total, SIZE), pl.FP32),
+            "recv_outputs": st.zeros((n_ranks, n_ranks, 1), pl.INT32),
+            "signal_outputs": st.zeros((n_ranks, n_ranks, signal_stride), pl.INT32),
+        },
+        golden=lambda t, m=mr: _compute_single_round_golden(
+            t["inputs"], t["send_counts"], t["signal_outputs"], m
+        ),
+        compare=_make_mc_comparator(n_ranks, mr, core_num, signal_stride),
+    )
+
+
+def _make_mc_reuse_param(n_ranks: int, core_num: int, signal_stride: int, param_id: str) -> Any:
+    rounds = 2
+    mr = MAX_RECV
+    total = n_ranks * mr
+    safe_id = param_id.replace("-", "_")
+    return pytest.param(
+        st.case(
+            functools.partial(
+                _build_host_all_to_all_v_multicore_reuse_program, n_ranks, mr, core_num, signal_stride
+            ),
+            name=f"l3_host_all_to_all_v_mc_{safe_id}",
+            inputs={
+                "inputs": st.tensor(
+                    (rounds, n_ranks, total, SIZE),
+                    pl.FP32,
+                    init=functools.partial(_make_reuse_inputs, n_ranks, mr, rounds),
+                ),
+                "send_counts": st.tensor(
+                    (n_ranks, n_ranks, 1), pl.INT32, init=functools.partial(_make_send_counts, n_ranks)
+                ),
+                "outputs": st.zeros((rounds, n_ranks, total, SIZE), pl.FP32),
+                "recv_outputs": st.zeros((rounds, n_ranks, n_ranks, 1), pl.INT32),
+            },
+            golden=lambda t, m=mr: _compute_reuse_golden(t["inputs"], t["send_counts"], m),
+            compare=_make_reuse_comparator(n_ranks, mr, core_num, signal_stride, rounds),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=param_id,
+    )
+
+
+_CASE_P2_L2_B2 = _make_mc_case(2, 2, 2, "p2_l2_b2_equals_p")
+_CASE_P2_L5_B4 = _make_mc_case(2, 5, 4, "p2_l5_b4_greater_than_p")
+_CASE_P2_L6_B6 = _make_mc_case(2, 6, 6, "p2_l6_b6_ragged_k3")
+_CASE_P4_L2_B2 = _make_mc_case(4, 2, 2, "p4_l2_b2_less_than_p")
+_CASE_P4_L10_B8 = _make_mc_case(4, 10, 8, "p4_l10_b8_greater_than_p")
+_CASE_P2_L2_S3 = _make_mc_case(2, 2, 3, "p2_l2_b2_stride_wider_than_b")
+
+
+def _make_stage1_only_param(n_ranks: int, core_num: int, signal_stride: int, param_id: str) -> Any:
+    safe_id = param_id.replace("-", "_")
+    case_name = f"l3_host_all_to_all_v_mc_{safe_id}"
+    _CASE_META[case_name] = (n_ranks, core_num, signal_stride)
+    return pytest.param(
+        st.case(
+            functools.partial(
+                _build_host_all_to_all_v_multicore_program, n_ranks, MAX_RECV, core_num, signal_stride
+            ),
+            name=case_name,
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=param_id,
+    )
+
+
 class TestL3HostTensorAllToAllVMulticore:
     """L3 distributed runtime: HOST ``all_to_all_v`` with ``core_num > 1`` (RFC #2521 K2)."""
 
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "signal_stride"),
-        [
-            pytest.param(2, 2, 2, id="p2-l2-b2-equals-p"),
-            pytest.param(2, 5, 4, id="p2-l5-b4-greater-than-p"),
-            pytest.param(2, 6, 6, id="p2-l6-b6-ragged-k3"),
-            pytest.param(4, 2, 2, id="p4-l2-b2-less-than-p"),
-            pytest.param(4, 10, 8, id="p4-l10-b8-greater-than-p"),
-            pytest.param(2, 2, 3, id="p2-l2-b2-stride-wider-than-b"),
-        ],
+    @st.cases(
+        pytest.param(_CASE_P2_L2_B2, marks=pytest.mark.multi_card(2), id="p2-l2-b2-equals-p"),
+        pytest.param(_CASE_P2_L5_B4, marks=pytest.mark.multi_card(2), id="p2-l5-b4-greater-than-p"),
+        pytest.param(_CASE_P2_L6_B6, marks=pytest.mark.multi_card(2), id="p2-l6-b6-ragged-k3"),
+        pytest.param(_CASE_P4_L2_B2, marks=pytest.mark.multi_card(4), id="p4-l2-b2-less-than-p"),
+        pytest.param(_CASE_P4_L10_B8, marks=pytest.mark.multi_card(4), id="p4-l10-b8-greater-than-p"),
+        pytest.param(_CASE_P2_L2_S3, marks=pytest.mark.multi_card(2), id="p2-l2-b2-stride-wider-than-b"),
     )
-    def test_multicore_output_and_used_lanes(self, test_config, device_ids, n_ranks, core_num, signal_stride):
+    def test_multicore_output_and_used_lanes(self, case_run):
         """Correct exchange at ``B > 1``, plus every used lane self-cleared to zero."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+        case_run.assert_passed()
 
-        nr = n_ranks
-        mr = MAX_RECV
-        total = nr * mr
-        admitted = _admitted_blocks(nr, core_num)
-        assert signal_stride >= admitted, "case is malformed: stride must admit B"
-        label = f"P={nr} L={core_num} B={admitted} stride={signal_stride}"
-
-        inputs = _make_inputs(nr, mr)
-        send_counts = _make_send_counts(nr)
-        outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        signal_outputs = torch.zeros((nr, nr, signal_stride), dtype=torch.int32)
-
-        compiled = _build_host_all_to_all_v_multicore_program(nr, mr, core_num, signal_stride).compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            signal_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        compiled(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            signal_outputs,
-            config=RunConfig(platform=test_config.platform),
-        )
-
-        for rank in range(nr):
-            for src in range(nr):
-                n_rows = int(send_counts[src, rank, 0].item())
-                assert int(recv_outputs[rank, src, 0].item()) == n_rows, (
-                    f"{label}: rank={rank} src={src}: recv_counts="
-                    f"{int(recv_outputs[rank, src, 0].item())} != expected={n_rows}"
-                )
-                base = src * mr
-                for k in range(n_rows):
-                    expected_row = inputs[src, rank * mr + k, :]
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
-                        f"{label}: rank={rank} src={src} row={k}: "
-                        f"max diff = {(got_row - expected_row).abs().max().item()}"
-                    )
-
-        # Every lane the kernel used must be back to zero: the credit epilogue
-        # drops both credits per lane, so zero proves the owning block started
-        # and completed. Lanes >= admitted are untouched and read zero too, so
-        # this asserts the used range only.
-        for rank in range(nr):
-            for peer in range(nr):
-                if peer == rank:
-                    continue
-                used = signal_outputs[rank, peer, :admitted]
-                assert torch.all(used == 0), (
-                    f"{label}: receiver={rank} sender={peer} lane not self-cleared: "
-                    f"got {signal_outputs[rank, peer].tolist()}"
-                )
-
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "signal_stride"),
-        [
-            pytest.param(2, 5, 4, id="reuse-p2-l5-b4"),
-            pytest.param(4, 10, 8, id="reuse-p4-l10-b8"),
-        ],
+    @st.cases(
+        _make_mc_reuse_param(2, 5, 4, "reuse-p2-l5-b4"),
+        _make_mc_reuse_param(4, 10, 8, "reuse-p4-l10-b8"),
     )
-    def test_multicore_signal_reuse(self, test_config, device_ids, n_ranks, core_num, signal_stride):
-        """Two back-to-back collectives through ONE signal at ``B > 1``.
+    def test_multicore_signal_reuse(self, case_run):
+        """Two back-to-back collectives through ONE signal at ``B > 1``."""
+        case_run.assert_passed()
 
-        Both rounds run inside a SINGLE HOST orchestration on the same signal
-        window, with the inputs restaged in between and the signal never reset,
-        so round 2 actually meets round 1's leftover credits. (Driving two
-        ``compiled(...)`` calls from a Python loop would not: each one stands up
-        and tears down its own worker and redoes window allocation, so there is
-        no residue to observe.)
-
-        Output correctness is the definitive proof: if the per-lane epilogue
-        fails to drop round 1's credits, round 2's barrier passes spuriously on
-        stale credits and the receive reads peers' data too early. Each round
-        carries a distinct value offset so a stale round-1 result cannot match
-        round 2's golden.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        nr = n_ranks
-        mr = MAX_RECV
-        total = nr * mr
-        admitted = _admitted_blocks(nr, core_num)
-        rounds = 2
-        label = f"reuse P={nr} L={core_num} B={admitted} stride={signal_stride}"
-
-        send_counts = _make_send_counts(nr)
-        inputs = torch.stack([_make_inputs(nr, mr, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros((rounds, nr, total, SIZE), dtype=torch.float32)
-        recv_outputs = torch.zeros((rounds, nr, nr, 1), dtype=torch.int32)
-
-        compiled = _build_host_all_to_all_v_multicore_reuse_program(nr, mr, core_num, signal_stride).compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        compiled(inputs, send_counts, outputs, recv_outputs, config=RunConfig(platform=test_config.platform))
-
-        for rd in range(rounds):
-            for rank in range(nr):
-                for src in range(nr):
-                    n_rows = int(send_counts[src, rank, 0].item())
-                    assert int(recv_outputs[rd, rank, src, 0].item()) == n_rows, (
-                        f"{label} round {rd}: rank={rank} src={src}: recv_counts="
-                        f"{int(recv_outputs[rd, rank, src, 0].item())}, expected {n_rows}"
-                    )
-                    base = src * mr
-                    for k in range(n_rows):
-                        expected_row = inputs[rd, src, rank * mr + k, :]
-                        got_row = outputs[rd, rank, base + k, :]
-                        assert torch.allclose(got_row, expected_row, atol=1e-5), (
-                            f"{label} round {rd}: rank={rank} src={src} row={k}: "
-                            f"got {got_row[:4]}, expected {expected_row[:4]}"
-                        )
-
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "signal_stride"),
-        [
-            pytest.param(4, 10, 4, id="p4-l10-b8-stride4-too-narrow"),
-            pytest.param(2, 5, 2, id="p2-l5-b4-stride2-too-narrow"),
-        ],
+    @pytest.mark.stages("compile")
+    @st.cases(
+        _make_stage1_only_param(4, 10, 4, "p4-l10-b8-stride4-too-narrow"),
+        _make_stage1_only_param(2, 5, 2, "p2-l5-b4-stride2-too-narrow"),
     )
-    def test_rejects_signal_stride_below_admitted_blocks(
-        self, test_config, device_ids, n_ranks, core_num, signal_stride
-    ):
+    def test_rejects_signal_stride_below_admitted_blocks(self, case_run, test_config):
         """A signal narrower than ``B`` must fail before launch, not hang.
 
         Frozen item #9's completion criterion: ``signal stride < B`` is rejected
@@ -643,35 +712,19 @@ class TestL3HostTensorAllToAllVMulticore:
         fatal runtime argument error and submits no AIV task — so the failure
         surfaces from the dispatch rather than as a hang or as wrong output.
         """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        nr = n_ranks
+        case_run.assert_passed()
+        nr, core_num, signal_stride = _CASE_META[case_run.case.name]
         mr = MAX_RECV
         total = nr * mr
         admitted = _admitted_blocks(nr, core_num)
         assert signal_stride < admitted, "case is malformed: stride must be too narrow for B"
 
+        compiled = case_run.compiled
         inputs = _make_inputs(nr, mr)
         send_counts = _make_send_counts(nr)
         outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
         recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
         signal_outputs = torch.zeros((nr, nr, signal_stride), dtype=torch.int32)
-
-        compiled = _build_host_all_to_all_v_multicore_program(nr, mr, core_num, signal_stride).compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            signal_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
 
         with pytest.raises(RuntimeError):
             compiled(
@@ -683,17 +736,13 @@ class TestL3HostTensorAllToAllVMulticore:
                 config=RunConfig(platform=test_config.platform),
             )
 
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "signal_stride"),
-        [
-            pytest.param(2, 5, 4, id="p2-l5-b4"),
-            pytest.param(4, 10, 8, id="p4-l10-b8"),
-            pytest.param(2, 2, 3, id="p2-l2-b2-stride-wider-than-b"),
-        ],
+    @pytest.mark.stages("compile")
+    @st.cases(
+        pytest.param(_CASE_P2_L5_B4, marks=pytest.mark.multi_card(2), id="p2-l5-b4"),
+        pytest.param(_CASE_P4_L10_B8, marks=pytest.mark.multi_card(4), id="p4-l10-b8"),
+        pytest.param(_CASE_P2_L2_S3, marks=pytest.mark.multi_card(2), id="p2-l2-b2-stride-wider-than-b"),
     )
-    def test_reports_requested_admitted_and_active_lanes(
-        self, test_config, device_ids, n_ranks, core_num, signal_stride
-    ):
+    def test_reports_requested_admitted_and_active_lanes(self, case_run, test_config):
         """RFC #2521 §13.3: ``L``, ``B`` and the active lane count are observable.
 
         The entry is the single ``L -> B`` site, so it reports all three quantities
@@ -703,36 +752,20 @@ class TestL3HostTensorAllToAllVMulticore:
         ``active_blocks`` under the launch contract (``block_num == B``; an
         over-capacity request is rejected at submit, see the case below).
         """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        nr = n_ranks
+        case_run.assert_passed()
+        nr, core_num, signal_stride = _CASE_META[case_run.case.name]
         mr = MAX_RECV
         total = nr * mr
         admitted = _admitted_blocks(nr, core_num)
         active = min(admitted, signal_stride)
         label = f"dfx P={nr} L={core_num} B={admitted} stride={signal_stride}"
 
+        compiled = case_run.compiled
         inputs = _make_inputs(nr, mr)
         send_counts = _make_send_counts(nr)
         outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
         recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
         signal_outputs = torch.zeros((nr, nr, signal_stride), dtype=torch.int32)
-
-        compiled = _build_host_all_to_all_v_multicore_program(nr, mr, core_num, signal_stride).compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            signal_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
 
         log_root, before = _snapshot_logs()
         compiled(
@@ -754,61 +787,29 @@ class TestL3HostTensorAllToAllVMulticore:
             f"{label}: no entry DFX line carrying '{expected}' among {len(lines)} new log line(s)"
         )
 
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "signal_stride"),
-        [pytest.param(2, 51, 50, id="p2-l51-b50-over-capacity")],
-    )
-    def test_rejects_over_capacity_admission(self, test_config, device_ids, n_ranks, core_num, signal_stride):
+    @pytest.mark.stages("compile")
+    @st.cases(_make_stage1_only_param(2, 51, 50, "p2-l51-b50-over-capacity"))
+    def test_rejects_over_capacity_admission(self, case_run, test_config):
         """``B`` above the device's AIV count fails at submit, never partially starts.
 
         K2 §11.2's *"failure to admit ``B`` atomically raises rather than partially
         starting"* criterion, and — because the runtime prints the width it is about
         to launch — the *"launches only ``B``, never ``L``"* criterion with it.
-
-        The case picks ``L = 51`` at ``P = 2``: ``B = 50`` clears this device's 48
-        AIVs while ``L != B``, so the runtime's own submit-time message
-        (``require_sync_start block_num=B > limit=<aiv_count>``, ``FATAL(code=7)``,
-        raised by the deadlock guard before any block is admitted) is a
-        discriminating statement about the launch width: it names ``B``, and no log
-        line names ``L`` as a width. The runtime repo covers the same guard in
-        ``tests/st/runtime_fatal_codes`` (``core_num=1000``); this drives it through
-        this rail's own entry, whose ``L`` must first clear the stride check.
-
-        Evidence: the dispatch raises, and — when the caller exported
-        ``ASCEND_PROCESS_LOG_PATH`` (the ST runner does) — the device log carries
-        the guard's message and the entry's ``requested_core_num`` /
-        ``launched_core_num`` / ``active_lanes`` line.
         """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        nr = n_ranks
+        case_run.assert_passed()
+        nr, core_num, signal_stride = _CASE_META[case_run.case.name]
         mr = MAX_RECV
         total = nr * mr
         admitted = _admitted_blocks(nr, core_num)
         assert signal_stride >= admitted, "case is malformed: our own stride check must pass"
         label = f"over-capacity P={nr} L={core_num} B={admitted}"
 
+        compiled = case_run.compiled
         inputs = _make_inputs(nr, mr)
         send_counts = _make_send_counts(nr)
         outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
         recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
         signal_outputs = torch.zeros((nr, nr, signal_stride), dtype=torch.int32)
-
-        compiled = _build_host_all_to_all_v_multicore_program(nr, mr, core_num, signal_stride).compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            signal_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
 
         log_root, before = _snapshot_logs()
 

@@ -32,6 +32,15 @@ HOST 通信域访问远端窗口时的 SDMA 需求。注册 CHIP 和 SubWorker �
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
 `python examples/runtime/export_host_orchestration.py`。
 
+直接执行新生成的 HOST 入口时，同一 Worker 上的多次运行会复用内部通信域。
+如果程序包含这类域，创建本机 L3 Worker 时指定 `l2_transport="mailbox"`，以便按卡访问本地窗口。
+Simpler 每次校验域名、成员和布局。多个独立程序共用 Worker 时，为每个包含内部通信域的程序
+在 `exported.bind(...)` 中指定不同的非空 `domain_prefix`，例如 `"decode:"` 对应
+`decode:comm_d0`。没有内部通信域的程序请省略 `domain_prefix`。
+直接调用 `exported.bind(...)` 默认使用 `persistent=True`，保留窗口内容。
+复用前需重置信号或使用轮次计数。可在相关 Run 完成后释放句柄，也可由 Worker 关闭时回收。
+传入 `persistent=False` 可在每轮结束后释放。旧版 HOST 产物需重新编译。
+
 ## 向 Simpler 导出 CHIP callable
 
 `compiled.get_simpler_callable("chip_entry")` 返回具名的 `ChipCallable`、
@@ -61,7 +70,7 @@ with compiled.prepare() as rt:
 
 | 方法 | 描述 |
 | ---- | ---- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
@@ -84,7 +93,7 @@ with compiled.prepare() as rt:
 两条路径的 `rt.alloc_tensor()` 都返回 `DeviceTensor`。Direct MPI 张量持有 Buffer 句柄和逻辑
 `worker_id`，可传给 `rt.copy_to(device, host)`、
 `rt.copy_from(host, device)` 和 `rt.free_tensor(device)`。拷贝的 Host 端
-使用连续的 CPU 张量。使用继承的 Host 张量、外部窗口来源或依赖、SubWorker
+使用连续的 CPU 张量。使用继承的 Host 张量、生成的内部通信域、外部窗口来源或依赖、SubWorker
 或 SDMA 时走 mailbox，返回带设备指针的张量。
 原先用 `MpiDeviceTensor` 判断类型的调用方可改用 `tensor.is_mpi`。只有指针型张量提供 `tensor.data_ptr`。
 需要设备指针或可导出分配时，使用 `compiled.prepare(l2_transport="mailbox")`。
@@ -96,10 +105,8 @@ mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量�
   每次派发仍需自己传入 `config=`。预热只有在*首次*派发的 sizing 与预热
   时使用的一致时才有收益——见 `docs/en/dev/05-runtime-ring-sizing.md` 中
   arena 预热一节。
-- **`persistent=True`**——在 worker 整个生命周期内保留 CommDomain
-  window，而不是每次派发都分配/释放。与 **`reset_persistent_windows`**
-  搭配使用，后者决定保留的 window 是否在两次请求之间清零（正确性与
-  开销的权衡）。见 `docs/en/dev/06-persistent-l3.md`。
+- **`persistent=True`** 在多次 Run 之间保留通信域及窗口内容。程序负责信号复用和数据有效性。
+  默认情况下 Simpler 在每轮结束后释放通信域。详见 `docs/zh/dev/06-persistent-l3.md`。
 - **`extra_compiled`**——见下方"在同一个 worker 上运行多个程序"。
 - **`startup_timeout_s`**——可选地覆盖 Simpler 对 fork worker 层级报告
   启动就绪状态所设置的正有限秒数期限。保持为 `None` 时使用 Simpler
@@ -350,8 +357,7 @@ worker 复用其芯片进程和通信设置——没有 fork 开销。`compiled_
 或 `DistributedWorker` 中传入 `window_sources={"engram_l1": shard_files}`。
 文件在**编译后**打开，按域内 rank 顺序排列。初始化从文件偏移零开始读取逻辑窗口大小，
 之后恢复文件原有位置。文件由调用者管理。启用 `persistent=True` 后只在创建域时加载一次，
-Host 与 Device 窗口默认均在复用前清零。设置 `reset_persistent_windows=False` 可保留已加载的表，
-此时所有复用通信 buffer 的状态均由调用者管理。清零不会重新执行 initializer。
+Host 和 Device 窗口都会保留上轮内容。
 完整生命周期与错误约定见 [Host DDR 窗口](../../dev/passes/50-materialize_comm_domain_scopes.md)。
 
 Rank 列表也可以包含连续 CPU `torch.Tensor`，例如

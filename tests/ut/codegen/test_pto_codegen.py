@@ -5053,7 +5053,7 @@ def test_pto_codegen_tensor_write_dynamic_view_default_pipeline():
             return out
 
     lines = _get_mlir_lines(_generate_default_mlir(RuntimeTensorView))
-    view_line = _single_line(lines, "pto.make_tensor_view %arg0, shape = [%c2_index,")
+    view_line = _single_line(lines, "pto.make_tensor_view %arg1, shape = [%c2_index,")
     shape_stride = re.search(r"shape = \[%c2_index, (%\w+)\], strides = \[(%\w+), %c1_index\]", view_line)
     assert shape_stride, f"Expected a dynamic 2D GM view, got: {view_line}"
     pitch_ssa, row_stride = shape_stride.groups()

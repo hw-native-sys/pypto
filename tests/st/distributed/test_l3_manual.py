@@ -150,14 +150,8 @@ class TestL3Manual:
         verify_cid = w.register(verify)
         w.init()
 
-        # 5) CallConfig for chip dispatch. ``submit_next_level`` takes a
-        # ``CallConfig`` as its third argument (see DistributedCodegen at
-        # ``src/codegen/distributed/distributed_codegen.cpp:566``); the chip
-        # binary reads ``aicpu_thread_num`` from it. The
-        # values mirror ``test_l3_distributed.py`` so the same kernel runs
-        # identically under both paths.
+        # 5) Simpler selects the AICPU thread count for the chip dispatch.
         call_config = CallConfig()
-        call_config.aicpu_thread_num = 4
 
         # 6) Hand-written L3 orchestrator. ``submit_next_level`` queues chip
         # work; ``submit_sub`` queues the Python SubWorker. Both calls are

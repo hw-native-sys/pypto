@@ -175,7 +175,7 @@ output[0:1, 0:32] = staged
 Using `tensor.write` for every element is also supported when a single bulk
 store is not practical.
 
-### Cache-Policy Declarations → `tile.load` `cache` Kwarg
+### Cache-Policy Declarations for Loads and Gathers
 
 This pass is where a declared GM cache policy stops being metadata and becomes
 part of the access. [`OutlineIncoreScopes`](10-outline_incore_scopes.md) left the
@@ -189,8 +189,10 @@ or produced by an earlier pass). The attr is **erased** when the transformed
 function is rebuilt — nothing downstream may see it, because its param indices go
 stale the moment a later pass grows the param list.
 
-Precedence is per access: an explicit `pl.load(..., cache=...)` kwarg already on
-the load always wins over the scope declaration, in both directions, so
+For `gather_row`, the second operand `src` supplies the GM read policy. The
+first operand is the on-chip destination. An explicit `cache` survives conversion
+from `tensor.gather_row` to `tile.gather_row`. On loads and gathers an explicit
+policy takes precedence over the scope declaration, so
 `cache=pl.CachePolicy.DEFAULT` opts one read back into the cache inside a
 bypassing scope. The same precedence applies to the new A5 CachePolicy modes.
 From here the kwarg simply rides the op through the remaining passes to codegen, the way
@@ -228,6 +230,21 @@ the original buffer. When a parameter initially marked as input backs a
 reshape and a child writes to that buffer, the pass infers InOut to retain
 the incoming data. An explicit Out declaration still describes output-only
 storage.
+
+After inference, the pass orders tensor parameters as `In`, `InOut`, then
+`Out`. Scalars and communication contexts keep their positions. For a non-void
+signature with one result per writable tensor, each newly writable parameter
+also gets a result. The pass traces the original results to their storage and
+updates `Call` and `Submit` together. For example, promoting `tmp` to `Out`
+changes `f(tmp, x, out) -> out` to `f(x, tmp, out) -> (tmp, out)`. A caller that
+previously read the only result now reads slot 1. A Submit's task ID moves to
+slot 2.
+
+The host binds an uncalled orchestration entry by position. The pass keeps
+its declared directions when a promotion would reorder its arguments or
+add public results. Even when a promotion preserves the argument order,
+the entry returns its results in the authored order. Internal launches
+still use their inferred directions.
 
 ## Where a Bridged Load Lands
 
@@ -624,7 +641,7 @@ Only the small index / page-table metadata is scalar-read from GM; the bulk KV d
 | Op | Lowers to | Role |
 | -- | --------- | ---- |
 | `tensor.create_l1(shape, dtype, transpose=...)` | `tile.create(target_memory=Mat, transpose=...)` | seed the loop-carried L1 accumulator |
-| `tensor.gather_row(acc, src, dst_off, src_off, shapes, valid_shape=..., transpose=...)` | `tile.gather_row` (DPS) | DMA one **caller-addressed** GM row into `acc` |
+| `tensor.gather_row(acc, src, dst_off, src_off, shapes, transpose=..., valid_shape=..., cache=...)` | `tile.gather_row` (DPS) | DMA one **caller-addressed** GM row into `acc` |
 
 Both deduce a `TensorType`, so the gathered result composes with tensor-level `tensor.matmul` / softmax; both are registered self-loading (`src` stays GM). The caller computes `src_off` and the `dst_off` slot, then fills the accumulator row by row in its own loop.
 

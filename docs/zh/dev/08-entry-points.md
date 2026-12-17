@@ -119,7 +119,7 @@ ir.DistributedCompiledProgram.from_dir(
 | 设置项 | `execute_compiled` | `CompiledProgram.__call__` |
 | ------ | ------------------ | -------------------------- |
 | `platform` | 显式传入的参数 | 传了 config 就取 `config.platform`，否则取产物自带的 |
-| `device_id` / `dfx` / `aicpu_thread_num` | 显式传入的参数 | 一律取自 `config` |
+| `device_id` / `dfx` | 显式传入的参数 | 一律取自 `config` |
 | ring 覆写项 | 取自 `config` | 取自 `config` |
 
 也就是说，仅为 ring 尺寸而传的 `config` 会顺带接管其余各项；而
@@ -140,8 +140,8 @@ cfg = dataclasses.replace(
 ir.CompiledProgram.from_dir(work_dir)(*args, config=cfg)
 ```
 
-`dfx` 与 `aicpu_thread_num` 不需要翻译：各个 DFX 开关与 `aicpu_thread_num`
-本来就是 `RunConfig` 的字段。传给
+在 `RunConfig` 上直接设置各个 DFX 开关。平台自动选择 AICPU 线程数，迁移时请省略
+已弃用的 `aicpu_thread_num` 参数。传给
 `from_dir(backend_type=..., execution_mode=...)` 的目标用于**不带 config** 的调用。
 
 ## 迁移旧 platform 示例
@@ -182,7 +182,7 @@ compiled(*tensors, config=config)
 | 由谁读取 | 类型 | 字段 |
 | -------- | ---- | ---- |
 | `ir.compile` | `CompileOptions` | `backend_type`、`execution_mode`（兼容旧 `platform`）、`strategy`、`dump_passes`、`dump_ptoas_passes`、`profiling`（`compile_profiling`）、`diagnostic_phase`、`disabled_diagnostics`、`analyze_auto_scopes_for_deps`、`output_dir`（`save_kernels_dir`）、`memory_planner`、`sync_strategy`、`distributed_config`, `allow_reg_spill` |
-| 派发 | `RunOptions` | `platform`、`device_id`、`aicpu_thread_num`、`ring_*` 覆写项（[Ring 尺寸](05-runtime-ring-sizing.md)），以及内嵌的 `DfxOptions` |
+| 派发 | `RunOptions` | `platform`、`device_id`、`ring_*` 覆写项（[Ring 尺寸](05-runtime-ring-sizing.md)），以及内嵌的 `DfxOptions` |
 | 一次派发采集哪些诊断 | `DfxOptions` | `enable_chip_swimlane`、`enable_dump_args`、`enable_pmu`、`enable_dep_gen`、`enable_scope_stats`（[DFX](03-runtime-dfx.md)） |
 | 仅系统测试 harness | —— | `rtol`、`atol`、`golden_data_dir`、`save_kernels`、`codegen_only` |
 | 无人读取 —— 派生 | —— | `backend_type`，是 RunConfig 的 `arch` 存储字段的构造及读取别名 |

@@ -424,6 +424,33 @@ def test_does_not_merge_a_session_read_by_a_controlled_transfer():
     ir.assert_structural_equal(_unstamped(after), _unstamped(ssa))
 
 
+def test_does_not_merge_a_session_read_by_a_controlled_put_transfer():
+    """The controlled-session carve-out covers PUT and GET identically."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, dst: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32]):
+            ctx = pld.system.get_comm_ctx(dst)
+            first = pld.system.make_session(ctx)
+            second = pld.system.make_session(ctx)
+            after, e1 = pld.tile.put_async(
+                dst,
+                1,
+                src,
+                first,
+                submit_mode=pld.AsyncSubmitMode.Defer,
+                batch_size=4,
+            )
+            pld.system.wait_event(e1, first)
+            _later, e2 = pld.tile.put_async(after, 1, src, second)
+            pld.system.wait_event(e2, second)
+
+    ssa = passes.convert_to_ssa()(Before)
+    after = passes.materialize_async_sessions()(ssa)
+    ir.assert_structural_equal(_unstamped(after), _unstamped(ssa))
+
+
 def test_does_not_merge_a_session_whose_transfer_sets_only_a_cqe_policy():
     """``cqe_policy`` alone marks a session controlled, so it is excluded from merging.
 

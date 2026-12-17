@@ -183,6 +183,30 @@ class TestIterArgReuse:
         After = _run_to_optimize_orch_tensors(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_no_dep_output_blocks_iter_arg_merge(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def update(
+                self, acc: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                tile = pl.load(acc, [0], [64])
+                result = pl.store(pl.tile.add(tile, tile), [0], dst)
+                return result
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, seed: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                for i, (acc,) in pl.range(10, init_values=(seed,)):
+                    dst = pl.create_tensor([64], dtype=pl.FP32)
+                    result = self.update(acc, pl.no_dep(dst))
+                    final = pl.yield_(result)
+                return pl.assemble(destination, final, [0])
+
+        before = _run_prereqs_only(Before)
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(before), before)
+
     def test_iter_arg_merge_preserves_dump_vars(self):
         """The Out->InOut merge rewrites the incore call site; a ``kAttrDumpVars``
         tag on a surviving (non-merged) In arg must ride through the rewrite.
@@ -224,12 +248,21 @@ class TestIterArgReuse:
 
         After = _run_to_optimize_orch_tensors(Before)
 
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, After, "OptimizeOrchTensors")
+        kernel = After["main_incore_0"]
+        assert kernel is not None
+        assert [p.name_hint.split("__")[0] for p in kernel.params] == ["x", "acc"]
         dump_var_names: list[str] = []
 
         class _Collector(ir.IRVisitor):
             def visit_call(self, op):
                 name = getattr(getattr(op, "op", None), "name", "")
                 if name == "main_incore_0":
+                    x, acc = op.args
+                    assert isinstance(x, ir.Var) and x.name_hint.startswith("x")
+                    assert isinstance(acc, ir.IterArg) and acc.name_hint.startswith("acc")
                     dv = (op.attrs or {}).get("dump_vars")
                     if dv:
                         dump_var_names.extend(v.name_hint.split("__", 1)[0] for v in dv)
@@ -530,6 +563,37 @@ class TestIterArgReuse:
         # acc is read again by reader — merging main_incore_0's In/Out would
         # corrupt it. Expected: Before is unchanged.
         ir.assert_structural_equal(After, Before)
+
+    def test_submit_sibling_keeps_explicit_output(self):
+        """The assigned Call's reuse proof cannot remove the Submit's destination."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                tile = pl.load(x, [0], [64])
+                for i, (a,) in pl.range(3, init_values=(tile,)):
+                    final = pl.yield_(pl.tile.add(a, a))
+                result = pl.store(final, [0], out)
+                return result
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                tmp = pl.create_tensor([64], dtype=pl.FP32)
+                updated = self.kernel(x, tmp)
+                with pl.manual_scope():
+                    result, tid = pl.submit(self.kernel, updated, out)
+                return result
+
+        after = passes.optimize_orch_tensors()(Before)
+        ir.assert_structural_equal(after, Before)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "OptimizeOrchTensors")
 
     def test_standalone_call_unsafe_sibling_blocks_merge(self):
         """When the same callee has multiple standalone call sites, the merge

@@ -620,12 +620,12 @@ def test_existing_out_precedes_added_output_and_comm_ctx(add_fresh_output):
     expected_group = ir.Function(
         "mixed",
         [expected_x, *[(value, ir.ParamDirection.Out) for value in storage], expected_ctx],
-        [tensor_type],
+        [tensor_type] * len(storage),
         ir.SeqStmts(
             [
                 ir.AssignStmt(expected_pair, expected_submit, span),
                 ir.AssignStmt(expected_result, ir.TupleGetItemExpr(expected_pair, 0, span), span),
-                ir.ReturnStmt([expected_result], span),
+                ir.ReturnStmt([*storage[:-1], expected_result], span),
             ],
             span,
         ),

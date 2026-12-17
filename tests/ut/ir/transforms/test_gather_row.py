@@ -330,6 +330,42 @@ def test_gather_row_valid_shape_is_keyword_only():
         keyword_only = [p.name for p in params if p.kind is p.KEYWORD_ONLY]
         assert positional[5] == "transpose", f"{name}: 6th positional is {positional[5]!r}, not 'transpose'"
         assert "valid_shape" in keyword_only, f"{name}: valid_shape must be keyword-only"
+        assert "cache" in keyword_only, f"{name}: cache must be keyword-only"
+
+
+def test_gather_row_read_policy_survives_conversion_and_roundtrip():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, src: pl.Tensor[[16, 128], pl.BF16]):
+            dst = pl.create_l1([16, 128], pl.BF16)
+            _updated = pl.gather_row(
+                dst,
+                src,
+                [0, 0],
+                [0, 0],
+                [16, 128],
+                valid_shape=[8, 128],
+                cache=pl.CachePolicy.NORMAL_LAST_VICTIM,
+            )
+
+    text = ir.python_print(Program, format=False)
+    assert "cache=pl.CachePolicy.NORMAL_LAST_VICTIM" in text
+    ir.assert_structural_equal(Program, pl.parse(text))
+    lowered = _print_after_convert(Program)
+    gather = next(line for line in lowered.splitlines() if "pl.tile.gather_row(" in line)
+    assert "valid_shape=[8, 128]" in gather and "cache=pl.CachePolicy.NORMAL_LAST_VICTIM" in gather
+
+
+def test_gather_row_rejects_scalar_cache_policy():
+    with pytest.raises(InvalidOperationError, match="DCACHE_BYPASS applies only to scalar"):
+
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, src: pl.Tensor[[2, 128], pl.BF16]):
+                tile = pl.tile.create([2, 128], pl.BF16, target_memory=pl.Mem.Vec)
+                pl.gather_row(tile, src, [0, 0], [0, 0], [2, 128], cache=pl.CachePolicy.DCACHE_BYPASS)
 
 
 def test_gather_row_rejects_non_integer_valid_shape():

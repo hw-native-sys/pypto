@@ -2470,11 +2470,11 @@ class TestMaterializeWrapperDirections:
                 self,
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
                 scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 r = self.kernel(
                     scratch, out, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]}
                 )
-                return r
+                return r, scratch
 
             @pl.function
             def main(
@@ -2486,14 +2486,234 @@ class TestMaterializeWrapperDirections:
                 # `a` resolves to OutputExisting *because* group's `scratch`
                 # survived as Out — the monotone-merge guarantee, observable at
                 # the call site.
-                r = self.group(
+                results = self.group(
                     dst, a, attrs={"arg_directions": [pl.adir.output_existing, pl.adir.output_existing]}
                 )
+                r = results[0]
                 return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
         _verify_call_directions(After)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, After, "DeriveCallDirections")
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_promoted_out_moves_before_same_type_output(self, packed):
+        """The old (a, b) payload must stay observable when b becomes InOut."""
+        pair = "pl.Tuple" if packed else "tuple"
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def update(self, b: pl.InOut[pl.Tensor[[8], pl.FP32]]):
+        return
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> {pair}[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        self.update(b)
+        return a, b
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        with pl.manual_scope():
+            first = pl.submit(self.group, a, b)
+            done = first[{1 if packed else 2}]
+            second = pl.submit(self.group, a, b, deps=[done])
+            {"results = second[0]" if packed else ""}
+            x = {"results" if packed else "second"}[0]
+            y = {"results" if packed else "second"}[1]
+        return x, y
+""")
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def update(self, b: pl.InOut[pl.Tensor[[8], pl.FP32]]):
+        return
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, b: pl.InOut[pl.Tensor[[8], pl.FP32]], a: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        self.update(b, attrs={{"arg_directions": [pl.adir.inout]}})
+        return b, a
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        with pl.manual_scope():
+            first = pl.submit(
+                self.group, b, a, attrs={{"arg_directions": [pl.adir.inout, pl.adir.output_existing]}}
+            )
+            done = first[2]
+            second = pl.submit(
+                self.group, b, a, deps=[done], attrs={{"arg_directions": [pl.adir.inout, pl.adir.inout]}}
+            )
+            {"results = (second[1], second[0])" if packed else ""}
+            x = {"results[0]" if packed else "second[1]"}
+            y = {"results[1]" if packed else "second[0]"}
+        return x, y
+""")
+        after = passes.derive_call_directions()(before)
+        ir.assert_structural_equal(after, expected)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "DeriveCallDirections")
+        _verify_call_directions(after)
+        group = after["group"]
+        main = after["main"]
+        assert group is not None and main is not None
+        assert [p.name_hint for p in group.params] == ["b", "a"]
+        assert ir.returned_param_indices(group, after) == [0, 1]
+        assert ir.returned_param_indices(main, after) == [0, 1]
+        ir.assert_structural_equal(passes.derive_call_directions()(after), after)
+
+    @pytest.mark.parametrize("reversed_pair", [False, True])
+    def test_packed_variable_preserves_writeback_sources(self, reversed_pair):
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def update(self, b: pl.InOut[pl.Tensor[[8], pl.FP32]]):
+        return
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        self.update(b)
+        res = {"(b, a)" if reversed_pair else "(a, b)"}
+        return res
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        pair = self.group(a, b)
+        return pair[0], pair[1]
+""")
+        after = passes.derive_call_directions()(before)
+        main, group, update = after["main"], after["group"], after["update"]
+        assert main is not None and group is not None and update is not None
+        assert [p.name_hint for p in group.params] == ["b", "a"]
+        assert ir.returned_param_indices(main, after) == ([1, 0] if reversed_pair else [0, 1])
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.ReturnParamsExplicit)
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(
+            props, ir.Program([group, update], "Device", group.span), "DeriveCallDirections"
+        )
+
+    def test_direct_return_of_widened_call_runs_once(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def write(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                return
+
+            @pl.function(type=pl.FunctionType.Group)
+            def group(
+                self,
+                tmp: pl.Tensor[[8], pl.FP32],
+                x: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+            ) -> pl.Tensor[[8], pl.FP32]:
+                self.write(tmp)
+                return out
+
+            @pl.function(type=pl.FunctionType.Spmd)
+            def forward(
+                self,
+                tmp: pl.Tensor[[8], pl.FP32],
+                x: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+            ) -> pl.Tensor[[8], pl.FP32]:
+                result = self.group(tmp, x, out)
+                return result
+
+        # Exercise the pre-SSA form even if the parser binds the call first.
+        forward = Before["forward"]
+        group, write = Before["group"], Before["write"]
+        assert forward is not None and group is not None and write is not None
+        assert isinstance(forward.body, ir.SeqStmts)
+        assign = forward.body.stmts[0]
+        assert isinstance(assign, ir.AssignStmt) and isinstance(assign.value, ir.Call)
+        direct = ir.Function(
+            "forward",
+            list(zip(forward.params, forward.param_directions, strict=True)),
+            forward.return_types,
+            ir.ReturnStmt([assign.value], forward.span),
+            forward.span,
+            ir.FunctionType.Spmd,
+        )
+        after = passes.derive_call_directions()(ir.Program([write, group, direct], "Direct", forward.span))
+        wrapper = after["forward"]
+        assert wrapper is not None
+        assert isinstance(wrapper.body, ir.SeqStmts)
+        launch, projection, ret = wrapper.body.stmts
+        assert isinstance(launch, ir.AssignStmt) and isinstance(launch.value, ir.Call)
+        assert launch.value.op.name == "group"
+        assert isinstance(projection, ir.AssignStmt) and isinstance(projection.value, ir.TupleGetItemExpr)
+        assert projection.value.tuple is launch.var and projection.value.index == 1
+        assert isinstance(ret, ir.ReturnStmt)
+        assert ir.returned_param_indices(wrapper, after) == [1, 2]
+
+    def test_first_writeback_preserves_empty_tuple_payload(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def write(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                return
+
+            @pl.function(type=pl.FunctionType.Group)
+            def group(self, dst: pl.Tensor[[8], pl.FP32]) -> pl.Tuple[()]:
+                self.write(dst)
+                empty = ()
+                return empty
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                with pl.manual_scope():
+                    launch = pl.submit(self.group, dst)
+                    _payload = launch[0]
+                    done = launch[1]
+                    _fence = pl.system.task_dummy(deps=[done])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIV)
+            def write(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                return
+
+            @pl.function(type=pl.FunctionType.Group)
+            def group(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+                self.write(dst, attrs={"arg_directions": [pl.adir.output_existing]})
+                _empty = ()
+                return dst
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                with pl.manual_scope():
+                    launch = pl.submit(self.group, dst, attrs={"arg_directions": [pl.adir.output_existing]})
+                    _payload = ()
+                    done = launch[1]
+                    _fence = pl.system.task_dummy(deps=[done])
+
+        after = passes.derive_call_directions()(Before)
+        ir.assert_structural_equal(after, Expected)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "DeriveCallDirections")
+        _verify_call_directions(after)
+        group = after["group"]
+        assert group is not None and ir.returned_param_indices(group, after) == [0]
 
     def test_mutually_recursive_wrappers_reach_a_fixed_point(self):
         """A wrapper cycle must not lose a write dependency, whatever the visit order.

@@ -142,7 +142,7 @@ from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import AtomicType, CachePolicy, Expr, MemorySpace, PadValue, TensorLayout
 
 from ..typing import BoolLike, IntLike, Ptr, Scalar, Tensor, Tile, predicate_to_expr
-from ._utils import _normalize_intlike
+from ._utils import _normalize_intlike, _tile_read_cache_policy
 
 # Bound TypeVar lets slice / assemble propagate the caller's concrete tensor
 # class (Tensor or its DistributedTensor subclass) through to the return type.
@@ -655,18 +655,20 @@ def set_validshape(tensor: Tensor, valid_rows: IntLike, valid_cols: IntLike) -> 
     return Tensor(expr=call_expr)
 
 
-def full(shape: Sequence[IntLike], dtype: DataType, value: int | float) -> Tensor:
+def full(shape: Sequence[IntLike], dtype: DataType, value: int | float | Expr | Scalar) -> Tensor:
     """Create a tensor of specified shape filled with a constant value.
 
     Args:
         shape: Shape of the tensor
         dtype: Data type of tensor elements
-        value: Filling scalar value (int or float)
+        value: Numeric fill value, or the parser's already-folded scalar constant.
+            A non-constant runtime value is not supported.
 
     Returns:
         Tensor wrapping the full operation
     """
-    call_expr = _ir_ops.full(_normalize_intlike(shape), dtype, value)
+    value_expr = value.unwrap() if isinstance(value, Scalar) else value
+    call_expr = _ir_ops.full(_normalize_intlike(shape), dtype, value_expr)
     return Tensor(expr=call_expr)
 
 
@@ -2710,6 +2712,7 @@ def gather_row(  # noqa: PLR0913
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: CachePolicy | None = None,
 ) -> Tensor:
     """Gather one GM row into a sub-region of an on-chip accumulator (DPS).
 
@@ -2731,6 +2734,7 @@ def gather_row(  # noqa: PLR0913
             all of it. May hold runtime ``Scalar`` values, so a dynamic row count
             leaves the accumulator's allocation and layout untouched. Not
             supported together with ``transpose=True``.
+        cache: Optional per-transfer GM read policy, as for tile loads.
         transpose: Place the GM row ``[r, c]`` as an L1 column ``[c, r]`` — use
             for a matmul B-operand whose consumer would otherwise need ``b_trans``.
 
@@ -2745,6 +2749,7 @@ def gather_row(  # noqa: PLR0913
         _normalize_intlike(src_offset),
         _normalize_intlike(shapes),
         transpose,
+        cache=_tile_read_cache_policy(cache, "gather_row"),
         valid_shape=_normalize_intlike(valid_shape) if valid_shape is not None else None,
     )
     return Tensor(expr=call_expr)

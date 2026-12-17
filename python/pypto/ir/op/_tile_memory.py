@@ -422,6 +422,7 @@ def gather_row(  # noqa: PLR0913
     span: Span | None = None,
     *,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
+    cache: int | None = None,
 ) -> Call:
     """Load a GM window directly into a sub-region of an on-chip (Mat/Vec) tile.
 
@@ -440,6 +441,7 @@ def gather_row(  # noqa: PLR0913
             compile-time constant.
         valid_shape: Transfer extent within ``shapes``, or a MakeTuple.
             Ordinary layouts may use runtime ``Scalar[INDEX]`` values. Defaults to ``shapes``.
+        cache: Optional per-transfer GM read policy, as for tile loads.
         transpose: Place the GM row ``[r, c]`` as an L1 column ``[c, r]``.
         span: Optional source span for debugging (auto-captured if not provided).
 
@@ -453,7 +455,10 @@ def gather_row(  # noqa: PLR0913
     args: list[Any] = [dst, src, dst_off, src_off, shapes_tuple]
     if valid_shape is not None:
         args.append(_to_make_tuple(valid_shape, actual_span))
-    return _ir_core.create_op_call("tile.gather_row", args, {"transpose": transpose}, actual_span)
+    kwargs: dict[str, Any] = {"transpose": transpose}
+    if cache is not None:
+        kwargs["cache"] = cache
+    return _ir_core.create_op_call("tile.gather_row", args, kwargs, actual_span)
 
 
 def concat(

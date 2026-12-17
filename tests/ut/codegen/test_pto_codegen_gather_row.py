@@ -68,10 +68,10 @@ def _build_program(*, transpose: bool):
     return Program
 
 
-def _codegen_incore(program) -> str:
+def _codegen_incore(program, target: BackendType = BackendType.Ascend910) -> str:
     """Run the Default pipeline + PTO codegen, returning the InCore kernel's MLIR."""
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910)
+    backend.set_backend_type(target)
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     optimized = pm.run_passes(program)
     gen = codegen.PTOCodegen()
@@ -266,6 +266,122 @@ def test_gather_row_static_valid_shape_stays_static():
     assert f"v_row={STATIC_ROWS}, v_col={HEAD_DIM}" in result_type
     assert "v_row=?" not in result_type
     assert f"!pto.partition_tensor_view<{STATIC_ROWS}x{HEAD_DIM}xbf16>" in mlir
+
+
+@pytest.mark.ptoas_compile
+def test_gather_row_per_window_cache_hints(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            main_kv: pl.Tensor[[4, 512], pl.INT8],
+            extra_kv: pl.Tensor[[4, 512], pl.INT8],
+            out: pl.Out[pl.Tensor[[6, 544], pl.INT8]],
+        ) -> pl.Tensor[[6, 544], pl.INT8]:
+            # The UB pitch includes padding. Only the payload and the
+            # addressed rows may be written by each transfer.
+            kv = pl.tile.full([6, 544], pl.INT8, 0)
+            kv = pl.gather_row(
+                kv,
+                main_kv,
+                [0, 0],
+                [2, 0],
+                [2, 544],
+                valid_shape=[2, 512],
+                cache=pl.CachePolicy.NORMAL_LAST_VICTIM,
+            )
+            kv = pl.tile.gather_row(
+                kv,
+                extra_kv,
+                [2, 0],
+                [0, 0],
+                [2, 544],
+                valid_shape=[2, 512],
+                cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+            )
+            # A static empty window cannot create a third hinted DMA.
+            kv = pl.gather_row(
+                kv,
+                main_kv,
+                [4, 0],
+                [4, 0],
+                [2, 544],
+                valid_shape=[0, 512],
+                cache=pl.CachePolicy.NOT_ALLOC_DROP,
+            )
+            return pl.store(kv, [0, 0], out)
+
+    mlir = _codegen_incore(Program, BackendType.Ascend950)
+    first, second = [line for line in mlir.splitlines() if "pto.tload " in line]
+    assert "#pto.load_l2_hint<normal_last_victim>" in first
+    assert "#pto.load_l2_hint<not_alloc_keep>" in second
+    assert "not_alloc_drop" not in mlir
+    views = [line for line in mlir.splitlines() if " = pto.subview " in line]
+    assert len(views) == 2
+    for row, view, load in zip((0, 2), views, (first, second), strict=True):
+        assert f"[%c{row}_index, %c0_index] sizes [2, 544] valid [%c2_index, %c512_index]" in view
+        assert f"outs({view.split()[0]} :" in load
+    assert mlir.count("pto.alloc_tile ") == 1
+    assert "pto.tmov" not in mlir
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "gather_windows", str(tmp_path))
+        assert cpp.count("TLOAD") == 2
+        assert "TLOAD<pto::TLoadL2Hint::NormalLastVictim>" in cpp
+        assert "TLOAD<pto::TLoadL2Hint::NotAllocKeep>" in cpp
+
+
+def test_gather_row_cache_on_dynamic_window_is_local():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            src: pl.Tensor[[4, 512], pl.INT8],
+            out: pl.Out[pl.Tensor[[4, 512], pl.INT8]],
+            rows: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[4, 512], pl.INT8]:
+            kv = pl.tile.full([4, 512], pl.INT8, 0)
+            kv = pl.gather_row(
+                kv,
+                src,
+                [0, 0],
+                [0, 0],
+                [2, 512],
+                valid_shape=[rows, 512],
+                cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+            )
+            kv = pl.gather_row(kv, src, [2, 0], [2, 0], [2, 512])
+            return pl.store(kv, [0, 0], out)
+
+    mlir = _codegen_incore(Program, BackendType.Ascend950)
+    first, second = [line for line in mlir.splitlines() if "pto.tload " in line]
+    assert mlir.index("scf.if") < mlir.index("pto.subview") < mlir.index(first)
+    assert "!pto.partition_tensor_view<?x512xi8>" in first
+    assert "not_alloc_keep" in first and "l2_hint" not in second
+    with pytest.raises(ValueError, match="is only supported on A5"):
+        _codegen_incore(Program, BackendType.Ascend910)
+
+
+def test_gather_row_honors_source_cache_policy_and_explicit_default():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, src: pl.Tensor[[4, 32], pl.FP32], out: pl.Out[pl.Tensor[[4, 32], pl.FP32]]
+        ) -> pl.Tensor[[4, 32], pl.FP32]:
+            # The outlined scope carries BYPASS for parameter 0 (src).
+            pl.func_attr({"cache_policy": [(0, 1)]})
+            buf = pl.tile.create([4, 32], pl.FP32, target_memory=pl.Mem.Vec)
+            buf = pl.gather_row(buf, src, [0, 0], [0, 0], [2, 32])
+            buf = pl.gather_row(buf, src, [2, 0], [2, 0], [2, 32], cache=pl.CachePolicy.DEFAULT)
+            return pl.store(buf, [0, 0], out)
+
+    mlir = _codegen_incore(Program)
+    first, second = [line for line in mlir.splitlines() if "pto.tload " in line]
+    assert "cache_policy = #pto.load_cache_policy<l2_bypass>" in first
+    assert "offset = %__pypto_l2_cache_offset : i64" in first
+    assert "cache_policy" not in second and "offset =" not in second
 
 
 if __name__ == "__main__":

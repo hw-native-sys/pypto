@@ -118,7 +118,10 @@ def test_group_computed_tensor_output_full_codegen(tmp_path):
     assert consumer.func_type == ir.FunctionType.AIC
     assert len(main.params) == 4
     assert len(group.params) == 5
-    assert len(group.return_types) == 1
+    # The internal scratch is a physical writeback. Only out crosses the host boundary.
+    assert len(group.return_types) == 2
+    assert ir.returned_param_indices(group, after) == [3, 4]
+    assert len(main.return_types) == 1
 
     group_calls = _CallCollector()
     group_calls.visit_stmt(group.body)

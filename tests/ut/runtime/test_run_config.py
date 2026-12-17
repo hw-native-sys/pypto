@@ -595,8 +595,7 @@ def test_invalid_calendar_pgo_mode(mode, error):
 class TestMakeCallConfigRing:
     """Verify L3 ``_make_call_config`` overlays per-dispatch ring sizing.
 
-    The ``aicpu_thread_num`` baseline always comes from the
-    program's :class:`DistributedConfig`; a per-dispatch :class:`RunConfig`
+    Simpler owns thread selection. A per-dispatch :class:`RunConfig`
     overlays the ``ring_*`` overrides on top. ``None`` leaves every ring field
     at the runtime's ``0`` default.
     """
@@ -605,7 +604,7 @@ class TestMakeCallConfigRing:
         from pypto.ir import DistributedConfig  # noqa: PLC0415
 
         cfg = _make_dist_call_config_with_fake(DistributedConfig(), None, monkeypatch)
-        assert cfg.aicpu_thread_num == 0
+        assert not hasattr(cfg, "aicpu_thread_num")
         assert cfg.runtime_env.ring_task_window == 0
         assert cfg.runtime_env.ring_heap == 0
         assert cfg.runtime_env.ring_dep_pool == 0
@@ -624,14 +623,16 @@ class TestMakeCallConfigRing:
         assert cfg.runtime_env.ring_heap == 2 * 1024 * 1024
         assert cfg.runtime_env.ring_dep_pool == 128
 
-    def test_baseline_preserved_and_partial_ring_overlay(self, monkeypatch):
+    @pytest.mark.parametrize("baseline,override", [(3, None), (0, 4), (3, 4)])
+    def test_legacy_thread_count_ignored_and_partial_ring_overlay(self, monkeypatch, baseline, override):
         from pypto.ir import DistributedConfig  # noqa: PLC0415
 
-        dc = DistributedConfig(aicpu_thread_num=3)
-        run_config = RunConfig(platform="a2a3sim", ring_heap=1024 * 1024)
-        cfg = _make_dist_call_config_with_fake(dc, run_config, monkeypatch)
-        # DistributedConfig baseline is preserved.
-        assert cfg.aicpu_thread_num == 3
+        dc = DistributedConfig(aicpu_thread_num=baseline)
+        run_config = RunConfig(platform="a2a3sim", ring_heap=1024 * 1024, aicpu_thread_num=override)
+        with pytest.warns(DeprecationWarning, match="aicpu_thread_num") as notices:
+            cfg = _make_dist_call_config_with_fake(dc, run_config, monkeypatch)
+        assert len(notices) == 1 and notices[0].filename == __file__
+        assert not hasattr(cfg, "aicpu_thread_num")
         # Only the provided ring field is written; the rest stay at 0.
         assert cfg.runtime_env.ring_heap == 1024 * 1024
         assert cfg.runtime_env.ring_task_window == 0
@@ -791,6 +792,14 @@ class TestRunConfigCompileForwarding:
 
         assert set(kwargs) <= accepted
 
+    def test_replay_warns_on_legacy_run_config(self, tmp_path, stub_device_runner):
+        config = RunConfig(platform="a2a3sim", aicpu_thread_num=4)
+        stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
+        with pytest.warns(DeprecationWarning, match="aicpu_thread_num") as notices:
+            _execute_compiled(tmp_path, [], platform="a2a3sim", device_id=0, config=config)
+        assert len(notices) == 1 and notices[0].filename == __file__
+        assert "aicpu_thread_num" not in stub_device_runner._execute_on_device.call_args.kwargs
+
     def test_execute_compiled_accepts_auto_scope_deps_switch(self, tmp_path, stub_device_runner):
         config = RunConfig(platform="a2a3sim", ring_heap=1024 * 1024)
         stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
@@ -807,7 +816,7 @@ class TestRunConfigCompileForwarding:
         assert stub_device_runner._compile_and_assemble.call_args.args[1] == "a2a3sim"
         execute_call = stub_device_runner._execute_on_device.call_args
         assert execute_call.args[3] == "fake_runtime"
-        assert execute_call.kwargs["aicpu_thread_num"] is None
+        assert "aicpu_thread_num" not in execute_call.kwargs
         assert execute_call.kwargs["config"] is config
 
     def test_execute_compiled_serializes_dispatch_config_for_dep_capture(
@@ -842,6 +851,7 @@ class TestRunConfigCompileForwarding:
         )
 
         assert stub_device_runner._execute_on_device.call_args.kwargs["config"] is config
+        assert "aicpu_thread_num" not in captured["spec"]
         assert captured["spec"]["calendar_pgo_mode"] == 1
         assert captured["spec"]["ring_overrides"] == {
             "ring_task_window": [16, 32, 64, 128],

@@ -579,7 +579,7 @@ def _compile_and_assemble_locked(
         callable, the runtime name (e.g. ``"tensormap_and_ringbuffer"``),
         and the full ``RUNTIME_CONFIG`` dict loaded from
         ``kernel_config.py``. Callers can read defaults such as
-        ``aicpu_thread_num`` from ``runtime_config`` — keys are only
+        ``enable_sdma`` from ``runtime_config`` — keys are only
         present when the producer of the artifact opted to bake them in.
 
     Raises:
@@ -801,7 +801,6 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     device_id: int,
     *,
     level: int = 2,
-    aicpu_thread_num: int | None = None,
     enable_sdma: bool = False,
     output_prefix: str | None = None,
     enable_chip_swimlane: int | bool = 0,
@@ -834,8 +833,6 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             supported; passing any other value raises ``ValueError``. The
             parameter exists so callers can plumb level through ahead of L3
             user-API support.
-        aicpu_thread_num: Number of AICPU threads. ``None`` leaves the
-            field unset and uses the simpler runtime default.
         enable_sdma: Whether the worker must provision the SDMA workspace
             required by prefetch artifacts. Defaults to ``False`` for legacy,
             hand-built, and non-prefetch callables.
@@ -917,8 +914,6 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     from .worker import _device_init_lock  # noqa: PLC0415
 
     cfg = CallConfig()
-    if aicpu_thread_num is not None:
-        cfg.aicpu_thread_num = aicpu_thread_num
     # CallConfig nanobind setters: ``enable_chip_swimlane`` accepts a bool or
     # level, while ``enable_dep_gen`` takes `bool`; ``enable_pmu`` is a raw
     # ``int32_t`` (0 disabled, >0 event type); ``enable_dump_args`` is a dump

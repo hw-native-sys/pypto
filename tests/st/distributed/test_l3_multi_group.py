@@ -13,9 +13,9 @@ End-to-end exercise of the multi-comm-domain codegen. The N4 ``MaterializeCommDo
 pass clusters allocs by their dispatch device subset; this test produces two
 distinct (and intentionally *overlapping*) comm domains and validates that:
 
-* Host_orch python emits two nested ``with orch.allocate_domain(...)`` blocks
+* Host_orch python acquires two separate domains
   (one per group; verified at codegen-text level by
-  ``test_two_groups_emit_nested_allocate_domain``).
+  ``test_two_groups_emit_domain_acquisitions``).
 * The simpler runtime brings up two independent HCCL communicators (one per
   group). The shared device participates in BOTH communicators without window
   aliasing — each group's window is fully isolated.
@@ -128,15 +128,15 @@ def _build_two_group_swap_program():
 
             # Group A: devices {0, 1}. Within-group rank == r, peer = 1 - r.
             for r in pl.range(2):
-                scratch = pld.window(scratch_a_buf, [SIZE], dtype=pl.FP32)
-                signal = pld.window(signal_a_buf, [1], dtype=pl.INT32)
+                scratch = pld.window(scratch_a_buf, [1, SIZE], dtype=pl.FP32)
+                signal = pld.window(signal_a_buf, [1, 1], dtype=pl.INT32)
                 self.chip_orch(inputs[r], scratch, signal, outputs_a[r], 1 - r, device=r)
 
             # Group B: devices {1, 2} — overlaps group A on device 1.
             # Within-group rank = r - 1, peer = 2 - r.
             for r in pl.range(1, 3):
-                scratch = pld.window(scratch_b_buf, [SIZE], dtype=pl.FP32)
-                signal = pld.window(signal_b_buf, [1], dtype=pl.INT32)
+                scratch = pld.window(scratch_b_buf, [1, SIZE], dtype=pl.FP32)
+                signal = pld.window(signal_b_buf, [1, 1], dtype=pl.INT32)
                 self.chip_orch(inputs[r], scratch, signal, outputs_b[r], 2 - r, device=r)
 
     return TwoGroupSwap

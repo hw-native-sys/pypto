@@ -163,7 +163,10 @@ def _compute_stream_entry(bits):
                 state = pl.reg.squeeze_store_step(state, destination, flipped, keep)
                 destination = pl.reg.squeeze_store_flush(state, destination)
                 status = pl.reg.squeeze_store_status(destination, status)
-            pl.tile.write(guarded, [0], pl.cast(pl.tile.read(status, [0]), carrier))
+                nbytes = pl.cast(pl.tile.read(status, [0]), dtype)
+                counts = pl.reg.broadcast(nbytes, lanes=lanes, dtype=dtype)
+                first = pl.reg.active_mask(1, lanes=lanes)
+                _written = pl.reg.store(destination, 0, counts, first)
             _out = pl.store(pl.reshape(guarded, [1, capacity]), [0, 0], out)
         return out
 

@@ -2210,6 +2210,7 @@ def gather_row(
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> Tensor: ...
 @overload
 def gather_row(
@@ -2221,6 +2222,7 @@ def gather_row(
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> Tile: ...
 def gather_row(
     dst: object,
@@ -2231,17 +2233,19 @@ def gather_row(
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> Tensor | Tile:
     """Load a GM window into a sub-region of an on-chip accumulator in place.
 
-    Dispatches on the type of ``dst``. For a tile destination, see
+    The optional ``cache`` keyword applies the same GM read policies as ``pl.load``
+    to this transfer. Dispatches on the type of ``dst``. For a tile destination, see
     ``pypto.language.op.tile_ops.gather_row`` for ``MX_A_ND`` requirements.
     """
     args = (src, dst_offset, src_offset, shapes, transpose)
     if isinstance(dst, Tensor):
-        return _tensor.gather_row(dst, *args, valid_shape=valid_shape)
+        return _tensor.gather_row(dst, *args, valid_shape=valid_shape, cache=cache)
     if isinstance(dst, Tile):
-        return _tile.gather_row(dst, *args, valid_shape=valid_shape)
+        return _tile.gather_row(dst, *args, valid_shape=valid_shape, cache=cache)
     raise TypeError(f"pl.gather_row: expected Tensor or Tile destination, got {type(dst).__name__}")
 
 

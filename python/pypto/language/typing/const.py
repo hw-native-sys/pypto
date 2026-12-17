@@ -15,6 +15,7 @@ typed staged initialization requirement holds.
 
 from typing import TYPE_CHECKING
 
+from pypto.ir.utils import _const_at_dtype  # noqa: PLC2701
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
 
@@ -35,7 +36,8 @@ def const(value: bool | int | float, dtype: DataType) -> "Scalar":
 
     Args:
         value: Boolean, integer, or floating-point value
-        dtype: DataType for the constant; boolean values require ``BOOL``
+        dtype: DataType for the constant; boolean values require ``BOOL`` and
+            non-integral floats require a floating-point dtype
 
     Returns:
         A ``Scalar`` wrapping the typed constant node.
@@ -47,8 +49,9 @@ def const(value: bool | int | float, dtype: DataType) -> "Scalar":
         if dtype != DataType.BOOL:
             raise TypeError("boolean constants require dtype=pl.BOOL")
         expr = _ir.ConstBool(value, span)
-    elif isinstance(value, float):
-        expr = _ir.ConstFloat(value, dtype, span)
     else:
-        expr = _ir.ConstInt(value, dtype, span)
+        try:
+            expr = _const_at_dtype(value, dtype, span)
+        except ValueError as e:
+            raise TypeError(str(e)) from e
     return Scalar(expr=expr)

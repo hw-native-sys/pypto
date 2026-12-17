@@ -2135,6 +2135,132 @@ class TestL3UrmaAsyncChunking:
             )
 
 
+def _build_controlled_put(*, nocqe_prefix: bool):
+    quarter = SIZE // 4
+    half = SIZE // 2
+
+    @pl.jit.incore
+    def fill(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[2, SIZE], pl.FP32]],
+    ) -> pld.DistributedTensor[[2, SIZE], pl.FP32]:
+        return pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], data)
+
+    @pl.jit.incore
+    def rendezvous(
+        # Ordering-only input: run the rendezvous after the preceding data writer.
+        dep: pl.Tensor[[2, SIZE], pl.FP32],
+        signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+    ) -> pld.DistributedTensor[[2, 1], pl.INT32]:
+        rank = pld.rank(pld.get_comm_ctx(signal))
+        peer = 1 - rank
+        pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+        pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+        return signal
+
+    @pl.jit.incore
+    def controlled_put(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        # Ordering-only input: both ranks must finish initialization before PUT.
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[2, SIZE], pl.FP32]],
+    ) -> tuple[pl.Tensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[2, SIZE], pl.FP32]]:
+        ctx = pld.get_comm_ctx(data)
+        peer = 1 - pld.rank(ctx)
+        session = pld.system.make_session(ctx)
+        flat_src = pl.tensor.view(inp, [SIZE])
+        flat_dst = pl.tensor.view(data, [2 * SIZE])
+        if nocqe_prefix:
+            # Keep the prefix and Final on the same session and peer so the Final
+            # covers this queue's NoCqe writes. With batch_size omitted, the prefix
+            # stays staged until DeferAndSubmit publishes it with the last quarter.
+            for index in pl.unroll(3):
+                src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
+                dst = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + index * quarter])
+                pld.tile.put_async(
+                    dst,
+                    peer,
+                    src,
+                    session,
+                    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                    submit_mode=pld.AsyncSubmitMode.Defer,
+                )
+            src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
+            dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + 3 * quarter])
+            _, event = pld.tile.put_async(
+                dst_final,
+                peer,
+                src_final,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.Final,
+                submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+            )
+            ok = pld.system.wait_event(event)
+            if not ok:
+                scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        else:
+            # The first PUT stages one request below 8. The second call compares
+            # its threshold of 2 with the queue's accumulated count and publishes
+            # both requests. Issue both before waiting: a wait never flushes work.
+            left = pl.tensor.view(flat_dst, [half], offsets=[SIZE])
+            first = pl.tensor.view(flat_src, [half], offsets=[0])
+            _, e1 = pld.tile.put_async(
+                left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
+            )
+            right = pl.tensor.view(flat_dst, [half], offsets=[SIZE + half])
+            second = pl.tensor.view(flat_src, [half], offsets=[half])
+            _, e2 = pld.tile.put_async(
+                right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
+            )
+            ok1 = pld.system.wait_event(e1)
+            ok2 = pld.system.wait_event(e2)
+            if (not ok1) or (not ok2):
+                scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        return scratch, data
+
+    @pl.jit.incore
+    def readback(
+        data: pl.Tensor[[2, SIZE], pl.FP32],
+        # Ordering-only input: the peer must finish PUT before local readback.
+        done: pld.DistributedTensor[[2, 1], pl.INT32],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        return pl.store(pl.load(data, [1, 0], [1, SIZE]), [0, 0], out)
+
+    @pl.jit
+    def chip_orch(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[2, SIZE], pl.FP32]],
+        ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> None:
+        initialized = fill(inp, data)
+        ready_signal = rendezvous(initialized, ready)
+        _, transferred = controlled_put(inp, ready_signal, scratch, initialized)
+        done_signal = rendezvous(transferred, done)
+        readback(transferred, done_signal, out)
+
+    @pl.jit.host
+    def host_orch(
+        inputs: pl.Tensor[[2, 1, SIZE], pl.FP32],
+        scratch: pl.InOut[pl.Tensor[[2, 1, SIZE], pl.FP32]],
+        outputs: pl.Out[pl.Tensor[[2, 1, SIZE], pl.FP32]],
+    ) -> None:
+        data_buf = pld.alloc_window_buffer(2 * SIZE * pl.FP32.get_byte())
+        ready_buf = pld.alloc_window_buffer(64)
+        done_buf = pld.alloc_window_buffer(64)
+        for rank in pl.range(pld.world_size()):
+            data = pld.window(data_buf, [2, SIZE], dtype=pl.FP32)
+            ready = pld.window(ready_buf, [2, 1], dtype=pl.INT32)
+            done = pld.window(done_buf, [2, 1], dtype=pl.INT32)
+            chip_orch(inputs[rank], scratch[rank], data, ready, done, outputs[rank], device=rank)
+
+    return host_orch
+
+
 def _build_controlled_get(*, nocqe_prefix: bool):
     quarter = SIZE // 4
     half = SIZE // 2
@@ -2210,6 +2336,50 @@ def _build_controlled_get(*, nocqe_prefix: bool):
     return controlled_get
 
 
+def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str):
+    """Build the plain-GM PUT cases, including source reuse after a successful wait."""
+    repeated_put = gather_pattern == "repeat"
+    readonly_put = gather_pattern == "readonly"
+    alias_put = gather_pattern == "alias"
+    wait_put = gather_pattern == "wait"
+
+    @pl.jit.incore
+    def gather_put_from_scratch(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+    ) -> tuple[pl.Tensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[window_rows, SIZE], pl.FP32]]:
+        ctx = pld.get_comm_ctx(data)
+        session = pld.system.make_session(ctx)
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
+        peer = 1 - pld.rank(ctx)
+        if readonly_put:
+            src = inp
+        else:
+            src = pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], scratch)
+        if alias_put:
+            transfer_src = pl.tensor.view(src, [1, SIZE], offsets=[0, 0])
+        else:
+            transfer_src = src
+        _, event = pld.tile.put_async(dst, peer, transfer_src, session)
+        if wait_put:
+            # Reuse the source on the issuing AIV as soon as the PUT succeeds.
+            # The peer must still see the original payload, never this sentinel.
+            ok = pld.system.wait_event(event)
+            if ok:
+                scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        else:
+            pld.system.defer_wait_event(event, session)
+        if repeated_put:
+            dst_next = pl.tensor.view(data, [1, SIZE], offsets=[2, 0])
+            _, next_event = pld.tile.put_async(dst_next, peer, src, session)
+            pld.system.defer_wait_event(next_event, session)
+        return scratch, data
+
+    return gather_put_from_scratch
+
+
 def _build_local_async(case: str, gather_pattern: str = "store"):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     registered_dst = case == "scatter_get_registered_dst"
@@ -2217,8 +2387,6 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     gather_from_scratch = case == "gather_put_plain_src"
     gather = gather_from_scratch or case == "gather_put_registered_src"
     repeated_put = gather_pattern == "repeat"
-    readonly_put = gather_pattern == "readonly"
-    alias_put = gather_pattern == "alias"
     window_rows = 3 if repeated_put else (2 if registered_dst or gather else 1)
     output_rows = 2 if repeated_put else 1
     readback_row = window_rows - output_rows
@@ -2306,32 +2474,7 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
         pld.system.defer_wait_event(event, session)
         return data
 
-    @pl.jit.incore
-    def gather_put_from_scratch(
-        inp: pl.Tensor[[1, SIZE], pl.FP32],
-        ready: pld.DistributedTensor[[2, 1], pl.INT32],
-        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
-    ) -> tuple[pl.Tensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[window_rows, SIZE], pl.FP32]]:
-        ctx = pld.get_comm_ctx(data)
-        session = pld.system.make_session(ctx)
-        dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
-        peer = 1 - pld.rank(ctx)
-        if readonly_put:
-            src = inp
-        else:
-            src = pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], scratch)
-        if alias_put:
-            transfer_src = pl.tensor.view(src, [1, SIZE], offsets=[0, 0])
-        else:
-            transfer_src = src
-        _, event = pld.tile.put_async(dst, peer, transfer_src, session)
-        pld.system.defer_wait_event(event, session)
-        if repeated_put:
-            dst_next = pl.tensor.view(data, [1, SIZE], offsets=[2, 0])
-            _, next_event = pld.tile.put_async(dst_next, peer, src, session)
-            pld.system.defer_wait_event(next_event, session)
-        return scratch, data
+    gather_put_from_scratch = _build_gather_put_from_scratch(window_rows, gather_pattern)
 
     @pl.jit.incore
     def readback(
@@ -2469,6 +2612,8 @@ def _check_gather_put_payloads(
             scratch.fill_(-17)
             outputs.zero_()
             worker(inputs, scratch, outputs, config=run_config)
+            if pattern == "wait":
+                assert torch.all(scratch == -1), "PUT wait failed or the source was not reused"
             torch.testing.assert_close(
                 outputs,
                 inputs.flip(0).expand_as(outputs),
@@ -2479,9 +2624,9 @@ def _check_gather_put_payloads(
 
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
-@pytest.mark.parametrize("pattern", ["readonly", "repeat", "alias"])
+@pytest.mark.parametrize("pattern", ["readonly", "repeat", "alias", "wait"])
 def test_gather_put_payload_control(test_config, device_ids, pattern):
-    """Check peer payloads from read-only, aliased, and repeatedly read GM."""
+    """Check peer payloads across source aliasing, repeated reads and reuse after a native wait."""
     _check_gather_put_payloads(test_config, device_ids, "plain", f"gather-{pattern}", pattern=pattern)
 
 
@@ -2527,6 +2672,40 @@ def test_plain_local_async_endpoint(test_config, device_ids, case):
         assert torch.equal(outputs, inputs.flip(0)), f"round {round_index}: local endpoint mismatch"
         if case in _SCRATCH_DST_CASES:
             assert torch.equal(scratch, inputs.flip(0)), f"round {round_index}: GET destination mismatch"
+
+
+@pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
+@pytest.mark.parametrize(
+    "case",
+    ["gather_put_nocqe_final", "gather_put_batch_commit"],
+)
+def test_controlled_gather_put(test_config, device_ids, case):
+    """Controlled Gather PUT: NoCqe/Final commit and deferred batch publication.
+
+    ``status`` is a separate GM buffer, not the transfer destination window, so
+    the WAIT boolean is asserted independently of payload equality (issue #3808).
+    """
+    if len(device_ids) < 2:
+        pytest.skip("Controlled Gather PUT needs two devices")
+    inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE)
+    status = torch.zeros_like(inputs)
+    outputs = torch.zeros_like(inputs)
+    compiled = _build_controlled_put(nocqe_prefix=case == "gather_put_nocqe_final").compile(
+        inputs,
+        status,
+        outputs,
+        config=RunConfig(
+            platform=test_config.platform,
+            distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
+        ),
+    )
+    for round_index in range(REPEATS):
+        inputs.add_(10000)
+        status.zero_()
+        outputs.zero_()
+        compiled(inputs, status, outputs, config=RunConfig(platform=test_config.platform))
+        assert torch.all(status == 0), f"round {round_index}: controlled PUT wait reported failure"
+        assert torch.equal(outputs, inputs.flip(0)), f"round {round_index}: controlled PUT mismatch"
 
 
 def _replay_plain_local_async(

@@ -51,7 +51,7 @@ def test_kernel_lookup_waits_for_concurrent_initialization(kernel_env, monkeypat
 
 
 @pytest.mark.parametrize(
-    "change", [{"device_id": 1}, {"runtime": "host_build_graph"}, {"aicpu_thread_num": 2}]
+    "change", [{"device_id": 1}, {"runtime": "host_build_graph"}, {"workspace_budget_bytes": 4096}]
 )
 def test_existing_configuration_is_immutable(kernel_env, change):
     state, config, calls, _ = (kernel_env.state, kernel_env.config, kernel_env.calls, kernel_env.worker_cls)

@@ -107,7 +107,7 @@ A5 内核执行会拒绝默认 runtime 和模拟器目标。显式 `device` 必�
 共享 `CallConfig.validate()` 在 preflight 中检查 native ring-size 约束。
 配置错误、能力缺失和 runtime 身份不匹配也在 preflight 阶段拒绝；内部异常保持原类型。
 
-配置包含 AICPU 线程数、ring task-window/heap/dep-pool 以及可选的 `workspace_budget_bytes`。
+平台自动选择 AICPU 线程数。可配置 ring 的任务窗口、堆、依赖池和可选的 `workspace_budget_bytes`。
 ring 标量广播到四个 scope-depth ring。workspace budget 遵循公开 Worker 的最小 1024 字节要求，
 不包含借用的 Tensor 存储。
 

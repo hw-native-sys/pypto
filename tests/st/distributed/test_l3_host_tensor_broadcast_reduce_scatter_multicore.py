@@ -19,13 +19,14 @@ same ``TWAIT(Eq 0)`` device-side proof).
 """
 
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 
 def _build_multicore_broadcast_program(n_ranks: int, size: int, core_num: int, signal_stride: int, root: int):
@@ -191,48 +192,21 @@ def _build_multicore_reduce_scatter_program(n_ranks: int, size: int, core_num: i
     return host_orch
 
 
-class TestL3HostTensorBroadcastMulticore:
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "size", "signal_stride", "root"),
-        [
-            pytest.param(2, 2, 1, 2, 0, id="p2-c2-idle-lane"),
-            pytest.param(2, 4, 4127, 6, 1, id="p2-c4-wide-stride"),
-            pytest.param(4, 2, 1041, 2, 2, id="p4-c2-multichunk"),
-            pytest.param(4, 2, 260, 2, 0, id="p4-c2-tail-260"),
-        ],
-    )
-    def test_multicore_output_and_signal_lanes(
-        self, test_config, device_ids, n_ranks, core_num, size, signal_stride, root
-    ):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host broadcast P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = torch.stack(
-            [
-                torch.arange(r * 100.0, r * 100.0 + size, dtype=torch.float32).reshape(1, size)
-                for r in range(n_ranks)
-            ]
+def _make_mc_signal_comparator(
+    label: str,
+    n_ranks: int,
+    core_num: int,
+    size: int,
+    signal_stride: int,
+) -> Callable[[dict[str, torch.Tensor], dict[str, torch.Tensor]], None]:
+    def _compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        outputs = actual["outputs"]
+        exp_outputs = expected["outputs"]
+        assert torch.allclose(outputs, exp_outputs, rtol=1e-4, atol=1e-5), (
+            f"{label} P={n_ranks}, C={core_num}, size={size} mismatch: "
+            f"max diff = {(outputs - exp_outputs).abs().max().item()}"
         )
-        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
-        signal_outputs = torch.zeros((n_ranks, n_ranks, signal_stride), dtype=torch.int32)
-
-        host_orch = _build_multicore_broadcast_program(n_ranks, size, core_num, signal_stride, root)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            signal_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-            ),
-        )
-        compiled(inputs, outputs, signal_outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = torch.stack([inputs[root, 0]] * n_ranks).unsqueeze(1)
-        assert torch.allclose(outputs, expected, rtol=1e-4, atol=1e-5), (
-            f"multicore host broadcast P={n_ranks}, C={core_num}, size={size}, root={root} mismatch: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
-        )
+        signal_outputs = actual["signal_outputs"]
         for rank in range(n_ranks):
             for peer in range(n_ranks):
                 if peer == rank:
@@ -242,69 +216,130 @@ class TestL3HostTensorBroadcastMulticore:
                     f"stride={signal_stride}, receiver={rank}, sender={peer}: "
                     f"got {signal_outputs[rank, peer].tolist()}"
                 )
+
+    return _compare
+
+
+def _make_mc_broadcast_inputs(n_ranks: int, size: int) -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.arange(r * 100.0, r * 100.0 + size, dtype=torch.float32).reshape(1, size)
+            for r in range(n_ranks)
+        ]
+    )
+
+
+def _make_mc_broadcast_param(
+    n_ranks: int,
+    core_num: int,
+    size: int,
+    signal_stride: int,
+    root: int,
+    param_id: str,
+) -> Any:
+    safe_id = param_id.replace("-", "_")
+    return pytest.param(
+        st.case(
+            _build_multicore_broadcast_program(n_ranks, size, core_num, signal_stride, root),
+            name=f"l3_host_broadcast_mc_{safe_id}",
+            inputs={
+                "inputs": st.tensor(
+                    (n_ranks, 1, size),
+                    pl.FP32,
+                    init=lambda: _make_mc_broadcast_inputs(n_ranks, size),
+                ),
+                "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
+                "signal_outputs": st.zeros((n_ranks, n_ranks, signal_stride), pl.INT32),
+            },
+            golden=lambda t: {
+                "outputs": torch.stack([t["inputs"][root, 0]] * n_ranks).unsqueeze(1),
+                "signal_outputs": torch.zeros_like(t["signal_outputs"]),
+            },
+            compare=_make_mc_signal_comparator(
+                f"multicore host broadcast root={root}",
+                n_ranks,
+                core_num,
+                size,
+                signal_stride,
+            ),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=param_id,
+    )
+
+
+def _make_mc_reduce_scatter_inputs(n_ranks: int, size: int) -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.stack(
+                [
+                    torch.arange(r * 10.0 + s * 1000.0, r * 10.0 + s * 1000.0 + size, dtype=torch.float32)
+                    for r in range(n_ranks)
+                ]
+            )
+            for s in range(n_ranks)
+        ]
+    )
+
+
+def _make_mc_reduce_scatter_param(
+    n_ranks: int,
+    core_num: int,
+    size: int,
+    signal_stride: int,
+    param_id: str,
+) -> Any:
+    safe_id = param_id.replace("-", "_")
+    return pytest.param(
+        st.case(
+            _build_multicore_reduce_scatter_program(n_ranks, size, core_num, signal_stride),
+            name=f"l3_host_reduce_scatter_mc_{safe_id}",
+            inputs={
+                "inputs": st.tensor(
+                    (n_ranks, n_ranks, size),
+                    pl.FP32,
+                    init=lambda: _make_mc_reduce_scatter_inputs(n_ranks, size),
+                ),
+                "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
+                "signal_outputs": st.zeros((n_ranks, n_ranks, signal_stride), pl.INT32),
+            },
+            golden=lambda t: {
+                "outputs": t["inputs"].sum(dim=0).unsqueeze(1),
+                "signal_outputs": torch.zeros_like(t["signal_outputs"]),
+            },
+            compare=_make_mc_signal_comparator(
+                "multicore host reduce_scatter",
+                n_ranks,
+                core_num,
+                size,
+                signal_stride,
+            ),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=param_id,
+    )
+
+
+class TestL3HostTensorBroadcastMulticore:
+    @st.cases(
+        _make_mc_broadcast_param(2, 2, 1, 2, 0, "p2-c2-idle-lane"),
+        _make_mc_broadcast_param(2, 4, 4127, 6, 1, "p2-c4-wide-stride"),
+        _make_mc_broadcast_param(4, 2, 1041, 2, 2, "p4-c2-multichunk"),
+        _make_mc_broadcast_param(4, 2, 260, 2, 0, "p4-c2-tail-260"),
+    )
+    def test_multicore_output_and_signal_lanes(self, case_run):
+        case_run.assert_passed()
 
 
 class TestL3HostTensorReduceScatterMulticore:
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "size", "signal_stride"),
-        [
-            pytest.param(2, 2, 1, 2, id="p2-c2-idle-lane"),
-            pytest.param(2, 4, 4127, 6, id="p2-c4-wide-stride"),
-            pytest.param(4, 2, 1041, 2, id="p4-c2-multichunk"),
-            pytest.param(4, 2, 260, 2, id="p4-c2-tail-260"),
-        ],
+    @st.cases(
+        _make_mc_reduce_scatter_param(2, 2, 1, 2, "p2-c2-idle-lane"),
+        _make_mc_reduce_scatter_param(2, 4, 4127, 6, "p2-c4-wide-stride"),
+        _make_mc_reduce_scatter_param(4, 2, 1041, 2, "p4-c2-multichunk"),
+        _make_mc_reduce_scatter_param(4, 2, 260, 2, "p4-c2-tail-260"),
     )
-    def test_multicore_output_and_signal_lanes(
-        self, test_config, device_ids, n_ranks, core_num, size, signal_stride
-    ):
-        if len(device_ids) < n_ranks:
-            pytest.skip(
-                f"multicore host reduce_scatter P={n_ranks} needs {n_ranks} devices, got {device_ids}"
-            )
-
-        # inputs[s, r, :] = what source rank s stages for chunk r. Every rank
-        # stages the full [NR, SIZE] matrix (reduce_scatter semantics), so the
-        # expected result for chunk r is the sum over s of inputs[s, r, :].
-        inputs = torch.stack(
-            [
-                torch.stack(
-                    [
-                        torch.arange(r * 10.0 + s * 1000.0, r * 10.0 + s * 1000.0 + size, dtype=torch.float32)
-                        for r in range(n_ranks)
-                    ]
-                )
-                for s in range(n_ranks)
-            ]
-        )
-        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
-        signal_outputs = torch.zeros((n_ranks, n_ranks, signal_stride), dtype=torch.int32)
-
-        host_orch = _build_multicore_reduce_scatter_program(n_ranks, size, core_num, signal_stride)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            signal_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-            ),
-        )
-        compiled(inputs, outputs, signal_outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = inputs.sum(dim=0).unsqueeze(1)  # [NR, 1, SIZE], row r = sum_s inputs[s, r, :]
-        assert torch.allclose(outputs, expected, rtol=1e-4, atol=1e-5), (
-            f"multicore host reduce_scatter P={n_ranks}, C={core_num}, size={size} mismatch: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
-        )
-        for rank in range(n_ranks):
-            for peer in range(n_ranks):
-                if peer == rank:
-                    continue
-                assert torch.all(signal_outputs[rank, peer, :core_num] == 0), (
-                    f"signal lane not self-cleared for P={n_ranks}, C={core_num}, size={size}, "
-                    f"stride={signal_stride}, receiver={rank}, sender={peer}: "
-                    f"got {signal_outputs[rank, peer].tolist()}"
-                )
+    def test_multicore_output_and_signal_lanes(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

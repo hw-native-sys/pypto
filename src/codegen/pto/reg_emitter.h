@@ -26,6 +26,10 @@ namespace pypto::codegen {
 
 class PTOCodegen;
 
+/// A5 BRC_BLK has no VMI equivalent. Select physical registers for the
+/// enclosing scope, since a VMI operation cannot consume a physical value.
+bool IsBlockBroadcastLoad(const ir::CallPtr& call);
+
 class RegScopeEmitter {
  public:
   explicit RegScopeEmitter(PTOCodegen& cg);
@@ -36,7 +40,7 @@ class RegScopeEmitter {
   void BindAddress(const ir::Var* target, std::string address);
 
   void EmitScope(const ir::RegScopeStmtPtr& scope);
-  /// Emit a registered RegOp with a named result inside its owning RegScope.
+  /// Emit a RegOp or a scalar read of a squeeze status result in its owning RegScope.
   bool TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& result);
   /// Validate backend support and spell the register type for the current lowering mode.
   [[nodiscard]] std::string GetRegTypeString(const ir::RegTypePtr& type) const;
@@ -47,10 +51,14 @@ class RegScopeEmitter {
  private:
   bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
 
+  bool TryEmitSqueezeStatusRead(const ir::CallPtr& call, const ir::VarPtr& result);
+
   PTOCodegen& cg_;
   /// Accessed Tile variable -> UB pointer SSA hoisted before pto.vecscope.
   /// Store-result aliases may share one pointer. Cleared after each RegScope.
   std::map<const ir::Var*, std::string> reg_addresses_;
+  /// Status result -> exact UB pointer used by SPRSTS, including the TileView origin.
+  std::map<const ir::Var*, std::string> squeeze_status_addresses_;
   /// Tuple SSA values have no aggregate MLIR representation. Keep each result
   /// independently addressable, including when only one projection is consumed.
   std::map<const ir::Var*, std::vector<std::string>> reg_tuple_values_;

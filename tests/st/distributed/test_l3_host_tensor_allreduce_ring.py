@@ -9,16 +9,16 @@
 
 """L3 distributed ST: host-orchestrator ``pld.tensor.allreduce(mode="ring")`` builtin dispatch."""
 
+import functools
 import json
 import sys
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
-from pypto.runtime.runner import _dfx_file
+from harness import st
 
 SIZE = 256
 STAGE_CHUNK = 8192
@@ -30,7 +30,7 @@ def _expected_allreduce(inputs: torch.Tensor) -> torch.Tensor:
     return torch.stack([reduced] * inputs.shape[0])
 
 
-def _stage_shape(size: int) -> tuple:
+def _stage_shape(size: int) -> tuple[int, int]:
     """Stage-in/out tile shape, mirroring the InCore composite ring ST.
 
     ``size == 1`` uses a 32-byte ``[8, 1]`` tile (one UB row) so the window
@@ -134,8 +134,8 @@ def _build_host_ring_allreduce_signal_reuse_program(n_ranks: int):
 
     Same self-clearing-credit-barrier intent as the mesh reuse test; the ring
     signal is the [2*(NR-1)+1, NR] per-round matrix and every used row is reset by
-    the epilogue."""
-
+    the epilogue.
+    """
     total_rounds = 2 * (n_ranks - 1) + 1
     rounds = 3
 
@@ -210,135 +210,139 @@ def _build_host_ring_allreduce_signal_reuse_program(n_ranks: int):
     return host_orch
 
 
-class TestL3HostTensorAllReduceRing:
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allreduce_ring(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host ring allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        host_orch = _build_host_ring_allreduce_program(n_ranks)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
+def _make_ring_param(n_ranks: int) -> Any:
+    return pytest.param(
+        st.case(
+            functools.partial(_build_host_ring_allreduce_program, n_ranks),
+            name=f"l3_host_allreduce_ring_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor(
+                    (n_ranks, 1, SIZE), pl.FP32, init=functools.partial(_make_rank_inputs, n_ranks)
                 ),
-            ),
-        )
-
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce_ring__sum__fp32"
-        assert variant_dir.is_dir()
-        assert (variant_dir / "kernel_config.py").is_file()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_allreduce(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"host ring allreduce P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize(
-        ("n_ranks", "size", "cores", "lanes"),
-        [(p, n, 1, 1) for p in (2, 4) for n in (1, 17, 4097, 65537)]
-        + [(2, 17, 4, 4), (2, 4127, 4, 6), (4, 4097, 3, 3), (4, 65537, 4, 6)],
+                "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: _expected_allreduce(t["inputs"]),
+            atol=1e-8,
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
     )
-    def test_host_tensor_allreduce_ring_ragged(self, test_config, device_ids, n_ranks, size, cores, lanes):
-        """Non-divisible (ragged) HOST ring allreduce — the #2242 leftover.
 
-        Sizes {1, 17, 4097, 65537} are all non-divisible by both P=2 and P=4
-        (and 65537 exceeds UB), mirroring the InCore composite ring ragged ST
-        (`test_l3_tensor_allreduce_ring_intrinsic.py`). The host builtin ring
-        kernel partitions src into NR balanced, potentially ragged chunks and
-        narrows each TPUT transfer via the staging tile's valid_shape.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host ring allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
+_MULTICORE_TRACE_META: dict[str, tuple[int, int]] = {}
 
-        host_orch = _build_host_ring_allreduce_program(n_ranks, size, cores, lanes)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
+
+def _make_ring_ragged_param(n_ranks: int, size: int, cores: int = 1, lanes: int = 1) -> Any:
+    suffix = "" if (cores == 1 and lanes == 1) else f"_c{cores}_l{lanes}"
+    case_name = f"l3_host_allreduce_ring_ragged_p{n_ranks}_sz{size}{suffix}"
+    if cores > 1:
+        _MULTICORE_TRACE_META[case_name] = (n_ranks, cores)
+    return pytest.param(
+        st.case(
+            functools.partial(_build_host_ring_allreduce_program, n_ranks, size, cores, lanes),
+            name=case_name,
+            inputs={
+                "inputs": st.tensor(
+                    (n_ranks, 1, size), pl.FP32, init=functools.partial(_make_rank_inputs, n_ranks, size)
                 ),
-            ),
-        )
+                "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
+            },
+            golden=lambda t: _expected_allreduce(t["inputs"]),
+            atol=1e-8,
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=f"{n_ranks}-{size}-{cores}-{lanes}",
+    )
 
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce_ring__sum__fp32"
+
+def _make_reuse_inputs(n_ranks: int, rounds: int) -> torch.Tensor:
+    return torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
+
+
+def _make_ring_reuse_param(n_ranks: int) -> Any:
+    rounds = 3
+    return pytest.param(
+        st.case(
+            functools.partial(_build_host_ring_allreduce_signal_reuse_program, n_ranks),
+            name=f"l3_host_allreduce_ring_signal_reuse_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor(
+                    (rounds, n_ranks, 1, SIZE),
+                    pl.FP32,
+                    init=functools.partial(_make_reuse_inputs, n_ranks, rounds),
+                ),
+                "outputs": st.zeros((rounds, n_ranks, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [_expected_allreduce(t["inputs"][rd]) for rd in range(t["inputs"].shape[0])]
+            ),
+            atol=1e-8,
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
+
+
+_SINGLE_CORE_RAGGED_PARAMS = [
+    _make_ring_ragged_param(n_ranks, size, 1, 1) for n_ranks in (2, 4) for size in (1, 17, 4097, 65537)
+]
+_MULTICORE_RAGGED_PARAMS = [
+    _make_ring_ragged_param(n_ranks, size, cores, lanes)
+    for n_ranks, size, cores, lanes in ((2, 17, 4, 4), (2, 4127, 4, 6), (4, 4097, 3, 3), (4, 65537, 4, 6))
+]
+
+
+class TestL3HostTensorAllReduceRing:
+    @st.cases(_make_ring_param(2), _make_ring_param(4))
+    def test_host_tensor_allreduce_ring(self, case_run):
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce_ring__sum__fp32"
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
 
-        # A single block could produce the same sum. Check the actual dispatch
-        # on the simulator without imposing a timing threshold on the test.
-        trace = test_config.platform.endswith("sim") and cores > 1
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform, enable_chip_swimlane=trace))
-        if trace:
-            for rank in range(n_ranks):
-                # Each rank dispatches publish, Ring, consume in that order.
-                dispatch = compiled.output_dir / "dfx_outputs" / f"rank{rank}" / "d1"
-                # Simpler can store the task graph and timing records under separate executions.
-                deps = _dfx_file(dispatch, "deps.json")
-                records_path = _dfx_file(dispatch, "chip_swimlane_records.json")
-                assert deps is not None, f"Expected one deps.json under {dispatch}"
-                assert records_path is not None, f"Expected one chip_swimlane_records.json under {dispatch}"
-                (task,) = json.loads(deps.read_text())["tasks"]
-                assert task["block_num"] == cores
-                records = json.loads(records_path.read_text())
-                assert len({row[0] for row in records["aicore_tasks"]}) == cores
+    @st.cases(*_SINGLE_CORE_RAGGED_PARAMS, *_MULTICORE_RAGGED_PARAMS)
+    def test_host_tensor_allreduce_ring_ragged(self, case_run):
+        """Non-divisible (ragged) and multicore HOST ring allreduce."""
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        expected = _expected_allreduce(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"host ring allreduce ragged P={n_ranks} size={size} mismatch: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allreduce_ring_signal_reuse(self, test_config, device_ids, n_ranks):
-        """Reuse ONE ring signal matrix across 3 back-to-back calls."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host ring allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        rounds = 3
-        # Each round carries a distinct offset so a stale round-1 result in a
-        # later round (a missed epilogue reset) cannot match the round's golden.
-        inputs = torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros_like(inputs)
-
-        host_orch = _build_host_ring_allreduce_signal_reuse_program(n_ranks)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allreduce_ring__sum__fp32"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce_ring__sum__fp32"
         assert variant_dir.is_dir()
+        assert (variant_dir / "kernel_config.py").is_file()
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
+    @pytest.mark.platforms(
+        "a2a3sim",
+        "a5sim",
+        reason=(
+            "Simulator swimlane dispatch verification checks multicore HOST ring block_num "
+            "without timing thresholds"
+        ),
+    )
+    @pytest.mark.dfx(swimlane=True)
+    @st.cases(*_MULTICORE_RAGGED_PARAMS)
+    def test_host_tensor_allreduce_ring_multicore_dispatch_trace(self, case_run):
+        """Verify actual multi-block dispatch width for multicore HOST ring on simulator."""
+        case_run.assert_passed()
+        n_ranks, cores = _MULTICORE_TRACE_META[case_run.case.name]
+        for rank in range(n_ranks):
+            # Each rank dispatches publish, Ring, consume in that order.
+            deps = case_run.dfx(f"rank{rank}/d1/deps.json")
+            records_path = case_run.dfx(f"rank{rank}/d1/chip_swimlane_records.json")
+            (task,) = json.loads(deps.read_text(encoding="utf-8"))["tasks"]
+            assert task["block_num"] == cores
+            records = json.loads(records_path.read_text(encoding="utf-8"))
+            assert len({row[0] for row in records["aicore_tasks"]}) == cores
 
-        for rd in range(rounds):
-            expected = _expected_allreduce(inputs[rd])
-            assert torch.allclose(outputs[rd], expected), (
-                f"host ring allreduce signal-reuse round {rd} P={n_ranks} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
+    @st.cases(_make_ring_reuse_param(2), _make_ring_reuse_param(4))
+    def test_host_tensor_allreduce_ring_signal_reuse(self, case_run):
+        """Reuse ONE ring signal matrix across 3 back-to-back calls."""
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allreduce_ring__sum__fp32"
+        assert variant_dir.is_dir()
 
 
 if __name__ == "__main__":

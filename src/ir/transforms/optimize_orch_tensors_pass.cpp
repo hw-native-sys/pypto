@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -49,6 +50,7 @@
 #include "pypto/ir/transforms/utils/window_externalization.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/direction_abi.h"
 
 namespace pypto {
 namespace ir {
@@ -143,7 +145,7 @@ class IterArgReuseOptimizer {
         DeadCreateScanner scanner(reuse_results);
         scanner.VisitStmt(func->body_);
 
-        CallSiteRewriter rewriter(reuse_results, rewritten_incores, scanner.dead_creates());
+        CallSiteRewriter rewriter(reuse_results, scanner.dead_creates());
         auto new_body = rewriter.VisitStmt(func->body_);
         if (new_body.get() != func->body_.get()) {
           auto new_func = MutableCopy(func);
@@ -183,7 +185,41 @@ class IterArgReuseOptimizer {
 
     const std::unordered_map<std::string, AnalysisResult>& results() const { return results_; }
 
+    // The reuse proof covers assigned Calls. A sibling Submit or discarded
+    // Call still needs its distinct output and blocks the global signature edit.
+    std::unordered_set<std::string> unmerged_calls;
+
    protected:
+    void VisitExpr_(const CallPtr& op) override {
+      // A NoDep promise on fresh output storage is invalid for an
+      // accumulator whose previous write must be ordered before this call.
+      const auto name = GetCallFuncName(op);
+      if (incore_names_.count(name)) {
+        const auto& directions = program_->GetFunction(name)->param_directions_;
+        const auto overrides = op->GetAttr<std::vector<int32_t>>(kAttrArgDirectionOverrides);
+        const auto& args = op->GetArgDirections();
+        for (size_t i = 0; i < args.size(); ++i) {
+          if (args[i] == ArgDirection::NoDep && directions.at(i) == ParamDirection::Out) {
+            unmerged_calls.insert(name);
+          }
+        }
+        for (auto index : overrides) {
+          if (directions.at(index) == ParamDirection::Out) unmerged_calls.insert(name);
+        }
+      }
+      IRVisitor::VisitExpr_(op);
+    }
+
+    void VisitExpr_(const SubmitPtr& op) override {
+      if (As<GlobalVar>(op->op_)) unmerged_calls.insert(op->op_->name_);
+      IRVisitor::VisitExpr_(op);
+    }
+
+    void VisitStmt_(const EvalStmtPtr& op) override {
+      if (auto call = As<Call>(op->expr_)) unmerged_calls.insert(GetCallFuncName(call));
+      IRVisitor::VisitStmt_(op);
+    }
+
     void VisitLoopStmt_(const LoopStmtPtr& op) override {
       IRVisitor::VisitLoopStmt_(op);  // Recurse into body first
       if (!op->iter_args_.empty()) {
@@ -633,6 +669,7 @@ class IterArgReuseOptimizer {
 
       if (!partial.merges.empty()) results[fname] = std::move(partial);
     }
+    for (const auto& name : analyzer.unmerged_calls) results.erase(name);
     return results;
   }
 
@@ -721,9 +758,8 @@ class IterArgReuseOptimizer {
   class CallSiteRewriter : public IRMutator {
    public:
     CallSiteRewriter(const std::unordered_map<std::string, AnalysisResult>& reuse_results,
-                     const std::unordered_map<std::string, FunctionPtr>& rewritten_funcs,
                      const std::unordered_set<const Var*>& dead_creates)
-        : reuse_results_(reuse_results), rewritten_funcs_(rewritten_funcs), dead_creates_(dead_creates) {}
+        : reuse_results_(reuse_results), dead_creates_(dead_creates) {}
 
    protected:
     StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -743,60 +779,46 @@ class IterArgReuseOptimizer {
       auto reuse_it = reuse_results_.find(fname);
       if (reuse_it == reuse_results_.end()) return IRMutator::VisitStmt_(op);
 
-      auto func_it = rewritten_funcs_.find(fname);
-      if (func_it == rewritten_funcs_.end()) return IRMutator::VisitStmt_(op);
-
       const auto& merges = reuse_it->second.merges;
-      const auto& new_func = func_it->second;
+      std::unordered_set<size_t> removed;
+      for (const auto& merge : merges) removed.insert(merge.out_param_index);
 
-      std::unordered_set<size_t> remove_indices;
-      for (const auto& merge : merges) {
-        remove_indices.insert(merge.out_param_index);
-      }
-
-      std::vector<ExprPtr> new_args;
+      // The merge changes storage only. Keep caller-local result types,
+      // bindings and Var-based metadata (including dump_vars) intact.
+      auto updated = MutableCopy(call);
+      updated->args_.clear();
+      std::vector<size_t> positions(call->args_.size());
       for (size_t i = 0; i < call->args_.size(); ++i) {
-        if (remove_indices.count(i)) continue;
-        new_args.push_back(VisitExpr(call->args_[i]));
+        if (removed.count(i)) continue;
+        positions[i] = updated->args_.size();
+        updated->args_.push_back(call->args_[i]);
       }
-
-      TypePtr new_return_type;
-      if (new_func->return_types_.empty()) {
-        new_return_type = nullptr;
-      } else if (new_func->return_types_.size() == 1) {
-        new_return_type = new_func->return_types_[0];
-      } else {
-        new_return_type = std::make_shared<TupleType>(new_func->return_types_);
+      for (auto& [key, value] : updated->attrs_) {
+        if (key == kAttrArgDirectionOverrides) {
+          for (auto& index : std::any_cast<std::vector<int32_t>&>(value)) {
+            index = static_cast<int32_t>(positions.at(index));
+          }
+        } else if (key == kAttrArgDirections) {
+          auto& dirs = std::any_cast<std::vector<ArgDirection>&>(value);
+          if (dirs.empty()) continue;
+          for (const auto& merge : merges) {
+            auto& dir = dirs.at(merge.in_param_index);
+            if (dir != ArgDirection::NoDep) dir = ArgDirection::InOut;
+          }
+          for (size_t i = 0; i < dirs.size(); ++i) {
+            if (!removed.count(i)) dirs[positions[i]] = dirs[i];
+          }
+          dirs.resize(updated->args_.size());
+        }
       }
-
-      // Preserve attrs_ (e.g. kAttrDumpVars) through the arg-subset rewrite —
-      // mirrors the base IRMutator. Only a merged Out param is removed; any
-      // dump/dep Var the tag references is a surviving In arg, so a verbatim
-      // attr copy stays valid. Fall back to UnknownType for a void-return callee
-      // so the rewritten Call's type_ matches the prior 4-arg ctor path.
-      auto new_call =
-          std::make_shared<Call>(call->op_, new_args, call->kwargs_, call->attrs_,
-                                 new_return_type ? new_return_type : GetUnknownType(), call->span_);
-
-      auto new_var = std::make_shared<Var>(op->var_->name_hint_, new_return_type, op->var_->span_);
-      var_remap_[op->var_.get()] = new_var;
       auto result = MutableCopy(op);
-      result->var_ = new_var;
-      result->value_ = new_call;
+      result->value_ = updated;
       return result;
-    }
-
-    ExprPtr VisitExpr_(const VarPtr& op) override {
-      auto it = var_remap_.find(op.get());
-      if (it != var_remap_.end()) return it->second;
-      return op;
     }
 
    private:
     const std::unordered_map<std::string, AnalysisResult>& reuse_results_;
-    const std::unordered_map<std::string, FunctionPtr>& rewritten_funcs_;
     std::unordered_set<const Var*> dead_creates_;
-    std::unordered_map<const Var*, VarPtr> var_remap_;
   };
 };
 
@@ -2906,7 +2928,7 @@ Pass OptimizeOrchTensors() {
     }
 
     // Pattern 1: Iter-arg reuse (may remove Out params)
-    auto p1 = IterArgReuseOptimizer().Run(program, incore_names);
+    auto p1 = RebuildDirectionABI(program, IterArgReuseOptimizer().Run(program, incore_names));
 
     // Pattern 2: Assemble parent strides (sees Pattern 1 results)
     auto p2 = AssembleParentStridesOptimizer().Run(p1, incore_names);

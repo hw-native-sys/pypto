@@ -239,8 +239,6 @@ class TestCrossCoreGroupedTpopTfree:
             if test_config.codegen_only:
                 return
 
-            kernel_config = _load_kernel_config(work_dir)
-            runtime_cfg = getattr(kernel_config, "RUNTIME_CONFIG", {})
             chip_callable, runtime_name, _ = _compile_and_assemble(work_dir, platform)
 
             for seed in (0, 1, 2):
@@ -265,7 +263,6 @@ class TestCrossCoreGroupedTpopTfree:
                     platform,
                     runtime_name,
                     device_id,
-                    aicpu_thread_num=runtime_cfg.get("aicpu_thread_num", 0),
                     output_prefix=output_prefix,
                     enable_chip_swimlane=test_config.enable_chip_swimlane,
                     enable_dump_args=test_config.enable_dump_args,

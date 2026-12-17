@@ -85,6 +85,23 @@ Vec Tiles and read-only Scalars defined outside the region are available inside.
 Registers and locally defined Scalars stay inside their defining region.
 RegScopes cannot nest or run directly in orchestration.
 
+### Signed state in `pl.range`
+
+Use `pl.range(chunks, init_values=(valid_len,))` inside a RegScope to carry
+an INT32 or INT64 length. Start at zero and step by one. For 128 indices per
+chunk, use INT32 for both the length and the lane positions. Compare them with
+`pl.reg.compares`, then use `pl.yield_(remaining - pl.const(128, pl.INT32))`.
+The typed decrement keeps the result in INT32. A negative
+remainder masks all lanes. Keep the arithmetic within the signed dtype.
+Cast an INT64 remainder to INT32 only when it fits the vector element type.
+Zero trips leave the initial value unchanged. For an empty decode segment
+that must write one masked chunk, pass `chunks=1` and `valid_len=0`.
+
+A scalar BOOL condition such as `if fp8 and t == 0` can select a first-chunk
+check in the same VF. Branches can return scalars, VecReg and MaskReg values.
+Use masks for per-lane choices. Neither branches nor loops can carry Tile or
+Tensor results. Runtime branches are unavailable in squeeze-store scopes.
+
 ### `pl.hardware_loop(stop, *, init_values=None)`
 
 Use this interface inside a RegScope to require a sequential hardware loop.
@@ -94,8 +111,8 @@ iterate up to 65,535 times. The caller keeps dynamic counts and memory accesses
 in range. `init_values` and `pl.yield_` accept VecReg and MaskReg loop carries.
 Scalar, Tile, and Tensor values are unsupported as hardware loop carries.
 To carry dense-store alignment state, use the sequential `pl.range` pattern in
-section 7.5. Use masks and `pl.reg.select` for per-lane choices. RegScope rejects
-runtime branches and `while`.
+section 7.5. Hardware loops must be free of runtime branches. Use masks and
+`pl.reg.select` for per-lane choices. RegScope rejects `while`.
 
 [Control flow](02-control-flow.md) · [Hardware loop constraints](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 
@@ -245,13 +262,29 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in `Vec` memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2 and FP8E5M2. |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
+`repeat_block=True` requires FP32 or UINT32, `lanes=64` and a static element
+offset. Omit `block_stride` in this mode. The address including view and
+allocation offsets must be 32-byte aligned. The load reads one complete,
+initialized block and produces `out[i] = tile[offset + i % 8]`.
+For a 16-element Tile, `pl.reg.load(tile, 8, lanes=64, repeat_block=True)`
+repeats the last eight elements in order eight times. In comparison,
+`group_broadcast` repeats one value within each group.
+
+A5 lowers the entire `reg_scope()` containing a repeated block to physical
+register instructions. Use full 256-byte vectors in that scope. Place operations
+that require VMI, including `block_stride` loads and stores, in a separate scope.
+
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
-in **32-byte blocks**; `offset` remains in elements. Omission preserves the
-contiguous store. For element size `E`, block width `B = 32 / E`, active lane
-`i` writes element `offset + (i // B) * block_stride * B + i % B`.
+in **32-byte blocks**. The `offset` is in elements. Access is contiguous by
+default. For element size `E` and block width `B = 32 / E`, active lane
+`i` addresses element `offset + (i // B) * block_stride * B + i % B`.
+Block-strided loads read whole initialized blocks. FP8E4M3FN requires 256
+lanes and a static, 32-byte aligned address including the view and allocation
+offsets. For example, `pl.reg.load(records, 256, lanes=256, block_stride=9)`
+reads the last 32 bytes of each of eight consecutive 288-byte records.
 Inactive lanes and gaps retain their prior contents. Static bounds include the
 last strided block; initialization checks credit only active written blocks.
 The caller keeps dynamic offsets in range. Omitting the mask enables all
@@ -655,6 +688,17 @@ with pl.reg_scope():
 The example reads from an initialized 256-element UINT32 Vec Tile `src`.
 It appends 9 selected elements per iteration for a total of 36, filling
 `dst[7:43]` in a contiguous UINT32 Vec Tile with at least 43 elements.
+
+To read the byte count in the same RegScope, create a contiguous UINT32 Vec
+Tile `status` of shape `[8]` before entering the scope. After the flush, call
+`counts = pl.reg.squeeze_store_status(written, status)`, then read the first
+word with `nbytes = pl.tile.read(counts, [0])`. With `auto_sync=False`, insert
+`pl.reg.mem_bar("VST_LD")` between those two calls.
+
+Here `nbytes` is 144 (36 elements × 4 bytes). Use one zero index per dimension.
+For a status Tile of shape `[2, 8]`, use `pl.tile.read(counts, [0, 0])`.
+You can also read `counts` after the scope.
+
 The current backend requires at least one of the value and mask inputs to vary across iterations of a
 repeated step. Steps within the same scope must have
 distinguishable value or mask producers. See the supported operation subset

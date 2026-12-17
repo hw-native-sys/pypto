@@ -56,14 +56,16 @@ def framework(kernel_env, monkeypatch):
 )
 def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framework, platform, runtime):
     framework.device = 3
-    init(platform=platform, runtime=runtime, ring_heap=4096)
+    with pytest.warns(DeprecationWarning, match="aicpu_thread_num") as notices:
+        init(platform=platform, runtime=runtime, ring_heap=4096, aicpu_thread_num=4)
+    assert len(notices) == 1 and notices[0].filename == __file__
     init(device=3, platform=platform, runtime=runtime, ring_heap=(4096,) * 4)
     assert len(kernel_env.calls.inits) == 1
     assert kernel_env.state.require_config().device_id == 3
     assert kernel_env.calls.inits[0].platform == platform
     assert kernel_env.calls.inits[0].runtime == runtime
     with pytest.raises(ValueError, match="configuration conflict"):
-        init(platform=platform, runtime=runtime, aicpu_thread_num=4)
+        init(platform=platform, runtime=runtime, ring_heap=8192)
     kernel_env.state.close()
 
 

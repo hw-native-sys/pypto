@@ -149,8 +149,11 @@ handle 受 CANN 自身约束。
 | `platform` / `device_id` | 用哪块设备，以及 worker 会接受哪种产物 |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | 运行时环的尺寸（[内存](../performance/05-memory.md)） |
-| `aicpu_thread_num` | AICPU 线程数覆盖 |
 | `calendar_pgo_mode` | 本次调度的 A5 Host Build Graph（HBG）Calendar 缓存与性能反馈优化（PGO）策略 |
+
+平台自动选择 AICPU 线程数。新代码请省略 `RunConfig.aicpu_thread_num`。
+为兼容旧代码，PyPTO 仍接受该字段，但忽略其值。传入 `None` 或 `0` 以外的值
+会触发 `DeprecationWarning`。
 
 当 Graph 阶段重复执行、外围任务经常变化时，可使用 `RunConfig(calendar_pgo_mode="graph_only")`。
 默认值（`"default"` 或 `0`）对所有阶段启用缓存和训练。`"graph_only"`（`1`）只对 Graph 阶段启用缓存和训练。

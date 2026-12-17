@@ -390,7 +390,6 @@ def execute(args):
         list(programs.values()),
         config=run_config,
         persistent=True,
-        reset_persistent_windows=False,
         startup_timeout_s=120,
         inherited_host_tensors=[ReadOnlyHostTensor(t) for t in layers.values()],
     ) as worker:

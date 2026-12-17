@@ -49,17 +49,77 @@ class VFOperands : public var_collectors::VarDefUseCollector {
   std::vector<CallPtr> memory;
   std::map<const Var*, VarPtr> aliases;
   std::map<const Var*, VarPtr> references;
-  bool has_control_flow = false;
-  bool micro = false;
-  std::vector<ForStmtPtr> loops;
+  bool has_loop = false;
+  bool has_branch = false;
+  bool squeeze = false;
+  bool block_broadcast = false;
+  // A squeeze-store stream selects physical lowering for its whole scope,
+  // even when its initializer follows the first loop.
+  ForStmtPtr needs_micro;
 
-  void VisitStmt(const StmtPtr& stmt) override {
-    has_control_flow |= As<WhileStmt>(stmt) || As<IfStmt>(stmt);
-    if (auto loop = As<ForStmt>(stmt)) loops.push_back(loop);
-    var_collectors::VarDefUseCollector::VisitStmt(stmt);
-  }
+ private:
+  bool in_hardware_loop_ = false;
 
  protected:
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    has_loop = true;
+    const bool required = loop->hardware_loop_policy_ == HardwareLoopPolicy::Require;
+    const auto stop = As<ScalarType>(loop->stop_->GetType());
+    const auto iv = As<ScalarType>(loop->loop_var_->GetType());
+    CHECK_SPAN(HasCanonicalHardwareLoopBounds(loop) && stop &&
+                   (stop->dtype_.IsInt() || stop->dtype_ == DataType::INDEX) && iv &&
+                   iv->dtype_ == DataType::INDEX && loop->kind_ == ForKind::Sequential &&
+                   loop->attrs_.empty(),
+               loop->span_)
+        << "VF loops require a sequential integer range with start=0, step=1 and an INDEX induction variable";
+
+    // Keep a signed remainder in its own SCF iter_arg. Using the induction
+    // variable's index type would lose the signed comparison on short tails.
+    bool signed_state = false;
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      const auto& arg = loop->iter_args_[i];
+      if (As<RegType>(arg->GetType())) continue;
+      CHECK_SPAN(!required && !in_hardware_loop_, loop->span_)
+          << "VF hardware loops support register or mask loop-carried values only";
+      const auto scalar = As<ScalarType>(arg->GetType());
+      CHECK_SPAN(scalar && (scalar->dtype_ == DataType::INT32 || scalar->dtype_ == DataType::INT64),
+                 loop->span_)
+          << "VF range carries must be signed INT32/INT64 scalars, vector registers or masks";
+      // Direct bundle generation can bypass the general type checker. SCF
+      // cannot yield an index expression into an i32 or i64 carry.
+      const auto same_dtype = [&](const ExprPtr& value) {
+        auto type = As<ScalarType>(value->GetType());
+        return type && type->dtype_ == scalar->dtype_;
+      };
+      CHECK_SPAN(i < loop->body_->yield_values_.size() && i < loop->return_vars_.size() &&
+                     same_dtype(arg->initValue_) && same_dtype(loop->body_->yield_values_[i]) &&
+                     same_dtype(loop->return_vars_[i]),
+                 loop->span_)
+          << "VF range initializer, yield and result must match the signed carry dtype";
+      signed_state = true;
+    }
+    if (!required && !signed_state && !needs_micro) needs_micro = loop;
+    const bool previous = in_hardware_loop_;
+    in_hardware_loop_ |= required;
+    var_collectors::VarDefUseCollector::VisitStmt_(loop);
+    in_hardware_loop_ = previous;
+  }
+  void VisitStmt_(const IfStmtPtr& branch) override {
+    CHECK_SPAN(!in_hardware_loop_, branch->span_)
+        << "Runtime branches inside pl.hardware_loop are unsupported; use a scalar-carrying pl.range";
+    const auto condition = As<ScalarType>(branch->condition_->GetType());
+    CHECK_SPAN(condition && condition->dtype_ == DataType::BOOL, branch->span_)
+        << "VF branch condition must be a BOOL scalar";
+    // Both arms may access existing captures, but selecting a different
+    // storage alias at a join would require a different helper ABI.
+    for (const auto& result : branch->return_vars_) {
+      const auto& type = result->GetType();
+      CHECK_SPAN(As<ScalarType>(type) || IsVecRegType(type) || IsMaskRegType(type), result->span_)
+          << "VF branch results must be scalars, vector registers or masks";
+    }
+    has_branch = true;
+    var_collectors::VarDefUseCollector::VisitStmt_(branch);
+  }
   void VisitExpr_(const VarPtr& var) override {
     references.emplace(var.get(), var);
     var_collectors::VarDefUseCollector::VisitExpr_(var);
@@ -78,7 +138,8 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     var_collectors::VarDefUseCollector::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
-    micro |= IsOp(call, "reg.squeeze_store_init");
+    squeeze |= IsOp(call, "reg.squeeze_store_init");
+    block_broadcast |= IsBlockBroadcastLoad(call);
     if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
       // VMI adds the view origin when materializing an address. Its scalar
@@ -175,26 +236,13 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       << "VF execution requires the PyPTO Tile memory planner";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
-  // Preserve canonical hardware loops in the generated PTO. Backend lowering
-  // and synchronization belong to PTOAS; runtime branches are not admitted here.
-  CHECK_SPAN(!operands.has_control_flow, scope->span_)
-      << "VF execution supports straight-line RegScope or canonical hardware loops nested up to four levels";
-  if (!operands.loops.empty()) {
-    for (const auto& loop : operands.loops) {
-      const auto stop_type = ir::As<ir::ScalarType>(loop->stop_->GetType());
-      CHECK_SPAN((loop->hardware_loop_policy_ == ir::HardwareLoopPolicy::Require ||
-                  (operands.micro && ir::HasCanonicalHardwareLoopBounds(loop))) &&
-                     stop_type && (stop_type->dtype_.IsInt() || stop_type->dtype_ == DataType::INDEX),
-                 loop->span_)
-          << "VF hardware loop lowering requires canonical integer loops";
-      // Register/mask carries remain inside the VF. Tile carries would need
-      // capture alias/effect analysis across iterations and are not admitted.
-      for (const auto& arg : loop->iter_args_) {
-        CHECK_SPAN(ir::As<ir::RegType>(arg->GetType()), loop->span_)
-            << "VF hardware loops support register or mask loop-carried values only";
-      }
-    }
+  if (operands.needs_micro) {
+    CHECK_SPAN(operands.squeeze, operands.needs_micro->span_)
+        << "VF pl.range requires a signed scalar carry or a squeeze-store stream; use pl.hardware_loop "
+           "for register-only loops";
   }
+  CHECK_SPAN(!operands.has_branch || !operands.squeeze, scope->span_)
+      << "Runtime branches are unsupported in squeeze-store scopes";
 
   // Collapse SSA store versions to their existing caller view. Memoization
   // bounds chained stores to O(N log N); identity, never names, identifies views.
@@ -218,7 +266,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
 
   PTOCodegen helper(cg_.backend_);
   helper.emit_source_loc_ = cg_.emit_source_loc_;
-  helper.reg_emitter_->EnterHelperScope(operands.micro);
+  helper.reg_emitter_->EnterHelperScope(operands.squeeze || operands.block_broadcast);
   helper.fs_->core.current_function = cg_.fs_->core.current_function;
   helper.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
   helper.fs_->core.constants_indent = "    ";
@@ -264,7 +312,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
         << "VF capture requires planned local UB or a contiguous view of a known AIV C2V receive";
     auto effect = ir::GetRegMemoryEffect(call);
     CHECK_SPAN((borrowed || effect.root) &&
-                   (effect.begin || !operands.loops.empty() || IsOp(call, "reg.gather") ||
+                   (effect.begin || operands.has_loop || IsOp(call, "reg.gather") ||
                     IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
                     IsOp(call, "reg.squeeze_store_flush") || IsOp(call, "reg.squeeze_store_status")),
                call->span_)
@@ -292,6 +340,20 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
                 start_const->value_ <= (*storage_bytes - view.byte_offset - *view_bytes) / element_bytes)),
           call->span_)
           << "VF C2V view must fit within the received tile";
+      const bool fp8_strided =
+          access->dtype_ == DataType::FP8E4M3FN && IsOp(call, "reg.load") && call->HasKwarg("block_stride");
+      if (fp8_strided || IsBlockBroadcastLoad(call)) {
+        // The FIFO slice displacement is recorded on the emitted handle,
+        // outside the TileView and MemRef seen by register type deduction.
+        // Check the first address and every subsequent slot in the ring.
+        const auto offset = ir::As<ir::ConstInt>(call->args_[1]);
+        const auto origin = pipe->second.reservation.first % 32 + view.byte_offset % 32 +
+                            (start_const ? (start_const->value_ % 32) * element_bytes : 0);
+        CHECK_SPAN(offset && (origin + (offset->value_ % 32) * element_bytes) % 32 == 0 &&
+                       pipe->second.slot_size % 32 == 0,
+                   call->span_)
+            << "Block reg.load requires a 32-byte aligned C2V address in every slot";
+      }
     }
     auto [it, inserted] = captures.emplace(root.get(), arguments.size());
     if (inserted) {
@@ -401,8 +463,10 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     auto scalar = ir::As<ir::ScalarType>(var->GetType());
     CHECK_SPAN(scalar, var->span_) << "VF captures must be UB views or supported scalars";
     const auto dtype = scalar->dtype_;
-    CHECK_SPAN(dtype.IsInt() || dtype == DataType::FP32 || dtype == DataType::INDEX, var->span_)
-        << "VF scalar capture supports integers, f32 and index only";
+    CHECK_SPAN(
+        dtype.IsInt() || dtype == DataType::BOOL || dtype == DataType::FP32 || dtype == DataType::INDEX,
+        var->span_)
+        << "VF scalar capture supports bool, integers, f32 and index only";
     // Reserve manually spelled parameters before body emission, just as the
     // normal function emitter does. Local DSL names may also be argN/captureN.
     const auto argument_name = "arg" + std::to_string(artifact.parameter_types.size());

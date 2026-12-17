@@ -1652,7 +1652,7 @@ class Expected:
                   order: pl.InOut[pl.Tensor[[1], pl.UINT8]]
     ) -> tuple[{target}, {signal}, pl.Tensor[[1], pl.UINT8]]:
         pl.func_attr({{"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
-                      "buffer_ir_selected": False}})
+                      "buffer_ir_selected": False, "deferred_completion_waiter": True}})
         self.{native}(data, target)
         return target, signal, order
 

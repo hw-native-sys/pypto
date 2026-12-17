@@ -22,13 +22,14 @@ output.
 """
 
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 
 def _make_rank_inputs(n_ranks: int, size: int, round_offset: float = 0.0) -> torch.Tensor:
@@ -278,53 +279,20 @@ def _build_multicore_allreduce_signal_reuse(
     return host_orch
 
 
-class TestL3HostTensorAllReduceMulticore:
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "size", "signal_stride"),
-        [
-            pytest.param(2, 2, 1, 2, id="p2-c2-idle-lane"),
-            pytest.param(2, 4, 4127, 6, id="p2-c4-wide-stride"),
-            pytest.param(4, 2, 1041, 2, id="p4-c2-multichunk"),
-        ],
-    )
-    def test_multicore_output_and_signal_lanes(
-        self,
-        test_config,
-        device_ids,
-        n_ranks,
-        core_num,
-        size,
-        signal_stride,
-    ):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
-        signal_outputs = torch.zeros((n_ranks, n_ranks, signal_stride), dtype=torch.int32)
-
-        host_orch = _build_multicore_allreduce_program(n_ranks, size, core_num, signal_stride)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            signal_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-
-        compiled(inputs, outputs, signal_outputs, config=RunConfig(platform=test_config.platform))
-
-        expected_outputs = _expected_allreduce(inputs)
+def _make_mc_allreduce_comparator(
+    n_ranks: int,
+    core_num: int,
+    size: int,
+    signal_stride: int,
+) -> Callable[[dict[str, torch.Tensor], dict[str, torch.Tensor]], None]:
+    def _compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        outputs = actual["outputs"]
+        expected_outputs = expected["outputs"]
         assert torch.allclose(outputs, expected_outputs, rtol=1e-4, atol=1e-5), (
             f"multicore host allreduce P={n_ranks}, C={core_num}, size={size} mismatch: "
             f"max diff = {(outputs - expected_outputs).abs().max().item()}"
         )
-
+        signal_outputs = actual["signal_outputs"]
         for rank in range(n_ranks):
             for peer in range(n_ranks):
                 if peer == rank:
@@ -335,65 +303,91 @@ class TestL3HostTensorAllReduceMulticore:
                     f"got {signal_outputs[rank, peer].tolist()}"
                 )
 
-    @pytest.mark.parametrize(
-        ("n_ranks", "core_num", "size", "signal_stride"),
-        [
-            pytest.param(2, 2, 1, 2, id="reuse-p2-c2-idle-lane"),
-            pytest.param(2, 4, 4127, 6, id="reuse-p2-c4-wide-stride"),
-        ],
-    )
-    def test_multicore_allreduce_signal_reuse(
-        self,
-        test_config,
-        device_ids,
-        n_ranks,
-        core_num,
-        size,
-        signal_stride,
-    ):
-        """Reuse ONE multicore signal across 2 back-to-back allreduce calls.
+    return _compare
 
-        Output correctness is the definitive proof of correct signal reuse: if
-        the per-lane epilogue fails to self-clear after round 1, round 2's
-        Ge(1) ready barrier passes spuriously on stale credits and the reduction
-        reads peers' data too early — producing wrong output.  No on-device
-        signal readback is attempted because TWAIT(Eq 0) risks reading stale
-        cached values from a previous AIV task dispatch on non-coherent NPU
-        silicon; the sequential sim executor cannot distinguish the two cases.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"multicore host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
-        rounds = 2
-        # Each round carries a distinct offset so a stale round-1 result in a
-        # later round (a missed epilogue reset) cannot match the round's golden.
-        inputs = torch.stack(
-            [_make_rank_inputs(n_ranks, size, round_offset=rd * 10000.0) for rd in range(rounds)]
-        )
-        outputs = torch.zeros((rounds, n_ranks, 1, size), dtype=torch.float32)
-
-        host_orch = _build_multicore_allreduce_signal_reuse(n_ranks, size, core_num, signal_stride)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
+def _make_mc_allreduce_param(
+    n_ranks: int,
+    core_num: int,
+    size: int,
+    signal_stride: int,
+    param_id: str,
+) -> Any:
+    safe_id = param_id.replace("-", "_")
+    return pytest.param(
+        st.case(
+            _build_multicore_allreduce_program(n_ranks, size, core_num, signal_stride),
+            name=f"l3_host_allreduce_mc_{safe_id}",
+            inputs={
+                "inputs": st.tensor(
+                    (n_ranks, 1, size),
+                    pl.FP32,
+                    init=lambda: _make_rank_inputs(n_ranks, size),
                 ),
+                "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
+                "signal_outputs": st.zeros((n_ranks, n_ranks, signal_stride), pl.INT32),
+            },
+            golden=lambda t: {
+                "outputs": _expected_allreduce(t["inputs"]),
+                "signal_outputs": torch.zeros_like(t["signal_outputs"]),
+            },
+            compare=_make_mc_allreduce_comparator(n_ranks, core_num, size, signal_stride),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=param_id,
+    )
+
+
+def _make_mc_allreduce_reuse_param(
+    n_ranks: int,
+    core_num: int,
+    size: int,
+    signal_stride: int,
+    param_id: str,
+) -> Any:
+    rounds = 2
+    safe_id = param_id.replace("-", "_")
+    return pytest.param(
+        st.case(
+            _build_multicore_allreduce_signal_reuse(n_ranks, size, core_num, signal_stride),
+            name=f"l3_host_allreduce_mc_{safe_id}",
+            inputs={
+                "inputs": st.tensor(
+                    (rounds, n_ranks, 1, size),
+                    pl.FP32,
+                    init=lambda: torch.stack(
+                        [_make_rank_inputs(n_ranks, size, round_offset=rd * 10000.0) for rd in range(rounds)]
+                    ),
+                ),
+                "outputs": st.zeros((rounds, n_ranks, 1, size), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [_expected_allreduce(t["inputs"][rd]) for rd in range(t["inputs"].shape[0])]
             ),
-        )
+            rtol=1e-4,
+            atol=1e-5,
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=param_id,
+    )
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
 
-        for rd in range(rounds):
-            expected = _expected_allreduce(inputs[rd])
-            assert torch.allclose(outputs[rd], expected, rtol=1e-4, atol=1e-5), (
-                f"multicore host allreduce signal-reuse round {rd} "
-                f"P={n_ranks}, C={core_num}, size={size} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
+class TestL3HostTensorAllReduceMulticore:
+    @st.cases(
+        _make_mc_allreduce_param(2, 2, 1, 2, "p2-c2-idle-lane"),
+        _make_mc_allreduce_param(2, 4, 4127, 6, "p2-c4-wide-stride"),
+        _make_mc_allreduce_param(4, 2, 1041, 2, "p4-c2-multichunk"),
+    )
+    def test_multicore_output_and_signal_lanes(self, case_run):
+        case_run.assert_passed()
+
+    @st.cases(
+        _make_mc_allreduce_reuse_param(2, 2, 1, 2, "reuse-p2-c2-idle-lane"),
+        _make_mc_allreduce_reuse_param(2, 4, 4127, 6, "reuse-p2-c4-wide-stride"),
+    )
+    def test_multicore_allreduce_signal_reuse(self, case_run):
+        """Reuse ONE multicore signal across 2 back-to-back allreduce calls."""
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

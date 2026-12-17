@@ -867,55 +867,39 @@ class TestCompiledProgramExtraction:
         with pytest.raises(TypeError, match="expects 3"):
             cp._build_orch_args(a)
 
-    def test_build_call_config_uses_runtime_config_default(self, tmp_path):
-        """When config has no overrides, RUNTIME_CONFIG values feed CallConfig."""
-        prog = _make_program_with_orchestration()
-        cp = CompiledProgram(prog, str(tmp_path))
+    @pytest.mark.parametrize(
+        ("saved", "configured", "override"),
+        [
+            pytest.param(2, None, None, id="saved-artifact"),
+            pytest.param(None, 4, None, id="run-config"),
+            pytest.param(None, None, 3, id="explicit"),
+            pytest.param(0, None, None, id="legacy-auto"),
+            pytest.param(None, None, None, id="platform-default"),
+        ],
+    )
+    def test_build_call_config_leaves_thread_selection_to_runtime(
+        self, tmp_path, saved, configured, override
+    ):
+        from pypto.runtime import RunConfig  # noqa: PLC0415
 
-        _, _, patcher = self._patch_assemble()
-        fake_call_config = MagicMock(name="CallConfig_instance")
-        with (
-            patcher,
-            _fake_call_config(fake_call_config),
-        ):
-            from pypto.runtime import RunConfig  # noqa: PLC0415
+        cp = CompiledProgram(_make_program_with_orchestration(), str(tmp_path))
+        _, runtime_config, patcher = self._patch_assemble()
+        runtime_config.clear()
+        if saved is not None:
+            runtime_config["aicpu_thread_num"] = saved
+        native = MagicMock(name="CallConfig_instance")
+        with patcher, _fake_call_config(native), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            cfg = cp._build_call_config(RunConfig(aicpu_thread_num=configured), aicpu_thread_num=override)
 
-            cfg = cp._build_call_config(RunConfig())
-
-        assert cfg is fake_call_config
-        assert fake_call_config.aicpu_thread_num == 2  # from runtime_config
-
-    def test_build_call_config_explicit_overrides_runtime_config(self, tmp_path):
-        prog = _make_program_with_orchestration()
-        cp = CompiledProgram(prog, str(tmp_path))
-
-        _, _, patcher = self._patch_assemble()
-        fake_call_config = MagicMock(name="CallConfig_instance")
-        with (
-            patcher,
-            _fake_call_config(fake_call_config),
-        ):
-            from pypto.runtime import RunConfig  # noqa: PLC0415
-
-            cp._build_call_config(RunConfig(aicpu_thread_num=8), aicpu_thread_num=4)
-
-        assert fake_call_config.aicpu_thread_num == 4  # kwarg > RunConfig field > runtime_config
-
-    def test_build_call_config_run_config_beats_runtime_config(self, tmp_path):
-        prog = _make_program_with_orchestration()
-        cp = CompiledProgram(prog, str(tmp_path))
-
-        _, _, patcher = self._patch_assemble()
-        fake_call_config = MagicMock(name="CallConfig_instance")
-        with (
-            patcher,
-            _fake_call_config(fake_call_config),
-        ):
-            from pypto.runtime import RunConfig  # noqa: PLC0415
-
-            cp._build_call_config(RunConfig(aicpu_thread_num=16))
-
-        assert fake_call_config.aicpu_thread_num == 16  # RunConfig wins over runtime_config's 2
+        assert cfg is native
+        assert "aicpu_thread_num" not in vars(cfg)
+        notices = [item for item in caught if "aicpu_thread_num" in str(item.message)]
+        if saved or configured or override:
+            assert len(notices) == 1 and notices[0].category is DeprecationWarning
+            assert notices[0].filename == __file__
+        else:
+            assert not notices
 
     def test_build_call_config_copies_dfx_flags(self, tmp_path):
         prog = _make_program_with_orchestration()
@@ -953,7 +937,6 @@ class TestCompiledProgramExtraction:
         _, _, patcher = self._patch_assemble()
         fake_call_config = MagicMock(
             spec=[
-                "aicpu_thread_num",
                 "enable_chip_swimlane",
                 "enable_dump_args",
                 "enable_pmu",

@@ -2484,14 +2484,9 @@ void OpConversionRegistry::RegisterPagedGatherOps() {
                "shapes[, valid_shape]), but got "
             << args.size();
         auto& op_reg = OpRegistry::GetInstance();
-        bool transpose = false;
-        for (const auto& [k, v] : kwargs) {
-          if (k == "transpose") transpose = AnyCast<bool>(v, "transpose");
-        }
-        std::vector<std::pair<std::string, std::any>> gr_kwargs = {{"transpose", transpose}};
-        // tile.gather_row shares the 5-or-6 arg signature, so the optional
-        // valid_shape (args[5]) forwards verbatim.
-        auto gr_call = op_reg.Create("tile.gather_row", args, gr_kwargs, span);
+        // Both forms share the operand order and transfer attributes, including
+        // explicit DEFAULT. Forward the read hint even for a dynamic valid_shape.
+        auto gr_call = op_reg.Create("tile.gather_row", args, kwargs, span);
         return ConversionResult{gr_call};
       });
 }
