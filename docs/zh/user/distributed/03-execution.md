@@ -49,6 +49,7 @@ runtime 名称和原生签名中记录的参数方向。单 CHIP 的 `CompiledPr
 
 调用方将导出结果的 `callable` 注册到 Simpler Worker，在初始化后绑定任务参数和通信域，
 完成派发与回收。导出操作不会执行编译生成的 HOST 入口。
+
 ## 按 rank 分组派发
 
 在 HOST 编排函数中，类似 `for rank in pl.range(pld.world_size())` 的循环可以自动
@@ -73,6 +74,8 @@ runtime 名称和原生签名中记录的参数方向。单 CHIP 的 `CompiledPr
 
 若上述任一条件不满足，或底层 Simpler orchestrator 不支持分组提交，HOST 编排代码
 会自动回退为逐 rank 独立提交。
+
+若组成员覆盖同一底层缓冲区中重叠的视图，同一 worker 上较早的单次派发仍是该组的前驱。
 
 ## DistributedWorker
 

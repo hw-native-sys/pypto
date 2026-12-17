@@ -286,7 +286,7 @@ class TaskArgs:
     def add_dep(self, *args) -> None:
         """Add dependencies that retain each producer until this task completes."""
 
-    def add_dep_wait(self, *args) -> None:
+    def add_dep_wait(self, *args: TaskHandle) -> None:
         """
         Add one or more ordering-only dependencies returned by an Orchestrator submit.
         """

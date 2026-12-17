@@ -38,7 +38,6 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import nullcontext
 from importlib import resources
 from pathlib import Path
 from textwrap import indent
@@ -211,15 +210,11 @@ def test_host_rank_loop_group_dispatch(rank_count, group_api, overlap):
 def _record_host_submits(generated, callables, tensors=None, *, world_size=2):
     """Run the emitted callback with real submit guards and a recording transport."""
 
-    def allocate_domain(*, workers, buffers, **_kwargs):
-        return nullcontext(
-            {
-                rank: SimpleNamespace(
-                    buffers={spec.name: MagicMock() for spec in buffers}, device_ctx=rank + 1
-                )
-                for rank in workers
-            }
-        )
+    def get_or_allocate_domain(*, members, buffers, **_kwargs):
+        return {
+            rank: SimpleNamespace(buffers={spec.name: MagicMock() for spec in buffers}, device_ctx=rank + 1)
+            for rank in members
+        }
 
     namespace = dict(
         torch=torch,
@@ -241,7 +236,7 @@ def _record_host_submits(generated, callables, tensors=None, *, world_size=2):
     namespace["_alloc_intermediates"](tensors, world_size=world_size)
     orch = SimpleNamespace(
         _worker=None,
-        allocate_domain=allocate_domain,
+        get_or_allocate_domain=get_or_allocate_domain,
         submit_next_level=MagicMock(),
         submit_next_level_group=MagicMock(),
     )
