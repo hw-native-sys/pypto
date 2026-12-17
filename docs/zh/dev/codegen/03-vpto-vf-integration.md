@@ -172,7 +172,7 @@ def mixed_reg(a: pl.Tensor[[32, 32], pl.BF16],
 
 标量 BOOL 条件在同一个 `pto.vecscope` 中生成 `scf.if`，也适用于单次迭代折叠后保留的分支。
 各分支可访问已捕获的 UB 存储，并返回标量、VecReg 或 MaskReg。
-分支合流和循环携带值均不支持 Tile 或 Tensor。含有 squeeze-store 的作用域不支持运行时分支。
+两个分支可返回同一已捕获的 Tile 视图。跳过 store 时目标保留原值。分支不能返回 Tensor，循环不能携带 Tile 或 Tensor。含有 squeeze-store 的作用域不支持运行时分支。
 
 ## Required hardware loops
 

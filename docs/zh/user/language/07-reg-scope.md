@@ -73,7 +73,7 @@ with pl.reg_scope():
 传入 `chunks=1` 和 `valid_len=0`。
 
 可在同一个 VF 内用标量 BOOL 条件（如 `if fp8 and t == 0`）执行首块检查。
-分支可以返回标量、VecReg 或 MaskReg。逐 lane 选择使用掩码。分支合流和循环携带值均不支持 Tile 或 Tensor。
+分支可以返回标量、VecReg 或 MaskReg。逐 lane 选择使用掩码。两个分支可返回同一已捕获的 Tile 视图。跳过 store 时目标保留原值。分支不能返回 Tensor，循环不能携带 Tile 或 Tensor。
 含有 squeeze-store 的作用域不支持运行时分支。
 
 ### `pl.hardware_loop(stop, *, init_values=None)`

@@ -44,10 +44,9 @@ namespace pypto::codegen {
 namespace {
 using namespace ir;  // NOLINT(build/namespaces)
 
-class VFOperands : public var_collectors::VarDefUseCollector {
+class VFOperands : public var_collectors::VarDefUseCollector, public RegTileAliases {
  public:
   std::vector<CallPtr> memory;
-  std::map<const Var*, VarPtr> aliases;
   std::map<const Var*, VarPtr> references;
   bool has_loop = false;
   bool has_branch = false;
@@ -114,9 +113,11 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     // storage alias at a join would require a different helper ABI.
     for (const auto& result : branch->return_vars_) {
       const auto& type = result->GetType();
-      CHECK_SPAN(As<ScalarType>(type) || IsVecRegType(type) || IsMaskRegType(type), result->span_)
-          << "VF branch results must be scalars, vector registers or masks";
+      CHECK_SPAN(As<ScalarType>(type) || IsVecRegType(type) || IsMaskRegType(type) || As<TileType>(type),
+                 result->span_)
+          << "VF branch results must be scalars, vector registers, masks or aliases of a captured Tile";
     }
+    RecordTileBranch(branch);
     has_branch = true;
     var_collectors::VarDefUseCollector::VisitStmt_(branch);
   }
@@ -154,9 +155,6 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     }
     IRVisitor::VisitExpr_(call);
   }
-
- private:
-  int loop_depth_ = 0;
 };
 
 }  // namespace
@@ -266,6 +264,11 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     for (const auto& item : path) roots[item.get()] = var;
     return var;
   };
+
+  for (const auto& [then_value, else_value] : operands.branch_sources) {
+    CHECK_SPAN(resolve(then_value) == resolve(else_value), scope->span_)
+        << "Register Tile branch results require a shared external view";
+  }
 
   PTOCodegen helper(cg_.backend_);
   helper.emit_source_loc_ = cg_.emit_source_loc_;
@@ -460,6 +463,12 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     const auto& address = addresses[captures.at(resolve(target).get())];
     helper.reg_emitter_->BindAddress(target.get(), address);
     helper.BindVarToMlir(target, address);
+  }
+  for (const auto& result : operands.tile_branch_results) {
+    const auto capture = captures.find(resolve(result).get());
+    CHECK_SPAN(capture != captures.end(), result->span_)
+        << "VF branch results of Tile type require a captured external view";
+    helper.BindVarToMlir(result, addresses[capture->second]);
   }
   for (const auto* raw : operands.var_uses_ordered) {
     if (operands.var_defs.count(raw) || ir::As<ir::TileType>(raw->GetType())) continue;

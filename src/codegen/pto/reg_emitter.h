@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -29,6 +30,21 @@ class PTOCodegen;
 /// A5 BRC_BLK has no VMI equivalent. Select physical registers for the
 /// enclosing scope, since a VMI operation cannot consume a physical value.
 bool IsBlockBroadcastLoad(const ir::CallPtr& call);
+
+/// Shared alias tracking for inline and separately compiled register scopes.
+struct RegTileAliases {
+  // Store/control-flow result -> source view. Stores change bytes, not Tile
+  // ownership; branch aliases additionally require both sources to agree.
+  std::map<const ir::Var*, ir::VarPtr> aliases;
+  // Both arms must resolve to the same external view before an if result can
+  // use one pointer hoisted outside vecscope. Keep both sources for validation.
+  std::vector<std::pair<ir::VarPtr, ir::VarPtr>> branch_sources;
+  // Bind these results to the proven external handle before branch emission;
+  // a fresh phi buffer would require an unsupported Tile copy inside vecscope.
+  std::vector<ir::VarPtr> tile_branch_results;
+
+  void RecordTileBranch(const ir::IfStmtPtr& stmt);
+};
 
 class RegScopeEmitter {
  public:
