@@ -772,7 +772,8 @@ def assert_(
 ) -> Call:
     """Report a fatal orchestration error if the boolean predicate is false.
 
-    Use as a statement. The call has no SSA result. The runtime latches
+    Use as a statement in CHIP orchestration or Graph functions only.
+    The call has no SSA result. The runtime latches
     ``code`` (default ``pl.AssertCode.INVALID_ARGS``) and reports ``message``
     as literal text.
     """

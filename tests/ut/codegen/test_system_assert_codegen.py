@@ -17,7 +17,7 @@ import re
 import pypto.language as pl
 import pytest
 from _orchestration_codegen_common import _generate_orch_code, _generate_orch_full_pipeline
-from pypto import DataType, backend, ir, passes
+from pypto import DataType, backend, codegen, ir, passes
 from pypto.backend import BackendType
 from pypto.ir.op import system
 
@@ -79,6 +79,69 @@ def _assert_guard_pair(code: str, message: str, error_code: str = "SIMPLER_ERROR
     expected = f'rt_report_fatal({error_code}, "%s", {_quote_cpp_string(message)});'
     pattern = re.compile(r"if\s*\(!\(ok\)\)\s*\{\s*" + re.escape(expected) + r"\s*\}", re.MULTILINE)
     assert pattern.search(code), f"expected paired guard+fatal for message={message!r}, got:\n{code}"
+
+
+def _parse_assert_program(placement: str) -> ir.Program:
+    return pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function({placement})
+    def main(self, ok: pl.Scalar[pl.BOOL]):
+        pl.system.assert_(ok, message="invalid")
+""")
+
+
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "level=pl.Level.HOST, role=pl.Role.Orchestrator",
+        "type=pl.FunctionType.InCore",
+        "type=pl.FunctionType.Group",
+    ],
+)
+def test_assert_rejects_non_orchestration_functions(placement):
+    program = _parse_assert_program(placement)
+    with pytest.raises(ValueError, match=r"system\.assert.*CHIP orchestration.*Graph.*main"):
+        ir.PassManager.get_strategy().run_passes(program)
+
+
+@pytest.mark.parametrize(
+    ("placement", "generator"),
+    [
+        ("level=pl.Level.HOST, role=pl.Role.Orchestrator", codegen.DistributedCodegen),
+        ("type=pl.FunctionType.InCore", codegen.PTOCodegen),
+    ],
+)
+@pytest.mark.usefixtures("ascend_backend")
+def test_assert_rejected_by_direct_codegen(placement, generator):
+    program = _parse_assert_program(placement)
+    with pytest.raises(ValueError, match=r"system\.assert.*CHIP orchestration.*Graph"):
+        generator().generate(program)
+
+
+def test_assert_in_graph_reaches_orchestration_codegen():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(
+            self, ok: pl.Scalar[pl.BOOL], data: pl.InOut[pl.Tensor[[128], pl.FP32]]
+        ) -> pl.Tensor[[128], pl.FP32]:
+            pl.system.assert_(ok, message="graph guard")
+            with pl.at(level=pl.Level.CORE_GROUP):
+                tile = pl.load(data, [0], [128])
+                pl.store(tile, [0], data)
+            return data
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, ok: pl.Scalar[pl.BOOL], data: pl.InOut[pl.Tensor[[128], pl.FP32]]
+        ) -> pl.Tensor[[128], pl.FP32]:
+            return self.layer(ok, data)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        code = _generate_orch_full_pipeline(Program)
+    graph_body = code[code.index("static void pypto_graph_layer") : code.index("aicpu_orchestration_entry")]
+    assert 'rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "%s", "graph guard")' in graph_body
 
 
 def test_assert_emits_runtime_fatal_pair():

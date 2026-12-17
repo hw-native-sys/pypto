@@ -19,6 +19,9 @@
 
 namespace pypto::ir {
 
+inline constexpr char kAssertPlacementError[] =
+    "system.assert is only supported in CHIP orchestration or Graph functions";
+
 // Stored as an int in op kwargs. Match the orchestration errors in Simpler's
 // runtime_status/error_codes.h. Zero means success and code 6 is retired.
 enum class AssertCode : int {

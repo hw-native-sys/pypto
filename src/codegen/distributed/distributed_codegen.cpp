@@ -36,6 +36,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/core/python_string.h"
+#include "pypto/ir/assert_code.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -1444,6 +1445,8 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   }
 
   const std::string& op_name = op->op_->name_;
+  CHECK_SPAN(!ir::IsOp(op, "system.assert"), op->span_)
+      << ir::kAssertPlacementError << " (in function '" << current_func_->name_ << "')";
   const bool is_unhandled_tensor_or_tile_op =
       op_name.rfind("tensor.", 0) == 0 || op_name.rfind("tile.", 0) == 0;
   CHECK_SPAN(!is_unhandled_tensor_or_tile_op, op->span_)
