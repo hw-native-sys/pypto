@@ -286,6 +286,18 @@ the three NORMAL modes and NOT_ALLOC_CLEAN; KEEP/DROP are load-only.
 The pinned PTO-ISA supports the same four modes for ACC-to-GM stores,
 including ReLU and quantized writeback. NOT_ALLOC_CLEAN maps to load encoding 5 and store encoding 4.
 
+On `pl.gather_row` and `pl.tile.gather_row`, `cache` controls the GM read for
+one window. These two sources load directly into the same UB tile. Each row
+has 544 elements and `valid_shape` limits the transfer to 512. Empty windows
+skip the transfer.
+
+```python
+kv = pl.tile.gather_row(kv, main_kv, [0, 0], [2, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
+kv = pl.tile.gather_row(kv, extra_kv, [2, 0], [0, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+```
+
 The same `CachePolicy` enum provides `DEFAULT` and `BYPASS` on A2/A3.
 BYPASS adds the runtime-provided nocache offset to the load address and does
 not select an A5 ISA mode. A2/A3 stores support DEFAULT only. Legacy BYPASS reads still map

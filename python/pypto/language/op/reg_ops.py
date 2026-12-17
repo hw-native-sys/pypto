@@ -65,14 +65,25 @@ def load(
     *,
     lanes: int,
     block_stride: int | None = None,
+    repeat_block: bool = False,
 ) -> Reg:
     """Read initialized elements from a Vec Tile.
 
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
     VMI layout lowering selects the physical load distribution.
     With block_stride, read whole 32-byte blocks with a static stride in blocks.
+    A block-strided FP8E4M3FN load requires 256 lanes and a statically known
+    32-byte aligned address, including the Tile view and allocation offsets.
+
+    With repeat_block=True, read one aligned 32-byte block of FP32 or UINT32
+    at a static element offset. Each of the 64 lanes reads tile[offset + i % 8].
+    Omit block_stride in this mode.
     """
-    kwargs = {"lanes": _lanes(lanes)}
+    if type(repeat_block) is not bool:
+        raise TypeError(f"repeat_block must be a compile-time bool, got {type(repeat_block).__name__}")
+    kwargs: dict[str, Any] = {"lanes": _lanes(lanes)}
+    if repeat_block:
+        kwargs["repeat_block"] = True
     stride = _normalize_reg_block_stride(block_stride)
     if stride is not None:
         kwargs["block_stride"] = stride

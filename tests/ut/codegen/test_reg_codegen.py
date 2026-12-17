@@ -1786,7 +1786,7 @@ def test_squeeze_store_codegen_recovers_after_failed_generation():
     emitter = codegen.PTOCodegen()
     # The partial load fails in micro lowering after init has set the stream state.
     program = squeeze_store_program(partial_load=True)
-    with pytest.raises(ValueError, match="Squeeze-store micro lowering requires full 256-byte registers"):
+    with pytest.raises(ValueError, match="micro lowering requires full 256-byte registers"):
         emitter.generate(program, emit_tile_addr=False)
 
     source = emitter.generate(squeeze_store_program(), emit_tile_addr=False)

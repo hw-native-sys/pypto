@@ -236,6 +236,17 @@ NOT_ALLOC_CLEAN；KEEP/DROP 仅支持 load。当前固定版本的 PTO-ISA 在 A
 上也支持这四种模式，包括 ReLU 和量化写回。
 NOT_ALLOC_CLEAN 对应 load 编码 5、store 编码 4，前端语义 ID 不能作为 ISA 编码。
 
+`pl.gather_row` 和 `pl.tile.gather_row` 的 `cache` 只控制当前窗口的 GM 读取。
+下例将两个源的有效数据直接装入同一 UB tile。每行有 544 个元素，
+`valid_shape` 将读取宽度限制为 512。有效区域为空时跳过传输。
+
+```python
+kv = pl.tile.gather_row(kv, main_kv, [0, 0], [2, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
+kv = pl.tile.gather_row(kv, extra_kv, [2, 0], [0, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+```
+
 同一枚举在 A2/A3 上使用 `CachePolicy.DEFAULT` 或 `CachePolicy.BYPASS`。
 BYPASS 将运行时取得的 nocache offset 加到 load 地址上，不选择 A5 ISA 模式。
 A2/A3 store 只支持 DEFAULT。

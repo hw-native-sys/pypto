@@ -2569,6 +2569,7 @@ def gather_row(  # noqa: PLR0913
     span: Span | None = None,
     *,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
+    cache: int | None = None,
 ) -> Call:
     """Gather one GM row into a sub-region of an on-chip accumulator (tensor-level, DPS).
 
@@ -2588,6 +2589,7 @@ def gather_row(  # noqa: PLR0913
             compile-time constant.
         valid_shape: Runtime transfer extent within ``shapes``, or a MakeTuple.
             May hold runtime ``Scalar[INDEX]`` values. Defaults to ``shapes``.
+        cache: Optional per-transfer GM read policy, as for tile loads.
         transpose: Place the GM row ``[r, c]`` as an L1 column ``[c, r]`` (for a
             matmul B-operand the consumer reads with ``b_trans``).
         span: Optional source span (auto-captured if not provided).
@@ -2602,7 +2604,10 @@ def gather_row(  # noqa: PLR0913
     args: list[Any] = [acc, src, dst_off, src_off, shapes_tuple]
     if valid_shape is not None:
         args.append(_to_make_tuple(valid_shape, actual_span))
-    return _ir_core.create_op_call("tensor.gather_row", args, {"transpose": transpose}, actual_span)
+    kwargs: dict[str, Any] = {"transpose": transpose}
+    if cache is not None:
+        kwargs["cache"] = cache
+    return _ir_core.create_op_call("tensor.gather_row", args, kwargs, actual_span)
 
 
 # ============================================================================

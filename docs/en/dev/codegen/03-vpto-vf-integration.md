@@ -137,7 +137,7 @@ is position independent; helpers still have to obey the device-call ABI.
 | -------- | --------------- |
 | Target | A5, AIV, ONBOARD, PyPTO Tile memory planner |
 | Grouping | Standalone AIV or a mixed Group with one AIC function and one AIV function; the AIV may execute on one or both vector lanes |
-| Scope | Register operations and canonical hardware loops nested up to four levels |
+| Scope | Register operations, signed scalar recurrences, scalar branches and up to four nested hardware loops |
 | Memory | Register loads/stores and indexed accesses supported by the frontend and PTOAS; mixed dtypes and FIFO/local captures |
 | Aliasing | Common pointer for aliases of each receive, static displacements and store SSA aliases |
 | Masks and scalars | Runtime masks and supported scalar captures |
@@ -192,17 +192,31 @@ artifact relocation. The direct FP32 variants exercise seven distinct producer
 payloads on a two-slot ring, masked writeback, a subsequent Tile consumer and
 the native MTE3 → V edge before credit return.
 
+## Signed loop state
+
+An ordinary sequential `pl.range(stop, init_values=...)` can carry an INT32
+or INT64 scalar alongside registers. Its zero-based, unit-step `scf.for`
+retains the signed state's width in `iter_args`. Only the induction variable
+and bounds use `index`. For example, `reg.compares` consumes the signed
+`si32` view of an `i32` remainder even when it drops below zero.
+
+A scalar BOOL predicate lowers to `scf.if` within the same `pto.vecscope`.
+This also handles the branch left after folding a single iteration. Arms
+can access existing UB captures and yield scalar, VecReg or MaskReg values.
+Tile and Tensor joins and carries are unsupported. Scopes containing a
+squeeze-store stream cannot contain runtime branches.
+
 ## Required hardware loops
 
 A5 PTO codegen accepts canonical `pl.hardware_loop(stop)` inside `pl.reg_scope()`
-with nesting up to four levels. VF helpers can carry VecReg and MaskReg
-values across iterations; scalar, Tile and Tensor carries remain unsupported.
+with nesting up to four levels. Required loops can carry VecReg and MaskReg
+values across iterations. Scalar, Tile and Tensor carries remain unsupported.
 `start` is zero and `step` is one. Integer stops may be static or dynamic. The scalar capture ABI supports signed
 and unsigned 8-, 16-, 32-, and 64-bit integers and index values. The verifier
 rejects a nonempty loop when the computed stop exceeds 65535. Static evaluation accounts for the result dtype when it can prove the value,
 including narrow unsigned wraparound. Unproven bounds pass through; callers must keep counts
 and memory accesses within their valid ranges.
-Runtime branches and while loops are rejected.
+Required loops reject runtime branches. All VF helpers reject `while`.
 
 Scalar integer powers with nonnegative constant exponents, such as `n ** 2`,
 lower to scalar multiplications without adding loops. Dynamic or negative

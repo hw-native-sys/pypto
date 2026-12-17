@@ -10,6 +10,7 @@
 """A5 numerical acceptance for extended registers, scalar bases and unmasked rearrangements."""
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -772,6 +773,95 @@ def test_reg_extended_onboard(case_run: st.CaseRun, case_handle) -> None:
                 np.testing.assert_allclose(observed, expected, rtol=3e-5, atol=2e-6, err_msg=label)
             else:
                 np.testing.assert_array_equal(observed, expected, err_msg=label)
+
+
+@pl.jit.incore
+def _load_fp8_scales(
+    src: pl.Tensor[[16, 288], pl.INT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
+) -> pl.Tensor[[2, 256], pl.UINT8]:
+    raw = pl.load(src, [0, 0], [16, 288], target_memory=pl.Mem.Vec)
+    records = pl.reinterpret_view(raw, pl.FP8E4M3FN)
+    dst = pl.tile.create([512], pl.UINT8, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        first = pl.reg.load(records, 256, lanes=256, block_stride=9)
+        second = pl.reg.load(records, 2560, lanes=256, block_stride=9)
+        lo = pl.reg.interpret_cast(first, dtype=pl.UINT8)
+        hi = pl.reg.interpret_cast(second, dtype=pl.UINT8)
+        dst = pl.reg.store(dst, value=lo)
+        dst = pl.reg.store(dst, 256, hi)
+    pl.store(pl.reshape(dst, [2, 256]), [0, 0], out)
+    return out
+
+
+@pl.jit
+def _fp8_scales(
+    src: pl.Tensor[[16, 288], pl.INT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
+) -> pl.Tensor[[2, 256], pl.UINT8]:
+    return _load_fp8_scales(src, out)
+
+
+@pytest.mark.stages("compile")
+@st.cases(st.case(_fp8_scales, name="reg_fp8_scale_load"))
+def test_fp8_scale_load_onboard(case_run: st.CaseRun, case_handle) -> None:
+    (helper,) = (case_run.work_dir / "vpto").rglob("*.pto")
+    loads = [line for line in helper.read_text().splitlines() if "pto.vmi.vload " in line]
+    assert len(loads) == 2 and all("!pto.vmi.vreg<256xf8E4M3FN>" in line for line in loads)
+    if case_handle is None:
+        return
+    # Reserve 0xff for the payload. The scale pattern shifts between groups
+    # and includes NaN encodings, so compare the bytes without decoding them.
+    records = torch.full((16, 288), 255, dtype=torch.uint8)
+    records[:, 256:] = (torch.arange(512) % 255).reshape(16, 32).to(torch.uint8)
+    actual = torch.full((2, 256), 255, dtype=torch.uint8)
+    case_handle(records.view(torch.int8), actual)
+    torch.testing.assert_close(actual, records[:, 256:].reshape(2, 256), rtol=0, atol=0)
+
+
+def _repeat_block_program(dtype: pl.DataType):
+    @pl.jit.incore
+    def body(
+        src: pl.Tensor[[1, 64], dtype], out: pl.Out[pl.Tensor[[2, 64], dtype]]
+    ) -> pl.Tensor[[2, 64], dtype]:
+        data = pl.reshape(pl.load(src, [0, 0], [1, 64], target_memory=pl.Mem.Vec), [64])
+        dst = pl.tile.create([128], dtype, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            first = pl.reg.load(data, 0, lanes=64, repeat_block=True)
+            # Exactly one 32-byte block remains at this offset.
+            last = pl.reg.load(data, 56, lanes=64, repeat_block=True)
+            dst = pl.reg.store(dst, 0, first)
+            dst = pl.reg.store(dst, 64, last)
+        pl.store(pl.reshape(dst, [2, 64]), [0, 0], out)
+        return out
+
+    @pl.jit
+    def dispatch(
+        src: pl.Tensor[[1, 64], dtype], out: pl.Out[pl.Tensor[[2, 64], dtype]]
+    ) -> pl.Tensor[[2, 64], dtype]:
+        return body(src, out)
+
+    return dispatch
+
+
+@pytest.mark.stages("compile")
+@st.cases(
+    st.case(_repeat_block_program(pl.FP32), name="reg_repeat_block_fp32"),
+    st.case(_repeat_block_program(pl.UINT32), name="reg_repeat_block_uint32"),
+)
+def test_repeat_block_onboard(case_run: st.CaseRun, case_handle: Callable | None) -> None:
+    (helper,) = (case_run.work_dir / "vpto").rglob("*.pto")
+    loads = [line for line in helper.read_text().splitlines() if "pto.vlds " in line]
+    assert len(loads) == 2 and all('dist = "BRC_BLK"' in line for line in loads)
+    if case_handle is None:
+        return
+    # Distinct lanes distinguish block repetition from scalar or grouped broadcasts.
+    # Viewing negative floats as UINT32 also exercises words with the high bit set.
+    data = np.arange(64, dtype=np.float32) - 31.5
+    if case_run.case.name == "reg_repeat_block_uint32":
+        data = data.view(np.uint32)
+    actual = torch.from_numpy(np.zeros((2, 64), dtype=data.dtype))
+    case_handle(torch.from_numpy(data.reshape(1, 64)), actual)
+    expected = np.tile(np.stack((data[:8], data[-8:])), (1, 8))
+    np.testing.assert_array_equal(actual.numpy(), expected)
 
 
 if __name__ == "__main__":

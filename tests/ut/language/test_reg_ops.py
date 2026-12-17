@@ -20,9 +20,45 @@ from pypto.language.parser import ParserError
 
 def test_load_signature():
     params = inspect.signature(pl.reg.load).parameters
-    assert list(params) == ["tile", "offset", "lanes", "block_stride"]
+    assert list(params) == ["tile", "offset", "lanes", "block_stride", "repeat_block"]
     assert params["block_stride"].kind == inspect.Parameter.KEYWORD_ONLY
     assert params["block_stride"].default is None
+    assert params["repeat_block"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert params["repeat_block"].default is False
+
+
+@pytest.mark.parametrize("dtype", [pl.FP32, pl.UINT32])
+def test_repeat_block_load_roundtrip(dtype):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        src: pl.Tile[[16], dtype, pl.Mem.Vec],
+        dst: pl.InOut[pl.Tile[[64], dtype, pl.Mem.Vec]],
+    ):
+        with pl.reg_scope():
+            # The last eight elements of src fill the whole register.
+            value = pl.reg.load(src, 8, lanes=64, repeat_block=True)
+            _out = pl.reg.store(dst, value=value)
+
+    printed = python_print(kernel, format=False)
+    assert "repeat_block=True" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
+
+
+def test_load_omits_disabled_repeat_block():
+    src = ir.Var("src", ir.TileType([64], DataType.FP32, memory_space=ir.MemorySpace.Vec), ir.Span.unknown())
+    for load in (pl.reg.load(src, lanes=64), pl.reg.load(src, lanes=64, repeat_block=False)):
+        call = load.unwrap()
+        assert isinstance(call, ir.Call) and "repeat_block" not in call.kwargs
+    # Even a unit stride explicitly selects the strided load path.
+    with pytest.raises(ValueError, match="repeat_block.*block_stride"):
+        pl.reg.load(src, lanes=64, block_stride=1, repeat_block=True)
+
+
+@pytest.mark.parametrize("repeat", [0, 1, "True", None])
+def test_load_rejects_non_boolean_repeat_block(repeat):
+    src = ir.Var("src", ir.TileType([64], DataType.FP32, memory_space=ir.MemorySpace.Vec), ir.Span.unknown())
+    with pytest.raises(TypeError, match="repeat_block must be a compile-time bool"):
+        pl.reg.load(src, lanes=64, repeat_block=repeat)
 
 
 def test_dynamic_active_mask_roundtrip():

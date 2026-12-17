@@ -131,15 +131,32 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes, block_stride=None)` | Read `lanes` consecutive elements or whole 32-byte blocks from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T`. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, and FP8E5M2. |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2 and FP8E5M2. |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
+`repeat_block=True` requires FP32 or UINT32, `lanes=64` and a static element
+offset. Omit `block_stride` in this mode. The address including view and
+allocation offsets must be 32-byte aligned. The load reads one complete,
+initialized block and produces `out[i] = tile[offset + i % 8]`.
+The memory effect covers `[offset, offset + 8)`. On A5 one `pto.vlds` with
+`BRC_BLK` repeats those eight elements in order eight times. Consecutive
+blocks advance the element offset by eight.
+
+A5 lowers the entire `reg_scope()` containing a repeated block to physical
+register instructions. Use full 256-byte vectors in that scope. Place operations
+that require VMI, including `block_stride` loads and stores, in a separate scope.
+
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
-in **32-byte blocks**. The `offset` is in elements. Omitting the stride selects
-contiguous access. For element size `E` and block width `B = 32 / E`, lane
+in **32-byte blocks**. The `offset` is in elements. Access is contiguous by
+default. For element size `E` and block width `B = 32 / E`, lane
 `i` addresses element `offset + (i // B) * block_stride * B + i % B`.
 A block-strided load requires `lanes` to be a multiple of `B` and each
 accessed block to be initialized. PTOAS lowers it to `vsldb`.
+For FP8E4M3FN, an explicit stride requires 256 lanes and a statically known
+32-byte aligned address including `MemRef.byte_offset_` and `TileView.start_offset`.
+For 288-byte records ending in 32 scale bytes, `block_stride=9` reads eight
+scale blocks per register. Offsets 256 and 2560 give bounding intervals
+`[256, 2304)` and `[2560, 4608)`. Only the scale bytes need initialization.
 The compiler proves sparse initialization up to 256 blocks or initialized
 intervals per access. A fully initialized bounding interval also proves the
 load safe.

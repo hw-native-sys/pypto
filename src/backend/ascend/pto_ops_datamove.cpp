@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
@@ -627,6 +628,9 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
         << "tile.gather_row valid_shape must be a literal tuple with at least 2 elements";
   }
 
+  const auto& source_view = src_tensor_type->tensor_view_;
+  const bool mx_scale = source_view.has_value() && source_view->layout == ir::TensorLayout::MX_A_ND;
+  const auto attributes = pto_ops_detail::GetLoadAttributes(op, mx_scale ? "mx_a_nd" : "", codegen);
   // gather_row updates its destination in place. An empty window needs no subview or GM read.
   if (ir::tile_view_semantics::HasZeroValidExtent(valid->elements_)) return "";
 
@@ -680,8 +684,6 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // per-row shape/valid.
   const auto dst_space = dst_tile_type->memory_space_.value_or(ir::MemorySpace::Mat);
   auto view_info = codegen::ExtractTileTypeInfo(*dst_tile_type, codegen.GetTypeString(dst_tile_type->dtype_));
-  const auto& source_view = src_tensor_type->tensor_view_;
-  const bool mx_scale = source_view.has_value() && source_view->layout == ir::TensorLayout::MX_A_ND;
   if (mx_scale) {
     const auto support = codegen.GetBackend().CheckTypeSupport(src_tensor_type, true);
     CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
@@ -734,6 +736,10 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   const auto pto_shape = codegen::GetPtoTileCoordinates(
       *dst_tile_type, {std::make_shared<ir::ConstInt>(phys_rows, DataType::INDEX, op->span_),
                        std::make_shared<ir::ConstInt>(phys_cols, DataType::INDEX, op->span_)});
+  // Shared descriptors must dominate later uses even when this window is
+  // empty at runtime. Guard both the destination subview and the source DMA.
+  const auto src_view = transpose ? std::string{} : codegen.GetOrCreateTensorView(src);
+  const bool guarded = pto_ops_detail::BeginNonEmptyRegion(xfer_elems, codegen, xfer_codes);
   std::string dst_view = codegen.NewNamedTemp("gather_row_view");
   std::ostringstream sv;
   sv << dst_view << " = pto.subview " << dst << "[" << row_off << ", " << col_off << "] sizes ["
@@ -798,16 +804,15 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
     src_pview = EmitPartitionViewPTO(src->name_hint_, dn_view, src_view_type, partition_type,
                                      GetIndexOffsetCodes(tr_off, codegen), xfer_codes, codegen);
   } else {
-    std::string src_view = codegen.GetOrCreateTensorView(src);
     src_pview = EmitPartitionViewPTO(src->name_hint_, src_view, src_view_type, partition_type,
                                      GetIndexOffsetCodes(soff_elems, codegen), xfer_codes, codegen);
   }
 
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << src_pview << " : " << partition_type << ") outs(" << dst_view << " : "
-             << view_type << ")";
-  if (mx_scale) tload_line << " {layout = #pto.layout<mx_a_nd>}";
+             << view_type << ")" << attributes;
   codegen.Emit(tload_line.str());
+  pto_ops_detail::EndNonEmptyRegion(guarded, codegen);
   return "";
 }
 
@@ -2216,6 +2221,9 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
   if (ShouldRegister(exclude_ops, "tile.gather_row")) {
     backend.RegisterOp("tile.gather_row")
         .f_check_support([&backend](const CallPtr& call) {
+          auto cache = CheckAscendCachePolicySupport(
+              backend, static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)), false);
+          if (cache.status != OpSupportStatus::Supported) return cache;
           return call->args_.size() > 1 && call->args_[1]
                      ? backend.CheckTypeSupport(call->args_[1]->GetType(), true)
                      : OpSupportResult{OpSupportStatus::Unknown, "missing gather source"};

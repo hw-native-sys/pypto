@@ -154,7 +154,7 @@ output[0:1, 0:32] = staged
 
 如果不适合使用单次批量存储，也可以对所有元素统一使用 `tensor.write`。
 
-### 缓存策略声明 → `tile.load` 的 `cache` kwarg
+### 缓存策略声明 → `tile.load` 和 `tile.gather_row` 的 `cache` 参数
 
 本 pass 是声明式 GM 缓存策略从元数据变成访问本身的地方。
 [`OutlineIncoreScopes`](10-outline_incore_scopes.md) 把这些声明留在 InCore 函数的
@@ -166,8 +166,9 @@ body 中本就存在的任何 `tile.load`（用户手写的，或更早的 pass 
 变换后的函数时被**擦除** —— 下游不允许看到它，因为只要后续 pass 增长参数列表，其中的
 参数索引就会失效。
 
-优先级按单次访问判定：load 上已有的显式 `pl.load(..., cache=...)` kwarg 在两个方向上
-都优先于作用域声明，因此 `cache=pl.CachePolicy.DEFAULT` 可以在 bypass 作用域内把某一次
+`gather_row` 根据第二个操作数 `src` 查找 GM 读取策略。首个操作数是片上目标。
+`tensor.gather_row` 下降到 `tile.gather_row` 时保留显式的 `cache` 参数。
+`load` 和 `gather_row` 上的显式策略都优先于作用域声明，因此 `cache=pl.CachePolicy.DEFAULT` 可以在 bypass 作用域内把某一次
 读取单独放回缓存。A5 上单次 load 的显式 `cache` 也优先，因此本 pass 不会对该 load
 添加作用域的 `cache` kwarg。从这里开始，该 kwarg 只是像 `target_memory` 一样随 op 穿过剩余的
 pass 抵达 codegen。参见 [GM 缓存访问策略](../language/05-cache-policy.md)。
@@ -541,7 +542,7 @@ for i in [0, rows):                                    # ForStmt，iter_arg = ac
 | 算子 | 下降到 | 作用 |
 | ---- | ------ | ---- |
 | `tensor.create_l1(shape, dtype, transpose=...)` | `tile.create(target_memory=Mat, transpose=...)` | 初始化循环携带的 L1 累加器 |
-| `tensor.gather_row(acc, src, dst_off, src_off, shapes, valid_shape=..., transpose=...)` | `tile.gather_row`（DPS） | 把一条**调用方寻址**的 GM 行 DMA 进 `acc` |
+| `tensor.gather_row(acc, src, dst_off, src_off, shapes, transpose=..., valid_shape=..., cache=...)` | `tile.gather_row`（DPS） | 把一条**调用方寻址**的 GM 行 DMA 进 `acc` |
 
 两者都推导出 `TensorType`，因此聚合结果可与张量级 `tensor.matmul` / softmax 组合；两者都注册为 self-loading（`src` 保持为 GM）。调用方自行计算 `src_off` 与 `dst_off` 槽位，在自己的循环里逐行填充累加器。
 
