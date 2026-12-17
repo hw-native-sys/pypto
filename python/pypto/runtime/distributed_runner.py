@@ -55,7 +55,7 @@ from .window_sources import normalize_window_sources
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from _task_interface import CanonicalIdentity
+    from _task_interface import CanonicalIdentity, TaskHandle
     from simpler.buffer import Tensor as WireTensor
     from simpler.task_interface import TaskArgs, TensorArgType
 
@@ -1294,17 +1294,19 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
 
     base = config.output_prefix
     updates = _prepare_chip_dfx(orch, callable_id, base, (worker,)) if base else None
+    history = getattr(orch, "_pypto_chip_writes", None)
+    if history is not None:
+        _wait_for_overlapping_chip_writes(task_args, history.get(worker, ()), grouped=False)
     handle = submit()
     if updates:
         # Advance legacy ordinals only after an accepted submission.
         orch._dfx_dispatch_idx.update(updates)
-    singles = getattr(orch, "_pypto_chip_singles", None)
-    if singles is not None:
-        singles.setdefault(worker, []).append((task_args, handle))
+    if history is not None:
+        history.setdefault(worker, []).append((task_args, handle, False))
     return handle
 
 
-def _group_write_intervals(
+def _chip_write_intervals(
     args: TaskArgs, tags: tuple[TensorArgType, ...]
 ) -> list[tuple[CanonicalIdentity, int, int]]:
     """Return each tracked wire view's byte extent within its canonical backing."""
@@ -1326,31 +1328,32 @@ def _group_write_intervals(
     return intervals
 
 
-def _wait_for_overlapping_singles(orch: Any, args_list: list[TaskArgs], workers: list[int]) -> None:
-    singles = getattr(orch, "_pypto_chip_singles", None)
-    if not singles:
+def _wait_for_overlapping_chip_writes(
+    args: TaskArgs, history: Sequence[tuple[TaskArgs, TaskHandle, bool]], *, grouped: bool
+) -> None:
+    earlier_writes = [
+        (earlier, handle) for earlier, handle, earlier_grouped in history if grouped or earlier_grouped
+    ]
+    if not earlier_writes:
         return
     from simpler.task_interface import TensorArgType  # noqa: PLC0415
 
     # INOUT already finds earlier writers through the native TensorMap. Pure
-    # overwrites only register a producer. Preserve their same-worker order
-    # without introducing a read or a host-to-device copy.
+    # outputs only register a producer. Group readiness can reorder same-worker
+    # dispatches on either side of the group, so add an ordering-only edge for
+    # overlapping pure outputs without forcing a read or a host-to-device copy.
     outputs = (TensorArgType.OUTPUT, TensorArgType.OUTPUT_EXISTING)
+    targets = _chip_write_intervals(args, outputs)
+    if not targets:
+        return
     writers = (*outputs, TensorArgType.INOUT)
-    for worker, args in zip(workers, args_list, strict=True):
-        submitted = singles.get(worker)
-        if not submitted:
-            continue
-        targets = _group_write_intervals(args, outputs)
-        if not targets:
-            continue
-        for earlier, handle in submitted:
-            if any(
-                ident == target and start < target_end and target_start < end
-                for ident, start, end in _group_write_intervals(earlier, writers)
-                for target, target_start, target_end in targets
-            ):
-                args.add_dep_wait(handle)
+    for earlier, handle in earlier_writes:
+        if any(
+            ident == target and start < target_end and target_start < end
+            for ident, start, end in _chip_write_intervals(earlier, writers)
+            for target, target_start, target_end in targets
+        ):
+            args.add_dep_wait(handle)
 
 
 def _can_group_chip_dispatch(  # pyright: ignore[reportUnusedFunction]
@@ -1430,7 +1433,10 @@ def _submit_chip_group(  # pyright: ignore[reportUnusedFunction]
         else {}
     )
     kwargs = {"ccu_bindings": bindings} if bindings else {}
-    _wait_for_overlapping_singles(orch, args_list, workers)
+    history = getattr(orch, "_pypto_chip_writes", None)
+    if history is not None:
+        for worker, args in zip(workers, args_list, strict=True):
+            _wait_for_overlapping_chip_writes(args, history.get(worker, ()), grouped=True)
 
     def submit() -> Any:
         if not getattr(orch, "_pypto_uses_calendar", False):
@@ -1445,6 +1451,9 @@ def _submit_chip_group(  # pyright: ignore[reportUnusedFunction]
     base = config.output_prefix
     updates = _prepare_chip_dfx(orch, callable_id, base, workers) if base else None
     handle = submit()
+    if history is not None:
+        for worker, args in zip(workers, args_list, strict=True):
+            history.setdefault(worker, []).append((args, handle, True))
     if updates:
         # A synchronous rejection must leave the next capture indices intact.
         orch._dfx_dispatch_idx.update(updates)
