@@ -15,6 +15,21 @@ hide:
 
 **总行数只有 130 怎么办？** 按 64 行分块，前两块占 128 行，最后只剩 2 行。要安排第三轮处理剩余两行，确保读取和写回都在有效范围内。使用固定大小的尾块时，区分分配大小和 `valid_shape` 指定的有效范围。若还要做规约，填充也要匹配算式。求和可以补零，但一行全是负数时，补零会改变最大值。参见[有效范围与填充示例](../../../../examples/kernels/06_dyn_valid_shape.py)和[行规约教程](../tutorials/01-reduction-softmax.md)。
 
+写核函数前，可以用这几行普通 Python 先算一遍。每行依次打印起始行、有效行数、单个输入块的有效字节数。
+
+```python
+rows, cols = 130, 128
+tile_rows = 64
+bytes_per_element = 4
+
+for start in range(0, rows, tile_rows):
+    valid_rows = min(tile_rows, rows - start)
+    valid_bytes = valid_rows * cols * bytes_per_element
+    print(start, valid_rows, valid_bytes)
+```
+
+最后一行是 `128 2 1024`。所以第三轮从 `[128, 0]` 开始，有效范围为 `[2, 128]`。只需要读入 1 KiB 有效数据，即使为这个块预留了 32 KiB。试着把 `rows` 改成 128，第三轮应该消失。
+
 ## 算子目录
 
 知道想算什么、还不知道函数名时，先从[按功能分类的算子目录](../ops/01-catalog.md)找。已经写出函数名但参数报错时，查你手上那种数据对应的签名。
