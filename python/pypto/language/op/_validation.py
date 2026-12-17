@@ -118,7 +118,19 @@ def attach_op_attrs(result: Any, attrs: dict[str, Any]) -> Any:
     call = set_call_attrs(expr, merged)
     if isinstance(result, Expr):
         return call
-    return wrap_expr(call, call.type)
+    wrapped = wrap_expr(call, call.type)
+    trace_bind = getattr(result, "__trace_bind__", None)
+    if trace_bind is not None:
+        # Rebinding can replace the producer Call, for example when
+        # ``alloc_window_buffer`` receives its assignment name later.  Keep
+        # the call-site attrs on that rebound Call instead of leaving them on
+        # only the temporary facade created before the binding step.
+        def _trace_bind_with_attrs(ctx: Any, name: str) -> Any:
+            rebound = trace_bind(ctx, name)
+            return attach_op_attrs(rebound, attrs)
+
+        setattr(wrapped, "__trace_bind__", _trace_bind_with_attrs)
+    return wrapped
 
 
 def classify_op_errors(fn: _F) -> _F:
@@ -128,9 +140,10 @@ def classify_op_errors(fn: _F) -> _F:
     ``_dispatch_op``: a call-site ``attrs={...}`` dict is legal on every op call
     (call-site metadata, never an op parameter), so it is stripped here, the
     wrapped op runs without it, and the dict is attached to the resulting Call.
-    The boundary unconditionally intercepts ``attrs=`` before calling the
-    wrapped operation, so explicit ``attrs`` parameters on operation wrappers
-    are call-site metadata rather than operation-owned arguments.
+    Every wrapper treats ``attrs=`` as call-site metadata.  The metadata is
+    normalized before the operation runs, then attached to the resulting Call
+    through the common boundary.  This keeps explicit ``attrs`` parameters and
+    operations without one on the same staged-value path.
     """
 
     @functools.wraps(fn)
@@ -145,11 +158,13 @@ def classify_op_errors(fn: _F) -> _F:
                 if attrs is not None:
                     attrs = normalize_call_attrs(attrs, f"{getattr(fn, '__name__', 'op')}")
                 result = fn(*args, **kwargs)
+                if attrs is not None:
+                    result = attach_op_attrs(result, attrs)
             except (ParserError, *BUG_CLASS_EXCEPTIONS):
                 raise
             except (TypeError, ValueError) as exc:
                 raise InvalidOperationError(_op_call_message(fn, exc)) from exc
-        if attrs is not None:
+        if attrs is not None and active_frame() is None:
             result = attach_op_attrs(result, attrs)
         return result
 

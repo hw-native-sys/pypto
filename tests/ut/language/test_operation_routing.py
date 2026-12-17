@@ -9,7 +9,7 @@
 
 """Detached operation contracts before a tracing driver is installed."""
 
-from typing import Any
+from typing import Any, cast
 
 import pypto.language as pl
 import pytest
@@ -77,6 +77,19 @@ def test_marker_rejects_call_shape_before_emission():
         marker(1, device=0)
 
 
+def test_orchestrator_marker_accepts_worker_and_canonicalizes_device():
+    def kernel(value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+        return value
+
+    marker = Marker(kernel, role=ir.Role.Orchestrator)
+    worker_call = marker(1, worker=2).unwrap()
+    device_call = marker(1, device=3).unwrap()
+    assert dict(worker_call.attrs)["worker"].value == 2
+    assert dict(device_call.attrs)["worker"].value == 3
+    with pytest.raises(TypeError, match="only one of worker= or device="):
+        marker(1, worker=2, device=3)
+
+
 def test_marker_resolves_postponed_shaped_direction_annotation():
     rows = 8
 
@@ -117,6 +130,31 @@ def test_operation_attrs_normalize_facades_without_changing_producer():
     assert normalize_call_attrs({"values": (scalar, 2)}, "add")["values"] == [scalar.unwrap(), 2]
     with pytest.raises(TypeError, match="string literals"):
         normalize_call_attrs({1: "invalid"}, "add")
+
+
+def test_operation_attrs_normalize_explicit_attrs_and_preserve_trace_bind():
+    tile = pl.tile.create([8, 8], pl.FP32)
+    predicate = from_int(1, pl.INT32)
+
+    result = pl.tile.add(tile, tile, attrs={"predicate": predicate})
+
+    call = result.unwrap()
+    assert isinstance(call, ir.Call)
+    assert call.attrs["predicate"] is predicate.unwrap()
+
+    dim = pl.tensor.dim(pl.tensor.create([8, 8], pl.FP32), 0, attrs={"test_tag": "kept"})
+    assert dim.unwrap().attrs["test_tag"] == "kept"
+    assert hasattr(dim, "__trace_bind__")
+
+
+def test_operation_attrs_errors_are_classified_for_explicit_attrs():
+    tile = pl.tile.create([8, 8], pl.FP32)
+    token = set_active_frame(object())
+    try:
+        with pytest.raises(InvalidOperationError, match="add.*string literals"):
+            pl.tile.add(tile, tile, attrs=cast(Any, {1: "invalid"}))
+    finally:
+        reset_active_frame(token)
 
 
 def test_active_frame_error_boundary_restores_nested_context():
@@ -161,6 +199,13 @@ def test_active_frame_error_boundary_restores_nested_context():
 def test_unified_dispatch_rejects_non_staged_operands(operation, args):
     with pytest.raises(TypeError, match="expected Tensor or Tile"):
         operation(*args)
+
+
+@pytest.mark.parametrize("workspace", [0, None])
+def test_set_ffts_rejects_non_tensor_workspace(workspace):
+    """Keep invalid FFTS operands inside the normal operation error boundary."""
+    with pytest.raises(TypeError, match="set_ffts workspace must be a Tensor"):
+        pl.system.set_ffts(workspace)
 
 
 def test_tensor_quant_mx_attrs_stay_on_shared_call():
