@@ -412,33 +412,9 @@ def _make_skew_compare(nr: int, mr: int, skew_name: str):
     return _compare
 
 
-def _make_skew_case(nr: int, core_num: int, skew_name: str):
-    mr = MAX_RECV
-    total = nr * mr
-    return pytest.param(
-        st.case(
-            functools.partial(_build_l2_all_to_all_v_program, nr, mr, core_num),
-            inputs={
-                "inputs": st.tensor((nr, total, SIZE), pl.FP32),
-                "send_counts": st.tensor((nr, nr, 1), pl.INT32),
-                ("inputs", "send_counts"): functools.partial(_make_skew_inputs, nr, mr, core_num, skew_name),
-                "outputs": st.zeros((nr, total, SIZE), pl.FP32),
-                "recv_outputs": st.zeros((nr, nr, 1), pl.INT32),
-            },
-            golden=lambda t, m=mr: _compute_all_to_all_v_golden(t["inputs"], t["send_counts"], m),
-            compare=_make_skew_compare(nr, mr, skew_name),
-            name=f"l2_all_to_all_v_skew_{skew_name}_p{nr}_c{core_num}",
-        ),
-        marks=pytest.mark.multi_card(nr),
-    )
-
-
-_ALL_SKEW_CASES = [
-    _make_skew_case(nr, core_num, skew_name)
-    for nr in (2, 4)
-    for core_num in _CORE_NUMS
-    for skew_name in sorted(_SKEW_CASES)
-]
+_SKEW_CONFIGS = {
+    f"l2_all_to_all_v_skew_p{nr}_c{core_num}": (nr, core_num) for nr in (2, 4) for core_num in _CORE_NUMS
+}
 
 
 class TestL2TensorAllToAllVSkew:
@@ -459,9 +435,50 @@ class TestL2TensorAllToAllVSkew:
     counts probe.
     """
 
-    @st.cases(*_ALL_SKEW_CASES)
-    def test_l2_all_to_all_v_skewed_counts(self, case_run):
+    @pytest.mark.stages("compile")
+    @st.cases(
+        *(
+            pytest.param(
+                st.case(
+                    functools.partial(_build_l2_all_to_all_v_program, nr, MAX_RECV, core_num),
+                    name=name,
+                ),
+                marks=pytest.mark.multi_card(nr),
+            )
+            for name, (nr, core_num) in _SKEW_CONFIGS.items()
+        )
+    )
+    def test_l2_all_to_all_v_skewed_counts(self, case_run, test_config):
         case_run.assert_passed()
+        if test_config.codegen_only:
+            return
+
+        nr, core_num = _SKEW_CONFIGS[case_run.case.name]
+        compiled = case_run.compiled
+        # Only payloads and counts vary. Give each exchange its own buffers,
+        # all in shared memory before prepare() forks the chip workers.
+        exchanges = {}
+        for skew_name in sorted(_SKEW_CASES):
+            inputs, counts = _make_skew_inputs(nr, MAX_RECV, core_num, skew_name)
+            args = (inputs, counts, torch.zeros_like(inputs), torch.zeros_like(counts))
+            for tensor in args:
+                tensor.share_memory_()
+            exchanges[skew_name] = args
+
+        # Keep fresh domains for every dispatch: untouched tails must start at zero.
+        failures = []
+        with compiled.prepare(config=test_config, persistent=False) as worker:
+            for skew_name, (inputs, counts, outputs, recv) in exchanges.items():
+                expected = _compute_all_to_all_v_golden(inputs, counts, MAX_RECV)
+                worker(inputs, counts, outputs, recv, config=test_config)
+                actual = {"outputs": outputs, "recv_outputs": recv}
+                # A numerical mismatch must not hide the remaining count
+                # patterns. A runtime failure still aborts the worker.
+                try:
+                    _make_skew_compare(nr, MAX_RECV, skew_name)(actual, expected)
+                except AssertionError as exc:
+                    failures.append(f"{skew_name}: {exc}")
+        assert not failures, "\n".join(failures)
 
 
 _STAGING_DTYPES = (("int8", pl.INT8), ("fp32", pl.FP32))
