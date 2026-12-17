@@ -42,6 +42,25 @@ bool IsBlockBroadcastLoad(const ir::CallPtr& call) {
   return ir::IsOp(call, "reg.load") && call->GetKwarg<bool>("repeat_block", false);
 }
 
+void RegTileAliases::RecordTileBranch(const ir::IfStmtPtr& stmt) {
+  const auto& then_body = stmt->then_body_;
+  const auto& else_body = stmt->else_body_;
+  for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+    if (!ir::As<ir::TileType>(stmt->return_vars_[i]->GetType())) continue;
+    INTERNAL_CHECK_SPAN(
+        then_body && else_body && i < then_body->yield_values_.size() && i < else_body->yield_values_.size(),
+        stmt->span_)
+        << "Internal error: register Tile branch result requires yields from both arms";
+    auto then_value = ir::AsVarLike(then_body->yield_values_[i]);
+    auto else_value = ir::AsVarLike(else_body->yield_values_[i]);
+    INTERNAL_CHECK_SPAN(then_value && else_value, stmt->span_)
+        << "Internal error: register Tile branch yields require variables";
+    aliases.emplace(stmt->return_vars_[i].get(), then_value);
+    branch_sources.emplace_back(then_value, else_value);
+    tile_branch_results.push_back(stmt->return_vars_[i]);
+  }
+}
+
 namespace {
 using namespace ir;  // NOLINT(build/namespaces)
 
@@ -66,20 +85,11 @@ std::string RegisterElement(DataType dtype) {
 
 // Pre-scan one RegScope before emitting it: pointer extraction must dominate
 // vecscope, while SSA bindings for values defined inside must not escape it.
-class ScopeOperands : public IRVisitor {
+class ScopeOperands : public IRVisitor, public RegTileAliases {
  public:
   // Access sites whose Tile operands need an external UB pointer.
   std::vector<CallPtr> memory;
   bool micro = false;
-  // Store/control-flow result -> source view. Stores change bytes, not Tile
-  // ownership; branch aliases additionally require both sources to agree.
-  std::map<const Var*, VarPtr> aliases;
-  // Both arms must resolve to the same external view before an if result can
-  // use one pointer hoisted outside vecscope. Keep both sources for validation.
-  std::vector<std::pair<VarPtr, VarPtr>> branch_sources;
-  // Bind these results to the proven external handle before branch emission;
-  // a fresh phi buffer would require an unsupported Tile copy inside vecscope.
-  std::vector<VarPtr> tile_branch_results;
   // Assignment-defined scalar/register bindings to discard on scope exit.
   std::vector<VarPtr> locals;
 
@@ -111,22 +121,7 @@ class ScopeOperands : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
   }
   void VisitStmt_(const IfStmtPtr& stmt) override {
-    const auto& then_body = stmt->then_body_;
-    const auto& else_body = stmt->else_body_;
-    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
-      if (!As<TileType>(stmt->return_vars_[i]->GetType())) continue;
-      INTERNAL_CHECK_SPAN(then_body && else_body && i < then_body->yield_values_.size() &&
-                              i < else_body->yield_values_.size(),
-                          stmt->span_)
-          << "Internal error: register Tile branch result requires yields from both arms";
-      auto then_value = AsVarLike(then_body->yield_values_[i]);
-      auto else_value = AsVarLike(else_body->yield_values_[i]);
-      INTERNAL_CHECK_SPAN(then_value && else_value, stmt->span_)
-          << "Internal error: register Tile branch yields require variables";
-      aliases.emplace(stmt->return_vars_[i].get(), then_value);
-      branch_sources.emplace_back(then_value, else_value);
-      tile_branch_results.push_back(stmt->return_vars_[i]);
-    }
+    RecordTileBranch(stmt);
     IRVisitor::VisitStmt_(stmt);
   }
 
