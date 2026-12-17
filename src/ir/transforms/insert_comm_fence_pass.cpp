@@ -999,8 +999,8 @@ enum class PendingPublish { kNone, kLocalMte3, kFenceOnly, kCleanAndFence };
 // write channel identifies both MTE and FIXPIPE even before tile space inference.
 class GmWrites : public OperandVisitor {
  public:
-  GmWrites(const ProgramPtr& program, bool gm_pipe, bool a5)
-      : program_(program), gm_pipe_(gm_pipe), a5_(a5) {}
+  GmWrites(const ProgramPtr& program, bool gm_pipe, backend::AscendCommFenceSpec comm_fence = {})
+      : program_(program), gm_pipe_(gm_pipe), comm_fence_(comm_fence) {}
   PendingPublish writes = PendingPublish::kNone;
 
  private:
@@ -1019,8 +1019,8 @@ class GmWrites : public OperandVisitor {
       return;
     }
     // TNOTIFY publishes its own signal line before returning.
-    if (a5_ && IsOp(call, "pld.system.notify")) return;
-    if (a5_ && IsOp(call, "tile.store") && !call->args_.empty()) {
+    if (comm_fence_.notify_publishes_signal_line && IsOp(call, "pld.system.notify")) return;
+    if (comm_fence_.hard_aiv_syncall_drains_local_mte3 && IsOp(call, "tile.store") && !call->args_.empty()) {
       const auto source = As<TileType>(call->args_.front()->GetType());
       if (source && source->memory_space_ == MemorySpace::Vec) {
         writes = std::max(writes, PendingPublish::kLocalMte3);
@@ -1059,7 +1059,7 @@ class GmWrites : public OperandVisitor {
 
   const ProgramPtr& program_;
   bool gm_pipe_;
-  bool a5_;
+  backend::AscendCommFenceSpec comm_fence_;
 };
 
 // The normal pipeline has already flattened nested calls. For standalone IR,
@@ -1077,7 +1077,7 @@ class MaterializeSyncAllOperands : public StmtOnlyMutator {
   StmtPtr Materialize(const StmtPtr& stmt) const {
     const auto call = GetCallFromStmt(stmt);
     if (!IsOp(call, "system.syncall") || call->args_.empty() || As<GlobalVar>(call->op_)) return stmt;
-    GmWrites operands(program_, gm_pipe_, false);
+    GmWrites operands(program_, gm_pipe_);
     for (const auto& arg : call->args_) operands.InspectOperand(arg);
     if (operands.writes == PendingPublish::kNone) return stmt;
 
@@ -1100,8 +1100,8 @@ class MaterializeSyncAllOperands : public StmtOnlyMutator {
 // Missing flow denotes an unreachable edge, distinct from a reachable clean edge.
 class InsertSyncAllPublishes : public StmtOnlyMutator {
  public:
-  InsertSyncAllPublishes(const ProgramPtr& program, bool gm_pipe, bool a5)
-      : program_(program), gm_pipe_(gm_pipe), a5_(a5) {}
+  InsertSyncAllPublishes(const ProgramPtr& program, bool gm_pipe, backend::AscendCommFenceSpec comm_fence)
+      : program_(program), gm_pipe_(gm_pipe), comm_fence_(comm_fence) {}
 
   StmtPtr Run(const StmtPtr& body) {
     Analyze(body, PendingPublish::kNone);
@@ -1133,7 +1133,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
   Flow Analyze(const ControlFlowBodyPtr& body, State state) {
     auto flow = Analyze(body->stmts_, state);
     if (flow.next && !body->yield_values_.empty()) {
-      GmWrites yields(program_, gm_pipe_, a5_);
+      GmWrites yields(program_, gm_pipe_, comm_fence_);
       yields.InspectYields(body);
       flow.next = std::max(*flow.next, yields.writes);
     }
@@ -1158,7 +1158,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
       }
       return flow;
     }
-    GmWrites operands(program_, gm_pipe_, a5_);
+    GmWrites operands(program_, gm_pipe_, comm_fence_);
     operands.InspectOperands(stmt);
     state = std::max(state, operands.writes);
     if (auto branch = As<IfStmt>(stmt)) {
@@ -1183,7 +1183,8 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
 
     if (IsLeafOp(stmt, "system.syncall")) {
       const auto sync = GetCallFromStmt(stmt);
-      const bool drains_local_mte3 = a5_ && sync->GetKwarg<std::string>("mode", "hard") == "hard" &&
+      const bool drains_local_mte3 = comm_fence_.hard_aiv_syncall_drains_local_mte3 &&
+                                     sync->GetKwarg<std::string>("mode", "hard") == "hard" &&
                                      sync->GetKwarg<std::string>("core_type", "mix") == "aiv_only";
       if (state != State::kNone && !(state == State::kLocalMte3 && drains_local_mte3)) {
         auto& release = releases_[stmt.get()];
@@ -1205,7 +1206,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
     if (trips && *trips == 0) return {entry};
     // A while re-evaluates its condition after fallthrough and continue,
     // whereas for bounds and both kinds of loop initializers execute once.
-    GmWrites test(program_, gm_pipe_, a5_);
+    GmWrites test(program_, gm_pipe_, comm_fence_);
     if (auto cond = As<WhileStmt>(loop)) test.InspectOperand(cond->condition_);
     State header = entry;
     for (;;) {
@@ -1223,7 +1224,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
 
   const ProgramPtr& program_;
   bool gm_pipe_;
-  bool a5_;
+  backend::AscendCommFenceSpec comm_fence_;
   std::unordered_map<const Stmt*, std::array<std::optional<Flow>, 4>> memo_;
   std::unordered_map<const Stmt*, State> releases_;
 };
@@ -1714,7 +1715,7 @@ Pass InsertCommFence() {
                            target->kernel_abi.requires_hbg_entry_dcache_invalidation;
     const auto* cross_core = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
     const bool gm_pipe = !cross_core || cross_core->requires_gm_pipe_buffer;
-    const bool a5 = target == &backend::GetAscend950TargetSpec();
+    const auto comm_fence = target ? target->comm_fence : backend::AscendCommFenceSpec{};
     SimtCacheSummary simt_summary(program);
     auto result = MutableCopy(program);
     for (auto& [gvar, func] : result->functions_) {
@@ -1729,7 +1730,8 @@ Pass InsertCommFence() {
       // ops (TNOTIFY/TWAIT) never read dynamic payload through the scalar
       // L1 D-cache. Peer window/signal context tables are immutable per-session
       // metadata and stay cached without whole-cache DCCI or ld_dev stalls.
-      const bool dma_only_comm = a5 && hbg_entry && !cache.has_other_syncall && !cache.has_event_acquire &&
+      const bool dma_only_comm = comm_fence.hbg_dma_only_skips_dcache_invalidation && hbg_entry &&
+                                 !cache.has_other_syncall && !cache.has_event_acquire &&
                                  !cache.needs_cached_payload;
       const bool entry_acquire = hbg_entry && cache.may_access && !dma_only_comm;
       InsertCommMarkers mutator(program, definitions, simt_summary, entry_acquire || cache.has_event_acquire,
@@ -1741,7 +1743,7 @@ Pass InsertCommFence() {
         body = InsertGatherPayloadFences().Run(body);
       }
       if (cache.has_syncall) {
-        body = InsertSyncAllPublishes(program, gm_pipe, a5).Run(body);
+        body = InsertSyncAllPublishes(program, gm_pipe, comm_fence).Run(body);
       }
       if (cache.StartsPayloadAcquire()) {
         body = InsertPayloadAcquires(program, definitions, simt_summary).Run(body);
