@@ -42,6 +42,21 @@ PyPTO 的构成：IR、pass 流水线、代码生成，以及围绕它们的基�
 `--task-queue-timeout` 和 `--task-max-time` 分别设置排队和执行的秒数。
 此模式适用于各自只需一张卡的测试。只收集用例或只生成代码时不申请卡。
 
+## A2/A3 编译准备与设备调度
+
+在仓库根目录运行以下命令可查看两个任务的执行计划，不会申请设备。
+
+```bash
+python -m tests.ci.run_suite --suite st-a2a3-shard-a --during-prepare st-a2a3-isolated --dry-run
+python -m tests.ci.run_suite --suite st-a2a3-dist --during-prepare st-a2a3-multicard --dry-run
+```
+
+准备阶段只有第二个套件申请设备。Shard A 使用 14 个编译线程，调度线程在各项编译完成后陆续生成参考数据。
+分布式套件使用 15 个编译线程，为每个设备 worker 按两张卡准备可执行用例。
+主套件等准备和第二个套件都结束后再申请设备。两个套件各自将 JUnit 和计时文件写入
+`build/ci/<suite>`，任一套件失败都会使任务失败。主套件的总耗时包含等待第二个套件的时间，
+相加会重复计算并行部分。
+
 ## A5 真机 CI
 
 `onboard-tests-a5` 在申请卡之前用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`

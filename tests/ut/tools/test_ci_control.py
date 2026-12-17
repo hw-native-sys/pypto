@@ -3904,7 +3904,16 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
     }
     for label, (job, suites, expected_dev, expect_kill) in expected_job_suites.items():
         suite_steps = [s["with"] for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
-        assert [s["suite"] for s in suite_steps] == suites, label
+        scheduled = []
+        for cfg in suite_steps:
+            scheduled.append(cfg["suite"])
+            if "during-prepare" in cfg:
+                assert SUITES[cfg["suite"]].precompile_workers > 0
+                scheduled.append(cfg["during-prepare"])
+        assert scheduled == suites, label
+        if label in {"system-tests", "dist-system-tests"}:
+            assert len(suite_steps) == 1
+            assert suite_steps[0]["during-prepare"] == suites[1]
         checkout_paths = {cfg["checkout-path"] for cfg in suite_steps}
         assert len(checkout_paths) == 1, label
         for cfg in suite_steps:

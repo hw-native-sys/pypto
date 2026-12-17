@@ -122,7 +122,9 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         ),
         deselect_targets=(_JIT_CACHE_XPROC,),
         marker_expr="not multi_card",
-        precompile_workers=16,
+        # Leave room in the 16-worker budget for reference generation
+        # and the isolated suite running during preparation.
+        precompile_workers=14,
         device_workers=1,
     ),
     SuiteSpec(
@@ -160,6 +162,8 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         platform="a2a3",
         targets=("tests/st/distributed",),
         exclude_targets=("tests/st/distributed/test_l2_multi_orch.py",),
+        # The multi-card suite can run one worker alongside these builds.
+        precompile_workers=15,
         device_workers=2,
         cards_per_worker=2,
         queue_timeout_sec=5400,
