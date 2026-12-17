@@ -138,11 +138,10 @@ def test_load_rejects_removed_dist():
 
 
 @pytest.mark.parametrize("shape", [[64], [1, 64]])
-def test_hf8_conversion_does_not_enable_hf8_load(shape):
+def test_hf8_load_and_conversion(shape):
     source = ir.Var("src", ir.TileType(shape, DataType.HF8, memory_space=ir.MemorySpace.Vec), SPAN)
-    with pytest.raises(ValueError, match="Unsupported load/store dtype"):
-        call("load", [source, integer(0)], lanes=64)
-    converted = call("convert", [vec(dtype=DataType.HF8), mask()], dtype=DataType.FP32)
+    loaded = call("load", [source, integer(0)], lanes=64)
+    converted = call("convert", [loaded, mask()], dtype=DataType.FP32)
     assert reg_type(converted).dtype == DataType.FP32
 
 
@@ -751,10 +750,10 @@ def test_fp8_scale_load_checks_effective_address(base, origin, offset):
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2])
-def test_other_encoded_loads_remain_contiguous(dtype):
+def test_encoded_loads_accept_block_stride(dtype):
     src = ir.Var("src", ir.TileType([2304], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
-    with pytest.raises(ValueError, match="Unsupported block-strided load dtype"):
-        call("load", [src, integer(256)], lanes=256, block_stride=9)
+    loaded = call("load", [src, integer(256)], lanes=256, block_stride=9)
+    assert reg_type(loaded).dtype == dtype
 
 
 def test_schema_fixture_declares_scope_and_future_emitter():
@@ -828,6 +827,8 @@ _DTYPE_CANDIDATES = [
     DataType.INT64,
     DataType.UINT64,
     DataType.INT4,
+    DataType.HF8,
+    DataType.FP8E8M0,
     DataType.FP8E4M3FN,
     DataType.FP8E5M2,
     DataType.FP4E2M1X2,
@@ -883,10 +884,14 @@ def test_memory_generator_dtype_matrix_before_codegen(name, dtype):
         return call(name, [scalar], lanes=64, dtype=dtype)
 
     supported = _ORDINARY_DTYPES | ({DataType.BF16} if name != "index_gen" else set())
-    if name == "load":
-        supported |= {DataType.FP8E4M3FN, DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2}
-    elif name == "store":
-        supported |= {DataType.FP8E4M3FN}
+    if name in ("load", "store"):
+        supported |= {
+            DataType.FP8E4M3FN,
+            DataType.FP8E5M2,
+            DataType.HF8,
+            DataType.FP4E2M1X2,
+            DataType.FP4E1M2X2,
+        }
     if dtype not in supported:
         with pytest.raises(ValueError, match="dtype|type|BF16"):
             construct()

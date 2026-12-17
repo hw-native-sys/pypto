@@ -119,8 +119,8 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
-| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T` + FP8E4M3FN；value 与 Tile dtype 必须一致 |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN、FP8E5M2、HF8、FP4E2M1X2、FP4E1M2X2 |
+| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T` + FP8E4M3FN、FP8E5M2、HF8、FP4E2M1X2、FP4E1M2X2。value 与 Tile dtype 必须一致 |
 
 `repeat_block=True` 要求 FP32 或 UINT32 源数据、`lanes=64` 和静态元素偏移，
 并且不能同时指定 `block_stride`。计入视图和分配偏移后的地址须按 32 字节对齐。
@@ -444,7 +444,7 @@ Packed FP4 编码也在配对前清零未激活的 BF16 lane。
 
 FP8 和 HF8 转换保留逻辑 lane 数并产生紧凑的字节值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
-FP8E4M3FN 还可直接写入同类型 Tile。FP8 和 HF8 算术仍不支持。packed FP4 转换使用原生 VMI `bf16x2`
+两种 FP8、HF8 和 packed FP4 均可直接写入同类型 Tile。FP8 和 HF8 算术仍不支持。packed FP4 转换使用原生 VMI `bf16x2`
 表示相邻的两个 BF16 lane。使用 `interpret_cast(result, dtype=pl.UINT8)` 写出 packed FP4 字节。
 
 ## 扩展 VMI 操作

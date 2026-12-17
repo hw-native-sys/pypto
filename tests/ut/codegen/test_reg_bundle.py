@@ -96,27 +96,35 @@ def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("pitch", [16, 17])
-def test_bundle_fp8_physical_nz_roundtrip(pitch, tmp_path):
+@pytest.mark.parametrize(
+    "dtype,pitch",
+    [
+        ("FP8E4M3FN", 17),
+        *((dtype, 16) for dtype in ("FP8E4M3FN", "FP8E5M2", "HF8", "FP4E2M1X2", "FP4E1M2X2")),
+    ],
+)
+def test_bundle_encoded_physical_nz_roundtrip(dtype, pitch, tmp_path):
     compact = ", compact=pl.CompactMode.row_plus_one" if pitch == 17 else ""
     kernel = pl.parse(
         f"""@pl.function(type=pl.FunctionType.AIV)
-def kernel(src: pl.Tensor[[1, 256], pl.FP8E4M3FN]):
+def kernel(src: pl.Tensor[[1, 256], pl.{dtype}]):
     data = pl.tile.load(src, [0, 0], [1, 256], target_memory=pl.Mem.Vec)
     nz: pl.Tile[
-        [16, 256], pl.FP8E4M3FN, pl.Mem.Vec,
+        [16, 256], pl.{dtype}, pl.Mem.Vec,
         pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512{compact}),
-    ] = pl.tile.create([16, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
+    ] = pl.tile.create([16, 256], pl.{dtype}, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         x = pl.reg.load(data, lanes=256)
         written = pl.reg.store(nz, 480, x, block_stride={pitch})
         y = pl.reg.load(written, 480, lanes=256, block_stride={pitch})
-        out = pl.reg.store(data, 0, y)
+        mask = pl.reg.active_mask(128, lanes=256)
+        out = pl.reg.store(data, 0, y, mask)
 """
     )
+    assert isinstance(kernel, ir.Function)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
         program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
-            ir.Program([kernel], "FP8NZ", SPAN)
+            ir.Program([kernel], "EncodedNZ", SPAN)
         )
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
     (helper,) = bundle.helpers

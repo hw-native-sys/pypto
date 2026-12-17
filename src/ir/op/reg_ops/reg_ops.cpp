@@ -162,15 +162,16 @@ void CheckBlockLoadAlignment(const TileType& tile, const ExprPtr& offset, const 
 bool TransferDType(DataType dtype) {
   if (dtype.IsInt()) return dtype.GetBit() == 8 || dtype.GetBit() == 16 || dtype.GetBit() == 32;
   return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32 ||
-         dtype == DataType::FP8E4M3FN;
+         dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 || dtype == DataType::HF8 ||
+         dtype.IsPackedFp4();
 }
 
 enum class DirectAccess { None, Load, Store };
 
 // A full NZ view is physically dense apart from the optional padding row.
 // The stride is in 32-byte blocks and the offset is already physical.
-void CheckNZAccess(const TileType& tile, const ExprPtr& offset, int64_t extent, int stride) {
-  const auto& view = *tile.tile_view_;
+void CheckNZAccess(const TileType& tile, const TileView& view, const ExprPtr& offset, int64_t extent,
+                   int stride) {
   const int64_t block = 32 / static_cast<int64_t>(tile.dtype_.GetByte());
   CHECK(tile.shape_.size() == 2 && view.fractal == 512 &&
         (view.valid_shape.empty() ||
@@ -207,15 +208,13 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   auto t = As<TileType>(args[0]->GetType());
   CHECK_SPAN(t, args[0]->span_) << "reg.load/store requires a Vec Tile";
   CHECK(t->GetMemorySpace() == MemorySpace::Vec) << "reg.load/store requires Vec UB memory";
-  const bool native_decode = direct == DirectAccess::Load;
-  CHECK((direct == DirectAccess::None ? Supported(t->dtype_) : TransferDType(t->dtype_)) ||
-        (native_decode && NativeDecodeDType(t->dtype_)))
+  CHECK(direct == DirectAccess::None ? Supported(t->dtype_) : TransferDType(t->dtype_))
       << "Unsupported load/store dtype";
   auto offset_type = As<ScalarType>(args[1]->GetType());
   CHECK(offset_type && offset_type->dtype_ == DataType::INDEX) << "offset must be an INDEX scalar";
   int64_t capacity = Product(t->shape_);
   const bool row_plus_one = t->tile_view_ && t->tile_view_->compact == CompactMode::row_plus_one;
-  const bool nz = direct != DirectAccess::None && TransferDType(t->dtype_) && t->tile_view_ &&
+  const bool nz = direct != DirectAccess::None && t->tile_view_ &&
                   t->tile_view_->blayout == TileLayout::col_major &&
                   t->tile_view_->slayout == TileLayout::row_major &&
                   (row_plus_one || t->tile_view_->compact == CompactMode::null);
@@ -229,13 +228,13 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   int64_t offset = offset_const ? offset_const->value_ : 0;
   CHECK(lanes <= capacity && (!offset_const || (offset >= 0 && offset <= capacity - lanes)))
       << "Register access exceeds capacity bounds";
-  if (nz) CheckNZAccess(*t, args[1], lanes, block_stride);
   if (linear_destination) {
     CHECK_SPAN(IsLinearContiguousVecTile(*t), args[0]->span_)
         << "squeeze_store destination requires a contiguous one- or two-dimensional Vec Tile view";
   }
   if (t->tile_view_) {
     const auto& v = *t->tile_view_;
+    if (nz) CheckNZAccess(*t, v, args[1], lanes, block_stride);
     // Offsets and block strides address flat storage. A boxed/padded View
     // needs a separate physical-layout contract; block_stride alone does not
     // make its logical indexing contiguous.
@@ -296,8 +295,7 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
     // Stream destinations have already proved their effective (possibly
     // implicit) layout above; ordinary register accesses retain their contract.
     CHECK(linear_destination || t->shape_.size() == 1 ||
-          (direct != DirectAccess::None && t->shape_.size() == 2 && TransferDType(t->dtype_)) ||
-          (native_decode && NativeDecodeDType(t->dtype_) && IsLinearContiguousVecTile(*t)))
+          (direct != DirectAccess::None && t->shape_.size() == 2))
         << "2D register memory access requires an explicit contiguous View";
   }
   if (t->memref_ && !(*t->memref_)->is_pinned_ && offset_const) {

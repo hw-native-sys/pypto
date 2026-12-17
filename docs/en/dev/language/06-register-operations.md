@@ -131,8 +131,8 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2 and FP8E5M2. |
-| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T` + FP8E4M3FN; value and Tile dtype must match |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN, FP8E5M2, HF8, FP4E2M1X2, FP4E1M2X2 |
+| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T` + FP8E4M3FN, FP8E5M2, HF8, FP4E2M1X2, FP4E1M2X2. Match the value and Tile dtypes. |
 
 `repeat_block=True` requires FP32 or UINT32, `lanes=64` and a static element
 offset. Omit `block_stride` in this mode. The address including view and
@@ -648,7 +648,7 @@ converts all logical lanes.
 `convert` requires different source and destination dtypes.
 FP8 and HF8 conversions preserve logical lanes as compact byte values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
-an integer Tile. FP8E4M3FN also supports direct stores to a matching Tile.
+an integer Tile. Both FP8 formats, HF8 and packed FP4 support direct stores to matching Tiles.
 FP8 and HF8 arithmetic remain unsupported.
 Packed FP4 conversion uses native VMI `bf16x2` for each pair of adjacent BF16
 lanes. Use `interpret_cast(result, dtype=pl.UINT8)` to store the packed bytes.
