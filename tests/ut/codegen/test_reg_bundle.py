@@ -598,8 +598,8 @@ def test_unsupported_scalar_capture_reports_source(dtype):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("preceding_loop", [False, True])
-def test_vf_uniform_branch_guards_store(preceding_loop, tmp_path):
+@pytest.mark.parametrize(("preceding_loop", "yield_tile"), [(False, False), (True, False), (False, True)])
+def test_vf_uniform_branch_guards_store(preceding_loop, yield_tile, tmp_path):
     builder = IRBuilder()
     with builder.function("conditional_store", span=SPAN, type=ir.FunctionType.AIV) as f:
         row = f.param("row", ir.ScalarType(DataType.INDEX), SPAN)
@@ -611,7 +611,9 @@ def test_vf_uniform_branch_guards_store(preceding_loop, tmp_path):
                 with builder.for_loop(index, 0, 2, 1, hardware_loop_policy=ir.HardwareLoopPolicy.Require):
                     builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 128}, SPAN)
             condition = ir.Gt(row, ir.ConstInt(0, DataType.INDEX, SPAN), DataType.BOOL, SPAN)
-            with builder.if_stmt(condition, SPAN):
+            with builder.if_stmt(condition, SPAN) as branch:
+                if yield_tile:
+                    branch.return_var("merged", tile_type, SPAN)
                 word = builder.emit_reg(
                     "word",
                     "reg.broadcast",
@@ -619,7 +621,12 @@ def test_vf_uniform_branch_guards_store(preceding_loop, tmp_path):
                     {"lanes": 128, "dtype": DataType.INT16},
                     SPAN,
                 )
-                builder.emit_reg_store("written", dst, word, span=SPAN)
+                written = builder.emit_reg_store("written", dst, word, span=SPAN)
+                if yield_tile:
+                    # The merged Tile has no uses inside this VF.
+                    builder.set_yield([written], SPAN)
+                    branch.else_(SPAN)
+                    builder.set_yield([dst], SPAN)
     with passes.PassContext([]):
         program = passes.init_mem_ref()(ir.Program([f.get_result()], "ConditionalStore", SPAN))
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
