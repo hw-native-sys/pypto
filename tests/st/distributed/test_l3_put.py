@@ -38,8 +38,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 
@@ -298,109 +297,101 @@ def _build_atomic_add_program():
     return AtomicAddReduce
 
 
+def _make_ring_put_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.arange(SIZE, dtype=torch.float32).reshape(1, SIZE),
+            torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32).reshape(1, SIZE),
+        ]
+    )
+
+
+def _make_pipeline_put_inputs() -> torch.Tensor:
+    n = PIPE_ROWS * PIPE_COLS
+    return torch.stack(
+        [
+            torch.arange(n, dtype=torch.float32).reshape(PIPE_ROWS, PIPE_COLS),
+            torch.arange(1000.0, 1000.0 + n, dtype=torch.float32).reshape(PIPE_ROWS, PIPE_COLS),
+        ]
+    )
+
+
+def _make_atomic_add_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.full((16, 16), 10, dtype=torch.int32),
+            torch.full((16, 16), 32, dtype=torch.int32),
+        ]
+    )
+
+
+def _expected_atomic_add(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    exp = torch.zeros_like(tensors["outputs"])
+    exp[0] = tensors["inputs"].sum(dim=0)
+    return exp
+
+
+def _compare_atomic_add_root(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    got_root = actual["outputs"][0]
+    exp_root = expected["outputs"][0]
+    assert torch.equal(got_root, exp_root), (
+        f"atomic_add reduce mismatch: root max diff = {(got_root - exp_root).abs().max().item()}"
+    )
+
+
 class TestL3Put:
     """L3 distributed runtime: cross-rank write via pld.tensor.put."""
 
-    def test_ring_shuffle(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_ring_put_program,
+            name="l3_put_ring_shuffle",
+            inputs={
+                "inputs": st.tensor((2, 1, SIZE), pl.FP32, init=_make_ring_put_inputs),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
+        ),
+    )
+    def test_ring_shuffle(self, case_run):
         """Non-atomic overwrite: rank r pushes its input to peer (r + 1) % nranks."""
-        if len(device_ids) < 2:
-            pytest.skip(f"ring put needs 2 devices, got {device_ids}")
+        case_run.assert_passed()
 
-        program = _build_ring_put_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_ring_put_pipeline_program,
+            name="l3_put_ring_shuffle_pipeline",
+            inputs={
+                "inputs": st.tensor((2, PIPE_ROWS, PIPE_COLS), pl.FP32, init=_make_pipeline_put_inputs),
+                "outputs": st.zeros((2, PIPE_ROWS, PIPE_COLS), pl.FP32),
+            },
+            golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
+        ),
+    )
+    def test_ring_shuffle_pipeline(self, case_run):
+        """Double-buffered overwrite: TPUT ping-pongs [8, 128] through two [4, 64] tiles."""
+        case_run.assert_passed()
 
-        # rank 0 holds [0, 1, …, SIZE-1]; rank 1 holds [100, 101, …]. After the
-        # ring push, rank r's slice is overwritten by (r - 1) % nranks.
-        inputs = torch.stack(
-            [
-                torch.arange(SIZE, dtype=torch.float32).reshape(1, SIZE),
-                torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32).reshape(1, SIZE),
-            ]
-        )
-        outputs = torch.zeros((2, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        # outputs[r] = inputs[(r - 1) % nranks] → outputs[0] = inputs[1], etc.
-        expected = torch.stack([inputs[1], inputs[0]])
-        assert torch.allclose(outputs, expected), (
-            f"ring put mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_ring_shuffle_pipeline(self, test_config, device_ids):
-        """Double-buffered overwrite: same ring shuffle, but the TPUT ping-pongs the
-        [8, 128] transfer through two [4, 64] staging tiles (``pipeline=True``)."""
-        if len(device_ids) < 2:
-            pytest.skip(f"ring put needs 2 devices, got {device_ids}")
-
-        program = _build_ring_put_pipeline_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        # rank 0 holds 0..N-1; rank 1 holds 1000..1000+N-1. After the ring push,
-        # rank r's slice is overwritten by (r - 1) % nranks.
-        n = PIPE_ROWS * PIPE_COLS
-        inputs = torch.stack(
-            [
-                torch.arange(n, dtype=torch.float32).reshape(PIPE_ROWS, PIPE_COLS),
-                torch.arange(1000.0, 1000.0 + n, dtype=torch.float32).reshape(PIPE_ROWS, PIPE_COLS),
-            ]
-        )
-        outputs = torch.zeros((2, PIPE_ROWS, PIPE_COLS), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = torch.stack([inputs[1], inputs[0]])
-        assert torch.allclose(outputs, expected), (
-            f"pipeline ring put mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_atomic_add_accumulate(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_atomic_add_program,
+            name="l3_put_atomic_add_accumulate",
+            inputs={
+                "inputs": st.tensor((2, 16, 16), pl.INT32, init=_make_atomic_add_inputs),
+                "outputs": st.zeros((2, 16, 16), pl.INT32),
+            },
+            golden=_expected_atomic_add,
+            compare=_compare_atomic_add_root,
+        ),
+    )
+    def test_atomic_add_accumulate(self, case_run):
         """Atomic add: all ranks accumulate into root rank 0's single cell."""
-        if len(device_ids) < 2:
-            pytest.skip(f"atomic-add accumulate needs 2 devices, got {device_ids}")
-
-        program = _build_atomic_add_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        # rank 0 contributes 10, rank 1 contributes 32 (broadcast across the
-        # [16, 16] tile). The root (rank 0) reads the atomic element-wise sum
-        # 42; non-root ranks read whatever their acc cell holds (unchecked —
-        # only the root's output is meaningful).
-        inputs = torch.stack(
-            [
-                torch.full((16, 16), 10, dtype=torch.int32),
-                torch.full((16, 16), 32, dtype=torch.int32),
-            ]
-        )
-        outputs = torch.zeros((2, 16, 16), dtype=torch.int32)
-
-        compiled(inputs, outputs)
-
-        expected_root = torch.full((16, 16), 42, dtype=torch.int32)
-        assert torch.equal(outputs[0], expected_root), (
-            f"atomic_add reduce mismatch: root max diff = {(outputs[0] - expected_root).abs().max().item()}"
-        )
+        case_run.assert_passed()
 
 
 def _build_row_put_program():
@@ -468,47 +459,45 @@ def _build_row_put_program():
     return RowPut
 
 
+def _make_row_put_inputs() -> torch.Tensor:
+    return torch.stack(
+        [
+            torch.stack(
+                [
+                    torch.arange(SIZE, dtype=torch.float32),
+                    torch.full((SIZE,), -1.0, dtype=torch.float32),
+                ]
+            ),
+            torch.stack(
+                [
+                    torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32),
+                    torch.full((SIZE,), -2.0, dtype=torch.float32),
+                ]
+            ),
+        ]
+    )
+
+
 class TestL3PutSubregion:
     """L3 distributed runtime: row-offset cross-rank write via pld.tensor.put."""
 
-    def test_row_put(self, test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"row put needs 2 devices, got {device_ids}")
-
-        program = _build_row_put_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_row_put_program,
+            name="l3_put_row_subregion",
+            inputs={
+                "inputs": st.tensor((2, 2, SIZE), pl.FP32, init=_make_row_put_inputs),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [t["inputs"][1, 0].reshape(1, SIZE), t["inputs"][0, 0].reshape(1, SIZE)]
             ),
-        )
-
-        inputs = torch.stack(
-            [
-                torch.stack(
-                    [
-                        torch.arange(SIZE, dtype=torch.float32),
-                        torch.full((SIZE,), -1.0, dtype=torch.float32),
-                    ]
-                ),
-                torch.stack(
-                    [
-                        torch.arange(100.0, 100.0 + SIZE, dtype=torch.float32),
-                        torch.full((SIZE,), -2.0, dtype=torch.float32),
-                    ]
-                ),
-            ]
-        )
-        outputs = torch.zeros((2, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = torch.stack([inputs[1, 0].reshape(1, SIZE), inputs[0, 0].reshape(1, SIZE)])
-        assert torch.allclose(outputs, expected), (
-            f"row put mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+            atol=1e-8,
+        ),
+    )
+    def test_row_put(self, case_run):
+        case_run.assert_passed()
 
 
 CHUNK_ROWS = 8
@@ -594,42 +583,36 @@ def _build_chunked_ring_put_program():
     return ChunkedRingPut
 
 
+def _make_chunked_put_inputs() -> torch.Tensor:
+    n = CHUNK_ROWS * CHUNK_COLS
+    return torch.stack(
+        [
+            torch.arange(n, dtype=torch.float32).reshape(CHUNK_ROWS, CHUNK_COLS),
+            torch.arange(1000.0, 1000.0 + n, dtype=torch.float32).reshape(CHUNK_ROWS, CHUNK_COLS),
+        ]
+    )
+
+
 class TestL3PutChunked:
     """L3 distributed runtime: cross-rank write whose staging tile is sub-tiled,
     exercising pto-isa TPUT's auto-chunk (2-D sliding) path on device."""
 
-    def test_chunked_ring_shuffle(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_chunked_ring_put_program,
+            name="l3_put_chunked_ring_shuffle",
+            inputs={
+                "inputs": st.tensor((2, CHUNK_ROWS, CHUNK_COLS), pl.FP32, init=_make_chunked_put_inputs),
+                "outputs": st.zeros((2, CHUNK_ROWS, CHUNK_COLS), pl.FP32),
+            },
+            golden=lambda t: torch.stack([t["inputs"][1], t["inputs"][0]]),
+            atol=1e-8,
+        ),
+    )
+    def test_chunked_ring_shuffle(self, case_run):
         """A sub-tile staging buffer must still move the full transfer correctly."""
-        if len(device_ids) < 2:
-            pytest.skip(f"chunked ring put needs 2 devices, got {device_ids}")
-
-        program = _build_chunked_ring_put_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        # rank 0 holds 0..511; rank 1 holds 1000..1511 (reshaped to [8, 64]).
-        n = CHUNK_ROWS * CHUNK_COLS
-        inputs = torch.stack(
-            [
-                torch.arange(n, dtype=torch.float32).reshape(CHUNK_ROWS, CHUNK_COLS),
-                torch.arange(1000.0, 1000.0 + n, dtype=torch.float32).reshape(CHUNK_ROWS, CHUNK_COLS),
-            ]
-        )
-        outputs = torch.zeros((2, CHUNK_ROWS, CHUNK_COLS), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        # Same ring contract as the unchunked case: outputs[r] = inputs[(r - 1) % nranks].
-        expected = torch.stack([inputs[1], inputs[0]])
-        assert torch.allclose(outputs, expected), (
-            f"chunked ring put mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":
