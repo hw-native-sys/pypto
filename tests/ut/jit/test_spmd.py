@@ -198,18 +198,22 @@ def test_jit_spmd_for_loop():
     )
 
 
-def test_spmd_loop_stores_preserve_external_out():
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+def test_spmd_loop_stores_preserve_external_out(tmp_path, ascend_backend):
     """Disjoint writes must not change the entry signature during tensor-to-tile lowering."""
-    torch = pytest.importorskip("torch")
 
     @jit
-    def store(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+    def store(x: pl.Tensor[[32, 64], pl.FP32], out: pl.Out[pl.Tensor[[32, 64], pl.FP32]]):
         for core in pl.spmd(2):
             for row in pl.range(2):
                 tile = pl.slice(x, [16, 32], [row * 16, core * 32])
                 out = pl.assemble(out, pl.add(tile, 1.0), [row * 16, core * 32])
 
-    program = store.lower(torch.empty(32, 64), torch.empty(32, 64))
+    compiled = store.compile(
+        config=RunConfig(backend_type=ascend_backend, codegen_only=True, save_kernels_dir=str(tmp_path))
+    )
+    assert (compiled.output_dir / "orchestration" / "store.cpp").is_file()
+    program = store.lower()
     entry = program.get_function("store")
     assert entry is not None
     assert list(entry.param_directions) == [ir.ParamDirection.In, ir.ParamDirection.Out]

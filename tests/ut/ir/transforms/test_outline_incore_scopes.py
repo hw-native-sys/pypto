@@ -1382,7 +1382,32 @@ class Expected:
                             state = pl.assemble(state, src, [i * 32 + j * 16])
                     dst = pl.assemble(dst, pl.slice(state, [16], [0]), [16])
 
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                state: pl.InOut[pl.Tensor[[64], pl.FP32]],
+                dst: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ):
+                for i in pl.range(2):
+                    for j in pl.range(2):
+                        dst = pl.assemble(dst, src, [i * 32 + j * 16])
+                        state = pl.assemble(state, src, [i * 32 + j * 16])
+                dst = pl.assemble(dst, pl.slice(state, [16], [0]), [16])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                dst: pl.Tensor[[64], pl.FP32],
+                state: pl.Tensor[[64], pl.FP32],
+            ):
+                self.main_incore_0(src, state, dst)
+
         after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
         callee = after.get_function("main_incore_0")
         assert callee is not None
         directions = {
@@ -1409,7 +1434,30 @@ class Expected:
                         first, second = pl.yield_(b, replacement)
                     updated = pl.assemble(first, src, [0])
 
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                for i, (a, b) in pl.range(2, init_values=(seed, seed)):
+                    first, second = pl.yield_(b, replacement)
+                updated = pl.assemble(first, src, [0])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                self.main_incore_0(seed, replacement, src)
+
         after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
         callee = after.get_function("main_incore_0")
         assert callee is not None
         directions = {
@@ -1432,7 +1480,27 @@ class Expected:
                         result = pl.yield_(src)
                     state = pl.assemble(state, result, [0])
 
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[[32], pl.FP32],
+                n: pl.Scalar[pl.INDEX],
+                state: pl.InOut[pl.Tensor[[32], pl.FP32]],
+            ):
+                for i, (carry,) in pl.range(n, init_values=(state,)):
+                    result = pl.yield_(src)
+                state = pl.assemble(state, result, [0])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, state: pl.Tensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32], n: pl.Scalar[pl.INDEX]
+            ):
+                self.main_incore_0(src, n, state)
+
         after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
         callee = after.get_function("main_incore_0")
         assert callee is not None
         directions = {
