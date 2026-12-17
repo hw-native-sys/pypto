@@ -40,14 +40,21 @@ git grep -A 8 -F 'REGISTER_OP("tensor.add")' -- src/ir/op/tensor_ops/elementwise
 
 ## 读写方向
 
-假设调用前 `out` 全是 10，`a` 全是 2，`b` 全是 3。下面两行分别代表两种需求，在核组作用域内二选一。
+假设调用前 `out` 全是 10，`a` 全是 2，`b` 全是 3。
+
+**覆盖。** `out` 用 `pl.Out[pl.Tensor]`，在核组里写下面这一行。加法只需要两个输入，原来的 10 会被覆盖。
 
 ```python
-out[:] = pl.add(a, b)               # 5
+out[:] = pl.add(a, b)  # 5
+```
+
+**累加。** 重新把 `out` 填成 10，改用 `pl.InOut[pl.Tensor]`，把核组里的那一行替换成下面这句。这次要先读出原来的 10。
+
+```python
 out[:] = pl.add(out, pl.add(a, b))  # 15
 ```
 
-第一种只需要输出空间，`out` 用 `pl.Out[pl.Tensor]`。第二种要读出原来的 10，`out` 用 `pl.InOut[pl.Tensor]`，调用方要先把它初始化。如果测试总用全零输出，覆盖和累加都得到 5，恰好把错误藏了起来。
+如果测试总用全零输出，覆盖和累加都得到 5，恰好把错误藏了起来。
 
 函数的 `param_directions` 按参数位置记录这些约定。写入结果的任务和接着读取它的任务之间需要建立依赖。方向写错，后一个任务可能提前读取旧值。见[方向推导](../../dev/ir/08-param-directions.md)和[任务依赖](pass-deps.md)。
 

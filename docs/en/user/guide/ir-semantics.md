@@ -40,14 +40,21 @@ For a scalar on the right, look for `tensor.adds` in that file. When adding an o
 
 ## Input and output
 
-Start `out` at 10, `a` at 2 and `b` at 3 everywhere. Choose one of these alternatives inside the core group.
+Start `out` at 10, `a` at 2 and `b` at 3 everywhere.
+
+**Overwrite.** Declare `out` as `pl.Out[pl.Tensor]` and put this line inside the core group. Addition reads only the two inputs and replaces the old 10.
 
 ```python
-out[:] = pl.add(a, b)               # 5
+out[:] = pl.add(a, b)  # 5
+```
+
+**Accumulate.** Reset `out` to 10, declare it as `pl.InOut[pl.Tensor]` and replace the line inside the core group with this one. This time the addition needs the old 10.
+
+```python
 out[:] = pl.add(out, pl.add(a, b))  # 15
 ```
 
-The first needs storage for a result. Declare `out` as `pl.Out[pl.Tensor]`. The second reads 10 from the destination, so declare `pl.InOut[pl.Tensor]` and initialize it in the caller. Starting at zero hides the difference because both cases yield 5.
+Starting at zero hides the difference because both cases yield 5.
 
 A function's `param_directions` records these contracts by position. A task reading a result must wait for the task that writes it. An incorrect direction can let a reader see stale values. See [direction inference](../../dev/ir/08-param-directions.md) and [task dependencies](pass-deps.md).
 
