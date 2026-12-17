@@ -58,7 +58,9 @@ void TestFeasiblePackingAndTemporalConflict() {
           "solver result must pass independent validation");
 }
 
-void TestExactFallbackRecoversGreedyMiss() {
+// The deterministic greedy orders miss this placement. Disable shuffled
+// restarts in both tests so the standard library cannot bypass exact search.
+dsa::DsaProblem GreedyMissProblem() {
   dsa::DsaProblem problem;
   problem.pools = {{0, 16, {}}};
   problem.buffers = {
@@ -66,14 +68,17 @@ void TestExactFallbackRecoversGreedyMiss() {
       {3, 8, 4, 0, {0, 3}}, {4, 2, 2, 0, {5, 7}}, {5, 1, 1, 0, {5, 10}},
   };
 
-  // Independently verified strict witness. Canonical greedy's bounded order
-  // set misses it, so the exact fallback must recover a feasible placement.
+  return problem;
+}
+
+void TestExactFallbackRecoversGreedyMiss() {
+  const auto problem = GreedyMissProblem();
   dsa::DsaSolution witness;
   witness.offsets = {{0, 4}, {1, 10}, {2, 0}, {3, 0}, {4, 0}, {5, 2}};
   Require(dsa::ValidateSolution(problem, witness).empty(),
           "strict witness must prove that the characterization instance fits");
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
+  const dsa::DsaResult result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "exact fallback must recover a witness missed by canonical greedy");
   Require(result.statistics.exact_fallback_used && result.statistics.exact_search_complete,
@@ -83,14 +88,8 @@ void TestExactFallbackRecoversGreedyMiss() {
 }
 
 void TestExactFallbackReportsBudgetExhaustion() {
-  dsa::DsaProblem problem;
-  problem.pools = {{0, 16, {}}};
-  problem.buffers = {
-      {0, 6, 2, 0, {3, 5}}, {1, 6, 2, 0, {2, 7}}, {2, 4, 4, 0, {4, 5}},
-      {3, 8, 4, 0, {0, 3}}, {4, 2, 2, 0, {5, 7}}, {5, 1, 1, 0, {5, 10}},
-  };
-
-  const dsa::CanonicalGreedyOptions options{0, 4, 1};
+  const auto problem = GreedyMissProblem();
+  const dsa::CanonicalGreedyOptions options{0, 0, 1};
   const dsa::DsaResult result = dsa::CanonicalGreedySolver(options).Solve(problem);
   Require(result.status == dsa::SolveStatus::kSearchExhausted && !result.solution.has_value(),
           "a truncated exact fallback must not report a false capacity failure");
@@ -212,22 +211,16 @@ void TestReusePenaltyContributions() {
 }
 
 void TestPenaltyFreeRetryPreservesGeometryOrders() {
-  // The penalty changes the seed order for shuffled restarts. Only a
-  // geometry-derived order fits this chain without exact search.
+  // Replaying the priced orders without costs still fails. Regenerating
+  // the incident-weight order with zero weights puts buffer 1 before 2.
   dsa::DsaProblem problem;
-  problem.pools = {{0, 196608, {}}};
-  problem.buffers = {{0, 90112, 32, 0, {5, 8}},
-                     {1, 73728, 32, 0, {7, 14}},
-                     {2, 65536, 32, 0, {13, 18}},
-                     {3, 81920, 32, 0, {15, 24}},
-                     {4, 73728, 32, 0, {21, 24}}};
-  dsa::CanonicalGreedyOptions options;
-  options.exact_search_candidate_budget = 0;
-  const dsa::CanonicalGreedySolver solver(options);
+  problem.pools = {{0, 7, {}}};
+  problem.buffers = {{0, 2, 1, 0, {4, 8}}, {1, 3, 1, 0, {3, 7}}, {2, 3, 1, 0, {2, 4}}, {3, 2, 1, 0, {6, 9}}};
+  const dsa::CanonicalGreedySolver solver({0, 0, 0});
   const auto baseline = solver.Solve(problem);
   // Full-span windows use a different soft-neighbor representation.
-  const dsa::ReusePenalty whole{0, 2, 1};
-  const dsa::ReusePenalty windowed{0, 2, 7, {{{0, 90112}, {0, 65536}}}};
+  const dsa::ReusePenalty whole{2, 3, 1};
+  const dsa::ReusePenalty windowed{2, 3, 7, {{{0, 3}, {0, 2}}}};
   for (const auto& penalty : {whole, windowed}) {
     problem.reuse_penalties = {penalty};
     Require(dsa::ValidateSolution(problem, RequireSolution(baseline, "geometry alone must fit")).empty(),
@@ -240,6 +233,27 @@ void TestPenaltyFreeRetryPreservesGeometryOrders() {
                 priced.objective.reuse_cost == penalty.weight,
             "retry must still charge the original penalty");
   }
+}
+
+void TestPenaltyFreeRetryRanksAllRecoveredPlacements() {
+  // The first feasible retry puts buffers 0 and 4 together, and 1 and 3
+  // together (cost 4). A later retry overlaps only the penalized pair 0,3.
+  dsa::DsaProblem problem;
+  problem.pools = {{0, 7, {}}};
+  problem.buffers = {{0, 2, 1, 0, {4, 8}},
+                     {1, 2, 1, 0, {3, 6}},
+                     {2, 3, 1, 0, {5, 9}},
+                     {3, 2, 1, 0, {0, 3}},
+                     {4, 2, 1, 0, {0, 4}}};
+  problem.reuse_penalties = {{0, 3, 1}, {0, 4, 2}, {1, 3, 2}};
+  const auto result = dsa::CanonicalGreedySolver({0, 0, 0}).Solve(problem);
+  const auto& solution = RequireSolution(result, "expected a constructive retry");
+  Require(dsa::ValidateSolution(problem, solution).empty() && !result.statistics.exact_fallback_used,
+          "the selected retry must be feasible without exact search");
+  Require(result.objective.reuse_cost == 1 && result.objective.max_peak == 7 &&
+              dsa::EvaluateReusePenaltyContributions(problem, solution) == std::vector<uint64_t>{1, 0, 0},
+          "all feasible retries must compete under the original weights");
+  Require(result.diagnostics.size() == 1, "report the retry once even when a later order improves it");
 }
 
 void TestCapacityNoFit() {
@@ -310,16 +324,18 @@ void TestDeterministicResult() {
 }
 
 void TestSecondaryPeakObjective() {
+  // Size order peaks at 13. Birth order places buffer 0 before buffer 3
+  // and reaches 12 without relying on a shuffled restart.
   dsa::DsaProblem problem;
   problem.pools = {{0, 13, {}}};
   problem.buffers = {
-      {0, 5, 1, 0, {4, 8}},
+      {0, 5, 1, 0, {2, 8}},
       {1, 5, 1, 0, {5, 8}},
       {2, 2, 1, 0, {5, 8}},
       {3, 6, 1, 0, {3, 5}},
   };
 
-  const dsa::DsaResult result = dsa::CanonicalGreedySolver().Solve(problem);
+  const dsa::DsaResult result = dsa::CanonicalGreedySolver({0, 0}).Solve(problem);
   Require(result.status == dsa::SolveStatus::kFeasible && result.solution.has_value(),
           "secondary-objective instance must fit");
   Require(result.objective.reuse_cost == 0, "instance has no reuse penalties");
@@ -591,6 +607,7 @@ int main() {
     TestReusePenaltyContributions();
     TestCapacityNoFit();
     TestPenaltyFreeRetryPreservesGeometryOrders();
+    TestPenaltyFreeRetryRanksAllRecoveredPlacements();
     TestAlignmentAndReservedRanges();
     TestDeterministicResult();
     TestSecondaryPeakObjective();

@@ -509,17 +509,13 @@ void ForEachActiveReusePenalty(const DsaProblem& problem, const DsaSolution& sol
 
 enum class ExactSearchStatus : uint8_t { kFound, kNoFit, kExhausted };
 
-[[nodiscard]] bool IsExactCandidateFeasible(const DsaProblem& problem, const SearchSpace& search,
+[[nodiscard]] bool IsExactCandidateFeasible(const Pool& pool, const SearchSpace& search,
                                             const std::vector<bool>& placed,
                                             const std::vector<uint64_t>& offsets, size_t current,
                                             uint64_t offset) {
   const SearchNode& node = search.nodes[current];
-  for (const Pool& pool : problem.pools) {
-    if (pool.id != node.pool) continue;
-    for (const AddressRange& reserved : pool.reserved_ranges) {
-      if (RangesOverlap(offset, node.size, reserved.begin, reserved.end - reserved.begin)) return false;
-    }
-    break;
+  for (const AddressRange& reserved : pool.reserved_ranges) {
+    if (RangesOverlap(offset, node.size, reserved.begin, reserved.end - reserved.begin)) return false;
   }
   for (size_t other : search.hard_neighbors[current]) {
     if (placed[other] && search.nodes[other].pool == node.pool &&
@@ -536,8 +532,7 @@ enum class ExactSearchStatus : uint8_t { kFound, kNoFit, kExhausted };
   return last / node.alignment + 1;
 }
 
-ExactSearchStatus SearchExactPool(const DsaProblem& problem, const SearchSpace& search,
-                                  const std::unordered_map<PoolId, const Pool*>& pools,
+ExactSearchStatus SearchExactPool(const Pool& pool, const SearchSpace& search,
                                   const std::vector<size_t>& order, size_t position,
                                   uint64_t candidate_budget, uint64_t* candidates_evaluated,
                                   std::vector<bool>* placed, std::vector<uint64_t>* offsets) {
@@ -545,18 +540,16 @@ ExactSearchStatus SearchExactPool(const DsaProblem& problem, const SearchSpace& 
 
   const size_t current = order[position];
   const SearchNode& node = search.nodes[current];
-  const Pool* pool = pools.at(node.pool);
-  if (node.size > pool->capacity) return ExactSearchStatus::kNoFit;
-  const uint64_t last = pool->capacity - node.size;
+  if (node.size > pool.capacity) return ExactSearchStatus::kNoFit;
+  const uint64_t last = pool.capacity - node.size;
   for (uint64_t offset = 0;;) {
     if (*candidates_evaluated >= candidate_budget) return ExactSearchStatus::kExhausted;
     ++(*candidates_evaluated);
-    if (IsExactCandidateFeasible(problem, search, *placed, *offsets, current, offset)) {
+    if (IsExactCandidateFeasible(pool, search, *placed, *offsets, current, offset)) {
       (*offsets)[current] = offset;
       (*placed)[current] = true;
-      const ExactSearchStatus nested =
-          SearchExactPool(problem, search, pools, order, position + 1, candidate_budget, candidates_evaluated,
-                          placed, offsets);
+      const ExactSearchStatus nested = SearchExactPool(pool, search, order, position + 1, candidate_budget,
+                                                       candidates_evaluated, placed, offsets);
       if (nested != ExactSearchStatus::kNoFit) return nested;
       (*placed)[current] = false;
     }
@@ -579,19 +572,19 @@ ExactSearchStatus SearchExactPool(const DsaProblem& problem, const SearchSpace& 
     nodes_by_pool[search.nodes[index].pool].push_back(index);
   }
   for (auto& [pool_id, order] : nodes_by_pool) {
-    const Pool* pool = pools.at(pool_id);
+    const Pool& pool = *pools.at(pool_id);
     std::sort(order.begin(), order.end(), [&](size_t first, size_t second) {
       const SearchNode& first_node = search.nodes[first];
       const SearchNode& second_node = search.nodes[second];
-      return std::make_tuple(ExactDomainSize(first_node, *pool),
+      return std::make_tuple(ExactDomainSize(first_node, pool),
                              std::numeric_limits<size_t>::max() - search.hard_neighbors[first].size(),
                              std::numeric_limits<uint64_t>::max() - first_node.size, first_node.id) <
-             std::make_tuple(ExactDomainSize(second_node, *pool),
+             std::make_tuple(ExactDomainSize(second_node, pool),
                              std::numeric_limits<size_t>::max() - search.hard_neighbors[second].size(),
                              std::numeric_limits<uint64_t>::max() - second_node.size, second_node.id);
     });
-    const ExactSearchStatus status = SearchExactPool(problem, search, pools, order, 0, candidate_budget,
-                                                     candidates_evaluated, &placed, &offsets);
+    const ExactSearchStatus status =
+        SearchExactPool(pool, search, order, 0, candidate_budget, candidates_evaluated, &placed, &offsets);
     if (status != ExactSearchStatus::kFound) return status;
   }
 
@@ -922,6 +915,8 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         result.diagnostics.insert(result.diagnostics.end(), errors.begin(), errors.end());
         return result;
       }
+      // Geometry retries ignore penalties only when choosing offsets. Rank
+      // every recovered placement by the original objective across orders.
       const ObjectiveValue objective = EvaluateObjective(problem, *placement);
       const bool replace = !result.solution || IsBetterObjective(objective, result.objective);
       if (replace) {
@@ -930,12 +925,11 @@ DsaResult CanonicalGreedySolver::Solve(const DsaProblem& problem) const {
         result.objective = objective;
         result.statistics.selected_order = order_index;
         result.statistics.selected_first_fit_seed = false;
-        if (geometry_pass) {
-          result.diagnostics.emplace_back(
-              "canonical greedy fell back to a penalty-free order to stay within capacity");
-        }
       }
-      if (geometry_pass && result.solution) break;
+    }
+    if (geometry_pass && result.solution) {
+      result.diagnostics.emplace_back(
+          "canonical greedy fell back to a penalty-free order to stay within capacity");
     }
   }
 

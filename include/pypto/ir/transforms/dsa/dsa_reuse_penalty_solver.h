@@ -176,9 +176,9 @@ struct CanonicalGreedyOptions {
  * A capacity-fitting penalty-blind first-fit result is retained as an
  * incumbent. Consequently, canonical greedy never discards a placement known
  * to fit merely because one of its locally greedy orders gets stuck.
- * If all priced orders fail, the solver retries without soft costs, including
- * orders generated independently of those costs. It scores any recovered
- * placement with the original objective. If no incumbent exists, backtracking
+ * If first fit and all priced orders fail, the solver retries without soft
+ * costs, including orders generated independently of those costs. It compares
+ * all recovered placements using the original objective. If no incumbent exists, backtracking
  * explores every aligned address up to a fixed candidate budget. It either
  * returns a witness, proves no fit, or reports search exhaustion explicitly.
  */

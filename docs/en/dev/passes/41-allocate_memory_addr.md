@@ -119,10 +119,10 @@ An empty window list selects whole-buffer overlap.
 Canonical greedy tries aligned boundaries of legal base ranges and penalty
 windows. Within each order it minimizes incremental penalty, then address.
 Across orders it minimizes reuse cost, then total peak and maximum pool peak.
-A feasible first-fit placement remains a candidate throughout. If all priced
-orders fail, the solver retries with penalties disabled, including orders
-generated independently of the weights. It scores a recovered placement
-with the original penalties.
+A feasible first-fit placement remains a candidate throughout. If first fit
+and all priced orders fail, the solver retries with penalties disabled,
+including orders generated independently of the weights. It compares every
+feasible retry using the original penalties and the same peak tie-breakers.
 
 If no constructive order fits, a backtracking search tries aligned addresses
 until it finds a feasible placement, rules out every placement in a pool
