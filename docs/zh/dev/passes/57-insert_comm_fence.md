@@ -5,7 +5,7 @@
 `InsertCommFence` 实现最新 PTOAS 在其 `pto-memory-consistency` pass 中定义、并下放给
 编译器的 *data-before-signal* 内存一致性契约。「下放给编译器」是字面意思：ptoas 要求这些
 标记，但**不检查**它们是否存在，因此满足契约完全是本 pass 的职责
-（见 [ptoas 不做守门](#ptoas-不做守门--插标记是编译器的义务)）。该契约是**双向**的：
+（见 [编译器负责插入标记](#编译器负责插入标记)）。该契约是**双向**的：
 
 - **发布侧。** `pto.comm.tnotify` 要求在所需的 `pto.cmo.cacheinvalid` 释放标记之后、
   信号之前，显式插入一条 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 跨 rank 的写
@@ -134,7 +134,7 @@ notify 为何无需标记、fence 为何落在写：ptoas 把所需的释放 fen
 （完全无数据）什么都不需要。（此结论经实测验证：从 ring-allreduce 的 `.pto` 删掉 notify 侧
 标记后 ptoas 0.50 仍接受；而删掉 wait 侧的 `cacheinvalid all` 在 0.50 上则被拒绝。）
 
-### ptoas 不做守门 —— 插标记是编译器的义务
+### 编译器负责插入标记
 
 **ptoas 0.52 接受缺失标记的模块。** 在 0.52 上重跑上述检查，用的是
 `tests/st/distributed/collectives/test_l3_allreduce_ring.py` 里同一个 `ring_step` kernel：

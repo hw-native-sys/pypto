@@ -122,7 +122,7 @@ alloc / view / dispatch 点在此时仍然可见。放在较晚阶段还能让�
    `Substitute` 把所有对旧 view Var 的引用替换为新 Var。`Substitute` 只改写
    *引用*，因此随后还要把定义每个新 Var 的 Call 按同一个带 `window_buffer_`
    的类型重新 mint——否则该赋值语句结束时左值带回指、右值不带，违反
-   [`AssignTypeSymmetry`](99-verifier.md#built-in-rules)。重新 mint 只会*补上*
+   [`AssignTypeSymmetry`](99-verifier.md#内置规则)。重新 mint 只会*补上*
    回指：仅当重建出的类型与 Var 的类型结构相等时才采用，真正的 shape / dtype /
    view 分歧留给验证器报错。同一 alloc 被 N 次
    `pld.tensor.window` 物化的多个 view 共享同一 `shared_ptr<const WindowBuffer>`。

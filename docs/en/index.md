@@ -21,7 +21,7 @@ hide:
 
 <div class="pt-stage pt-dsl" markdown="1">
 
-[**Python DSL** <small>Describe work in Python</small>](user/03-programming-model.md)
+[**Python DSL** <small>Describe work in Python</small>](user/guide/dsl.md)
 
 <div class="pt-group" markdown="1">
 
@@ -29,34 +29,34 @@ hide:
 
 [@pl.jit](user/entry-points.md#pljit)
 [@pl.program](user/entry-points.md#plprogram)
-[Types & shapes](user/language/00-types.md)
-[Control flow](user/language/02-control-flow.md)
+[Types & shapes](user/guide/dsl-basics.md)
+[Control flow](user/guide/dsl-basics.md#loops-and-branches)
 
 </div>
 
 <div class="pt-group" markdown="1">
 
-[Data and operations](user/ops/00-dispatch.md)
+[Data and operations](user/guide/dsl-data.md)
 
-[Tensor](user/02-quickstart.md)
-[Tile](user/tutorials/00-elementwise.md)
-[Reg · SIMD](user/language/07-reg-scope.md)
-[SIMT threads](user/language/08-simt-scope.md)
-[Data movement](user/language/03-memory.md)
-[Operator list](user/ops/01-catalog.md)
+[Tensor](user/guide/dsl-data.md#tensors)
+[Tile](user/guide/dsl-data.md#tiles)
+[Reg · SIMD](user/guide/dsl-parallel.md)
+[SIMT threads](user/guide/dsl-parallel.md#simt-threads)
+[Data movement](user/guide/dsl-memory.md)
+[Operator list](user/guide/dsl-memory.md#operator-catalog)
 
 </div>
 
 <div class="pt-group" markdown="1">
 
-[Tasks and parallelism](user/execution-models.md)
+[Tasks and parallelism](user/guide/dsl-tasks.md)
 
-[Scopes](user/language/04-scopes.md)
-[Dependencies](user/tasks/00-model.md)
-[SPMD](user/language/04-scopes.md#spmd)
-[Mixed kernels](user/tutorials/03-mixed-kernel.md)
-[Multi-chip](user/distributed/07-programming_model.md)
-[Collectives](user/distributed/01-collectives.md)
+[Scopes](user/guide/dsl-tasks.md#the-plat-scope)
+[Dependencies](user/guide/dsl-tasks.md#task-dependencies)
+[SPMD](user/guide/dsl-tasks.md#spmd-sharding)
+[Mixed kernels](user/guide/dsl-tasks.md#mixed-aic-and-aiv-kernels)
+[Multi-chip](user/guide/dsl-distributed.md)
+[Collectives](user/guide/dsl-distributed.md#collective-communication)
 
 </div>
 
@@ -64,38 +64,38 @@ hide:
 
 <div class="pt-stage pt-ir" markdown="1">
 
-[**IR** <small>Represent the program</small>](dev/ir/index.md)
+[**IR** <small>Represent the program</small>](user/guide/ir.md)
 
 <div class="pt-group" markdown="1">
 
-[JIT specialization and parsing](dev/08-entry-points.md)
+[JIT specialization and parsing](user/guide/ir-frontend.md)
 
-[AST parser](dev/ir/07-parser.md)
-[IR Builder](dev/ir/06-builder.md)
+[AST parser](user/guide/ir-frontend.md#ast-parser)
+[IR Builder](user/guide/ir-frontend.md#ir-builder)
 
 </div>
 
 <div class="pt-group pt-tree" markdown="1">
 
-[Program structure](dev/ir/01-hierarchy.md)
+[Program structure](user/guide/ir-structure.md)
 
-[Program](dev/ir/01-hierarchy.md#program-node)
-[Function](dev/ir/01-hierarchy.md#function-node)
-[Statement](dev/ir/01-hierarchy.md#statement-nodes)
-[Expression](dev/ir/01-hierarchy.md#expression-nodes)
+[Program](user/guide/ir-structure.md#program)
+[Function](user/guide/ir-structure.md#function)
+[Statement](user/guide/ir-structure.md#statement)
+[Expression](user/guide/ir-structure.md#expression)
 
 </div>
 
 <div class="pt-group" markdown="1">
 
-[Types and semantics](dev/ir/00-overview.md)
+[Types and semantics](user/guide/ir-semantics.md)
 
-[Type system](dev/ir/02-types.md)
-[Operators](dev/ir/05-operators.md)
-[Input / output](dev/ir/08-param-directions.md)
-[Op effects](dev/ir/10-operator-effects.md)
-[IR comparison](dev/ir/03-structural_comparison.md)
-[Serialization](dev/ir/04-serialization.md)
+[Type system](user/guide/ir-semantics.md#type-system)
+[Operators](user/guide/ir-semantics.md#operators)
+[Input / output](user/guide/ir-semantics.md#input-and-output)
+[Op effects](user/guide/ir-semantics.md#op-effects)
+[IR comparison](user/guide/ir-compare.md)
+[Serialization](user/guide/ir-compare.md#serialization)
 
 </div>
 
@@ -103,52 +103,52 @@ hide:
 
 <div class="pt-stage pt-passes" markdown="1">
 
-[**Passes** <small>Transform and optimize IR</small>](dev/passes/index.md)
+[**Passes** <small>Transform and optimize IR</small>](user/guide/passes.md)
 
 <div class="pt-pipeline" markdown="1">
 
 <div class="pt-group" markdown="1">
 
-[Pass manager](dev/passes/00-pass_manager.md)
+[Pass manager](user/guide/pass-common.md)
 
-[Inlining](dev/passes/02-inline_functions.md)
-[SSA form](dev/passes/05-convert_to_ssa.md)
-
-</div>
-
-<div class="pt-group" markdown="1">
-
-[Outlining and lowering](dev/passes/10-outline_incore_scopes.md)
-
-[Tensor → Tile](dev/passes/13-convert_tensor_to_tile_ops.md)
-[Matmul tiling](dev/passes/20-auto_tile_matmul_l0.md)
+[Inlining](user/guide/pass-common.md#inlining)
+[SSA form](user/guide/pass-common.md#ssa-form)
 
 </div>
 
 <div class="pt-group" markdown="1">
 
-[Layout and core mapping](dev/passes/24-resolve_backend_op_layouts.md)
+[Outlining and lowering](user/guide/pass-lowering.md)
 
-[Split kernels](dev/passes/26-expand_mixed_kernel.md)
-[Pipelining](dev/passes/33-lower_pipeline_loops.md)
-
-</div>
-
-<div class="pt-group" markdown="1">
-
-[On-chip memory](dev/passes/22-infer_tile_memory_space.md)
-
-[Buffer reuse](dev/passes/40-memory_reuse.md)
-[Allocation](dev/passes/41-allocate_memory_addr.md)
+[Tensor → Tile](user/guide/pass-lowering.md#tensor-to-tile)
+[Matmul tiling](user/guide/pass-lowering.md#matmul-tiling)
 
 </div>
 
 <div class="pt-group" markdown="1">
 
-[Task dependencies and scopes](dev/passes/55-materialize_runtime_scopes.md)
+[Layout and core mapping](user/guide/pass-layout.md)
 
-[Dependencies](dev/passes/47-auto_derive_task_dependencies.md)
-[Buffer IR](dev/passes/59-lower_tile_to_buffer.md)
+[Split kernels](user/guide/pass-layout.md#split-kernels)
+[Pipelining](user/guide/pass-layout.md#pipelining)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[On-chip memory](user/guide/pass-memory.md)
+
+[Buffer reuse](user/guide/pass-memory.md#buffer-reuse)
+[Allocation](user/guide/pass-memory.md#allocation)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[Task dependencies and scopes](user/guide/pass-deps.md)
+
+[Dependencies](user/guide/pass-deps.md#dependencies)
+[Buffer IR](user/guide/pass-deps.md#buffer-ir)
 
 </div>
 
@@ -158,27 +158,27 @@ hide:
 
 <div class="pt-stage pt-cg" markdown="1">
 
-[**CodeGen** <small>Emit two kinds of code</small>](dev/codegen/index.md)
+[**CodeGen** <small>Emit two kinds of code</small>](user/guide/codegen.md)
 
 <div class="pt-branch" markdown="1">
 
 <div class="pt-lane" markdown="1">
 
-[Orchestration](dev/codegen/01-orchestration_codegen.md)
+[Orchestration](user/guide/cg-orchestration.md)
 
-[Arguments](dev/codegen/01-orchestration_codegen.md#parameter-direction)
-[Emit submit calls](dev/codegen/01-orchestration_codegen.md#phase-68-task-submission-and-control-flow)
-[Orchestration C++](dev/codegen/01-orchestration_codegen.md#output-generated-c)
+[Arguments](user/guide/cg-orchestration.md#argument-mapping)
+[Emit submit calls](user/guide/cg-orchestration.md#generating-submit-calls)
+[Orchestration C++](user/guide/cg-orchestration.md#orchestration-c)
 
 </div>
 
 <div class="pt-lane" markdown="1">
 
-[InCore](dev/codegen/00-pto_codegen.md)
+[InCore](user/guide/cg-incore.md)
 
-[Op mapping](dev/codegen/00-pto_codegen.md#operator-mappings)
-[PTO IR · .pto](dev/codegen/00-pto_codegen.md#complete-example)
-[Kernel wrapper](dev/codegen/02-kernel_wrapper.md)
+[Op mapping](user/guide/cg-incore.md#operation-mapping)
+[PTO IR · .pto](user/guide/cg-incore.md#pto-ir-files-pto)
+[Kernel wrapper](user/guide/cg-incore.md#kernel-wrapper)
 
 </div>
 
@@ -186,19 +186,19 @@ hide:
 
 <div class="pt-artifact" markdown="1">
 
-[kernel_config.py](dev/codegen/02-kernel_wrapper.md#runtime-configuration-kernel_configpy)
-[CompiledProgram](user/execution/00-compile.md)
+[kernel_config.py](user/guide/cg-artifacts.md)
+[CompiledProgram](user/guide/cg-artifacts.md#compiledprogram)
 
 </div>
 
 <div class="pt-group" markdown="1">
 
-[Extensions and ABI](dev/language/04-external-kernels.md)
+[Extensions and ABI](user/guide/cg-extensions.md)
 
-[A5 vectors](dev/codegen/03-vpto-vf-integration.md)
-[SIMT lowering](dev/codegen/05-simt-lowering.md)
-[External C++](dev/language/07-external-kernel-contract.md)
-[Kernel ABI](dev/backend/00-backend_handler.md#ascend-kernel-abi)
+[A5 vectors](user/guide/cg-extensions.md#vector-functions-vf)
+[SIMT lowering](user/guide/cg-extensions.md#simt-lowering)
+[External C++](user/guide/cg-extensions.md#external-kernels)
+[Kernel ABI](user/guide/cg-extensions.md#kernel-abi)
 
 </div>
 
@@ -210,21 +210,21 @@ hide:
 
 <div class="pt-strip pt-compile" markdown="1">
 
-[Compilation](user/execution/00-compile.md)
-[Entry points](dev/08-entry-points.md#compile)
-[JIT cache](dev/10-jit-cache.md)
-[Artifacts](dev/09-artifact-store.md)
-[IR verifier](dev/passes/99-verifier.md)
+[Compilation](user/guide/build.md)
+[Entry points](user/guide/build.md#entry-points)
+[JIT cache](user/guide/build.md#jit-cache)
+[Artifacts](user/guide/build.md#artifacts)
+[IR verifier](user/guide/build.md#ir-verifier)
 
 </div>
 
 <div class="pt-strip pt-backend" markdown="1">
 
-[Ascend backend](dev/backend/00-backend_handler.md)
-[AIC / AIV](reference/pto-isa/00-cluster_architecture.md)
-[L1 / L0 / UB](user/language/03-memory.md#the-spaces)
-[Synchronization](dev/backend/01-sync_resources.md)
-[Capacity](dev/backend/00-backend_handler.md#memory-capacity)
+[Ascend backend](user/guide/ascend.md)
+[AIC / AIV](user/guide/ascend.md#aic-and-aiv)
+[L1 / L0 / UB](user/guide/ascend.md#l1-l0-and-ub)
+[Synchronization](user/guide/ascend.md#instruction-synchronization)
+[Capacity](user/guide/ascend.md#memory-capacity)
 
 </div>
 
@@ -232,14 +232,14 @@ hide:
 
 <div class="pt-strip pt-tools" markdown="1">
 
-[Compiler diagnostics](user/tools/index.md)
-[Errors](user/tools/00-debugging.md)
-[Compile time](dev/01-compile-profiling.md)
-[Pass dumps](user/execution/00-compile.md#pass-dumps)
-[IR trace](user/tools/03-ir-trace.md)
-[Memory map](user/tools/02-memory-map.md)
-[Torch codegen](user/tools/01-torch-codegen.md)
-[Precision](user/precision/00-workflow.md)
+[Compiler diagnostics](user/guide/debug.md)
+[Errors](user/guide/debug.md#error-diagnosis)
+[Compile time](user/guide/debug.md#compile-time)
+[Pass dumps](user/guide/debug.md#pass-dump)
+[IR trace](user/guide/debug.md#ir-trace)
+[Memory map](user/guide/check.md)
+[Torch codegen](user/guide/check.md#torch-code-generation)
+[Precision](user/guide/check.md#tracking-down-numerical-errors)
 
 </div>
 
