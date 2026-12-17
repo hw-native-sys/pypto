@@ -52,6 +52,7 @@
  */
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +61,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -90,6 +92,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/direction_abi.h"
 
 namespace pypto {
 namespace ir {
@@ -175,6 +178,9 @@ struct GraphPlan {
   /// Parallel to `original_params`: false for original parameters made dead by
   /// hoisting and pruned from both the Graph signature and every call site.
   std::vector<bool> keep_original_param;
+  /// Original index -> retained index for positional metadata, or -1 if pruned.
+  std::vector<int32_t> retained_indices;
+  size_t retained_count = 0;
   /// Both indices are required when an original parameter is replaced.
   struct WritebackView {
     size_t hoist_index;
@@ -1106,9 +1112,8 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
       dirs.push_back(ParamDirection::In);
     }
   }
-  // Appended, not prepended, and tensors before scalars within the appended
-  // group — `CoreTaskArgs` requires every tensor argument to precede every
-  // scalar one. BuildPlan already orders `hoisted` that way.
+  // Keep the retained prefix intact until call sites have materialized
+  // hoists in definition order. RebuildHoistedGraphABI orders both sides.
   for (const auto& h : plan.hoisted) {
     if (!h.expose_param || h.replaces_parent) continue;
     params.push_back(h.param);
@@ -1121,9 +1126,18 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
       dirs.push_back(ParamDirection::In);
     }
   }
+  auto attrs = func->attrs_;
+  for (auto& [key, value] : attrs) {
+    if (key != kAttrCachePolicyParams) continue;
+    auto& policies = std::any_cast<std::vector<std::pair<int32_t, int>>&>(value);
+    for (auto& policy : policies) policy.first = plan.retained_indices.at(policy.first);
+    policies.erase(
+        std::remove_if(policies.begin(), policies.end(), [](const auto& policy) { return policy.first < 0; }),
+        policies.end());
+  }
   return std::make_shared<Function>(func->name_, std::move(params), std::move(dirs), std::move(returns),
                                     new_body, func->span_, func->func_type_, func->level_, func->role_,
-                                    func->attrs_, func->requires_runtime_binding_, func->ir_stage_);
+                                    std::move(attrs), func->requires_runtime_binding_, func->ir_stage_);
 }
 
 // ---------------------------------------------------------------------------
@@ -2287,6 +2301,10 @@ class GraphResultUses : public IRVisitor {
     }
   }
 
+  plan.retained_indices.reserve(plan.keep_original_param.size());
+  for (bool keep : plan.keep_original_param) {
+    plan.retained_indices.push_back(keep ? static_cast<int32_t>(plan.retained_count++) : -1);
+  }
   return plan;
 }
 
@@ -2306,11 +2324,7 @@ class CallSiteExtender : public IRMutator {
 
     auto type = call->GetType();
     auto new_args = AppendHoistedArgs(*plan, call->op_, call->args_, type);
-    auto attrs = call->attrs_;
-    if (call->HasArgDirections()) {
-      attrs =
-          WithArgDirectionsAttr(std::move(attrs), AppendHoistedDirections(call->GetArgDirections(), *plan));
-    }
+    auto attrs = ExtendCallAttrs(call->attrs_, *plan);
     return std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, std::move(attrs), type,
                                   call->span_);
   }
@@ -2324,11 +2338,7 @@ class CallSiteExtender : public IRMutator {
 
     auto type = submit->GetType();
     auto new_args = AppendHoistedArgs(*plan, submit->op_, submit->args_, type);
-    auto attrs = submit->attrs_;
-    if (submit->HasArgDirections()) {
-      attrs =
-          WithArgDirectionsAttr(std::move(attrs), AppendHoistedDirections(submit->GetArgDirections(), *plan));
-    }
+    auto attrs = ExtendCallAttrs(submit->attrs_, *plan);
     return std::make_shared<Submit>(submit->op_, std::move(new_args), submit->deps_, submit->kwargs_,
                                     std::move(attrs), type, submit->span_, submit->core_num_,
                                     submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
@@ -2555,8 +2565,11 @@ class CallSiteExtender : public IRMutator {
     for (size_t i = 0; i < plan.passthrough.size(); ++i) {
       items.push_back({position(plan.passthrough[i].first), StepKind::kAlias, i});
     }
-    std::stable_sort(items.begin(), items.end(),
-                     [](const ReplayItem& a, const ReplayItem& b) { return a.pos < b.pos; });
+    // Equal positions retain the insertion order of the four streams,
+    // independently of the final argument order.
+    std::sort(items.begin(), items.end(), [](const ReplayItem& a, const ReplayItem& b) {
+      return std::tie(a.pos, a.kind, a.index) < std::tie(b.pos, b.kind, b.index);
+    });
 
     for (const auto& item : items) {
       switch (item.kind) {
@@ -2608,6 +2621,23 @@ class CallSiteExtender : public IRMutator {
       }
     }
     return args;
+  }
+
+  static std::vector<std::pair<std::string, std::any>> ExtendCallAttrs(
+      std::vector<std::pair<std::string, std::any>> attrs, const GraphPlan& plan) {
+    for (auto& [key, value] : attrs) {
+      if (key == kAttrArgDirections) {
+        auto& dirs = std::any_cast<std::vector<ArgDirection>&>(value);
+        if (!dirs.empty()) dirs = AppendHoistedDirections(dirs, plan);
+      } else if (key == kAttrArgDirectionOverrides) {
+        // Pruning precedes tensor reordering. A removed argument's NoDep
+        // must not attach to the next surviving argument.
+        auto& indices = std::any_cast<std::vector<int32_t>&>(value);
+        for (auto& index : indices) index = plan.retained_indices.at(index);
+        indices.erase(std::remove(indices.begin(), indices.end(), -1), indices.end());
+      }
+    }
+    return attrs;
   }
 
   /// Mirror the hoisted parameters' directions onto the call's direction attr,
@@ -2848,6 +2878,7 @@ class ReturnOnlyPhiRewriter : public IRMutator {
     }
   }
 
+  std::unordered_map<std::string, size_t> retained_counts;
   std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> rewritten;
   for (const auto& [gvar, func] : program->functions_) {
     auto it = (func == nullptr) ? plans.end() : plans.find(func->name_);
@@ -2855,13 +2886,18 @@ class ReturnOnlyPhiRewriter : public IRMutator {
       rewritten[gvar] = func;
       continue;
     }
-    HoistedValueRewriter rewriter(it->second);
-    rewritten[gvar] = ExtendGraphSignature(func, it->second, rewriter.VisitStmt(func->body_));
+    const auto& plan = it->second;
+    if (std::any_of(plan.hoisted.begin(), plan.hoisted.end(),
+                    [](const HoistedValue& h) { return h.is_tensor && h.expose_param; })) {
+      retained_counts.emplace(func->name_, plan.retained_count);
+    }
+    HoistedValueRewriter rewriter(plan);
+    rewritten[gvar] = ExtendGraphSignature(func, plan, rewriter.VisitStmt(func->body_));
   }
   auto with_signatures = std::make_shared<Program>(std::move(rewritten), program->name_, program->span_);
 
   CallSiteExtender extender(with_signatures, plans);
-  auto result = extender.VisitProgram(with_signatures);
+  auto result = RebuildHoistedGraphABI(extender.VisitProgram(with_signatures), retained_counts);
   const auto fixed_topology_scalars =
       graph_replay::ReplayInvariantSet::IndexFixedScalarsFromCallSites(result);
 

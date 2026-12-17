@@ -68,8 +68,7 @@ since it already supplies those parameters. Scalar arithmetic in PyPTO is a
 `BinaryExpr` / `UnaryExpr` node rather than a `Call`, so the check recurses
 through those two base classes and treats everything else as a leaf.
 
-New parameters are **appended**, not prepended: `CoreTaskArgs` requires every
-tensor argument to precede every scalar one.
+Hoisted scalars and tensors follow the boundary ABI described below.
 
 Hoisting a scalar out of a conditional also moves its evaluation before the guard.
 A branch-local integer division or remainder that would require hoisting is rejected
@@ -206,8 +205,8 @@ key across loop iterations and defeating replay.
 An outlined Graph can return a writable parent solely to fill its writeback
 slot. If every caller leaves that slot unprojected and the body only needs
 the hoisted view, the view takes the parent's parameter and return slots.
-The caller still constructs the view from the parent. Its argument direction,
-the other result indices and the trailing Submit task ID stay unchanged.
+The caller still constructs the view from the parent. This replacement
+inherits the parent's direction and adds no result slot.
 Projecting the parent at any call site or using the whole tuple keeps the
 original parent on the boundary. A dimension appearing only in the discarded
 parent's return type does not keep the parent live. A dimension used by the
@@ -287,9 +286,12 @@ def layer(a: pl.Tensor, acc: pl.InOut[pl.Tensor]):
     return acc
 
 # After — the call site owns the buffer
-def layer(a, acc, tmp: pl.InOut[pl.Tensor]): ...
+def layer(a, acc, tmp: pl.InOut[pl.Tensor]):
+    ...
+    return acc, tmp
+
 tmp__graph_arg0 = pl.tensor.create([ROWS, COLS], pl.FP32)
-acc = layer(a, acc, tmp__graph_arg0)
+acc, _ = layer(a, acc, tmp__graph_arg0)
 ```
 
 Recording it in place is *correct* — codegen lowers a create into a batched
@@ -329,9 +331,23 @@ Two allocations are deliberately left where they are:
 
 Outside loops and conditionals, Step C can hoist a create whose shape the caller can derive from boundary inputs. Literal-shaped creates can also hoist from conditionals. A conditional create with a runtime shape stays under its guard. Its extent must be replay-invariant or derived from inputs in the Graph key. Each compatible recording retains its own shape and layout.
 
+### Boundary ABI after hoisting
+
+The caller computes the hoisted values in definition order. The Graph and its
+callers then group tensor arguments stably by `In`, `InOut`, and `Out`. Scalar
+inputs precede new views whose shapes or offsets can reference them.
+For a Graph with data returns, each writable tensor
+has one return in parameter order. This includes newly exposed writable views
+and scratch buffers. A void Graph stays void.
+
+For example, adding an `InOut` scratch buffer to `layer(x, out)` moves the
+`Out` parameter to the last tensor slot. The Graph returns `(scratch, out)`.
+Existing users of `out` read result 1, even if both tensors have identical
+types. A `Submit` returns the task ID at index 2 and keeps its dependencies.
+
 ### Prerequisite: a Graph's returns name their parameters
 
-Step B and Step C can *append* writable (`Out`/`InOut`) parameters, and that is what made
+Step B and Step C can introduce writable (`Out`/`InOut`) parameters, and that is what made
 automating this hoist a rework rather than a wiring job. Orchestration codegen
 maps a call result onto one of the callee's `Out`/`InOut` params through
 `return_lineage::ExplicitReturnedParamIndices` — a pointer-identity read of the

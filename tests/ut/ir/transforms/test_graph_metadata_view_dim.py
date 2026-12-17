@@ -348,9 +348,9 @@ class Expected:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
-        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
         num_tokens: pl.Scalar[pl.INDEX],
         view: pl.Tensor[[num_tokens, 128], pl.FP32],
+        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         _updated = self.layer_incore_0(view, c)
         return c
@@ -363,7 +363,7 @@ class Expected:
         c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         view = pl.tensor.slice(w, [runtime_tokens, 128], [0, 0])
-        result = self.layer(c, runtime_tokens, view)
+        result = self.layer(runtime_tokens, view, c)
         return result
 """)
 

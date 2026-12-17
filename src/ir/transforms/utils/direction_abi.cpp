@@ -55,13 +55,17 @@ std::vector<size_t> IdentityOrder(const FunctionPtr& func) {
   return order;
 }
 
-std::vector<size_t> TensorOrder(const FunctionPtr& func, const std::vector<size_t>& initial) {
+std::vector<size_t> TensorOrder(const FunctionPtr& func, const std::vector<size_t>& initial,
+                                bool include_scalars = false) {
   auto order = initial;
   size_t next = 0;
   for (auto direction : {ParamDirection::In, ParamDirection::InOut, ParamDirection::Out}) {
     for (auto i : initial) {
-      if (func->param_directions_[i] != direction || !AsTensorTypeLike(func->params_[i]->GetType())) continue;
-      while (!AsTensorTypeLike(func->params_[next]->GetType())) ++next;
+      if (func->param_directions_[i] != direction) continue;
+      if (!include_scalars) {
+        if (!AsTensorTypeLike(func->params_[i]->GetType())) continue;
+        while (!AsTensorTypeLike(func->params_[next]->GetType())) ++next;
+      }
       order[next++] = i;
     }
   }
@@ -76,7 +80,7 @@ std::vector<TypePtr> FlatTypes(const TypePtr& type) {
 // Trace against one unmodified snapshot. A promoted parameter can already
 // carry a returned value, and identical tensor types cannot disambiguate it.
 Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPtr& before,
-            std::vector<size_t> order) {
+            std::vector<size_t> order, std::optional<size_t> retained_count = std::nullopt) {
   Layout layout;
   layout.order = std::move(order);
   layout.inverse.resize(layout.order.size());
@@ -95,7 +99,7 @@ Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPt
       func->return_types_.size() == 1 ? FlatTypes(func->return_types_.front()) : func->return_types_;
   if (types.size() > layout.writable.size()) return layout;
   std::vector<size_t> declared;
-  for (size_t i = 0; i < before->params_.size(); ++i) {
+  for (size_t i = 0; i < retained_count.value_or(before->params_.size()); ++i) {
     if (before->param_directions_[i] != ParamDirection::In &&
         AsTensorTypeLike(before->params_[i]->GetType())) {
       declared.push_back(i);
@@ -305,7 +309,38 @@ class DirectionRewriter : public WritebackRewriter {
   const Layout* layout_ = nullptr;
 };
 
+ProgramPtr ApplyLayouts(const ProgramPtr& updated, const Layouts& layouts) {
+  auto functions = updated->functions_;
+  for (auto& [gv, func] : functions) {
+    if (func->body_) func = DirectionRewriter(layouts, func).Run();
+  }
+  return std::make_shared<Program>(std::move(functions), updated->name_, updated->span_);
+}
+
 }  // namespace
+
+ProgramPtr RebuildHoistedGraphABI(const ProgramPtr& program,
+                                  const std::unordered_map<std::string, size_t>& retained_counts) {
+  return_lineage::ScopedTraceCache cache;
+  Layouts layouts;
+  for (const auto& [name, retained] : retained_counts) {
+    const auto func = program->GetFunction(name);
+    // A view's shape or MemRef offset can name a scalar parameter. Keep
+    // scalar inputs before the newly exposed views. Grouping them with
+    // inputs also covers a view that replaces a writable parent in place.
+    auto order = IdentityOrder(func);
+    // The appended suffix consists of tensors followed by scalars.
+    auto first = order.begin() + static_cast<std::ptrdiff_t>(retained);
+    auto scalars = std::find_if(first, order.end(),
+                                [&](size_t i) { return !AsTensorTypeLike(func->params_[i]->GetType()); });
+    std::rotate(first, scalars, order.end());
+    auto layout = Plan(program, func, func, TensorOrder(func, order, /*include_scalars=*/true), retained);
+    if (!std::is_sorted(layout.order.begin(), layout.order.end()) || layout.slots) {
+      layouts.emplace(name, std::move(layout));
+    }
+  }
+  return layouts.empty() ? program : ApplyLayouts(program, layouts);
+}
 
 ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated,
                                const std::unordered_set<std::string>& fixed_entries) {
@@ -364,11 +399,7 @@ ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& upd
       }
     }
   }
-  auto functions = updated->functions_;
-  for (auto& [gv, func] : functions) {
-    if (func->body_) func = DirectionRewriter(layouts, func).Run();
-  }
-  return std::make_shared<Program>(std::move(functions), updated->name_, updated->span_);
+  return ApplyLayouts(updated, layouts);
 }
 
 }  // namespace ir

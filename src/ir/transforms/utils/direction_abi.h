@@ -12,7 +12,9 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_DIRECTION_ABI_H_
 #define SRC_IR_TRANSFORMS_UTILS_DIRECTION_ABI_H_
 
+#include <cstddef>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "pypto/ir/program.h"
@@ -24,6 +26,11 @@ namespace ir {
 // On entry arguments still follow the order in 'updated'.
 ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated,
                                const std::unordered_set<std::string>& fixed_entries = {});
+
+// Definitions and calls already agree on the retained prefix followed by
+// hoisted arguments. Only the prefix participates in the old return ABI.
+ProgramPtr RebuildHoistedGraphABI(const ProgramPtr& program,
+                                  const std::unordered_map<std::string, size_t>& retained_counts);
 
 }  // namespace ir
 }  // namespace pypto
