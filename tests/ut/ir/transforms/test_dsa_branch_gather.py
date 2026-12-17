@@ -697,6 +697,52 @@ class Repeated:
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("observer", ["sibling", "suffix", "backedge"])
+def test_nested_vec_join_protects_only_reachable_reads(ascend_backend, planner, observer):
+    load = "a = pl.load(x, [0, 0], [1, 8], target_memory=pl.Mem.Vec)"
+    before = pl.parse_program(f"""@pl.program
+class Nested:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, x: pl.Tensor[[2, 8], pl.INT32], p: pl.Scalar[pl.BOOL], flag: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[2, 8], pl.INT32]]) -> pl.Tensor[[2, 8], pl.INT32]:
+        {load if observer == "backedge" else ""}
+        for i in pl.range(2):
+            {load if observer != "backedge" else ""}
+            if flag > i:
+                if p:
+                    r = pl.yield_(a)
+                else:
+                    b = pl.load(x, [1, 0], [1, 8], target_memory=pl.Mem.Vec)
+                    r = pl.yield_(b)
+                _selected = pl.store(r, [0, 0], out)
+            else:
+                _sibling = pl.store(a, [0, 0], out)
+            {"_after = pl.store(a, [1, 0], out)" if observer == "suffix" else ""}
+        return out
+""")
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+    outer = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    inner = next(stmt for stmt in outer.then_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    assert outer.else_body is not None
+    read = next(
+        stmt.value
+        for stmt in outer.else_body.stmts.stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    )
+    original, joined = _memref(read.args[0]), _memref(inner.return_vars[0])
+    assert isinstance(original.byte_offset_, ir.ConstInt) and isinstance(joined.byte_offset_, ir.ConstInt)
+    # Only a read past the outer join or in a later iteration can see the overwrite.
+    if observer == "sibling":
+        assert ir.MemRef.same_allocation(original, joined)
+        assert not inner.then_body.stmts.stmts
+    else:
+        assert abs(original.byte_offset_.value - joined.byte_offset_.value) >= 32
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("source", ["", "alias = v", "alias = pl.tile.slice(v, [1, 8], [0, 0])"])
 def test_vec_join_preserves_isolated_carry(ascend_backend, planner, source):
     before = pl.parse_program(f"""@pl.program
@@ -738,6 +784,17 @@ class Isolated:
     assert ir.MemRef.same_allocation(carry, _memref(loop.iter_args[0]))
     assert isinstance(joined.byte_offset_, ir.ConstInt) and isinstance(carry.byte_offset_, ir.ConstInt)
     assert abs(joined.byte_offset_.value - carry.byte_offset_.value) >= 32
+    final_stores = [
+        stmt.value
+        for stmt in ir.flatten_to_stmts(next(iter(program.functions.values())).body)
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    ]
+    assert len(final_stores) == 2
+    seed = _memref(final_stores[-1].args[0])
+    assert isinstance(seed.byte_offset_, ir.ConstInt)
+    assert abs(seed.byte_offset_.value - carry.byte_offset_.value) >= 32
 
 
 if __name__ == "__main__":

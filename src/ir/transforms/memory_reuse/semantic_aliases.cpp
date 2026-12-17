@@ -1354,79 +1354,55 @@ std::set<const Var*> FindSingleSlotSelections(const FunctionPtr& function, const
   return result;
 }
 
-/// Range-minimum index over read events and their logical definition versions.
-/// Aliases can share a physical allocation while naming different values over
-/// time (notably an IterArg's initializer and the corresponding ForStmt
-/// return). A post-If read is an independent observation of the old value only
-/// when the handle being read was defined before that IfStmt.
-///
-/// These queries begin after the complete IfStmt subtree, where primary lexical
-/// order alone proves reachability (both arms precede the suffix in either
-/// branch ordering). The index therefore stores the minimum handle-definition
-/// order per primary interval. Build is O(N log N), each query is O(log N), and
-/// the complete pass remains O(N log N).
+/// A read observes an old handle only if it is defined before the If and
+/// the read follows the whole If in BOTH branch orders. A sibling arm of an
+/// enclosing If can follow in just one order. Sweep queries by If entry and
+/// activate older handles in the same dual-order index used for loop entries.
+/// Each read and each yield costs O(log N), with O(N) total space.
 class VersionedReachableEventIndex {
  public:
   struct Event {
     size_t primary;
+    size_t reverse;
     size_t definition;
   };
 
+  void AddQuery(size_t begin, size_t end, size_t reverse_end) {
+    queries_.try_emplace(begin, Query{end, reverse_end});
+  }
+
   void Build(std::vector<Event> events) {
-    if (events.empty()) return;
-    std::sort(events.begin(), events.end(), [](const Event& lhs, const Event& rhs) {
-      return std::tie(lhs.primary, lhs.definition) < std::tie(rhs.primary, rhs.definition);
-    });
-
-    primary_.reserve(events.size());
-    std::vector<size_t> leaf_minimum;
-    leaf_minimum.reserve(events.size());
-    for (size_t i = 0; i < events.size();) {
-      primary_.push_back(events[i].primary);
-      size_t minimum = events[i].definition;
-      size_t j = i + 1;
-      while (j < events.size() && events[j].primary == events[i].primary) {
-        minimum = std::min(minimum, events[j].definition);
-        ++j;
+    if (queries_.empty()) return;
+    std::vector<std::pair<size_t, size_t>> positions;
+    positions.reserve(events.size());
+    for (const auto& event : events) positions.emplace_back(event.primary, event.reverse);
+    ReachableEventIndex reads;
+    reads.Build(std::move(positions), false);
+    std::sort(events.begin(), events.end(),
+              [](const auto& lhs, const auto& rhs) { return lhs.definition < rhs.definition; });
+    size_t next = 0;
+    for (auto& [begin, query] : queries_) {
+      while (next < events.size() && events[next].definition < begin) {
+        const auto& event = events[next++];
+        reads.Activate(event.primary, event.reverse);
       }
-      leaf_minimum.push_back(minimum);
-      i = j;
-    }
-
-    size_ = 1;
-    while (size_ < primary_.size()) size_ *= 2;
-    minimum_definition_.assign(size_ * 2, std::numeric_limits<size_t>::max());
-    for (size_t i = 0; i < leaf_minimum.size(); ++i) {
-      minimum_definition_[size_ + i] = leaf_minimum[i];
-    }
-    for (size_t i = size_; i-- > 1;) {
-      minimum_definition_[i] = std::min(minimum_definition_[i * 2], minimum_definition_[i * 2 + 1]);
+      query.observed = reads.HasAfter(query.end + 1, std::numeric_limits<size_t>::max(), query.reverse_end);
     }
   }
 
-  [[nodiscard]] bool HasAfterFromHandleDefinedBefore(size_t primary_begin, size_t primary_end,
-                                                     size_t definition_upper) const {
-    if (primary_.empty() || primary_begin > primary_end) return false;
-    size_t left = static_cast<size_t>(std::lower_bound(primary_.begin(), primary_.end(), primary_begin) -
-                                      primary_.begin());
-    size_t right = static_cast<size_t>(std::upper_bound(primary_.begin(), primary_.end(), primary_end) -
-                                       primary_.begin());
-    left += size_;
-    right += size_;
-    size_t minimum = std::numeric_limits<size_t>::max();
-    while (left < right) {
-      if (left & 1U) minimum = std::min(minimum, minimum_definition_[left++]);
-      if (right & 1U) minimum = std::min(minimum, minimum_definition_[--right]);
-      left /= 2;
-      right /= 2;
-    }
-    return minimum < definition_upper;
+  [[nodiscard]] bool ObservedAfter(size_t begin) const {
+    const auto query = queries_.find(begin);
+    // An unindexed producer must never authorize destructive reuse.
+    return query == queries_.end() || query->second.observed;
   }
 
  private:
-  std::vector<size_t> primary_;
-  std::vector<size_t> minimum_definition_;
-  size_t size_ = 0;
+  struct Query {
+    size_t end;
+    size_t reverse_end;
+    bool observed = false;
+  };
+  std::map<size_t, Query> queries_;
 };
 
 /// Index old-value observations before selecting private loop-entry storage.
@@ -2232,7 +2208,7 @@ class TopDownRetargeter {
         // statement in the analysed body.
         const size_t definition = def == defs_.end() ? 0 : def->second.order;
         alias_events[ResolveAliasRoot(var).get()].push_back(
-            VersionedReachableEventIndex::Event{primary->second, definition});
+            VersionedReachableEventIndex::Event{primary->second, reverse->second, definition});
       }
     };
     for (const auto& [stmt, vars] : reads) {
@@ -2244,7 +2220,21 @@ class TopDownRetargeter {
     for (auto& [component, events] : physical_events) {
       physical_access_index_[component].Build(std::move(events));
     }
-    for (auto& [root, events] : alias_events) alias_read_index_[root].Build(std::move(events));
+    // Index both possible yield roots. The accumulator path can reuse either
+    // arm's input, while Vec yield repair inherits the then arm's storage.
+    for (const auto& [result, def] : defs_) {
+      if (def.kind != VarDef::kIfReturn) continue;
+      const auto branch = As<IfStmt>(def.control_stmt);
+      for (const auto& arm : {branch->then_body_, branch->else_body_}) {
+        if (!arm || def.return_idx >= arm->yield_values_.size()) continue;
+        const auto input = AsVarLike(arm->yield_values_[def.return_idx]);
+        if (!input) continue;
+        const auto* root = ResolveAliasRoot(input).get();
+        alias_read_index_[root].AddQuery(stmt_order_.at(branch.get()), def.order,
+                                         reverse_stmt_end_order_.at(branch.get()));
+      }
+    }
+    for (auto& [root, index] : alias_read_index_) index.Build(std::move(alias_events[root]));
   }
 
   /// A read of an older handle can repeat after an IfStmt through an enclosing
@@ -3057,11 +3047,6 @@ class TopDownRetargeter {
     if (!observed_input) return false;
     auto return_def = defs_.find(if_return);
     if (return_def == defs_.end() || return_def->second.kind != VarDef::kIfReturn) return true;
-    auto primary_end = stmt_end_order_.find(if_stmt.get());
-    auto root_end = stmt_end_order_.find(analysis_root_.get());
-    if (primary_end == stmt_end_order_.end() || root_end == stmt_end_order_.end()) {
-      return true;
-    }
     const auto* alias_root = ResolveAliasRoot(observed_input).get();
     auto if_begin = stmt_order_.find(if_stmt.get());
     if (if_begin == stmt_order_.end()) return true;
@@ -3071,9 +3056,7 @@ class TopDownRetargeter {
       return true;
     }
     auto reads = alias_read_index_.find(alias_root);
-    return reads != alias_read_index_.end() &&
-           reads->second.HasAfterFromHandleDefinedBefore(primary_end->second + 1, root_end->second,
-                                                         if_begin->second);
+    return reads == alias_read_index_.end() || reads->second.ObservedAfter(if_begin->second);
   }
 
   /// Is target's physical window untouched after the definition, including
