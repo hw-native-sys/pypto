@@ -299,7 +299,7 @@ tensor_with_memref = ir.TensorType(shape, DataType.FP32, memref)
 `TensorType.memory_space` 始终是 `ir.Mem.DDR`。`MemRef` 标识一块分配
 (`base_`) 以及其中的一段字节区间 (`byte_offset_`、`size_`)；内存空间不再
 存储在 `MemRef` 本身上。完整字段列表见
-[内存引用 (MemRef)](01-hierarchy.md#memref)。
+[内存引用 (MemRef)](01-hierarchy.md#内存引用-memref)。
 
 ### DistributedTensorType
 

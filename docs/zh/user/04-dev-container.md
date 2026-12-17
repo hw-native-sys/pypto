@@ -703,7 +703,7 @@ docker run --rm \
 ## 参见
 
 - [安装](01-installation.md) —— 从源码安装的路径，以及一次安装能给你什么、不能给你什么。
-- [快速上手](02-quickstart.md) —— 环境就绪之后的第一个内核。
+- [快速上手](first-test.md) —— 在配置好的环境中运行向量加法测试。
 - [PTO 项目生态](../dev/00-ecosystem.md) —— PyPTO、PTOAS、pto-isa 和运行时之间的关系，以及它们的版本
   为什么必须一起走。
 - [运行时文档](https://hw-native-sys.github.io/simpler/) —— 安装和操作执行已编译程序的运行时。

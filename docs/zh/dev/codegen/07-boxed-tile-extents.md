@@ -34,5 +34,5 @@ allocate 112 on that axis and declare 100 as the tile's valid_shape ...
 发射时，`EmitAllocTileOperands` 通过 `CheckDeferredExtents` 校验物理尺寸。
 直接调用 `PlanTileAllocSpec` 时，默认立即校验物理尺寸。
 张量层的 `pl.matmul` 和 `pl.matmul_acc` 的 *M 轴*由
-[`ConvertTensorToTileOps`](../passes/13-convert_tensor_to_tile_ops.md#cube-operand-m-axis-boxing)
+[`ConvertTensorToTileOps`](../passes/13-convert_tensor_to_tile_ops.md#cube-操作数的-m-轴分形对齐m-axis-boxing)
 自动对齐；仍需用户自行保证的是 `K` 与 `N`。

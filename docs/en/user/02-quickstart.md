@@ -1,42 +1,20 @@
-# Quickstart
+# Writing tensor-level kernels
 
 > **Legacy Python API examples:** `platform=` calls on this page are retained for
 > compatibility. They emit `DeprecationWarning`; new code should use
 > `backend_type` and `execution_mode`. See the [target mapping](../dev/08-entry-points.md#legacy-platform-examples).
 
-Write, compile, and inspect your first PyPTO kernels — at tensor level, where the
-compiler places data for you.
+The [addition example](architecture.md) loads two tiles, adds them and stores the result. Here you can write those four lines as `out[:] = pl.add(a, b)`. You name the two tensors to add and the destination. The compiler handles the transfers to and from on-chip memory.
 
-> **Prerequisites:** PyPTO installed and importable — see [Installation](01-installation.md).
-> Everything except the last section runs on a plain `pip install` — no NPU, and no ptoas
-> either: `@pl.jit` detects whether ptoas is present and adjusts.
+## Read the addition function
 
-## Concept
+- `@pl.jit` marks the entry point. During compilation, PyPTO parses the function body and specializes it for the tensor shapes and types.
+- `with pl.at(level=pl.Level.CORE_GROUP):` marks the computation that runs on a core group. Put the addition inside this scope.
+- `pl.Out` marks an output. The caller allocates `out` and the function writes the result there at execution time. Use `pl.InOut` if the function also reads the previous contents.
 
-A PyPTO kernel is Python source that is *parsed*, not executed. `@pl.jit` reads the
-decorated function's body and specializes it into PyPTO IR; nothing runs until you
-compile that IR and dispatch it.
+After [installing PyPTO](01-installation.md), run through the `print(...)` line to inspect the output directory. Execution and verification require PTOAS and the runtime. The repository tests replace `__PLATFORM__` with a target platform. To try this manually on the [A2/A3 simulator](index.md), use `CFG = RunConfig()` below.
 
-This page stays entirely at **tensor level**: you name whole arrays, apply operators to
-them, and let the compiler decide what lands on chip and when. There is no `pl.load` or
-`pl.store` anywhere below. Tile-level authoring — naming on-chip buffers and moving data
-yourself — is a separate topic; see [Programming Model](03-programming-model.md) for what
-it is and why you would reach for it.
-
-Two structural facts shape every example:
-
-- `@pl.jit` marks a **chip-level entry point**, which is control-plane code. Computation
-  belongs on the execution plane, so the operators go inside
-  `with pl.at(level=pl.Level.CORE_GROUP):` — the scope that says "this runs on chip".
-  Omitting it fails with *"Misplaced tensor op ... should be inside InCore block"*.
-- Outputs are written through a `pl.Out[...]` parameter, not returned as fresh arrays.
-
-```python
-import pypto.language as pl
-import torch
-```
-
-## Quickstart: element-wise add
+## Element-wise addition
 
 <!-- doctest: setup -->
 ```python
@@ -76,27 +54,17 @@ torch.testing.assert_close(out, A + B, rtol=1e-4, atol=1e-4)
 | ---- | ------------ |
 | `@pl.jit` | Specializes the body into an Orchestration entry point on first compile |
 | `a: pl.Tensor[[128, 128], pl.FP32]` | A 128×128 FP32 array in DDR. `In` is the default direction |
-| `out: pl.Out[pl.Tensor[...]]` | **Direction**: this parameter is written, not read |
-| `with pl.at(level=pl.Level.CORE_GROUP)` | Marks the on-chip block. Operators are only legal inside one |
-| `out = pl.add(a, b)` | Element-wise add over whole tensors. No offsets, no shapes, no data movement |
+| `out: pl.Out[pl.Tensor[...]]` | Marks the buffer that receives the result |
+| `with pl.at(level=pl.Level.CORE_GROUP)` | Assigns the computation to a core group |
+| `out[:] = pl.add(a, b)` | Add matching elements across both tensors. The compiler handles data movement |
 | `return out` | Returns the written tensor |
 | `add.compile()` | Runs the pipeline and returns a `CompiledProgram` |
 
-Note what is *not* in that kernel: no tile type, no `pl.load`, no `pl.store`, no memory
-space. The compiler's `ConvertTensorToTileOps` pass inserts all of it — you can see the
-result in the pass dumps under `compiled.output_dir/passes_dump/`.
+The `ConvertTensorToTileOps` pass rewrites the tensor addition as tile loads, an add and a store. To inspect those operations, use `add.lower(A, B, out).as_python()` or [save IR snapshots](tools/03-ir-trace.md).
 
-`pl.Out[...]` is load-bearing rather than decorative: it tells the compiler the buffer is
-written, which decides whether the runtime uploads it before the call and downloads it
-after. Every tensor parameter has a direction — `In` by default, or an explicit
-`pl.Out[...]` / `pl.InOut[...]`.
+If compilation reports `Misplaced tensor op`, check that the addition is indented inside `with pl.at(...)`.
 
-> **Why `pl.at` is not optional.** Drop that line and keep the same body, and compilation
-> fails at orchestration codegen: *"Misplaced tensor op 'tensor.add' in Orchestration
-> function (should be inside InCore block)"*. A `@pl.jit` entry is control-plane code, and
-> the scope is what moves the computation onto the execution plane.
-
-## Mechanics
+## Combining operations
 
 ### Chaining operators
 
@@ -210,21 +178,9 @@ compiled = add.compile()
 print(f"Generated code in: {compiled.output_dir}")
 ```
 
-`compile()` returns a **`CompiledProgram`** — not a path. `compiled.output_dir` is a
-`pathlib.Path` holding:
+`add.compile()` returns a `CompiledProgram`. Open `compiled.output_dir` to inspect the [compilation artifacts](execution/00-compile.md). Start with the task submission in `orchestration/`, then look in `kernels/` for the code that processes the data.
 
-```text
-kernels/       generated device kernels, one per InCore function
-orchestration/ generated host-side C++
-ptoas/         the .pto (MLIR) and its assembled output, when ptoas is available
-report/        compile-time reports, including perf hints
-debug/         a runnable `run.py` harness
-passes_dump/   per-pass IR snapshots
-```
-
-**`compile()` needs no ptoas flag.** `@pl.jit` checks for the binary itself — `$PTOAS_ROOT/ptoas`,
-or `ptoas` on `PATH` — and skips the assembly step when it is absent. A machine with only
-the Python package still gets IR and generated C++.
+If the JIT cannot find PTOAS, it keeps the raw `.pto` files for inspection. Install PTOAS and recompile before running this example. The default `RunConfig()` leaves pass snapshots off. Enable `dump_passes` to save them.
 
 How `compile()` gets its shapes:
 
@@ -258,23 +214,18 @@ misplaced-tensor-op failure above. Use `compile()` to verify code generation.
 
 ### Reading the IR
 
-A `JITFunction` has no `as_python()`. Read the `ir.Program` returned by `lower()` directly,
-or read the `program` stored in the `CompiledProgram` returned by `compile()`:
+The previous call to `add.lower(x, x, x)` returned the transformed `program`. Compare it with the parsed program.
 
 ```python
+print(add.specialize(x, x, x).as_python())
 print(program.as_python())
-print(compiled.program.as_python())
 ```
 
-What comes back is the specialized `@pl.program` class your jit functions turned into,
-which is also the clearest way to see what `@pl.jit` actually does — and, at tensor level,
-what the compiler filled in on your behalf. Compare the pass dumps before and after
-`ConvertTensorToTileOps` to watch `pl.tensor.add` become tile loads, a tile add, and a
-store.
+Find the tensor addition first, then the tile loads, addition and store inserted by the compiler. To isolate the change, compare the IR snapshots before and after `ConvertTensorToTileOps`.
 
-## Running it on hardware
+## Run on the simulator
 
-> **Needs the runtime and a device or simulator platform.** Nothing above this section does.
+In the [simulator environment](index.md), reuse the `add` function above with two constant tensors.
 
 ```python
 import torch
@@ -285,7 +236,7 @@ b = torch.full((128, 128), 3.0, dtype=torch.float32)
 out = torch.zeros((128, 128), dtype=torch.float32)
 
 compiled = add.compile(a, b, out, config=RunConfig())
-compiled(a, b, out, config=RunConfig())          # compiles, caches, dispatches
+compiled(a, b, out, config=RunConfig())
 assert torch.allclose(out, a + b, rtol=1e-5, atol=1e-5)
 ```
 
@@ -297,10 +248,7 @@ simulator platforms, as in `examples/basics/01_hello_world.py`. Direct
 
 ## Edge Cases
 
-> **Fatal pitfall:** `@pl.jit` **parses** the body — it does not run it. A `print()` or
-> `assert` inside the body never executes at runtime, and stepping through it in a
-> debugger shows you the parse, not the computation. Debug by reading
-> `compiled.program.as_python()`.
+> Check inputs and outputs in the Python caller. To inspect how the compiler interpreted the function, print `add.lower(a, b, out).as_python()`. Stepping through the parser in a Python debugger cannot show computations running on a device.
 
 | Symptom | Likely cause | Fix |
 | ------- | ------------ | --- |
@@ -310,7 +258,7 @@ simulator platforms, as in `examples/basics/01_hello_world.py`. Direct
 | **`got an unexpected keyword argument 'skip_ptoas'`** | An `ir.compile()` option passed to `compile()` | Pass compile options via `config=RunConfig(...)` |
 | **Output tensor comes back unchanged** | Result written to a parameter not declared `pl.Out[...]` | Add the direction |
 | **`lower()` succeeds but `compile()` fails** | `lower()` does not run code generation | Expected — use `compile()` as the codegen check |
-| **`AttributeError: as_python`** | Called on the jit function | It lives on the IR: `compiled.program.as_python()` |
+| **`AttributeError: as_python`** | Called on the jit function | Call `add.lower(a, b, out).as_python()` on the IR |
 
 `PYPTO_PROG_BUILD_DIR` is a **runtime environment variable** —
 `PYPTO_PROG_BUILD_DIR=/tmp/out python kernel.py` relocates every compile output.

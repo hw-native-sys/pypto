@@ -1,29 +1,16 @@
-# Programming Model
+# Python DSL programming model
 
-The abstractions behind a PyPTO program: three levels of description, a compilation
-pipeline that lowers between them, and the memory hierarchy they are all describing.
+In the [tensor addition example](02-quickstart.md), `out[:] = pl.add(a, b)` expresses the computation. PyPTO adds matching elements and writes the results into the caller's output buffer.
 
-> **Prerequisites:** you have compiled the tensor-level examples in
-> [Quickstart](02-quickstart.md). This page explains what they were doing, and introduces
-> the tile level the quickstart deliberately left out.
+If this is your first operator, start with [entry points and syntax](entry-points.md) to see the same addition written with `@pl.jit` and `@pl.program`.
 
-## Concept
+## Where does the addition run?
 
-PyPTO asks you to describe a computation at whatever level of control you actually need,
-and lowers everything else for you. The same program can name whole arrays and let the
-compiler place them, or name individual on-chip buffers and move data by hand — usually
-it does both, in different functions.
+`@pl.jit` marks the entry point. The scope `with pl.at(level=pl.Level.CORE_GROUP):` places the addition on a core group. To call the same computation from several places, define it separately with `@pl.jit.incore`. The orchestration code submits tasks to the Simpler runtime, which uses data dependencies to decide when each task can start.
 
-That flexibility rests on a separation that runs through the whole system: **what to
-compute** is described in your Python source, **where it runs** is described by a
-function's type and level, and **when it runs** is decided by the runtime from a task
-graph the compiler derives. Confusing these three is the root of most early
-misunderstandings, so it is worth reading the rest of this page with the distinction in
-mind.
+Use tensors to write formulas over entire arrays. Use tiles to control how much data to load at a time and where to start reading. The square example below compares the two approaches.
 
-Nothing in a PyPTO program executes when Python runs it. Decorators parse source into
-IR; passes rewrite that IR; code generation emits device kernels and host orchestration;
-the runtime schedules them. Python is the authoring language, not the execution engine.
+To follow the [architecture map](../index.md) through compilation, see how the parser records Python code in the [intermediate representation (IR)](../dev/ir/index.md).
 
 ## Quickstart: the three levels in one program
 
@@ -100,12 +87,9 @@ The three levels, and where each appears above:
 `pl.at` is the Block-level knob you meet first, and `@pl.jit.incore` is why this example
 does not need it: an `.incore` function is already placed on a core. A single-function
 kernel has no sub-function to carry that placement, so it opens the scope inline with
-`with pl.at(level=pl.Level.CORE_GROUP):` — see [Quickstart](02-quickstart.md).
+`with pl.at(level=pl.Level.CORE_GROUP):` — see [Writing tensor-level kernels](02-quickstart.md).
 
-The quickstart stays entirely at tensor level — `out = pl.add(a, b)`, with no `pl.load` in
-sight — so `square_tensor` above is the shape you already know. `square_tile` is the step
-down. Block level is for saying which core does what: multi-block dispatch, cluster
-scopes, mixed AIC/AIV kernels.
+Like `out[:] = pl.add(a, b)` in the [tensor example](02-quickstart.md), `square_tensor` gives the formula. The `square_tile` version also spells out the loads and store. Use block-level constructs to divide work across cores.
 
 ## Mechanics
 
@@ -116,7 +100,7 @@ InCore family (`InCore`, and the `AIC` / `AIV` / `Group` / `Spmd` forms the comp
 derives from it) sits on the execution plane:
 
 ```text
-HOST / Orchestration          control plane
+Orchestration                 control plane
   │  creates tensors, dispatches tasks, carries loop state
   │  never touches tile memory
   ▼
@@ -131,7 +115,7 @@ generation as a function at all.
 
 | Value | Plane | Meaning |
 | ----- | ----- | ------- |
-| `Orchestration` | Control | Host-side coordinator — allocates tensors, dispatches kernels |
+| `Orchestration` | Control | Allocates tensors and submits tasks |
 | `InCore` | Execution | Compute kernel on an AICore |
 | `AIC` / `AIV` / `Group` / `Spmd` | Execution | Produced by the compiler when it splits and outlines your code — you rarely write these by hand |
 | `Opaque` | none (yet) | Default. No specific execution context; a building block that takes its plane from where it is used |
@@ -153,7 +137,7 @@ IR                  immutable tree, shared across the whole compilation
 Pass pipeline       the default strategy, in order: inline, SSA, outline scopes, tensor->tile,
      │              layout, memory planning, task dependencies, ...
      ▼
-CodeGen             device kernels (.pto -> C++) + host orchestration C++
+CodeGen             device kernels (.pto -> C++) + orchestration C++
 ```
 
 Each stage is observable. `lower()` specializes the JIT function, runs the configured
@@ -255,26 +239,25 @@ this chain for you. Writing it by hand is what buys control over tiling and resi
 
 ### The execution model
 
-Compiled output is not a single binary that runs top to bottom. It is a set of device
-kernels plus host orchestration that **submits tasks** to the runtime, which schedules
-them against a dependency graph.
+PyPTO generates both the device kernels and the C++ orchestration code.
+When the program runs, the orchestration code **submits tasks** to Simpler.
+Simpler schedules the tasks according to their dependencies.
 
 ```text
 compiled program
- ├── orchestration/   host C++: submits tasks, carries loop state
+ ├── orchestration/   C++ that submits tasks and carries loop state
  └── kernels/         device kernels, one per InCore function
                           │
-                    runtime scheduler
+                    Simpler scheduler
                           │  derives / consumes the task dependency graph
                           ▼
                     AICore execution
 ```
 
-The consequence for how you write code: **source order is not an ordering guarantee.**
-The runtime orders two tasks only when something in the program establishes that they are
-ordered — a dependency the compiler derived from an overlapping buffer, or one you stated
-explicitly. Writing one dispatch after another expresses nothing on its own. Where a
-sequence is required, express it; do not infer it from statement placement.
+**Submitting two tasks in sequence does not guarantee that they run in sequence.**
+By default, Simpler tracks which buffers each task reads and writes. If one task
+writes a buffer and the next reads it, the reader waits for the writer. You can
+also [declare a dependency explicitly](tasks/02-submit.md).
 
 The hardware those tasks land on is organized in clusters: **1 Cube core and 2 buddy
 Vector cores** sharing a flag-based synchronization mechanism. That shape is why mixed
@@ -285,8 +268,8 @@ kernels and cross-core pipelines exist as concepts; see
 
 > **Fatal pitfall:** statement order in an Orchestration function does not constrain
 > execution order. If two dispatches must run in sequence, that sequence has to be
-> expressed — through a dependency, or through a buffer relationship the compiler can
-> see. Relying on source order alone leaves the runtime free to overlap them, and the
+> expressed through an explicit dependency or a buffer dependency that Simpler can
+> track. Relying on source order alone leaves the runtime free to overlap them, and the
 > result is a race that reproduces intermittently and disappears under a debugger.
 
 | Symptom | Likely cause | Fix |
@@ -300,7 +283,7 @@ kernels and cross-core pipelines exist as concepts; see
 ## See Also
 
 - [Control Flow](../dev/language/01-statements.md) — loop forms and hardware-loop requirements.
-- [Quickstart](02-quickstart.md) — the examples this page explains.
+- [Writing tensor-level kernels](02-quickstart.md) — the examples this page explains.
 - [Language Guide](language/index.md) — the full surface: types, functions, control flow, memory, scopes and tasks, directives.
 - [Passes](../dev/passes/index.md) — every pass in the pipeline, in execution order.
 - [IR Overview](../dev/ir/00-overview.md) — the IR's structure and design principles.

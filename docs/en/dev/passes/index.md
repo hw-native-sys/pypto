@@ -1,7 +1,9 @@
 # Passes
 
-Reference for PyPTO IR transformations, organized for reading. Consult the pass
-manager for execution order.
+In the [addition example](../../user/02-quickstart.md), how does `out[:] = pl.add(a, b)` get the inputs onto the chip?
+One pass [extracts the `CORE_GROUP` block](10-outline_incore_scopes.md) into a kernel and leaves a call in its place.
+Another [rewrites the tensor addition](13-convert_tensor_to_tile_ops.md) as two tile loads, an element-wise add and a store to `out`.
+You can [compare the IR after each pass](../../user/tools/03-ir-trace.md) to see what changes before [code generation](../codegen/index.md).
 
 ## Documentation numbering
 

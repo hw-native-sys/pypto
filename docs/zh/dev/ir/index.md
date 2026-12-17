@@ -1,9 +1,8 @@
 # IR
 
-PyPTO 的中间表示 —— 其他所有层都依赖的契约。
-
-IR 定义是整个编译器的真源：pass 可以重写，IR 节点定义不可以。先读[概览](00-overview.md)，
-再读与你所改动内容对应的页面。
+[加法示例](../../user/02-quickstart.md)在 `CORE_GROUP` 区域里写了 `out[:] = pl.add(a, b)`。
+解析器把这段程序写成中间表示（IR），在 `ir.Program` 里记下计算区域、`a` 和 `b` 的形状与类型，以及求和结果要写到哪里。
+用 `print(add.specialize(A, B, out).as_python())` 就能看到[编译变换](../passes/index.md)开始前的程序。
 
 | 页面 | 内容 |
 | ---- | ---- |

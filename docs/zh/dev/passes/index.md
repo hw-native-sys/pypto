@@ -1,6 +1,9 @@
 # Passes
 
-PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请查阅 pass manager。
+[加法示例](../../user/02-quickstart.md)只写了 `out[:] = pl.add(a, b)`，两个输入是怎么搬到片上的？
+编译器先用一个 Pass 把 [`CORE_GROUP` 区域提取成核函数](10-outline_incore_scopes.md)，在原处留下对它的调用。
+另一个 Pass [改写核内的张量加法](13-convert_tensor_to_tile_ops.md)，让核函数从 `a` 和 `b` 各读入一块数据，逐元素相加，再把结果写回 `out`。
+可以[逐步对比 IR](../../user/tools/03-ir-trace.md)，看看[生成代码](../codegen/index.md)前程序还发生了哪些变化。
 
 ## 文档编号
 

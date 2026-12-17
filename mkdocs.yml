@@ -44,6 +44,16 @@ validation:
     not_found: warn
 
 theme:
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - content.action.edit
+    - search.suggest
+    - search.highlight
+    - toc.follow
   custom_dir: .site-theme/docs-theme/overrides
   language: en
 
@@ -73,19 +83,53 @@ plugins:
           build: true
           nav_translations:
             Home: 首页
-            User Manual: 用户手册
-            Reference: 参考
-            API Reference: API 参考
-            Developer: 开发者
-            Runtime: 运行时
-            PTO ISA: PTO ISA
+            Compiler tools: 编译与调试
+            Reading generated code: 读懂生成代码
+            Following the passes: 跟读 Pass
+            Reading IR: 读懂 IR
+            Writing a kernel: 编写算子
+            Python DSL: Python DSL
+            Getting started: 入门与环境准备
+            Entry points and syntax: 程序入口与语法
+            Data and operations: 数据与计算
+            Tasks and parallelism: 任务编排与并行
+            Kernel tutorials: 核函数教程
+            Multi-chip programming: 多卡编程
+            Communication and synchronization: 跨卡通信与同步
+            Collective examples: 集合通信示例
+            API reference: API 参考
+            Language internals: 语言实现
+            Appendix: 附录
             IR: IR
-            Passes: Passes
-            Language: 语言
-            Code Generation: 代码生成
-            Backend: 后端
-            Debug: 调试
-            Distributed: 分布式
+            JIT specialization and parsing: JIT 特化与解析
+            Program structure: 程序结构
+            Types and semantics: 类型与算子语义
+            Comparison and serialization: 结构比较与序列化
+            Compiler overview: 编译器与相关仓库
+            Passes: Pass 优化
+            Pass manager and common transformations: Pass 管理与通用变换
+            Outlining and lowering: 核函数提取与算子降级
+            Tiling and layout: 分块与数据布局
+            Core mapping and pipelining: 核间协作与流水线
+            Data access and SIMT: 数据访问与 SIMT
+            On-chip memory: 片上内存规划
+            Task dependencies and launches: 任务依赖与派发
+            Communication and runtime scopes: 通信与运行时作用域
+            Buffer IR and verification: Buffer IR 与校验
+            Tracing and profiling: 变换追踪与耗时分析
+            CodeGen: CodeGen
+            Orchestration and kernels: 编排与核函数
+            Compilation and execution: 编译与执行
+            Extensions and ABI: 扩展与调用约定
+            Ascend backend: 昇腾后端
+            PTO ISA: PTO 指令集
+            Artifacts and caching: 编译产物与缓存
+            Runtime and distributed execution: 运行时与多卡执行
+            Debugging tools: 调试工具
+            Diagnostics and replay: 诊断与回放
+            Numerical accuracy: 精度排查
+            Performance analysis: 性能分析
+            Runtime: 运行时
   # Both locales render the same API bodies, so every mkdocstrings identifier has
   # two anchors -- one under `/api/`, one under `/zh/api/`. Without `resolve_closest`
   # autorefs cannot pick between them ("Multiple primary URLs found for ..."),
@@ -153,6 +197,15 @@ markdown_extensions:
   - pymdownx.tabbed:
       alternate_style: true
 
+extra_css:
+  - assets/stylesheets/brand.css
+  - assets/stylesheets/docs.css
+  - assets/stylesheets/home.css
+  - assets/stylesheets/chapters.css
+
+extra_javascript:
+  - assets/javascripts/chapters.js
+
 extra:
   pypto_project: pypto
   social:
@@ -165,73 +218,57 @@ extra:
 # doc without a nav entry (which would leave it reachable only by direct URL) fails.
 nav:
   - Home: en/index.md
-  - User Manual:
-      - en/user/index.md
-      - en/user/01-installation.md
-      - en/user/04-dev-container.md
-      - en/user/02-quickstart.md
-      - en/user/03-programming-model.md
-      - Language Guide:
-          - en/user/language/index.md
+  - Python DSL:
+      - en/user/guide/dsl.md
+      - Writing a kernel:
+          - en/user/entry-points.md
+          - en/user/guide/dsl-basics.md
+          - en/user/guide/dsl-data.md
+          - en/user/guide/dsl-parallel.md
+          - en/user/guide/dsl-memory.md
+          - en/user/guide/dsl-tasks.md
+          - en/user/guide/dsl-distributed.md
+      - Entry points and syntax:
+          - en/user/03-programming-model.md
           - en/user/language/00-types.md
-          - en/user/language/01-functions.md
           - en/user/language/02-control-flow.md
-          - en/user/language/03-memory.md
-          - en/user/language/04-scopes.md
+          - en/api/syntax.md
+          - en/user/language/index.md
+          - en/user/language/01-functions.md
           - en/user/language/05-directives.md
           - en/user/language/06-syntax.md
+      - Getting started:
+          - en/user/index.md
+          - en/user/first-test.md
+          - en/user/architecture.md
+          - en/user/00-getting_started.md
+          - en/user/01-installation.md
+          - en/user/04-dev-container.md
+      - Data and operations:
+          - en/user/ops/index.md
+          - en/user/ops/00-dispatch.md
+          - en/user/02-quickstart.md
+          - en/user/tutorials/00-elementwise.md
           - en/user/language/07-reg-scope.md
           - en/user/language/08-simt-scope.md
-      - Tutorials:
-          - en/user/tutorials/index.md
-          - en/user/tutorials/00-elementwise.md
-          - en/user/tutorials/01-reduction-softmax.md
-          - en/user/tutorials/02-matmul.md
-          - en/user/tutorials/03-mixed-kernel.md
-          - en/user/tutorials/04-task-graph.md
-          - en/user/tutorials/05-scheduling-tuning.md
-      - Execution:
-          - en/user/execution/index.md
-          - en/user/execution/00-compile.md
-          - en/user/execution/01-run.md
-      - Precision:
-          - en/user/precision/index.md
-          - en/user/precision/00-workflow.md
-          - en/user/precision/01-cases.md
-      - Performance:
-          - en/user/performance/index.md
-          - en/user/performance/00-swimlane.md
-          - en/user/performance/01-task-granularity.md
-          - en/user/performance/02-runtime-overhead.md
-          - en/user/performance/03-dependencies.md
-          - en/user/performance/04-incore.md
-          - en/user/performance/05-memory.md
-          - en/user/performance/06-host.md
-      - Tasks and Ordering:
+          - en/user/language/03-memory.md
+          - en/user/ops/01-catalog.md
+      - Tasks and parallelism:
+          - en/user/execution-models.md
+          - en/user/language/04-scopes.md
           - en/user/tasks/index.md
           - en/user/tasks/00-model.md
           - en/user/tasks/01-scopes.md
           - en/user/tasks/02-submit.md
           - en/user/tasks/03-tuning.md
-      - Operations:
-          - en/user/ops/index.md
-          - en/user/ops/00-dispatch.md
-          - en/user/ops/01-catalog.md
-      - en/user/00-getting_started.md
-      - DFX Tools:
-          - en/user/tools/index.md
-          - en/user/tools/00-debugging.md
-          - en/user/tools/01-torch-codegen.md
-          - en/user/tools/02-memory-map.md
-          - en/user/tools/03-ir-trace.md
-          - en/user/tools/04-runtime-dfx.md
-          - en/user/tools/05-replay.md
-          - en/user/tools/06-incore-trace.md
-      - Appendix:
-          - en/user/appendix/index.md
-          - en/user/appendix/00-feature-matrix.md
-          - en/user/appendix/01-faq.md
-      - Distributed:
+      - Kernel tutorials:
+          - en/user/tutorials/index.md
+          - en/user/tutorials/01-reduction-softmax.md
+          - en/user/tutorials/02-matmul.md
+          - en/user/tutorials/03-mixed-kernel.md
+          - en/user/tutorials/04-task-graph.md
+          - en/user/tutorials/05-scheduling-tuning.md
+      - Multi-chip programming:
           - en/user/distributed/index.md
           - en/user/distributed/00-model.md
           - en/user/distributed/01-collectives.md
@@ -241,11 +278,13 @@ nav:
           - en/user/distributed/05-tutorials.md
           - en/user/distributed/06-hello_rank.md
           - en/user/distributed/07-programming_model.md
+      - Communication and synchronization:
           - en/user/distributed/08-window_buffer.md
           - en/user/distributed/09-barrier.md
           - en/user/distributed/10-remote_load_store.md
           - en/user/distributed/11-put_get.md
           - en/user/distributed/12-dynamic_rank_count.md
+      - Collective examples:
           - en/user/distributed/13-allreduce_mesh.md
           - en/user/distributed/14-allreduce_two_phase.md
           - en/user/distributed/15-allreduce_ring.md
@@ -255,62 +294,68 @@ nav:
           - en/user/distributed/19-reduce_scatter.md
           - en/user/distributed/20-all_to_all.md
           - en/user/distributed/21-putting_it_together.md
-  - API Reference:
-      - en/api/index.md
-      - en/api/language.md
-      - en/api/tile.md
-      - en/api/tensor.md
-      - en/api/system.md
-      - en/api/array.md
-      - en/api/prefetch.md
-      - en/api/optimizations.md
-      - en/api/distributed.md
-  - Reference:
-      - en/reference/index.md
-      - PTO ISA:
-          - en/reference/pto-isa/index.md
-          - en/reference/pto-isa/00-cluster_architecture.md
-          - en/reference/pto-isa/01-tpush_tpop.md
-          - en/reference/pto-isa/02-buffer_management.md
-  - Developer:
-      - en/dev/index.md
-      - en/dev/00-ecosystem.md
-      - en/dev/01-compile-profiling.md
-      - en/dev/08-artifact-identity.md
-      - en/dev/09-artifact-store.md
-      - en/dev/10-jit-cache.md
-      - en/dev/02-error-handling.md
-      - en/dev/03-logging.md
-      - en/dev/03-runtime-dfx.md
-      - en/dev/03-runtime-replay.md
-      - en/dev/04-simulator-trace-cleaning.md
-      - en/dev/05-runtime-ring-sizing.md
-      - en/dev/06-persistent-l3.md
-      - en/dev/07-memory-map.md
-      - en/dev/07-ir-lower-trace.md
-      - en/dev/08-entry-points.md
-      - en/dev/runtime/kernel-mode.md
-      - en/dev/distributed_ops.md
-      - en/dev/distributed_async.md
-      - en/dev/ptoas-op-status.md
-      - en/dev/fp4.md
-      - IR:
+      - API reference:
+          - en/api/index.md
+          - en/api/language.md
+          - en/api/tile.md
+          - en/api/tensor.md
+          - en/api/system.md
+          - en/api/array.md
+          - en/api/prefetch.md
+          - en/api/optimizations.md
+          - en/api/distributed.md
+      - Language internals:
+          - en/dev/language/index.md
+          - en/dev/language/00-python_syntax.md
+          - en/dev/language/01-statements.md
+          - en/dev/language/02-manual_dependencies.md
+          - en/dev/language/03-functions.md
+          - en/dev/language/05-cache-policy.md
+          - en/dev/language/06-register-operations.md
+      - Appendix:
+          - en/user/appendix/index.md
+          - en/user/appendix/00-feature-matrix.md
+          - en/user/appendix/01-faq.md
+  - IR:
+      - en/user/guide/ir.md
+      - Reading IR:
+          - en/user/guide/ir-frontend.md
+          - en/user/guide/ir-structure.md
+          - en/user/guide/ir-semantics.md
+          - en/user/guide/ir-compare.md
+      - JIT specialization and parsing:
           - en/dev/ir/index.md
-          - en/dev/ir/00-overview.md
+          - en/dev/08-entry-points.md
+          - en/dev/ir/07-parser.md
+          - en/dev/ir/06-builder.md
+      - Program structure:
           - en/dev/ir/01-hierarchy.md
+          - en/dev/ir/00-overview.md
+      - Types and semantics:
           - en/dev/ir/02-types.md
-          - en/dev/ir/03-structural_comparison.md
-          - en/dev/ir/04-serialization.md
           - en/dev/ir/05-operators.md
           - en/dev/ir/05-tensor-tile-ops.md
-          - en/dev/ir/06-builder.md
-          - en/dev/ir/07-parser.md
           - en/dev/ir/08-param-directions.md
           - en/dev/ir/09-multi_output_ops.md
           - en/dev/ir/10-operator-effects.md
           - en/dev/ir/11-simt.md
           - en/dev/ir/12-intra-block-sync.md
-      - Passes:
+          - en/dev/fp4.md
+      - Comparison and serialization:
+          - en/dev/ir/03-structural_comparison.md
+          - en/dev/ir/04-serialization.md
+      - Compiler overview:
+          - en/dev/index.md
+          - en/dev/00-ecosystem.md
+  - Passes:
+      - en/user/guide/passes.md
+      - Following the passes:
+          - en/user/guide/pass-common.md
+          - en/user/guide/pass-lowering.md
+          - en/user/guide/pass-layout.md
+          - en/user/guide/pass-memory.md
+          - en/user/guide/pass-deps.md
+      - Pass manager and common transformations:
           - en/dev/passes/index.md
           - en/dev/passes/00-pass_manager.md
           - en/dev/passes/01-lower_graph_for_runtime.md
@@ -321,6 +366,7 @@ nav:
           - en/dev/passes/05-convert_to_ssa.md
           - en/dev/passes/06-simplify.md
           - en/dev/passes/07-flatten_call_expr.md
+      - Outlining and lowering:
           - en/dev/passes/08-outline_hierarchy_scopes.md
           - en/dev/passes/09-outline_graph_scopes.md
           - en/dev/passes/10-outline_incore_scopes.md
@@ -329,6 +375,7 @@ nav:
           - en/dev/passes/13-convert_tensor_to_tile_ops.md
           - en/dev/passes/14-optimize_orch_tensors.md
           - en/dev/passes/15-lower_composite_ops.md
+      - Tiling and layout:
           - en/dev/passes/16-flatten_tile_nd_to_2d.md
           - en/dev/passes/17-block_nz_tensor_views.md
           - en/dev/passes/18-block_mx_scale_tensor_views.md
@@ -338,6 +385,7 @@ nav:
           - en/dev/passes/22-infer_tile_memory_space.md
           - en/dev/passes/23-insert_mx_scale_addr.md
           - en/dev/passes/24-resolve_backend_op_layouts.md
+      - Core mapping and pipelining:
           - en/dev/passes/25-lower_auto_vector_split.md
           - en/dev/passes/26-expand_mixed_kernel.md
           - en/dev/passes/27-inject_gm_pipe_buffer.md
@@ -347,21 +395,26 @@ nav:
           - en/dev/passes/31-skew_cross_core_pipeline.md
           - en/dev/passes/32-lower_pipeline_to_slots.md
           - en/dev/passes/33-lower_pipeline_loops.md
+      - Data access and SIMT:
           - en/dev/passes/34-canonicalize_io_order.md
           - en/dev/passes/35-materialize_tensor_strides.md
           - en/dev/passes/36-materialize_simt_outputs.md
           - en/dev/passes/37-specialize_simt_helpers.md
+      - On-chip memory:
           - en/dev/passes/38-init_memref.md
           - en/dev/passes/39-materialize_semantic_aliases.md
           - en/dev/passes/40-memory_reuse.md
           - en/dev/passes/41-allocate_memory_addr.md
           - en/dev/passes/42-fold_no_op_reshape.md
           - en/dev/passes/43-fuse_create_assemble_to_slice.md
+      - Task dependencies and launches:
           - en/dev/passes/44-lower_l2_tensor_collectives.md
           - en/dev/passes/45-legalize_spmd_launches.md
           - en/dev/passes/46-derive_call_directions.md
           - en/dev/passes/47-auto_derive_task_dependencies.md
           - en/dev/passes/48-expand_manual_phase_fence.md
+          - en/dev/passes/loop-carried-dep-compression.md
+      - Communication and runtime scopes:
           - en/dev/passes/49-synthesize_allreduce_signals.md
           - en/dev/passes/50-materialize_comm_domain_scopes.md
           - en/dev/passes/51-materialize_async_sessions.md
@@ -372,38 +425,95 @@ nav:
           - en/dev/passes/56-classify_iter_arg_carry.md
           - en/dev/passes/57-insert_comm_fence.md
           - en/dev/passes/58-materialize_valid_shape_symbols.md
+      - Buffer IR and verification:
           - en/dev/passes/59-lower_tile_to_buffer.md
           - en/dev/passes/91-utility_passes.md
           - en/dev/passes/92-diagnostics.md
           - en/dev/passes/99-verifier.md
-          - en/dev/passes/loop-carried-dep-compression.md
           - en/dev/passes/utils.md
-      - Language:
-          - en/dev/language/index.md
-          - en/dev/language/00-python_syntax.md
-          - en/dev/language/01-statements.md
-          - en/dev/language/02-manual_dependencies.md
-          - en/dev/language/03-functions.md
-          - en/dev/language/04-external-kernels.md
-          - en/dev/language/05-cache-policy.md
-          - en/dev/language/06-register-operations.md
-          - en/dev/language/07-external-kernel-contract.md
-      - Code Generation:
+      - Tracing and profiling:
+          - en/dev/01-compile-profiling.md
+          - en/dev/07-ir-lower-trace.md
+          - en/dev/07-memory-map.md
+  - CodeGen:
+      - en/user/guide/codegen.md
+      - Reading generated code:
+          - en/user/guide/cg-orchestration.md
+          - en/user/guide/cg-incore.md
+          - en/user/guide/cg-artifacts.md
+          - en/user/guide/cg-extensions.md
+      - Compiler tools:
+          - en/user/guide/build.md
+          - en/user/guide/ascend.md
+          - en/user/guide/debug.md
+          - en/user/guide/check.md
+      - Orchestration and kernels:
           - en/dev/codegen/index.md
-          - en/dev/codegen/00-pto_codegen.md
           - en/dev/codegen/01-orchestration_codegen.md
+          - en/dev/codegen/00-pto_codegen.md
           - en/dev/codegen/02-kernel_wrapper.md
+          - en/dev/codegen/07-boxed-tile-extents.md
+      - Compilation and execution:
+          - en/user/execution/index.md
+          - en/user/execution/00-compile.md
+          - en/user/execution/01-run.md
+          - en/dev/runtime/kernel-mode.md
+      - Extensions and ABI:
+          - en/dev/language/04-external-kernels.md
           - en/dev/codegen/03-vpto-vf-integration.md
-          - en/dev/codegen/04-simt-native-validation.md
           - en/dev/codegen/05-simt-lowering.md
           - en/dev/codegen/06-simt-interface-coverage.md
-          - en/dev/codegen/07-boxed-tile-extents.md
-      - Backend:
+          - en/dev/codegen/04-simt-native-validation.md
+          - en/dev/language/07-external-kernel-contract.md
+      - Ascend backend:
           - en/dev/backend/index.md
           - en/dev/backend/00-backend_handler.md
           - en/dev/backend/01-sync_resources.md
           - en/dev/backend/02-macro_resources.md
-      - Debug:
+          - en/dev/ptoas-op-status.md
+      - PTO ISA:
+          - en/reference/index.md
+          - en/reference/pto-isa/index.md
+          - en/reference/pto-isa/00-cluster_architecture.md
+          - en/reference/pto-isa/01-tpush_tpop.md
+          - en/reference/pto-isa/02-buffer_management.md
+      - Artifacts and caching:
+          - en/dev/08-artifact-identity.md
+          - en/dev/09-artifact-store.md
+          - en/dev/10-jit-cache.md
+      - Runtime and distributed execution:
+          - en/dev/05-runtime-ring-sizing.md
+          - en/dev/06-persistent-l3.md
+          - en/dev/distributed_ops.md
+          - en/dev/distributed_async.md
+      - Debugging tools:
+          - en/user/tools/index.md
+          - en/user/tools/00-debugging.md
+          - en/user/tools/01-torch-codegen.md
+          - en/user/tools/02-memory-map.md
+          - en/user/tools/03-ir-trace.md
+          - en/user/tools/04-runtime-dfx.md
+          - en/user/tools/05-replay.md
+          - en/user/tools/06-incore-trace.md
+      - Diagnostics and replay:
+          - en/dev/02-error-handling.md
+          - en/dev/03-logging.md
+          - en/dev/03-runtime-dfx.md
+          - en/dev/03-runtime-replay.md
+          - en/dev/04-simulator-trace-cleaning.md
           - en/dev/debug/index.md
           - en/dev/debug/00-torch_codegen.md
+      - Numerical accuracy:
+          - en/user/precision/index.md
+          - en/user/precision/00-workflow.md
+          - en/user/precision/01-cases.md
+      - Performance analysis:
+          - en/user/performance/index.md
+          - en/user/performance/00-swimlane.md
+          - en/user/performance/01-task-granularity.md
+          - en/user/performance/02-runtime-overhead.md
+          - en/user/performance/03-dependencies.md
+          - en/user/performance/04-incore.md
+          - en/user/performance/05-memory.md
+          - en/user/performance/06-host.md
   - Runtime: https://www.pypto.ai/simpler/

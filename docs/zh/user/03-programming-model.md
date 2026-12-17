@@ -1,22 +1,16 @@
-# 编程模型
+# Python DSL 编程模型
 
-一个 PyPTO 程序背后的抽象：三个描述层次、在它们之间下降的编译流水，以及它们共同描述的内存层次。
+在[张量加法](02-quickstart.md)里，`out[:] = pl.add(a, b)` 这行代码说明要做什么。PyPTO 逐个位置相加，把结果写到调用方传进来的 `out`。
 
-> **前置**：你已经编译过[快速上手](02-quickstart.md)里那些张量级示例。本页解释它们到底在做
-> 什么，并引入快速上手刻意留白的 tile 级。
+第一次写这个算子，可以从[程序入口与语法](entry-points.md)开始，看看同一个加法分别用 `@pl.jit` 和 `@pl.program` 怎么写。
 
-## Concept
+## 这段加法交给谁执行？
 
-PyPTO 让你按**实际需要的控制粒度**去描述计算，其余部分由它替你 lower。同一个程序既可以命名
-整个数组、让编译器决定放置，也可以命名单个片上缓冲区、由你手工搬运 —— 通常两者兼有，只是分布
-在不同的函数里。
+`@pl.jit` 标记入口函数。`with pl.at(level=pl.Level.CORE_GROUP):` 把加法放在一个核组中。若要在多个地方复用同一段计算，可以用 `@pl.jit.incore` 单独定义核函数。编排代码向运行时 Simpler 提交任务，Simpler 根据数据依赖决定任务什么时候可以开始。
 
-这种弹性建立在一条贯穿整个系统的分离之上：**算什么**由你的 Python 源码描述，**在哪运行**由
-函数的 type 与 level 描述，**何时运行**由运行时依据编译器推导出的任务图决定。把这三者混为一谈，
-是初期绝大多数误解的根源，因此读下文时值得始终带着这个区分。
+在核函数里，用 Tensor 可以对整个张量写公式。想自己控制一次搬多少数据、从哪里开始读，可以改用 Tile。下面用平方运算对照两种写法。
 
-PyPTO 程序里没有任何东西是在 Python 运行它时执行的。装饰器把源码解析成 IR；pass 重写 IR；
-代码生成发射设备 kernel 与主机编排代码；运行时调度它们。Python 是撰写语言，不是执行引擎。
+沿着[架构图](../index.md)继续看编译过程时，下一步是看解析器怎样把 Python 代码记成[中间表示（IR）](../dev/ir/index.md)。
 
 ## Quickstart：一个程序里的三个层次
 
@@ -89,13 +83,11 @@ kernels/aiv/square_tile.cpp
 
 `pl.at` 是你最先遇到的 Block 级旋钮，而本例不需要它的原因正是 `@pl.jit.incore`：`.incore`
 函数本身就已经被放在核上了。单函数 kernel 没有子函数来承载这个放置，所以要用
-`with pl.at(level=pl.Level.CORE_GROUP):` 就地开作用域 —— 见[快速上手](02-quickstart.md)。
+`with pl.at(level=pl.Level.CORE_GROUP):` 就地开作用域 —— 见[编写张量级 kernel](02-quickstart.md)。
 
-快速上手完全停留在张量级 —— `out = pl.add(a, b)`，一个 `pl.load` 都不出现 —— 所以上面的
-`square_tensor` 就是你已经熟悉的那个样子，`square_tile` 才是往下走的那一步。Block 级用于指明
-哪个核做什么：多 block 派发、cluster 作用域、AIC/AIV 混合 kernel。
+和[张量级加法](02-quickstart.md)里的 `out[:] = pl.add(a, b)` 一样，`square_tensor` 只写计算公式。`square_tile` 还显式写出了数据的读入和写回。多个核要分工时，再用 Block 级的写法指定每个核负责哪一部分。
 
-## Mechanics
+## 核之间怎样分工
 
 ### 控制面与执行面
 
@@ -103,7 +95,7 @@ kernels/aiv/square_tile.cpp
 `AIC` / `AIV` / `Group` / `Spmd` 形态）在执行面：
 
 ```text
-HOST / Orchestration          控制面
+Orchestration                 控制面
   │  创建张量、派发任务、携带循环状态
   │  从不碰 tile 内存
   ▼
@@ -117,7 +109,7 @@ InCore (AIC / AIV)            执行面
 
 | 取值 | 所属面 | 含义 |
 | ---- | ------ | ---- |
-| `Orchestration` | 控制面 | 主机侧编排者 —— 分配张量、派发 kernel |
+| `Orchestration` | 控制面 | 分配张量、提交任务 |
 | `InCore` | 执行面 | AICore 上的计算 kernel |
 | `AIC` / `AIV` / `Group` / `Spmd` | 执行面 | 编译器拆分与外提你的代码时产生 —— 很少需要手写 |
 | `Opaque` | 尚未归属 | 默认。无特定执行上下文；作为构件，其所属面由使用它的位置决定 |
@@ -139,7 +131,7 @@ IR                  不可变树，贯穿整个编译过程共享
 Pass 流水线         默认策略，按序：内联、SSA、外提作用域、tensor->tile、
      │              layout、内存规划、任务依赖、……
      ▼
-CodeGen             设备 kernel（.pto -> C++）+ 主机编排 C++
+CodeGen             设备 kernel（.pto -> C++）+ 编排 C++
 ```
 
 每个阶段都可观测。`lower()` 会特化 JIT 函数、运行配置对应的 Pass 流水线，并返回 Pass 后的
@@ -229,24 +221,23 @@ def mm(
 
 ### 执行模型
 
-编译产物不是一个从头跑到尾的单一二进制，而是一组设备 kernel 加上主机编排代码，后者向运行时
-**提交任务**，由运行时依据依赖图调度。
+PyPTO 生成设备核函数和 C++ 编排代码。程序运行时，编排代码向 Simpler **提交任务**，
+Simpler 根据任务间的依赖关系安排执行。
 
 ```text
 已编译的 program
- ├── orchestration/   主机 C++：提交任务、携带循环状态
+ ├── orchestration/   C++ 编排代码，提交任务、携带循环状态
  └── kernels/         设备 kernel，每个 InCore 函数一个
                           │
-                    运行时调度器
+                    Simpler 调度器
                           │  推导 / 消费任务依赖图
                           ▼
                     AICore 执行
 ```
 
-对写代码的直接影响是：**源码顺序不构成顺序保证。** 只有当程序里有东西确立了两个任务之间的
-先后关系时，运行时才会按序执行它们 —— 可能是编译器从缓冲区重叠推导出的依赖，也可能是你显式
-声明的依赖。仅仅把一次派发写在另一次之后，本身什么也没表达。需要某个先后次序时，要把它表达
-出来，不要从语句位置去推断。
+**先提交的任务不一定先执行。** 默认情况下，Simpler 会跟踪每个任务读写的缓冲区。
+如果前一个任务写入某块缓冲区，后一个任务要读取这块缓冲区，就得等前一个任务写完。
+你也可以[显式声明依赖](tasks/02-submit.md)。
 
 这些任务落到的硬件按集群组织：**1 个 Cube 核 + 2 个伙伴 Vector 核**，共享基于 flag 的同步机制。
 混合 kernel 与跨核流水这些概念正是由这个形态而来，参见
@@ -255,7 +246,7 @@ def mm(
 ## 边界情况
 
 > **致命陷阱：** Orchestration 函数里的语句顺序不约束执行顺序。如果两次派发必须按序执行，
-> 这个次序必须被表达出来 —— 通过依赖，或通过编译器能看见的缓冲区关系。只依赖源码顺序，
+> 需要显式声明依赖，或确保 Simpler 能从缓冲区读写关系中识别依赖。只依赖源码顺序，
 > 运行时就可以自由地让它们重叠，结果是一个偶发复现、一上调试器就消失的竞争。
 
 | Symptom | Likely Cause | Fix |
@@ -269,7 +260,7 @@ def mm(
 ## See Also
 
 - [控制流](../dev/language/01-statements.md) —— 循环形式及硬件循环要求。
-- [快速上手](02-quickstart.md) —— 本页所解释的那些例子。
+- [编写张量级 kernel](02-quickstart.md) —— 本页所解释的那些例子。
 - [语言指南](language/index.md) —— 完整表面：类型、函数、控制流、内存、作用域与任务、编译期指令。
 - [Passes](../dev/passes/index.md) —— 流水线中的每个 pass，按执行顺序编号。
 - [IR 概览](../dev/ir/00-overview.md) —— IR 的结构与设计原则。

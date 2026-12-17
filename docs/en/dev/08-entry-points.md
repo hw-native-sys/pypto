@@ -1,29 +1,21 @@
 # Compile and Execution Entry Points
 
-Which entry point does what, and which layer it belongs to.
-
-PyPTO has more compile and execution entry points than it has concepts, and
-several share a name across abstraction layers: six different functions are
-called `compile`, and `run` is a method on both the runtime worker handles and
-`PassPipeline`. This page is the map — what each entry point takes, what it
-produces, and when to reach for it.
+Use this page to choose an entry point for inspecting IR, compiling a program
+or running it with actual data.
 
 ## The four layers
 
-Every entry point belongs to exactly one of four layers. Confusion arises when
-a name does not say which:
+| Layer | What happens |
+| ----- | ------------ |
+| Define | Write a `@pl.jit` function or group `@pl.function` methods in a `@pl.program` class. |
+| Compile | Call `kernel.compile(*args)` on a JIT function or `ir.compile(program)` on an `ir.Program`. |
+| Artifact | Keep the returned `CompiledProgram` or `DistributedCompiledProgram` for reuse. |
+| Execute | Call the compiled program or dispatch it through a worker. |
 
-```text
-  define              compile                 artifact                execute
-  ────────────────────────────────────────────────────────────────────────────
-  @pl.program  ──┐                        CompiledProgram      ChipWorker.run()
-  @pl.function   ├─>  ir.compile()   ──>   Distributed-        DistributedWorker.run()
-  @pl.jit      ──┘    kernel.compile()     CompiledProgram     compiled(*args)
-                      kernel.lower()  ──>  ir.Program
-```
+For a single-chip program, PyPTO builds or reuses binaries and hands them to Simpler for execution. Two directories have similar names but different owners.
 
-Below the artifact layer sits an **assembly layer** — turning `.pto` and `.cpp`
-into loadable binaries. It is internal and has no supported entry point.
+- [`python/pypto/runtime/`](../../../python/pypto/runtime/) contains PyPTO's Python execution API. It defines `ChipWorker`, which calls Simpler through [`task_interface.py`](../../../python/pypto/runtime/task_interface.py).
+- The top-level `runtime/` directory is a Git submodule of [Simpler](https://github.com/hw-native-sys/simpler). That repository implements the task scheduler.
 
 ## Choosing an entry point
 
@@ -31,12 +23,13 @@ into loadable binaries. It is internal and has no supported entry point.
 | -------- | -------- | --- |
 | A `@pl.jit` kernel and NPU tensors | Eager enqueue | `pypto.torch.init()` then `kernel(*args, config=...)` |
 | A `@pl.jit` kernel | The artifact, to dispatch repeatedly | `kernel.compile(*args, config=...)` |
-| A `@pl.jit` kernel | The IR, without codegen | `kernel.lower(*args)` |
+| A `@pl.jit` kernel | The parsed IR before passes | `kernel.specialize(*args)` |
+| A `@pl.jit` kernel | The IR after passes, before code generation | `kernel.lower(*args, config=...)` |
 | A `@pl.program` class | The artifact | `ir.compile(program, ...)` |
 | A `CompiledProgram` | One dispatch | `compiled(*args, config=...)` |
 | A `CompiledProgram` and device-resident data | Many dispatches | `ChipWorker.run(compiled, *args)` |
 | A `DistributedCompiledProgram` | Many dispatches | `compiled.prepare()` → `DistributedWorker.run(...)` |
-| A build directory on disk | One dispatch, no recompile | `CompiledProgram.from_dir(work_dir)(*args, config=...)` |
+| A single-chip build directory on disk | Reuse generated code for one dispatch | `CompiledProgram.from_dir(work_dir)(*args, config=...)` |
 | A `CompiledProgram` | Timed dispatches | `benchmark(compiled, args, ...)` |
 
 ## Torch eager execution
@@ -47,36 +40,43 @@ Torch NPU stream. All Out/InOut buffers must be supplied; return values alias
 caller tensors. Omitting config selects onboard compilation. `RunConfig` is not
 accepted by direct calls; process initialization owns runtime settings.
 
-`kernel.compile(..., config=RunConfig(...))` retains program semantics and needs
-no kernel initialization. Use its returned `CompiledProgram` for explicit program
-execution, including host tensors, simulation or distributed execution. PROGRAM
-and KERNEL share the compiler/cache implementation but have distinct capability
-keys. Capture/replay requires eager warmup of each specialization; the original
-Torch graph context owns recording and replay. See
+You can call `kernel.compile(..., config=RunConfig(...))` without first calling
+`pypto.torch.init()`. Use the returned program to run with host tensors or on a
+simulator. Compiling a distributed program returns a `DistributedCompiledProgram`.
+
+PROGRAM and KERNEL share the compiler and cache implementation but use
+distinct capability keys. Warm up each specialization in eager mode before
+capture. The Torch graph context handles recording and replay. See
 [Torch eager kernel execution](runtime/kernel-mode.md) for queue ordering,
 resource lifetime and verification boundaries.
 
 ## Compile
 
-| Entry | Layer | Location |
-| ----- | ----- | -------- |
-| `ir.compile` | compile driver | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
-| `JITFunction.compile` | specialize + driver | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
-| `JITFunction.lower` | specialize only, stops at `ir.Program` | same |
-| `device_runner._compile_and_assemble` | assembly | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
-| `device_runner._compile_single_kernel` / `_compile_single_orchestration` | assembly | same |
-| `KernelCompiler.compile_incore` | ptoas invocation | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
+| Public entry point | What it does | Source |
+| ------------------ | ------------ | ------ |
+| `JITFunction.specialize` | Specializes and parses the function, returning an `ir.Program` before passes. | [`jit/decorator.py`](../../../python/pypto/jit/decorator.py) |
+| `JITFunction.lower` | Also runs the pass pipeline and returns the transformed `ir.Program`. | Same file |
+| `JITFunction.compile` | Builds or reuses a compiled program for this specialization. | Same file |
+| `ir.compile` | Runs passes and generates code from an `ir.Program`. Returns a compiled program. | [`ir/compile.py`](../../../python/pypto/ir/compile.py) |
 
-`ir.compile` is the only supported one; the rest of the table is here so a name
-that turns up in a traceback can be placed on a layer. It also shadows the
-Python builtin `compile`, so prefer `from pypto import ir` and call
-`ir.compile` over importing the name directly. Every option it takes is
-keyword-only; `program` is the one positional parameter.
+To choose your own `ir.compile` options for a JIT function, pass
+`kernel.specialize(*args)` to `ir.compile`. Passing the result of
+`kernel.lower(*args)` would run the passes twice.
 
-Its parameters are documented in [Compiling](../user/execution/00-compile.md).
+The following internal functions can appear in a traceback.
 
-Both artifact types it can return, and the config that selects the distributed
-one, are exported from `pypto.ir`:
+| Internal function | What it does | Source |
+| ----------------- | ------------ | ------ |
+| `pto_backend._compile_pto_module` | Invokes PTOAS to turn `.pto` into C++ for ordinary Tile kernels. | [`backend/pto_backend.py`](../../../python/pypto/backend/pto_backend.py) |
+| `device_runner._compile_and_assemble` | Builds or reuses binaries and assembles the callable. | [`runtime/device_runner.py`](../../../python/pypto/runtime/device_runner.py) |
+| `device_runner._compile_single_kernel` / `_compile_single_orchestration` | Handles one kernel or orchestration build and its binary cache. | Same file |
+| `KernelCompiler.compile_incore` | Compiles the kernel into a shared library for simulation or links a device ELF for the NPU. | [`runtime/kernel_compiler.py`](../../../python/pypto/runtime/kernel_compiler.py) |
+
+Use `from pypto import ir` and call `ir.compile` to avoid shadowing Python's
+built-in `compile`. Only `program` can be passed positionally. See
+[Compiling](../user/execution/00-compile.md) for the keyword options.
+
+`pypto.ir` exports both return types and the distributed execution settings.
 
 ```python
 from pypto.ir import CompiledProgram, DistributedCompiledProgram, DistributedConfig

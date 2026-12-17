@@ -1,42 +1,248 @@
-# PyPTO
+---
+hide:
+  - navigation
+  - toc
+  - edit
+---
 
-面向 tile 中心计算的高性能编程框架。
+<!-- markdownlint-disable MD033 MD041 -->
 
-PyPTO 让你用 Python 编写 NPU kernel 及其编排逻辑，经过多层 IR 编译后，把生成的任务图
-交给运行时在设备上执行。
+<div class="pt-map" markdown="1">
 
-## 从哪里开始
+<div class="pt-intro" markdown="1">
 
-| 你是... | 从这里开始 |
-| ------- | ---------- |
-| 初次接触 PyPTO | [入门指南](user/00-getting_started.md) —— 安装、第一个程序、编译与运行 |
-| 编写 kernel | [语言指南](user/language/index.md) —— 类型、函数、控制流、内存、作用域 |
-| 查找某个算子 | [算子](user/ops/index.md) —— `pl.*` / `pl.tensor.*` / `pl.tile.*` 全貌 |
-| 查某个名字的签名 | [API 参考](api/index.md) —— 全部 `pl.*` 名字，由 docstring 生成 |
-| 排查结果不对 | [Torch Codegen 调试指南](user/tools/01-torch-codegen.md) —— 把 IR 跑在 PyTorch 上对拍 |
-| 参与编译器开发 | [开发者文档](dev/index.md) —— IR、passes、代码生成 |
-| 阅读生成的代码 | [PTO ISA 参考](reference/index.md) —— 集群架构与指令语义 |
+# PyPTO 编译器架构
 
-## PyPTO 与运行时的分工
+[环境准备](user/index.md) · [运行第一个算子](user/first-test.md) · [跟着加法读源码](user/architecture.md) · [API 参考](api/index.md) · [仓库分工](dev/00-ecosystem.md)
 
-PyPTO 是**编译器与编程语言**。调度并执行其产物的**运行时**是另一个项目
-[`hw-native-sys/simpler`](https://github.com/hw-native-sys/simpler)，在本仓库中作为
-`runtime/` 子模块引入。
+</div>
 
-这条边界决定了各类内容的归属：
+<div class="pt-flow" markdown="1">
 
-| 关注点 | 归属 | 文档位置 |
-| ------ | ---- | -------- |
-| `pl.*` 语言、`ir.compile()`、IR 与 passes | PyPTO | 本站 |
-| `pypto.runtime` —— `ChipWorker`、`DeviceTensor`、`RunConfig`、`benchmark` | PyPTO（其自有 Python 层） | 本站 |
-| 调度器实现、graph building、message queue、tensormap 与 ring buffer | simpler | <https://www.pypto.ai/simpler/> |
+<div class="pt-stage pt-dsl" markdown="1">
 
-`pypto.runtime` 是 PyPTO 自己的 Python 封装层，不是 simpler 的 API —— 它写在本站；
-外链出去的是 simpler 的**内部机制**。
+[**Python DSL** <small>用 Python 写计算和任务</small>](user/guide/dsl.md)
 
-## 关于本文档
+<div class="pt-group" markdown="1">
 
-- **英文为准。** `docs/zh/` 与英文逐页镜像；用页头的语言选择器切换。
-- `docs/` 下的 markdown 是唯一真源，在 GitHub 上可直接阅读。本站是构建产物，不入库。
-- 用户手册正在从上述四篇指南扩展为完整的分章手册（教程、分布式编程、性能优化、精度
-  定位）。方案见 [issue #2120](https://github.com/hw-native-sys/pypto/issues/2120)。
+[程序入口与语法](user/entry-points.md)
+
+[@pl.jit](user/entry-points.md#pljit)
+[@pl.program](user/entry-points.md#plprogram)
+[类型与形状](user/guide/dsl-basics.md)
+[循环与分支](user/guide/dsl-basics.md#循环与分支)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[数据与计算](user/guide/dsl-data.md)
+
+[Tensor 张量](user/guide/dsl-data.md#tensor-张量)
+[Tile 数据块](user/guide/dsl-data.md#tile-数据块)
+[Reg · SIMD](user/guide/dsl-parallel.md)
+[SIMT 线程](user/guide/dsl-parallel.md#simt-线程)
+[内存与搬运](user/guide/dsl-memory.md)
+[算子目录](user/guide/dsl-memory.md#算子目录)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[任务编排与并行](user/guide/dsl-tasks.md)
+
+[pl.at 作用域](user/guide/dsl-tasks.md#plat-作用域)
+[任务依赖](user/guide/dsl-tasks.md#任务依赖)
+[SPMD 分片](user/guide/dsl-tasks.md#spmd-分片)
+[AIC / AIV 混合](user/guide/dsl-tasks.md#aic-和-aiv-混合)
+[多卡编排](user/guide/dsl-distributed.md)
+[集合通信](user/guide/dsl-distributed.md#集合通信)
+
+</div>
+
+</div>
+
+<div class="pt-stage pt-ir" markdown="1">
+
+[**IR** <small>用中间表示记录程序</small>](user/guide/ir.md)
+
+<div class="pt-group" markdown="1">
+
+[JIT 特化与解析](user/guide/ir-frontend.md)
+
+[AST 解析](user/guide/ir-frontend.md#ast-解析)
+[IR Builder](user/guide/ir-frontend.md#ir-builder)
+
+</div>
+
+<div class="pt-group pt-tree" markdown="1">
+
+[程序结构](user/guide/ir-structure.md)
+
+[Program · 程序](user/guide/ir-structure.md#program-程序)
+[Function · 函数](user/guide/ir-structure.md#function-函数)
+[Stmt 语句](user/guide/ir-structure.md#stmt-语句)
+[Expr 表达式](user/guide/ir-structure.md#expr-表达式)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[类型与算子语义](user/guide/ir-semantics.md)
+
+[类型系统](user/guide/ir-semantics.md#类型系统)
+[算子注册](user/guide/ir-semantics.md#算子注册)
+[读写方向](user/guide/ir-semantics.md#读写方向)
+[算子效应](user/guide/ir-semantics.md#算子效应)
+[结构比较](user/guide/ir-compare.md)
+[序列化](user/guide/ir-compare.md#序列化)
+
+</div>
+
+</div>
+
+<div class="pt-stage pt-passes" markdown="1">
+
+[**Pass 优化** <small>逐步改写 IR，适配硬件</small>](user/guide/passes.md)
+
+<div class="pt-pipeline" markdown="1">
+
+<div class="pt-group" markdown="1">
+
+[通用变换 · Pass Manager](user/guide/pass-common.md)
+
+[函数内联](user/guide/pass-common.md#函数内联)
+[SSA 转换](user/guide/pass-common.md#ssa-转换)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[提取核函数与算子降级](user/guide/pass-lowering.md)
+
+[Tensor → Tile](user/guide/pass-lowering.md#tensor-转-tile)
+[矩阵分块](user/guide/pass-lowering.md#矩阵分块)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[数据布局与核间协作](user/guide/pass-layout.md)
+
+[混合核拆分](user/guide/pass-layout.md#混合核拆分)
+[软件流水](user/guide/pass-layout.md#软件流水)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[片上内存规划](user/guide/pass-memory.md)
+
+[缓冲区复用](user/guide/pass-memory.md#缓冲区复用)
+[地址分配](user/guide/pass-memory.md#地址分配)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[任务依赖与作用域](user/guide/pass-deps.md)
+
+[依赖推导](user/guide/pass-deps.md#依赖推导)
+[Buffer IR](user/guide/pass-deps.md#buffer-ir)
+
+</div>
+
+</div>
+
+</div>
+
+<div class="pt-stage pt-cg" markdown="1">
+
+[**CodeGen** <small>生成编排代码和核函数</small>](user/guide/codegen.md)
+
+<div class="pt-branch" markdown="1">
+
+<div class="pt-lane" markdown="1">
+
+[编排 <small>Orchestration</small>](user/guide/cg-orchestration.md)
+
+[参数映射](user/guide/cg-orchestration.md#参数映射)
+[生成提交代码](user/guide/cg-orchestration.md#生成提交代码)
+[编排 C++](user/guide/cg-orchestration.md#编排-c)
+
+</div>
+
+<div class="pt-lane" markdown="1">
+
+[核内 <small>InCore</small>](user/guide/cg-incore.md)
+
+[指令映射](user/guide/cg-incore.md#指令映射)
+[PTO IR · .pto](user/guide/cg-incore.md#pto-ir-文件pto)
+[核函数封装](user/guide/cg-incore.md#核函数封装)
+
+</div>
+
+</div>
+
+<div class="pt-artifact" markdown="1">
+
+[kernel_config.py](user/guide/cg-artifacts.md)
+[CompiledProgram](user/guide/cg-artifacts.md#compiledprogram)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[扩展与调用约定](user/guide/cg-extensions.md)
+
+[向量函数 VF](user/guide/cg-extensions.md#向量函数-vf)
+[SIMT 降级](user/guide/cg-extensions.md#simt-降级)
+[外部核函数](user/guide/cg-extensions.md#外部核函数)
+[核函数 ABI](user/guide/cg-extensions.md#核函数-abi)
+
+</div>
+
+</div>
+
+</div>
+
+<div class="pt-support" markdown="1">
+
+<div class="pt-strip pt-compile" markdown="1">
+
+[编译管理](user/guide/build.md)
+[编译入口](user/guide/build.md#编译入口)
+[JIT 缓存](user/guide/build.md#jit-缓存)
+[产物存储](user/guide/build.md#产物存储)
+[IR 校验](user/guide/build.md#ir-校验)
+
+</div>
+
+<div class="pt-strip pt-backend" markdown="1">
+
+[昇腾后端](user/guide/ascend.md)
+[AIC / AIV](user/guide/ascend.md#aic-和-aiv)
+[L1 / L0 / UB](user/guide/ascend.md#l1l0-和-ub)
+[指令同步](user/guide/ascend.md#指令同步)
+[内存容量](user/guide/ascend.md#内存容量)
+
+</div>
+
+</div>
+
+<div class="pt-strip pt-tools" markdown="1">
+
+[编译调试与分析](user/guide/debug.md)
+[错误诊断](user/guide/debug.md#错误诊断)
+[编译耗时](user/guide/debug.md#编译耗时)
+[Pass dump](user/guide/debug.md#pass-dump)
+[IR 追踪](user/guide/debug.md#ir-追踪)
+[内存分布](user/guide/check.md)
+[Torch 代码生成](user/guide/check.md#torch-代码生成)
+[精度排查](user/guide/check.md#精度排查)
+
+</div>
+
+</div>
+
+<!-- markdownlint-enable MD033 MD041 -->

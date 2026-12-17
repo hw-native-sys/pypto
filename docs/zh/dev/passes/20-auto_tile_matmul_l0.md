@@ -51,7 +51,7 @@ program_tiled = l0_tile_pass(program)
 对每个 InCore 函数中的 `tile.matmul`、`tile.matmul_acc` 或 `tile.matmul_bias`：
 
 1. **过滤** —— 操作数布局：`tile.matmul` 为 `(lhs, rhs)`，`tile.matmul_acc` 为 `(acc, lhs, rhs)` 或 `(acc, lhs, rhs, init_cond)`，`tile.matmul_bias` 为 `(lhs, rhs, bias)`。4 操作数形式**仅**对累加形态成立 —— 普通 matmul 没有可被谓词化的累加器，`tile.matmul_bias` 也没有 `init_cond` 操作数。所有矩阵操作数必须是 `Var` / `IterArg`（通过 `AsVarLike` 识别）且为静态 2D `TileType`。在 residency 过滤之前，若静态矩阵操作数已位于最终的 `Left` / `Right` 空间，且其自身物理占用超过对应 L0A/L0B 容量，则立即拒绝；这种不可能的手工分配无法通过复用或更换 planner 修复。自身合法的手工 L0 操作数仍保持不变。对于自动 tiling，右（B）操作数必须是 `Mat`。普通/累加 matmul 保留已有的 Mat 或 Vec 左操作数支持；带 bias 的 matmul 刻意要求两个矩阵操作数均为 `Mat`，bias 必须为 `[1, N]`、位于 `Mat` 或 `Bias`，并使用累加器数据类型（浮点矩阵操作数对应 FP32，整数矩阵操作数对应 INT32）。Mat-resident bias 还要求 backend 支持对应的 Mat→Bias dtype 组合；带 bias 的 M/N/K 必须满足矩阵操作数 layout 推导出的 box 对齐，从而每个生成的 Left/Right/Bias 物理 box 都合法。其它情形会被保守跳过或诊断。
-2. **选择 L0 tile 形状** —— 调用 `utils::ChooseL0Tile(cfg)`。`cfg` 来自当前 `Backend` 的 `GetMemSize()`（分别查询 `MemorySpace::Left`、`Right`、`Acc`）、`AscendL0Spec::fractal_alignment` / `AscendL0Spec::min_l0_tile_dim`、`GetL0cMAlignment(accumulator_dtype)` 以及 `AscendL0Spec::cost_model`（L1↔L0 带宽 + MAD 发射开销），再加上从调用结果类型读出的元素字节宽 `bytes_a/b/c`。带 bias 的 matmul 还会用 `GetMemSize(MemorySpace::Bias) / bytes_c` 限制候选 N；这是辅助 SRAM 的硬上限，不是 roofline 系数。对于在 full-K 输出网格内重建的 Mat-resident bias，同一次穷举搜索会按调度应用不同上限：B-stationary 只需一个 Bias slot；A-stationary 与 N 位于外层的 output-stationary 需要两个；N 位于内层、同时受两层 pipeline membership 约束的 output-stationary 需要四个。已经位于 Bias 的源定义在网格外，始终只占一个 slot。L0C 候选合法性为 `AlignUp(AlignUp(m, box_align_m), l0c_align_m) × AlignUp(n, box_align_n) × bytes_c × dbC <= L0C`；box 对齐默认是 1，规范 split-K 路径会在物理补齐窗口时从操作数的有效 Mat layout 设置它们。补齐后的 M/N 同时用于 L0A/L0B 容量检查，而逻辑计算形状与 roofline 计费仍为 `[m, n]`。`c_read = is_matmul_acc`：因为 `tile.matmul_acc` 把调用方的累加器穿过 K-loop iter-arg（γ_C = 2，使模型计入的 C 流量翻倍）。Chooser 返回 `(m, n, k)` 以及所选的设计点（design point）—— 这是对 roofline `wall` 的**穷举最小化**，并非闭式解；详见下文 [Cost model & design space](#cost-model--design-space-choosel0tile)。
+2. **选择 L0 tile 形状** —— 调用 `utils::ChooseL0Tile(cfg)`。`cfg` 来自当前 `Backend` 的 `GetMemSize()`（分别查询 `MemorySpace::Left`、`Right`、`Acc`）、`AscendL0Spec::fractal_alignment` / `AscendL0Spec::min_l0_tile_dim`、`GetL0cMAlignment(accumulator_dtype)` 以及 `AscendL0Spec::cost_model`（L1↔L0 带宽 + MAD 发射开销），再加上从调用结果类型读出的元素字节宽 `bytes_a/b/c`。带 bias 的 matmul 还会用 `GetMemSize(MemorySpace::Bias) / bytes_c` 限制候选 N；这是辅助 SRAM 的硬上限，不是 roofline 系数。对于在 full-K 输出网格内重建的 Mat-resident bias，同一次穷举搜索会按调度应用不同上限：B-stationary 只需一个 Bias slot；A-stationary 与 N 位于外层的 output-stationary 需要两个；N 位于内层、同时受两层 pipeline membership 约束的 output-stationary 需要四个。已经位于 Bias 的源定义在网格外，始终只占一个 slot。L0C 候选合法性为 `AlignUp(AlignUp(m, box_align_m), l0c_align_m) × AlignUp(n, box_align_n) × bytes_c × dbC <= L0C`；box 对齐默认是 1，规范 split-K 路径会在物理补齐窗口时从操作数的有效 Mat layout 设置它们。补齐后的 M/N 同时用于 L0A/L0B 容量检查，而逻辑计算形状与 roofline 计费仍为 `[m, n]`。`c_read = is_matmul_acc`：因为 `tile.matmul_acc` 把调用方的累加器穿过 K-loop iter-arg（γ_C = 2，使模型计入的 C 流量翻倍）。Chooser 返回 `(m, n, k)` 以及所选的设计点（design point）—— 这是对 roofline `wall` 的**穷举最小化**，并非闭式解；详见下文 [Cost model & design space](#cost-model-and-design-space-choosel0tile)。
 3. **若已是 L0 大小则跳过** —— `(m, n, k) == (M, N, K)`。
 4. **不支持的形态以 `PerfHint` 跳过**：
    - 子字节 dtype（cube path 不支持）—— `PH-AT-003`。
@@ -182,7 +182,7 @@ auto rebuilt = transform_utils::RebuildRegisteredCall(
 这种复用将切片识别、有效区域细化、MemRef/别名传播，以及在定义处还是消费处复制的
 时机继续留在该 pass 中。
 
-## Cost model & design space (`ChooseL0Tile`)
+## Cost model and design space (`ChooseL0Tile`)
 
 搜索下限（search minimum）是向上取整到对应对齐粒度的下界，而不是 tile 网格的偏移。启用 padding 时，上界包含第一个同时满足问题尺寸和下限的对齐 tile；辅助约束 `max_n` 仍限制 N。搜索对齐和物理 boxing 不改变 cube 的 16×16 M/N MAD fractal：增大搜索步长不能减少同一个 tile 的计算代价。
 
@@ -477,7 +477,7 @@ pass 看到的 `M` 已经是 16 的倍数；而当 `M` 与 `m` 均为 16 的倍�
 - `src/ir/transforms/auto_tile_matmul_l0/common.cpp` — 共享形状检查与同级语句使用计数.
 - `src/ir/transforms/auto_tile_matmul_l0/internal.h` — 私有切分计划与跨模块声明.
 
-**Chooser 工具**：`src/ir/transforms/utils/l0_tile_chooser.cpp` —— 基于 roofline 代价模型的 L0 tile 选取（在合法对齐网格上穷举；见 [Cost model & design space](#cost-model--design-space-choosel0tile)），未来其它 tiler 也可复用。
+**Chooser 工具**：`src/ir/transforms/utils/l0_tile_chooser.cpp` —— 基于 roofline 代价模型的 L0 tile 选取（在合法对齐网格上穷举；见 [Cost model & design space](#cost-model-and-design-space-choosel0tile)），未来其它 tiler 也可复用。
 
 **Python 绑定**：`python/bindings/modules/passes.cpp`
 
