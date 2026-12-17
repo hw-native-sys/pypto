@@ -294,9 +294,12 @@ eager 提交也会检查 PyPTO 仍持有的录制 stream，因此排队等待加
 native release 失败均保留 owner，以便重试清理。
 
 `tests/st/runtime/kernel/test_torch_capture.py` 在 A2/A3 和 A5 上覆盖 HBG，
-在 A2/A3 上还覆盖 TMR。两种 task queue 模式（0 和 1）均测试冷调用拒绝、
-三个存活 graph 中交错的多个 Torch/PyPTO 节点、其他 stream 上修改输入后的 replay、固定
-scalar 快照、独立 model 释放、其余 graph 继续 replay，以及随后复用 eager 路径。
+在 A2/A3 上还覆盖 TMR。每种 runtime 与 task queue 模式（0 或 1）的组合都启动独立进程。
+进程先在预热前验证冷调用被拒绝，再检查三个存活 graph 中交错的 Torch/PyPTO 节点、
+其他 stream 上修改输入后的 replay、固定 scalar 快照、独立 model 释放、其余 graph
+继续 replay，以及随后复用 eager 路径。所有 graph 回收后，再检查捕获期间在第二条
+stream 上的 PyPTO 调用被拒绝，后续 eager 调用仍能正常执行。
+A5 原生 NZ 用例会修改进程级格式配置，单独运行。
 单测还覆盖排队回调、model 地址复用、retention 失败、清理重试和 graph 方法保持原样。
 CPU 测试不能代表硬件验证。
 

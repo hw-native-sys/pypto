@@ -894,6 +894,7 @@ def test_extern_include_dirs_rejects_missing_directory(tmp_path):
         def k(a: pl.Tensor, out: pl.Out[pl.Tensor]): ...
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("core_type", ["aiv", "aic", "mixed"])
 @pytest.mark.parametrize("dispatch", ["direct", "spmd", "submit"])

@@ -220,11 +220,8 @@ def test_deduplicated_inline_kernel_executes_twice(test_config):
 class TestJITExecution:
     """End-to-end tests for @pl.jit compile + execute on device."""
 
-    @pytest.mark.parametrize("change_search", [False, True])
     @pytest.mark.parametrize("startup_hook", [False, True], ids=["ready", "startup-ready"])
-    def test_persistent_cache_across_processes(
-        self, test_config, tmp_path, monkeypatch, change_search, startup_hook
-    ):
+    def test_persistent_cache_across_processes(self, test_config, tmp_path, monkeypatch, startup_hook):
         """Verify numerical READY and object reuse with and without startup hooks.
 
         Run in a standalone pytest invocation, before its parent initializes
@@ -243,7 +240,9 @@ class TestJITExecution:
         _prepare_cache_ptoas(tmp_path / "ptoas-environment", monkeypatch, startup_hook)
         root = tmp_path / "persistent-cache"
         context = multiprocessing.get_context("spawn")
-        for consume in (False, True):
+        # Only consumers vary the search path. Publish once per startup
+        # configuration and test both read-only loads in fresh interpreters.
+        for consume, change_search in ((False, False), (True, False), (True, True)):
             receiving, sending = context.Pipe(duplex=False)
             process = context.Process(
                 target=_persistent_process,
@@ -269,8 +268,9 @@ class TestJITExecution:
                 if process.is_alive():
                     process.terminate()
                     process.join(timeout=20)
-        assert not list(root.rglob("__pycache__"))
-        assert list(root.rglob("artifact_manifest.json"))
+            if consume:
+                assert not list(root.rglob("__pycache__"))
+                assert list(root.rglob("artifact_manifest.json"))
 
     def test_warmup_then_execute_without_recompiling(self, test_config, monkeypatch):
         """Prepare from annotations without a worker, then execute those binaries."""

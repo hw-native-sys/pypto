@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from functools import lru_cache
 from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -282,6 +283,28 @@ def _redirect_prog_build_dir(tmp_path, monkeypatch):
     test's artifacts isolated and auto-cleaned by pytest.
     """
     monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(tmp_path / "build_output"))
+
+
+@pytest.fixture
+def reuse_roundtrip_parse(monkeypatch, pass_verification_instruments):
+    """Reuse identical consecutive DSL in a single fixed-backend pipeline test."""
+    if not any(item.get_name() == "RoundtripInstrument" for item in pass_verification_instruments):
+        return
+
+    from pypto.language.parser import text_parser  # noqa: PLC0415
+
+    parse = text_parser.parse
+    cached_parse = lru_cache(maxsize=1)(parse)
+
+    def parse_roundtrip(code, filename="<string>", source_map=None):
+        # Only the roundtrip instrument reparses the same DSL after unchanged
+        # passes. Every pass still prints, compares and hashes its own output.
+        # Leave specialization, source mapping and ordinary parser calls alone.
+        if filename == "<roundtrip>" and source_map is None:
+            return cached_parse(code, filename=filename)
+        return parse(code, filename=filename, source_map=source_map)
+
+    monkeypatch.setattr(text_parser, "parse", parse_roundtrip)
 
 
 @pytest.fixture

@@ -374,12 +374,16 @@ or destroy graphs before process teardown. Failed destruction, partial recording
 failed synchronization and failed native release retain owners for cleanup retry.
 
 `tests/st/runtime/kernel/test_torch_capture.py` exercises HBG on A2/A3 and A5
-and TMR on A2/A3 with task queue modes 0 and 1. The cases cover cold-call
-refusal, three live graphs with multiple interleaved Torch/PyPTO nodes,
-changed-input replay on another stream, fixed scalar snapshots, independent model
-release, survivor replay and subsequent eager reuse. Unit tests additionally
-cover queued callbacks, model-address reuse, failed retention, cleanup retry and
-unchanged graph methods. CPU tests do not establish hardware qualification.
+and TMR on A2/A3 with task queue modes 0 and 1. Each runtime and queue mode
+starts a fresh process. It checks cold-call refusal before warmup, then tests
+three live graphs with interleaved Torch/PyPTO nodes, changed-input replay on
+another stream, fixed scalar snapshots, independent model release, survivor
+replay and eager reuse. Once all graphs have retired, it verifies that a
+PyPTO call on a second capture stream fails and eager execution still works.
+The A5 native NZ case runs separately because it changes the process-wide
+format policy. Unit tests additionally cover queued callbacks, model-address
+reuse, failed retention, cleanup retry and unchanged graph methods. CPU tests
+do not establish hardware qualification.
 
 ## Call metadata and ownership
 

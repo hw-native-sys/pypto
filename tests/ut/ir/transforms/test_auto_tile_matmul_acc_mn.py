@@ -18,7 +18,6 @@ two retiled programs differ only in that reduction statement.
 """
 
 import re
-from functools import lru_cache
 
 import pypto.language as pl
 import pytest
@@ -28,7 +27,6 @@ from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
-from pypto.language.parser import text_parser
 from pypto.pypto_core import codegen
 
 _TILE_STORE_OP = ir.get_op("tile.store").name
@@ -1181,6 +1179,7 @@ def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
     assert all(attrs.get("test_store_marker") == 2232 for attrs in collector.attrs)
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize(
     "kernel",
     [issue_2232_repro, canonical_split_k_mn],
@@ -1203,6 +1202,7 @@ def test_issue_2232_full_default_pipeline_allocates(kernel):
     assert result is not None
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 def test_predicated_full_default_pipeline_allocates():
     """Without loop-level M/N tiling the predicated spelling does not merely
     lose an optimization -- its full ``[16, 1152]`` INT32 accumulator overflows
@@ -1256,6 +1256,7 @@ def test_canonical_split_k_chooser_accounts_for_full_window_boxing(planner, sour
         assert PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source) is not None
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 def test_canonical_split_k_boundary_codegen_uses_box_aligned_physical_width():
     """Selected K emission still allocates physical N=32 with valid N=16."""
     from pypto.ir.pass_manager import OptimizationStrategy, PassManager  # noqa: PLC0415
@@ -1463,22 +1464,6 @@ class _CanonicalMadOperands(ir.IRVisitor):
             assert rhs_k.value == k.value
             self.ks.add(k.value)
         super().visit_call(op)
-
-
-@pytest.fixture
-def reuse_roundtrip_parse(monkeypatch):
-    """Reuse only identical roundtrip text within one pipeline test."""
-    parse = text_parser.parse
-    cached_parse = lru_cache(maxsize=1)(parse)
-
-    def parse_roundtrip(code, filename="<string>", source_map=None):
-        # Many passes leave the unrolled loop unchanged. Keep printing, comparing
-        # and hashing every pass, but parse identical consecutive DSL only once.
-        if filename == "<roundtrip>" and source_map is None:
-            return cached_parse(code, filename=filename)
-        return parse(code, filename=filename, source_map=source_map)
-
-    monkeypatch.setattr(text_parser, "parse", parse_roundtrip)
 
 
 @pytest.mark.usefixtures("reuse_roundtrip_parse")
