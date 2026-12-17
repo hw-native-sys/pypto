@@ -382,7 +382,11 @@ class RegisterRoots : public RegMemoryVisitor {
         roots.insert(effect.root.get());
         const bool dynamic_write = effect.access != ArgEffect::Read && (!effect.begin || !effect.end);
         const auto tile = As<TileType>(effect.target->GetType());
-        if (dynamic_write || !StaticShape(*tile)) dynamic_roots.insert(effect.root.get());
+        // A dynamic NZ store proves no particular row was written. Keep
+        // checking static reads even when the panel offset is symbolic.
+        const bool nz = tile->tile_view_ && tile->tile_view_->blayout == TileLayout::col_major &&
+                        tile->tile_view_->slayout == TileLayout::row_major;
+        if ((dynamic_write && !nz) || !StaticShape(*tile)) dynamic_roots.insert(effect.root.get());
       }
     }
     IRVisitor::VisitExpr_(call);
@@ -675,7 +679,7 @@ class InitializationChecker : public RegMemoryVisitor {
     const bool read = effect.access == ArgEffect::Read;
     if (!effect.begin || !effect.end ||
         (collector_.dynamic_roots.count(root) && !StaticYieldGeometry(*tile))) {
-      if (!read) Write(root, 0, kByteLimit);
+      if (!read && collector_.dynamic_roots.count(root)) Write(root, 0, kByteLimit);
       return;
     }
     const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());

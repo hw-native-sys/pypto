@@ -88,6 +88,25 @@ def test_bundle_column_vector(tmp_path):
     compile_vf_bundle(codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False), tmp_path)
 
 
+def test_dynamic_nz_store_does_not_initialize_static_row():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(offset: pl.Scalar[pl.INDEX]):
+        nz: pl.Tile[
+            [16, 64],
+            pl.FP32,
+            pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512),
+        ] = pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            mask = pl.reg.active_mask(8, lanes=64)
+            written = pl.reg.store(nz, offset, value, mask, block_stride=16)
+            _read = pl.reg.load(written, 0, lanes=64, block_stride=16)
+
+    with passes.PassContext([]), pytest.raises(ValueError, match="uninitialized"):
+        passes.init_mem_ref()(ir.Program([kernel], "DynamicNZ", SPAN))
+
+
 @pytest.mark.parametrize("pitch", [16, 17])
 @pytest.mark.parametrize("initialized", [True, False])
 def test_external_nz_load(pitch, initialized):
@@ -151,6 +170,8 @@ def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     ],
 )
 def test_bundle_encoded_physical_nz_roundtrip(dtype, pitch, tmp_path):
+    # Each panel has 16 data rows and optionally a padding row. The last
+    # data row starts at 15 * 32 = 480 byte carriers in the first panel.
     compact = ", compact=pl.CompactMode.row_plus_one" if pitch == 17 else ""
     kernel = pl.parse(
         f"""@pl.function(type=pl.FunctionType.AIV)
@@ -175,6 +196,7 @@ def kernel(src: pl.Tensor[[1, 256], pl.{dtype}]):
         )
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
     (helper,) = bundle.helpers
+    # Scale bytes must survive the E8M0 pointer cast without numeric conversion.
     if dtype == "FP8E8M0":
         inline = codegen.PTOCodegen().generate(program, emit_source_loc=False)
         for source in (inline, helper.source):
@@ -185,6 +207,7 @@ def kernel(src: pl.Tensor[[1, 256], pl.{dtype}]):
     compile_vf_bundle(bundle, tmp_path)
     llvm = (tmp_path / "helper_0.ll").read_text()
     assert re.search(r"getelementptr i8, .*i64 480", llvm)
+    # A5 encodes the block stride in the upper half of the control word.
     for op in ("vsstb", "vsldb"):
         assert re.search(rf"call .*@llvm\.hivm\.{op}\.v256i8\(.*i32 {pitch << 16},", llvm)
 
