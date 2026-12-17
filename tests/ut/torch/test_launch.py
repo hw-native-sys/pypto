@@ -619,11 +619,15 @@ def test_bound_eager_shutdown_drops_frame_owners(eager_env, tmp_path, fail_once)
     owners = weakref.ref(window), weakref.ref(x), weakref.ref(frame)
     binding = launch.bind_eager(artifact, frame, config)
     binding.submit()
+    owner_thread = env.state._worker._owner.thread
     del window, x, frame
     if fail_once:
         env.buffers[0].close_error = RuntimeError("source still busy")
         with pytest.raises(RuntimeError, match="source still busy"):
             env.state.close()
+        # Input cleanup must remain retryable before the session stops its owner.
+        assert env.state.state is KernelState.FAILED and owner_thread.is_alive()
+        assert "close" not in env.events
         gc.collect()
         assert all(owner() is not None for owner in owners)
         env.buffers[0].close_error = None
@@ -631,6 +635,9 @@ def test_bound_eager_shutdown_drops_frame_owners(eager_env, tmp_path, fail_once)
     gc.collect()
     assert env.runs[0].retired and all(buffer.closed for buffer in env.buffers)
     assert all(owner() is None for owner in owners)
+    assert env.state.state is KernelState.CLOSED and not owner_thread.is_alive()
+    assert env.events.count("close") == 1
+    assert "source.close" not in env.events[env.events.index("close") + 1 :]
     binding.close()
 
 

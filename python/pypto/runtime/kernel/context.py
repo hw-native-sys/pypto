@@ -418,11 +418,11 @@ class _ProcessKernelState:
                     if self._submissions or (self._worker is not None and self._worker.has_pending_streams):
                         raise
                     retirement_error = exc
+                # Tickets have retired. Release persistent input leases before closing
+                # the session, including bindings whose callers omitted close().
+                for inputs in tuple(self._bound_inputs):
+                    self._release_inputs_locked(inputs)
                 if self._worker is not None:
-                    # Outstanding tickets have retired. Revoke persistent inputs
-                    # before finalizing the session, even if their owner forgot close().
-                    for inputs in tuple(self._bound_inputs):
-                        self._release_inputs_locked(inputs)
                     self._worker.close()
                 self._submissions.clear()
         except BaseException as exc:
