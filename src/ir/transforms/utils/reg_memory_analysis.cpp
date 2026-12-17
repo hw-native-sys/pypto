@@ -200,10 +200,13 @@ class SliceGeometry {
 
   // Grow the valid prefix only while the entire inner suffix is gap-free.
   // Still inspect outer extents: any zero valid dimension empties the prefix.
+  const bool column = rank == 2 && As<ConstInt>(tile.shape_[1]) && As<ConstInt>(tile.shape_[1])->value_ == 1;
   const bool linear_layout =
-      !view || (view->blayout == TileLayout::row_major && view->slayout == TileLayout::none_box &&
-                view->compact == CompactMode::null);
+      !view ||
+      ((view->blayout == TileLayout::row_major || (column && view->blayout == TileLayout::col_major)) &&
+       view->slayout == TileLayout::none_box && view->compact == CompactMode::null);
   bool dense = linear_layout;
+  bool full = true;
   int64_t elements = 1, valid_prefix = (!dense && rank > 0) ? 0 : 1;
   int64_t last_element = 0;
   for (size_t i = rank; i-- > 0;) {
@@ -214,6 +217,7 @@ class SliceGeometry {
         (dim->value_ && elements > (max - origin) / bytes / dim->value_)) {
       return std::nullopt;
     }
+    full &= valid->value_ == dim->value_;
     if (strides && dim->value_ > 1) {
       auto stride = As<ConstInt>((*strides)[i]);
       if (!stride || stride->value_ < 0 || stride->value_ > (max - last_element) / (dim->value_ - 1)) {
@@ -231,6 +235,22 @@ class SliceGeometry {
   }
   if (elements > (max - origin) / bytes) return std::nullopt;
   int64_t physical = elements * bytes;
+  // An NZ panel is a dense run of 32-byte rows. Carry physical offsets
+  // through yields, but initialize only the payload of each padded panel.
+  if (view && full && rank == 2 && !strides && start_bytes == 0 && elements > 0 &&
+      view->blayout == TileLayout::col_major && view->slayout == TileLayout::row_major &&
+      view->fractal == 512 &&
+      (view->compact == CompactMode::null || view->compact == CompactMode::row_plus_one)) {
+    const auto rows = As<ConstInt>(tile.shape_[0])->value_;
+    const auto cols = As<ConstInt>(tile.shape_[1])->value_;
+    if (rows % 16 == 0 && cols * bytes % 32 == 0) {
+      const bool padded = view->compact == CompactMode::row_plus_one;
+      if (padded && __builtin_add_overflow(physical, cols * bytes, &physical)) return std::nullopt;
+      if (physical > max - origin) return std::nullopt;
+      return TileByteWindow{tile.memref_ ? (*tile.memref_)->base_.get() : nullptr, origin, physical, physical,
+                            padded ? rows * 32 : physical};
+    }
+  }
   if (!dense && elements > 0) {
     if (last_element >= (max - origin) / bytes) return std::nullopt;
     physical = std::max(physical, (last_element + 1) * bytes);
@@ -444,8 +464,13 @@ struct RootState {
 [[nodiscard]] std::optional<std::pair<RectKey, int64_t>> GetRectangle(const TileType& tile,
                                                                       const TileByteWindow& window) {
   auto& view = tile.tile_view_;
-  if (tile.shape_.size() != 2 || !view || view->valid_shape.empty()) return std::nullopt;
+  if (tile.shape_.size() != 2 || !view) return std::nullopt;
   if (!window.valid_prefix || window.transferable_bytes != window.physical_bytes) return std::nullopt;
+  if (view->compact == CompactMode::row_plus_one) {
+    const auto pitch = window.valid_prefix + 32;
+    return std::pair{RectKey{window.origin, pitch, window.valid_prefix}, window.physical_bytes / pitch};
+  }
+  if (view->valid_shape.empty()) return std::nullopt;
   const auto pitch = As<ConstInt>(tile.shape_[1])->value_ * static_cast<int64_t>(tile.dtype_.GetByte());
   if (window.valid_prefix >= pitch) return std::nullopt;
   return std::pair{RectKey{window.origin, pitch, window.valid_prefix},

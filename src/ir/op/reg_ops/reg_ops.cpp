@@ -238,14 +238,16 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
     // Offsets and block strides address flat storage. A boxed/padded View
     // needs a separate physical-layout contract; block_stride alone does not
     // make its logical indexing contiguous.
-    if (!linear_destination && !nz) {
+    const bool linear_vector =
+        direct != DirectAccess::None && v.blayout == TileLayout::col_major && IsLinearContiguousVecTile(*t);
+    if (!linear_destination && !nz && !linear_vector) {
       CHECK(v.blayout == TileLayout::row_major && v.slayout == TileLayout::none_box &&
             v.compact == CompactMode::null)
           << "Register memory requires a contiguous row-major View";
     }
     // Verify the full physical stride, not just the last dimension: flattening
     // a padded row would otherwise read padding as the next logical row.
-    if (!linear_destination && !nz && !v.stride.empty()) {
+    if (!linear_destination && !nz && !linear_vector && !v.stride.empty()) {
       CHECK(v.stride.size() == t->shape_.size()) << "View stride rank mismatch";
       int64_t stride = 1;
       for (size_t i = t->shape_.size(); i > 0; --i) {

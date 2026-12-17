@@ -73,6 +73,53 @@ def compile_vf_bundle(bundle, tmp_path):
 
 
 @pytest.mark.ptoas_compile
+def test_bundle_column_vector(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(src: pl.Tensor[[64, 1], pl.FP32]):
+        data = pl.tile.load(src, [0, 0], [64, 1], target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            x = pl.reg.load(data, lanes=64)
+            _out = pl.reg.store(data, 0, x)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            ir.Program([kernel], "ColumnVector", SPAN)
+        )
+    compile_vf_bundle(codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False), tmp_path)
+
+
+@pytest.mark.parametrize("pitch", [16, 17])
+@pytest.mark.parametrize("initialized", [True, False])
+def test_external_nz_load(pitch, initialized):
+    compact = ", compact=pl.CompactMode.row_plus_one" if pitch == 17 else ""
+    annotation = f"""pl.Tile[
+        [16, 64], pl.FP32, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512{compact}),
+    ]"""
+    param = f"nz: {annotation}" if initialized else ""
+    init = (
+        ""
+        if initialized
+        else f"nz: {annotation} = pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)"
+    )
+    kernel = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel({param}):
+    {init}
+    with pl.reg_scope():
+        x = pl.reg.load(nz, 120, lanes=64, block_stride={pitch})
+        _out = pl.reg.store(nz, 0, x)
+"""
+    )
+    assert isinstance(kernel, ir.Function)
+    with (
+        passes.PassContext([]),
+        nullcontext() if initialized else pytest.raises(ValueError, match="uninitialized"),
+    ):
+        passes.init_mem_ref()(ir.Program([kernel], "ExternalNZ", SPAN))
+
+
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,lanes", [(DataType.FP32, 128), (DataType.BF16, 256)])
 def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
