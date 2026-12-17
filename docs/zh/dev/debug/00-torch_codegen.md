@@ -88,6 +88,17 @@ torch_codegen(node: _ir.Program | _ir.Function, check_shapes: bool = False) -> s
 - cross-core 管道操作
 - `system.*` 操作（调试场景下按 no-op 处理）
 
+### 格式 2 归并排序
+
+`tile.mrgsort_format2` 和 `tensor.mrgsort_format2` 归并 2–4 路已排序的单行输入。
+每条 8 字节记录（proposal）由 FP32 键或带填充的 FP16 键以及紧随其后的 32 位索引组成。
+归并时仅按键降序比较，键相等时优先选择编号较小的输入，同一路内保持原有顺序。
+整条记录按位复制。
+
+Tile 结果的形状与 `tmp` 相同，空间不足时截断归并结果。Tensor 结果的宽度为各路输入宽度之和。
+仅有效列内的完整记录参与归并。设置 `exhausted=True` 时，任一路输入耗尽即停止归并。
+未写入的列保持为零。
+
 ### 累加型 matmul 与 `init_cond`
 
 `tile.matmul_acc` / `tensor.matmul_acc` 可以带一个可选的尾部 `init_cond`

@@ -1015,6 +1015,83 @@ def _tensor_view(tensor, shape, is_dn, valid_shape=None):
         result._pypto_full_shape = shape
     return result
 
+def _check_mrgsort_row(tensor, name):
+    if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2 or tensor.shape[0] != 1:
+        shape = getattr(tensor, "shape", type(tensor).__name__)
+        raise ValueError(f"mrgsort_format2 {name} must be a 2D single-row tensor, got {shape}")
+
+def _mrgsort_format2(srcs, out_shape, exhausted=False):
+    if not 2 <= len(srcs) <= 4:
+        raise ValueError(f"mrgsort_format2 expects 2-4 sources, got {len(srcs)}")
+    for k, src in enumerate(srcs):
+        _check_mrgsort_row(src, f"src{k}")
+        if src.dtype != srcs[0].dtype:
+            raise ValueError(f"mrgsort_format2 src{k} must match src0 dtype {srcs[0].dtype}, got {src.dtype}")
+    dtype = srcs[0].dtype
+    if dtype not in (torch.float16, torch.float32):
+        raise ValueError(f"mrgsort_format2 expects float16 or float32 sources, got {dtype}")
+
+    # Each 8-byte proposal is [FP32 key, uint32 index] or [FP16 key, FP16 pad, uint32 index].
+    STRUCT_BYTES = 8
+    elems_per_struct = STRUCT_BYTES // srcs[0].element_size()
+    src_counts = []
+    for src in srcs:
+        valid_shape = getattr(src, "_pypto_valid_shape", None)
+        cols = int(src.shape[-1])
+        valid_cols = int(valid_shape[-1]) if valid_shape is not None else cols
+        src_counts.append(max(0, min(valid_cols, cols)) // elems_per_struct)
+
+    # Tensor output spans all physical columns. Tile output is sized by tmp, so it
+    # may truncate the merge. Unwritten columns and partial proposals stay zero.
+    if out_shape is None:
+        out_shape = (1, sum(int(src.shape[-1]) for src in srcs))
+    out = torch.zeros(out_shape, dtype=dtype, device=srcs[0].device)
+    out_structs = int(out_shape[-1]) // elems_per_struct
+    if out_structs == 0 or (exhausted and 0 in src_counts):
+        return out
+
+    # Only keys enter floating-point comparisons. Move whole proposals as int64
+    # so padding and indices (even signaling NaN bit patterns) survive unchanged.
+    keys = []
+    raw_lists = []
+    for src, count in zip(srcs, src_counts):
+        row = src[0, :count * elems_per_struct]
+        keys.append(row[::elems_per_struct].tolist())
+        # A contiguous slice can still start at an unaligned storage offset.
+        if row.storage_offset() % elems_per_struct:
+            row = row.clone()
+        raw_lists.append(row.contiguous().view(torch.int64).tolist() if count else [])
+
+    pos = [0] * len(srcs)
+    chosen = []
+    while len(chosen) < out_structs:
+        pick, pick_key = -1, None
+        for k, count in enumerate(src_counts):
+            if pos[k] == count:
+                continue
+            key = keys[k][pos[k]]
+            # Strict comparison in source order gives lower indices priority on ties.
+            if pick < 0 or key > pick_key:
+                pick, pick_key = k, key
+        if pick < 0:
+            break
+        chosen.append(raw_lists[pick][pos[pick]])
+        pos[pick] += 1
+        # Suspend immediately after emitting the last proposal of the first depleted source.
+        if exhausted and pos[pick] == src_counts[pick]:
+            break
+    if chosen:
+        dst = out[0, :len(chosen) * elems_per_struct].view(torch.int64)
+        dst[:] = torch.tensor(chosen, dtype=torch.int64, device=out.device)
+    return out
+
+def _tile_mrgsort_format2(srcs, tmp, exhausted=False):
+    _check_mrgsort_row(tmp, "tmp")
+    return _mrgsort_format2(srcs, tuple(tmp.shape), exhausted)
+
+def _tensor_mrgsort_format2(srcs, exhausted=False):
+    return _mrgsort_format2(srcs, None, exhausted)
+
 def _fillpad(tensor, pad_mode="zero"):
     valid_shape = getattr(tensor, "_pypto_valid_shape", None)
     full_shape = getattr(tensor, "_pypto_full_shape", tuple(tensor.shape))
@@ -1238,6 +1315,23 @@ def _handle_slice(a: list[str], _kw: dict[str, Any]) -> str:
     if len(a) >= 4:
         return f"_tensor_slice({a[0]}, {a[2]}, {a[1]}, {a[3]})"
     return f"_tensor_slice({a[0]}, {a[2]}, {a[1]})"
+
+
+def _handle_tile_mrgsort_format2(a: list[str], kw: dict[str, Any]) -> str:
+    if not 3 <= len(a) <= 5:
+        raise ValueError(f"tile.mrgsort_format2 expects 2-4 sources and tmp, got {len(a)} arguments")
+    srcs = ", ".join(a[:-1])
+    tmp = a[-1]
+    exhausted = bool(kw.get("exhausted", False))
+    return f"_tile_mrgsort_format2([{srcs}], {tmp}, exhausted={exhausted})"
+
+
+def _handle_tensor_mrgsort_format2(a: list[str], kw: dict[str, Any]) -> str:
+    if not 2 <= len(a) <= 4:
+        raise ValueError(f"tensor.mrgsort_format2 expects 2-4 sources, got {len(a)} arguments")
+    srcs = ", ".join(a)
+    exhausted = bool(kw.get("exhausted", False))
+    return f"_tensor_mrgsort_format2([{srcs}], exhausted={exhausted})"
 
 
 def _handle_tile_move(a: list[str], kw: dict[str, Any]) -> str:
@@ -1633,6 +1727,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tensor.create"] = _handle_create
     m["tensor.full"] = _handle_full
     m["tensor.slice"] = _handle_slice
+    m["tensor.mrgsort_format2"] = _handle_tensor_mrgsort_format2
     m["tensor.read"] = lambda a, _kw: f"{a[0]}[{a[1]}]"
     m["tensor.write"] = lambda a, _kw: f"_write_and_return({a[0]}, {a[1]}, {a[2]})"
 
@@ -1644,6 +1739,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.alloc"] = _handle_create
     m["tile.move"] = _handle_tile_move
     m["tile.slice"] = _handle_slice
+    m["tile.mrgsort_format2"] = _handle_tile_mrgsort_format2
     m["tile.extract"] = _handle_tile_extract
     m["tile.extract_into"] = lambda a, _kw: (
         f"{a[0]}.copy_(_tensor_slice({a[1]}, [{a[2]}, {a[3]}], {a[0]}.shape))"
