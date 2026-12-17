@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/core/logging.h"
@@ -415,38 +416,6 @@ class SSAConverter {
     return var;
   }
 
-  /// Register pre-existing iter_args from the original loop into cur_.
-  /// Each iter_arg needs to update cur_ for its source variable so that
-  /// uses inside the loop body get substituted correctly.
-  ///
-  /// For pre-existing iter_args (from a prior SSA pass / roundtrip), the
-  /// original Var pointer is not directly available.  We store a mapping
-  /// from iter_arg pointer → source Var pointer when we first process the
-  /// loop's existing iter_args (see ConvertFor/ConvertWhile), so we can
-  /// look them up here.
-  void RegisterIterArgs(const std::vector<IterArgPtr>& ias,
-                        const std::unordered_map<const Var*, const Var*>& ia_to_source) {
-    for (const auto& ia : ias) {
-      auto it = ia_to_source.find(ia.get());
-      if (it != ia_to_source.end()) {
-        cur_[it->second] = ia;
-      }
-      // Also register under the iter_arg's own pointer for self-reference
-      cur_[ia.get()] = ia;
-    }
-  }
-
-  /// Register pre-existing return_vars from the original loop into cur_.
-  void RegisterExistingReturnVars(const std::vector<IterArgPtr>& ias, const std::vector<VarPtr>& rvs,
-                                  const std::unordered_map<const Var*, const Var*>& ia_to_source) {
-    for (size_t i = 0; i < ias.size() && i < rvs.size(); ++i) {
-      auto it = ia_to_source.find(ias[i].get());
-      if (it != ia_to_source.end()) {
-        cur_[it->second] = rvs[i];
-      }
-    }
-  }
-
   std::vector<VarPtr> RebuildExistingReturnVars(const std::vector<VarPtr>& rvs) {
     std::vector<VarPtr> rebuilt;
     rebuilt.reserve(rvs.size());
@@ -543,292 +512,132 @@ class SSAConverter {
     return SeqStmts::Flatten(std::move(out), op->span_);
   }
 
-  // ── ForStmt ────────────────────────────────────────────────────────
+  // ── ForStmt and WhileStmt ──────────────────────────────────────────
+
+  struct LoopCarry {
+    const Var* source;
+    IterArgPtr arg;
+    VarPtr result;  // Null for explicit arguments, whose yields come from the original body.
+  };
+
+  // Explicit arguments come first so ConvertLoopBody can pair them with existing results
+  // by position. Implicit carries follow, then escaping definitions. Prepare in the outer
+  // scope, bind arguments for the body, then restore the outer scope before publishing results.
+  std::vector<LoopCarry> PrepareLoopCarries(const LoopStmt& loop, const Var* induction = nullptr) {
+    std::vector<LoopCarry> carries;
+    std::unordered_set<const Var*> explicit_args;
+    for (const auto& ia : loop.iter_args_) {
+      explicit_args.insert(ia.get());
+      auto arg = std::make_shared<IterArg>(ia->name_hint_, SubstType(ia->GetType()),
+                                           SubstExpr(ia->initValue_), ia->span_);
+      carries.push_back({ia.get(), std::move(arg), nullptr});
+    }
+
+    // Single-branch phi synthesis needs escapes bound before body conversion (#600).
+    var_collectors::VarDefUseCollector defs;
+    defs.VisitControlFlowBody(loop.body_);
+    std::vector<const Var*> carried;
+    std::vector<const Var*> escaping;
+    for (const auto* key : defs.var_assign_defs) {  // NOLINT: both groups are sorted below
+      if (key == induction || explicit_args.count(key)) continue;
+      if (cur_.count(key)) {
+        carried.push_back(key);
+      } else if (future_needs_.count(key)) {
+        escaping.push_back(key);
+      }
+    }
+    auto by_name = [](const Var* a, const Var* b) { return a->name_hint_ < b->name_hint_; };
+    std::sort(carried.begin(), carried.end(), by_name);
+    std::sort(escaping.begin(), escaping.end(), by_name);
+
+    auto add_carry = [&](const Var* key, const TypePtr& type, const VarPtr& init) {
+      auto arg = std::make_shared<IterArg>(BuildAutoNamedVersion(key->name_hint_, "iter", NextVersion(key)),
+                                           type, init, loop.span_);
+      auto result = std::make_shared<Var>(BuildAutoNamedVersion(key->name_hint_, "rv", NextVersion(key)),
+                                          type, loop.span_);
+      carries.push_back({key, std::move(arg), std::move(result)});
+    };
+    for (const auto* key : carried) {
+      const auto& init = cur_.at(key);
+      add_carry(key, init->GetType(), init);
+    }
+    if (escaping.empty()) return carries;
+
+    const auto initializers = IndexLoopInitializers();
+    TypeCollector types;
+    types.Collect(loop.body_->stmts_);
+    for (const auto* key : escaping) {
+      auto it = types.types.find(key);
+      if (it == types.types.end()) continue;
+      auto type = SubstType(it->second);
+      auto candidate = initializers.find(InitKey(type));
+      auto init = candidate == initializers.end() ? std::make_shared<Var>(key->name_hint_, type, loop.span_)
+                                                  : cur_.at(candidate->second);
+      add_carry(key, type, init);
+    }
+    return carries;
+  }
+
+  void RegisterIterArgs(const std::vector<LoopCarry>& carries) {
+    for (const auto& carry : carries) {
+      cur_[carry.source] = carry.arg;
+      cur_[carry.arg.get()] = carry.arg;
+    }
+  }
+
+  void ConvertLoopBody(LoopStmt& loop, const std::vector<LoopCarry>& carries,
+                       std::unordered_map<const Var*, VarPtr> before) {
+    auto body = ConvertBody(loop.body_);
+    auto yields = body->yield_values_;
+    loop.iter_args_.clear();
+    loop.iter_args_.reserve(carries.size());
+    for (const auto& carry : carries) {
+      loop.iter_args_.push_back(carry.arg);
+      if (carry.result) yields.push_back(cur_.at(carry.source));
+    }
+    loop.body_ = body->WithYieldValues(std::move(yields));
+
+    // Explicit result types may refer to a newly synthesized loop result.
+    cur_ = std::move(before);
+    for (const auto& carry : carries) {
+      if (carry.result) cur_[carry.source] = carry.result;
+    }
+    auto results = RebuildExistingReturnVars(loop.return_vars_);
+    for (size_t i = 0; i < carries.size(); ++i) {
+      const auto& carry = carries[i];
+      if (carry.result) {
+        results.push_back(carry.result);
+      } else if (i < results.size()) {
+        cur_[carry.source] = results[i];
+      }
+    }
+    loop.return_vars_ = std::move(results);
+  }
 
   StmtPtr ConvertFor(const ForStmtPtr& op) {
-    auto saved_future_needs = future_needs_;
-
-    // Substitute range in outer scope
-    auto new_start = SubstExpr(op->start_);
-    auto new_stop = SubstExpr(op->stop_);
-    auto new_step = SubstExpr(op->step_);
-    auto before = cur_;
-
-    // Process existing iter_args (substitute init values in outer scope)
-    // and build ia_to_source mapping for RegisterIterArgs.
-    std::vector<IterArgPtr> ias;
-    std::unordered_map<const Var*, const Var*> ia_to_source;
-    for (const auto& ia : op->iter_args_) {
-      auto new_ia = std::make_shared<IterArg>(ia->name_hint_, SubstType(ia->GetType()),
-                                              SubstExpr(ia->initValue_), ia->span_);
-      ias.push_back(new_ia);
-      // The original iter_arg IS the source variable for cur_ mapping
-      ia_to_source[new_ia.get()] = ia.get();
-    }
-
-    // Pre-analysis: classify assigned variables
-    var_collectors::VarDefUseCollector body_collector;
-    body_collector.VisitControlFlowBody(op->body_);
-    const auto& assigned = body_collector.var_assign_defs;
-    auto lv_key = op->loop_var_.get();
-
-    // Loop-carried: assigned in body AND existed before AND not loop_var/existing iter_arg
-    std::vector<const Var*> carried;
-    for (const auto& assigned_var : assigned) {  // NOLINT: result is sorted below
-      if (assigned_var == lv_key) continue;
-      bool is_existing_ia = false;
-      for (const auto& ia : op->iter_args_) {
-        if (ia.get() == assigned_var) {
-          is_existing_ia = true;
-          break;
-        }
-      }
-      if (is_existing_ia) continue;
-      if (before.count(assigned_var)) carried.push_back(assigned_var);
-    }
-    std::sort(carried.begin(), carried.end(),
-              [](const Var* a, const Var* b) { return a->name_hint_ < b->name_hint_; });
-
-    // Pre-detect escaping vars: assigned in body AND NOT existed before AND needed
-    // by future code (order-aware: used before redefined in the future sequence).
-    // Must be detected BEFORE body conversion so the IfStmt handler can see them
-    // in current_version_ (needed for single-branch phi creation, issue #600).
-    TypeCollector tc;
-    tc.Collect(op->body_->stmts_);
-    std::vector<const Var*> escaping;
-    for (const auto& assigned_var : assigned) {  // NOLINT: result is sorted below
-      if (assigned_var == lv_key) continue;
-      if (before.count(assigned_var)) continue;
-      if (!saved_future_needs.count(assigned_var)) continue;
-      bool is_existing_ia = false;
-      for (const auto& ia : op->iter_args_) {
-        if (ia.get() == assigned_var) {
-          is_existing_ia = true;
-          break;
-        }
-      }
-      if (is_existing_ia) continue;
-      escaping.push_back(assigned_var);
-    }
-    std::sort(escaping.begin(), escaping.end(),
-              [](const Var* a, const Var* b) { return a->name_hint_ < b->name_hint_; });
-
-    // Create iter_args + return_vars for carried variables
-    std::vector<VarPtr> carried_rvs;
-    for (const auto& key : carried) {
-      auto init = before.at(key);
-      int iv = NextVersion(key);
-      auto new_ia = std::make_shared<IterArg>(BuildAutoNamedVersion(key->name_hint_, "iter", iv),
-                                              init->GetType(), init, op->span_);
-      ias.push_back(new_ia);
-      ia_to_source[new_ia.get()] = key;
-      int rv = NextVersion(key);
-      carried_rvs.push_back(std::make_shared<Var>(BuildAutoNamedVersion(key->name_hint_, "rv", rv),
-                                                  init->GetType(), op->span_));
-    }
-
-    // Create iter_args + return_vars for escaping variables (pre-registered)
-    std::vector<VarPtr> esc_rvs;
-    for (const auto& key : escaping) {
-      auto type_it = tc.types.find(key);
-      if (type_it == tc.types.end()) continue;
-      auto type = SubstType(type_it->second);
-      auto init = FindInitValue(type, before);
-      if (!init) {
-        // Last resort: create a placeholder using any variable with matching type
-        // This covers zero-trip loop cases
-        init = std::make_shared<Var>(key->name_hint_, type, op->span_);
-      }
-      int iv = NextVersion(key);
-      auto new_ia = std::make_shared<IterArg>(BuildAutoNamedVersion(key->name_hint_, "iter", iv), type, init,
-                                              op->span_);
-      ias.push_back(new_ia);
-      ia_to_source[new_ia.get()] = key;
-      int rv = NextVersion(key);
-      auto rv_var = std::make_shared<Var>(BuildAutoNamedVersion(key->name_hint_, "rv", rv), type, op->span_);
-      esc_rvs.push_back(rv_var);
-    }
-
-    // Version loop variable and register iter_args (including escaping)
-    int lvv = NextVersion(lv_key);
-    auto new_lv = std::make_shared<Var>(BuildAutoNamedVersion(lv_key->name_hint_, "idx", lvv),
-                                        op->loop_var_->GetType(), op->loop_var_->span_);
-    cur_[lv_key] = new_lv;
-    RegisterIterArgs(ias, ia_to_source);
-    for (size_t i = 0; i < carried.size(); ++i) cur_[carried[i]] = ias[op->iter_args_.size() + i];
-    for (size_t i = 0; i < escaping.size(); ++i) {
-      cur_[escaping[i]] = ias[op->iter_args_.size() + carried.size() + i];
-    }
-
-    // Convert body — IfStmt handler now sees escaping vars in cur_ via iter_args
-    auto new_body = ConvertBody(op->body_);
-    auto after = cur_;
-
-    // Restore outer scope, register return_vars
-    cur_ = before;
-    for (size_t i = 0; i < carried.size(); ++i) cur_[carried[i]] = carried_rvs[i];
-    for (size_t i = 0; i < escaping.size() && i < esc_rvs.size(); ++i) cur_[escaping[i]] = esc_rvs[i];
-    auto existing_rvs = RebuildExistingReturnVars(op->return_vars_);
-    RegisterExistingReturnVars(ias, existing_rvs, ia_to_source);
-
-    // Build return_vars in iter_arg order: existing + carried + escaping
-    std::vector<VarPtr> all_rvs;
-    all_rvs.reserve(existing_rvs.size() + carried_rvs.size() + esc_rvs.size());
-    for (const auto& rv : existing_rvs) all_rvs.push_back(rv);
-    for (const auto& rv : carried_rvs) all_rvs.push_back(rv);
-    for (const auto& rv : esc_rvs) all_rvs.push_back(rv);
-
-    // Build yields in matching order
-    auto yields = new_body->yield_values_;
-    for (const auto& key : carried) yields.push_back(after.at(key));
-    for (const auto& key : escaping) {
-      auto it = after.find(key);
-      if (it != after.end()) {
-        yields.push_back(it->second);
-      }
-    }
-
-    auto body = new_body->WithYieldValues(std::move(yields));
-
     auto result = MutableCopy(op);
-    result->loop_var_ = std::move(new_lv);
-    result->start_ = std::move(new_start);
-    result->stop_ = std::move(new_stop);
-    result->step_ = std::move(new_step);
-    result->iter_args_ = std::move(ias);
-    result->body_ = std::move(body);
-    result->return_vars_ = std::move(all_rvs);
+    result->start_ = SubstExpr(op->start_);
+    result->stop_ = SubstExpr(op->stop_);
+    result->step_ = SubstExpr(op->step_);
+
+    auto before = cur_;
+    const auto& index = op->loop_var_;
+    auto carries = PrepareLoopCarries(*op, index.get());
+    auto name = BuildAutoNamedVersion(index->name_hint_, "idx", NextVersion(index.get()));
+    result->loop_var_ = std::make_shared<Var>(name, index->GetType(), index->span_);
+    cur_[index.get()] = result->loop_var_;
+    RegisterIterArgs(carries);
+    ConvertLoopBody(*result, carries, std::move(before));
     return result;
   }
 
-  // ── WhileStmt ──────────────────────────────────────────────────────
-
   StmtPtr ConvertWhile(const WhileStmtPtr& op) {
-    auto saved_future_needs = future_needs_;
-    auto before = cur_;
-
-    // Process existing iter_args
-    std::vector<IterArgPtr> ias;
-    std::unordered_map<const Var*, const Var*> ia_to_source;
-    for (const auto& ia : op->iter_args_) {
-      auto new_ia = std::make_shared<IterArg>(ia->name_hint_, SubstType(ia->GetType()),
-                                              SubstExpr(ia->initValue_), ia->span_);
-      ias.push_back(new_ia);
-      ia_to_source[new_ia.get()] = ia.get();
-    }
-
-    // Pre-analysis
-    var_collectors::VarDefUseCollector body_collector;
-    body_collector.VisitControlFlowBody(op->body_);
-    const auto& assigned = body_collector.var_assign_defs;
-
-    // Loop-carried classification
-    std::vector<const Var*> carried;
-    for (const auto& assigned_var : assigned) {  // NOLINT: result is sorted below
-      bool is_existing_ia = false;
-      for (const auto& ia : op->iter_args_) {
-        if (ia.get() == assigned_var) {
-          is_existing_ia = true;
-          break;
-        }
-      }
-      if (is_existing_ia) continue;
-      if (before.count(assigned_var)) carried.push_back(assigned_var);
-    }
-    std::sort(carried.begin(), carried.end(),
-              [](const Var* a, const Var* b) { return a->name_hint_ < b->name_hint_; });
-
-    // Pre-detect escaping vars (same logic as ForStmt — see issue #600 comment there)
-    TypeCollector tc;
-    tc.Collect(op->body_->stmts_);
-    std::vector<const Var*> escaping;
-    for (const auto& assigned_var : assigned) {  // NOLINT: result is sorted below
-      if (before.count(assigned_var)) continue;
-      if (!saved_future_needs.count(assigned_var)) continue;
-      bool is_existing_ia = false;
-      for (const auto& ia : op->iter_args_) {
-        if (ia.get() == assigned_var) {
-          is_existing_ia = true;
-          break;
-        }
-      }
-      if (is_existing_ia) continue;
-      escaping.push_back(assigned_var);
-    }
-    std::sort(escaping.begin(), escaping.end(),
-              [](const Var* a, const Var* b) { return a->name_hint_ < b->name_hint_; });
-
-    // Create iter_args + return_vars for carried
-    std::vector<VarPtr> carried_rvs;
-    for (const auto& key : carried) {
-      auto init = before.at(key);
-      int iv = NextVersion(key);
-      auto new_ia = std::make_shared<IterArg>(BuildAutoNamedVersion(key->name_hint_, "iter", iv),
-                                              init->GetType(), init, op->span_);
-      ias.push_back(new_ia);
-      ia_to_source[new_ia.get()] = key;
-      int rv = NextVersion(key);
-      carried_rvs.push_back(std::make_shared<Var>(BuildAutoNamedVersion(key->name_hint_, "rv", rv),
-                                                  init->GetType(), op->span_));
-    }
-
-    // Create iter_args + return_vars for escaping variables (pre-registered)
-    std::vector<VarPtr> esc_rvs;
-    for (const auto& key : escaping) {
-      auto type_it = tc.types.find(key);
-      if (type_it == tc.types.end()) continue;
-      auto type = SubstType(type_it->second);
-      auto init = FindInitValue(type, before);
-      if (!init) init = std::make_shared<Var>(key->name_hint_, type, op->span_);
-      int iv = NextVersion(key);
-      auto new_ia = std::make_shared<IterArg>(BuildAutoNamedVersion(key->name_hint_, "iter", iv), type, init,
-                                              op->span_);
-      ias.push_back(new_ia);
-      ia_to_source[new_ia.get()] = key;
-      int rv = NextVersion(key);
-      esc_rvs.push_back(
-          std::make_shared<Var>(BuildAutoNamedVersion(key->name_hint_, "rv", rv), type, op->span_));
-    }
-
-    // Register iter_args (including escaping), substitute condition, convert body
-    RegisterIterArgs(ias, ia_to_source);
-    for (size_t i = 0; i < carried.size(); ++i) cur_[carried[i]] = ias[op->iter_args_.size() + i];
-    for (size_t i = 0; i < escaping.size(); ++i) {
-      cur_[escaping[i]] = ias[op->iter_args_.size() + carried.size() + i];
-    }
-    auto new_cond = SubstExpr(op->condition_);
-    auto new_body = ConvertBody(op->body_);
-    auto after = cur_;
-
-    // Restore outer scope
-    cur_ = before;
-    for (size_t i = 0; i < carried.size(); ++i) cur_[carried[i]] = carried_rvs[i];
-    for (size_t i = 0; i < escaping.size() && i < esc_rvs.size(); ++i) cur_[escaping[i]] = esc_rvs[i];
-    auto existing_rvs = RebuildExistingReturnVars(op->return_vars_);
-    RegisterExistingReturnVars(ias, existing_rvs, ia_to_source);
-
-    // Build return_vars: existing + carried + escaping
-    std::vector<VarPtr> all_rvs;
-    all_rvs.reserve(existing_rvs.size() + carried_rvs.size() + esc_rvs.size());
-    for (const auto& rv : existing_rvs) all_rvs.push_back(rv);
-    for (const auto& rv : carried_rvs) all_rvs.push_back(rv);
-    for (const auto& rv : esc_rvs) all_rvs.push_back(rv);
-
-    // Build yields
-    auto yields = new_body->yield_values_;
-    for (const auto& key : carried) yields.push_back(after.at(key));
-    for (const auto& key : escaping) {
-      auto it = after.find(key);
-      if (it != after.end()) yields.push_back(it->second);
-    }
-
-    auto body = new_body->WithYieldValues(std::move(yields));
-
     auto result = MutableCopy(op);
-    result->condition_ = std::move(new_cond);
-    result->iter_args_ = std::move(ias);
-    result->body_ = std::move(body);
-    result->return_vars_ = std::move(all_rvs);
+    auto before = cur_;
+    auto carries = PrepareLoopCarries(*op);
+    RegisterIterArgs(carries);
+    result->condition_ = SubstExpr(op->condition_);
+    ConvertLoopBody(*result, carries, std::move(before));
     return result;
   }
 
@@ -1056,12 +865,12 @@ class SSAConverter {
     // ``SpmdScopeStmt`` / ``GraphScopeStmt`` separate the loops *inside*
     // their body from the use-site of any variable defined further down the
     // *outer* sequence. The inner loops cannot manufacture a working init
-    // value for such a use (FindInitValue typically falls back to an
+    // value for such a use (the initializer typically falls back to an
     // unversioned ``foo__FREE_VAR`` placeholder, which the SSA verifier
     // rejects) and would carry a value that is never threaded back to the
     // outer use site anyway. Trim ``future_needs_`` to variables already
     // visible in ``cur_`` at scope entry so the inner-loop escaping
-    // detection (see ConvertFor::escaping above) ignores scope-local vars.
+    // detection (see PrepareLoopCarries above) ignores scope-local vars.
     //
     // ``cur_`` is intentionally NOT restored after the body — variables
     // first-defined inside the body and referenced after the scope must
@@ -1127,35 +936,29 @@ class SSAConverter {
 
   // ── Helpers ────────────────────────────────────────────────────────
 
-  VarPtr FindInitValue(const TypePtr& type, const std::unordered_map<const Var*, VarPtr>& pre) {
-    // Scalar expressions can produce distinct type objects for the same dtype.
-    auto scalar = As<ScalarType>(type);
-    auto matches_type = [&type, &scalar](const TypePtr& candidate) {
-      if (candidate == type) return true;
-      auto candidate_scalar = As<ScalarType>(candidate);
-      return scalar && candidate_scalar && scalar->dtype_ == candidate_scalar->dtype_;
-    };
-    // Prefer Out/InOut parameter with matching type
-    for (size_t i = 0; i < orig_params_.size(); ++i) {
-      if (orig_param_directions_[i] == ParamDirection::Out ||
-          orig_param_directions_[i] == ParamDirection::InOut) {
-        auto key = orig_params_[i].get();
-        auto it = pre.find(key);
-        if (it != pre.end() && matches_type(it->second->GetType())) return it->second;
-      }
+  // Scalar types match by dtype even when separately allocated. All other
+  // initializers must have the exact same type object.
+  using InitType = std::variant<uint8_t, const Type*>;
+  static InitType InitKey(const TypePtr& type) {
+    if (auto scalar = As<ScalarType>(type)) return scalar->dtype_.Code();
+    return type.get();
+  }
+
+  std::unordered_map<InitType, const Var*> IndexLoopInitializers() const {
+    std::unordered_map<InitType, const Var*> initializers;
+    // The fallback for zero trips is the earliest source variable of each type.
+    for (const auto& [source, value] : cur_) {  // NOLINT: minimum UniqueId is order-independent
+      auto& best = initializers[InitKey(value->GetType())];
+      if (!best || source->UniqueId() < best->UniqueId()) best = source;
     }
-    // Fall back to any pre-loop variable with matching type (deterministic ordering by UniqueId)
-    std::vector<std::pair<uint64_t, VarPtr>> candidates;
-    for (const auto& [key, v] : pre) {
-      if (matches_type(v->GetType())) {
-        candidates.emplace_back(key->UniqueId(), v);
-      }
+    // Prefer the first matching output parameter in declaration order.
+    for (size_t i = orig_params_.size(); i > 0; --i) {
+      auto direction = orig_param_directions_[i - 1];
+      if (direction != ParamDirection::Out && direction != ParamDirection::InOut) continue;
+      auto it = cur_.find(orig_params_[i - 1].get());
+      if (it != cur_.end()) initializers[InitKey(it->second->GetType())] = it->first;
     }
-    if (!candidates.empty()) {
-      std::sort(candidates.begin(), candidates.end());
-      return candidates.front().second;
-    }
-    return nullptr;
+    return initializers;
   }
 
   // ── State ──────────────────────────────────────────────────────────
