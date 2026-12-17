@@ -200,6 +200,11 @@ alias names the same buffer, and a read over a region the scope never wrote does
 need the incoming contents. Unrecognised uses count as reads, so the inference
 can only err towards `InOut`.
 
+When a loop yields the same storage it received, carrying the buffer does not
+read its contents. Reads through the loop result still count, including an
+inline slice consumed by another operation. If the seed and yield cannot be
+traced to the same buffer, both remain on the read path.
+
 Two keys are excluded: `dump_vars` and `arg_direction_overrides_vars` name a
 tensor as bookkeeping (dump marking, `NoDep` opt-out) rather than accessing it.
 

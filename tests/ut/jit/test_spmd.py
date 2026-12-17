@@ -198,6 +198,23 @@ def test_jit_spmd_for_loop():
     )
 
 
+def test_spmd_loop_stores_preserve_external_out():
+    """Disjoint writes must not change the entry signature during tensor-to-tile lowering."""
+    torch = pytest.importorskip("torch")
+
+    @jit
+    def store(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+        for core in pl.spmd(2):
+            for row in pl.range(2):
+                tile = pl.slice(x, [16, 32], [row * 16, core * 32])
+                out = pl.assemble(out, pl.add(tile, 1.0), [row * 16, core * 32])
+
+    program = store.lower(torch.empty(32, 64), torch.empty(32, 64))
+    entry = program.get_function("store")
+    assert entry is not None
+    assert list(entry.param_directions) == [ir.ParamDirection.In, ir.ParamDirection.Out]
+
+
 def test_jit_spmd_with_form():
     """``with pl.spmd(N): kernel(...)`` dispatching a @pl.jit.incore dep."""
     torch = pytest.importorskip("torch")
