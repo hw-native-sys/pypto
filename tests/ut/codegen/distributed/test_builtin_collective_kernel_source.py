@@ -1223,8 +1223,8 @@ def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_
 def _buffer_domains(source):
     """Map source allocation names to generated domain handles and engine flags."""
     result = {}
-    for body, handle in re.findall(
-        r"with \(_domain_provider or orch.allocate_domain\)\((.*?)\) as (\w+):", source, re.S
+    for handle, body in re.findall(
+        r"(__comm_d\d+) = orch\.get_or_allocate_domain\((.*?)retain_after_run=", source, re.S
     ):
         for name in re.findall(r'CommBufferSpec\(name="([^"]+)"', body):
             # WindowBuffer names retain the source allocation prefix after SSA.

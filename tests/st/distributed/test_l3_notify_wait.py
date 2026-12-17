@@ -28,9 +28,9 @@ rank 1's tag (2) and rank 1 reads rank 0's tag (1), so ``outputs == [2, 1]``.
 A missing/incorrect wait would let the read race ahead of the peer's notify
 and observe the zero-initialised cell.
 
-The persistent test dispatches the same prepared program three times. Since the
-notifications accumulate, a retained window that is not reset would produce
-``[4, 2]`` on the second dispatch instead of ``[2, 1]``.
+The transient test dispatches three times with fresh counters. For retained
+windows the wait threshold may already be satisfied, so check the cumulative
+signal only after both ranks have completed the Run.
 
 Runs on 2 devices via ``DistributedConfig(device_ids=device_ids[:2], ...)``.
 Pytest skips only when fewer than 2 devices are available.
@@ -146,20 +146,43 @@ class TestL3NotifyWait:
         compiled(outputs)
         self._assert_signal_exchange(outputs)
 
-    def test_persistent_signal_exchange_resets_retained_window(self, test_config, device_ids):
-        """Repeated persistent dispatches reuse a CommDomain with fresh window contents."""
+    def test_transient_signal_exchange_gets_fresh_window_contents(self, test_config, device_ids):
+        """Simpler releases each transient domain, so counters start at zero on each Run."""
         compiled = self._compile(test_config, device_ids)
         outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
 
-        with compiled.prepare(persistent=True) as worker:
+        with compiled.prepare(persistent=False) as worker:
             allocation_count_before = worker._w._next_alloc_id
             for _ in range(3):
                 outputs.zero_()
                 worker(outputs)
                 self._assert_signal_exchange(outputs)
-            assert worker._w._next_alloc_id == allocation_count_before + 1, (
-                "persistent dispatches must allocate the generated CommDomain exactly once"
-            )
+                assert not worker._w.live_domains
+            assert worker._w._next_alloc_id - allocation_count_before == 3
+
+    def test_persistent_signal_accumulates_across_runs(self, test_config, device_ids):
+        """Read counters after both ranks complete, including the second notify."""
+        import ctypes  # noqa: PLC0415
+
+        compiled = self._compile(test_config, device_ids)
+        outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
+        with compiled.prepare(persistent=True) as worker:
+            native = worker._w
+            readback = native.create_buffer(4)
+            try:
+                worker(outputs)
+                self._assert_signal_exchange(outputs)
+                (first,) = native.live_domains.values()
+                worker(outputs)
+                (second,) = native.live_domains.values()
+                assert first is second
+                for rank, expected in enumerate((4, 2)):
+                    (signal,) = second[rank].buffers.values()
+                    native.copy_from(readback, signal, nbytes=4)
+                    assert ctypes.c_int32.from_address(int(readback.base)).value == expected
+            finally:
+                native.release_buffer(readback)
+        assert first.freed
 
 
 if __name__ == "__main__":

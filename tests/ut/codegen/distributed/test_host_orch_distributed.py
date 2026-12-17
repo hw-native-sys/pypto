@@ -11,9 +11,7 @@
 
 Covers four orthogonal pieces of the host_orch emit:
 
-1. Programs with at least one comm domain wrap the body in
-   ``with orch.allocate_domain(name=..., workers=..., window_size=...,
-   buffers=[CommBufferSpec(...)]) as __comm_d0:``.
+1. Generated domains use ``orch.get_or_allocate_domain`` on every Run.
 2. DistributedTensor formal → ``add_tensor(__comm_d0[<r>]
    .buffers["<name>"].tensor(shapes=..., dtype=...), ...)``.
 3. Explicit CommCtx scalar:
@@ -221,7 +219,7 @@ def test_host_orch_unhandled_tensor_op_is_rejected():
 
 
 # ---------------------------------------------------------------------------
-# Positive: DistributedTensor formals + device= → with orch.allocate_domain
+# Positive: DistributedTensor formals + device= → generated domain
 # + Buffer.tensor + add_scalar(ctx) + worker= + world_size lowering
 # ---------------------------------------------------------------------------
 
@@ -482,12 +480,8 @@ def test_const_device_kwarg_renders_literal_worker():
     assert "__comm_d0[0].device_ctx" in code, code
 
 
-def test_comm_group_program_emits_domain_provider_with_block():
-    """Programs with ``pld.alloc_window_buffer`` emit a
-    ``with (_domain_provider or orch.allocate_domain)(...)`` wrapping the
-    for-loop body. The optional provider lets persistent execution retain a
-    domain, while the fallback preserves one-shot behavior. Both paths bind
-    the same ``__comm_d0`` handle used below."""
+def test_comm_group_program_emits_retained_domain():
+    """Direct execution reacquires the domain without exiting the handle's own scope."""
 
     @pl.program
     class Prog:
@@ -504,14 +498,14 @@ def test_comm_group_program_emits_domain_provider_with_block():
             return pl.assemble(destination, data, [0])  # type: ignore[return-value]
 
     code = _lower(Prog)
-    # The with-block opens with the literal spec list and binds the handle.
-    assert "_domain_provider=None" in code, code
-    assert re.search(r"with \(_domain_provider or orch\.allocate_domain\)\(", code), code
-    assert re.search(r'name="comm_d0",', code), code
+    assert "host_orch._has_internal_domains = True" in code
+    assert "__comm_d0 = orch.get_or_allocate_domain(" in code
+    assert "retain_after_run=persistent," in code
+    assert 'name=domain_prefix + "comm_d0",' in code
     # Empty CommDomainScopeStmt.devices_ (this program declares no explicit subset on
-    # the alloc) lowers to `workers=[*range(world_size)]` — resolved at
+    # the alloc) lowers to `members=[*range(world_size)]` — resolved at
     # orch_fn time against the runner-bound `world_size` kwarg.
-    assert re.search(r"workers=\[\*range\(world_size\)\],", code), code
+    assert "members=[*range(world_size)]," in code
     # window_size is the sum of aligned physical slot sizes. Each spec keeps
     # its exact logical size in count and exposes only its physical size via
     # nbytes.
@@ -523,7 +517,6 @@ def test_comm_group_program_emits_domain_provider_with_block():
         rf'CommBufferSpec\(name="data_buf", dtype="opaque", count=\(64 \* 4\), nbytes={aligned_size}\),',
         code,
     ), code
-    assert "as __comm_d0:" in code, code
     # All buffer / device_ctx lookups go through the handle; the legacy
     # ``contexts`` parameter must not appear anywhere.
     assert "contexts[" not in code, code
@@ -802,15 +795,13 @@ def test_hoisted_world_size_temp_in_alloc_size_lowers_to_kwarg():
     code = _lower(Prog)
     assert re.search(r"window_size=\(.*\bworld_size\b.*\),", code), code
     assert re.search(r"CommBufferSpec\(.*\bworld_size\b.*\),", code), code
-    alloc_block = code.split("with (_domain_provider or orch.allocate_domain)(")[1].split(") as __comm_d0:")[
-        0
-    ]
+    alloc_block = code.split("__comm_d0 = orch.get_or_allocate_domain(")[1].split("retain_after_run=")[0]
     assert "n__ssa_v0" not in alloc_block and " n " not in alloc_block and " n*" not in alloc_block, code
 
 
 # ---------------------------------------------------------------------------
 # Multi-comm-domain: two allocs dispatched to disjoint device subsets emit
-# nested ``with orch.allocate_domain(...)`` blocks and route each
+# nested domain scopes and route each
 # DistributedTensor through its own ``__comm_d<idx>`` handle.
 # Mirrors the IR-level test
 # ``test_two_allocs_different_descriptors_two_groups`` in
@@ -818,10 +809,10 @@ def test_hoisted_world_size_temp_in_alloc_size_lowers_to_kwarg():
 # ---------------------------------------------------------------------------
 
 
-def test_two_groups_emit_nested_allocate_domain():
+def test_two_groups_emit_domain_acquisitions():
     """Two ``pld.alloc_window_buffer`` allocs dispatched to disjoint
-    device subsets (``device=0/1`` vs ``device=2/3``) emit two nested
-    ``with orch.allocate_domain(...)`` blocks; each dispatch routes its
+    device subsets (``device=0/1`` vs ``device=2/3``) acquire two
+    domains. Each dispatch routes its
     DistributedTensor arg through the matching ``__comm_d<idx>`` handle.
     """
 
@@ -851,29 +842,16 @@ def test_two_groups_emit_nested_allocate_domain():
 
     # Both groups emit their own allocate_domain block, in source order.
     d0_match = re.search(
-        r'with \(_domain_provider or orch\.allocate_domain\)\(\s*name="comm_d0",\s*workers=\[0, 1\],',
+        r'__comm_d0 = orch\.get_or_allocate_domain\(\s*name=domain_prefix \+ "comm_d0",\s*members=\[0, 1\],',
         code,
     )
     d1_match = re.search(
-        r'with \(_domain_provider or orch\.allocate_domain\)\(\s*name="comm_d1",\s*workers=\[2, 3\],',
+        r'__comm_d1 = orch\.get_or_allocate_domain\(\s*name=domain_prefix \+ "comm_d1",\s*members=\[2, 3\],',
         code,
     )
     assert d0_match is not None, code
     assert d1_match is not None, code
     assert d0_match.start() < d1_match.start(), code
-
-    # Each group exposes its own slot via its own handle var.
-    assert re.search(r"as __comm_d0:", code), code
-    assert re.search(r"as __comm_d1:", code), code
-
-    # The d1 block is nested INSIDE d0 — its `with` line is indented further
-    # than d0's. Pull each line and compare leading whitespace.
-    lines = code.split("\n")
-    d0_line = next(line for line in lines if 'name="comm_d0"' in line)
-    d1_line = next(line for line in lines if 'name="comm_d1"' in line)
-    d0_indent = len(d0_line) - len(d0_line.lstrip())
-    d1_indent = len(d1_line) - len(d1_line.lstrip())
-    assert d1_indent > d0_indent, (d0_line, d1_line)
 
     # Each dispatch's DistributedTensor arg routes through the right handle.
     # group A dispatches: __comm_d0[...].buffers["buf_a"].tensor(...)
@@ -2600,7 +2578,7 @@ def test_host_local_window_can_share_chip_with_device_peer_access():
                 self.chip(local, peer, device=rank)
 
     code = _lower(Prog)
-    assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
+    assert code.count("orch.get_or_allocate_domain(") == 2
     assert code.count("memory_source=AddressSpace.HOST") == 1
     assert "sdma" not in code
 
@@ -2818,7 +2796,7 @@ def test_primitive_engines_split_buffers_or_reject_aliases(
             _lower(program)
     else:
         code = _lower(program)
-        assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
+        assert code.count("orch.get_or_allocate_domain(") == 2
         assert code.count('workspace_engines=("urma",)') == 1
         assert 'workspace_engines=("mte",)' not in code
 
@@ -2828,7 +2806,7 @@ def test_primitive_engines_split_buffers_or_reject_aliases(
 def test_primitive_remote_engines_different_domains(mte_op, async_op):
     program = _primitive_engine_program(mte_op, async_op, local_peer=False, same_domain=False)
     code = _lower(program)
-    assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
+    assert code.count("orch.get_or_allocate_domain(") == 2
 
 
 @pytest.mark.parametrize("async_op", ["get", "put", "scatter_get", "gather_put"])
@@ -2840,9 +2818,7 @@ def test_async_local_window_does_not_require_remote_urma(async_op, same_domain):
         "get", async_op, local_peer=False, same_domain=same_domain, window_local=True
     )
     code = _lower(program)
-    domains = re.findall(
-        r"with \(_domain_provider or orch\.allocate_domain\)\((.*?)\) as __comm_d\d+:", code, re.S
-    )
+    domains = re.findall(r"__comm_d\d+ = orch\.get_or_allocate_domain\((.*?)retain_after_run=", code, re.S)
     assert len(domains) == 2
     (urma,) = [domain for domain in domains if 'workspace_engines=("urma",)' in domain]
     assert 'name="async_buf__ssa_v0"' in urma
@@ -3017,7 +2993,7 @@ def test_primitive_remote_engines_default_pipeline(tmp_path, mte_op, local_peer,
     else:
         result = ir.compile(program, output_dir=str(tmp_path), platform="a5", skip_ptoas=True)
         code = (result.output_dir / "orchestration" / "host_orch.py").read_text()
-        assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
+        assert code.count("orch.get_or_allocate_domain(") == 2
         assert code.count('workspace_engines=("urma",)') == 1
 
 
@@ -3056,7 +3032,7 @@ def test_materialized_scope_splits_when_buffers_gain_distinct_engines(ascend_bac
     code = _lower(updated)
     assert code.count('workspace_engines=("sdma",)') == int(needs_sdma)
     assert ("host._requires_sdma = True" in code) == needs_sdma
-    assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
+    assert code.count("orch.get_or_allocate_domain(") == 2
     assert code.count('workspace_engines=("urma",)') == 1
 
 

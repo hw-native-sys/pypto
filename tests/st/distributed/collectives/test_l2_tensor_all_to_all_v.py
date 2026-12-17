@@ -512,7 +512,7 @@ def test_l2_all_to_all_v_staging_chunks(case_run, test_config):
     # Large cases span multiple ping/pong turns plus a partial final chunk,
     # in both the multi-peer-per-core and the two-lanes-per-peer branches.
     # Different payloads on reused windows expose stale or undrained buffers.
-    with compiled.prepare(config=config, persistent=True, reset_persistent_windows=False) as worker:
+    with compiled.prepare(config=config, persistent=True) as worker:
         for iteration in range(3):
             inputs.copy_(((pattern + iteration * 17) % 251 - 125).to(torch_dtype))
             expected = torch.zeros_like(outputs)

@@ -252,7 +252,7 @@ sequential calls.
 | Constraint | Why |
 | ---------- | --- |
 | One signal must not be shared between mesh (`[NR, 1]`) and ring (`[2*(NR-1), NR]`) allreduce | Mesh addresses `[rank, 0]`; ring addresses `[row, rank]` — a shape mismatch, checked at lowering time |
-| A call aborted mid-flight (error / timeout) leaves the signal non-zero | Credits leak; recover via a host-side reset (`reset_persistent_windows`) before the next dispatch |
+| A call aborted mid-flight (error / timeout) leaves the signal non-zero | After outstanding work has stopped, recreate the domain before reusing the signal |
 
 Because the protocol is call-local, InCore collectives support rank-uniform
 `for` / `while` / `if` — each call is a closed cycle, so the same compile-time

@@ -1957,8 +1957,7 @@ void BindIR(nb::module_& m) {
       .value("Hierarchy", ScopeKind::Hierarchy, "Distributed hierarchy scope (uses level/role)")
       .value("Spmd", ScopeKind::Spmd, "SPMD dispatch scope (core_num/sync_start)")
       .value("Runtime", ScopeKind::Runtime, "Runtime orchestration scope (SIMPLER_SCOPE wrapper)")
-      .value("CommDomain", ScopeKind::CommDomain,
-             "Comm-domain scope (with orch.allocate_domain(...) wrapper for host_orch window buffers)")
+      .value("CommDomain", ScopeKind::CommDomain, "Comm-domain scope for HOST window buffers")
       .value("SplitAiv", ScopeKind::SplitAiv, "Explicit AIV-split region (pl.split_aiv)")
       .value("Graph", ScopeKind::Graph, "Recordable orchestration region (pl.graph)")
       .value("Reg", ScopeKind::Reg, "Register lexical region")
@@ -2188,9 +2187,8 @@ void BindIR(nb::module_& m) {
   auto comm_domain_scope_stmt_class = nb::class_<CommDomainScopeStmt, ScopeStmt>(
       ir, "CommDomainScopeStmt",
       "CommDomain scope: wraps host_orch use sites of a comm-domain's WindowBuffers. "
-      "Codegen lowers to `with orch.allocate_domain(name=..., workers=..., window_size=..., "
-      "buffers=[...]) as __comm_d<n>:`. Synthesized by MaterializeCommDomainScopes pass; no user DSL "
-      "surface.");
+      "The generated HOST entry reuses the Worker's domain unless the caller supplies a scoped "
+      "allocation policy. Synthesized by MaterializeCommDomainScopes.");
   comm_domain_scope_stmt_class.def(
       "__init__",
       [](CommDomainScopeStmt* self, std::vector<int64_t> devices, std::vector<WindowBufferPtr> slots,

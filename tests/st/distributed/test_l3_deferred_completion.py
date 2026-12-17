@@ -34,7 +34,7 @@ at the platform's AIV saturation point; it does not treat either unrelated
 runtime capacity as a core-release requirement.
 
 The persistent case runs the same compiled graph for monotonically increasing
-epochs with persistent-window reset explicitly disabled. The first payload
+epochs with the previous signal values retained. The first payload
 lane and the signal both carry the epoch, so a consumer that observes stale
 payload or a waiter registration left behind by the prior call fails. A
 separate one-waiter case holds the epoch at one after priming the signal, which
@@ -206,7 +206,6 @@ def test_deferred_completion_releases_cores_and_reuses_wait_table(test_config, d
     with compiled.prepare(
         config=test_config,
         persistent=True,
-        reset_persistent_windows=False,
     ) as worker:
         for epoch in range(1, 4):
             inputs[0].fill_(1)
@@ -228,7 +227,6 @@ def test_deferred_completion_reuses_already_ready_registration(test_config, devi
     with compiled.prepare(
         config=test_config,
         persistent=True,
-        reset_persistent_windows=False,
     ) as worker:
         # The first call primes signal=1 after registering against a fresh
         # counter. The next two calls register against that already-ready
@@ -256,7 +254,6 @@ def test_deferred_completion_a5_cross_rank_correctness(test_config, device_ids, 
     with compiled.prepare(
         config=test_config,
         persistent=True,
-        reset_persistent_windows=False,
     ) as worker:
         for epoch in range(1, 3):
             inputs[0].fill_(1)
@@ -393,7 +390,7 @@ def test_hbg_deferred_completion(test_config, device_ids, tmp_path, in_graph, _s
     if test_config.codegen_only:
         return
 
-    with compiled.prepare(config=config, persistent=True, reset_persistent_windows=False) as worker:
+    with compiled.prepare(config=config, persistent=True) as worker:
         for invocation in range(2):
             # A Graph definition lives for one chip run. Two submissions within
             # that run exercise recording and replay with distinct scalar rows.

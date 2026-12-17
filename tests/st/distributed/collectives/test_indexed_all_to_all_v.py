@@ -193,7 +193,7 @@ def _run_persistent_indexed_exchange(compiled, mode: str) -> None:
         tensor.share_memory_()
 
     # Reuse live signals/queue state without clearing persistent windows.
-    with compiled.prepare(persistent=True, reset_persistent_windows=False) as worker:
+    with compiled.prepare(persistent=True) as worker:
         registered = worker.register(compiled)
         for iteration in range(3):
             inputs.add_(iteration)
