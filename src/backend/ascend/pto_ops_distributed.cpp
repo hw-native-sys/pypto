@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/ir/op/distributed/async_transfer.h"
 
 namespace pypto {
 namespace backend {
@@ -1460,9 +1461,9 @@ static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string
   return session_ref;
 }
 
-static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeUrmaEventTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
-  const bool is_put = ir::IsOp(op, "pld.tile.put_async");
+  const bool is_put = ir::IsUrmaGatherPut(op);
   const auto dst = ir::AsVarLike(op->args_[0]);
   const auto src = ir::AsVarLike(op->args_[2]);
   const auto* kind = is_put ? "Gather PUT" : "Scatter GET";
@@ -1695,8 +1696,10 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
         });
   }
   reg("pld.system.make_session", MakeUrmaSessionCodegenPTO);
-  reg("pld.tile.put_async", MakeUrmaTileTransferCodegenPTO);
-  reg("pld.tile.get_async", MakeUrmaTileTransferCodegenPTO);
+  reg("pld.tensor.put_async_event", MakeUrmaEventTransferCodegenPTO);
+  reg("pld.tensor.get_async_event", MakeUrmaEventTransferCodegenPTO);
+  reg("pld.tile.put_async", MakeUrmaEventTransferCodegenPTO);
+  reg("pld.tile.get_async", MakeUrmaEventTransferCodegenPTO);
   reg("pld.system.wait_event", MakeWaitEventCodegenPTO);
   // Deferred transfers register their completion when submitted.
   reg("pld.system.defer_wait_event", [](const ir::CallPtr&, codegen::CodegenBase&) { return std::string{}; });

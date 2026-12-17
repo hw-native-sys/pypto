@@ -185,6 +185,8 @@ def _check_call(name: str, target: backend.BackendType, args: tuple[ir.Var, ...]
         "system.get_buf",
         "system.rls_buf",
         "pld.tensor.put_async",
+        "pld.tensor.put_async_event",
+        "pld.tensor.get_async_event",
         "pld.tensor.indexed_all_to_all_v",
     ],
 )

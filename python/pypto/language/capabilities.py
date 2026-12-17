@@ -163,6 +163,7 @@ def _register_contracts() -> None:
         "tensor.put_async",
         "tensor.get_async",
         "tensor.get_async_event",
+        "tensor.put_async_event",
         "tile.get_async",
         "tile.put_async",
         "system.make_session",

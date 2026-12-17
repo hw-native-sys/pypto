@@ -64,6 +64,8 @@ def test_backend_inventory_preserves_architecture_exclusions():
             "pld.tile.put_async",
             "pld.tensor.put_async",
             "pld.tensor.get_async",
+            "pld.tensor.get_async_event",
+            "pld.tensor.put_async_event",
             "tile.tget_scale_addr",
             "tile.tquant_mx_raw",
             "tile.tmov_x2zz",

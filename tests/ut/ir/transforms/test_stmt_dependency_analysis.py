@@ -193,7 +193,8 @@ class TestStmtDependencyGraph:
                 src: pld.DistributedTensor[[16], pl.FP32],
                 cond: pl.Scalar[pl.BOOL],
             ):
-                out, event = pld.tensor.get_async_event(dst, 1, src)
+                session = pld.system.make_session(pld.get_comm_ctx(src))
+                out, event = pld.tensor.get_async_event(dst, 1, src, session=session)
                 _first = pl.tile.load(src, [0], [16])
                 _second = pl.tile.load(src, [0], [16])
                 if cond:
