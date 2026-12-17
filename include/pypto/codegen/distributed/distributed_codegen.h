@@ -236,7 +236,7 @@ class DistributedCodegen : public CodegenBase {
   /// Collect AssignStmt defs from a HOST orchestrator body so comm-slot size
   /// lowering can unwrap CSE/SSA temps (e.g. ``t = pld.system.world_size()``)
   /// before the body walk reaches ``VisitStmt_(CommDomainScopeStmtPtr)``, which
-  /// emits the ``with orch.allocate_domain(...)`` line ahead of any inner
+  /// emits the domain specification ahead of any inner
   /// AssignStmt — so referenced temps are not yet bound in the emitted Python
   /// when the scope's ``window_size`` / ``CommBufferSpec`` lines are written.
   void CollectHostOrchVarDefs(const ir::FunctionPtr& func);
@@ -335,6 +335,9 @@ class DistributedCodegen : public CodegenBase {
   std::set<std::string> window_source_keys_;
   bool requires_host_domain_ = false;
   bool requires_sdma_ = false;
+  bool has_internal_domains_ = false;
+  std::string domain_prefix_var_;
+  std::string persistent_var_;
   bool is_worker_context_{false};
   int task_args_counter_{0};  // Counter for generating unique TaskArgs variable names
 

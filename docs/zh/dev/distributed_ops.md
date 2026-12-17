@@ -47,7 +47,7 @@ SSA 值而存在。
 
 支持的传输矩阵、使用模式、ABI 说明和失败诊断见[异步传输校验](distributed_async.md)。
 
-### PUT 和 GET 的显式完成（前端与 IR）
+### PUT 和 GET 的显式完成
 
 | 操作 | 结果 |
 | ---- | ---- |
@@ -63,9 +63,14 @@ PUT 的目标与 GET 的源分别位于远端窗口。对同一 InCore `Distribu
 不同的远端窗口形参分别创建 session，即使 HOST 将它们放在同一通信域。
 对于 engine 和来源 window 相同的重复 `make_session` 调用，编译器可以将其合并；
 每次提交仍遵守一个提交对应一个 event 的完成契约。
-Tensor GET 的事件使用 `wait_event(event)` 或 `defer_wait_event(event)`。对于 Tile PUT 和 GET，
-等待和移交也可传入发起该次提交的 session。核内等待返回成功标志；
-移交将完成责任交给 task，依赖方在发起 task 逻辑完成后可以使用目标。A5 TMR 上，接 `wait_event` 的 tile GET 生成 PTOAS 原生 Scatter GET 和 wait，接 `defer_wait_event` 的 tile GET 调用 Simpler 完成提交和登记。每个可等待的 GET 必须在同一分支、同一次循环迭代中完成一次配对。A5 TMR 通过 Simpler Gather PUT 生成接 `defer_wait_event` 的 tile PUT。Tensor 层的事件 GET 目前仅支持前端和 IR。
+
+在 A5 TMR 上，每个可等待的 Tile PUT 或 GET 事件都必须在同一分支、同一次循环迭代中完成一次配对。
+两种完成操作都可以将发起传输的 session 作为第二个参数传入。
+
+- `wait_event(event)` 在当前核内等待原生 Gather PUT 或 Scatter GET 事件，返回成功标志。
+- `defer_wait_event(event)` 由 Simpler 将完成条件登记到发起传输的任务。依赖该任务的下游任务在其退役后可以使用结果。
+
+Tensor GET 的完成操作只接受事件参数，目前仅支持前端和 IR。
 
 同一个 session 可以依次从不同 peer 取数。下例中，两个 GET 的 event 都交给了 `defer_wait_event`，因此 Simpler 会为发起任务登记这两次传输的完成条件。依赖该任务的下游任务在其逻辑完成后可以使用两个目标张量。
 
@@ -216,7 +221,7 @@ cell 上 —— set 可能会覆盖已经被推高的计数器。
 | 约束 | 原因 |
 | ---- | ---- |
 | 同一个 signal 不能在 mesh（`[NR, 1]`）和 ring（`[2*(NR-1), NR]`）allreduce 之间共享 | mesh 寻址 `[rank, 0]`；ring 寻址 `[row, rank]` —— 形状不匹配，在降级时检查 |
-| 调用在中途被中止（错误/超时）会留下 signal 为非零 | 信用泄漏；在下一次 dispatch 之前通过 host 端重置（`reset_persistent_windows`）恢复 |
+| 调用在中途被中止（错误/超时）会留下 signal 为非零 | 确认未完成的任务已停止后，重新建域再复用信号 |
 
 由于协议是调用局部的，InCore 集合通信支持 rank 间一致执行的 `for` / `while` /
 `if` —— 每次调用都是封闭循环，因此相同的编译期 `expected` 值在每次迭代中复用。

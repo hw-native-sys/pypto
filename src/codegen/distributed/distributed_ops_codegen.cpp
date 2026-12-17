@@ -228,8 +228,8 @@ REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
 // pld.tensor.alloc_window_buffer — host-side marker, no runtime emission.
 //
 // The alloc op is consumed at compile time by ``MaterializeCommDomainScopes``; the
-// resulting ``WindowBuffer`` metadata is emitted by ``EmitCommDomainAllocations``
-// as part of the ``orch.allocate_domain(buffers=[CommBufferSpec(...), ...])``
+// resulting ``WindowBuffer`` metadata is emitted as part of the domain's
+// ``buffers=[CommBufferSpec(...), ...]``
 // spec list wrapping the host_orch body. The host_orch.py module never needs
 // to reach for the IR-level alloc op again — chip dispatch reads the device
 // wire view from ``__comm_d0[r].buffers["<name>"].tensor(...)`` instead. Returning

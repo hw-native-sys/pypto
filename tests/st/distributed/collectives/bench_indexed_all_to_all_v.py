@@ -222,7 +222,7 @@ def main():
         for kernel_config in compiled.output_dir.rglob("kernel_config.py"):
             invalidate_binary_context(kernel_config.parent)
         capture = runtime_output_directory(compiled)
-        with compiled.prepare(persistent=True, reset_persistent_windows=False) as worker:
+        with compiled.prepare(persistent=True) as worker:
             handle = worker.register(compiled)
             handle(*args, config=RunConfig(enable_chip_swimlane=1, save_kernels=True))
         if indexed:
@@ -255,7 +255,6 @@ def main():
             warmup=warmup,
             rounds=rounds,
             persistent=True,
-            reset_persistent_windows=False,
             indexed_recv_counts_local=indexed,
             remote_only=remote_only,
             indexed_self_transport="MTE 8-stage all-AIV pipeline between URMA submit and CQ wait"

@@ -9,18 +9,19 @@
 
 """Multicore mesh and ring AllReduce inside a single CHIP pipeline per rank."""
 
+import functools
 import sys
-from dataclasses import replace
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
+from harness import st
 from pypto import DataType
-from pypto.ir import DistributedConfig
 
 
-def _build_l2_allreduce(
+def _build_l2_allreduce(  # noqa: PLR0913
     nr: int,
     size: int,
     cores: int,
@@ -95,118 +96,194 @@ def _build_l2_allreduce(
     return host
 
 
-@pytest.mark.parametrize(
-    ("nr", "size", "cores", "stride", "dtype", "reduce_op"),
-    [
-        pytest.param(2, 17, 2, 2, pl.FP32, pld.ReduceOp.Sum, id="idle-block"),
-        pytest.param(2, 4127, 4, 6, pl.FP32, pld.ReduceOp.Sum, id="wide-stride"),
-        pytest.param(2, 1031, 4, 4, pl.FP16, pld.ReduceOp.Max, id="fp16-max-then-sum"),
-        pytest.param(4, 1041, 2, 2, pl.FP32, pld.ReduceOp.Sum, id="four-ranks"),
-        pytest.param(2, 1024, 3, 3, pl.FP32, pld.ReduceOp.Min, id="odd-width-min"),
-        pytest.param(2, 513, 2, 2, pl.FP16, pld.ReduceOp.Prod, id="fp16-prod"),
-    ],
-)
-def test_l2_allreduce_signal_reuse(test_config, device_ids, nr, size, cores, stride, dtype, reduce_op):
-    _check_signal_reuse(test_config, device_ids, nr, size, cores, stride, dtype, reduce_op, mode="mesh")
+_REDUCE_FN = {
+    pld.ReduceOp.Sum: torch.sum,
+    pld.ReduceOp.Max: torch.amax,
+    pld.ReduceOp.Min: torch.amin,
+    pld.ReduceOp.Prod: torch.prod,
+}
 
 
-@pytest.mark.parametrize(
-    ("nr", "size", "cores", "stride"),
-    [
-        pytest.param(2, 513, 1, 1, id="ring-p2-single"),
-        pytest.param(2, 17, 4, 4, id="ring-p2-idle"),
-        pytest.param(2, 4127, 4, 6, id="ring-p2-wide-stride"),
-        pytest.param(4, 4097, 3, 3, id="ring-p4-ragged"),
-    ],
-)
-def test_l2_ring_allreduce_signal_reuse(test_config, device_ids, nr, size, cores, stride):
-    # At P=2 both neighbors are the same peer. P=4 exercises separate left
-    # and right neighbors and multiple forwarding rounds before reuse.
-    _check_signal_reuse(
-        test_config, device_ids, nr, size, cores, stride, pl.FP32, pld.ReduceOp.Sum, mode="ring"
-    )
-
-
-@pytest.mark.parametrize("mode", ["mesh", "ring"])
-def test_l2_allreduce_runtime_core_num(test_config, device_ids, mode):
-    _check_signal_reuse(
-        test_config, device_ids, 2, 4127, 4, 4, pl.FP32, pld.ReduceOp.Sum, mode=mode, runtime_width=True
-    )
-
-
-@pytest.mark.parametrize(("mode", "nr", "signal_ranks"), [("mesh", 2, 1), ("ring", 4, 2)])
-def test_chip_allreduce_rejects_wrong_signal_domain(test_config, device_ids, mode, nr, signal_ranks):
-    # The shape is valid for a smaller domain. The bound CommContext is the
-    # first source of the actual rank count on the CHIP path. Exercise fatal
-    # completion only in simulation to avoid poisoning a hardware worker.
-    if not test_config.platform.endswith("sim") or len(device_ids) < nr:
-        pytest.skip(f"requires {nr} simulated devices")
-    program = _build_l2_allreduce(
-        nr, 1024, 2, 4, pl.FP32, pld.ReduceOp.Sum, mode=mode, signal_ranks=signal_ranks
-    )
-    inputs = torch.ones((nr, 1, 1024))
-    args = (inputs, torch.tensor([2], dtype=torch.int16), torch.empty_like(inputs))
-    compiled = program.compile(
-        *args,
-        config=replace(
-            test_config,
-            distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0),
-        ),
-    )
-    # TensorMap surfaces INVALID_ARGS (-5). HostBuildGraph maps a failed
-    # device completion to ASYNC_REGISTRATION_FAILED (-103).
-    with pytest.raises(RuntimeError, match=r"failed with code -(?:5|103)\b"):
-        compiled(*args, config=test_config)
-
-
-def _check_signal_reuse(
-    test_config, device_ids, nr, size, cores, stride, dtype, reduce_op, *, mode, runtime_width=False
-):
-    if len(device_ids) < nr:
-        pytest.skip(f"L2 allreduce needs {nr} devices, got {device_ids}")
-
+def _make_l2_inputs(nr: int, size: int, dtype: DataType) -> torch.Tensor:
     # Use small exact integers for both precisions and vary the winning rank by column.
     torch_dtype = torch.float16 if dtype == pl.FP16 else torch.float32
-    inputs = (torch.arange(nr * size).remainder(31) - 15).reshape(nr, 1, size).to(torch_dtype)
-    # Exercise both sides of the SPMD guard and a request with more blocks
-    # than signal lanes. The participating blocks must still cover all tiles.
-    widths = (1, 0, 3, -1, 4, stride + 1) if runtime_width else (cores,)
-    requested = torch.tensor([widths[0]], dtype=torch.int16)
-    outputs = torch.empty_like(inputs)
-    program = _build_l2_allreduce(
-        nr, size, cores, stride, dtype, reduce_op, mode=mode, runtime_width=runtime_width
-    )
-    compiled = program.compile(
-        inputs,
-        requested,
-        outputs,
-        config=replace(
-            test_config,
-            distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0),
-        ),
-    )
+    return (torch.arange(nr * size).remainder(31) - 15).reshape(nr, 1, size).to(torch_dtype)
 
-    next_levels = compiled.output_dir / "next_levels"
+
+def _expected_static_allreduce(inputs: torch.Tensor, nr: int, reduce_op: pld.ReduceOp) -> torch.Tensor:
+    reduce_fn = _REDUCE_FN[reduce_op]
+    return (reduce_fn(inputs, dim=0) * nr).expand_as(inputs).contiguous()
+
+
+def _assert_l2_chip_pipeline_layout(work_dir) -> None:
+    next_levels = work_dir / "next_levels"
     assert (next_levels / "chip_pipeline").is_dir()
     assert not any(path.name.startswith("builtin.tensor.") for path in next_levels.iterdir())
 
-    reduce_fn = {
-        pld.ReduceOp.Sum: torch.sum,
-        pld.ReduceOp.Max: torch.amax,
-        pld.ReduceOp.Min: torch.amin,
-        pld.ReduceOp.Prod: torch.prod,
-    }[reduce_op]
+
+def _make_signal_reuse_param(  # noqa: PLR0913
+    nr: int,
+    size: int,
+    cores: int,
+    stride: int,
+    dtype: DataType,
+    reduce_op: pld.ReduceOp,
+    *,
+    mode: str,
+    param_id: str,
+) -> Any:
+    safe_id = param_id.replace("-", "_")
+    return pytest.param(
+        st.case(
+            functools.partial(_build_l2_allreduce, nr, size, cores, stride, dtype, reduce_op, mode=mode),
+            name=f"l2_allreduce_{mode}_{safe_id}",
+            inputs={
+                "inputs": st.tensor(
+                    (nr, 1, size), dtype, init=functools.partial(_make_l2_inputs, nr, size, dtype)
+                ),
+                "requested": st.full((1,), cores, pl.INT16),
+                "outputs": st.full((nr, 1, size), float("nan"), dtype),
+            },
+            golden=lambda t, p=nr, op=reduce_op: _expected_static_allreduce(t["inputs"], p, op),
+            rtol=0.0,
+            atol=0.0,
+        ),
+        marks=pytest.mark.multi_card(nr),
+        id=param_id,
+    )
+
+
+@st.cases(
+    _make_signal_reuse_param(2, 17, 2, 2, pl.FP32, pld.ReduceOp.Sum, mode="mesh", param_id="idle-block"),
+    _make_signal_reuse_param(2, 4127, 4, 6, pl.FP32, pld.ReduceOp.Sum, mode="mesh", param_id="wide-stride"),
+    _make_signal_reuse_param(
+        2, 1031, 4, 4, pl.FP16, pld.ReduceOp.Max, mode="mesh", param_id="fp16-max-then-sum"
+    ),
+    _make_signal_reuse_param(4, 1041, 2, 2, pl.FP32, pld.ReduceOp.Sum, mode="mesh", param_id="four-ranks"),
+    _make_signal_reuse_param(2, 1024, 3, 3, pl.FP32, pld.ReduceOp.Min, mode="mesh", param_id="odd-width-min"),
+    _make_signal_reuse_param(2, 513, 2, 2, pl.FP16, pld.ReduceOp.Prod, mode="mesh", param_id="fp16-prod"),
+)
+def test_l2_allreduce_signal_reuse(case_run):
+    case_run.assert_passed()
+    _assert_l2_chip_pipeline_layout(case_run.work_dir)
+
+
+@st.cases(
+    _make_signal_reuse_param(2, 513, 1, 1, pl.FP32, pld.ReduceOp.Sum, mode="ring", param_id="ring-p2-single"),
+    _make_signal_reuse_param(2, 17, 4, 4, pl.FP32, pld.ReduceOp.Sum, mode="ring", param_id="ring-p2-idle"),
+    _make_signal_reuse_param(
+        2, 4127, 4, 6, pl.FP32, pld.ReduceOp.Sum, mode="ring", param_id="ring-p2-wide-stride"
+    ),
+    _make_signal_reuse_param(
+        4, 4097, 3, 3, pl.FP32, pld.ReduceOp.Sum, mode="ring", param_id="ring-p4-ragged"
+    ),
+)
+def test_l2_ring_allreduce_signal_reuse(case_run):
+    # At P=2 both neighbors are the same peer. P=4 exercises separate left
+    # and right neighbors and multiple forwarding rounds before reuse.
+    case_run.assert_passed()
+    _assert_l2_chip_pipeline_layout(case_run.work_dir)
+
+
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(
+    *(
+        pytest.param(
+            st.case(
+                functools.partial(
+                    _build_l2_allreduce,
+                    2,
+                    4127,
+                    4,
+                    4,
+                    pl.FP32,
+                    pld.ReduceOp.Sum,
+                    mode=mode,
+                    runtime_width=True,
+                ),
+                name=f"l2_allreduce_runtime_core_num_{mode}",
+            ),
+            id=mode,
+        )
+        for mode in ("mesh", "ring")
+    )
+)
+def test_l2_allreduce_runtime_core_num(case_run, test_config):
+    case_run.assert_passed()
+    _assert_l2_chip_pipeline_layout(case_run.work_dir)
+    compiled = case_run.compiled
+
+    nr, size, stride = 2, 4127, 4
+    inputs = _make_l2_inputs(nr, size, pl.FP32)
+    # Exercise both sides of the SPMD guard and a request with more blocks
+    # than signal lanes. The participating blocks must still cover all tiles.
+    widths = (1, 0, 3, -1, 4, stride + 1)
+    requested = torch.tensor([widths[0]], dtype=torch.int16)
+    outputs = torch.empty_like(inputs)
+
     # Reuse one compiled program. Change the payload too, so a stale output
     # from a previous dispatch cannot satisfy the next width's golden.
     for width in widths:
         requested.fill_(width)
-        if runtime_width:
-            inputs.add_(1)
+        inputs.add_(1)
         outputs.fill_(torch.nan)
         compiled(inputs, requested, outputs, config=test_config)
         # An empty launch preserves each rank's own staged data on both calls.
-        expected = (reduce_fn(inputs, dim=0) * nr).expand_as(outputs) if width > 0 else inputs
+        expected = (torch.sum(inputs, dim=0) * nr).expand_as(outputs) if width > 0 else inputs
         torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
+
+
+_WRONG_SIGNAL_CASES = (
+    ("mesh", 2, 1),
+    ("ring", 4, 2),
+)
+_WRONG_SIGNAL_RANKS = {
+    f"l2_allreduce_wrong_signal_{mode}_p{nr}_sr{sr}": nr for mode, nr, sr in _WRONG_SIGNAL_CASES
+}
+
+
+@pytest.mark.platforms(
+    "a2a3sim",
+    "a5sim",
+    reason="Exercise fatal completion only in simulation to avoid poisoning a hardware worker",
+)
+@pytest.mark.stages("compile")
+@st.cases(
+    *(
+        pytest.param(
+            st.case(
+                functools.partial(
+                    _build_l2_allreduce,
+                    nr,
+                    1024,
+                    2,
+                    4,
+                    pl.FP32,
+                    pld.ReduceOp.Sum,
+                    mode=mode,
+                    signal_ranks=sr,
+                ),
+                name=f"l2_allreduce_wrong_signal_{mode}_p{nr}_sr{sr}",
+            ),
+            marks=pytest.mark.multi_card(nr),
+            id=f"{mode}-{nr}-{sr}",
+        )
+        for mode, nr, sr in _WRONG_SIGNAL_CASES
+    )
+)
+def test_chip_allreduce_rejects_wrong_signal_domain(case_run, test_config):
+    # The shape is valid for a smaller domain. The bound CommContext is the
+    # first source of the actual rank count on the CHIP path.
+    case_run.assert_passed()
+    nr = _WRONG_SIGNAL_RANKS[case_run.case.name]
+    compiled = case_run.compiled
+    inputs = torch.ones((nr, 1, 1024), dtype=torch.float32)
+    args = (inputs, torch.tensor([2], dtype=torch.int16), torch.empty_like(inputs))
+    # TensorMap surfaces INVALID_ARGS (-5). HostBuildGraph maps a failed
+    # device completion to ASYNC_REGISTRATION_FAILED (-103).
+    with pytest.raises(RuntimeError, match=r"failed with code -(?:5|103)\b"):
+        compiled(*args, config=test_config)
 
 
 if __name__ == "__main__":

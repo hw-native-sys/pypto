@@ -655,18 +655,20 @@ def set_validshape(tensor: Tensor, valid_rows: IntLike, valid_cols: IntLike) -> 
     return Tensor(expr=call_expr)
 
 
-def full(shape: Sequence[IntLike], dtype: DataType, value: int | float) -> Tensor:
+def full(shape: Sequence[IntLike], dtype: DataType, value: int | float | Expr | Scalar) -> Tensor:
     """Create a tensor of specified shape filled with a constant value.
 
     Args:
         shape: Shape of the tensor
         dtype: Data type of tensor elements
-        value: Filling scalar value (int or float)
+        value: Numeric fill value, or the parser's already-folded scalar constant.
+            A non-constant runtime value is not supported.
 
     Returns:
         Tensor wrapping the full operation
     """
-    call_expr = _ir_ops.full(_normalize_intlike(shape), dtype, value)
+    value_expr = value.unwrap() if isinstance(value, Scalar) else value
+    call_expr = _ir_ops.full(_normalize_intlike(shape), dtype, value_expr)
     return Tensor(expr=call_expr)
 
 

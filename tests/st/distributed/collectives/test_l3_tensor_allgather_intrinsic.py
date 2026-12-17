@@ -29,6 +29,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
+from harness import st
 from pypto.ir import DistributedConfig
 from pypto.runtime import RunConfig
 
@@ -144,59 +145,32 @@ def _build_allgather_in_spmd_program(n_ranks: int, size: int, blocks: int):
     return host_orch
 
 
-class TestL3TensorAllGatherIntrinsic:
-    """L3 distributed runtime: N-rank push-based allgather via ``pld.tensor.allgather``.
-
-    Validates that the lowered composite produces an on-board result
-    bit-identical to the hand-written ``test_l3_allgather.py`` reference.
-    """
-
-    @pytest.mark.parametrize("size", [17, 4097, 65537])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_allgather_intrinsic(self, test_config, device_ids, n_ranks, size):
-        """Compile and run mesh allgather for P=2 or P=4; skip when devices are scarce.
-
-        SIZE values cover the InCore staging-tile-cap fix: 17 (unaligned,
-        exercises the floor-to-32-byte-aligned-width path — round DOWN, not
-        up, since the stage tile can never exceed the transfer it slides
-        through) and 4097 (one element past the 4096-element/16 KiB
-        chunk-budget boundary for FP32 — the sharpest check that a >1-chunk
-        transfer still slides correctly through the capped stage). SIZE=1 is
-        not covered here: below one 32-byte alignment unit (8 FP32 elements)
-        there is no stage width that both satisfies pto.alloc_tile's
-        alignment rule and still fits within the transfer, a pre-existing gap
-        this fix does not close. 65537 (the original bug repro size — a
-        [1, 65537] FP32 stage would reserve 256 KiB and overflow UB before
-        this fix) requires running WITHOUT --forked: with --forked, this case
-        hangs (blocked in futex_wait_queue, not an error) — this is a
-        pre-existing `--forked` + sim fork()-thread-lock deadlock, unrelated
-        to this fix. Without --forked, all three sizes pass cleanly for every
-        composite in this file.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_allgather_program(n_ranks, size)
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, 1, n_ranks * size), dtype=torch.float32)
-        compiled = program.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_allgather_program(n_ranks, size),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, n_ranks * size), pl.FP32),
+                },
+                name=f"l3_tensor_allgather_intrinsic_p{n_ranks}_n{size}",
+                golden=lambda t: _expected_allgather(t["inputs"]),
+                atol=1e-8,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_allgather(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"allgather intrinsic P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for size in (17, 4097, 65537)
+        for n_ranks in (2, 4)
+    ]
+)
+def test_allgather_intrinsic(case_run):
+    """Compile and run mesh allgather via ``pld.tensor.allgather`` for P=2 or P=4."""
+    case_run.assert_passed()
 
 
 def test_allgather_in_multi_block_spmd_launch_is_rejected():

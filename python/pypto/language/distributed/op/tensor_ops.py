@@ -870,8 +870,7 @@ def allreduce(
     without changing the packed public layout or dropping elements.
 
     A call aborted by an error or timeout may leave credits on the signal.
-    Reset persistent windows with ``reset_persistent_windows`` before the
-    next dispatch.
+    Release the affected domain and reinitialize it before the next dispatch.
 
     Args:
         target: Window-bound :class:`pld.DistributedTensor` holding per-rank

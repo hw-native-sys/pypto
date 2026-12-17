@@ -168,18 +168,59 @@ class TestL3SelfNotifyCreditReset:
         compiled(outputs)
         self._assert_zeroed(outputs)
 
-    def test_persistent_self_notify_credit_reset_without_window_reset(self, test_config, device_ids):
-        """Repeated persistent dispatches stay zeroed with no host-side reset.
+    @pytest.mark.platforms("a2a3sim")
+    def test_exported_host_reuses_worker_domain(self, test_config, device_ids):
+        """A caller-owned Worker retains the self-clearing window until release or close."""
+        from simpler.worker import Worker  # noqa: PLC0415
 
-        ``reset_persistent_windows=False`` is exactly the mode the self-
-        clearing protocol is meant to make safe: the signal must return to
-        all-zero on-device after every call, with no synchronous host memset
-        between dispatches.
-        """
+        exported = self._compile(test_config, device_ids).get_simpler_callable()
+        outputs = torch.empty((2, 1, 1), dtype=torch.int32).share_memory_()
+        tensors = {exported.parameter_names[0]: outputs}
+        if exported.alloc_intermediates is not None:
+            exported.alloc_intermediates(tensors, world_size=2)
+
+        with Worker(
+            level=3,
+            platform=test_config.platform,
+            runtime=exported.runtime_name,
+            device_ids=device_ids[:2],
+            l2_transport="mailbox",
+        ) as worker:
+            chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
+            worker.init()
+
+            def dispatch(**options):
+                outputs.fill_(-1)
+                worker.run(
+                    exported.bind(
+                        tensors=tensors,
+                        callables=chips,
+                        sub_ids={},
+                        keepalive=[],
+                        world_size=2,
+                        **options,
+                    )
+                )
+                self._assert_zeroed(outputs)
+                return worker.live_domains.get(options.get("domain_prefix", "") + "comm_d0")
+
+            assert dispatch(persistent=False) is None
+            first = dispatch()
+            assert first is not None and dispatch() is first
+            other = dispatch(domain_prefix="other:")
+            assert other is not None and other is not first
+            first.release()
+            assert first.freed
+            replacement = dispatch()
+            assert replacement is not None and replacement is not first
+        assert replacement.freed and other.freed
+
+    def test_persistent_self_notify_credit_reset_without_window_reset(self, test_config, device_ids):
+        """The device credit protocol clears each signal before the next dispatch."""
         compiled = self._compile(test_config, device_ids)
         outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
 
-        with compiled.prepare(persistent=True, reset_persistent_windows=False) as worker:
+        with compiled.prepare(persistent=True) as worker:
             for _ in range(3):
                 outputs.zero_()
                 worker(outputs)

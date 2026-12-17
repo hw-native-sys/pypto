@@ -34,8 +34,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 # FP32 VEC chunk emitted by the composite lowering (16 KiB tile).
 CHUNK = 4096
@@ -243,84 +242,71 @@ def _build_reduce_scatter_fp16_program(n_ranks: int, size: int):
     return host_orch
 
 
-class TestL3TensorReduceScatterChunked:
-    """L3 distributed runtime: chunked reduce-scatter and its signal-reuse contract."""
+def _expected_chunked_reuse(inputs: torch.Tensor, size: int) -> torch.Tensor:
+    single = _expected_reduce_scatter(inputs, size)
+    return torch.stack([single, single], dim=1)
 
-    @pytest.mark.parametrize(("size", "label"), CHUNKED_EXTENTS, ids=[c[1] for c in CHUNKED_EXTENTS])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_reduce_scatter_chunked_and_reused(self, test_config, device_ids, n_ranks, size, label):
-        """Run P=2/P=4 chunked reduce-scatter twice on one signal; skip when devices are scarce."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"reduce-scatter P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, 2, size), dtype=torch.float32)
+def _expected_fp16_ragged(inputs: torch.Tensor, size: int) -> torch.Tensor:
+    return _expected_reduce_scatter(inputs.float(), size).to(torch.float16).unsqueeze(1)
 
-        host_orch = _build_reduce_scatter_chunked_program(n_ranks, size)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_reduce_scatter_chunked_program(n_ranks, size),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, n_ranks * size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s),
+                    ),
+                    "outputs": st.zeros((n_ranks, 2, size), pl.FP32),
+                },
+                name=f"l3_tensor_rs_chunked_{label}_p{n_ranks}",
+                golden=lambda t, s=size: _expected_chunked_reuse(t["inputs"], s),
+                rtol=0,
+                atol=0,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
+        for size, label in CHUNKED_EXTENTS
+        for n_ranks in (2, 4)
+    ]
+)
+def test_reduce_scatter_chunked_and_reused(case_run):
+    """Run P=2/P=4 chunked reduce-scatter twice on one signal with bit-exact checks."""
+    case_run.assert_passed()
 
-        expected = _expected_reduce_scatter(inputs, size)
-        for call in range(2):
-            got = outputs[:, call, :]
-            assert torch.equal(got, expected), (
-                f"reduce-scatter chunked ({label}, SIZE={size}) P={n_ranks} call {call + 1} mismatch: "
-                f"max diff = {(got - expected).abs().max().item()}"
-            )
 
-    @pytest.mark.parametrize(("size", "label"), FP16_EXTENTS, ids=[c[1] for c in FP16_EXTENTS])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_reduce_scatter_fp16_ragged_tail(self, test_config, device_ids, n_ranks, size, label):
-        """FP16 chunked reduce_scatter where the tail is not 32-byte aligned.
-
-        Each FP16 peer read must end on a 32-byte boundary, so the final chunk
-        -- one element at ``FP16_CHUNK + 1`` -- cannot be read at its logical
-        width. The load is widened to the aligned element count and the logical
-        tail is restored before reduction.
-
-        FP32 cannot regress this way: 32 bytes divides evenly by a 4-byte
-        element, so the FP32 extents above pass either way. That asymmetry is
-        exactly why this file needed an FP16 case.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"reduce-scatter P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _make_fp16_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float16)
-
-        host_orch = _build_reduce_scatter_fp16_program(n_ranks, size)
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_reduce_scatter_fp16_program(n_ranks, size),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, n_ranks * size),
+                        pl.FP16,
+                        init=lambda r=n_ranks, s=size: _make_fp16_rank_inputs(r, s),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, size), pl.FP16),
+                },
+                name=f"l3_tensor_rs_chunked_{label}_p{n_ranks}",
+                golden=lambda t, s=size: _expected_fp16_ragged(t["inputs"], s),
+                rtol=0,
+                atol=0,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        # Accumulate the golden in FP32: every operand is exactly representable
-        # in FP16 and every partial sum stays under 2048, so this is exact and
-        # the comparison can be bit-exact rather than tolerance-based.
-        expected = _expected_reduce_scatter(inputs.float(), size)
-        got = outputs[:, 0, :].float()
-        assert torch.equal(got, expected), (
-            f"reduce-scatter chunked FP16 ({label}, SIZE={size}) P={n_ranks} mismatch: "
-            f"max diff = {(got - expected).abs().max().item()}"
-        )
+        for size, label in FP16_EXTENTS
+        for n_ranks in (2, 4)
+    ]
+)
+def test_reduce_scatter_fp16_ragged_tail(case_run):
+    """FP16 chunked reduce_scatter where the tail is not 32-byte aligned."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

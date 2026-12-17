@@ -55,7 +55,7 @@
 namespace pypto {
 namespace codegen {
 
-// Handle naming for emitted `with orch.allocate_domain(...)` blocks. The
+// Handle naming for generated communication domains. The
 // MaterializeCommDomainScopes pass sets each scope's name_hint_ to
 // "comm_d<n>" (n = declaration order); codegen prepends "__" to derive the
 // Python handle var (`__comm_d<n>`). The handle var and the simpler-side
@@ -323,7 +323,7 @@ void DistributedCodegen::EmitImports() {
   emitter_.EmitLine("from pypto.runtime.distributed_args import read_host_scalar");
   // ``DataType`` is used when a comm-domain Buffer constructs its address-free
   // wire Tensor view.
-  // ``CommBufferSpec`` is the spec list passed to ``orch.allocate_domain``
+  // ``CommBufferSpec`` is the spec list passed to ``orch.get_or_allocate_domain``
   // inside host_orch when the program declares at least one comm domain;
   // harmless to import for comm-less L3 programs.
   emitter_.EmitLine(
@@ -391,6 +391,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   window_source_keys_.clear();
   requires_host_domain_ = false;
   requires_sdma_ = false;
+  has_internal_domains_ = false;
   task_args_counter_ = 0;
   current_func_ = func;
 
@@ -422,10 +423,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
 
   // Build function signature
   // Orchestrators: def func(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size):
-  // HOST orchestrators additionally accept an internal ``_domain_provider``
-  // hook. Normal dispatch leaves it unset and allocates transient domains from
-  // ``orch`` exactly as before; the prepared persistent path supplies a
-  // provider that returns retained leases without changing the model entry.
+  // HOST entries pass the program namespace and retention policy to Simpler.
   // SubWorkers are not emitted as Python functions (they run on device or as registered callables)
   if (is_sub_worker) {
     is_worker_context_ = false;
@@ -437,8 +435,9 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // lowers to a bare reference to this kwarg.
   std::ostringstream sig;
   sig << "def " << func->name_ << "(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size";
-  if (ir::LevelToLinquLevel(func->level_.value_or(ir::Level::AIV)) >= 3) {
-    sig << ", _domain_provider=None, _window_sources=None";
+  const bool is_host = ir::LevelToLinquLevel(func->level_.value_or(ir::Level::AIV)) >= 3;
+  if (is_host) {
+    sig << ", _window_sources=None, domain_prefix='', persistent=True";
   }
   sig << "):";
   emitter_.EmitLine(sig.str());
@@ -451,6 +450,17 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // conditions.  Emitting ``name = tensors["name"]`` at the top of the
   // function body ensures the bare name resolves correctly.
   ReserveLocalNames(func);
+  if (is_host) {
+    // Scalar and shape bindings may shadow the caller's domain options.
+    auto preserve_option = [this](const std::string& name) {
+      auto local = name;
+      while (!local_names_.insert(local).second) local += "_";
+      if (local != name) emitter_.EmitLine(local + " = " + name);
+      return local;
+    };
+    domain_prefix_var_ = preserve_option("domain_prefix");
+    persistent_var_ = preserve_option("persistent");
+  }
   if (external) {
     EmitExternalWindowArgs(func);
   } else {
@@ -460,11 +470,11 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // For HOST orchestrators, pre-collect AssignStmt defs so the upcoming
   // ``VisitStmt_(CommDomainScopeStmtPtr)`` can unwrap CSE / SSA-hoisted
   // scalar temps (e.g. ``t = pld.system.world_size()``) when lowering each
-  // slot's ``size_`` expression — the ``with orch.allocate_domain(...)``
+  // slot's ``size_`` expression — the domain specification
   // line is emitted before the rest of the body, so those temps are not
   // yet bound in the emitted Python at that point. Chip-level orchestrators
   // don't own comm allocations and skip this step.
-  if (func->level_.has_value() && ir::LevelToLinquLevel(*func->level_) >= 3) {
+  if (is_host) {
     CollectHostOrchVarDefs(func);
     // Recover pl.dynamic() shape dims into local bindings before the body walk
     // so per-rank host slices that reference a dynamic dim resolve at runtime
@@ -478,7 +488,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // Emit body. The host_orch body is wrapped by MaterializeCommDomainScopes
   // in a chain of CommDomainScopeStmts (one per comm domain); the override
   // of VisitStmt_(CommDomainScopeStmtPtr) below emits the
-  // `with orch.allocate_domain(...)` block and pushes the scope onto
+  // domain acquisition and pushes the scope onto
   // ``comm_domain_stack_`` so EmitCallToWorker can route each
   // DistributedTensor arg to the matching ``__comm_d<n>`` handle.
   if (func->body_) {
@@ -491,6 +501,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   }
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
   if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
+  if (has_internal_domains_) emitter_.EmitLine(func->name_ + "._has_internal_domains = True");
   // Validate runtime bindings before Worker initialization without opening files
   // during compilation or serializing process-local handles into the artifact.
   if (!window_source_keys_.empty()) {
@@ -742,7 +753,6 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         << "'var' or a single-var affine form (var +/-/*// const_int); at least one tensor parameter "
         << "must expose the variable in one of these forms.";
     const auto name = SanitizeName(src.var->name_hint_);
-    local_names_.insert(name);
     emitter_.EmitLine(name + " = " + value_expr);
   }
 }
@@ -839,10 +849,12 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   if (has_ccu) {
     emitter_.EmitLine("from simpler.workspace_config import CcuConfig, normalize_workspace_configs");
   }
-  emitter_.EmitLine("with (_domain_provider or orch.allocate_domain)(");
+  has_internal_domains_ = true;
+  // Acquire on every Run so Simpler records the completion fence even on reuse.
+  emitter_.EmitLine(handle_var + " = orch.get_or_allocate_domain(");
   emitter_.IncreaseIndent();
-  emitter_.EmitLine(std::string("name=\"") + domain_name + "\",");
-  emitter_.EmitLine("workers=" + workers.str() + ",");
+  emitter_.EmitLine("name=" + domain_prefix_var_ + " + " + QuotePythonString(domain_name) + ",");
+  emitter_.EmitLine("members=" + workers.str() + ",");
   const auto& memory_source = op->slots_.front()->memory_source_;
   for (const auto& slot : op->slots_) {
     CHECK_SPAN(slot->memory_source_ == memory_source, op->span_)
@@ -888,9 +900,9 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   }
   emitter_.DecreaseIndent();
   emitter_.EmitLine("],");
+  emitter_.EmitLine("retain_after_run=" + persistent_var_ + ",");
   emitter_.DecreaseIndent();
-  emitter_.EmitLine(") as " + handle_var + ":");
-  emitter_.IncreaseIndent();
+  emitter_.EmitLine(")");
 
   // The per-rank comm ordering token for this scope is allocated in
   // ``_alloc_intermediates`` (see EmitAllocIntermediates), NOT here: it must
@@ -908,8 +920,6 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   }
   comm_domain_stack_.pop_back();
   for (const auto& slot : op->slots_) allocation_domains_.erase(ir::AsVarLike(slot->base_).get());
-
-  emitter_.DecreaseIndent();
 }
 
 void DistributedCodegen::EmitEntryFunction() {
@@ -957,6 +967,13 @@ void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
   }
   for (const auto& param : func->params_) {
     local_names_.insert(SanitizeName(param->name_hint_));
+    if (auto type = ir::AsTensorTypeLike(param->GetType())) {
+      for (const auto& dim : type->shape_) {
+        for (const auto& var : CollectVarsFromShapeExpr(dim)) {
+          local_names_.insert(SanitizeName(var->name_hint_));
+        }
+      }
+    }
   }
 }
 
@@ -1351,12 +1368,12 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
                               "(orch, _args, config, "
                               "tensors=tensors, callables=callables, sub_ids=sub_ids, _keep=_keep, "
                               "world_size=world_size";
-        const bool caller_accepts_domain_provider =
+        const bool caller_is_host =
             ir::LevelToLinquLevel(current_func_->level_.value_or(ir::Level::AIV)) >= 3;
-        const bool callee_accepts_domain_provider =
-            ir::LevelToLinquLevel(callee->level_.value_or(ir::Level::AIV)) >= 3;
-        if (caller_accepts_domain_provider && callee_accepts_domain_provider) {
-          current_expr_value_ += ", _domain_provider=_domain_provider";
+        const bool callee_is_host = ir::LevelToLinquLevel(callee->level_.value_or(ir::Level::AIV)) >= 3;
+        if (caller_is_host && callee_is_host) {
+          current_expr_value_ += ", persistent=" + persistent_var_ + ", domain_prefix=" + domain_prefix_var_ +
+                                 ", _window_sources=_window_sources";
         }
         current_expr_value_ += ")";
         return;

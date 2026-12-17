@@ -40,8 +40,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64  # matches COUNT_PER_RANK in simpler allgather_kernel.cpp
 NR = pl.dynamic("NR")
@@ -142,33 +141,31 @@ class AllGatherMesh:
         return outputs
 
 
-class TestL3AllGather:
-    """L3 distributed runtime: N-rank allgather via stage-in + notify/wait + remote_load."""
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_allgather(self, test_config, device_ids, n_ranks):
-        """Compile and run mesh allgather for P=2 or P=4; skip when devices are scarce."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        compiled = ir.compile(
-            AllGatherMesh,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                AllGatherMesh,
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _make_rank_inputs(r),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, n_ranks * SIZE), pl.FP32),
+                },
+                name=f"l3_mesh_allgather_p{n_ranks}",
+                golden=lambda t: _expected_allgather(t["inputs"]),
+                atol=1e-8,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, n_ranks * SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_allgather(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"allgather P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_allgather(case_run):
+    """L3 distributed runtime: N-rank allgather via stage-in + notify/wait + remote_load."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

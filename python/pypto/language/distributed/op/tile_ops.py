@@ -46,8 +46,10 @@ def put_async(
 ) -> tuple[DistributedTensor, AsyncEvent]:
     """Build a single-peer PUT from a dense local GM view to a remote window.
 
-    This form exposes an event and requires a backend emitter for ``pld.tile.put_async``.
-    Use ``pl.capabilities.is_supported("pld.tile.put_async", backend)`` to query availability.
+    On A5, use ``pld.system.wait_event(event)`` to wait in the issuing kernel. A successful
+    wait allows reuse of ``src``. With ``pld.system.defer_wait_event(event)``, keep ``src``
+    unchanged until the task retires. Both operations accept the submitting session
+    as an optional second argument.
 
     src may be ordinary device GM or a locally readable window in any communication domain.
     The session is created from the destination window's communication context.
@@ -59,7 +61,7 @@ def put_async(
         session: AIV-local URMA session created by pld.system.make_session.
 
     Returns:
-        The destination alias and its completion event. Pass the event to a supported completion operation.
+        The destination alias and its completion event. Complete the event exactly once.
     """
     (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
     call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session))

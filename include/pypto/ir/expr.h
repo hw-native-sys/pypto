@@ -720,12 +720,12 @@ inline std::vector<std::pair<std::string, std::any>> WithArgDirectionOverridesAt
 inline constexpr const char* kAttrManualDepEdges = "manual_dep_edges";
 
 /**
- * @brief Marks an outlined InCore function as a dedicated deferred waiter.
+ * @brief Marks a kernel whose task may complete after the kernel returns.
  *
- * Value type: ``bool``. ``ScopeOutliner`` sets this after validating the
- * waiter-only structural contract. ``ExpandMixedKernel`` uses it for the
- * final pure-AIV check. A caller captures the ordinary TaskId only when a
- * later task needs to depend on the deferred completion.
+ * Value type: ``bool``. ``ScopeOutliner`` marks validated deferred waiters,
+ * which ``ExpandMixedKernel`` checks for pure-AIV execution. CCU allgather
+ * lowering marks the AIV wrapper that registers the mission's DONE event.
+ * Host Build Graph codegen sets ``may_defer`` on launches of marked kernels.
  */
 inline constexpr const char* kAttrDeferredCompletionWaiter = "deferred_completion_waiter";
 
