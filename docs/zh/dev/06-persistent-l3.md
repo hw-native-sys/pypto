@@ -54,14 +54,41 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
 
 ## 静态 rank 描述符重放
 
-对张量绑定稳定的程序，可用 `compiled.prepare(persistent=True, static_rank_orchestration=True)`
-启用描述符重放。首轮构建并采集描述符，后续绑定一致时直接复用。
+对张量绑定稳定的程序，可在准备 worker 时启用描述符重放。首轮构建并采集描述符，
+后续绑定一致时直接复用。
 
-直接使用 Simpler Worker 的上层编排同样可以调用导出的 HOST 入口。
-用 `exported = compiled.get_simpler_callable()` 取得导出对象，再调用
-`exported.prepare_static_rank()` 创建计划。对交替使用的 A、B 两套张量，可各创建一份计划。
-调用 `exported.bind(..., replay_plan=plan, replay_mode="capture")` 采集该套绑定，
-后续用同一个入口和计划选择 `replay_mode="replay"`。
+```python
+with compiled.prepare(persistent=True, static_rank_orchestration=True) as rt:
+    rt(*args)  # Build and capture the rank descriptors.
+    rt(*args)  # Reuse them with the same bindings.
+```
+
+直接使用 Simpler Worker 的上层编排同样可以调用导出的 HOST 入口。每套独立的张量绑定
+可以使用单独的计划，每轮选择对应的计划。以下示例的 handle 由调用方在 Worker 上注册，
+`config` 是该调用方的 Simpler `CallConfig`。
+
+```python
+exported = compiled.get_simpler_callable()
+plan_a = exported.prepare_static_rank()
+plan_b = exported.prepare_static_rank()
+
+def submit(tensors, plan, mode):
+    callback = exported.bind(
+        tensors=tensors,
+        callables=registered_chips,
+        sub_ids={},
+        keepalive=[],
+        world_size=worker_count,
+        replay_plan=plan,
+        replay_mode=mode,
+    )
+    simpler_worker.run(callback, config=config)
+
+submit(tensors_a, plan_a, "capture")
+submit(tensors_b, plan_b, "capture")
+submit(tensors_a, plan_a, "replay")
+submit(tensors_b, plan_b, "replay")
+```
 
 默认的 `"auto"` 模式会为新绑定采集计划。显式 `"replay"` 在提交任何 CHIP 工作前要求
 匹配 Worker、已注册的 CHIP handle、张量视图和仍存活的通信域。重放会为本轮登记
