@@ -183,6 +183,30 @@ class TestIterArgReuse:
         After = _run_to_optimize_orch_tensors(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_no_dep_output_blocks_iter_arg_merge(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def update(
+                self, acc: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                tile = pl.load(acc, [0], [64])
+                result = pl.store(pl.tile.add(tile, tile), [0], dst)
+                return result
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, seed: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                for i, (acc,) in pl.range(10, init_values=(seed,)):
+                    dst = pl.create_tensor([64], dtype=pl.FP32)
+                    result = self.update(acc, pl.no_dep(dst))
+                    final = pl.yield_(result)
+                return pl.assemble(destination, final, [0])
+
+        before = _run_prereqs_only(Before)
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(before), before)
+
     def test_iter_arg_merge_preserves_dump_vars(self):
         """The Out->InOut merge rewrites the incore call site; a ``kAttrDumpVars``
         tag on a surviving (non-merged) In arg must ride through the rewrite.

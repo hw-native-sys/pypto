@@ -60,6 +60,10 @@ for i in pl.range(N, init_values=[init_buf]):
     pl.yield_(result)
 ```
 
+If any call marks an output as `no_dep`, the pass skips reuse for that
+callee. The accumulator still depends on its previous writer, even when
+a freshly allocated output needs no dependency.
+
 ### Pattern 2: Assemble Parent Strides (AssembleParentStridesOptimizer)
 
 **Problem**: When orchestration scatters InCore results into a larger tensor via `tensor.assemble`, the InCore function's `tile.store` doesn't know the parent tensor's strides, which can lead to suboptimal memory layout.

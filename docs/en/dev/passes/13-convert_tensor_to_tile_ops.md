@@ -240,7 +240,9 @@ slot 2.
 
 The host binds an uncalled orchestration entry by position. The pass keeps
 its declared directions when a promotion would reorder its arguments or
-add public results. Internal launches still use their inferred directions.
+add public results. Even when a promotion preserves the argument order,
+the entry returns its results in the authored order. Internal launches
+still use their inferred directions.
 
 ## Where a Bridged Load Lands
 

@@ -530,6 +530,36 @@ def test_comm_group_program_emits_domain_provider_with_block():
     assert re.search(r"__comm_d0\[\w+\]\.buffers", code), code
 
 
+def test_host_binds_partial_chip_return_after_direction_promotion():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def update(self, b: pl.InOut[pl.Tensor[[8], pl.FP32]]):
+            return
+
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(
+            self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            self.update(b)
+            return a
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(
+            self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            result = self.chip(a, b, device=0)
+            return result
+
+    after = passes.convert_tensor_to_tile_ops()(Before)
+    chip = after["chip"]
+    assert chip is not None
+    assert [p.name_hint for p in chip.params] == ["b", "a"]
+    assert ir.returned_param_indices(chip, after) == [1]
+    code = _lower(after)
+    assert 'tensors["result"] = tensors["a"]' in code, code
+
+
 def test_comm_buffer_specs_align_each_physical_allocation():
     """An odd FP16 data buffer must not misalign the following INT32 signal."""
 

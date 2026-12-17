@@ -77,6 +77,15 @@ same-type outputs. A split AIC/AIV pair shares one positional argument
 buffer, so a promotion on the vector side can also move a read-only tensor
 on the cube side.
 
+For positional mixed Groups, both members must accept one tensor order,
+even when the Group signature stays unchanged. External kernels keep their
+fixed order. Incompatible direction constraints produce a compile-time error.
+
+The pass traces each packed tuple element to its source parameter. When
+flattening a proven writeback it returns that parameter directly. A forwarded
+call with a widened result executes once before the wrapper selects its
+original result slots.
+
 ### 1. Buffer-root collection
 
 `BufferRootCollector` (defined in `include/pypto/ir/transforms/utils/buffer_root_collector.h`) walks the function body and maps every `Var*` to the `Var*` that owns its underlying buffer, propagating root identity through assignments, loops, and call outputs. The pass also builds a `param_vars` set from the function's formal parameters for fast *"rooted at a function param?"* lookups.

@@ -190,6 +190,26 @@ class IterArgReuseOptimizer {
     std::unordered_set<std::string> unmerged_calls;
 
    protected:
+    void VisitExpr_(const CallPtr& op) override {
+      // A NoDep promise on fresh output storage is invalid for an
+      // accumulator whose previous write must be ordered before this call.
+      const auto name = GetCallFuncName(op);
+      if (incore_names_.count(name)) {
+        const auto& directions = program_->GetFunction(name)->param_directions_;
+        const auto overrides = op->GetAttr<std::vector<int32_t>>(kAttrArgDirectionOverrides);
+        const auto& args = op->GetArgDirections();
+        for (size_t i = 0; i < args.size(); ++i) {
+          if (args[i] == ArgDirection::NoDep && directions.at(i) == ParamDirection::Out) {
+            unmerged_calls.insert(name);
+          }
+        }
+        for (auto index : overrides) {
+          if (directions.at(index) == ParamDirection::Out) unmerged_calls.insert(name);
+        }
+      }
+      IRVisitor::VisitExpr_(op);
+    }
+
     void VisitExpr_(const SubmitPtr& op) override {
       if (As<GlobalVar>(op->op_)) unmerged_calls.insert(op->op_->name_);
       IRVisitor::VisitExpr_(op);
@@ -773,7 +793,6 @@ class IterArgReuseOptimizer {
         positions[i] = updated->args_.size();
         updated->args_.push_back(call->args_[i]);
       }
-      for (const auto& merge : merges) positions[merge.out_param_index] = positions[merge.in_param_index];
       for (auto& [key, value] : updated->attrs_) {
         if (key == kAttrArgDirectionOverrides) {
           for (auto& index : std::any_cast<std::vector<int32_t>&>(value)) {

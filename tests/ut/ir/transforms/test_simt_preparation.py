@@ -466,6 +466,51 @@ class Before:
     assert body.stmts[0] in graph.get_predecessors(body.stmts[1])
 
 
+@pytest.mark.parametrize("case", ["compatible", "conflict", "identity_conflict", "external"])
+def test_mixed_group_reconciles_member_only_reordering(case, tmp_path):
+    tensor = "pl.Tensor[[8, 8], pl.FP32]"
+    inout = f"pl.InOut[{tensor}]"
+    cube_b = inout if case in ("conflict", "identity_conflict") else tensor
+    group_b = tensor if case == "external" else inout
+    external = ""
+    if case == "external":
+        source = tmp_path / "cube.cpp"
+        source.write_text('extern "C" void kernel_entry(long long* args) {}\n')
+        external = f", external_source={str(source)!r}"
+    extra = f", x: {tensor}" if case == "conflict" else ""
+    arg = ", x" if extra else ""
+    before = parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.SIMT)
+    def update(self, a: {inout}):
+        pl.simt.store(a, (0, 0), pl.const(1.0, pl.FP32))
+
+    @pl.function(type=pl.FunctionType.AIC{external})
+    def cube(self, a: {tensor}{extra}, b: {cube_b}):
+        {"..." if external else "return"}
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vec(self, a: {tensor}{extra}, b: {tensor}):
+        updated = pl.simt.launch(self.update, a, block_dims=(64, 1, 1), result_param_indices=(0,))
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(self, a: {tensor}{extra}, b: {group_b}):
+        self.cube(a{arg}, b)
+        self.vec(a{arg}, b)
+""")
+    if case != "compatible":
+        with pytest.raises(Error, match="Mixed Group .*shared argument layout"):
+            passes.derive_call_directions()(before)
+        return
+
+    after = passes.derive_call_directions()(before)
+    assert [p.name_hint for p in function(after, "group").params] == ["a", "b"]
+    for name in ("cube", "vec"):
+        assert [p.name_hint for p in function(after, name).params] == ["b", "a"]
+    ir.assert_structural_equal(passes.derive_call_directions()(after), after)
+
+
 @pytest.mark.parametrize("flow", ["straight", "chain", "for", "while", "if"])
 @pytest.mark.parametrize("annotated", [False, True])
 @pytest.mark.parametrize("storage", ["direct", "ND", "DN"])

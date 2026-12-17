@@ -151,6 +151,7 @@ Pass ConvertTensorToTileOps() {
       }
     }
 
+    std::unordered_set<std::string> fixed_entries;
     // Phase 3: Propagate Function::param_directions_ along the call chain.
     //
     // When the user writes inline `pl.at(...)` blocks, OutlineHierarchyScopes
@@ -322,6 +323,7 @@ Pass ConvertTensorToTileOps() {
           // the original positional signature. Only reflect a promotion when
           // it can be represented without changing those bindings.
           if (func->func_type_ == FunctionType::Orchestration && !called.count(func->name_)) {
+            fixed_entries.insert(func->name_);
             bool seen_write = false;
             bool seen_out = false;
             for (size_t i = 0; i < new_dirs.size(); ++i) {
@@ -353,8 +355,8 @@ Pass ConvertTensorToTileOps() {
       func = narrow_loop_carry::NarrowAccCarries(func);
     }
 
-    return RebuildDirectionABI(program,
-                               std::make_shared<Program>(functions_phase2b, program->name_, program->span_));
+    return RebuildDirectionABI(
+        program, std::make_shared<Program>(functions_phase2b, program->name_, program->span_), fixed_entries);
   };
 
   return CreateProgramPass(pass_func, "ConvertTensorToTileOps", kConvertTensorToTileOpsProperties);

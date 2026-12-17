@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -43,16 +44,22 @@ struct Layout {
   std::vector<size_t> order;  // new parameter -> old argument
   std::vector<size_t> inverse;
   std::vector<size_t> writable;           // new result -> old argument
+  std::vector<bool> explicit_elements;    // Proven packed writebacks, in logical order.
   std::optional<std::vector<int>> slots;  // old data result -> new result (absent if unchanged)
 };
 using Layouts = std::unordered_map<std::string, Layout>;
 
-std::vector<size_t> TensorOrder(const FunctionPtr& func) {
+std::vector<size_t> IdentityOrder(const FunctionPtr& func) {
   std::vector<size_t> order(func->params_.size());
   std::iota(order.begin(), order.end(), 0);
+  return order;
+}
+
+std::vector<size_t> TensorOrder(const FunctionPtr& func, const std::vector<size_t>& initial) {
+  auto order = initial;
   size_t next = 0;
   for (auto direction : {ParamDirection::In, ParamDirection::InOut, ParamDirection::Out}) {
-    for (size_t i = 0; i < order.size(); ++i) {
+    for (auto i : initial) {
       if (func->param_directions_[i] != direction || !AsTensorTypeLike(func->params_[i]->GetType())) continue;
       while (!AsTensorTypeLike(func->params_[next]->GetType())) ++next;
       order[next++] = i;
@@ -97,7 +104,9 @@ Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPt
   // Legacy functions may return fresh tensors or a subset of their writes.
   // There is no positional contract to extend on those inputs.
   if (declared.size() != types.size()) return layout;
-  auto bindings = return_lineage::ReturnedParamIndices(func, program);
+  const bool packed = return_lineage::HasSingleTupleReturn(func);
+  auto bindings = packed ? return_lineage::ReturnedTupleElementParamIndices(func, program)
+                         : return_lineage::ReturnedParamIndices(func, program);
   std::vector<bool> occupied(layout.writable.size());
   std::vector<int> slots;
   for (size_t i = 0; i < types.size(); ++i) {
@@ -106,6 +115,7 @@ Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPt
     const auto fallback = before->params_.size() == layout.order.size() ? declared[i] : layout.order.size();
     const auto param = i < bindings.size() ? bindings[i].value_or(fallback) : fallback;
     if (param >= by_param.size() || by_param[param] < 0 || occupied[by_param[param]]) return layout;
+    if (packed) layout.explicit_elements.push_back(i < bindings.size() && bindings[i].has_value());
     occupied[by_param[param]] = true;
     slots.push_back(by_param[param]);
   }
@@ -161,18 +171,53 @@ class DirectionRewriter : public WritebackRewriter {
 
  protected:
   StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
-    auto stmt = IRMutator::VisitStmt_(op);
-    if ((!layout_ || !layout_->slots) && (stmt == op || func_->return_types_.size() < 2)) return stmt;
-    auto result = MutableCopy(As<ReturnStmt>(stmt));
-    FlattenResults(result->value_, op->span_);
-    if (layout_ && layout_->slots.has_value()) {
-      std::vector<ExprPtr> values;
-      values.reserve(layout_->writable.size());
-      for (auto index : layout_->writable) values.push_back(func_->params_[index]);
-      PlaceResults(values, result->value_, *layout_->slots);
-      result->value_ = std::move(values);
+    // A directly returned call has no SSA binding for BindResult. Introduce
+    // one before visiting the return so projections use the logical slots
+    // and never duplicate the launch.
+    auto ret = op;
+    std::vector<StmtPtr> prefix;
+    for (size_t i = 0; i < op->value_.size(); ++i) {
+      const auto& value = op->value_[i];
+      const auto call = As<Call>(value);
+      const auto submit = As<Submit>(value);
+      if (!call && !submit) continue;
+      const auto* callee = Lookup(call ? call->op_ : submit->op_);
+      if (!callee || !callee->slots) continue;
+      auto var = std::make_shared<Var>("forwarded_" + std::to_string(i), value->GetType(), value->span_);
+      prefix.push_back(VisitStmt(std::make_shared<AssignStmt>(var, value, value->span_)));
+      auto bound = MutableCopy(ret);
+      bound->value_[i] = var;
+      ret = std::move(bound);
     }
-    return result;
+    auto stmt = IRMutator::VisitStmt_(ret);
+    if ((layout_ && layout_->slots) || (stmt != op && func_->return_types_.size() > 1)) {
+      auto result = MutableCopy(As<ReturnStmt>(stmt));
+      FlattenResults(result->value_, op->span_);
+      if (layout_ && layout_->slots) {
+        std::vector<ExprPtr> values;
+        values.reserve(layout_->writable.size());
+        for (auto index : layout_->writable) values.push_back(func_->params_[index]);
+        for (size_t i = 0; i < layout_->slots->size(); ++i) {
+          const auto& value = result->value_.at(i);
+          if (!layout_->explicit_elements.empty() && layout_->explicit_elements[i]) {
+            // Keep the original computation, but expose the parameter itself
+            // after flattening a packed writeback (ReturnParamsExplicit).
+            if (!AsVarLike(value) && !As<TupleGetItemExpr>(value)) {
+              auto var =
+                  std::make_shared<Var>("writeback_" + std::to_string(i), value->GetType(), value->span_);
+              prefix.push_back(std::make_shared<AssignStmt>(var, value, value->span_));
+            }
+            continue;
+          }
+          values[layout_->slots->at(i)] = value;
+        }
+        result->value_ = std::move(values);
+      }
+      stmt = std::move(result);
+    }
+    if (prefix.empty()) return stmt;
+    prefix.push_back(stmt);
+    return SeqStmts::Flatten(std::move(prefix), op->span_);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -255,34 +300,32 @@ class DirectionRewriter : public WritebackRewriter {
 
 }  // namespace
 
-ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated) {
+ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated,
+                               const std::unordered_set<std::string>& fixed_entries) {
   if (original == updated) return updated;
   return_lineage::ScopedTraceCache cache;
   Layouts layouts;
   for (const auto& [gv, func] : updated->functions_) {
     auto before = original->GetFunction(func->name_);
-    if (!before || before->param_directions_ == func->param_directions_) continue;
-    auto layout = Plan(updated, func, before, TensorOrder(func));
+    if (fixed_entries.count(func->name_) || !before || before->param_directions_ == func->param_directions_)
+      continue;
+    auto layout = Plan(updated, func, before, TensorOrder(func, IdentityOrder(func)));
     if (!std::is_sorted(layout.order.begin(), layout.order.end()) || layout.slots.has_value()) {
       layouts.emplace(func->name_, std::move(layout));
     }
   }
   if (layouts.empty()) return updated;
 
-  // Mixed dispatch passes one argument buffer to both members. A SIMT
-  // write on the vector side may move an argument that is still read-only
-  // on the cube side. Keep canonical, positional pairs in lockstep.
+  // Mixed dispatch packs one argument buffer using the first inner call.
+  // The Group may keep its own order, but both binaries must agree.
+  std::unordered_map<std::string, std::vector<size_t>> shared_orders;
   for (const auto& [gv, group] : updated->functions_) {
     if (group->func_type_ != FunctionType::Group) continue;
-    const auto it = layouts.find(group->name_);
-    if (it == layouts.end()) continue;
-    const auto order = it->second.order;
     const auto members = CollectInnerCalls(group, updated);
     if (members.size() != 2) continue;
-    const auto positional = [&order, &params = group->params_](const WrapperCallInfo& info) {
+    const auto positional = [&params = group->params_](const WrapperCallInfo& info) {
       const auto& [call, member] = info;
-      return !member->HasAttr(kAttrExternalSource) && !member->requires_runtime_binding_ &&
-             member->params_.size() == order.size() && call->args_.size() == order.size() &&
+      return member->params_.size() == params.size() && call->args_.size() == params.size() &&
              std::equal(call->args_.begin(), call->args_.end(), params.begin());
     };
     if (!positional(members[0]) || !positional(members[1])) continue;
@@ -292,13 +335,25 @@ ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& upd
           (first == FunctionType::AIV && second == FunctionType::AIC))) {
       continue;
     }
-    for (const auto& info : members) {
-      const auto& member = info.inner_callee;
-      const auto canonical = TensorOrder(member);
-      if (Reorder(member->param_directions_, order) != Reorder(member->param_directions_, canonical)) {
-        continue;
+    const auto& lhs = members[0].inner_callee;
+    const auto& rhs = members[1].inner_callee;
+    if (!layouts.count(group->name_) && !layouts.count(lhs->name_) && !layouts.count(rhs->name_)) continue;
+
+    // Stable bucketing by one member breaks ties for the other. If that
+    // order is not canonical for both, their direction constraints conflict.
+    const auto identity = IdentityOrder(group);
+    const auto fixed = [](const FunctionPtr& member) {
+      return member->HasAttr(kAttrExternalSource) || member->requires_runtime_binding_;
+    };
+    const auto order = fixed(lhs) || fixed(rhs) ? identity : TensorOrder(lhs, TensorOrder(rhs, identity));
+    for (const auto& member : {lhs, rhs}) {
+      const auto [it, inserted] = shared_orders.emplace(member->name_, order);
+      CHECK_SPAN((inserted || it->second == order) && TensorOrder(member, order) == order, group->span_)
+          << "Mixed Group '" << group->name_ << "' cannot use a shared argument layout for '" << lhs->name_
+          << "' and '" << rhs->name_ << "'. Align their tensor directions and fixed ABIs.";
+      if (!fixed(member) && order != identity) {
+        layouts[member->name_] = Plan(updated, member, original->GetFunction(member->name_), order);
       }
-      layouts[member->name_] = Plan(updated, member, original->GetFunction(member->name_), order);
     }
   }
   auto functions = updated->functions_;

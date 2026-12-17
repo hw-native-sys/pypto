@@ -12,6 +12,9 @@
 #ifndef SRC_IR_TRANSFORMS_UTILS_DIRECTION_ABI_H_
 #define SRC_IR_TRANSFORMS_UTILS_DIRECTION_ABI_H_
 
+#include <string>
+#include <unordered_set>
+
 #include "pypto/ir/program.h"
 
 namespace pypto {
@@ -19,7 +22,8 @@ namespace ir {
 
 // Apply inferred directions atomically to definitions and all their users.
 // On entry arguments still follow the order in 'updated'.
-ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated);
+ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated,
+                               const std::unordered_set<std::string>& fixed_entries = {});
 
 }  // namespace ir
 }  // namespace pypto

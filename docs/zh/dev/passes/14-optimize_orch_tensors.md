@@ -58,6 +58,9 @@ for i in pl.range(N, init_values=[init_buf]):
     pl.yield_(result)
 ```
 
+如果任一调用将输出标记为 `no_dep`，pass 会跳过该被调函数的复用优化。
+新分配的输出可以无依赖，但累加器仍须等待上一次写入完成。
+
 ### 模式 2：Assemble 父张量步长（AssembleParentStridesOptimizer）
 
 **问题**：当编排函数通过 `tensor.assemble` 将 InCore 结果分散到更大的张量时，InCore 函数的 `tile.store` 不知道父张量的步长，可能导致次优的内存布局。

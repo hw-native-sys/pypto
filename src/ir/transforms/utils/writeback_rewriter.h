@@ -20,6 +20,7 @@
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/type.h"
@@ -93,6 +94,7 @@ class WritebackRewriter : public IRMutator {
       if (packed_submit && index == 0) {
         if (payload) return payload;
         std::vector<ExprPtr> fields;
+        fields.reserve(slots.size());
         for (int slot : slots) fields.push_back(std::make_shared<TupleGetItemExpr>(result, slot, span));
         payload = std::make_shared<MakeTuple>(fields, span);
         return payload;

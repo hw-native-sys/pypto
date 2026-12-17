@@ -8926,7 +8926,40 @@ class TestCalleeDirectionPropagationThroughCarries:
                     result = second[0]
                 return result
 
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+                tile = pl.tile.load(x, [0], [64], [64])
+                pl.tile.store(tile, [0], scratch)
+                result = pl.tile.store(tile, [0], out)
+                return scratch, result
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                scratch: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                with pl.manual_scope():
+                    first = pl.spmd_submit(
+                        self.kernel, pl.no_dep(x), scale, scratch, out, core_num=2, sync_start=True
+                    )
+                    done = first[2]
+                    second = pl.submit(self.kernel, x, scale, scratch, out, deps=[done])
+                    result = second[1]
+                return result
+
         after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
         props = passes.IRPropertySet()
         props.insert(passes.IRProperty.SignatureContractValid)
         passes.verify_properties(props, after, "ConvertTensorToTileOps")
@@ -8937,25 +8970,25 @@ class TestCalleeDirectionPropagationThroughCarries:
         assert [p.name_hint.split("__")[0] for p in main.params] == ["scratch", "scale", "x", "out"]
         assert ir.returned_param_indices(main, after) == [3]
 
-        launches = []
-        projections = {}
+    def test_entry_retains_reversed_writebacks_after_leading_inout_promotion(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def update(self, a: pl.InOut[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+                return a
 
-        class Collector(ir.IRVisitor):
-            def visit_assign_stmt(self, op):
-                if isinstance(op.value, ir.Submit):
-                    launches.append(op)
-                if isinstance(op.value, ir.TupleGetItemExpr):
-                    projections[op.var] = op.value
-                super().visit_assign_stmt(op)
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+            ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+                ra = self.update(a)
+                return b, ra
 
-        Collector().visit_stmt(main.body)
-        first, second = launches
-        for launch in launches:
-            assert list(launch.value.args) == [main.params[i] for i in (2, 1, 0, 3)]
-        assert first.value.attrs["arg_direction_overrides"] == [0]
-        assert first.value.sync_start
-        done = projections[second.value.deps[0]]
-        assert done.tuple is first.var and done.index == 2
+        after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Before))
+        entry = after["main"]
+        assert entry is not None
+        assert entry.param_directions == [ir.ParamDirection.InOut, ir.ParamDirection.Out]
+        assert ir.returned_param_indices(entry, after) == [1, 0]
 
     def test_submitted_arg_upgrades_the_caller_parameter(self):
         """A task launch forwards its arguments exactly as a plain call does.
