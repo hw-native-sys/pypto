@@ -12,6 +12,7 @@
 #ifndef SRC_IR_TRANSFORMS_MEMORY_REUSE_INTERNAL_H_
 #define SRC_IR_TRANSFORMS_MEMORY_REUSE_INTERNAL_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -39,7 +40,7 @@ bool LoopMayExecute(const StmtPtr& statement, bool after_first);
 // Each call owns its analysis/mutator state; no state survives a function pass.
 FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func);
 StmtPtr RefreshStorageTypes(const StmtPtr& body);
-StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_gather_join = nullptr);
+StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_vec_join = nullptr);
 
 // Function-local plan for descriptor selection. Keys are original Tile Vars;
 // indices also maps replacement Tile Vars to the same scalar slot expression.
@@ -92,16 +93,21 @@ StmtPtr ReuseSoftwarePipelineInputs(const StmtPtr& body, const LifetimeAnalysisR
 StmtPtr AlignLoopCarriesToInit(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffersBeforeYieldFixup(const StmtPtr& body);
 StmtPtr NormalizeIdentityCopyBuffers(const StmtPtr& body);
-// Includes any scratch allocations required to reconcile cyclic carry copies.
-struct DsaBranchGatherPlan {
-  // A protected join may use the gather's private allocation as its destination.
-  // Otherwise assign the result an independent allocation for the two copies.
-  std::map<const IfStmt*, bool> protected_joins;
+struct BranchPlan {
+  // Check sibling conflicts after nested joins have their final windows.
+  struct Position {
+    bool preserve_input;
+    bool reuse_gather;
+  };
+  using Positions = std::map<size_t, Position>;
+  std::map<const IfStmt*, Positions> protected_joins;
+  // PYPTO still reconciles other yields after packing in MemoryReuse.
+  bool protect_only = false;
   std::set<StmtPtr> branch_moves;
 };
 
 StmtPtr FixupYields(const StmtPtr& body, const std::vector<VarPtr>& parameters, bool fixup_if_stmts,
-                    bool canonical_branch_storage = false, DsaBranchGatherPlan* gather_plan = nullptr);
+                    bool canonical_branch_storage = false, BranchPlan* branch_plan = nullptr);
 StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body, const std::set<const Var*>& used_bases);
 StmtPtr StripPipelineMembership(const StmtPtr& body);
 

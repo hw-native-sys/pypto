@@ -103,6 +103,15 @@ class LifetimeAnalyzer : public IRVisitor {
       VisitStmt(func_body);
     }
 
+    // Functional yield repair writes into the then window, even when it
+    // belongs to a tile defined before the branch. Propagate reads back to
+    // that owner before expanding branch-local alternatives. Reverse SSA
+    // order also handles an earlier conditional result used as a destination.
+    for (auto it = inherited_destinations_.rbegin(); it != inherited_destinations_.rend(); ++it) {
+      auto read = var_raw_last_use_.find(it->first);
+      if (read != var_raw_last_use_.end()) RecordRawUse(it->second, read->second);
+    }
+
     // A phi's last read, including reads through loop carries, keeps each
     // possible branch-local buffer live. Expand the sources once per phi.
     for (const auto& [phi, sources] : phi_local_sources_) {
@@ -225,9 +234,8 @@ class LifetimeAnalyzer : public IRVisitor {
     // temporary is packed onto the still-live phi value (merge_norm mi/li/oi,
     // #1821).  So we redirect the phi's reads onto its *branch-local* yield-
     // sources (the tiles actually holding the value), recorded in
-    // `phi_local_sources_`.  A source defined OUTSIDE the branch (loaded before
-    // the if and live elsewhere) is left alone -- it genuinely conflicts and
-    // YieldFixup moves it into the phi buffer.
+    // `phi_local_sources_`. An inherited then destination outside the branch
+    // must also stay live, without any exemption for mutually exclusive arms.
     //
     // Extending both branch sources to the phi's last read makes the two
     // mutually-exclusive sources overlap, so we also tag them with a fresh
@@ -257,6 +265,13 @@ class LifetimeAnalyzer : public IRVisitor {
         // granting the outside value a branch-local sharing exemption.
         storage_carriers_[rv] = then_carrier;
         continue;
+      }
+      if (then_carrier && tile_type->GetMemorySpace() == MemorySpace::Vec &&
+          !branch_local(then_carrier, then_start, then_end)) {
+        inherited_destinations_.emplace_back(rv, then_carrier);
+        // Keep this phi observable by RecordRawUse and loop forwarding even
+        // when neither source is local to the branch.
+        phi_local_sources_.try_emplace(rv);
       }
       int family_id = next_family_id_++;
       std::vector<VarPtr> local_sources;
@@ -315,6 +330,7 @@ class LifetimeAnalyzer : public IRVisitor {
   // storage. Resolve these bindings at registration so a use reaches its
   // tracked tile or divergent phi in one lookup.
   std::map<VarPtr, VarPtr> storage_carriers_;
+  std::vector<std::pair<VarPtr, VarPtr>> inherited_destinations_;
 
   // Per-slot phi families: var -> set of family ids (see VisitStmt_(IfStmtPtr)).
   std::map<const Var*, std::set<int>> var_family_ids_;
