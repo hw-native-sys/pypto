@@ -92,6 +92,35 @@ def test_partial_insert_shares_cube_reservation(tmp_path, planner, mat_dtype):
     assert "pto.tmatmul" in cube
 
 
+def test_two_mat_descriptors_share_one_reservation(tmp_path):
+    """Multiple explicit bindings are lowered to the same reserved L1 address."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(self, out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+            address = pl.reserve_buffer(name="mat_slot", size=512)
+            lhs = pl.tile.bind_reserved_mat(address, [16, 16], pl.FP16)
+            rhs = pl.tile.bind_reserved_mat(address, [16, 16], pl.FP16)
+            acc = pl.matmul(lhs, rhs, out_dtype=pl.FP32)
+            return pl.store(acc, [0, 0], out)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        ir.compile(
+            Program,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=True,
+        )
+    text = next(tmp_path.rglob("main.pto")).read_text()
+    reservations = re.findall(r"(%\w+) = pto.reserve_buffer\b", text)
+    assert len(reservations) == 1
+    widened = re.findall(rf"(%\w+) = arith.extui {reservations[0]} :", text)
+    assert len(widened) == 2
+    assert all(re.search(rf"pto.alloc_tile addr = {addr}\b", text) for addr in widened)
+
+
 @pytest.mark.parametrize("mat_dtype", [pl.BF16, pl.FP32])
 def test_resident_update_reports_address_planner_requirement(tmp_path, mat_dtype):
     with pytest.raises(PartialCodegenError, match="resident L1 update requires the PyPTO or DSA_RP"):

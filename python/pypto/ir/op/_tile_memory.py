@@ -416,11 +416,12 @@ def bind_reserved_mat(
 ) -> Call:
     """Build a Mat tile descriptor that borrows an existing L1 reservation.
 
-    The caller controls the lifetime and synchronization of the backing storage.
+    Descriptors can share a reservation by using the same address. The caller
+    controls the lifetime and synchronization of the backing storage.
 
     Args:
         address: INT32 address returned by ``reserve_buffer`` or ``import_peer_buffer``.
-        shape: Rank-2 physical Mat shape that fits within the reservation.
+        shape: Static rank-2 physical Mat shape that fits within the reservation.
         dtype: Element type of the descriptor.
         span: Optional source span.
 

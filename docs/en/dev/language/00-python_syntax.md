@@ -487,9 +487,9 @@ IR operator names and native barrier lowering remain unchanged. The separate
 
 `pl.tile.bind_reserved_mat(address, shape, dtype)` creates a Mat tile descriptor
 over an existing L1 reservation on A5. Pass the INT32 address returned by
-`pl.reserve_buffer` or `pl.import_peer_buffer` and a rank-2 physical shape that
-fits the reserved bytes. The reservation owns the storage. The caller is
-responsible for synchronizing reads and writes across the core group.
+`pl.reserve_buffer` or `pl.import_peer_buffer` and a static rank-2 physical shape
+that fits the reserved bytes. Multiple descriptors can use the same address to
+borrow the same storage. The caller synchronizes reads and writes across the core group.
 
 #### Cross-path arguments on unified ops
 

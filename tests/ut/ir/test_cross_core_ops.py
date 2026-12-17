@@ -108,7 +108,8 @@ def _assert_reserved_mat_binding(call: ir.Expr, address: ir.Expr) -> None:
     assert [dim.value for dim in shape.elements if isinstance(dim, ir.ConstInt)] == [16, 32]
     assert len(shape.elements) == 2
     assert isinstance(call.type, ir.TileType)
-    assert call.type.shape == [16, 32]
+    assert [dim.value for dim in call.type.shape if isinstance(dim, ir.ConstInt)] == [16, 32]
+    assert len(call.type.shape) == 2
     assert call.type.dtype == DataType.FP16
     assert call.type.memory_space == ir.MemorySpace.Mat
 
@@ -136,6 +137,18 @@ def test_bind_reserved_mat_parsed_dsl():
     assert reservation.value.op.name == ir.get_op("system.reserve_buffer").name
     assert isinstance(binding, ir.AssignStmt)
     _assert_reserved_mat_binding(binding.value, reservation.var)
+
+
+def test_bind_reserved_mat_rejects_dynamic_physical_shape():
+    """Both Python entry points reject a runtime physical extent during IR construction."""
+    address = system_ops.reserve_buffer(name="mat_slot", size=1024)
+    cols = ir.Var("cols", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+    with pytest.raises(ValueError, match="static physical shape"):
+        tile_ops.bind_reserved_mat(address, [16, cols], DataType.FP16)
+    with pytest.raises(ValueError, match="static physical shape"):
+        pl.tile.bind_reserved_mat(
+            pl.Scalar(DataType.INT32, address), [16, pl.Scalar(DataType.INDEX, cols)], pl.FP16
+        )
 
 
 def test_cross_core_ops_registered():
