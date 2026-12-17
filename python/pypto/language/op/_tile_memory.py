@@ -390,8 +390,15 @@ def bind_reserved_mat(address: Scalar, shape: Sequence[IntLike], dtype: DataType
     """Bind a Mat tile to a named L1 reservation in the same core group.
 
     The Cube reserves the backing bytes and the Vector imports the address.
-    This only constructs a descriptor. The caller must fit the tile into the
-    reservation and synchronize all peer reads and writes.
+    The descriptor borrows the storage. The caller synchronizes peer accesses.
+
+    Args:
+        address: INT32 scalar returned by ``reserve_buffer`` or ``import_peer_buffer``.
+        shape: Rank-2 physical Mat shape that fits within the reservation.
+        dtype: Element type of the tile.
+
+    Returns:
+        Mat tile descriptor backed by the reservation.
     """
     return Tile(expr=_ir_ops.bind_reserved_mat(address.unwrap(), _normalize_intlike(shape), dtype))
 

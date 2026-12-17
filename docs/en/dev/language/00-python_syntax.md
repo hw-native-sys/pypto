@@ -485,6 +485,12 @@ printer always emits the corresponding `barrier(pipe=...)` spelling. Internal
 IR operator names and native barrier lowering remain unchanged. The separate
 `set_flag` / `wait_flag` calls retain their directional pipeline-event semantics.
 
+`pl.tile.bind_reserved_mat(address, shape, dtype)` creates a Mat tile descriptor
+over an existing L1 reservation on A5. Pass the INT32 address returned by
+`pl.reserve_buffer` or `pl.import_peer_buffer` and a rank-2 physical shape that
+fits the reserved bytes. The reservation owns the storage. The caller is
+responsible for synchronizing reads and writes across the core group.
+
 #### Cross-path arguments on unified ops
 
 A unified `pl.<op>` accepts the union of both levels' arguments, so an argument

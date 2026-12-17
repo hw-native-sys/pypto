@@ -98,6 +98,46 @@ def test_import_peer_buffer_op():
     assert call.type.dtype == DataType.INT32
 
 
+def _assert_reserved_mat_binding(call: ir.Expr, address: ir.Expr) -> None:
+    assert isinstance(call, ir.Call)
+    assert call.op.name == ir.get_op("tile.bind_reserved_mat").name
+    assert len(call.args) == 2
+    assert call.args[0].same_as(address)
+    shape = call.args[1]
+    assert isinstance(shape, ir.MakeTuple)
+    assert [dim.value for dim in shape.elements if isinstance(dim, ir.ConstInt)] == [16, 32]
+    assert len(shape.elements) == 2
+    assert isinstance(call.type, ir.TileType)
+    assert call.type.shape == [16, 32]
+    assert call.type.dtype == DataType.FP16
+    assert call.type.memory_space == ir.MemorySpace.Mat
+
+
+def test_bind_reserved_mat_ir_wrapper():
+    """The IR wrapper binds the reservation address and physical shape."""
+    address = system_ops.reserve_buffer(name="mat_slot", size=1024)
+    call = tile_ops.bind_reserved_mat(address, [16, 32], DataType.FP16)
+    _assert_reserved_mat_binding(call, address)
+
+
+def test_bind_reserved_mat_parsed_dsl():
+    """The DSL parser forwards the reservation handle to the Mat binding."""
+
+    @pl.function(type=pl.FunctionType.AIC)
+    def bind_mat() -> pl.Tile[[16, 32], pl.FP16]:
+        address = pl.reserve_buffer(name="mat_slot", size=1024)
+        tile = pl.tile.bind_reserved_mat(address, [16, 32], pl.FP16)
+        return tile
+
+    assert isinstance(bind_mat.body, ir.SeqStmts)
+    reservation, binding, _ = bind_mat.body.stmts
+    assert isinstance(reservation, ir.AssignStmt)
+    assert isinstance(reservation.value, ir.Call)
+    assert reservation.value.op.name == ir.get_op("system.reserve_buffer").name
+    assert isinstance(binding, ir.AssignStmt)
+    _assert_reserved_mat_binding(binding.value, reservation.var)
+
+
 def test_cross_core_ops_registered():
     """Test all cross-core ops are registered."""
     op_names = [
