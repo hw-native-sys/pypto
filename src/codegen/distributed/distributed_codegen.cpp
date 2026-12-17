@@ -95,6 +95,7 @@ class RankDispatchAnalysis final : public ir::IRVisitor {
   explicit RankDispatchAnalysis(const ir::ProgramPtr& program) : program_(program) {}
 
   [[nodiscard]] bool RequiresIsolation() const { return has_peer_work_; }
+  [[nodiscard]] bool MayMixRankDispatches() const { return has_loop_dispatch_ && !has_peer_work_; }
   [[nodiscard]] const ir::ForStmt* IsolatedRankLoop() const { return isolated_rank_loop_; }
 
  protected:
@@ -126,6 +127,7 @@ class RankDispatchAnalysis final : public ir::IRVisitor {
 
  private:
   void RecordDispatch() {
+    has_loop_dispatch_ = has_loop_dispatch_ || loop_depth_ > 0;
     isolated_rank_loop_ = ++dispatch_count_ == 1 && loop_depth_ == 1 ? rank_loop_ : nullptr;
   }
 
@@ -171,6 +173,7 @@ class RankDispatchAnalysis final : public ir::IRVisitor {
   size_t dispatch_count_{0};
   bool in_host_{true};
   bool has_peer_work_{false};
+  bool has_loop_dispatch_{false};
 };
 
 void ValidateWindowParam(const ir::DistributedTensorType& type, const ir::VarPtr& param) {
@@ -492,11 +495,13 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   has_internal_domains_ = false;
   task_args_counter_ = 0;
   current_func_ = func;
+  bool track_chip_singles = false;
   if (func->level_ == ir::Level::HOST && func->body_) {
     RankDispatchAnalysis analysis(program_);
     analysis.VisitStmt(func->body_);
     rank_groups_require_isolation_ = analysis.RequiresIsolation();
     isolated_rank_loop_ = analysis.IsolatedRankLoop();
+    track_chip_singles = analysis.MayMixRankDispatches();
   }
 
   bool is_sub_worker = func->role_.has_value() && *func->role_ == ir::Role::SubWorker;
@@ -587,6 +592,9 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     // are visible everywhere below — Python ``with`` / ``for`` do not open a
     // new scope.
     EmitHostOrchDynamicDimBindings(func);
+    // Earlier individual CHIP writes can be overtaken by a group on the
+    // same worker. Start fresh even when an external caller runs this entry.
+    emitter_.EmitLine(std::string("orch._pypto_chip_singles = ") + (track_chip_singles ? "{}" : "None"));
   }
 
   // Emit body. The host_orch body is wrapped by MaterializeCommDomainScopes
