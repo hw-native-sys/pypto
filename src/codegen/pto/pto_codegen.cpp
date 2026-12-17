@@ -41,6 +41,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/assert_code.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -1544,6 +1545,7 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
   CHECK(backend_ != nullptr) << "Backend must not be null; use PTOCodegen(backend) or default backend";
   const auto* op_info = backend_->GetOpInfo(op_name);
   if (op_info == nullptr) {
+    CHECK_SPAN(!ir::IsOp(op, "system.assert"), op->span_) << ir::kAssertPlacementError;
     ThrowNoCodegenForCall(op_name, backend_->CheckOpSupport(op_name).reason);
   }
   // Refine to the Call's own (column-accurate) span when it is genuinely nested

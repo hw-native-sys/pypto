@@ -151,8 +151,11 @@ from a literal: pass `pl.system.available_cluster_count()` (mixed or cube-only k
 
 To guard a runtime launch width in CHIP orchestration, write
 `pl.system.assert_(n > 0, message="n must be positive")` before allocating
-buffers or entering `pl.spmd(n)`. The assertion has no result. A false
-predicate reports `pl.AssertCode.INVALID_ARGS` by default. To report another
+buffers or entering `pl.spmd(n)`. Only CHIP orchestration and `Graph` functions
+can report runtime assertions. The compiler rejects them in HOST orchestrators,
+device kernels and task wrappers such as `Group`.
+The assertion has no result. A false predicate reports
+`pl.AssertCode.INVALID_ARGS` by default. To report another
 orchestration error, pass a `pl.AssertCode` member such as
 `code=pl.AssertCode.EXPLICIT_ORCH_FATAL`. Strings and integers are rejected.
 
