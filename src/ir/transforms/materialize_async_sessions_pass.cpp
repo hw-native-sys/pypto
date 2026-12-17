@@ -223,7 +223,7 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
 ///
 /// Both halves of the test come from the operator registry rather than a hard-coded name:
 ///   - `GetMutableSessionArg()` names the operand whose session state a submission may
-///     change — declared today by `pld.tile.get_async` and `pld.tile.put_async`.
+///     change for both Tensor events and Tile transfers.
 ///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tile.get_async`
 ///     and `pld.tile.put_async` register exactly `cqe_policy`, `submit_mode` and
 ///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
@@ -241,7 +241,7 @@ class ControlledSessionCollector : public IRVisitor {
     //
     // Var-to-Var links are enough here, although the rest of the pass resolves sessions
     // through AsyncHandleDefinitions, which also models if-joins and IterArg carries.
-    // AsyncHandleChecker::CheckAsyncOperands rejects a tile submission whose session does not
+    // AsyncHandleChecker::CheckAsyncOperands rejects a submission whose session does not
     // resolve to a single-valued make_session chain, and AsyncHandleProvenance is verified one
     // pipeline slot earlier -- so a multi-valued chain never reaches this collector. Relaxing
     // that property would make this walk miss a controlled session and widen a merge; switch
@@ -501,7 +501,7 @@ class SessionMaterializer : public IRMutator {
  *
  *  - **Completion mode.** `pto_ops_distributed.cpp` picks the native PTOAS route or the Simpler
  *    adapter route from `kAttrTileTransferCompletionMode` and `INTERNAL_CHECK`s when it is
- *    absent, so every `pld.tile.{get,put}_async` an InCore body issues must carry it. The mode
+ *    absent, so every event-returning transfer in an InCore body must carry it. The mode
  *    records whether the event is consumed by `defer_wait_event` — the adapter accumulates and
  *    registers on the shared `pto::comm::AsyncSession&` — or by `wait_event`, where PTOAS
  *    submits natively and the per-call controls apply.
@@ -512,14 +512,14 @@ class SessionMaterializer : public IRMutator {
  * Both are session state, which is why they belong here rather than in
  * `MaterializeDistTensorCtx`, where they first landed alongside the context-identity check.
  *
- * The classification comes from `CollectDeferredTileTransfers`, which runs the verifier's own
+ * The classification comes from `CollectDeferredEventTransfers`, which runs the verifier's own
  * `AsyncHandleChecker` — so this pass and `AsyncHandleProvenance` cannot disagree about which
  * consumer owns an event. That property is declared `required` for the same reason.
  */
 class SessionConsumerBinder : public IRMutator {
  public:
   explicit SessionConsumerBinder(const StmtPtr& body)
-      : definitions_(body), deferred_(CollectDeferredTileTransfers(body)) {}
+      : definitions_(body), deferred_(CollectDeferredEventTransfers(body)) {}
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -574,8 +574,6 @@ class SessionConsumerBinder : public IRMutator {
   ///
   /// `original` is the pre-rewrite node on purpose: `definitions_` indexes the body this
   /// mutator was constructed over, so the event operand must be looked up as it appears there.
-  /// A tensor-level `get_async_event` keeps the one-operand form — its session is implicit and
-  /// never appears in the IR — so an unresolved producer leaves the call untouched.
   ExprPtr BindWait(const CallPtr& original, const CallPtr& call) {
     if (!IsOp(call, "pld.system.wait_event") || call->args_.size() != 1) return call;
     auto producer = definitions_.EventProducer(original->args_[0]);
@@ -610,7 +608,7 @@ Pass MaterializeAsyncSessions() {
     const auto plans = BuildWindowIdentityPlans(result);
     for (auto& [gvar, func] : result->functions_) {
       if (!func || !func->body_) continue;
-      // Only an InCore body issues tile submissions. An orchestration function can still hold
+      // Only an InCore body issues explicit-session transfers. An orchestration function can still hold
       // make_session calls to merge, so stage 2 -- which exists for submissions -- is skipped
       // there rather than the whole pass.
       const bool has_submissions = IsInCoreType(func->func_type_);

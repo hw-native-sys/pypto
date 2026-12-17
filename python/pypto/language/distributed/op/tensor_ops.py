@@ -40,11 +40,12 @@ interception still funnels through this wrapper to keep the IR-construction
 site singular.
 """
 
-from collections.abc import Sequence
-from typing import overload
+from collections.abc import Callable, Sequence
+from functools import wraps
+from typing import ParamSpec, TypeVar, overload
 
 from pypto.ir.op.distributed import tensor_ops as _ir_tensor
-from pypto.language.typing import AsyncEvent, IntLike, Ptr
+from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Ptr
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
@@ -677,8 +678,48 @@ def put_async(
     return DistributedTensor(expr=call)
 
 
+def put_async_event(
+    dst: DistributedTensor, peer: IntLike, src: Tensor, *, session: AsyncSession
+) -> tuple[DistributedTensor, AsyncEvent]:
+    """Submit a single-peer PUT and return the destination alias and completion event.
+
+    Args:
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the data.
+        src: Dense local GM view with the same shape and dtype as dst.
+        session: Session created from the destination window context.
+
+    Returns:
+        An alias of dst and an event. Wait before reusing the source or defer
+        completion to the task. Synchronize ranks before reading the peer window.
+    """
+    (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async_event", dst=dst)
+    call = _ir_tensor.put_async_event(dst_expr, _unwrap(peer), _unwrap(src), session=_unwrap(session))
+    return _wrap_async_transfer_result(dst, call)
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _migrate_get_session(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    # Explain the old implicit form without making session optional in the typed API.
+    @wraps(fn)
+    def checked(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if "session" not in kwargs or "engine" in kwargs:
+            raise TypeError(
+                "pld.tensor.get_async_event requires session=s. Create "
+                "s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.URMA) "
+                "and call pld.tensor.get_async_event(dst, peer, src, session=s)."
+            )
+        return fn(*args, **kwargs)
+
+    return checked
+
+
+@_migrate_get_session
 def get_async_event(
-    dst: TensorT, peer: IntLike, src: DistributedTensor, *, engine: CommEngine = CommEngine.URMA
+    dst: TensorT, peer: IntLike, src: DistributedTensor, *, session: AsyncSession
 ) -> tuple[TensorT, AsyncEvent]:
     """Build a single-peer GET of dense GM views and expose its completion event.
 
@@ -689,14 +730,14 @@ def get_async_event(
         dst: Local GM destination with the same shape and dtype as src.
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
-        engine: Communication engine. Currently only URMA is supported.
+        session: Session created from the source window context.
 
     Returns:
         A pair containing an alias of dst and the pending AsyncEvent. Wait for the event before
         reading dst in this kernel, or defer it to the task.
     """
     (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async_event", src=src)
-    call = _ir_tensor.get_async_event(_unwrap(dst), _unwrap(peer), src_expr, engine=engine)
+    call = _ir_tensor.get_async_event(_unwrap(dst), _unwrap(peer), src_expr, session=_unwrap(session))
     return _wrap_async_transfer_result(dst, call)
 
 
@@ -1376,6 +1417,7 @@ __all__ = [
     "get_async_event",
     "put",
     "put_async",
+    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",

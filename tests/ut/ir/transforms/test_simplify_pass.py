@@ -2463,7 +2463,7 @@ class TestScalarDCE:
                 ctx = pld.system.get_comm_ctx(src)
                 session = pld.system.make_session(ctx)
                 next_dst, _event = pld.tile.get_async(dst, 1, src, session)
-                _out, _another_event = pld.tensor.get_async_event(next_dst, 2, src)
+                _out, _another_event = pld.tensor.get_async_event(next_dst, 2, src, session=session)
 
         # Both requests write dst even if the author drops their completion handles.
         after = str(passes.simplify()(Before))

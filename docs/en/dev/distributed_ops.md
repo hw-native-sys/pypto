@@ -56,7 +56,8 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 | Operation | Result |
 | --------- | ------ |
 | `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA requires a `[1, 512]` UINT8 Vec scratch tile; A5 URMA uses the default engine. |
-| `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`; tuple element 0 aliases the local destination |
+| `pld.tensor.put_async_event(dst, peer, src, *, session)` | `(dst_after, event)` where `dst_after` aliases the remote destination window |
+| `pld.tensor.get_async_event(dst, peer, src, *, session)` | `(dst_after, event)` where `dst_after` aliases the local destination |
 | `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
 | `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
@@ -74,7 +75,7 @@ The compiler may remove duplicate `make_session` calls for the same engine and
 originating window; this does not change the one-event-per-submission
 completion contract.
 
-On A5 TMR, complete each waitable tile PUT or GET event exactly once in the same
+On A5 TMR, complete each waitable Tensor or Tile PUT or GET event exactly once in the same
 branch and loop iteration. Both completion operations accept an optional second
 argument naming the submitting session.
 
@@ -83,7 +84,7 @@ argument naming the submitting session.
 - `defer_wait_event(event)` lets Simpler register completion with the issuing task.
   Dependent tasks can use the result after that task retires.
 
-For tensor GET, both completion operations take just the event. Support is limited to the frontend and IR.
+Tensor events use the default submission policy. Pass `session=s` on the transfer. For per-call queue or CQE controls, use the Tile API.
 
 One session can fetch from different peers. In the example below, both GET events are consumed by `defer_wait_event`, so Simpler registers their completion with the issuing task. Dependent tasks can consume both destinations after that task retires.
 

@@ -167,7 +167,7 @@ enum class IRProperty : uint64_t {
   BackendCapabilitiesValid,   ///< All IR entities are supported by the selected backend.
   SignatureContractValid,     ///< Tensor parameter order, writable return slots, and submit argument coverage
   AsyncSessionsMaterialized,  ///< Session operands resolve to an earlier make_session Var; after the
-                              ///< pass, submissions carry a matching completion mode, tile waits name
+                              ///< pass, submissions carry a matching completion mode, waits name
                               ///< their submitting session, and endpoints match their session's window
   kCount                      ///< Sentinel (must be last)
 };

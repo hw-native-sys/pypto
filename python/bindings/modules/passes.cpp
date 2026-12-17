@@ -193,8 +193,8 @@ void BindPass(nb::module_& m) {
              "Tensor parameters, return slots, and submit arguments satisfy the signature contract")
       .value("AsyncSessionsMaterialized", IRProperty::AsyncSessionsMaterialized,
              "Every submission and completion resolves its session operand to an earlier "
-             "make_session result; every tile submission carries a completion mode agreeing with "
-             "its event's consumer; a tile wait names the session its transfer was submitted on; "
+             "make_session result; every submission carries a completion mode agreeing with "
+             "its event's consumer; a wait names the session its transfer was submitted on; "
              "and a transfer's remote endpoint resolves to the same window as its session");
 
   // Bind IRPropertySet
@@ -768,7 +768,7 @@ void BindPass(nb::module_& m) {
              "Collapse redundant pld.system.make_session calls that share an engine and an\n"
              "originating window onto one anchor, redirecting every dominated duplicate's\n"
              "result. Never hoists or moves a call across a loop, branch, or ScopeStmt\n"
-             "boundary. Also stamps each tile submission's completion mode and gives an\n"
+             "boundary. Also stamps each submission's completion mode and gives an\n"
              "event-only wait_event the session its transfer was issued on. Runs after\n"
              "MaterializeCommDomainScopes and before LowerHostTensorCollectives.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,

@@ -335,16 +335,16 @@ def put_async(
     return _ir_core.create_op_call("pld.tensor.put_async", args, {"engine": engine_value}, actual_span)
 
 
-def get_async_event(
-    dst: Expr, peer: int | Expr, src: Expr, *, engine: CommEngine = CommEngine.URMA, span: Span | None = None
+def put_async_event(
+    dst: Expr, peer: int | Expr, src: Expr, *, session: Expr, span: Span | None = None
 ) -> Call:
-    """Submit a single-peer GET of dense GM views and expose its completion event.
+    """Submit a single-peer PUT of dense GM views and expose its completion event.
 
     Args:
-        dst: Local GM destination with the same shape and dtype as src.
-        peer: Rank supplying the data.
-        src: Window-bound source on the remote rank.
-        engine: Communication engine. Currently only URMA is supported.
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the data.
+        src: Local GM source with the same shape and dtype as dst.
+        session: Session created from the destination window context.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -353,9 +353,31 @@ def get_async_event(
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    engine_value = _normalize_async_engine(engine, "pld.tensor.get_async_event")
     return _ir_core.create_op_call(
-        "pld.tensor.get_async_event", [dst, peer_expr, src], {"engine": engine_value}, actual_span
+        "pld.tensor.put_async_event", [dst, peer_expr, src, session], {}, actual_span
+    )
+
+
+def get_async_event(
+    dst: Expr, peer: int | Expr, src: Expr, *, session: Expr, span: Span | None = None
+) -> Call:
+    """Submit a single-peer GET of dense GM views and expose its completion event.
+
+    Args:
+        dst: Local GM destination with the same shape and dtype as src.
+        peer: Rank supplying the data.
+        src: Window-bound source on the remote rank.
+        session: Session created from the source window context.
+        span: Source location for the call. Captured from the caller when omitted.
+
+    Returns:
+        A tuple-valued call. Element 0 aliases dst and element 1 is its pending AsyncEventType
+        handle.
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
+    return _ir_core.create_op_call(
+        "pld.tensor.get_async_event", [dst, peer_expr, src, session], {}, actual_span
     )
 
 
@@ -763,6 +785,7 @@ __all__ = [
     "get_async_event",
     "put",
     "put_async",
+    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",

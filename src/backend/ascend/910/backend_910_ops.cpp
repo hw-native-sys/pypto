@@ -49,6 +49,8 @@ static const bool kOpsRegistered = [] {
                   "tile.tpush_to_aiv_direct",
                   "tile.mark_remote_written",
                   "pld.system.wait_event",
+                  "pld.tensor.put_async_event",
+                  "pld.tensor.get_async_event",
                   "pld.tensor.put_async",
                   "pld.tensor.get_async"});
   RegisterAscendFrontendOpSupport(Backend910::Instance());

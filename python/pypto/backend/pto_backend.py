@@ -1024,6 +1024,12 @@ _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
 _URMA_GATHER_OP = _ir_core.get_op("pld.tile.put_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
+# Canonicalize before collecting dtype pairs. Mixed Tensor/Tile kernels must
+# emit each C++ adapter definition only once per dtype and completion path.
+_URMA_EVENT_ADAPTERS = {
+    _ir_core.get_op("pld.tensor.get_async_event").name: _URMA_SCATTER_OP,
+    _ir_core.get_op("pld.tensor.put_async_event").name: _URMA_GATHER_OP,
+}
 _URMA_TILE_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
 
 
@@ -1125,11 +1131,12 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
         def visit_call(self, op: _ir_core.Call) -> None:
             ir_op = getattr(op, "op", None)
             if isinstance(ir_op, _ir_core.Op) and op.args:
-                if ir_op.name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_TILE_OPS}:
+                name = _URMA_EVENT_ADAPTERS.get(ir_op.name, ir_op.name)
+                if name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_TILE_OPS}:
                     endpoint = op.args[0].type
                     if isinstance(endpoint, _ir_core.TensorType):
-                        native = ir_op.name in _URMA_TILE_OPS and op.attrs.get("completion_mode") == "wait"
-                        self.pairs.add((ir_op.name, endpoint.dtype, native))
+                        native = name in _URMA_TILE_OPS and op.attrs.get("completion_mode") == "wait"
+                        self.pairs.add((name, endpoint.dtype, native))
             super().visit_call(op)
 
     finder = _UrmaFinder()

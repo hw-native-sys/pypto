@@ -410,6 +410,8 @@ MIGRATION_FAMILIES = (
             "pld.system.defer_wait_event",
             "pld.system.wait_event",
             "pld.tensor.get_async",
+            "pld.tensor.get_async_event",
+            "pld.tensor.put_async_event",
             "pld.tensor.put_async",
             "pld.tile.remote_load",
             "pld.tile.remote_store",
@@ -426,6 +428,8 @@ MIGRATION_FAMILIES = (
             {
                 "pld.system.wait_event",
                 "pld.tensor.get_async",
+                "pld.tensor.get_async_event",
+                "pld.tensor.put_async_event",
                 "pld.tensor.put_async",
             }
         ),

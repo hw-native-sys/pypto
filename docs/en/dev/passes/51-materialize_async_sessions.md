@@ -45,13 +45,13 @@ It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProv
 The produced `AsyncSessionsMaterialized` property checks four things:
 
 1. every explicit session operand refers to an earlier `make_session` result in the same function;
-2. every tile submission carries a completion mode that agrees with the consumer of its event, with a `NoCqe` submission — which has no consumer — classified as `"wait"`;
-3. a wait on a tile transfer names the session that transfer was submitted on;
+2. every Tensor or Tile event submission carries a completion mode that agrees with the consumer of its event, with a `NoCqe` submission — which has no consumer — classified as `"wait"`;
+3. a wait on an event names the session that transfer was submitted on;
 4. a transfer's remote endpoint — the source of a GET, the destination of a PUT, views included — resolves to the same distributed tensor as the window its session was built from.
 
 (2) and (3) only become true once this pass has run. The property is therefore **not** in `GetDefaultVerifyProperties()`: an explicit pre-lowering `run_verifier()` has to keep accepting the authored one-operand `pld.system.wait_event(e)`, which is precisely the form this pass completes. It stays in `GetVerifiedProperties()`, so the pipeline checks it where the pass declares it produced, and nowhere earlier.
 
-The classification in (2) reuses the walk the pass stamps from, so pass and verifier cannot disagree about which consumer owns an event — through its non-throwing entry point `ClassifyTileTransfers`, not `CollectDeferredTileTransfers`, so an `AsyncHandleProvenance` defect is reported as a diagnostic alongside the other properties instead of aborting the verifier. In (3), only the *missing* binding is new: `AsyncHandleProvenance` already rejects an authored two-operand wait that names another submission's session, and it must keep doing so **before** deduplication. Repeating that comparison here therefore guards against a defect in the pass's own binding rather than against authored IR.
+The classification in (2) reuses the walk the pass stamps from, so pass and verifier cannot disagree about which consumer owns an event — through its non-throwing entry point `ClassifyEventTransfers`, not `CollectDeferredEventTransfers`, so an `AsyncHandleProvenance` defect is reported as a diagnostic alongside the other properties instead of aborting the verifier. In (3), only the *missing* binding is new: `AsyncHandleProvenance` already rejects an authored two-operand wait that names another submission's session, and it must keep doing so **before** deduplication. Repeating that comparison here therefore guards against a defect in the pass's own binding rather than against authored IR.
 
 (4) is the guard on the reuse key. The pass merges exactly when two sessions resolve to one window, so a merge cannot create a mismatch; if it ever did, this reports it in window terms at the boundary of the pass that owns session identity, instead of surfacing two passes later as a context-identity failure inside `MaterializeDistTensorCtx`. It is deliberately weaker than that later check: an origin the walk cannot determine is skipped rather than rejected, the same "decline, never assert" rule the key itself follows.
 

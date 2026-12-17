@@ -66,6 +66,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/writeback_rewriter.h"
 
@@ -132,7 +133,7 @@ class UrmaTransferFinder : public IRVisitor {
 
  private:
   void VisitExpr_(const CallPtr& op) override {
-    if (IsOp(op, "pld.tile.put_async") || IsOp(op, "pld.tile.get_async")) {
+    if (IsAsyncEventTransfer(op)) {
       const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
       if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kURMA)) {
         calls_.insert(op.get());

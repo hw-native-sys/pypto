@@ -57,6 +57,7 @@
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/var_value_collector.h"
 
@@ -431,28 +432,27 @@ class BufferEngineCollector : public IRVisitor {
       return;
     }
     size_t target = 0;
-    if (IsOp(op, "pld.tile.get_async") || IsOp(op, "pld.tile.put_async")) {
+    if (IsAsyncEventTransfer(op)) {
       const auto builder = As<Call>(definitions_->Resolve(args[3]).value);
       if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
         async_engine = kRdma;
       }
     }
-    const bool urma_get = IsOp(op, "pld.tensor.get_async") || IsOp(op, "pld.tile.get_async") ||
-                          IsOp(op, "pld.tensor.get_async_event");
-    // Each transfer uses the remote window's URMA domain. Gather reads its local source as device GM.
-    const bool urma = urma_get || IsOp(op, "pld.tensor.put_async") || IsOp(op, "pld.tile.put_async");
-    if (urma_get || IsOp(op, "pld.tensor.get") || IsOp(op, "pld.tile.get")) {
+    const bool async_get = IsOp(op, "pld.tensor.get_async") || IsAsyncTransferGet(op);
+    // URMA needs only the remote window. RDMA also registers the local endpoint.
+    const bool is_async = async_get || IsOp(op, "pld.tensor.put_async") || IsAsyncTransferPut(op);
+    if (async_get || IsOp(op, "pld.tensor.get") || IsOp(op, "pld.tile.get")) {
       target = 2;
     } else if (IsOp(op, "pld.tensor.remote_store") || IsOp(op, "pld.tile.remote_store")) {
       target = 1;
-    } else if (!urma && !IsOp(op, "pld.system.notify") && !IsOp(op, "pld.tile.remote_load") &&
+    } else if (!is_async && !IsOp(op, "pld.system.notify") && !IsOp(op, "pld.tile.remote_load") &&
                !IsOp(op, "pld.tensor.put") && !IsOp(op, "pld.tile.put")) {
       return;
     }
     INTERNAL_CHECK_SPAN(args.size() > target, span)
         << "Communication primitive is missing its window operand";
-    if (const auto* buffer = Resolve(args[target])) Record(buffer, urma ? async_engine : kMte);
-    if (urma && async_engine == kRdma) {
+    if (const auto* buffer = Resolve(args[target])) Record(buffer, is_async ? async_engine : kMte);
+    if (is_async && async_engine == kRdma) {
       CHECK_SPAN(As<DistributedTensorType>(args[target == 2 ? 0 : 2]->GetType()), span)
           << "RDMA requires both endpoints to be registered DistributedTensor windows";
       if (const auto* local = Resolve(args[target == 2 ? 0 : 2])) Record(local, kRdma);

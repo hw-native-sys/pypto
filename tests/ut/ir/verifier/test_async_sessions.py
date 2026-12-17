@@ -14,7 +14,7 @@ The property has two kinds of condition, and the tests are split accordingly:
 
 * **Operand resolution** -- every session operand names a `make_session` result from this
   function. True of any IR after SSA conversion, so it is checked on the authored program.
-* **Postconditions** -- every tile submission carries a completion mode that agrees with its
+* **Postconditions** -- every submission carries a completion mode that agrees with its
   event's consumer, and a tile `wait_event` names the session it was submitted on. These only
   become true once `MaterializeAsyncSessions` has run, which is why the property is **not** in
   `GetDefaultVerifyProperties()`: an explicit pre-lowering `run_verifier()` must keep accepting
@@ -38,7 +38,7 @@ def _authored(program: ir.Program) -> ir.Program:
     """SSA conversion and nothing else.
 
     Deliberately stops before `MaterializeAsyncSessions`: that pass runs
-    `CollectDeferredTileTransfers`, which *raises* on an `AsyncHandleProvenance` defect, so
+    `CollectDeferredEventTransfers`, which *raises* on an `AsyncHandleProvenance` defect, so
     the shapes several cases below are built to exercise would never reach this verifier.
     (`flatten_call_expr` would not hide these shapes either: `tests/ut/conftest.py`'s autouse
     `pass_verification_context` does install a `PassContext`, so a bare `Pass` call checks that
@@ -201,7 +201,7 @@ def test_reports_a_completion_mode_that_disagrees_with_the_consumer():
     """A deferred transfer stamped `"wait"` would take the native PTOAS route in codegen.
 
     Built by hand rather than by running the pass: the pass and this check share
-    `CollectDeferredTileTransfers`, so the only way the two can disagree is if the attribute is
+    `CollectDeferredEventTransfers`, so the only way the two can disagree is if the attribute is
     wrong, which is what this pins.
     """
 
