@@ -375,6 +375,7 @@ class _ProcessKernelState:
         try:
             with self._submission_lock:
                 retirement_error = None
+                worker_close_error = None
                 try:
                     self._wait_submissions()
                 except BaseException as exc:
@@ -382,7 +383,7 @@ class _ProcessKernelState:
                         raise
                     retirement_error = exc
                 if self._worker is not None:
-                    self._worker.close()
+                    worker_close_error = self._worker.close()
                 self._submissions.clear()
         except BaseException as exc:
             with self._condition:
@@ -402,6 +403,8 @@ class _ProcessKernelState:
 
         if retirement_error is not None:
             raise retirement_error
+        if worker_close_error is not None:
+            raise worker_close_error
 
     def retain_shutdown_failure(self, error: BaseException) -> None:
         """Stop admission without touching device resources after unsafe teardown."""

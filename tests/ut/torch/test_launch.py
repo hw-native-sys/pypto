@@ -217,14 +217,16 @@ def test_empty_drain_reports_deferred_stream_error(eager_env, observation, prepa
 
     with monkeypatch.context() as patch:
         patch.setattr(env.workers[0], "_observe_framework_submissions", fail)
+        owner = env.state._worker._owner
         with pytest.raises(RuntimeError, match="late stream error"):
             env.state.drain()
         with pytest.raises(RuntimeError, match="late stream error"):
             env.state.close()
         assert "close" not in env.events
+        assert owner.thread.is_alive()
     assert observation and env.state.state is KernelState.FAILED
     env.state.close()
-    assert not observation
+    assert not observation and not owner.thread.is_alive()
 
 
 def test_close_reports_sticky_error_after_binding_cleanup(eager_env, observation, prepared, monkeypatch):
@@ -241,9 +243,31 @@ def test_close_reports_sticky_error_after_binding_cleanup(eager_env, observation
         raise error
 
     monkeypatch.setattr(worker, "_observe_framework_submissions", observe)
+    monkeypatch.setattr(worker, "_close_framework", lambda: error)
+    owner = env.state._worker._owner
     with pytest.raises(RuntimeError, match="previous observation failed"):
         env.state.close()
     assert env.state.state is KernelState.CLOSED and not observation
+    assert not owner.thread.is_alive()
+
+
+def test_close_keeps_owner_when_framework_cleanup_is_unconfirmed(eager_env, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    worker = env.workers[0]
+    owner = env.state._worker._owner
+
+    def fail_close():
+        raise RuntimeError("framework cleanup pending")
+
+    monkeypatch.setattr(worker, "_close_framework", fail_close)
+    with pytest.raises(RuntimeError, match="framework cleanup pending"):
+        env.state.close()
+    assert env.state.state is KernelState.FAILED and owner.thread.is_alive()
+
+    monkeypatch.setattr(worker, "_close_framework", lambda: None)
+    env.state.close()
+    assert env.state.state is KernelState.CLOSED and not owner.thread.is_alive()
 
 
 def test_backpressure_keeps_unpublished_owners_bounded(eager_env, observation, prepared, monkeypatch):

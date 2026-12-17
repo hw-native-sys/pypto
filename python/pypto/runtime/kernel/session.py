@@ -137,7 +137,7 @@ def _require_method(owner: Any, name: str, label: str) -> None:
 
 
 def require_runtime() -> Any:
-    """Preserve the shared pin guard, then check the installed public interface.
+    """Preserve the shared pin guard, then check the installed framework interface.
 
     This checks interface availability, not device execution. Native identity is
     checked by check_runtime_pin under its existing missing/skip rules.
@@ -155,6 +155,7 @@ def require_runtime() -> Any:
         "register_device_storage",
         "release_buffer",
         "close",
+        "_close_framework",
         "flush_diagnostics",
     ):
         _require_method(worker, name, "Worker")
@@ -349,15 +350,19 @@ class _BorrowedWorkerSession:
 
         self._owner.call(retire)
 
-    def close(self) -> None:
-        def finalize() -> None:
+    def close(self) -> BaseException | None:
+        def finalize() -> BaseException | None:
             self._native.bind_context(self._context)
             self.sources.close()
             if self.worker is not None:
-                self.worker.close()
+                # The framework-facing close receipt distinguishes a sticky
+                # observation error from cleanup that is still unsafe to retire.
+                return self.worker._close_framework()
+            return None
 
-        self._owner.call(finalize)
+        close_error = self._owner.call(finalize)
         self._owner.stop()
+        return close_error
 
 
 __all__ = ["_BorrowedWorkerSession"]
