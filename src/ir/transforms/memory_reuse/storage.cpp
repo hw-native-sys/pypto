@@ -93,6 +93,32 @@ bool SameKnownTileMemorySpace(const TileTypePtr& lhs, const TileTypePtr& rhs) {
   return lhs && rhs && lhs->GetMemorySpace().has_value() && lhs->GetMemorySpace() == rhs->GetMemorySpace();
 }
 
+IfStmtPtr RefreshAccumulatorIfResults(const IfStmtPtr& branch,
+                                      const std::function<void(size_t, const VarPtr&)>& remap) {
+  // Packing retypes producers but skips if results. Waiting for YieldFixup lets
+  // a later matmul_acc or loop initializer re-anchor to the old buffer (#3877).
+  // A divergent pair still needs the coalescer's liveness checks.
+  std::shared_ptr<IfStmt> updated;
+  for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
+    const auto& result = branch->return_vars_[i];
+    auto tile = GetTileTypeWithMemRef(result->GetType());
+    if (!tile || tile->GetMemorySpace() != MemorySpace::Acc) continue;
+    auto then_tile = GetTileTypeWithMemRef(branch->then_body_->yield_values_[i]->GetType());
+    auto else_tile = GetTileTypeWithMemRef(branch->else_body_->yield_values_[i]->GetType());
+    if (!SameKnownTileMemorySpace(tile, then_tile) || !SameKnownTileMemorySpace(tile, else_tile)) continue;
+    const auto target = GetDefinedMemRef(then_tile);
+    if (!SamePhysicalWindow(target, GetDefinedMemRef(else_tile)) ||
+        SamePhysicalWindow(target, GetDefinedMemRef(tile))) {
+      continue;
+    }
+    if (!updated) updated = MutableCopy(branch);
+    auto type = CloneTypeWithMemRef(tile, target);
+    updated->return_vars_[i] = std::make_shared<Var>(result->name_hint_, type, result->span_);
+    remap(i, updated->return_vars_[i]);
+  }
+  return updated ? updated : branch;
+}
+
 std::pair<VarPtr, StmtPtr> CreateStorageMove(const VarPtr& source, const MemRefPtr& target_memref,
                                              std::optional<MemorySpace> target_memory,
                                              const std::function<ExprPtr(const ExprPtr&)>& visit_expr,

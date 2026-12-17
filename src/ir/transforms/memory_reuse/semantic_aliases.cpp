@@ -3113,6 +3113,12 @@ class TopDownRetargeter {
 /// Applies planned retypes to the IR.
 class RetypeApplier : public IRMutator {
  public:
+  static StmtPtr RefreshAfterReuse(const StmtPtr& body) {
+    RetypeApplier applier({});
+    applier.after_reuse_ = true;
+    return applier.VisitStmt(body);
+  }
+
   explicit RetypeApplier(std::map<VarPtr, TypePtr> rewrites,
                          std::map<const IterArg*, VarPtr> initializers = {},
                          std::map<const Stmt*, std::vector<StmtPtr>> entries = {})
@@ -3245,7 +3251,11 @@ class RetypeApplier : public IRMutator {
         var_substitution_[rv] = std::make_shared<Var>(rv->name_hint_, rit->second, rv->span_);
       }
     }
-    return IRMutator::VisitStmt_(op);
+    auto visited = IRMutator::VisitStmt_(op);
+    if (!after_reuse_) return visited;
+    return RefreshAccumulatorIfResults(As<IfStmt>(visited), [&](size_t i, const VarPtr& result) {
+      var_substitution_[op->return_vars_[i]] = result;
+    });
   }
 
   StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
@@ -3330,6 +3340,7 @@ class RetypeApplier : public IRMutator {
   }
 
  private:
+  bool after_reuse_ = false;
   std::map<VarPtr, TypePtr> rewrites_;
   std::map<VarPtr, VarPtr> var_substitution_;
   std::map<const IterArg*, VarPtr> initializers_;
@@ -3339,7 +3350,7 @@ class RetypeApplier : public IRMutator {
 }  // namespace
 
 // Retyping also propagates a retargeted input through its aliasing views.
-StmtPtr RefreshStorageTypes(const StmtPtr& body) { return RetypeApplier({}).VisitStmt(body); }
+StmtPtr RefreshStorageTypes(const StmtPtr& body) { return RetypeApplier::RefreshAfterReuse(body); }
 
 StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_gather_join) {
   TopDownRetargeter coalescer;

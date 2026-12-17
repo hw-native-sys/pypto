@@ -87,12 +87,18 @@ StmtPtr WithUpdatedLoopState(const LoopStmtPtr& loop, ExprPtr condition, std::ve
  * observes the corrected outer iter_arg as its init.  Once producers and
  * carries agree on one buffer, YieldFixupMutator inserts no spurious move.
  *
- * It only ever aligns a carry to its own init (a no-op when reuse left them
- * consistent), so a loop that genuinely yields a different buffer than its init
- * is untouched here and still gets its legitimate move from YieldFixupMutator.
+ * An init can itself be an if result. Refresh Acc results after visiting both
+ * arms so later loops see the corrected init. YieldFixupMutator still handles
+ * loops that genuinely yield a different buffer than their init.
  */
 class AlignLoopCarriesToInitMutator : public IRMutator {
  public:
+  StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+    auto branch = As<IfStmt>(IRMutator::VisitStmt_(op));
+    return RefreshAccumulatorIfResults(
+        branch, [&](size_t i, const VarPtr& result) { var_remap_[op->return_vars_[i].get()] = result; });
+  }
+
   StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (op->iter_args_.empty()) return IRMutator::VisitLoopStmt_(op);
 
