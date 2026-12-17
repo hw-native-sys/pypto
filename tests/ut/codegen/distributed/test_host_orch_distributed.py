@@ -41,7 +41,7 @@ from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
 from textwrap import indent
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pypto.language as pl
@@ -216,12 +216,16 @@ def _record_host_submits(generated, callables, tensors=None, *, world_size=2):
             for rank in members
         }
 
+    dtype = SimpleNamespace(INT32="int32")
+    tags = SimpleNamespace(INPUT="input", INOUT="inout", OUTPUT="out", OUTPUT_EXISTING="out_existing")
+    task_interface = ModuleType("simpler.task_interface")
+    task_interface.__dict__.update(DataType=dtype, TensorArgType=tags, get_element_size=lambda _: 4)
     namespace = dict(
         torch=torch,
         CommBufferSpec=SimpleNamespace,
-        DataType=SimpleNamespace(INT32="int32"),
+        DataType=dtype,
         TaskArgs=MagicMock,
-        TensorArgType=SimpleNamespace(INPUT="input", INOUT="inout"),
+        TensorArgType=tags,
         add_chip_tensor_arg=lambda args, worker, tensor, tag, *rest: args.add_tensor(tensor, tag),
         make_tensor_arg=lambda worker, tensor: tensor,
         prepare_rank_column=prepare_rank_column,
@@ -243,7 +247,11 @@ def _record_host_submits(generated, callables, tensors=None, *, world_size=2):
     callback = _make_dispatch_orchestration(
         namespace["host"], tensors, callables, {}, SimpleNamespace(output_prefix=""), world_size, []
     )
-    callback(orch, None, None)
+    # The lean codegen lane omits Simpler. The recording transport uses
+    # substitute tensor tags while keeping the real grouping guards active.
+    with pytest.MonkeyPatch.context() as mock_runtime:
+        mock_runtime.setitem(sys.modules, task_interface.__name__, task_interface)
+        callback(orch, None, None)
     return orch
 
 

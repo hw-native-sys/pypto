@@ -30,8 +30,6 @@ from pypto.runtime.distributed_runner import (
     _write_dispatch_name_map,
 )
 from pypto.runtime.tensor_arg import make_tensor_arg
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
-from simpler.worker import Worker
 
 pytestmark = pytest.mark.ptoas_compile
 
@@ -89,6 +87,8 @@ class MixedDispatches:
 
 @pytest.fixture(scope="module")
 def compiled_mixed(tmp_path_factory):
+    pytest.importorskip("simpler.task_interface")
+    pytest.importorskip("simpler.worker")
     if not shutil.which("g++-15") or find_ptoas_binary() is None:
         pytest.skip("A5 simulator compilation requires g++-15 and PTOAS")
     return ir.compile(
@@ -103,6 +103,9 @@ def compiled_mixed(tmp_path_factory):
 
 
 def _run_case(compiled, tmp_path, *, group_offset, dfx=True, group_first=False, second_group=False):
+    from simpler.task_interface import CallConfig, TaskArgs, TensorArgType  # noqa: PLC0415
+    from simpler.worker import Worker  # noqa: PLC0415 -- simulator-only dependency
+
     seed = torch.zeros((1, 16), dtype=torch.float32).share_memory_()
     gate = torch.zeros((1, 16), dtype=torch.float32).share_memory_()
     storage = torch.zeros(48, dtype=torch.float32).share_memory_()
