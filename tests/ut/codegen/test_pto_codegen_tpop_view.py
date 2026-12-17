@@ -748,11 +748,15 @@ class Program:
 
 
 @pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("buffer_ir", [True, False])
 @pytest.mark.parametrize(
     ("height", "valid", "index_dtype"),
     [(32, 32, pl.INT32), (16, 8, pl.INT32), (16, 1, pl.INT64), (16, 7, pl.INDEX)],
 )
-def test_direct_c2v_column_codegen(tmp_path: Path, height: int, valid: int, index_dtype):
+def test_direct_c2v_column_codegen(
+    tmp_path: Path, height: int, valid: int, index_dtype, planner: passes.MemoryPlanner, buffer_ir: bool
+):
     """A single A5 column reader can pack a row directly from its live C2V slot (#3897)."""
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
@@ -781,13 +785,14 @@ def test_direct_c2v_column_codegen(tmp_path: Path, height: int, valid: int, inde
             return scratch, out
 
     has_ptoas = find_ptoas_binary() is not None
-    ir.compile(
-        Program,
-        output_dir=str(tmp_path),
-        backend_type=BackendType.Ascend950,
-        dump_passes=False,
-        skip_ptoas=not has_ptoas,
-    )
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=buffer_ir):
+        ir.compile(
+            Program,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=not has_ptoas,
+        )
     mlir = (tmp_path / ("ptoas" if has_ptoas else "kernels") / "kernel.pto").read_text()
     body = _function_body(mlir, "kernel_aiv")
     (gather,) = [line for line in body.splitlines() if "pto.tgather ins(" in line]
@@ -797,7 +802,13 @@ def test_direct_c2v_column_codegen(tmp_path: Path, height: int, valid: int, inde
     assert "pto.tinsert " not in body
     if valid < height:
         assert body.index("pto.tmins") < body.index("pto.tgather")
-        assert "pto.set_validshape" in body
+        (packed,) = re.findall(r"outs\((%[\w.$]+)", gather)
+        assert body.index("pto.tgather") < body.index(f"pto.set_validshape {packed},")
+        if planner == passes.MemoryPlanner.PTOAS:
+            view = next(line for line in body.splitlines() if f"pto.treshape {packed} " in line)
+            assert f"rows={height}, cols=1, v_row={valid}, v_col=1" in view
+    else:
+        assert "pto.set_validshape" not in body
     if has_ptoas:
         # A row-major subview -> column-major TMOV can return correct numbers
         # even when its per-row vector loads and stores violate UB alignment.
