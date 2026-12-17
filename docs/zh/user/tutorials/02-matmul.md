@@ -122,7 +122,6 @@ for ks in pl.parallel(SPLITS):
 `group_axis=0`。右侧量化的源矩阵形状为 `[N, K]`，本例为 `[256, 128]`，
 对应矩阵乘中逻辑形状为 `[128, 256]` 的 B。Tensor 版本把结果放在 GM，Tile 版本可在片上交给矩阵核。
 上表给出矩阵乘的逻辑维度。打包 FP4 的字节数及系数布局见[数据类型](../language/00-types.md)。
-[量化与乘法示例](../../../../tests/st/runtime/ops/test_quantized_matmul_mx.py)展示了两侧分别量化时的输入排布。
 
 若要把 FP32 结果按行量化为整数，使用 `pl.quant(src, scale)` 得到 INT8，
 或用 `pl.quant(src, scale, offset)` 得到 UINT8。每行先乘缩放系数，再加可选偏移，
@@ -139,7 +138,7 @@ for ks in pl.parallel(SPLITS):
 `pl.mx.tmov_x2zz(src, tmp, group_axis=1, dst_rows=M, dst_cols=G)`，
 其中 `G=K/32`。源缓冲区须容纳 M 向上补齐到 16 行后的全部指数，转换会原地清零
 行填充。另为 `tmp` 预留至少 `64 + ceil(M/16) * G` 字节。
-[系数布局](../language/00-types.md#mx-scale-layouts-a5) · [MX 量化测试](../../../../tests/st/runtime/ops/test_quant_mx_extended.py)
+[系数布局](../language/00-types.md#mx-scale-layouts-a5)
 
 ### MX Matmul (A5)
 
@@ -157,7 +156,7 @@ acc = pl.tile.matmul_mx(lhs, sa, rhs, sb)
 编译器将 LeftScale 的地址与 Left 配对，RightScale 与 Right 配对。从较大的 Mat
 面板用 `pl.tile.extract` 取系数子块时，编译器可先绑定目标地址，再把系数写入该地址。
 即使循环中系数值不变，复用前仍须确保当前数据地址对应的系数槽位保留了正确的内容。
-[地址绑定规则](../../dev/passes/23-insert_mx_scale_addr.md) · [显式搬运示例](../../../../tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py)
+[地址绑定规则](../../dev/passes/23-insert_mx_scale_addr.md)
 
 | 计算阶段 | 调用方式 | 额外准备 |
 | -------- | -------- | -------- |
@@ -179,9 +178,10 @@ acc = pl.tile.matmul_mx(lhs, sa, rhs, sb)
 从 GM 加载到 Mat 后，调用 `pl.tile.move(words_mat, pl.Mem.Scaling)`，
 把返回的 Tile 传给 `pre_quant`。若启用 `pre_relu=True`，先执行 ReLU 再缩放。
 
-[控制字构造与写回](../../../../tests/st/runtime/ops/test_fixpipe_epilogue.py)中的
-`_make_vector_scale_gm_words` 展示了逐列打包方式。这里的 Scaling 供搬出时使用，
-MX 的 LeftScale 和 RightScale 则在矩阵乘时读取。
+例如，第 0 列的系数为 `0.5` 时，FP32 位模式为 `0x3F000000`。
+在主机上为 INT8 输出构造控制字 `(1 << 46) | 0x3F000000`，写入表的第 0 项。
+其余列按各自的系数填表。若第 0 列的累加结果为 64，搬出后得到 32。
+FixPipe 在写回时读取 Scaling，MX 矩阵乘在计算时读取 LeftScale 和 RightScale。
 
 ## 边界情况
 

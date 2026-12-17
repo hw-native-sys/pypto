@@ -29,8 +29,7 @@ the slot after its last use so the producer can reuse it.
 `set_intra_block(event_id, pipe=..., core_type=...)` signals completion on
 the producer pipe. `wait_intra_block` waits on the consumer pipe. Events
 signal readiness. The peers agree on data addresses separately.
-In the [single-AIV handshake test](../../../tests/st/runtime/cross_core/test_intra_block.py),
-AIC sends a request on MTE1. The selected AIV waits on MTE2 and acknowledges
+For example, AIC sends a request on MTE1. The selected AIV waits on MTE2 and acknowledges
 after the MTE3 store completes.
 
 | Selected AIV | Request ID (AIC sends → AIV waits) | Reply ID (AIV sends → AIC waits) |

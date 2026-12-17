@@ -148,8 +148,7 @@ to `pl.mx.quant_mx(src, group_axis=0)` for logical B of shape `[128, 256]`.
 Tensor calls materialize results
 in GM. Tile calls can feed Cube on chip. The table gives logical matmul
 dimensions. See [data types](../language/00-types.md) for packed FP4
-byte counts and scale layouts and the [quantized matmul examples](../../../../tests/st/runtime/ops/test_quantized_matmul_mx.py)
-for input layouts when quantizing either side.
+byte counts and scale layouts.
 
 To quantize FP32 results per row, use `pl.quant(src, scale)` for INT8 or
 `pl.quant(src, scale, offset)` for UINT8. Each row is scaled, optionally
@@ -169,7 +168,7 @@ For contiguous left exponents, use
 layout with `G=K/32`. Allow space in the source for M rounded up to 16 rows.
 Conversion zeros the row padding in place. Reserve at least
 `64 + ceil(M/16) * G` bytes separately for `tmp`.
-[Scale layouts](../language/00-types.md#mx-scale-layouts-a5) · [MX quantization tests](../../../../tests/st/runtime/ops/test_quant_mx_extended.py)
+[Scale layouts](../language/00-types.md#mx-scale-layouts-a5)
 
 ### MX Matmul (A5)
 
@@ -188,7 +187,7 @@ The compiler pairs LeftScale with the Left address and RightScale with Right.
 For a scale subtile extracted from a larger Mat panel with `pl.tile.extract`,
 it can bind the destination before writing the scales. Even when scale values
 are loop invariant, reuse requires the scale slot for the current data address
-to retain those values. [Binding rules](../../dev/passes/23-insert_mx_scale_addr.md) · [Explicit moves](../../../../tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py)
+to retain those values. [Binding rules](../../dev/passes/23-insert_mx_scale_addr.md)
 
 | Stage | Call | Additional input |
 | ----- | ---- | ---------------- |
@@ -214,9 +213,11 @@ for INT8 output. Load the table from GM into Mat, call
 `pl.tile.move(words_mat, pl.Mem.Scaling)`, then pass the resulting tile as
 `pre_quant`. With `pre_relu=True`, ReLU precedes scaling.
 
-See `_make_vector_scale_gm_words` in the [writeback tests](../../../../tests/st/runtime/ops/test_fixpipe_epilogue.py)
-for packing. FixPipe consumes Scaling on writeback. Matrix multiplication
-reads LeftScale and RightScale on input.
+For example, a factor of `0.5` in column 0 has FP32 bits `0x3F000000`.
+On the host, put `(1 << 46) | 0x3F000000` in entry 0 for INT8 output.
+Pack each remaining column with its own factor. An accumulator value of 64
+in column 0 becomes 32 on writeback. FixPipe reads Scaling on writeback.
+MX multiplication reads LeftScale and RightScale during computation.
 
 ## Edge Cases
 

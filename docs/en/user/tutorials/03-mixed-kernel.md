@@ -169,8 +169,7 @@ separate hand-written kernels, consider a two-slot FIFO from AIC to AIV.
 
 For the reverse direction, use `dir_mask=2` and reserve the receiving slots
 in L1 on AIC. For a direct write to one AIV's UB, the caller manages the
-destination and readiness events. See [peer APIs](../../api/system.md#aic-and-aiv-communication-a5)
-and the [paired setup example](../../../../tests/ut/codegen/test_c2v_fixpipe.py).
+destination and readiness events. See [peer APIs](../../api/system.md#aic-and-aiv-communication-a5).
 
 ### FixPipe
 

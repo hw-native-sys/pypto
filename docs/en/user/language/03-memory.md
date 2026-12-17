@@ -296,6 +296,11 @@ covers how to drive them.
 
 ## Matrix data flow (A5)
 
+When a mixed kernel feeds vector results into matrix multiplication, the
+compiler prepares NZ blocks for the V2C transfer. Both data operands arrive
+in Mat as NZ. Left (L0A) keeps NZ, while the move from Mat to Right (L0B)
+converts the right operand to ZN. The logical matrix dimensions stay the same.
+
 Follow each operand through an MX matmul with bias and optional per-column
 output scaling. Each occurrence of Mat represents a separate tile in L1.
 

@@ -277,6 +277,15 @@ zero, which leaves the read ordinary and correct. A5 selects an ISA cache mode
 instead of an address offset. A read that declares
 nothing is unaffected on every target, byte for byte.
 
+### UB capacity (A5)
+
+The current Ascend950 backend caps Vec allocations at 240 KiB per AIV.
+PTO-ISA reserves about 8 KiB at the top of the 248 KiB physical UB.
+Count all simultaneously live inputs, outputs, temporary tiles, reserved UB
+receive slots and alignment padding. Two live `[128, 512]` FP16 tiles alone
+need 256 KiB. Reducing each tile to 64 rows brings the pair to 128 KiB,
+leaving room for other buffers.
+
 ### Cache policies (A5)
 
 When `pl.spmd` dispatches a predefined kernel, declare the policy in the

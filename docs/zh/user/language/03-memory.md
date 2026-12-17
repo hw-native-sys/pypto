@@ -235,6 +235,10 @@ m = pl.row_max(t)                              # pad value decides what the tail
 
 ## Matrix data flow (A5)
 
+混合内核将向量结果作为矩阵操作数时，编译器在 V2C 传输前将数据调整为 NZ 分块布局。
+左右操作数均以 NZ 进入 Mat。左操作数在 Left（L0A）中沿用 NZ，右操作数从 Mat
+搬到 Right（L0B）时才转为 ZN。这些布局变化保留矩阵的逻辑维度。
+
 以带偏置的 MX 矩阵乘和可选的逐列量化为例，沿箭头可以看到每个操作数在哪一步被消费。
 图中的 Mat 表示同一 L1 空间中的不同 Tile。
 

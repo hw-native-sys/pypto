@@ -26,7 +26,7 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 
 `set_intra_block(event_id, pipe=..., core_type=...)` 在生产流水完成后发出事件，
 `wait_intra_block` 在消费流水等待。事件传递就绪信号，数据地址由两端另行约定。
-例如在[单 AIV 交接测试](../../../tests/st/runtime/cross_core/test_intra_block.py)中，
+例如，
 AIC 用 MTE1 发出请求，选中的 AIV 在 MTE2 等待，完成 MTE3 写回后应答。
 
 | 选中的 AIV | 请求 ID（AIC 发 → AIV 等） | 应答 ID（AIV 发 → AIC 等） |

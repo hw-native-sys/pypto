@@ -146,8 +146,7 @@ tile that crosses the cube/vector boundary
    `id` 一致。AIV 在最后一次使用后调用 `pl.tfree_to_aic`，生产者才能复用该槽。
 
 反向传输使用 `dir_mask=2`，由 AIC 在 L1 预留接收槽。若直接写入指定 AIV 的 UB，
-则由调用方管理目标地址和就绪事件。参见[核间接口](../../api/system.md#aic-and-aiv-communication-a5)
-及[双端初始化示例](../../../../tests/ut/codegen/test_c2v_fixpipe.py)。
+则由调用方管理目标地址和就绪事件。参见[核间接口](../../api/system.md#aic-and-aiv-communication-a5)。
 
 ### FixPipe
 
