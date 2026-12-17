@@ -154,6 +154,9 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     }
     IRVisitor::VisitExpr_(call);
   }
+
+ private:
+  int loop_depth_ = 0;
 };
 
 }  // namespace

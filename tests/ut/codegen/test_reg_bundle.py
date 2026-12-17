@@ -715,12 +715,44 @@ def test_unsupported_scalar_capture_reports_source(dtype):
     assert "register_kernel.py" in str(error.value)
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("preceding_loop", [False, True])
+def test_vf_uniform_branch_guards_store(preceding_loop, tmp_path):
+    builder = IRBuilder()
+    with builder.function("conditional_store", span=SPAN, type=ir.FunctionType.AIV) as f:
+        row = f.param("row", ir.ScalarType(DataType.INDEX), SPAN)
+        tile_type = ir.TileType([128], DataType.INT16, memory_space=ir.MemorySpace.Vec)
+        dst = builder.let("dst", tile.full([128], DataType.INT16, 0), type=tile_type)
+        with builder.reg_scope(SPAN):
+            if preceding_loop:
+                index = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
+                with builder.for_loop(index, 0, 2, 1, hardware_loop_policy=ir.HardwareLoopPolicy.Require):
+                    builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 128}, SPAN)
+            condition = ir.Gt(row, ir.ConstInt(0, DataType.INDEX, SPAN), DataType.BOOL, SPAN)
+            with builder.if_stmt(condition, SPAN):
+                word = builder.emit_reg(
+                    "word",
+                    "reg.broadcast",
+                    [ir.ConstInt(1, DataType.INT16, SPAN)],
+                    {"lanes": 128, "dtype": DataType.INT16},
+                    SPAN,
+                )
+                builder.emit_reg_store("written", dst, word, span=SPAN)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([f.get_result()], "ConditionalStore", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.parameter_effects == ["readwrite", "none"]
+    assert helper.source.count("scf.for") == int(preceding_loop)
+    assert helper.source.count("pto.vmi.vstore") == 1
+    assert "pto.vmi.vstore" in helper.source.split("scf.if", 1)[1].split("}", 1)[0]
+    compile_vf_bundle(bundle, tmp_path)
+
+
 @pytest.mark.parametrize("control_flow", ["for", "while"])
 def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     builder = IRBuilder()
     generator = codegen.PTOCodegen()
-    # The IR verifier rejects while before codegen; other control flow remains
-    # legal diagnostic IR but is outside executable helper admission.
     message = {
         "while": "WhileStmt.*RegScope",
         "for": "requires a signed scalar carry",
