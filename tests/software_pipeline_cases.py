@@ -10,6 +10,43 @@
 """Software-pipeline kernels shared by CPU codegen and device numerical tests."""
 
 import pypto.language as pl
+from pypto import ir, passes
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+
+def make_vec_add(stage: int, trips: int):
+    """Build a Vec add with one input tile per pipeline iteration."""
+
+    @pl.jit
+    def kernel(x: pl.Tensor[[trips, 1024], pl.FP32], y: pl.Out[pl.Tensor[[trips, 1024], pl.FP32]]):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            for i in pl.pipeline(trips, stage=stage):
+                a = x[i : i + 1, :]
+                y[i : i + 1, :] = pl.add(a, 1.0)
+        return y
+
+    return kernel
+
+
+def lower_vec_add_to_software_tile(trips: int) -> ir.Program:
+    """Run the stage-3 Vec add through the planned Tile pipeline."""
+    # MemoryReuse reads the software flag when it forwards the preload slot.
+    # Keep the Tile context active through the entire address-planning pipeline.
+    with passes.PassContext(
+        [], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False, enable_software_pipeline=True
+    ):
+        return make_vec_add(3, trips).lower(
+            config=RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.ONBOARD)
+        )
+
+
+def lower_placed_software_to_buffer(program: ir.Program) -> ir.Program:
+    """Verify placed Tile storage and run explicit Buffer lowering."""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        program = passes.verify_tile_storage()(program)
+        program = passes.verify_tile_storage(allocated=True)(program)
+        return passes.lower_tile_to_buffer()(program)
 
 
 def make_epilogue(trips: int = 65, dynamic: bool = False):

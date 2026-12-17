@@ -239,6 +239,21 @@ PTOAS 提供不带地址的分配身份。即使关闭自动验证，本 pass �
 `FlattenCallExpr`。该 pass 产生 `BufferIR` 属性，
 并使描述 Tile 存储的属性失效。
 
+在 A2/A3 上，自定义流水线可转换仅含预取与排空阶段的直线软件流水。
+使用 PYPTO 规划器，在 `enable_buffer_ir=False` 和 `enable_software_pipeline=True`
+的 Tile 流水线中完成内存复用与地址分配。退出该上下文，再进入使用 PYPTO 规划器且
+设置 `enable_buffer_ir=True`、`enable_software_pipeline=False` 的上下文。
+对已分配地址的程序依次运行 `passes.verify_tile_storage()`、
+`passes.verify_tile_storage(allocated=True)` 和 `passes.lower_tile_to_buffer()`。
+每个软件流水区域都需要按顺序使用 `tile.load` 和 `tile.create` 绑定同一组常量槽位，
+并保留一个备用槽位。Buffer 转换保留分配基地址，每个区域仅生成一个 `buffer.alloc_multi`。
+预取、原地操作和排空复用同一个槽位句柄。
+
+显式转换会拒绝带标记的稳态循环以及在同一循环内同时存活的多个槽位。
+转换还会检查整个函数的控制流，即使在调度区域之外也一样。只要函数中出现任何
+`if` 或 `while`，无论条件是否为常量，转换都会失败。如果 `for` 循环的起点、终点
+或步长不是常量，转换也会失败。公开的软件流水选项仍选择 Tile，`PassContext` 仍拒绝同时启用两个选项。
+
 ## 表示示例
 
 以下记法简写了描述符和标量元组：
