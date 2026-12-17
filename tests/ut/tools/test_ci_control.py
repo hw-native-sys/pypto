@@ -3719,6 +3719,45 @@ def test_a5_distributed_requires_its_own_comment(control):
     assert set(jobs["result"]["needs"]) == {"changes", "toolchain", "onboard-tests-a5-distributed"}
 
 
+def test_wheel_cache_tracks_build_inputs(tmp_path):
+    action = yaml.safe_load((ROOT / ".github/actions/setup-ci-job/action.yml").read_text())
+    script = next(
+        step["run"]
+        for step in action["runs"]["steps"]
+        if step.get("name") == "Build and install pypto (+ simpler)"
+    )
+    start = script.index('pypto_tree="$(')
+    end = script.index('|| pypto_tree=""', start) + len('|| pypto_tree=""')
+    key = script[start:end] + '\nprintf "%s" "$pypto_tree"'
+
+    def cache_key():
+        return subprocess.check_output(["bash", "-ec", key], cwd=tmp_path, text=True)
+
+    def change(path):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("fixture")
+        subprocess.run(["git", "add", "--", path], cwd=tmp_path, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org", "commit", "-qm", "fixture"],
+            cwd=tmp_path,
+            check=True,
+        )
+        return cache_key()
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    assert cache_key() == ""  # Unborn HEAD must disable the cache.
+    original = change("src/compiler.cpp")
+    assert original
+    assert change("tests/ut/test_case.py") == original
+    assert change("docs/en/index.md") == original
+    previous = original
+    for path in ("tests/ut/cpp/CMakeLists.txt", "python/pypto/api.py", "pyproject.toml", "new-input"):
+        current = change(path)
+        assert current and current != previous
+        previous = current
+
+
 def test_setup_ci_job_scopes_wheel_build_parallel_level(tmp_path):
     action = yaml.safe_load((ROOT / ".github/actions/setup-ci-job/action.yml").read_text())
     wheel_input = action["inputs"]["wheel-build-parallel-level"]

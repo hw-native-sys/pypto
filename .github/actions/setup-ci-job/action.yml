@@ -985,9 +985,8 @@ runs:
         # .so and zipping the 111 MiB wheel around it, none of which ccache
         # serves. So cache the product, not the objects.
         #
-        # Slots are content-addressed by the checkout's tree hash, so a slot can
-        # never be stale — a different tree is a different key, and gitlinks put
-        # the submodule pins (hence runtime/pto_isa.pin) inside that hash. What
+        # Slots are content-addressed by the build inputs. Git tree entries
+        # include modes, names and object IDs, including submodule pins. What
         # the tree does NOT cover, but which still decides the artifact's ABI,
         # must be in the key by hand: architecture, interpreter ABI, and the
         # toolchain bundle. A key short one dimension is not a slow cache, it is
@@ -1046,7 +1045,16 @@ runs:
         # Guarded, not bare: an unresolvable tree must turn the cache off, not
         # take the step down with it — every other failure here degrades to the
         # in-place build, and this one has no business being the exception.
-        pypto_tree="$(git rev-parse 'HEAD^{tree}' 2>/dev/null || true)"
+        # Python tests and documentation do not enter either build. Keep the
+        # C++ test tree because standalone CMake can configure it for _torch_npu.
+        # Hash whole top-level entries so new build inputs are covered by default.
+        pypto_tree="$(
+          set -o pipefail
+          {
+            git ls-tree -z HEAD | grep -zEv $'^040000 tree [0-9a-f]+\t(docs|tests)$' &&
+            git ls-tree -z HEAD -- tests/ut/cpp
+          } | git hash-object --stdin
+        )" || pypto_tree=""
         # The runtime's own tree, plus the pto-isa commit it pins: simpler links
         # pto-isa, which is why ccache is namespaced by that commit too.
         simpler_tree="$(git -C runtime rev-parse 'HEAD^{tree}' 2>/dev/null || true)"
