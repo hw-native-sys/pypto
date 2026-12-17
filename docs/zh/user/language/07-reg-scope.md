@@ -558,6 +558,16 @@ with pl.reg_scope():
 
 这个片段从已初始化的 256 元素 UINT32 Vec Tile `src` 读取数据。每轮追加 9 个元素，
 共写出 36 个元素，占据 `dst[7:43]`。目标是容量至少 43 的连续 UINT32 Vec Tile。
+
+要在同一个 RegScope 内读取写出的字节数，请在进入作用域前创建形状为 `[8]` 的连续
+UINT32 Vec Tile `status`。在 flush 后调用 `counts = pl.reg.squeeze_store_status(written, status)`，
+再用 `nbytes = pl.tile.read(counts, [0])` 读取第一个字。使用 `auto_sync=False` 时，
+请在这两次调用之间插入 `pl.reg.mem_bar("VST_LD")`。
+
+上例中 `nbytes` 为 144（36 个元素 × 4 字节）。读取第一个字时，每一维的索引都应为零。
+如果状态 Tile 的形状为 `[2, 8]`，请使用 `pl.tile.read(counts, [0, 0])`。
+也可以在作用域外读取 `counts`。
+
 当前后端要求循环内的 step 至少有一个 value 或 mask 输入随迭代变化，同一作用域内
 各 step 也要使用可区分的 value/mask 生产者。
 

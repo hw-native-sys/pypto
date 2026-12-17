@@ -1914,6 +1914,7 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
         updated = pl.reg.squeeze_store_step(initial, dst, value, keep)
         written = pl.reg.squeeze_store_flush(updated, dst)
         stored = pl.reg.squeeze_store_status(written, status)
+        _count = pl.tile.read(stored, [0])
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
@@ -1936,6 +1937,7 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
         for line in source.splitlines()
         if "pto.addptr" in line and f", {origin} :" in line
     )
+    assert f"pto.load {status_ptr}[" in source
     assert f'pto.sprsts "AR", {status_ptr}[' in source
     store = next(line for line in source.splitlines() if "pto.vstur " in line)
     flush = next(line for line in source.splitlines() if "pto.vstar " in line)
@@ -2005,6 +2007,67 @@ def test_squeeze_stream_state_serialization_and_simplify_preserve_effects(trips)
     source = generate(simplified)
     assert source.count("pto.vstur") == (0 if trips == 0 else 1)
     assert source.count("pto.vstar") == 1
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("auto_sync", [True, False])
+def test_squeeze_store_status_read_in_same_vf(auto_sync, tmp_path):
+    before = "" if auto_sync else 'pl.reg.mem_bar("VST_VLD")'
+    after = "" if auto_sync else 'pl.reg.mem_bar("VST_LD")'
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def read_status():
+    dst = pl.tile.create([128], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    out = pl.tile.create([128], dtype=pl.INT16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope(auto_sync={auto_sync}):
+        initial = pl.reg.squeeze_store_init(dst)
+        x = pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16)
+        keep = pl.reg.active_mask(17, lanes=128)
+        updated = pl.reg.squeeze_store_step(initial, dst, x, keep)
+        packed = pl.reg.squeeze_store_flush(updated, dst)
+        {before}
+        written = pl.reg.squeeze_store_status(packed, status)
+        {after}
+        count = pl.cast(pl.tile.read(written, [0]), pl.INT16)
+        value = pl.reg.broadcast(count, lanes=128, dtype=pl.INT16)
+        _stored = pl.reg.store(out, 0, value)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "ReadStatus", SPAN))
+        program = passes.outline_reg_scopes()(program)
+        program = passes.flatten_call_expr()(program)
+        program = passes.init_mem_ref()(program)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    source = helper.source
+    assert "pto.tgetval" not in source
+    assert 'pto.sprsts "AR"' in source
+    assert "index -> ui32" in source
+    flags = (f"--enable-vecscope-mem-bar={str(auto_sync).lower()}",)
+    lowered = compile_review_pto(source, tmp_path, extra_flags=flags).read_text()
+    store = lowered.index('pto.sprsts "AR"')
+    assert store < lowered.index('pto.mem_bar "VST_LD"', store) < lowered.index("pto.load ", store)
+
+
+def test_squeeze_store_status_read_in_same_vf_requires_first_word():
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def read_unwritten_word():
+    dst = pl.tile.create([128], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst)
+        packed = pl.reg.squeeze_store_flush(initial, dst)
+        written = pl.reg.squeeze_store_status(packed, status)
+        _count = pl.tile.read(written, [1])
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([function], "InvalidStatusRead", SPAN))
+    with pytest.raises(ValueError, match="first word"):
+        generate(program)
 
 
 @pytest.mark.ptoas_compile
