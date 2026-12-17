@@ -10,6 +10,7 @@
 """Validation and error classification shared by user-facing DSL operation wrappers."""
 
 import functools
+import inspect
 import sys
 import types
 from collections.abc import Callable
@@ -140,15 +141,16 @@ def classify_op_errors(fn: _F) -> _F:
     ``_dispatch_op``: a call-site ``attrs={...}`` dict is legal on every op call
     (call-site metadata, never an op parameter), so it is stripped here, the
     wrapped op runs without it, and the dict is attached to the resulting Call.
-    Every wrapper treats ``attrs=`` as call-site metadata.  The metadata is
-    normalized before the operation runs, then attached to the resulting Call
-    through the common boundary.  This keeps explicit ``attrs`` parameters and
-    operations without one on the same staged-value path.
+    Wrappers that genuinely declare an ``attrs`` parameter keep ownership of
+    the kwarg. Metadata is normalized before the operation runs, then attached
+    through the common boundary for operations without an explicit parameter.
     """
+
+    takes_attrs = "attrs" in inspect.signature(fn).parameters
 
     @functools.wraps(fn)
     def wrapper(*args: object, **kwargs: object) -> object:
-        attrs = kwargs.pop("attrs", None)
+        attrs = None if takes_attrs else kwargs.pop("attrs", None)
         if active_frame() is None:
             if attrs is not None:
                 attrs = normalize_call_attrs(attrs, f"{getattr(fn, '__name__', 'op')}")
