@@ -125,13 +125,56 @@ That second row is the one to weigh. If a downstream test compares bitwise, or y
 chasing a numerical discrepancy, split-K makes the answer a moving target. Use it when the
 parallelism is worth more than reproducibility.
 
-## A5 MX
+## Matrix precision and block scaling (A5)
 
-For logical matrices A `[64,128]` and B `[128,256]`, prepare FP8E8M0 scales
-of shapes `[64,4]` and `[4,256]` in the corresponding [layouts](../language/00-types.md#a5-mx).
-For GM inputs, load all four operands into Mat. Passing correctly laid out Mat
-tiles directly to `pl.tile.matmul_mx` lets the compiler insert the moves.
-To control placement, expand that step as follows.
+For ordinary FP8 multiplication, call `pl.matmul(a, b)` with E4M3FN or E5M2
+chosen independently for each input. For rank-2 FP32 inputs, set
+`tf32_mode="round_even"` or `"round_away"` to round inputs to HF32 with ties
+to even or away from zero respectively. Accumulation stays FP32.
+
+When 32 elements along K share a scale, use `pl.mx.matmul_mx(a, sa, b, sb)`.
+Each data operand is followed by its FP8E8M0 scales. For M=64, K=128 and
+N=256 the logical dimensions are as follows.
+
+| Argument | Logical shapes | Meaning |
+| -------- | -------------- | ------- |
+| `a`, `sa` | `[64, 128]`, `[64, 4]` | Four groups per row |
+| `b`, `sb` | `[128, 256]`, `[4, 256]` | Four groups per column |
+| Result | `[64, 256]` | FP32 accumulation |
+
+`pl.mx.quant_mx(src, group_axis=1)` returns the left operand and scales.
+For the right operand, pass a source of shape `[N, K]` (here `[256, 128]`)
+to `pl.mx.quant_mx(src, group_axis=0)` for logical B of shape `[128, 256]`.
+Tensor calls materialize results
+in GM. Tile calls can feed Cube on chip. The table gives logical matmul
+dimensions. See [data types](../language/00-types.md) for packed FP4
+byte counts and scale layouts and the [quantized matmul examples](../../../../tests/st/runtime/ops/test_quantized_matmul_mx.py)
+for input layouts when quantizing either side.
+
+To quantize FP32 results per row, use `pl.quant(src, scale)` for INT8 or
+`pl.quant(src, scale, offset)` for UINT8. Each row is scaled, optionally
+shifted, rounded to nearest with ties to even and saturated to the output range.
+
+### MX Quantization (A5)
+
+`pl.mx.quant_mx` returns data and scales ready for MX computation. To manage
+exponent layout explicitly, use
+`pl.tile.quant_mx_raw(src, max_workspace, scaling_workspace, group_axis=...)`.
+It returns data carriers and UINT8 exponents. Both workspaces use the source
+dtype for group maxima and scaling respectively. Size them for the group count,
+physical pitch and unrolling as specified in the [Tile API](../../api/tile.md).
+
+For contiguous left exponents, use
+`pl.mx.tmov_x2zz(src, tmp, group_axis=1, dst_rows=M, dst_cols=G)` to form ZZ
+layout with `G=K/32`. Allow space in the source for M rounded up to 16 rows.
+Conversion zeros the row padding in place. Reserve at least
+`64 + ceil(M/16) * G` bytes separately for `tmp`.
+[Scale layouts](../language/00-types.md#mx-scale-layouts-a5) · [MX quantization tests](../../../../tests/st/runtime/ops/test_quant_mx_extended.py)
+
+### MX Matmul (A5)
+
+Load both operands and their scales into Mat using the layouts above. Pass all four
+tiles to `pl.tile.matmul_mx` for automatic placement or control the moves explicitly as follows.
 
 ```python
 lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
@@ -154,9 +197,26 @@ to retain those values. [Binding rules](../../dev/passes/23-insert_mx_scale_addr
 
 Splitting K=128 into two chunks of 64 selects two consecutive scale groups per
 chunk. To mark phases explicitly, pass `acc_phase=pl.AccPhase.Partial` on the
-first chunk and `pl.AccPhase.Final` on the last. Ordinary `matmul_bias` and
+first chunk and `acc_phase=pl.AccPhase.Final` on the last. In the same straight-line
+region, pass that exact final Acc to
+`pl.store(acc, [0, 0], out, st_phase=pl.STPhase.Final)` to check and clear the unit flag.
+Ordinary `matmul_bias` and
 `matmul_acc` omit both MX scales. Match the bias dtype to the accumulator.
 For a single row, use `pl.mx.gemv_mx`, `gemv_mx_bias` or `gemv_mx_acc`.
+
+## FixPipe (A5)
+
+Consider an FP32 Acc written to INT8 GM. For a shared coefficient, pass a
+scalar as `pre_quant` to `pl.tile.store`. For per-column scaling, prepare a
+`[1,N]` INT64 or UINT64 control table for N source columns. N must be a multiple of 16 from 16 to 512. Store the FP32
+coefficient's bit pattern in the low 32 bits of each word and set bit 46
+for INT8 output. Load the table from GM into Mat, call
+`pl.tile.move(words_mat, pl.Mem.Scaling)`, then pass the resulting tile as
+`pre_quant`. With `pre_relu=True`, ReLU precedes scaling.
+
+See `_make_vector_scale_gm_words` in the [writeback tests](../../../../tests/st/runtime/ops/test_fixpipe_epilogue.py)
+for packing. FixPipe consumes Scaling on writeback. Matrix multiplication
+reads LeftScale and RightScale on input.
 
 ## Edge Cases
 

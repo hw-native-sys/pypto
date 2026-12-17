@@ -2,7 +2,7 @@
 
 片上各个内存空间、在它们之间搬运数据的算子，以及一块未填满的 tile 在边缘处会发生什么。
 
-> **前置**：[编程模型 § 内存层次](../03-programming-model.md#_5)。
+> **前置**：[编程模型 § 内存层次](../03-programming-model.md#内存层次)。
 
 ## Concept
 
@@ -233,7 +233,7 @@ m = pl.row_max(t)                              # pad value decides what the tail
 
 为循环的每一块 tile 重复加载同一个操作数，是最常见的可避免开销。当操作数是循环不变量时把 load 提到循环外；对在 K 轴循环中被反复使用的矩阵乘操作数，优先让它常驻 `Mat`。编译器在这里做与不做什么 —— 缓冲区复用、地址分配 —— 由 [MemoryReuse](../../dev/passes/40-memory_reuse.md) 与 [AllocateMemoryAddr](../../dev/passes/41-allocate_memory_addr.md) 决定；如何驾驭它们见 [内存](../performance/05-memory.md)。
 
-## A5 矩阵数据流
+## Matrix data flow (A5)
 
 以带偏置的 MX 矩阵乘和可选的逐列量化为例，沿箭头可以看到每个操作数在哪一步被消费。
 图中的 Mat 表示同一 L1 空间中的不同 Tile。
@@ -254,7 +254,7 @@ LeftScale、RightScale、Bias 和 Scaling 各有 4 KiB。规划分块时分别�
 
 左、右 MX 系数随对应数据参与矩阵乘。偏置用于初始化输出。Scaling 保存的是
 FixPipe 搬出时读取的控制字。只使用标量量化系数时可省去这张表。
-[矩阵乘操作数](../tutorials/02-matmul.md#a5-mx)和[逐列量化](../../api/tile.md#a5-fixpipe)
+[矩阵乘操作数](../tutorials/02-matmul.md#mx-matmul-a5)和[逐列量化](../tutorials/02-matmul.md#fixpipe-a5)
 分别给出输入和输出的准备方法。
 
 ## 边界情况

@@ -10,9 +10,9 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 `pl.system.syncall(...)`。
 原有 `bar_v()`、`bar_m()`、`bar_all()` 接口已移除。具有源、目标方向的事件
 交接仍使用独立的 `set_flag` / `wait_flag` 配对，参见
-[流水线定序](../user/language/04-scopes.md#lane)。
+[流水线定序](../user/language/04-scopes.md#跨-lane-的定序同样由你负责)。
 
-## A5 CV
+## AIC and AIV communication (A5)
 
 在混合内核中，Cube 核（AIC）和 Vector 核（AIV）通过片上 FIFO 交接 Tile。
 下表的接口均使用 `pl.system.` 前缀。由消费者在最后一次使用后释放槽位，生产者才能复用。
@@ -21,21 +21,6 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 | ---- | ---------- | ---------- | ---------- |
 | UB → L1，Vec → Mat | `tpush_to_aic` | `tpop_from_aiv` | `tfree_to_aiv` |
 | L0C → UB，Acc → Vec | `tpush_to_aiv` | `tpop_from_aic` | `tfree_to_aic` |
-
-### FixPipe
-
-例如，AIV 希望按列读取矩阵乘结果时，可在 `pl.aic_initialize_pipe` 和
-`pl.aiv_initialize_pipe` 两端传入相同的
-`acc_push_epilogue={"layout": "nz2dn", "quant": "no_convert", "relu": "no_relu"}`。
-此配置将 NZ 累加结果搬为列主序 Vec Tile，接收方按列主序声明布局。行主序使用
-`nz2nd`。两端还要约定相同的槽位大小、个数和管道 ID。
-若已指定目标 UB 缓冲区，使用带 `dst` 的 `tpush_to_aiv`，由调用方安排写入与读取的先后。
-具体参数见下文的显式 AIV lane。
-
-FIFO 使用量化时，在 AIC 的 push 前调用 `pl.set_quant_scalar` 或
-`pl.set_quant_vector`，并使用相同的管道 ID。前者设置一个系数，后者接收
-[Scaling 控制表](tile.md#a5-fixpipe)。带 `dst` 的定向写入则通过 `pre_quant`
-传参。完整的槽位生命周期见[手写 FIFO](../user/tutorials/03-mixed-kernel.md#a5-fifo)。
 
 ### 单个 AIV 与 AIC 的事件配对
 

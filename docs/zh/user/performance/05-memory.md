@@ -200,7 +200,7 @@ with pl.at(level=pl.Level.CORE_GROUP):
 ```
 
 `pl.set_cache_policy` 是写在 `pl.at(level=pl.Level.CORE_GROUP, ...)` 或
-`pl.spmd(...)` 作用域体**顶层**的独立语句 —— 位于该 body 自身的语句之中即可，不必是第一行。
+内联的 `pl.spmd(...)` 作用域体**顶层**的独立语句 —— 位于该 body 自身的语句之中即可，不必是第一行。
 它覆盖该作用域内对这个张量的每一次读取，因此张量层代码在访问点上无需任何改动 —— 这一点很
 关键，因为那些读取是隐式的：`pl.matmul`、`pl.assemble` 和下标切片都会发出 load，却没有可供
 标注的调用点。
@@ -227,7 +227,10 @@ load 上显式的 `cache=` 永远优先于作用域声明，两个方向都成�
 驱动返回 0，读取退化为普通的带缓存访问，结果依然正确。A5 使用 ISA 缓存控制模式，
 不使用地址别名偏移。未作声明的读取在所有目标上都逐字节不受影响。
 
-### A5 缓存模式
+### Cache policies (A5)
+
+如果 `pl.spmd` 调用预定义内核，在被调内核的 `pl.at` 作用域内声明策略，或在实际读取的
+`pl.load` 上指定 `cache=pl.CachePolicy.NOT_ALLOC_KEEP`。
 
 A5 的 load/store 使用 `cache=pl.CachePolicy...`。六种 load 模式为
 NORMAL_FIRST_VICTIM、NORMAL_LAST_VICTIM、NORMAL_PERSISTENT、NOT_ALLOC_KEEP、

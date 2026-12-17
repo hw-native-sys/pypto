@@ -294,7 +294,7 @@ not do here — buffer reuse, address assignment — is decided by
 [AllocateMemoryAddr](../../dev/passes/41-allocate_memory_addr.md); [Memory](../performance/05-memory.md)
 covers how to drive them.
 
-## A5 matrix data flow
+## Matrix data flow (A5)
 
 Follow each operand through an MX matmul with bias and optional per-column
 output scaling. Each occurrence of Mat represents a separate tile in L1.
@@ -316,8 +316,8 @@ separately, including layout padding and multiple buffer slots.
 
 The matrix engine consumes each MX scale with its data. Bias initializes
 the output. Scaling holds control words that FixPipe reads on writeback.
-A scalar coefficient needs no table. See [matrix operands](../tutorials/02-matmul.md#a5-mx)
-and [per-column quantization](../../api/tile.md#a5-fixpipe).
+A scalar coefficient needs no table. See [matrix operands](../tutorials/02-matmul.md#mx-matmul-a5)
+and [per-column quantization](../tutorials/02-matmul.md#fixpipe-a5).
 
 ## Edge Cases
 

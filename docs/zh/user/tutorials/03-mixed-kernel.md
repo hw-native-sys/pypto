@@ -2,7 +2,7 @@
 
 > **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
-> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#platform)。
+> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
 
 cube 与 vector 在同一个作用域内工作，传输由编译器管理。
 
@@ -132,7 +132,7 @@ tile that crosses the cube/vector boundary
 参见 [TPUSH/TPOP](../../reference/pto-isa/01-tpush_tpop.md) 和
 [ExpandMixedKernel](../../dev/passes/26-expand_mixed_kernel.md)。
 
-## A5 FIFO
+## Cross-core FIFO (A5)
 
 在上面的混合计算中，编译器拆分 AIC 和 AIV，按跨核数据依赖生成管道和槽位管理。
 手写两个核函数时，以 AIC 发送、AIV 接收的双槽 FIFO 为例，按以下顺序准备资源。
@@ -146,8 +146,23 @@ tile that crosses the cube/vector boundary
    `id` 一致。AIV 在最后一次使用后调用 `pl.tfree_to_aic`，生产者才能复用该槽。
 
 反向传输使用 `dir_mask=2`，由 AIC 在 L1 预留接收槽。若直接写入指定 AIV 的 UB，
-则由调用方管理目标地址和就绪事件。参见[核间接口](../../api/system.md#a5-cv)
+则由调用方管理目标地址和就绪事件。参见[核间接口](../../api/system.md#aic-and-aiv-communication-a5)
 及[双端初始化示例](../../../../tests/ut/codegen/test_c2v_fixpipe.py)。
+
+### FixPipe
+
+例如，AIV 希望按列读取矩阵乘结果时，可在 `pl.aic_initialize_pipe` 和
+`pl.aiv_initialize_pipe` 两端传入相同的
+`acc_push_epilogue={"layout": "nz2dn", "quant": "no_convert", "relu": "no_relu"}`。
+此配置将 NZ 累加结果搬为列主序 Vec Tile，接收方按列主序声明布局。行主序使用
+`nz2nd`。两端还要约定相同的槽位大小、个数和管道 ID。
+若已指定目标 UB 缓冲区，使用带 `dst` 的 `tpush_to_aiv`，由调用方安排写入与读取的先后。
+
+使用量化 FIFO 时，在同一个基本块内紧邻 push 之前调用 `pl.set_quant_scalar`
+或 `pl.set_quant_vector`，管道 ID 和量化模式须匹配。后者使用
+[逐列控制表](02-matmul.md#fixpipe-a5)。若中途执行带 `pre_quant` 的直接写入或
+搬运、重新初始化同一管道或切换量化设置，需重新设置。逐列模式下写入新的
+Scaling Tile 也会使原设置失效。
 
 ## 边界情况
 

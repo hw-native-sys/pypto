@@ -2,7 +2,7 @@
 
 > **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和
-> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#platform)。
+> `execution_mode`。参见[目标映射](../../dev/08-entry-points.md#迁移旧-platform-示例)。
 
 第一个跑在 cube 单元上的算子，也是第一个 K 轴装不下的算子。
 
@@ -103,12 +103,48 @@ for ks in pl.parallel(SPLITS):
 
 第二行才是要掂量的。如果下游测试按位比较，或者你正在追一个数值差异，split-K 会让答案变成移动靶。当并行度比可复现性更值钱时再用它。
 
-## A5 MX
+## Matrix precision and block scaling (A5)
 
-假设 A、B 的逻辑形状分别为 `[64,128]` 和 `[128,256]`。按[系数布局](../language/00-types.md#a5-mx)
-准备 FP8E8M0 系数，左侧 `[64,4]`，右侧 `[4,256]`。若从 GM 加载，先把四个
-操作数放在 Mat。将布局正确的四块 Mat Tile 直接传给 `pl.tile.matmul_mx` 时，
-编译器可以插入所需的搬运。若需控制搬运位置，可将这一步展开为以下片段。
+普通 FP8 矩阵乘使用 `pl.matmul(a, b)`，两侧可分别选用 E4M3FN 或 E5M2。
+对于二维 FP32 输入，`tf32_mode="round_even"` 或 `"round_away"` 让输入按 HF32
+舍入，中点分别取偶数或远离零，累加保持 FP32。
+
+当每 32 个 K 方向的元素共用一个缩放系数时，使用 `pl.mx.matmul_mx(a, sa, b, sb)`。
+每个数据参数后紧跟自己的 FP8E8M0 系数。以逻辑尺寸 M=64、K=128、N=256 为例：
+
+| 参数 | 逻辑形状 | 含义 |
+| ---- | -------- | ---- |
+| `a`、`sa` | `[64, 128]`、`[64, 4]` | 每行有 4 组 |
+| `b`、`sb` | `[128, 256]`、`[4, 256]` | 每列有 4 组 |
+| 返回值 | `[64, 256]` | FP32 累加结果 |
+
+`pl.mx.quant_mx(src, group_axis=1)` 返回左操作数及系数，右操作数使用
+`group_axis=0`。右侧量化的源矩阵形状为 `[N, K]`，本例为 `[256, 128]`，
+对应矩阵乘中逻辑形状为 `[128, 256]` 的 B。Tensor 版本把结果放在 GM，Tile 版本可在片上交给矩阵核。
+上表给出矩阵乘的逻辑维度。打包 FP4 的字节数及系数布局见[数据类型](../language/00-types.md)。
+[量化与乘法示例](../../../../tests/st/runtime/ops/test_quantized_matmul_mx.py)展示了两侧分别量化时的输入排布。
+
+若要把 FP32 结果按行量化为整数，使用 `pl.quant(src, scale)` 得到 INT8，
+或用 `pl.quant(src, scale, offset)` 得到 UINT8。每行先乘缩放系数，再加可选偏移，
+按最近偶数舍入并饱和到目标范围。
+
+### MX Quantization (A5)
+
+`pl.mx.quant_mx` 返回可供 MX 计算使用的数据和系数。若需自行管理指数布局，
+`pl.tile.quant_mx_raw(src, max_workspace, scaling_workspace, group_axis=...)`
+返回数据载体和 UINT8 指数。两个工作区都使用源类型，分别用于分组最大值和
+缩放计算。按分组数、物理行距和展开方式预留空间，具体容量见 [Tile API](../../api/tile.md)。
+
+将连续的左侧指数转换成 ZZ 排布时，可用
+`pl.mx.tmov_x2zz(src, tmp, group_axis=1, dst_rows=M, dst_cols=G)`，
+其中 `G=K/32`。源缓冲区须容纳 M 向上补齐到 16 行后的全部指数，转换会原地清零
+行填充。另为 `tmp` 预留至少 `64 + ceil(M/16) * G` 字节。
+[系数布局](../language/00-types.md#mx-scale-layouts-a5) · [MX 量化测试](../../../../tests/st/runtime/ops/test_quant_mx_extended.py)
+
+### MX Matmul (A5)
+
+将上例的两块数据和两块系数从 GM 加载到 Mat 后，可把四块布局正确的 Tile 直接传给
+`pl.tile.matmul_mx`，由编译器插入搬运。若需控制搬运位置，可参考以下片段。
 
 ```python
 lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
@@ -129,9 +165,23 @@ acc = pl.tile.matmul_mx(lhs, sa, rhs, sb)
 | 后续 K 块 | `pl.tile.matmul_mx_acc(acc, lhs, sa, rhs, sb)` | 传入上一步的 Acc 和本块数据、系数，偏置只加一次 |
 
 例如 K=128 分成两个 64 元素的块，每块取连续两组系数。显式标记累加阶段时，
-首块传 `acc_phase=pl.AccPhase.Partial`，末块传 `pl.AccPhase.Final`。
+首块传 `acc_phase=pl.AccPhase.Partial`，末块传 `acc_phase=pl.AccPhase.Final`。
+在同一直线代码段中，将末块返回的 Acc 原样交给
+`pl.store(acc, [0, 0], out, st_phase=pl.STPhase.Final)`，以检查并清除累加标志。
 普通 `matmul_bias` 和 `matmul_acc` 省去两份 MX 系数，偏置类型与累加器一致。
 单行输入可使用对应的 `pl.mx.gemv_mx`、`gemv_mx_bias` 和 `gemv_mx_acc`。
+
+## FixPipe (A5)
+
+以 FP32 Acc 搬出到 INT8 GM 为例。所有列共用系数时，给 `pl.tile.store` 的
+`pre_quant` 传标量。逐列配置时，为 N 个源列准备 `[1,N]` 的 INT64 或 UINT64
+控制表。N 必须是 16 到 512 之间的 16 的倍数。每个字的低 32 位保存 FP32 系数的位模式，INT8 输出将第 46 位置 1。
+从 GM 加载到 Mat 后，调用 `pl.tile.move(words_mat, pl.Mem.Scaling)`，
+把返回的 Tile 传给 `pre_quant`。若启用 `pre_relu=True`，先执行 ReLU 再缩放。
+
+[控制字构造与写回](../../../../tests/st/runtime/ops/test_fixpipe_epilogue.py)中的
+`_make_vector_scale_gm_words` 展示了逐列打包方式。这里的 Scaling 供搬出时使用，
+MX 的 LeftScale 和 RightScale 则在矩阵乘时读取。
 
 ## 边界情况
 
