@@ -537,6 +537,40 @@ class TestDfxExecutionIsolationAndParity:
         assert not (exec_dir / "data" / "actual").exists()
         assert not (exec_dir / "dfx_outputs").exists()
 
+    def test_pipeline_golden_preserves_stage_contracts_and_errors(self, tmp_path, monkeypatch):
+        keys = ("plain", "compare", "codegen", "compile", "distributed", "broken")
+        cases = {key: SimpleNamespace(_needs_golden=key != "compare") for key in keys}
+        futures = {}
+        for key in keys:
+            future: Future = Future()
+            future.set_result(
+                tr.CompileArtifact(
+                    work_dir=tmp_path / key,
+                    resolved_platform="a2a3",
+                    codegen_only=key == "codegen",
+                    stage1_only=key == "compile",
+                    is_distributed=key == "distributed",
+                )
+            )
+            futures[key] = future
+        generated = {}
+
+        def write_golden(case, path, *, compute_expected):
+            assert case is cases[path.parent.name]
+            generated[path.parent.name] = compute_expected
+            if path.parent.name == "broken":
+                raise ValueError("reference failed")
+
+        monkeypatch.setattr(tr, "_compile_futures", futures)
+        monkeypatch.setattr(tr, "_write_golden_for_test_case", write_golden)
+        tr._publish_prepared_manifest(tmp_path, cases, {"broken"}, pipeline_golden=True)
+        assert generated == {"plain": True, "compare": False, "broken": True}
+        assert json.loads((tmp_path / "prepared.json").read_text()) == list(keys)
+        assert "reference failed" in (tmp_path / "broken" / ".compile_error").read_text()
+        with pytest.raises(pytest.UsageError, match="reference failed"):
+            tr._publish_prepared_manifest(tmp_path / "required", cases, pipeline_golden=True)
+        assert not (tmp_path / "required" / "prepared.json").exists()
+
     def test_deduplicated_dfx_runs_and_case_run_resolution(self, tmp_path, monkeypatch):
         submitted: list[tuple[str, Path, DfxOptions]] = []
 

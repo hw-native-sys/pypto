@@ -407,6 +407,11 @@ def pytest_addoption(parser):
         "pypto.runtime.worker._device_init_lock.",
     )
     parser.addoption(
+        "--pipeline-golden",
+        action="store_true",
+        help="Prepare reference data on the coordinator while other cases compile, without using a card.",
+    )
+    parser.addoption(
         "--strict-case-discovery",
         action="store_true",
         default=False,
@@ -1830,7 +1835,13 @@ def marker_skip_reason(item: pytest.Item) -> str | None:
             or params.get("_st_platform")
             or (_resolve_item_platform(item, cfg) if has_cli_plat else "a2a3")
         )
-        if not effective_codegen_only and not is_prepare_only and not str(item_plat).endswith("sim"):
+        if is_prepare_only and _get_opt(cfg, "--device-workers", None):
+            # The device workers have disjoint allocations. Use the size of
+            # one worker's slice, not the total number of allocated cards.
+            capacity = _get_opt(cfg, "--cards-per-worker", 1)
+            if not effective_codegen_only and not str(item_plat).endswith("sim") and wanted > capacity:
+                return f"needs {wanted} devices, each worker will have {capacity}"
+        elif not effective_codegen_only and not is_prepare_only and not str(item_plat).endswith("sim"):
             available = _worker_device_ids(cfg)
             if len(available) < wanted:
                 return f"needs {wanted} devices, this run has {available or 'none'}"
@@ -2651,6 +2662,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             exec_runs=exec_runs,
             fork_mode=bool(_get_opt(session.config, "--forked", False)),
             xfail_only_keys=xfail_only_keys,
+            pipeline_golden=session.config.getoption("--pipeline-golden"),
         )
         if execute_mode == "prepare-only":
             _write_prepared_collection_meta(cache_dir, session.items)

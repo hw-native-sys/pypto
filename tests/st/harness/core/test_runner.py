@@ -1951,11 +1951,29 @@ def _publish_prepared_manifest(
     cache_dir: Path,
     pool_cases: "dict[str, PTOTestCase]",
     xfail_only_keys: "set[str] | frozenset[str] | None" = None,
+    *,
+    pipeline_golden: bool = False,
 ) -> None:
     """Drain Stage 1 compiles and publish ``prepared.json`` for ``prepare-only`` mode."""
     allowed_error_keys = xfail_only_keys or frozenset()
-    for key in pool_cases:
-        artifact = _compile_futures[key].result()
+    # Large reference tensors are written under one process-wide lock. Drain
+    # completed builds here so the compiler threads can start the next case
+    # instead of all queuing behind one paged-attention reference.
+    pending = {_compile_futures[key]: key for key in pool_cases}
+    for future in as_completed(pending) if pipeline_golden else pending:
+        key = pending[future]
+        artifact = future.result()
+        if pipeline_golden and not (
+            artifact.error or artifact.is_distributed or artifact.codegen_only or artifact.stage1_only
+        ):
+            tc = pool_cases[key]
+            try:
+                _write_golden_for_test_case(
+                    tc, artifact.work_dir / "golden.py", compute_expected=getattr(tc, "_needs_golden", True)
+                )
+            except Exception as exc:
+                # Follow the same required/xfail policy as the fused compiler.
+                artifact.error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
         err_file = artifact.work_dir / _PREPARED_COMPILE_ERROR_FILE
         if artifact.error is not None:
             if key not in allowed_error_keys:
@@ -1995,6 +2013,7 @@ def start_pipeline(  # noqa: PLR0913
     exec_runs: "list[tuple[PTOTestCase, DfxOptions]] | None" = None,
     fork_mode: bool = False,
     xfail_only_keys: "set[str] | frozenset[str] | None" = None,
+    pipeline_golden: bool = False,
 ) -> None:
     """Spin up the compile pipeline and populate :data:`_compile_futures`.
 
@@ -2111,6 +2130,9 @@ def start_pipeline(  # noqa: PLR0913
         _pipeline_ctx["runs_by_key"] = runs_by_key
 
     group_items = list(groups.items())
+    # Keep every reference under its own backend if this session switches
+    # backends. Only the single-backend, card-free path has an idle coordinator.
+    pipeline_golden = pipeline_golden and execute_mode == "prepare-only" and len(group_items) == 1
     for i, (backend_type, group) in enumerate(group_items):
         is_last = i == len(group_items) - 1
         set_backend_type(backend_type)
@@ -2123,9 +2145,13 @@ def start_pipeline(  # noqa: PLR0913
         _compile_pools.append(compile_pool)
         group_futs: list[Future] = []
         for key, tc in group:
-            skip_golden = codegen_only or (
-                execute_mode != "prepare-only"
-                and (fork_mode or (exec_runs is not None and key not in runs_by_key))
+            skip_golden = (
+                pipeline_golden
+                or codegen_only
+                or (
+                    execute_mode != "prepare-only"
+                    and (fork_mode or (exec_runs is not None and key not in runs_by_key))
+                )
             )
             cfut = compile_pool.submit(
                 _fused_compile_task,
@@ -2152,7 +2178,7 @@ def start_pipeline(  # noqa: PLR0913
         reset_for_testing()
 
     if execute_mode == "prepare-only":
-        _publish_prepared_manifest(cache_dir, pool_cases, xfail_only_keys)
+        _publish_prepared_manifest(cache_dir, pool_cases, xfail_only_keys, pipeline_golden=pipeline_golden)
         return
 
     if fork_mode:

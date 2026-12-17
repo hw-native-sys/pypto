@@ -1857,6 +1857,23 @@ class TestExtendedCompileMarkersAndDistributedDeclarations:
             is None
         )
 
+        # A planned allocation only prepares executable cases for one worker's
+        # own slice. A standalone preparation above can still target any rank.
+        plan = {
+            "--platform": "a2a3",
+            "--prepared-cases": Path("/tmp/prep"),
+            "--device-workers": 2,
+            "--cards-per-worker": 2,
+        }
+        mc4 = TestInlineCaseGuard._marker("multi_card", 4)
+        assert conf.marker_skip_reason(_make_item(plan, [mc2], collectonly=True)) is None
+        assert "needs 4 devices" in (conf.marker_skip_reason(_make_item(plan, [mc4], collectonly=True)) or "")
+        assert conf.marker_skip_reason(_make_item(plan, [mc4, cg_mark], collectonly=True)) is None
+        assert (
+            conf.marker_skip_reason(_make_item({**plan, "--platform": "a2a3sim"}, [mc4], collectonly=True))
+            is None
+        )
+
     def test_stages_marker_atomic_stamping_mark_filtering_and_worker_lease(self, monkeypatch):
         from _pytest.mark import deselect_by_mark  # noqa: PLC0415
 
