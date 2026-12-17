@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
 
+    from .prepared_decode import PreparedDecode, ReplayMode
     from .runner import RunConfig
     from .worker import RegistrationHandle
 
@@ -1666,6 +1667,8 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     persistent: bool = False,
     domain_prefix: str = "",
     dfx_dispatch_idx: dict[str, int] | None = None,
+    replay_plan: PreparedDecode | None = None,
+    replay_mode: ReplayMode = "auto",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
 ) -> Callable[..., None]:
     """Build one orchestration closure over a handle-owned metadata frame."""
@@ -1674,6 +1677,8 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     # and comm-less paths.
 
     domain_args: dict[str, Any] = {}
+    if replay_plan is not None or replay_mode != "auto":
+        domain_args.update(replay_plan=replay_plan, replay_mode=replay_mode)
     if _uses_internal_domains(entry_fn):
         domain_args.update(persistent=persistent, domain_prefix=domain_prefix)
     elif domain_prefix:
@@ -1725,6 +1730,8 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
     persistent: bool = False,
     domain_prefix: str = "",
     dfx_dispatch_idx: dict[str, int] | None = None,
+    replay_plan: PreparedDecode | None = None,
+    replay_mode: ReplayMode = "auto",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
 ) -> Any:
     """Submit one orchestration closure and return Simpler's run handle."""
@@ -1739,6 +1746,8 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
         persistent=persistent,
         domain_prefix=domain_prefix,
         dfx_dispatch_idx=dfx_dispatch_idx,
+        replay_plan=replay_plan,
+        replay_mode=replay_mode,
         window_sources=window_sources,
     )
     return w.submit(orch_fn, entry_args) if entry_args is not None else w.submit(orch_fn)
@@ -2259,12 +2268,12 @@ class DistributedWorker(Worker):
                 self._states[prog] = {
                     "window_requirements": window_requirements,
                     "prepared_decode": (
-                        _load_prepared_decode(infos, entry_fn)
-                        if static_rank_orchestration
-                        and program_index == 0
-                        and not window_requirements
-                        and not source_keys
-                        and not sub_worker_fns
+                        _load_prepared_decode(
+                            infos,
+                            entry_fn,
+                            has_external_effects=bool(window_requirements or source_keys or sub_worker_fns),
+                        )
+                        if static_rank_orchestration and program_index == 0
                         else None
                     ),
                     "entry_fn": entry_fn,
@@ -2506,6 +2515,7 @@ class DistributedWorker(Worker):
             persistent=self._persistent,
             domain_prefix=state["domain_prefix"],
             dfx_dispatch_idx=self._dfx_dispatch_idx,
+            replay_plan=state.get("prepared_decode"),
             window_sources=state["window_sources"],
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )

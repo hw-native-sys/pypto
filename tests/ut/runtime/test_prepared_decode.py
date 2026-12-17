@@ -23,9 +23,9 @@ from pypto import DataType
 from pypto.ir import ParamDirection
 from pypto.ir.param_info import ParamInfo
 from pypto.runtime import DistributedWorker
-from pypto.runtime.device_tensor import MpiDeviceTensor
+from pypto.runtime.device_tensor import DeviceTensor
 from pypto.runtime.distributed_runner import _submit_chip
-from pypto.runtime.prepared_decode import PreparedDecode, load
+from pypto.runtime.prepared_decode import PreparedDecode, load, static_rank_host_entry
 
 
 def _param(shape: tuple[int, ...] | None) -> ParamInfo:
@@ -73,29 +73,68 @@ def test_replay_with_native_simpler_argument_snapshot():
     config = SimpleNamespace(output_prefix="")
     builds = []
 
-    def entry(_provider):
+    def entry(orch, _args, config, **_bindings):
         builds.append(1)
         args = args_type()
         args.add_scalar(42)
         _submit_chip(orch, "chip", args, config, 0)
         args.clear()
 
-    prepared = PreparedDecode()
-    assert prepared is not None
+    generated = static_rank_host_entry(entry)
+    prepared = PreparedDecode(entry)
     for _ in range(2):
-        prepared.submit(
+        generated(
             orch,
+            None,
             config,
-            {"x": tensor},
-            [],
+            tensors={"x": tensor},
+            callables={"chip": "chip"},
+            _keep=[],
             world_size=1,
-            live_domains=dict,
-            domain_prefix="p",
-            provider=lambda **_kwargs: None,
-            entry=entry,
+            replay_plan=prepared,
         )
     assert builds == [1]
     assert values == [42, 42]
+
+
+def test_native_remote_sidecar_reports_unsupported_snapshot():
+    task_interface = pytest.importorskip("simpler.task_interface")
+    required = ("TaskArgs", "RemoteTensorRef", "DataType", "TensorArgType")
+    if any(not hasattr(task_interface, name) for name in required):
+        pytest.skip("the installed Simpler does not provide remote descriptor fixtures")
+    if not hasattr(task_interface.TaskArgs, "snapshot_for_replay"):
+        pytest.skip("the installed Simpler does not provide replay snapshots")
+
+    remote = task_interface.RemoteTensorRef.host_inline(
+        bytes(4), shape=(1,), dtype=task_interface.DataType.FLOAT32
+    )
+    submitted = []
+    orch = SimpleNamespace(
+        submit_next_level=lambda _callable, args, _config, **_kw: submitted.append(args.tensor_count())
+    )
+    config = SimpleNamespace(output_prefix="")
+    tensor = torch.zeros(1).share_memory_()
+
+    def entry(orch, _args, config, **_bindings):
+        args = task_interface.TaskArgs()
+        args.add_tensor(remote, task_interface.TensorArgType.INPUT)
+        _submit_chip(orch, "chip", args, config, 0)
+
+    prepared = PreparedDecode(entry)
+    generated = static_rank_host_entry(entry)
+    with pytest.warns(RuntimeWarning, match="Simpler declined a descriptor snapshot"):
+        generated(
+            orch,
+            None,
+            config,
+            tensors={"x": tensor},
+            callables={"chip": "chip"},
+            _keep=[],
+            world_size=1,
+            replay_plan=prepared,
+        )
+    assert submitted == [1]
+    assert not prepared._entries
 
 
 def test_loader_requires_tensor_inputs_and_snapshot_capability(monkeypatch, tmp_path):
@@ -124,11 +163,13 @@ def _dispatch_fixture(monkeypatch, ranks=(0, 1), requested_domain=True):
     _stub_task_args(monkeypatch, _Snapshot)
     builds = []
 
-    def entry(orch, _args, config, *, tensors, callables, _domain_provider, _keep, **kwargs):
+    def entry(orch, _args, config, *, tensors, callables, _keep, domain_prefix="", **kwargs):
         builds.append(tuple(tensors))
         if requested_domain:
-            with _domain_provider(name="signals", workers=(0, 1), window_size=64) as handle:
-                _keep.append(handle)
+            handle = orch.get_or_allocate_domain(
+                name=f"{domain_prefix}:signals", members=(0, 1), window_size=64, retain_after_run=True
+            )
+            _keep.append(handle)
         for rank in ranks:
             args = _Snapshot(40 + rank)
             _submit_chip(orch, callables[rank], args, config, rank)
@@ -136,19 +177,19 @@ def _dispatch_fixture(monkeypatch, ranks=(0, 1), requested_domain=True):
 
     worker = DistributedWorker.__new__(DistributedWorker)
     worker._persistent_error = None
-    worker._persistent_error_reported = False
-    worker._persistent_domains_by_program = {}
-    worker._reset_persistent_windows = False
+    worker._persistent = True
     worker._dfx_dispatch_idx = {}
     worker._w = _Worker()
+    generated = static_rank_host_entry(entry)
+    generated.__dict__["_has_internal_domains"] = requested_domain
     state: dict[str, Any] = {
-        "persistent_id": "p",
-        "chip_cids": ("a", "b"),
+        "domain_prefix": "p" if requested_domain else "",
+        "chip_cids": {0: "a", 1: "b"},
         "sub_ids": {},
         "device_nums": 2,
-        "entry_fn": entry,
+        "entry_fn": generated,
         "window_sources": {},
-        "prepared_decode": PreparedDecode(),
+        "prepared_decode": PreparedDecode(entry),
     }
     # Capture tests exercise the real chip entry and persistent submit wrapper.
     monkeypatch.setattr("pypto.runtime.distributed_runner._reset_dfx_dispatch_state", lambda *_a, **_k: None)
@@ -158,8 +199,8 @@ def _dispatch_fixture(monkeypatch, ranks=(0, 1), requested_domain=True):
 def _submit(worker, state, arg, *, dfx="", **frame_bindings):
     keepalive = []
     assert (
-        worker._submit_persistent(
-            state, {"x": arg, **frame_bindings}, SimpleNamespace(output_prefix=dfx), keepalive, []
+        worker._submit_prepared_native(
+            state, {"x": arg, **frame_bindings}, SimpleNamespace(output_prefix=dfx), keepalive
         )
         == "submitted"
     )
@@ -264,24 +305,25 @@ import torch
 """
 _HOST_SIGNATURE = (
     "def host(orch, _args, config, *, tensors, callables, sub_ids, "
-    "_keep, world_size, _domain_provider=None, _window_sources=None):\n"
+    "_keep, world_size, _window_sources=None, domain_prefix='', persistent=True):\n"
 )
 _STATIC_BODY = """\
-with (_domain_provider or orch.allocate_domain)(
-    name="signals", workers=[0, 1], window_size=64,
+domain = orch.get_or_allocate_domain(
+    name=domain_prefix + "signals", members=[0, 1], window_size=64,
     buffers=[CommBufferSpec(name="data", dtype="opaque", count=64, nbytes=64)],
-) as domain:
-    for rank in range(0, 2, 1):
-        tensors["t__tmp_v0"] = tensors["x"][rank, 0:4]
-        args = TaskArgs()
-        add_chip_tensor_arg(
-            args, orch._worker, tensors["t__tmp_v0"], TensorArgType.INPUT, callables, "chip", 0
-        )
-        view = domain[rank].buffers["data"].tensor(shapes=(16,), dtype=DataType.INT32)
-        args.add_tensor(view, TensorArgType.INOUT)
-        args.add_scalar(domain[rank].device_ctx)
-        _keep.append(args)
-        _submit_chip(orch, callables["chip"], args, config, rank)
+    retain_after_run=persistent,
+)
+for rank in range(0, 2, 1):
+    tensors["t__tmp_v0"] = tensors["x"][rank, 0:4]
+    args = TaskArgs()
+    add_chip_tensor_arg(
+        args, orch._worker, tensors["t__tmp_v0"], TensorArgType.INPUT, callables, "chip", 0
+    )
+    view = domain[rank].buffers["data"].tensor(shapes=(16,), dtype=DataType.INT32)
+    args.add_tensor(view, TensorArgType.INOUT)
+    args.add_scalar(domain[rank].device_ctx)
+    _keep.append(args)
+    _submit_chip(orch, callables["chip"], args, config, rank)
 """
 
 
@@ -292,7 +334,9 @@ def _host_entry(tmp_path, body=_STATIC_BODY, helpers=""):
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.host
+    generated = static_rank_host_entry(module.host)
+    generated.__dict__["_has_internal_domains"] = "orch.get_or_allocate_domain(" in body
+    return generated
 
 
 @pytest.mark.parametrize("use_helper", [False, True])
@@ -318,9 +362,9 @@ def build_private_arg(args, worker, rank_state, owner_counts):
     body = _STATIC_BODY
     if use_helper:
         body = body.replace(
-            "        args.add_scalar",
-            "        build_private_arg(args, orch._worker, tensors['t__tmp_v0'], tensors['t__tmp_v0'])\n"
-            "        args.add_scalar",
+            "    args.add_scalar",
+            "    build_private_arg(args, orch._worker, tensors['t__tmp_v0'], tensors['t__tmp_v0'])\n"
+            "    args.add_scalar",
         )
     assert load([_param((2, 4))], _host_entry(tmp_path, body, helpers)) is not None
 
@@ -379,9 +423,8 @@ def test_builder_helpers_cannot_hide_host_effects(monkeypatch, tmp_path, operati
         + "\n"
     )
     body = _STATIC_BODY.replace(
-        "        args.add_scalar",
-        "        builder(args, orch._worker, tensors['t__tmp_v0'], tensors['t__tmp_v0'])\n"
-        "        args.add_scalar",
+        "    args.add_scalar",
+        "    builder(args, orch._worker, tensors['t__tmp_v0'], tensors['t__tmp_v0'])\n    args.add_scalar",
     )
     assert load([_param((2, 4))], _host_entry(tmp_path, body, helpers)) is None
 
@@ -451,11 +494,11 @@ _submit_chip(orch, callables[0], args, config, 0)
     )
     prepared = load([_param((2,))], entry)
     assert prepared is not None
-    worker, state, builds = _dispatch_fixture(monkeypatch, requested_domain=False)
+    worker, state, _ = _dispatch_fixture(monkeypatch, requested_domain=False)
     state.update(entry_fn=entry, prepared_decode=prepared, device_nums=1)
     tensor = torch.zeros(2).share_memory_()
     _submit(worker, state, tensor)
-    entry.__globals__["VALUE"] = 2
+    entry.__dict__["__wrapped__"].__globals__["VALUE"] = 2
     _submit(worker, state, tensor)
     assert [d[2] for d in worker._w.dispatches] == [1, 2]
 
@@ -504,7 +547,7 @@ class _TensorArgs:
 class _TensorWorker(_Worker):
     def __init__(self):
         super().__init__()
-        self._worker = SimpleNamespace()
+        self._worker = self
         self.observed = []
 
     def submit_next_level(self, callable_id, args, config, *, worker):
@@ -522,20 +565,20 @@ class _TensorWorker(_Worker):
 
 def _validated_tensor_dispatch(monkeypatch, entry, infos):
     worker, state, builds = _dispatch_fixture(monkeypatch, requested_domain=False)
-    _stub_task_args(monkeypatch, _TensorArgs)
-    # Keep the generated entry and validator on the same TaskArgs class. Only
-    # descriptor conversion and native execution are replaced by CPU fixtures.
-    entry.__globals__["TaskArgs"] = _TensorArgs
+
+    class CountingTensorArgs(_TensorArgs):
+        def __init__(self):
+            super().__init__()
+            builds.append(1)
+
+    _stub_task_args(monkeypatch, CountingTensorArgs)
+    entry.__wrapped__.__globals__["TaskArgs"] = CountingTensorArgs
     monkeypatch.setattr("pypto.runtime.tensor_arg.make_tensor_arg", lambda _w, tensor: tensor)
     prepared = load(infos, entry)
     assert prepared is not None
 
-    def counted_entry(*args, **kwargs):
-        builds.append(1)
-        return entry(*args, **kwargs)
-
     worker._w = _TensorWorker()
-    state.update(entry_fn=counted_entry, prepared_decode=prepared, chip_cids={"chip": "chip"})
+    state.update(entry_fn=entry, prepared_decode=prepared, chip_cids={"chip": "chip"})
     return worker, state, builds
 
 
@@ -571,19 +614,18 @@ def test_compiled_rank_columns_replay_current_tensor_values(monkeypatch, tmp_pat
     for value in (1, 2):
         tensor.fill_(value)
         keepalive = []
-        worker._submit_persistent(
-            state, {infos[0].name: tensor}, SimpleNamespace(output_prefix=""), keepalive, []
+        worker._submit_prepared_native(
+            state, {infos[0].name: tensor}, SimpleNamespace(output_prefix=""), keepalive
         )
         for rank, observed in worker._w.observed[-2:]:
             torch.testing.assert_close(observed, tensor[rank], rtol=0, atol=0)
-    hits = 2 - len(builds)
-    assert hits == 1
+    assert len(builds) == 2  # Two rank builders on the first invocation only.
     assert len(state["prepared_decode"]._entries) == 1
 
 
 def test_all_rank_domain_and_named_view_activate_replay(monkeypatch, tmp_path):
     _stub_task_args(monkeypatch, _TensorArgs)
-    body = _STATIC_BODY.replace("workers=[0, 1]", "workers=[*range(world_size)]")
+    body = _STATIC_BODY.replace("members=[0, 1]", "members=[*range(world_size)]")
     body = body.replace("t__tmp_v0", "row__ssa_v0")
     entry = _host_entry(tmp_path, body)
     worker, state, builds = _validated_tensor_dispatch(monkeypatch, entry, [_param((2, 4))])
@@ -593,8 +635,66 @@ def test_all_rank_domain_and_named_view_activate_replay(monkeypatch, tmp_path):
         _submit(worker, state, tensor)
         for rank, observed in worker._w.observed[-2:]:
             torch.testing.assert_close(observed, tensor[rank], rtol=0, atol=0)
-    assert 2 - len(builds) == 1
+    assert len(builds) == 2
     assert len(worker._w.domain_uses) == 2
+
+
+def test_exported_host_callable_selects_explicit_plans(monkeypatch, tmp_path):
+    import pypto.language as pl  # noqa: PLC0415
+    from pypto.runtime import RunConfig  # noqa: PLC0415
+    from pypto.runtime.distributed_runner import _ChipCallables  # noqa: PLC0415
+
+    @pl.jit
+    def chip(x: pl.InOut[pl.Tensor[[4], pl.FP32]]):
+        return x
+
+    @pl.jit.host
+    def host(x: pl.InOut[pl.Tensor[[2, 4], pl.FP32]]):
+        for rank in pl.range(2):
+            chip(x[rank], device=rank)
+        return x
+
+    compiled = host.compile(output_dir=str(tmp_path / "compiled"), config=RunConfig(platform="a2a3sim"))
+    _stub_task_args(monkeypatch, _TensorArgs)
+    monkeypatch.setattr("pypto.runtime.tensor_arg.make_tensor_arg", lambda _worker, tensor: tensor)
+    chips = _ChipCallables()
+    chips["chip"] = object()
+    monkeypatch.setattr(
+        "pypto.runtime.distributed_runner._assemble_chip_callables",
+        lambda _compiled, **_options: (chips, "host_build_graph", False),
+    )
+    exported = compiled.get_simpler_callable()
+    worker = _TensorWorker()
+    config = SimpleNamespace(output_prefix="")
+    callables: dict[str, Any] = {"chip": object()}
+    plan_a = exported.prepare_static_rank()
+    plan_b = exported.prepare_static_rank()
+    a = torch.ones(2, 4).share_memory_()
+    b = torch.full((2, 4), 2.0).share_memory_()
+
+    def run(tensor, plan, mode):
+        callback = exported.bind(
+            tensors={exported.parameter_names[0]: tensor},
+            callables=callables,
+            sub_ids={},
+            keepalive=[],
+            world_size=2,
+            replay_plan=plan,
+            replay_mode=mode,
+        )
+        callback(worker, None, config)
+
+    run(a, plan_a, "capture")
+    run(b, plan_b, "capture")
+    a.fill_(3.0)
+    b.fill_(4.0)
+    run(a, plan_a, "replay")
+    run(b, plan_b, "replay")
+
+    assert [observed[0].item() for _, observed in worker.observed] == [1, 1, 2, 2, 3, 3, 4, 4]
+    with pytest.raises(ValueError, match="No captured static rank plan matches"):
+        run(a, plan_b, "replay")
+    assert len(worker.observed) == 8
 
 
 class _MpiArgs(_Builder):
@@ -602,10 +702,16 @@ class _MpiArgs(_Builder):
         self.value = tensor.buffer
 
 
-def test_direct_mpi_tensor_replays_and_recaptures_replaced_binding(monkeypatch, tmp_path):
+def test_snapshot_capable_mpi_tensor_replays_and_recaptures_replaced_binding(monkeypatch, tmp_path):
     worker, state, builds = _dispatch_fixture(monkeypatch, requested_domain=False)
     worker._w._worker = SimpleNamespace()
-    _stub_task_args(monkeypatch, _MpiArgs)
+
+    class CountingMpiArgs(_MpiArgs):
+        def __init__(self):
+            super().__init__()
+            builds.append(1)
+
+    _stub_task_args(monkeypatch, CountingMpiArgs)
     monkeypatch.setattr("pypto.runtime.tensor_arg.make_tensor_arg", lambda _w, tensor: tensor)
     entry = _host_entry(
         tmp_path,
@@ -618,14 +724,10 @@ _submit_chip(orch, callables[0], args, config, 0)
     prepared = load([_param((4,))], entry)
     assert prepared is not None
 
-    def counted_entry(*args, **kwargs):
-        builds.append(1)
-        entry(*args, **kwargs)
-
-    state.update(entry_fn=counted_entry, prepared_decode=prepared, device_nums=1)
+    state.update(entry_fn=entry, prepared_decode=prepared, device_nums=1)
     owner = object()
-    first = MpiDeviceTensor((4,), torch.float32, object(), 0, owner)
-    second = MpiDeviceTensor((4,), torch.float32, object(), 0, owner)
+    first = DeviceTensor._from_mpi((4,), torch.float32, object(), 0, owner)
+    second = DeviceTensor._from_mpi((4,), torch.float32, object(), 0, owner)
     for tensor in (first, first, second, second):
         _submit(worker, state, tensor)
     assert len(builds) == 2

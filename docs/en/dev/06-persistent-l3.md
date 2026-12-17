@@ -59,47 +59,59 @@ runs can actually overlap.
 
 ## Static rank descriptor replay
 
-Call `prepare()` on the compiled DSL program or loaded prebuilt artifact.
-This call enables replay for the primary program.
+Enable descriptor replay for a prepared program with stable tensor bindings:
 
 ```python
-with compiled.prepare(
-    persistent=True,
-    reset_persistent_windows=False,
-    static_rank_orchestration=True,
-) as rt:
-    rt(*args)
-    rt(*args)
+with compiled.prepare(persistent=True, static_rank_orchestration=True) as rt:
+    rt(*args)  # Build and capture the rank descriptors.
+    rt(*args)  # Reuse them with the same bindings.
 ```
 
-The flag defaults to `False`. Enabling it requires persistent execution and
-an explicit `reset_persistent_windows=False`. Other combinations raise
-`ValueError` during preparation. Set only the replay flag to `False` for
-a same-runtime comparison. Generated Host files are used as built.
+A caller that owns a Simpler Worker uses the same generated HOST entry. Give
+each independent binding set its own plan and select the appropriate plan for
+each Run. The handles in this example come from the caller's Worker
+registration, and `config` is its Simpler `CallConfig`.
 
-Opt in for a tensor-only entry whose stable bindings determine one independent
-local chip submission per rank, in rank order. The Host entry may request
-stable program-owned domains through the provider and retain objects in the
-dispatch keepalive. It must ignore submission handles and produce descriptors
-independently of tensor contents.
+```python
+exported = compiled.get_simpler_callable()
+plan_a = exported.prepare_static_rank()
+plan_b = exported.prepare_static_rank()
 
-Before enabling replay, PyPTO validates the HOST entry's AST as pure static
-rank dispatch. The whitelist permits basic tensor views and aliases in non-parameter
-frame keys, generated rank-column guards, world-size ranges, stable communication domains,
-and fresh `TaskArgs` builders; imported builder helpers must pass the same
-bounded recursive check. HOST tensor writes (including `pl.assemble`), allocations,
-parameter rebinding, copies, SUB_WORKER submissions, data-dependent control flow,
-mutable global reads, unknown calls, and unavailable source use ordinary dispatch.
-Immutable global bindings are checked again before replay; changed bindings also
-fall back to ordinary dispatch. Generated temporary view keys belong to the
-runtime's dispatch frame and are not returned to the caller.
+def submit(tensors, plan, mode):
+    callback = exported.bind(
+        tensors=tensors,
+        callables=registered_chips,
+        sub_ids={},
+        keepalive=[],
+        world_size=worker_count,
+        replay_plan=plan,
+        replay_mode=mode,
+    )
+    simpler_worker.run(callback, config=config)
 
-The first call builds and submits the graph normally. Later calls with the
-same bindings replay the descriptors through ordinary Simpler submission.
-Replay re-enrolls retained domains in the current run and preserves the current call config.
-Changed bindings or domain instances need a new capture. Scalar input
-parameters, externally provided windows, SUB_WORKER callbacks, DFX and
-runtimes without `TaskArgs.snapshot_for_replay()` use ordinary dispatch.
+submit(tensors_a, plan_a, "capture")
+submit(tensors_b, plan_b, "capture")
+submit(tensors_a, plan_a, "replay")
+submit(tensors_b, plan_b, "replay")
+```
+
+The default `"auto"` mode captures a missing binding and reuses a matching
+one. Explicit `"replay"` requires a match before submitting any CHIP work.
+A match includes the Worker, registered CHIP handles, tensor views, and live
+domain instances. Each replay records the domains' use in the current Run
+and uses that Run's call configuration. Direct MPI and pointer-backed
+resident tensors are both recognized as bindings. When the installed
+Simpler declines a snapshot, including for remote sidecars on the pinned
+runtime, PyPTO reports the refusal and uses ordinary submission.
+
+The static subset permits basic tensor views, generated rank-column guards,
+stable program-owned domains, and one independent snapshot-capable CHIP
+submission per rank in rank order. HOST writes such as `pl.assemble`, scalar
+parameters, external or initialized windows, SubWorkers, and DFX need the
+ordinary HOST path. The prepared worker reports why it cannot replay an
+ineligible entry or binding. Explicit plan creation raises for an ineligible
+artifact or a Simpler runtime without `TaskArgs.snapshot_for_replay()`.
+Regenerate older HOST artifacts to expose replay on their entry.
 
 ## Runtime dependency
 

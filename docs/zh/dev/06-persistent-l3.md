@@ -54,41 +54,25 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
 
 ## 静态 rank 描述符重放
 
-在编译后的 DSL 程序或加载的预编译产物上调用 `prepare()`，为主程序启用重放。
+对张量绑定稳定的程序，可用 `compiled.prepare(persistent=True, static_rank_orchestration=True)`
+启用描述符重放。首轮构建并采集描述符，后续绑定一致时直接复用。
 
-```python
-with compiled.prepare(
-    persistent=True,
-    reset_persistent_windows=False,
-    static_rank_orchestration=True,
-) as rt:
-    rt(*args)
-    rt(*args)
-```
+直接使用 Simpler Worker 的上层编排同样可以调用导出的 HOST 入口。
+用 `exported = compiled.get_simpler_callable()` 取得导出对象，再调用
+`exported.prepare_static_rank()` 创建计划。对交替使用的 A、B 两套张量，可各创建一份计划。
+调用 `exported.bind(..., replay_plan=plan, replay_mode="capture")` 采集该套绑定，
+后续用同一个入口和计划选择 `replay_mode="replay"`。
 
-此选项默认为 `False`。启用时必须设置 `persistent=True` 并显式设置
-`reset_persistent_windows=False`，否则准备阶段会抛出 `ValueError`。
-在同一运行时做对照时，只需把重放选项改为 `False`。直接使用生成的 Host 文件即可。
+默认的 `"auto"` 模式会为新绑定采集计划。显式 `"replay"` 在提交任何 CHIP 工作前要求
+匹配 Worker、已注册的 CHIP handle、张量视图和仍存活的通信域。重放会为本轮登记
+通信域使用并传入当前配置。Direct MPI 与指针型常驻张量均可识别为绑定。若 Simpler
+拒绝保存任务参数（例如当前固定版本的远端 sidecar），PyPTO 会报告原因并使用普通提交。
 
-该入口仅接受张量参数，根据稳定绑定按 rank 顺序为每个 rank 发出一个独立的本地
-chip 提交。入口可以通过 provider 请求稳定的程序自有通信域，也可以把对象放入
-本次 dispatch 的 keepalive。入口不得使用提交返回的句柄，生成的描述符不得依赖
-张量内容。
-
-启用重放前，PyPTO 会验证 HOST 入口的 AST，确认它仅执行纯静态 rank 派发。
-白名单允许非形参 frame 键中的基础张量视图和别名、生成的 rank-column 判空分支、
-world-size 范围、稳定通信域和新建的 `TaskArgs` 构建器；导入的构建辅助函数
-也必须通过相同的有界递归检查。HOST 张量写入（包括 `pl.assemble`）、分配、
-形参重新绑定、拷贝、SUB_WORKER 提交、依赖数据的控制流、可变全局变量读取、
-未知调用以及无法获取源码时，都使用常规提交。
-每次重放前会再次检查不可变全局变量的绑定；绑定变化也会回退到常规提交。
-生成的临时视图键属于运行时的 dispatch frame，不会返回给调用方。
-
-首次调用按通常流程构图和提交。后续绑定相同的
-调用通过 Simpler 的常规接口重放描述符。重放将保留的通信域登记到当前 run，
-并保留当前调用配置。绑定或通信域实例变化时重新捕获。带标量输入、外部窗口、
-SUB_WORKER 回调或 DFX 的调用，以及缺少 `TaskArgs.snapshot_for_replay()` 的运行时，
-使用常规提交。
+静态子集支持基础视图、生成的 rank 列保护逻辑、稳定的程序自有通信域，以及按 rank 顺序
+为每个 rank 构建一份可保存的 CHIP 参数。HOST 写入（例如 `pl.assemble`）、标量参数、
+外部或带初始化器的通信窗、SubWorker 和 DFX 走普通 HOST 路径并报告原因。
+显式创建计划时，若产物不满足要求或 Simpler 缺少 `TaskArgs.snapshot_for_replay()`，
+会直接报错。旧 HOST 产物需要重新生成才能在入口使用重放。
 
 ## Runtime 依赖
 
