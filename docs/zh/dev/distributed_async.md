@@ -32,6 +32,10 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 Tensor 接口使用默认提交策略，要求两端为形状和数据类型相同的连续 GM 视图。
 降低时直接使用视图偏移，每个事件仅由一个完成操作负责。
 
+两端视图都必须采用行优先的 ND 布局。显式步长必须是静态值，且与行优先的紧密排列步长一致，
+即使某一维的长度为 1 也不例外。例如，形状为 `[1, 32]` 的视图允许步长 `[32, 1]`，
+即使 `[64, 1]` 访问的是相同的字节，也会被拒绝。此检查针对端点视图，与上文的子区域规则相互独立。
+
 `pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
 原生 GET 和 Gather PUT 提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
@@ -62,7 +66,7 @@ Tensor 接口使用默认提交策略，要求两端为形状和数据类型相�
 
 每个 Gather PUT 请求最多传输 256 MiB。超过此上限的固定 extent 会在编译期报错。提交前，适配器检查计算所得的字节数是否在 1 字节至 256 MiB 的范围内，以及整个目标区间是否落在通信窗口内。无效请求会向所属任务报告错误。调用方须确保源区间位于本地分配范围内，目标区间位于该窗口内对应的张量视图范围内。
 
-## 支持的 tensor 异步传输
+## 由任务负责完成的 Tensor PUT 和 GET
 
 | 维度 | 当前支持 | 尚未支持 |
 | ---- | -------- | -------- |
@@ -117,7 +121,10 @@ workspace。所有失败都是显式的；不存在静默的 SDMA/RDMA 回退。
 
 **兼容性。** 返回类型（`dst`）与完成保证保持稳定。容量校验不改变生成 kernel 的
 ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态窗口声明现在会在编译期
-校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。显式 session PUT 和 GET 的支持范围见上文。tensor 层的显式完成和多 SGE 传输属于后续工作。
+校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。对于 `pld.tensor.put_async`
+和 `pld.tensor.get_async`，由任务负责完成传输。使用显式 session 的
+`pld.tensor.put_async_event` 和 `pld.tensor.get_async_event` 会返回事件，
+发起传输的 AIV 可以等待该事件，也可以将完成责任移交给任务。多 SGE 传输仍属于后续工作。
 
 ## URMA session 复用
 

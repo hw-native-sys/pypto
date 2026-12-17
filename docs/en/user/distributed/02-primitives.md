@@ -269,7 +269,9 @@ ok = pld.system.wait_event(fetched)
 For PUT, use `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`
 and complete `sent` on the issuing AIV.
 Each call returns an alias of the destination and a pending event. Both views must be dense
-with the same shape and dtype. The local endpoint can be ordinary GM. Reuse the session
+with the same shape and dtype. If you specify strides, use static, dense row-major ND
+strides even for dimensions of size one. For example, a `[1, 32]` view requires `[32, 1]`.
+The local endpoint can be ordinary GM. Reuse the session
 on the same AIV for other peers and views of this window.
 
 Complete each event once in the same branch and loop iteration. Check the boolean from

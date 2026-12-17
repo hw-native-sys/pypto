@@ -37,6 +37,11 @@ Build `s` from the remote endpoint (GET source or PUT destination). Each operati
 alias and one event. The Tensor calls use default controls and accept dense, equal-shaped GM views
 of the same dtype. Lowering uses their offsets directly and preserves one completion owner per event.
 
+Both endpoints require row-major ND layout. Explicit strides must be static and match the dense
+row-major strides even on axes of extent one. For a `[1, 32]` view, `[32, 1]` is accepted and
+`[64, 1]` is rejected even though both select the same bytes. This check applies to the endpoint
+views independently of the subregion rules above.
+
 `pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
 
 For native GET and Gather PUT submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
@@ -71,7 +76,7 @@ Both PUT paths write the source descriptor into a task-owned GM cache line reser
 
 Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. Before submission, the adapter checks that the computed byte count is in the range 1 byte through 256 MiB and that the full destination range fits within the communication window. Invalid requests report a task error. The caller must ensure that the source range fits its local allocation and that the destination stays within its own tensor view inside the window.
 
-## Supported tensor async transfers
+## Task-owned Tensor PUT and GET
 
 | Dimension | Current support | Not yet supported |
 | --------- | --------------- | ----------------- |
@@ -139,7 +144,10 @@ failures are loud; there is no silent SDMA/RDMA fallback.
 Capacity validation adds no generated-kernel ABI change; symbolic view/slot
 sizes are checked in host orchestration. Static window declarations are now
 validated at compile time, so an existing program whose window view exceeds its
-backing allocation is rejected instead of compiling. The explicit-session PUT and GET paths are described above. Tensor-level explicit completion and multi-SGE transfers are future work.
+backing allocation is rejected instead of compiling. The task owns completion for
+`pld.tensor.put_async` and `pld.tensor.get_async`. The explicit-session operations
+`pld.tensor.put_async_event` and `pld.tensor.get_async_event` return an event that the issuing
+AIV can wait on or hand off to the task. Multi-SGE transfers remain future work.
 
 ## URMA session reuse
 
