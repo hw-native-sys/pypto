@@ -62,6 +62,10 @@ bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3) {
   const auto source = As<TileType>(call->args_[0]->GetType());
   const auto result = As<TileType>(call->GetType());
   if (!source || !result) return false;
+  // A5 TCVT zero-fills the packed FP4 destination before loading BF16 values.
+  // Reusing the source can therefore erase unread input even for this narrowing cast.
+  if (source->dtype_ == DataType::BF16 && result->dtype_.IsPackedFp4()) return true;
+
   // Packed FP4 reports eight storage bits per two-value carrier. A numerical
   // cast to FP8 doubles its element count, so equal storage widths do not make
   // that widening safe in place: early stores can overwrite unread carriers.

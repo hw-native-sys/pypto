@@ -399,6 +399,9 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   assert(cast_aliases(DataType::FP32, DataType::FP16) ==
          (is_910 ? std::vector<size_t>{0} : std::vector<size_t>{}));
   assert(cast_aliases(DataType::FP16, DataType::FP32) == std::vector<size_t>{0});
+  // The packed FP4 encoder clears its output before loading the BF16 input.
+  assert(cast_aliases(DataType::BF16, DataType::FP4E1M2X2) == std::vector<size_t>{0});
+  assert(cast_aliases(DataType::BF16, DataType::FP4E2M1X2) == std::vector<size_t>{0});
   assert(cast_aliases(DataType::FP32, DataType::INT32).empty());
   const auto incomplete = backend.GetOpAliasRule(Call("tile.cast", {nullptr}));
   assert(incomplete && incomplete->forbidden_output_alias_args &&
