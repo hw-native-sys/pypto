@@ -26,7 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/codegen/orchestration/orchestration_analysis.h"
@@ -115,6 +117,19 @@ int KernelRegistrations::GetOrCreate(const std::string& name, CoreType core_type
   const int id = static_cast<int>(entries.size());
   auto [it, inserted] = ids_.try_emplace(std::move(key), id);
   if (inserted) entries.push_back({id, name, core_type, std::move(signature)});
+  return it->second;
+}
+
+bool KernelRegistrations::NeedsAsyncContext(const FunctionPtr& kernel) {
+  if (kernel->GetAttr<bool>(kAttrDeferredCompletionWaiter, false)) return true;
+  auto [it, inserted] = async_contexts_.try_emplace(kernel.get(), false);
+  if (inserted) {
+    // Even a native URMA wait polls through the launch's async group. HBG
+    // only provides that context when the launch advertises may_defer.
+    const auto* target = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
+    it->second = target && target->GetExtension<backend::AscendUrmaSpec>() &&
+                 backend::AnalyzeAscendKernelAbi(kernel, *target).uses_urma_transfer;
+  }
   return it->second;
 }
 
@@ -948,7 +963,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
   // independent branches across a peer wait, including inside recorded Graphs.
   for (const auto& kernel : kernels) {
     if (ir::IsHostBuildGraph(runtime_)) {
-      plan.launch_may_defer |= kernel->GetAttr<bool>(kAttrDeferredCompletionWaiter, false);
+      plan.launch_may_defer |= registrations_->NeedsAsyncContext(kernel);
       plan.launch_phase_anchor |= registrations_->UsesRemoteSignal(kernel);
     }
     AppendExternalPreflight(plan, kernel);

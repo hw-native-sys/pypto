@@ -101,6 +101,8 @@ Each chip sub-build records the selected implementation in
 artifact uses the implementation recorded in that artifact.
 
 HBG selects `src/<arch>/runtime/host_build_graph/common/orchestration_api.h`.
+For standalone A5 code generation configure the Ascend950 backend first.
+Without a configured target, standalone output uses the A2/A3 signature.
 On A5 every `rt_submit_graph` takes `simpler::hbg::GraphSubmitOptions` with
 the requested `calendar_hash` or bucket zero for that Graph configuration.
 A2/A3 omits this argument. Graph code also includes `host_build_graph/host/graph_boundary_match.h`.
@@ -600,6 +602,8 @@ The optional `runtime` argument selects the Simpler runtime ABI. If omitted, cod
 kernels marked `deferred_completion_waiter` set `may_defer` on their launch, including inside Graph bodies.
 CCU allgather lowering marks the AIV wrapper for both `CCU_SCHED` and `CCU_MS`. The wrapper registers
 the CCU DONE event with the runtime so the task can complete after the wrapper returns.
+A5 URMA transfer kernels also set `may_defer`. Even a native `pld.system.wait_event` needs
+the launch's async group to poll for completion.
 
 HBG also sets `launch_spec.set_phase_anchor(true)` on tasks that publish or wait for a peer signal.
 Codegen checks each dispatched kernel for `pld.system.notify`, `pld.system.wait` and
