@@ -1208,6 +1208,11 @@ void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const 
         << "' has invalid calendar_hash; expected an integer scalar expression.";
     options_arg = ", simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(" +
                   GenerateExprString(calendar_hash) + ")}";
+  } else {
+    const auto* ascend = backend::GetBackend()->GetExtension<backend::AscendTargetSpec>();
+    if (!ascend || ascend->toolchain.pto_target_arch != "a2a3") {
+      options_arg = ", simpler::hbg::GraphSubmitOptions{0ULL}";
+    }
   }
   const std::string submit = "rt_submit_graph(&" + GraphFunctionSymbol(callee_func->name_) + ", " + task_var +
                              ", " + config_var + options_arg + ")";
