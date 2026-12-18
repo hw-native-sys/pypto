@@ -15,6 +15,7 @@ from typing import cast
 import pytest
 from pypto import DataType, ir
 from pypto.backend import driver
+from pypto.ir.op import tile
 from pypto.pypto_core import backend, passes
 
 
@@ -145,6 +146,33 @@ def test_either_async_feature_requires_raw_dispatch_args(op, deferred, urma):
     assert abi.uses_raw_dispatch_args
     assert not abi.uses_l2_bypass_load
     assert not abi.uses_l2_cache_offset
+
+
+def test_deferred_gm_slots_require_opted_in_a5_aiv():
+    # The scalar never occupies a tensor dispatch slot. The unused tensor does.
+    span = ir.Span.unknown()
+    unused = ir.Var("unused", ir.TensorType([16, 16], DataType.FP32), span)
+    n = ir.Var("n", ir.ScalarType(DataType.INT32), span)
+    x = ir.Var("x", ir.TensorType([16, 16], DataType.BF16), span)
+    load = tile.load(x, [0, 0], [16, 16], target_memory=ir.MemorySpace.Vec)
+    body = ir.AssignStmt(ir.Var("loaded", load.type, span), load, span)
+
+    def analyze(target, core=ir.FunctionType.AIV, enabled=True):
+        attrs = {"defer_gm_addresses": True} if enabled else {}
+        func = ir.Function("load", [unused, n, x], [], body, span, type=core, attrs=attrs)
+        return backend.analyze_ascend_kernel_abi(func, _target(target))
+
+    a5 = backend.BackendType.Ascend950
+    opted_in = analyze(a5)
+    assert opted_in.deferred_gm_slots == {1: DataType.BF16}
+    assert opted_in.uses_raw_dispatch_args
+    for abi in (
+        analyze(a5, enabled=False),
+        analyze(a5, ir.FunctionType.AIC),
+        analyze(backend.BackendType.Ascend910),
+    ):
+        assert not abi.deferred_gm_slots
+        assert not abi.uses_raw_dispatch_args
 
 
 @pytest.mark.parametrize(

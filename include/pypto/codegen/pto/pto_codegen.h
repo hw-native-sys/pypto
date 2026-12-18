@@ -38,6 +38,10 @@
 
 namespace pypto {
 
+namespace backend {
+struct AscendKernelAbi;
+}  // namespace backend
+
 namespace ir::scalar_offset_facts {
 class ScalarOffsetFactStore;
 struct ScalarOffsetFacts;
@@ -1020,11 +1024,12 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Generate PTO-ISA MLIR for a single function
    */
-  void GenerateFunction(const ir::FunctionPtr& func);
+  void GenerateFunction(const ir::FunctionPtr& func, bool emit_c);
 
   // Reserve ABI names before allocating tile names, then open the function body.
   std::vector<TensorParameterView> EmitFunctionSignature(const ir::FunctionPtr& func,
-                                                         const std::vector<ir::VarPtr>& dyn_vars);
+                                                         const std::vector<ir::VarPtr>& dyn_vars,
+                                                         const backend::AscendKernelAbi& abi);
   void BindTensorParameters(const ir::FunctionPtr& func, const std::vector<TensorParameterView>& views);
   void EmitCallerOwnedTileParams(const ir::FunctionPtr& func);
 
@@ -1036,8 +1041,8 @@ class PTOCodegen : public CodegenBase {
   /// Emit the external declaration implemented by the generated kernel wrapper.
   void EmitDeferredCompletionAdapterDeclaration();
 
-  /// Emit the external URMA async transfer helper declarations.
-  void EmitUrmaTransferAdapterDeclarations();
+  /// Emit declarations for helpers implemented by the kernel wrapper.
+  void EmitRuntimeAdapterDeclarations();
 
   /**
    * @brief Get the pointer-identity key for a variable
@@ -1053,7 +1058,7 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Emit make_tensor_view from prepared GM parameter views
    */
-  void EmitMakeTensorViews(const std::vector<TensorParameterView>& views);
+  void EmitMakeTensorViews(const std::vector<TensorParameterView>& views, bool deferred = false);
 
   struct AllocTileOperands;
 
@@ -1126,8 +1131,8 @@ class PTOCodegen : public CodegenBase {
   /// True when the module needs the wrapper-defined counter-completion adapter.
   bool needs_deferred_completion_adapter_ = false;
 
-  /// External URMA helper symbols and their PTOAS function signatures.
-  std::map<std::string, std::string> urma_adapter_signatures_;
+  /// Wrapper-defined helpers and their PTOAS function signatures.
+  std::map<std::string, std::string> runtime_adapter_signatures_;
 
   /// Sites already reported by WarnIfHighPrecisionIgnored, cleared by Generate
   /// so a second compilation in the same process warns again.

@@ -339,7 +339,6 @@ def test_bufid_policy_preserves_manual_aic_handoff(tmp_path, dynamic):
 def test_grouped_and_single_unit_persist_the_same_policy(tmp_path, monkeypatch, ascend_backend, grouped):
     monkeypatch.setattr(pto_backend, "_generate_kernel_wrapper", lambda *args, **kwargs: "wrapped")
     monkeypatch.setattr(pto_backend, "_get_kernel_output_path", lambda f, _: f"kernels/{f.name}.cpp")
-    monkeypatch.setattr(pto_backend, "_uses_spmd_block_ops", lambda _: False)
     seen = []
 
     def run(pto_path, output_path, ptoas_flags):

@@ -23,6 +23,9 @@ other.
 # Immutable whole-kernel selection, retained through storage and lowering (bool).
 BUFFER_IR_SELECTED_ATTR = "buffer_ir_selected"
 
+# Opt into resolving eligible GM descriptors at the first AIV transfer (bool).
+DEFER_GM_ADDRESSES_ATTR = "defer_gm_addresses"
+
 # AIV kernel running on BOTH vector sub-lanes of a mixed kernel (bool).
 DUAL_AIV_DISPATCH_ATTR = "dual_aiv_dispatch"
 

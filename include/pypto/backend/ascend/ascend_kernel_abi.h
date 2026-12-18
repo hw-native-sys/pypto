@@ -12,12 +12,16 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_KERNEL_ABI_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_KERNEL_ABI_H_
 
+#include <cstddef>
+#include <map>
 #include <optional>
 #include <string>
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/stmt.h"
 
 namespace pypto::backend {
 
@@ -25,6 +29,12 @@ class Backend;
 
 /// Hidden parameters and wrapper adjustments for the selected target and function body.
 struct AscendKernelAbi {
+  struct DeferredGmAddress {
+    DataType dtype;
+    ir::StmtPtr before;  ///< Emit the pointer and view immediately before this statement.
+  };
+  /// Keyed by the original tensors-first dispatch slot, including all eager parameters.
+  std::map<size_t, DeferredGmAddress> deferred_gm_slots;
   bool uses_sdma_workspace = false;
   bool uses_deferred_completion = false;
   bool uses_urma_transfer = false;
@@ -57,7 +67,8 @@ class InvalidRuntimeSplitAttribute : public RuntimeError {
   ir::CallPtr call_;
 };
 
-[[nodiscard]] AscendKernelAbi AnalyzeAscendKernelAbi(const ir::FunctionPtr& func, const Backend& backend);
+[[nodiscard]] AscendKernelAbi AnalyzeAscendKernelAbi(const ir::FunctionPtr& func, const Backend& backend,
+                                                     bool emit_c = true);
 
 }  // namespace pypto::backend
 

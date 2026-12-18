@@ -72,8 +72,25 @@ Simpler `#3262` 之前，`HOST_BUILD_GRAPH_EXPERIMENTAL` 在 A5 上选择名为
 
 | 参数类型 | 解包模式 |
 | -------- | -------- |
-| `TensorType` | `ChipTensor*` -> `buffer.addr` -> 带类型指针 |
+| `TensorType` | 将 `Tensor::buffer.addr` 转为元素类型指针，再加上以元素为单位的 `start_offset` |
 | `ScalarType` | `uint64_t` -> 联合体解码 -> 带类型值 |
+
+### 延迟解析 GM 地址
+
+`pl.func_attr({"defer_gm_addresses": True})` 让 Ascend 950 的 AIV EmitC 内核在首次使用时
+解析 GM 地址，也适用于混合组中的向量核。该选项默认关闭。`AnalyzeAscendKernelAbi` 按照
+降阶后张量在前的顺序选取槽位。Python 绑定通过 `deferred_gm_slots` 提供槽号和元素类型。
+只有内部函数调用会省去这些指针。包装器与异步完成和 URMA 复用同一个隐藏参数，只传一次
+原始 `args`。标量槽号仍从**全部张量的总数**开始。每个编译单元为每种需要延迟解析的
+元素类型定义一个辅助函数。
+
+PTOCodegen 在首次直接执行 `tile.load` 或 `tile.store` 前一起生成地址解析调用与
+`pto.make_tensor_view`。仅在分支内使用的视图保留在该分支内。如果能证明循环至少执行一次，
+且循环体内无条件执行该访存操作，就在循环前生成两者。例如，`if n > 0` 分支中的
+`pl.range(n)` 在零次迭代时跳过描述符读取，其余情况下所有迭代共用一个视图。
+
+动态形状来源、显式视图、分布式张量和 `__gm_pipe_buffer` 仍在入口解包。遇到无法识别的
+消费者、不明确的别名、跨同级分支的使用，或无法证明至少执行一次的循环时，也沿用入口解包。
 
 ## SPMD 身份参数
 

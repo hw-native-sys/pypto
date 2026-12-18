@@ -81,9 +81,12 @@ Other dtypes receive a diagnostic rather than an invalid floating-point literal.
 The codegen generates MLIR in the following fixed order:
 
 1. **Constants**: `arith.constant` for index and float values
-2. **Tensor Views**: `pto.make_tensor_view` for referenced GM tensor parameters that need views
+2. **Tensor Views**: `pto.make_tensor_view` for eager GM tensor parameters that need views
 3. **Allocations**: `pto.alloc_tile` for all tile buffers (based on MemRef)
 4. **Operations**: Function body with load, compute, store operations
+
+With [deferred GM addresses](02-kernel_wrapper.md#deferred-gm-addresses), selected
+views are defined in the body alongside their first-use address resolution.
 
 The tensor-view and allocation prologue is rendered into a buffer *before* the
 constants block is finalized, so a constant that appears only inside a shape or
