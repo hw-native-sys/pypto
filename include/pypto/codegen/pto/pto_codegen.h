@@ -59,7 +59,7 @@ struct TileAllocSpec;
  *
  * Used by:
  *   - PTOCodegen, to emit trailing `%argN: index` params on `func.func` signatures
- *     (see `CollectTensorShapeDynVars` in pto_codegen.cpp).
+ *     (see `CollectTensorShapeDynVars`).
  *   - The Python kernel-wrapper codegen, to recover dynamic dims from
  *     `tensor->shapes[]` and forward them to the inner call in matching positional
  *     order. This is the single source of truth shared by both paths: the wrapper
@@ -1010,6 +1010,12 @@ class PTOCodegen : public CodegenBase {
    * @brief Generate PTO-ISA MLIR for a single function
    */
   void GenerateFunction(const ir::FunctionPtr& func);
+
+  // Reserve ABI names before allocating tile names, then open the function body.
+  std::vector<TensorParameterView> EmitFunctionSignature(const ir::FunctionPtr& func,
+                                                         const std::vector<ir::VarPtr>& dyn_vars);
+  void BindTensorParameters(const ir::FunctionPtr& func, const std::vector<TensorParameterView>& views);
+  void EmitCallerOwnedTileParams(const ir::FunctionPtr& func);
 
   /**
    * @brief Collect deterministic GM slot buffer byte offsets for frontend pipe ids in a module.
