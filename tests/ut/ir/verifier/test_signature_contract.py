@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Signature and task-launch contracts on pipeline input."""
+"""Signature and task-launch contracts on pipeline input and pass outputs."""
 
 import pypto.language as pl
 import pytest
@@ -297,7 +297,7 @@ def test_explicit_property_verification_throws():
         assert f"ERROR - {rule}" in str(exc.value)
 
 
-def test_signature_contract_applies_only_at_pipeline_input():
+def test_standalone_pass_accepts_existing_signature_violations():
     assert passes.get_verified_properties().contains(CONTRACT)
     assert not passes.get_structural_properties().contains(CONTRACT)
     # An instrumented standalone pass can receive an intermediate signature.
@@ -305,6 +305,64 @@ def test_signature_contract_applies_only_at_pipeline_input():
     with passes.PassContext([instrument]):
         program = _program(_function([_param("out", D.Out), _param("input", D.In)]))
         assert passes.normalize_stmt_structure()(program).get_function("kernel") is not None
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize("level", [passes.VerificationLevel.BASIC, passes.VerificationLevel.ROUNDTRIP])
+def test_pass_breaking_a_valid_signature_is_named(standalone, level):
+    valid = _program(_function([_param("x", D.In)]))
+    broken = _legacy_program()
+    corrupt = passes.create_program_pass(lambda _: broken, "BreakSignature")
+    pipeline = passes.PassPipeline()
+    pipeline.add_pass(passes.normalize_stmt_structure())
+    pipeline.add_pass(corrupt)
+    # A later repair must not hide which pass broke the contract.
+    pipeline.add_pass(passes.create_program_pass(lambda _: valid, "RepairSignature"))
+    with (
+        passes.PassContext([], level),
+        pytest.raises(Error, match="Verification failed after 'BreakSignature'") as exc,
+    ):
+        if standalone:
+            corrupt(valid)
+        else:
+            pipeline.run(valid)
+    for rule in RULES.values():
+        assert f"ERROR - {rule}" in str(exc.value)
+
+
+def test_standalone_pass_checks_resume_after_a_repair():
+    valid = _program(_function([_param("x", D.In)]))
+    partial = _program(_function([_param("out", D.Out)], [TENSOR, TENSOR]))
+    repair = passes.create_program_pass(lambda _: valid, "RepairSignature")
+    corrupt = passes.create_program_pass(lambda _: partial, "BreakSignature")
+    with passes.PassContext([]):
+        repaired = repair(partial)
+        with pytest.raises(Error, match="ReturnWritableContract"):
+            corrupt(repaired)
+
+
+def test_none_disables_automatic_pass_signature_checks():
+    valid = _program(_function([_param("x", D.In)]))
+    corrupt = passes.create_program_pass(lambda _: _legacy_program(), "BreakSignature")
+    pipeline = passes.PassPipeline()
+    pipeline.add_pass(corrupt)
+    with passes.PassContext([], passes.VerificationLevel.NONE):
+        assert _diagnostics(pipeline.run(valid))
+        assert _diagnostics(corrupt(valid))
+
+
+def test_shared_submit_is_checked_once_per_caller():
+    x = _param("x", D.In)
+    kernel = _function([x, _param("out", D.Out)])
+    submit = ir.Submit(
+        ir.GlobalVar("kernel"), [x[0]], [], ir.TupleType([ir.ScalarType(DataType.TASK_ID)]), PARAM_SPAN
+    )
+    body = ir.SeqStmts([ir.EvalStmt(submit, SPAN), ir.EvalStmt(submit, SPAN)], SPAN)
+    callers = [ir.Function(name, [x], [], body, SPAN, F.Orchestration) for name in ("first", "second")]
+    diagnostics = _diagnostics(_program(kernel, *callers))
+    assert len(diagnostics) == 2
+    for name in ("first", "second"):
+        assert any(f"Function '{name}' submits 'kernel'" in diag.message for diag in diagnostics)
 
 
 @pytest.mark.parametrize("disable_diagnostics", [False, True])

@@ -284,14 +284,14 @@ struct PassProperties {
 };
 
 /**
- * @brief Controls automatic verification in PassPipeline
+ * @brief Controls automatic pass and pipeline verification
  *
  * When VerificationLevel is Basic, PassPipeline::Run() automatically verifies
- * a small set of lightweight properties exactly once each, throwing on errors.
+ * lightweight properties. Every pass must also preserve a valid signature contract.
  */
 enum class VerificationLevel {
   None,       ///< No automatic verification (fastest)
-  Basic,      ///< Verify lightweight properties once per pipeline (default)
+  Basic,      ///< Verify lightweight properties and preserve signatures across passes (default)
   Roundtrip,  ///< Basic + print→parse structural-equality check after every pass
 };
 
