@@ -442,6 +442,11 @@ kernel 时，把屏障钉到单个 lane —— 两个 lane 拥有不同的流水
 算子名及原生屏障下沉保持不变。独立的 `set_flag` / `wait_flag` 调用仍保留具有
 源、目标方向的流水线事件语义。
 
+在 Ascend 950 (A5) 的 `HOST_BUILD_GRAPH` 运行时下，`pl.system.set_task_cluster_pin(task_id, cluster_base)`
+可将已提交的外层任务固定到从零开始的物理 cluster 基准位置；
+`pl.system.set_task_cluster_lease(consumer_task_id, producer_task_id, space_mask)`
+则在既有依赖边上保留片上 L1（`1`）和/或同 lane 的 UB（`2`）（可选位 `4` 表示已证明的块内局部依赖）。
+
 #### 统一算子的跨路径参数 (Cross-path arguments)
 
 统一算子 `pl.<op>` 接受两个层级参数的并集，因此只有*另一条*分发路径才能处理的

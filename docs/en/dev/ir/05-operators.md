@@ -626,6 +626,8 @@ follow — the restriction `set_flag` / `wait_flag` already carry.
 | `system.get_buf` / `system.rls_buf` | A5 intra-core hardware buffer token (mode 0) | One INDEX operand in [0, 31], static or dynamic. AIC pipes: M, FIX, MTE1, MTE2. AIV pipes: V, MTE2, MTE3. |
 | `system.task_invalid` | Sentinel `TaskId::invalid()` — "no producer" seed for a TaskId carry | None |
 | `system.task_is_valid` | Test whether a `TASK_ID` value is a valid (non-sentinel) handle | None; sole positional arg is the TaskId Var |
+| `system.set_task_cluster_pin` | Pin an A5 HBG task's first logical block to a physical cluster base (`rt_set_task_cluster_pin`) | `cluster_base` (`int` in `[0, 65535]`); sole positional arg is `Scalar[TASK_ID]` |
+| `system.set_task_cluster_lease` | Retain on-chip L1 (`1`) and/or UB (`2`) across an ordered A5 HBG task pair (`rt_set_task_cluster_lease`) | `space_mask` (`(mask & 3) != 0 && (mask & ~7) == 0`, bit `4` for block-local dep); args are `(consumer_task_id, producer_task_id)` |
 | `system.available_cluster_count` | This run's MIX cluster (= AIC) count, read from the device. Result `Scalar[INT32]` | None |
 | `system.available_aiv_count` | This run's standalone AIV core count, read from the device. Result `Scalar[INT32]` | None |
 

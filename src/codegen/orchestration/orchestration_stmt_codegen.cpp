@@ -512,6 +512,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const EvalStmtPtr& eval) {
   // Submit; view it as a Call so the dispatch is still emitted.
   if (auto call = AsCallOrSubmitView(eval->expr_)) {
     const std::string& op_name = call->op_->name_;
+    if (EmitTaskClusterPlacement(call)) return;
     if (IsTensorOp(op_name) || IsArrayOp(op_name)) {
       GenerateTensorOpCode(call, "", nullptr);
     } else if (!IsBuiltinOp(op_name)) {

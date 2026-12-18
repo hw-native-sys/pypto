@@ -82,6 +82,7 @@ struct AscendTargetSpec {
   bool supports_scalar_dcache_bypass;
   bool supports_atomic_add_bf16;
   bool supports_intra_block_pipe_s;
+  bool supports_task_cluster_placement;
   int max_intra_block_static_event_id;
 };
 

@@ -690,6 +690,34 @@ void OrchestrationStmtCodegen::EmitLaunchSpec(const TaskDispatchPlan& plan) {
   if (plan.launch_phase_anchor) EmitIndentedLine(spec + "set_phase_anchor(true);");
 }
 
+bool OrchestrationStmtCodegen::EmitTaskClusterPlacement(const CallPtr& call) {
+  const bool pin = IsOp(call, "system.set_task_cluster_pin");
+  if (!pin && !IsOp(call, "system.set_task_cluster_lease")) return false;
+  const bool supported =
+      backend::BackendConfig::IsConfigured() &&
+      backend::GetBackend()->CheckOpSupport(call).status == backend::OpSupportStatus::Supported;
+  CHECK_SPAN(ir::IsHostBuildGraph(runtime_) && supported, call->span_)
+      << "Cluster placement requires the Ascend 950 (A5) host_build_graph orchestration interface";
+  CHECK_SPAN(!graph_tensor_slots_.has_value(), call->span_)
+      << "Cluster placement takes outer HBG TaskIds, not recorded Graph subtask IDs";
+
+  // Use the original TaskId SSA values, including remapped branch bindings.
+  // The lease annotates an existing dependency; it does not create a new task or edge.
+  const auto wire_task_id = [&](const ExprPtr& expr) {
+    return "static_cast<int64_t>(TaskId::to_uint64(" + GenerateExprString(expr) + "))";
+  };
+  const std::string task = wire_task_id(call->args_[0]);
+  if (pin) {
+    EmitIndentedLine("rt_set_task_cluster_pin(" + task + ", " +
+                     std::to_string(call->GetKwarg<int>("cluster_base")) + ");");
+  } else {
+    const std::string producer = wire_task_id(call->args_[1]);
+    EmitIndentedLine("rt_set_task_cluster_lease(" + task + ", " + producer + ", " +
+                     std::to_string(call->GetKwarg<int>("space_mask")) + ");");
+  }
+  return true;
+}
+
 // Speculative early-dispatch opt-in (pl.submit(..., allow_early_resolve=True)).
 // The flag rides on the Submit and is surfaced as the ``allow_early_resolve``
 // Call attr by SubmitToCallView; a plain submit / call lacks it, so this is a
