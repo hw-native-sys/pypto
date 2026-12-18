@@ -40,8 +40,8 @@ def init(  # noqa: PLR0913
     The deprecated ``aicpu_thread_num`` argument is ignored. Simpler selects
     the thread count automatically.
 
-    On A5 HBG, ``calendar_pgo_mode`` sets Calendar caching and PGO for all eager
-    calls. It accepts the same names or integers as ``RunConfig.calendar_pgo_mode``.
+    On A5 HBG, ``calendar_pgo_mode`` controls training on Calendar cache misses.
+    It accepts the same names or integers as ``RunConfig.calendar_pgo_mode``.
 
     Repeating the same effective configuration is idempotent. The current NPU
     device must match ``device``; this function never switches it. Kernel and

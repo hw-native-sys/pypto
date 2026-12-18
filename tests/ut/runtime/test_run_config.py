@@ -561,11 +561,11 @@ def test_calendar_pgo_is_dispatch_only(mode, expected, monkeypatch):
     assert config.run_options().calendar_pgo_mode == expected
     assert config.compile_kwargs() == RunConfig(backend_type=BackendType.Ascend950).compile_kwargs()
     assert not config.any_dfx_enabled()
-    assert _build_with_fake_callconfig(config, monkeypatch).calendar_pgo_mode == expected
-    assert (
-        _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch).calendar_pgo_mode
-        == expected
-    )
+    l2 = _build_with_fake_callconfig(config, monkeypatch)
+    l3 = _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch)
+    assert l2.calendar_pgo_mode == l3.calendar_pgo_mode == expected
+    # Even disabled training reuses the Calendar cache and needs an explicit bucket.
+    assert l2.outer_calendar_hash == l3.outer_calendar_hash == 0
 
 
 @pytest.mark.parametrize(
