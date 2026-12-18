@@ -158,6 +158,13 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
       wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
     }
 
+    // Drain remote TLOADs (PIPE_MTE2) before PIPE_S emits the read-done
+    // TNOTIFY. The MTE2/V flags above do not stall PIPE_S, and TNOTIFY executes
+    // st_atomic/atomicAdd before its own trailing pipe_barrier(PIPE_ALL).
+    // Without this barrier, a rank can release a faster peer's in-place TSTORE
+    // while its own remote TLOAD is still queued, reading already-reduced data.
+    pipe_barrier(PIPE_ALL);
+
     for (int peer = 0; peer < nranks; ++peer) {
       if (peer == my_rank) continue;
       __gm__ int32_t *remote_signal =
