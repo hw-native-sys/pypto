@@ -27,6 +27,9 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
+from pypto import ir
+from pypto.pypto_core import passes
+from pypto.runtime import RunConfig
 
 SIZE = 128 * 128
 
@@ -199,3 +202,47 @@ class TestL3SubWorkerOverride:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", *sys.argv[1:]])
+
+
+@pl.program
+class VariableChipSchedule:
+    @pl.function(type=pl.FunctionType.InCore)
+    def increment(self, value: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
+        tile = pl.load(value, [0, 0], [16, 32])
+        updated = pl.store(pl.add(tile, 1.0), [0, 0], value)
+        return updated
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(
+        self, value: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], count: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[16, 32], pl.FP32]:
+        for _ in pl.range(count):
+            value = self.increment(value)
+        return value
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host_orch(self, value: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
+        value = self.chip(value, 1)
+        value = self.chip(value, 2)
+        value = self.chip(value, 1)
+        return value
+
+
+@pytest.mark.platforms("a5", "a5sim", reason="A5 HBG outer Calendar plan reuse")
+def test_l3_variable_chip_schedule(test_config, device_ids, tmp_path):
+    """One HOST dispatch must use separate plans even when training is disabled."""
+    if not device_ids:
+        pytest.skip("L3 execution needs at least one device")
+    compiled = ir.compile(
+        VariableChipSchedule,
+        output_dir=str(tmp_path / "variable_chip"),
+        platform=test_config.platform,
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+        distributed_config=ir.DistributedConfig(runtime="host_build_graph", device_ids=[device_ids[0]]),
+    )
+    if test_config.codegen_only:
+        pytest.skip("--codegen-only disables distributed runtime execution")
+    value = torch.zeros((16, 32)).share_memory_()
+    config = RunConfig(platform=test_config.platform, calendar_pgo_mode="disabled", outer_calendar_hash=15)
+    compiled(value, config=config)
+    torch.testing.assert_close(value, torch.full_like(value, 4.0))

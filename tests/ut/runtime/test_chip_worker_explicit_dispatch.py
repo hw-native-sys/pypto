@@ -16,6 +16,7 @@ helpers (``chip_callable / _build_orch_args / _build_call_config``) are stubbed
 to return mocks the tests can inspect.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -280,3 +281,32 @@ def test_host_dlopen_count_passthrough(fake_simpler_worker):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_hbg_plan_follows_chip_scalar_and_seed(fake_simpler_worker):
+    """The same registered L2 callable can launch different numbers of tasks."""
+    compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
+    args = MagicMock()
+    args.tensor_count.return_value = 0
+    args.scalar_count.return_value = 1
+    args.scalar.side_effect = [1, 2, 1, 1]
+    compiled._build_orch_args.return_value = (args, [1, 2, 3], False)
+    compiled._build_call_config.side_effect = [SimpleNamespace(outer_calendar_hash=s) for s in (0, 0, 0, 17)]
+    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
+        for _ in range(4):
+            worker.run(compiled, 1, 2, 3)
+    keys = [call.args[2].outer_calendar_hash for call in fake_simpler_worker.run.call_args_list]
+    assert keys[0] == keys[2]
+    assert len(set(keys)) == 3
+    fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable)
+
+
+def test_hbg_host_tensor_branch_bypasses_plan_cache(fake_simpler_worker):
+    """The chip can read different loop bounds from the same HOST tensor."""
+    compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
+    compiled.runtime_config["host_tensor_indices"] = (0,)
+    fake_simpler_worker.register.side_effect = None
+    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
+        handle = worker.register(compiled)
+        handle(1, 2, 3)
+    fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable, disable_pgo=True)

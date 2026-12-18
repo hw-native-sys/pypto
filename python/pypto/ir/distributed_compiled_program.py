@@ -138,6 +138,7 @@ class SimplerHostCallable:
                 f"SubWorker handles {sorted(missing_subs)}"
             )
         chip_cids = _ChipCallables()
+        chip_cids.uses_calendar = self.runtime_name == "host_build_graph"
         chip_cids.update(callables)
         chip_cids.host_tensor_indices.update(self._host_tensor_indices)
         return _make_dispatch_orchestration(
