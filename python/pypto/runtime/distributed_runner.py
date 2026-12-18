@@ -2572,7 +2572,7 @@ class DistributedWorker(Worker):
     def malloc(self, nbytes: int, *, worker_id: int = 0, exportable: bool = False) -> int:
         """Allocate ``nbytes`` on chip *worker_id*; return its owner-local device pointer.
 
-        exportable=True requests onboard VMM storage for a same-host external consumer.
+        exportable=True requests onboard VMM storage for Fabric or local IPC sharing.
         The returned pointer belongs to the chip owner; consumers import their own VA.
         """
         self._require_open("malloc")
