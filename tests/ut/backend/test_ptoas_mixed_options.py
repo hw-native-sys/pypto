@@ -198,6 +198,48 @@ def test_dynamic_manual_owner_compiles_and_replays_without_automatic_ids(tmp_pat
 
 @pytest.mark.ptoas_compile
 @pytest.mark.skipif(find_ptoas_binary() is None, reason="PTOAS is required to compile the mixed kernel")
+def test_automatic_bufid_drains_both_peers_at_exit(tmp_path):
+    """A5 must finish the final cube push and vector GM store before returning."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def transfer(
+            self,
+            a: pl.Tensor[[16, 16], pl.FP16],
+            b: pl.Tensor[[16, 16], pl.FP16],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ):
+            peer = pl.import_peer_buffer(name="c2v")
+            pl.aic_initialize_pipe(peer, dir_mask=1, slot_size=1024, slot_num=2, ptoas_buffer_id_sync=True)
+            local = pl.reserve_buffer(name="c2v", size=2048)
+            pl.aiv_initialize_pipe(local, dir_mask=1, slot_size=1024, slot_num=2, ptoas_buffer_id_sync=True)
+            lhs = pl.move(pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat), target_memory=pl.Mem.Left)
+            rhs = pl.move(pl.load(b, [0, 0], [16, 16], target_memory=pl.Mem.Mat), target_memory=pl.Mem.Right)
+            acc = pl.matmul(lhs, rhs)
+            pl.tpush_to_aiv(acc, split=0)
+            received = pl.tpop_from_aic(shape=[16, 16], dtype=pl.FP32, split=0)
+            pl.store(received, [0, 0], out)
+            pl.tfree_to_aic(received)
+
+    ir.compile(Program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+    (module,) = (tmp_path / "ptoas").glob("*.pto")
+    pto = module.read_text()
+    assert PTOAS_BUFFER_ID_SYNC_MARKER in pto.splitlines()
+    assert "pto.barrier" not in pto
+    for core, producer in (("aic", "TPUSH"), ("aiv", "TSTORE")):
+        (wrapper,) = (tmp_path / "kernels" / core).glob("*.cpp")
+        text = wrapper.read_text()
+        _, _, start, end = pto_backend._find_ptoas_function(wrapper.stem, text)
+        body = text[start:end]
+        # Check each entry body. A shared helper definition in the preamble
+        # or a barrier preceding the last asynchronous write is insufficient.
+        tail = body[body.rindex(producer) :]
+        assert "ptoas_auto_sync_tail(PTOAutoSyncTailMode::kBarrierAll);" in tail
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.skipif(find_ptoas_binary() is None, reason="PTOAS is required to compile the mixed kernel")
 def test_outlined_manual_peers_keep_dynamic_token_ownership(tmp_path):
     @pl.program
     class Program:

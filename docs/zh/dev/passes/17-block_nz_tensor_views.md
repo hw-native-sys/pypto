@@ -122,7 +122,7 @@ wt: pl.Tile[[256, 512], pl.INT8, pl.Mem.Mat] =
 在 `@pl.program` / `@pl.function` 的参数注解中，
 `pl.Tensor[[R, C], pl.FP32, pl.TensorView(layout=pl.NZ, c0=16)]` 选择关闭 Channel Split 的 16 列布局。
 INT32 Acc 写回 INT32 NZ 时必须显式指定 `c0=16`。C0=8 的 Channel Split 仅用于 FP32→FP32。
-PTOAS v0.82 支持 A2/A3 和 A5 上的 FP32 和 INT32 C0=16 GM 描述符
+PTOAS v0.84 支持 A2/A3 和 A5 上的 FP32 和 INT32 C0=16 GM 描述符
 （[PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813)）。
 Acc tile 保留自己的片上布局。编译器不会插入额外的 GM 布局转换 kernel。
 
