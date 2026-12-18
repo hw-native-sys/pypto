@@ -16,11 +16,9 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
-#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -29,7 +27,6 @@
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
-#include "pypto/ir/span.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::codegen {
@@ -42,22 +39,6 @@ struct PTOCodegen::AllocTileOperands {
   std::string valid_row_ssa;
   std::string valid_col_ssa;
   ir::TileTypePtr tile_type;
-};
-
-/// One author-declared multi-slot allocation (`pl.MemRef(slots=N)`), lowered to
-/// a ptoas `pto.alloc_multi_tile` region whose slots are selected per use by
-/// `pto.multi_tile_get`. Also used with fixed addresses by software pipelines.
-struct PTOCodegen::MultiBufferRegion {
-  std::string region_ssa;       ///< The `%mb` handle the slots are taken from
-  std::string mtb_type_str;     ///< `!pto.multi_tile_buf<<slot>, count=N>`
-  std::string slot_type_str;    ///< The single-slot `!pto.tile_buf<...>` type
-  std::string parent_type_str;  ///< Optional flat parent for ordinary slot subviews
-  std::string flat_slot_type_str;
-  int64_t slot_elements = 0;
-  std::string addr_ssa;       ///< Constant base address under the PyPTO planner
-  std::string valid_row_ssa;  ///< valid_row operand (shared by every slot)
-  std::string valid_col_ssa;  ///< valid_col operand (shared by every slot)
-  uint64_t count = 1;         ///< Slots per backend region, in [2, 16]
 };
 
 /// Per-function mutable state, reset before emitting each Tile or Buffer function.
@@ -256,73 +237,6 @@ struct PTOCodegen::FunctionState {
     }
   };
 
-  struct TileShapeCheckState {
-    /// Seen mutations use emitted descriptor identity, including through aliases.
-    std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
-    bool inside_repeating_shape_loop = false;
-    bool has_unbound_validity_update = false;
-    /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
-    /// whereas independently initialized views of the same storage do not.
-    struct NZInsertAlignment {
-      int64_t column_block;
-      ir::Span span;
-    };
-    std::map<std::string, NZInsertAlignment> nz_insert_sources;
-    // Node zero is function entry. Writes name the emitted descriptor. Empty
-    // names are joins with predecessors from both branches or a loop backedge.
-    struct ShapeNode {
-      std::string descriptor;
-      std::vector<ir::ExprPtr> shape;
-      std::vector<size_t> predecessors;
-    };
-    struct WritebackShape {
-      std::string descriptor;
-      std::vector<ir::ExprPtr> expected;
-      ir::Span span;
-      size_t position;
-    };
-    struct ScaledInsertShape {
-      std::string descriptor;
-      NZInsertShape requirement;
-      size_t position;
-    };
-    std::vector<ShapeNode> shape_nodes{ShapeNode{}};
-    size_t shape_position = 0;
-    std::set<const ir::Var*> cube_validity_mutated_bases;
-    std::set<size_t> cube_shape_open_loop_headers;
-    std::vector<WritebackShape> writeback_shapes;
-    std::vector<ScaledInsertShape> scaled_insert_shapes;
-
-    void Reset() {
-      descriptor_update_emptiness.clear();
-      inside_repeating_shape_loop = false;
-      has_unbound_validity_update = false;
-      nz_insert_sources.clear();
-      shape_nodes.assign(1, ShapeNode{});
-      shape_position = 0;
-      cube_validity_mutated_bases.clear();
-      cube_shape_open_loop_headers.clear();
-      writeback_shapes.clear();
-      scaled_insert_shapes.clear();
-    }
-  };
-
-  struct MultiBufferState {
-    /// Eligible multi-buffer regions, keyed by the allocation's base Ptr.
-    std::map<const ir::Var*, MultiBufferRegion> multi_buffer_regions;
-    /// The same regions in discovery order — the map is keyed by pointer, which
-    /// is not a stable order to emit declarations in.
-    std::vector<const ir::Var*> multi_buffer_region_order;
-    /// Canonical (induction, offset, count) remainders in one statement region.
-    std::map<std::tuple<const ir::Expr*, int64_t, int64_t>, std::string> slot_index_ssa;
-
-    void Reset() {
-      multi_buffer_regions.clear();
-      multi_buffer_region_order.clear();
-      slot_index_ssa.clear();
-    }
-  };
-
   struct CrossCoreState {
     struct C2VView {
       std::string received;
@@ -361,8 +275,6 @@ struct PTOCodegen::FunctionState {
   TensorViewState views;
   KernelAbiState abi;
   TileStorageState tile;
-  TileShapeCheckState shape;
-  MultiBufferState multi_buffer;
   CrossCoreState cross_core;
 
   void Reset() {
@@ -370,8 +282,6 @@ struct PTOCodegen::FunctionState {
     views.Reset();
     abi.Reset();
     tile.Reset();
-    shape.Reset();
-    multi_buffer.Reset();
     cross_core.Reset();
   }
 };
