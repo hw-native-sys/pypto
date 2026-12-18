@@ -2274,6 +2274,11 @@ class DistributedWorker(Worker):
             if runtime_name is None:  # unreachable: programs is non-empty
                 raise RuntimeError("failed to resolve distributed runtime")
 
+            self._runtime_name = runtime_name
+            self._num_sub = num_sub
+            self._enable_sdma = enable_sdma
+            self._next_persistent_index = len(programs)
+
             # Phase 2: one worker for all programs. Register every program's
             # callables before ``init()`` so the L3 fork inherits the whole
             # registry via COW; each program keeps its own cids in its state.
@@ -3603,6 +3608,203 @@ class DistributedWorker(Worker):
         # across runs, including reads and writes to the same external window.
         with self._dispatch_submit_mu:
             return self._submit_compiled(compiled, *args, config=config)
+
+    @staticmethod
+    def _match_base_tensors(probe: dict[str, Any], candidate: dict[str, Any]) -> bool:
+        if set(probe.keys()) != set(candidate.keys()):
+            return False
+        for key, value in probe.items():
+            other = candidate[key]
+            if isinstance(value, list):
+                if not isinstance(other, list) or len(value) != len(other):
+                    return False
+                for lhs, rhs in zip(value, other, strict=True):
+                    if not (
+                        isinstance(lhs, torch.Tensor)
+                        and isinstance(rhs, torch.Tensor)
+                        and tuple(lhs.shape) == tuple(rhs.shape)
+                        and lhs.dtype == rhs.dtype
+                    ):
+                        return False
+            elif isinstance(value, torch.Tensor):
+                if not (
+                    isinstance(other, torch.Tensor)
+                    and tuple(value.shape) == tuple(other.shape)
+                    and value.dtype == other.dtype
+                ):
+                    return False
+            elif value != other:
+                return False
+        return True
+
+    def register_program(
+        self,
+        compiled: DistributedCompiledProgram,
+        *,
+        callbacks: dict[str, Callable[..., Any]] | None = None,
+        window_sources: dict[str, Any] | None = None,
+        reuse_base_tensors_from: DistributedCompiledProgram | None = None,
+    ) -> None:
+        """Dynamically register *compiled* onto an already-initialized DistributedWorker.
+
+        Preserves all resident worker device allocations (e.g. weights, KV cache,
+        state buffers) while broadcasting new chip/sub-worker callables to live child
+        workers via ``simpler.Worker.register()``.
+        """
+        with self._dispatch_submit_mu:
+            self._require_open("register_program")
+            if self._closing:
+                raise RuntimeError("DistributedWorker.register_program() called while worker is closing")
+            if compiled in self._states:
+                return
+
+            self._check_compatible(compiled, self._compiled)
+            chip_callables, prog_runtime, prog_enable_sdma = _assemble_chip_callables(compiled)
+            if prog_runtime != self._runtime_name:
+                raise ValueError(
+                    f"DistributedWorker.register_program requires runtime {self._runtime_name!r}, "
+                    f"got {prog_runtime!r}"
+                )
+            if prog_enable_sdma and not self._enable_sdma:
+                raise ValueError(
+                    "DistributedWorker.register_program cannot register a program requiring enable_sdma=True "
+                    "on a worker initialized without SDMA"
+                )
+
+            entry_fn, alloc_fn = _load_orch_entry(compiled.output_dir)
+            window_sources_map = window_sources or {}
+            source_keys = set(getattr(entry_fn, "_window_source_keys", ()))
+            missing_sources = sorted(source_keys - window_sources_map.keys())
+            if missing_sources:
+                raise ValueError(f"Missing window_sources for Host window init keys: {missing_sources}")
+
+
+
+            loaded_subs = _load_sub_worker_fns(compiled.output_dir)
+            callbacks_map = callbacks or {}
+            prog_callbacks = {name: fn for name, fn in callbacks_map.items() if name in loaded_subs}
+            sub_worker_fns = _bind_sub_workers(
+                loaded_subs, prog_callbacks, _load_required_callbacks(compiled.output_dir)
+            )
+            needed_sub = max(compiled._distributed_config.num_sub_workers, len(sub_worker_fns))
+            if needed_sub > self._num_sub:
+                raise ValueError(
+                    f"Program requires num_sub_workers={needed_sub}, exceeding worker capacity {self._num_sub}"
+                )
+
+            infos = compiled._get_metadata()[0]
+            window_reqs = entry_window_requirements(entry_fn, infos)
+            if self._uses_direct_mpi and (window_reqs or window_sources_map or _uses_internal_domains(entry_fn)):
+                raise ValueError(
+                    "DistributedWorker initialized in direct MPI mode cannot dynamically register a program "
+                    "requiring internal domains or window sources"
+                )
+
+            world_size = len(compiled._distributed_config.device_ids)
+            probe_tensors: dict[str, Any] = {}
+            if alloc_fn is not None:
+                _call_alloc_intermediates(alloc_fn, probe_tensors, world_size)
+            if not probe_tensors:
+                base_tensor_frames = tuple({} for _ in self._dispatch_frames)
+            elif (
+                reuse_base_tensors_from is not None
+                and reuse_base_tensors_from in self._states
+                and self._match_base_tensors(
+                    probe_tensors, self._states[reuse_base_tensors_from]["base_tensor_frames"][0]
+                )
+            ):
+                base_tensor_frames = self._states[reuse_base_tensors_from]["base_tensor_frames"]
+            else:
+                raise RuntimeError(
+                    "Post-init DistributedWorker.register_program cannot create new pre-fork FORK_SHM "
+                    f"intermediate tensors {sorted(probe_tensors)} without a compatible reuse_base_tensors_from program"
+                )
+
+            registered_handles: list[Any] = []
+            try:
+                sub_ids: dict[str, Any] = {}
+                for name, fn in sub_worker_fns.items():
+                    h = self._w.register(fn)
+                    sub_ids[name] = h
+                    registered_handles.append(h)
+                chip_cids = _ChipCallables()
+                for name, cc in chip_callables.items():
+                    h = self._w.register(cc)
+                    chip_cids[name] = h
+                    registered_handles.append(h)
+                if isinstance(chip_callables, _ChipCallables):
+                    chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
+            except BaseException:
+                for h in reversed(registered_handles):
+                    with suppress(Exception):
+                        self._w.unregister(h)
+                raise
+
+            program_index = self._next_persistent_index
+            self._next_persistent_index += 1
+            self._states[compiled] = {
+                "window_requirements": window_reqs,
+                "entry_fn": entry_fn,
+                "window_sources": {key: window_sources_map[key] for key in source_keys},
+                "base_tensor_frames": base_tensor_frames,
+                "param_infos": tuple(infos),
+                "device_nums": world_size,
+                "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
+                "sub_ids": sub_ids,
+                "chip_cids": chip_cids,
+            }
+            self._multi_program = len(self._states) > 1
+
+    def unregister_program(self, compiled: DistributedCompiledProgram) -> bool:
+        """Unregister *compiled* from this live DistributedWorker and reclaim runtime slots.
+
+        Drains pending dispatches, releases retained persistent CommDomains scoped to
+        this program, and unregisters all chip/sub-worker handles from ``self._w``.
+        """
+        with self._dispatch_submit_mu:
+            self._require_open("unregister_program")
+            if compiled not in self._states:
+                return False
+
+            drain_error = self._drain_dispatch_handles()
+            if drain_error is not None:
+                raise drain_error
+
+            state = self._states.pop(compiled)
+            first_error: BaseException | None = None
+
+
+
+            for handle in (*state["chip_cids"].values(), *state["sub_ids"].values()):
+                try:
+                    self._w.unregister(handle)
+                except BaseException as exc:  # noqa: BLE001
+                    first_error = self._remember_close_error(first_error, exc)
+
+            if self._compiled is compiled and self._states:
+                self._compiled = next(iter(self._states))
+            if first_error is not None:
+                raise first_error
+            return True
+
+    def replace_program(
+        self,
+        old_compiled: DistributedCompiledProgram,
+        new_compiled: DistributedCompiledProgram,
+        *,
+        callbacks: dict[str, Callable[..., Any]] | None = None,
+        window_sources: dict[str, Any] | None = None,
+        unregister_old: bool = False,
+    ) -> None:
+        """Register *new_compiled* reusing compatible pre-fork intermediate frames from *old_compiled*."""
+        self.register_program(
+            new_compiled,
+            callbacks=callbacks,
+            window_sources=window_sources,
+            reuse_base_tensors_from=old_compiled,
+        )
+        if unregister_old and old_compiled is not new_compiled:
+            self.unregister_program(old_compiled)
 
     def _domain_handles(self, domain: CommDomain) -> list[DistributedRunHandle]:
         with self._dispatch_cv:
