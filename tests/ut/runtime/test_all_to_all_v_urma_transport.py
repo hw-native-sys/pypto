@@ -82,6 +82,8 @@ int main(int argc, char **argv) {
     "head,depth,first,rows,row_bytes",
     [
         (0, 128, 0, 1, 256),
+        (0, 128, 0, 9, 256),
+        (0, 128, 0, 10, 256),
         (0, 128, 0, 12, 4096),
         (124, 128, 0, 25, 7168),
         (252, 128, 12, 37, 17),
@@ -114,7 +116,9 @@ def test_indexed_simt_sqe_wire_layout(indexed_sqe_probe, head, depth, first, row
         assert words[0] & 0xFFFF == slot_head % depth
         assert (words[0] >> 31) & 1 == int((slot_head // depth) % 2 == 0)
         assert (words[0] >> 40) & 0xFF == 3
-        assert (words[0] >> 16) & 0x3F == (0x2D if q == num_sqes - 1 else 1)
+        # Padded slots request the CQE in the last NOP at submit time.
+        used_bbs = (48 + 16 * count + 63) // 64
+        assert (words[0] >> 16) & 0x3F == (0x2D if q == num_sqes - 1 and used_bbs == 4 else 1)
         assert (words[0] >> 28) & 7 == 5
         assert (words[0] >> 32) & 0xFF == 0x5A
         assert words[1] & 0xFFFFFF == 0xABCDEF
@@ -129,7 +133,6 @@ def test_indexed_simt_sqe_wire_layout(indexed_sqe_probe, head, depth, first, row
             token = ((start + j) * 7) % 19
             assert source == 0x100000000 + token * row_bytes
             gathered.append(token)
-        used_bbs = (48 + 16 * count + 63) // 64
         for lane in range(6 + count * 2, 32):
             bb, offset = divmod(lane, 8)
             if bb >= used_bbs and offset == 0:
@@ -264,6 +267,9 @@ def indexed_submission_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if compiler is None:
         pytest.skip("indexed submission probe requires a C++17 host compiler")
     root = Path(__file__).resolve().parents[3]
+    include = root / "runtime/src/a5/platform/include"
+    if not (root / "runtime/src").is_dir():
+        pytest.skip("runtime submodule not checked out")
     template = (
         root / "python/pypto/runtime/builtins/collectives/indexed_all_to_all_v/templates/kernel.cpp.in"
     ).read_text()
@@ -285,6 +291,7 @@ def indexed_submission_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 #define __gm__
 #define __launch_bounds__(...)
 #define AICORE
+#include "comm/async/backends/urma/cq_poll.h"
 #define PTO_ASSERT(condition, message) if (!(condition)) throw std::runtime_error(message)
 struct { uint32_t x; } threadIdx;
 enum class ST_L2CacheType { L2_CACHE_HINT_NORMAL_FV };
@@ -315,7 +322,8 @@ void wait_flag(int src, int dst, int slot) {
 }
 void dsb(int) {}
 void trap() { throw std::runtime_error("trap"); }
-uint32_t ld_dev(uint32_t *p, int) { return *p; }
+template <typename T> T ld_dev(T *p, int) { return *p; }
+void st_dev(uint32_t value, uint32_t *p, int) { *p = value; }
 namespace cce {
 struct dim3 { uint32_t x, y, z; };
 template <auto F, typename... Args>
@@ -378,55 +386,81 @@ template <TStoreL2Hint Hint, typename G, typename T> void TSTORE(G dst, T& tile)
 
 namespace pto::comm {
 enum class DmaEngine { URMA };
-struct AsyncSession { uint64_t contextGm; };
+struct AsyncSession { uint64_t contextGm; uint32_t qpIdxBase = 3; };
 namespace urma {
+enum class UrmaCqConsumer { ExternalPoller };
+struct UrmaQueueCapacityRequest { uint32_t head, completions, bbs, cqes; };
 struct UrmaInfo {} info;
+uint32_t reclaimed, completed = 0, polls = 0, doorbell = 0;
+// Two CQ slots exercise both phases of the owner bit in three rounds.
+uint64_t entries[2][8]{};
 struct Wq {
-    uint32_t wqeShiftSize = 6, depth, submittedWqeCount = 0;
-    uint64_t headAddr, bufAddr;
+    uint32_t wqeShiftSize = 6, depth, submittedWqeCount = 0, bbProducer;
+    uint64_t tailAddr = reinterpret_cast<uint64_t>(&reclaimed), bufAddr;
 } wq;
-struct Cq { uint32_t depth = 8; } cq;
+struct Cq {
+    uint32_t depth = 2, cqeShiftSize = 6;
+    uint64_t bufAddr = reinterpret_cast<uint64_t>(entries), dbAddr = reinterpret_cast<uint64_t>(&doorbell);
+    uint64_t tailAddr = reinterpret_cast<uint64_t>(&completed);
+    UrmaCqConsumer cqConsumer = UrmaCqConsumer::ExternalPoller;
+} cq;
 struct Mem {
     uint64_t len = 1ULL << 40, addr = 0x300000000ULL, eidAddr;
     uint32_t tokenValueValid = 1, rmtJettyType = 0, targetHint = 0;
     uint32_t tpn = 1, tid = 1, rmtTokenValue = 1;
 } mem;
-uint32_t producer, reclaimed, completed = 0, polls = 0;
 std::vector<std::pair<uint32_t, uint32_t>> doorbells;
 namespace detail {
-Wq *GetWqContextAt(AsyncSession, int, int) { return &wq; }
-Cq *GetCqContextAt(AsyncSession, int, int) { return &cq; }
-Mem *GetRemoteMemInfo(UrmaInfo *, int, int) { return &mem; }
-bool UrmaRingHasRoom(Wq *, Cq *, uint32_t head, uint32_t completions,
-                     uint32_t bbs, uint32_t cqes) {
-    return head - reclaimed + bbs <= wq.depth && completions - completed + cqes <= cq.depth;
+Wq *GetWqContext(AsyncSession, int) { return &wq; }
+Cq *GetCqContext(AsyncSession, int) { return &cq; }
+Mem *GetRemoteMemInfo(UrmaInfo *, int, uint32_t jetty) {
+    if (jetty != 3) throw std::runtime_error("wrong peer jetty");
+    return &mem;
 }
-void CommitPostedWqes(Wq *, uint32_t head, uint32_t completions) {
-    producer = head;
+bool HasUrmaQueueCapacity(Wq *, Cq *, const UrmaQueueCapacityRequest &r) {
+    return r.head - reclaimed + r.bbs <= wq.depth && r.completions - completed + r.cqes <= cq.depth;
+}
+void FillUrmaFinalNopStaged(AsyncSession s, Wq *, Mem *, uint32_t bb, int, uint32_t jetty) {
+    auto *sq = reinterpret_cast<uint64_t *>(wq.bufAddr);
+    auto &word = sq[(bb % wq.depth) * 8];
+    if ((word >> 40 & 0xff) != 0x11 || jetty != s.qpIdxBase) throw std::runtime_error("bad final NOP");
+    word |= 0x2dULL << 16;
+}
+void CommitPostedWqes(Wq *, uint32_t head, uint32_t completions, AsyncSession) {
+    // The NIC reports the last BB of the requesting WQE, even when a slot
+    // has trailing padding. Simpler's real row poller validates that prefix.
+    auto *sq = reinterpret_cast<uint64_t *>(wq.bufAddr);
+    uint32_t requests = 0;
+    for (uint32_t bb = wq.bbProducer; bb < head;) {
+        const auto *words = sq + (bb % wq.depth) * 8;
+        const auto flags = (words[0] >> 16) & 0x3f;
+        const auto sges = (words[1] >> 24) & 0xff;
+        bb += (48 + 16 * sges + 63) / 64;
+        if (flags & 0x20) {
+            if (bb != head || flags != 0x2d) throw std::runtime_error("intermediate CQE");
+            const auto sequence = wq.submittedWqeCount;
+            const uint64_t owner = ((sequence / cq.depth) & 1U) ^ 1U;
+            entries[sequence % cq.depth][0] = (uint64_t((bb - 1) % wq.depth) << 32) | (owner << 2);
+            ++requests;
+        }
+    }
+    if (completions != wq.submittedWqeCount + requests) throw std::runtime_error("CQE count");
+    wq.bbProducer = head;
     wq.submittedWqeCount = completions;
     doorbells.emplace_back(head, completions);
 }
-bool UrmaPollCqAt(AsyncSession, int, int, uint32_t head, uint32_t completions, bool, bool &done) {
+uint64_t UrmaReadSystemCycle() { return 0; }
+bool UrmaPollTimedOut(uint64_t, uint32_t polls) { return polls > 1; }
+bool UrmaPollCqAt(AsyncSession s, int, uint32_t jetty, uint32_t head, uint32_t completions,
+                  bool, bool &done) {
     ++polls;
-    uint32_t requests = 0;
-    auto *sq = reinterpret_cast<uint64_t *>(wq.bufAddr);
-    for (uint32_t bb = reclaimed; bb != head; bb += 4) {
-        const auto flags = (sq[(bb % wq.depth) * 8] >> 16) & 0x3f;
-        if (flags & 0x20) {
-            ++requests;
-            if (bb + 4 != head || flags != 0x2d) throw std::runtime_error("intermediate CQE");
-        }
-    }
-    if (requests != 1 || completions != completed + 1) throw std::runtime_error("CQE count");
-    reclaimed = head;
-    completed = completions;
-    done = true;
+    done = jetty == s.qpIdxBase && reclaimed == head && completed == completions && doorbell == completed;
     return true;
 }
 }
 }
 template <DmaEngine>
-bool BuildAsyncSession(uint8_t *, int, AsyncSession &s) {
+bool BuildAsyncSession(uint8_t *, uint32_t, AsyncSession &s) {
     s.contextGm = reinterpret_cast<uint64_t>(&urma::info);
     return true;
 }
@@ -467,8 +501,7 @@ int main(int argc, char **argv) {
     if (argc != 3) return 1;
     const uint32_t rows = std::strtoul(argv[1], nullptr, 0);
     wq.depth = std::strtoul(argv[2], nullptr, 0);
-    producer = reclaimed = wq.depth - 4;
-    wq.headAddr = reinterpret_cast<uint64_t>(&producer);
+    wq.bbProducer = reclaimed = wq.depth - 4;
     std::vector<uint64_t> ring(wq.depth * 8, 0xdeadbeefdeadbeefULL);
     wq.bufAddr = reinterpret_cast<uint64_t>(ring.data());
     uint64_t eid[2] = {1, 2};
@@ -505,11 +538,15 @@ int main(int argc, char **argv) {
 """
     )
     binary = folder / "probe"
-    subprocess.run([compiler, "-std=c++17", "-O2", str(source), "-o", str(binary)], check=True)
+    subprocess.run(
+        [compiler, "-std=c++17", "-O2", f"-I{include}", str(source), "-o", str(binary)], check=True
+    )
     return binary
 
 
-@pytest.mark.parametrize("rows,depth", [(0, 512), (1, 512), (769, 512), (1536, 512), (1537, 512)])
+@pytest.mark.parametrize(
+    "rows,depth", [(0, 512), (1, 512), (9, 512), (10, 512), (769, 512), (1536, 512), (1537, 512)]
+)
 def test_indexed_segmented_doorbells_single_completion(indexed_submission_probe, rows, depth):
     """Assert capacity before posting, ring each segment, and drain only the final CQE."""
     result = subprocess.run(
