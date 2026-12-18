@@ -58,6 +58,7 @@ std::string GraphFunctionSymbol(const std::string& func_name);
 class KernelRegistrations {
  public:
   int GetOrCreate(const std::string& name, ir::CoreType core_type, std::vector<std::string> signature);
+  bool NeedsAsyncContext(const ir::FunctionPtr& kernel);
   bool UsesRemoteSignal(const ir::FunctionPtr& kernel);
 
   std::vector<KernelRegistration> entries;
@@ -65,6 +66,7 @@ class KernelRegistrations {
  private:
   std::map<std::tuple<std::string, ir::CoreType, std::vector<std::string>>, int> ids_;
   // An entry and its Graphs may dispatch the same immutable kernel many times.
+  std::unordered_map<const ir::Function*, bool> async_contexts_;
   std::unordered_map<const ir::Function*, bool> remote_signals_;
 };
 

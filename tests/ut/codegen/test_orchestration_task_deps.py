@@ -70,6 +70,40 @@ class TestDeferredLaunchRuntime:
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_hbg_native_urma_wait_needs_async_context(ascend_backend):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def transfer(
+            self, src: pl.Tensor[[32], pl.FP32], window: pl.InOut[pld.DistributedTensor[[96], pl.FP32]]
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(window))
+            destination = pl.tensor.view(window, [32], offsets=[0])
+            _, sent = pld.tile.put_async(destination, 1, src, session)
+            pld.system.wait_event(sent)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, src: pl.Tensor[[32], pl.FP32], window: pl.InOut[pld.DistributedTensor[[96], pl.FP32]]):
+            self.transfer(src, window)
+
+    hbg = passes.RuntimeKind.HOST_BUILD_GRAPH
+    tmr = passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+    with passes.PassContext([], runtime=hbg):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    main = program.get_function("main")
+    assert main is not None
+    cpp = codegen.generate_orchestration(program, main, runtime=hbg).code
+    # This wait polls its own transfer. It needs an async group but does not
+    # publish or wait for a peer signal.
+    assert cpp.count("set_may_defer") == 1
+    assert cpp.index("params_t0.launch_spec.set_may_defer(true);") < cpp.index(
+        "rt_submit_aiv_task(0, params_t0)"
+    )
+    assert "set_phase_anchor" not in cpp
+    assert "set_may_defer" not in codegen.generate_orchestration(program, main, runtime=tmr).code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_hbg_synchronous_peer_wait_anchors_each_launch(ascend_backend):
     # The local DAG cannot show the peer that releases this wait. Even a
     # repeated launch of the same synchronous kernel needs its own anchor.
