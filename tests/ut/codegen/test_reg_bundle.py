@@ -292,6 +292,29 @@ def test_repeat_block_rejects_strided_access_in_same_scope():
         codegen.PTOCodegen().generate_bundle(program)
 
 
+def test_repeat_block_rejects_squeeze_store_in_same_scope():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        src = pl.tile.full([8], pl.UINT32, 17)
+        dst = pl.tile.create([64], pl.UINT32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            initial = pl.reg.squeeze_store_init(dst)
+            value = pl.reg.load(src, 0, lanes=64, repeat_block=True)
+            keep = pl.reg.full_mask(lanes=64)
+            updated = pl.reg.squeeze_store_step(initial, dst, value, keep)
+            _out = pl.reg.squeeze_store_flush(updated, dst)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "MixedSqueezeStore", SPAN))
+    # BRC_BLK selects physical registers for the entire scope, even when the
+    # stream opens first. Neither emitter can feed those registers to VMI.
+    for emit in (codegen.PTOCodegen().generate, codegen.PTOCodegen().generate_bundle):
+        with pytest.raises(
+            ValueError, match="separate RegScopes for repeat_block loads and VMI squeeze stores"
+        ):
+            emit(program)
+
+
 @pytest.mark.ptoas_compile
 def test_repeat_block_preserves_strided_load_in_separate_scope(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)

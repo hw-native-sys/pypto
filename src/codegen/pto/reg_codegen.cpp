@@ -86,7 +86,7 @@ std::string RegisterElement(DataType dtype) {
   return "f32";
 }
 
-// PTOAS 0.82 has only unpredicated layouts for these conversion paths.
+// PTOAS 0.84 has only unpredicated layouts for these conversion paths.
 // They all map a zero input to zero. Preserve the active bits and apply the
 // source predicate once, before any change in lane width or FP4 packing.
 bool MaskBeforeConversion(DataType src, DataType dst, bool saturate) {
@@ -322,7 +322,7 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
 void PTOCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
   if (!reg_emitter_->InsideRegScope()) return ir::IRVisitor::VisitStmt_(op);
 
-  // PTOAS 0.82 treats a standalone compress as a writer of the same
+  // PTOAS 0.84 treats a standalone compress as a writer of the same
   // alignment state as compress_store. Keep it ahead of any pending appends.
   // The verifier guarantees that a register read cannot alias the live
   // destination and that only the next step or flush can consume the UReg.
@@ -357,7 +357,28 @@ void PTOCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
   }
 }
 
-bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result) {
+// Physical block loads and VMI streams use the same element-indexed UB address.
+// The TileView origin belongs to that address, never to a later stream step.
+std::string RegScopeEmitter::EmitRegPointer(const ir::ExprPtr& target, std::string index) {
+  auto var = ir::AsVarLike(target);
+  auto address = reg_addresses_.find(var.get());
+  INTERNAL_CHECK_SPAN(address != reg_addresses_.end(), target->span_)
+      << "Internal error: missing register memory capture";
+  auto tile = ir::As<ir::TileType>(target->GetType());
+  const auto element = RegisterElement(tile->dtype_);
+  if (tile->tile_view_ && tile->tile_view_->start_offset) {
+    const auto origin = cg_.EmitArithOperand(tile->tile_view_->start_offset, "index");
+    const auto adjusted = cg_.NewNamedTemp("squeeze_view_offset");
+    cg_.Emit(adjusted + " = arith.addi " + index + ", " + origin + " : index");
+    index = adjusted;
+  }
+  const auto base = cg_.NewNamedTemp("squeeze_base");
+  cg_.Emit(base + " = pto.addptr " + address->second + ", " + index + " : <" + element + ", ub>, index -> <" +
+           element + ", ub>");
+  return base;
+}
+
+void RegScopeEmitter::EmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result) {
   using namespace ir;  // NOLINT(build/namespaces)
   const auto& args = call->args_;
   auto type = [this](const ExprPtr& expr) {
@@ -375,29 +396,10 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     cg_.Emit(mask + " = pto.pset_b" + std::to_string(2048 / lanes) + " \"PAT_ALL\" : " + mask_type);
     return std::pair{mask, mask_type};
   };
-  auto pointer = [&](const ExprPtr& target, std::string index) {
-    auto var = AsVarLike(target);
-    auto address = reg_addresses_.find(var.get());
-    INTERNAL_CHECK_SPAN(address != reg_addresses_.end(), call->span_)
-        << "Internal error: missing register memory capture";
-    auto tile = As<TileType>(target->GetType());
-    const auto element = RegisterElement(tile->dtype_);
-    if (tile->tile_view_ && tile->tile_view_->start_offset) {
-      const auto origin = cg_.EmitArithOperand(tile->tile_view_->start_offset, "index");
-      const auto adjusted = cg_.NewNamedTemp("squeeze_view_offset");
-      cg_.Emit(adjusted + " = arith.addi " + index + ", " + origin + " : index");
-      index = adjusted;
-    }
-    const auto base = cg_.NewNamedTemp("squeeze_base");
-    cg_.Emit(base + " = pto.addptr " + address->second + ", " + index + " : <" + element +
-             ", ub>, index -> <" + element + ", ub>");
-    return base;
-  };
-
   if (IsOp(call, "reg.load") || IsOp(call, "reg.store")) {
     CHECK_SPAN(GetKwargOr<int>(call->kwargs_, "block_stride", 0) == 0, call->span_)
         << "Register micro lowering does not support block_stride";
-    const auto base = pointer(args[0], value(args[1]));
+    const auto base = EmitRegPointer(args[0], value(args[1]));
     auto tile = As<TileType>(args[0]->GetType());
     auto ptr_type = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
     auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
@@ -413,7 +415,7 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
                type(args[2]) + ", " + ptr_type + ", index, " + mask_type);
       cg_.BindVarToMlir(result, value(args[0]));
     }
-    return true;
+    return;
   }
   auto result_reg = As<RegType>(call->GetType());
   CHECK_SPAN(result_reg, call->span_) << "Unsupported result in register micro lowering";
@@ -465,7 +467,7 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     // large scalar offsets out of the narrow lane indices.
     const auto offset =
         args.size() == 4 ? value(args[3]) : cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
-    const auto base = pointer(args[0], offset);
+    const auto base = EmitRegPointer(args[0], offset);
     const auto element = RegisterElement(As<TileType>(args[0]->GetType())->dtype_);
     cg_.Emit(name + " = pto.vgather2 " + base + ", " + value(args[1]) + ", " + value(args[2]) +
              " : !pto.ptr<" + element + ", ub>, " + type(args[1]) + ", " + type(args[2]) + " -> " +
@@ -576,32 +578,12 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     CHECK_SPAN(false, call->span_) << call->op_->name_ << " is not supported in register micro lowering";
   }
   bind();
-  return true;
 }
 
 void RegScopeEmitter::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result) {
   const auto& args = call->args_;
-  auto pointer = [&](const ir::ExprPtr& target, std::string index) {
-    auto var = ir::AsVarLike(target);
-    auto address = reg_addresses_.find(var.get());
-    INTERNAL_CHECK_SPAN(address != reg_addresses_.end(), call->span_)
-        << "Internal error: missing squeeze-store memory capture";
-    auto tile = ir::As<ir::TileType>(target->GetType());
-    const auto element = RegisterElement(tile->dtype_);
-    if (tile->tile_view_ && tile->tile_view_->start_offset) {
-      const auto origin = cg_.EmitArithOperand(tile->tile_view_->start_offset, "index");
-      const auto adjusted = cg_.NewNamedTemp("squeeze_view_offset");
-      cg_.Emit(adjusted + " = arith.addi " + index + ", " + origin + " : index");
-      index = adjusted;
-    }
-    const auto base = cg_.NewNamedTemp("squeeze_base");
-    cg_.Emit(base + " = pto.addptr " + address->second + ", " + index + " : <" + element +
-             ", ub>, index -> <" + element + ", ub>");
-    return base;
-  };
-
   if (ir::IsOp(call, "reg.squeeze_store_status")) {
-    const auto base = pointer(args[1], cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX));
+    const auto base = EmitRegPointer(args[1], cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX));
     squeeze_status_addresses_[result.get()] = base;
     const auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INT32);
     cg_.Emit("pto.sprsts \"AR\", " + base + "[" + zero + "] : !pto.ptr<ui32, ub>, i32");
@@ -612,7 +594,7 @@ void RegScopeEmitter::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr
     CHECK_SPAN(!squeeze_destination_, call->span_) << "Squeeze streams cannot nest";
     squeeze_destination_ = args[0];
     squeeze_has_step_ = false;
-    cg_.BindVarToMlir(result, pointer(args[0], cg_.GetExprAsCode(args[1])));
+    cg_.BindVarToMlir(result, EmitRegPointer(args[0], cg_.GetExprAsCode(args[1])));
     return;
   }
 
@@ -698,7 +680,7 @@ void RegScopeEmitter::EmitRegOp(const ir::CallPtr& call, const ir::VarPtr& resul
     return;
   }
   if (micro_reg_scope_) {
-    TryEmitMicroRegCall(call, result);
+    EmitMicroRegCall(call, result);
     return;
   }
   auto operand_type = [this](const ir::ExprPtr& expr) {

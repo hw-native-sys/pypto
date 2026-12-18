@@ -65,7 +65,8 @@ class RegScopeEmitter {
                                                const ir::Span& span) const;
 
  private:
-  bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  std::string EmitRegPointer(const ir::ExprPtr& target, std::string index);
+  void EmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
   void EmitRegOp(const ir::CallPtr& call, const ir::VarPtr& result, const std::string& emitter);
   void EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result);
 
