@@ -887,7 +887,11 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             f"L3 execution is not yet exposed at the pypto user-API layer."
         )
 
-    from .runner import _normalize_dump_args_level, _normalize_swimlane_level  # noqa: PLC0415
+    from .runner import (  # noqa: PLC0415
+        _apply_dispatch_overrides,
+        _normalize_dump_args_level,
+        _normalize_swimlane_level,
+    )
 
     # Validate the level here too, so both entry points reject an out-of-range
     # request identically instead of letting the CallConfig setter clamp it.
@@ -925,10 +929,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     cfg.enable_scope_stats = enable_scope_stats
     if output_prefix:
         cfg.output_prefix = output_prefix
-    if config is not None:
-        from .runner import _apply_dispatch_overrides  # noqa: PLC0415
-
-        _apply_dispatch_overrides(cfg, config)
+    _apply_dispatch_overrides(cfg, config)
 
     env = runtime_env or {}
     active = _PyptoWorker.current(

@@ -98,8 +98,10 @@ PyPTO 均选择 Simpler 的 `host_build_graph` 实现。
 每个 chip 子制品（包括内建集合通信）都会把实际实现写入 `kernel_config.py`。
 加载以前编好的制品时使用其中记录的实现。
 
-HBG 的编排 API 位于 `src/common/host_build_graph/host/orchestration/`；
-Graph 代码还会包含 `host_build_graph/host/graph_boundary_match.h`。
+HBG 按架构选择 `src/<arch>/runtime/host_build_graph/common/orchestration_api.h`。
+A5 上每次调用 `rt_submit_graph` 都会传入 `simpler::hbg::GraphSubmitOptions`，
+使用指定的 `calendar_hash`，默认使用该 Graph 配置的 0 号桶。
+A2/A3 省略该参数。Graph 代码还会包含 `host_build_graph/host/graph_boundary_match.h`。
 内建入口模板通过 `current_orch_context()` 访问 HBG 上下文（Context），
 通过 `current_runtime()` 访问 TensorMap/RingBuffer 上下文。
 

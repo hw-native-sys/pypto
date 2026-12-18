@@ -42,6 +42,7 @@ from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
 from .runner import (
     _CHIP_SWIMLANE_RECORDS_NAME,
+    _apply_dispatch_overrides,
     _dfx_executions,
     _dfx_file,
     _warn_ignored_aicpu_thread_num,
@@ -913,8 +914,8 @@ def _make_call_config(
 
     Args:
         dc: The program's distributed configuration (baseline).
-        run_config: Optional per-dispatch :class:`RunConfig` with Calendar PGO mode
-            and DFX overrides. ``None`` means no override.
+        run_config: Optional per-dispatch :class:`RunConfig` with Calendar PGO mode,
+            outer bucket and DFX overrides. ``None`` selects bucket zero.
         dfx_base: Directory under which DFX artifacts are written
             (``<output_dir>/dfx_outputs``). Required whenever *run_config*
             enables a DFX flag; created if missing.
@@ -933,14 +934,11 @@ def _make_call_config(
     )
 
     call_config = CallConfig()
+    _apply_dispatch_overrides(call_config, run_config)
     _warn_ignored_aicpu_thread_num(
         dc.aicpu_thread_num or (run_config.aicpu_thread_num if run_config is not None else None)
     )
     if run_config is not None:
-        from .runner import _apply_dispatch_overrides  # noqa: PLC0415
-
-        _apply_dispatch_overrides(call_config, run_config)
-
         dfx = run_config.dfx_options()
         if dfx.any():
             if dfx_base is None:

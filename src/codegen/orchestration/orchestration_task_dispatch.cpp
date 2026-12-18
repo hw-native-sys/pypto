@@ -1168,8 +1168,7 @@ void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const 
 
   EmitBlankLine();
   EmitIndentedLine("// Graph region: " + callee_func->name_ + " (recorded once, then replayed)");
-  // `rt_submit_graph(GraphFunction, const GraphTaskArgs&)` — the boundary
-  // container is its own `Arg` instantiation, sized by GRAPH_MAX_*_ARGS.
+  // The boundary container is its own Arg instantiation, sized by GRAPH_MAX_*_ARGS.
   EmitTaskParamsDecl(task_var, "GraphTaskArgs");
   if (!require_task_completion_ && call->GetAttr<bool>(kAttrPrestageRoots, false)) {
     EmitIndentedLine(task_var + ".set_prestage_roots(true);");
@@ -1201,13 +1200,21 @@ void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const 
     EmitIndentedLine(config_var + ".check_bindings(" + task_var + ");");
   }
   EmitIndentedLine(config_var + ".boundary = pypto_graph_boundary_layout(" + task_var + ");");
+  const auto calendar_hash = call->GetAttr<ExprPtr>(kAttrCalendarHash, nullptr);
+  CHECK_SPAN(!calendar_hash || IsValidCalendarHashExpr(calendar_hash), call->span_)
+      << "Graph function '" << callee_func->name_
+      << "' has invalid calendar_hash; expected an integer scalar expression.";
   std::string options_arg;
-  if (auto calendar_hash = call->GetAttr<ExprPtr>(kAttrCalendarHash, nullptr)) {
-    CHECK_SPAN(IsValidCalendarHashExpr(calendar_hash), call->span_)
-        << "Graph function '" << callee_func->name_
-        << "' has invalid calendar_hash; expected an integer scalar expression.";
-    options_arg = ", simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(" +
-                  GenerateExprString(calendar_hash) + ")}";
+  // Standalone orchestration generation can run without a configured target.
+  // Only emit the Calendar-specific type for a backend that requires it.
+  const auto* target = backend::BackendConfig::IsConfigured()
+                           ? backend::GetBackend()->GetExtension<backend::AscendTargetSpec>()
+                           : nullptr;
+  if (target && target->toolchain.requires_graph_submit_options) {
+    // Simpler scopes the bucket to this Graph definition and structural Config.
+    // Without a user hint, all replays of that Config share bucket zero.
+    const std::string bucket = calendar_hash ? GenerateExprString(calendar_hash) : "0";
+    options_arg = ", simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(" + bucket + ")}";
   }
   const std::string submit = "rt_submit_graph(&" + GraphFunctionSymbol(callee_func->name_) + ", " + task_var +
                              ", " + config_var + options_arg + ")";

@@ -364,6 +364,9 @@ class RunConfig:
             ``"default"`` (0) covers all phases, ``"graph_only"`` (1) covers
             Graph phases only, and ``"disabled"`` (2) skips caching, sampling
             and training. Other runtimes ignore the mode.
+        outer_calendar_hash: Unsigned 64-bit A5 HBG Calendar bucket for
+            the outer schedule. Defaults to zero per registered callable.
+            Use distinct buckets for incompatible task or dependency layouts.
         ring_task_window: Worker capacity in in-flight task slots. A scalar
             broadcasts to all four scope-depth rings. A list or tuple sets each
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
@@ -434,6 +437,7 @@ class RunConfig:
     golden_data_dir: str | None = None
     aicpu_thread_num: int | None = None
     calendar_pgo_mode: int | str = 0
+    outer_calendar_hash: int = 0
     # Each accepts a scalar (broadcast to all scope-depth rings) or a list/tuple
     # of exactly ``_ring_config.RING_DEPTH`` ints sizing rings 0..3 independently; a 0 entry
     # leaves that ring at its runtime default. A tuple is normalized to
@@ -489,6 +493,7 @@ class RunConfig:
             golden_data_dir: str | None = ...,
             aicpu_thread_num: int | None = ...,
             calendar_pgo_mode: int | str = ...,
+            outer_calendar_hash: int = ...,
             ring_task_window: int | list[int] | tuple[int, ...] | None = ...,
             ring_heap: int | list[int] | tuple[int, ...] | None = ...,
             ring_dep_pool: int | list[int] | tuple[int, ...] | None = ...,
@@ -532,6 +537,10 @@ class RunConfig:
 
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
         self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
+        if type(self.outer_calendar_hash) is not int:
+            raise TypeError(f"outer_calendar_hash must be an integer, got {self.outer_calendar_hash!r}")
+        if not 0 <= self.outer_calendar_hash < 1 << 64:
+            raise ValueError(f"outer_calendar_hash must fit uint64, got {self.outer_calendar_hash!r}")
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.
@@ -677,6 +686,7 @@ class RunConfig:
             device_id=self.device_id,
             aicpu_thread_num=self.aicpu_thread_num,
             calendar_pgo_mode=self.calendar_pgo_mode,
+            outer_calendar_hash=self.outer_calendar_hash,
             ring_task_window=self.ring_task_window,
             ring_heap=self.ring_heap,
             ring_dep_pool=self.ring_dep_pool,
@@ -921,8 +931,8 @@ class DfxOptions:
 class RunOptions:
     """What a dispatch reads: where it runs, how big its rings are, what it collects.
 
-    Ring sizes are fixed at worker initialization. Diagnostics and Calendar
-    mode apply per launch. None of these options reach compilation.
+    Ring sizes are fixed at worker initialization. Diagnostics, Calendar mode
+    and the outer bucket apply per launch. None of these options reach compilation.
 
     ``platform`` appears in both halves because it is genuinely two decisions
     that must agree: the target codegen builds for, and the device the worker
@@ -947,6 +957,7 @@ class RunOptions:
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
     dfx: DfxOptions = DfxOptions()
     calendar_pgo_mode: int | str = 0
+    outer_calendar_hash: int = 0
 
 
 @dataclass(frozen=True)
@@ -1321,10 +1332,14 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     return orch_args
 
 
-def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions") -> None:
-    """Apply the per-dispatch Calendar mode for both L2 and L3."""
+def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions | None") -> None:
+    """Set the Calendar bucket even for L2 and L3 calls without a RunConfig."""
+    # A5 HBG distinguishes an explicit zero from an unset bucket and rejects
+    # the latter in default mode. Other targets ignore the field.
     options = run_config.run_options() if isinstance(run_config, RunConfig) else run_config
-    call_config.calendar_pgo_mode = options.calendar_pgo_mode
+    call_config.outer_calendar_hash = options.outer_calendar_hash if options is not None else 0
+    if options is not None:
+        call_config.calendar_pgo_mode = options.calendar_pgo_mode
 
 
 def _warn_ignored_aicpu_thread_num(value: int | None) -> None:
@@ -1944,6 +1959,7 @@ def _execute_compiled(  # noqa: PLR0913
                 "dfx_dir": str(dfx_dir),
                 "level": level,
                 "calendar_pgo_mode": config.calendar_pgo_mode if config is not None else 0,
+                "outer_calendar_hash": config.outer_calendar_hash if config is not None else 0,
                 "ring_overrides": ring_overrides,
             },
             dfx_dir,

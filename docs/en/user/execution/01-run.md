@@ -169,6 +169,7 @@ in-core code preserves their declared element types.
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | [Ring capacities](../performance/05-memory.md) fixed at worker startup |
 | `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar caching and profile-guided optimization (PGO) for this dispatch |
+| `outer_calendar_hash` | Unsigned 64-bit bucket for the outer A5 HBG schedule, defaulting to `0` per registered callable |
 
 For one-shot execution, pass ring sizes in `config`. For reuse, set them on
 `ChipWorker(config=...)` or `compiled.prepare(config=...)`. Later calls can
@@ -178,6 +179,11 @@ The platform selects the AICPU thread count automatically. Omit
 `RunConfig.aicpu_thread_num` in new code. PyPTO accepts this field for
 compatibility and ignores its value. Values other than `None` or `0` trigger
 a `DeprecationWarning`.
+
+On A5 HBG, calls in the same outer bucket must have compatible tasks, launch
+widths, Graph positions and dependencies. If these change, select a different
+`RunConfig(outer_calendar_hash=...)` for each layout. Each Graph has its own
+[`calendar_hash`](../language/01-functions.md) independent of the outer bucket.
 
 Use `RunConfig(calendar_pgo_mode="graph_only")` when Graph phases repeat but
 the surrounding tasks change. The default (`"default"` or `0`) caches and trains
