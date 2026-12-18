@@ -1045,14 +1045,14 @@ def test_bufid_replay_checks_manual_tokens_in_the_fifo_caller(tmp_path, pass_ver
     assert wrapper.read_text() == cpp
 
 
-def fifo_program(body, *, slot_size=1024, reserved=2048, shape=(4, 64), dtype="FP32"):
+def fifo_program(body, *, base=0, slot_size=1024, reserved=2048, shape=(4, 64), dtype="FP32"):
     return parse_program(
         f"""
 @pl.program
 class FIFO:
     @pl.function(type=pl.FunctionType.AIV)
     def main(self, n: pl.Scalar[pl.INDEX]):
-        buffer = pl.reserve_buffer(name="c2v", size={reserved}, base=0)
+        buffer = pl.reserve_buffer(name="c2v", size={reserved}, base={base})
         pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_size}, slot_num=2)
         received = pl.tpop_from_aic(shape={list(shape)}, dtype=pl.{dtype}, split=0)
 """
@@ -1082,8 +1082,14 @@ def test_fifo_capture_checks_physical_capacity(slot_size, reserved, message):
         codegen.PTOCodegen().generate_bundle(program)
 
 
-def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
-    program = fifo_program("""
+@pytest.mark.parametrize(
+    ("base", "slot_size", "aligned"),
+    [(32, 1024, True), (4, 1024, False), (0, 1040, False)],
+    ids=["aligned", "unaligned-base", "unaligned-stride"],
+)
+def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases(base, slot_size, aligned):
+    program = fifo_program(
+        """
         second = pl.tpop_from_aic(shape=[4, 64], dtype=pl.FP32, split=0)
         window = pl.slice(received, [1, 64], [2, 0])
         tail = pl.reshape(window, [64])
@@ -1095,7 +1101,11 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
             _two = pl.reg.store(other, value=value)
         pl.tfree_to_aic(received, split=0)
         pl.tfree_to_aic(second, split=0)
-    """)
+        """,
+        base=base,
+        slot_size=slot_size,
+        reserved=2 * slot_size,
+    )
     with passes.PassContext([]):
         program = passes.init_mem_ref()(program)
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
@@ -1104,11 +1114,53 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     assert helper.capture_base_indices == [0, 0, 1]
     assert helper.capture_byte_offsets == [512, 0, 0]
     assert helper.parameter_effects == ["read", "readwrite", "readwrite"]
-    assert "pto.assume_divisible" not in helper.source
+    source = helper.source
+    if aligned:
+        # The first capture is a slice. Prove its raw slot once and share it with the full view.
+        proofs = re.findall(r"(%\w+) = pto\.assume_divisible (%\w+), 32", source)
+        assert [operand for _, operand in proofs] == ["%arg0", "%arg1"]
+        first, second = (result for result, _ in proofs)
+        assert first != second
+    else:
+        assert "pto.assume_divisible" not in source
+        first, second = "%arg0", "%arg1"
+    ((tail, offset),) = re.findall(rf"(%\w+) = pto\.addptr {first}, (%\w+) : <f32, ub>", source)
+    assert f"{offset} = arith.constant 128 : index" in source
+    assert f"pto.vmi.vload {tail}[" in source
+    assert f"pto.vmi.vstore %value, {first}[" in source
+    assert f"pto.vmi.vstore %value, {second}[" in source
     (operands,) = re.findall(rf"func.call @{helper.adapter_symbol}\(([^)]+)\)", bundle.caller_source)
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
     assert bundle.caller_source.count("func.call @__pypto_c2v_release_") == 2
+
+
+@pytest.mark.ptoas_compile
+def test_fifo_masked_store_keeps_slot_alignment_after_unaligned_slice_load(tmp_path):
+    program = fifo_program(
+        """
+        window = pl.slice(received, [1, 64], [0, 1])
+        head = pl.reshape(window, [64])
+        flat = pl.reshape(received, [256])
+        with pl.reg_scope():
+            value = pl.reg.load(head, lanes=64)
+            keep = pl.reg.active_mask(17, lanes=64)
+            _out = pl.reg.store(flat, 128, value, mask=keep)
+        pl.tfree_to_aic(received, split=0)
+        """,
+        shape=(1, 256),
+    )
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(program)
+    (helper,) = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers
+    assert helper.capture_byte_offsets == [4, 0]
+    ((aligned, operand),) = re.findall(r"(%\w+) = pto\.assume_divisible (%\w+), 32", helper.source)
+    assert operand == "%arg0"
+    assert f"pto.addptr {aligned}," in helper.source
+    assert re.search(rf"pto\.vmi\.vstore %value, {aligned}\[.*\], %keep\b", helper.source)
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    assert "pto.vldus " in vpto
+    assert "pto.vsts " in vpto
 
 
 @pytest.mark.parametrize("displacement", [8, 1])
@@ -1211,8 +1263,8 @@ def test_fifo_and_planned_captures_require_disjoint_storage(overlap):
         assert helper.capture_base_indices == helper.parameter_indices == [0, 1]
         assert helper.capture_byte_offsets == [0, 0]
         assert bundle.caller_source.count("pto.tile_buf_addr") == 2
-        # The second parameter is a runtime FIFO slot, even at zero displacement.
-        assert re.findall(r"pto\.assume_divisible (%\w+), 32", helper.source) == ["%arg0"]
+        # The planned allocation and the aligned FIFO ring have independent proofs.
+        assert re.findall(r"pto\.assume_divisible (%\w+), 32", helper.source) == ["%arg0", "%arg1"]
 
 
 def test_same_slot_branch_keeps_the_canonical_capture_and_release():

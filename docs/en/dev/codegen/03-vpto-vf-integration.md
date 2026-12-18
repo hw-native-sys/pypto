@@ -63,9 +63,14 @@ For each VF call, PyPTO emits one `pto.assume_divisible` for the shared local
 UB base when its planned byte address is a multiple of 32. Casts and pointer
 offsets reuse the result. If the base is unaligned, the lowest aligned local
 capture can supply the single proof for that address and later addresses.
-Earlier captures keep the original pointer. Runtime FIFO slots and local
-groups with no proven alignment receive no assumption. PTOAS checks the final
-address of each masked VMI store, including the view origin and access offset.
+Earlier captures keep the original pointer.
+
+For a local C2V FIFO, the slot index can vary at runtime. When the reserved
+UB base and the slot size are both multiples of 32 bytes, every slot starts
+on a 32-byte boundary. PyPTO emits one assumption per distinct receive pointer
+and derives all slices from it. Bases without a proof receive no assumption.
+PTOAS checks the final address of each masked VMI store, including the view
+origin and access offset.
 
 ## Two synchronization boundaries
 

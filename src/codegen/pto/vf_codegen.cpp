@@ -276,6 +276,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   artifact.adapter_symbol = artifact.symbol + "_tile_adapter";
   std::vector<std::string> arguments;
   std::map<const ir::Var*, size_t> captures;
+  constexpr int64_t kBlockBytes = 32;
   struct Capture {
     ir::TileTypePtr tile;
     DataType base_dtype;
@@ -283,6 +284,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     std::string received;
     int64_t offset;
     uint64_t planned_bytes = 0;
+    bool aligned_fifo = false;
   };
   std::vector<Capture> memory;
   std::map<int, std::pair<int64_t, int64_t>> reservations;
@@ -359,7 +361,11 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       Capture capture{tile, tile->dtype_, {}, 0};
       if (borrowed) {
         const auto& view = fifo->second;
-        reservations.emplace(view.pipe, cg_.fs_->cross_core.c2v_buffers.at(view.pipe).reservation);
+        const auto& ring = cg_.fs_->cross_core.c2v_buffers.at(view.pipe);
+        reservations.emplace(view.pipe, ring.reservation);
+        // TPOP selects base + (index % slot_count) * slot_size on each AIV.
+        // Prove the canonical receive address before applying any slice offset.
+        capture.aligned_fifo = ring.reservation.first % kBlockBytes == 0 && ring.slot_size % kBlockBytes == 0;
         capture.received = view.received;
         cg_.fs_->cross_core.vf_received_tiles.insert(view.received);
         capture.offset = view.byte_offset;
@@ -435,8 +441,6 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   // All planned Tiles share one local UB parameter. Normally it is aligned.
   // Explicitly addressed IR may start earlier, e.g. a load at byte 4 and a
   // masked store at byte 288. Only the latter can establish a 32-byte proof.
-  // A FIFO displacement never proves the address of a runtime slot.
-  constexpr int64_t kBlockBytes = 32;
   const Capture* aligned_local = nullptr;
   for (const auto& capture : memory) {
     if (capture.received.empty() && capture.offset % kBlockBytes == 0 &&
@@ -444,39 +448,49 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       aligned_local = &capture;
     }
   }
+  auto assume_aligned = [&](const std::string& pointer, DataType dtype) {
+    const auto aligned = helper.NewNamedTemp("aligned_capture");
+    helper.Emit(aligned + " = pto.assume_divisible " + pointer + ", " + std::to_string(kBlockBytes) +
+                " : !pto.ptr<" + element_type(dtype) + ", ub>");
+    return aligned;
+  };
+  struct BaseParameter {
+    size_t index = 0;
+    std::string address;
+  };
   std::string aligned_address;
-  std::map<std::string, size_t> base_parameters;
+  std::map<std::string, BaseParameter> base_parameters;
   std::vector<std::string> addresses;
   for (size_t i = 0; i < memory.size(); ++i) {
     const auto& capture = memory[i];
     const size_t caller = base_operands.at(capture.received);
     const auto& base = memory[caller];
-    auto [param, fresh] = base_parameters.emplace(capture.received, artifact.parameter_types.size());
-    const auto argument = "arg" + std::to_string(param->second);
-    const auto element = element_type(base.base_dtype);
+    auto [param, fresh] = base_parameters.try_emplace(capture.received);
+    auto& parameter = param->second;
     if (fresh) {
-      artifact.parameter_types.push_back("!pto.ptr<" + element + ", ub>");
+      parameter.index = artifact.parameter_types.size();
+      const auto argument = "arg" + std::to_string(parameter.index);
+      parameter.address = "%" + argument;
+      artifact.parameter_types.push_back("!pto.ptr<" + element_type(base.base_dtype) + ", ub>");
       artifact.parameter_indices.push_back(caller);
       helper.fs_->core.used_ssa_names.insert(argument);
+      if (base.aligned_fifo) parameter.address = assume_aligned(parameter.address, base.base_dtype);
     }
     // A FIFO parameter is always the canonical receive handle, even when the
     // first use is a slice. The VMI emitter separately adds TileView.start_offset.
     const int64_t relative = capture.offset - (capture.received.empty() ? base.offset : 0);
-    artifact.capture_base_indices.push_back(static_cast<int64_t>(param->second));
+    artifact.capture_base_indices.push_back(static_cast<int64_t>(parameter.index));
     artifact.capture_byte_offsets.push_back(relative);
     if (!capture.received.empty() || !aligned_local || capture.offset < aligned_local->offset) {
-      addresses.push_back(derive_pointer("%" + argument, base.base_dtype, capture, relative, i));
+      addresses.push_back(derive_pointer(parameter.address, base.base_dtype, capture, relative, i));
       continue;
     }
     // Preserve the caller-relative manifest above. PTOAS propagates the
     // shared proof through casts and checks each final access offset.
     if (aligned_address.empty()) {
-      const auto pointer = derive_pointer("%" + argument, base.base_dtype, *aligned_local,
+      const auto pointer = derive_pointer(parameter.address, base.base_dtype, *aligned_local,
                                           aligned_local->offset - base.offset, i);
-      aligned_address = helper.NewNamedTemp("aligned_capture");
-      helper.Emit(aligned_address + " = pto.assume_divisible " + pointer + ", " +
-                  std::to_string(kBlockBytes) + " : !pto.ptr<" + element_type(aligned_local->base_dtype) +
-                  ", ub>");
+      aligned_address = assume_aligned(pointer, aligned_local->base_dtype);
     }
     addresses.push_back(derive_pointer(aligned_address, aligned_local->base_dtype, capture,
                                        capture.offset - aligned_local->offset, i));
