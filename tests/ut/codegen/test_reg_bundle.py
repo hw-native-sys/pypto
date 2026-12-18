@@ -21,6 +21,7 @@ from pathlib import Path
 import pypto.language as pl
 import pytest
 from pypto import DataType, backend, codegen, ir, passes
+from pypto._environment import toolchain_probe_env
 from pypto.backend import pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _generate_pto_bundle
@@ -28,7 +29,7 @@ from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
 from pypto.runtime import ExecutionMode, pto_isa_include_dir
-from pypto.runtime._vpto import ptoas_flags_for_source
+from pypto.runtime._vpto import REG_SPILL_GUARD_FLAG, ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
 
@@ -644,7 +645,7 @@ def mixed_local_program():
     return ir.Program([cube, vector], "MixedLocal", SPAN)
 
 
-def _emit_access_bundle(functions, tmp_path, *, group=False):
+def _generate_access_bundle(functions, tmp_path, *, group=False):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is unavailable")
     program = ir.Program(functions, "MixedAccess", SPAN)
@@ -666,26 +667,41 @@ def _emit_access_bundle(functions, tmp_path, *, group=False):
     )
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
     assert result.error is None, result.error
+    return unit, result.files
+
+
+def _access_bundle_compiler():
     if os.environ.get("ASCEND_HOME_PATH") and shutil.which("ccec") and shutil.which("bisheng"):
         compiler_module = pytest.importorskip("pypto.runtime.kernel_compiler")
-        compiler = compiler_module.KernelCompiler("a5")
-        for func in functions:
-            core = "aic" if func.func_type == pl.FunctionType.AIC else "aiv"
-            wrapper = f"kernels/{core}/{func.name}.cpp"
-            sources = unit.runtime_sources()[func.name]
-            for name in [wrapper, *sources]:
-                path = tmp_path / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(result.files[name])
-            image = compiler.compile_incore(
-                str(tmp_path / wrapper),
-                core_type=core,
-                pto_isa_root=str(Path(pto_isa_include_dir()).parent),
-                runtime_name="tensormap_and_ringbuffer",
-                vpto_sources=[str(tmp_path / name) for name in sources],
-            )
-            assert image.startswith(b"\x7fELF")
-    return unit, result.files
+        return compiler_module.KernelCompiler("a5")
+    return None
+
+
+def _compile_access_bundle(compiler, unit, files, tmp_path):
+    for func in unit.funcs:
+        core = "aic" if func.func_type == pl.FunctionType.AIC else "aiv"
+        wrapper = f"kernels/{core}/{func.name}.cpp"
+        sources = unit.runtime_sources()[func.name]
+        for name in [wrapper, *sources]:
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(files[name])
+        image = compiler.compile_incore(
+            str(tmp_path / wrapper),
+            core_type=core,
+            pto_isa_root=str(Path(pto_isa_include_dir()).parent),
+            runtime_name="tensormap_and_ringbuffer",
+            vpto_sources=[str(tmp_path / name) for name in sources],
+        )
+        assert image.startswith(b"\x7fELF")
+
+
+def _emit_access_bundle(functions, tmp_path, *, group=False):
+    unit, files = _generate_access_bundle(functions, tmp_path, group=group)
+    compiler = _access_bundle_compiler()
+    if compiler is not None:
+        _compile_access_bundle(compiler, unit, files, tmp_path)
+    return unit, files
 
 
 def _compile_scalar_helper(helper, tmp_path):
@@ -747,8 +763,8 @@ def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
             assert f"_mix_{core}(" in files[f"kernels/{core}/{name}.cpp"]
 
 
-@pytest.mark.ptoas_compile
-def test_scalar_access_preserves_manual_vf_policy(tmp_path):
+@pytest.fixture
+def manual_vf_access_bundle(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
         observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -756,13 +772,43 @@ def test_scalar_access_preserves_manual_vf_policy(tmp_path):
             pl.reg.mem_bar("VST_VLD")
         pl.tensor.write(flags, 1, observed, cache=pl.CachePolicy.DCACHE_BYPASS)
 
-    unit, files = _emit_access_bundle([vector], tmp_path)
+    return _generate_access_bundle([vector], tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_preserves_manual_vf_policy(manual_vf_access_bundle):
+    unit, files = manual_vf_access_bundle
     sources = unit.runtime_sources()["vector"]
     (vf,) = [path for path in sources if "// pypto.reg_auto_sync:" in files[path]]
     assert "// pypto.reg_auto_sync: false" in files[vf]
     assert 'pto.mem_bar "VST_VLD"' in files[vf]
     assert all(path.endswith(".pto") for path in sources)
     assert sum(files[p].startswith("// pypto.device_callable: scalar ") for p in sources) == 2
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_manual_vf_device_compile(manual_vf_access_bundle, tmp_path):
+    compiler = _access_bundle_compiler()
+    if compiler is None:
+        pytest.skip("A5 device toolchain is unavailable")
+
+    # CANN 9.0 Bisheng rejects the spill guard. Remove this probe once all runners support it.
+    _, bisheng = compiler._vpto_toolchain()
+    target = ["--cce-aicore-arch=dav-c310-vec", "--cce-aicore-only"]
+    probe = subprocess.run(
+        [bisheng, *target, REG_SPILL_GUARD_FLAG, "-fsyntax-only", "-x", "cce", os.devnull],
+        env=toolchain_probe_env(c_locale=True),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    unsupported = f"bisheng: error: unsupported option '{REG_SPILL_GUARD_FLAG}'"
+    if probe.returncode == 1 and probe.stderr.strip() == unsupported:
+        pytest.skip(f"Bisheng does not support {REG_SPILL_GUARD_FLAG}")
+    assert probe.returncode == 0, probe.stderr
+    unit, files = manual_vf_access_bundle
+    _compile_access_bundle(compiler, unit, files, tmp_path)
 
 
 @pytest.mark.ptoas_compile
