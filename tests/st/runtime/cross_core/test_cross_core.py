@@ -330,7 +330,10 @@ def c2v_nosplit(
     return c
 
 
-def _c2v_receive_wrap_case(dynamic_wait, planner, enabled):
+def _c2v_receive_wrap_case(variant, planner, enabled):
+    dynamic_wait = variant == "dynamic_wait"
+    direct_store = variant == "direct_store"
+
     @pl.jit.incore(level=pl.Level.AIC)
     def cube(x: pl.Tensor[[48, 16], pl.FP16]):
         peer = pl.import_peer_buffer(name="ring", peer_func="vector")
@@ -355,9 +358,13 @@ def _c2v_receive_wrap_case(dynamic_wait, planner, enabled):
         # Three distinct receive sites wrap the two-slot ring.
         for i in pl.unroll(3):
             value: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
-            doubled = pl.add(value, value)
-            pl.tfree_to_aic(value)
-            out = pl.store(doubled, [16 * i, 0], out)
+            if direct_store:
+                out = pl.store(value, [16 * i, 0], out)
+                pl.tfree_to_aic(value)
+            else:
+                doubled = pl.add(value, value)
+                pl.tfree_to_aic(value)
+                out = pl.store(doubled, [16 * i, 0], out)
         return out
 
     @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -373,9 +380,9 @@ def _c2v_receive_wrap_case(dynamic_wait, planner, enabled):
 
     def golden(tensors):
         x = tensors["x"].float()
-        return 2 * (x @ x[:16])
+        product = x @ x[:16]
+        return product if direct_store else 2 * product
 
-    variant = "dynamic_wait" if dynamic_wait else "plain"
     mode = "default" if enabled else "tile"
     name = f"c2v_receive_wrap_{variant}_{planner.name.lower()}_{mode}"
     case = st.case(
@@ -389,13 +396,13 @@ def _c2v_receive_wrap_case(dynamic_wait, planner, enabled):
     )
     options = {} if enabled else {"enable_buffer_ir": False}
     return pytest.param(
-        planner, enabled, case, id=name, marks=pytest.mark.compile(memory_planner=planner, **options)
+        variant, planner, enabled, case, id=name, marks=pytest.mark.compile(memory_planner=planner, **options)
     )
 
 
-def _fifo_calls(body: ir.Stmt, name: str) -> list[ir.Call]:
-    """Inspect a single straight-line region so one lane cannot mask a missing release in the other."""
-    op = ir.get_op(name)
+def _fifo_calls(body: ir.Stmt, *names: str) -> list[tuple[ir.AssignStmt | ir.EvalStmt, ir.Call]]:
+    """Find calls in statement order within one straight-line region."""
+    ops = {ir.get_op(name).name for name in names}
     calls = []
     for stmt in ir.flatten_to_stmts(body):
         if isinstance(stmt, ir.AssignStmt):
@@ -404,22 +411,22 @@ def _fifo_calls(body: ir.Stmt, name: str) -> list[ir.Call]:
             expr = stmt.expr
         else:
             continue
-        if isinstance(expr, ir.Call) and expr.op.name == op.name:
-            calls.append(expr)
+        if isinstance(expr, ir.Call) and expr.op.name in ops:
+            calls.append((stmt, expr))
     return calls
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
 @pytest.mark.parametrize(
-    "planner, enabled, _st_case",
+    "variant, planner, enabled, _st_case",
     [
-        _c2v_receive_wrap_case(dynamic_wait, planner, enabled)
-        for dynamic_wait in (False, True)
+        _c2v_receive_wrap_case(variant, planner, enabled)
+        for variant in ("plain", "dynamic_wait", "direct_store")
         for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
         for enabled in (True, False)
     ],
 )
-def test_c2v_receive_wrap(test_runner, _cache_case_run, planner, enabled):
+def test_c2v_receive_wrap(test_runner, _cache_case_run, variant, planner, enabled):
     """Compare three transfers through two local slots against the same golden in both IR modes."""
     case_run, work_dir = _cache_case_run
     case_run.assert_passed()
@@ -440,7 +447,7 @@ def test_c2v_receive_wrap(test_runner, _cache_case_run, planner, enabled):
         assert endpoint.params[-1].name_hint == "__gm_pipe_buffer"
         assert endpoint.param_directions[-1] == ir.ParamDirection.Out
 
-    (init,) = _fifo_calls(vector.body, "system.aiv_initialize_pipe")
+    ((_, init),) = _fifo_calls(vector.body, "system.aiv_initialize_pipe")
     assert init.kwargs["local_slot_num"] == 2
     assert len(_fifo_calls(cube.body, "buffer.peer_push")) == 3
     # The secondary lane replays empty receives but still owes all three FIFO credits.
@@ -450,11 +457,23 @@ def test_c2v_receive_wrap(test_runner, _cache_case_run, planner, enabled):
     for lane, extent in ((branch.then_body.stmts, 16), (branch.else_body.stmts, 0)):
         pops = _fifo_calls(lane, "buffer.peer_pop")
         assert len(pops) == 3
-        for pop in pops:
+        for _, pop in pops:
             valid = pop.args[1]
             assert isinstance(valid, ir.MakeTuple) and len(valid.elements) == 2
             assert all(isinstance(dim, ir.ConstInt) and dim.value == extent for dim in valid.elements)
         assert len(_fifo_calls(lane, "buffer.peer_free")) == 3
+        if variant == "direct_store":
+            pop_op, store_op, free_op = "buffer.peer_pop", "buffer.store", "buffer.peer_free"
+            transfers = _fifo_calls(lane, pop_op, store_op, free_op)
+            # The replay lane pays back FIFO credits without writing the output.
+            lane_order = (pop_op, store_op, free_op) if extent else (pop_op, free_op)
+            order = [ir.get_op(name).name for name in lane_order]
+            assert [call.op.name for _, call in transfers] == order * 3
+            for i in range(0, len(transfers), len(order)):
+                pop_stmt, _ = transfers[i]
+                assert isinstance(pop_stmt, ir.AssignStmt)
+                for _, use in transfers[i + 1 : i + len(order)]:
+                    assert use.args[0].same_as(pop_stmt.var)
         result = ir.flatten_to_stmts(lane)[-1]
         assert isinstance(result, ir.ReturnStmt)
         assert result.value[-1].same_as(vector.params[-1])
