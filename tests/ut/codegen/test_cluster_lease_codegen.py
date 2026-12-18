@@ -13,11 +13,11 @@ import re
 
 import pypto.language as pl
 import pytest
-from pypto import Error, backend, ir
+from pypto import Error, ir
 from pypto.backend import BackendType
 from pypto.backend.driver import PartialCodegenError
 from pypto.ir.op import system_ops
-from pypto.pypto_core import DataType, passes
+from pypto.pypto_core import DataType, backend, passes
 
 
 def _aic_pair_program(space_mask=5, emit_placement=True):
@@ -130,11 +130,13 @@ def test_cluster_lease_preserves_submit_dependencies_and_emits_placement(tmp_pat
     if mask == 5:
         baseline = tmp_path / "baseline"
         _compile(_aic_pair_program(emit_placement=False), baseline)
-        operand_lines = re.compile(r"^\s*.*(?:rt_submit_(?:aic|aiv)_task|\.set_dependencies)\(.*$", re.M)
         original = (baseline / "orchestration/main.cpp").read_text()
-        assert [line.strip() for line in operand_lines.findall(orch)] == [
-            line.strip() for line in operand_lines.findall(original)
-        ]
+        added_by_placement = re.compile(
+            r"^\s*(?:TaskId consumer = task_1_outs\.task_id\(\)|rt_set_task_cluster_(?:pin|lease)\(.*\));\s*$"
+        )
+        stripped = [line for line in orch.splitlines() if not added_by_placement.match(line)]
+        assert stripped == original.splitlines()
+        assert "params_t1_deps[params_t1_deps_count++] = producer;" in orch
 
 
 def test_cluster_placement_rejects_unsupported_backend_and_runtime(tmp_path):
@@ -183,6 +185,34 @@ def test_cluster_placement_rejects_recorded_graph_subtask_ids(tmp_path):
 
     with pytest.raises(PartialCodegenError, match="outer HBG TaskIds"):
         _compile(RecordedGraphPlacement, tmp_path)
+
+
+@pytest.mark.parametrize("assign_lease", [False, True])
+def test_cluster_placement_rejects_assignment(tmp_path, assign_lease):
+    @pl.program
+    class AssignedPlacement:
+        @pl.function(type=pl.FunctionType.AIV)
+        def leaf(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            tile = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+            return pl.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            with pl.manual_scope():
+                out, producer = pl.submit(self.leaf, x, out)
+                if assign_lease:
+                    out, consumer = pl.submit(self.leaf, x, out, deps=[producer])
+                    _ = pl.system.set_task_cluster_lease(consumer, producer, 2)
+                else:
+                    _ = pl.system.set_task_cluster_pin(producer, 0)
+            return out
+
+    with pytest.raises(PartialCodegenError, match="cannot be assigned"):
+        _compile(AssignedPlacement, tmp_path)
 
 
 def test_cluster_placement_ir_validation():

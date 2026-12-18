@@ -336,6 +336,10 @@ void OrchestrationStmtCodegen::VisitStmt_(const AssignStmtPtr& assign) {
       EmitIndentedLine("uint64_t " + var_name + " = " + ctx_it->second + ";");
       return;
     }
+    if (IsOp(call, "system.set_task_cluster_pin") || IsOp(call, "system.set_task_cluster_lease")) {
+      CHECK_SPAN(false, assign->span_)
+          << op_name << " is a placement annotation with no return value and cannot be assigned";
+    }
 
     if (IsTensorOp(op_name)) {
       if (IsOp(call, "tensor.assemble")) {
