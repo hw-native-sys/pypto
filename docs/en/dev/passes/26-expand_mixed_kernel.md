@@ -91,8 +91,8 @@ A hand-written `pl.cluster()` may instead submit members with different source
 signatures, for example `cube(q, k, v, sink, task)` and `vec(out, task)`. The
 outlined Group captures the union of those values. This pass normalizes both DSL
 members to that Group signature and rewrites both inner `Call` or `Submit` nodes
-to forward the complete list. Unused parameters remain valid wrapper arguments;
-each cloned body still references only the values from its original call.
+to forward the complete list. The computation in each cloned body still uses
+only the values from its original call.
 
 Normalization also binds dynamic dimensions in each member's parameter types
 to the rewritten Group arguments, using the same type-binding rules as inline
@@ -103,6 +103,15 @@ cloned body; an unbound member-local `N` must not survive in a type. Replacement
 are applied once so caller-owned extent expressions keep their original meaning.
 The widened `Call`/`Submit` results and their receiving aliases use the normalized
 member return types, including Submit's trailing TaskId.
+
+When a member returns parameter writebacks, its adapter returns every writable
+tensor in Group parameter order. For example, with `sink: InOut` and `out: Out`,
+both members return `(sink, out)`. A member that writes only `out` passes
+`sink` through without a copy. The Group still reads the original result from
+slot 1 and the task ID of a `Submit` from slot 2. The pass traces the original
+return values to their actual arguments, so identical tensor types and repeated
+aliases do not obscure which slot to read. This mapping exists only during
+rewriting. Void members remain void.
 
 The pass first records every producer return position, its callee-scoped SSA
 expression, type, and optional output-parameter binding. `GroupOutputBindings`

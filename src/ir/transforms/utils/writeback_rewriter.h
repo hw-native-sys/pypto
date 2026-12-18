@@ -50,6 +50,16 @@ class WritebackRewriter : public IRMutator {
     return nullptr;
   }
 
+  // An inline launch has no existing SSA receiver. Reconstruct its logical
+  // value immediately and release the temporary key before it goes out of scope.
+  ExprPtr BindInlineResult(const VarPtr& var, const ExprPtr& value, const std::vector<int>& slots,
+                           std::vector<StmtPtr>& prefix) {
+    auto projected = BindResult(var, value, slots, prefix);
+    if (!projected) projected = VisitExpr_(var);
+    widened_.erase(var.get());
+    return projected;
+  }
+
   [[nodiscard]] VarPtr LaunchBinding(const VarPtr& var) const {
     auto it = widened_.find(var.get());
     return it == widened_.end() ? var : it->second.result;
@@ -77,7 +87,8 @@ class WritebackRewriter : public IRMutator {
 
   ExprPtr VisitExpr_(const VarPtr& op) override {
     auto it = widened_.find(op.get());
-    if (it == widened_.end()) return IRMutator::VisitExpr_(op);
+    // A single logical receiver can be retyped after specializing a dynamic extent.
+    if (it == widened_.end() || it->second.logical == op) return IRMutator::VisitExpr_(op);
     // An alias or whole-tuple consumer must still see the old result shape.
     auto& binding = it->second;
     if (!binding.logical) {
@@ -101,6 +112,8 @@ class WritebackRewriter : public IRMutator {
     ExprPtr payload = nullptr;
 
     [[nodiscard]] ExprPtr Project(int index, const Span& span) {
+      // Multiple logical aliases can collapse to a single physical tensor.
+      if (!As<TupleType>(result->GetType())) return result;
       if (packed_submit && index == 0) {
         if (payload) return payload;
         std::vector<ExprPtr> fields;
