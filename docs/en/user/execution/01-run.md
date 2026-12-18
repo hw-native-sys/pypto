@@ -125,10 +125,16 @@ launch. `close()` releases the registrations and any `DeviceTensor` the caller f
 | **Freed explicitly** | `w.free_tensor(t)`; `close()` auto-frees as a backstop, not as the plan |
 | **Bound to its worker** | It is not portable to another `ChipWorker` |
 
-For opt-in A2/A3 VMM sharing, allocate with `exportable=True` and call
-`worker.export_buffer(tensor)`. A same-host consumer imports the returned lease
-with `simpler.buffer_export.BufferMapping` in its own current ACL context; the
-original worker retains ownership. Keep both the worker and mapping alive.
+For VMM sharing on A2/A3 and A5, allocate with `exportable=True` and call
+`exported = worker.export_buffer(tensor)`. Simpler prefers Fabric V2. Check
+`exported.handle_type` before sharing the lease. A `"fabric"` consumer must
+select a device in the same SuperPoD. The `"ipc"` fallback requires the same
+host and device. PyPTO distributed workers support exports on the local
+mailbox path only.
+
+The consumer imports the lease with `simpler.buffer_export.BufferMapping` in
+its current ACL context. The original worker retains ownership. Keep both the
+worker and mapping alive.
 Before freeing the tensor or closing the worker, drain external accesses,
 unregister external resources, successfully close the mapping, and call
 `worker.release_export(exported)`. Outstanding exports make free and close
@@ -146,10 +152,10 @@ rollback stays owned by the worker for a later close attempt. Failed VMM free
 revokes use while preserving a cleanup-only identity: retry `free_tensor` or
 close the worker; do not compute, copy, or export the retired tensor.
 
-Sharing is limited to trusted processes on the same host. Native export disables
-PID whitelist checks; a lease is a lifetime contract, not target-process
-authorization. Reuse one consumer mapping for each backing; repeated import of
-the same shareable handle is subject to CANN's restrictions.
+Only share handles with trusted consumers over a confidential channel.
+Neither handle type checks the importing PID. Never log a handle. Retiring a
+lease cannot revoke a leaked handle. Reuse one consumer mapping per backing
+because CANN restricts repeated imports of the same handle.
 
 ### Low-precision allocation dtypes
 
