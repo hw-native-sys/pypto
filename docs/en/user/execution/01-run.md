@@ -168,7 +168,7 @@ in-core code preserves their declared element types.
 | `platform` / `device_id` | Which device, and which artifact the worker will accept |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | [Ring capacities](../performance/05-memory.md) fixed at worker startup |
-| `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar caching and profile-guided optimization (PGO) for this dispatch |
+| `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar profile-guided optimization (PGO) on a cache miss |
 | `outer_calendar_hash` | Unsigned 64-bit bucket for the outer A5 HBG schedule, defaulting to `0` per registered callable |
 
 For one-shot execution, pass ring sizes in `config`. For reuse, set them on
@@ -185,12 +185,13 @@ widths, Graph positions and dependencies. If these change, select a different
 `RunConfig(outer_calendar_hash=...)` for each layout. Each Graph has its own
 [`calendar_hash`](../language/01-functions.md) independent of the outer bucket.
 
-Use `RunConfig(calendar_pgo_mode="graph_only")` when Graph phases repeat but
-the surrounding tasks change. The default (`"default"` or `0`) caches and trains
-all phases. `"graph_only"` (`1`) restricts caching and training to Graph phases.
-`"disabled"` (`2`) skips caching, sampling and training while retaining Graph
-configuration checks. This setting leaves compilation and other runtimes
-unchanged. For eager kernels, set the same option once in `pypto.torch.init()`.
+All three `calendar_pgo_mode` settings reuse cached plans. On a cache miss,
+`"default"` (`0`) trains both outer and Graph plans, `"graph_only"` (`1`) trains
+only Graph plans, and `"disabled"` (`2`) trains neither. Each untrained scope
+caches a static plan. For example, switching from `"disabled"` to `"default"`
+reuses the static plan while it remains cached. Choose a new bucket to train
+a fresh plan. This setting leaves compilation and other runtimes unchanged.
+For eager kernels, set the mode once in `pypto.torch.init()` or use the default.
 
 **Some `RunConfig` fields belong to the harness, not to dispatch.** `rtol` / `atol`,
 `golden_data_dir`, `save_kernels` and `codegen_only` are read by the system-test harness,

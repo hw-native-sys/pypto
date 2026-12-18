@@ -149,7 +149,7 @@ handle 受 CANN 自身约束。
 | `platform` / `device_id` | 用哪块设备，以及 worker 会接受哪种产物 |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Worker 启动时固定的[环形缓冲区容量](../performance/05-memory.md) |
-| `calendar_pgo_mode` | 本次调度的 A5 Host Build Graph（HBG）Calendar 缓存与性能反馈优化（PGO）策略 |
+| `calendar_pgo_mode` | A5 Host Build Graph（HBG）Calendar 缓存未命中时的性能反馈优化（PGO）策略 |
 | `outer_calendar_hash` | A5 HBG 顶层调度使用的无符号 64 位桶号，每个已注册的可调用对象默认使用 `0` |
 
 一次性执行时，通过 `config` 传入容量。复用 Worker 时，在 `ChipWorker(config=...)`
@@ -164,10 +164,11 @@ handle 受 CANN 自身约束。
 如果这些条件发生变化，请用 `RunConfig(outer_calendar_hash=...)` 为不同布局指定不同桶号。
 每个 Graph 的 [`calendar_hash`](../language/01-functions.md) 独立于顶层桶号。
 
-当 Graph 阶段重复执行、外围任务经常变化时，可使用 `RunConfig(calendar_pgo_mode="graph_only")`。
-默认值（`"default"` 或 `0`）对所有阶段启用缓存和训练。`"graph_only"`（`1`）只对 Graph 阶段启用缓存和训练。
-`"disabled"`（`2`）跳过缓存、采样和训练，仍校验 Graph 配置。
-该选项不影响编译和其他运行时。使用即时执行模式时，在 `pypto.torch.init()` 中设置一次即可。
+三种 `calendar_pgo_mode` 都复用已缓存的计划。缓存未命中时，`"default"`（`0`）训练顶层和 Graph 的计划，
+`"graph_only"`（`1`）只训练 Graph 的计划，`"disabled"`（`2`）两者都不训练。
+未训练的层会缓存静态计划。例如，从 `"disabled"` 切换到 `"default"` 时，只要静态计划仍在缓存中，
+就会继续复用。需要重新训练时，请为对应层选择新桶号。该选项不影响编译和其他运行时。
+使用即时执行模式时，可在 `pypto.torch.init()` 中设置一次或使用默认值。
 
 **`RunConfig` 里有些字段属于 harness，不属于派发。** `rtol` / `atol`、`golden_data_dir`、`save_kernels` 与 `codegen_only` 是由系统测试 harness 读取的 —— 那条路径会编译、生成 golden 并比对。走 `compiled(...)`、`worker.run(...)` 或注册句柄时，它们不起作用；**尤其是 `codegen_only=True` 在这条路径上并不会阻止派发**，别指望用它来避免一次 launch。（`save_kernels_dir` 是例外：`RunConfig.compile_kwargs()` 会把它作为 `ir.compile` 的 `output_dir` 转发。）
 
