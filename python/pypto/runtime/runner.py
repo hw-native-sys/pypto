@@ -146,7 +146,7 @@ _DUMP_ARGS_CLI_HELP = (
 
 def _normalize_calendar_pgo_mode(value: object) -> int:
     """Match Simpler's CallConfig without importing the optional runtime at construction."""
-    modes = {"default": 0, "graph_only": 1, "disabled": 2}
+    modes = {"default": 0, "graph_only": 1, "disabled": 2, "static": 3}
     if isinstance(value, str):
         if value in modes:
             return modes[value]
@@ -155,7 +155,7 @@ def _normalize_calendar_pgo_mode(value: object) -> int:
             return int(value)
     else:
         raise TypeError(f"calendar_pgo_mode must be a mode name or integer, got {value!r}")
-    raise ValueError(f"calendar_pgo_mode must be default/0, graph_only/1 or disabled/2, got {value!r}")
+    raise ValueError(f"calendar_pgo_mode must be default/0, graph_only/1, disabled/2 or static/3, got {value!r}")
 
 
 def _normalize_dump_args_level(value: int | bool | str, *, source: str = "enable_dump_args") -> int:

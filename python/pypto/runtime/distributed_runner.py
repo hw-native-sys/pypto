@@ -489,7 +489,10 @@ def add_chip_tensor_arg(
     index: int,
 ) -> None:
     """Pack a chip argument using the callee's emitted host-control contract."""
-    if isinstance(callables, _ChipCallables) and index in callables.host_tensor_indices.get(name, ()):
+    host_indices = (
+        callables.host_tensor_indices.get(name) if type(callables) is _ChipCallables else None
+    )
+    if host_indices and index in host_indices:
         buffer = callables.buffer_module
 
         is_host = isinstance(tensor, torch.Tensor) and tensor.device.type == "cpu"
@@ -2391,6 +2394,7 @@ class DistributedWorker(Worker):
         # so there is no id()-reuse hazard from a GC'd program. ``run(compiled,
         # ...)`` looks the selected program up here; ``__call__`` uses ``_compiled``.
         self._states: dict[DistributedCompiledProgram, dict[str, Any]] = {}
+        self._resident_alloc_epoch: int = 0
 
         # Wrap setup so a failure at any step still releases the worker and the
         # comm rootinfo temp file. ``self.close()`` can't be used here — it reads
@@ -2448,6 +2452,7 @@ class DistributedWorker(Worker):
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "param_infos": tuple(infos),
+                    "validated_arg_cache": [None] * len(infos),
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
                 }
@@ -2832,6 +2837,7 @@ class DistributedWorker(Worker):
 
     def free_tensor(self, t: DeviceTensor, *, worker_id: int | None = None) -> None:
         """Release an owning tensor and leave borrowed views to their owner."""
+        self._resident_alloc_epoch += 1
         if not t.is_mpi:
             super().free_tensor(t, worker_id=0 if worker_id is None else worker_id)
             return
@@ -2897,6 +2903,7 @@ class DistributedWorker(Worker):
 
     def free(self, ptr: int, *, worker_id: int = 0) -> None:
         """Release a pointer previously returned by :meth:`malloc`."""
+        self._resident_alloc_epoch += 1
         self._require_open("free")
         handle = self._device_buffer(ptr, worker_id, "free")
         release_simpler_buffer(self._w, handle, worker_id=worker_id)
@@ -3454,10 +3461,16 @@ class DistributedWorker(Worker):
 
     def _validate_prepared_dispatch_arg(self, info: Any, arg: Any) -> None:
         """Validate one non-scalar argument at the public prepared boundary."""
-        from pypto.ir.compiled_program import (  # noqa: PLC0415
-            _validate_device_tensor,
-            _validate_stacked_tensor,
-        )
+        validators = getattr(self, "_arg_validators", None)
+        if validators is None:
+            from pypto.ir.compiled_program import (  # noqa: PLC0415
+                _validate_device_tensor,
+                _validate_stacked_tensor,
+            )
+
+            validators = (_validate_device_tensor, _validate_stacked_tensor)
+            self._arg_validators = validators
+        _validate_device_tensor, _validate_stacked_tensor = validators
 
         if isinstance(arg, StackedDeviceTensor):
             for shard_index, (shard, worker_id) in enumerate(zip(arg.shards, arg.worker_ids, strict=True)):
@@ -3545,7 +3558,9 @@ class DistributedWorker(Worker):
                     # Simpler scopes dependencies on these shared per-rank tokens to each run.
                     tensors[".domain_tokens"] = {domain.ref: domain._tokens for domain in domains}
                     pass_state = {**state, "entry_args": entry_args}
-                for info, arg in zip(param_infos, args, strict=True):
+                val_cache = state["validated_arg_cache"]
+                alloc_epoch = self._resident_alloc_epoch
+                for idx_arg, (info, arg) in enumerate(zip(param_infos, args, strict=True)):
                     if isinstance(arg, DomainTensor):
                         if not state["window_requirements"]:
                             raise TypeError(f"Parameter {info.name!r} does not accept a DomainTensor")
@@ -3554,7 +3569,15 @@ class DistributedWorker(Worker):
                         # Scalar parameter (e.g. seq_len): forwarded as-is to the entry.
                         tensors[info.name] = arg
                         continue
-                    self._validate_prepared_dispatch_arg(info, arg)
+                    cached = val_cache[idx_arg]
+                    if cached is None or cached[0] != alloc_epoch or cached[1] is not arg:
+                        self._validate_prepared_dispatch_arg(info, arg)
+                        if (
+                            (type(arg) is StackedDeviceTensor and not arg.shards[0].is_mpi)
+                            or (type(arg) is DeviceTensor and not arg.is_mpi)
+                            or isinstance(arg, torch.Tensor)
+                        ):
+                            val_cache[idx_arg] = (alloc_epoch, arg)
                     tensors[info.name] = arg
 
                 handle = DistributedRunHandle(
@@ -3676,6 +3699,12 @@ class DistributedWorker(Worker):
             self._w.check_exports_retired()
             with self._mpi_tensor_cv:
                 self._closing = True
+            self._resident_alloc_epoch += 1
+            for state in self._states.values():
+                val_cache = state.get("validated_arg_cache")
+                if val_cache is not None:
+                    for i in range(len(val_cache)):
+                        val_cache[i] = None
             first_attempt = not self._closed
             if first_attempt:
                 with self._dispatch_cv:
