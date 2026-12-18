@@ -29,15 +29,10 @@ edges of a tile that is not full.
 
 > Placeholder until a proper Ascend 910 floorplan is available.
 
-The six on-chip spaces are **separate buffers, not a nesting**: `Left` is not a region
-inside `Mat`, and `Acc` is not inside `Right`. Data moves *between* them, and which moves
-are legal is a hardware property, not a compiler policy.
-
-One constraint carries most of the consequences, and the diagram shows it: **a DDR-facing
-load can only land in `Vec` or `Mat`.** The matmul operand spaces (`Left`, `Right`) and the
-accumulator (`Acc`) are reachable only by a `pl.move` from `Mat` or `Vec`, or by
-`pl.matmul` writing `Acc`. That is why the matmul path has an explicit two-step shape and
-elementwise code does not.
+Each space has separate storage. Vector operations usually load from DDR into
+Vec. Matrix multiplication stages data in Mat, feeds whole tiles or subtiles
+to Left and Right, then writes Acc. The A5 diagram below also shows MX scales,
+bias and output quantization controls.
 
 The second recurring idea is the **valid shape**. A tile has an allocated shape and,
 optionally, a smaller region that holds meaningful data. Operations that read past the
@@ -82,10 +77,13 @@ control over tiling and residency.
 | DDR | `pl.Mem.DDR` | Off-chip global memory | this *is* DDR — where `pl.Tensor` lives |
 | Vec | `pl.Mem.Vec` | Unified buffer | **Yes** — the default `pl.load` target |
 | Mat | `pl.Mem.Mat` | L1 | **Yes** — `target_memory=pl.Mem.Mat` |
-| Left | `pl.Mem.Left` | L0A, matmul left operand | No — `pl.move` only |
-| Right | `pl.Mem.Right` | L0B, matmul right operand | No — `pl.move` only |
+| Left | `pl.Mem.Left` | L0A, matmul left operand | No — from Mat |
+| Right | `pl.Mem.Right` | L0B, matmul right operand | No — from Mat |
 | Acc | `pl.Mem.Acc` | L0C, matmul accumulator | No — `pl.matmul` writes it |
-| Bias | `pl.Mem.Bias` | Bias buffer on the AIC core | No — `pl.move` only |
+| Bias | `pl.Mem.Bias` | Bias buffer on the AIC core | No — from Mat |
+| LeftScale | `pl.Mem.LeftScale` | A5 left MX scales | Via Mat |
+| RightScale | `pl.Mem.RightScale` | A5 right MX scales | Via Mat |
+| Scaling | `pl.Mem.Scaling` | Per-column FixPipe controls | Via Mat |
 
 `pl.MemorySpace` and `pl.Mem` are the same enum under two names.
 
@@ -119,8 +117,8 @@ the `tile.move` — you write it explicitly when you want to control where it ha
 | Operation | Direction | Notes |
 | --------- | --------- | ----- |
 | `pl.load(tensor, offsets, shape, target_memory=...)` | DDR → Vec / Mat | `Vec` by default |
-| `pl.store(tile, offsets, tensor)` | any on-chip space → DDR | |
-| `pl.move(tile, target_memory=...)` | on-chip → on-chip | The only way into `Left` / `Right` / `Bias` |
+| `pl.store(tile, offsets, tensor)` | Vec or Acc → DDR (A5) | |
+| `pl.move(tile, target_memory=...)` | on-chip → on-chip | For example, Mat to Left, Right or Bias |
 | `pl.create_tile(shape, dtype, ...)` | — | Allocate an on-chip buffer |
 | `pl.create_l1(...)` | — | Allocate in L1 explicitly |
 
@@ -295,6 +293,36 @@ not do here — buffer reuse, address assignment — is decided by
 [MemoryReuse](../../dev/passes/40-memory_reuse.md) and
 [AllocateMemoryAddr](../../dev/passes/41-allocate_memory_addr.md); [Memory](../performance/05-memory.md)
 covers how to drive them.
+
+## Matrix data flow (A5)
+
+When a mixed kernel feeds vector results into matrix multiplication, the
+compiler prepares NZ blocks for the V2C transfer. Both data operands arrive
+in Mat as NZ. Left (L0A) keeps NZ, while the move from Mat to Right (L0B)
+converts the right operand to ZN. The logical matrix dimensions stay the same.
+
+Follow each operand through an MX matmul with bias and optional per-column
+output scaling. Each occurrence of Mat represents a separate tile in L1.
+
+```text
+GM → Mat → Left       ─┐
+GM → Mat → LeftScale  ─┤
+GM → Mat → Right      ─┼→ matmul_mx_bias → Acc ───┐
+GM → Mat → RightScale ─┤                           ├→ FixPipe → GM / Mat / Vec
+GM → Mat → Bias       ─┘       GM → Mat → Scaling ─┘
+
+GM ↔ Vec       Vec → Mat (V2C)       Acc → Vec (C2V)
+```
+
+The [Ascend950 backend](../../../../src/backend/common/soc.cpp) models 512 KiB
+for Mat, 64 KiB each for Left and Right, 256 KiB for Acc and 4 KiB each for
+LeftScale, RightScale, Bias and Scaling. Budget live tiles in each space
+separately, including layout padding and multiple buffer slots.
+
+The matrix engine consumes each MX scale with its data. Bias initializes
+the output. Scaling holds control words that FixPipe reads on writeback.
+A scalar coefficient needs no table. See [matrix operands](../tutorials/02-matmul.md#mx-matmul-a5)
+and [per-column quantization](../tutorials/02-matmul.md#fixpipe-a5).
 
 ## Edge Cases
 

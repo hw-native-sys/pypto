@@ -13,6 +13,34 @@ The old `bar_v()`, `bar_m()`, and `bar_all()` APIs have been removed.
 Directional event handoffs still use a separate
 `set_flag` / `wait_flag` pair; see [pipeline ordering](../user/language/04-scopes.md#cross-lane-ordering-is-yours-too).
 
+## AIC and AIV communication (A5)
+
+In a mixed kernel, Cube (AIC) and Vector (AIV) exchange tiles through an
+on-chip FIFO. Prefix the calls below with `pl.system.`. The consumer releases
+the slot after its last use so the producer can reuse it.
+
+| Path | Producer sends | Consumer receives | Consumer releases |
+| ---- | -------------- | ----------------- | ----------------- |
+| UB → L1, Vec → Mat | `tpush_to_aic` | `tpop_from_aiv` | `tfree_to_aiv` |
+| L0C → UB, Acc → Vec | `tpush_to_aiv` | `tpop_from_aic` | `tfree_to_aic` |
+
+### Pairing events between AIC and one AIV
+
+`set_intra_block(event_id, pipe=..., core_type=...)` signals completion on
+the producer pipe. `wait_intra_block` waits on the consumer pipe. Events
+signal readiness. The peers agree on data addresses separately.
+For example, AIC sends a request on MTE1. The selected AIV waits on MTE2 and acknowledges
+after the MTE3 store completes.
+
+| Selected AIV | Request ID (AIC sends → AIV waits) | Reply ID (AIV sends → AIC waits) |
+| ------------ | ---------------------------------- | -------------------------------- |
+| AIV0 | 4 → 4 | 5 → 5 |
+| AIV1 | 20 → 4 | 5 → 21 |
+
+The example adds 16 to AIV1's local IDs on the AIC side. When sharing a
+block with a FIFO, reserve manual event IDs outside the FIFO's allocation.
+For multiple pipes reusing a slot on one core, see buffer tokens below.
+
 ## A5 manual buffer tokens
 
 Use `pl.system.get_buf(buf_id, pipe=...)` before accessing a reusable slot and

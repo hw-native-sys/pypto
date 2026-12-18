@@ -230,6 +230,7 @@ nav:
       - Appendix:
           - en/user/appendix/index.md
           - en/user/appendix/00-feature-matrix.md
+          - en/user/appendix/02-a5-features.md
           - en/user/appendix/01-faq.md
       - Distributed:
           - en/user/distributed/index.md
