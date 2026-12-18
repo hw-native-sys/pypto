@@ -129,7 +129,7 @@ enum class DmaEngine { URMA };
 enum class AsyncSubmitMode { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
 namespace urma { enum class UrmaCqePolicy { OneCqe, NoCqe, Final }; }
 struct AsyncSession;
-struct AsyncEvent { bool postFailed; static AsyncEvent Failed(DmaEngine); bool Wait(const AsyncSession&); };
+struct AsyncEvent { bool postFailed; static AsyncEvent Failed(DmaEngine); };
 struct AsyncSession {
   bool valid;
   struct { struct { uint32_t qpCount; urma::UrmaCqePolicy cqePolicy; } urma; } cfg;
@@ -140,6 +140,9 @@ struct AsyncSession {
 };
 template <DmaEngine, typename T>
 AsyncEvent TGET_ASYNC(T&, T&, AsyncSession&, uint32_t);
+}
+namespace simpler::urma {
+bool wait_native_event(AsyncCtx&, const pto::comm::AsyncSession&, const pto::comm::AsyncEvent&);
 }
 struct Request {};
 template <typename D, typename S> Request UrmaTget(const D&, const S&, uint8_t*, uint32_t);
@@ -227,8 +230,8 @@ constexpr int SIMPLER_ERROR_ASYNC_COMPLETION_INVALID = 1;
 constexpr int PIPE_ALL = 0;
 int errors = 0, submissions = 0;
 uint64_t submitted_dst = 0, submitted_src = 0;
-struct AsyncCtx { int32_t* completion_error_code{}; };
-AsyncCtx get_async_ctx(int64_t*) { return {}; }
+struct AsyncCtx { int32_t* completion_error_code{}; int64_t* args{}; };
+AsyncCtx get_async_ctx(int64_t* args) { return {nullptr, args}; }
 void pipe_barrier(int) {}
 struct Workspace { uint64_t addr = 1; };
 struct CommContext {
@@ -269,7 +272,6 @@ struct AsyncSession;
 struct AsyncEvent {
   bool postFailed = false;
   static AsyncEvent Failed(DmaEngine) { return {true}; }
-  bool Wait(const AsyncSession&) const { return !postFailed; }
 };
 struct AsyncSession {
   bool valid = true;
@@ -282,6 +284,7 @@ struct AsyncSession {
 struct GatherSegment { const uint8_t* addr; uint32_t length; };
 bool fail_post = false;
 int native_posts = 0;
+const AsyncSession* posting_session = nullptr;
 inline urma::UrmaCqePolicy expected_policy = urma::UrmaCqePolicy::OneCqe;
 inline AsyncSubmitMode expected_mode = AsyncSubmitMode::IMMEDIATE;
 inline uint32_t expected_batch = UINT32_MAX;
@@ -293,9 +296,21 @@ AsyncEvent TPUT_ASYNC(uint8_t* dst, const GatherSegment* src, uint32_t count,
   assert(session.submitMode == expected_mode && session.batchSize == expected_batch);
   assert(count == 1 && peer == 1 && src->length == 32);
   ++native_posts;
+  posting_session = &session;
   submitted_dst = reinterpret_cast<uint64_t>(dst);
   submitted_src = reinterpret_cast<uint64_t>(src->addr);
   return {fail_post};
+}
+}
+namespace simpler::urma {
+// Simulate an external poller that can fail independently of a successful post.
+bool poll_ok = true;
+int64_t* expected_args = nullptr;
+bool wait_native_event(
+    AsyncCtx& ctx, const pto::comm::AsyncSession& session, const pto::comm::AsyncEvent& event) {
+  assert(ctx.args == expected_args);
+  assert(&session == pto::comm::posting_session);
+  return !event.postFailed && poll_ok;
 }
 }
 struct Request { uint64_t dst, src; };
@@ -323,6 +338,7 @@ bool send_request_entry(AsyncCtx& ctx, Request request, pto::comm::AsyncSession&
 int main() {
   CommContext comm;
   int64_t raw_args = 0;
+  simpler::urma::expected_args = &raw_args;
   auto* ctx = reinterpret_cast<int64_t*>(&comm);
   auto* remote = reinterpret_cast<float*>(0x10040);
   // Cover local pointers both below and above the remote domain's window.
@@ -367,16 +383,16 @@ int main() {
       return pypto_urma_gather_put<true>(
           &raw_args, ctx, session, scratch, dst, local, 32, 1, 0, 0, UINT32_MAX);
     };
-    assert(pypto_urma_wait_event(put(remote + 1), session));
+    assert(pypto_urma_wait_event(&raw_args, put(remote + 1), session));
     assert(submitted_dst == 0x20044 && submitted_src == address);
     assert(errors == 6 && submissions == 3 && pto::comm::native_posts == 1);
-    assert(!pypto_urma_wait_event(put(outside), session));
+    assert(!pypto_urma_wait_event(&raw_args, put(outside), session));
     assert(errors == 7 && pto::comm::native_posts == 1);
     pto::comm::fail_post = true;
-    assert(!pypto_urma_wait_event(put(remote), session));
+    assert(!pypto_urma_wait_event(&raw_args, put(remote), session));
     assert(errors == 8 && submissions == 3 && pto::comm::native_posts == 2);
 
-    // Native PUT applies its own per-call controls and restores defaults afterwards.
+    // Native PUT applies its own per-call controls, even on the same live session.
     pto::comm::fail_post = false;
     pto::comm::expected_policy = pto::comm::urma::UrmaCqePolicy::NoCqe;
     pto::comm::expected_mode = pto::comm::AsyncSubmitMode::DEFER;
@@ -387,14 +403,20 @@ int main() {
     pto::comm::expected_mode = pto::comm::AsyncSubmitMode::DEFER_AND_SUBMIT;
     pto::comm::expected_batch = 2;
     assert(pypto_urma_wait_event(
+        &raw_args,
         pypto_urma_gather_put<true>(&raw_args, ctx, session, scratch, remote + 1, local, 32, 1, 2, 2, 2),
         session));
     assert(errors == 8 && pto::comm::native_posts == 4);
     pto::comm::expected_policy = pto::comm::urma::UrmaCqePolicy::OneCqe;
     pto::comm::expected_mode = pto::comm::AsyncSubmitMode::IMMEDIATE;
     pto::comm::expected_batch = UINT32_MAX;
-    assert(pypto_urma_wait_event(put(remote + 1), session));
+    assert(pypto_urma_wait_event(&raw_args, put(remote + 1), session));
     assert(errors == 8 && pto::comm::native_posts == 5);
+
+    simpler::urma::poll_ok = false;
+    assert(!pypto_urma_wait_event(&raw_args, put(remote), session));
+    assert(pto::comm::native_posts == 6 && submissions == 3);
+    simpler::urma::poll_ok = true;
   }
 }
 """

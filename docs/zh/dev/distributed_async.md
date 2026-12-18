@@ -34,8 +34,14 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
 `pld.tile.put_async(dst, peer, src, session)` 提交一次 Gather PUT，并在原生等待路径上接受与 GET 相同的按次
-`cqe_policy`、`submit_mode` 和 `batch_size` 控制参数。原生 Gather PUT 适配器用条件映射处理这些控制项，
-不生成运行时枚举查表，因此不会继承 issue #3808 记录的 A5 `.rodata` 查表缺陷。
+`cqe_policy`、`submit_mode` 和 `batch_size` 控制参数。A5 仅打包 `.text` 段，因此两个适配器均使用条件表达式
+映射这些控制项（见 #3808）。
+
+对于原生 GET 和 PUT，Simpler 将完成队列设为 `ExternalPoller`。生成的等待适配器从原始调度参数中获取
+发起任务的 `AsyncCtx`，并使用提交时的 session 和 event 调用 `simpler::urma::wait_native_event`。
+这样，发起操作的 AIV 会先推进队列，再由 ISA 检查已发布的队尾。使用数据前请检查布尔返回值。
+提交失败或目标完成位置尚未发布时，等待返回 false。
+
 每个事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
 `pld.system.wait_event(event, session)` 时，发起传输的 AIV 在核内等待原生
 `TPUT_ASYNC` 事件。等待成功后，当前核即可复用 `src`。接收方在读取数据前仍需跨 rank 同步。
