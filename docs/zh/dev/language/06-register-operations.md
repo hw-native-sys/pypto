@@ -34,6 +34,13 @@ def kernel(
 位于 AIV 函数内。禁止直接在调度代码中使用，也禁止在 RegScope 内嵌套调度作用域。
 显式配置非 A5 目标时拒绝；尚未选定目标时，目标检查延迟到编译阶段。
 
+PyPTO 在构造每个 VecReg 和 MaskReg 时检查 VMI 支持的 lane 数，可取 1、2、4、8、64、128 或 256。
+推导出的结果也受此限制。例如，将 64 个 UINT16 重解释为 UINT32 会得到 32 个 lane，
+因此在构造 IR 时就会报错。将 128 个 UINT16 重解释为 UINT32 时，结果为合法的 64 个 lane。
+
+如果只需激活一段前缀，可在支持的宽度上使用显式掩码，例如 `pl.reg.active_mask(32, lanes=64)`。
+计算掩码不会缩小之前的加载范围，调用方应确保所选宽度的加载安全。
+
 ### 显式 UB 屏障
 
 `pl.reg.mem_bar(kind: str) -> None` 仅允许作为寄存器作用域内的语句，
@@ -69,8 +76,7 @@ with pl.reg_scope(auto_sync=False):
 `pl.Reg[lanes, dtype]` 表示向量寄存器（VecReg）。
 `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` 表示谓词掩码（MaskReg）。
 第三个可选类型注解参数为寄存器种类，默认为 `pl.RegKind.VecReg`。
-通常直接根据操作推导寄存器类型。`lanes` 是静态正整数，表示逻辑元素数量，
-不是张量 shape，也不是字节数。
+通常直接根据操作推导寄存器类型。`lanes` 表示寄存器的静态逻辑元素数量。
 
 外部 Tile 和只读 Scalar 是隐式输入。寄存器与局部 Scalar 不能通过区域外使用、
 函数返回、循环结果、元组或向外部变量赋值逃逸；函数边界递归检查嵌套元组类型。Tile 操作数必须源于区域外；
@@ -92,7 +98,7 @@ with pl.reg_scope(auto_sync=False):
 | `seed` | 比较操作必需的控制掩码；seed 为 false 的 lane，其比较结果为 false。 |
 | `scalar` | Scalar SSA 值或数值字面量。已有 SSA 必须匹配要求的 scalar dtype，不做隐式转换。 |
 | `dtype` | 如 `pl.FP32` 的 dtype 常量，指定生成器输出或转换目标类型。 |
-| `lanes` | 静态正整数逻辑元素数；load 和生成器通过关键字传入。 |
+| `lanes` | 支持的静态寄存器宽度。load 和生成器通过关键字传入。 |
 | `pmode` | 默认值 `"zero"` 将非激活 lane 清零。仅 `bitwise_xor` 还支持 `"merge"`，此时必须显式传入掩码，非激活 lane 保留 `lhs` 的原值。 |
 
 签名中的 `*` 表示之后的参数只能按关键字传入。省略可选 mask 时所有 lane 参与。
@@ -131,7 +137,7 @@ API 表未列出的 dtype 均不代表已支持。
 
 A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
 该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
-`block_stride` 的读写）放在单独的寄存器作用域中。
+`block_stride` 的读写和 `squeeze_store` 写出流）放在单独的寄存器作用域中。
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
 `offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、
@@ -197,7 +203,7 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。含 squeeze-store 流的作用域仅支持标量输入。 | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。 | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 在 `"ascending"` 时为 `base + i`，在 `"descending"` 时为 `base - i`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
@@ -288,13 +294,12 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `mask_not(value, control_mask=None)` | 掩码布尔取反。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | 对 64 lane MaskReg，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
 
-PTOAS 0.80 的 VMI XOR 仅支持将非激活 lane 清零。`pmode="merge"` 先生成
+PTOAS 0.84 的 VMI XOR 仅支持将非激活 lane 清零。`pmode="merge"` 先生成
 `vxor`，再用 `vsel` 从 `lhs` 恢复非激活 lane。带掩码的 `broadcast` 先用
 `vbrc` 广播，再将结果同时作为带掩码的 `vor` 的两个操作数，使非激活 lane 清零。
 浮点值通过等位宽整数寄存器传递，保留零的符号位和 NaN 的载荷。
 受控的 `mask_not` 和 `mask_or` 用 `vand` 将结果与控制掩码相与。
-这些组合可能生成多条指令。在含 squeeze-store 流的作用域中，物理指令
-`vdup`、`pnot` 和 `por` 直接接收控制掩码，合并模式的 XOR 仍使用 `vsel`。
+含 squeeze-store 流的寄存器作用域也使用上述指令组合。
 
 `mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位为
 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
@@ -432,10 +437,10 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
 packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
 BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
-普通跨 dtype 转换将源掩码直接传给 `pto.vmi.vcvt`。
-PTOAS v0.79 对整数拓宽和非饱和整数收窄使用没有谓词操作数的指令。
-PyPTO 在转换前使用带谓词的位运算清零未激活的源 lane。
-Packed FP4 编码也在配对前清零未激活的 BF16 lane。
+当 PTOAS v0.84 支持带掩码的转换布局时，PyPTO 将源掩码直接传给 `pto.vmi.vcvt`。
+对于整数拓宽、非饱和整数收窄、INT8 转 FP16、FP16 与 BF16 互转、FP32 转 BF16
+或 FP8、FP16 或 FP32 转 HF8 以及 packed FP4 编码，PyPTO 先用带谓词的 `vor`
+清零未激活的输入位。这样可以保留激活浮点数的位模式，并在 BF16 配对前应用掩码。
 省略 `mask` 时转换所有逻辑 lane。`convert` 要求源和目标 dtype 不同。
 原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。
@@ -567,12 +572,13 @@ mask，但不据此认定整个缓冲区已初始化或访问区间互不重叠�
 原地写回已读取的累加器区域；PTOAS 根据访存与 SSA 数据依赖确定顺序。
 A5 回归覆盖两个直方图算子的 128/256-bin 原地更新，包括累加器溢出回绕。
 
-分组掩码的组数和组大小必须为正静态整数。每组活动数量为 INDEX 标量或整数字面量，
+分组掩码的组数和组大小必须为正静态整数，两者乘积必须是支持的掩码宽度。
+每组活动数量为 INDEX 标量或整数字面量，
 范围为 `[0, group_size]`。支持动态数量，由调用者保证范围；常量数量会在构造时检查。
 这四个 API 均无 `pmode` 参数，自身不访问 UB 内存。
 
-在 A5 上，动态分组掩码要求 `group_size` 为 2 的幂，支持 8、16 和 32 位元素，
-包括直方图的 UINT8 输入。对于其他正整数组大小，请传入常量活动数量。
+在 A5 上，动态分组掩码支持 8、16 和 32 位元素，包括直方图的 UINT8 输入。
+当组数超过 8 时，PyPTO 将周期性重复的 VMI 组内索引与活动数量比较。
 
 VF helper 支持混合 Tile dtype：
 从同一 UB 基址派生对应类型的指针，偏移按各 Tile 自身的元素位宽计算。
@@ -654,9 +660,11 @@ mask 或 prefix mask。squeeze 结果的尾部未定义，因此 mask 只能选�
 Tile。每次 `step` 必须消费当前循环携带的 UReg 值并返回后继值；循环通过 `init_values`
 和 `pl.yield_` 携带它。循环外消费 `pl.yield_` 绑定的循环结果（上例为 `final_ureg`），
 循环结束后恰好调用一次 `flush`。
-后端将状态链降低为一次 alignment 初始化、循环携带的 `!pto.align`、每轮
-`vstur "POST_UPDATE"` 和最后一次 `vstar`。`flush` 返回目标 Tile 的 alias，不会
-清零未写容量。调用方负责保证输出容量，并只读取已写入的前缀。
+PyPTO 在初始化时只加一次视图起点和初始偏移。每次 `step` 生成一条偏移为零的
+`pto.vmi.compress_store`，将返回的 UB 指针传给下一次追加。循环携带这个指针。
+最后一个指针没有后续使用者，PTOAS 0.84 据此为整条流生成一次对齐初始化、
+每次追加的 `vstur "POST_UPDATE"` 和最后一次 `vstar`。
+`flush` 返回目标 Tile 的别名，保留未写入区域的内容。调用方负责保证输出容量，并只读取已写入的前缀。
 
 输入可能没有任何数据块，例如某个批次没有候选元素。循环执行零次时，初始状态原样
 传给循环结果。已经初始化的链仍然需要恰好一次 flush，即使一次 step 都没有执行；
@@ -671,19 +679,11 @@ with pl.reg_scope():
 这样，运行时数据块数量为零或非零都使用同一套 init/step/flush 契约，用户无需另写
 条件分支。编译器可以删除已经证明为空的循环，同时转发其初始状态。
 
-PTOAS 0.77 仍将 stored 形式的 VSQZ 标为纯操作，但该指令会推入供 VSTUR
-消费的 SQZN 计数。在 PTOAS 完成副作用建模前，验证器拒绝 value 和 mask 都是
-循环不变量的写入：至少一个输入必须在当前循环内加载或由循环变量推导。
-输入也可以来自循环携带的寄存器，由 `pl.yield_` 用这样的值更新。
-同一 RegScope 内多个 step 也不能复用等价的 value/mask 生产者，以免
-公共子表达式消除删掉必需的 SQZN 生产者。这包括对同一 value 使用等价的 full mask
-或 prefix mask 重复写出，即使这些 mask 分别构造。这是保守的后端限制，追加语义保持不变。
-
-在 A5 上使用 PTOAS 0.77 时，避免在同一 RegScope 内用相同 mask 追加两次从同一未修改地址
-加载的值。PTOAS 可能合并这两个 stored VSQZ，导致其中一个 VSTUR 缺少 SQZN 计数。
-也应避免在同一 RegScope 内关闭后重新开启流，因为 PTOAS 可能把第二次 AR 重置调度到
-第一次 VSTAR flush 之前。受影响用例及后续验证见
-[PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779)。
+PyPTO 保留了为 [PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779)
+引入的保守检查。每条用于写出的 VSQZ 都要向 VSTUR 提供一次计数。
+为避免优化时丢失计数，追加的数据和掩码中至少有一项须在循环内生成，
+也可以来自循环中更新的寄存器。同一 RegScope 的多个追加位置不能重复使用
+等价的数据和掩码组合，即使分别创建了等价的全选掩码或前缀掩码。
 
 目标必须是静态一维 Vec Tile，或可以按行优先顺序无复制展平的二维 Vec Tile；
 dtype 与输入一致且为 UINT16/UINT32。默认连续布局和显式连续 stride 都可以：
@@ -699,22 +699,20 @@ offset 包含 Tile View 起点；入口检查静态容量边界。
 并在退出区域前恰好 flush 一次。状态不能通过函数返回或容器逃逸。活动链期间不得
 读写、重绑定目标或其别名。流的开启点只能被顺序 for 循环包围，通过 `init_values` 和
 `pl.yield_` 显式携带状态，最多嵌套四层。活动链要求直线控制流或顺序 for 循环，
-通过 lane mask 筛选。
+通过 lane mask 筛选。同一条流的所有追加操作须位于初始化所在的顺序代码块中，
+或位于其直接嵌套的同一个顺序循环中。PTOAS 0.84 可能在不同代码块间重置字节计数，
+因此循环结束后如需继续追加，请先结束当前流再开启新流。
 
-当前基于 AR 的 lowering 同时支持一条**活动**追加链。IR 支持 flush 后开启下一条链，
-实际执行受上述 PTOAS 0.77 调度限制。Ascend C 分别规定 load 和 store 非对齐寄存器上限为四个。
+当前基于 AR 的 lowering 同时支持一条**活动**追加链。如果需要读取写入字节数，
+请在 flush 后、开启下一条流之前读取。Ascend C 分别规定 load 和 store 非对齐寄存器上限为四个。
 squeeze-store 还使用共享 AR 状态。支持多条同时活动的 squeeze 链需要独立管理游标与计数，并验证后端；
 仅增加资源数量限制不能提供这一能力。参见[寄存器数量限制](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/reg_vector_compute/register_data_types/UnalignRegForLoad-UnalignRegForStore.md)
 和 [squeeze-store 的 AR 语义](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910beta2/API/ascendcopapi/atlasascendc_api_07_0324.html)。
 
-squeeze-store 的对齐状态使用物理 micro 指令，含流的整个 register scope
-使用物理寄存器 codegen。支持连续 load/store、标量广播、索引生成、位重解释、
-比较、选择、squeeze，以及 mask 生成、逻辑运算与前缀计数。流处于活动状态时，
-同一作用域内也可使用 `add`、`adds`、`bitwise_xor`、`duplicate_highest` 和 `gather`。
-每个向量占用完整的 256 字节寄存器，掩码含 64、128 或 256 个 lane。
-流本身仍仅支持追加 UINT16 或 UINT32。索引读取时，标量基址偏移与视图起点
-只对 UB 指针生效一次。对流的目标或其别名做 gather 前，必须先 flush。
+含 squeeze-store 的作用域与普通寄存器作用域使用相同的 VMI 降低逻辑。
+例如，`add` 或 `index_gen` 的结果可直接传给 `step`，无需借助临时 Tile 存取。
+每次追加的数据仍须为占满 256 字节的 UINT16 或 UINT32 向量。
+其他操作沿用各自的 lane 数和数据类型规则。对流的目标或其别名做 gather 前，必须先 flush。
 
-在此路径中，`duplicate_highest` 生成带 `position = "HIGHEST"` 的 `pto.vdup`。
-不含流的 scope 使用 VMI，先用 `vbrc` 广播最后一个 lane 的索引，
+`duplicate_highest` 先用 `vbrc` 广播最后一个 lane 的索引，
 再用 `vselr` 读取该 lane。可选掩码决定保留哪些结果。

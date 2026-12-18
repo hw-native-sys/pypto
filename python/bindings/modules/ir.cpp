@@ -531,7 +531,7 @@ void BindIR(nb::module_& m) {
   auto reg_type_class = nb::class_<RegType, Type>(ir, "RegType", "Logical register descriptor");
   // The lane count must be an integer, not text coerced by older nanobind releases.
   reg_type_class.def(nb::init<int64_t, DataType, RegKind>(), nb::arg("shape").noconvert(), nb::arg("dtype"),
-                     nb::arg("kind"), "Create a register descriptor with a positive logical lane count");
+                     nb::arg("kind"), "Create a register descriptor with 1, 2, 4, 8, 64, 128 or 256 lanes");
   reg_type_class.def_static("ureg", &RegType::GetUReg, "Get the type of the linear squeeze-store state.");
   BindFields<RegType>(reg_type_class);
   reg_type_class.def_prop_ro(

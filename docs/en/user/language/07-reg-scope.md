@@ -120,17 +120,19 @@ section 7.5. Hardware loops must be free of runtime branches. Use masks and
 
 | Type | Usage |
 | ---- | ----- |
-| VecReg | `pl.Reg[lanes, dtype]` describes a vector register. `lanes` is a positive static integer and `dtype` is the element type. |
+| VecReg | `pl.Reg[lanes, dtype]` describes a vector register. `lanes` is its logical width and `dtype` is the element type. |
 | MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` describes one predicate per lane. Match the mask lane count to the operation's input. |
-| AlignReg | Holds the alignment state for a dense-store stream. It has no lane count or element dtype. |
+| UReg | Holds the opaque append state for a dense-store stream. It has no lane count or element dtype. |
 
-`lanes` describes the logical element count of a VecReg. One physical vector
+VecReg and MaskReg support 1, 2, 4, 8, 64, 128 or 256 lanes, including
+inferred results. For example, `pl.reg.active_mask(32, lanes=64)` activates
+32 of the 64 lanes. It does not reduce the size of a load. One physical vector
 register on A5 holds 256 bytes, which fits 64 FP32, 128 BF16, or 256 UINT8
 elements. Each operation specifies its supported logical widths. Section 7.5
 covers the full-register requirement for compaction.
 
 Operations infer VecReg and MaskReg result types. Use `pl.Reg[...]` for
-VecReg and MaskReg annotations only. To use AlignReg, open a stream with
+VecReg and MaskReg annotations only. To use UReg, open a stream with
 `pl.reg.squeeze_store_init`, pass its state to `pl.reg.squeeze_store_step` for
 each append, and finish with `pl.reg.squeeze_store_flush`. Section 7.5 shows
 the complete sequence.
@@ -155,13 +157,14 @@ overlap. When one pipeline uses data written by another, the consumer must
 wait until the producer has finished writing it. PyPTO supplies the Tile read
 and write effects of the RegScope call at Tile granularity. PTOAS uses those
 effects and the surrounding Tile operations to identify dependencies and
-insert events.
+insert synchronization.
 
-In the QuickStart, the GM-to-`Vec` load runs on MTE2. The RegScope call runs
-on V and waits on an MTE2 → V event before reading the input. The output
-transfer runs on MTE3 and waits on a V → MTE3 event before reading the result
-Tile. Each event pairs a producer-side `set_flag` with a consumer-side
-`wait_flag`. These dependencies apply with either `auto_sync` setting.
+In the QuickStart, MTE2 loads the input before the RegScope call on V reads
+it. MTE3 waits for V to finish writing the result Tile before storing it.
+PTOAS can enforce these dependencies with paired `set_flag` and `wait_flag`
+events. On A5, v0.84 can also insert a `PIPE_ALL` barrier on each side of an
+adapter call when it cannot analyze the nested helper. These dependencies
+apply with either `auto_sync` setting.
 
 ### Memory accesses within a RegScope
 
@@ -236,7 +239,7 @@ and supported types. [Developer reference](../../dev/language/06-register-operat
 | `seed` | Required governing MaskReg for comparison; inactive seed lanes produce false result lanes. |
 | `scalar` | A Scalar or numeric literal. A Scalar must have the required dtype. |
 | `dtype` | A dtype constant such as `pl.FP32`; specifies generator output or conversion destination dtype. |
-| `lanes` | Static positive logical element count, supplied by keyword for generators and loads. |
+| `lanes` | Supported static register width, supplied by keyword for generators and loads. |
 | `pmode` | The default `"zero"` clears inactive lanes. Only `bitwise_xor` also accepts `"merge"`, which requires an explicit mask and preserves `lhs` on inactive lanes. |
 
 `*` in a signature starts keyword-only parameters. Omitted optional masks mean
@@ -275,7 +278,8 @@ repeats the last eight elements in order eight times. In comparison,
 
 A5 lowers the entire `reg_scope()` containing a repeated block to physical
 register instructions. Use full 256-byte vectors in that scope. Place operations
-that require VMI, including `block_stride` loads and stores, in a separate scope.
+that require VMI in a separate scope. These include strided loads and stores
+and `squeeze_store` streams.
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
 in **32-byte blocks**. The `offset` is in elements. Access is contiguous by
@@ -347,7 +351,7 @@ The caller maintains bounds and initialization for the active addresses.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. A squeeze-store scope requires a scalar input. | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i` for `"ascending"` or `base - i` for `"descending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
@@ -614,11 +618,11 @@ new register values without mutating `acc`. Cumulative bins 128–255 include
 counts from values below 128 as well. Results can be stored back over the loaded
 accumulator with `pl.reg.store`.
 
-Grouped-mask geometry consists of positive static integers. The active count
-is an INDEX Scalar or integer literal in `[0, group_size]`. A runtime count
-requires a power-of-two `group_size` and a 32-bit mask consumer. Use a constant
-count with 8- or 16-bit consumers, including `chist` and `dhist` with UINT8
-sources. The compiler validates constant counts. Keep runtime counts in range.
+The positive static group dimensions must multiply to a supported mask width.
+The active count is an INDEX Scalar or integer literal in `[0, group_size]`.
+A5 supports runtime counts with 8-, 16-,
+and 32-bit consumers, including `chist` and `dhist` with UINT8 sources.
+The compiler validates constant counts. Keep runtime counts in range.
 These four APIs have no `pmode` argument and access no `Vec` memory themselves.
 
 ### 7.5 Compaction and dense stores
@@ -648,27 +652,27 @@ chunk's source register and selection mask directly to `squeeze_store_step`.
 
 | API signature | Operands, results, and constraints |
 | ------------- | ---------------------------------- |
-| `squeeze_store_init(dst, offset=0)` | Open a stream and return its initial AlignReg state. Evaluate the element offset relative to the target view once. Preserve the destination bytes. |
-| `squeeze_store_step(curr_ureg, dst, value, mask)` | Consume the current AlignReg, append selected lanes to the original destination in order, and return the next AlignReg. The mask and value have the same lane count. |
-| `squeeze_store_flush(final_ureg, dst)` | Consume the final AlignReg, write the remainder, and return the destination Tile alias. Each stream must flush exactly once, including when there are zero steps. |
+| `squeeze_store_init(dst, offset=0)` | Open a stream and return its initial UReg state. Evaluate the element offset relative to the target view once. Preserve the destination bytes. |
+| `squeeze_store_step(curr_ureg, dst, value, mask)` | Consume the current UReg, append selected lanes to the original destination in order, and return the next UReg. The mask and value have the same lane count. |
+| `squeeze_store_flush(final_ureg, dst)` | Consume the final UReg, write the remainder, and return the destination Tile alias. Each stream must flush exactly once, including when there are zero steps. |
 | `squeeze_store_status(flushed, dst)` | Store the completed stream’s byte count at the start of the UINT32 status Tile and return its alias. Pass the latest flush result in the same straight-line block. An empty stream writes zero. |
 
-The stream tracks the next write position from the number of bytes already
-appended. AlignReg holds the portion of a 32-byte block that is still pending.
-Each step can combine this tail with newly selected data, and `flush` commits
-any remaining bytes. This gives consecutive chunks adjacent output positions
-even when the count varies at runtime.
+Each step advances the write position by the number of selected elements.
+The compiler carries the next UB pointer and lets PTOAS handle partial
+32-byte blocks. Flush completes the last block. Place all steps in the
+opening block or in one directly nested sequential loop. A new stream
+starts a new byte count.
 
 Use a static, contiguous Vec Tile matching the UINT16 or UINT32 source. The
 Tile can be one-dimensional or a contiguous row-major view that can be
 flattened without a copy. Capacity must cover `offset + sum(selected_lanes)`.
-Read only initialized elements. Consume each AlignReg state once. One stream
+Read only initialized elements. Consume each UReg state once. One stream
 can be active per RegScope because streams share the hardware byte counter.
 Give that stream exclusive access to its destination and all aliases until
 `flush`.
 
-While appending, you can use `add`, `adds`, `bitwise_xor`, `duplicate_highest`
-and `gather` on full 256-byte vectors in the same RegScope.
+Each append takes a full 256-byte UINT16 or UINT32 vector. Other register
+operations in the same scope keep their usual lane and dtype constraints.
 For a 64-lane vector of inclusive prefix counts, `pl.reg.duplicate_highest(counts)`
 broadcasts the chunk total from lane 63. If you start with `pl.reg.mask_prefix_sum`,
 add each lane’s 0/1 contribution first. Its exclusive counts end at 63 when

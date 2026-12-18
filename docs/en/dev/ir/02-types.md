@@ -25,7 +25,7 @@ float_type = ir.ScalarType(DataType.FP32)
 
 `RegType` inherits directly from `Type`. Its three kinds are `VecReg`, `MaskReg`,
 and `UReg`. For VecReg and MaskReg, the `RegType(shape, dtype, kind)` constructor
-takes a positive logical lane count independent of the physical vector width.
+accepts 1, 2, 4, 8, 64, 128 or 256 logical lanes, matching the VMI type system.
 `lanes` aliases that integer. `RegKind.VecReg` rejects `BOOL` and
 `RegKind.MaskReg` requires `BOOL`. Invalid shapes, unknown dtypes, and unknown
 kinds fail at construction or deserialization.
@@ -64,9 +64,10 @@ the UReg state. The first possible write to Tile storage occurs at `step` or
 `flush`. Every operation names the destination Tile so memory effects and
 aliases remain visible; the frontend does not expose a pointer. A step consumes
 the current loop-carried UReg value and returns its successor;
-`pl.range(..., init_values=...)` carries it through sequential loops. It lowers
-to `!pto.align`, cannot cross a RegScope/function boundary or be duplicated, and
-must be flushed exactly once, including when no step ran or a loop was empty.
+`pl.range(..., init_values=...)` carries it through sequential loops. In VMI, each
+`pto.vmi.compress_store` returns the next typed UB pointer. PTOAS manages the
+physical alignment state. A UReg cannot cross a RegScope or function boundary
+or be duplicated. It must be flushed exactly once, including when no step ran or a loop was empty.
 The current AR-based lowering permits one live chain; closing it permits another
 in the same region. This is distinct from the hardware unalign-register limit.
 Compiler-generated linear renames, such as an

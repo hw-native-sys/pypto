@@ -52,11 +52,21 @@ FIFO 的预留区互不重叠。manifest 的 `capture_base_indices` 记录各捕
 指针形参序号（标量为 −1），`capture_byte_offsets` 记录相对该指针的字节偏移。
 VMI 在具体访存指令上再计入一次 Tile view 的元素起点。
 
+PyPTO 在每个 VF 调用点检查局部 UB 共享基址。如果规划的字节地址是 32 的倍数，
+就生成一次 `pto.assume_divisible`，后续的指针类型转换和偏移计算共用其结果。
+如果基址未对齐，则从地址最低且已对齐的局部捕获项开始共享这条证明，更低地址
+的捕获项仍使用原始指针。
+
+局部 C2V FIFO 的槽位索引可以在运行时变化。如果 UB 预留区基址和槽宽都是
+32 字节的倍数，每个槽位的起始地址都满足 32 字节对齐。PyPTO 为每个独立的
+接收指针生成一次对齐假设，所有切片从该指针派生。无法证明对齐的基址不添加假设。
+PTOAS 会结合视图起点和访存偏移，检查每次带掩码 VMI 写入的最终地址。
+
 ## 两层同步边界
 
 | 边界 | PyPTO 提供的信息 | PTOAS 完成的工作 |
 | ---- | ---------------- | ---------------- |
-| Caller | SIMD adapter 上的 Tile 参数与 `pto.tileop.effects` | 为搬运和调用插入 MTE2 → V、V → MTE3 事件 |
+| Caller | SIMD adapter 上的 Tile 参数与 `pto.tileop.effects` | 通过流水事件或屏障保证搬运和调用的执行顺序 |
 | VF body | 规划的 UB 和 FIFO 指针基址、常量偏移、VMI 内存操作及作用域策略 | 自动模式下为重叠的 WR、RW、WW 访问插入屏障 |
 
 Caller adapter 在依赖分析期间保留 Tile，只有 adapter 函数体才通过
@@ -65,8 +75,9 @@ store 就标记为 `readwrite`；标量标记为 `none`。Effects 覆盖整个�
 Masked store 使用 `readwrite`，表示未激活 lane 的内容需要保留，不表示硬件实际
 读取了这些 lane。
 
-PyPTO 不在调用前后添加固定的 `pipe_barrier(PIPE_ALL)`，正常的 kernel 尾部同步仍
-保留。调用边界契约依赖 A5 VF 完成语义，因此当前限定为 AIV helper。
+PyPTO 将调用方同步交给 PTOAS。在 A5 上，PTOAS v0.84 可能无法分析适配器内部嵌套的
+helper 调用，因而在适配器调用前后各插入一个 `pipe_barrier(PIPE_ALL)`。这可能减少
+流水重叠。正常的 kernel 尾部同步仍保留。调用边界契约依赖 A5 VF 完成语义，因此当前限定为 AIV helper。
 
 默认 `pl.reg_scope(auto_sync=True)` 模式下，PTOAS 负责 VF 依赖分析与屏障
 插入，包括通过 SSA 数据依赖证明的执行顺序。`pl.reg_scope(auto_sync=False)`
@@ -196,7 +207,7 @@ LLVM 计数器、不插入内存屏障，也不增加链接后指令校验。后
 
 ## 运行完整示例
 
-在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.80 或更新版本，
+在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.84 或更新版本，
 配置匹配的 CANN/Bisheng 工具链，保持 runtime pin 检查开启。先预约空闲 A5 设备，
 再运行以下命令：
 

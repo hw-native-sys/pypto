@@ -192,9 +192,24 @@ def _check_simt_ir_codegen(directory: Path, case: str) -> list[str]:
     launch_targets = re.findall(r"pto\.simt_launch @([\w]+)<<<", native)
     assert len(launch_targets) == 1
     caller = wrappers[0].read_text()
-    pipes = ("PIPE_V, PIPE_MTE2",) if case == "gm" else ("PIPE_MTE2, PIPE_V", "PIPE_V, PIPE_MTE3")
-    for pair in pipes:
-        assert f"set_flag({pair}," in caller and f"wait_flag({pair}," in caller
+    # PTOAS fences adapters with nested calls. A kernel-tail
+    # barrier or an event for an unrelated tile cannot cover this call.
+    adapter = re.escape(manifest["helpers"][0]["adapter_symbol"])
+    call = re.search(rf"\n\s+{adapter}\(v[^;\n]*\);", caller)
+    assert call is not None
+    before, after = caller[: call.start()], caller[call.end() :]
+    barrier = "pipe_barrier(PIPE_ALL);"
+    if not (before.rstrip().endswith(barrier) and after.lstrip().startswith(barrier)):
+        if case == "ub":
+            assert "wait_flag(PIPE_MTE2, PIPE_V," in before[before.rindex("  TLOAD(") :]
+        consumer = "MTE2" if case == "gm" else "MTE3"
+        transfer = "  TLOAD(" if case == "gm" else "  TSTORE("
+        pair = f"PIPE_V, PIPE_{consumer}"
+        assert re.search(
+            rf"set_flag\({pair}, (EVENT_ID\d+)\);.*?wait_flag\({pair}, \1\);",
+            after[: after.index(transfer)],
+            re.DOTALL,
+        )
     return launch_targets
 
 

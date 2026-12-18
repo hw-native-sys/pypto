@@ -139,14 +139,23 @@ def _check_tile_sync(directory: Path, wrapper: str) -> None:
     assert adapter.count("pto.tile_buf_addr") == 1
     assert 'pto.ptodsl.subkernel_helper = "simd"' in adapter
     assert "static static" not in wrapper
-    call = re.search(rf"\n\s+{helper['adapter_symbol']}\(v", wrapper)
+    call = re.search(rf"\n\s+{re.escape(helper['adapter_symbol'])}\(v[^;\n]*\);", wrapper)
     assert call is not None
     prefix, suffix = wrapper[: call.start()], wrapper[call.end() :]
-    assert "wait_flag(PIPE_MTE2, PIPE_V," in prefix
-    assert "set_flag(PIPE_V, PIPE_MTE3," in suffix
-    assert "wait_flag(PIPE_V, PIPE_MTE3," in suffix
-    assert "pipe_barrier(PIPE_ALL)" not in prefix[prefix.index("  TLOAD(") :]
-    assert "pipe_barrier(PIPE_ALL)" not in suffix[: suffix.index("  TSTORE(")]
+    before = prefix[prefix.rindex("  TLOAD(") :]
+    after = suffix[: suffix.index("  TSTORE(")]
+    # PTOAS 0.84 fences opaque nested calls. Only barriers immediately
+    # bracketing this adapter order both sides of the transfer.
+    barrier = "pipe_barrier(PIPE_ALL);"
+    fenced = before.rstrip().endswith(barrier) and after.lstrip().startswith(barrier)
+    if not fenced:
+        assert barrier not in before and barrier not in after
+        assert "wait_flag(PIPE_MTE2, PIPE_V," in before
+        assert re.search(
+            r"set_flag\(PIPE_V, PIPE_MTE3, (EVENT_ID\d+)\);.*?wait_flag\(PIPE_V, PIPE_MTE3, \1\);",
+            after,
+            re.DOTALL,
+        )
     (directory.parent / "synchronization.json").write_text(
         json.dumps(
             {
@@ -154,8 +163,8 @@ def _check_tile_sync(directory: Path, wrapper: str) -> None:
                 "generated_source_rewritten": False,
                 "ptoas_source_modified": False,
                 "helper": helper,
-                "automatic_mte2_v_mte3_events": True,
-                "fixed_callsite_pipe_all": False,
+                "automatic_mte2_v_mte3_events": not fenced,
+                "fixed_callsite_pipe_all": fenced,
                 "kernel_tail_sync_retained": True,
             },
             indent=2,
@@ -249,7 +258,7 @@ def _check_internal_sync(output: Path) -> list[str]:
     directory = output / "compilation-1"
     expected = ["VLD_VST", "VST_VLD", "VLD_VST", "VST_VST", "VST_VLD"]
     objdump = Path(os.environ["ASCEND_HOME_PATH"]) / "bin/llvm-objdump"
-    observed = {}
+    observed: dict[str, list[str]] = {}
     for name in ("vpto_0.o", "kernel.elf"):
         command = [str(objdump), "-d", "-r", str(directory / name)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)

@@ -46,6 +46,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/quant_mx_utils.h"
 
 namespace pypto {
 namespace ir {
@@ -257,7 +258,7 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
   const DataType dtype = ParseDtype(kwargs);
   const int group_axis = ParseGroupAxis(kwargs, kOpName, span, /*required=*/true);
   const MxQuantTypeInfo type_info = ResolveMxQuantType(dtype, kOpName, span);
-  CheckQuantAlgorithm(kwargs, kOpName, span);
+  const auto algorithm = CheckQuantAlgorithm(kwargs, kOpName, span);
   bool interleave = false;
   bool canonical_axis1 = false;
   for (const auto& [key, value] : kwargs) {
@@ -298,6 +299,11 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
         << " requires physical columns divisible by 64 for MXFP4 carrier row alignment";
   }
   if (group_axis == 1) {
+    // PTOAS selects the flat workspace by physical exponent row count. A single
+    // physical row is always flat, even when the requested valid shapes coincide.
+    canonical_axis1 = canonical_axis1 && dim0_const->value_ > 1;
+    CHECK_SPAN(!canonical_axis1 || valid_rows->value_ > 1, span)
+        << "The operator " << kOpName << " requires at least two valid rows for 2D axis1 exponents";
     CHECK_SPAN(canonical_axis1 || valid_cols->value_ == dim1_const->value_, span)
         << "The operator " << kOpName
         << " axis1 flat exponents require physical columns equal valid columns; "
@@ -330,13 +336,11 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
       << "The operator " << kOpName << " scale-group count overflows int64";
   const int64_t groups = grouped_rows * grouped_cols;
   auto make_dim = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
-  const int64_t physical_elements = GetStaticPhysicalElementCount(src_type, "source", kOpName, span);
-  const int64_t required = group_axis == 0 ? grouped_rows * dim1_const->value_ : groups;
-  const bool unroll = group_axis == 1 && !canonical_axis1 && src_type->dtype_ == DataType::FP32 &&
-                      physical_elements > 1024 && physical_elements % 256 == 0 &&
-                      (valid_rows->value_ * dim1_const->value_) % 256 == 0;
-  CheckRawWorkspaceCapacity(max_type, "max scratch", required, kOpName, span);
-  CheckRawWorkspaceCapacity(scaling_type, "scaling scratch", unroll ? 2 * required : required, kOpName, span);
+  const auto workspace = GetMxWorkspaceElements(src_type->dtype_, group_axis, dim0_const->value_,
+                                                dim1_const->value_, valid_rows->value_, valid_cols->value_,
+                                                canonical_axis1, algorithm == "nv", span);
+  CheckRawWorkspaceCapacity(max_type, "max scratch", workspace.maxima, kOpName, span);
+  CheckRawWorkspaceCapacity(scaling_type, "scaling scratch", workspace.scaling, kOpName, span);
 
   TileView dst_view;
   std::vector<ExprPtr> dst_shape = src_type->shape_;

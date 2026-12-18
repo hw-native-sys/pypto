@@ -73,7 +73,7 @@ def quant_mx(
         group_axis: PTOAS grouping axis — ``1`` (A-side) or ``0`` (B-side).
         dtype: ``FP8E4M3FN`` (default), ``FP8E5M2``, or ``FP4E2M1X2``.
             FP8E5M2 uses OCP scaling and a native A5 FP8 cast.
-        quant_scale_alg: ``"ocp"`` (default) or ``"nv"``. FP16/BF16 NV requires axis 0.
+        quant_scale_alg: ``"ocp"`` (default) or ``"nv"`` on either axis.
             FP8E5M2 requires ``"ocp"``.
 
     Returns:
@@ -113,27 +113,33 @@ def quant_mx_raw(
 
     This tile primitive exposes PTOAS TQUANT without MX scale-layout conversion.
     Axis1 accepts any positive row count and a valid column count divisible by
-    32 (64 for native FP4). The default flat axis1 mode requires physical
-    columns to equal valid columns. Axis0 groups 32 valid rows.
-    FP4 output halves physical and valid columns; native FP4 additionally
-    requires physical columns divisible by 64 (32 carrier bytes). Partial valid rows are allowed.
+    32. The default flat axis1 mode requires physical columns to equal valid
+    columns. Axis0 groups 32 valid rows. FP4 output halves physical and valid
+    columns. Native FP4 also requires physical columns divisible by 64
+    (32 carrier bytes). Partial valid rows are allowed.
 
     The source is row-major and unboxed. Both write-only workspaces use the source
-    dtype. Their physical storage covers the group count on axis1, doubled for
-    scaling on the unrolled FP32 path. Axis0 needs one source row pitch per
-    group row. The workspaces' own valid shapes do not determine these addresses.
-    Use a contiguous region within a workspace tile. PTOAS v0.79 rounds flat
-    axis1 scaling capacity to 128 elements for B16 or 64 for FP32. Boxed
-    workspaces require the PYPTO or DSA_RP memory planner in this version.
-    FP4E2M1X2 returns native carriers; MXFP8 returns
-    INT8 carrier bytes. Exponents are flat by default on axis1 and grouped on axis0.
+    dtype and require contiguous storage. Align both the base address and the
+    physical row width to 32 bytes (at least 16 elements per FP16 or BF16 row).
+    On flat axis1, round the group count up separately for max and scaling. For FP16
+    and BF16, use multiples of 128 and 8 elements with OCP, or 64 and 128 with
+    NV. For FP32, use multiples of 64 for both buffers, doubling the scaling
+    count before rounding on the unrolled path.
+    For axis0, allow one source pitch per group row and enough space to read
+    the last row through its final 256-byte vector (128 bytes for B16 NV max).
+    Workspace valid shapes do not reduce these capacities. Boxed workspaces
+    require a static local address under the PYPTO or DSA_RP planner.
+    FP4E2M1X2 returns native carriers and MXFP8 returns INT8 carrier bytes.
+    Exponents are flat by default on axis1 and grouped on axis0.
     Set ``canonical_axis1=True`` for padded input columns and a UINT8
     exponent tile with valid shape ``[valid_rows, valid_cols/32]`` and a
-    32-byte aligned row stride. PTOAS v0.79 accepts this mode for FP32 with
-    at least two valid rows and rejects flat axis1 B16 NV quantization.
-    ``interleave=True`` interleaves adjacent axis0 exponent groups along columns;
-    Physical and valid source rows must then be divisible by 64. PTOAS v0.79
-    accepts interleaved FP16/BF16 sources.
+    32-byte aligned row stride. This 2D mode requires at least two valid rows.
+    Both buffers hold one element per group. For FP16 and BF16 with at most
+    256 valid columns, round the max count up to a multiple of 16. For FP32
+    with an odd number of groups per row, add one element to each buffer.
+    A single physical row always uses flat axis1 workspace sizes.
+    ``interleave=True`` interleaves adjacent axis0 exponent groups along columns
+    and requires physical and valid source rows divisible by 64.
     """
     call_expr = _ir_ops.tquant_mx_raw(
         src.unwrap(),

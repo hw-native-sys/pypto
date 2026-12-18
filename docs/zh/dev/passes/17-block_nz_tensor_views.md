@@ -121,7 +121,10 @@ wt: pl.Tile[[256, 512], pl.INT8, pl.Mem.Mat] =
 无系数时支持 INT32→INT32 和 FP32→FP32/FP16/BF16。FP32 NZ 默认 `c0 = 8`，FP32 Acc 源开启 Channel Split。
 在 `@pl.program` / `@pl.function` 的参数注解中，
 `pl.Tensor[[R, C], pl.FP32, pl.TensorView(layout=pl.NZ, c0=16)]` 选择关闭 Channel Split 的 16 列布局。
-INT32 Acc 写回 INT32 NZ 时必须显式指定 `c0=16`，C0=8 的 Channel Split 仅用于 FP32→FP32。PTOAS 0.80 会拒绝 FP32 和 INT32 C0=16 的 GM 描述符，但固定版本 ISA 可直接编译（[PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813#issuecomment-7503984642)）。Acc tile 保留自己的片上布局。编译器不会插入额外的 GM 布局转换 kernel。
+INT32 Acc 写回 INT32 NZ 时必须显式指定 `c0=16`。C0=8 的 Channel Split 仅用于 FP32→FP32。
+PTOAS v0.84 支持 A2/A3 和 A5 上的 FP32 和 INT32 C0=16 GM 描述符
+（[PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813)）。
+Acc tile 保留自己的片上布局。编译器不会插入额外的 GM 布局转换 kernel。
 
 对于 `64 x 16` tile 和逻辑 `[64, 16]` 目标，store 的 offsets 变为
 `[0, 0, 0, 0, 0]`，第四个 IR 参数变为显式分区 shape `[1, 2, 4, 16, 8]`。

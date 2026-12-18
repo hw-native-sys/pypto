@@ -518,8 +518,8 @@ def kernel():
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("bits", [8, 16, 32])
-@pytest.mark.parametrize("micro", [False, True], ids=["vmi", "squeeze"])
-def test_controlled_predication_codegen(bits, micro, tmp_path):
+@pytest.mark.parametrize("squeeze", [False, True], ids=["vmi", "squeeze"])
+def test_controlled_predication_codegen(bits, squeeze, tmp_path):
     lanes = 2048 // bits
     stream = (
         """
@@ -529,7 +529,7 @@ def test_controlled_predication_codegen(bits, micro, tmp_path):
         state = pl.reg.squeeze_store_step(state, buffer, words, keep)
         flushed = pl.reg.squeeze_store_flush(state, buffer)
 """
-        if micro
+        if squeeze
         else ""
     )
     function = pl.parse(f"""
@@ -555,29 +555,21 @@ def kernel():
 {stream}
 """)
     source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
-    prefix = "pto." if micro else "pto.vmi."
-    assert ("pto.vmi." in source) != micro
-    xors = re.findall(r"(%\w+) = pto\.(?:vmi\.)?vxor (%\w+), (%\w+), (%\w+) ", source)
+    assert source.count("pto.vmi.compress_store ") == int(squeeze)
+    xors = re.findall(r"(%\w+) = pto\.vmi\.vxor (%\w+), (%\w+), (%\w+) ", source)
     assert len(xors) == 2
     computed, lhs, rhs, mask = xors[1]
     assert xors[0][1:] == (lhs, rhs, mask)
-    assert source.count(f"{prefix}vsel ") == 1
-    operands = f"{computed}, {lhs}, {mask}" if micro else f"{mask}, {computed}, {lhs}"
-    assert f"{prefix}vsel {operands} :" in source
-    guard_op = f"pto.plt_b{bits} " if micro else "pto.vmi.create_mask "
-    guard = next(line.split(",")[0].split()[0] for line in source.splitlines() if guard_op in line)
-    if micro:
-        for op in ("pnot", "por"):
-            assert any(f"pto.{op} " in line and f", {guard} :" in line for line in source.splitlines())
-        assert source.count("pto.vdup ") == source.count("pto.vbr ") == 1
-    else:
-        assert sum("pto.vmi.vxor " in line and 'pmode = "zero"' in line for line in source.splitlines()) == 2
-        assert source.count("pto.vmi.vbrc ") == 2
-        assert re.search(r'pto\.vmi\.vor (%\w+), \1, %\w+ \{pmode = "zero"\}', source)
-        assert sum("pto.vmi.vand " in line and f", {guard} :" in line for line in source.splitlines()) == 2
+    assert source.count("pto.vmi.vsel ") == 1
+    assert f"pto.vmi.vsel {mask}, {computed}, {lhs} :" in source
+    guard = next(line.split()[0] for line in source.splitlines() if "pto.vmi.create_mask " in line)
+    assert sum("pto.vmi.vxor " in line and 'pmode = "zero"' in line for line in source.splitlines()) == 2
+    assert source.count("pto.vmi.vbrc ") == 2
+    assert re.search(r'pto\.vmi\.vor (%\w+), \1, %\w+ \{pmode = "zero"\}', source)
+    assert sum("pto.vmi.vand " in line and f", {guard} :" in line for line in source.splitlines()) == 2
     llvm = _compile_reg_helper(source, tmp_path)
     assert "@llvm.hivm.vxor" in llvm
-    if micro:
+    if squeeze:
         assert "@llvm.hivm.vdups.z" in llvm
 
 
@@ -643,20 +635,25 @@ def kernel():
         out = pl.reg.store(dst, 0, selected)
 """)
     source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
-    assert "pto.vmi." not in source
-    assert 'position = "HIGHEST"' in source
-    assert source.index("pto.init_align") < source.index("pto.vdup ") < source.index("pto.vsqz ")
-    assert source.index("pto.vstar ") < source.index('pto.sprsts "AR"') < source.index("pto.vgather2 ")
-    active = next(line.split(",")[0].strip() for line in source.splitlines() if f"pto.plt_b{bits} " in line)
-    for opcode in ("vdup", "vadd", "vadds", "vxor"):
-        line = next(line for line in source.splitlines() if f"pto.{opcode} " in line)
-        predicate = line.split(", ")[1 if opcode == "vdup" else 2].split()[0]
+    assert "pto.vmi.vselr " in source
+    assert ("pto.vmi.vsel " in source) == masked
+    assert (
+        source.index("pto.vmi.vadd ")
+        < source.index("pto.vmi.compress_store ")
+        < source.index('pto.sprsts "AR"')
+        < source.index("pto.vmi.vgather ")
+    )
+    active = next(
+        line.split(" = ")[0].strip() for line in source.splitlines() if "pto.vmi.create_mask " in line
+    )
+    for opcode in ("vadd", "vadds", "vxor"):
+        line = next(line for line in source.splitlines() if f"pto.vmi.{opcode} " in line)
         if masked or opcode == "vadds":
-            assert predicate == active
+            assert f", {active} " in line
         else:
-            assert f'{predicate} = pto.pset_b{bits} "PAT_ALL"' in source
+            assert "!pto.vmi.mask" not in line
     llvm = _compile_reg_helper(source, tmp_path)
-    for opcode in ("vdupm", "vadd", "vadds", "vxor", "vgather2", "vstur", "vstar"):
+    for opcode in ("vselr", "vadd", "vadds", "vxor", "vgather2", "vstur", "vstar"):
         assert f"@llvm.hivm.{opcode}." in llvm or f"@llvm.hivm.{opcode}(" in llvm
 
 
@@ -753,10 +750,18 @@ def kernel(n: pl.Scalar[pl.INDEX]):
     assert helper.parameter_types[0] == "!pto.ptr<ui8, ub>"
     assert helper.parameter_indices[0] == (1 if reverse_captures else 0)
     assert "pto.castptr" in helper.source
-    assert helper.source.count("pto.vmi.create_group_mask") == (3 if dynamic else 2)
+    assert helper.source.count("pto.vmi.create_group_mask") == (2 if dynamic else 1)
     for name in ("vchist", "vdhist"):
         assert helper.source.count(f"pto.vmi.{name}") == 1
-    assert "num_groups = 16, group_size = 16" in helper.source
+    assert "num_groups = 8, group_size = 16" in helper.source
+    assert "group = 16 : i64} : i8 -> !pto.vmi.vreg<256xi8>" in helper.source
+    assert re.search(r"%group_count = arith.index_cast %\w+ : index to i8", helper.source)
+    group = re.search(
+        r'(%\w+) = pto\.vmi\.vcmps %group_positions, %group_count, %group_all {cmp = "lt"}', helper.source
+    )
+    assert group is not None
+    for name in ("vchist", "vdhist"):
+        assert re.search(rf"pto\.vmi\.{name} %\w+, %\w+, {group[1]} :", helper.source)
     assert "!pto.vmi.vreg<64xui32>" in helper.source
     assert helper.source.count("pto.vmi.vinterpret_cast") == 2
     compiler = find_ptoas_binary()
@@ -1014,26 +1019,22 @@ def kernel():
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("kind", ["scale_pairs", "float_payload"])
 def test_compact_scale_packing_and_float_payload_interleave(kind, tmp_path):
-    # vselr does not accept compact exponent vectors in PTOAS 0.72. These
-    # same-source unmasked deinterleaves preserve the low four packed pairs
-    # using only supported logical operations. For payloads, interleave before
+    # Pack eight byte-sized exponents into four pairs in UINT16 lanes.
+    # For payloads, interleave before
     # FP8 conversion: interleave_store over two logical 128-byte vectors has no
     # registered layout relation in the pinned PTOAS.
     bodies = {
         "scale_pairs": """
     dst = pl.tile.full([128], pl.UINT16, 0)
     with pl.reg_scope():
-        exp = pl.reg.index_gen(0, lanes=8, dtype=pl.INT32)
+        exp = pl.reg.index_gen(0, lanes=8, dtype=pl.UINT16)
         even, odd = pl.reg.dintlv(exp, exp)
-        mask = pl.reg.full_mask(lanes=8)
-        odd_shift = pl.reg.shift_lefts(odd, 8, mask)
-        packed = pl.reg.bitwise_or(even, odd_shift, mask)
-        halves = pl.reg.interpret_cast(packed, dtype=pl.UINT16)
-        pairs, unused = pl.reg.dintlv(halves, halves)
-        lane = pl.reg.index_gen(0, lanes=16, dtype=pl.UINT16)
-        full = pl.reg.full_mask(lanes=16)
+        full = pl.reg.full_mask(lanes=8)
+        odd_shift = pl.reg.shift_lefts(odd, 8, full)
+        pairs = pl.reg.bitwise_or(even, odd_shift, full)
+        lane = pl.reg.index_gen(0, lanes=8, dtype=pl.UINT16)
         offsets = pl.reg.shift_lefts(lane, 4, full)
-        first_four = pl.reg.active_mask(4, lanes=16)
+        first_four = pl.reg.active_mask(4, lanes=8)
         out = pl.reg.scatter(dst, offsets, pairs, first_four)
     consumer = pl.tile.add(out, out)
 """,
@@ -1075,7 +1076,7 @@ def test_compact_scale_packing_and_float_payload_interleave(kind, tmp_path):
     lowered = output.read_text()
     assert "pto.vmi." not in lowered
     if kind == "scale_pairs":
-        assert lowered.count("pto.vdintlv") == 2
+        assert lowered.count("pto.vdintlv") == 1
         assert lowered.count("pto.vscatter") == 1
     else:
         assert lowered.count('"DINTLV_B16"') == 1

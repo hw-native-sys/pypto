@@ -632,6 +632,8 @@ class PTOCodegen : public CodegenBase {
   struct SubviewMaterializationInfo {
     std::string source_ssa;
     std::string source_type;
+    /// The parent's layout and allocation determine a boxed window's physical address.
+    ir::TileTypePtr source_tile;
     std::string row_off_ssa;
     std::string col_off_ssa;
     /// Original pure index expressions. Equal expressions can emit different
@@ -903,6 +905,9 @@ class PTOCodegen : public CodegenBase {
    * `pto.reserve_buffer` is emitted as `auto = true` with no `base`.
    */
   [[nodiscard]] bool EmitTileAddr() const { return emit_tile_addr_; }
+
+  /// Whether the tile is addressed through a runtime-selected pipeline slot.
+  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   /// Test MemRef-base ownership, including views derived from Tile parameters.
   /// Caller-backed storage must keep its incoming handle/address instead of
   /// receiving a new local allocation or an unrelated view handle.
@@ -940,6 +945,7 @@ class PTOCodegen : public CodegenBase {
   // Override visitor methods for code generation - Statements
   void VisitStmt_(const ir::AssignStmtPtr& op) override;
   void VisitStmt_(const ir::RegScopeStmtPtr& op) override;
+  void VisitStmt_(const ir::SeqStmtsPtr& op) override;
   void VisitStmt_(const ir::ForStmtPtr& op) override;
   void VisitStmt_(const ir::IfStmtPtr& op) override;
   void VisitStmt_(const ir::WhileStmtPtr& op) override;
@@ -1042,7 +1048,6 @@ class PTOCodegen : public CodegenBase {
 
   AllocTileOperands EmitAllocTileOperands(const TileAllocSpec& spec, const ir::Span* span);
   AllocTileOperands EmitTileValidShapeOperands(const TileAllocSpec& spec);
-  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
   std::string EmitTileByteAddress(const ir::ExprPtr& offset);
 

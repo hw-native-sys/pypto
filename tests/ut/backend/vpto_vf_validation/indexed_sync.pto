@@ -1,5 +1,7 @@
 module attributes {pto.target_arch = "a5", pto.backend = "vpto"} {
-  func.func @scatter_gather(%arg0: !pto.ptr<f32, ub>, %arg1: i32) attributes {pto.aiv} {
+  func.func @scatter_gather(%base: !pto.ptr<f32, ub>, %arg1: i32) attributes {pto.aiv} {
+    // Match the planned local UB capture so the contiguous controls use aligned accesses.
+    %arg0 = pto.assume_divisible %base, 32 : !pto.ptr<f32, ub>
     %c256_index = arith.constant 256 : index
     %c0_i32 = arith.constant 0 : i32
     %0 = arith.constant 0 : i32

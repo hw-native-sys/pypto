@@ -791,11 +791,8 @@ REGISTER_OP("reg.create_group_mask")
       if (auto active = As<ConstInt>(a[0])) {
         CHECK_SPAN(active->value_ >= 0 && active->value_ <= size, a[0]->span_)
             << "active_elems_per_group must be in [0, group_size]";
-      } else {
-        CHECK_SPAN((size & (size - 1)) == 0, a[0]->span_)
-            << "reg.create_group_mask with a runtime count requires a power-of-two group_size, got " << size
-            << ". Use a constant active_elems_per_group for this group_size.";
       }
+      // Every supported width is a power of two, so both factors must be powers of two as well.
       return std::make_shared<RegType>(groups * size, DataType::BOOL, RegKind::MaskReg);
     });
 
@@ -1224,7 +1221,7 @@ REGISTER_OP("reg.squeeze")
 REGISTER_OP("reg.squeeze_store_init")
     .set_op_category("RegOp")
     .set_description("Initialize a region-local UReg squeeze-store state")
-    .set_reg_op("pto.init_align")
+    .set_reg_op("pto.addptr")
     .add_argument("dst", "Destination Vec Tile")
     .add_argument("offset", "Initial element offset")
     .set_input_memory(0, MemorySpace::Vec)
@@ -1240,7 +1237,7 @@ REGISTER_OP("reg.squeeze_store_init")
 REGISTER_OP("reg.squeeze_store_step")
     .set_op_category("RegOp")
     .set_description("Append selected lanes and return the next UReg squeeze-store state")
-    .set_reg_op("pto.vstur")
+    .set_reg_op("pto.vmi.compress_store")
     .add_argument("ureg", "Current UReg squeeze-store state")
     .add_argument("dst", "The stream destination")
     .add_argument("value", "One physical UINT16/UINT32 VecReg")
@@ -1264,7 +1261,7 @@ REGISTER_OP("reg.squeeze_store_step")
 REGISTER_OP("reg.squeeze_store_flush")
     .set_op_category("RegOp")
     .set_description("Finalize the UReg squeeze-store state and return the destination alias")
-    .set_reg_op("pto.vstar")
+    .set_reg_op("pto.vmi.compress_store")  // PTOAS flushes the last append when its pointer is dead.
     .add_argument("ureg", "Final UReg squeeze-store state")
     .add_argument("dst", "The stream destination")
     .set_input_memory(1, MemorySpace::Vec)

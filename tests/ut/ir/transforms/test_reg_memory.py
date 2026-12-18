@@ -152,7 +152,7 @@ def test_fresh_tile_is_not_initialized_by_valid_shape():
     assert "register_memory.py" in str(error.value)
 
 
-@pytest.mark.parametrize("writes,lanes,offset", [((0,), 64, 0), ((0, 64), 128, 0), ((32,), 32, 48)])
+@pytest.mark.parametrize("writes,lanes,offset", [((0,), 64, 0), ((0, 64), 128, 0), ((32,), 8, 48)])
 def test_store_intervals_initialize_only_written_elements(writes, lanes, offset):
     initialize(memory_program(writes=writes, read_lanes=lanes, read_offset=offset))
 
@@ -186,7 +186,7 @@ def test_partial_store_does_not_initialize_remaining_elements():
 
 
 @pytest.mark.parametrize(
-    "active,read_lanes,valid", [(0, 1, False), (32, 32, True), (32, 64, False), (64, 64, True)]
+    "active,read_lanes,valid", [(0, 1, False), (8, 8, True), (32, 64, False), (64, 64, True)]
 )
 def test_mask_false_lanes_are_not_initialized(active, read_lanes, valid):
     program = memory_program(writes=(0,), active=active, read_lanes=read_lanes)
@@ -217,8 +217,8 @@ def test_zero_trip_loop_does_not_initialize_tile(stop, valid):
     "branches,offset,lanes,valid",
     [
         (((0,), (0,)), 0, 64, True),
-        (((0,), (32,)), 32, 32, True),
-        (((0,), (32,)), 0, 64, False),
+        (((0,), (56,)), 56, 8, True),
+        (((0,), (56,)), 0, 64, False),
         (((0,), ()), 0, 64, False),
         (((0, 64), (0, 64)), 0, 128, True),
     ],
@@ -350,7 +350,7 @@ def test_fp8_scale_load_checks_only_initialized_blocks(active, read_gap):
         initialize(ir.Program([f.get_result()], "ScaleBlocks", SPAN))
 
 
-@pytest.mark.parametrize("rows, first_row, lanes", [(8, 0, 64), (512, 300, 16)])
+@pytest.mark.parametrize("rows, first_row, lanes", [(8, 0, 64), (512, 300, 64)])
 def test_strided_load_accepts_all_valid_rows_of_partially_loaded_tile(rows, first_row, lanes):
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(source: pl.Tensor[[rows, 16], pl.FP32]):
@@ -365,9 +365,9 @@ def test_strided_load_preserves_later_row_proofs_through_slice():
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(source: pl.Tensor[[512, 16], pl.FP32]):
         loaded = pl.tile.load(source, [0, 0], [512, 16], valid_shape=[512, 8], target_memory=pl.Mem.Vec)
-        view = pl.tile.slice(loaded, [2, 16], [300, 0])
+        view = pl.tile.slice(loaded, [8, 16], [300, 0])
         with pl.reg_scope():
-            _value = pl.reg.load(view, lanes=16, block_stride=2)
+            _value = pl.reg.load(view, lanes=64, block_stride=2)
 
     initialize(ir.Program([kernel], "SlicedPartialRows", SPAN))
 
@@ -376,13 +376,13 @@ def test_strided_load_preserves_later_row_proofs_through_if_result():
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(source: pl.Tensor[[512, 16], pl.FP32], condition: pl.Scalar[pl.BOOL]):
         loaded = pl.tile.load(source, [0, 0], [512, 16], valid_shape=[512, 8], target_memory=pl.Mem.Vec)
-        view = pl.tile.slice(loaded, [2, 16], [300, 0])
+        view = pl.tile.slice(loaded, [8, 16], [300, 0])
         if condition:
             selected = view
         else:
             selected = view
         with pl.reg_scope():
-            _value = pl.reg.load(selected, lanes=16, block_stride=2)
+            _value = pl.reg.load(selected, lanes=64, block_stride=2)
 
     initialize(ir.Program([kernel], "ConditionalPartialRows", SPAN))
 
@@ -396,14 +396,17 @@ def test_strided_load_rejects_an_uninitialized_last_block():
 
 
 @pytest.mark.parametrize("initialized", [False, True])
-@pytest.mark.parametrize("read_offset", [0, 8, 4096, 2 * ((1 << 27) - 8)])
-def test_huge_strided_store_keeps_analysis_bounded_and_conservative(initialized, read_offset):
-    # One IR store has 2**24 blocks. Expanding it would exhaust time/memory;
-    # the bounded prefix must also leave gaps and the omitted tail unproved.
-    lanes = 1 << 27
+@pytest.mark.parametrize(
+    "read_offset,written", [(0, True), (8, False), (4096, False), (31 * 8 * 32767, True)]
+)
+def test_max_width_strided_store_preserves_sparse_intervals(initialized, read_offset, written):
+    # The widest FP32 register writes 32 blocks. Use the largest stride to
+    # separate the first and last blocks without initializing the gaps.
+    lanes = 256
+    stride = 32767
     ib = IRBuilder()
     with ib.function("huge_strided", span=SPAN, type=ir.FunctionType.AIV) as f:
-        size = lanes * 2
+        size = lanes * stride
         storage = ib.let(
             "storage",
             tile.full([size], dtype=DataType.FP32, value=0)
@@ -418,7 +421,7 @@ def test_huge_strided_store_keeps_analysis_bounded_and_conservative(initialized,
                 {"lanes": lanes, "dtype": DataType.FP32},
                 SPAN,
             )
-            ib.emit_reg_store("updated", storage, value, span=SPAN, block_stride=2)
+            ib.emit_reg_store("updated", storage, value, span=SPAN, block_stride=stride)
             ib.emit_reg(
                 "read",
                 "reg.load",
@@ -427,7 +430,7 @@ def test_huge_strided_store_keeps_analysis_bounded_and_conservative(initialized,
                 SPAN,
             )
     program = ir.Program([f.get_result()], "BoundedStridedStore", SPAN)
-    if initialized or read_offset == 0:
+    if initialized or written:
         initialize(program)
     else:
         with pytest.raises(ValueError, match="uninitialized"):
@@ -509,12 +512,12 @@ def test_cross_buffer_rectangle_yield(kind, other):
             with _for(ib, 2) as loop:
                 carry, out = _carry(loop, loaded)
                 if kind == "loop_body":
-                    _read(ib, carry, offset=300 * 16, lanes=16, stride=2)
+                    _read(ib, carry, offset=300 * 16, lanes=64, stride=2)
                 if copy is not None:
                     _, out = _carry(loop, copy, "copied")
                 ib.set_yield([rhs, carry] if kind == "coupled_exit" else [rhs], SPAN)
         if kind != "loop_body":
-            _read(ib, out, offset=300 * 16, lanes=16, stride=2)
+            _read(ib, out, offset=300 * 16, lanes=64, stride=2)
 
 
 def test_conditional_full_load_reshape():
@@ -670,14 +673,14 @@ def test_coupled_carry_keeps_prefix(offset):
 @pytest.mark.parametrize("slot", [0, 1])
 def test_disjoint_loop_copy_sources(slot):
     with _case(slot == 0) as (ib, _, _flag):
-        buf = _tile(ib, "buf", True, [192])
+        buf = _tile(ib, "buf", True, [1024])
         left, right = (ib.let(n, tile.slice(buf, [64], [i])) for n, i in [("left", 0), ("right", 64)])
         dst, empty = (_tile(ib, n, shape=[64]) for n in ("dst", "empty"))
         with _for(ib, 2) as loop:
             _, out = _carry(loop, dst)
             src, _ = _carry(loop, right, "right")
             _read(ib, left)
-            _read(ib, buf, lanes=16, stride=16)  # The two blocks straddle the lost slice.
+            _read(ib, buf, lanes=64, stride=16)  # The strided blocks skip the lost slice.
             ib.set_yield([left if slot == 0 else src, empty], SPAN)
         _read(ib, out)
 
@@ -734,7 +737,7 @@ def test_yield_window_geometry(geometry, offset):
         else:
             src = ib.let("dynamic", tile.create(shape, DataType.FP32, ir.MemorySpace.Vec), type=src_type)
         flat = ib.let("flat", tile.reshape(_join(ib, flag, dst, src), [64]))
-        _read(ib, flat, offset=offset, lanes=32)
+        _read(ib, flat, offset=offset, lanes=8)
 
 
 def test_dense_tile_in_oversized_declared_allocation():
@@ -746,7 +749,7 @@ def test_dense_tile_in_oversized_declared_allocation():
 
         ib.let("large", tile.create([2, 64], DataType.FP32, ir.MemorySpace.Vec), type=bound([2, 64]))
         dense = ib.let("dense", tile.full([2, 32], DataType.FP32, 1.0), type=bound([2, 32]))
-        _read(ib, ib.let("flat", tile.reshape(dense, [64])), offset=32, lanes=32)
+        _read(ib, ib.let("flat", tile.reshape(dense, [64])), offset=56, lanes=8)
 
 
 def _full_tile_slots(ib):
@@ -819,20 +822,20 @@ def test_transient_copy_loss_survives_intervening_store(read_at):
 
 
 @pytest.mark.parametrize("view", ["slice", "identity", "validshape", "reshape"])
-@pytest.mark.parametrize("offset", [0, 32])
-@pytest.mark.parametrize("written", [32, 64])
+@pytest.mark.parametrize("offset", [0, 64])
+@pytest.mark.parametrize("written", [64, 128])
 def test_pitched_yield_source(view, offset, written):
-    with _case((view == "reshape" and written == 64) or offset == 0, "PitchedReshape2D") as (ib, _, flag):
-        parent = _tile(ib, "parent", shape=[2, 64])
-        _store(ib, _flat(ib, parent, 128), lanes=written)
-        narrow = ib.let("slice", tile.slice(parent, [2, 32], [0, 0]))
-        shape = [4, 16] if view == "reshape" else [2, 32]
+    with _case((view == "reshape" and written == 128) or offset == 0, "PitchedReshape2D") as (ib, _, flag):
+        parent = _tile(ib, "parent", shape=[2, 128])
+        _store(ib, _flat(ib, parent, 256), lanes=written)
+        narrow = ib.let("slice", tile.slice(parent, [2, 64], [0, 0]))
+        shape = [4, 32] if view == "reshape" else [2, 64]
         if view in ("identity", "reshape"):
             narrow = ib.let("reshape", tile.reshape(narrow, shape))
         elif view == "validshape":
-            narrow = ib.let("valid", tile.set_validshape(narrow, 2, 32))
+            narrow = ib.let("valid", tile.set_validshape(narrow, 2, 64))
         dense = _tile(ib, "dense", True, shape)
-        _read(ib, _flat(ib, _join(ib, flag, dense, narrow), 64), offset, 32)
+        _read(ib, _flat(ib, _join(ib, flag, dense, narrow), 128), offset, 64)
 
 
 @pytest.mark.parametrize(
@@ -897,7 +900,7 @@ def test_sliced_join_intersects_relative_offsets(offset, valid):
         _store(ib, b, offset=128)
         lhs = ib.let("lhs", tile.slice(a, [128], [32]))
         rhs = ib.let("rhs", tile.slice(b, [128], [96]))
-        _read(ib, _join(ib, flag, lhs, rhs), offset, 32)
+        _read(ib, _join(ib, flag, lhs, rhs), offset, 8)
 
 
 if __name__ == "__main__":

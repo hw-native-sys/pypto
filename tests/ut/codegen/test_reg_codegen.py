@@ -139,8 +139,8 @@ def test_elementwise_select_mask_lanes(active):
         ("UINT32", 128),
         ("INT16", 256),
         ("UINT16", 256),
-        ("INT8", 512),
-        ("UINT8", 512),
+        ("INT8", 256),
+        ("UINT8", 256),
     ],
 )
 @pytest.mark.ptoas_compile
@@ -966,6 +966,17 @@ def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, maske
     cvt = next(line for line in source.splitlines() if "%y = pto.vmi.vcvt" in line)
     source_zeroing = masked and (
         dst_dtype in _CONVERT_PACKED_FP4_DTYPES
+        or (src_dtype, dst_dtype)
+        in {
+            (DataType.INT8, DataType.FP16),
+            (DataType.FP16, DataType.BF16),
+            (DataType.BF16, DataType.FP16),
+            (DataType.FP16, DataType.HF8),
+            (DataType.FP32, DataType.HF8),
+            (DataType.FP32, DataType.BF16),
+            (DataType.FP32, DataType.FP8E4M3FN),
+            (DataType.FP32, DataType.FP8E5M2),
+        }
         or (
             src_dtype.is_int()
             and dst_dtype.is_int()
@@ -974,6 +985,11 @@ def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, maske
     )
     assert ("!pto.vmi.mask<" in cvt) == (masked and not source_zeroing)
     assert ("pto.vmi.vor " in source) == source_zeroing
+    if source_zeroing:
+        assert '%keep {pmode = "zero"}' in source
+        if src_dtype.is_float():
+            assert f"!pto.vmi.vreg<{lanes}xui{src_dtype.get_bit()}>" in source
+            assert "%convert_masked_input = pto.vmi.vinterpret_cast %convert_masked_carrier" in source
     assert "pto.vmi.vsel " not in source
     assert ("rounding" in cvt) == ("rounding" in attrs)
     assert ("saturate" in cvt) == ("saturate" in attrs)
@@ -1464,7 +1480,7 @@ def test_scalar_shift_requires_i16_ssa():
         )
 
 
-@pytest.mark.parametrize("lanes,dtype", [(32, DataType.UINT32), (64, DataType.UINT16)])
+@pytest.mark.parametrize("lanes,dtype", [(8, DataType.UINT32), (64, DataType.UINT16)])
 def test_gather_rejects_unsupported_lanes_or_index_width(lanes, dtype):
     with pytest.raises(ValueError, match="lane|width"):
         pl.reg.gather_lanes(vector(lanes=lanes), vector(dtype, lanes))
@@ -1681,7 +1697,7 @@ def test_bf16_block_stride_lowers_to_vsstb(lanes, active, tmp_path):
 
 
 def squeeze_store_program(dtype="UINT32", lanes=64, trips=4, *, partial_load=False):
-    extra = "\n            _partial = pl.reg.load(src, lanes=32)" if partial_load else ""
+    extra = "\n            _partial = pl.reg.load(src, lanes=8)" if partial_load else ""
     function = pl.parse(f"""
 @pl.function(type=pl.FunctionType.AIV)
 def squeeze_chunks():
@@ -1691,8 +1707,12 @@ def squeeze_chunks():
         init_ureg = pl.reg.squeeze_store_init(dst, offset=7)
         for i, (curr_ureg,) in pl.range(0, {trips}, init_values=(init_ureg,)):
             value = pl.reg.load(src, offset=i * {lanes}, lanes={lanes}){extra}
-            keep = pl.reg.active_mask(9, lanes={lanes})
-            next_ureg = pl.reg.squeeze_store_step(curr_ureg, dst, value, keep)
+            lane = pl.reg.index_gen(0, lanes={lanes}, dtype=pl.{dtype})
+            delta = pl.reg.sub(value, lane)
+            added = pl.reg.add(value, delta)
+            seed = pl.reg.full_mask(lanes={lanes})
+            keep = pl.reg.compares(added, 9, seed, predicate="gt")
+            next_ureg = pl.reg.squeeze_store_step(curr_ureg, dst, added, keep)
             curr_ureg = pl.yield_(next_ureg)
         _written = pl.reg.squeeze_store_flush(curr_ureg, dst)
 """)
@@ -1705,30 +1725,70 @@ def squeeze_chunks():
 
 @pytest.mark.parametrize("dtype,lanes", [("UINT16", 128), ("UINT32", 64)])
 @pytest.mark.parametrize("trips", [0, 1, 4])
-def test_squeeze_store_micro_carries_ureg_and_flushes_after_loop(dtype, lanes, trips):
+def test_squeeze_store_carries_vmi_pointer(dtype, lanes, trips):
     source = generate(squeeze_store_program(dtype, lanes, trips))
-    assert "pto.vmi." not in source
-    assert source.count("pto.init_align") == 1
-    assert source.count("pto.vsqz") == 1
-    assert source.count("pto.vstur") == 1
-    assert source.count("pto.vstar") == 1
-    loop = source.index("scf.for")
-    flush = source.index("pto.vstar")
-    assert source.index("pto.init_align") < loop < source.index("pto.vstur") < flush
-    assert "iter_args(" in source[loop : source.index("pto.vstur")]
-    assert "-> (!pto.align)" in source[loop : source.index("pto.vstur")]
-    assert source.index("scf.yield", loop) < flush
-    assert '"POST_UPDATE"' in source
-    # Original Tile pointers remain usable: only the private stream base advances.
-    assert "squeeze_base" in source
-    assert "iter_args(%curr_ureg" in source
-    assert "pto.vstur %curr_ureg" in source
+    pointer = f"!pto.ptr<ui{dtype[4:]}, ub>"
+    assert f"-> ({pointer})" in source
+    assert "iter_args(%curr_ureg = %squeeze_base" in source
+    assert source.count("pto.vmi.compress_store ") == 1
+    step = next(line for line in source.splitlines() if "pto.vmi.compress_store " in line)
+    added = next(line.split(" = ")[0].strip() for line in source.splitlines() if "pto.vmi.vadd " in line)
+    assert f"pto.vmi.compress_store {added}, %curr_ureg[" in step and step.endswith(f", {pointer}")
+    assert "pto.vmi.vsub " in source and "pto.vmi.vadd " in source and "pto.vmi.vcmps " in source
+    assert source.count("pto.vmi.vload ") == 1 and "pto.vmi.vstore " not in source
+    assert source.index("scf.for") < source.index(step) < source.index("scf.yield %next_ureg")
+    assert "!pto.align" not in source and "pto.vstar" not in source
 
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,lanes", [("UINT16", 128), ("UINT32", 64)])
-def test_squeeze_store_micro_compiles_with_ptoas(dtype, lanes, tmp_path):
-    compile_review_pto(generate(squeeze_store_program(dtype, lanes)), tmp_path)
+def test_squeeze_store_fused_by_ptoas(dtype, lanes, tmp_path):
+    lowered = compile_review_pto(generate(squeeze_store_program(dtype, lanes)), tmp_path).read_text()
+    assert lowered.count('pto.sprclr "AR"') == 1
+    assert lowered.count("pto.init_align") == lowered.count("pto.vstar") == 1
+    assert lowered.count("pto.vsqz") == lowered.count("pto.vstur") == 1
+    # Tile initialization can introduce other loops before the stream. A
+    # single static SPRCLR inside the append loop would reset AR on every trip.
+    loop = lowered.index("scf.for", lowered.index("pto.init_align"))
+    assert lowered.index('pto.sprclr "AR"') < loop
+    stream = lowered[loop:]
+    assert stream.index("pto.vsqz") < stream.index("pto.vstur")
+    assert stream.index("pto.vstur") < stream.index("scf.yield") < stream.index("pto.vstar")
+    assert '"POST_UPDATE"' in lowered
+
+
+@pytest.mark.ptoas_compile
+def test_squeeze_store_with_intervening_register_squeeze(tmp_path):
+    # A standalone squeeze lowers to a separate VSQZ. Leaving it between
+    # dynamic appends would prevent PTOAS from fusing the two stores.
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def mixed_stream(count: pl.Scalar[pl.INDEX]):
+    src = pl.tile.full([128], pl.UINT32, 17)
+    dst = pl.tile.full([192], pl.UINT32, 123)
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst, offset=7)
+        first = pl.reg.load(src, lanes=64)
+        keep = pl.reg.active_mask(count, lanes=64)
+        current = pl.reg.squeeze_store_step(initial, dst, first, keep)
+        second = pl.reg.load(src, offset=64, lanes=64)
+        seven = pl.reg.active_mask(7, lanes=64)
+        packed = pl.reg.squeeze(second, seven)
+        three = pl.reg.active_mask(3, lanes=64)
+        final = pl.reg.squeeze_store_step(current, dst, packed, three)
+        written = pl.reg.squeeze_store_flush(final, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "MixedStream", SPAN))
+        program = passes.outline_reg_scopes()(program)
+        program = passes.init_mem_ref()(program)
+    source = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
+    assert "pto.assume_divisible " in source
+    assert source.index("pto.vmi.compress ") < source.index("pto.vmi.compress_store ")
+    lowered = compile_review_pto(source, tmp_path).read_text()
+    assert lowered.count("pto.vstur ") == 2
+    assert lowered.count("pto.vstar ") == 1
 
 
 @pytest.mark.ptoas_compile
@@ -1753,9 +1813,10 @@ def select_positions():
     with passes.PassContext([]):
         program = passes.init_mem_ref()(ir.Program([function], "SelectPositions", SPAN))
     source = generate(program)
-    assert "pto.vcmp " in source and "pto.vcmps " in source
-    assert "pto.vsqz " in source
-    assert "!pto.mask<b16>" in source
+    assert "pto.vmi.vcmp " in source and "pto.vmi.vcmps " in source
+    assert "pto.vmi.vci " in source and "pto.vmi.compress_store %indices," in source
+    assert "!pto.vmi.mask<128xpred>" in source
+    assert source.count("pto.vmi.vload ") == 1 and "pto.vmi.vstore " not in source
     compile_review_pto(source, tmp_path)
 
 
@@ -1778,19 +1839,20 @@ def test_scalar_select_in_squeeze_store(tmp_path):
         program = passes.convert_to_ssa()(passes.outline_reg_scopes()(program))
         program = passes.init_mem_ref()(passes.flatten_call_expr()(program))
     source = codegen.PTOCodegen().generate_bundle(program).helpers[0].source
-    assert source.count("pto.vsel ") == 2 and source.count("pto.vbr ") == 2
+    assert source.count("pto.vmi.vsel ") == 2 and source.count("pto.vmi.vbrc ") == 2
     compile_review_pto(source, tmp_path)
 
 
-def test_squeeze_store_codegen_recovers_after_failed_generation():
+@pytest.mark.ptoas_compile
+def test_squeeze_store_allows_partial_load_and_resets_pointer_type(tmp_path):
     emitter = codegen.PTOCodegen()
-    # The partial load fails in micro lowering after init has set the stream state.
-    program = squeeze_store_program(partial_load=True)
-    with pytest.raises(ValueError, match="micro lowering requires full 256-byte registers"):
-        emitter.generate(program, emit_tile_addr=False)
-
-    source = emitter.generate(squeeze_store_program(), emit_tile_addr=False)
-    assert source.count("pto.init_align") == source.count("pto.vstur") == source.count("pto.vstar") == 1
+    source = emitter.generate(squeeze_store_program(partial_load=True), emit_tile_addr=False)
+    assert source.count("index -> !pto.vmi.vreg<8xui32>") == 1
+    assert "!pto.vmi.vreg<32xui32>" not in source
+    assert "-> (!pto.ptr<ui32, ub>)" in source
+    compile_review_pto(source, tmp_path)
+    source = emitter.generate(squeeze_store_program("UINT16", 128), emit_tile_addr=False)
+    assert "-> (!pto.ptr<ui16, ub>)" in source
 
 
 @pytest.mark.ptoas_compile
@@ -1862,7 +1924,12 @@ def pending_view():
             return
         program = passes.init_mem_ref()(program)
     source = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
-    assert source.index("pto.vstur ") < source.index("pto.vgather2 ") < source.index("pto.vstar ")
+    assert source.count("pto.vmi.compress_store ") == 2
+    assert (
+        source.index("pto.vmi.compress_store ")
+        < source.index("pto.vmi.vgather ")
+        < source.rindex("pto.vmi.compress_store ")
+    )
 
 
 @pytest.mark.ptoas_compile
@@ -1888,11 +1955,10 @@ def gather_stream(src: pl.Tile[[256], pl.{dtype}, pl.Mem.Vec, pl.TileView(start_
         program = passes.init_mem_ref()(program)
         program = passes.allocate_memory_addr()(program)
     source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
-    assert source.count("arith.addi") == 1 and "arith.constant 32 : index" in source
-    origin = next(line.split(" = ")[0].strip() for line in source.splitlines() if "arith.addi" in line)
-    pointer = next(line.split(" = ")[0].strip() for line in source.splitlines() if f", {origin} :" in line)
-    assert f"pto.vgather2 {pointer}," in source
-    assert "pto.vadds" not in source
+    assert source.count("%reg_indexed_base = pto.addptr ") == 1 and "arith.constant 32 : index" in source
+    assert "%reg_indexed_offset_base = pto.addptr %reg_indexed_base, %arg2" in source
+    assert "pto.vmi.vgather %reg_indexed_offset_base," in source
+    assert "pto.vmi.vadds" not in source
     compile_review_pto(source, tmp_path, level="level3")
 
 
@@ -1939,9 +2005,8 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
     )
     assert f"pto.load {status_ptr}[" in source
     assert f'pto.sprsts "AR", {status_ptr}[' in source
-    store = next(line for line in source.splitlines() if "pto.vstur " in line)
-    flush = next(line for line in source.splitlines() if "pto.vstar " in line)
-    assert "%squeeze_base" in store and "%squeeze_base" in flush
+    store = next(line for line in source.splitlines() if "pto.vmi.compress_store " in line)
+    assert "%squeeze_base[" in store
     compile_review_pto(source, tmp_path, level="level3")
 
 
@@ -1968,7 +2033,7 @@ def kernel(src: pl.Tile[[64], pl.FP32, pl.Mem.Vec], dst: pl.Tile[[128], pl.UINT3
         program = passes.init_mem_ref()(ir.Program([function], "SqueezeStoreRegCopy", SPAN))
         program = passes.allocate_memory_addr()(program)
     source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
-    for opcode in ("pto.pand ", "pto.vnot ", "pto.vsub ", "pto.vsel "):
+    for opcode in ("pto.vmi.vand ", "pto.vmi.vnot ", 'order = "DESC"', "pto.vmi.vsel "):
         assert opcode in source
     compile_review_pto(source, tmp_path, level="level3")
 
@@ -1991,7 +2056,7 @@ def kernel(dst: pl.Tile[[128], pl.UINT32, pl.Mem.Vec]):
         program = passes.init_mem_ref()(ir.Program([function], "SqueezeStoreByteIndices", SPAN))
         program = passes.allocate_memory_addr()(program)
     source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
-    assert 'pto.pset_b8 "PAT_ALL" : !pto.mask<b8>' in source
+    assert 'order = "DESC"' in source and "!pto.vmi.vreg<256xui8>" in source
     compile_review_pto(source, tmp_path, level="level3")
 
 
@@ -2005,8 +2070,8 @@ def test_squeeze_stream_state_serialization_and_simplify_preserve_effects(trips)
     with passes.PassContext([]):
         simplified = passes.simplify()(restored)
     source = generate(simplified)
-    assert source.count("pto.vstur") == (0 if trips == 0 else 1)
-    assert source.count("pto.vstar") == 1
+    assert source.count("pto.vmi.compress_store ") == (0 if trips == 0 else 1)
+    assert source.count('pto.sprclr "AR"') == (1 if trips == 0 else 0)
 
 
 @pytest.mark.ptoas_compile
@@ -2043,11 +2108,14 @@ def read_status():
     (helper,) = bundle.helpers
     source = helper.source
     assert "pto.tgetval" not in source
-    assert 'pto.sprsts "AR"' in source
+    assert (
+        source.index("pto.vmi.compress_store ") < source.index('pto.sprsts "AR"') < source.index("pto.load ")
+    )
     assert "index -> ui32" in source
     flags = (f"--enable-vecscope-mem-bar={str(auto_sync).lower()}",)
     lowered = compile_review_pto(source, tmp_path, extra_flags=flags).read_text()
     store = lowered.index('pto.sprsts "AR"')
+    assert lowered.index("pto.vstar ") < store
     assert store < lowered.index('pto.mem_bar "VST_LD"', store) < lowered.index("pto.load ", store)
 
 
@@ -2115,9 +2183,7 @@ def reopen_stream():
     source = bundle.helpers[0].source
     policy = str(auto_sync).lower()
     assert f"// pypto.reg_auto_sync: {policy}" in source
-    assert source.count("pto.init_align") == source.count("pto.vstar") == 2
-    assert source.count("pto.vstur") == 2
-    parts = source.split("pto.vstar ")[1:]
+    parts = source.split("pto.vmi.compress_store ")[1:]
     assert len(parts) == 2
     for tail in parts:
         assert tail.count('pto.sprsts "AR"') == 1
@@ -2130,7 +2196,23 @@ def reopen_stream():
                 < tail.index('pto.sprsts "AR"')
                 < tail.index('pto.mem_bar "VST_LD"')
             )
-    compile_review_pto(source, tmp_path, extra_flags=(f"--enable-vecscope-mem-bar={policy}",))
+    lowered = compile_review_pto(
+        source, tmp_path, extra_flags=(f"--enable-vecscope-mem-bar={policy}",)
+    ).read_text()
+    assert lowered.count("pto.init_align") == lowered.count("pto.vstar") == 2
+    # Preserve the first stream's cumulative byte count until it is read.
+    # The second stream starts from an independent counter.
+    clear = 'pto.sprclr "AR"'
+    assert lowered.count(clear) == 2
+    assert (
+        lowered.index(clear)
+        < lowered.index("scf.for")
+        < lowered.index("scf.yield")
+        < lowered.index("pto.vstar")
+    )
+    assert lowered.index('pto.sprsts "AR"') < lowered.rindex(clear) < lowered.rindex("pto.vstar")
+    for tail in lowered.split("pto.vstar ")[1:]:
+        assert tail.count('pto.sprsts "AR"') == 1
 
 
 def test_explicit_squeeze_state_supports_named_loop_carry():
@@ -2154,8 +2236,8 @@ def squeeze_named_carry():
         program = passes.convert_to_ssa()(program)
         program = passes.init_mem_ref()(program)
     source = generate(program)
-    assert "iter_args(" in source and "-> (!pto.align)" in source
-    assert source.count("pto.vstur") == source.count("pto.vstar") == 1
+    assert "iter_args(" in source and "-> (!pto.ptr<ui32, ub>)" in source
+    assert source.count("pto.vmi.compress_store ") == 1
 
 
 @pytest.mark.ptoas_compile
@@ -2180,10 +2262,12 @@ def test_empty_explicit_squeeze_state_compiles(empty_loop, tmp_path):
 def empty_squeeze():
     src = pl.tile.full([64], pl.UINT32, 17)
     dst = pl.tile.full([128], pl.UINT32, 123)
+    status = pl.tile.full([8], pl.UINT32, 42)
     with pl.reg_scope():
         initial = pl.reg.squeeze_store_init(dst, offset=7)
 {loop}
-        _flushed = pl.reg.squeeze_store_flush({final}, dst)
+        flushed = pl.reg.squeeze_store_flush({final}, dst)
+        _count = pl.reg.squeeze_store_status(flushed, status)
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
@@ -2191,8 +2275,9 @@ def empty_squeeze():
         program = passes.simplify()(program)
         program = passes.init_mem_ref()(program)
     source = generate(program)
-    assert source.count("pto.init_align") == source.count("pto.vstar") == 1
-    assert "pto.vstur" not in source
+    assert source.count('pto.sprclr "AR"') == 1
+    assert "pto.vmi.compress_store " not in source
+    assert source.index('pto.sprclr "AR"') < source.index('pto.sprsts "AR"')
     compile_review_pto(source, tmp_path)
 
 

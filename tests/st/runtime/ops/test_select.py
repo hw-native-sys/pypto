@@ -443,6 +443,10 @@ def test_nan_comparison_contract(case_run):
 
 
 def _register_select_case(dtype, torch_dtype, lanes, offset=0):
+    # The INT8 case covers 512 elements in two complete VMI vectors.
+    width = min(lanes, 256)
+    chunks = lanes // width
+
     @pl.jit.incore
     def body(
         src: pl.Tensor[[1, lanes], dtype], dst: pl.Out[pl.Tensor[[7, lanes], dtype]]
@@ -451,19 +455,20 @@ def _register_select_case(dtype, torch_dtype, lanes, offset=0):
         flat = pl.reshape(tile, [lanes])
         result = pl.tile.full([7 * lanes], dtype=dtype, value=0)
         with pl.reg_scope():
-            v = pl.reg.load(flat, lanes=lanes)
-            shift = pl.select(v > 1, v - 1, 0)
-            positive = pl.select(v < 0, 0, v)
-            clamp = pl.select(v < -2, -2, pl.select(v > 2, 2, v))
-            # A NaN in either operand of != selects the finite sentinel.
-            ne = pl.select(v != v, 7, v)  # noqa: PLR0124 — exercise the NaN comparison contract
-            result = pl.reg.store(result, 0, shift)
-            result = pl.reg.store(result, lanes, positive)
-            result = pl.reg.store(result, 2 * lanes, clamp)
-            result = pl.reg.store(result, 3 * lanes, ne)
-            result = pl.reg.store(result, 4 * lanes, pl.select(v == 0, v, 7))
-            result = pl.reg.store(result, 5 * lanes, pl.select(v <= 0, v, 7))
-            result = pl.reg.store(result, 6 * lanes, pl.select(v >= 0, v, 7))
+            for chunk in pl.unroll(chunks):
+                v = pl.reg.load(flat, offset=chunk * width, lanes=width)
+                shift = pl.select(v > 1, v - 1, 0)
+                positive = pl.select(v < 0, 0, v)
+                clamp = pl.select(v < -2, -2, pl.select(v > 2, 2, v))
+                # A NaN in either operand of != selects the finite sentinel.
+                ne = pl.select(v != v, 7, v)  # noqa: PLR0124 — exercise the NaN comparison contract
+                result = pl.reg.store(result, chunk * width, shift)
+                result = pl.reg.store(result, lanes + chunk * width, positive)
+                result = pl.reg.store(result, 2 * lanes + chunk * width, clamp)
+                result = pl.reg.store(result, 3 * lanes + chunk * width, ne)
+                result = pl.reg.store(result, 4 * lanes + chunk * width, pl.select(v == 0, v, 7))
+                result = pl.reg.store(result, 5 * lanes + chunk * width, pl.select(v <= 0, v, 7))
+                result = pl.reg.store(result, 6 * lanes + chunk * width, pl.select(v >= 0, v, 7))
         pl.store(pl.reshape(result, [7, lanes]), [0, 0], dst)
         return dst
 
