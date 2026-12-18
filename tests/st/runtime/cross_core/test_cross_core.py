@@ -417,6 +417,11 @@ def _fifo_calls(body: ir.Stmt, *names: str) -> list[tuple[ir.AssignStmt | ir.Eva
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.ci_unscheduled(
+    tier="quarantine",
+    reason="PTOAS can mix data from the first and third transfers when a C2V receive slot wraps.",
+    issue="https://github.com/hw-native-sys/PTOAS/issues/1875",
+)
 @pytest.mark.parametrize(
     "variant, planner, enabled, _st_case",
     [
