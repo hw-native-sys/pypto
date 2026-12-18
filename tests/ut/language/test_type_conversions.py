@@ -9,13 +9,15 @@
 
 """Conversion contracts shared by executed DSL values and annotations."""
 
+import operator
 import types
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, ir
+from pypto.language.ambient import active_frame, reset_active_frame, set_active_frame
 from pypto.language.typing._host import coerce_host_scalar, wrap_output_like
 from pypto.language.typing._runtime_scalar import runtime
 from pypto.language.typing.arg_direction import param_directions
@@ -353,6 +355,248 @@ def test_result_type_descriptor_preserves_call_operands():
     assert len(result.args) == len(original.args)
     assert all(left is right for left, right in zip(result.args, original.args, strict=True))
     assert result.type == annotation_to_type(pl.Tensor[[16], pl.FP32])
+
+
+runtime_tuple: Any = pl.Tuple
+
+
+def _value_call(expr: ir.Expr) -> ir.Call:
+    assert isinstance(expr, ir.Call)
+    return expr
+
+
+def _value_projection(expr: ir.Expr) -> ir.TupleGetItemExpr:
+    assert isinstance(expr, ir.TupleGetItemExpr)
+    return expr
+
+
+class BindingContext:
+    def __init__(self, target: ir.Expr | None = None):
+        self.target = target
+        self.temps: list[ir.Expr] = []
+        self.bindings: list[tuple[str, Any]] = []
+
+    def let_temp(self, node: ir.Expr, hint: str) -> ir.Var:
+        self.temps.append(node)
+        return ir.Var(hint, node.type, ir.Span.unknown())
+
+    def resolve_staged_local(self, expr: ir.Expr) -> tuple[Any, str]:
+        return (self, "target") if expr is self.target else (None, "")
+
+    def rt_bind(self, name: str, value: Any, *, via: Any) -> None:
+        assert via is self
+        self.bindings.append((name, value))
+
+
+def test_tuple_construction_projection_and_shared_producer_binding():
+    tensor = pl.tensor.create([8, 16], pl.FP32)
+    scalar = from_int(3, pl.INT32)
+    value = runtime_tuple(tensor, scalar)
+    expr = value.unwrap()
+    assert isinstance(expr, ir.MakeTuple)
+    assert expr.elements[0] is tensor.unwrap()
+    assert expr.elements[1] is scalar.unwrap()
+    first, second = value
+    assert isinstance(first, pl.Tensor)
+    assert isinstance(second, pl.Scalar)
+    context = BindingContext()
+    first.__trace_bind__(context, "first")
+    getattr(second, "__trace_bind__")(context, "second")
+    value[0].__trace_bind__(context, "again")
+    assert context.temps == [expr]
+    assert _value_projection(first.unwrap()).tuple is _value_projection(second.unwrap()).tuple
+    assert isinstance(_value_projection(first.unwrap()).tuple, ir.Var)
+
+
+@pytest.mark.parametrize("nested_first", [True, False])
+def test_nested_tuple_projections_share_outer_producer(nested_first):
+    inner = runtime_tuple(from_int(1, pl.INT32), from_int(2, pl.INT32))
+    outer = runtime_tuple(inner, from_int(3, pl.INT32))
+    nested, sibling = outer
+    first, second = nested[0], nested[1]
+    context = BindingContext()
+    order = (first, sibling, second) if nested_first else (sibling, first, second)
+    for value in order:
+        value.__trace_bind__(context, "value")
+    producer, projection = context.temps
+    assert producer is outer.unwrap()
+    assert _value_projection(projection).tuple is _value_projection(sibling.unwrap()).tuple
+    assert _value_projection(first.unwrap()).tuple is _value_projection(second.unwrap()).tuple
+
+
+def test_replaced_nested_tuple_detaches_pending_projections():
+    inner = runtime_tuple(from_int(1, pl.INT32), from_int(2, pl.INT32))
+    nested = runtime_tuple(inner, from_int(3, pl.INT32))[0]
+    first, second = nested
+    replacement = runtime_tuple(from_int(4, pl.INT32), from_int(5, pl.INT32)).unwrap()
+    nested.__trace_replace_expr__(replacement)
+    context = BindingContext()
+    first.__trace_bind__(context, "first")
+    second.__trace_bind__(context, "second")
+    assert not hasattr(nested, "__trace_bind__")
+    assert context.temps == [replacement]
+
+
+def test_bound_tuple_projects_without_reemitting_and_replacement_resets_state():
+    value = runtime_tuple(from_int(1, pl.INT32), from_int(2, pl.INT32))
+    variable = ir.Var("pair", value.type, ir.Span.unknown())
+    bound: Any = wrap_expr(variable, variable.type)
+    assert not hasattr(bound[0], "__trace_bind__")
+    assert bound[0].unwrap().tuple is variable
+    context = BindingContext()
+    value[0].__trace_bind__(context, "first")
+    replacement = runtime_tuple(from_int(3, pl.INT32), from_int(4, pl.INT32)).unwrap()
+    value.__trace_replace_expr__(replacement)
+    value[1].__trace_bind__(context, "second")
+    assert context.temps == [context.temps[0], replacement]
+    assert len(context.temps) == 2
+
+
+def test_tuple_annotations_remain_structural():
+    annotation = runtime_tuple[pl.Tensor[[8, 16], pl.FP32], pl.Scalar[pl.INT32]]
+    expected = ir.TupleType(
+        [
+            annotation_to_type(pl.Tensor[[8, 16], pl.FP32]),
+            ir.ScalarType(pl.INT32),
+        ]
+    )
+    assert annotation_to_type(annotation) == expected
+    assert annotation_to_type(runtime_tuple(pl.Tensor[[8, 16], pl.FP32], pl.Scalar[pl.INT32])) == expected
+    assert annotation_to_type(runtime_tuple(pl.Scalar[pl.INT32], pl.Scalar[pl.FP32])) == ir.TupleType(
+        [ir.ScalarType(pl.INT32), ir.ScalarType(pl.FP32)]
+    )
+    assert annotation_to_type(runtime_tuple(pl.Ptr, pl.Scalar[pl.INT32])) == annotation_to_type(
+        runtime_tuple[pl.Ptr, pl.Scalar[pl.INT32]]
+    )
+    assert annotation_to_type(pl.Tuple([pl.Tensor[[8, 16], pl.FP32], pl.Scalar[pl.INT32]])) == expected
+    with pytest.raises(RuntimeError, match="annotation-only"):
+        annotation.unwrap()
+
+
+def test_tensor_shape_and_subscript_contract():
+    tensor = pl.tensor.create([8, 16], pl.FP32)
+    assert tensor.shape == (8, 16)
+    assert getattr(pl.Tensor, "shape", None) is None
+    assert isinstance(tensor[2, 3], pl.Scalar)
+    assert _value_call(tensor[2, 3].unwrap()).op.name == ir.get_op("tensor.read").name
+    row = tensor[2]
+    assert isinstance(row, pl.Tensor)
+    assert row.shape == (16,)
+    assert tensor[1:4, :].shape == (3, 16)
+    with pytest.raises(TypeError, match="slice step"):
+        tensor[::2]
+    with pytest.raises(TypeError, match="indices"):
+        tensor[0, 0, 0]
+
+
+def test_dynamic_shape_read_and_bind_dynamic_guard():
+    extent = pl.dynamic("value_extent")
+    tensor_type = annotation_to_type(pl.Tensor[[extent, 16], pl.FP32])
+    tensor = pl.Tensor(expr=ir.Var("tensor", tensor_type, ir.Span.unknown()))
+    assert tensor.shape[0].unwrap().op.name == ir.get_op("tensor.dim").name
+    assert tensor.shape[1] == 16
+    tensor.bind_dynamic(0, extent)
+    with pytest.raises(NotImplementedError, match="static"):
+        tensor.bind_dynamic(1, extent)
+
+
+@pytest.mark.parametrize(
+    ("compare", "kind"), [(operator.lt, 2), (operator.le, 3), (operator.gt, 4), (operator.ge, 5)]
+)
+def test_tensor_ordering_uses_existing_comparison_ops(compare, kind):
+    tensor = pl.tensor.create([8, 16], pl.FP32)
+    result = compare(tensor, 2.0)
+    assert isinstance(result, pl.Tensor)
+    assert _value_call(result.unwrap()).op.name == ir.get_op("tensor.cmp").name
+    assert _value_call(result.unwrap()).kwargs["cmp_type"] == kind
+
+
+def test_tile_slice_preserves_allocation_and_intersects_valid_shape():
+    tile_type = annotation_to_type(pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[6, 10])])
+    tile = pl.Tile(expr=ir.Var("tile", tile_type, ir.Span.unknown()))
+    sliced = tile[2:8, 3:16].unwrap()
+    sliced_type = cast(ir.TileType, sliced.type)
+    assert isinstance(sliced_type, ir.TileType)
+    assert sliced_type.tile_view is not None
+    assert [to_int(extent) for extent in sliced_type.shape] == [6, 13]
+    assert [to_int(extent) for extent in sliced_type.tile_view.valid_shape] == [4, 7]
+    assert isinstance(tile[1, 2], pl.Scalar)
+    with pytest.warns(UserWarning, match="auto-promoting"):
+        row = tile[1]
+    assert isinstance(row, pl.Tile)
+    row_type = row.unwrap().type
+    assert isinstance(row_type, ir.TileType)
+    assert [to_int(extent) for extent in row_type.shape] == [1, 16]
+    with pytest.raises(TypeError, match="dynamic lower bounds"):
+        tile[pl.Scalar(expr=ir.Var("index", ir.ScalarType(pl.INDEX), ir.Span.unknown())) :]
+
+    uint_stop = pl.Scalar(expr=ir.Var("uint_stop", ir.ScalarType(pl.UINT64), ir.Span.unknown()))
+    uint_view = cast(ir.TileType, tile[4:uint_stop, :].unwrap().type).tile_view
+    assert uint_view is not None
+    # The lower-bound clamp is cast to INDEX before subtraction, preventing
+    # UINT64 underflow when the dynamic stop is below the slice start.
+    assert "pl.cast" in str(uint_view.valid_shape[0])
+
+
+@pytest.mark.parametrize("kind", ["Tensor", "Tile"])
+def test_shaped_writes_rebind_through_frame_and_reject_unsupported_windows(kind):
+    facade: Any = pl.Tensor if kind == "Tensor" else pl.Tile
+    target_type = annotation_to_type(facade[[8, 16], pl.FP32])
+    source_type = annotation_to_type(facade[[2, 16], pl.FP32])
+    target = facade(expr=ir.Var("target", target_type, ir.Span.unknown()))
+    source = facade(expr=ir.Var("source", source_type, ir.Span.unknown()))
+    with pytest.raises(TypeError, match="traced kernel"):
+        target[1:3] = source
+    context = BindingContext(target.unwrap())
+    token = set_active_frame(context)
+    try:
+        target[1:3] = source
+        assert len(context.bindings) == 1
+        assert context.bindings[0][0] == "target"
+        assert context.bindings[0][1].unwrap().op.name == ir.get_op(f"{kind.lower()}.assemble").name
+        with pytest.raises(TypeError, match="slice step"):
+            target[::2] = source
+        with pytest.raises(TypeError, match="scalar indices"):
+            target[1] = source
+        with pytest.raises(TypeError, match="shape mismatch"):
+            target[1:4] = source
+        assert len(context.bindings) == 1
+    finally:
+        reset_active_frame(token)
+    assert active_frame() is None
+
+
+def test_array_host_update_and_traced_rebind():
+    array = pl.array.create(4, pl.INT32)
+    array[0] = 7
+    assert _value_call(array.unwrap()).op.name == ir.get_op("array.update_element").name
+    assert isinstance(array[0], pl.Scalar)
+    original = array.unwrap()
+    context = BindingContext(original)
+    token = set_active_frame(context)
+    try:
+        array[1] = 9
+        assert array.unwrap() is original
+        assert len(context.bindings) == 1
+        with pytest.raises(TypeError, match="scalar index"):
+            array[:] = 1
+    finally:
+        reset_active_frame(token)
+
+
+def test_ambient_nested_context_restores_parent_on_exception():
+    outer = BindingContext()
+    outer_token = set_active_frame(outer)
+    try:
+        inner_token = set_active_frame(BindingContext())
+        try:
+            assert active_frame() is not outer
+        finally:
+            reset_active_frame(inner_token)
+        assert active_frame() is outer
+    finally:
+        reset_active_frame(outer_token)
+    assert active_frame() is None
 
 
 if __name__ == "__main__":
