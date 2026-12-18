@@ -338,6 +338,7 @@ class DistributedCodegen : public CodegenBase {
   bool has_internal_domains_ = false;
   std::string domain_prefix_var_;
   std::string persistent_var_;
+  std::string rdma_config_var_;
   bool is_worker_context_{false};
   int task_args_counter_{0};  // Counter for generating unique TaskArgs variable names
 

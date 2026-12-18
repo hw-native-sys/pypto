@@ -70,7 +70,12 @@ const bool registered = [] {
 }();
 }  // namespace
 
-std::vector<BackendCapability> Backend910::GetCapabilities() const { return GetAscendCapabilities(*this); }
+std::vector<BackendCapability> Backend910::GetCapabilities() const {
+  auto capabilities = GetAscendCapabilities(*this);
+  capabilities.push_back({std::string(ascend_capabilities::kRdmaAsync),
+                          "A3 RDMA Tile sessions and deferred completion", "Requires the RDMA runtime SDK."});
+  return capabilities;
+}
 
 OpSupportResult Backend910::CheckTypeSupport(const ir::TypePtr& type, bool device) const {
   return CheckAscendTypeSupport(*this, type, device);
