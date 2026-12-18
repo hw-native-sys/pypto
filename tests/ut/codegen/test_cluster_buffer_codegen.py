@@ -205,3 +205,7 @@ def test_bind_cluster_buffer_python_printer_roundtrip():
     assert "pl.tile.bind_cluster_buffer(" in printed
     reparsed = pl.parse_program(printed)
     ir.assert_structural_equal(prog, reparsed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
