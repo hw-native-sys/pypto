@@ -195,9 +195,8 @@ REGISTER_OP("pld.tile.put_async")
 REGISTER_OP("pld.system.wait_event")
     .set_description(
         "Block until an asynchronous transfer event completes within its producing session "
-        "and yield a BOOL success flag. Lowers to the ISA event.Wait(session); registers no "
-        "task-completion condition. The event must come from a submission on the same "
-        "session.")
+        "and yield a BOOL success flag. On A5 the issuing AIV polls the completion queue "
+        "through Simpler without registering a task-completion condition.")
     .set_op_category("DistributedOp")
     .add_argument("event", "Distributed PUT or GET completion event")
     .add_argument("session", "Optional originating session for tile events only")

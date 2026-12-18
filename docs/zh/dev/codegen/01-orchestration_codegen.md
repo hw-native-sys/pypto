@@ -98,8 +98,11 @@ PyPTO 均选择 Simpler 的 `host_build_graph` 实现。
 每个 chip 子制品（包括内建集合通信）都会把实际实现写入 `kernel_config.py`。
 加载以前编好的制品时使用其中记录的实现。
 
-HBG 的编排 API 位于 `src/common/host_build_graph/host/orchestration/`；
-Graph 代码还会包含 `host_build_graph/host/graph_boundary_match.h`。
+HBG 按架构选择 `src/<arch>/runtime/host_build_graph/common/orchestration_api.h`。
+单独生成 A5 编排代码时，须先配置 Ascend950 后端。未配置目标时，独立生成的代码使用 A2/A3 的调用签名。
+A5 上每次调用 `rt_submit_graph` 都会传入 `simpler::hbg::GraphSubmitOptions`，
+使用指定的 `calendar_hash`，默认使用该 Graph 配置的 0 号桶。
+A2/A3 省略该参数。Graph 代码还会包含 `host_build_graph/host/graph_boundary_match.h`。
 内建入口模板通过 `current_orch_context()` 访问 HBG 上下文（Context），
 通过 `current_runtime()` 访问 TensorMap/RingBuffer 上下文。
 
@@ -570,6 +573,8 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 `may_defer`，Graph 函数体内的提交也遵循此规则。
 在 `CCU_SCHED` 和 `CCU_MS` 两种模式下，CCU allgather 降级时都会给 AIV 包装函数加上该属性。
 包装函数向运行时注册 CCU 的 DONE 事件，任务可以在包装函数返回后才完成。
+A5 URMA 传输内核也会设置 `may_defer`。即使是原生 `pld.system.wait_event`，也需要借助本次
+提交的异步组轮询传输完成状态。
 
 对发布或等待对端信号的任务，HBG 还会设置 `launch_spec.set_phase_anchor(true)`。
 代码生成器检查各个实际调度的内核是否调用 `pld.system.notify`、`pld.system.wait` 或

@@ -100,7 +100,10 @@ class TestQuantMxCodegen:
         assert "pto.tmov" in mlir
         assert ("pto.tquant.mx" in mlir) == (dtype == pl.FP8E4M3FN)
         if dtype == pl.FP8E5M2:
-            assert "pto.tcvt" in mlir
+            # Explicit FP32 bounds protect finite results. Preserve NaN groups
+            # through the last conversion, independently of the scale-code cast.
+            payload_cast = next(line for line in mlir.splitlines() if "pto.tcvt" in line and "f8E5M2" in line)
+            assert "satmode = #pto<saturation_mode OFF>" in payload_cast, payload_cast
 
     def test_fp4_raw_small_tile_codegen(self):
         @pl.program

@@ -254,6 +254,7 @@ def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_de
                 "device_id": 0,
                 "dfx_dir": str(tmp_path / "dfx"),
                 "calendar_pgo_mode": 1,
+                "outer_calendar_hash": 17,
                 "ring_overrides": {
                     "ring_task_window": [16, 32, 64, 128],
                     "ring_heap": 512 * 1024 * 1024,
@@ -267,6 +268,7 @@ def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_de
     assert _dep_gen_capture.main([str(spec_path)]) == 0
     config = stub_device_runner._execute_on_device.call_args.kwargs["config"]
     assert config.calendar_pgo_mode == 1
+    assert config.outer_calendar_hash == 17
     assert config.ring_task_window == [16, 32, 64, 128]
     assert config.ring_heap == 512 * 1024 * 1024
     assert config.ring_dep_pool == [64, 0, 0, 256]

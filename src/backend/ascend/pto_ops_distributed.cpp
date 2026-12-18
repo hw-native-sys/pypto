@@ -1564,9 +1564,12 @@ static std::string MakeWaitEventCodegenPTO(const CallPtr& op, codegen::CodegenBa
   const auto event = cg.GetExprAsCode(op->args_[0]);
   const auto session = cg.GetExprAsCode(op->args_[1]);
   const auto session_ref = EmitUrmaSessionRef(cg, session);
-  const auto signature = std::string("(") + kUrmaEvent + ", " + kSessionRef + ") -> i1";
+  const auto raw_args = cg.GetDeferredCompletionRawArgsSSA();
+  INTERNAL_CHECK_SPAN(!raw_args.empty(), op->span_) << "Native URMA wait requires raw dispatch arguments";
+  const auto signature = std::string("(!pto.ptr<i64>, ") + kUrmaEvent + ", " + kSessionRef + ") -> i1";
   cg.RegisterUrmaAdapter("pypto_urma_wait_event", signature);
-  const auto call = "func.call @pypto_urma_wait_event(" + event + ", " + session_ref + ") : " + signature;
+  const auto call =
+      "func.call @pypto_urma_wait_event(" + raw_args + ", " + event + ", " + session_ref + ") : " + signature;
   cg.SetCurrentExprValue(EmitUrmaCallResult(cg, call, "i1", "false"));
   return "";
 }

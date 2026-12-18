@@ -171,8 +171,10 @@ counts 必须在 `[0,C]` 内，有效 index 必须在 `[0,Nmax)` 内。这些是
 SIMT 构造多 SGE WRITE SQE，每个 SQE 最多包含十二条完整输入行，固定占四个
 WQEBB，未使用的尾部 WQEBB 填 NOP。每个远端 peer 的整次发送必须装入其 SQ，
 即 `ceil(send_counts[peer] / 12) * 4 <= sqDepth`，内核在提交前断言检查。
-每段最多 64 个 SQE，构造完成后敲一次 doorbell，段间不等待。只有整次发送的
-最后一个 WRITE 使用 strong ordering、fence 并请求 CQE，全部提交后统一等待一次。
+每段最多 64 个 SQE，构造完成后敲一次 doorbell，段间不等待。最后一个 WRITE
+用满四个 WQEBB 时，由该 WRITE 请求带 fence 的 CQE。否则由最后一个填充 NOP
+发出请求，确保 CQE 覆盖全部已提交的 WQEBB。全部提交后，发送端 AIV 通过
+Simpler 消费这唯一一个 CQE。
 SQ head 按 WQEBB 计数，ISA 的 submittedWqeCount 每次非空远端 peer 发送只加一。
 最后执行完成 barrier。
 self 直接使用 TLOAD/TSTORE，采用 8 个 8 KiB UB stage 的环形流水，每个本地

@@ -182,7 +182,7 @@ compiled(*tensors, config=config)
 | 由谁读取 | 类型 | 字段 |
 | -------- | ---- | ---- |
 | `ir.compile` | `CompileOptions` | `backend_type`、`execution_mode`（兼容旧 `platform`）、`strategy`、`dump_passes`、`dump_ptoas_passes`、`profiling`（`compile_profiling`）、`diagnostic_phase`、`disabled_diagnostics`、`analyze_auto_scopes_for_deps`、`output_dir`（`save_kernels_dir`）、`memory_planner`、`sync_strategy`、`distributed_config`, `allow_reg_spill` |
-| Worker 初始化与派发 | `RunOptions` | `platform`、`device_id`、固定的[环形缓冲区容量](05-runtime-ring-sizing.md)、`calendar_pgo_mode` 和内嵌的 `DfxOptions` |
+| Worker 初始化与派发 | `RunOptions` | `platform`、`device_id`、固定的[环形缓冲区容量](05-runtime-ring-sizing.md)、`calendar_pgo_mode`、`outer_calendar_hash` 和内嵌的 `DfxOptions` |
 | 一次派发采集哪些诊断 | `DfxOptions` | `enable_chip_swimlane`、`enable_dump_args`、`enable_pmu`、`enable_dep_gen`、`enable_scope_stats`（[DFX](03-runtime-dfx.md)） |
 | 仅系统测试 harness | —— | `rtol`、`atol`、`golden_data_dir`、`save_kernels`、`codegen_only` |
 | 无人读取 —— 派生 | —— | `backend_type`，是 RunConfig 的 `arch` 存储字段的构造及读取别名 |

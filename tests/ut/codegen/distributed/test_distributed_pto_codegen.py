@@ -2806,7 +2806,9 @@ def _urma_native_event_pairs(
     ]
     waits = [
         (slot, refs[ref])
-        for slot, ref in re.findall(r"func.call @pypto_urma_wait_event\((%\w+), (%\w+)\)", mlir)
+        for slot, ref in re.findall(
+            r"func.call @pypto_urma_wait_event\(%__pypto_deferred_raw_args, (%\w+), (%\w+)\)", mlir
+        )
     ]
     return submits, waits
 
@@ -2936,7 +2938,8 @@ def test_urma_native_calls_stay_before_success_flag_loop(tmp_path):
     "program_factory",
     [_controlled_scatter_program, _mixed_gather_put_program, _urma_wait_before_loop_program],
 )
-def test_urma_native_wait_compiles_with_a5_runtime(tmp_path, program_factory):
+@pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_urma_native_wait_compiles_with_a5_runtime(tmp_path, program_factory, runtime_name):
     if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
         pytest.skip("Requires PTOAS, CANN and PTO-ISA for A5 kernel compilation")
     pytest.importorskip("simpler_setup")
@@ -2948,7 +2951,7 @@ def test_urma_native_wait_compiles_with_a5_runtime(tmp_path, program_factory):
     source = tmp_path / "native_wait.cpp"
     source.write_text(generate(program, str(tmp_path))["kernels/aiv/kernel.cpp"])
     assert KernelCompiler("a5").compile_incore(
-        str(source), runtime_name="tensormap_and_ringbuffer", pto_isa_root=os.environ["PTO_ISA_ROOT"]
+        str(source), runtime_name=runtime_name, pto_isa_root=os.environ["PTO_ISA_ROOT"]
     )
 
 
@@ -3065,6 +3068,9 @@ def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, case
     assert ("pypto_urma_native_get_f32(" in source) == with_native_get
     if with_get or with_native_get:
         assert f"{scratch_bytes} / sizeof(PyptoScatterDescriptors)" in source
+    if with_native_get:
+        assert "policies[" not in source
+        assert "modes[" not in source
 
 
 def test_urma_gather_put_orders_producer_store_before_submission():
@@ -3389,7 +3395,7 @@ def test_urma_gather_put_dynamic_size_cannot_wrap_before_validation():
 
 
 def test_urma_gather_put_wait_event_uses_submitting_session():
-    """Both wait forms consume their own native event. Only the last PUT belongs to Simpler."""
+    """Both waits poll on the issuing AIV. Only the last PUT registers a task completion."""
     mlir = _generate_mlir_a5(_mixed_gather_put_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
     submits, waits = _urma_native_event_pairs(mlir, "put")

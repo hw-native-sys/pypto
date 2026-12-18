@@ -53,7 +53,7 @@ from pypto.backend import BackendType
 from pypto.ir.param_info import collect_output_values
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
-from . import _ring_config
+from . import _calendar, _ring_config
 from .runner import RunConfig, _dfx_executions
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 
@@ -217,7 +217,9 @@ class ChipWorker(Worker):
         # #710); we cache per-callable handles so repeated runs of the same
         # compiled program inside one `with ChipWorker:` block re-use the same
         # registration.
-        self._cid_cache: dict[int, Any] = {}
+        # Simpler may register a copy when Calendar reuse is disabled.
+        # Retain the original too so its id cannot be recycled under a live handle.
+        self._cid_cache: dict[int, tuple[Any, Any]] = {}
         # Live RegistrationHandles, so close() can mark them closed
         # synchronously. Weak refs so handles GC'd before close() don't
         # keep the dict alive forever.
@@ -306,7 +308,7 @@ class ChipWorker(Worker):
             # Explicit unregister is best-effort. Simpler.close() owns the full
             # registry teardown; retain the cache until close succeeds so a
             # failed close never looks like completed cleanup in PyPTO state.
-            for cid in self._cid_cache.values():
+            for _, cid in self._cid_cache.values():
                 with suppress(Exception):
                     self._impl.unregister(cid)
             for handle in list(self._handles):
@@ -633,7 +635,12 @@ class ChipWorker(Worker):
         orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
         cfg = compiled._build_call_config(rc, dfx_dir=dfx_dir)
         previous = _dfx_executions(dfx_dir)
-        self._run_chip(compiled.chip_callable, orch_args, cfg)
+        self._run_chip(
+            compiled.chip_callable,
+            orch_args,
+            cfg,
+            host_tensor_indices=compiled.runtime_config.get("host_tensor_indices", ()),
+        )
 
         if dfx_dir is not None:
             from .runner import _collect_dfx_artifacts  # noqa: PLC0415
@@ -665,11 +672,7 @@ class ChipWorker(Worker):
         self._require_initialized("register")
         self._check_binding(compiled)
         cc = compiled.chip_callable  # triggers _compile_and_assemble lazily
-        key = id(cc)
-        cid = self._cid_cache.get(key)
-        if cid is None:
-            cid = self._impl.register(cc)
-            self._cid_cache[key] = cid
+        cid = self._register_chip(cc, compiled.runtime_config.get("host_tensor_indices", ()))
         handle = RegistrationHandle(self, compiled, cid)
         self._handles.add(handle)
         return handle
@@ -678,7 +681,23 @@ class ChipWorker(Worker):
     # Internal hook for the runner reuse path
     # ------------------------------------------------------------------
 
-    def _run_chip(self, chip_callable: Any, orch_args: Any, cfg: Any) -> None:
+    def _register_chip(self, chip_callable: Any, host_tensor_indices: Sequence[int]) -> Any:
+        key = id(chip_callable)
+        cached = self._cid_cache.get(key)
+        if cached is None:
+            # Tensor data used for HOST control flow is absent from the
+            # argument signature. Opt only those callables out of plan reuse.
+            if host_tensor_indices and _calendar.uses_calendar(self.platform, self.runtime):
+                cid = self._impl.register(chip_callable, disable_pgo=True)
+            else:
+                cid = self._impl.register(chip_callable)
+            self._cid_cache[key] = (chip_callable, cid)
+            return cid
+        return cached[1]
+
+    def _run_chip(
+        self, chip_callable: Any, orch_args: Any, cfg: Any, *, host_tensor_indices: Sequence[int] = ()
+    ) -> None:
         """Dispatch *chip_callable* on the underlying simpler ``Worker``.
 
         Registers the callable (caching its cid) and runs it. The simpler
@@ -688,11 +707,9 @@ class ChipWorker(Worker):
         """
         if not self._initialized:
             raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
-        key = id(chip_callable)
-        cid = self._cid_cache.get(key)
-        if cid is None:
-            cid = self._impl.register(chip_callable)
-            self._cid_cache[key] = cid
+        cid = self._register_chip(chip_callable, host_tensor_indices)
+        if not host_tensor_indices and _calendar.uses_calendar(self.platform, self.runtime):
+            cfg.outer_calendar_hash = _calendar.task_calendar_hash(cfg.outer_calendar_hash, orch_args)
         self._impl.run(cid, orch_args, cfg)
 
     # ------------------------------------------------------------------

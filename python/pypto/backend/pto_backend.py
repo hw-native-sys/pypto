@@ -453,16 +453,33 @@ static __aicore__ void pypto_urma_fail(AsyncCtx& ctx, int32_t code) {
 _URMA_SESSION_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
 extern "C" {
-// A native GET can change these policies on the same mutable session. Both
-// Simpler and a waitable Gather PUT need an immediate request with its own CQE.
+// A5 ships only .text. Both native GET and PUT must map controls without
+// indexing an enum table in .rodata (#3808).
+static __aicore__ void pypto_urma_set_native_controls(
+    pto::comm::AsyncSession& session, uint32_t policy, uint32_t mode, uint32_t batch_size) {
+  using Policy = pto::comm::urma::UrmaCqePolicy;
+  using Mode = pto::comm::AsyncSubmitMode;
+  session.cfg.urma.cqePolicy =
+      policy == 0 ? Policy::OneCqe : policy == 1 ? Policy::NoCqe : Policy::Final;
+  session.submitMode =
+      mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
+  session.batchSize = batch_size;
+}
+
+// A native post can change the shared session. Simpler deferred completion
+// requires an immediate request with its own CQE.
 static __aicore__ void pypto_urma_set_deferred_defaults(pto::comm::AsyncSession& session) {
   session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;
   session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;
   session.batchSize = UINT32_MAX;
 }
 
-static __aicore__ bool pypto_urma_wait_event(pto::comm::AsyncEvent event, pto::comm::AsyncSession& session) {
-  return event.Wait(session);
+static __aicore__ bool pypto_urma_wait_event(
+    __gm__ int64_t* raw_args, pto::comm::AsyncEvent event, pto::comm::AsyncSession& session) {
+  // ExternalPoller queues need Simpler to advance their tails. ISA Wait alone
+  // only observes progress. HBG uses the issuing task's context to own the rows.
+  AsyncCtx async = get_async_ctx(raw_args);
+  return simpler::urma::wait_native_event(async, session, event);
 }
 
 static __aicore__ __gm__ int8_t* pypto_urma_workspace(__gm__ int64_t* comm_raw) {
@@ -519,13 +536,7 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
   // The one-segment DSL operation maps to this ISA revision's contiguous GET.
   // Only the deferred path registers completion with the enclosing Simpler task.
   if constexpr (Native) {
-    using Policy = pto::comm::urma::UrmaCqePolicy;
-    using Mode = pto::comm::AsyncSubmitMode;
-    constexpr Policy policies[] = {Policy::OneCqe, Policy::NoCqe, Policy::Final};
-    constexpr Mode modes[] = {Mode::IMMEDIATE, Mode::DEFER, Mode::DEFER_AND_SUBMIT};
-    session.cfg.urma.cqePolicy = policies[policy];
-    session.submitMode = modes[mode];
-    session.batchSize = batch_size;
+    pypto_urma_set_native_controls(session, policy, mode, batch_size);
     auto event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, source, session, static_cast<uint32_t>(peer));
     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -581,19 +592,9 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
   pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
   dsb(DSB_DDR);
 #endif
-  // Each completion has a single owner. A native wait consumes the ISA event
-  // directly, so it must not also be registered with the task.
+  // The issuing AIV owns native completion. Register only deferred requests with the task.
   if constexpr (Native) {
-    using Policy = pto::comm::urma::UrmaCqePolicy;
-    using Mode = pto::comm::AsyncSubmitMode;
-    // Map controls with conditional expressions instead of constexpr lookup
-    // tables: A5 packaging ships .text only, so a table read from .rodata yields
-    // garbage (#3808).
-    session.cfg.urma.cqePolicy =
-        policy == 0 ? Policy::OneCqe : policy == 1 ? Policy::NoCqe : Policy::Final;
-    session.submitMode =
-        mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
-    session.batchSize = batch_size;
+    pypto_urma_set_native_controls(session, policy, mode, batch_size);
     auto event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, &desc.source, 1, session, static_cast<uint32_t>(peer));
     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);

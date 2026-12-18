@@ -887,7 +887,11 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             f"L3 execution is not yet exposed at the pypto user-API layer."
         )
 
-    from .runner import _normalize_dump_args_level, _normalize_swimlane_level  # noqa: PLC0415
+    from .runner import (  # noqa: PLC0415
+        _apply_dispatch_overrides,
+        _normalize_dump_args_level,
+        _normalize_swimlane_level,
+    )
 
     # Validate the level here too, so both entry points reject an out-of-range
     # request identically instead of letting the CallConfig setter clamp it.
@@ -925,10 +929,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     cfg.enable_scope_stats = enable_scope_stats
     if output_prefix:
         cfg.output_prefix = output_prefix
-    if config is not None:
-        from .runner import _apply_dispatch_overrides  # noqa: PLC0415
-
-        _apply_dispatch_overrides(cfg, config)
+    _apply_dispatch_overrides(cfg, config)
 
     env = runtime_env or {}
     active = _PyptoWorker.current(
@@ -944,7 +945,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
 
             _ring_config.check_compatible(active._config, config)
             wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
-            active._run_chip(chip_callable, wire_args, cfg)
+            active._run_chip(chip_callable, wire_args, cfg, host_tensor_indices=host_tensor_indices)
             return
         # The one-shot path opens its own device context, so it takes the same
         # lock ChipWorker.init() does -- see _device_init_lock's rationale.
