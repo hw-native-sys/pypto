@@ -138,6 +138,11 @@ def test_cluster_lease_preserves_submit_dependencies_and_emits_placement(tmp_pat
 
 
 def test_cluster_placement_rejects_unsupported_backend_and_runtime(tmp_path):
+    a5_spec = backend.get_ascend_target_spec(backend.get_backend_instance(BackendType.Ascend950))
+    a2a3_spec = backend.get_ascend_target_spec(backend.get_backend_instance(BackendType.Ascend910))
+    assert a5_spec is not None and a5_spec.supports_task_cluster_placement
+    assert a2a3_spec is not None and not a2a3_spec.supports_task_cluster_placement
+
     backend.reset_for_testing()
     with pytest.raises(Error, match="BackendCapabilitiesValid"):
         with passes.PassContext([], passes.VerificationLevel.BASIC):
@@ -210,3 +215,7 @@ def test_cluster_placement_python_printer_roundtrip():
     assert "pl.system.set_task_cluster_lease(" in printed
     reparsed = pl.parse_program(printed)
     ir.assert_structural_equal(prog, reparsed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
