@@ -511,6 +511,7 @@ def build_tile_ops_test_program(dtype: DataType = DataType.FP32):
     return BlockOperationsTest
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 class TestBlockOpsCodegen910:
     """Tests for 910 PTO backend tile-level operations code generation."""
 
@@ -5934,7 +5935,7 @@ class TestTileMoveAccAddressInvariant:
     rejects any same-address move instead of masking an upstream mismatch.
     """
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, *, require_split: bool = False) -> str:
         """Generate MLIR for all InCore functions, joined by blank lines.
 
         Programs that lower to split AIC/AIV kernels (e.g. ``split=UP_DOWN``)
@@ -5951,6 +5952,13 @@ class TestTileMoveAccAddressInvariant:
         funcs = list(optimized.functions.values())
         assert funcs, "Program has no functions"
         incore = [f for f in funcs if ir.is_incore_type(f.func_type)]
+        if require_split:
+            # #1352 only reproduces on the AIC side of an AIC/AIV split. Check
+            # the very same lowered functions that will be handed to codegen.
+            assert len(incore) >= 2, (
+                f"Expected explicit UP_DOWN regions to produce split InCore variants for #1352, "
+                f"got {len(incore)} InCore function(s)"
+            )
         targets = incore if incore else [funcs[0]]
         return "\n\n".join(
             codegen_instance.generate(ir.Program([f], f.name, optimized.span)) for f in targets
@@ -6011,6 +6019,7 @@ class TestTileMoveAccAddressInvariant:
             f"Generated MLIR contains invalid pto.tmov acc→acc (regression #1310):\n{mlir}"
         )
 
+    @pytest.mark.usefixtures("reuse_roundtrip_parse")
     def test_pipeline_matmul_acc_no_acc_to_acc_tmov(self):
         """Dual-accumulator pl.pipeline(stage=2) matmul_acc must not produce
         pto.tmov acc→acc (#1352).
@@ -6093,20 +6102,7 @@ class TestTileMoveAccAddressInvariant:
                 out = pl.assemble(out, out_tile, [0, 0])
                 return out
 
-        # Guard: assert explicit UP_DOWN regions produced split InCore kernels.
-        # The acc→acc regression only exists on the AIC side after the AIC/AIV
-        # split, so without this guard a split-lowering regression would make
-        # the test pass vacuously and stop covering #1352.
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
-        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(PipelineGateUpProg)
-        incore = [f for f in optimized.functions.values() if ir.is_incore_type(f.func_type)]
-        assert len(incore) >= 2, (
-            f"Expected explicit UP_DOWN regions to produce split InCore variants for #1352, "
-            f"got {len(incore)} InCore function(s)"
-        )
-
-        mlir = self._generate_mlir(PipelineGateUpProg)
+        mlir = self._generate_mlir(PipelineGateUpProg, require_split=True)
         assert not self._has_acc_to_acc_tmov(mlir), (
             f"Generated MLIR contains invalid pto.tmov acc→acc (regression #1352):\n{mlir}"
         )
@@ -8010,6 +8006,7 @@ class TestB03TriAndGatherCodegen:
             self._generate_mlir(Prog)
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 class TestA5MixedFp8MatmulCodegen:
     """`pto.tmatmul` family with the A5 mixed FP8 operand pairs.
 
@@ -8133,6 +8130,7 @@ class TestA5MixedFp8MatmulCodegen:
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("lhs_dtype,rhs_dtype,lhs_text,rhs_text", _A5_PAIRS)
     @pytest.mark.parametrize(
         "form,isa_macro",
@@ -8142,9 +8140,10 @@ class TestA5MixedFp8MatmulCodegen:
         self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, isa_macro
     ):
         """The real assembler, not just our own expectation of it, accepts the pair."""
-        mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
+        # The matching operand-dtype test already checks this MLIR on every host.
         if find_ptoas_binary() is None:
             pytest.skip("PTOAS is not available")
+        mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert isa_macro in cpp
 
@@ -8155,6 +8154,7 @@ class TestA5MixedFp8MatmulCodegen:
             self._generate_mlir(self._matmul_program(pl.FP8E4M3FN, pl.FP8E5M2, form), BackendType.Ascend910)
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 class TestA5GemvCodegen:
     """`pto.tgemv` family on A5: the FP8 / HF8 operand pairs and the Acc bridge.
 
@@ -8293,18 +8293,21 @@ class TestA5GemvCodegen:
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype", "lhs_text", "rhs_text"), _FP8_PAIRS)
     @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
     def test_fp8_gemv_compiles_with_native_ptoas(
         self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
     ):
         """The real assembler, not just our own expectation of it, accepts the pair."""
-        mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
+        # The matching operand-dtype test already checks this MLIR on every host.
         if find_ptoas_binary() is None:
             pytest.skip("PTOAS is not available")
+        mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert isa_macro in cpp
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(("dtype", "out_dtype", "dtype_text"), _WIDE_PAIRS)
     @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
     def test_wide_gemv_compiles_with_native_ptoas(

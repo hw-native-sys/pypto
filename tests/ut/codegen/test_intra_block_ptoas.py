@@ -22,8 +22,14 @@ from types import ModuleType
 import pytest
 from pypto import backend
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 
-pytestmark = pytest.mark.ptoas_compile
+# The IR suite already runs these contracts without native compilation.
+# Skip before the wrappers repeat the pass pipeline on hosts without PTOAS.
+pytestmark = [
+    pytest.mark.ptoas_compile,
+    pytest.mark.skipif(find_ptoas_binary() is None, reason="PTOAS is not available"),
+]
 
 
 @pytest.fixture(scope="module")

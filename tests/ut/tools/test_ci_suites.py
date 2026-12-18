@@ -14,6 +14,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -395,6 +396,97 @@ def test_unforked_device_suite_splits_isolated_and_dfx_pass_only_when_needed(
     monkeypatch.setattr(run_suite, "run_streaming_command", fake_run_only_iso)
     assert run_suite.execute_suite(spec, out_only_iso, task_submit_device="0", cwd=tmp_path) == 0
     assert len(recorded_only_iso) == 2 and "--forked" in recorded_only_iso[1]
+
+
+@pytest.mark.parametrize(
+    "prepare_code,companion_code,device_code,expected",
+    [(0, 0, 0, 0), (1, 0, None, 1), (0, 1, 0, 1), (0, 124, None, 124), (0, 0, 1, 1)],
+)
+def test_paired_suites_join_before_device_and_propagate_failure(
+    tmp_path, monkeypatch, prepare_code, companion_code, device_code, expected
+):
+    main = SUITES["st-a2a3-dist"]
+    other = SUITES["st-a2a3-multicard"]
+    out = tmp_path / main.name
+    sibling = tmp_path / other.name
+    _write(sibling / "junit.xml", "stale")
+    child = MagicMock()
+    child.__enter__.return_value = child
+    child.wait.return_value = companion_code
+    launch = MagicMock(return_value=child)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    stages = []
+
+    def record(cmd, *, env, cwd):
+        launch.assert_called_once()
+        assert env["PYPTO_CI_SUITE_NAME"] == main.name
+        assert "--device-workers=2" in cmd and "--cards-per-worker=2" in cmd
+        assert f"--prepared-cases={out / 'prepared_cases'}" in cmd
+        assert "--strict-case-discovery" in cmd
+        if "--collect-only" in cmd:
+            stages.append("prepare")
+            child.wait.assert_not_called()
+            assert not (sibling / "junit.xml").exists()
+            assert "--precompile-workers=15" in cmd
+            return prepare_code, "prepare", 2.0
+        stages.append("device")
+        child.wait.assert_called_once()
+        assert device_code is not None
+        assert "--task-submit-device=4,5,6,7" in cmd
+        assert not any(x.startswith("--precompile-workers") for x in cmd)
+        _write(out / "junit.xml", "<testsuite/>")
+        return device_code, "device", 3.0
+
+    monkeypatch.setattr(run_suite, "run_streaming_command", record)
+    assert run_suite.execute_suite(main, out, task_submit_device="4,5,6,7", during_prepare=other) == expected
+    child.wait.assert_called_once()
+    args = launch.call_args.args[0]
+    assert args[args.index("--suite") + 1] == other.name
+    assert args[args.index("--output-dir") + 1] == str(sibling)
+    assert args[args.index("--task-submit-device") + 1] == "4,5,6,7"
+    assert "30m" in args and "--during-prepare" not in args
+    assert stages == (["prepare"] if device_code is None else ["prepare", "device"])
+    assert (out / "junit.xml").is_file()
+    assert (out / "timings.json").is_file()
+    if companion_code:
+        assert (sibling / "junit.xml").is_file()
+        assert json.loads((sibling / "timings.json").read_text())["exit_code"] == companion_code
+
+
+def test_during_prepare_preserves_the_two_device_passes_and_worker_budget(tmp_path, capsys):
+    assert (
+        run_suite.main(
+            [
+                "--suite",
+                "st-a2a3-shard-a",
+                "--during-prepare",
+                "st-a2a3-isolated",
+                "--task-submit-device",
+                "3",
+                "--output-dir",
+                str(tmp_path / "shard-a"),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    prepare, execute = plan["commands"]
+    assert "--pipeline-golden" in prepare["cmd"] and "--pipeline-golden" not in execute["cmd"]
+    assert "--precompile-workers=14" in prepare["cmd"]
+    assert "--task-submit-device=3" not in prepare["cmd"]
+    assert "--task-submit-device=3" in execute["cmd"]
+    assert plan["during_prepare"][-2:] == ["--task-submit-device", "3"]
+    assert SUITES["st-a2a3-isolated"].forked
+    assert SUITES["st-a2a3-isolated"].device_workers == 1
+    assert SUITES["st-a2a3-multicard"].device_workers == 1
+
+
+def test_during_prepare_requires_the_configured_device_pair(tmp_path):
+    with pytest.raises(ValueError, match="Cannot run"):
+        run_suite.execute_suite(
+            SUITES["st-a2a3-shard-a"], tmp_path, during_prepare=SUITES["st-a2a3-multicard"]
+        )
 
 
 if __name__ == "__main__":

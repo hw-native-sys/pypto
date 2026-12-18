@@ -745,13 +745,13 @@ jobs:
   system-tests:
     # Unified two-phase A2/A3 onboard system tests (Shard A + isolated-process):
     #   - st-a2a3-shard-a  : examples + harness + runtime (excluding ops/cross_core/
-    #                        kernel/vpto), combining card-free 16-worker Stage 1
+    #                        kernel/vpto), combining card-free Stage 1
     #                        preparation with a persistent Stage 2 device worker
     #                        (covering @st.cases, direct @pl.jit, and @pytest.mark.dfx).
     #   - st-a2a3-isolated : process-isolated runtime suites (--forked: graph
     #                        execution, cross-process persistent cache, multi-orch L2).
-    # Paired against `system-tests-direct` (st-a2a3-shard-b + st-a2a3-torch-npu +
-    # two-rank KERNEL SHMEM) so both jobs balance to ~16-18m without overlapping.
+    # Run the isolated suite while Stage 1 is card-free. Both must finish
+    # before the Shard A device worker requests this same runner's card.
     #
     # Checkout / install happen under ./st-checkout so they don't collide with
     # other jobs' workspaces.
@@ -834,20 +834,13 @@ jobs:
           # conda, and a job is reverted by deleting this one line.
           toolchain: bundle
 
-      - name: Run A2/A3 system tests (Shard A)
+      - name: Run A2/A3 system tests (Shard A and isolated processes)
         timeout-minutes: 45
         uses: ./.github/actions/run-ci-suite
         with:
           checkout-path: st-checkout
           suite: st-a2a3-shard-a
-          task-submit-device: runner
-
-      - name: Run A2/A3 isolated-process system tests
-        timeout-minutes: 30
-        uses: ./.github/actions/run-ci-suite
-        with:
-          checkout-path: st-checkout
-          suite: st-a2a3-isolated
+          during-prepare: st-a2a3-isolated
           task-submit-device: runner
 
       - name: Kill orphaned task-submit tasks
@@ -1096,20 +1089,13 @@ jobs:
           unset-ring: 'true'
           runtime-targets: build_package_a2a3;build_package_sim
 
-      - name: Run A2/A3 distributed system tests
+      - name: Run A2/A3 distributed and multi-card system tests
         timeout-minutes: 95
         uses: ./.github/actions/run-ci-suite
         with:
           checkout-path: dist-checkout
           suite: st-a2a3-dist
-          task-submit-device: runner
-
-      - name: Run A2/A3 multi-card system tests
-        timeout-minutes: 30
-        uses: ./.github/actions/run-ci-suite
-        with:
-          checkout-path: dist-checkout
-          suite: st-a2a3-multicard
+          during-prepare: st-a2a3-multicard
           task-submit-device: runner
 
       - name: Kill orphaned task-submit tasks

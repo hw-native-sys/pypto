@@ -1179,6 +1179,7 @@ def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
     assert all(attrs.get("test_store_marker") == 2232 for attrs in collector.attrs)
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize(
     "kernel",
     [issue_2232_repro, canonical_split_k_mn],
@@ -1201,6 +1202,7 @@ def test_issue_2232_full_default_pipeline_allocates(kernel):
     assert result is not None
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 def test_predicated_full_default_pipeline_allocates():
     """Without loop-level M/N tiling the predicated spelling does not merely
     lose an optimization -- its full ``[16, 1152]`` INT32 accumulator overflows
@@ -1254,6 +1256,7 @@ def test_canonical_split_k_chooser_accounts_for_full_window_boxing(planner, sour
         assert PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source) is not None
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 def test_canonical_split_k_boundary_codegen_uses_box_aligned_physical_width():
     """Selected K emission still allocates physical N=32 with valid N=16."""
     from pypto.ir.pass_manager import OptimizationStrategy, PassManager  # noqa: PLC0415
@@ -1463,6 +1466,7 @@ class _CanonicalMadOperands(ir.IRVisitor):
         super().visit_call(op)
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize(
     "planner,dbc",
     [
@@ -1509,13 +1513,13 @@ def test_canonical_selected_k_survives_boundaries_and_native_codegen(
     assert "pto.tmatmul" in mlir
     native_ks = {int(k) for k in re.findall(r"!pto.tile_buf<loc=left,[^>]*cols=(\d+)", mlir)}
     assert native_ks == expected_ks
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source = tmp_path / "canonical_selected_k.pto"
-    output = tmp_path / "canonical_selected_k.cpp"
-    source.write_text(mlir)
-    _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level3", "--enable-insert-sync"])
-    assert output.is_file()
+    # Host runs still validate the full pipeline and generated K dimensions.
+    if find_ptoas_binary() is not None:
+        source = tmp_path / "canonical_selected_k.pto"
+        output = tmp_path / "canonical_selected_k.cpp"
+        source.write_text(mlir)
+        _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level3", "--enable-insert-sync"])
+        assert output.is_file()
 
 
 def test_k_only_canonical_fold_preserves_declared_accumulator_slots():
@@ -1623,6 +1627,7 @@ def test_k_only_canonical_fold_preserves_declared_operand_slots(planner, operand
     ir.assert_structural_equal(after, before)
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 def test_ptoas_canonical_boundary_keeps_compatible_legacy_schedule(tmp_path):
     """Retain PTOAS's working schedule instead of its known 76-KiB Left overflow."""
     _backend.reset_for_testing()

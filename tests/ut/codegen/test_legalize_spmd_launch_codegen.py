@@ -405,6 +405,7 @@ def test_dynamic_spmd_branch_writebacks_preserve_preallocated_buffer(platform, t
     assert list(compiled.output_dir.rglob("*.pto"))
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize("auto_deps", [False, True])
 @pytest.mark.parametrize("scope_inside_loop", [False, True])
 @pytest.mark.parametrize("nested_scopes", [0, 1, 3])

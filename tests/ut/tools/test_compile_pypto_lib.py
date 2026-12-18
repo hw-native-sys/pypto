@@ -811,6 +811,25 @@ def test_default_cases_cover_selected_operator_families():
         assert entry.stem not in {"decode_csa", "decode_hca", "decode_swa", "decode_moe", "moe", "vision"}
 
 
+def test_o_proj_cases_cover_the_full_validation_matrix():
+    # o_proj.py's default (active tokens, padding, prefill) sweep. Each CLI
+    # invocation must select one shape so every build has a separate receipt.
+    cases = json.loads(audit.DEFAULT_CASES.read_text(encoding="utf-8"))
+    variants = [case for case in cases if case["entry"] == "models/deepseek_v4_1_flash/o_proj.py"]
+    expected = [
+        ["--tokens", str(tokens), *flags]
+        for flags, sizes in (
+            ([], [0, 1, 17, 129]),
+            (["--unpadded"], [16, 32, 64, 72, 80, 81, 128, 256, 257, 384, 512]),
+            (["--prefill"], [33, 129, 257]),
+            (["--unpadded", "--prefill"], [32, 80, 256, 1025, 2049]),
+        )
+        for tokens in sizes
+    ]
+    assert sorted(case["args"] for case in variants) == sorted(expected)
+    assert len({case["name"] for case in variants}) == len(expected)
+
+
 def test_duplicate_case_name_fails(library, case_config):
     cases = json.loads(case_config.read_text())
     case_config.write_text(json.dumps(cases * 2))

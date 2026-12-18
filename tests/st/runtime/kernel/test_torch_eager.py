@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Numerical eager execution on real Torch NPU streams, isolated per process.
+"""Numerical eager execution in a fresh process per queue, runtime, and stream mode.
 
 Run with --platform=a2a3 or --platform=a5 and a built optional pypto._torch_npu adapter.
 The codegen smoke test also runs without an NPU; execution cases skip there.
@@ -91,7 +91,19 @@ _CASES = {
 }
 
 
-def _run_eager_case(case: str, device: int, runtime: str, stream_kind: str, platform: str = "a2a3") -> None:
+def _check_eager_case(case: str, device: int, stream) -> None:
+    # Each scenario owns fresh tensors. Binary fractions make the CPU reference
+    # exact, with mixed signs and varying elements to expose incorrect ordering.
+    reference = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) / 64.0 - 8.0
+    x = reference.to(device=f"npu:{device}")
+    actual, expected = _CASES[case](x, reference)
+    # This is the only explicit synchronization in each numerical scenario.
+    stream.synchronize()
+    for output, golden in zip(actual, expected, strict=True):
+        torch.testing.assert_close(output.cpu(), golden, rtol=0, atol=0)
+
+
+def _run_eager_cases(device: int, runtime: str, stream_kind: str, platform: str = "a2a3") -> None:
     # Initialize only in the fresh child: other STs must not claim its mode.
     torch_npu = importlib.import_module("torch_npu")
 
@@ -101,15 +113,13 @@ def _run_eager_case(case: str, device: int, runtime: str, stream_kind: str, plat
     pypto.torch.init(device=device, platform=platform, runtime=runtime)
     stream = torch_npu.npu.current_stream() if stream_kind == "default" else torch_npu.npu.Stream()
     with torch_npu.npu.stream(stream):
-        # Binary fractions make the CPU reference exact, with mixed signs and
-        # varying elements so a no-op or wrong ordering cannot accidentally pass.
-        reference = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) / 64.0 - 8.0
-        x = reference.to(device=f"npu:{device}")
-        actual, expected = _CASES[case](x, reference)
-        # This is the only explicit synchronization in each numerical scenario.
-        stream.synchronize()
-        for output, golden in zip(actual, expected, strict=True):
-            torch.testing.assert_close(output.cpu(), golden, rtol=0, atol=0)
+        # Exercise cold startup with the single call, then reuse the same
+        # kernel specialization for the dependent and interleaved calls.
+        for case in _CASES:
+            try:
+                _check_eager_case(case, device, stream)
+            except Exception as exc:
+                raise AssertionError(f"Torch eager scenario {case!r} failed") from exc
     # Normal child exit also exercises the framework-ordered Worker shutdown.
 
 
@@ -128,14 +138,13 @@ def require_kernel_npu(test_config: RunConfig, runtime: str) -> None:
 @pytest.mark.parametrize("task_queue", ["0", "1"])
 @pytest.mark.parametrize("runtime", list(_RUNTIME_KINDS))
 @pytest.mark.parametrize("stream_kind", ["default", "nondefault"])
-@pytest.mark.parametrize("case", list(_CASES))
-def test_torch_eager_execution(test_config, runtime, stream_kind, case, task_queue):
+def test_torch_eager_execution(test_config, runtime, stream_kind, task_queue):
     require_kernel_npu(test_config, runtime)
     # exec a fresh interpreter rather than fork an already initialized runtime.
     script = (
         "import runpy, sys; "
         "namespace = runpy.run_path(sys.argv[1]); "
-        "namespace['_run_eager_case'](sys.argv[2], int(sys.argv[3]), *sys.argv[4:])"
+        "namespace['_run_eager_cases'](int(sys.argv[2]), *sys.argv[3:])"
     )
     result = subprocess.run(
         [
@@ -143,7 +152,6 @@ def test_torch_eager_execution(test_config, runtime, stream_kind, case, task_que
             "-c",
             script,
             str(Path(__file__).resolve()),
-            case,
             str(test_config.device_id),
             runtime,
             stream_kind,

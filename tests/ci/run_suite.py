@@ -41,6 +41,10 @@ from tests.ci.suites import SUITES, SuiteSpec, get_suite  # noqa: E402
 _TIER_TO_ENV: dict[str, str] = {"pr": "pr", "daily": "daily", "opt_in": "manual"}
 _FORKED_PASS_MARKER_EXPR = "isolated_process or dfx"
 _PYTEST_NO_TESTS_COLLECTED = 5
+_DURING_PREPARE = {
+    "st-a2a3-shard-a": "st-a2a3-isolated",
+    "st-a2a3-dist": "st-a2a3-multicard",
+}
 _write_fallback_junit = write_single_error_junit
 
 
@@ -157,6 +161,15 @@ def build_suite_plan(
     merged_extra = [*suite.extra_pytest_args, *extra_pytest_args]
     if has_two_phase:
         prep_flags = [f"--prepared-cases={prepared_dir}", f"--precompile-workers={suite.precompile_workers}"]
+        if suite.name == "st-a2a3-shard-a":
+            prep_flags.append("--pipeline-golden")
+        # Collection does not reserve devices. Tell it how many ranks each
+        # consumer can run so it doesn't build cases that worker must skip.
+        if suite.cards_per_worker > 1:
+            prep_flags += [
+                f"--device-workers={suite.device_workers}",
+                f"--cards-per-worker={suite.cards_per_worker}",
+            ]
         prep_cmd = [
             *pytest_base,
             "--collect-only",
@@ -575,17 +588,82 @@ def _run_stage_step(
         return 127, output, round(max(0.0, time.monotonic() - stage_t0), 3)
 
 
-def execute_suite(
+def _companion_command(suite: SuiteSpec, out_dir: Path, device: str | None) -> list[str]:
+    """Run the other suite with its own reports, pytest cache and original 30-minute limit."""
+    cmd = [
+        "timeout",
+        "--kill-after=30s",
+        "30m",
+        sys.executable,
+        "-m",
+        "tests.ci.run_suite",
+        "--suite",
+        suite.name,
+        "--output-dir",
+        str(out_dir),
+        f"--extra-pytest-arg=--override-ini=cache_dir={out_dir / '.pytest_cache'}",
+    ]
+    if device is not None:
+        cmd += ["--task-submit-device", device]
+    return cmd
+
+
+def _run_paired_prepare(
     suite: SuiteSpec,
-    out_dir: Path,
+    other: SuiteSpec,
+    step: dict[str, Any],
     *,
-    task_submit_device: str | None = None,
-    extra_pytest_args: Sequence[str] = (),
-    cwd: Path | None = None,
-) -> int:
-    """Execute *suite* through prebuild, preparation, execution, and artifact finalization."""
-    resolved_out = out_dir.resolve()
-    work_cwd = cwd or _REPO_ROOT
+    device: str | None,
+    env: dict[str, str],
+    out_dir: Path,
+    cwd: Path,
+) -> tuple[int, str, float, int]:
+    """Let only the companion reserve cards until the two processes have joined."""
+    other_dir = out_dir.parent / other.name
+    if other_dir.resolve() == out_dir:
+        raise ValueError("Companion and primary report directories must differ")
+    clear_report_bundle(other_dir)
+    command = _companion_command(other, other_dir, device)
+    start = time.monotonic()
+    try:
+        proc = subprocess.Popen(command, cwd=cwd)
+    except OSError as exc:
+        code, output, elapsed, other_code = 127, str(exc), 0.0, 127
+    else:
+        with proc:
+            code, output, elapsed = _run_stage_step(
+                suite.name, step, base_env=env, resolved_out=out_dir, cwd=cwd
+            )
+            other_code = proc.wait()
+    # A timeout can terminate the companion before it writes either report.
+    if other_code and not (other_dir / "timings.json").is_file():
+        duration = time.monotonic() - start
+        detail = f"{other.name} exited with code {other_code}"
+        _ensure_artifacts_after_run(other, other_dir, "execute", other_code, detail, duration)
+        write_timings_json(
+            other_dir / "timings.json",
+            other.name,
+            other.platform,
+            other.tier,
+            other_code,
+            [],
+            total_sec=duration,
+            failed_stage="execute",
+        )
+    # A normal test failure still allows the primary tests to run. With an
+    # interrupted allocation, leave the cards to the job's orphan cleanup.
+    if not code and other_code not in (0, 1):
+        code, output = other_code, f"{other.name} exited with code {other_code}"
+    return code, output, elapsed, other_code
+
+
+def _prepare_suite_output(suite: SuiteSpec, resolved_out: Path, during_prepare: SuiteSpec | None) -> None:
+    if during_prepare is not None and (
+        _DURING_PREPARE.get(suite.name) != during_prepare.name
+        or not suite.precompile_workers
+        or not suite.device_workers
+    ):
+        raise ValueError(f"Cannot run {during_prepare.name} during {suite.name} preparation")
     resolved_out.mkdir(parents=True, exist_ok=True)
     clear_report_bundle(resolved_out)
     shutil.rmtree(resolved_out / "prepared_cases", ignore_errors=True)
@@ -593,6 +671,22 @@ def execute_suite(
         (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
     if suite.name == "st-a5-dist-optin":
         (resolved_out / "ascend").mkdir(parents=True, exist_ok=True)
+
+
+def execute_suite(
+    suite: SuiteSpec,
+    out_dir: Path,
+    *,
+    task_submit_device: str | None = None,
+    extra_pytest_args: Sequence[str] = (),
+    cwd: Path | None = None,
+    during_prepare: SuiteSpec | None = None,
+) -> int:
+    """Execute *suite* through prebuild, preparation, execution, and artifact finalization."""
+    resolved_out = out_dir.resolve()
+    work_cwd = cwd or _REPO_ROOT
+    companion_code = 0
+    _prepare_suite_output(suite, resolved_out, during_prepare)
 
     plan = build_suite_plan(
         suite, resolved_out, task_submit_device=task_submit_device, extra_pytest_args=extra_pytest_args
@@ -616,9 +710,20 @@ def execute_suite(
     try:
         for step in plan["commands"]:
             if step["stage"] != "execute":
-                code, output, elapsed = _run_stage_step(
-                    suite.name, step, base_env=base_env, resolved_out=resolved_out, cwd=work_cwd
-                )
+                if step["stage"] == "prepare" and during_prepare:
+                    code, output, elapsed, companion_code = _run_paired_prepare(
+                        suite,
+                        during_prepare,
+                        step,
+                        device=task_submit_device,
+                        env=base_env,
+                        out_dir=resolved_out,
+                        cwd=work_cwd,
+                    )
+                else:
+                    code, output, elapsed = _run_stage_step(
+                        suite.name, step, base_env=base_env, resolved_out=resolved_out, cwd=work_cwd
+                    )
                 bucket = str(step["stage"]) if step["stage"] in stage_sec else "execute"
                 stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)
                 if code != 0:
@@ -680,13 +785,14 @@ def execute_suite(
         total_sec=total_sec,
         failed_stage=failed_stage,
     )
-    return exit_code
+    return exit_code or companion_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for listing, dry-running, or executing a declarative CI suite."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite")
+    parser.add_argument("--during-prepare", choices=tuple(_DURING_PREPARE.values()))
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--list", action="store_true")
@@ -705,6 +811,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(str(exc))
 
     out_dir = args.output_dir or (_REPO_ROOT / "build" / "ci" / suite.name)
+    companion = get_suite(args.during_prepare) if args.during_prepare else None
+    if companion and _DURING_PREPARE.get(suite.name) != companion.name:
+        parser.error(f"Cannot run {companion.name} during {suite.name} preparation")
     if args.dry_run:
         plan = build_suite_plan(
             suite,
@@ -712,10 +821,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             task_submit_device=args.task_submit_device,
             extra_pytest_args=args.extra_pytest_arg,
         )
+        if companion:
+            plan["during_prepare"] = _companion_command(
+                companion, out_dir.resolve().parent / companion.name, args.task_submit_device
+            )
         print(json.dumps(plan, indent=2))
         return 0
     return execute_suite(
-        suite, out_dir, task_submit_device=args.task_submit_device, extra_pytest_args=args.extra_pytest_arg
+        suite,
+        out_dir,
+        task_submit_device=args.task_submit_device,
+        extra_pytest_args=args.extra_pytest_arg,
+        during_prepare=companion,
     )
 
 

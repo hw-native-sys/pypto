@@ -87,6 +87,7 @@ def _assert_single_mat_handoff(pto: str, min_consumers: int = 1) -> str:
     return pop
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize("b_trans", [False, True])
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 def test_explicit_split_mat_staging(tmp_path, ascend_backend, b_trans):
@@ -134,6 +135,7 @@ def test_explicit_split_mat_staging(tmp_path, ascend_backend, b_trans):
         assert list((tmp_path / "kernels").rglob("*.cpp"))
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize("split_mode", [pl.SplitMode.NONE, pl.SplitMode.UP_DOWN])
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 def test_explicit_vec_to_mat_qk_pv(tmp_path, ascend_backend, split_mode):
@@ -185,6 +187,7 @@ def test_explicit_vec_to_mat_qk_pv(tmp_path, ascend_backend, split_mode):
         assert list((tmp_path / "kernels").rglob("*.cpp"))
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize("slot_num", [1, 2])
 @pytest.mark.parametrize("place_first", [False, True])
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
@@ -253,6 +256,7 @@ def test_two_retained_mat_operands_require_two_fifo_slots(tmp_path, ascend_backe
         assert f"slot_num = {slot_num}" in pto or f"slot_num={slot_num}" in pto
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize("third_pop, slot_num", [(False, 2), (True, 2), (True, 3)])
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 def test_reverse_consumption_preserves_fifo_prefix(tmp_path, ascend_backend, third_pop, slot_num):

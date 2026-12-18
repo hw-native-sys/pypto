@@ -112,9 +112,12 @@ A library of real-world models and primitive tensor functions built **on top of*
 cases in [`tests/ci/pypto_lib_compile.json`](../../../tests/ci/pypto_lib_compile.json).
 Coverage focuses on selected standalone operators, split by platform:
 
-- **A5:** 9 entries under `models/deepseek_v4_1_flash/`: `compressor`,
-  `sparse_attention`, `gate`, `expert_routed`, `expert_shared`, `hc`, `o_proj`,
-  `engram`, and `lm_head`.
+- **A5:** 31 cases under `models/deepseek_v4_1_flash/` cover `compressor`,
+  `flashmla`, `gate`, `mega_moe` (bounds and shared), `hc`, `o_proj`, `engram`,
+  and `lm_head`. The 23 `o_proj` variants share the existing worker pool.
+  Each has its own compile timeout, log, and receipt. When the library changes
+  its default sweep, update the token counts, padding, and prefill flags in
+  the JSON list and the matrix test in `tests/ut/tools/test_compile_pypto_lib.py`.
 - **A2/A3:** 10 entries under `models/deepseek_v4_flash_lowlat/`:
   `decode_compressor_ratio128`, `decode_compressor_ratio4`, `decode_sparse_attn_swa`,
   `expert_routed`, `gate`, `hc_post`, `hc_pre`, `o_proj_tp`, `qkv_proj_rope`, and

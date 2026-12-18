@@ -112,9 +112,11 @@ Python DSL → IR（不可变树）→ Pass Pipeline（20+ passes）→ CodeGen
 [`tests/ci/pypto_lib_compile.json`](../../../tests/ci/pypto_lib_compile.json)
 中列出的命名用例，按平台看护精选的独立算子：
 
-- **A5：** `models/deepseek_v4_1_flash/` 下的 9 个入口：`compressor`、
-  `sparse_attention`、`gate`、`expert_routed`、`expert_shared`、`hc`、`o_proj`、
-  `engram` 和 `lm_head`。
+- **A5** 在 `models/deepseek_v4_1_flash/` 下运行 31 个用例，覆盖 `compressor`、
+  `flashmla`、`gate`、`mega_moe`（bounds 和 shared）、`hc`、`o_proj`、
+  `engram` 和 `lm_head`。`o_proj` 的 23 组参数使用现有的并发池，每组独立计时、
+  记录日志和编译回执。库的默认参数变化时，请同步更新 JSON 清单及
+  `tests/ut/tools/test_compile_pypto_lib.py` 中的 token 数、填充和 prefill 组合。
 - **A2/A3：** `models/deepseek_v4_flash_lowlat/` 下的 10 个入口：
   `decode_compressor_ratio128`、`decode_compressor_ratio4`、`decode_sparse_attn_swa`、
   `expert_routed`、`gate`、`hc_post`、`hc_pre`、`o_proj_tp`、`qkv_proj_rope` 和

@@ -375,12 +375,16 @@ or destroy graphs before process teardown. Failed destruction, partial recording
 failed synchronization and failed native release retain owners for cleanup retry.
 
 `tests/st/runtime/kernel/test_torch_capture.py` exercises HBG on A2/A3 and A5
-and TMR on A2/A3 with task queue modes 0 and 1. The cases cover cold-call
-refusal, three live graphs with multiple interleaved Torch/PyPTO nodes,
-changed-input replay on another stream, fixed scalar snapshots, independent model
-release, survivor replay and subsequent eager reuse. Unit tests additionally
-cover queued callbacks, model-address reuse, failed retention, cleanup retry and
-unchanged graph methods. CPU tests do not establish hardware qualification.
+and TMR on A2/A3 with task queue modes 0 and 1. Each runtime and queue mode
+starts a fresh process. It checks cold-call refusal before warmup, then tests
+three live graphs with interleaved Torch/PyPTO nodes, changed-input replay on
+another stream, fixed scalar snapshots, independent model release, survivor
+replay and eager reuse. Once all graphs have retired, it verifies that a
+PyPTO call on a second capture stream fails and eager execution still works.
+The A5 native NZ case runs separately because it changes the process-wide
+format policy. Unit tests additionally cover queued callbacks, model-address
+reuse, failed retention, cleanup retry and unchanged graph methods. CPU tests
+do not establish hardware qualification.
 
 ## Call metadata and ownership
 
@@ -565,11 +569,12 @@ test-only dispatcher/compiler integration without a real kernel executor.
 `tests/st/runtime/kernel/test_torch_eager.py` adds numerical eager execution STs
 for a single call, eight dependent calls, and alternating Torch NPU/PyPTO calls.
 Each scenario runs on default and non-default streams with HBG on A2/A3 and
-A5 and with TMR on A2/A3. Task queue modes 0 and 1 run in fresh interpreters
-to isolate process execution modes. CI uses a
-separate pytest invocation so the parent has not initialized the device. Outputs are
-checked against CPU references after one final stream synchronization; no
-synchronization separates the dependent or interleaved calls. NaN-initialized
+A5 and with TMR on A2/A3. Each combination of task queue mode (0 or 1),
+runtime and stream kind starts a fresh interpreter. The three scenarios share
+that interpreter and use fresh inputs and outputs. CI runs these tests in a
+separate pytest invocation so the parent has not initialized the device.
+Each scenario synchronizes its stream once before checking CPU references.
+No synchronization separates the dependent or interleaved calls. NaN-initialized
 output buffers and changing runtime scalars detect missing or stale writes.
 
 ```bash
@@ -577,7 +582,8 @@ python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --d
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a5 --device=0 -v
 ```
 
-The 24 A2/A3 or 12 A5 execution cases require a real NPU, `torch_npu`, and the optional
+The 24 A2/A3 scenarios (8 processes) or 12 A5 scenarios (4 processes)
+require a real NPU, `torch_npu`, and the optional
 `pypto._torch_npu` adapter. They skip when these prerequisites are absent or
 `--codegen-only` is selected. Two separate codegen smoke cases compile the test
 kernel for both runtimes without claiming to validate device execution. A green

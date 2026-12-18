@@ -57,11 +57,142 @@
     ]
   },
   {
-    "name": "models-deepseek_v4_1_flash-o_proj",
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-0-padded",
     "entry": "models/deepseek_v4_1_flash/o_proj.py",
-    "platforms": [
-      "a5"
-    ]
+    "platforms": ["a5"],
+    "args": ["--tokens", "0"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-1-padded",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "1"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-16",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "16", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-17-padded",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "17"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-32",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "32", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-32",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "32", "--unpadded", "--prefill"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-33-padded",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "33", "--prefill"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-64",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "64", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-72",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "72", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-80",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "80", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-80",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "80", "--unpadded", "--prefill"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-81",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "81", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-128",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "128", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-129-padded",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "129"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-129-padded",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "129", "--prefill"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-256",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "256", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-256",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "256", "--unpadded", "--prefill"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-257",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "257", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-257-padded",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "257", "--prefill"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-384",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "384", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-decode-512",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "512", "--unpadded"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-1025",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "1025", "--unpadded", "--prefill"]
+  },
+  {
+    "name": "models-deepseek_v4_1_flash-o_proj-prefill-2049",
+    "entry": "models/deepseek_v4_1_flash/o_proj.py",
+    "platforms": ["a5"],
+    "args": ["--tokens", "2049", "--unpadded", "--prefill"]
   },
   {
     "name": "models-deepseek_v4_1_flash-flashmla",

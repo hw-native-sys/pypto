@@ -45,6 +45,23 @@ Inside an existing allocation the same command reuses its cards if the count mat
 `--task-queue-timeout` and `--task-max-time` set the queue and execution limits in seconds.
 Use this mode for independent single-card tests. Collection and codegen-only runs do not reserve cards.
 
+## A2/A3 preparation and device scheduling
+
+Inspect the two jobs without allocating cards by running these commands from the checkout.
+
+```bash
+python -m tests.ci.run_suite --suite st-a2a3-shard-a --during-prepare st-a2a3-isolated --dry-run
+python -m tests.ci.run_suite --suite st-a2a3-dist --during-prepare st-a2a3-multicard --dry-run
+```
+
+Only the second suite requests devices during preparation. Shard A uses 14 compiler workers
+and generates reference tensors on the coordinator as builds finish. The distributed suite
+uses 15 compiler workers and prepares executable cases for two cards per device worker.
+Once both preparation and the companion suite finish, the primary suite requests its cards.
+Each suite writes its own JUnit and timing files under `build/ci/<suite>`. Either suite can
+fail the job. The primary suite's elapsed time includes the wait for the companion, so
+adding the two reports double-counts concurrent work.
+
 ## A5 onboard CI
 
 `onboard-tests-a5` prepares the discovered mixed-kernel, GEMV and MX cases using

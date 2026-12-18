@@ -222,16 +222,31 @@ def test_l2_allreduce_runtime_core_num(case_run, test_config):
     requested = torch.tensor([widths[0]], dtype=torch.int16)
     outputs = torch.empty_like(inputs)
 
-    # Reuse one compiled program. Change the payload too, so a stale output
-    # from a previous dispatch cannot satisfy the next width's golden.
-    for width in widths:
+    def check_width(run, width):
+        # Change the payload so a stale result cannot match the next golden.
         requested.fill_(width)
         inputs.add_(1)
         outputs.fill_(torch.nan)
-        compiled(inputs, requested, outputs, config=test_config)
+        run(inputs, requested, outputs, config=test_config)
         # An empty launch preserves each rank's own staged data on both calls.
         expected = (torch.sum(inputs, dim=0) * nr).expand_as(outputs) if width > 0 else inputs
         torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
+
+    # Keep mesh on the original one-shot path for every width. The shared
+    # worker variant showed intermittent tail mismatches on A3.
+    if case_run.case.name == "l2_allreduce_runtime_core_num_mesh":
+        for width in widths:
+            check_width(compiled, width)
+        return
+
+    # For ring, cover one-shot dispatch before sharing buffers and forking
+    # a worker for the remaining widths. Each dispatch gets a fresh domain.
+    check_width(compiled, widths[0])
+    for tensor in (inputs, requested, outputs):
+        tensor.share_memory_()
+    with compiled.prepare(config=test_config) as worker:
+        for width in widths[1:]:
+            check_width(worker, width)
 
 
 _WRONG_SIGNAL_CASES = (

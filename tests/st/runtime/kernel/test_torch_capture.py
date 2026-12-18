@@ -90,9 +90,7 @@ def _reference_input() -> torch.Tensor:
     return torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) / 64
 
 
-def _run_capture_case(
-    case: str, device: int, runtime: str, reference: torch.Tensor, platform: str = "a2a3"
-) -> None:
+def _run_capture_cases(device: int, runtime: str, platform: str, cases: list[str]) -> None:
     torch_npu = importlib.import_module("torch_npu")
     if not torch_npu.npu.is_available():
         sys.exit(77)
@@ -103,9 +101,18 @@ def _run_capture_case(
         getattr(graph_type, name) for name in ("capture_begin", "capture_end", "replay", "reset")
     )
     init(device=device, platform=platform, runtime=runtime)
-    if case == "native_nz":
-        _run_native_nz(device)
-        return
+    for case in cases:
+        # The parent includes the child's stderr on failure, even for native errors.
+        print(f"Running Torch capture scenario {case!r}", file=sys.stderr, flush=True)
+        if case == "native_nz":
+            _run_native_nz(device)
+        else:
+            _check_capture_case(case, device, npu, original_methods)
+
+
+def _check_capture_case(case: str, device: int, npu, original_methods: tuple) -> None:
+    reference = _reference_input()
+    graph_type = npu.NPUGraph
     stream = npu.Stream(device=device)
     replay_stream = npu.Stream(device=device)
     graphs = []
@@ -142,6 +149,7 @@ def _run_capture_case(
             stream.synchronize()
             torch.testing.assert_close(warm.cpu(), reference + 2.0, rtol=0, atol=0)
             return
+        assert case == "multi"
         for _ in range(3):
             pre, mid, out, result = [torch.full_like(x, float("nan")) for _ in range(4)]
             graph = graph_type()
@@ -199,22 +207,27 @@ def _run_capture_case(
 @pytest.mark.parametrize("task_queue", ["0", "1"])
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 @pytest.mark.parametrize(
-    "case", ["cold", "multi", "joined", pytest.param("native_nz", marks=pytest.mark.platforms("a5"))]
+    "cases",
+    [
+        # Refusal must precede warmup. Multi retires every graph before joined
+        # tests rejection on a second stream. NZ changes process-wide format policy.
+        pytest.param(("cold", "multi", "joined"), id="cold-multi-joined"),
+        pytest.param(("native_nz",), id="native_nz", marks=pytest.mark.platforms("a5")),
+    ],
 )
-def test_torch_capture_execution(test_config, runtime, case, task_queue):
+def test_torch_capture_execution(test_config, runtime, cases, task_queue):
     require_kernel_npu(test_config, runtime)
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import runpy, sys; ns = runpy.run_path(sys.argv[1]); "
-            "ns['_run_capture_case'](sys.argv[2], int(sys.argv[3]), sys.argv[4], "
-            "ns['_reference_input'](), sys.argv[5])",
+            "ns['_run_capture_cases'](int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:])",
             str(Path(__file__).resolve()),
-            case,
             str(test_config.device_id),
             runtime,
             test_config.platform,
+            *cases,
         ],
         env={
             **os.environ,

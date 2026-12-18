@@ -295,9 +295,12 @@ eager 提交也会检查 PyPTO 仍持有的录制 stream，因此排队等待加
 native release 失败均保留 owner，以便重试清理。
 
 `tests/st/runtime/kernel/test_torch_capture.py` 在 A2/A3 和 A5 上覆盖 HBG，
-在 A2/A3 上还覆盖 TMR。两种 task queue 模式（0 和 1）均测试冷调用拒绝、
-三个存活 graph 中交错的多个 Torch/PyPTO 节点、其他 stream 上修改输入后的 replay、固定
-scalar 快照、独立 model 释放、其余 graph 继续 replay，以及随后复用 eager 路径。
+在 A2/A3 上还覆盖 TMR。每种 runtime 与 task queue 模式（0 或 1）的组合都启动独立进程。
+进程先在预热前验证冷调用被拒绝，再检查三个存活 graph 中交错的 Torch/PyPTO 节点、
+其他 stream 上修改输入后的 replay、固定 scalar 快照、独立 model 释放、其余 graph
+继续 replay，以及随后复用 eager 路径。所有 graph 回收后，再检查捕获期间在第二条
+stream 上的 PyPTO 调用被拒绝，后续 eager 调用仍能正常执行。
+A5 原生 NZ 用例会修改进程级格式配置，单独运行。
 单测还覆盖排队回调、model 地址复用、retention 失败、清理重试和 graph 方法保持原样。
 CPU 测试不能代表硬件验证。
 
@@ -449,17 +452,19 @@ dispatcher/compiler 集成。
 `tests/st/runtime/kernel/test_torch_eager.py` 新增 eager 数值执行 ST，覆盖单次调用、
 八次具有数据依赖的连续调用，以及 Torch NPU/PyPTO 交错调用。三种场景均覆盖默认和
 非默认 stream，在 A2/A3 和 A5 上测试 HBG，在 A2/A3 上还测试 TMR。
-task queue 模式 0 和 1 在独立解释器中执行，以隔离进程执行模式。
+每个 task queue 模式（0 或 1）、runtime 与 stream 类型的组合启动一个独立解释器。
+同一组合的三种场景共用解释器，各自创建输入和输出。
 CI 使用单独的 pytest 步骤，确保父进程尚未初始化设备。
-所有结果在最后一次 stream 同步后与 CPU 参考值比较，连续调用和交错调用之间不插入
-同步。输出缓冲区预填 NaN，并改变运行时 scalar，以检测漏写和过期参数。
+每种场景结束时同步一次 stream，再与 CPU 参考值比较。场景内的连续调用和交错调用之间
+不插入同步。输出缓冲区预填 NaN，并改变运行时 scalar，以检测漏写和过期参数。
 
 ```bash
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --device=0 -v
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a5 --device=0 -v
 ```
 
-A2/A3 的 24 个或 A5 的 12 个执行用例需要真实 NPU、`torch_npu` 和可选的 `pypto._torch_npu` adapter。缺少
+A2/A3 的 24 个场景（8 个进程）或 A5 的 12 个场景（4 个进程）需要真实 NPU、
+`torch_npu` 和可选的 `pypto._torch_npu` adapter。缺少
 这些依赖或指定 `--codegen-only` 时跳过。另有两个 codegen 冒烟用例，分别为两种
 runtime 完整编译测试 kernel，但不验证设备执行。执行用例被跳过时，CI 通过不能
 证明 eager 数值执行正确。

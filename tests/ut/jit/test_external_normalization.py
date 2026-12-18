@@ -100,6 +100,7 @@ def entry(x: pl.Tensor, state: pl.InOut[pl.Tensor], out: pl.InOut[pl.Tensor],
     return source, program
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize("public", [False, True], ids=["void", "public-return"])
 @pytest.mark.parametrize("core", ["aiv", "aic", "mixed"])
 @pytest.mark.parametrize(
