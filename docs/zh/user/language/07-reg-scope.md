@@ -102,7 +102,7 @@ with pl.reg_scope():
 | ---- | -------- |
 | 设备目标 | RegScope 的目标为 A5 AIV。JIT 显式编译用 `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`。 |
 | 自动 `Vec` 屏障 | `pl.reg_scope(auto_sync=True)` 是默认值。该开关按作用域设置。 |
-| 寄存器 spill | `allow_reg_spill=True` 默认允许 A5 RegScope spill。物理寄存器不足时，编译器可将部分寄存器值暂存到预留的 `Vec` 空间，后续使用时再加载回寄存器。需要把 spill 作为编译错误时，使用 `RunConfig`、`CompileOptions` 或 `ir.compile` 的 `allow_reg_spill=False`。该选项仅作用于 A5 RegScope 生成的设备辅助函数。 |
+| 寄存器 spill | 默认设置为 `allow_reg_spill=False`。如果 A5 RegScope VF helper 需要寄存器 spill，编译会失败。在 `RunConfig`、`CompileOptions` 或 `ir.compile` 中设置 `allow_reg_spill=True`，可允许编译器将寄存器值暂存到预留的 `Vec` 空间，并在需要时重新加载。该选项仅作用于这些辅助函数。 |
 | 保存产物 | JIT 的 `RunConfig(save_kernels_dir=...)` 保存编译产物。 |
 
 [编译选项与产物](../execution/00-compile.md)

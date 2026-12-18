@@ -2380,7 +2380,7 @@ class _CodegenUnit:
     entry_helpers: dict[str, list[str]] = field(default_factory=lambda: dict[str, list[str]]())
     entry_uses_reg_saturation: frozenset[str] = frozenset()
     entry_uses_bf16_to_fp16_cast: frozenset[str] = frozenset()
-    allow_reg_spill: bool = True
+    allow_reg_spill: bool = False
 
     def runtime_sources(self) -> dict[str, list[str]]:
         return {
@@ -2635,7 +2635,7 @@ def generate(
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
     kernel_entry_scalar_count: int = 0,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: _passes.AutoSyncStrategy | None = None,
 ) -> dict[str, str]:
     """Generate all PTO backend output files (kernels + orchestration + config).
@@ -2739,7 +2739,7 @@ def _generate_with_distributed(
     ptoas: _PTOASOptions,
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
 ) -> dict[str, str]:
     """Generate artifacts for a distributed (L3+) program.
 
@@ -2993,7 +2993,7 @@ def _generate_multi_chip(
     ptoas: _PTOASOptions,
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
 ) -> dict[str, str]:
     """Generate artifacts for an L2-only program with multiple Orchestrations.
 
@@ -3113,7 +3113,7 @@ def _generate_single_chip(
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     kernel_entry_scalar_count: int = 0,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     orchestration_results: dict[str, _codegen_core.OrchestrationResult] | None = None,
 ) -> dict[str, str]:
     """Generate artifacts for a single-chip (L0-L2) program.

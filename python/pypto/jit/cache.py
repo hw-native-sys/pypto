@@ -104,7 +104,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     runtime: RuntimeKind = RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     enable_buffer_ir: bool = True,
     enable_software_pipeline: bool = False,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
