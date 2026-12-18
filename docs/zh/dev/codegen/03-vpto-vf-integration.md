@@ -71,7 +71,7 @@ store 就标记为 `readwrite`；标量标记为 `none`。Effects 覆盖整个�
 Masked store 使用 `readwrite`，表示未激活 lane 的内容需要保留，不表示硬件实际
 读取了这些 lane。
 
-PyPTO 将调用方同步交给 PTOAS。在 A5 上，PTOAS v0.82 可能无法分析适配器内部嵌套的
+PyPTO 将调用方同步交给 PTOAS。在 A5 上，PTOAS v0.84 可能无法分析适配器内部嵌套的
 helper 调用，因而在适配器调用前后各插入一个 `pipe_barrier(PIPE_ALL)`。这可能减少
 流水重叠。正常的 kernel 尾部同步仍保留。调用边界契约依赖 A5 VF 完成语义，因此当前限定为 AIV helper。
 
@@ -203,7 +203,7 @@ LLVM 计数器、不插入内存屏障，也不增加链接后指令校验。后
 
 ## 运行完整示例
 
-在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.82 或更新版本，
+在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.84 或更新版本，
 配置匹配的 CANN/Bisheng 工具链，保持 runtime pin 检查开启。先预约空闲 A5 设备，
 再运行以下命令：
 

@@ -329,7 +329,7 @@ its PTO file. Recompile to change the policy or allocation level.
 
 Under BUFID, a function with hand-written `get_buf` or `rls_buf` operations
 owns all its local dependencies. If every function in a compilation unit owns
-its IDs, PyPTO omits automatic insertion. PTOAS v0.82 requires a single policy
+its IDs, PyPTO omits automatic insertion. PTOAS v0.84 requires a single policy
 per module. PyPTO rejects a mix of manual and automatic ownership at compile
 time and replay, whether the manual IDs are static or dynamic.
 To use EVENT instead, recompile with `sync_strategy=passes.AutoSyncStrategy.EVENT` and leave
