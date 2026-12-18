@@ -95,6 +95,7 @@ EntryParameterPlan PrepareEntryParameters(const ir::Function& func, bool buffer_
       continue;
     }
     plan.views.push_back(PrepareTensorParameterView(parameter, type));
+    plan.views.back().slot = plan.abi_order.size() - 1;
   }
   // PTOParam dispatches tensor pointers first, preserving IR order within each group.
   plan.abi_order.insert(plan.abi_order.end(), trailing_params.begin(), trailing_params.end());

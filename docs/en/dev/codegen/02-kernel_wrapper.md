@@ -79,8 +79,28 @@ The wrapper unpacks `int64_t* args` following the standard convention:
 
 | Parameter Type | Unpacking Pattern |
 | -------------- | ----------------- |
-| `TensorType` | `ChipTensor*` → `buffer.addr` → typed pointer |
+| `TensorType` | Cast `Tensor::buffer.addr` to the element pointer type, then add `start_offset` in elements |
 | `ScalarType` | `uint64_t` → union decode → typed value |
+
+### Deferred GM addresses
+
+`pl.func_attr({"defer_gm_addresses": True})` enables first-use resolution on Ascend 950
+AIV EmitC kernels, including the vector member of a mixed group. The default is off.
+`AnalyzeAscendKernelAbi` selects slots in the lowered tensors-first order. The Python
+binding exposes their element types in `deferred_gm_slots`. Only the private call omits
+those pointers. The wrapper passes the original `args` once, sharing the hidden
+argument used for asynchronous completion and URMA. Scalars still start after **all**
+tensor slots. Each translation unit defines one resolver per deferred element type.
+
+PTOCodegen emits the resolver call and `pto.make_tensor_view` together before the
+first direct `tile.load` or `tile.store`. A branch-local view stays in that branch.
+For an unconditional transfer in a provably nonempty loop, the pair goes before the
+loop. For example, in `if n > 0` followed by `pl.range(n)`, zero iterations skip the
+descriptor read and all other iterations share one view.
+
+Dynamic shape sources, explicit views, distributed tensors and `__gm_pipe_buffer`
+keep entry unpacking. The same fallback applies to unrecognized consumers, ambiguous
+aliases, uses in sibling branches, and loops whose first iteration cannot be proved.
 
 ## SPMD Identity Parameters
 

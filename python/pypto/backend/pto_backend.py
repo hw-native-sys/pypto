@@ -48,6 +48,7 @@ from typing import Any
 from pypto._external_source import EXTERNAL_INCLUDE_DIRS_ATTR, decode_external_include_dirs
 from pypto._function_attrs import (
     BUILTIN_TEMPLATE_DIR_ATTR,
+    DEFER_GM_ADDRESSES_ATTR,
     EXTERNAL_BINARY_POLICY_ATTR,
     EXTERNAL_PREFLIGHT_SOURCE_ATTR,
     EXTERNAL_RUNTIME_ATTR,
@@ -888,7 +889,29 @@ def _append_dynamic_dim_unpacking(
         var_names.append(var_name)
 
 
-def _generate_arg_unpacking(func: _ir_core.Function, *, uses_spmd: bool = False) -> tuple[str, list[str]]:
+def _generate_gm_resolvers(*abis: _backend_core.AscendKernelAbi) -> str:
+    """Define each typed helper once for the whole PTOAS translation unit."""
+    dtypes = {dtype for abi in abis for dtype in abi.deferred_gm_slots.values()}
+    helpers: list[str] = []
+    for dtype in sorted(dtypes, key=str):
+        cpp_type = dtype.to_c_type_string()
+        helpers.append(
+            f"""extern "C" {{
+static __aicore__ inline __gm__ {cpp_type}* pypto_resolve_gm_{dtype.to_string()}(
+        __gm__ int64_t* args, int64_t slot) {{
+    __gm__ Tensor* desc = reinterpret_cast<__gm__ Tensor*>(args[slot]);
+    return reinterpret_cast<__gm__ {cpp_type}*>(desc->buffer.addr) + desc->start_offset;
+}}
+}}
+
+"""
+        )
+    return "".join(helpers)
+
+
+def _generate_arg_unpacking(
+    func: _ir_core.Function, *, uses_spmd: bool = False, abi: _backend_core.AscendKernelAbi | None = None
+) -> tuple[str, list[str]]:
     """Generate C++ code to unpack ``int64_t* args`` into typed locals.
 
     Args[] are dispatched in tensors-first order (all tensors, then scalars),
@@ -932,9 +955,15 @@ def _generate_arg_unpacking(func: _ir_core.Function, *, uses_spmd: bool = False)
             )
 
     scalar_start_idx = len(tensor_params)
+    # Standalone wrapper inspection also works before a target is selected.
+    if abi is None and func.attrs.get(DEFER_GM_ADDRESSES_ATTR) and _backend_core.is_backend_configured():
+        abi = _backend_core.analyze_ascend_kernel_abi(func)
+    deferred_slots = abi.deferred_gm_slots if abi is not None else {}
 
-    # Unpack tensors: args[0..N_tensors-1]
+    # Skip only the private argument. Dispatch slots and the scalar base stay fixed.
     for i, param in enumerate(tensor_params):
+        if i in deferred_slots:
+            continue
         param_name = param.name_hint
         assert isinstance(param.type, _ir_core.TensorType)
         c_type = param.type.dtype.to_c_type_string()
@@ -1106,11 +1135,6 @@ def _uses_deferred_completion(
     ).uses_deferred_completion
 
 
-def _uses_urma_transfer(func: _ir_core.Function) -> bool:
-    """Return whether the wrapper must expose the URMA async transfer adapter."""
-    return _backend_core.analyze_ascend_kernel_abi(func).uses_urma_transfer
-
-
 def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _DataType, bool]]:
     """Collect the op, element type and native-submission flag for each required wrapper."""
 
@@ -1219,11 +1243,6 @@ def _requires_dual_aiv_dispatch(
     return (
         abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)
     ).requires_dual_aiv_dispatch
-
-
-def _uses_spmd_block_ops(func: _ir_core.Function) -> bool:
-    """Return whether the function receives logical SPMD block identity from the runtime."""
-    return _backend_core.analyze_ascend_kernel_abi(func).uses_spmd_block_ops
 
 
 def _runtime_split_fifo_endpoint_counts(
@@ -1605,8 +1624,10 @@ def _generate_kernel_wrapper(
     func: _ir_core.Function,
     ptoas_code: str,
     *,
+    abi: _backend_core.AscendKernelAbi | None = None,
     group_uses_spmd: bool = False,
     module_urma_adapter: str | None = None,
+    module_gm_resolvers: str | None = None,
     uses_reg_saturation: bool | None = None,
     reg_saturation_vf_adapters: tuple[str, ...] = (),
 ) -> str:
@@ -1617,7 +1638,8 @@ def _generate_kernel_wrapper(
     2. Preprocessed ptoas code (static, no duplicate includes)
     3. ``kernel_entry`` wrapper with arg unpacking and forward call
     """
-    abi = _backend_core.analyze_ascend_kernel_abi(func)
+    abi = abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)
+    gm_resolvers = module_gm_resolvers if module_gm_resolvers is not None else _generate_gm_resolvers(abi)
     func_uses_reg_saturation = (
         _uses_reg_saturation(func) if uses_reg_saturation is None else uses_reg_saturation
     )
@@ -1637,7 +1659,7 @@ def _generate_kernel_wrapper(
         uses_subblock=wrapper_uses_subblock,
         uses_urma_transfer=bool(module_urma_adapter),
     )
-    unpacking_code, var_names = _generate_arg_unpacking(func, uses_spmd=uses_spmd)
+    unpacking_code, var_names = _generate_arg_unpacking(func, uses_spmd=uses_spmd, abi=abi)
 
     fifo_lane_arg_bridge = ""
     fifo_lane_arg_cleanup = ""
@@ -1694,7 +1716,7 @@ def _generate_kernel_wrapper(
             "    uint64_t __pypto_l2_cache_offset = get_l2_cache_offset(args);\n\n"
         )
 
-    # PTOCodegen appends raw dispatch args for deferred completion after
+    # PTOCodegen appends a single raw dispatch pointer after
     # user-derived arguments, then the SDMA workspace, the device L2 no-cache
     # alias offset, and the synthetic i32 identity params in canonical order
     # (block_idx, block_num, subblock_idx). Mirror that exact order here.
@@ -1774,7 +1796,8 @@ def _generate_kernel_wrapper(
             "#endif\n"
         )
     return (
-        f"{explicit_lane_guard}{header}\n{deferred_completion_adapter}{module_urma_adapter}{fifo_lane_arg_bridge}"
+        f"{explicit_lane_guard}{header}\n{deferred_completion_adapter}{module_urma_adapter}"
+        f"{gm_resolvers}{fifo_lane_arg_bridge}"
         f"// --- ptoas-generated code ---\n{ptoas_body}\n{fifo_lane_arg_cleanup}{wrapper_func}"
     )
 
@@ -2316,16 +2339,21 @@ def _emit_group_output(
             object_bytes = object_file.read()
         _emit_vpto_object(result_files, os.path.join("kernels", f"{group_name}.o"), object_bytes, output_dir)
         return
-    group_uses_spmd = any(_uses_spmd_block_ops(f) for f in members)
-    # Each member compiles the whole PTOAS translation unit, including the
-    # sibling declarations that mention Simpler's session type.
-    module_urma_adapter = _generate_urma_transfer_adapter(*(f for f in members if _uses_urma_transfer(f)))
+    abis = {f.name: _backend_core.analyze_ascend_kernel_abi(f) for f in members}
+    group_uses_spmd = any(abi.uses_spmd_block_ops for abi in abis.values())
+    # Each member compiles the whole translation unit, including sibling helpers.
+    module_urma_adapter = _generate_urma_transfer_adapter(
+        *(f for f in members if abis[f.name].uses_urma_transfer)
+    )
+    module_gm_resolvers = _generate_gm_resolvers(*abis.values())
     for func in members:
         result_files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
             func,
             ptoas_cpp,
+            abi=abis[func.name],
             group_uses_spmd=group_uses_spmd,
             module_urma_adapter=module_urma_adapter,
+            module_gm_resolvers=module_gm_resolvers,
             uses_reg_saturation=None
             if entry_reg_saturation_vf_adapters is None
             else func.name in entry_reg_saturation_vf_adapters,

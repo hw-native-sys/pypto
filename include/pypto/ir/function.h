@@ -456,6 +456,10 @@ inline constexpr const char* kAttrSpmdUnwrapped = "spmd_unwrapped";
 // retained through serialization. Absence denotes a low-level pass pipeline.
 inline constexpr const char* kAttrBufferIrSelected = "buffer_ir_selected";
 
+// User opt-in (bool, default false). Retained through mixed-kernel splitting.
+// Ascend's EmitC ABI analysis only consumes it on supported AIV functions.
+inline constexpr const char* kAttrDeferGmAddresses = "defer_gm_addresses";
+
 /**
  * @brief Reserved Function attr key marking an AIV kernel that runs on BOTH
  * vector sub-lanes of a mixed kernel.

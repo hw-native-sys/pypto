@@ -344,6 +344,13 @@ void BindBackend(nb::module_& m) {
       .def_ro("uses_deferred_completion", &backend::AscendKernelAbi::uses_deferred_completion)
       .def_ro("uses_urma_transfer", &backend::AscendKernelAbi::uses_urma_transfer)
       .def_ro("uses_raw_dispatch_args", &backend::AscendKernelAbi::uses_raw_dispatch_args)
+      .def_prop_ro("deferred_gm_slots",
+                   [](const backend::AscendKernelAbi& abi) {
+                     std::map<size_t, DataType> slots;
+                     for (const auto& [slot, address] : abi.deferred_gm_slots)
+                       slots.emplace(slot, address.dtype);
+                     return slots;
+                   })
       .def_ro("uses_spmd_block_ops", &backend::AscendKernelAbi::uses_spmd_block_ops)
       .def_ro("uses_subblock_param", &backend::AscendKernelAbi::uses_subblock_param)
       .def_ro("uses_l2_bypass_load", &backend::AscendKernelAbi::uses_l2_bypass_load)

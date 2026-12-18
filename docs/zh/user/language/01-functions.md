@@ -399,6 +399,13 @@ class Kernels:
 prologue，或专用的 `auto_scope=` / `external_source=` 关键字——因此重新解析编译器输出永远
 不会触发警告。
 
+#### 在 Ascend 950 上延迟解析 GM 地址
+
+在 AIV 或混合 InCore 函数的开头写入 `pl.func_attr({"defer_gm_addresses": True})`
+即可请求开启优化。对于 EmitC 内核中的 AIV 部分，如果某个张量只在条件分支中使用，
+跳过该分支时也可以省去读取它的描述符。编译器逐个判断参数是否适用。动态形状张量、
+显式视图和共享管道工作区仍在入口解包。该选项默认关闭，不改变调用方的参数。
+
 ### 把编译与派发拆开
 
 `JITFunction.compile(*sample_args)` 按 PROGRAM 契约特化与编译，返回 `CompiledProgram`，

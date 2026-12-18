@@ -47,6 +47,7 @@ from pypto.ir import OptimizationStrategy, PassManager
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tensor as tensor_ops
 from pypto.ir.op import tile
+from pypto.pypto_core.backend import analyze_ascend_kernel_abi
 
 PTOCodegen = codegen.PTOCodegen
 
@@ -2340,6 +2341,265 @@ class TestPreprocessPtoasOutput:
         assert "MGATHER(first_dst, first_table, first_idx);" in result
         assert "MGATHER(second_dst, second_table, second_idx);" in result
         assert "__gm__ float* v2" not in result
+
+
+class TestDeferredGmAddresses:
+    """Check the dispatch ABI and resolution sites together after lowering."""
+
+    def test_straight_line_and_element_offsets(self, tmp_path):
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class Copies:
+            @pl.function(type=pl.FunctionType.AIV)
+            def run(
+                self,
+                src: pl.Tensor[[16, 128], pl.FP32],
+                dst: pl.Tensor[[16, 128], pl.FP32],
+                other: pl.Tensor[[16, 128], pl.INT32],
+                out: pl.Tensor[[16, 128], pl.INT32],
+            ):
+                pl.func_attr({"defer_gm_addresses": True})
+                x = pl.load(src, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+                y = pl.store(x, [0, 0], dst)
+                a = pl.load(other, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+                b = pl.store(a, [0, 0], out)
+                return y, b
+
+        lowered = _run_default_passes(Copies)
+        func = lowered.get_function("run")
+        assert func is not None
+        mlir = _generate_mlir(lowered)
+        assert "func.func @run(%__pypto_deferred_raw_args: !pto.ptr<i64>)" in mlir
+        assert mlir.index("pto.tstore") < mlir.index("func.call @pypto_resolve_gm_int32")
+        assert mlir.count("func.func private @pypto_resolve_gm_") == 2
+        assert _generate_arg_unpacking(func) == ("", [])
+        wrapper = _generate_kernel_wrapper(func, "")
+        assert "run(args);" in wrapper
+        # Run the actual wrapper helpers without requiring a device SDK. An
+        # offset in bytes, or dereferencing a different slot, fails this check.
+        compiler = shutil.which("g++") or shutil.which("c++")
+        if compiler is None:
+            pytest.skip("No C++ compiler is available")
+        helpers = pto_backend._generate_gm_resolvers(analyze_ascend_kernel_abi(func))
+        assert helpers in wrapper
+        source = f"""
+#include <cstdint>
+#define __aicore__
+#define __gm__
+struct Tensor {{ struct {{ uintptr_t addr; }} buffer; uint64_t start_offset; }};
+{helpers}
+int main() {{
+    float x[8];
+    int32_t y[8];
+    Tensor a{{{{reinterpret_cast<uintptr_t>(x)}}, 3}}, b{{{{reinterpret_cast<uintptr_t>(y)}}, 5}};
+    int64_t slots[] = {{0, reinterpret_cast<int64_t>(&a), 0, reinterpret_cast<int64_t>(&b)}};
+    return pypto_resolve_gm_fp32(slots, 1) != x + 3 || pypto_resolve_gm_int32(slots, 3) != y + 5;
+}}
+"""
+        executable = tmp_path / "gm_offsets"
+        subprocess.run(
+            [compiler, "-std=c++17", "-x", "c++", "-", "-o", executable], input=source, text=True, check=True
+        )
+        subprocess.run([executable], check=True)
+
+    def test_branch_slots_and_dynamic_stride(self, tmp_path):
+        backend.reset_for_testing()
+
+        @pl.program
+        class Staged:
+            @pl.function(type=pl.FunctionType.AIV)
+            def run(
+                self,
+                x: pl.Tensor[[16, _TW], pl.FP32],
+                early: pl.Tensor[[16, _TW], pl.FP32],
+                enable: pl.Scalar[pl.INT32],
+                a: pl.Tensor[[16, 128], pl.FP32],
+                b: pl.Tensor[[16, 128], pl.FP32],
+                c: pl.Tensor[[16, 128], pl.FP32],
+                late: pl.Tensor[[16, 128], pl.FP32],
+            ):
+                pl.func_attr({"defer_gm_addresses": True})
+                t = pl.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+                y = pl.store(t, [0, 0], early)
+                if enable > 0:
+                    u = pl.load(a, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+                    v = pl.load(b, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+                    w = pl.load(c, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+                    z = pl.store(pl.add(pl.add(u, v), w), [0, 0], late)
+                else:
+                    z = late
+                return y, z
+
+        ir.compile(
+            Staged,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=find_ptoas_binary() is None,
+        )
+        (kernel,) = tmp_path.rglob("*.pto")
+        mlir = kernel.read_text()
+        prefix, body = mlir.split("scf.if")
+        assert prefix.count("pto.make_tensor_view") == 2
+        assert "func.call @pypto_resolve_gm" not in prefix
+        assert "%arg4: !pto.ptr<f32>, %arg6: i32, %arg7: index, %__pypto_deferred_raw_args" in prefix
+        assert body.count("func.call @pypto_resolve_gm_fp32") == 4
+        assert body.count("pto.make_tensor_view") == 4
+        for slot in (1, 2, 3, 5):
+            call = f"%arg{slot} = func.call @pypto_resolve_gm_fp32(%__pypto_deferred_raw_args, %c{slot}_i64)"
+            assert call in body
+            assert body.index(f"%arg{slot} = func.call") < body.index(f"pto.make_tensor_view %arg{slot},")
+        if find_ptoas_binary() is not None:
+            cpp = (tmp_path / "kernels/aiv/run.cpp").read_text()
+            entry = cpp.split("void kernel_entry(")[-1]
+            assert entry.count("->start_offset") == 2
+            assert "early__ssa_v0_tensor = reinterpret_cast<__gm__ Tensor*>(args[4])" in entry
+            assert "enable__ssa_v0_conv.u64 = args[6]" in entry
+            assert "x__ssa_v0_tensor->shapes[1]" in entry
+            assert re.search(r"run\(x__ssa_v0, early__ssa_v0, enable__ssa_v0, \w+, args\)", entry)
+            assert "reinterpret_cast<__gm__ float*>(desc->buffer.addr) + desc->start_offset" in cpp
+
+    def test_guarded_loop(self):
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class Guarded:
+            @pl.function(type=pl.FunctionType.AIV)
+            def run(
+                self,
+                x: pl.Tensor[[64, 128], pl.FP16],
+                n: pl.Scalar[pl.INT32],
+                out: pl.Tensor[[64, 128], pl.FP16],
+            ):
+                pl.func_attr({"defer_gm_addresses": True})
+                if n > 0:
+                    for i, (dst,) in pl.range(n, init_values=(out,)):
+                        a = pl.load(x, [i * 16, 0], [16, 128], target_memory=pl.Mem.Vec)
+                        b = pl.load(x, [0, 0], [16, 128], target_memory=pl.Mem.Vec)
+                        updated = pl.store(pl.add(a, b), [i * 16, 0], dst)
+                        result = pl.yield_(updated)
+                else:
+                    result = out
+                return result
+
+        mlir = _generate_default_mlir(Guarded)
+        before, loop = mlir.split("scf.for")
+        guard, preheader = before.split("scf.if")
+        assert "func.call @pypto_resolve_gm" not in guard + loop
+        assert preheader.count("func.call @pypto_resolve_gm_fp16") == 2
+        assert preheader.count("pto.make_tensor_view") == 2
+        assert loop.count("pto.tload") == 2
+
+    def test_mixed_group_shares_helpers_but_only_aiv_defers(self, tmp_path):
+        backend.reset_for_testing()
+
+        @pl.program
+        class Mixed:
+            @pl.function(type=pl.FunctionType.InCore)
+            def run(
+                self,
+                x: pl.Tensor[[16, 16], pl.FP16],
+                w: pl.Tensor[[16, 16], pl.FP16],
+                bias: pl.Tensor[[16, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ):
+                pl.func_attr({"defer_gm_addresses": True})
+                a = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+                b = pl.load(w, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+                acc = pl.matmul(a, b)
+                t = pl.load(bias, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+                return pl.store(pl.add(acc, t), [0, 0], output)
+
+        ir.compile(
+            Mixed,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=find_ptoas_binary() is None,
+        )
+        (kernel,) = tmp_path.rglob("*.pto")
+        cube, vector = kernel.read_text().split("func.func @run_aiv")
+        assert "func.func @run_aic" in cube and "__pypto_deferred_raw_args" not in cube
+        assert vector.count("func.call @pypto_resolve_gm_fp32") == 2
+        if find_ptoas_binary() is not None:
+            for core in ("aic", "aiv"):
+                cpp = (tmp_path / f"kernels/{core}/run_{core}.cpp").read_text()
+                assert cpp.count("inline __gm__ float* pypto_resolve_gm_fp32") == 1
+                entry = cpp.split("void kernel_entry(")[1]
+                if core == "aic":
+                    assert entry.count("->start_offset") == 4
+                else:
+                    assert "run_aiv(x__ssa_v0, w__ssa_v0, args, __pypto_spmd_subblock_idx);" in entry
+
+    def test_spmd_workspace_and_view_stay_eager(self):
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def run(
+            x: pl.Tensor[[16, 16], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+            dst: pl.Tensor[[16, 16], pl.FP32],
+            __gm_pipe_buffer: pl.Tensor[[4096], pl.FP32],
+        ):
+            pl.func_attr({"defer_gm_addresses": True})
+            t = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            y = pl.store(t, [0, 0], dst)
+            return y
+
+        code, names = _generate_arg_unpacking(run, uses_spmd=True)
+        assert names == ["x", "__gm_pipe_buffer"]
+        assert "reinterpret_cast<__gm__ Tensor*>(args[2])" in code
+        assert "__gm_pipe_buffer_tensor->start_offset + __pypto_gm_block_offset" in code
+        backend.reset_for_testing()
+        assert _generate_arg_unpacking(run)[1] == ["x", "dst", "__gm_pipe_buffer"]
+
+    def test_first_use_in_one_arm_cannot_define_a_pointer_after_the_join(self):
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class Reuse:
+            @pl.function(type=pl.FunctionType.AIV)
+            def run(
+                self,
+                x: pl.Tensor[[16, 16], pl.FP32],
+                enable: pl.Scalar[pl.INT32],
+                first: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Tensor[[16, 16], pl.FP32],
+            ):
+                pl.func_attr({"defer_gm_addresses": True})
+                if enable > 0:
+                    a = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+                    y = pl.store(a, [0, 0], first)
+                else:
+                    y = first
+                b = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+                z = pl.store(b, [0, 0], out)
+                return y, z
+
+        mlir = _generate_default_mlir(Reuse)
+        assert "%arg0: !pto.ptr<f32>" in mlir
+        assert mlir.index("pto.make_tensor_view %arg0") < mlir.index("scf.if")
+        assert mlir.count("func.call @pypto_resolve_gm_fp32") == 2
+
+    def test_unproved_trip_count_keeps_entry_unpacking(self):
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def run(x: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INT32], dst: pl.Tensor[[16, 16], pl.FP32]):
+            pl.func_attr({"defer_gm_addresses": True})
+            for _, (out,) in pl.range(n, init_values=(dst,)):
+                t = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+                updated = pl.store(t, [0, 0], out)
+                result = pl.yield_(updated)
+            return result
+
+        assert not analyze_ascend_kernel_abi(run).uses_raw_dispatch_args
+        assert _generate_arg_unpacking(run)[1] == ["x", "dst", "n"]
 
 
 class TestGenerateArgUnpacking:

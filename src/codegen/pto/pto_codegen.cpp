@@ -406,7 +406,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   fs_->core.body_section.clear();
   gm_slot_buffer_offsets_.clear();
   needs_deferred_completion_adapter_ = false;
-  urma_adapter_signatures_.clear();
+  runtime_adapter_signatures_.clear();
   reported_precision_sites_.clear();
   for (const auto& [_, function] : program->functions_) {
     if (function->func_type_ == ir::FunctionType::SIMT) {
@@ -438,7 +438,8 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     vf_emitter_->EnableSeparateVF();
   }
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
-  if (detector.found && !vf_emitter_->IsSeparateVF()) {
+  const bool emit_c = !detector.found || vf_emitter_->IsSeparateVF();
+  if (!emit_c) {
     stream_ << ", pto.backend = \"vpto\"";
   }
   stream_ << "} {\n";
@@ -449,7 +450,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
         << "PTO backend only supports InCore-variant functions (InCore, AIC, AIV), but function '"
         << func->name_ << "' has type " << ir::FunctionTypeToString(func->func_type_);
     vf_emitter_->RegisterEntry(func->name_);
-    GenerateFunction(func);
+    GenerateFunction(func, emit_c);
   }
   if (!vf_emitter_->IsSeparateVF()) {
     simt_emitter_->EmitInlineFunctions();
@@ -463,16 +464,16 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     }
   }
 
-  for (const auto& entry : urma_adapter_signatures_) {
+  for (const auto& entry : runtime_adapter_signatures_) {
     for (const auto& [gvar, func] : program->functions_) {
       CHECK_SPAN(func->name_ != entry.first, func->span_)
-          << "Function name '" << entry.first << "' is reserved for PyPTO's URMA async transfer adapter";
+          << "Function name '" << entry.first << "' is reserved for a PyPTO runtime adapter";
     }
   }
 
   vf_emitter_->EmitC2VReleaseDeclarations();
   EmitDeferredCompletionAdapterDeclaration();
-  EmitUrmaTransferAdapterDeclarations();
+  EmitRuntimeAdapterDeclarations();
   for (const auto& [symbol, signature] : scalar_access_declarations_) {
     stream_ << "  func.func private @" << symbol << signature << "\n";
   }
@@ -632,16 +633,16 @@ std::string PTOCodegen::RegisterUrmaTransferAdapter(bool is_put, DataType dtype)
 }
 
 void PTOCodegen::RegisterUrmaAdapter(const std::string& symbol, const std::string& signature) {
-  urma_adapter_signatures_[symbol] = signature;
+  runtime_adapter_signatures_[symbol] = signature;
 }
 
-void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
-  for (const auto& entry : urma_adapter_signatures_) {
+void PTOCodegen::EmitRuntimeAdapterDeclarations() {
+  for (const auto& entry : runtime_adapter_signatures_) {
     stream_ << "  func.func private @" << entry.first << entry.second << "\n";
   }
 }
 
-void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
+void PTOCodegen::GenerateFunction(const FunctionPtr& func, bool emit_c) {
   if (simt_emitter_->HasFunctions() || func->func_type_ == ir::FunctionType::AIC) {
     CheckTileProvenance(func->body_);
   }
@@ -669,7 +670,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
                          [this](DataType dtype) { CheckIncoreDataTypeSupport(dtype); }));
   fs_->tile.var_to_memref = fs_->tile.tile_storage_plan->var_to_memref;
 
-  const auto views = EmitFunctionSignature(func, dyn_vars);
+  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_, emit_c);
+  auto views = EmitFunctionSignature(func, dyn_vars, abi);
 
   // Decide which declared multi-slot allocations become ptoas multi-buffer
   // regions. Runs here, after the constants indent is set (the region's shared
@@ -677,6 +679,18 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // the plan when it lowers each slot.
   multi_buffer_emitter_->PlanRegions(func);
   BindTensorParameters(func, views);
+  // Bind every SSA up front, but define deferred pointers and views together
+  // at the planned statement. Keep slot order when a loop has several inputs.
+  if (!abi.deferred_gm_slots.empty()) {
+    const auto deferred = std::stable_partition(views.begin(), views.end(), [&](const auto& view) {
+      return !abi.deferred_gm_slots.count(view.slot);
+    });
+    for (auto it = deferred; it != views.end(); ++it) {
+      const auto& address = abi.deferred_gm_slots.at(it->slot);
+      fs_->views.deferred_views[address.before.get()].push_back(std::move(*it));
+    }
+    views.erase(deferred, views.end());
+  }
 
   auto saved_stream = std::move(stream_);
   stream_ = std::move(fs_->core.body_section);
@@ -722,7 +736,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 }
 
 std::vector<TensorParameterView> PTOCodegen::EmitFunctionSignature(const FunctionPtr& func,
-                                                                   const std::vector<VarPtr>& dyn_vars) {
+                                                                   const std::vector<VarPtr>& dyn_vars,
+                                                                   const backend::AscendKernelAbi& abi) {
   // Reserve %argN names upfront so NewNamedTemp never collides with them
   for (size_t i = 0; i < func->params_.size(); i++) {
     fs_->core.used_ssa_names.insert("arg" + std::to_string(i));
@@ -736,7 +751,6 @@ std::vector<TensorParameterView> PTOCodegen::EmitFunctionSignature(const Functio
   const auto& storage = *fs_->tile.tile_storage_plan;
 
   // Hidden parameters must match the arguments forwarded by the Python wrapper.
-  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   const auto& ffts_workspace_vars = storage.ffts_workspace_vars;
   auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
   if (abi.uses_sdma_workspace) {
@@ -793,6 +807,7 @@ std::vector<TensorParameterView> PTOCodegen::EmitFunctionSignature(const Functio
     const auto& param = parameters.abi_order[i];
     const auto name = "%arg" + std::to_string(i);
     BindVarToMlir(param, name);
+    if (abi.deferred_gm_slots.count(i)) continue;
     if (!first_param) stream_ << ", ";
     first_param = false;
     stream_ << name << ": ";
@@ -838,8 +853,7 @@ std::vector<TensorParameterView> PTOCodegen::EmitFunctionSignature(const Functio
     BindVarToMlir(dyn_var, arg_name);
   }
 
-  // Deferred completion and async URMA transfers both need the scheduler-owned
-  // AsyncCtx, which is reachable only from kernel_entry's raw dispatch args.
+  // Deferred GM pointers, completion and async URMA share kernel_entry's raw args.
   // Keep this hidden ABI before other runtime-owned arguments; the Python
   // wrapper mirrors the order exactly.
   if (abi.uses_raw_dispatch_args) {
@@ -1003,11 +1017,19 @@ std::string PTOCodegen::GetTensorViewLayoutAttr(ir::TensorLayout layout) {
   return ir::IsConvTensorLayout(layout) ? "" : " {layout = #pto.layout<" + LayoutSpelling(layout) + ">}";
 }
 
-void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& views) {
+void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& views, bool deferred) {
   for (const auto& view : views) {
     const auto& param = view.parameter;
     SpanScope param_loc(this, ParameterPrologueSpan(*fs_->core.current_function, *param));
     const auto& tensor_type = view.type;
+    if (deferred) {
+      const auto symbol = "pypto_resolve_gm_" + tensor_type->dtype_.ToString();
+      const auto signature = "(!pto.ptr<i64>, i64) -> !pto.ptr<" + GetTypeString(tensor_type->dtype_) + ">";
+      runtime_adapter_signatures_[symbol] = signature;
+      const auto slot = GetOrEmitConstant(static_cast<int64_t>(view.slot), DataType::INT64);
+      Emit(GetVarName(param) + " = func.call @" + symbol + "(" + GetDeferredCompletionRawArgsSSA() + ", " +
+           slot + ") : " + signature);
+    }
     const auto& tensor_view = fs_->views.tensor_to_view.at(GetVarKey(param));
     const size_t rank = tensor_type->shape_.size();
     auto emit_index = [&](const ExprPtr& expr) {
@@ -1798,6 +1820,9 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // VisitExpr_(CallPtr)). The statement span is what passes reliably preserve —
   // they frequently rebuild the Call underneath it with a coarser span.
   SpanScope stmt_loc(this, &stmt->span_);
+  if (const auto it = fs_->views.deferred_views.find(stmt.get()); it != fs_->views.deferred_views.end()) {
+    EmitMakeTensorViews(it->second, /*deferred=*/true);
+  }
   if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
     const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
     const auto loop = tile_shape_verifier_->EnterLoop(trip_count);

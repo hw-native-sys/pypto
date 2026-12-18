@@ -28,6 +28,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/pto_tensor_view_plan.h"
 
 namespace pypto::codegen {
 
@@ -78,6 +79,7 @@ struct PTOCodegen::FunctionState {
   };
 
   struct TensorViewState {
+    std::map<const ir::Stmt*, std::vector<TensorParameterView>> deferred_views;
     /// Symbols that appear ONLY in a tensor parameter's valid_shape, mapped to
     /// that parameter's name. Such a symbol is bound at the call site, so a
     /// precompiled kernel never receives it — read on the GetVarName failure
@@ -92,6 +94,7 @@ struct PTOCodegen::FunctionState {
 
     void Reset() {
       valid_shape_symbol_origin.clear();
+      deferred_views.clear();
       tensor_to_view.clear();
       parameter_view_layouts.clear();
       window_origins.clear();

@@ -43,6 +43,7 @@ struct TensorParameterView {
   ir::TensorLayout layout;
   // In evaluation order, with one entry per result axis.
   std::vector<Stride> strides;
+  size_t slot = 0;  ///< Dispatch slot, including parameters that have no view.
 };
 
 struct EntryParameterPlan {

@@ -55,6 +55,8 @@ struct AscendKernelAbiSpec {
   bool strips_no_split_single_lane_prologue_guard = false;
   /// HBG kernels own D-cache maintenance before their first cached GM access.
   bool requires_hbg_entry_dcache_invalidation = false;
+  /// AIV EmitC kernels may read ordinary GM descriptors at their first transfer.
+  bool supports_deferred_gm_addresses = false;
 };
 
 struct AscendMemorySpec {

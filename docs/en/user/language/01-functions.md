@@ -491,6 +491,15 @@ Printed IR always uses a non-deprecated spelling — the `pl.func_attr` prologue
 dedicated `auto_scope=` / `external_source=` keywords — so reparsing compiler output never
 warns.
 
+#### Delaying GM address resolution on Ascend 950
+
+Put `pl.func_attr({"defer_gm_addresses": True})` first in an AIV or mixed InCore
+function to request this optimization. In the AIV part of an EmitC kernel, a
+tensor used only in a conditional stage can then skip the descriptor read when
+the stage is skipped. The compiler chooses eligible parameters independently.
+It keeps dynamic shapes, explicit views and shared pipe workspaces on the usual
+entry path. The option defaults to off and leaves the launch arguments unchanged.
+
 ### Splitting compile from dispatch
 
 `JITFunction.compile(*sample_args)` specializes and compiles for the PROGRAM contract,
