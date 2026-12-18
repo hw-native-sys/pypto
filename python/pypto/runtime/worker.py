@@ -217,7 +217,9 @@ class ChipWorker(Worker):
         # #710); we cache per-callable handles so repeated runs of the same
         # compiled program inside one `with ChipWorker:` block re-use the same
         # registration.
-        self._cid_cache: dict[int, Any] = {}
+        # Simpler may register a copy when Calendar reuse is disabled.
+        # Retain the original too so its id cannot be recycled under a live handle.
+        self._cid_cache: dict[int, tuple[Any, Any]] = {}
         # Live RegistrationHandles, so close() can mark them closed
         # synchronously. Weak refs so handles GC'd before close() don't
         # keep the dict alive forever.
@@ -306,7 +308,7 @@ class ChipWorker(Worker):
             # Explicit unregister is best-effort. Simpler.close() owns the full
             # registry teardown; retain the cache until close succeeds so a
             # failed close never looks like completed cleanup in PyPTO state.
-            for cid in self._cid_cache.values():
+            for _, cid in self._cid_cache.values():
                 with suppress(Exception):
                     self._impl.unregister(cid)
             for handle in list(self._handles):
@@ -681,16 +683,17 @@ class ChipWorker(Worker):
 
     def _register_chip(self, chip_callable: Any, host_tensor_indices: Sequence[int]) -> Any:
         key = id(chip_callable)
-        cid = self._cid_cache.get(key)
-        if cid is None:
+        cached = self._cid_cache.get(key)
+        if cached is None:
             # Tensor data used for HOST control flow is absent from the
             # argument signature. Opt only those callables out of plan reuse.
             if host_tensor_indices and _calendar.uses_calendar(self.platform, self.runtime):
                 cid = self._impl.register(chip_callable, disable_pgo=True)
             else:
                 cid = self._impl.register(chip_callable)
-            self._cid_cache[key] = cid
-        return cid
+            self._cid_cache[key] = (chip_callable, cid)
+            return cid
+        return cached[1]
 
     def _run_chip(
         self, chip_callable: Any, orch_args: Any, cfg: Any, *, host_tensor_indices: Sequence[int] = ()

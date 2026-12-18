@@ -14,7 +14,7 @@ from hashlib import blake2b
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from simpler.task_interface import TaskArgs
+    from simpler.task_interface import ChipCallable, TaskArgs
 
 
 def outer_calendar_hash(seed: int, shapes: Iterable[Sequence[int]], scalars: Iterable[int]) -> int:
@@ -31,6 +31,17 @@ def outer_calendar_hash(seed: int, shapes: Iterable[Sequence[int]], scalars: Ite
 
 def uses_calendar(platform: str, runtime: str) -> bool:
     return platform in ("a5", "a5sim") and runtime == "host_build_graph"
+
+
+def for_export(chip: "ChipCallable", platform: str, runtime: str, reads_host_tensor: bool) -> "ChipCallable":
+    """Apply the same policy as Worker.register(disable_pgo=True) before export.
+
+    The caller registers this artifact on an external Worker. Preserve the
+    per-callable flag in its serialized bytes, including for named CHIP exports.
+    """
+    if reads_host_tensor and uses_calendar(platform, runtime):
+        return chip._with_calendar_pgo_disabled()
+    return chip
 
 
 def tensor_layouts(

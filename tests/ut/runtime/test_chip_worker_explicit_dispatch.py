@@ -16,6 +16,8 @@ helpers (``chip_callable / _build_orch_args / _build_call_config``) are stubbed
 to return mocks the tests can inspect.
 """
 
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -310,3 +312,18 @@ def test_hbg_host_tensor_branch_bypasses_plan_cache(fake_simpler_worker):
         handle = worker.register(compiled)
         handle(1, 2, 3)
     fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable, disable_pgo=True)
+
+
+def test_hbg_registration_keeps_the_original_callable_alive(fake_simpler_worker):
+    """A registration using a private copy must not leave its identity cache key dangling."""
+    compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
+    compiled.runtime_config["host_tensor_indices"] = (0,)
+    fake_simpler_worker.register = lambda target, *, disable_pgo: 77
+    original = weakref.ref(compiled.chip_callable)
+    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
+        worker.run(compiled, 1, 2, 3)
+        del compiled.chip_callable
+        gc.collect()
+        assert original() is not None
+    gc.collect()
+    assert original() is None
