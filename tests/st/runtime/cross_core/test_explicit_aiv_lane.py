@@ -14,9 +14,8 @@ Swapping the V2C lane swaps the output row halves. The A5 local-UB C2V pop
 uses its physical AIV. The A5 GM Tile cases swap the C2V reader instead,
 checking each physical AIV's odd row or column band over six transfers.
 
-The #3268 F run on PyPTO base a6d0fbc59, PTOAS 0.80, PTO-ISA b226bae3
-and CANN 9.3.0 matched all six GM goldens exactly on A5. The three generic
-split-0 cases in test_cross_core.py also passed with rtol=atol=1e-5.
+Integer-valued inputs make every transferred element exactly representable.
+The GM cases also check that stores leave the padding of both lanes intact.
 """
 
 from pathlib import Path
@@ -210,7 +209,7 @@ def _odd_gm_pipe(
 ) -> None: ...
 
 
-def _odd_gm_case(split, pop_mode):
+def _odd_gm_case(split: int, pop_mode: int):
     """Probe the A5 PTO-ISA GM Tile transport via JIT's mixed external-kernel ABI.
 
     The PyPTO Tile initializer on A5 selects SRAM. This kernel explicitly
@@ -227,26 +226,30 @@ def _odd_gm_case(split, pop_mode):
         _odd_gm_pipe(tagged, identity, ring, out, _GM_FRAMES, split, pop_mode)
         return out
 
-    tagged = torch.arange(1, 1 + _GM_FRAMES * _GM_DIM**2, dtype=torch.float16).reshape(-1, _GM_DIM)
-    initial = torch.full((_GM_FRAMES * 2 * _GM_DIM, _GM_DIM), -1.0)
-
     def golden(tensors):
         products = tensors["tagged"].float() @ tensors["identity"].float()
         frames = products.reshape(_GM_FRAMES, _GM_DIM, _GM_DIM)
-        expected = initial.clone().reshape(_GM_FRAMES, 2, _GM_DIM, _GM_DIM)
+        # Only the valid band is written. Keep the caller's sentinel in every other cell.
+        expected = tensors["out"].clone().reshape(_GM_FRAMES, 2, _GM_DIM, _GM_DIM)
         axis = 0 if split == 3 else 1
         for i, frame in enumerate(frames):
             bands = frame.narrow(axis, 0, _GM_DIM - 1).tensor_split(2, dim=axis)
             for physical, band in enumerate(reversed(bands) if pop_mode == 2 else bands):
                 expected[i, physical, : band.size(0), : band.size(1)] = band
-        return expected.reshape_as(initial)
+        return expected.reshape_as(tensors["out"])
 
     lane = ("implicit", "explicit", "swapped")[pop_mode]
     return st.case(
         main,
-        tagged,
-        torch.eye(_GM_DIM, dtype=torch.float16),
-        initial,
+        inputs={
+            "tagged": st.arange(
+                1, 1 + _GM_FRAMES * _GM_DIM**2, dtype=pl.FP16, shape=(_GM_FRAMES * _GM_DIM, _GM_DIM)
+            ),
+            "identity": st.tensor(
+                (_GM_DIM, _GM_DIM), pl.FP16, init=lambda: torch.eye(_GM_DIM, dtype=torch.float16)
+            ),
+            "out": st.full((_GM_FRAMES * 2 * _GM_DIM, _GM_DIM), -1.0, pl.FP32),
+        },
         name=f"odd_gm_c2v_split{split}_{lane}",
         golden=golden,
         rtol=0,
