@@ -48,6 +48,7 @@
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
 namespace ir {
@@ -437,11 +438,87 @@ class GroupAbiArgSubstituter : public IRMutator {
   }
 };
 
-FunctionPtr BuildGroupAbiAdapter(const FunctionPtr& group, const WrapperCallInfo& member,
-                                 const std::string& adapter_name,
-                                 const std::unordered_map<std::string, std::string>& peer_renames,
-                                 const GroupAbiArgIndices& canonical_arg_indices,
-                                 GroupOutputBindings& outputs) {
+// The slot map is local to this rewrite. The resulting kernels and the
+// runtime share one physical signature, including peer-only writebacks.
+struct MemberAdapter {
+  FunctionPtr function;
+  std::vector<int> slots;
+};
+
+class AdapterReturnRewriter : public IRMutator {
+ public:
+  explicit AdapterReturnRewriter(std::vector<ExprPtr> writable) : writable_(std::move(writable)) {}
+
+ protected:
+  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
+    // All delivered values have been proven to alias these parameters. Keep
+    // inline effects in the original evaluation order, including packed calls.
+    std::vector<StmtPtr> stmts;
+    stmts.reserve(op->value_.size() + 1);
+    for (const auto& value : op->value_) {
+      if (!transform_utils::ExprContainsCallLike(value)) continue;
+      auto var = std::make_shared<Var>("member_writeback_" + std::to_string(stmts.size()), value->GetType(),
+                                       value->span_);
+      stmts.push_back(std::make_shared<AssignStmt>(var, value, value->span_));
+    }
+    auto result = MutableCopy(op);
+    result->value_ = writable_;
+    if (stmts.empty()) return result;
+    stmts.push_back(result);
+    return SeqStmts::Flatten(std::move(stmts), op->span_);
+  }
+
+ private:
+  std::vector<ExprPtr> writable_;
+};
+
+std::vector<int> AlignMemberResults(const ProgramPtr& program, const WrapperCallInfo& member,
+                                    const GroupAbiArgIndices& indices, const FunctionPtr& group,
+                                    const std::vector<VarPtr>& params, std::vector<TypePtr>& types,
+                                    StmtPtr& body) {
+  if (types.empty()) return {};
+  std::vector<ExprPtr> writable;
+  writable.reserve(params.size());
+  std::vector<int> by_param(params.size(), -1);
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (group->param_directions_[i] == ParamDirection::In || !AsTensorTypeLike(params[i]->GetType())) {
+      continue;
+    }
+    by_param[i] = static_cast<int>(writable.size());
+    writable.push_back(params[i]);
+  }
+
+  // Trace the original callee before substitution. Two equal-typed outputs
+  // can be reversed, and an actual can itself be a peer's tuple projection.
+  auto bindings = return_lineage::DeliveredParamIndices(member.inner_callee, program);
+  std::vector<int> slots;
+  slots.reserve(bindings.size());
+  bool changed =
+      bindings.size() != writable.size() || return_lineage::HasSingleTupleReturn(member.inner_callee);
+  for (const auto& param : bindings) {
+    // Legacy non-writeback returns have no canonical writable slot. Preserve
+    // their value and type instead of guessing a carrier from the dtype.
+    if (!param) return {};
+    auto it = indices.find(member.inner_call->args_.at(*param).get());
+    if (it == indices.end() || by_param[it->second] < 0) return {};
+    int slot = by_param[it->second];
+    changed |= slot != static_cast<int>(slots.size());
+    slots.push_back(slot);
+  }
+  if (!changed || slots.empty()) return {};
+
+  types.clear();
+  types.reserve(writable.size());
+  for (const auto& param : writable) types.push_back(param->GetType());
+  body = AdapterReturnRewriter(std::move(writable)).VisitStmt(body);
+  return slots;
+}
+
+MemberAdapter BuildGroupAbiAdapter(const ProgramPtr& program, const FunctionPtr& group,
+                                   const WrapperCallInfo& member, const std::string& adapter_name,
+                                   const std::unordered_map<std::string, std::string>& peer_renames,
+                                   const GroupAbiArgIndices& canonical_arg_indices,
+                                   GroupOutputBindings& outputs) {
   const auto& callee = member.inner_callee;
   const auto& call = member.inner_call;
   INTERNAL_CHECK(group != nullptr && callee != nullptr && call != nullptr)
@@ -506,18 +583,22 @@ FunctionPtr BuildGroupAbiAdapter(const FunctionPtr& group, const WrapperCallInfo
     return_types.push_back(substitute_member.InstantiateType(type));
   }
 
-  return std::make_shared<Function>(adapter_name, std::move(adapter_params), group->param_directions_,
-                                    std::move(return_types), std::move(adapter_body), callee->span_,
-                                    callee->func_type_, callee->level_, callee->role_, callee->attrs_,
-                                    callee->requires_runtime_binding_, callee->ir_stage_);
+  auto slots = AlignMemberResults(program, member, canonical_arg_indices, group, adapter_params, return_types,
+                                  adapter_body);
+  auto function = std::make_shared<Function>(
+      adapter_name, std::move(adapter_params), group->param_directions_, std::move(return_types),
+      std::move(adapter_body), callee->span_, callee->func_type_, callee->level_, callee->role_,
+      callee->attrs_, callee->requires_runtime_binding_, callee->ir_stage_);
+  return {std::move(function), std::move(slots)};
 }
 
-class GroupMemberCallRewriter : public IRMutator {
+class GroupMemberCallRewriter : public WritebackRewriter {
  public:
-  GroupMemberCallRewriter(std::unordered_map<std::string, FunctionPtr> callees,
-                          std::vector<VarPtr> canonical_args, GroupAbiArgIndices canonical_arg_indices)
+  GroupMemberCallRewriter(std::unordered_map<std::string, MemberAdapter> callees, const FunctionPtr& group,
+                          GroupAbiArgIndices canonical_arg_indices)
       : callees_(std::move(callees)),
-        canonical_args_(std::move(canonical_args)),
+        canonical_args_(group->params_),
+        flat_returns_(group->return_types_.size() > 1),
         canonical_arg_indices_(std::move(canonical_arg_indices)) {}
 
   static void ValidateMemberAttrs(const WrapperCallInfo& member,
@@ -528,45 +609,111 @@ class GroupMemberCallRewriter : public IRMutator {
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    direct_ = op->value_.get();
     auto updated = As<AssignStmt>(IRMutator::VisitStmt_(op));
-    if (updated->value_.get() == op->value_.get() || !As<Var>(updated->var_)) return updated;
-    auto type = WithCarriedMemRef(GetAuthoritativeAssignmentType(updated->var_->GetType(), updated->value_),
-                                  updated->var_->GetType());
-    if (structural_equal(type, updated->var_->GetType())) return updated;
-    // A rewritten call can refine its result extent. Retype its SSA receiver
-    // and subsequent aliases/projections as well as the expression itself.
-    auto fresh = std::make_shared<Var>(updated->var_->name_hint_, type, updated->var_->span_);
-    var_remap_[op->var_.get()] = fresh;
-    auto result = MutableCopy(updated);
-    result->var_ = std::move(fresh);
+    direct_ = nullptr;
+    if (auto call = As<Call>(op->value_)) {
+      updated = BindAssignment(updated, call->op_);
+    } else if (auto submit = As<Submit>(op->value_)) {
+      updated = BindAssignment(updated, submit->op_);
+    }
+    if (updated && updated->value_ != op->value_ && As<Var>(updated->var_)) {
+      auto type = WithCarriedMemRef(GetAuthoritativeAssignmentType(updated->var_->GetType(), updated->value_),
+                                    updated->var_->GetType());
+      if (!structural_equal(type, updated->var_->GetType())) {
+        // A specialized extent also changes the types of subsequent aliases.
+        auto fresh = std::make_shared<Var>(updated->var_->name_hint_, type, updated->var_->span_);
+        var_remap_[op->var_.get()] = fresh;
+        auto result = MutableCopy(updated);
+        result->var_ = std::move(fresh);
+        updated = result;
+      }
+    }
+    return WithPrefix(updated, op->span_);
+  }
+
+  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
+    auto stmt = IRMutator::VisitStmt_(op);
+    if (flat_returns_ && stmt != op) {
+      auto result = MutableCopy(As<ReturnStmt>(stmt));
+      FlattenResults(result->value_, op->span_);
+      stmt = result;
+    }
+    return WithPrefix(stmt, op->span_);
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
+    direct_ = op->expr_.get();
+    auto stmt = IRMutator::VisitStmt_(op);
+    direct_ = nullptr;
+    return WithPrefix(stmt, op->span_);
+  }
+
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    auto saved = std::exchange(prefix_, {});
+    auto result = IRMutator::VisitControlFlowBody(body);
+    result = transform_utils::AppendInTrailingScope(result, prefix_);
+    prefix_ = std::move(saved);
     return result;
   }
 
-  ExprPtr VisitExpr_(const CallPtr& op) override {
-    auto gv = As<GlobalVar>(op->op_);
-    auto it = gv ? callees_.find(gv->name_) : callees_.end();
-    if (it == callees_.end()) return IRMutator::VisitExpr_(op);
-    std::vector<ExprPtr> args(canonical_args_.begin(), canonical_args_.end());
-    auto type = InstantiateResultType(it->second, op->GetType(), false);
-    return std::make_shared<Call>(
-        std::make_shared<GlobalVar>(it->second->name_), std::move(args), op->kwargs_,
-        RemapPositionalAttrs(op->attrs_, op->args_, op->op_, op->span_, canonical_arg_indices_), type,
-        op->span_);
-  }
-
-  ExprPtr VisitExpr_(const SubmitPtr& op) override {
-    auto gv = As<GlobalVar>(op->op_);
-    auto it = gv ? callees_.find(gv->name_) : callees_.end();
-    if (it == callees_.end()) return IRMutator::VisitExpr_(op);
-    std::vector<ExprPtr> args(canonical_args_.begin(), canonical_args_.end());
-    auto type = InstantiateResultType(it->second, op->GetType(), true);
-    return std::make_shared<Submit>(
-        std::make_shared<GlobalVar>(it->second->name_), std::move(args), op->deps_, op->kwargs_,
-        RemapPositionalAttrs(op->attrs_, op->args_, op->op_, op->span_, canonical_arg_indices_), type,
-        op->span_, op->core_num_, op->sync_start_, op->allow_early_resolve_, op->predicate_);
-  }
+  ExprPtr VisitExpr_(const CallPtr& op) override { return Rewrite(op); }
+  ExprPtr VisitExpr_(const SubmitPtr& op) override { return Rewrite(op); }
 
  private:
+  template <typename T>
+  ExprPtr Rewrite(const std::shared_ptr<const T>& op) {
+    auto adapter = Lookup(op->op_);
+    // Visit nested launches and Submit operands before replacing the arguments.
+    auto visited = IRMutator::VisitExpr_(op);
+    if (!adapter) return visited;
+    auto submit = As<Submit>(visited);
+    auto type = InstantiateResultType(adapter->function, op->GetType(), submit != nullptr);
+    auto callee = std::make_shared<GlobalVar>(adapter->function->name_);
+    std::vector<ExprPtr> args(canonical_args_.begin(), canonical_args_.end());
+    auto attrs = RemapPositionalAttrs(op->attrs_, op->args_, op->op_, op->span_, canonical_arg_indices_);
+    ExprPtr launch;
+    if (submit) {
+      launch = std::make_shared<Submit>(callee, std::move(args), submit->deps_, op->kwargs_, std::move(attrs),
+                                        type, op->span_, submit->core_num_, submit->sync_start_,
+                                        submit->allow_early_resolve_, submit->predicate_);
+    } else {
+      launch =
+          std::make_shared<Call>(callee, std::move(args), op->kwargs_, std::move(attrs), type, op->span_);
+    }
+    if (op.get() == direct_) return launch;
+    // Bind a direct return or inline projection once, in its own scope.
+    if (!adapter->slots.empty()) {
+      auto var = std::make_shared<Var>(callee->name_, op->GetType(), op->span_);
+      return BindInlineResult(var, launch, adapter->slots, prefix_);
+    }
+    auto result = std::make_shared<Var>(callee->name_ + "_result", type, op->span_);
+    prefix_.push_back(std::make_shared<AssignStmt>(result, launch, op->span_));
+    return result;
+  }
+
+  const MemberAdapter* Lookup(const OpPtr& op) const {
+    auto gv = As<GlobalVar>(op);
+    auto it = gv ? callees_.find(gv->name_) : callees_.end();
+    return it == callees_.end() ? nullptr : &it->second;
+  }
+
+  StmtPtr WithPrefix(const StmtPtr& stmt, const Span& span) {
+    if (prefix_.empty()) return stmt;
+    if (stmt) prefix_.push_back(stmt);
+    return SeqStmts::Flatten(std::exchange(prefix_, {}), span);
+  }
+
+  AssignStmtPtr BindAssignment(const AssignStmtPtr& stmt, const OpPtr& op) {
+    auto adapter = Lookup(op);
+    if (!adapter || adapter->slots.empty()) return stmt;
+    auto value = BindResult(stmt->var_, stmt->value_, adapter->slots, prefix_);
+    if (!value) return nullptr;
+    auto result = MutableCopy(stmt);
+    result->value_ = value;
+    return result;
+  }
+
   TypePtr InstantiateResultType(const FunctionPtr& callee, const TypePtr& original, bool submit) const {
     // Preserve the existing void/legacy inferred-return contract when there is
     // no declared result. A nonempty result must follow the normalized callee,
@@ -578,15 +725,9 @@ class GroupMemberCallRewriter : public IRMutator {
     }
     CallShapeInstantiation instantiate(std::move(bindings));
     std::vector<TypePtr> types;
+    types.reserve(callee->return_types_.size());
     for (const auto& type : callee->return_types_) types.push_back(instantiate.InstantiateType(type));
-    if (!submit && types.size() == 1) return types.front();
-    if (submit) {
-      auto tuple = As<TupleType>(original);
-      INTERNAL_CHECK_SPAN(tuple && tuple->types_.size() == types.size() + 1, callee->span_)
-          << "Internal error: Group member Submit result must retain its trailing TaskId";
-      types.push_back(tuple->types_.back());
-    }
-    return std::make_shared<TupleType>(std::move(types));
+    return MakeCallResultType(types, submit);
   }
 
   static std::vector<std::pair<std::string, std::any>> RemapPositionalAttrs(
@@ -627,8 +768,11 @@ class GroupMemberCallRewriter : public IRMutator {
     return attrs;
   }
 
-  std::unordered_map<std::string, FunctionPtr> callees_;
+  const Expr* direct_ = nullptr;
+  std::vector<StmtPtr> prefix_;
+  std::unordered_map<std::string, MemberAdapter> callees_;
   std::vector<VarPtr> canonical_args_;
+  bool flat_returns_;
   GroupAbiArgIndices canonical_arg_indices_;
 };
 
@@ -713,23 +857,24 @@ NormalizedGroups NormalizeHandWrittenGroupAbis(const ProgramPtr& program,
     // a member adapter can report the same value as a missing output carrier.
     GroupMemberCallRewriter::ValidateMemberAttrs(aic, canonical_arg_indices);
     GroupMemberCallRewriter::ValidateMemberAttrs(aiv, canonical_arg_indices);
-    auto normalized_aic =
-        BuildGroupAbiAdapter(group, aic, aic_name, peer_renames, canonical_arg_indices, output_bindings);
-    auto normalized_aiv =
-        BuildGroupAbiAdapter(group, aiv, aiv_name, peer_renames, canonical_arg_indices, output_bindings);
+    auto normalized_aic = BuildGroupAbiAdapter(program, group, aic, aic_name, peer_renames,
+                                               canonical_arg_indices, output_bindings);
+    auto normalized_aiv = BuildGroupAbiAdapter(program, group, aiv, aiv_name, peer_renames,
+                                               canonical_arg_indices, output_bindings);
     // Normalize member signatures before rebuilding their call result types.
-    std::unordered_map<std::string, FunctionPtr> callees = {{aic.inner_callee->name_, normalized_aic},
-                                                            {aiv.inner_callee->name_, normalized_aiv}};
+    std::unordered_map<std::string, MemberAdapter> callees = {{aic.inner_callee->name_, normalized_aic},
+                                                              {aiv.inner_callee->name_, normalized_aiv}};
     auto mutable_group = MutableCopy(group);
-    mutable_group->body_ = GroupMemberCallRewriter(std::move(callees), group->params_, canonical_arg_indices)
-                               .VisitStmt(group->body_);
-    if (needs_dual_aiv_dispatch) normalized_aiv = WithDualAivDispatch(normalized_aiv);
+    mutable_group->body_ =
+        GroupMemberCallRewriter(std::move(callees), group, std::move(canonical_arg_indices))
+            .VisitStmt(group->body_);
+    if (needs_dual_aiv_dispatch) normalized_aiv.function = WithDualAivDispatch(normalized_aiv.function);
     if (exclusive_pair) {
-      replacements[aic_name] = normalized_aic;
-      replacements[aiv_name] = normalized_aiv;
+      replacements[aic_name] = normalized_aic.function;
+      replacements[aiv_name] = normalized_aiv.function;
     } else {
-      adapters.push_back(normalized_aic);
-      adapters.push_back(normalized_aiv);
+      adapters.push_back(normalized_aic.function);
+      adapters.push_back(normalized_aiv.function);
     }
 
     replacements[group->name_] = mutable_group;

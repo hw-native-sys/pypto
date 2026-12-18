@@ -325,6 +325,17 @@ def test_existing_out_and_fresh_output_keep_independent_return_positions():
     assert launches[1].args[-1].same_as(lowered_group.params[4])
 
     after = _expand(lowered)
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    passes.verify_properties(props, after, "ExpandMixedKernel")
+    members = ir.Program(
+        [_function(after, name) for name in ("producer", "consumer")], after.name, after.span
+    )
+    props.insert(passes.IRProperty.ReturnParamsExplicit)
+    passes.verify_properties(props, members, "ExpandMixedKernel")
+    for name in ("producer", "consumer"):
+        assert ir.returned_param_indices(_function(after, name), after) == [2, 3, 4]
+    assert len(_builtin_calls(_function(after, "producer"), "tile.store")) == 2
     consumer = _function(after, "consumer")
     loads = _builtin_calls(consumer, "tile.load")
     assert [load.args[0] for load in loads] == [consumer.params[3], consumer.params[2]]
@@ -733,6 +744,26 @@ def test_returned_local_allocation_and_aliases_reuse_one_output_buffer(store_sha
     assert not _builtin_calls(_function(lowered, "mixed"), "tensor.create")
     assert len(_builtin_calls(_function(lowered, "main"), "tensor.create")) == 2
 
+    lowered_store = _builtin_calls(lowered_producer, "tile.store")[0]
+    definitions = {
+        statement.var.unique_id: statement.value
+        for statement in ir.flatten_to_stmts(lowered_producer.body)
+        if isinstance(statement, ir.AssignStmt)
+    }
+    returns = [
+        statement
+        for statement in ir.flatten_to_stmts(lowered_producer.body)
+        if isinstance(statement, ir.ReturnStmt)
+    ]
+    assert len(returns) == 1 and len(returns[0].value) == 2
+    for value in returns[0].value:
+        visited = set()
+        while isinstance(value, ir.Var) and value.unique_id in definitions:
+            assert value.unique_id not in visited, "Returned output aliases must not contain a cycle"
+            visited.add(value.unique_id)
+            value = definitions[value.unique_id]
+        assert value.same_as(lowered_store)
+
     after = _expand(lowered)
     producer = _function(after, "producer")
     stores = _builtin_calls(producer, "tile.store")
@@ -746,22 +777,9 @@ def test_returned_local_allocation_and_aliases_reuse_one_output_buffer(store_sha
             assert isinstance(extent, ir.ConstInt)
             assert extent.value == 16
     assert stores[0].args[2].same_as(producer.params[1])
-    definitions = {
-        statement.var.unique_id: statement.value
-        for statement in ir.flatten_to_stmts(producer.body)
-        if isinstance(statement, ir.AssignStmt)
-    }
-    returns = [
-        statement for statement in ir.flatten_to_stmts(producer.body) if isinstance(statement, ir.ReturnStmt)
-    ]
-    assert len(returns) == 1 and len(returns[0].value) == 2
-    for value in returns[0].value:
-        visited = set()
-        while isinstance(value, ir.Var) and value.unique_id in definitions:
-            assert value.unique_id not in visited, "Returned output aliases must not contain a cycle"
-            visited.add(value.unique_id)
-            value = definitions[value.unique_id]
-        assert value.same_as(stores[0])
+    # The physical slots now represent scratch and the peer output. Both
+    # logical aliases still select scratch, with no second store or copy.
+    assert ir.returned_param_indices(producer, after) == [1, 2]
     consumer = _function(after, "consumer")
     assert [load.args[0] for load in _builtin_calls(consumer, "tile.load")] == [consumer.params[1]] * 2
     assert _global_launches(_function(after, "mixed"))[1].attrs["arg_direction_overrides"] == [1]

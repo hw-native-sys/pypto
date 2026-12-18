@@ -592,8 +592,8 @@ def test_hand_written_group_rebinds_shared_inout_results(reuse_members):
             self,
             out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             sink: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            return sink
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            return out, sink
 
         @pl.function(type=pl.FunctionType.AIV)
         def vec_side(
@@ -601,7 +601,7 @@ def test_hand_written_group_rebinds_shared_inout_results(reuse_members):
             out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             sink: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
-            return sink, out
+            return out, sink
 
     before = Before
     if not reuse_members:
@@ -626,6 +626,11 @@ def test_hand_written_group_rebinds_shared_inout_results(reuse_members):
     ]
     assert [call.op.name for call in calls] == list(member_names)
     assert all(list(call.args) == list(group.params) for call in calls)
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    props.insert(passes.IRProperty.UseAfterDef)
+    passes.verify_properties(props, after, "ExpandMixedKernel")
+    assert ir.returned_param_indices(group, after) == [1, 0]
     if reuse_members:
         for name in ("cube_side", "vec_side"):
             original = Before.get_function(name)
@@ -930,15 +935,15 @@ def test_hand_written_group_rebinds_tuple_writeback_no_dep(use_submit):
             first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             second: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
-            return second, first
+            return first, second
 
         @pl.function(type=pl.FunctionType.AIV)
         def vec_side(
             self,
             first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             second: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            return second
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            return first, second
 
     group_name = "mixed_submit" if use_submit else "mixed_call"
     before = ir.Program(
@@ -965,6 +970,135 @@ def test_hand_written_group_rebinds_tuple_writeback_no_dep(use_submit):
     assert [launch.op.name for launch in launches] == ["cube_side", "vec_side"]
     assert all(list(launch.args) == list(group.params) for launch in launches)
     assert launches[1].attrs["arg_direction_overrides"] == [1]
+    assert ir.returned_param_indices(group, after) == [1]
+    projections = [
+        stmt.value.index
+        for stmt in ir.flatten_to_stmts(group.body)
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.TupleGetItemExpr)
+    ]
+    # Both launches produce (first, second). A Submit appends its task ID.
+    assert projections == ([1, 0, 2, 1, 2] if use_submit else [1, 0, 1])
+
+
+@pytest.mark.parametrize("use_submit", [False, True])
+def test_group_packed_member_preserves_logical_payload_and_task_id(use_submit):
+    """A packed pair changes order and gains a peer slot on the shared ABI."""
+    launch = "pair, tid = pl.submit(self.vector, a, b)" if use_submit else "pair = self.vector(a, b)"
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, peer: pl.Out[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+        return peer
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, a: pl.InOut[pl.Tensor[[8], pl.FP32]], b: pl.InOut[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        packed = (b, a)
+        return packed
+
+    @pl.function(type=pl.FunctionType.Group)
+    def mixed(self, a: pl.InOut[pl.Tensor[[8], pl.FP32]], b: pl.InOut[pl.Tensor[[8], pl.FP32]],
+              peer: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        result = self.cube(peer)
+        {launch}
+        return pair[1], pair[0], result
+""")
+    after = _run_pipeline(before)
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    props.insert(passes.IRProperty.UseAfterDef)
+    passes.verify_properties(props, after, "ExpandMixedKernel")
+    for name in ("cube", "vector", "mixed"):
+        function = after.get_function(name)
+        assert function is not None
+        assert ir.returned_param_indices(function, after) == [0, 1, 2]
+    if use_submit:
+        group = after.get_function("mixed")
+        assert group is not None
+        assignments = [stmt for stmt in ir.flatten_to_stmts(group.body) if isinstance(stmt, ir.AssignStmt)]
+        (submit,) = [stmt for stmt in assignments if isinstance(stmt.value, ir.Submit)]
+        (task,) = [stmt.value for stmt in assignments if stmt.var.name_hint.startswith("tid")]
+        assert isinstance(task, ir.TupleGetItemExpr) and task.tuple.same_as(submit.var) and task.index == 3
+
+
+def test_group_inline_writeback_keeps_one_store_and_one_launch():
+    """Adding a peer slot must preserve the inline store and the Group's result."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self, peer: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]):
+            pass
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(self, out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+            tile = pl.tile.full([16, 16], dtype=pl.FP32, value=1.0)
+            return pl.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def mixed(
+            self,
+            peer: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            self.cube(peer)
+            return peer, self.vector(out)
+
+    after = _run_pipeline(Before)
+    vector = after.get_function("vector")
+    group = after.get_function("mixed")
+    assert vector is not None and group is not None
+    assert [_op_name(stmt) for stmt in ir.flatten_to_stmts(vector.body)].count("tile.store") == 1
+    assert ir.returned_param_indices(vector, after) == [0, 1]
+    assert ir.returned_param_indices(group, after) == [0, 1]
+    statements = ir.flatten_to_stmts(group.body)
+    (launch,) = [
+        stmt for stmt in statements if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+    ]
+    assert isinstance(launch.value, ir.Call) and launch.value.op.name == "vector"
+    ret = statements[-1]
+    assert isinstance(ret, ir.ReturnStmt)
+    item = ret.value[1]
+    assert isinstance(item, ir.TupleGetItemExpr) and item.tuple.same_as(launch.var) and item.index == 1
+
+
+def test_group_inline_aliases_collapse_to_one_physical_writeback():
+    """An inline tuple projection must not duplicate the launch or index a tensor."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self, x: pl.Tensor[[8], pl.FP32]):
+            pass
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(
+            self, out: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+            return out, out
+
+        @pl.function(type=pl.FunctionType.Group)
+        def mixed(
+            self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            self.cube(x)
+            return self.vector(out)[1]
+
+    after = _run_pipeline(Before)
+    group = after.get_function("mixed")
+    vector = after.get_function("vector")
+    assert group is not None and vector is not None
+    assert ir.returned_param_indices(vector, after) == [1]
+    assert ir.returned_param_indices(group, after) == [1]
+    launches = [
+        stmt.value
+        for stmt in ir.flatten_to_stmts(group.body)
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+    ]
+    assert [launch.op.name for launch in launches] == ["vector"]
+    assert isinstance(launches[0].type, ir.TensorType)
 
 
 def test_hand_written_groups_share_callee_lineage_without_leaking_program_state():
@@ -1059,7 +1193,8 @@ def test_hand_written_groups_share_callee_lineage_without_leaking_program_state(
             adapter = after.get_function(f"mixed_{i}_aiv_adapter")
             assert group is not None and adapter is not None
             expected_index = selected_index if i % 2 == 0 else 1 - selected_index
-            ir.assert_structural_equal(adapter.body, ir.ReturnStmt([adapter.params[expected_index]], span))
+            ir.assert_structural_equal(adapter.body, ir.ReturnStmt(list(adapter.params), span))
+            assert ir.returned_param_indices(group, after) == [expected_index]
             assert "FREE_VAR" not in adapter.as_python()
             launches = [
                 stmt.value
@@ -1178,21 +1313,21 @@ def test_hand_written_group_rebinds_direct_tuple_projection(
 
     @pl.program
     class Expected:
-        @pl.function(type=pl.FunctionType.AIV)
-        def consumer_first(
+        @pl.function(type=pl.FunctionType.AIC)
+        def producer(
             self,
             first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             second: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            return first
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            return first, second
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consumer_second(
+        def consumer(
             self,
             first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             second: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            return second
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            return first, second
 
     launch_kind = "submit" if use_submit else "call"
     override = "_no_dep" if no_dep else ""
@@ -1208,14 +1343,14 @@ def test_hand_written_group_rebinds_direct_tuple_projection(
         expected = _swap_aic_aiv_members(expected)
     after = _run_pipeline(before)
     producer = after.get_function("producer")
-    original_producer = before.get_function("producer")
+    expected_producer = expected.get_function("producer")
     consumer = after.get_function("consumer")
-    expected_name = "consumer_second" if projection_index == 0 else "consumer_first"
-    expected_consumer = expected.get_function(expected_name)
+    expected_consumer = expected.get_function("consumer")
     group = after.get_function(group_name)
-    assert producer is not None and original_producer is not None
+    assert producer is not None and expected_producer is not None
     assert consumer is not None and expected_consumer is not None and group is not None
-    ir.assert_structural_equal(producer, original_producer)
+    ir.assert_structural_equal(producer, expected_producer)
+    assert ir.returned_param_indices(group, after) == [1 - projection_index]
     ir.assert_structural_equal(consumer, expected_consumer)
     assert "FREE_VAR" not in consumer.as_python()
 
@@ -1282,8 +1417,8 @@ def test_hand_written_group_rebinds_aliased_tuple_projection(producer_type, tupl
             self,
             first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             second: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            return second
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            return first, second
 
     group_name = f"mixed_{tuple_form}"
     before = ir.Program(
@@ -1309,6 +1444,7 @@ def test_hand_written_group_rebinds_aliased_tuple_projection(producer_type, tupl
     ]
     assert [call.op.name for call in calls] == ["producer", "consumer"]
     assert all(list(call.args) == list(group.params) for call in calls)
+    assert ir.returned_param_indices(group, after) == [1]
     if tuple_form == "nested":
         assert calls[1].attrs["arg_direction_overrides"] == [1]
 
