@@ -24,8 +24,11 @@ namespace ir {
 
 // Apply inferred directions atomically to definitions and all their users.
 // On entry arguments still follow the order in 'updated'.
+// Tensor lowering may recover an incomplete logical signature once all
+// computed outputs have caller-visible storage.
 ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated,
-                               const std::unordered_set<std::string>& fixed_entries = {});
+                               const std::unordered_set<std::string>& fixed_entries = {},
+                               bool materialized = false);
 
 // Definitions and calls already agree on the retained prefix followed by
 // hoisted arguments. Only the prefix participates in the old return ABI.

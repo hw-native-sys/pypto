@@ -1034,8 +1034,8 @@ class TestConvertTensorToTileOps:
         failure mode as the put/get tests above.
 
         The Call itself is NOT lowered by this pass — ``pld.tensor.allreduce``
-        is a composite op consumed by ``LowerCompositeOps`` later. Only the
-        param directions change.
+        is a composite op consumed by ``LowerCompositeOps`` later. Both
+        writable windows are returned in parameter order.
         """
         SIZE = 16
         nr = 2
@@ -1058,9 +1058,9 @@ class TestConvertTensorToTileOps:
                 self,
                 target: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+            ) -> tuple[pld.DistributedTensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[nr, 1], pl.INT32]]:
                 target = pld.tensor.allreduce(target, signal, op=pld.ReduceOp.Sum)
-                return target
+                return target, signal
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -4610,6 +4610,7 @@ class TestGmLocalTensorConversion:
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         kernel = _require_function(after, "main_incore_0")
+        assert ir.returned_param_indices(kernel, after) == [1, 2]
         assert len(_find_calls_to(kernel, "tile.store")) == 2
         assert len(_find_calls_to(kernel, "tile.full")) == 2
         assert len(_find_calls_to(kernel, "tile.write")) == 2
@@ -4659,6 +4660,7 @@ class TestGmLocalTensorConversion:
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         kernel = _require_function(after, "main_incore_0")
+        assert ir.returned_param_indices(kernel, after) == [0, 1]
         assert len(_find_calls_to(kernel, "tile.store")) == 4
         assert len(_find_calls_to(kernel, "tile.full")) == 4
         assert len(_find_calls_to(kernel, "tile.reshape")) == 2
@@ -4797,7 +4799,8 @@ class Before:
                 pl.tensor.write(scalar_dst, [0], val)
                 return dma_dst
 
-        passes.convert_tensor_to_tile_ops()(Before)
+        after = passes.convert_tensor_to_tile_ops()(Before)
+        assert ir.returned_param_indices(_require_function(after, "main_incore_0"), after) == [0, 1]
 
     def test_mixed_store_through_tensor_view_rejected(self):
         """A GM tensor.view preserves the parameter's store identity."""
@@ -7612,9 +7615,9 @@ class TestWindowSliceIncoreConversion:
                 self,
                 target: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+            ) -> tuple[pld.DistributedTensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[nr, 1], pl.INT32]]:
                 target = pld.tensor.broadcast(target, signal, root=0)
-                return target
+                return target, signal
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -7650,6 +7653,7 @@ class TestWindowSliceIncoreConversion:
         # The promoted signal precedes the write-only target.
         after_fn = After["kernel"]
         assert after_fn is not None
+        assert ir.returned_param_indices(after_fn, After) == [1, 2]
 
         assert [param.name_hint for param in after_fn.params] == ["local_data", "signal", "target"]
         assert after_fn.param_directions == [
@@ -7687,6 +7691,7 @@ class TestWindowSliceIncoreConversion:
         After = passes.convert_tensor_to_tile_ops()(Before)
         after_fn = After["kernel"]
         assert after_fn is not None
+        assert ir.returned_param_indices(after_fn, After) == [2, 3, 4]
 
         expected_directions = {
             "inp": ir.ParamDirection.In,
@@ -7723,9 +7728,9 @@ class TestWindowSliceIncoreConversion:
                 self,
                 target: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+            ) -> tuple[pld.DistributedTensor[[nr, SIZE], pl.FP32], pld.DistributedTensor[[nr, 1], pl.INT32]]:
                 target = pld.tensor.reduce_scatter(target, signal, op=pld.ReduceOp.Sum)
-                return target
+                return target, signal
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -8687,7 +8692,7 @@ class TestRegistryDrivenParamDirections:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(
                 self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]], indices: pl.InOut[pl.Tensor[[1], pl.INT32]]
-            ) -> pl.Tensor[[64], pl.INT32]:
+            ) -> tuple[pl.Tensor[[64], pl.INT32], pl.Tensor[[1], pl.INT32]]:
                 while (
                     pl.tensor.read(
                         flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.DCACHE_BYPASS
@@ -8696,7 +8701,7 @@ class TestRegistryDrivenParamDirections:
                 ):
                     flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
                     pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
-                return flags
+                return flags, indices
 
         _assert_convert_equal(BeforeComputedPoll, ExpectedComputedPoll)
 
@@ -8728,7 +8733,10 @@ class ViewDirections:
                 pl.tensor.write(indices, [0], pl.const(0, pl.INT32))
                 return indices
 
-        directions = self._directions(Program)
+        after = passes.convert_tensor_to_tile_ops()(Program)
+        kernel = _require_function(after, "kernel")
+        assert ir.returned_param_indices(kernel, after) == [0, 1]
+        directions = {param.name_hint: d for param, d in zip(kernel.params, kernel.param_directions)}
         assert directions["indices"] == ir.ParamDirection.InOut
         assert directions["dst"] == ir.ParamDirection.Out
 
@@ -10018,12 +10026,12 @@ class Program:
 class Program:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
-    ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+    ) -> pl.Tensor[[64], pl.FP32]:
         x__tile: pl.Tile[[64], pl.FP32] = pl.tile.load(x, [0], [64], [64])
         value__tile: pl.Tile[[64], pl.FP32, pl.Mem.Vec] = pl.tile.add(x__tile, x__tile)
         alias: pl.Tile[[64], pl.FP32, pl.Mem.Vec] = value__tile
         ret0__store = pl.tile.store({stored}, [0], ret0__out)
-        return ret0__store, ret0__store
+        return ret0__out
 """)
     # Two logical returns share one Out parameter and one writeback.
     ir.assert_structural_equal(after, expected)

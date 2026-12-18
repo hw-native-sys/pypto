@@ -43,8 +43,10 @@ namespace {
 struct Layout {
   std::vector<size_t> order;  // new parameter -> old argument
   std::vector<size_t> inverse;
-  std::vector<size_t> writable;           // new result -> old argument
-  std::vector<bool> explicit_elements;    // Proven packed writebacks, in logical order.
+  std::vector<size_t> writable;         // new result -> old argument
+  std::vector<bool> explicit_elements;  // Proven parameter writebacks in logical order.
+  // Logical result -> reordered argument for a returned read-only input.
+  std::vector<std::pair<size_t, size_t>> forwarded_inputs;
   std::optional<std::vector<int>> slots;  // old data result -> new result (absent if unchanged)
 };
 using Layouts = std::unordered_map<std::string, Layout>;
@@ -80,7 +82,8 @@ std::vector<TypePtr> FlatTypes(const TypePtr& type) {
 // Trace against one unmodified snapshot. A promoted parameter can already
 // carry a returned value, and identical tensor types cannot disambiguate it.
 Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPtr& before,
-            std::vector<size_t> order, std::optional<size_t> retained_count = std::nullopt) {
+            std::vector<size_t> order, std::optional<size_t> retained_count = std::nullopt,
+            bool materialized = false) {
   Layout layout;
   layout.order = std::move(order);
   layout.inverse.resize(layout.order.size());
@@ -97,7 +100,7 @@ Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPt
   if (func->return_types_.empty()) return layout;
   const auto types =
       func->return_types_.size() == 1 ? FlatTypes(func->return_types_.front()) : func->return_types_;
-  if (types.size() > layout.writable.size()) return layout;
+  if (layout.writable.empty()) return layout;
   std::vector<size_t> declared;
   for (size_t i = 0; i < retained_count.value_or(before->params_.size()); ++i) {
     if (before->param_directions_[i] != ParamDirection::In &&
@@ -105,9 +108,34 @@ Layout Plan(const ProgramPtr& program, const FunctionPtr& func, const FunctionPt
       declared.push_back(i);
     }
   }
-  // Legacy functions may return fresh tensors or a subset of their writes.
-  // There is no positional contract to extend on those inputs.
-  if (declared.size() != types.size()) return layout;
+  // Tensor lowering can add output buffers or discover writes in an
+  // unannotated kernel. Its old logical returns need not enumerate the
+  // writable parameters. Only recover them with complete storage proofs.
+  if (declared.size() != types.size()) {
+    if (!materialized || !(IsInCoreType(func->func_type_) || IsWrapperType(func->func_type_))) {
+      return layout;
+    }
+    auto bindings = return_lineage::DeliveredParamIndices(func, program);
+    if (bindings.size() != types.size() || bindings.empty()) return layout;
+    std::vector<int> slots;
+    slots.reserve(types.size());
+    bool changed = types.size() != layout.writable.size();
+    for (size_t i = 0; i < types.size(); ++i) {
+      const auto binding = bindings[i];
+      if (!AsTensorTypeLike(types[i]) || !binding) return layout;
+      const size_t param = *binding;
+      const int slot = by_param.at(param);
+      if (slot < 0) layout.forwarded_inputs.emplace_back(i, layout.inverse.at(param));
+      slots.push_back(slot);
+      changed |= slot != static_cast<int>(i);
+    }
+    if (changed) {
+      layout.slots = std::move(slots);
+      layout.explicit_elements.assign(types.size(), true);
+    }
+    return layout;
+  }
+  if (types.size() > layout.writable.size()) return layout;
   const bool packed = return_lineage::HasSingleTupleReturn(func);
   auto bindings = packed ? return_lineage::ReturnedTupleElementParamIndices(func, program)
                          : return_lineage::ReturnedParamIndices(func, program);
@@ -145,7 +173,9 @@ std::vector<T> Reorder(const std::vector<T>& source, const std::vector<size_t>& 
 
 template <typename T>
 void PlaceResults(std::vector<T>& physical, const std::vector<T>& logical, const std::vector<int>& slots) {
-  for (size_t i = 0; i < slots.size(); ++i) physical[slots[i]] = logical.at(i);
+  for (size_t i = 0; i < slots.size(); ++i) {
+    if (slots[i] >= 0) physical[slots[i]] = logical.at(i);
+  }
 }
 
 class DirectionRewriter : public WritebackRewriter {
@@ -210,8 +240,8 @@ class DirectionRewriter : public WritebackRewriter {
         for (size_t i = 0; i < layout_->slots->size(); ++i) {
           const auto& value = result->value_.at(i);
           if (!layout_->explicit_elements.empty() && layout_->explicit_elements[i]) {
-            // Keep the original computation, but expose the parameter itself
-            // after flattening a packed writeback (ReturnParamsExplicit).
+            // Keep inline effects in source order. A proven alias needs no
+            // extra physical slot or copy, even when returned more than once.
             auto projection = As<TupleGetItemExpr>(value);
             if (!AsVarLike(value) && !(projection && AsVarLike(projection->tuple_))) {
               auto var =
@@ -240,7 +270,14 @@ class DirectionRewriter : public WritebackRewriter {
     auto layout = Lookup(call ? call->op_ : submit->op_);
     if (!layout || !layout->slots) return stmt;
     std::vector<StmtPtr> prefix;
-    auto value = BindResult(assign->var_, assign->value_, *layout->slots, prefix);
+    auto launch = assign->value_;
+    std::vector<ExprPtr> forwarded;
+    if (!layout->forwarded_inputs.empty()) {
+      forwarded.resize(layout->slots->size());
+      launch = call ? BindInputs(call, *layout, forwarded, prefix)
+                    : BindInputs(submit, *layout, forwarded, prefix);
+    }
+    auto value = BindResult(assign->var_, launch, *layout->slots, prefix, std::move(forwarded));
     if (value) prefix.push_back(std::make_shared<AssignStmt>(assign->var_, value, op->span_));
     return SeqStmts::Flatten(std::move(prefix), op->span_);
   }
@@ -249,6 +286,25 @@ class DirectionRewriter : public WritebackRewriter {
   ExprPtr VisitExpr_(const SubmitPtr& op) override { return Rewrite(As<Submit>(IRMutator::VisitExpr_(op))); }
 
  private:
+  template <typename T>
+  static ExprPtr BindInputs(const std::shared_ptr<const T>& op, const Layout& layout,
+                            std::vector<ExprPtr>& forwarded, std::vector<StmtPtr>& prefix) {
+    auto launch = MutableCopy(op);
+    for (const auto& [logical, arg] : layout.forwarded_inputs) {
+      auto& actual = launch->args_.at(arg);
+      // The launch and its logical result share this evaluation, including
+      // when several results forward the same inline argument.
+      if (!AsVarLike(actual)) {
+        auto var =
+            std::make_shared<Var>("forwarded_input_" + std::to_string(arg), actual->GetType(), actual->span_);
+        prefix.push_back(std::make_shared<AssignStmt>(var, actual, actual->span_));
+        actual = var;
+      }
+      forwarded[logical] = actual;
+    }
+    return launch;
+  }
+
   const Layout* Lookup(const OpPtr& op) const {
     if (!As<GlobalVar>(op)) return nullptr;
     auto it = layouts_.find(op->name_);
@@ -358,7 +414,7 @@ ProgramPtr RebuildHoistedGraphABI(const ProgramPtr& program,
 }
 
 ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& updated,
-                               const std::unordered_set<std::string>& fixed_entries) {
+                               const std::unordered_set<std::string>& fixed_entries, bool materialized) {
   if (original == updated) return updated;
   return_lineage::ScopedTraceCache cache;
   Layouts layouts;
@@ -367,7 +423,8 @@ ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& upd
     if (fixed_entries.count(func->name_) || !before || before->param_directions_ == func->param_directions_) {
       continue;
     }
-    auto layout = Plan(updated, func, before, TensorOrder(func, IdentityOrder(func)));
+    auto layout =
+        Plan(updated, func, before, TensorOrder(func, IdentityOrder(func)), std::nullopt, materialized);
     if (!std::is_sorted(layout.order.begin(), layout.order.end()) || layout.slots.has_value()) {
       layouts.emplace(func->name_, std::move(layout));
     }
@@ -410,7 +467,8 @@ ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& upd
           << "Mixed Group '" << group->name_ << "' cannot use a shared argument layout for '" << lhs->name_
           << "' and '" << rhs->name_ << "'. Align their tensor directions and fixed ABIs.";
       if (!fixed(member) && order != identity) {
-        layouts[member->name_] = Plan(updated, member, original->GetFunction(member->name_), order);
+        layouts[member->name_] =
+            Plan(updated, member, original->GetFunction(member->name_), order, std::nullopt, materialized);
       }
     }
   }
