@@ -29,7 +29,6 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
-#include "pypto/ir/memref.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
@@ -51,8 +50,9 @@ class SimtEmitter;
 class BufferIREmitter;
 class TileShapeVerifier;
 class MultiBufferEmitter;
+class TileStorageEmitter;
+class CrossCoreEmitter;
 struct TensorParameterView;
-struct TileAllocSpec;
 
 /**
  * @brief Collect Vars referenced by a tensor-shape expression, in first-seen DFS order.
@@ -495,8 +495,8 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Emit alloc_tile for a tile variable before its first use
    *
-   * Idempotent: a Var is only allocated once per function (tracked via
-   * `fs_->tile.emitted_tile_alloc_vars`). Multi-output op codegen (e.g. tile.gather_compare)
+   * TileStorageEmitter allocates each Var only once per function.
+   * Multi-output op codegen (e.g. tile.gather_compare)
    * uses this to eagerly allocate DPS dst/cdst tiles bound by downstream
    * `dst = tuple_var[i]` AssignStmts before they are visited.
    */
@@ -1012,6 +1012,8 @@ class PTOCodegen : public CodegenBase {
   friend class BufferIREmitter;
   friend class TileShapeVerifier;
   friend class MultiBufferEmitter;
+  friend class TileStorageEmitter;
+  friend class CrossCoreEmitter;
 
   /// Shared implementation for `EmitCastToI32` / `EmitCastToI64`.
   std::string EmitCastToInt(const ir::ExprPtr& expr, const std::string& mlir_name, unsigned target_bits,
@@ -1025,13 +1027,8 @@ class PTOCodegen : public CodegenBase {
   // Reserve ABI names before allocating tile names, then open the function body.
   std::vector<TensorParameterView> EmitFunctionSignature(const ir::FunctionPtr& func,
                                                          const std::vector<ir::VarPtr>& dyn_vars);
+  static const ir::Span* ParameterPrologueSpan(const ir::Function& function, const ir::Var& parameter);
   void BindTensorParameters(const ir::FunctionPtr& func, const std::vector<TensorParameterView>& views);
-  void EmitCallerOwnedTileParams(const ir::FunctionPtr& func);
-
-  /**
-   * @brief Collect deterministic GM slot buffer byte offsets for frontend pipe ids in a module.
-   */
-  void PrepareGMSlotBufferLayout(const ir::ProgramPtr& program);
 
   /// Emit the external declaration implemented by the generated kernel wrapper.
   void EmitDeferredCompletionAdapterDeclaration();
@@ -1048,64 +1045,16 @@ class PTOCodegen : public CodegenBase {
                           const std::string& context) const;
   void BindVarToMlir(const ir::VarPtr& var, const std::string& mlir_name);
   void BindTensorView(const ir::VarPtr& var, const std::string& tensor_view_name);
-  void BindVarToMemRef(const ir::VarPtr& var, const ir::Var* base_ptr);
 
   /**
    * @brief Emit make_tensor_view from prepared GM parameter views
    */
   void EmitMakeTensorViews(const std::vector<TensorParameterView>& views);
 
-  struct AllocTileOperands;
-
-  AllocTileOperands EmitAllocTileOperands(const TileAllocSpec& spec, const ir::Span* span);
-  AllocTileOperands EmitTileValidShapeOperands(const TileAllocSpec& spec);
-  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
-  std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
-  std::string EmitTileByteAddress(const ir::ExprPtr& offset);
-
-  /**
-   * @brief The tile_buf handle already bound to the buffer `tile_type` denotes.
-   *
-   * Only meaningful under the PTOAS memory planner (`emit_tile_addr_ == false`),
-   * where variables denoting the same buffer must share one handle because
-   * there is no baked `addr` to alias through. Returns "" when addresses are
-   * baked, when `tile_type` has no MemRef, or when no handle is bound yet. Mixed
-   * view types can reuse a declared tile handle only when its declaration
-   * dominates the current region, both branch yields already share it in the
-   * result's known memory space, and its actual SSA type matches `expected_type`.
-   */
-  [[nodiscard]] std::string TryGetSharedTileBufHandle(const std::shared_ptr<const ir::TileType>& tile_type,
-                                                      const std::string& expected_type,
-                                                      const ir::VarPtr& then_value,
-                                                      const ir::VarPtr& else_value) const;
-
-  /// Whether the named allocation or view descriptor dominates the current region.
-  [[nodiscard]] bool HasDominatingTileDescriptor(const std::string& name) const;
-
-  /**
-   * @brief Declare `ssa_name`'s `pto.alloc_tile` in the function head.
-   *
-   * The head prologue is rendered after the body and prepended, so a handle
-   * declared here dominates every use — including uses inside `scf.if` branches
-   * and reads after the region. Reuses the existing declaration when the
-   * handle already has an `alloc_tile` or is a dominating view descriptor.
-   */
-  void DeclareTileBufAtHead(const std::string& ssa_name, const TileAllocSpec& spec, const ir::Span& span);
-
-  /**
-   * @brief Emit alloc_tile for dynamically allocated tile buffers (e.g., reshape outputs)
-   */
-  void EmitExtraAllocTiles();
-
   /**
    * @brief Get indent string for current level
    */
   std::string GetIndent() const;
-
-  /**
-   * @brief Get tile_buf name for a MemRef
-   */
-  std::string GetTileBufForMemRef(const ir::MemRefPtr& memref) const;
 
   struct FunctionState;
 
@@ -1117,11 +1066,12 @@ class PTOCodegen : public CodegenBase {
   std::unique_ptr<BufferIREmitter> buffer_emitter_;
   std::unique_ptr<TileShapeVerifier> tile_shape_verifier_;
   std::unique_ptr<MultiBufferEmitter> multi_buffer_emitter_;
+  std::unique_ptr<TileStorageEmitter> tile_storage_emitter_;
+  std::unique_ptr<CrossCoreEmitter> cross_core_emitter_;
 
   // Module-level output stream (persists across functions)
   std::ostringstream stream_;
   int indent_level_ = 0;
-  std::map<std::pair<int, int>, int64_t> gm_slot_buffer_offsets_;
 
   /// True when the module needs the wrapper-defined counter-completion adapter.
   bool needs_deferred_completion_adapter_ = false;

@@ -49,6 +49,7 @@
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/codegen/pto/tile_storage_emitter.h"
 
 namespace pypto::codegen {
 
@@ -377,9 +378,9 @@ void MultiBufferEmitter::PlanRegions(const FunctionPtr& func) {
   multi_buffer_regions_.clear();
   multi_buffer_region_order_.clear();
 
-  INTERNAL_CHECK_SPAN(cg_.fs_->tile.tile_storage_plan, func->span_)
+  INTERNAL_CHECK_SPAN(cg_.tile_storage_emitter_->HasPlan(), func->span_)
       << "Internal error: multi-buffer planning requires a tile storage plan";
-  const auto& storage = *cg_.fs_->tile.tile_storage_plan;
+  const auto& storage = cg_.tile_storage_emitter_->Plan();
   if (cg_.emit_tile_addr_ && !storage.has_software_pipeline_slots) {
     return;
   }
@@ -507,13 +508,13 @@ bool MultiBufferEmitter::TryEmitMultiTileGet(const ir::TileTypePtr& type, const 
              carrier_type);
     // A direct slot handle can retain the parent tile's native dimensions.
     if (carrier == tile_buf) {
-      cg_.fs_->tile.subview_ssas.insert(tile_buf);
+      cg_.tile_storage_emitter_->MarkMultiBufferSubview(tile_buf);
     }
   }
   if (carrier != tile_buf) {
     cg_.Emit(tile_buf + " = pto.treshape " + carrier + " : " + carrier_type + " -> " + result_type);
   }
-  cg_.fs_->tile.ssa_to_tile_buf_type[tile_buf] = result_type;
+  cg_.tile_storage_emitter_->RegisterMultiBufferTileBufType(tile_buf, result_type);
   return true;
 }
 
@@ -543,8 +544,8 @@ void MultiBufferEmitter::EmitRegionAllocs() {
 }
 
 ir::VarPtr MultiBufferEmitter::FindMultiTileInputAlias(const AssignStmtPtr& stmt) const {
-  if (!cg_.emit_tile_addr_ || !cg_.fs_->tile.tile_storage_plan ||
-      !cg_.fs_->tile.tile_storage_plan->has_software_pipeline_slots) {
+  if (!cg_.emit_tile_addr_ || !cg_.tile_storage_emitter_->HasPlan() ||
+      !cg_.tile_storage_emitter_->Plan().has_software_pipeline_slots) {
     return nullptr;
   }
   auto result_type = ir::GetTileTypeWithMemRef(stmt->var_->GetType());

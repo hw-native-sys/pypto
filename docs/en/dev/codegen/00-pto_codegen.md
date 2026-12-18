@@ -186,7 +186,8 @@ class PTOCodegen : public CodegenBase {
   PTOCodegen();
   explicit PTOCodegen(const backend::Backend* backend);
 
-  std::string Generate(const ir::ProgramPtr& program);
+  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
+                       bool emit_source_loc = true);
 
   // CodegenBase interface
   std::string GetCurrentResultTarget() const override;
@@ -200,7 +201,7 @@ class PTOCodegen : public CodegenBase {
   std::string GetOrEmitConstant(int64_t value, DataType dt);   // int/index overload
   std::string GetOrEmitConstant(double value, DataType dt);    // float overload
   std::string GetTensorViewTypeString(const ir::TensorType* tensor_type) const;
-  std::string GetTileBufTypeString(const ir::MemRef* memref) const;
+  std::string GetTileBufTypeString(const ir::Var* base_ptr) const;
   std::string GetExprTypeAnnotation(const ir::ExprPtr& expr);
   std::string GetCurrentResultTileBufTypeString() const;
 };
@@ -210,13 +211,15 @@ class PTOCodegen : public CodegenBase {
 
 ### Implementation Components
 
-**File**: `src/codegen/pto/pto_codegen.cpp`
+The implementation lives in `src/codegen/pto/`.
 
 | Component | Purpose |
 | --------- | ------- |
 | `PTOCodegen` | Main visitor class (inherits `CodegenBase`) for IR traversal |
 | `PrepareTileStorage` | Builds a `TileStoragePlan` with MemRef identities, tile allocation specs, and shared storage groups |
-| Helper functions | `DataTypeToMLIRImpl()`, `MemorySpaceToMLIR()` |
+| `TileStorageEmitter` | Binds the storage plan to SSA handles and tracks allocations, views, aliases, and destinations within each function |
+| `CrossCoreEmitter` | Shares GM slot offsets across the module and tracks pipe bindings and C2V receives within each function |
+| Helper functions | `DataTypeToMLIR()`, `MemorySpaceToMLIR()` |
 
 ## Python API
 
@@ -551,7 +554,9 @@ Example for a `[16, 1]` column vector (no DN annotation in DSL):
 
 ### Allocation Generation
 
-Based on TileType variables collected from the function body. Each tile variable gets its own `pto.alloc_tile` instruction with an explicit `addr` attribute derived from the variable's MemRef. Variables sharing the same MemRef share the same address:
+For ordinary fixed-address allocations, `TileStorageEmitter` can emit distinct
+`pto.alloc_tile` descriptors for variables that share a MemRef. In this example,
+both descriptors use the same address and have different shapes.
 
 ```mlir
 %mi_tile = pto.alloc_tile addr = %c8320_i64 : !pto.tile_buf<loc=vec, dtype=f32, rows=16, cols=1,
@@ -566,8 +571,7 @@ Based on TileType variables collected from the function body. Each tile variable
 
 - Memory space (`TileType.memory_space_`) → `loc` attribute (using PTO address space names)
 - Tile dtype and dimensions derived from each variable's own TileType metadata
-- One allocation per tile variable (not per unique MemRef)
-- `addr` attribute from `MemRef.addr_`, emitted as `arith.constant ... : i64`
+- `addr` attribute from `MemRef.byte_offset_`, emitted as `arith.constant ... : i64` for constant offsets or evaluated (and cast to `i64` if needed) for runtime offset expressions
 - Variables sharing the same MemRef produce the same `addr` SSA value
 
 #### Who plans memory: `compile(memory_planner=...)`
