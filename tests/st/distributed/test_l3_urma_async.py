@@ -41,7 +41,7 @@ coverage lives in ``tests/ut/codegen/distributed/``. A skip on a non-A5 host or
 in codegen-only mode is not evidence of runtime correctness.
 """
 
-import dataclasses
+import functools
 import json
 import os
 import sys
@@ -51,25 +51,17 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
+from harness import st
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
 from pypto.runtime import RunConfig
-from pypto.runtime._artifact_runtime import runtime_output_directory
+
+pytestmark = pytest.mark.skipif(
+    "config.getoption('--codegen-only')",
+    reason="URMA async hardware acceptance requires device execution",
+)
 
 SIZE = 4096
 REPEATS = 3
-
-
-@pytest.fixture
-def test_config(test_config: RunConfig, _st_platform: str) -> RunConfig:
-    """Target the item's resolved platform, not the session's first ``--platform`` id."""
-    return dataclasses.replace(test_config, platform=_st_platform)
-
-
-@pytest.fixture(autouse=True)
-def _require_device_execution(test_config: RunConfig) -> None:
-    """Skip hardware acceptance before compilation or warmup in codegen-only mode."""
-    if test_config.codegen_only:
-        pytest.skip("URMA async hardware acceptance requires device execution; --codegen-only is unsupported")
 
 
 def _rank_inputs(n_ranks: int, *, round_index: int = 0) -> torch.Tensor:
@@ -376,62 +368,6 @@ def _build_put_get_no_handshake(n_ranks: int):
     return host_orch
 
 
-def _run_single_output(test_config: RunConfig, device_ids: list[int], n_ranks: int, builder):
-    inputs = _rank_inputs(n_ranks)
-    outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-    host_orch = builder(n_ranks)
-    compiled = host_orch.compile(
-        inputs,
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-        ),
-    )
-    compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-    return outputs
-
-
-def _run_two_outputs(test_config: RunConfig, device_ids: list[int], n_ranks: int, builder):
-    inputs = _rank_inputs(n_ranks)
-    outputs_put = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-    outputs_get = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-    host_orch = builder(n_ranks)
-    compiled = host_orch.compile(
-        inputs,
-        outputs_put,
-        outputs_get,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-        ),
-    )
-    compiled(
-        inputs,
-        outputs_put,
-        outputs_get,
-        config=RunConfig(platform=test_config.platform),
-    )
-    return outputs_put, outputs_get
-
-
-def _compile(test_config: RunConfig, device_ids: list[int], n_ranks: int):
-    """Compile the exchange once; execution reuses the returned program."""
-    inputs = _rank_inputs(n_ranks)
-    inputs2 = _rank_inputs(n_ranks, round_index=1)
-    outputs_put = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-    outputs_get = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-    distributed_config = DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0)
-    host_orch = _build_urma_exchange(n_ranks)
-    return host_orch.compile(
-        inputs,
-        inputs2,
-        outputs_put,
-        outputs_get,
-        config=RunConfig(platform=test_config.platform, distributed_config=distributed_config),
-    )
-
-
 def _execute(test_config: RunConfig, compiled, n_ranks: int, round_index: int):
     inputs = _rank_inputs(n_ranks, round_index=round_index)
     inputs2 = _rank_inputs(n_ranks, round_index=round_index + 1)
@@ -445,11 +381,6 @@ def _execute(test_config: RunConfig, compiled, n_ranks: int, round_index: int):
         config=RunConfig(platform=test_config.platform),
     )
     return outputs_put, outputs_get
-
-
-def _run(test_config: RunConfig, device_ids: list[int], n_ranks: int, round_index: int):
-    compiled = _compile(test_config, device_ids, n_ranks)
-    return _execute(test_config, compiled, n_ranks, round_index)
 
 
 def _build_put_only_typed(n_ranks: int, dtype):
@@ -1007,62 +938,24 @@ def _typed_expected(n_ranks: int, dtype, step: int):
     return (d * step + j).expand(n_ranks, n_ranks, SIZE).contiguous()
 
 
-def _run_put_only_typed(test_config: RunConfig, device_ids: list[int], n_ranks: int, dtype, torch_dtype):
-    inputs = _typed_inputs(n_ranks, torch_dtype, step=100)
-    outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch_dtype)
-    host_orch = _build_put_only_typed(n_ranks, dtype)
-    compiled = host_orch.compile(
-        inputs,
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-        ),
-    )
-    compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-    return outputs
-
-
-def _compile_invalid(test_config: RunConfig, device_ids: list[int], n_ranks: int, builder):
-    """Compile and assemble an invalid program before asserting its rejection."""
-    inputs = _rank_inputs(n_ranks)
-    outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-    host_orch = builder(n_ranks)
-    compiled = host_orch.warmup(
-        inputs,
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-        ),
-    )
-
-    return compiled, inputs, outputs
-
-
-def _execute_invalid(test_config: RunConfig, compiled, inputs, outputs):
-    """Execute a previously compiled invalid program."""
-    compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-
-def _assert_invalid(
+def _assert_invalid_compiled(
+    compiled,
     test_config: RunConfig,
-    device_ids: list[int],
-    n_ranks: int,
-    builder,
     capfd,
     expected_error: str = "ASYNC_COMPLETION_INVALID",
-):
-    """Require a runtime rejection after device warmup.
+) -> None:
+    """Require a runtime rejection on a Stage 1 precompiled invalid program.
 
     A5 reports the scheduler classification in the device log, but the
     distributed Python runner can surface the subsequent lane-poisoned or
-    cleanup exception instead.  Match the stable host-level contract and
+    cleanup exception instead. Match the stable host-level contract and
     verify the scheduler-specific code in captured device diagnostics.
     """
-    compiled, inputs, outputs = _compile_invalid(test_config, device_ids, n_ranks, builder)
+    n_ranks = len(compiled._distributed_config.device_ids)
+    inputs = _rank_inputs(n_ranks)
+    outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
     with pytest.raises(RuntimeError):
-        _execute_invalid(test_config, compiled, inputs, outputs)
+        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
     assert expected_error in capfd.readouterr().err
 
 
@@ -1396,6 +1289,108 @@ def _build_burst(n_ranks: int, repeats: int = 8):
     return host_orch
 
 
+def _compare_exact_outputs(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    for name, got in actual.items():
+        ref = expected[name]
+        assert torch.equal(got, ref), (
+            f"{name} mismatch: max diff = {(got.float() - ref.float()).abs().max().item()}"
+        )
+
+
+def _compare_local_diagonal_rows(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    outputs_put = actual["outputs_put"]
+    outputs_get = actual["outputs_get"]
+    exp_put = expected["outputs_put"]
+    exp_get = expected["outputs_get"]
+    for r in range(outputs_put.shape[0]):
+        assert torch.allclose(outputs_put[r, r], exp_put[r, r]), (
+            f"PUT local row mismatch on rank {r}: "
+            f"max diff = {(outputs_put[r, r] - exp_put[r, r]).abs().max().item()}"
+        )
+        assert torch.allclose(outputs_get[r, r], exp_get[r, r]), (
+            f"GET local row mismatch on rank {r}: "
+            f"max diff = {(outputs_get[r, r] - exp_get[r, r]).abs().max().item()}"
+        )
+
+
+def _expected_tile_session_reuse(n_ranks: int) -> torch.Tensor:
+    expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
+    values = torch.arange(SIZE, dtype=torch.float32)
+    for receiver in range(n_ranks):
+        for source in (receiver, (receiver - 1) % n_ranks, (receiver - 2) % n_ranks):
+            expected[receiver, source, :] = values + source * 1000
+    return expected
+
+
+def _expected_deferred_put_after_controlled_get(n_ranks: int) -> torch.Tensor:
+    expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
+    values = torch.arange(SIZE, dtype=torch.float32)
+    for receiver in range(n_ranks):
+        for source in (receiver, (receiver - 1) % n_ranks):
+            expected[receiver, source, :] = values + source * 1000
+    return expected
+
+
+def _expected_dynamic_subregion(n_ranks: int) -> torch.Tensor:
+    expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
+    for r in range(n_ranks):
+        expected[r, r, :] = torch.arange(SIZE, dtype=torch.float32) + r * 1000
+    for d in range(n_ranks):
+        for r in range(n_ranks):
+            if r == d:
+                continue
+            for j in range(HALF):
+                expected[r, d, d + j] = d * 1000 + d + j
+    return expected
+
+
+def _make_exchange_case(n_ranks: int) -> st.Case:
+    return st.case(
+        functools.partial(_build_urma_exchange, n_ranks),
+        inputs={
+            "inputs": st.tensor(
+                (n_ranks, n_ranks, SIZE),
+                pl.FP32,
+                init=functools.partial(_rank_inputs, n_ranks),
+            ),
+            "inputs2": st.tensor(
+                (n_ranks, n_ranks, SIZE),
+                pl.FP32,
+                init=functools.partial(_rank_inputs, n_ranks, round_index=1),
+            ),
+            "outputs_put": st.zeros((n_ranks, n_ranks, SIZE), pl.FP32),
+            "outputs_get": st.zeros((n_ranks, n_ranks, SIZE), pl.FP32),
+        },
+        golden=lambda _t, n=n_ranks: {
+            "outputs_put": _expected_put(n),
+            "outputs_get": _expected_exchange(n) + 1.0,
+        },
+        rtol=1e-5,
+        atol=1e-8,
+        name=f"urma_async_exchange_p{n_ranks}",
+    )
+
+
+def _build_put_stress_program(source: str, tile_size: int):
+    return _build_local_async(f"gather_put_{source}_src", "store", tile_size=tile_size)
+
+
+_EXCHANGE_P2_CASE = _make_exchange_case(2)
+_EXCHANGE_P4_CASE = _make_exchange_case(4)
+
+_PUT_STRESS_CASES = [
+    pytest.param(
+        st.case(
+            functools.partial(_build_put_stress_program, source, tile_size),
+            name=f"urma_put_barrier_stress_{source}_{tile_tag}",
+        ),
+        id=f"{source}-{tile_tag}",
+    )
+    for source in ("registered", "plain")
+    for tile_size, tile_tag in ((4096, "stock"), (32768, "8x"))
+]
+
+
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 class TestL3UrmaAsync:
     """Asynchronous URMA PUT/GET and task-completion ordering on A5 silicon.
@@ -1408,115 +1403,116 @@ class TestL3UrmaAsync:
     state. A scheduler-side trace is the direct evidence and is not wired.
     """
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_exchange_values(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async exchange P={n_ranks} needs {n_ranks} devices")
+    @st.cases(
+        pytest.param(_EXCHANGE_P2_CASE, marks=pytest.mark.multi_card(2)),
+        pytest.param(_EXCHANGE_P4_CASE, marks=pytest.mark.multi_card(4)),
+    )
+    def test_exchange_values(self, case_run):
+        case_run.assert_passed()
 
-        outputs_put, outputs_get = _run(test_config, device_ids, n_ranks, round_index=0)
-
-        expected_put = _expected_put(n_ranks)
-        expected_get = _expected_exchange(n_ranks) + 1.0
-        assert torch.allclose(outputs_put, expected_put), (
-            f"PUT P={n_ranks} mismatch: max diff = {(outputs_put - expected_put).abs().max().item()}"
-        )
-        assert torch.allclose(outputs_get, expected_get), (
-            f"GET P={n_ranks} mismatch: max diff = {(outputs_get - expected_get).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_put_only(self, test_config, device_ids, n_ranks):
+    @st.cases(
+        *[
+            pytest.param(
+                st.case(
+                    functools.partial(_build_put_only, nr),
+                    inputs={
+                        "inputs": st.tensor(
+                            (nr, nr, SIZE), pl.FP32, init=functools.partial(_rank_inputs, nr)
+                        ),
+                        "outputs": st.zeros((nr, nr, SIZE), pl.FP32),
+                    },
+                    golden=lambda _t, n=nr: _expected_exchange(n),
+                    rtol=1e-5,
+                    atol=1e-8,
+                    name=f"urma_async_put_only_p{nr}",
+                ),
+                marks=pytest.mark.multi_card(nr),
+            )
+            for nr in (2, 4)
+        ]
+    )
+    def test_put_only(self, case_run):
         """A single URMA PUT per peer, with no GET and a minimal handshake."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async PUT P={n_ranks} needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_single_output(test_config, device_ids, n_ranks, _build_put_only)
-        expected = _expected_exchange(n_ranks)
-        assert torch.allclose(outputs, expected), (
-            f"PUT-only P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_tile_session_reuse_across_two_peers(self, test_config, device_ids):
+    @pytest.mark.multi_card(4)
+    @st.cases(
+        st.case(
+            functools.partial(_build_tile_session_reuse, 4),
+            inputs={
+                "inputs": st.tensor((4, 4, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 4)),
+                "outputs": st.zeros((4, 4, SIZE), pl.FP32),
+            },
+            golden=lambda _t: _expected_tile_session_reuse(4),
+            compare=_compare_exact_outputs,
+            name="urma_tile_session_reuse_p4",
+        ),
+    )
+    def test_tile_session_reuse_across_two_peers(self, case_run):
         """One materialized session services two Gather PUT peers and both deferrals."""
-        n_ranks = 4
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"A5 TMR session reuse across two peers needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_single_output(test_config, device_ids, n_ranks, _build_tile_session_reuse)
-        expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-        values = torch.arange(SIZE, dtype=torch.float32)
-        for receiver in range(n_ranks):
-            for source in (receiver, (receiver - 1) % n_ranks, (receiver - 2) % n_ranks):
-                expected[receiver, source, :] = values + source * 1000
-        assert torch.equal(outputs, expected), (
-            f"two-peer session reuse mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_deferred_put_runs_on_a_session_a_controlled_get_dirtied(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            functools.partial(_build_deferred_put_after_controlled_get, 2),
+            inputs={
+                "inputs": st.tensor((2, 2, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 2)),
+                "outputs": st.zeros((2, 2, SIZE), pl.FP32),
+            },
+            golden=lambda _t: _expected_deferred_put_after_controlled_get(2),
+            compare=_compare_exact_outputs,
+            name="urma_deferred_put_after_controlled_get_p2",
+        ),
+    )
+    def test_deferred_put_runs_on_a_session_a_controlled_get_dirtied(self, case_run):
         """The deferred adapter normalises a session a native submission left non-default.
 
         Coverage the suite lacked: every other case keeps to one route. The payload
         assertions are on the PUT, which must land correctly even though the session it
         runs on carries ``cqePolicy = Final`` from the GET immediately before it.
         """
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"deferred-after-controlled needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_single_output(
-            test_config, device_ids, n_ranks, _build_deferred_put_after_controlled_get
-        )
-        expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-        values = torch.arange(SIZE, dtype=torch.float32)
-        for receiver in range(n_ranks):
-            for source in (receiver, (receiver - 1) % n_ranks):
-                expected[receiver, source, :] = values + source * 1000
-        assert torch.equal(outputs, expected), (
-            f"deferred PUT after controlled GET mismatch: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_put_get_no_handshake(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            functools.partial(_build_put_get_no_handshake, 2),
+            inputs={
+                "inputs": st.tensor((2, 2, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 2)),
+                "outputs_put": st.zeros((2, 2, SIZE), pl.FP32),
+                "outputs_get": st.zeros((2, 2, SIZE), pl.FP32),
+            },
+            golden=lambda _t: {
+                "outputs_put": _expected_exchange(2),
+                "outputs_get": _expected_exchange(2),
+            },
+            compare=_compare_local_diagonal_rows,
+            name="urma_put_get_no_handshake_p2",
+        ),
+    )
+    def test_put_get_no_handshake(self, case_run):
         """PUT and GET without a notification: only local rows are deterministic."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async PUT/GET needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs_put, outputs_get = _run_two_outputs(
-            test_config, device_ids, n_ranks, _build_put_get_no_handshake
-        )
-        expected = _expected_exchange(n_ranks)
-        # Local completion orders this rank's readbacks, not incoming PUTs or
-        # peer fills. Full peer-row assertions require the handshake cases.
-        for r in range(n_ranks):
-            assert torch.allclose(outputs_put[r, r], expected[r, r]), (
-                f"PUT local row mismatch on rank {r}: "
-                f"max diff = {(outputs_put[r, r] - expected[r, r]).abs().max().item()}"
-            )
-            assert torch.allclose(outputs_get[r, r], expected[r, r]), (
-                f"GET local row mismatch on rank {r}: "
-                f"max diff = {(outputs_get[r, r] - expected[r, r]).abs().max().item()}"
-            )
-
-    @pytest.mark.parametrize("tile_size", [4096, 32768], ids=["stock", "8x"])
-    @pytest.mark.parametrize("source", ["registered", "plain"])
-    def test_put_barrier_stress(self, test_config, device_ids, monkeypatch, tile_size, source):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(*_PUT_STRESS_CASES)
+    def test_put_barrier_stress(self, case_run, test_config):
         """Store a fresh payload and submit Gather PUT in the same kernel.
 
         Both tile sizes must observe the new payload in every round. Override
         PYPTO_PUT_STRESS_ROUNDS to run more rounds.
         """
-        # _build_local_async reads the module-level SIZE when it builds the kernel.
-        monkeypatch.setattr(sys.modules[__name__], "SIZE", tile_size)
-        _check_gather_put_payloads(test_config, device_ids, source, f"gather-{source}-{tile_size}")
+        _check_gather_put_payloads(case_run.compiled, test_config)
 
-    def test_exchange_repeated(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(_EXCHANGE_P2_CASE)
+    def test_exchange_repeated(self, case_run, test_config):
         """Repeated calls must each observe their own payload."""
+        compiled = case_run.compiled
         n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async repeated exchange needs {n_ranks} devices")
-
-        compiled = _compile(test_config, device_ids, n_ranks)
         for round_index in range(REPEATS):
             outputs_put, outputs_get = _execute(test_config, compiled, n_ranks, round_index)
             expected_put = _expected_put(n_ranks, round_index=round_index)
@@ -1530,8 +1526,29 @@ class TestL3UrmaAsync:
                 f"max diff = {(outputs_get - expected_get).abs().max().item()}"
             )
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_put_only_fp16(self, test_config, device_ids, n_ranks):
+    @st.cases(
+        *[
+            pytest.param(
+                st.case(
+                    functools.partial(_build_put_only_typed, nr, pl.FP16),
+                    inputs={
+                        "inputs": st.tensor(
+                            (nr, nr, SIZE),
+                            pl.FP16,
+                            init=functools.partial(_typed_inputs, nr, torch.float16, 100),
+                        ),
+                        "outputs": st.zeros((nr, nr, SIZE), pl.FP16),
+                    },
+                    golden=lambda _t, n=nr: _typed_expected(n, torch.float16, step=100),
+                    compare=_compare_exact_outputs,
+                    name=f"urma_async_put_only_fp16_p{nr}",
+                ),
+                marks=pytest.mark.multi_card(nr),
+            )
+            for nr in (2, 4)
+        ]
+    )
+    def test_put_only_fp16(self, case_run):
         """A second element type crosses the same PUT path.
 
         The values exercise FP16 rounding (some exceed 2048 in the wider
@@ -1539,155 +1556,186 @@ class TestL3UrmaAsync:
         arithmetic, so this checks the transfer path bit-exactly rather than
         acting as an independent FP16 math oracle.
         """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async FP16 PUT P={n_ranks} needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_put_only_typed(test_config, device_ids, n_ranks, pl.FP16, torch.float16)
-        expected = _typed_expected(n_ranks, torch.float16, step=100)
-        assert torch.equal(outputs, expected), (
-            f"FP16 PUT P={n_ranks} mismatch: max diff = "
-            f"{(outputs.float() - expected.float()).abs().max().item()}"
-        )
-
-    def test_invalid_peer_fails_loudly(self, test_config, device_ids, capfd):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(functools.partial(_build_bad_peer, 2), name="urma_invalid_peer_p2"))
+    def test_invalid_peer_fails_loudly(self, case_run, test_config, capfd):
         """A runtime peer equal to the domain's rank count is rejected."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async invalid-peer case needs {n_ranks} devices")
+        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
-        _assert_invalid(test_config, device_ids, n_ranks, _build_bad_peer, capfd)
-
-    def test_out_of_range_region_fails_loudly(self, test_config, device_ids, capfd):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(functools.partial(_build_out_of_range, 2), name="urma_out_of_range_p2"))
+    def test_out_of_range_region_fails_loudly(self, case_run, test_config, capfd):
         """A runtime subregion past the tensor's own extent is rejected."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async out-of-range case needs {n_ranks} devices")
+        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
-        _assert_invalid(test_config, device_ids, n_ranks, _build_out_of_range, capfd)
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_get_only(self, test_config, device_ids, n_ranks):
+    @st.cases(
+        *[
+            pytest.param(
+                st.case(
+                    functools.partial(_build_get_only, nr),
+                    inputs={
+                        "inputs": st.tensor(
+                            (nr, nr, SIZE), pl.FP32, init=functools.partial(_rank_inputs, nr)
+                        ),
+                        "outputs": st.zeros((nr, nr, SIZE), pl.FP32),
+                    },
+                    golden=lambda _t, n=nr: _expected_exchange(n),
+                    rtol=1e-5,
+                    atol=1e-8,
+                    name=f"urma_async_get_only_p{nr}",
+                ),
+                marks=pytest.mark.multi_card(nr),
+            )
+            for nr in (2, 4)
+        ]
+    )
+    def test_get_only(self, case_run):
         """GET on its own: every rank pulls every peer's row into recv."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async GET-only P={n_ranks} needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_single_output(test_config, device_ids, n_ranks, _build_get_only)
-        expected = _expected_exchange(n_ranks)
-        assert torch.allclose(outputs, expected), (
-            f"GET-only P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_dynamic_subregion(self, test_config, device_ids, n_ranks):
+    @st.cases(
+        *[
+            pytest.param(
+                st.case(
+                    functools.partial(_build_dynamic_subregion, nr),
+                    inputs={
+                        "inputs": st.tensor(
+                            (nr, nr, SIZE), pl.FP32, init=functools.partial(_rank_inputs, nr)
+                        ),
+                        "outputs": st.zeros((nr, nr, SIZE), pl.FP32),
+                    },
+                    golden=lambda _t, n=nr: _expected_dynamic_subregion(n),
+                    rtol=1e-5,
+                    atol=1e-8,
+                    name=f"urma_async_dynamic_subregion_p{nr}",
+                ),
+                marks=pytest.mark.multi_card(nr),
+            )
+            for nr in (2, 4)
+        ]
+    )
+    def test_dynamic_subregion(self, case_run):
         """A half-row transferred at a runtime column offset.
 
         The offset is `rank`, so the runtime per-dimension guard sees a value
         that is not a compile-time constant. Only the transferred half of each
         row is written; the rest of the window stays zero.
         """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async dynamic subregion P={n_ranks} needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_single_output(test_config, device_ids, n_ranks, _build_dynamic_subregion)
-
-        expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-        # Every rank's own row is written locally in full; peer rows only carry
-        # the half-row slice that rank transferred at its runtime column offset.
-        for r in range(n_ranks):
-            expected[r, r, :] = torch.arange(SIZE, dtype=torch.float32) + r * 1000
-        for d in range(n_ranks):
-            for r in range(n_ranks):
-                if r == d:
-                    continue
-                for j in range(HALF):
-                    expected[r, d, d + j] = d * 1000 + d + j
-        assert torch.allclose(outputs, expected), (
-            f"dynamic subregion mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_burst_submissions(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            functools.partial(_build_burst, 2),
+            inputs={
+                "inputs": st.tensor((2, 2, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 2)),
+                "outputs": st.zeros((2, 2, SIZE), pl.FP32),
+            },
+            golden=lambda _t: _expected_exchange(2),
+            rtol=1e-5,
+            atol=1e-8,
+            name="urma_async_burst_submissions_p2",
+        ),
+    )
+    def test_burst_submissions(self, case_run):
         """Eight transfers submitted from one task share the completion slab."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async burst case needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_single_output(test_config, device_ids, n_ranks, _build_burst)
-        expected = _expected_exchange(n_ranks)
-        assert torch.allclose(outputs, expected), (
-            f"burst mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_put_only_int32(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            functools.partial(_build_put_only_typed, 2, pl.INT32),
+            inputs={
+                "inputs": st.tensor(
+                    (2, 2, SIZE), pl.INT32, init=functools.partial(_typed_inputs, 2, torch.int32, 100)
+                ),
+                "outputs": st.zeros((2, 2, SIZE), pl.INT32),
+            },
+            golden=lambda _t: _typed_expected(2, torch.int32, step=100),
+            compare=_compare_exact_outputs,
+            name="urma_async_put_only_int32_p2",
+        ),
+    )
+    def test_put_only_int32(self, case_run):
         """A third element type crosses the PUT path."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async INT32 PUT needs {n_ranks} devices")
+        case_run.assert_passed()
 
-        outputs = _run_put_only_typed(test_config, device_ids, n_ranks, pl.INT32, torch.int32)
-        expected = _typed_expected(n_ranks, torch.int32, step=100)
-        assert torch.equal(outputs, expected), (
-            f"INT32 PUT mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    def test_self_peer_fails_loudly(self, test_config, device_ids, capfd):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(functools.partial(_build_self_peer, 2), name="urma_self_peer_p2"))
+    def test_self_peer_fails_loudly(self, case_run, test_config, capfd):
         """A PUT addressed to the issuing rank is rejected."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async self-peer case needs {n_ranks} devices")
+        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
-        _assert_invalid(test_config, device_ids, n_ranks, _build_self_peer, capfd)
-
-    @pytest.mark.parametrize("use_get", [False, True], ids=["gather_put", "scatter_get"])
-    def test_tile_self_peer_fails_loudly(self, test_config, device_ids, capfd, use_get):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(
+        pytest.param(
+            st.case(
+                functools.partial(_build_tile_self_peer, 2, use_get=False),
+                name="urma_tile_self_peer_gather_put_p2",
+            ),
+            id="gather_put",
+        ),
+        pytest.param(
+            st.case(
+                functools.partial(_build_tile_self_peer, 2, use_get=True),
+                name="urma_tile_self_peer_scatter_get_p2",
+            ),
+            id="scatter_get",
+        ),
+    )
+    def test_tile_self_peer_fails_loudly(self, case_run, test_config, capfd):
         """A tile-level PUT/GET addressed to the issuing rank is rejected — see
         `_build_tile_self_peer` for the gap this regression-tests."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"Tile self-peer case needs {n_ranks} devices")
+        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
-        _assert_invalid(
-            test_config, device_ids, n_ranks, lambda n: _build_tile_self_peer(n, use_get=use_get), capfd
-        )
-
-    def test_zero_length_fails_loudly(self, test_config, device_ids, capfd):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(functools.partial(_build_zero_length, 2), name="urma_zero_length_p2"))
+    def test_zero_length_fails_loudly(self, case_run, test_config, capfd):
         """A runtime transfer extent of zero is rejected."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async zero-length case needs {n_ranks} devices")
+        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
-        _assert_invalid(test_config, device_ids, n_ranks, _build_zero_length, capfd)
-
-    def test_negative_offset_fails_loudly(self, test_config, device_ids, capfd):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(functools.partial(_build_negative_offset, 2), name="urma_negative_offset_p2"))
+    def test_negative_offset_fails_loudly(self, case_run, test_config, capfd):
         """A negative runtime column offset is rejected."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async negative-offset case needs {n_ranks} devices")
+        _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
-        _assert_invalid(test_config, device_ids, n_ranks, _build_negative_offset, capfd)
-
-    def test_capacity_overflow_fails_loudly(self, test_config, device_ids, capfd):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(functools.partial(_build_burst, 2, repeats=65), name="urma_capacity_overflow_p2"))
+    def test_capacity_overflow_fails_loudly(self, case_run, test_config, capfd):
         """More than 64 registered submissions from one task is rejected."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async capacity case needs {n_ranks} devices")
-
-        _assert_invalid(
+        _assert_invalid_compiled(
+            case_run.compiled,
             test_config,
-            device_ids,
-            n_ranks,
-            lambda n: _build_burst(n, repeats=65),
             capfd,
             expected_error="ASYNC_REGISTRATION_FAILED",
         )
 
+    @pytest.mark.multi_card(2)
     def test_undersized_window_fails_at_compile_time(self, test_config, device_ids):
         """A window view larger than its backing allocation is rejected before codegen."""
         n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA async capacity case needs {n_ranks} devices")
-
+        inputs = _rank_inputs(n_ranks)
+        outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
+        host_orch = _build_undersized_window(n_ranks)
         with pytest.raises(ValueError, match="exceeds backing window slot"):
-            _compile_invalid(test_config, device_ids, n_ranks, _build_undersized_window)
+            host_orch.warmup(
+                inputs,
+                outputs,
+                config=RunConfig(
+                    platform=test_config.platform,
+                    distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
+                ),
+            )
 
 
 def _build_early_resolve(n_ranks: int):
@@ -1808,40 +1856,29 @@ def _build_early_resolve(n_ranks: int):
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 class TestL3UrmaAsyncEarlyResolve:
-    def test_early_resolve_does_not_release_early(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.dfx(dep_gen=True)
+    @st.cases(
+        st.case(
+            functools.partial(_build_early_resolve, 2),
+            inputs={
+                "inputs": st.tensor((2, 2, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 2)),
+                "inputs2": st.tensor(
+                    (2, 2, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 2, round_index=1)
+                ),
+                "outputs": st.zeros((2, 2, SIZE), pl.FP32),
+            },
+            golden=lambda _t: _expected_put(2),
+            rtol=1e-5,
+            atol=1e-8,
+            name="urma_early_resolve_p2",
+        ),
+    )
+    def test_early_resolve_does_not_release_early(self, case_run):
         """A17: early dispatch must not let the consumer enter its body early."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA early-resolve needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _rank_inputs(n_ranks)
-        inputs2 = _rank_inputs(n_ranks, round_index=1)
-        outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-        compiled = _build_early_resolve(n_ranks).compile(
-            inputs,
-            inputs2,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-            ),
-        )
-        compiled(
-            inputs,
-            inputs2,
-            outputs,
-            config=RunConfig(platform=test_config.platform, enable_dep_gen=True),
-        )
-
-        expected = _expected_put(n_ranks)
-        assert torch.allclose(outputs, expected), (
-            f"early-resolve PUT mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-        dfx_base = runtime_output_directory(compiled) / "dfx_outputs"
-        for r in range(n_ranks):
-            deps_path = dfx_base / f"rank{r}" / "d0" / "deps.json"
-            assert deps_path.is_file(), f"missing deps.json: {deps_path}"
+        case_run.assert_passed()
+        for r in range(2):
+            deps_path = case_run.dfx(f"rank{r}/d0/deps.json")
             deps = json.loads(deps_path.read_text())
             assert any(task.get("early_dispatch") is True for task in deps.get("tasks", [])), (
                 f"rank {r}: no early_dispatch task in {deps_path}"
@@ -1955,38 +1992,51 @@ def _build_producer_compute(n_ranks: int):
     return host_orch
 
 
+def _producer_compute_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    inputs = tensors["inputs"]
+    n_ranks = inputs.shape[0]
+    extras = torch.zeros_like(inputs)
+    for r in range(n_ranks):
+        extras[r, r, :] = inputs[r, r, :] + 3.0
+    return {"outputs": _expected_exchange(n_ranks) + 1.0, "extras": extras}
+
+
+def _compare_producer_compute(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    outputs = actual["outputs"]
+    extras = actual["extras"]
+    exp_outputs = expected["outputs"]
+    exp_extras = expected["extras"]
+    assert torch.allclose(outputs, exp_outputs), (
+        f"producer-compute PUT mismatch: max diff = {(outputs - exp_outputs).abs().max().item()}"
+    )
+    n_ranks = extras.shape[0]
+    for r in range(n_ranks):
+        assert torch.allclose(extras[r, r, :], exp_extras[r, r, :]), (
+            f"rank {r}: post-submission compute mismatch"
+        )
+        others = [d for d in range(n_ranks) if d != r]
+        assert torch.count_nonzero(extras[r, others, :]) == 0, f"rank {r}: unexpected extra rows"
+
+
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 class TestL3UrmaAsyncProducerCompute:
-    def test_producer_compute_before_and_after_submission(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            functools.partial(_build_producer_compute, 2),
+            inputs={
+                "inputs": st.tensor((2, 2, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 2)),
+                "outputs": st.zeros((2, 2, SIZE), pl.FP32),
+                "extras": st.zeros((2, 2, SIZE), pl.FP32),
+            },
+            golden=_producer_compute_golden,
+            compare=_compare_producer_compute,
+            name="urma_producer_compute_p2",
+        ),
+    )
+    def test_producer_compute_before_and_after_submission(self, case_run):
         """A15: compute before and after the async submission stays correct."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA producer-compute case needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-        extras = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-        compiled = _build_producer_compute(n_ranks).compile(
-            inputs,
-            outputs,
-            extras,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-            ),
-        )
-        compiled(inputs, outputs, extras, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_exchange(n_ranks) + 1.0
-        assert torch.allclose(outputs, expected), (
-            f"producer-compute PUT mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-        for r in range(n_ranks):
-            assert torch.allclose(extras[r, r, :], inputs[r, r, :] + 3.0), (
-                f"rank {r}: post-submission compute mismatch"
-            )
-            others = [d for d in range(n_ranks) if d != r]
-            assert torch.count_nonzero(extras[r, others, :]) == 0, f"rank {r}: unexpected extra rows"
+        case_run.assert_passed()
 
 
 CHUNK_ROWS = 65537
@@ -2110,29 +2160,22 @@ def _build_chunked_put(n_ranks: int):
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 class TestL3UrmaAsyncChunking:
-    def test_put_above_urma_chunk_limit(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            functools.partial(_build_chunked_put, 2),
+            inputs={
+                "inputs": st.tensor((2, CHUNK_ROWS, CHUNK_COLS), pl.FP32, init=lambda: _chunk_inputs(2)),
+                "outputs": st.zeros((2, CHUNK_ROWS, CHUNK_COLS), pl.FP32),
+            },
+            golden=lambda t: t["inputs"].flip(0).contiguous(),
+            compare=_compare_exact_outputs,
+            name="urma_chunked_put_p2",
+        ),
+    )
+    def test_put_above_urma_chunk_limit(self, case_run):
         """A16: a >256 MiB PUT is chunked by the runtime and arrives intact."""
-        n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"URMA chunking case needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _chunk_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, CHUNK_ROWS, CHUNK_COLS), dtype=torch.float32)
-        compiled = _build_chunked_put(n_ranks).compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
-            ),
-        )
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        for r in range(n_ranks):
-            peer = (r + 1) % n_ranks
-            assert torch.equal(outputs[r], inputs[peer]), (
-                f"rank {r}: chunked PUT mismatch against rank {peer}"
-            )
+        case_run.assert_passed()
 
 
 def _build_controlled_put(*, nocqe_prefix: bool):
@@ -2261,7 +2304,8 @@ def _build_controlled_put(*, nocqe_prefix: bool):
     return host_orch
 
 
-def _build_controlled_get(*, nocqe_prefix: bool):
+def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
+    SIZE = tile_size  # noqa: N806 - closed over by IR shape annotations
     quarter = SIZE // 4
     half = SIZE // 2
     rank_stride = float(SIZE)
@@ -2336,8 +2380,9 @@ def _build_controlled_get(*, nocqe_prefix: bool):
     return controlled_get
 
 
-def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str):
+def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str, *, tile_size: int):
     """Build the plain-GM PUT cases, including source reuse after a successful wait."""
+    SIZE = tile_size  # noqa: N806 - closed over by IR shape annotations
     repeated_put = gather_pattern == "repeat"
     readonly_put = gather_pattern == "readonly"
     alias_put = gather_pattern == "alias"
@@ -2380,8 +2425,9 @@ def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str):
     return gather_put_from_scratch
 
 
-def _build_local_async(case: str, gather_pattern: str = "store"):
+def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: int = SIZE):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
+    SIZE = tile_size  # noqa: N806 - closed over by IR shape annotations
     registered_dst = case == "scatter_get_registered_dst"
     scatter_into_scratch = case == "scatter_get_plain_dst"
     gather_from_scratch = case == "gather_put_plain_src"
@@ -2437,7 +2483,7 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
             return pld.tensor.get_async(scratch, peer, data)
 
     fetch_local = (
-        _build_controlled_get(nocqe_prefix=case == "scatter_get_nocqe_final")
+        _build_controlled_get(nocqe_prefix=case == "scatter_get_nocqe_final", tile_size=SIZE)
         if case in ("scatter_get_nocqe_final", "scatter_get_batch_commit")
         else get_local
     )
@@ -2474,7 +2520,7 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
         pld.system.defer_wait_event(event, session)
         return data
 
-    gather_put_from_scratch = _build_gather_put_from_scratch(window_rows, gather_pattern)
+    gather_put_from_scratch = _build_gather_put_from_scratch(window_rows, gather_pattern, tile_size=SIZE)
 
     @pl.jit.incore
     def readback(
@@ -2577,34 +2623,17 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     return host_orch
 
 
-def _check_gather_put_payloads(
-    test_config, device_ids, source: str, artifact_name: str, *, pattern: str = "store"
-) -> None:
+def _check_gather_put_payloads(compiled, test_config: RunConfig, *, check_source_reuse: bool = False) -> None:
     """Check every peer payload over successive submissions to one prepared worker."""
-    if len(device_ids) < 2:
-        pytest.skip("Gather PUT needs two devices")
-    output_rows = 2 if pattern == "repeat" else 1
-    inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE).share_memory_()
+    param_infos, _, _ = compiled._get_metadata()
+    tile_size = int(param_infos[0].shape[2])
+    output_rows = int(param_infos[2].shape[1])
+    inputs = torch.arange(2 * tile_size, dtype=torch.float32).reshape(2, 1, tile_size).share_memory_()
     scratch = torch.full_like(inputs, -17).share_memory_()
-    outputs = torch.zeros((2, output_rows, SIZE), dtype=torch.float32).share_memory_()
-    compiled = _build_local_async(f"gather_put_{source}_src", pattern).compile(
-        inputs,
-        scratch,
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-            save_kernels=test_config.save_kernels,
-            save_kernels_dir=(
-                str(Path(test_config.save_kernels_dir) / artifact_name)
-                if test_config.save_kernels_dir
-                else None
-            ),
-            dump_passes=test_config.dump_passes,
-        ),
-    )
+    outputs = torch.zeros((2, output_rows, tile_size), dtype=torch.float32).share_memory_()
     rounds = int(os.environ.get("PYPTO_PUT_STRESS_ROUNDS", str(REPEATS)))
     run_config = RunConfig(platform=test_config.platform)
+    artifact_name = compiled.output_dir.name
     # Keep the worker and registered domains alive across stress rounds.
     with compiled.prepare(run_config, persistent=True) as worker:
         for round_index in range(rounds):
@@ -2612,7 +2641,7 @@ def _check_gather_put_payloads(
             scratch.fill_(-17)
             outputs.zero_()
             worker(inputs, scratch, outputs, config=run_config)
-            if pattern == "wait":
+            if check_source_reuse:
                 assert torch.all(scratch == -1), "PUT wait failed or the source was not reused"
             torch.testing.assert_close(
                 outputs,
@@ -2624,10 +2653,25 @@ def _check_gather_put_payloads(
 
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
-@pytest.mark.parametrize("pattern", ["readonly", "repeat", "alias", "wait"])
-def test_gather_put_payload_control(test_config, device_ids, pattern):
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                functools.partial(_build_local_async, "gather_put_plain_src", pattern),
+                name=f"urma_gather_put_payload_control_{pattern}",
+            ),
+            id=pattern,
+        )
+        for pattern in ("readonly", "repeat", "alias", "wait")
+    ]
+)
+def test_gather_put_payload_control(case_run, test_config):
     """Check peer payloads across source aliasing, repeated reads and reuse after a native wait."""
-    _check_gather_put_payloads(test_config, device_ids, "plain", f"gather-{pattern}", pattern=pattern)
+    _check_gather_put_payloads(
+        case_run.compiled, test_config, check_source_reuse=case_run.case.name.endswith("_wait")
+    )
 
 
 _SCRATCH_DST_CASES = (
@@ -2637,68 +2681,71 @@ _SCRATCH_DST_CASES = (
     "scatter_get_batch_commit",
 )
 
+_PLAIN_LOCAL_ENDPOINT_NAMES = (
+    "put_plain_src",
+    "scatter_get_registered_dst",
+    "gather_put_registered_src",
+    *_SCRATCH_DST_CASES,
+)
+
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
-@pytest.mark.parametrize(
-    "case",
-    [
-        "put_plain_src",
-        "scatter_get_registered_dst",
-        "gather_put_registered_src",
-        *_SCRATCH_DST_CASES,
-    ],
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                functools.partial(_build_local_async, endpoint_case),
+                name=f"urma_plain_local_async_{endpoint_case}",
+            ),
+            id=endpoint_case,
+        )
+        for endpoint_case in _PLAIN_LOCAL_ENDPOINT_NAMES
+    ]
 )
-def test_plain_local_async_endpoint(test_config, device_ids, case):
+def test_plain_local_async_endpoint(case_run, test_config):
     """The consumer reads the peer data after the transfer task completes."""
-    if len(device_ids) < 2:
-        pytest.skip("Async transfer needs two devices")
+    compiled = case_run.compiled
+    is_scratch_dst = case_run.case.name.endswith(_SCRATCH_DST_CASES)
     inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE)
     scratch = torch.full_like(inputs, -17)
     outputs = torch.zeros_like(inputs)
-    compiled = _build_local_async(case).compile(
-        inputs,
-        scratch,
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-        ),
-    )
     for round_index in range(REPEATS):
         inputs.add_(10000)
         scratch.fill_(-17)
         outputs.zero_()
         compiled(inputs, scratch, outputs, config=RunConfig(platform=test_config.platform))
         assert torch.equal(outputs, inputs.flip(0)), f"round {round_index}: local endpoint mismatch"
-        if case in _SCRATCH_DST_CASES:
+        if is_scratch_dst:
             assert torch.equal(scratch, inputs.flip(0)), f"round {round_index}: GET destination mismatch"
 
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
-@pytest.mark.parametrize(
-    "case",
-    ["gather_put_nocqe_final", "gather_put_batch_commit"],
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                functools.partial(_build_controlled_put, nocqe_prefix=case == "gather_put_nocqe_final"),
+                name=f"urma_{case}",
+            ),
+            id=case,
+        )
+        for case in ("gather_put_nocqe_final", "gather_put_batch_commit")
+    ]
 )
-def test_controlled_gather_put(test_config, device_ids, case):
+def test_controlled_gather_put(case_run, test_config):
     """Controlled Gather PUT: NoCqe/Final commit and deferred batch publication.
 
     ``status`` is a separate GM buffer, not the transfer destination window, so
     the WAIT boolean is asserted independently of payload equality (issue #3808).
     """
-    if len(device_ids) < 2:
-        pytest.skip("Controlled Gather PUT needs two devices")
     inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE)
     status = torch.zeros_like(inputs)
     outputs = torch.zeros_like(inputs)
-    compiled = _build_controlled_put(nocqe_prefix=case == "gather_put_nocqe_final").compile(
-        inputs,
-        status,
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-        ),
-    )
+    compiled = case_run.compiled
     for round_index in range(REPEATS):
         inputs.add_(10000)
         status.zero_()

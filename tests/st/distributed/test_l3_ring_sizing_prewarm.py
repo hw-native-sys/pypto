@@ -14,8 +14,7 @@ import sys
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 from pypto.runtime import RunConfig
 
 
@@ -57,19 +56,12 @@ class L3AddProgram:
 
 
 class TestL3RingSizing:
-    def test_prepared_worker_keeps_ring_capacities(self, test_config, device_ids):
+    @pytest.mark.compile(num_sub_workers=0)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(L3AddProgram, name="l3_ring_sizing_add"))
+    def test_prepared_worker_keeps_ring_capacities(self, case_run, test_config):
         """Inherit or repeat startup capacities and reject a change before dispatch."""
-        if not device_ids:
-            pytest.skip("L3 ring sizing test needs at least one device")
-
-        compiled = ir.compile(
-            L3AddProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=0,
-            ),
-        )
+        compiled = case_run.compiled
 
         rc = RunConfig(
             platform=test_config.platform,
