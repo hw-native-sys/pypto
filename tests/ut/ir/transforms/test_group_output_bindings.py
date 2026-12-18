@@ -74,6 +74,14 @@ def _all_builtin_calls(function: ir.Function, name: str) -> list[ir.Call]:
     return calls
 
 
+def _verify_writebacks(program: ir.Program) -> None:
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.SignatureContractValid)
+    properties.insert(passes.IRProperty.UseAfterDef)
+    properties.insert(passes.IRProperty.SSAForm)
+    passes.verify_properties(properties, program, "ConvertTensorToTileOps")
+
+
 def _lower(program: ir.Program) -> ir.Program:
     return passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(program))
 
@@ -147,8 +155,8 @@ def test_computed_tuple_result_uses_its_own_group_storage(use_submit):
             x: pl.Tensor[[16, 16], pl.FP16],
             y: pl.Tensor[[16, 16], pl.FP16],
             scratch: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
-        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[16, 16], pl.FP16]]:
-            return x, scratch
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
+            return scratch
 
         @pl.function(type=pl.FunctionType.AIC)
         def consumer(
@@ -166,10 +174,10 @@ def test_computed_tuple_result_uses_its_own_group_storage(use_submit):
             y: pl.Tensor[[16, 16], pl.FP16],
             scratch: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[16, 16], pl.FP32]]:
             pair = self.producer(x, y, scratch)
-            result = self.consumer(pl.no_dep(pair[1]), pair[0], out)
-            return result
+            _result = self.consumer(pl.no_dep(pair), x, out)
+            return scratch, out
 
         @pl.function(type=pl.FunctionType.Group)
         def mixed_submit(
@@ -178,10 +186,10 @@ def test_computed_tuple_result_uses_its_own_group_storage(use_submit):
             y: pl.Tensor[[16, 16], pl.FP16],
             scratch: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[16, 16], pl.FP32]]:
             pair = pl.submit(self.producer, x, y, scratch)
-            result, _consumer_tid = pl.submit(self.consumer, pl.no_dep(pair[1]), pair[0], out)
-            return result
+            result, _consumer_tid = pl.submit(self.consumer, pl.no_dep(pair[0]), x, out)
+            return scratch, out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main_call(
@@ -189,7 +197,8 @@ def test_computed_tuple_result_uses_its_own_group_storage(use_submit):
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             scratch = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             out = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-            result = self.mixed_call(x, y, scratch, out)
+            results = self.mixed_call(x, y, scratch, out)
+            result = results[1]
             return result
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -198,18 +207,22 @@ def test_computed_tuple_result_uses_its_own_group_storage(use_submit):
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             first_scratch = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             first_out = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-            _first, first_tid = pl.submit(self.mixed_submit, x, y, first_scratch, first_out)
+            first = pl.submit(self.mixed_submit, x, y, first_scratch, first_out)
+            _first = first[1]
+            first_tid = first[2]
             second_scratch = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             second_out = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-            result, _second_tid = pl.submit(
-                self.mixed_submit, y, x, second_scratch, second_out, deps=[first_tid]
-            )
+            second = pl.submit(self.mixed_submit, y, x, second_scratch, second_out, deps=[first_tid])
+            result = second[1]
+            _second_tid = second[2]
             return result
 
     kind = "submit" if use_submit else "call"
     group_name, main_name = f"mixed_{kind}", f"main_{kind}"
     before = _select(Before, ("producer", "consumer", group_name, main_name))
     lowered = _lower(before)
+    _verify_writebacks(_select(lowered, ("producer", "consumer", group_name)))
+    assert ir.returned_param_indices(_function(lowered, "producer"), lowered) == [2]
     for name in (group_name, main_name):
         ir.assert_structural_equal(_function(lowered, name), _function(Expected, name))
     assert len(_builtin_calls(_function(lowered, "producer"), "tile.add")) == 1
@@ -243,6 +256,157 @@ def test_computed_tuple_result_uses_its_own_group_storage(use_submit):
         second_submit = outer_submits[1]
         assert isinstance(second_submit, ir.Submit)
         assert len(second_submit.deps) == 1
+
+
+def test_submit_read_only_input_and_repeated_result_keep_logical_identity():
+    """The input stays read-only, both aliases select one Out, and the task ID moves from 3 to 1."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def producer(
+            self, x: pl.Tensor[[64], pl.FP32]
+        ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+            value = pl.add(x, x)
+            alias = value
+            return x, value, alias
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def consumer(
+            self,
+            original: pl.Tensor[[64], pl.FP32],
+            left: pl.Tensor[[64], pl.FP32],
+            right: pl.Tensor[[64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64], pl.FP32]],
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            with pl.manual_scope():
+                first = pl.submit(self.producer, x)
+                done = first[3]
+                result, _tid = pl.submit(self.consumer, first[0], first[1], first[2], dst, deps=[done])
+            return result
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def producer(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return out
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def consumer(
+            self,
+            original: pl.Tensor[[64], pl.FP32],
+            left: pl.Tensor[[64], pl.FP32],
+            right: pl.Tensor[[64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64], pl.FP32]],
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            with pl.manual_scope():
+                storage = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
+                first = pl.submit(self.producer, x, storage)
+                done = first[1]
+                result, _tid = pl.submit(self.consumer, x, first[0], first[0], dst, deps=[done])
+            return result
+
+    lowered = _lower(Before)
+    ir.assert_structural_equal(_function(lowered, "main"), _function(Expected, "main"))
+    producer = _function(lowered, "producer")
+    assert producer.param_directions == [ir.ParamDirection.In, ir.ParamDirection.Out]
+    assert ir.returned_param_indices(producer, lowered) == [1]
+    assert len(_builtin_calls(producer, "tile.store")) == 1
+    _verify_writebacks(lowered)
+
+
+def test_inline_computed_output_and_existing_out_keep_their_slots():
+    """A direct wrapper return must allocate once and select the computed result at index one."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, x: pl.Tensor[[64], pl.FP32], existing: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+            fresh = pl.add(x, x)
+            stored = pl.store(pl.load(x, [0], [64]), [0], existing)
+            return fresh, stored
+
+        @pl.function(type=pl.FunctionType.Group)
+        def wrapper(
+            self, x: pl.Tensor[[64], pl.FP32], existing: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return self.kernel(x, existing)[0]
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], existing: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return self.wrapper(x, existing)
+
+    lowered = _lower(Before)
+    _verify_writebacks(lowered)
+    for name in ("kernel", "wrapper"):
+        assert ir.returned_param_indices(_function(lowered, name), lowered) == [1, 2]
+    wrapper, main = _function(lowered, "wrapper"), _function(lowered, "main")
+    assert len(_builtin_calls(main, "tensor.create")) == 1
+    assert [call.op.name for call in _global_launches(wrapper)] == ["kernel"]
+    assert [call.op.name for call in _global_launches(main)] == ["wrapper"]
+    projections = [
+        stmt.value.index
+        for stmt in ir.flatten_to_stmts(main.body)
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.TupleGetItemExpr)
+    ]
+    assert projections == [1]
+
+
+def test_inline_inferred_writebacks_feed_the_original_tensor_to_consumer():
+    """Inferred writes can widen an inline launch without adding a storage argument."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def write(self, a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            pl.tensor.write(a, [0], pl.const(1.0, pl.FP32))
+            pl.tensor.write(b, [0], pl.const(2.0, pl.FP32))
+            return b
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def consume(
+            self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return dst
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            a: pl.Tensor[[64], pl.FP32],
+            b: pl.Tensor[[64], pl.FP32],
+            dst: pl.Out[pl.Tensor[[64], pl.FP32]],
+        ) -> pl.Tensor[[64], pl.FP32]:
+            result = self.consume(self.write(a, b), dst)
+            return result
+
+    lowered = _lower(Before)
+    _verify_writebacks(lowered)
+    assert ir.returned_param_indices(_function(lowered, "write"), lowered) == [0, 1]
+    main = _function(lowered, "main")
+    assert [call.op.name for call in _global_launches(main)] == ["write", "consume"]
+    assignments = [s for s in ir.flatten_to_stmts(main.body) if isinstance(s, ir.AssignStmt)]
+    producer, selection, consumer = assignments
+    assert isinstance(selection.value, ir.TupleGetItemExpr)
+    assert selection.value.tuple.same_as(producer.var) and selection.value.index == 1
+    assert isinstance(consumer.value, ir.Call) and consumer.value.args[0].same_as(selection.var)
 
 
 def test_raw_expand_reports_computed_output_without_caller_storage():
@@ -317,6 +481,8 @@ def test_existing_out_and_fresh_output_keep_independent_return_positions():
             return product
 
     lowered = _lower(Before)
+    _verify_writebacks(lowered)
+    assert ir.returned_param_indices(_function(lowered, "producer"), lowered) == [2, 3]
     lowered_group = _function(lowered, "mixed")
     assert len(lowered_group.params) == 5
     assert lowered_group.param_directions[2:] == [ir.ParamDirection.Out] * 3
@@ -409,11 +575,11 @@ def test_repeated_computed_producer_calls_have_distinct_group_storage():
             left_out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             right_out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             result_out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[16, 16], pl.FP32]]:
             left = self.producer(x, y, left_out)
             right = self.producer(y, x, right_out)
-            product = self.consumer(left, right, result_out)
-            return product
+            _product = self.consumer(left, right, result_out)
+            return left_out, right_out, result_out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -425,7 +591,8 @@ def test_repeated_computed_producer_calls_have_distinct_group_storage():
             left_out = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             right_out = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             result_out = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-            result = self.mixed(x, y, left_out, right_out, result_out)
+            results = self.mixed(x, y, left_out, right_out, result_out)
+            result = results[2]
             return pl.assemble(destination, result, [0, 0])
 
     after = _lower(Before)
@@ -494,6 +661,8 @@ def test_shared_computed_callees_keep_each_groups_storage_private():
         storage_ids.add(value.unique_id)
     assert len(storage_ids) == 5
     assert len(_builtin_calls(main, "tensor.create")) == 5
+    for name in ("first_group", "second_group"):
+        assert ir.returned_param_indices(_function(lowered, name), lowered) == [2, 3]
 
     after = _expand(lowered)
     original_producer = _function(after, "producer")
@@ -635,7 +804,9 @@ def test_existing_out_precedes_added_output_and_comm_ctx(add_fresh_output):
         ir.SeqStmts(
             [
                 ir.AssignStmt(expected_pair, expected_submit, span),
-                ir.AssignStmt(expected_result, ir.TupleGetItemExpr(expected_pair, 0, span), span),
+                ir.AssignStmt(
+                    expected_result, ir.TupleGetItemExpr(expected_pair, int(add_fresh_output), span), span
+                ),
                 ir.ReturnStmt([*storage[:-1], expected_result], span),
             ],
             span,
@@ -646,7 +817,9 @@ def test_existing_out_precedes_added_output_and_comm_ctx(add_fresh_output):
 
     after = _lower(before)
     ir.assert_structural_equal(_function(after, "mixed"), expected_group)
+    _verify_writebacks(after)
     lowered_producer = _function(after, "producer")
+    assert ir.returned_param_indices(lowered_producer, after) == ([1, 2] if add_fresh_output else [1])
     assert len(lowered_producer.params) == 3 + int(add_fresh_output)
     assert isinstance(lowered_producer.params[-1].type, ir.CommCtxType)
     caller = _function(after, "main")
@@ -704,8 +877,8 @@ def test_returned_local_allocation_and_aliases_reuse_one_output_buffer(store_sha
             self,
             x: pl.Tensor[[16, 16], pl.FP16],
             scratch: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
-        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[16, 16], pl.FP16]]:
-            return scratch, scratch
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
+            return scratch
 
         @pl.function(type=pl.FunctionType.AIC)
         def consumer(
@@ -722,16 +895,17 @@ def test_returned_local_allocation_and_aliases_reuse_one_output_buffer(store_sha
             x: pl.Tensor[[16, 16], pl.FP16],
             scratch: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[16, 16], pl.FP32]]:
             pair = self.producer(x, scratch)
-            product = self.consumer(pl.no_dep(pair[1]), pair[0], out)
-            return product
+            _product = self.consumer(pl.no_dep(pair), pair, out)
+            return scratch, out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(self, x: pl.Tensor[[16, 16], pl.FP16]) -> pl.Tensor[[16, 16], pl.FP32]:
             scratch = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             out = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-            product = self.mixed(x, scratch, out)
+            results = self.mixed(x, scratch, out)
+            product = results[1]
             return product
 
     lowered = _lower(Before)
@@ -744,25 +918,14 @@ def test_returned_local_allocation_and_aliases_reuse_one_output_buffer(store_sha
     assert not _builtin_calls(_function(lowered, "mixed"), "tensor.create")
     assert len(_builtin_calls(_function(lowered, "main"), "tensor.create")) == 2
 
-    lowered_store = _builtin_calls(lowered_producer, "tile.store")[0]
-    definitions = {
-        statement.var.unique_id: statement.value
-        for statement in ir.flatten_to_stmts(lowered_producer.body)
-        if isinstance(statement, ir.AssignStmt)
-    }
-    returns = [
-        statement
-        for statement in ir.flatten_to_stmts(lowered_producer.body)
-        if isinstance(statement, ir.ReturnStmt)
-    ]
-    assert len(returns) == 1 and len(returns[0].value) == 2
-    for value in returns[0].value:
-        visited = set()
-        while isinstance(value, ir.Var) and value.unique_id in definitions:
-            assert value.unique_id not in visited, "Returned output aliases must not contain a cycle"
-            visited.add(value.unique_id)
-            value = definitions[value.unique_id]
-        assert value.same_as(lowered_store)
+    # The store and both aliases share one physical return. Both logical
+    # consumer operands must still refer to that one launch result.
+    assert ir.returned_param_indices(lowered_producer, lowered) == [1]
+    lowered_group = _function(lowered, "mixed")
+    assert ir.returned_param_indices(lowered_group, lowered) == [1, 2]
+    producer_call, consumer_call = _global_launches(lowered_group)
+    assert producer_call.args[-1].same_as(lowered_group.params[1])
+    assert consumer_call.args[0].same_as(consumer_call.args[1])
 
     after = _expand(lowered)
     producer = _function(after, "producer")
@@ -865,20 +1028,23 @@ def test_nested_spmd_group_outputs_propagate_in_call_graph_order(outer_sorts_fir
     expected_x, expected_y = ir.Var("x", input_type, span), ir.Var("y", input_type, span)
     scratch, out = ir.Var("scratch", input_type, span), ir.Var("out", output_type, span)
     result = ir.Var("result", output_type, span)
+    pair_type = ir.TupleType([input_type, output_type])
+    pair = ir.Var("pair", pair_type, span)
     expected_outer = ir.Function(
         outer_name,
         [expected_x, expected_y, (scratch, ir.ParamDirection.Out), (out, ir.ParamDirection.Out)],
-        [output_type],
+        [input_type, output_type],
         ir.SeqStmts(
             [
                 ir.AssignStmt(
-                    result,
+                    pair,
                     ir.Call(
-                        ir.GlobalVar(inner_name), [expected_x, expected_y, scratch, out], output_type, span
+                        ir.GlobalVar(inner_name), [expected_x, expected_y, scratch, out], pair_type, span
                     ),
                     span,
                 ),
-                ir.ReturnStmt([result], span),
+                ir.AssignStmt(result, ir.TupleGetItemExpr(pair, 1, span), span),
+                ir.ReturnStmt([scratch, out], span),
             ],
             span,
         ),
@@ -890,6 +1056,7 @@ def test_nested_spmd_group_outputs_propagate_in_call_graph_order(outer_sorts_fir
     for name in (inner_name, outer_name):
         wrapper = _function(lowered, name)
         assert len(wrapper.params) == 4
+        assert ir.returned_param_indices(wrapper, lowered) == [2, 3]
         assert not _builtin_calls(wrapper, "tensor.create")
     inner = _function(lowered, inner_name)
     inner_launches = _global_launches(inner)
@@ -1208,9 +1375,9 @@ def test_if_join_staging_does_not_block_independent_explicit_gm_output():
                 selected = pl.yield_(second)
             pl.tile.write(selected, [0, 0], value)
             source = pl.load(x, [0, 0], [1, 32])
-            stored = pl.store(source, [0, 0], independent)
-            first_stored = pl.store(first, [0, 0], first_out)
-            return first_stored, stored
+            _stored = pl.store(source, [0, 0], independent)
+            _first_stored = pl.store(first, [0, 0], first_out)
+            return independent, first_out
 
     lowered = _lower(Before)
     ir.assert_structural_equal(lowered, Expected)
@@ -1518,6 +1685,7 @@ def test_dynamic_computed_outputs_bind_to_the_adapters_scalar_parameter():
     # handling of scalar references inside a function's return annotations.
     before = ir.Program([producer, consumer, group, main], "dynamic_group_output_bindings", span)
     lowered = passes.convert_tensor_to_tile_ops()(before)
+    assert ir.returned_param_indices(_function(lowered, "mixed"), lowered) == [4, 5]
     assert len(_builtin_calls(_function(lowered, "main"), "tensor.create")) == 2
     after = _expand(lowered)
     for name in ("mixed", "producer", "consumer"):

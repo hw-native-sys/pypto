@@ -240,6 +240,17 @@ changes `f(tmp, x, out) -> out` to `f(x, tmp, out) -> (tmp, out)`. A caller that
 previously read the only result now reads slot 1. A Submit's task ID moves to
 slot 2.
 
+Some kernels and Group/Spmd wrappers acquire their first writable parameters
+during conversion. If every logical result can be traced to a complete tensor
+parameter, the pass can also repair a missing or partial writeback list. It
+returns each writable buffer once in parameter order, including communication
+signals and private wrapper storage. For example, a producer returning
+`(input, fresh, fresh)` can lower to a kernel returning just the new `Out`.
+The caller reuses its read-only argument for the first value and the same
+writeback for both aliases. A `Submit` still has one trailing task ID.
+Void functions stay void. For incomplete signatures with unknown storage,
+the pass preserves the original results.
+
 The host binds an uncalled orchestration entry by position. The pass keeps
 its declared directions when a promotion would reorder its arguments or
 add public results. Even when a promotion preserves the argument order,
