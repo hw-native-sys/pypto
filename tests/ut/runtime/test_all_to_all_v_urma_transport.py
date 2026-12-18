@@ -388,21 +388,26 @@ namespace pto::comm {
 enum class DmaEngine { URMA };
 struct AsyncSession { uint64_t contextGm; uint32_t qpIdxBase = 3; };
 namespace urma {
-enum class UrmaCqConsumer { ExternalPoller };
+enum class UrmaCqConsumer { AivSelf, ExternalPoller };
+enum class UrmaDbMode { HW_DB, SW_DB };
 struct UrmaQueueCapacityRequest { uint32_t head, completions, bbs, cqes; };
-struct UrmaInfo {} info;
+struct UrmaInfo {
+    uint32_t rankCount = 2, rowsPerPeer = 4, jettyCount = 8;
+    uint64_t sqPtr = 1, scqPtr = 1, memPtr = 1;
+} info;
 uint32_t reclaimed, completed = 0, polls = 0, doorbell = 0;
 // Two CQ slots exercise both phases of the owner bit in three rounds.
 uint64_t entries[2][8]{};
 struct Wq {
     uint32_t wqeShiftSize = 6, depth, submittedWqeCount = 0, bbProducer;
-    uint64_t tailAddr = reinterpret_cast<uint64_t>(&reclaimed), bufAddr;
+    uint64_t tailAddr = reinterpret_cast<uint64_t>(&reclaimed), bufAddr, headAddr = 1, dbAddr = 1;
 } wq;
 struct Cq {
     uint32_t depth = 2, cqeShiftSize = 6;
     uint64_t bufAddr = reinterpret_cast<uint64_t>(entries), dbAddr = reinterpret_cast<uint64_t>(&doorbell);
     uint64_t tailAddr = reinterpret_cast<uint64_t>(&completed);
     UrmaCqConsumer cqConsumer = UrmaCqConsumer::ExternalPoller;
+    UrmaDbMode dbMode = UrmaDbMode::SW_DB;
 } cq;
 struct Mem {
     uint64_t len = 1ULL << 40, addr = 0x300000000ULL, eidAddr;
@@ -498,7 +503,7 @@ int main(int argc, char **argv) {
         std::cout << "\n";
         return 0;
     }
-    if (argc != 3) return 1;
+    if (argc != 3 && argc != 4) return 1;
     const uint32_t rows = std::strtoul(argv[1], nullptr, 0);
     wq.depth = std::strtoul(argv[2], nullptr, 0);
     wq.bbProducer = reclaimed = wq.depth - 4;
@@ -512,6 +517,21 @@ int main(int argc, char **argv) {
     ctx.windowsIn[1] = 0;
     ctx.workspaces[static_cast<size_t>(CommWorkspaceKind::URMA)] = {reinterpret_cast<uint64_t>(&info), 0};
     ctx.rankId = 0;
+    ctx.rankNum = 2;
+    if (argc == 4) {
+        const std::string fault = argv[3];
+        if (fault == "ranks") ++info.rankCount;
+        else if (fault == "rows") --info.jettyCount;
+        else if (fault == "table") info.scqPtr = 0;
+        else if (fault == "sq") wq.bufAddr = 0;
+        else if (fault == "head") wq.headAddr = 0;
+        else if (fault == "doorbell") wq.dbAddr = 0;
+        else if (fault == "eid") mem.eidAddr = 0;
+        else if (fault == "mode") cq.dbMode = UrmaDbMode::HW_DB;
+        else if (fault == "depth") cq.depth = 3;
+        else if (fault == "tail") cq.tailAddr = 0;
+        else return 1;
+    }
     try {
         for (int round = 0; round < 3; ++round) {
             const int before = polls;
@@ -570,6 +590,21 @@ def test_indexed_segmented_doorbells_single_completion(indexed_submission_probe,
             head += n * 4
             expected.append([head, round_index + int(first + n == sqes)])
     assert lines[1:] == expected
+
+
+@pytest.mark.parametrize(
+    "fault", ["ranks", "rows", "table", "sq", "head", "doorbell", "eid", "mode", "depth", "tail"]
+)
+def test_indexed_rejects_invalid_peer_before_posting(indexed_submission_probe, fault):
+    """The probe also checks that the SQ, doorbells and poll count are untouched."""
+    result = subprocess.run(
+        [str(indexed_submission_probe), "1", "512", fault],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    reason = "peer tables" if fault in {"ranks", "rows", "table"} else "queue or peer memory"
+    assert result.stdout.strip() == f"indexed_all_to_all_v: invalid URMA {reason}"
 
 
 @pytest.mark.parametrize("row_bytes", [1, 17, 64, 4096, 65536])

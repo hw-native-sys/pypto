@@ -272,12 +272,22 @@ AICORE inline void SubmitIndexed(__gm__ CommContext* ctx, uint32_t peer, __gm__ 
     return;
   }
   auto* info = reinterpret_cast<__gm__ UrmaInfo*>(session.contextGm);
+  // The ISA validates the per-core jetty range. Check the PER_PEER tables
+  // before forming row pointers, and the completion path before any SQ store.
+  if (info->rankCount != ctx->rankNum || peer >= info->rankCount || info->sqPtr == 0 ||
+      info->scqPtr == 0 || info->memPtr == 0 ||
+      static_cast<uint64_t>(info->rankCount) * info->rowsPerPeer != info->jettyCount) {
+    FailIndexed("indexed_all_to_all_v: invalid URMA peer tables");
+    return;
+  }
   auto* wq = urma::detail::GetWqContext(session, peer);
   auto* cq = urma::detail::GetCqContext(session, peer);
   auto* mem = urma::detail::GetRemoteMemInfo(info, peer, session.qpIdxBase);
-  if (wq->wqeShiftSize != 6 || wq->depth < kBbsPerSlot || wq->depth > 65536 ||
-      (wq->depth & (wq->depth - 1)) != 0 || cq->depth == 0) {
-    FailIndexed("indexed_all_to_all_v: unsupported queue geometry");
+  if (wq->bufAddr == 0 || wq->headAddr == 0 || wq->dbAddr == 0 || wq->wqeShiftSize != 6 ||
+      wq->depth < kBbsPerSlot || mem->addr == 0 || mem->eidAddr == 0 || cq->dbMode != UrmaDbMode::SW_DB ||
+      (cq->cqConsumer != UrmaCqConsumer::ExternalPoller && cq->cqConsumer != UrmaCqConsumer::AivSelf) ||
+      !simpler::urma::valid_completion_row(wq, cq)) {
+    FailIndexed("indexed_all_to_all_v: invalid URMA queue or peer memory");
     return;
   }
   const uint64_t offset = reinterpret_cast<uint64_t>(target) - ctx->windowsIn[ctx->rankId];
