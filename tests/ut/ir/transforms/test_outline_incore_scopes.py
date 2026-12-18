@@ -1363,6 +1363,153 @@ class Expected:
         After = passes.outline_incore_scopes()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_nested_loop_writeback_direction(self):
+        """Forwarding storage through loop yields is not a read; consuming the result is."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                dst: pl.Tensor[[64], pl.FP32],
+                state: pl.Tensor[[64], pl.FP32],
+            ):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    for i in pl.range(2):
+                        for j in pl.range(2):
+                            dst = pl.assemble(dst, src, [i * 32 + j * 16])
+                            state = pl.assemble(state, src, [i * 32 + j * 16])
+                    dst = pl.assemble(dst, pl.slice(state, [16], [0]), [16])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                state: pl.InOut[pl.Tensor[[64], pl.FP32]],
+                dst: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ):
+                for i in pl.range(2):
+                    for j in pl.range(2):
+                        dst = pl.assemble(dst, src, [i * 32 + j * 16])
+                        state = pl.assemble(state, src, [i * 32 + j * 16])
+                dst = pl.assemble(dst, pl.slice(state, [16], [0]), [16])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                dst: pl.Tensor[[64], pl.FP32],
+                state: pl.Tensor[[64], pl.FP32],
+            ):
+                self.main_incore_0(src, state, dst)
+
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+        callee = after.get_function("main_incore_0")
+        assert callee is not None
+        directions = {
+            param.name_hint.split("__ssa_v")[0]: direction
+            for param, direction in zip(callee.params, callee.param_directions, strict=True)
+        }
+        assert directions["dst"] == ir.ParamDirection.Out
+        assert directions["state"] == ir.ParamDirection.InOut
+
+    def test_loop_result_does_not_follow_another_changing_carry(self):
+        """After two iterations the first result names replacement, not the shared seed."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    for i, (a, b) in pl.range(2, init_values=(seed, seed)):
+                        first, second = pl.yield_(b, replacement)
+                    updated = pl.assemble(first, src, [0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                for i, (a, b) in pl.range(2, init_values=(seed, seed)):
+                    first, second = pl.yield_(b, replacement)
+                updated = pl.assemble(first, src, [0])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                self.main_incore_0(seed, replacement, src)
+
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+        callee = after.get_function("main_incore_0")
+        assert callee is not None
+        directions = {
+            param.name_hint.split("__ssa_v")[0]: direction
+            for param, direction in zip(callee.params, callee.param_directions, strict=True)
+        }
+        assert directions["seed"] == ir.ParamDirection.In
+
+    def test_loop_with_different_yield_keeps_seed_read(self):
+        """A zero-trip loop can still expose the seed when the back edge changes storage."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, state: pl.Tensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32], n: pl.Scalar[pl.INDEX]
+            ):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    for i, (carry,) in pl.range(n, init_values=(state,)):
+                        result = pl.yield_(src)
+                    state = pl.assemble(state, result, [0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[[32], pl.FP32],
+                n: pl.Scalar[pl.INDEX],
+                state: pl.InOut[pl.Tensor[[32], pl.FP32]],
+            ):
+                for i, (carry,) in pl.range(n, init_values=(state,)):
+                    result = pl.yield_(src)
+                state = pl.assemble(state, result, [0])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, state: pl.Tensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32], n: pl.Scalar[pl.INDEX]
+            ):
+                self.main_incore_0(src, n, state)
+
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+        callee = after.get_function("main_incore_0")
+        assert callee is not None
+        directions = {
+            param.name_hint.split("__ssa_v")[0]: direction
+            for param, direction in zip(callee.params, callee.param_directions, strict=True)
+        }
+        assert directions["state"] == ir.ParamDirection.InOut
+        assert directions["src"] == ir.ParamDirection.In
+
     def test_outline_read_assemble_dest_stays_inout(self):
         """The same scope that also *reads* the destination keeps ``InOut``.
 

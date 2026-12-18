@@ -261,12 +261,18 @@ class ParamReadCollector : public IRVisitor {
     // Scalar assignments and computed tensor values still carry real reads.
     auto source = AsVarLike(op->value_);
     if (source && AsTensorTypeLike(source->GetType()) && aliases_.count(source.get()) != 0) return;
+    // Only a named view has an alias whose consumers we can inspect. An
+    // inline view in a read operand (e.g. the source of assemble) is consumed here.
+    auto call = As<Call>(op->value_);
+    if (call && aliases_.count(op->var_.get()) && op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
+      VisitCallOperands(call, true);
+      return;
+    }
     VisitExpr(op->value_);
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
-    // The induction variable, carries and results are definitions. Visit only
-    // the bounds or condition, carry initializers, and body as reads.
+    // Bounds and conditions consume their operands regardless of the carries.
     if (auto for_stmt = As<ForStmt>(op)) {
       VisitExpr(for_stmt->start_);
       VisitExpr(for_stmt->stop_);
@@ -274,10 +280,15 @@ class ParamReadCollector : public IRVisitor {
     } else if (auto while_stmt = As<WhileStmt>(op)) {
       VisitExpr(while_stmt->condition_);
     }
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
+    VisitStmt(op->body_->stmts_);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      // A tracked loop result forwards the same buffer on entry and on the
+      // back edge. Its consumers, not the forwarding itself, determine reads.
+      if (aliases_.count(op->return_vars_[i].get())) continue;
+      const auto& init = op->iter_args_[i]->initValue_;
+      if (init) VisitExpr(init);
+      VisitExpr(op->body_->yield_values_[i]);
     }
-    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -359,16 +370,17 @@ class ParamReadCollector : public IRVisitor {
     return AsVarLike(call->args_[*index]);
   }
 
-  void VisitExpr_(const CallPtr& op) override {
+  void VisitExpr_(const CallPtr& op) override { VisitCallOperands(op, false); }
+
+  void VisitCallOperands(const CallPtr& op, bool tracked_view) {
     // The operand indices this call purely overwrites; every other operand is
     // walked as a read.
     const auto dst_slots = DestinationSlots(op);
     const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size());
-    const bool is_view = op_predicates::IsBufferAliasingViewOp(op->op_->name_);
     for (size_t i = 0; i < op->args_.size(); ++i) {
       // Constructing a view computes a descriptor, not a content read. Actual
       // consumers of its tracked alias determine whether the capture is read.
-      if (is_view && i == 0) continue;
+      if (tracked_view && i == 0) continue;
       // Skipping the whole operand, not just a bare Var in it, is deliberate:
       // the destination slot only ever holds the tensor being written, so
       // anything nested there is address computation, not a content read.
@@ -1623,7 +1635,20 @@ class ScopeStorage : public IRVisitor {
       if (auto seed = AsVarLike(arg->initValue_)) roots.emplace(arg.get(), Root(seed));
     }
     IRVisitor::VisitLoopStmt_(op);
-    for (const auto& result : op->return_vars_) definitions_[result.get()] = current_;
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto& result = op->return_vars_[i];
+      definitions_[result.get()] = current_;
+      // Equal seed roots do not imply equal carries on later iterations.
+      // Accept only this carry or its invariant seed, including their aliases.
+      const auto& arg = op->iter_args_[i];
+      auto seed = AsVarLike(arg->initValue_);
+      auto yielded = AsVarLike(op->body_->yield_values_[i]);
+      if (!seed || !yielded || !AsTensorTypeLike(result->GetType())) continue;
+      const auto* origin = CarryOrigin(yielded);
+      if (origin == arg.get() || origin == CarryOrigin(seed)) {
+        RecordAlias(result, seed);
+      }
+    }
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -1635,7 +1660,7 @@ class ScopeStorage : public IRVisitor {
     if (op->var_ && AsTensorTypeLike(op->var_->GetType())) {
       definitions_[op->var_.get()] = current_;
       if (auto source = AliasSource(op->value_)) {
-        roots.emplace(op->var_.get(), Root(source));
+        RecordAlias(op->var_, source);
         auto call = As<Call>(op->value_);
         const bool view = call && op_predicates::IsBufferAliasingViewOp(call->op_->name_);
         if (AsVarLike(op->value_) || (view && (IsOp(call, "tensor.slice") || IsOp(call, "tensor.reshape") ||
@@ -1663,6 +1688,20 @@ class ScopeStorage : public IRVisitor {
   }
 
  private:
+  // Unlike storage roots, alias chains stop at each loop argument. A nested
+  // loop that forwards its argument resumes the enclosing chain at its seed.
+  std::unordered_map<const Var*, const Var*> carry_origins_;
+
+  const Var* CarryOrigin(const VarPtr& var) const {
+    auto it = carry_origins_.find(var.get());
+    return it == carry_origins_.end() ? var.get() : it->second;
+  }
+
+  void RecordAlias(const VarPtr& var, const VarPtr& source) {
+    roots.emplace(var.get(), Root(source));
+    carry_origins_.emplace(var.get(), CarryOrigin(source));
+  }
+
   const Var* Root(const VarPtr& var) const {
     auto it = roots.find(var.get());
     return it == roots.end() ? var.get() : it->second;
