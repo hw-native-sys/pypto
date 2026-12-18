@@ -709,10 +709,12 @@ bool OrchestrationStmtCodegen::EmitTaskClusterPlacement(const CallPtr& call) {
   const auto is_live_scalar_emit_name = [&](const std::string& emit_name) {
     if (live_manual_task_id_emit_names_.count(emit_name) > 0) return true;
     for (const auto& entry : manual_task_id_map_) {
-      if (const auto* name = std::get_if<std::string>(&entry.second); name && *name == emit_name) return true;
+      const auto* name = std::get_if<std::string>(&entry.second);
+      if (name && *name == emit_name) return true;
     }
     for (const auto& entry : manual_task_id_map_by_key_) {
-      if (const auto* name = std::get_if<std::string>(&entry.second); name && *name == emit_name) return true;
+      const auto* name = std::get_if<std::string>(&entry.second);
+      if (name && *name == emit_name) return true;
     }
     return false;
   };
