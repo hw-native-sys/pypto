@@ -439,6 +439,8 @@ set(PYPTO_SOURCES
     src/codegen/pto/pto_tile_storage_plan.cpp
     src/codegen/pto/tile_shape_verifier.cpp
     src/codegen/pto/multi_buffer_emitter.cpp
+    src/codegen/pto/cross_core_emitter.cpp
+    src/codegen/pto/tile_storage_emitter.cpp
     src/codegen/pto/pto_type_utils.cpp
     src/codegen/distributed/distributed_codegen.cpp
     src/codegen/distributed/distributed_op_registry.cpp

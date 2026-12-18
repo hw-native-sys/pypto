@@ -34,6 +34,7 @@
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/reg_emitter.h"
+#include "src/codegen/pto/tile_storage_emitter.h"
 #include "src/codegen/pto/vf_emitter.h"
 
 namespace pypto::codegen {
@@ -215,7 +216,8 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
   ScopeOperands operands;
   // A plain Tile alias may have been defined before this RegScope. Preserve
   // that handle provenance so equivalent external names compare identically.
-  operands.aliases.insert(cg_.fs_->tile.tile_aliases.begin(), cg_.fs_->tile.tile_aliases.end());
+  const auto& aliases = cg_.tile_storage_emitter_->TileAliases();
+  operands.aliases.insert(aliases.begin(), aliases.end());
   operands.VisitStmt(scope->body_);
   std::map<const ir::Var*, std::string> external_addresses;
   // Path-compressed provenance avoids retracing every prefix of N chained

@@ -40,8 +40,8 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/codegen/pto/tile_storage_emitter.h"
 
 namespace pypto::codegen {
 
@@ -288,8 +288,8 @@ std::optional<bool> TileShapeVerifier::GetStaticTileWindowEmptiness(
     return update != updates.end() && update->second != empty;
   };
   if (may_change(descriptor_update_emptiness_, descriptor) ||
-      (inside_repeating_shape_loop_ && cg_.fs_->tile.tile_storage_plan &&
-       may_change(cg_.fs_->tile.tile_storage_plan->valid_shape_update_emptiness, dtype.Code()))) {
+      (inside_repeating_shape_loop_ && cg_.tile_storage_emitter_->HasPlan() &&
+       may_change(cg_.tile_storage_emitter_->Plan().valid_shape_update_emptiness, dtype.Code()))) {
     return std::nullopt;
   }
   return empty;
@@ -358,10 +358,9 @@ void TileShapeVerifier::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, 
         addr = next;
         root = view->source_ssa;
       }
-      auto it = cg_.fs_->tile.ssa_to_tile_type.find(root);
-      if (cg_.emit_tile_addr_ && it != cg_.fs_->tile.ssa_to_tile_type.end() &&
-          it->second->memref_.value_or(nullptr)) {
-        const auto base = ir::GetDefinedMemRef(it->second)->byte_offset_;
+      const auto root_type = cg_.tile_storage_emitter_->FindSSATileType(root);
+      if (cg_.emit_tile_addr_ && root_type && root_type->memref_.value_or(nullptr)) {
+        const auto base = ir::GetDefinedMemRef(root_type)->byte_offset_;
         const auto sum = cg_.NewTemp();
         cg_.Emit(sum + " = arith.addi " + addr + ", " + cg_.EmitCastToI64(base, cg_.GetExprAsCode(base)) +
                  " : i64");

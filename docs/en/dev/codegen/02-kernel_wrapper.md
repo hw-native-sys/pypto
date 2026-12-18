@@ -145,16 +145,18 @@ PTO-ISA's normal two-argument endpoint because those implementations already
 model their lane context and do not expose the device-only explicit-lane
 overload.
 
-**Detection scope.** Both layers detect SPMD usage on a per-function basis:
+**Detection scope.** Both layers use the same per-function ABI analysis.
 
-- `MemRefCollectorVisitor::UsesSpmdBlockOps` / `UsesSubblockOp` (C++,
-  `src/codegen/pto/pto_codegen.cpp`) drive whether PTOCodegen appends the
-  block / subblock params to a given function's signature.
-- `_uses_spmd_block_ops` / `_uses_dynamic_subblock_id` (Python,
-  `python/pypto/backend/pto_backend.py`) drive whether the wrapper appends the
-  matching locals to the inner call site. Split `TPUSH` / `TPOP` endpoints are
-  additionally detected by `_runtime_split_fifo_endpoint_counts`; they reuse
-  that subblock argument or request the private one described above.
+- `PTOCodegen::EmitFunctionSignature` reads `uses_spmd_block_ops` and
+  `uses_subblock_param` from `backend::AnalyzeAscendKernelAbi` to decide
+  which block and subblock parameters to append.
+- `_generate_kernel_wrapper` (Python, `python/pypto/backend/pto_backend.py`)
+  reads `abi.uses_spmd_block_ops` directly to append the block arguments to the
+  inner call site, and uses `abi.uses_subblock_param` (via
+  `_uses_dynamic_subblock_id`) or the split-FIFO bridge result (detected by
+  `_runtime_split_fifo_endpoint_counts`) to append the subblock argument.
+  Split `TPUSH` / `TPOP` endpoints reuse that subblock argument or request the
+  private one described above.
 
 For non-SPMD sibling functions in an SPMD group (`group_uses_spmd=True` but
 the function itself does not call `tile.get_block_*`), the wrapper still

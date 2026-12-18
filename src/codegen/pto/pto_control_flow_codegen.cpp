@@ -29,10 +29,12 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/cross_core_emitter.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
 #include "src/codegen/pto/reg_emitter.h"
 #include "src/codegen/pto/tile_shape_verifier.h"
+#include "src/codegen/pto/tile_storage_emitter.h"
 
 namespace pypto {
 namespace codegen {
@@ -115,7 +117,7 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
           // this shared view can also restore the base ptr (else
           // GetTensorBasePtr would fall back to the view SSA). Both branches
           // yield the same backing, so the recorded base ptr is consistent.
-          if (!fs_->cross_core.fifo_entries.count(view)) {
+          if (!cross_core_emitter_->IsFifoEntryView(view)) {
             fs_->views.view_ssa_to_base_ptr[view] = GetTensorBasePtr(tensor_var);
           }
           if (As<ir::DistributedTensorType>(expr->GetType())) {
@@ -140,12 +142,12 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
 // tensor yields; otherwise the next iteration would silently use the old origin.
 void PTOCodegen::CheckLoopTensorYields(const std::vector<ir::IterArgPtr>& iter_args,
                                        const ir::Span& span) const {
-  if (fs_->views.window_origins.empty() && fs_->cross_core.fifo_entries.empty()) return;
+  if (fs_->views.window_origins.empty() && !cross_core_emitter_->HasFifoEntries()) return;
   for (size_t i = 0; i < iter_args.size() && i < fs_->core.yield_buffer.size(); ++i) {
     if (!ir::AsTensorTypeLike(iter_args[i]->GetType())) continue;
     const auto init_view = TryGetTensorView(iter_args[i]);
-    if (fs_->cross_core.fifo_entries.count(init_view) ||
-        fs_->cross_core.fifo_entries.count(fs_->core.yield_buffer[i])) {
+    if (cross_core_emitter_->IsFifoEntryView(init_view) ||
+        cross_core_emitter_->IsFifoEntryView(fs_->core.yield_buffer[i])) {
       CHECK_SPAN(init_view == fs_->core.yield_buffer[i], span)
           << "An InCore loop-carried GM FIFO entry must keep its acquired descriptor";
       continue;
@@ -292,7 +294,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     std::vector<bool> returns_via_scf(op->return_vars_.size(), false);
     std::vector<std::string> scf_return_names;
     std::vector<std::string> scf_return_types;
-    std::vector<std::pair<std::string, AllocTileOperands>> deferred_tile_valid_shapes;
+    std::vector<std::pair<std::string, TileStorageEmitter::AllocTileOperands>> deferred_tile_valid_shapes;
     const auto then_yield = op->then_body_;
     const auto else_yield = op->else_body_;
 
@@ -348,9 +350,9 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           returns_via_scf[i] = true;
           continue;
         }
-        INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, op->span_)
+        INTERNAL_CHECK_SPAN(tile_storage_emitter_->HasPlan(), op->span_)
             << "Internal error: tile phi allocation requires a tile storage plan";
-        const auto& phis = fs_->tile.tile_storage_plan->if_return_tile_allocs;
+        const auto& phis = tile_storage_emitter_->Plan().if_return_tile_allocs;
         const auto it = phis.find(return_var.get());
         INTERNAL_CHECK_SPAN(it != phis.end(), op->span_)
             << "Internal error: missing tile phi allocation plan";
@@ -376,23 +378,24 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // branch producers write the phi handle (they are re-bound to it below,
         // fix #1956) while the loop result and every post-if read still resolve
         // to the shared one, which no branch ever wrote.
-        std::string ret_name =
-            TryGetSharedTileBufHandle(tile_type, phi.head_alloc_spec.type_str, then_value, else_value);
-        const bool reuses_view = !ret_name.empty() && fs_->tile.tile_view_scope.count(ret_name) != 0;
+        std::string ret_name = tile_storage_emitter_->TryGetSharedTileBufHandle(
+            tile_type, phi.head_alloc_spec.type_str, then_value, else_value);
+        const bool reuses_view = !ret_name.empty() && tile_storage_emitter_->HasViewInScope(ret_name);
         if (!ret_name.empty()) {
           // The shared handle must dominate both branches and the post-if read.
           // Hoist its declaration to the function head unless the body already
           // emitted it before this region.
-          DeclareTileBufAtHead(ret_name, phi.head_alloc_spec, op->span_);
+          tile_storage_emitter_->DeclareTileBufAtHead(ret_name, phi.head_alloc_spec, op->span_);
         } else {
-          const auto alloc_fields = EmitAllocTileOperands(phi.head_alloc_spec, &op->span_);
+          const auto alloc_fields =
+              tile_storage_emitter_->EmitAllocTileOperands(phi.head_alloc_spec, &op->span_);
           ret_name = AllocNewTileBuf(alloc_fields.type_str, return_var->name_hint_, alloc_fields.addr_ssa,
                                      alloc_fields.valid_row_ssa, alloc_fields.valid_col_ssa);
           RegisterTileBufType(ret_name, alloc_fields.type_str, tile_type);
           // This head-declared handle is the phi buffer. Under PTOAS the branch
           // producers are re-bound to it (see emit_branch, fix #1956); mark it
           // emitted so their EmitAllocTileForVar dedups instead of re-declaring it.
-          if (!emit_tile_addr_) fs_->tile.emitted_tile_alloc_names.insert(ret_name);
+          if (!emit_tile_addr_) tile_storage_emitter_->MarkEmittedAllocName(ret_name);
         }
         // Prepare before entering either branch: a phi destination view must
         // dominate branch writes as well as reads after this scf.if. Branch
@@ -407,7 +410,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // Its validity reset must participate in NZ insertion alignment too.
           const auto valid_shape = ir::tile_view_semantics::GetEffectiveTileView(*tile_type).valid_shape;
           RecordTileValidShapeUpdate(ret_name, valid_shape.front(), valid_shape.back());
-          deferred_tile_valid_shapes.emplace_back(ret_name, EmitTileValidShapeOperands(phi.logical_spec));
+          deferred_tile_valid_shapes.emplace_back(
+              ret_name, tile_storage_emitter_->EmitTileValidShapeOperands(phi.logical_spec));
         }
       } else if (ir::AsTensorTypeLike(return_var->GetType()) || As<ir::ArrayType>(return_var->GetType())) {
         // Tensors and on-core arrays are mutable references mutated in place
@@ -532,33 +536,23 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
             // Restore its valid rectangle before passing it out of this arm.
             if (tile_type->memref_ && source_type != result_type &&
                 result_type.find("v_row=?") != std::string::npos) {
-              INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, op->span_)
+              INTERNAL_CHECK_SPAN(tile_storage_emitter_->HasPlan(), op->span_)
                   << "Internal error: matrix tile phi requires a tile storage plan";
-              const auto& phis = fs_->tile.tile_storage_plan->if_return_tile_allocs;
+              const auto& phis = tile_storage_emitter_->Plan().if_return_tile_allocs;
               const auto phi_it = phis.find(op->return_vars_[i].get());
               INTERNAL_CHECK_SPAN(phi_it != phis.end(), op->span_)
                   << "Internal error: missing matrix tile phi allocation plan";
               phi_it->second.logical_spec.CheckDeferredExtents(&op->span_);
-              const auto fields = EmitTileValidShapeOperands(phi_it->second.logical_spec);
+              const auto fields =
+                  tile_storage_emitter_->EmitTileValidShapeOperands(phi_it->second.logical_spec);
               extents.emplace(fields.valid_row_ssa, fields.valid_col_ssa);
             }
             value = EnsureTileView(value, source_type, tile_type,
                                    tile_type->memref_ ? "if_matrix_view" : "if_borrow_view", extents);
           }
           if (As<TileType>(op->return_vars_[i]->GetType())) {
-            // Both branch values must describe the same dominating receive and
-            // physical window before a later VF can reconstruct its address.
-            const auto name = GetVarName(op->return_vars_[i]);
-            const auto candidate = fs_->cross_core.c2v_views.find(value);
-            if (body == op->then_body_ && candidate != fs_->cross_core.c2v_views.end()) {
-              fs_->cross_core.c2v_views[name] = candidate->second;
-            } else if (auto prior = fs_->cross_core.c2v_views.find(name);
-                       prior != fs_->cross_core.c2v_views.end() &&
-                       (candidate == fs_->cross_core.c2v_views.end() ||
-                        prior->second.received != candidate->second.received ||
-                        prior->second.byte_offset != candidate->second.byte_offset)) {
-              fs_->cross_core.c2v_views.erase(prior);
-            }
+            cross_core_emitter_->MergeBranchC2VView(GetVarName(op->return_vars_[i]), value,
+                                                    body == op->then_body_);
           }
           ssa_yields.push_back(std::move(value));
         } else if (As<ir::ArrayType>(op->return_vars_[i]->GetType()) ||
@@ -652,12 +646,12 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       std::set<const ir::Var*> written_bases;
       for (auto& copy : pending) {
         if (written.count(copy.src) || written_bases.count(base_of(copy.tile))) {
-          auto physical = EmitTileValidShapeOperands(
+          auto physical = tile_storage_emitter_->EmitTileValidShapeOperands(
               PlanTileAllocSpec(copy.tile, /*emit_tile_addr=*/false, /*use_physical_valid_shape=*/true,
                                 nullptr, &op->span_, /*validate_extents=*/true));
           auto tmp = AllocNewTileBuf(physical.type_str, "yield_tmp", "", physical.valid_row_ssa,
                                      physical.valid_col_ssa);
-          const auto logical = EmitTileValidShapeOperands(
+          const auto logical = tile_storage_emitter_->EmitTileValidShapeOperands(
               PlanTileAllocSpec(copy.tile, /*emit_tile_addr=*/false, /*use_physical_valid_shape=*/false,
                                 nullptr, &op->span_, /*validate_extents=*/false));
           if (logical.valid_row_ssa != physical.valid_row_ssa ||
@@ -853,8 +847,8 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
       RegisterCommCtxFor(return_var, comm_ctx);
     } else if (auto tile_type = ir::GetTileTypeWithMemRef(iter_arg->GetType())) {
       const auto memref = ir::GetDefinedMemRef(tile_type);
-      BindVarToMemRef(iter_arg, memref->base_.get());
-      BindVarToMemRef(return_var, memref->base_.get());
+      tile_storage_emitter_->BindVarToMemRef(iter_arg, memref->base_.get());
+      tile_storage_emitter_->BindVarToMemRef(return_var, memref->base_.get());
     }
   }
 
@@ -1004,8 +998,8 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
       RegisterCommCtxFor(return_var, comm_ctx);
     } else if (auto tile_type = ir::GetTileTypeWithMemRef(iter_arg->GetType())) {
       const auto memref = ir::GetDefinedMemRef(tile_type);
-      BindVarToMemRef(iter_arg, memref->base_.get());
-      BindVarToMemRef(return_var, memref->base_.get());
+      tile_storage_emitter_->BindVarToMemRef(iter_arg, memref->base_.get());
+      tile_storage_emitter_->BindVarToMemRef(return_var, memref->base_.get());
     }
   }
 
