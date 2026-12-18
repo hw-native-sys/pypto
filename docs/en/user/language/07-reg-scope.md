@@ -262,8 +262,8 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2 and FP8E5M2. |
-| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN, FP8E5M2, FP8E8M0, HF8, FP4E2M1X2, FP4E1M2X2 |
+| `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T` + FP8E4M3FN, FP8E5M2, FP8E8M0, HF8, FP4E2M1X2, FP4E1M2X2. Match the value and Tile dtypes. |
 
 `repeat_block=True` requires FP32 or UINT32, `lanes=64` and a static element
 offset. Omit `block_stride` in this mode. The address including view and
@@ -299,28 +299,36 @@ budget does not restrict the store's lane count or change its generated writes.
 Offsets count **elements**, not bytes. Static offsets must be nonnegative and the
 whole accessed footprint must fit the Tile capacity, including for masked
 stores (`[offset, offset + lanes)` for contiguous stores). Static loads must lie inside initialized `valid_shape`; a later
-mask cannot protect an uninitialized load. One-dimensional Tiles are directly
-supported. Multidimensional Tiles require an explicit contiguous row-major View;
-padded, boxed or compact layouts are rejected except the BF16 NZ RowPlusOne
-store described below. Encoded FP4/FP8 loads also accept an implicit contiguous
-2D view. View start offsets are included in address and allocation-bound checks.
+mask cannot protect an uninitialized load. Dense 1D and 2D Vec Tiles can use an implicit view.
+Higher ranks require an explicit contiguous row-major view. View origins
+count toward the allocation bounds. The NZ rules below apply to direct
+loads and stores only.
 
-#### Native encoded loads and padded NZ stores
+#### Native encoded loads and physical NZ access
 
 For packed FP4, both `offset` and `lanes` count **byte carriers**, not individual
 nibbles. FP8 loads count elements. For raw UINT8 FP4 payload, create a
 same-shape packed FP4 Tile alias with `tile.reinterpret_view` before loading.
 
-A fully valid static BF16 Vec NZ Tile with `compact=pl.CompactMode.row_plus_one`
-has logical dimensions `[rows, cols]`, where both dimensions are multiples of
-16 and the view must have zero (or omitted) `start_offset`. The buffer
-occupies `(rows + 1) * cols * 2` bytes. Write it directly with
-`reg.store(nz, row * 16 + panel * (rows + 1) * 16, value, mask, block_stride=rows + 1)`.
-The offset is a **physical BF16 element index**, not a logical ND index. Each
-32-byte block lands in the same row of the next NZ panel; static offsets must
-be 32-byte aligned and cannot start in padding. Ordinary loads and contiguous
-stores on this padded view remain unsupported. A5 AIV `tile.assemble` can
-insert the valid NZ payload into a standard Mat NZ tile while skipping source padding.
+FP8E8M0 loads and stores preserve the scale bits through unsigned byte lanes.
+The Tile and register retain the FP8E8M0 dtype. Each lane carries one scale.
+
+Direct loads and stores accept full 2D Vec NZ views with 512-byte fractals,
+zero origin and implicit panel pitch. Rows must be a multiple of 16 and
+columns a multiple of `B = 32 / element_bytes`. Use a 32-byte aligned physical
+element offset. A row starts at `row * B` and uses `block_stride=rows`, or
+`rows + 1` for RowPlusOne. The latter reserves one extra block per panel
+and supports BF16, FP32 and FP8E4M3FN. For a [16, 256] FP8E4M3FN Tile,
+`reg.store(nz, row * 32, value, block_stride=17)` writes 256 lanes across
+eight panels in a 4352-byte allocation.
+
+Static accesses may also use contiguous or other strides when all touched
+blocks avoid padding. A dynamic RowPlusOne offset requires the panel pitch
+and the caller must ensure alignment, bounds and a non-padding row.
+For BF16, A5 AIV `tile.assemble` can copy valid data to a standard Mat NZ
+Tile while skipping the source padding.
+
+The following sizes are for BF16 RowPlusOne.
 
 | Logical shape | Vec bytes | Block stride |
 | ------------- | --------: | -----------: |
@@ -565,7 +573,8 @@ Same-dtype DSL conversion returns the original register if both optional
 attributes are omitted. Other dtype pairs are rejected.
 FP8 conversions preserve logical lanes as compact FP8 values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
-an integer Tile. FP8 arithmetic and direct register stores remain unsupported.
+an integer Tile. All three FP8 formats, HF8 and packed FP4 support direct stores to matching Tiles.
+FP8 and HF8 arithmetic remain unsupported.
 Decoding packed FP4 produces two BF16 lanes per byte carrier.
 
 #### Reduction and grouped broadcast

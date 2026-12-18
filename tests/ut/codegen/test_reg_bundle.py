@@ -27,6 +27,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser import parse_program
 from pypto.runtime import ExecutionMode, pto_isa_include_dir
 from pypto.runtime._vpto import REG_SPILL_GUARD_FLAG, ptoas_flags_for_source
@@ -72,6 +73,72 @@ def compile_vf_bundle(bundle, tmp_path):
 
 
 @pytest.mark.ptoas_compile
+def test_bundle_column_vector(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(src: pl.Tensor[[64, 1], pl.FP32]):
+        data = pl.tile.load(src, [0, 0], [64, 1], target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            x = pl.reg.load(data, lanes=64)
+            _out = pl.reg.store(data, 0, x)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            ir.Program([kernel], "ColumnVector", SPAN)
+        )
+    compile_vf_bundle(codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False), tmp_path)
+
+
+def test_dynamic_nz_store_does_not_initialize_static_row():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(offset: pl.Scalar[pl.INDEX]):
+        nz: pl.Tile[
+            [16, 64],
+            pl.FP32,
+            pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512),
+        ] = pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            mask = pl.reg.active_mask(8, lanes=64)
+            written = pl.reg.store(nz, offset, value, mask, block_stride=16)
+            _read = pl.reg.load(written, 0, lanes=64, block_stride=16)
+
+    with passes.PassContext([]), pytest.raises(ValueError, match="uninitialized"):
+        passes.init_mem_ref()(ir.Program([kernel], "DynamicNZ", SPAN))
+
+
+@pytest.mark.parametrize("pitch", [16, 17])
+@pytest.mark.parametrize("initialized", [True, False])
+def test_external_nz_load(pitch, initialized):
+    compact = ", compact=pl.CompactMode.row_plus_one" if pitch == 17 else ""
+    annotation = f"""pl.Tile[
+        [16, 64], pl.FP32, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512{compact}),
+    ]"""
+    param = f"nz: {annotation}" if initialized else ""
+    init = (
+        ""
+        if initialized
+        else f"nz: {annotation} = pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)"
+    )
+    kernel = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel({param}):
+    {init}
+    with pl.reg_scope():
+        x = pl.reg.load(nz, 120, lanes=64, block_stride={pitch})
+        _out = pl.reg.store(nz, 0, x)
+"""
+    )
+    assert isinstance(kernel, ir.Function)
+    with (
+        passes.PassContext([]),
+        nullcontext() if initialized else pytest.raises(ValueError, match="uninitialized"),
+    ):
+        passes.init_mem_ref()(ir.Program([kernel], "ExternalNZ", SPAN))
+
+
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,lanes", [(DataType.FP32, 128), (DataType.BF16, 256)])
 def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
@@ -92,6 +159,57 @@ def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     # The second physical load advances by stride * lanes per register.
     assert f"arith.constant {lanes} : index" in vpto
     compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "dtype,pitch",
+    [
+        ("FP8E4M3FN", 17),
+        *((dtype, 16) for dtype in ("FP8E4M3FN", "FP8E5M2", "FP8E8M0", "HF8", "FP4E2M1X2", "FP4E1M2X2")),
+    ],
+)
+def test_bundle_encoded_physical_nz_roundtrip(dtype, pitch, tmp_path):
+    # Each panel has 16 data rows and optionally a padding row. The last
+    # data row starts at 15 * 32 = 480 byte carriers in the first panel.
+    compact = ", compact=pl.CompactMode.row_plus_one" if pitch == 17 else ""
+    kernel = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel(src: pl.Tensor[[1, 256], pl.{dtype}]):
+    data = pl.tile.load(src, [0, 0], [1, 256], target_memory=pl.Mem.Vec)
+    nz: pl.Tile[
+        [16, 256], pl.{dtype}, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512{compact}),
+    ] = pl.tile.create([16, 256], pl.{dtype}, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        x = pl.reg.load(data, lanes=256)
+        written = pl.reg.store(nz, 480, x, block_stride={pitch})
+        y = pl.reg.load(written, 480, lanes=256, block_stride={pitch})
+        mask = pl.reg.active_mask(128, lanes=256)
+        out = pl.reg.store(data, 0, y, mask)
+"""
+    )
+    assert isinstance(kernel, ir.Function)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            ir.Program([kernel], "EncodedNZ", SPAN)
+        )
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    # Scale bytes must survive the E8M0 pointer cast without numeric conversion.
+    if dtype == "FP8E8M0":
+        inline = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+        for source in (inline, helper.source):
+            assert "!pto.ptr<!pto.f8E8M0, ub> -> !pto.ptr<ui8, ub>" in source
+            assert "!pto.vmi.vreg<256xui8>" in source
+            assert "pto.vmi.vcvt" not in source
+    assert f"arith.constant {pitch} : i16" in helper.source
+    compile_vf_bundle(bundle, tmp_path)
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    assert re.search(r"getelementptr i8, .*i64 480", llvm)
+    # A5 encodes the block stride in the upper half of the control word.
+    for op in ("vsstb", "vsldb"):
+        assert re.search(rf"call .*@llvm\.hivm\.{op}\.v256i8\(.*i32 {pitch << 16},", llvm)
 
 
 @pytest.mark.ptoas_compile

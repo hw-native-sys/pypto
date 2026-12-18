@@ -69,6 +69,8 @@ def load(
 ) -> Reg:
     """Read initialized elements from a Vec Tile.
 
+    For full NZ views, offset counts physical elements and must be block aligned.
+    All addressed blocks must avoid padding.
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
     VMI layout lowering selects the physical load distribution.
     With block_stride, read whole 32-byte blocks with a static stride in blocks.
@@ -102,8 +104,9 @@ def store(
 
     offset is in elements; block_stride is a positive static i16 integer.
     Gaps and inactive lanes retain their previous destination contents.
-    For a BF16 NZ RowPlusOne Tile, offset is a physical BF16 element offset
-    and block_stride must be the logical row count plus one.
+    For full NZ views, offset counts physical elements and must be block aligned.
+    Use block_stride=rows + 1 to write a row across RowPlusOne panels.
+    All addressed blocks must avoid padding.
     """
     if value is None:
         raise TypeError("reg.store requires value")
