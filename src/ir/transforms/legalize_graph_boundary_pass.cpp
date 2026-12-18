@@ -1927,8 +1927,8 @@ class GraphResultUses : public IRVisitor {
 
 /// Builds the hoisting plan for one Graph function, or an empty plan.
 ///
-/// Tensors are appended before scalars so the resulting signature keeps
-/// `CoreTaskArgs`' tensor-before-scalar ordering, which the runtime enforces.
+/// Append tensors before scalars in the intermediate plan. The ABI rewrite
+/// orders IR arguments separately from the runtime's packed CoreTaskArgs.
 [[nodiscard]] GraphPlan BuildPlan(const FunctionPtr& func, const ProgramPtr& program,
                                   const std::unordered_set<const Var*>& width_locals,
                                   const GraphResultUses& result_uses) {
@@ -2344,6 +2344,12 @@ class CallSiteExtender : public IRMutator {
                                     submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
   }
 
+  ExprPtr VisitExpr_(const TupleGetItemExprPtr& op) override {
+    auto tuple = BindInlineLaunch(VisitExpr(op->tuple_));
+    if (tuple == op->tuple_) return op;
+    return std::make_shared<TupleGetItemExpr>(tuple, op->index_, op->span_);
+  }
+
   /// Splice any bindings synthesised while rewriting this statement's
   /// expression in ahead of it.
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -2378,23 +2384,28 @@ class CallSiteExtender : public IRMutator {
     pending_prefix_.clear();
     std::vector<ExprPtr> values;
     values.reserve(body->yield_values_.size());
-    for (const auto& value : body->yield_values_) values.push_back(VisitExpr(value));
+    for (const auto& value : body->yield_values_) values.push_back(BindInlineLaunch(VisitExpr(value)));
 
-    // A Graph call in a yield operand needs its arguments computed after
-    // the branch or loop statements and immediately before the yield.
-    if (!pending_prefix_.empty()) {
-      auto extended = stmts->stmts_;
-      extended.reserve(extended.size() + pending_prefix_.size());
-      for (auto& prefix : pending_prefix_) extended.push_back(std::move(prefix));
-      pending_prefix_.clear();
-      stmts = std::make_shared<SeqStmts>(std::move(extended), stmts->span_);
-    }
-    if (stmts == body->stmts_ && values == body->yield_values_) return body;
-    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), body->span_,
-                                             body->yield_span_);
+    if (stmts == body->stmts_ && values == body->yield_values_ && pending_prefix_.empty()) return body;
+    auto updated = std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), body->span_,
+                                                     body->yield_span_);
+    auto result = transform_utils::AppendInTrailingScope(updated, pending_prefix_);
+    pending_prefix_.clear();
+    return result;
   }
 
  private:
+  // Bind before widening so the ordinary SSA rewrite can project the
+  // logical result, including Submit's task ID, from a single launch.
+  ExprPtr BindInlineLaunch(const ExprPtr& value) {
+    auto call = transform_utils::AsCallOrSubmitView(value);
+    if (!call || !LookupPlan(call->op_)) return value;
+    auto var = std::make_shared<Var>("graph_result_" + std::to_string(next_local_++), value->GetType(),
+                                     value->span_);
+    pending_prefix_.push_back(std::make_shared<AssignStmt>(var, value, value->span_));
+    return var;
+  }
+
   [[nodiscard]] StmtPtr WithPrefix(StmtPtr stmt, const Span& span) {
     if (pending_prefix_.empty()) return stmt;
     std::vector<StmtPtr> stmts = std::move(pending_prefix_);

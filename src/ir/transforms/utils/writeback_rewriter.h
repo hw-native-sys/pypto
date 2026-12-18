@@ -39,10 +39,20 @@ class WritebackRewriter : public IRMutator {
     auto result = std::make_shared<Var>(var->name_hint_ + "_results", value->GetType(), var->span_);
     prefix.push_back(std::make_shared<AssignStmt>(result, value, value->span_));
     auto tuple = As<TupleType>(var->GetType());
-    if (!tuple) return std::make_shared<TupleGetItemExpr>(result, slots.at(0), var->span_);
+    if (!tuple) {
+      // Data users keep the original single-result binding. Dependency
+      // edges must still identify the assignment that performs the launch.
+      widened_[var.get()] = {result, {}, false, var};
+      return std::make_shared<TupleGetItemExpr>(result, slots.at(0), var->span_);
+    }
     const auto packed = As<Submit>(value) && !tuple->types_.empty() && As<TupleType>(tuple->types_.front());
     widened_[var.get()] = {result, std::move(slots), packed};
     return nullptr;
+  }
+
+  [[nodiscard]] VarPtr LaunchBinding(const VarPtr& var) const {
+    auto it = widened_.find(var.get());
+    return it == widened_.end() ? var : it->second.result;
   }
 
   static void FlattenResults(std::vector<ExprPtr>& values, const Span& span) {

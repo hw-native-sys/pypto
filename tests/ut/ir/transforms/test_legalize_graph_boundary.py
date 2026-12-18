@@ -3428,6 +3428,127 @@ class TestReplayInvariantScalars:
             _legalize_outlined(Before)
 
 
+@pytest.mark.parametrize("case", ["call", "submit", "task", "submit_yield"])
+def test_inline_graph_tuple_after_hoisting(case):
+    """Build inline Submit directly because the DSL requires a named assignment."""
+
+    @pl.program
+    class Layers:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            return dst
+
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(
+            self,
+            x: pl.Tensor[[8], pl.FP32],
+            a: pl.Out[pl.Tensor[[8], pl.FP32]],
+            b: pl.Out[pl.Tensor[[8], pl.FP32]],
+        ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+            scratch = pl.create_tensor([8], pl.FP32)
+            first = self.copy(x, scratch)
+            self.copy(first, a)
+            self.copy(first, b)
+            return a, b
+
+    span = ir.Span.unknown()
+    tensor = ir.TensorType([8], ir.DataType.FP32)
+    x, a, b = (ir.Var(name, tensor, span) for name in ("x", "a", "b"))
+    flag = ir.Var("flag", ir.ScalarType(ir.DataType.BOOL), span)
+    pair = ir.TupleType([tensor, tensor])
+    triple = ir.TupleType([tensor, tensor, ir.ScalarType(ir.DataType.TASK_ID)])
+    layer = ir.GlobalVar("layer")
+
+    def build(inline):
+        launch = (
+            ir.Call(layer, [x, a, b], pair, span)
+            if case == "call"
+            else ir.Submit(layer, [x, a, b], [], triple, span)
+        )
+        named = ir.Var("launched", launch.type, span)
+        value = launch if inline else named
+        stmts: list[ir.Stmt] = [] if inline else [ir.AssignStmt(named, launch, span)]
+        if case == "submit_yield":
+            selected = ir.Var("selected", triple, span)
+            alternate = ir.Var("alternate", triple, span)
+            branch = ir.IfStmt(
+                flag,
+                ir.ControlFlowBody(stmts, [value], span),
+                ir.ControlFlowBody([ir.AssignStmt(alternate, launch, span)], [alternate], span),
+                [selected],
+                span,
+            )
+            stmts = [branch]
+            value = selected
+        index = {"call": 0, "submit": 1, "task": 2, "submit_yield": 2}[case]
+        item = ir.TupleGetItemExpr(value, index, span)
+        stmts.append(ir.ReturnStmt([item], span))
+        main = ir.Function("main", [x, a, b, flag], [item.type], ir.SeqStmts(stmts, span), span)
+        return ir.Program([*Layers.functions.values(), main], "Program", span)
+
+    after = _legalize(build(True))
+    ir.assert_structural_equal(after, _legalize(build(False)))
+    body = _graph_func(after, "main").body
+    assert isinstance(body, ir.SeqStmts)
+    if case == "submit_yield":
+        branch = body.stmts[0]
+        assert isinstance(branch, ir.IfStmt)
+        (payload,) = branch.then_body.yield_values
+        assert isinstance(payload, ir.MakeTuple)
+        assert [field.index for field in payload.elements if isinstance(field, ir.TupleGetItemExpr)] == [
+            1,
+            2,
+            3,
+        ]
+    else:
+        ret = body.stmts[-1]
+        assert isinstance(ret, ir.ReturnStmt)
+        item = ret.value[0]
+        assert isinstance(item, ir.TupleGetItemExpr)
+        assert item.index == {"call": 1, "submit": 2, "task": 3}[case]
+
+
+@pytest.mark.parametrize("loop", [False, True], ids=["branch", "loop"])
+def test_inline_graph_call_yield_after_hoisting(loop):
+    """The scratch allocation and single launch stay inside the control-flow body."""
+
+    def build(inline):
+        launch = "self.layer(acc, out)" if loop else "self.layer(x, out)"
+        bind = "" if inline else f"launched = {launch}"
+        value = launch if inline else "launched"
+        control = "for _i, (acc,) in pl.range(2, init_values=(x,)):" if loop else "if flag:"
+        otherwise = "" if loop else "else:\n            result = pl.yield_(out)"
+        return pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def copy(self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        return dst
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        scratch = pl.create_tensor([8], pl.FP32)
+        first = self.copy(x, scratch)
+        second = self.copy(first, out)
+        return out
+
+    @pl.function
+    def main(self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]],
+             flag: pl.Scalar[pl.BOOL]) -> pl.Tensor[[8], pl.FP32]:
+        {control}
+            {bind}
+            result = pl.yield_({value})
+        {otherwise}
+        return result
+""")
+
+    ir.assert_structural_equal(_legalize(build(True)), _legalize(build(False)))
+
+
 @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
 def test_hoisted_scratch_precedes_same_type_out(submit):
     """Prune the input bank, keep NoDep on out, and consume out after scratch."""
@@ -3442,7 +3563,12 @@ def test_hoisted_scratch_precedes_same_type_out(submit):
     def main(self, bank: pl.Tensor[[32], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]],
              dst: pl.Out[pl.Tensor[[8], pl.FP32]]) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
 """
-    consume = "pl.submit(self.copy, result, dst, deps=[done])" if submit else "self.copy(result, dst)"
+
+    def consume(producer):
+        if submit:
+            return "pl.submit(self.copy, result, dst, deps=[done])"
+        return f'self.copy(result, dst, attrs={{"compiler_manual_dep_edges": [{producer}]}})'
+
     original = (
         "values = pl.submit(self.layer, bank, out)"
         if submit
@@ -3463,7 +3589,7 @@ class Before:
         {original}
         {"result = values[0]" if submit else ""}
         {"done = values[1]" if submit else ""}
-        used = {consume}
+        used = {consume("result")}
         return out, dst
 """)
     launch = (
@@ -3485,7 +3611,7 @@ class Expected:
         values = {launch}
         result = values[1]
         {"done = values[2]" if submit else ""}
-        used = {consume}
+        used = {consume("values")}
         return out, dst
 """)
     after = _legalize(before)

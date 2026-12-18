@@ -176,10 +176,10 @@ additional boundary tensor with its own fixed shape, which is what the runtime's
 with the shape playing no part, so a view whose shape varied between calls could
 not be classified at all.
 
-The hoisted statements are emitted **scalars first, then tensors**, because a
-slice's offset is typically a Step A scalar and the binding has to precede its
-use. The *parameter* order is the reverse — tensors before scalars — which is
-what `CoreTaskArgs` requires. A view of a region-local tensor stays put.
+The caller emits hoisted statements in definition order so each use follows
+its binding. In the IR, a scalar parameter can precede a tensor whose shape
+or offset references it. Codegen packs tensors before scalars in
+`CoreTaskArgs`. A view of a region-local tensor stays put.
 
 **A view of a hoisted view is hoisted too.** Once `wl` moves out it is a hoisted
 boundary root, so `wr = slice(wl, ...)` is in exactly the position `wl` was. The
@@ -336,9 +336,11 @@ Outside loops and conditionals, Step C can hoist a create whose shape the caller
 The caller computes the hoisted values in definition order. The Graph and its
 callers then group tensor arguments stably by `In`, `InOut`, and `Out`. Scalar
 inputs precede new views whose shapes or offsets can reference them.
-For a Graph with data returns, each writable tensor
-has one return in parameter order. This includes newly exposed writable views
-and scratch buffers. A void Graph stays void.
+When the original Graph returns one result per writable tensor, the pass
+preserves that contract by returning newly exposed writable views and scratch
+buffers in parameter order too. A void Graph stays void. For legacy Graphs
+that return only a subset of their writes, the pass keeps the original result
+list because the missing writebacks have no declared slots.
 
 For example, adding an `InOut` scratch buffer to `layer(x, out)` moves the
 `Out` parameter to the last tensor slot. The Graph returns `(scratch, out)`.

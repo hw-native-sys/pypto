@@ -257,12 +257,27 @@ class DirectionRewriter : public WritebackRewriter {
 
   template <typename T>
   ExprPtr Rewrite(const std::shared_ptr<const T>& op) {
+    // AutoDeriveTaskDependencies runs before Graph legalization. Even an
+    // unchanged consumer can depend on a producer with a widened result.
+    auto edges = op->template GetAttr<std::vector<VarPtr>>(kAttrCompilerManualDepEdges);
+    bool changed = false;
+    for (auto& edge : edges) {
+      auto binding = LaunchBinding(edge);
+      changed |= binding != edge;
+      edge = std::move(binding);
+    }
     const auto* layout = Lookup(op->op_);
-    if (!layout) return op;
+    if (!layout && !changed) return op;
+    auto attrs = op->attrs_;
+    if (changed) attrs = WithCompilerManualDepEdgesAttr(std::move(attrs), std::move(edges));
+    if (!layout) {
+      auto updated = MutableCopy(op);
+      updated->attrs_ = std::move(attrs);
+      return updated;
+    }
     INTERNAL_CHECK_SPAN(op->args_.size() == layout->order.size(), op->span_)
         << "Argument count mismatch while rebuilding the signature of " << op->op_->name_;
     auto args = Reorder(op->args_, layout->order);
-    auto attrs = op->attrs_;
     for (auto iter = attrs.begin(); iter != attrs.end();) {
       auto& [key, value] = *iter;
       if (key == kAttrArgDirections) {
