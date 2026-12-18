@@ -545,6 +545,11 @@ class TestTransposeColumnOperations:
     """Column-load lowering regressions."""
 
     @pytest.mark.platforms("a5", "a5sim")
+    @pytest.mark.platform_xfail(
+        "a5",
+        reason="DN GlobalTensor slice into RowMajor Tile<1, 8> trips tload_common.hpp:474",
+        strict=True,
+    )
     @pytest.mark.parametrize("platform", PLATFORMS)
     def test_transpose_slice_assemble(self, test_runner, platform):
         """Issue #1209 follow-up: column-h selection via orch transpose + slice.

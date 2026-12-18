@@ -356,8 +356,26 @@ class TestTileSels:
     @pytest.mark.parametrize(
         "dtype,scalar",
         [
-            pytest.param(DataType.INT8, -2, id="int8"),
-            pytest.param(DataType.UINT8, 0x82, id="uint8-high-bit"),
+            pytest.param(
+                DataType.INT8,
+                -2,
+                id="int8",
+                marks=pytest.mark.platform_xfail(
+                    "a5",
+                    reason="[2, 16] 1-byte tile has 16-byte rows, violating ptoas 32-byte UB alignment",
+                    strict=True,
+                ),
+            ),
+            pytest.param(
+                DataType.UINT8,
+                0x82,
+                id="uint8-high-bit",
+                marks=pytest.mark.platform_xfail(
+                    "a5",
+                    reason="[2, 16] 1-byte tile has 16-byte rows, violating ptoas 32-byte UB alignment",
+                    strict=True,
+                ),
+            ),
             pytest.param(DataType.INT16, -7, id="int16"),
             pytest.param(DataType.UINT16, 0x8007, id="uint16-high-bit"),
             pytest.param(DataType.INT32, 11, id="int32"),
@@ -396,7 +414,17 @@ class TestTileSels:
         [
             pytest.param("a2a3", DataType.INT16, DataType.INT16, id="a2a3-i16-mask-i16"),
             pytest.param("a2a3", DataType.UINT32, DataType.UINT32, id="a2a3-u32-mask-u32"),
-            pytest.param("a5", DataType.INT8, DataType.INT16, id="a5-i8-mask-i16"),
+            pytest.param(
+                "a5",
+                DataType.INT8,
+                DataType.INT16,
+                id="a5-i8-mask-i16",
+                marks=pytest.mark.platform_xfail(
+                    "a5",
+                    reason="[2, 16] 1-byte tile has 16-byte rows, violating ptoas 32-byte UB alignment",
+                    strict=True,
+                ),
+            ),
             pytest.param("a5", DataType.UINT16, DataType.UINT32, id="a5-u16-mask-u32"),
         ],
     )

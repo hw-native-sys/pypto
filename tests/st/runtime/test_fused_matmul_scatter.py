@@ -362,11 +362,42 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
 
 @pytest.mark.platforms("a5", "a5sim", reason="A5 direct C2V promotion of padded tail loads")
 @st.cases(
-    _padded_c2v_case(24, 0),
-    _padded_c2v_case(0, 24),
-    _padded_c2v_case(24, 24),
-    _padded_c2v_case(0, 7, (32, 1), (32, 1)),
-    _padded_c2v_case(24, 7, (16, 1), (8, 1)),
+    pytest.param(
+        _padded_c2v_case(24, 0),
+        marks=pytest.mark.platform_xfail(
+            "a5",
+            reason="C2V [16, 16] padded tail exceeds [8, 16] physical row bound on A5",
+            strict=True,
+        ),
+    ),
+    pytest.param(
+        _padded_c2v_case(0, 24),
+        marks=pytest.mark.platform_xfail(
+            "a5",
+            reason="C2V [16, 16] padded tail exceeds [16, 8] physical col bound on A5",
+            strict=True,
+        ),
+    ),
+    pytest.param(
+        _padded_c2v_case(24, 24),
+        marks=pytest.mark.platform_xfail(
+            "a5",
+            reason="C2V [16, 16] padded tail exceeds [8, 8] physical tile bound on A5",
+            strict=True,
+        ),
+    ),
+    pytest.param(
+        _padded_c2v_case(0, 7, (32, 1), (32, 1)),
+        marks=pytest.mark.platforms(
+            "a5sim", reason="unaligned col_offset=7 single-col C2V tail stalls on A5 silicon (507018)"
+        ),
+    ),
+    pytest.param(
+        _padded_c2v_case(24, 7, (16, 1), (8, 1)),
+        marks=pytest.mark.platforms(
+            "a5sim", reason="unaligned col_offset=7 single-col C2V tail stalls on A5 silicon (507018)"
+        ),
+    ),
 )
 def test_padded_c2v_tail(case_run):
     case_run.assert_passed()
