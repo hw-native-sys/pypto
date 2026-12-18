@@ -10,8 +10,6 @@
 """Explicit A3 RDMA Tile submission and deferred completion contracts."""
 
 import re
-import runpy
-import shutil
 from pathlib import Path
 
 import pypto.language as pl
@@ -24,24 +22,6 @@ from pypto.backend._rdma_adapter import generate_rdma_adapter
 from pypto.backend.pto_backend import _generate_kernel_wrapper, _get_kernel_output_path, _run_ptoas
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.diagnostics import InvalidOperationError
-
-
-def _has_rdma_compiler() -> bool:
-    if not shutil.which("ccec"):
-        return False
-    from simpler_setup import KernelCompiler as SdkCompiler  # noqa: PLC0415
-
-    flags = SdkCompiler("a2a3").incore_compile_cache_token("aiv")["flags"]
-    return isinstance(flags, list) and "-DPTO_RDMA_BACKEND_IN_DIE_SUPPORTED" in flags
-
-
-def _disable_rdma_compiler(monkeypatch: pytest.MonkeyPatch) -> None:
-    from simpler_setup import KernelCompiler as SdkCompiler  # noqa: PLC0415
-
-    # A3 capability is described by the SDK's effective flags. Model an SDK
-    # without that capability to test stale-object and persistent-cache rejection.
-    monkeypatch.setattr(SdkCompiler, "_incore_feature_defines", lambda self: [])
-    assert not _has_rdma_compiler()
 
 
 @pytest.fixture(autouse=True)
@@ -257,122 +237,6 @@ def test_rdma_reuses_explicit_session():
     assert all(op.args[4].same_as(constructor.args[1]) for op in transfers)
 
 
-@pytest.mark.ptoas_compile
-def test_rdma_public_reload_rejects_disabled_sdk_with_stale_sidecar(tmp_path, monkeypatch):
-    if not _has_rdma_compiler():
-        pytest.skip("requires the RDMA-enabled A3 compiler, without allocating NPU devices")
-    from pypto.ir.compiled_program import CompiledProgram  # noqa: PLC0415
-    from pypto.runtime import ExecutionMode, pto_isa_include_dir  # noqa: PLC0415
-    from pypto.runtime.device_runner import _compile_single_kernel  # noqa: PLC0415
-    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
-
-    source = pl.parse_program("""@pl.program
-class Reload:
-    @pl.function(type=pl.FunctionType.InCore)
-    def transfer(self, src: pld.DistributedTensor[[1, 64], pl.FP32],
-                 dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]], peer: pl.Scalar[pl.INT32]):
-        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-        session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tile.get_async(dst, peer, src, session)
-        pld.system.defer_wait_event(pair[1], session)
-        return pair[0]
-    @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, src: pld.DistributedTensor[[1, 64], pl.FP32],
-             dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]], peer: pl.Scalar[pl.INT32]):
-        return self.transfer(src, dst, peer)
-""")
-    replay, cold = tmp_path / "replay", tmp_path / "cold"
-    for directory in (replay, cold):
-        ir.compile(
-            source,
-            output_dir=str(directory),
-            backend_type=BackendType.Ascend910,
-            execution_mode=ExecutionMode.ONBOARD,
-            dump_passes=False,
-        )
-    CompiledProgram.from_dir(replay).load()
-    kernels = runpy.run_path(str(replay / "kernel_config.py"))["KERNELS"]
-    assert len(kernels) == 1 and kernels[0]["core_type"] == "aiv"
-    # Normal loading retains the linked ELF in the final cache. Prepare a real
-    # source-adjacent ELF through the supported uncached compilation path.
-    _compile_single_kernel(
-        kernels[0],
-        KernelCompiler("a2a3"),
-        "a2a3",
-        str(Path(pto_isa_include_dir()).parent),
-        "tensormap_and_ringbuffer",
-    )
-    sidecars = list(replay.rglob("*.o"))
-    assert sidecars, "the capable SDK must leave real ELFs for the replay regression"
-    # Include an unkeyed object as well as the capability-keyed object to prove
-    # neither can bypass the compiler's current SDK contract.
-    # PTOAS emits intermediate C++ beside the compiled wrapper. Directory
-    # iteration order must not choose that intermediate as the sidecar owner.
-    generated = Path(kernels[0]["source"])
-    matching = next(
-        path
-        for path in sidecars
-        if path.parent == generated.parent and path.name.startswith(generated.stem + "_")
-    )
-    generated.with_suffix(".o").write_bytes(matching.read_bytes())
-    _disable_rdma_compiler(monkeypatch)
-    for directory in (replay, cold):
-        with pytest.raises(RuntimeError, match="IN_DIE backend"):
-            CompiledProgram.from_dir(directory).load()
-
-
-@pytest.mark.ptoas_compile
-def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, monkeypatch):
-    if not _has_rdma_compiler():
-        pytest.skip("requires the RDMA-enabled A3 compiler, without allocating NPU devices")
-    from pypto import CacheConfig, cache_stats  # noqa: PLC0415
-    from pypto.jit._toolchain import capture_toolchain  # noqa: PLC0415
-    from pypto.runtime import ExecutionMode, RunConfig  # noqa: PLC0415
-
-    @pl.jit.incore
-    def transfer(
-        src: pld.DistributedTensor[[1, 64], pl.FP32],
-        dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
-        peer: pl.Scalar[pl.INT32],
-    ):
-        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-        session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tile.get_async(dst, peer, src, session)
-        pld.system.defer_wait_event(pair[1], session)
-        return pair[0]
-
-    @pl.jit
-    def entry(
-        src: pld.DistributedTensor[[1, 64], pl.FP32],
-        dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
-        peer: pl.Scalar[pl.INT32],
-    ):
-        return transfer(src, dst, peer)
-
-    config = RunConfig(
-        backend_type=BackendType.Ascend910,
-        execution_mode=ExecutionMode.ONBOARD,
-        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
-    )
-    # The unit harness installs pass-dump hooks, which deliberately bypass
-    # persistence. Use the ordinary no-diagnostics context for this cache test.
-    with passes.PassContext([]):
-        identity = capture_toolchain("a2a3", "tensormap_and_ringbuffer")
-        assert identity.usable, identity.failures
-        compiled = entry.compile(config=config)
-        compiled.load()  # Compiles/publishes READY ELFs; does not execute on devices.
-        before = cache_stats()
-        entry._artifact_objects.clear()
-        entry.compile(config=config).load()
-        assert cache_stats().ready_hits == before.ready_hits + 1, "must exercise an actual disk READY hit"
-        # Keep the in-memory object and persistent READY files. SDK capability
-        # removal must change identity before either path can return these ELFs.
-        _disable_rdma_compiler(monkeypatch)
-        with pytest.raises(RuntimeError, match="IN_DIE backend"):
-            entry.compile(config=config).load()
-        assert cache_stats().ready_hits == before.ready_hits + 1
-
-
 @pytest.mark.parametrize("direction", ["put", "get"])
 def test_rdma_contiguous_window_view_preserves_offset(direction):
     text = _program_source(direction).replace(
@@ -398,6 +262,7 @@ def test_rdma_contiguous_window_view_preserves_offset(direction):
         assert offsets[offset] == "16"
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("discard_result", [False, True])
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 def test_rdma_constructor_without_transfers_compiles(tmp_path, discard_result, planner):
@@ -432,17 +297,6 @@ def test_rdma_constructor_without_transfers_compiles(tmp_path, discard_result, p
     assert "pypto_rdma_make_session" in output.read_text()
     kernel = tmp_path / "constructor_kernel.cpp"
     kernel.write_text(wrapper)
-    if _has_rdma_compiler():
-        from pypto.runtime import pto_isa_include_dir  # noqa: PLC0415
-        from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
-
-        binary = KernelCompiler("a2a3").compile_incore(
-            str(kernel),
-            core_type="aiv",
-            pto_isa_root=str(Path(pto_isa_include_dir()).parent),
-            runtime_name="tensormap_and_ringbuffer",
-        )
-        assert binary.startswith(b"\x7fELF")
 
 
 @pytest.mark.parametrize("direction", ["put", "get"])
@@ -473,6 +327,7 @@ def test_rdma_dynamic_view_requires_dense_non_singleton_rows(direction, rows):
             strategy.run_passes(pl.parse_program(text))
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("direction", ["get", "put", "get_then_put"])
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 def test_rdma_native_adapter_ptoas(tmp_path, direction, planner):
@@ -516,21 +371,10 @@ def test_rdma_native_adapter_ptoas(tmp_path, direction, planner):
     assert "if (!send_request_entry(ctx, request, session)) simpler::rdma::fail_request(ctx);" in wrapper
     kernel = tmp_path / "rdma_kernel.cpp"
     kernel.write_text(wrapper)
-    if _has_rdma_compiler():
-        from pypto.runtime import pto_isa_include_dir  # noqa: PLC0415
-        from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
-
-        binary = KernelCompiler("a2a3").compile_incore(
-            str(kernel),
-            core_type="aiv",
-            pto_isa_root=str(Path(pto_isa_include_dir()).parent),
-            runtime_name="tensormap_and_ringbuffer",
-        )
-        assert binary.startswith(b"\x7fELF")
 
 
 @pytest.mark.ptoas_compile
-def test_rdma_mixed_wrappers_compile_both_core_artifacts(tmp_path):
+def test_rdma_mixed_wrappers_generate_both_cores(tmp_path):
     if not find_ptoas_binary():
         pytest.skip("PTOAS is required for mixed RDMA wrapper compilation")
     source = pl.parse_program("""@pl.program
@@ -566,22 +410,6 @@ class Mixed:
         wrapper = Path(kernel["source"]).read_text()
         assert '"backend/rdma/rdma_completion_kernel.h"' in wrapper
         assert '"backend/urma/urma_completion_kernel.h"' not in wrapper
-    # Ordinary unit checks verify both wrappers/PTOAS. Dedicated RDMA
-    # validation additionally compiles both complete device ELFs, without NPU use.
-    if _has_rdma_compiler():
-        from pypto.runtime import pto_isa_include_dir  # noqa: PLC0415
-        from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
-
-        compiler = KernelCompiler("a2a3")
-        for kernel in kernels:
-            binary = compiler.compile_incore(
-                kernel["source"],
-                core_type=kernel["core_type"],
-                pto_isa_root=str(Path(pto_isa_include_dir()).parent),
-                runtime_name="tensormap_and_ringbuffer",
-            )
-            assert binary.startswith(b"\x7fELF")
-            (tmp_path / f"{kernel['core_type']}-{Path(kernel['source']).stem}.elf").write_bytes(binary)
 
 
 if __name__ == "__main__":

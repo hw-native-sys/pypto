@@ -19,14 +19,12 @@ mkdir -p build/rdma-native
 .venv/bin/python -m pytest tests/ut/codegen/distributed/test_rdma_event_codegen.py \
     -n "$PYPTO_TEST_JOBS" --basetemp=build/rdma-native/pytest \
     --junitxml=build/rdma-native/rdma-codegen.xml -q
-PYTHONPATH="$PWD/runtime:$PWD/runtime/python:$PYTHONPATH" \
-    .venv/bin/python tests/scripts/compile_rdma_artifacts.py "$pto_root"
-bash tests/scripts/compile_rdma_native_adapter.sh "$pto_root"
+.venv/bin/python tests/scripts/compile_rdma_artifacts.py "$pto_root" \
+    --wrappers build/rdma-native/pytest
 # This prepares real distributed artifacts; it does not run an NPU test.
 .venv/bin/python -m pytest tests/st/distributed/test_l3_rdma_events.py \
     --platform=a2a3 --codegen-only -n "$PYPTO_TEST_JOBS" \
     --basetemp=build/rdma-native/artifacts \
     --junitxml=build/rdma-native/rdma-artifact-codegen.xml -q
-PYTHONPATH="$PWD/runtime:$PWD/runtime/python:$PYTHONPATH" \
-    .venv/bin/python tests/scripts/compile_rdma_artifacts.py "$pto_root" \
+.venv/bin/python tests/scripts/compile_rdma_artifacts.py "$pto_root" \
     --artifacts build/rdma-native/artifacts

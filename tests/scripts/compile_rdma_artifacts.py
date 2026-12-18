@@ -18,9 +18,12 @@ from pypto.runtime.kernel_compiler import KernelCompiler
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pto_isa_root", type=Path)
-    parser.add_argument("--artifacts", type=Path, help="Compile prepared distributed kernel configurations")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--artifacts", type=Path, help="Compile prepared distributed kernel configurations")
+    group.add_argument("--wrappers", type=Path, help="Link only the wrappers emitted by the PTOAS suite")
     options = parser.parse_args()
     output = Path("build/rdma-native")
+    output.mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler("a2a3")
     if options.artifacts is not None:
         configurations = sorted(options.artifacts.rglob("kernel_config.py"))
@@ -38,6 +41,8 @@ def main() -> None:
                     runtime_name="tensormap_and_ringbuffer",
                     extra_include_dirs=kernel.get("extra_include_dirs"),
                 )
+                if not binary.startswith(b"\x7fELF"):
+                    raise RuntimeError(f"Invalid device ELF for {kernel['source']}")
                 (output / f"artifact-{count}.elf").write_bytes(binary)
                 count += 1
                 print(f"Compiled {path.parent.name}/{kernel['name']}: {len(binary)} bytes", flush=True)
@@ -45,18 +50,28 @@ def main() -> None:
             raise RuntimeError("Distributed artifacts contain no RDMA session constructor")
         print(f"Compiled {count} distributed kernels, including {rdma_count} RDMA kernels")
         return
-    sources = sorted((output / "pytest").rglob("rdma_kernel.cpp"))
-    # Both planners generate GET, PUT and a GET/PUT pair sharing one native session.
-    if len(sources) != 6:
-        raise RuntimeError(f"Expected six generated RDMA kernels, found {len(sources)}")
-    for index, source in enumerate(sources):
-        binary = compiler.compile_incore(
-            str(source),
-            pto_isa_root=str(options.pto_isa_root.resolve()),
-            runtime_name="tensormap_and_ringbuffer",
-        )
-        (output / f"generated-{index}.elf").write_bytes(binary)
-        print(f"Compiled {source.parent.name}: {len(binary)} bytes", flush=True)
+    # The host PTOAS suite emits the wrappers. A3 integration links exactly
+    # those sources with PyPTO's compiler and the runtime-selected SDK flags.
+    for name, core, expected in (
+        ("constructor_kernel", "aiv", 4),
+        ("rdma_kernel", "aiv", 6),
+        ("kernel_aic", "aic", 1),
+        ("kernel_aiv", "aiv", 1),
+    ):
+        sources = sorted(options.wrappers.rglob(f"{name}.cpp"))
+        if len(sources) != expected:
+            raise RuntimeError(f"Expected {expected} {name} wrappers, found {len(sources)}")
+        for index, source in enumerate(sources):
+            binary = compiler.compile_incore(
+                str(source),
+                core_type=core,
+                pto_isa_root=str(options.pto_isa_root.resolve()),
+                runtime_name="tensormap_and_ringbuffer",
+            )
+            if not binary.startswith(b"\x7fELF"):
+                raise RuntimeError(f"Invalid device ELF for {source}")
+            (output / f"{name}-{index}.elf").write_bytes(binary)
+            print(f"Compiled {source}: {len(binary)} bytes", flush=True)
 
 
 if __name__ == "__main__":
