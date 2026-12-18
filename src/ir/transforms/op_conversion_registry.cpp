@@ -137,8 +137,21 @@ ConversionResult ConvertTensorMul(const std::vector<ExprPtr>& args,
       span)
       << "tensor.mul broadcast vector must cover the matrix valid region, got matrix valid_shape "
       << FormatShape(matrix_valid) << " and vector valid_shape " << FormatShape(vector_valid);
-  return ConversionResult{reg.Create(axis == 0 ? "tile.col_expand_mul" : "tile.row_expand_mul",
-                                     {args[matrix_idx], args[vector_idx]}, span)};
+  std::vector<StmtPtr> prologue;
+  ExprPtr vector_arg = args[vector_idx];
+  if (axis == 1 && ProveValidExtentEqual(matrix_valid[0], vector_valid[0]) != ProofResult::kTrue) {
+    auto slice_shape = MakeShapeTuple(vector->shape_, span);
+    auto slice_offsets = MakeZeroOffsets(2, span);
+    auto slice_valid = MakeShapeTuple({matrix_valid[0], vector_valid[1]}, span);
+    auto slice_call =
+        reg.Create("tile.slice", {vector_arg, slice_shape, slice_offsets, slice_valid}, span);
+    auto slice_var = std::make_shared<Var>("row_vec_valid", slice_call->GetType(), span);
+    prologue.push_back(std::make_shared<AssignStmt>(slice_var, slice_call, span));
+    vector_arg = slice_var;
+  }
+  return ConversionResult{std::move(prologue),
+                          reg.Create(axis == 0 ? "tile.col_expand_mul" : "tile.row_expand_mul",
+                                     {args[matrix_idx], vector_arg}, span)};
 }
 
 // Allocate a Vec scratch tile shaped like ``model``, append its binding to
