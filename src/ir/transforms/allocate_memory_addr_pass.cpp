@@ -13,6 +13,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -42,6 +43,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/storage_size.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
@@ -613,6 +615,10 @@ class ClusterBufferVerifier : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (auto call = As<Call>(op->value_); IsOp(call, "system.reserve_buffer")) {
       reserves_.emplace(op->var_.get(), call);
+    } else if (auto src = AsVarLike(op->value_)) {
+      if (auto found = reserves_.find(src.get()); found != reserves_.end()) {
+        reserves_.emplace(op->var_.get(), found->second);
+      }
     }
     IRVisitor::VisitStmt_(op);
   }
@@ -664,8 +670,12 @@ class ClusterBufferVerifier : public IRVisitor {
                     (box && rows->value_ % box->rows == 0 && cols->value_ % box->cols == 0)),
                op->span_)
         << "Cluster buffer requires a full static tile without implicit box padding";
-    const auto bytes = cross_core_pipe::TryGetTileSlotSizeBytes(tile);
-    CHECK_SPAN(bytes && *bytes <= static_cast<int64_t>(size), op->span_)
+    const auto r = static_cast<uint64_t>(rows->value_);
+    const auto c = static_cast<uint64_t>(cols->value_);
+    const std::optional<uint64_t> bytes = r <= std::numeric_limits<uint64_t>::max() / c
+                                              ? storage_size::StaticStorageBytes(r * c, tile->dtype_)
+                                              : std::nullopt;
+    CHECK_SPAN(bytes && *bytes <= static_cast<uint64_t>(size), op->span_)
         << "Cluster tile exceeds its fixed reservation";
 
     // Matching names identify the same allocation across independent leaves. Check the full

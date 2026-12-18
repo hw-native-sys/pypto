@@ -974,11 +974,13 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
                   "address");
     const auto addr = codegen.NewTemp();
     codegen.Emit(addr + " = arith.extui " + codegen.GetExprAsCode(op->args_[0]) + " : i32 to i64");
+    const auto target = codegen.GetCurrentResultTarget();
     const auto type = codegen.GetCurrentResultTileBufTypeString();
     auto [rows, cols] = codegen.GetCurrentResultTpopValidShapeOperands(/*include_full_extent=*/true);
-    auto line = codegen.GetCurrentResultTarget() + " = pto.alloc_tile addr = " + addr;
+    auto line = target + " = pto.alloc_tile addr = " + addr;
     if (!rows.empty()) line += " valid_row = " + rows + " valid_col = " + cols;
     codegen.Emit(line + " : " + type);
+    if (!target.empty()) codegen.RegisterMutableTileName(target);
     return std::string{};
   };
   reg("tile.bind_reserved_mat", emit_reserved_tile);

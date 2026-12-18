@@ -23,6 +23,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -244,16 +245,30 @@ void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type
 
 void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve_count, int& import_count,
                                  int& required_reserve_count, int& required_import_count,
-                                 FunctionType func_type, std::unordered_set<const Var*>& cluster_reserves) {
+                                 FunctionType func_type,
+                                 std::unordered_map<const Var*, const Var*>& reserve_origins,
+                                 std::unordered_set<const Var*>& cluster_reserves) {
   for (const auto& stmt : stmts) {
     TryCountReserveImportFromStmt(stmt, reserve_count, import_count);
+    if (auto assign = As<AssignStmt>(stmt)) {
+      if (auto call = As<Call>(assign->value_); IsOp(call, "system.reserve_buffer")) {
+        reserve_origins.emplace(assign->var_.get(), assign->var_.get());
+      } else if (auto src = AsVarLike(assign->value_)) {
+        if (auto found = reserve_origins.find(src.get()); found != reserve_origins.end()) {
+          reserve_origins.emplace(assign->var_.get(), found->second);
+        }
+      }
+    }
     const auto call = transform_utils::GetCallFromStmt(stmt);
     if (IsOp(call, "tile.bind_cluster_buffer")) {
-      // Multiple views of one fixed reservation still consume a single reserve declaration.
+      // Multiple views (including scalar aliases) of one fixed reservation consume one reserve declaration.
       if (!call->args_.empty()) {
-        if (const auto address = AsVarLike(call->args_[0]);
-            address && cluster_reserves.insert(address.get()).second) {
-          ++required_reserve_count;
+        if (const auto address = AsVarLike(call->args_[0])) {
+          const auto origin = reserve_origins.find(address.get());
+          const Var* key = origin != reserve_origins.end() ? origin->second : address.get();
+          if (cluster_reserves.insert(key).second) {
+            ++required_reserve_count;
+          }
         }
       }
     } else {
@@ -261,13 +276,15 @@ void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve
     }
     if (auto loop = As<LoopStmt>(stmt)) {
       WalkStmtsCountReserveImport(loop->body_->stmts_->stmts_, reserve_count, import_count,
-                                  required_reserve_count, required_import_count, func_type, cluster_reserves);
+                                  required_reserve_count, required_import_count, func_type, reserve_origins,
+                                  cluster_reserves);
     } else if (auto branch = As<IfStmt>(stmt)) {
       WalkStmtsCountReserveImport(branch->then_body_->stmts_->stmts_, reserve_count, import_count,
-                                  required_reserve_count, required_import_count, func_type, cluster_reserves);
+                                  required_reserve_count, required_import_count, func_type, reserve_origins,
+                                  cluster_reserves);
       if (const auto& else_body = branch->else_body_) {
         WalkStmtsCountReserveImport(else_body->stmts_->stmts_, reserve_count, import_count,
-                                    required_reserve_count, required_import_count, func_type,
+                                    required_reserve_count, required_import_count, func_type, reserve_origins,
                                     cluster_reserves);
       }
     }
@@ -280,9 +297,10 @@ void VerifyReserveAndImportPeerBufferCoverage(const FunctionPtr& func, std::vect
   int import_count = 0;
   int required_reserve_count = 0;
   int required_import_count = 0;
+  std::unordered_map<const Var*, const Var*> reserve_origins;
   std::unordered_set<const Var*> cluster_reserves;
   WalkStmtsCountReserveImport(FlattenBody(func->body_), reserve_count, import_count, required_reserve_count,
-                              required_import_count, func->func_type_, cluster_reserves);
+                              required_import_count, func->func_type_, reserve_origins, cluster_reserves);
   if (reserve_count < required_reserve_count) {
     diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
                              "Function '" + func->name_ +

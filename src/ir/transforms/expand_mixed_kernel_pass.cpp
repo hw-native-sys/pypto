@@ -43,6 +43,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
@@ -2577,9 +2578,41 @@ class OutlinedPipeBufferRewriter : public IRMutator {
   const std::string& peer_name_;
 };
 
-// Affinity analysis can copy authored pipe buffers to both peers. Keep each
-// declaration where it is used and resolve omitted import peers in the same
-// recursive walk, including pipe setup inside control flow.
+class PeerClusterReserveCollector : public IRVisitor {
+ public:
+  explicit PeerClusterReserveCollector(std::unordered_set<const Var*>& peer_buffers)
+      : peer_buffers_(peer_buffers) {}
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& assign) override {
+    if (auto call = As<Call>(assign->value_); IsOp(call, "system.reserve_buffer")) {
+      reserve_origins_.emplace(assign->var_.get(), assign->var_.get());
+    } else if (auto src = AsVarLike(assign->value_)) {
+      if (auto found = reserve_origins_.find(src.get()); found != reserve_origins_.end()) {
+        reserve_origins_.emplace(assign->var_.get(), found->second);
+      }
+    }
+    IRVisitor::VisitStmt_(assign);
+  }
+
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "tile.bind_cluster_buffer") && !call->args_.empty()) {
+      if (auto var = AsVarLike(call->args_[0])) {
+        auto origin = reserve_origins_.find(var.get());
+        peer_buffers_.insert(origin != reserve_origins_.end() ? origin->second : var.get());
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  std::unordered_set<const Var*>& peer_buffers_;
+  std::unordered_map<const Var*, const Var*> reserve_origins_;
+};
+
+// Affinity analysis can copy authored pipe and cluster reservations to both
+// peers. Keep each declaration where it is used and resolve omitted import
+// peers in the same recursive walk, including setup inside control flow.
 void RewriteOutlinedPipeBuffers(std::vector<StmtPtr>& body, const std::vector<StmtPtr>& peer,
                                 CoreSide peer_side, const std::string& peer_name) {
   if (body.empty()) return;
@@ -2592,6 +2625,8 @@ void RewriteOutlinedPipeBuffers(std::vector<StmtPtr>& body, const std::vector<St
       if (auto var = AsVarLike(arg)) peer_buffers.insert(var.get());
     }
   }
+  PeerClusterReserveCollector cluster_collector(peer_buffers);
+  for (const auto& stmt : peer) cluster_collector.VisitStmt(stmt);
 
   var_collectors::VarDefUseCollector uses;
   if (!peer_buffers.empty()) {

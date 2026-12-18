@@ -188,6 +188,139 @@ def test_bind_cluster_buffer_rejects_non_local_address_and_wrong_leaf_space(tmp_
         _compile(WrongLeafSpace, tmp_path / "wrong_space")
 
 
+def test_empty_slice_of_cluster_buffer_compiles(tmp_path):
+    @pl.program
+    class EmptySlice:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]) -> pl.Tensor[[16, 32], pl.FP16]:
+            addr = pl.reserve_buffer(name="empty_slice_ub", size=1024, base=4096)
+            src = pl.tile.bind_cluster_buffer(addr, [16, 32], pl.FP16, target_memory=pl.Mem.Vec)
+            pl.tile.mark_remote_written(src)
+            empty = pl.tile.slice(src, [16, 32], [0, 0], valid_shape=[0, 32])
+            return pl.store(empty, [0, 0], out)
+
+    _compile(EmptySlice, tmp_path)
+    pto = next(tmp_path.rglob("kernel.pto")).read_text()
+    assert "pto.alloc_tile addr =" in pto
+    assert "pto.set_validshape" in pto
+
+
+def test_scalar_alias_of_local_reservation_binds_and_deduplicates(tmp_path):
+    @pl.program
+    class AliasedReservation:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+            addr = pl.reserve_buffer(name="aliased_panel", size=1024, base=4096)
+            alias = addr
+            alias2 = alias
+            lhs = pl.tile.bind_cluster_buffer(addr, [16, 16], pl.FP16, target_memory=pl.Mem.Mat)
+            rhs = pl.tile.bind_cluster_buffer(alias2, [16, 16], pl.FP16, target_memory=pl.Mem.Mat)
+            lhs_l0 = pl.move(lhs, target_memory=pl.Mem.Left)
+            rhs_l0 = pl.move(rhs, target_memory=pl.Mem.Right)
+            return pl.store(pl.matmul(lhs_l0, rhs_l0), [0, 0], out)
+
+    _compile(AliasedReservation, tmp_path)
+    pto = next(tmp_path.rglob("kernel.pto")).read_text()
+    assert len(re.findall(r"pto\.reserve_buffer\b", pto)) == 1
+    assert pto.count("pto.alloc_tile addr =") >= 2
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_bool_cluster_buffer_uses_byte_storage_width(tmp_path, planner):
+    def _vec_program(dtype, size):
+        @pl.program
+        class VecFootprint:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, out: pl.InOut[pl.Tensor[[16, 32], dtype]]) -> pl.Tensor[[16, 32], dtype]:
+                addr = pl.reserve_buffer(name="footprint_ub", size=size, base=4096)
+                src = pl.tile.bind_cluster_buffer(addr, [16, 32], dtype, target_memory=pl.Mem.Vec)
+                pl.tile.mark_remote_written(src)
+                return pl.store(src, [0, 0], out)
+
+        return VecFootprint
+
+    with pytest.raises(ValueError, match="exceeds its fixed reservation"):
+        _compile(_vec_program(pl.BOOL, 64), tmp_path / "bool_too_small", planner=planner)
+
+    _compile(_vec_program(pl.BOOL, 512), tmp_path / "bool_exact", planner=planner)
+
+    # Packed 4-bit dtypes retain nibble packing (16 * 32 * 4 bits = 256 bytes) at AllocateMemoryAddr.
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    with passes.PassContext([], memory_planner=planner):
+        passes.allocate_memory_addr()(passes.init_mem_ref()(_vec_program(pl.INT4, 256)))
+        with pytest.raises(ValueError, match="exceeds its fixed reservation"):
+            passes.allocate_memory_addr()(passes.init_mem_ref()(_vec_program(pl.INT4, 128)))
+
+
+def test_mixed_incore_cluster_reservation_stays_on_owning_lane(tmp_path):
+    @pl.program
+    class MixedMatReservation:
+        @pl.function
+        def kernel(
+            self,
+            lhs_in: pl.Tensor[[16, 32], pl.FP16],
+            rhs_in: pl.Tensor[[32, 16], pl.FP16],
+            vec_in: pl.Tensor[[16, 32], pl.FP16],
+            out_c: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            out_v: pl.InOut[pl.Tensor[[16, 32], pl.FP16]],
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 32], pl.FP16]]:
+            with pl.at(level=pl.Level.CORE_GROUP):
+                mat_addr = pl.reserve_buffer(name="mixed_l1", size=1024, base=4096)
+                mat_alias = mat_addr
+                mat_tile = pl.tile.bind_cluster_buffer(mat_alias, [16, 32], pl.FP16, target_memory=pl.Mem.Mat)
+                pl.tile.gather_row(mat_tile, lhs_in, [0, 0], [0, 0], [16, 32])
+                lhs = pl.move(mat_tile, target_memory=pl.Mem.Left)
+                rhs = pl.move(
+                    pl.load(rhs_in, [0, 0], [32, 16], target_memory=pl.Mem.Mat), target_memory=pl.Mem.Right
+                )
+                out_c = pl.store(pl.matmul(lhs, rhs), [0, 0], out_c)
+                for _aiv in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    v = pl.load(vec_in, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                    out_v = pl.store(v, [0, 0], out_v)
+            return out_c, out_v
+
+    def _split_cube_vector_pto(out_dir):
+        pto = "\n".join(path.read_text() for path in sorted(out_dir.rglob("*.pto")))
+        cube_match = re.search(r"func\.func @\w+_aic\(.*?^\s*return\s*$", pto, re.M | re.S)
+        vec_match = re.search(r"func\.func @\w+_aiv\(.*?^\s*return\s*$", pto, re.M | re.S)
+        assert cube_match is not None and vec_match is not None
+        return cube_match.group(0), vec_match.group(0)
+
+    _compile(MixedMatReservation, tmp_path / "mixed_mat")
+    aic_pto, aiv_pto = _split_cube_vector_pto(tmp_path / "mixed_mat")
+    assert 'name = "mixed_l1"' in aic_pto
+    assert 'name = "mixed_l1"' not in aiv_pto
+
+    @pl.program
+    class MixedVecReservation:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            lhs_in: pl.Tensor[[16, 32], pl.FP16],
+            rhs_in: pl.Tensor[[32, 16], pl.FP16],
+            out_c: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            out_v: pl.InOut[pl.Tensor[[16, 32], pl.FP16]],
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 32], pl.FP16]]:
+            vec_addr = pl.reserve_buffer(name="mixed_ub", size=1024, base=4096)
+            vec_tile = pl.tile.bind_cluster_buffer(vec_addr, [16, 32], pl.FP16, target_memory=pl.Mem.Vec)
+            pl.tile.mark_remote_written(vec_tile)
+            out_v = pl.store(vec_tile, [0, 0], out_v)
+            lhs = pl.move(
+                pl.load(lhs_in, [0, 0], [16, 32], target_memory=pl.Mem.Mat), target_memory=pl.Mem.Left
+            )
+            rhs = pl.move(
+                pl.load(rhs_in, [0, 0], [32, 16], target_memory=pl.Mem.Mat), target_memory=pl.Mem.Right
+            )
+            out_c = pl.store(pl.matmul(lhs, rhs), [0, 0], out_c)
+            return out_c, out_v
+
+    _compile(MixedVecReservation, tmp_path / "mixed_vec")
+    aic_pto, aiv_pto = _split_cube_vector_pto(tmp_path / "mixed_vec")
+    assert 'name = "mixed_ub"' in aiv_pto
+    assert 'name = "mixed_ub"' not in aic_pto
+
+
 def test_bind_cluster_buffer_ir_validation():
     addr = system_ops.reserve_buffer(name="buf", size=1024, base=4096)
     dyn = ir.Var("cols", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
