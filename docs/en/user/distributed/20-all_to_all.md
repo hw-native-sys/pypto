@@ -227,9 +227,11 @@ The kernel builds multi-SGE WRITE SQEs with SIMT: up to twelve complete rows
 per SQE, a fixed four-WQEBB slot, and NOPs in unused trailing WQEBBs. Each remote
 peer's entire transfer must fit its SQ: `ceil(send_counts[peer] / 12) * 4 <= sqDepth`;
 the kernel asserts this before posting. It rings a doorbell after each segment of
-at most 64 SQEs without waiting between segments. Only the transfer's final WRITE
-requests a strong-order fenced CQE, which is drained once after all segments are
-posted. SQ head counts WQEBBs; ISA submittedWqeCount increases once per nonempty
+at most 64 SQEs without waiting between segments. The final WRITE requests a
+fenced CQE when it fills its slot. Otherwise the last padding NOP requests the
+CQE so it covers every posted WQEBB. The sending AIV drains this single CQE
+through Simpler after posting all segments. SQ head counts WQEBBs.
+ISA submittedWqeCount increases once per nonempty
 remote peer transfer. All writes complete before the final barrier.
 Self uses direct TLOAD/TSTORE with an eight-stage ring of 8 KiB UB slots
 (64 KiB per local worker). Consecutive source indices are coalesced; scattered
