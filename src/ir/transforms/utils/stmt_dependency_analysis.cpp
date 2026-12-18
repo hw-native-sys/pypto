@@ -27,7 +27,6 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
 
@@ -204,10 +203,6 @@ class InOutUseDisciplineChecker : public IRVisitor {
 
     const size_t n = std::min(callee->param_directions_.size(), op->args_.size());
     for (size_t i = 0; i < n; ++i) {
-      // The CCU builtin returns only target. Signal and the CHIP-local order
-      // token are reusable control handles. Keep their InOut task effects
-      // without demanding a nonexistent SSA return.
-      if (IsCcuControlParameter(callee, i)) continue;
       ParamDirection dir = callee->param_directions_[i];
       if (dir != ParamDirection::InOut && dir != ParamDirection::Out) continue;
       VarPtr var = AsVarLike(op->args_[i]);
@@ -278,11 +273,14 @@ class InOutUseDisciplineChecker : public IRVisitor {
     dead_.insert(dead_after_then.begin(), dead_after_then.end());
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    // Header reads: bounds and iter_args' initial values.
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (auto for_stmt = As<ForStmt>(op)) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(op)) {
+      VisitExpr(while_stmt->condition_);
+    }
     for (const auto& ia : op->iter_args_) {
       if (ia->initValue_) VisitExpr(ia->initValue_);
     }
@@ -313,29 +311,11 @@ class InOutUseDisciplineChecker : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    VisitExpr(op->condition_);
-    for (const auto& ia : op->iter_args_) {
-      if (ia->initValue_) VisitExpr(ia->initValue_);
-    }
-    // `iter_args_` and `return_vars_` are definitions — skip them.
-    auto exclude = CollectIterArgs(op);
-    CollectKillsInto(op->body_->stmts_, dead_, dead_origin_, exclude);
-    VisitControlFlowBody(op->body_);
-    for (const auto& ia : op->iter_args_) {
-      if (ia) {
-        dead_.erase(ia.get());
-        dead_origin_.erase(ia.get());
-      }
-    }
-  }
-
  private:
   /// Collect the loop's iter_args — vars re-defined by the loop header on each
   /// back-edge. These must be excluded from the back-edge dead set because the
   /// header re-binds them before any body statement can observe a dead value.
-  template <typename LoopPtr>
-  std::unordered_set<const Var*> CollectIterArgs(const LoopPtr& op) const {
+  std::unordered_set<const Var*> CollectIterArgs(const LoopStmtPtr& op) const {
     std::unordered_set<const Var*> result;
     for (const auto& ia : op->iter_args_) {
       if (ia) result.insert(ia.get());

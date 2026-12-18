@@ -13,6 +13,7 @@
 #include <any>
 #include <cctype>
 #include <cstddef>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -39,7 +40,11 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
+#include "pypto/ir/transforms/utils/ccu_collective_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
@@ -65,6 +70,26 @@ std::string GraphFunctionSymbol(const std::string& func_name) {
 }
 
 namespace {
+
+// Peer signals order work across ranks outside the local task DAG. A transfer
+// completion event or a plain read of a distributed tensor has no such effect.
+class RemoteSignalFinder : public IRVisitor {
+ public:
+  bool found = false;
+
+ private:
+  // Both orchestration Call and Submit reach this scan through the dispatched
+  // core function. Within that function these builtins are always Call nodes.
+  void VisitExpr_(const CallPtr& call) override {
+    if (found) return;
+    if (!As<GlobalVar>(call->op_) && (IsOp(call, "pld.system.notify") || IsOp(call, "pld.system.wait") ||
+                                      IsOp(call, "pld.system.defer_wait"))) {
+      found = true;
+      return;
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+};
 
 // AIV functions that run on both vector sub-lanes carry `dual_aiv_dispatch`.
 // The post-pass attribute is the dispatch source of truth: DSL split passes
@@ -93,6 +118,20 @@ int KernelRegistrations::GetOrCreate(const std::string& name, CoreType core_type
   return it->second;
 }
 
+bool KernelRegistrations::UsesRemoteSignal(const FunctionPtr& kernel) {
+  auto [it, inserted] = remote_signals_.try_emplace(kernel.get(), false);
+  if (inserted) {
+    // Managed AIV collectives and CCU allgather implement their peer barriers
+    // in native templates, so the kernel IR cannot show those signal operations.
+    const auto dir = kernel->GetAttr<std::string>(kAttrBuiltinTemplateDir, "");
+    RemoteSignalFinder finder;
+    if (kernel->body_) finder.VisitStmt(kernel->body_);
+    it->second = finder.found || dir == kCcuAllGatherTemplate ||
+                 dir.rfind(":pypto.runtime.builtins.collectives.", 0) == 0;
+  }
+  return it->second;
+}
+
 void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& cg) && {
   cg.EmitBlankLine();
   cg.EmitIndentedLine(comment);
@@ -104,21 +143,12 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
     cg.EmitIndentedLine(task_var + "." + ArgDirectionToMethodName(p.direction) + "(" + p.value + ");");
   }
   cg.EmitSelectiveDumpCall(task_var, params);
-  if (deps_before_launch) {
-    // Direct-call order: deps -> launch_spec -> task metadata.
-    cg.EmitManualDeps(call, task_var);
-    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start);
-    cg.EmitEarlyResolveHint(task_var, call);
-    cg.EmitTaskTimingSlot(task_var, call);
-    cg.EmitPredicateHint(task_var, call);
-  } else {
-    // Wrapper (Spmd/Group/Mixed) order: launch_spec -> task metadata -> deps.
-    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start);
-    cg.EmitEarlyResolveHint(task_var, call);
-    cg.EmitTaskTimingSlot(task_var, call);
-    cg.EmitPredicateHint(task_var, call);
-    cg.EmitManualDeps(call, task_var);
-  }
+  if (deps_before_launch) cg.EmitManualDeps(call, task_var);
+  cg.EmitLaunchSpec(*this);
+  cg.EmitEarlyResolveHint(task_var, call);
+  cg.EmitTaskTimingSlot(task_var, call);
+  cg.EmitPredicateHint(task_var, call);
+  if (!deps_before_launch) cg.EmitManualDeps(call, task_var);
   // Pre-submit checks must observe the final launch spec and task metadata,
   // including settings supplied by explicit submissions and wrapper functions.
   for (const auto& line : pre_lines) {
@@ -254,15 +284,6 @@ std::set<const Var*> OrchestrationStmtCodegen::CollectDumpVarSet(const CallPtr& 
   return out;
 }
 
-size_t OrchestrationStmtCodegen::CountTrailingCommCtxParams(const FunctionPtr& callee_func) const {
-  size_t ctx_count = 0;
-  while (ctx_count < callee_func->params_.size() &&
-         IsA<CommCtxType>(callee_func->params_[callee_func->params_.size() - 1 - ctx_count]->GetType())) {
-    ++ctx_count;
-  }
-  return ctx_count;
-}
-
 /// Return the ``ParamEntry::value`` strings to pass to ``Arg::dump(...)``.
 /// An entry is selected when its arg's Var was marked via ``kAttrDumpVars``
 /// (``p.dump``, set by VarPtr identity in the param builders). Scalar entries
@@ -294,48 +315,6 @@ void OrchestrationStmtCodegen::EmitSelectiveDumpCall(const std::string& task_var
   }
   oss << ");";
   EmitIndentedLine(oss.str());
-}
-
-/// For a Submit's Out param at callee position `param_idx` that is *not*
-/// passed in Submit::args_, emit a TensorCreateInfo declaration the runtime
-/// can use to allocate the output, and return the ParamEntry that consumes
-/// it via `add_output(<ci>)`. The runtime's TaskOutputTensors exposes
-/// allocated outputs via `get_ref(i)` in add_output / add_inout order, so
-/// this entry's runtime position is determined by where it lands in the
-/// caller's `params` vector relative to other tensor entries.
-OrchestrationStmtCodegen::ParamEntry OrchestrationStmtCodegen::EmitSubmitSynthOutputEntry(
-    const FunctionPtr& callee_func, size_t param_idx) {
-  const auto& param = callee_func->params_[param_idx];
-  auto tensor_ty = As<TensorType>(param->GetType());
-  INTERNAL_CHECK_SPAN(tensor_ty, param->span_)
-      << "Submit synthesised output for callee '" << callee_func->name_ << "' param[" << param_idx
-      << "] must have TensorType, got " << param->GetType()->TypeName();
-  const size_t ndim = tensor_ty->shape_.size();
-  std::string ci_var = "params_t" + std::to_string(task_counter_) + "_synth_out_" + std::to_string(param_idx);
-  {
-    std::ostringstream shapes;
-    shapes << "uint32_t " << ci_var << "_shapes[" << ndim << "] = {";
-    for (size_t i = 0; i < ndim; ++i) {
-      if (i > 0) shapes << ", ";
-      std::string dim_str = GenerateExprString(tensor_ty->shape_[i]);
-      if (!As<ConstInt>(tensor_ty->shape_[i])) {
-        dim_str = "static_cast<uint32_t>(" + dim_str + ")";
-      }
-      shapes << dim_str;
-    }
-    shapes << "};";
-    EmitIndentedLine(shapes.str());
-  }
-
-  // This CI is synthesised for a callee Out param the caller never passed (a
-  // runtime-allocated output). Its buffer arrives uninitialised: the runtime
-  // dropped TensorCreateInfo's create-info fill, so no orchestration-side
-  // pre-fill exists on any tensor.create path either. A kernel that reads
-  // before writing must be ordered after a seeding kernel.
-  EmitIndentedLine("TensorCreateInfo " + ci_var + "(" + ci_var + "_shapes, " + std::to_string(ndim) + ", " +
-                   GetRuntimeDataTypeString(tensor_ty->dtype_) + ");");
-
-  return {ArgDirection::Output, ci_var};
 }
 
 // Map an IR ArgDirection to the runtime ArgDirection enum name used by the
@@ -386,28 +365,17 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       << " but args size " << call->args_.size()
       << ". DeriveCallDirections must run before orchestration codegen.";
 
-  // Args use positional identity mapping against the callee param list
-  // (args_[i] ↔ params_[i]) in both kinds. The difference is *coverage*:
-  //   - Call: args_.size() == params_.size() (full coverage).
-  //   - Submit: args_.size() <= params_.size(). NOT a plain prefix once
-  //     MaterializeDistTensorCtx has run: args_ is the caller-supplied
-  //     prefix *plus* the trailing CommCtx suffix, whose params grew
-  //     alongside the call site. The gap between them — callee params
-  //     [original_arg_count .. original_param_count) below — is the
-  //     runtime-allocated outputs, which must be Out; no arg is passed, so
-  //     we synth an add_output(TensorCreateInfo) entry for each, in callee
-  //     param order, before emitting the CommCtx args. That ordering is
-  //     what makes GenerateSubmitReturnAliases' get_ref(param_idx -
-  //     original_arg_count) correct.
-  // Canonical statement: Submit::args_ in include/pypto/ir/expr.h; see also
-  // `.claude/rules/pass-submit-awareness.md` §5.
+  INTERNAL_CHECK_SPAN(call->args_.size() == callee_func->params_.size(), call->span_)
+      << "Call to '" << callee_name << "' has " << call->args_.size() << " args but callee declares "
+      << callee_func->params_.size() << " parameters.";
+
   // Selective dump (``pl.dump_tag`` / ``dumps=``):
   // ``kAttrDumpVars`` lists the arg Vars to mark via ``Arg::dump``. Match by
   // VarPtr identity against each arg — never by name.
   std::set<const Var*> dump_var_set = CollectDumpVarSet(call);
 
   params.reserve(callee_func->params_.size());
-  auto push_call_arg = [&](size_t arg_idx) {
+  for (size_t arg_idx = 0; arg_idx < call->args_.size(); ++arg_idx) {
     params.push_back(BuildOneArgParam(call, callee_name, call_arg_directions, arg_idx));
     // Graph arguments retain their value category: to_u64(float_var) is an
     // rvalue and would declare a changing float static instead of dynamic.
@@ -422,42 +390,6 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
         params.back().dump = dump_var_set.count(v.get()) > 0;
       }
     }
-  };
-  if (IsSubmitCall(call)) {
-    INTERNAL_CHECK_SPAN(call->args_.size() <= callee_func->params_.size(), call->span_)
-        << "Submit to '" << callee_name << "' has args_ size " << call->args_.size()
-        << " but callee has only " << callee_func->params_.size() << " params.";
-    const size_t ctx_count = CountTrailingCommCtxParams(callee_func);
-    INTERNAL_CHECK_SPAN(call->args_.size() >= ctx_count, call->span_)
-        << "Submit to '" << callee_name << "' has " << call->args_.size()
-        << " args, fewer than the materialized CommCtx suffix size " << ctx_count << ".";
-    const size_t original_arg_count = call->args_.size() - ctx_count;
-    const size_t original_param_count = callee_func->params_.size() - ctx_count;
-    for (size_t arg_idx = 0; arg_idx < original_arg_count; ++arg_idx) {
-      push_call_arg(arg_idx);
-    }
-    for (size_t param_idx = original_arg_count; param_idx < original_param_count; ++param_idx) {
-      INTERNAL_CHECK_SPAN(callee_func->param_directions_[param_idx] == ParamDirection::Out,
-                          callee_func->params_[param_idx]->span_)
-          << "Submit to '" << callee_name << "' missing positional arg for callee param[" << param_idx
-          << "] which is declared " << ParamDirectionToString(callee_func->param_directions_[param_idx])
-          << " (only Out params may be runtime-allocated).";
-      params.push_back(EmitSubmitSynthOutputEntry(callee_func, param_idx));
-    }
-    for (size_t arg_idx = original_arg_count; arg_idx < call->args_.size(); ++arg_idx) {
-      push_call_arg(arg_idx);
-    }
-  } else {
-    for (size_t arg_idx = 0; arg_idx < call->args_.size(); ++arg_idx) {
-      push_call_arg(arg_idx);
-    }
-    // Plain Call: full coverage required (args.size() == callee params).
-    // The trivial `params.size() == call->args_.size()` invariant holds by
-    // construction; the meaningful invariant is callee-side coverage.
-    INTERNAL_CHECK_SPAN(call->args_.size() == callee_func->params_.size(), call->span_)
-        << "Call to '" << callee_name << "' has " << call->args_.size() << " args but callee declares "
-        << callee_func->params_.size()
-        << " params (Call requires full coverage; only Submit may be a prefix).";
   }
 
   // New PTOParam API: tensors must precede scalars (see check_add_tensor_capacity() in types.h)
@@ -730,17 +662,17 @@ std::pair<ExprPtr, bool> OrchestrationStmtCodegen::EffectiveLaunchSpec(const Cal
   return {core_num, sync_start};
 }
 
-void OrchestrationStmtCodegen::EmitLaunchSpec(const std::string& task_var, const ExprPtr& core_num_expr,
-                                              bool sync_start) {
-  if (core_num_expr) {
+void OrchestrationStmtCodegen::EmitLaunchSpec(const TaskDispatchPlan& plan) {
+  const std::string spec = plan.task_var + ".launch_spec.";
+  if (plan.launch_core_num) {
     const std::string method = backend::GetBackend()
                                    ->RequireExtension<backend::AscendTargetSpec>()
                                    .toolchain.launch_spec_core_count_method;
-    EmitIndentedLine(task_var + ".launch_spec." + method + "(" + RenderLaunchCoreNum(core_num_expr) + ");");
+    EmitIndentedLine(spec + method + "(" + RenderLaunchCoreNum(plan.launch_core_num) + ");");
   }
-  if (sync_start) {
-    EmitIndentedLine(task_var + ".launch_spec.set_require_sync_start(true);");
-  }
+  if (plan.launch_sync_start) EmitIndentedLine(spec + "set_require_sync_start(true);");
+  if (plan.launch_may_defer) EmitIndentedLine(spec + "set_may_defer(true);");
+  if (plan.launch_phase_anchor) EmitIndentedLine(spec + "set_phase_anchor(true);");
 }
 
 // Speculative early-dispatch opt-in (pl.submit(..., allow_early_resolve=True)).
@@ -833,6 +765,8 @@ void OrchestrationStmtCodegen::EmitPredicateHint(const std::string& task_var, co
   INTERNAL_CHECK_SPAN(read->args_.size() >= 2, read->span_)
       << "tensor.read in a dispatch predicate must have a tensor and an index list";
 
+  CHECK_SPAN(!op_predicates::IsDCacheBypassRead(read), read->span_)
+      << "Scalar DCache bypass requires an A5 device kernel";
   // tensor.read(tensor, MakeTuple(i0, i1, ...)) — arg 0 is the tensor, arg 1
   // is the per-axis index list (a MakeTuple, or a single index expression for
   // a rank-1 read).
@@ -1000,7 +934,7 @@ void OrchestrationStmtCodegen::AppendExternalPreflight(TaskDispatchPlan& plan,
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDispatchPlan(
     const std::string& comment, const CallPtr& call, std::vector<ParamEntry>&& params,
     const ExprPtr& launch_core_num, bool launch_sync_start, const std::string& submit_expr,
-    bool capture_outputs, std::vector<std::string>&& pre_lines) {
+    bool capture_outputs, std::vector<std::string>&& pre_lines, std::initializer_list<FunctionPtr> kernels) {
   TaskDispatchPlan plan;
   plan.comment = comment;
   plan.task_var = CurrentTaskVarName();
@@ -1009,6 +943,16 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
   plan.call = call;
   plan.launch_core_num = launch_core_num;
   plan.launch_sync_start = launch_sync_start;
+  // All lanes share one launch spec. A synchronous publisher needs an anchor
+  // even when no lane defers completion. A5 Calendar uses it to avoid ordering
+  // independent branches across a peer wait, including inside recorded Graphs.
+  for (const auto& kernel : kernels) {
+    if (ir::IsHostBuildGraph(runtime_)) {
+      plan.launch_may_defer |= kernel->GetAttr<bool>(kAttrDeferredCompletionWaiter, false);
+      plan.launch_phase_anchor |= registrations_->UsesRemoteSignal(kernel);
+    }
+    AppendExternalPreflight(plan, kernel);
+  }
   plan.submit_expr = submit_expr;
   plan.capture_outputs = capture_outputs;
   return plan;
@@ -1052,11 +996,10 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildDirect
   TaskDispatchPlan plan = BuildTaskDispatchPlan(
       "// Task " + std::to_string(task_counter_) + ": " + callee_name, call, std::move(params),
       launch_core_num, launch_sync_start, submit.expr, ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-      std::move(submit.pre_lines));
+      std::move(submit.pre_lines), {callee_func});
   // Direct calls historically emit set_dependencies before the launch spec.
   plan.deps_before_launch = true;
   plan.guard_lines = BuildContiguityGuardLines(call, callee_func);
-  AppendExternalPreflight(plan, callee_func);
   return plan;
 }
 
@@ -1086,10 +1029,6 @@ void OrchestrationStmtCodegen::CheckWrapperNeedsNoContiguityGuard(const Function
 /// whose return type is not ``void``, and the runtime already turns every
 /// later ``submit_task`` / scope boundary into a no-op once a fatal is
 /// latched, so the guarded submit below never launches.
-///
-/// ``call->args_[i]`` binds ``callee_func->params_[i]`` for every tensor
-/// argument: a Call has full coverage, and a Submit's caller-supplied args are
-/// the leading region (its gap and CommCtx suffix carry no tensor operands).
 ///
 /// Backstop for caller-supplied operands; see kAttrRequireContiguousOperands.
 std::vector<std::string> OrchestrationStmtCodegen::BuildContiguityGuardLines(const CallPtr& call,
@@ -1132,12 +1071,10 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildSpmdCa
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, spmd_func);
   auto submit = BuildSingleKernelSubmit(core_type, kernel_func, func_id, task_var);
-  auto plan = BuildTaskDispatchPlan("// Spmd " + spmd_func->name_ + ": " + callee_name, call,
-                                    std::move(params), launch_core_num, launch_sync_start, submit.expr,
-                                    ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-                                    std::move(submit.pre_lines));
-  AppendExternalPreflight(plan, kernel_func);
-  return plan;
+  return BuildTaskDispatchPlan("// Spmd " + spmd_func->name_ + ": " + callee_name, call, std::move(params),
+                               launch_core_num, launch_sync_start, submit.expr,
+                               ShouldCaptureTaskOutputs(call, capture_plain_task_id),
+                               std::move(submit.pre_lines), {kernel_func});
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildAivOnlyGroupDispatchPlan(
@@ -1147,12 +1084,10 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildAivOnl
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, launch_func);
   auto submit = BuildSingleKernelSubmit(CoreType::VECTOR, aiv_func, aiv_id, task_var);
-  auto plan = BuildTaskDispatchPlan("// Group " + group_name + ": AIV-only SPMD", call, std::move(params),
-                                    launch_core_num, launch_sync_start, submit.expr,
-                                    ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-                                    std::move(submit.pre_lines));
-  AppendExternalPreflight(plan, aiv_func);
-  return plan;
+  return BuildTaskDispatchPlan("// Group " + group_name + ": AIV-only SPMD", call, std::move(params),
+                               launch_core_num, launch_sync_start, submit.expr,
+                               ShouldCaptureTaskOutputs(call, capture_plain_task_id),
+                               std::move(submit.pre_lines), {aiv_func});
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildMixedGroupDispatchPlan(
@@ -1168,13 +1103,10 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildMixedG
   std::vector<std::string> pre_lines{"MixedKernels mixed_" + std::to_string(task_counter_) + " = {" +
                                      std::to_string(aic_id) + ", " + std::to_string(aiv_id) + ", " +
                                      third_id + "};"};
-  auto plan =
-      BuildTaskDispatchPlan("// Group " + group_name + ": MixedKernels (AIC + AIV lanes)", call,
-                            std::move(params), launch_core_num, launch_sync_start, submit_expr,
-                            ShouldCaptureTaskOutputs(call, capture_plain_task_id), std::move(pre_lines));
-  AppendExternalPreflight(plan, aic_func);
-  AppendExternalPreflight(plan, aiv_func);
-  return plan;
+  return BuildTaskDispatchPlan("// Group " + group_name + ": MixedKernels (AIC + AIV lanes)", call,
+                               std::move(params), launch_core_num, launch_sync_start, submit_expr,
+                               ShouldCaptureTaskOutputs(call, capture_plain_task_id), std::move(pre_lines),
+                               {aic_func, aiv_func});
 }
 
 void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, const std::string& result_var,

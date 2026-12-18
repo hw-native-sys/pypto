@@ -52,7 +52,7 @@ REQUIRED = {
     "onboard-tests-a5",
     "system-tests-a5sim",
 }
-OPTIONAL = {"prebuild-wheels", "prebuild-wheels-github", "pre-commit", "clang-tidy"}
+OPTIONAL = {"pre-commit", "clang-tidy"}
 SERVING_RESULTS = {"serving-guard-a2a3": "a2a3-result", "serving-guard-a5": "a5-result"}
 CONDITIONAL = {
     "docs-examples": "docs_changed",
@@ -796,7 +796,7 @@ def aggregate(needs: dict[str, Any]) -> None:
                 failed.append(name)
     if failed:
         raise ValueError(f"Full CI did not pass required jobs: {', '.join(sorted(failed))}")
-    report("All required full CI jobs passed. Wheel warm-up jobs are advisory.")
+    report("All required full CI jobs passed.")
 
 
 def verified_event_run(repo: str, event: dict[str, Any], *, require_title: bool = True) -> dict[str, Any]:
@@ -987,8 +987,9 @@ def pr_result_passed(repo: str, run: dict[str, Any]) -> bool:
     if run["conclusion"] == "success":
         return True
     # The PR aggregate validates the job graph from its own revision, including
-    # required/conditional skips. Only wheel warm-up can leave a passing suite
-    # with a failed overall Actions conclusion.
+    # required/conditional skips. Keep rolling backward compatibility for
+    # historical or in-flight PR runs from older revisions where advisory wheel
+    # warm-up jobs could fail while full-result succeeded.
     failures = {
         job["name"].partition(" (")[0]
         for job in effective_jobs(repo, run)

@@ -209,6 +209,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/fold_no_op_reshape_pass.cpp
     src/ir/transforms/stamp_tfree_split_pass.cpp
     src/ir/transforms/insert_comm_fence_pass.cpp
+    src/ir/transforms/scalar_stale_read.cpp
     src/ir/transforms/materialize_runtime_scopes_pass.cpp
     src/ir/transforms/classify_iter_arg_carry_pass.cpp
     src/ir/transforms/fuse_create_assemble_to_slice_pass.cpp
@@ -228,6 +229,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/synthesize_allreduce_signals_pass.cpp
     src/ir/transforms/materialize_ccu_bindings.cpp
     src/ir/transforms/materialize_comm_domain_scopes_pass.cpp
+    src/ir/transforms/materialize_async_sessions_pass.cpp
     src/ir/transforms/lower_host_tensor_collectives_pass.cpp
     src/ir/transforms/lower_l2/ccu_collectives.cpp
     src/ir/transforms/lower_l2_tensor_collectives_pass.cpp
@@ -329,6 +331,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/cross_core_pipe.cpp
     src/ir/transforms/utils/deep_clone_utils.cpp
     src/ir/transforms/utils/dead_code_elimination.cpp
+    src/ir/transforms/utils/direction_abi.cpp
     src/ir/transforms/utils/graph_replay_invariant.cpp
     src/ir/transforms/utils/l0_tile_chooser.cpp
     src/ir/transforms/utils/loop_state_repair.cpp
@@ -383,6 +386,7 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_return_params_explicit.cpp
     src/ir/verifier/verify_hardware_loop_contract.cpp
     src/ir/verifier/verify_pipeline_loop_valid.cpp
+    src/ir/verifier/verify_async_sessions.cpp
     src/ir/verifier/verify_manual_deps_on_submit_only.cpp
     src/ir/verifier/verify_pipeline_resolved.cpp
     src/ir/verifier/verify_unroll_resolved.cpp
@@ -428,10 +432,13 @@ set(PYPTO_SOURCES
     src/codegen/pto/simt_codegen.cpp
     src/codegen/pto/pto_buffer_codegen.cpp
     src/codegen/pto/pto_control_flow_codegen.cpp
+    src/codegen/pto/pto_function_prep.cpp
     src/codegen/pto/pto_scalar_expr_codegen.cpp
     src/codegen/pto/pto_scalar_floor_div_mod_plan.cpp
     src/codegen/pto/pto_tensor_view_plan.cpp
     src/codegen/pto/pto_tile_storage_plan.cpp
+    src/codegen/pto/tile_shape_verifier.cpp
+    src/codegen/pto/multi_buffer_emitter.cpp
     src/codegen/pto/pto_type_utils.cpp
     src/codegen/distributed/distributed_codegen.cpp
     src/codegen/distributed/distributed_op_registry.cpp

@@ -9,15 +9,18 @@
 
 """Two-rank BF16 CCU allgather through generated modules and native registration."""
 
+import functools
 from contextlib import nullcontext
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
+from harness import st
 from pypto import passes
-from pypto.ir import DistributedConfig
 from pypto.runtime import RunConfig
+
+_MIXED_SIZE = 4096
 
 
 def _program(size, *, mixed_modes=False):
@@ -126,29 +129,38 @@ def _program(size, *, mixed_modes=False):
     return mixed_host
 
 
-@pytest.mark.platforms("a5")
-@pytest.mark.parametrize("size", [64, 1024])
+_CCU_CASES = [
+    pytest.param(
+        st.case(
+            functools.partial(_program, size),
+            name=f"ccu_bf16_allgather_s{size}_{rt_tag}",
+        ),
+        marks=pytest.mark.compile(runtime=runtime),
+    )
+    for runtime, rt_tag in (
+        (passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, "tmr"),
+        (passes.RuntimeKind.HOST_BUILD_GRAPH, "hbg"),
+    )
+    for size in (64, 1024)
+]
+
+
+@pytest.mark.platforms("a5", reason="CCU BF16 allgather requires A5 CCU engines")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
 @pytest.mark.parametrize("prepared", [False, True], ids=["one-shot", "prepared"])
-@pytest.mark.parametrize(
-    "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
-)
-def test_ccu_bf16_allgather(test_config, device_ids, size, prepared, runtime):
-    if len(device_ids) < 2:
-        pytest.skip("CCU allgather requires two devices")
+@st.cases(*_CCU_CASES)
+def test_ccu_bf16_allgather(case_run, prepared):
+    compiled = case_run.compiled
+    param_infos, _, _ = compiled._get_metadata()
+    size = int(param_infos[0].shape[2])
+
     inputs = (torch.arange(2 * size, dtype=torch.float32).reshape(2, 1, size) / 8 - size / 8).bfloat16()
     outputs = torch.zeros((2, 2, size), dtype=torch.bfloat16)
     if prepared:
         inputs.share_memory_()
         outputs.share_memory_()
-    with passes.PassContext([], runtime=runtime):
-        compiled = _program(size).compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform="a5",
-                distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-            ),
-        )
+
     config = RunConfig(platform="a5")
     context = compiled.prepare(config=config, persistent=True) if prepared else nullcontext()
     with context as worker:
@@ -163,28 +175,40 @@ def test_ccu_bf16_allgather(test_config, device_ids, size, prepared, runtime):
             assert torch.equal(outputs, expected)
 
 
-@pytest.mark.platforms("a5")
-def test_ccu_bf16_allgather_mixed_domains(test_config, device_ids):
-    if len(device_ids) < 2:
-        pytest.skip("CCU allgather requires two devices")
-    size = 4096
-    inputs = torch.arange(2 * size, dtype=torch.float32).reshape(2, 1, size).bfloat16()
-    outputs_sched = torch.full((2, 2, size), float("nan"), dtype=torch.bfloat16)
-    outputs_ms = torch.full_like(outputs_sched, float("nan"))
-    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-        compiled = _program(size, mixed_modes=True).compile(
-            inputs,
-            outputs_sched,
-            outputs_ms,
-            config=RunConfig(
-                platform="a5",
-                distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
+def _compare_exact_mixed(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    assert torch.equal(actual["outputs_sched"], expected["outputs_sched"])
+    assert torch.equal(actual["outputs_ms"], expected["outputs_ms"])
+
+
+def _mixed_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    gathered = tensors["inputs"][:, 0].unsqueeze(0).expand(2, -1, -1).contiguous()
+    return {"outputs_sched": gathered, "outputs_ms": gathered.clone()}
+
+
+@pytest.mark.platforms("a5", reason="CCU BF16 allgather requires A5 CCU engines")
+@pytest.mark.multi_card(2)
+@pytest.mark.compile(runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+@st.cases(
+    st.case(
+        functools.partial(_program, _MIXED_SIZE, mixed_modes=True),
+        inputs={
+            "inputs": st.tensor(
+                (2, 1, _MIXED_SIZE),
+                pl.BF16,
+                init=lambda: torch.arange(2 * _MIXED_SIZE, dtype=torch.float32)
+                .reshape(2, 1, _MIXED_SIZE)
+                .bfloat16(),
             ),
-        )
-    compiled(inputs, outputs_sched, outputs_ms, config=RunConfig(platform="a5"))
-    expected = inputs[:, 0].unsqueeze(0).expand(2, -1, -1)
-    assert torch.equal(outputs_sched, expected)
-    assert torch.equal(outputs_ms, expected)
+            "outputs_sched": st.full((2, 2, _MIXED_SIZE), float("nan"), pl.BF16),
+            "outputs_ms": st.full((2, 2, _MIXED_SIZE), float("nan"), pl.BF16),
+        },
+        golden=_mixed_golden,
+        compare=_compare_exact_mixed,
+        name="ccu_bf16_allgather_mixed_domains_4096",
+    ),
+)
+def test_ccu_bf16_allgather_mixed_domains(case_run):
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

@@ -36,13 +36,15 @@ class ScopedTraceCache {
  public:
   /// HOST helpers require normalized returns; non-strict queries keep ambiguous identities unknown.
   /// Device writebacks require unanimous parameter identities across returning core branches.
-  explicit ScopedTraceCache(bool require_terminal_returns = false);
+  /// Outlining can inspect inline calls without imposing HOST's control-flow restriction.
+  explicit ScopedTraceCache(bool require_terminal_returns = false, bool trace_inline_calls = false);
   ~ScopedTraceCache();
   ScopedTraceCache(const ScopedTraceCache&) = delete;
   ScopedTraceCache& operator=(const ScopedTraceCache&) = delete;
 
  private:
   bool previous_require_terminal_returns_;
+  bool previous_trace_inline_calls_;
 };
 
 /// Trace the first returned value back to a Param, requiring consensus across device branches.
@@ -117,10 +119,9 @@ std::vector<ReturnedValueBinding> AnalyzeReturnedValues(const FunctionPtr& func,
 
 /// Read the return->param map from @p func's explicit return contract.
 ///
-/// External declarations use kAttrExternalReturnParams instead of a ReturnStmt.
-/// Both this structural reader and the general tracer validate that contract;
-/// absent metadata permits only the complete ordered Out/InOut parameter list.
-/// Ambiguous or malformed external contracts raise a user-facing error.
+/// Non-void external declarations return each InOut tensor followed by each Out
+/// tensor. Both readers validate result count, dtype and shape against these slots.
+///
 ///
 /// For InCore/Group/Spmd/Graph/Orchestration, `NormalizeReturnOrder` rewrites each tensor param-writeback
 /// return to reference its param directly, and `IRProperty::ReturnParamsExplicit` verifies it. Once that

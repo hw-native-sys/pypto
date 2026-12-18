@@ -138,7 +138,7 @@ Tensor 的 `pl.col_sum(x, is_binary=True)` 使用编译器分配的静态二维�
 | [`batch_matmul`][pypto.language.batch_matmul] | `pl.` (t) | 批量矩阵乘，**只接受 tile 操作数**。张量请调 `pl.matmul` —— rank > 2 会在降级时派发到 `tile.batch_matmul` |
 | [`gemv`][pypto.language.tile.gemv] [`gemv_acc`][pypto.language.tile.gemv_acc] [`gemv_bias`][pypto.language.tile.gemv_bias] | `pl.` (t) | 矩阵-向量形式，`M == 1`。操作数配对与 `matmul` 相同（含 Ascend950 上的 FP8 / HF8 配对）；结果、累加器与 bias 为 FP32 / INT32 |
 | [`matmul_mx`][pypto.language.matmul_mx] [`matmul_mx_acc`][pypto.language.tile.matmul_mx_acc] [`matmul_mx_bias`][pypto.language.tile.matmul_mx_bias] | `pl.` (T/t) | A5 MX 块缩放矩阵乘。Tensor `matmul_mx` 使用定向的 2D data/scale tensor，返回 FP32。Tensor 支持两侧独立选择 FP8E4M3FN 或 FP8E5M2 或两侧均为打包 FP4（E2M1/E1M2，可混合）。打包 ND/DN Tensor 的形状按字节载体计，scale 和输出按逻辑维度计。Tile API 及其专有的 `_acc` 和 `_bias` 形式支持 FP8E4M3FN/FP8E5M2 的四种组合和两侧均为打包 FP4 的组合 |
-| [`gemv_mx`][pypto.language.tile.gemv_mx] [`gemv_mx_acc`][pypto.language.tile.gemv_mx_acc] [`gemv_mx_bias`][pypto.language.tile.gemv_mx_bias] | `pl.` (t) | A5 单行 MX 块缩放矩阵乘，支持 FP8 配对或打包 FP4 配对。左侧向量 scale 使用 `MX_A_ND`，物理向量宽度按 512 字节对齐，原生 FP4 的 K/N 必须全有效。FP32 累加器有 16 个物理行和 1 个有效行。MX GEMV 与 GEMM tile 形式支持 `acc_phase=pl.AccPhase.Partial` 或 `Final`；Final 结果使用 `pl.store(..., st_phase=pl.STPhase.Final)` 消费 |
+| [`gemv_mx`][pypto.language.tile.gemv_mx] [`gemv_mx_acc`][pypto.language.tile.gemv_mx_acc] [`gemv_mx_bias`][pypto.language.tile.gemv_mx_bias] | `pl.` (t) | A5 单行 MX 块缩放矩阵乘，支持 FP8 配对或打包 FP4 配对。左侧向量 scale 使用 `MX_A_ND`。从 Mat 搬运到 Left 时按 512 字节整块搬运。原生 FP4 支持静态的 K 和 N 尾块。FP32 累加器有 16 个物理行和 1 个有效行。MX GEMV 与 GEMM tile 形式支持 `acc_phase=pl.AccPhase.Partial` 或 `Final`；Final 结果使用 `pl.store(..., st_phase=pl.STPhase.Final)` 消费 |
 
 `pl.tile.matmul`、`pl.tile.matmul_acc` 和 GEMV 家族通过
 `acc_phase=pl.AccPhase` 选择生产者阶段。默认 `Unspecified` 保持现有行为；
@@ -185,9 +185,13 @@ Matmul 的 `acc_phase` 仅接受关键字传参；`matmul_acc` 保留现有 `ini
 
 | 算子 | 可达 | 作用 |
 | ---- | ---- | ---- |
-| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | 把一块 tile 推给对端核 |
-| [`tpop_from_aic`][pypto.language.system.tpop_from_aic] [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] | `pl.` | 弹出对端推来的 tile |
-| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | 把弹出的 slot 释放回生产者 |
+| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | 向对端核发送 Tile |
+| [`tpop_from_aic`][pypto.language.system.tpop_from_aic] [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] | `pl.` | 取得对端发送的 Tile |
+| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | 将 Tile 槽归还给生产端 |
+| [`talloc_gm_entry_to_aiv`][pypto.language.system.talloc_gm_entry_to_aiv] [`talloc_gm_entry_to_aic`][pypto.language.system.talloc_gm_entry_to_aic] | `pl.` | 取得 GM FIFO 槽的可写视图 |
+| [`tpush_gm_entry_to_aiv`][pypto.language.system.tpush_gm_entry_to_aiv] [`tpush_gm_entry_to_aic`][pypto.language.system.tpush_gm_entry_to_aic] | `pl.` | 通知对端 GM 槽已写好 |
+| [`tpop_gm_entry_from_aic`][pypto.language.system.tpop_gm_entry_from_aic] [`tpop_gm_entry_from_aiv`][pypto.language.system.tpop_gm_entry_from_aiv] | `pl.` | 等待并取得对端 GM 槽的可读视图 |
+| [`tfree_gm_entry_to_aic`][pypto.language.system.tfree_gm_entry_to_aic] [`tfree_gm_entry_to_aiv`][pypto.language.system.tfree_gm_entry_to_aiv] | `pl.` | 完成最后一次读取后归还 GM 槽 |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | 建立跨核管道 |
 | `set_quant_scalar` `set_quant_vector` | `pl.` / `pl.system.` | 设置 FP32 标量或 packed 64-bit 向量 Fixpipe 控制字 |
 | [`aiv_shard`][pypto.language.tile.aiv_shard] [`aic_gather`][pypto.language.tile.aic_gather] | `pl.` | 在 AIV lane 间分片 / 在 AIC 上聚回 |
@@ -222,7 +226,7 @@ push 与 pop 必须**配对**，且每次 pop 都必须有对应的 `tfree`。�
 
 | 操作 | API | 模式 | ReduceOp | Atomic | 支持的 dtype | 说明 |
 | ---- | --- | ---- | -------- | ------ | ------------ | ---- |
-| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh`（InCore + HOST），`ring`（InCore + HOST） | `Sum`、`Max`、`Min`、`Prod`（mesh）；仅 `Sum`（HOST ring） | — | FP16、FP32（mesh；编译期硬性检查）；HOST ring：仅 FP32（4 字节） | Mesh: 每步 O(N) 远程流量。Ring: 每步 O(N/P) 远程流量，2(P-1) 步。 |
+| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` 和 `ring`（InCore、CHIP、HOST） | `Sum`、`Max`、`Min`、`Prod`（HOST 和 CHIP ring 仅支持 `Sum`） | — | FP16、FP32（HOST 和 CHIP ring 仅支持 FP32） | HOST 两种模式均使用静态 `core_num`。CHIP 两种模式均支持运行时 INT16 核数，要求显式传入信号。 |
 | AllGather | [`pld.tensor.allgather`][pypto.language.distributed.op.tensor_ops.allgather] | — | — | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | 推式。输入和 target 必须是不同的 buffer。 |
 | ReduceScatter | [`pld.tensor.reduce_scatter`][pypto.language.distributed.op.tensor_ops.reduce_scatter] | — | `Sum`、`Max`、`Min`、`Prod`（InCore）；仅 `Sum`（HOST builtin） | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | 每个 rank 在调用前将全部 NR 个数据块写入。 |
 | Broadcast | [`pld.tensor.broadcast`][pypto.language.distributed.op.tensor_ops.broadcast] | — | — | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | Root 在调用前将数据写入。 |
@@ -236,6 +240,7 @@ push 与 pop 必须**配对**，且每次 pop 都必须有对应的 `tfree`。�
 | Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | 仅副作用的信号阻塞。 |
 | Deferred Wait | [`pld.system.defer_wait`][pypto.language.distributed.op.system_ops.defer_wait] | 仅 `Ge` | — | — | INT32 signal | 注册单调 counter 条件而不让 AIV 自旋；Simpler 保持普通 waiter TaskId 未完成，后续工作使用普通 `deps=[wait_tid]`。 |
 | 异步 GET | `pld.tile.get_async` | `cqe_policy`、`submit_mode`、`batch_size` | — | — | 连续 GM | A5 单 peer Scatter GET，支持核内等待或 task 完成。 |
+| 异步 PUT | `pld.tile.put_async` | `cqe_policy`、`submit_mode`、`batch_size` | — | — | 连续 GM | A5 单 peer Gather PUT，支持核内等待或 task 完成。 |
 | Remote Load | [`pld.tile.remote_load`][pypto.language.distributed.op.tile_ops.remote_load] | — | — | — | 任意（tile） | Tile 级跨 rank 加载。 |
 | Remote Store（tile） | [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store] | — | — | `None_` / `Add` | 任意（tile）用于 `None_`；`Add` 要求目标为 `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8`（`bf16` 需要 Ascend910 A2/A3） | Tile 级跨 rank 写入。 |
 | Remote Store（tensor） | [`pld.tensor.remote_store`][pypto.language.distributed.op.tensor_ops.remote_store] | — | — | `None_` / `Add` | 所有 GM dtype；`Add` 要求目标为 `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8`（`bf16` 需要 Ascend910 A2/A3） | 将一个*计算得到*的张量级值跨 rank 写入；1:1 lower 为 [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store]，中间没有 GM 往返。 |

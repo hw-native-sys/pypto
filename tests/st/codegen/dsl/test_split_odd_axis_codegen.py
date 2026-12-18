@@ -18,10 +18,9 @@ import re
 
 import pypto.language as pl
 import pytest
-
-torch = pytest.importorskip("torch")
-
-from pypto.runtime import RunConfig  # noqa: E402
+import torch
+from harness import st
+from pypto.runtime import RunConfig
 
 ROWS, COLS, K = 16, 128, 128
 HALF = ROWS // 2
@@ -178,42 +177,34 @@ def runtime_tail_store_first(
     return out
 
 
-def _args(valid_m: int):
-    return [
-        torch.randn(valid_m, K, dtype=torch.bfloat16),
-        torch.randn(COLS, K, dtype=torch.bfloat16),
-        torch.empty(ROWS, COLS, dtype=torch.float32),
-    ]
+_ODD_ROWS_CASE = st.case(
+    odd_rows,
+    inputs={
+        "a": st.randn((ODD_VALID_M, K), pl.BF16, seed=0),
+        "w": st.randn((COLS, K), pl.BF16, seed=1),
+        "out": st.empty((ROWS, COLS), pl.FP32),
+    },
+    name="odd_rows",
+)
+
+_RUNTIME_TAIL_CASE = st.case(
+    runtime_tail_rows,
+    inputs={
+        "a": st.randn((ROWS, K), pl.BF16, seed=0),
+        "w": st.randn((COLS, K), pl.BF16, seed=1),
+        "vt": st.full((1,), 12, pl.INDEX),
+        "out": st.empty((ROWS, COLS), pl.FP32),
+    },
+    name="runtime_tail_rows",
+)
 
 
-@pytest.fixture(scope="session")
-def odd_rows_pto(tmp_path_factory) -> str:
-    """Codegen-only .pto for the odd-extent kernel, emitted once and shared.
-
-    The dump directory comes from ``tmp_path_factory`` so that concurrent pytest
-    workers never share (and delete) one another's output.
-
-    PTO codegen writes the .pto before the downstream kernel-compilation step
-    (simpler_setup), which is absent in a codegen-only CI env, so a post-codegen
-    failure is captured rather than raised.
-    """
-    dump_dir = tmp_path_factory.mktemp("split_odd_axis")
-    cfg = RunConfig(platform="a2a3", codegen_only=True, save_kernels=True, save_kernels_dir=str(dump_dir))
-    error: Exception | None = None
-    try:
-        odd_rows.compile(*_args(ODD_VALID_M), config=cfg)
-    except Exception as e:  # noqa: BLE001 - see docstring
-        error = e
-    ptos = sorted(dump_dir.rglob("*.pto"))
-    assert ptos, f"codegen emitted no .pto under {dump_dir}; compile raised: {error!r}"
+def _emitted_pto(case_run: st.CaseRun) -> str:
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    ptos = sorted(case_run.work_dir.rglob("*.pto"))
+    assert ptos, f"codegen emitted no .pto under {case_run.work_dir}"
     return ptos[0].read_text()
-
-
-def _lowered_half(program_text: str, suffix: str) -> str:
-    """One lowered function body from the printed program."""
-    match = re.search(rf"def (\w+_{suffix})\(", program_text)
-    assert match, program_text[:400]
-    return program_text.split(f"def {match.group(1)}")[1].split("\n    def ")[0]
 
 
 def _pto_half(pto_text: str, suffix: str) -> str:
@@ -224,13 +215,17 @@ def _pto_half(pto_text: str, suffix: str) -> str:
     return pto_text.split(f"func.func @{match.group(1)}(")[1].split("func.func")[0]
 
 
-def test_odd_valid_extent_takes_the_odd_split_code(odd_rows_pto):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_ODD_ROWS_CASE)
+def test_odd_valid_extent_takes_the_odd_split_code(case_run: st.CaseRun) -> None:
     """Both ends of the transport agree on ``TILE_UP_DOWN_ODD``.
 
     The push, the pop and the slot release all name the same pipe, so a code
     that differed between them would place the lanes on different bands.
     """
-    pto = odd_rows_pto
+    pto = _emitted_pto(case_run)
 
     assert re.search(r"pto\.tpush_to_aiv\(.*?\) \{split = 3\}", _pto_half(pto, "aic")), pto
     aiv = _pto_half(pto, "aiv")
@@ -238,17 +233,23 @@ def test_odd_valid_extent_takes_the_odd_split_code(odd_rows_pto):
     assert "pto.tfree_from_aic {split = 3}" in aiv, aiv
 
 
-def test_odd_pop_carries_a_per_lane_row_extent_and_the_full_column_box(odd_rows_pto):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_ODD_ROWS_CASE)
+def test_odd_pop_carries_a_per_lane_row_extent_and_the_full_column_box(case_run: st.CaseRun) -> None:
     """The ODD code is only half the contract: PTOAS also wants per-lane operands.
 
     The row extent is the lane's own (``clamp(15 - lane * 8, 0, 8)`` -> 8 / 7);
     the column extent stays the physical box, because the pop strides the GM slot
     with it and the producer wrote the box.
     """
-    aiv = _pto_half(odd_rows_pto, "aiv")
+    aiv = _pto_half(_emitted_pto(case_run), "aiv")
 
     pop = next(line for line in aiv.splitlines() if "pto.tpop_from_aic" in line)
-    row_ssa, col = re.search(r"pto\.tpop_from_aic\((%\w+), (%\w+)\)", pop).groups()
+    match = re.search(r"pto\.tpop_from_aic\((%\w+), (%\w+)\)", pop)
+    assert match is not None, pop
+    row_ssa, col = match.groups()
     assert col == f"%c{COLS}_index", pop
     # The row operand is a min/max clamp over the lane index, not a constant.
     assert re.search(rf"{re.escape(row_ssa)} = arith\.minsi", aiv), aiv
@@ -302,28 +303,11 @@ def test_explicit_region_odd_box_is_refused_with_unplaceable_lanes():
     assert "pl.tile.set_validshape" in message, message
 
 
-@pytest.fixture(scope="session")
-def runtime_tail_pto(tmp_path_factory) -> str:
-    """Codegen-only .pto for the runtime-extent kernel."""
-    dump_dir = tmp_path_factory.mktemp("split_runtime_tail")
-    cfg = RunConfig(platform="a2a3", codegen_only=True, save_kernels=True, save_kernels_dir=str(dump_dir))
-    error: Exception | None = None
-    try:
-        runtime_tail_rows.compile(
-            torch.randn(ROWS, K, dtype=torch.bfloat16),
-            torch.randn(COLS, K, dtype=torch.bfloat16),
-            torch.tensor([12], dtype=torch.int64),
-            torch.empty(ROWS, COLS, dtype=torch.float32),
-            config=cfg,
-        )
-    except Exception as e:  # noqa: BLE001 - see odd_rows_pto
-        error = e
-    ptos = sorted(dump_dir.rglob("*.pto"))
-    assert ptos, f"codegen emitted no .pto under {dump_dir}; compile raised: {error!r}"
-    return ptos[0].read_text()
-
-
-def test_runtime_extent_pops_the_full_box(runtime_tail_pto):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_RUNTIME_TAIL_CASE)
+def test_runtime_extent_pops_the_full_box(case_run: st.CaseRun) -> None:
     """The per-lane extent must NOT reach the pop.
 
     pto-isa reads lane 1's band offset off the popped tile's own split-axis
@@ -332,15 +316,19 @@ def test_runtime_extent_pops_the_full_box(runtime_tail_pto):
     early for ``v = 12``, and silently, since nothing else disagrees. A pop of
     the full box carries no operands at all and lands on the box half.
     """
-    aiv = _pto_half(runtime_tail_pto, "aiv")
+    aiv = _pto_half(_emitted_pto(case_run), "aiv")
 
     assert re.search(r"pto\.tpop_from_aic \{split = 1\}", aiv), aiv
     assert "pto.tpop_from_aic(" not in aiv, f"the pop must carry no per-lane extent:\n{aiv}"
 
 
-def test_runtime_extent_lands_on_the_first_consumer(runtime_tail_pto):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_RUNTIME_TAIL_CASE)
+def test_runtime_extent_lands_on_the_first_consumer(case_run: st.CaseRun) -> None:
     """Widening the pop must not LOSE the extent — it moves one op downstream."""
-    aiv = _pto_half(runtime_tail_pto, "aiv")
+    aiv = _pto_half(_emitted_pto(case_run), "aiv")
 
     # clamp(v - lane * 8, 0, 8), materialized for the consumer rather than the pop.
     assert re.search(r"arith\.minsi", aiv), aiv

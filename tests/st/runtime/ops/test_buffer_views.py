@@ -48,21 +48,25 @@ def _golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return {"out": out}
 
 
-_SOURCE = (torch.arange(512, dtype=torch.float32).reshape(16, 32) * 13 - 1777) / 16
+def _make_source(dtype: torch.dtype) -> torch.Tensor:
+    return ((torch.arange(512, dtype=torch.float32).reshape(16, 32) * 13 - 1777) / 16).to(dtype)
 
 
 @st.cases(
     *[
-        st.case(
-            _view_entry,
-            _SOURCE.to(dtype),
-            torch.full((48, 128), -777, dtype=dtype),
-            name=f"buffer_views_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
-            golden=_golden,
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _view_entry,
+                inputs={
+                    "source": st.tensor((16, 32), dtype, init=lambda dtype=dtype: _make_source(dtype)),
+                    "out": st.full((48, 128), -777, dtype),
+                },
+                name=f"buffer_views_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
+                golden=_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for planner in _PLANNERS
         for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.int32)
@@ -72,7 +76,10 @@ _SOURCE = (torch.arange(512, dtype=torch.float32).reshape(16, 32) * 13 - 1777) /
 def test_public_buffer_views(case_run, request):
     case_run.assert_passed()
     assert case_run.case.get_enable_buffer_ir()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None, "Buffer case bypassed the precompile pipeline"
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -90,7 +97,7 @@ def test_public_buffer_views(case_run, request):
         assert text.count("pto.treshape") == 3
         assert text.count("pto.tload ins(") == 1 and text.count("pto.tstore ins(") == 3
         assert "pto.tmov" not in text and "pto.textract" not in text
-        assert (" addr = " in text) == (case_run.case.memory_planner != passes.MemoryPlanner.PTOAS)
+        assert (" addr = " in text) == (case_run.case.get_memory_planner() != passes.MemoryPlanner.PTOAS)
 
 
 @pl.jit.incore
@@ -200,68 +207,94 @@ def _reinterpret_window_golden(tensors):
 
 @st.cases(
     *[
-        st.case(
-            _static_windows_entry,
-            torch.arange(4096, dtype=torch.float32).reshape(64, 64).to(dtype),
-            torch.full((128, 64), -777, dtype=dtype),
-            name=f"static_windows_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
-            golden=_static_windows_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _static_windows_entry,
+                inputs={
+                    "source": st.tensor(
+                        (64, 64),
+                        dtype,
+                        init=lambda dtype=dtype: torch.arange(4096, dtype=torch.float32)
+                        .reshape(64, 64)
+                        .to(dtype),
+                    ),
+                    "out": st.full((128, 64), -777, dtype),
+                },
+                name=f"static_windows_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
+                golden=_static_windows_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
         for dtype in (torch.float16, torch.float32, torch.int32)
     ],
     *[
-        st.case(
-            _overlapping_assemble_entry,
-            torch.arange(2048, dtype=torch.float32).reshape(32, 64),
-            torch.empty((32, 64)),
-            name=f"overlapping_assemble_{planner.name.lower()}",
-            golden=_overlapping_assemble_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _overlapping_assemble_entry,
+                inputs={
+                    "source": st.arange(2048, dtype=torch.float32, shape=(32, 64)),
+                    "out": st.empty((32, 64), torch.float32),
+                },
+                name=f"overlapping_assemble_{planner.name.lower()}",
+                golden=_overlapping_assemble_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ],
     *[
-        st.case(
-            _disjoint_assemble_entry,
-            torch.arange(128 * 256, dtype=torch.float32).reshape(128, 256),
-            torch.empty((128, 256)),
-            name=f"disjoint_assemble_{planner.name.lower()}",
-            golden=_disjoint_assemble_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _disjoint_assemble_entry,
+                inputs={
+                    "source": st.arange(128 * 256, dtype=torch.float32, shape=(128, 256)),
+                    "out": st.empty((128, 256), torch.float32),
+                },
+                name=f"disjoint_assemble_{planner.name.lower()}",
+                golden=_disjoint_assemble_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ],
     *[
-        st.case(
-            _chained_disjoint_assemble_entry,
-            torch.arange(128 * 256, dtype=torch.float32).reshape(128, 256),
-            torch.empty((128, 256)),
-            name=f"chained_disjoint_assemble_{planner.name.lower()}",
-            golden=_chained_disjoint_assemble_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _chained_disjoint_assemble_entry,
+                inputs={
+                    "source": st.arange(128 * 256, dtype=torch.float32, shape=(128, 256)),
+                    "out": st.empty((128, 256), torch.float32),
+                },
+                name=f"chained_disjoint_assemble_{planner.name.lower()}",
+                golden=_chained_disjoint_assemble_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ],
     *[
-        st.case(
-            _reinterpret_window_entry,
-            torch.arange(2048, dtype=torch.float32).reshape(32, 64),
-            torch.empty((16, 64), dtype=torch.int32),
-            name=f"reinterpret_window_{planner.name.lower()}",
-            golden=_reinterpret_window_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _reinterpret_window_entry,
+                inputs={
+                    "source": st.arange(2048, dtype=torch.float32, shape=(32, 64)),
+                    "out": st.empty((16, 64), torch.int32),
+                },
+                name=f"reinterpret_window_{planner.name.lower()}",
+                golden=_reinterpret_window_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ],
@@ -269,7 +302,10 @@ def _reinterpret_window_golden(tensors):
 @pytest.mark.platforms("a2a3", "a2a3sim", reason="Static Buffer views default to a2/a3.")
 def test_default_static_buffer_windows(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -537,15 +573,25 @@ def _dynamic_golden(tensors: dict[str, torch.Tensor], *, kind: str) -> dict[str,
 
 @st.cases(
     *[
-        st.case(
-            entry,
-            (torch.arange(4096).reshape(64, 64).remainder(37) - 18).to(dtype),
-            torch.full((448, 64), -777, dtype=dtype),
-            name=f"dynamic_{kind}_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
-            golden=partial(_dynamic_golden, kind=kind),
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                entry,
+                inputs={
+                    "source": st.tensor(
+                        (64, 64),
+                        dtype,
+                        init=lambda dtype=dtype: (
+                            (torch.arange(4096).reshape(64, 64).remainder(37) - 18).to(dtype)
+                        ),
+                    ),
+                    "out": st.full((448, 64), -777, dtype),
+                },
+                name=f"dynamic_{kind}_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
+                golden=partial(_dynamic_golden, kind=kind),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for kind, entry in (
             ("nested", _dynamic_nested_entry),
@@ -561,7 +607,10 @@ def _dynamic_golden(tensors: dict[str, torch.Tensor], *, kind: str) -> dict[str,
 @pytest.mark.platforms("a2a3", "a2a3sim", reason="Dynamic Vec Buffer rollout is limited to a2/a3.")
 def test_default_dynamic_buffer_windows(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -645,10 +694,11 @@ def _dynamic_state_entry(source: pl.Tensor, config: pl.Tensor, out: pl.InOut[pl.
     return out
 
 
-_STATE_CONFIG = torch.tensor(
-    [(0, 0, 0), (1, 1, 1), (7, 13, 2), (16, 32, 3), (16, 0, 2), (0, 32, 1), (0, 0, 0)],
-    dtype=torch.int64,
-)
+def _make_state_config() -> torch.Tensor:
+    return torch.tensor(
+        [(0, 0, 0), (1, 1, 1), (7, 13, 2), (16, 32, 3), (16, 0, 2), (0, 32, 1), (0, 0, 0)],
+        dtype=torch.int64,
+    )
 
 
 def _dynamic_state_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -677,16 +727,26 @@ def _dynamic_state_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.T
 
 @st.cases(
     *[
-        st.case(
-            _dynamic_state_entry,
-            (torch.arange(4096).reshape(64, 64).remainder(17) - 8).to(dtype),
-            _STATE_CONFIG,
-            torch.full((2240, 64), -777, dtype=dtype),
-            name=f"dynamic_state_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
-            golden=_dynamic_state_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _dynamic_state_entry,
+                inputs={
+                    "source": st.tensor(
+                        (64, 64),
+                        dtype,
+                        init=lambda dtype=dtype: (
+                            (torch.arange(4096).reshape(64, 64).remainder(17) - 8).to(dtype)
+                        ),
+                    ),
+                    "config": st.tensor((7, 3), torch.int64, init=_make_state_config),
+                    "out": st.full((2240, 64), -777, dtype),
+                },
+                name=f"dynamic_state_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
+                golden=_dynamic_state_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
         for dtype in (torch.float16, torch.float32, torch.int32)
@@ -695,7 +755,10 @@ def _dynamic_state_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.T
 @pytest.mark.platforms("a2a3", "a2a3sim", reason="Dynamic Buffer state rollout is limited to a2/a3.")
 def test_default_dynamic_buffer_state(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)

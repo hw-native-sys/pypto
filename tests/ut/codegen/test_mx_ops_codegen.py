@@ -1090,16 +1090,16 @@ class Program:
     @pytest.mark.parametrize(
         "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
     )
-    @pytest.mark.parametrize("m", [32, 64])
+    @pytest.mark.parametrize(("m", "n"), [(32, 192), (64, 192), (16, 16)])
     @pytest.mark.parametrize("lhs_dtype", [pl.FP4E2M1X2, pl.FP4E1M2X2])
     @pytest.mark.parametrize("rhs_dtype", [pl.FP4E2M1X2, pl.FP4E1M2X2])
     @pytest.mark.parametrize("lhs_layout", [pl.ND, pl.DN])
     @pytest.mark.parametrize("rhs_layout", [pl.ND, pl.DN])
     def test_tensor_native_fp4_matmul(
-        self, lhs_dtype, rhs_dtype, lhs_layout, rhs_layout, planner, m, tmp_path
+        self, lhs_dtype, rhs_dtype, lhs_layout, rhs_layout, planner, m, n, tmp_path
     ):
         lhs_rows, lhs_cols = (m // 2, 128) if lhs_layout == pl.DN else (m, 64)
-        rhs_rows, rhs_cols = (64, 192) if rhs_layout == pl.DN else (128, 96)
+        rhs_rows, rhs_cols = (64, n) if rhs_layout == pl.DN else (128, n // 2)
         lhs_s0, lhs_s1 = (1, lhs_rows) if lhs_layout == pl.DN else (lhs_cols, 1)
         rhs_s0, rhs_s1 = (1, rhs_rows) if rhs_layout == pl.DN else (rhs_cols, 1)
 
@@ -1115,9 +1115,9 @@ class Program:
                 b: pl.Tensor[
                     [rhs_rows, rhs_cols], rhs_dtype, pl.TensorView(stride=[rhs_s0, rhs_s1], layout=rhs_layout)
                 ],
-                sb: pl.Tensor[[4, 192], pl.FP8E8M0, pl.MX_B_NN],
-                out: pl.Out[pl.Tensor[[m, 192], pl.FP32]],
-            ) -> pl.Tensor[[m, 192], pl.FP32]:
+                sb: pl.Tensor[[4, n], pl.FP8E8M0, pl.MX_B_NN],
+                out: pl.Out[pl.Tensor[[m, n], pl.FP32]],
+            ) -> pl.Tensor[[m, n], pl.FP32]:
                 out = pl.assemble(out, pl.matmul_mx(a, sa, b, sb), [0, 0])
                 return out
 
@@ -1133,8 +1133,8 @@ class Program:
         rhs_token = "f4E2M1x2" if rhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
         assert "pto.tcvt" not in mlir
         assert f"loc=left, dtype=!pto.{lhs_token}, rows={m}, cols=128" in mlir
-        assert f"loc=right, dtype=!pto.{rhs_token}, rows=128, cols=192" in mlir
-        assert f"loc=acc, dtype=f32, rows={m}, cols=192" in mlir
+        assert f"loc=right, dtype=!pto.{rhs_token}, rows=128, cols={n}" in mlir
+        assert f"loc=acc, dtype=f32, rows={m}, cols={n}" in mlir
         assert "pto.tmatmul.mx" in mlir
         _assert_fixed_mx_scale_addresses(mlir)
         cpp = _assemble_mx(mlir, tmp_path)
@@ -1144,19 +1144,22 @@ class Program:
         "memory, physical, valid",
         [
             (pl.Mem.Vec, (16, 32), (8, 32)),
-            (pl.Mem.Mat, (32, 32), (16, 32)),
-            (pl.Mem.Left, (32, 32), (16, 32)),
-            (pl.Mem.Right, (32, 64), (8, 64)),
+            (pl.Mem.Mat, (32, 64), (16, 32)),
+            (pl.Mem.Left, (32, 64), (16, 32)),
+            (pl.Mem.Right, (64, 64), (8, 64)),
         ],
     )
     def test_fp4_set_validshape_uses_memory_space_units(self, memory, physical, valid):
-        carrier_rows = 32 if memory == pl.Mem.Right else 16
+        carrier_rows = 64 if memory == pl.Mem.Right else 16
+        carrier_cols = 64 if memory in (pl.Mem.Mat, pl.Mem.Left) else 32
 
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def main(self):
-                created = pl.tile.create([carrier_rows, 32], dtype=pl.FP4E2M1X2, target_memory=memory)
+                created = pl.tile.create(
+                    [carrier_rows, carrier_cols], dtype=pl.FP4E2M1X2, target_memory=memory
+                )
                 pl.set_validshape(created, 8, 32)
 
         mlir = _emit_incore_mlir(Program)
@@ -2591,7 +2594,8 @@ def test_mx_scale_gather_two_pages_has_expected_b_nn_bytes(tmp_path):
 
 @pytest.mark.parametrize("use_gemv", [False, True], ids=["gemm", "gemv"])
 @pytest.mark.parametrize("assemble", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)])
-def test_mx_matrix_family_accumulation_phases(tmp_path, use_gemv, assemble):
+@pytest.mark.parametrize("bias_n, active_n", [(64, 32), (16, 16)])
+def test_mx_matrix_family_accumulation_phases(tmp_path, use_gemv, assemble, bias_n, active_n):
     m = 1 if use_gemv else 16
     family = "gemv_mx" if use_gemv else "matmul_mx"
     a_scale_layout = "MX_A_ND" if use_gemv else "MX_A_ZZ"
@@ -2607,15 +2611,15 @@ class Program:
         a_s: pl.Tensor[[{m}, 4], pl.FP8E8M0, pl.{a_scale_layout}],
         b: pl.Tensor[[128, 32], pl.FP8E5M2],
         b_s: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
-        bias: pl.Tensor[[1, 32], pl.FP32],
+        bias: pl.Tensor[[1, {bias_n}], pl.FP32],
         out: pl.Out[pl.Tensor[[{m}, 32], pl.FP32]],
         out_bias: pl.Out[pl.Tensor[[{m}, 32], pl.FP32]],
     ):
         lhs = pl.load(a, [0, 0], [{m}, {lhs_k_physical}], valid_shape=[{m}, 128])
         lhs_scale = pl.load(a_s, [0, 0], [{m}, 4])
-        rhs = pl.load(b, [0, 0], [128, 32])
-        rhs_scale = pl.load(b_s, [0, 0], [4, 32])
-        bias_tile = pl.load(bias, [0, 0], [1, 32])
+        rhs = pl.load(b, [0, 0], [128, 32], valid_shape=[128, {active_n}])
+        rhs_scale = pl.load(b_s, [0, 0], [4, 32], valid_shape=[4, {active_n}])
+        bias_tile = pl.load(bias, [0, 0], [1, {bias_n}])
         c = pl.{family}(lhs, lhs_scale, rhs, rhs_scale, acc_phase=pl.AccPhase.Partial)
         c = pl.{family}_acc(c, lhs, lhs_scale, rhs, rhs_scale, acc_phase=pl.AccPhase.Final)
         pl.store(c, [0, 0], out, st_phase=pl.STPhase.Final)
@@ -2637,6 +2641,12 @@ class Program:
             line for line in mlir.splitlines() if "_scale_vector = pto.make_tensor_view" in line
         )
         assert "{layout = #pto.layout<nd>}" in scale_view
+        bias_op = next(line for line in mlir.splitlines() if "pto.tgemv.mx.bias ins(" in line)
+        # Narrow Acc rather than extending a small Bias window beyond its
+        # actual allocation. The 16-row Acc pitch remains the same.
+        window_n = min(bias_n, 32)
+        assert f"loc=bias, dtype=f32, rows=1, cols={window_n}" in bias_op.split("outs(")[0]
+        assert f"loc=acc, dtype=f32, rows=16, cols={window_n}" in bias_op.split("outs(")[1]
 
     if assemble:
         cpp = _assemble_mx(mlir, tmp_path)
@@ -2645,25 +2655,217 @@ class Program:
         assert cpp.count(f"{intrinsic}<pto::AccPhase::Final>(") == 2
 
 
+@pytest.mark.parametrize("narrow_k", [False, True], ids=["dynamic", "constant-update"])
+def test_mx_gemm_checks_live_k_against_physical_scale_groups(narrow_k):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            k: pl.Scalar[pl.INDEX],
+            a: pl.Tensor[[16, 128], pl.FP8E4M3FN],
+            a_s: pl.Tensor[[16, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            b: pl.Tensor[[128, 32], pl.FP8E5M2],
+            b_s: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ):
+            lhs = pl.move(pl.load(a, [0, 0], [16, 128], valid_shape=[16, k]), pl.Mem.Left)
+            lhs_scale = pl.load(a_s, [0, 0], [16, 4])
+            rhs = pl.move(pl.load(b, [0, 0], [128, 32], valid_shape=[k, 32]), pl.Mem.Right)
+            rhs_scale = pl.load(b_s, [0, 0], [4, 32])
+            if narrow_k:
+                pl.tile.set_validshape(lhs, 16, 64)
+                pl.tile.set_validshape(rhs, 64, 32)
+            pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
+
+    if narrow_k:
+        with pytest.raises(ValueError, match="matching physical and valid K for MX scale groups"):
+            _emit_incore_mlir(Program)
+        return
+    mlir = _emit_incore_mlir(Program)
+    before_mad = mlir[: mlir.index("pto.tmatmul.mx ins(")]
+    # k=64 needs two scale groups, while physical K=128 requires four.
+    assert before_mad.count("MAD_MX requires matching physical and valid K for MX scale groups") == 2
+    assert len(re.findall(r"arith.cmpi eq, %c128_index, %\w+ : index", before_mad)) == 2
+    # Each operand now equals the same 64-aligned K. No further K guards are needed.
+    assert "MAD operands require matching valid K" not in before_mad
+    assert "MAD_MX valid K must be divisible by 64" not in before_mad
+
+
+def test_mx_gemm_checks_specialized_pipeline_tail():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            a: pl.Tensor[[16, 320], pl.FP8E4M3FN],
+            a_s: pl.Tensor[[16, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            b: pl.Tensor[[320, 32], pl.FP8E5M2],
+            b_s: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ):
+            for i in pl.pipeline(0, 3, stage=2):
+                k = pl.min(128, 320 - i * 128)
+                lhs = pl.load(a, [0, i * 128], [16, 128], valid_shape=[16, k])
+                rhs = pl.load(b, [i * 128, 0], [128, 32], valid_shape=[k, 32])
+                lhs_scale = pl.load(a_s, [0, 0], [16, 4])
+                rhs_scale = pl.load(b_s, [0, 0], [4, 32])
+                pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
+
+    # The final iteration specializes valid K to 64 with storage for K=128.
+    with pytest.raises(ValueError, match="matching physical and valid K for MX scale groups"):
+        _emit_incore_mlir(Program)
+
+
+def test_mx_gemv_bias_window_carries_dynamic_validity():
+    # The general dynamic GEMV verifier is a separate PTOAS limitation.
+    # Even for that case, every generated subview must describe live validity
+    # explicitly, including a wider physical Bias source.
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            n: pl.Scalar[pl.INDEX],
+            a: pl.Tensor[[1, 128], pl.FP8E4M3FN],
+            a_s: pl.Tensor[[1, 4], pl.FP8E8M0, pl.MX_A_ND],
+            b: pl.Tensor[[128, 64], pl.FP8E5M2],
+            b_s: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
+            bias: pl.Tensor[[1, 128], pl.FP32],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
+        ):
+            lhs = pl.load(a, [0, 0], [1, 512], valid_shape=[1, 128])
+            lhs_scale = pl.load(a_s, [0, 0], [1, 4])
+            rhs = pl.load(b, [0, 0], [128, 64], valid_shape=[128, n])
+            rhs_scale = pl.load(b_s, [0, 0], [4, 64], valid_shape=[4, n])
+            bias_tile = pl.load(bias, [0, 0], [1, 128])
+            c = pl.gemv_mx_bias(lhs, lhs_scale, rhs, rhs_scale, bias_tile)
+            pl.store(c, [0, 0], out)
+
+    mlir = _emit_incore_mlir(Program)
+    assert "requires matching physical and valid K for MX scale groups" not in mlir
+    window = next(line for line in mlir.splitlines() if "gemv_bias_window = pto.subview" in line)
+    assert "sizes [1, 64] valid [" in window
+    assert "v_col=?" in window.split("->")[1]
+
+
+def test_mx_fp8_alignment_depends_on_the_consumer():
+    reset_for_testing()
+    set_backend_type(BackendType.Ascend950)
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            sa: pl.Tensor[[1, 16], pl.FP8E8M0, pl.MX_A_ND],
+            sb: pl.Tensor[[16, 32], pl.FP8E8M0, pl.MX_B_NN],
+        ):
+            first = pl.tile.create([1, 512], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            scaled = pl.tile.create([1, 512], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            plain = pl.tile.create([1, 512], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            right = pl.tile.create([512, 32], pl.FP8E5M2, target_memory=pl.Mem.Right)
+            scale_a = pl.move(pl.load(sa, [0, 0], [1, 16]), pl.Mem.LeftScale)
+            scale_b = pl.move(pl.load(sb, [0, 0], [16, 32]), pl.Mem.RightScale)
+            _a = pl.gemv(first, right)
+            _b = pl.gemv_mx(scaled, scale_a, right, scale_b)
+            _c = pl.gemv(plain, right)
+
+    program = passes.allocate_memory_addr()(passes.init_mem_ref()(Program))
+    body = next(iter(program.functions.values())).body
+    assert isinstance(body, ir.SeqStmts)
+    offsets = {}
+    for stmt in body.stmts:
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.var.type, ir.TileType):
+            ref = stmt.var.type.memref
+            if ref is not None and isinstance(ref.byte_offset_, ir.ConstInt):
+                offsets[stmt.var.name_hint] = ref.byte_offset_.value
+    # Place the over-aligned MX buffer first, then the ordinary FP8 buffers
+    # back-to-back without forcing 1024-byte alignment on them.
+    assert [offsets[name] for name in ("first", "scaled", "plain")] == [512, 0, 1024]
+
+
+def test_mixed_mx_alignment_fits_full_left_capacity_after_reuse():
+    # Four simultaneously live Left tiles exactly fill L0A. A placement
+    # ordered by name would interleave two 512-byte gaps before MX buffers;
+    # packing and address assignment must instead use the same ordering.
+    reset_for_testing()
+    set_backend_type(BackendType.Ascend950)
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            sa: pl.Tensor[[64, 12], pl.FP8E8M0, pl.MX_A_ZZ],
+            sb: pl.Tensor[[12, 32], pl.FP8E8M0, pl.MX_B_NN],
+        ):
+            a = pl.tile.create([16, 272], pl.FP16, target_memory=pl.Mem.Left)
+            b = pl.tile.create([64, 384], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            c = pl.tile.create([16, 240], pl.FP16, target_memory=pl.Mem.Left)
+            d = pl.tile.create([64, 384], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            ra = pl.tile.create([272, 32], pl.FP16, target_memory=pl.Mem.Right)
+            rb = pl.tile.create([384, 32], pl.FP8E5M2, target_memory=pl.Mem.Right)
+            rc = pl.tile.create([240, 32], pl.FP16, target_memory=pl.Mem.Right)
+            scale_a = pl.move(pl.load(sa, [0, 0], [64, 12]), pl.Mem.LeftScale)
+            scale_b = pl.move(pl.load(sb, [0, 0], [12, 32]), pl.Mem.RightScale)
+            _a = pl.matmul(a, ra)
+            _b = pl.matmul_mx(b, scale_a, rb, scale_b)
+            _c = pl.matmul(c, rc)
+            _d = pl.matmul_mx(d, scale_a, rb, scale_b)
+
+    initialized = passes.init_mem_ref()(Program)
+    program = passes.allocate_memory_addr()(passes.memory_reuse()(initialized))
+    body = next(iter(program.functions.values())).body
+    assert isinstance(body, ir.SeqStmts)
+    ranges: dict[str, tuple[int, int]] = {}
+    for stmt in body.stmts:
+        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint in ("a", "b", "c", "d"):
+            assert isinstance(stmt.var.type, ir.TileType)
+            ref = stmt.var.type.memref
+            assert ref is not None and isinstance(ref.byte_offset_, ir.ConstInt)
+            ranges[stmt.var.name_hint] = (ref.byte_offset_.value, ref.size_)
+    assert set(ranges) == {"a", "b", "c", "d"}
+    assert all(ranges[name][0] % 1024 == 0 for name in ("b", "d"))
+    intervals = sorted(ranges.values())
+    assert intervals[0][0] == 0
+    assert all(
+        offset + size == next_offset for (offset, size), (next_offset, _) in zip(intervals, intervals[1:])
+    )
+    assert sum(intervals[-1]) == 65536
+
+
 @pytest.mark.ptoas_compile
-def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path):
+@pytest.mark.parametrize(("active_k", "active_n"), [(1024, 64), (64, 32)])
+@pytest.mark.parametrize("reset_validity", [False, True])
+def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path, active_k, active_n, reset_validity):
+    groups = active_k // 32
+    carrier_k = active_k // 2
+
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             a: pl.Tensor[[1, 512], pl.FP4E2M1X2],
-            a_s: pl.Tensor[[1, 32], pl.FP8E8M0, pl.MX_A_ND],
+            a_s: pl.Tensor[[1, groups], pl.FP8E8M0, pl.MX_A_ND],
             b: pl.Tensor[[64, 512], pl.FP4E1M2X2],
-            b_s: pl.Tensor[[32, 64], pl.FP8E8M0, pl.MX_B_NN],
+            b_s: pl.Tensor[[groups, 64], pl.FP8E8M0, pl.MX_B_NN],
             out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ):
-            lhs_mat = pl.load(a, [0, 0], [1, 512], target_memory=pl.Mem.Mat)
+            lhs_mat = pl.load(a, [0, 0], [1, 512], valid_shape=[1, carrier_k], target_memory=pl.Mem.Mat)
             lhs = pl.move(lhs_mat, pl.Mem.Left)
-            rhs_nk = pl.load(b, [0, 0], [64, 512], target_memory=pl.Mem.Mat)
+            rhs_nk = pl.load(
+                b, [0, 0], [64, 512], valid_shape=[active_n, carrier_k], target_memory=pl.Mem.Mat
+            )
             rhs = pl.move(pl.tile.transpose_view(rhs_nk), pl.Mem.Right)
-            lhs_scale = pl.load(a_s, [0, 0], [1, 32])
-            rhs_scale = pl.load(b_s, [0, 0], [32, 64])
+            if reset_validity:
+                # Setter and allocation definitions use carrier units. L0A's
+                # vector packs K, while L0B packs N.
+                pl.tile.set_validshape(lhs, 1, carrier_k)
+                pl.tile.set_validshape(rhs, active_k, active_n // 2)
+            lhs_scale = pl.load(a_s, [0, 0], [1, groups])
+            rhs_scale = pl.load(b_s, [0, 0], [groups, 64], valid_shape=[groups, active_n])
             c = pl.gemv_mx(lhs, lhs_scale, rhs, rhs_scale)
             pl.store(c, [0, 0], out)
 
@@ -2672,6 +2874,9 @@ def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path):
     line = next(line for line in mlir.splitlines() if "pto.tgemv.mx ins(" in line)
     assert "loc=left, dtype=!pto.f4E2M1x2, rows=1, cols=1024" in line
     assert "loc=right, dtype=!pto.f4E1M2x2, rows=1024, cols=64" in line
+    if active_k == 64:
+        assert "v_row=1, v_col=64" in line
+        assert "v_row=64, v_col=32" in line
     cpp = _assemble_mx(mlir, tmp_path)
     assert "TGEMV_MX(" in cpp
 

@@ -675,7 +675,7 @@ class StorageRootAnalysis : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StorageLocation> init_locations;
     init_locations.reserve(op->iter_args_.size());
     for (const auto& iter_arg : op->iter_args_) {
@@ -685,8 +685,9 @@ class StorageRootAnalysis : public IRVisitor {
         RegisterVarLocation(iter_arg, location);
       }
     }
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
 
+    const bool is_for = IsA<ForStmt>(op);
     auto yield = op->body_;
     for (size_t i = 0; i < op->iter_args_.size() && i < op->return_vars_.size(); ++i) {
       auto location = init_locations[i];
@@ -698,39 +699,8 @@ class StorageRootAnalysis : public IRVisitor {
         }
         location = MergeLocations(location, yield_location);
       }
-      location = MaybeConservativeRegionsForTensorType(location, op->return_vars_[i]->GetType());
-      if (ExceedsRootAlternativeLimit(location)) {
-        RegisterUnsupportedLocation(op->return_vars_[i]);
-      } else if (HasLocation(location)) {
-        RegisterVarLocation(op->return_vars_[i], location);
-      }
-    }
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    std::vector<StorageLocation> init_locations;
-    init_locations.reserve(op->iter_args_.size());
-    for (const auto& iter_arg : op->iter_args_) {
-      auto location = ResolveExpr(iter_arg->initValue_);
-      init_locations.push_back(location);
-      if (HasLocation(location)) {
-        RegisterVarLocation(iter_arg, location);
-      }
-    }
-    IRVisitor::VisitStmt_(op);
-
-    auto yield = op->body_;
-    for (size_t i = 0; i < op->iter_args_.size() && i < op->return_vars_.size(); ++i) {
-      auto location = init_locations[i];
-      if (yield && i < yield->yield_values_.size()) {
-        auto yield_location = ResolveExpr(yield->yield_values_[i]);
-        if (!HasLocation(location) || !HasLocation(yield_location)) {
-          RegisterUnsupportedLocation(op->return_vars_[i]);
-          continue;
-        }
-        location = MergeLocations(location, yield_location);
-      }
-      location = UnknownRegionsFor(location);
+      location = is_for ? MaybeConservativeRegionsForTensorType(location, op->return_vars_[i]->GetType())
+                        : UnknownRegionsFor(location);
       if (ExceedsRootAlternativeLimit(location)) {
         RegisterUnsupportedLocation(op->return_vars_[i]);
       } else if (HasLocation(location)) {
@@ -958,13 +928,8 @@ class SubmitTaskIdCollector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    PropagateLoopCarriedTaskIds(op->iter_args_, op->return_vars_, op->body_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    IRVisitor::VisitLoopStmt_(op);
     PropagateLoopCarriedTaskIds(op->iter_args_, op->return_vars_, op->body_);
   }
 
@@ -1386,16 +1351,17 @@ class AutoDepMutator : public IRMutator {
                                     op->leading_comments_);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    if (prior_stack_.empty()) return IRMutator::VisitStmt_(op);
-    if (IsStaticSingleTripLoop(op)) {
-      auto result = IRMutator::VisitStmt_(op);
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (prior_stack_.empty()) return IRMutator::VisitLoopStmt_(op);
+    const auto for_stmt = As<ForStmt>(op);
+    if (IsStaticSingleTripLoop(for_stmt)) {
+      auto result = IRMutator::VisitLoopStmt_(op);
       if (auto new_for = As<ForStmt>(result)) {
         RemapSingleTripLoopAccessTaskIds(new_for);
       }
       return result;
     }
-    const auto static_trip_count = StaticPositiveTripCount(op);
+    const auto static_trip_count = StaticPositiveTripCount(for_stmt);
     const bool dynamic_loop = !static_trip_count.has_value();
     const size_t current_loop_depth = loop_depth_ + 1;
     ++loop_depth_;
@@ -1403,7 +1369,7 @@ class AutoDepMutator : public IRMutator {
       dynamic_loop_depth_stack_.push_back(current_loop_depth);
       dynamic_loop_id_stack_.push_back(next_dynamic_loop_id_++);
     }
-    auto result = IRMutator::VisitStmt_(op);
+    auto result = IRMutator::VisitLoopStmt_(op);
     if (dynamic_loop) {
       dynamic_loop_id_stack_.pop_back();
       dynamic_loop_depth_stack_.pop_back();
@@ -1416,24 +1382,11 @@ class AutoDepMutator : public IRMutator {
       // Only summarize top-level dynamic parallel carriers for now. Nested
       // dynamic producers need extra dominance/hoisting rules; keep their
       // existing conservative fallback behavior.
-    } else if (dynamic_loop && op->kind_ == ForKind::Parallel && current_loop_depth == 1) {
+    } else if (dynamic_loop && for_stmt && for_stmt->kind_ == ForKind::Parallel && current_loop_depth == 1) {
       if (auto new_for = As<ForStmt>(result)) {
         RemapDynamicParallelLoopAccessTaskIds(new_for);
       }
     }
-    return result;
-  }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    if (prior_stack_.empty()) return IRMutator::VisitStmt_(op);
-    const size_t current_loop_depth = loop_depth_ + 1;
-    ++loop_depth_;
-    dynamic_loop_depth_stack_.push_back(current_loop_depth);
-    dynamic_loop_id_stack_.push_back(next_dynamic_loop_id_++);
-    auto result = IRMutator::VisitStmt_(op);
-    dynamic_loop_id_stack_.pop_back();
-    dynamic_loop_depth_stack_.pop_back();
-    --loop_depth_;
     return result;
   }
 

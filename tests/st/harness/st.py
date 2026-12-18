@@ -10,152 +10,181 @@
 """How a system test declares its cases.
 
 A case must be a **collection-time value**, not a statement inside the test
-body.  The pre-compile pool has to know every case before any test body runs,
-and the only way to hand pytest a value that early is to parametrize with it::
+body, and its declaration must perform zero PyTorch tensor allocations or
+computations during ``pytest`` collection::
 
+    import pypto.language as pl
     from harness import st
     from examples.basics.elementwise import tile_add_128   # @pl.jit
 
     @st.cases(
-        st.case(tile_add_128, a, b, out, golden=lambda t: t["a"] + t["b"]),
+        st.case(
+            tile_add_128,
+            inputs={
+                "a": st.randn((128, 128), pl.FP32, seed=0),
+                "b": st.randn((128, 128), pl.FP32, seed=1),
+                "c": st.zeros((128, 128), pl.FP32),
+            },
+            golden=lambda t: t["a"] + t["b"],
+        ),
     )
     def test_tile_add(case_run):
         case_run.assert_passed()
 
 ``st.cases`` is a thin wrapper over ``pytest.mark.parametrize``, so the case
 object lands in ``item.callspec.params["_st_case"]`` and the harness reads it
-directly.  It replaces the previous discovery route, which parsed the test
-function's source and re-evaluated its constructor call with a miniature AST
-interpreter — a route that could not see a ``@pl.jit`` test at all, and that
-fell back silently to per-case inline compilation whenever an argument would
-not resolve.
-
-Usage note: declare the case at module level or inside the decorator call.
-Building it inside the test body puts it back out of reach of collection.
+directly without executing PyTorch code at collection time or under
+``--codegen-only``.
 """
 
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
-from pypto.ir.pass_manager import OptimizationStrategy
+import torch
 from pypto.jit import JITFunction
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.passes import MemoryPlanner
-from pypto.runtime.runner import RunResult
-from pypto.runtime.tensor_spec import ScalarSpec
+from pypto.runtime.runner import RunConfig, RunResult
 
 from harness.core.case import Case, from_legacy
-from harness.core.harness import TensorSpec
-from harness.core.kernel_source import IRKernel, JitKernel, ProgramKernel
+from harness.core.kernel_source import (
+    IRKernel,
+    JitKernel,
+    ProgramKernel,
+    TensorDescriptor,
+    make_arange_descriptor,
+    make_empty_descriptor,
+    make_full_descriptor,
+    make_ones_descriptor,
+    make_rand_descriptor,
+    make_randint_descriptor,
+    make_randn_descriptor,
+    make_tensor_descriptor,
+    make_zeros_descriptor,
+)
 
 
-def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them would only hide them
+def tensor(
+    shape: Sequence[int] | int,
+    dtype: Any,
+    init: int | float | bool | Callable[[], torch.Tensor] | None = None,
+) -> TensorDescriptor:
+    """Declare a zero-allocation tensor descriptor with optional constant or lazy callable *init*."""
+    return make_tensor_descriptor(shape, dtype, init=init)
+
+
+def randn(shape: Sequence[int] | int, dtype: Any, *, seed: int = 0) -> TensorDescriptor:
+    """Declare a deterministic standard-normal tensor materialized lazily via a local ``Generator``."""
+    return make_randn_descriptor(shape, dtype, seed=seed)
+
+
+def rand(shape: Sequence[int] | int, dtype: Any, *, seed: int = 0) -> TensorDescriptor:
+    """Declare a deterministic uniform ``[0, 1)`` tensor materialized lazily via a local ``Generator``."""
+    return make_rand_descriptor(shape, dtype, seed=seed)
+
+
+def randint(
+    low: int,
+    high: int,
+    shape: Sequence[int] | int,
+    dtype: Any,
+    *,
+    seed: int = 0,
+) -> TensorDescriptor:
+    """Declare a deterministic integer/cast tensor in ``[low, high)`` materialized lazily."""
+    return make_randint_descriptor(low, high, shape, dtype, seed=seed)
+
+
+def zeros(shape: Sequence[int] | int, dtype: Any) -> TensorDescriptor:
+    """Declare a zero-initialized tensor descriptor."""
+    return make_zeros_descriptor(shape, dtype)
+
+
+def ones(shape: Sequence[int] | int, dtype: Any) -> TensorDescriptor:
+    """Declare a one-initialized tensor descriptor."""
+    return make_ones_descriptor(shape, dtype)
+
+
+def full(shape: Sequence[int] | int, fill_value: int | float | bool, dtype: Any) -> TensorDescriptor:
+    """Declare a constant-filled tensor descriptor."""
+    return make_full_descriptor(shape, fill_value, dtype)
+
+
+def empty(shape: Sequence[int] | int, dtype: Any) -> TensorDescriptor:
+    """Declare an uninitialized tensor descriptor allocated only at materialization time."""
+    return make_empty_descriptor(shape, dtype)
+
+
+def arange(
+    *bounds: int | float,
+    dtype: Any,
+    shape: Sequence[int] | int | None = None,
+) -> TensorDescriptor:
+    """Declare a 1-D or reshaped ``arange`` tensor descriptor without collection-time allocation."""
+    return make_arange_descriptor(*bounds, dtype=dtype, shape=shape)
+
+
+def case(  # noqa: PLR0913 -- 7-parameter pure workload, golden, and validation contract
     kernel: Any,
-    *sample_args: Any,
+    *,
+    inputs: Any = None,
     name: str | None = None,
-    inputs: dict[str, Any] | None = None,
     golden: Any | None = None,
-    tensors: list[TensorSpec] | None = None,
-    scalars: list[ScalarSpec] | None = None,
-    platform: str | None = None,
-    strategy: OptimizationStrategy = OptimizationStrategy.Default,
-    memory_planner: MemoryPlanner | None = None,
-    enable_pypto_l0c_double_buffer: bool | None = None,
     rtol: float = 1e-5,
     atol: float = 1e-5,
     compare: Any | None = None,
-    enable_buffer_ir: bool = True,
 ) -> Case:
     """Build one :class:`~harness.core.case.Case`.
 
-    The kernel source is chosen from what *kernel* is, so the test does not
-    name it: a ``@pl.jit`` function becomes a ``JitKernel``, an ``ir.Program``
-    an ``IRKernel``, anything else (a ``@pl.program`` class, or a factory
-    returning one) a ``ProgramKernel``.
+    A ``Case`` describes only the workload and its numerical truth. Target
+    platforms, compilation knobs, and runtime DFX diagnostics belong on pytest
+    markers (``@pytest.mark.platforms(...)``, ``@pytest.mark.compile(...)``,
+    ``@pytest.mark.dfx(...)``).
 
     Args:
-        kernel: The kernel under test.
-        *sample_args: Sample tensors, positionally, for a ``@pl.jit`` kernel.
-            They carry the shape/dtype contract and are the case's real inputs,
-            so the tensor list is derived from them.
-        name: Case identity — the artifact cache key and the parametrize id.
-            Defaults to a name derived from the kernel and its specialization.
-        inputs: Sample tensors by parameter name, for a ``@pl.jit`` kernel that
-            reads better bound by keyword. Combines with *sample_args*.
+        kernel: ``@pl.jit`` function, ``@pl.program`` class / factory, or ``ir.Program``.
+        inputs: Named lazy input specification:
+            - ``dict`` mapping parameter names (or tuple keys of correlated names)
+              to :class:`TensorDescriptor`, zero-arg callables, or scalar/constexpr values;
+            - zero-arg ``callable`` evaluated once at materialization time returning a ``dict``
+              keyed by parameter name;
+            - ``None`` when all parameter shapes and dtypes are annotated in the kernel signature.
+        name: Case identity -- the artifact cache key and the parametrize id.
+            Defaults to a deterministic name derived from the kernel and static inputs.
         golden: Called once in the parent with every tensor by name; returns
             the output tensor, a dict of output name to tensor, or ``None``
             after mutating in place.
-        tensors: Declare the tensor list explicitly. Required for a
-            ``@pl.program`` / ``ir.Program`` kernel, which cannot derive it.
-        scalars: Scalar TaskArg slots, after all tensor slots.
-        platform: Pin one platform; ``None`` follows the session matrix.
-        strategy: Pass-pipeline optimization strategy.
-        memory_planner: On-chip memory planner.
-        enable_pypto_l0c_double_buffer: Opt in to dbC=2 under the PyPTO planner.
-        enable_buffer_ir: Select supported whole kernels for Buffer IR (default True);
-            retain the verified final program as ``buffer_ir.msgpack``.
         rtol: Relative tolerance for the default elementwise comparison.
         atol: Absolute tolerance for the default elementwise comparison.
-        compare: Replace the elementwise comparison. Called in the parent as
-            ``compare(actual, expected)`` with dicts of output name to tensor,
-            and raises ``AssertionError`` to fail — the same ``assert`` the
-            test wrote before it became a case. For an assertion that is not
-            per-element, such as a Frobenius relative error::
-
-                def rel_err_under(limit):
-                    def compare(actual, expected):
-                        for name, got in actual.items():
-                            ref = expected[name].float()
-                            rel = (got.float() - ref).norm() / ref.norm()
-                            assert rel < limit, f"{name}: rel_err {rel:.3e} > {limit}"
-                    return compare
-
-            ``rtol`` / ``atol`` are ignored when this is set.
+        compare: Replace the elementwise comparison with ``compare(actual, expected)``.
 
     Returns:
         The case, ready to hand to :func:`cases`.
     """
     if isinstance(kernel, JITFunction):
-        source = JitKernel(kernel, *sample_args, **(inputs or {}))
+        source: JitKernel | IRKernel | ProgramKernel = JitKernel(kernel, inputs=inputs)
     elif isinstance(kernel, _ir.Program):
-        if name is None:
-            raise ValueError("st.case(ir.Program) needs an explicit name= — a Program carries none")
-        source = IRKernel(kernel, name=name)
+        prog_name = name or (getattr(kernel, "name", None) or None)
+        if prog_name is None:
+            raise ValueError("st.case(ir.Program) needs an explicit name= -- a Program carries none")
+        source = IRKernel(kernel, name=prog_name)
     else:
-        if sample_args or inputs:
-            raise ValueError(
-                f"st.case({kernel!r}): sample arguments only apply to a @pl.jit kernel. "
-                "A @pl.program declares its shapes in its annotations; pass tensors=[...] "
-                "to say how they are filled."
-            )
-        source = ProgramKernel(kernel, name=name)
+        source = ProgramKernel(kernel, name=name, inputs=inputs)
 
     return Case(
         kernel=source,
         name=name or source.cache_id(),
-        tensors=tensors,
+        inputs=inputs,
         golden=golden,
-        scalars=scalars or [],
-        platform=platform,
-        strategy=strategy,
-        memory_planner=memory_planner,
-        enable_pypto_l0c_double_buffer=enable_pypto_l0c_double_buffer,
-        enable_buffer_ir=enable_buffer_ir,
         rtol=rtol,
         atol=atol,
         compare=compare,
     )
 
 
-def _unwrap_entry(entry: Any) -> "tuple[Case, str]":
-    """Return ``(case, id)`` for one :func:`cases` entry.
-
-    An entry is either a bare :class:`Case` or a ``pytest.param(case, marks=...)``
-    wrapping one. ``pytest.param`` returns a ``ParameterSet`` namedtuple carrying
-    ``values`` / ``marks`` / ``id``; it is matched structurally rather than by
-    importing pytest's private class.
-    """
+def _unwrap_entry(entry: Any) -> tuple[Case, str]:
+    """Return ``(case, id)`` for one :func:`cases` entry."""
     if isinstance(entry, Case):
         return entry, entry.name
     values = getattr(entry, "values", None)
@@ -172,38 +201,7 @@ def _unwrap_entry(entry: Any) -> "tuple[Case, str]":
 
 
 def cases(*entries: Any) -> Any:
-    """Parametrize a test over *entries*, one item per case.
-
-    Per-case markers go through pytest's own mechanism::
-
-        @st.cases(
-            st.case(kernel_a, x, out, golden=...),
-            pytest.param(
-                st.case(kernel_b, x, out, golden=...),
-                marks=pytest.mark.skip(reason="codegen bug: ..."),
-            ),
-        )
-        def test_kernels(case_run):
-            case_run.assert_passed()
-
-    A skipped case is also left out of pre-compilation, so it costs nothing.
-    Markers that apply to every case (``@pytest.mark.platforms``) stay on the
-    test function or its class as usual.
-
-    Args:
-        *entries: Each a :class:`Case` from :func:`case`, or a
-            ``pytest.param(case, marks=...)`` wrapping one.
-
-    Returns:
-        A ``pytest.mark.parametrize`` decorator binding the harness-owned
-        ``_st_case`` argument; tests reach the case through ``case_run``.
-
-    Raises:
-        ValueError: No entries were given, an entry wraps something other than a
-            single case, or two cases share a name — duplicate names would
-            collide in the artifact cache and produce indistinguishable ids.
-        TypeError: An entry is neither a Case nor a ``pytest.param``.
-    """
+    """Parametrize a test over *entries*, one item per case."""
     if not entries:
         raise ValueError("st.cases() needs at least one case")
     unwrapped = [_unwrap_entry(e) for e in entries]
@@ -213,31 +211,30 @@ def cases(*entries: Any) -> Any:
         raise ValueError(
             f"st.cases(): duplicate case name(s) {duplicates}; names must be unique within a run"
         )
-    # ``_st_case``, not ``case``: several suites already parametrize their own
-    # ``case`` argument (test_expand_ops, the all_to_all_v skew tests), and a
-    # harness-owned param must not collide with a test's own. Mirrors the
-    # existing ``_st_platform``. The pytest id still comes from ids, so the
-    # underscore never shows up in a node id.
     return pytest.mark.parametrize("_st_case", list(entries), ids=[i for _, i in unwrapped])
 
 
+def precompile(*entries: Case) -> Any:
+    """Register one or more :class:`Case` objects for card-free Stage 1 precompilation."""
+    if not entries:
+        raise ValueError("st.precompile() needs at least one case")
+    for entry in entries:
+        if not isinstance(entry, Case):
+            raise TypeError(f"st.precompile(): expected Case instances, got {type(entry).__name__}")
+    names = [entry.name for entry in entries]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise ValueError(
+            f"st.precompile(): duplicate case name(s) {duplicates}; names must be unique within a run"
+        )
+    mark = pytest.Mark("_st_precompile", entries, {}, _ispytest=True)
+    return pytest.MarkDecorator(mark, _ispytest=True)
+
+
 def rel_err_under(limit: float) -> Any:
-    """A :func:`case` ``compare=`` that bounds the Frobenius relative error.
+    """A :func:`case` ``compare=`` that bounds the Frobenius relative error."""
 
-    ``‖actual - expected‖_F / ‖expected‖_F < limit``, per output. This is the
-    assertion a matmul-shaped test wants: accumulation order across cores and
-    tiles moves individual elements far more than it moves the tensor as a
-    whole, so an elementwise tolerance loose enough to pass would stop catching
-    anything.
-
-    Args:
-        limit: The exclusive upper bound on the relative error.
-
-    Returns:
-        A comparator for ``st.case(..., compare=...)``.
-    """
-
-    def compare(actual: "dict[str, Any]", expected: "dict[str, Any]") -> None:
+    def compare(actual: dict[str, Any], expected: dict[str, Any]) -> None:
         for name, got in actual.items():
             reference = expected[name].float()
             rel_err = ((got.float() - reference).norm() / reference.norm()).item()
@@ -247,18 +244,25 @@ def rel_err_under(limit: float) -> Any:
 
 
 class CaseRun:
-    """What a test asserts on after its case has run.
-
-    Attributes:
-        case: The case that produced this run.
-        result: The raw ``RunResult`` from the harness.
-    """
+    """What a test asserts on after its case has run."""
 
     __test__ = False  # not a pytest test class
 
-    def __init__(self, case_obj: Case, result: RunResult):
-        self.case = case_obj
+    def __init__(
+        self,
+        case: Case,
+        result: RunResult,
+        config: RunConfig | None = None,
+        *,
+        stages: tuple[str, ...] = ("compile", "execute", "validate"),
+        runner: Any | None = None,
+    ) -> None:
+        self.case = case
         self.result = result
+        self.config = config
+        self._stages = stages
+        self._runner = runner
+        self._compiled_program: Any | None = None
 
     @property
     def passed(self) -> bool:
@@ -269,44 +273,60 @@ class CaseRun:
         return self.result.error
 
     @property
-    def work_dir(self) -> Path | None:
-        """The compiled artifact directory, or ``None`` if it was not cached.
+    def compiled(self) -> Any:
+        """Ready-to-dispatch ``CompiledProgram`` or ``DistributedCompiledProgram`` for Stage-1-only runs."""
+        if "execute" in self._stages:
+            raise AssertionError(
+                "case_run.compiled is only available under @pytest.mark.stages('compile'); "
+                "Stage 2 already executed automatically."
+            )
+        if not self.passed:
+            raise AssertionError(f"{self.case.name} failed: {self.error}")
+        if self._compiled_program is None:
+            if self._runner is None:
+                raise AssertionError(f"{self.case.name}: CaseRun has no TestRunner bound for Stage 1 compile")
+            self._compiled_program = self._runner.compile(self.case)
+        return self._compiled_program
 
-        Where the generated kernels, ``golden.py`` and any ``dfx_outputs/``
-        live — for a test that asserts on artifacts rather than only on the
-        numeric result.
-        """
+    @property
+    def work_dir(self) -> Path:
+        """The compiled/execution artifact directory for this case run."""
         from harness.core.test_runner import artifact_work_dir  # noqa: PLC0415
 
-        return artifact_work_dir(self.case)
+        if "execute" not in self._stages:
+            result_dir = getattr(self.result, "_work_dir", None)
+            if isinstance(result_dir, Path):
+                return result_dir
+        resolved = artifact_work_dir(self.case)
+        if resolved is not None:
+            return resolved
+        result_dir = getattr(self.result, "_work_dir", None)
+        if isinstance(result_dir, Path):
+            return result_dir
+        raise AssertionError(
+            f"{self.case.name}: no artifact directory available after running the case. "
+            "Run the case through CaseRun / TestRunner.run() before reading case_run.work_dir."
+        )
 
     def dfx(self, relpath: str) -> Path:
-        """Path to one file this run's DFX collection wrote, asserted to exist.
+        """Path to one file this run's DFX collection wrote, asserted to exist."""
+        from pypto.runtime.runner import _dfx_file  # noqa: PLC0415
 
-        Relative to ``work_dir/dfx_outputs``. Reading the artifact from the
-        case's own directory is what makes a DFX assertion safe to run
-        concurrently: the previous route globbed a shared ``build_output`` for
-        files that appeared during the run and took the newest by mtime, which
-        silently picks up another case's record whenever two runs overlap.
-        """
-        assert self.work_dir is not None, (
-            f"{self.case.name}: no artifact directory -- the case was not pre-compiled, "
-            "so its DFX output cannot be located. Declare it with @st.cases(...)."
-        )
-        path = self.work_dir / "dfx_outputs" / relpath
-        assert path.exists(), (
-            f"{self.case.name}: expected DFX output at {path}. "
-            "Pass --enable-chip-swimlane (or --dump-args) to collect it."
+        prefix = self.work_dir / "dfx_outputs"
+        path = _dfx_file(prefix, relpath)
+        if path is None:
+            parts = Path(relpath).parts
+            if len(parts) >= 3 and (prefix / parts[0] / parts[1]).is_dir():
+                path = _dfx_file(prefix / parts[0] / parts[1], str(Path(*parts[2:])))
+        assert path is not None, (
+            f"{self.case.name}: expected DFX output at {prefix / relpath}. "
+            "Mark the test with @pytest.mark.dfx(...) (or pass --enable-chip-swimlane / --dump-args) "
+            "to collect it."
         )
         return path
 
     def swimlane(self) -> dict[str, Any]:
-        """This run's chip swimlane record, read through the runtime's converter.
-
-        The runtime writes the record as raw ``aicore_tasks`` / ``aicpu_tasks``
-        plus ``metadata``; the unified ``tasks`` view every assertion reads is
-        rebuilt by the converter, never present in the file itself.
-        """
+        """This run's chip swimlane record, read through the runtime's converter."""
         from harness.swimlane import read_swimlane  # noqa: PLC0415
 
         return read_swimlane(self.dfx("chip_swimlane_records.json"))
@@ -320,14 +340,69 @@ class CaseRun:
 
 
 @pytest.fixture
-def case_run(_st_case: Case, test_runner: Any) -> CaseRun:
-    """Run the item's case and return its result.
+def case_run(_st_case: Case, test_runner: Any, test_config: RunConfig) -> CaseRun:
+    """Run the item's selected stages (compile -> execute -> validate) and return its :class:`CaseRun`."""
+    from harness.core.test_runner import get_current_item_stages  # noqa: PLC0415
 
-    Requesting ``test_runner`` is what routes the case through the pre-compile
-    and batched-execute pipeline: ``pytest_itemcollected`` marks any item whose
-    fixture closure reaches ``test_runner`` as ``device_batch``.
-    """
-    return CaseRun(_st_case, test_runner.run(_st_case))
+    stages: tuple[str, ...] = (
+        getattr(test_config, "_stages", None)
+        or get_current_item_stages()
+        or (("compile",) if test_config.codegen_only else ("compile", "execute", "validate"))
+    )
+    if stages == ("compile",):
+        return CaseRun(
+            _st_case,
+            test_runner.compile_stage1(_st_case),
+            config=test_config,
+            stages=stages,
+            runner=test_runner,
+        )
+    if stages == ("compile", "execute"):
+        return CaseRun(
+            _st_case,
+            test_runner.run(_st_case, validate=False),
+            config=test_config,
+            stages=stages,
+        )
+    return CaseRun(
+        _st_case,
+        test_runner.run(_st_case, validate=True),
+        config=test_config,
+        stages=stages,
+    )
 
 
-__all__ = ["Case", "CaseRun", "case", "case_run", "cases", "from_legacy", "rel_err_under"]
+@pytest.fixture
+def case_handle(case_run: CaseRun, test_config: RunConfig) -> Iterator[Callable[..., Any] | None]:
+    """Bind a single-chip compile-stage case for repeated calls with test-supplied inputs."""
+    from harness.worker_lease import register_case_with_lease  # noqa: PLC0415
+
+    case_run.assert_passed()
+    if test_config.codegen_only:
+        yield None
+        return
+    with register_case_with_lease(case_run.compiled, test_config) as handle:
+        yield handle
+
+
+__all__ = [
+    "Case",
+    "CaseRun",
+    "TensorDescriptor",
+    "arange",
+    "case",
+    "case_handle",
+    "case_run",
+    "cases",
+    "empty",
+    "from_legacy",
+    "full",
+    "ones",
+    "precompile",
+    "rand",
+    "randint",
+    "randn",
+    "rel_err_under",
+    "tensor",
+    "zeros",
+]

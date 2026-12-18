@@ -54,7 +54,6 @@ def _contract():
 
 def _declaration(name, source, core, contract):
     plan = plan_call(contract)
-    names = [parameter.name for parameter in contract.parameters]
     annotations = []
     for parameter, direction in zip(contract.parameters, plan.parameter_directions):
         spec = parameter.type
@@ -66,11 +65,9 @@ def _declaration(name, source, core, contract):
         for index in plan.result_parameters
     )
     result_type = f"tuple[{returns}]" if len(plan.result_parameters) > 1 else returns
-    result_names = ", ".join(names[index] for index in plan.result_parameters)
     return f"""
     @pl.function(type=pl.FunctionType.{core}, external_source={str(source)!r})
     def {name}(self, {", ".join(annotations)}) -> {result_type}:
-        pl.func_attr({{"external_return_params": [{result_names}]}})
         ...
 """
 
@@ -102,7 +99,6 @@ def _program(tmp_path, variant, core="AIV"):
 
     @pl.function(type=pl.FunctionType.AIV, external_source={str(source)!r})
     def consumer(self, state: {_TENSOR}, data: {_TENSOR}, result: pl.Out[{_TENSOR}]) -> {_TENSOR}:
-        pl.func_attr({{"external_return_params": [result]}})
         ...
 """
     bodies = {
@@ -184,14 +180,12 @@ import pypto.language as pl
 class Views:
     @pl.function(type=pl.FunctionType.AIV, external_source={str(source)!r})
     def update(self, view: pl.InOut[pl.Tensor[[16], pl.FP32]]) -> pl.Tensor[[16], pl.FP32]:
-        pl.func_attr({{"external_return_params": [view]}})
         ...
 
     @pl.function(type=pl.FunctionType.AIV, external_source={str(source)!r})
     def consume(
         self, root: pl.Tensor[[32], pl.FP32], out: pl.Out[pl.Tensor[[32], pl.FP32]]
     ) -> pl.Tensor[[32], pl.FP32]:
-        pl.func_attr({{"external_return_params": [out]}})
         ...
 
     @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)

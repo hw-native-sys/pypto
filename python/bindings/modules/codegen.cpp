@@ -84,7 +84,8 @@ void BindCodegen(nb::module_& m) {
            "Supply caller and launch facts for separately emitted kernel units.")
       .def("generate_bundle", &PTOCodegen::GenerateBundle, nb::arg("program"),
            nb::arg("emit_tile_addr") = true, nb::arg("emit_source_loc") = true,
-           "Generate an EmitC caller and separate typed-VMI helpers for A5/AIV execution.")
+           nb::arg("diagnostic_only") = false,
+           "Generate all PTO modules. Diagnostic output keeps VF/SIMT regions in the combined listing.")
       .def("generate", &PTOCodegen::Generate, nb::arg("program"), nb::arg("emit_tile_addr") = true,
            nb::arg("emit_source_loc") = true,
            "Generate PTO assembly from PyPTO IR Program. Returns PTO assembly code string (.pto format) with "
@@ -130,15 +131,18 @@ void BindCodegen(nb::module_& m) {
               "orch_args tensor order; sets the ChipCallable signature");
 
   // Free functions for orchestration codegen (backend-agnostic)
-  codegen_module.def("generate_orchestration", &GenerateOrchestration, nb::arg("program"), nb::arg("func"),
-                     "Generate C++ orchestration code for a function.\n\n"
-                     "Uses simpler runtime API (rt_submit_task, make_tensor_external, etc.).\n"
-                     "This is backend-agnostic.\n\n"
-                     "Args:\n"
-                     "    program: The IR Program containing all functions\n"
-                     "    func: The orchestration function to generate code for\n\n"
-                     "Returns:\n"
-                     "    OrchestrationResult with generated code and function metadata");
+  codegen_module.def(
+      "generate_orchestration", &GenerateOrchestration, nb::arg("program"), nb::arg("func"),
+      nb::arg("runtime") = std::nullopt,
+      "Generate C++ orchestration code for a function.\n\n"
+      "Uses simpler runtime API (rt_submit_task, make_tensor_external, etc.).\n"
+      "This is backend-agnostic.\n\n"
+      "Args:\n"
+      "    program: The IR Program containing all functions\n"
+      "    func: The orchestration function to generate code for\n"
+      "    runtime: Target runtime. Defaults to the active PassContext or the default runtime.\n\n"
+      "Returns:\n"
+      "    OrchestrationResult with generated code and function metadata");
 
   nb::class_<BuiltinNextLevelSpec>(codegen_module, "BuiltinNextLevelSpec",
                                    "Materialization spec for a compiler-generated builtin chip callable")

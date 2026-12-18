@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -46,6 +47,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
@@ -369,13 +371,9 @@ class PrivateScratchAnalysis : public IRVisitor {
   }
   void VisitVarLike_(const VarPtr& var) override { other_uses_.insert(var.get()); }
   void VisitExpr_(const IterArgPtr& argument) override { other_uses_.insert(argument.get()); }
-  void VisitStmt_(const ForStmtPtr& loop) override {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
-  }
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
 
  private:
@@ -510,6 +508,7 @@ class MaterializePtoScratchMutator : public IRMutator {
 
 /// Slot geometry derived for one declared allocation.
 struct DeclaredAlloc {
+  uint64_t slot_alignment = 1;
   uint64_t slot_size = 0;  ///< Bytes per slot — the largest tile bound to any slot
   /// How many slots the author declared; 0 until the first binding records it.
   /// The sentinel must be a value a real declaration can never carry — 1 would
@@ -635,8 +634,15 @@ bool IsDenseVectorPrefix(const CallPtr& call, const ShapedTypePtr& parent, const
 /// (the largest bound tile) and checking the bound tiles agree on memory space.
 class DeclaredAllocCollector : public IRVisitor {
  public:
-  DeclaredAllocCollector(const backend::Backend* target, const VectorCastAlignment& align_vectors)
-      : backend_(target), align_vectors_(align_vectors) {}
+  DeclaredAllocCollector(const backend::Backend* target, const VectorCastAlignment& align_vectors,
+                         const StmtPtr& body)
+      : backend_(target),
+        align_vectors_(align_vectors),
+        policy_(target ? target->CreateMemoryAllocatorPolicy()
+                       : std::make_unique<DefaultMemoryAllocatorPolicy>()),
+        mx_fp8_bases_(memref_collectors::CollectMxFp8Bases(body, &has_unbound_mx_fp8_)) {
+    INTERNAL_CHECK(policy_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+  }
 
   DeclaredAllocMap buffers;
 
@@ -667,7 +673,20 @@ class DeclaredAllocCollector : public IRVisitor {
     auto& alloc = buffers[base.get()];
     // One slot must hold the largest tile bound to ANY slot: the slots are
     // uniform, so a per-slot size would make the stride inconsistent.
-    alloc.slot_size = std::max(alloc.slot_size, *size);
+    if (binding->slot_count_ > 1 && (space == MemorySpace::Left || space == MemorySpace::Right ||
+                                     space == MemorySpace::Acc || space == MemorySpace::Bias)) {
+      auto alignment = policy_->AlignAddress(1, space);
+      // Collection precedes alias resolution, so an unbound MX-FP8 operand
+      // may alias any eligible allocation. Conservatively align those slots
+      // as well: slot_size is the stride, and every slot must start at 1024 B.
+      if ((space == MemorySpace::Left || space == MemorySpace::Right) && IsMxFp8DataType(tile_type->dtype_) &&
+          (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get()))) {
+        alignment = std::max(alignment, kMxFp8OperandAlignment);
+      }
+      alloc.slot_alignment = std::max(alloc.slot_alignment, alignment);
+    }
+    alloc.slot_size =
+        (std::max(alloc.slot_size, *size) + alloc.slot_alignment - 1) & ~(alloc.slot_alignment - 1);
 
     CHECK_SPAN(binding->slot_count_ >= 1, var->span_)
         << "Declared allocation '" << base->name_hint_ << "' must have at least one slot, got "
@@ -692,6 +711,9 @@ class DeclaredAllocCollector : public IRVisitor {
 
   const backend::Backend* backend_ = nullptr;
   const VectorCastAlignment& align_vectors_;
+  MemoryAllocatorPolicyPtr policy_;
+  bool has_unbound_mx_fp8_ = false;
+  std::set<const Var*> mx_fp8_bases_;
   std::map<const Var*, MemorySpace> spaces_;
 };
 
@@ -702,6 +724,7 @@ class InitMemRefMutator : public IRMutator {
                     FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors)
       : declared_allocs_(declared_allocs),
         backend_(target),
+        cross_core_spec_(target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr),
         func_type_(func_type),
         program_(std::move(program)),
         align_vectors_(align_vectors) {}
@@ -1104,6 +1127,15 @@ class InitMemRefMutator : public IRMutator {
     auto new_value = VisitExpr(op->value_);
 
     if (auto call = As<Call>(new_value)) {
+      if (IsOp(call, "tile.assemble") && cross_core_spec_ &&
+          cross_core_spec_->rejects_l1_fifo_tile_assemble &&
+          ResolveTileMemorySpace(call->args_[0]->GetType()) == MemorySpace::Mat &&
+          ResolveTileMemorySpace(call->args_[1]->GetType()) == MemorySpace::Mat) {
+        const auto* source = borrowed_.Find(call->args_[1]);
+        CHECK_SPAN(!source || source == borrowed_.Find(call->args_[0]), call->span_)
+            << "A2/A3 cannot assemble an L1 Tile FIFO result into another L1 tile. Initialize the pipe "
+               "with gm_slot_tensor, pop a GM entry with tpop_gm_entry_from_aiv, and use tile.gather_row";
+      }
       auto helper = ResolveVFCall(call, program_);
       auto aliases = helper ? VFReturnedArguments(helper, call) : TupleResultAliasOperands(call);
       if (helper || !aliases.empty()) {
@@ -1132,6 +1164,15 @@ class InitMemRefMutator : public IRMutator {
       return std::make_shared<AssignStmt>(var, new_value, op->span_, op->leading_comments_);
     }
     if (auto storage = tuple_results_.Project(new_value)) return BindAliasedResult(*storage, op, new_value);
+
+    if (const auto call = As<Call>(new_value);
+        call && AsTensorTypeLike(op->var_->GetType()) &&
+        (op_predicates::IsTPop(call) || IsOp(call, "system.talloc_to_aic") ||
+         IsOp(call, "system.talloc_to_aiv"))) {
+      // The GM descriptor acquires its address at runtime. No DDR allocation or
+      // tile-memory plan may give it an independent backing allocation.
+      return MakeMemRefLessAssign(op, new_value, op->var_.get());
+    }
 
     // FIFO storage is provided by the pipe. Follow physical aliases before
     // allocating a Tile, including writebacks with a fresh SSA result.
@@ -1399,6 +1440,7 @@ class InitMemRefMutator : public IRMutator {
   std::set<MemRefPtr> non_dense_view_memrefs_;
   const DeclaredAllocMap& declared_allocs_;
   const backend::Backend* backend_ = nullptr;
+  const backend::AscendCrossCoreSpec* cross_core_spec_ = nullptr;
   FunctionType func_type_ = FunctionType::InCore;
   ProgramPtr program_;
   const VectorCastAlignment& align_vectors_;
@@ -1455,7 +1497,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   // bound to it, which is only known after the whole function has been seen.
   VectorCastAlignment align_vectors(normalized_func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
   if (align_vectors.enabled) align_vectors.VisitStmt(normalized_func->body_);
-  DeclaredAllocCollector declared_alloc_collector(target, align_vectors);
+  DeclaredAllocCollector declared_alloc_collector(target, align_vectors, normalized_func->body_);
   declared_alloc_collector.VisitStmt(normalized_func->body_);
   const DeclaredAllocMap& declared_allocs = declared_alloc_collector.buffers;
 
@@ -1576,14 +1618,8 @@ class HasMemRefsVerifier : public IRVisitor {
     tuple_results_.Copy(op, op->initValue_);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    TrackLoopResults(op->return_vars_, op->iter_args_);
-    tuple_results_.JoinLoop(op->return_vars_, op->iter_args_, op->body_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    IRVisitor::VisitLoopStmt_(op);
     TrackLoopResults(op->return_vars_, op->iter_args_);
     tuple_results_.JoinLoop(op->return_vars_, op->iter_args_, op->body_);
   }

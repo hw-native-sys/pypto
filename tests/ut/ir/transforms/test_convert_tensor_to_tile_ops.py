@@ -1034,8 +1034,8 @@ class TestConvertTensorToTileOps:
         failure mode as the put/get tests above.
 
         The Call itself is NOT lowered by this pass — ``pld.tensor.allreduce``
-        is a composite op consumed by ``LowerCompositeOps`` later. Only the
-        param directions change.
+        is a composite op consumed by ``LowerCompositeOps`` later. Both
+        writable windows are returned in parameter order.
         """
         SIZE = 16
         nr = 2
@@ -1058,9 +1058,9 @@ class TestConvertTensorToTileOps:
                 self,
                 target: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+            ) -> tuple[pld.DistributedTensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[nr, 1], pl.INT32]]:
                 target = pld.tensor.allreduce(target, signal, op=pld.ReduceOp.Sum)
-                return target
+                return target, signal
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2757,7 +2757,7 @@ class TestConvertTensorToTileOps:
         """Regression: ``pl.dump_tag`` on an orchestration call must survive the
         output-appending rewrite.
 
-        When the InCore callee gains a runtime-allocated ``Out`` param, the
+        When the InCore callee gains a new ``Out`` param, the
         call-site rewrite (``CallSiteUpdateMutator``) rebuilds the ``Call`` with
         the extra arg. Previously it routed through a ``Call`` ctor that
         default-inits ``attrs_`` to empty, silently dropping ``dump_vars`` so the
@@ -4610,6 +4610,7 @@ class TestGmLocalTensorConversion:
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         kernel = _require_function(after, "main_incore_0")
+        assert ir.returned_param_indices(kernel, after) == [1, 2]
         assert len(_find_calls_to(kernel, "tile.store")) == 2
         assert len(_find_calls_to(kernel, "tile.full")) == 2
         assert len(_find_calls_to(kernel, "tile.write")) == 2
@@ -4659,6 +4660,7 @@ class TestGmLocalTensorConversion:
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         kernel = _require_function(after, "main_incore_0")
+        assert ir.returned_param_indices(kernel, after) == [0, 1]
         assert len(_find_calls_to(kernel, "tile.store")) == 4
         assert len(_find_calls_to(kernel, "tile.full")) == 4
         assert len(_find_calls_to(kernel, "tile.reshape")) == 2
@@ -4797,7 +4799,8 @@ class Before:
                 pl.tensor.write(scalar_dst, [0], val)
                 return dma_dst
 
-        passes.convert_tensor_to_tile_ops()(Before)
+        after = passes.convert_tensor_to_tile_ops()(Before)
+        assert ir.returned_param_indices(_require_function(after, "main_incore_0"), after) == [0, 1]
 
     def test_mixed_store_through_tensor_view_rejected(self):
         """A GM tensor.view preserves the parameter's store identity."""
@@ -7612,9 +7615,9 @@ class TestWindowSliceIncoreConversion:
                 self,
                 target: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+            ) -> tuple[pld.DistributedTensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[nr, 1], pl.INT32]]:
                 target = pld.tensor.broadcast(target, signal, root=0)
-                return target
+                return target, signal
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -7647,24 +7650,17 @@ class TestWindowSliceIncoreConversion:
                 return result
 
         After = passes.convert_tensor_to_tile_ops()(Before)
-        # After conversion the function has additional params (MemRef for
-        # local_data load).  Verify just the
-        # direction inference: target must be Out (pushed into, never read
-        # back) and signal InOut (notify writes it, wait reads it); local_data
-        # (an original plain-Tensor In param) stays In.
+        # The promoted signal precedes the write-only target.
         after_fn = After["kernel"]
         assert after_fn is not None
-        before_fn = Before["kernel"]
-        assert before_fn is not None
+        assert ir.returned_param_indices(after_fn, After) == [1, 2]
 
-        for i, bp in enumerate(before_fn.params):
-            after_dir = after_fn.param_directions[i]
-            if bp.name_hint == "target":
-                assert after_dir == ir.ParamDirection.Out, f"target must be Out, got {after_dir}"
-            elif bp.name_hint == "signal":
-                assert after_dir == ir.ParamDirection.InOut, f"signal must be InOut, got {after_dir}"
-            elif bp.name_hint == "local_data":
-                assert after_dir == ir.ParamDirection.In, f"local_data must be In, got {after_dir}"
+        assert [param.name_hint for param in after_fn.params] == ["local_data", "signal", "target"]
+        assert after_fn.param_directions == [
+            ir.ParamDirection.In,
+            ir.ParamDirection.InOut,
+            ir.ParamDirection.Out,
+        ]
 
     def test_all_to_all_v_keeps_send_counts_read_only(self):
         """``pld.tensor.all_to_all_v(input, target, signal, send_counts, recv_counts)``
@@ -7695,8 +7691,7 @@ class TestWindowSliceIncoreConversion:
         After = passes.convert_tensor_to_tile_ops()(Before)
         after_fn = After["kernel"]
         assert after_fn is not None
-        before_fn = Before["kernel"]
-        assert before_fn is not None
+        assert ir.returned_param_indices(after_fn, After) == [2, 3, 4]
 
         expected_directions = {
             "inp": ir.ParamDirection.In,
@@ -7705,11 +7700,9 @@ class TestWindowSliceIncoreConversion:
             "signal": ir.ParamDirection.InOut,
             "recv_counts": ir.ParamDirection.InOut,
         }
-        for i, bp in enumerate(before_fn.params):
-            want = expected_directions.get(bp.name_hint)
-            if want is not None:
-                got = after_fn.param_directions[i]
-                assert got == want, f"{bp.name_hint} must be {want}, got {got}"
+        assert {
+            p.name_hint: d for p, d in zip(after_fn.params, after_fn.param_directions)
+        } == expected_directions
 
     def test_reduce_scatter_upgrades_target_and_signal_to_inout(self):
         """``pld.tensor.reduce_scatter(target, signal, op=...)`` upgrades both
@@ -7735,9 +7728,9 @@ class TestWindowSliceIncoreConversion:
                 self,
                 target: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+            ) -> tuple[pld.DistributedTensor[[nr, SIZE], pl.FP32], pld.DistributedTensor[[nr, 1], pl.INT32]]:
                 target = pld.tensor.reduce_scatter(target, signal, op=pld.ReduceOp.Sum)
-                return target
+                return target, signal
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -7888,6 +7881,9 @@ class TestConvertCrossCoreSplitOps:
             finder.visit_stmt(scope.body)
             assert finder.found, f"{op_name} missing from the trailing split_aiv region"
 
+    # In the four shard/gather cases below, the store fills ret0__out. The
+    # outlined ABI returns that exact parameter, so the structural comparison
+    # must distinguish it from the store's SSA result (_ret0__store).
     def test_aiv_shard_up_down_lowers_to_tile_aiv_shard(self):
         """``pl.aiv_shard(cube_tensor)`` in an UP_DOWN ``split_aiv`` region lowers to
         ``tile.aiv_shard`` with split axis 0 halved ([128, 128] -> [64, 128]) and Vec
@@ -7935,8 +7931,8 @@ class TestConvertCrossCoreSplitOps:
                 # split= suppressed inside the region; re-stamped from the mode.
                 for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                     res__tile: pl.Tile[[64, 128], pl.FP32, pl.Mem.Vec] = pl.tile.aiv_shard(qk__tile)
-                ret0__store: pl.Tensor[[64, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[64, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         _assert_convert_output_equal(_incore_only(After), _incore_only(Expected))
@@ -7981,8 +7977,8 @@ class TestConvertCrossCoreSplitOps:
                 qk__tile: pl.Tile[[128, 128], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(a_mat, b_mat)
                 for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
                     res__tile: pl.Tile[[128, 64], pl.FP32, pl.Mem.Vec] = pl.tile.aiv_shard(qk__tile)
-                ret0__store: pl.Tensor[[128, 64], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[128, 64], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         _assert_convert_output_equal(_incore_only(After), _incore_only(Expected))
@@ -8020,8 +8016,8 @@ class TestConvertCrossCoreSplitOps:
                 for _ in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                     h__tile: pl.Tile[[128, 128], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x__tile)
                     res__tile: pl.Tile[[256, 128], pl.FP32, pl.Mem.Mat] = pl.tile.aic_gather(h__tile)
-                ret0__store: pl.Tensor[[256, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[256, 128], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         ir.assert_structural_equal(_incore_only(After), _incore_only(Expected))
@@ -8056,8 +8052,8 @@ class TestConvertCrossCoreSplitOps:
                 for _ in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
                     h__tile: pl.Tile[[128, 128], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x__tile)
                     res__tile: pl.Tile[[128, 256], pl.FP32, pl.Mem.Mat] = pl.tile.aic_gather(h__tile)
-                ret0__store: pl.Tensor[[128, 256], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
-                return ret0__store
+                _ret0__store: pl.Tensor[[128, 256], pl.FP32] = pl.tile.store(res__tile, [0, 0], ret0__out)
+                return ret0__out
 
         After = self._convert(Source)
         ir.assert_structural_equal(_incore_only(After), _incore_only(Expected))
@@ -8643,10 +8639,71 @@ class TestRegistryDrivenParamDirections:
 
     @staticmethod
     def _directions(program, func_name="kernel"):
-        before = program[func_name]
         after = passes.convert_tensor_to_tile_ops()(program)[func_name]
-        assert before is not None and after is not None
-        return {param.name_hint: after.param_directions[i] for i, param in enumerate(before.params)}
+        assert after is not None
+        return {param.name_hint: d for param, d in zip(after.params, after.param_directions)}
+
+    def test_device_flag_poll_and_payload_store_share_destination(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, flags: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.DCACHE_BYPASS) == 0:
+                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                payload = pl.full([32], dtype=pl.INT32, value=42)
+                flags[0:32] = payload
+                pl.system.fence()
+                pl.tensor.write(flags, 63, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+                return flags
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]]) -> pl.Tensor[[64], pl.INT32]:
+                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.DCACHE_BYPASS) == 0:
+                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                payload = pl.tile.full([32], dtype=pl.INT32, value=42)
+                stored = pl.tile.store(payload, [0], flags)
+                pl.system.fence()
+                pl.tensor.write(stored, 63, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+                return stored
+
+        _assert_convert_equal(Before, Expected)
+
+    def test_poll_reads_carried_destination_and_computed_coordinate(self):
+        @pl.program
+        class BeforeComputedPoll:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self, flags: pl.Tensor[[64], pl.INT32], indices: pl.Tensor[[1], pl.INT32]
+            ) -> pl.Tensor[[64], pl.INT32]:
+                while (
+                    pl.tensor.read(
+                        flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.DCACHE_BYPASS
+                    )
+                    == 0
+                ):
+                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+                return flags
+
+        @pl.program
+        class ExpectedComputedPoll:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]], indices: pl.InOut[pl.Tensor[[1], pl.INT32]]
+            ) -> tuple[pl.Tensor[[64], pl.INT32], pl.Tensor[[1], pl.INT32]]:
+                while (
+                    pl.tensor.read(
+                        flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.DCACHE_BYPASS
+                    )
+                    == 0
+                ):
+                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+                return flags, indices
+
+        _assert_convert_equal(BeforeComputedPoll, ExpectedComputedPoll)
 
     @pytest.mark.parametrize("read_destination", [False, True])
     def test_write_through_view_tracks_only_payload_reads(self, read_destination):
@@ -8676,7 +8733,10 @@ class ViewDirections:
                 pl.tensor.write(indices, [0], pl.const(0, pl.INT32))
                 return indices
 
-        directions = self._directions(Program)
+        after = passes.convert_tensor_to_tile_ops()(Program)
+        kernel = _require_function(after, "kernel")
+        assert ir.returned_param_indices(kernel, after) == [0, 1]
+        directions = {param.name_hint: d for param, d in zip(kernel.params, kernel.param_directions)}
         assert directions["indices"] == ir.ParamDirection.InOut
         assert directions["dst"] == ir.ParamDirection.Out
 
@@ -8838,6 +8898,105 @@ class TestCalleeDirectionPropagationThroughCarries:
         assert "pl.range(" in text, text
         assert text.count("self.kernel(") == 1, text
         assert "def kernel(" in text and "def main(" in text, text
+
+    def test_promoted_write_reorders_submit_and_preserves_entry(self):
+        """The task gains a writeback before out. The host still returns just out."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                scratch: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                tile = pl.tile.load(x, [0], [64])
+                pl.tile.store(tile, [0], scratch)
+                result = pl.tile.store(tile, [0], out)
+                return result
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                scratch: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                with pl.manual_scope():
+                    first = pl.spmd_submit(
+                        self.kernel, scratch, scale, pl.no_dep(x), out, core_num=2, sync_start=True
+                    )
+                    done = first[1]
+                    second = pl.submit(self.kernel, scratch, scale, x, out, deps=[done])
+                    result = second[0]
+                return result
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+                tile = pl.tile.load(x, [0], [64], [64])
+                pl.tile.store(tile, [0], scratch)
+                result = pl.tile.store(tile, [0], out)
+                return scratch, result
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                scratch: pl.Tensor[[64], pl.FP32],
+                scale: pl.Scalar[pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
+                with pl.manual_scope():
+                    first = pl.spmd_submit(
+                        self.kernel, pl.no_dep(x), scale, scratch, out, core_num=2, sync_start=True
+                    )
+                    done = first[2]
+                    second = pl.submit(self.kernel, x, scale, scratch, out, deps=[done])
+                    result = second[1]
+                return result
+
+        after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "ConvertTensorToTileOps")
+        kernel, main = after["kernel"], after["main"]
+        assert kernel is not None and main is not None
+        assert [p.name_hint.split("__")[0] for p in kernel.params] == ["x", "scale", "scratch", "out"]
+        assert ir.returned_param_indices(kernel, after) == [2, 3]
+        assert [p.name_hint.split("__")[0] for p in main.params] == ["scratch", "scale", "x", "out"]
+        assert ir.returned_param_indices(main, after) == [3]
+
+    def test_entry_retains_reversed_writebacks_after_leading_inout_promotion(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def update(self, a: pl.InOut[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+                return a
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+            ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+                ra = self.update(a)
+                return b, ra
+
+        after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Before))
+        entry = after["main"]
+        assert entry is not None
+        assert entry.param_directions == [ir.ParamDirection.InOut, ir.ParamDirection.Out]
+        assert ir.returned_param_indices(entry, after) == [1, 0]
 
     def test_submitted_arg_upgrades_the_caller_parameter(self):
         """A task launch forwards its arguments exactly as a plain call does.
@@ -9849,98 +10008,6 @@ def test_private_wrapper_output_rebinds_tensor_dim_operand(wrapper_type, use_sub
     assert isinstance(private_extent, ir.Call) and private_extent.args[0] is w
 
 
-@pytest.mark.parametrize("wrapper_type", [ir.FunctionType.Group, ir.FunctionType.Spmd])
-@pytest.mark.parametrize("use_submit", [False, True])
-def test_dependent_private_outputs_bind_earlier_storage(wrapper_type, use_submit):
-    backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910)
-    span = ir.Span.unknown()
-    first = ir.Var("first", ir.TensorType([64], DataType.FP32), span)
-    second = ir.Var("second", ir.TensorType([tensor_ops.dim(first, 0)], DataType.FP32), span)
-    kernel = ir.Function(
-        "kernel",
-        [(first, ir.ParamDirection.Out), (second, ir.ParamDirection.Out)],
-        [],
-        ir.ReturnStmt([], span),
-        span,
-        type=ir.FunctionType.InCore,
-    )
-    task_type = ir.TupleType([ir.ScalarType(DataType.TASK_ID)])
-    inner = ir.Submit(ir.GlobalVar("kernel"), [], [], {}, {}, task_type, span)
-    wrapper = ir.Function("wrapper", [], [], ir.EvalStmt(inner, span), span, type=wrapper_type)
-    outer = (
-        ir.Submit(ir.GlobalVar("wrapper"), [], [], {}, {}, task_type, span)
-        if use_submit
-        else ir.Call(ir.GlobalVar("wrapper"), [], ir.UnknownType(), span)
-    )
-    main = ir.Function("main", [], [], ir.EvalStmt(outer, span), span, type=ir.FunctionType.Orchestration)
-    with passes.PassContext([]):
-        after = passes.convert_tensor_to_tile_ops()(ir.Program([kernel, wrapper, main], "test", span))
-    lowered_main = after.get_function("main")
-    lowered_wrapper = after.get_function("wrapper")
-    assert lowered_main is not None and lowered_wrapper is not None
-    assert isinstance(lowered_main.body, ir.SeqStmts)
-    allocations = [stmt for stmt in lowered_main.body.stmts if isinstance(stmt, ir.AssignStmt)]
-    assert len(allocations) == 2
-    second_type = allocations[1].var.type
-    assert isinstance(second_type, ir.TensorType)
-    extent = second_type.shape[0]
-    assert isinstance(extent, ir.Call) and extent.args[0] is allocations[0].var
-    second_param_type = lowered_wrapper.params[1].type
-    assert isinstance(second_param_type, ir.TensorType)
-    private_extent = second_param_type.shape[0]
-    assert isinstance(private_extent, ir.Call) and private_extent.args[0] is lowered_wrapper.params[0]
-
-
-def test_added_output_rebinds_omitted_original_out_storage():
-    backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910)
-    span = ir.Span.unknown()
-    tensor_type = ir.TensorType([64], DataType.FP32)
-    x = ir.Var("x", tensor_type, span)
-    out = ir.Var("out", tensor_type, span)
-    create = tensor_ops.create([tensor_ops.dim(out, 0)], DataType.FP32)
-    result = ir.Var("result", create.type, span)
-    load = tile_ops.load(x, [0], [64], target_memory=MemorySpace.Vec)
-    loaded = ir.Var("loaded", load.type, span)
-    kernel = ir.Function(
-        "kernel",
-        [(x, ir.ParamDirection.In), (out, ir.ParamDirection.Out)],
-        [],  # Return type is inferred from the body during conversion.
-        ir.SeqStmts(
-            [
-                ir.AssignStmt(result, create, span),
-                ir.AssignStmt(loaded, load, span),
-                ir.EvalStmt(tile_ops.store(loaded, [0], result), span),
-                ir.ReturnStmt([result], span),
-            ],
-            span,
-        ),
-        span,
-        type=ir.FunctionType.InCore,
-    )
-    actual = ir.Var("actual", tensor_type, span)
-    task_type = ir.TupleType([tensor_type, ir.ScalarType(DataType.TASK_ID)])
-    dispatch = ir.Submit(ir.GlobalVar("kernel"), [actual], [], {}, {}, task_type, span)
-    main = ir.Function(
-        "main", [actual], [], ir.EvalStmt(dispatch, span), span, type=ir.FunctionType.Orchestration
-    )
-    with passes.PassContext([]):
-        after = passes.convert_tensor_to_tile_ops()(ir.Program([kernel, main], "test", span))
-    lowered_main = after.get_function("main")
-    assert lowered_main is not None and isinstance(lowered_main.body, ir.SeqStmts)
-    allocations = [stmt for stmt in lowered_main.body.stmts if isinstance(stmt, ir.AssignStmt)]
-    assert len(allocations) == 2
-    output_type = allocations[1].var.type
-    assert isinstance(output_type, ir.TensorType)
-    extent = output_type.shape[0]
-    assert isinstance(extent, ir.Call) and extent.args[0] is allocations[0].var
-    statement = lowered_main.body.stmts[-1]
-    assert isinstance(statement, ir.EvalStmt) and isinstance(statement.expr, ir.Submit)
-    assert isinstance(statement.expr.type, ir.TupleType)
-    ir.assert_structural_equal(statement.expr.type.types[0], output_type)
-
-
 @pytest.mark.parametrize("returned", ["value, alias", "alias, value", "value, value"])
 def test_computed_return_aliases_share_one_output_storage(returned):
     """Designated local tile roots are definitions, not rebound formals."""
@@ -9959,12 +10026,12 @@ class Program:
 class Program:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
-    ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+    ) -> pl.Tensor[[64], pl.FP32]:
         x__tile: pl.Tile[[64], pl.FP32] = pl.tile.load(x, [0], [64], [64])
         value__tile: pl.Tile[[64], pl.FP32, pl.Mem.Vec] = pl.tile.add(x__tile, x__tile)
         alias: pl.Tile[[64], pl.FP32, pl.Mem.Vec] = value__tile
         ret0__store = pl.tile.store({stored}, [0], ret0__out)
-        return ret0__store, ret0__store
+        return ret0__out
 """)
     # Two logical returns share one Out parameter and one writeback.
     ir.assert_structural_equal(after, expected)

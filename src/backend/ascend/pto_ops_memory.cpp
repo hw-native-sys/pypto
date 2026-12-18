@@ -50,6 +50,7 @@
 #include "pypto/ir/transforms/utils/acc_nz_store.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/vec_nz_store.h"
@@ -121,31 +122,49 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
     case ir::CachePolicy::kNotAllocDrop:
       return "not_alloc_drop";
     case ir::CachePolicy::kDefault:
+    case ir::CachePolicy::kDCacheBypass:
       break;
   }
   INTERNAL_UNREACHABLE_SPAN(op->span_) << "Internal error: invalid cache policy";
 }
 
-// A dense [1,1] Vec has one live address in either block layout. A GM
-// transfer must match its ND/DN tensor descriptor, while elementwise users
-// retain the layout selected for them by ResolveBackendOpLayouts. Both callers
-// guard empty transfers, so the one element is valid wherever this alias is used.
+// Once empty transfers have been guarded, a [1,1] tile has one live address in
+// either layout. The same holds for a static [1,1] load into a padded vector.
+// Only the transfer uses this alias. Consumers such as fillpad keep the original view.
 static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::TensorTypePtr& tensor,
-                                     codegen::PTOCodegen& codegen, std::string& value, std::string& type) {
-  if (!tile || tile->shape_.size() != 2 || !ir::IsConstValue(tile->shape_[0], 1) ||
-      !ir::IsConstValue(tile->shape_[1], 1)) {
+                                     const std::string& tensor_view, codegen::PTOCodegen& codegen,
+                                     std::string& value, std::string& type,
+                                     const std::vector<ExprPtr>& load_valid_shape = {}) {
+  const auto singleton = [](const std::vector<ExprPtr>& shape) {
+    return shape.size() == 2 && ir::IsConstValue(shape[0], 1) && ir::IsConstValue(shape[1], 1);
+  };
+  if (!tile || tile->shape_.size() != 2 || tile->GetMemorySpace() != ir::MemorySpace::Vec ||
+      (!singleton(tile->shape_) && !singleton(load_valid_shape))) {
     return;
   }
-  const auto pitch = ir::tile_view_semantics::DenseVectorPitch(*tile);
-  const auto gm_layout = ir::tensor_view_semantics::GetTensorLayout(*tensor);
-  if (!pitch || (gm_layout != ir::TensorLayout::ND && gm_layout != ir::TensorLayout::DN) ||
+  const auto gm_layout = codegen.GetTensorViewLayout(tensor_view, *tensor);
+  if ((gm_layout != ir::TensorLayout::ND && gm_layout != ir::TensorLayout::DN) ||
       tensor->dtype_.IsPackedFp4()) {
     return;
   }
-  const bool column = gm_layout == ir::TensorLayout::DN || codegen::UsesImplicitColumnTensorLayout(*tensor);
+  const bool column = gm_layout == ir::TensorLayout::DN;
   const auto layout = column ? ir::TileLayout::col_major : ir::TileLayout::row_major;
   const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
   if (view.blayout == layout) return;
+
+  // DenseVectorPitch describes extra backing storage. A packed vector already
+  // has its full extent in the shape, and treshape must preserve that capacity.
+  auto pitch = ir::tile_view_semantics::DenseVectorPitch(*tile);
+  if (!pitch) {
+    if (!view.stride.empty() || view.start_offset || view.slayout != ir::TileLayout::none_box ||
+        view.compact != ir::CompactMode::null) {
+      return;
+    }
+    const size_t axis = view.blayout == ir::TileLayout::col_major ? 0 : 1;
+    const auto length = As<ir::ConstInt>(tile->shape_[axis]);
+    if (!length || length->value_ <= 1 || !ir::IsConstValue(tile->shape_[1 - axis], 1)) return;
+    pitch = length->value_;
+  }
   const auto transfer_type = codegen::FormatTileBufTypeString(
       "vec", codegen.GetTypeString(tile->dtype_), column ? *pitch : 1, column ? 1 : *pitch, layout,
       view.slayout, view.fractal, view.pad, view.compact, 1, 1);
@@ -189,16 +208,6 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   INTERNAL_CHECK_SPAN(!shapes_tuple->elements_.empty(), op->span_)
       << "tile.load shapes tuple must have at least one element";
 
-  // The declared GM cache-access policy (pypto #2680). PTOAS >= v0.64 carries a
-  // streaming read as a `cache_policy` attribute on `pto.tload` plus an optional
-  // byte `offset` it adds to that one load's source address. On a2a3 the offset
-  // is the driver-owned distance to the page's uncached alias, threaded in as a
-  // synthetic kernel parameter (see PTOCodegen::GetL2CacheOffsetArgSSA); the
-  // attribute alone declares the policy but moves no address. Both are attached
-  // below, alongside the MX layout attribute when it applies.
-  const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
-  const auto l2_hint = GetPtoL2Hint(op, codegen.GetBackend(), false);
-
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tile_buf = codegen.GetCurrentResultTarget();
   INTERNAL_CHECK_SPAN(!tile_buf.empty(), op->span_) << "tile.load requires assignment target (tile_buf)";
@@ -226,7 +235,6 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
           << "use LegalizeMxScaleTensorViews for PTOAS v0.74";
     }
   }
-  const bool is_mx_load = !pto_layout.empty();
 
   // RFC #1300 P7: the IR's offsets / shapes / valid_shape are already in
   // canonical coordinates (matching the source TensorType's shape). There is
@@ -239,7 +247,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::vector<std::string> offset_codes = GetIndexOffsetCodes(offsets_tuple->elements_, codegen);
   std::vector<std::string> size_codes = GetSizeCodes(valid_shape_tuple->elements_, codegen);
   std::string tensor_view = codegen.GetOrCreateTensorView(tensor);
-  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
   const auto rows =
       shapes_tuple->elements_.size() == 2 ? As<ir::ConstInt>(shapes_tuple->elements_[0]) : nullptr;
   if (pto_layout == "mx_a_nd" && tensor_type->tensor_view_.has_value() && rows && rows->value_ == 1) {
@@ -261,22 +269,46 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
     pto_layout = "nd";
   }
 
+  const auto attributes = pto_ops_detail::GetLoadAttributes(op, pto_layout, codegen);
   if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape_tuple->elements_)) return "";
   const bool guarded = BeginNonEmptyRegion(valid_shape_tuple->elements_, codegen, size_codes);
   std::string partition_type = MakePartitionTensorViewType(partition_dims, dtype_str);
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
                                                     partition_type, offset_codes, size_codes, codegen);
 
-  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, codegen, tile_buf, tile_buf_type);
+  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, tensor_view, codegen, tile_buf,
+                           tile_buf_type, valid_shape_tuple->elements_);
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(";
-  tload_line << tile_buf << " : " << tile_buf_type << ")";
+  tload_line << tile_buf << " : " << tile_buf_type << ")" << attributes;
+  codegen.Emit(tload_line.str());
+  EndNonEmptyRegion(guarded, codegen);
 
+  // No follow-up `pto.set_validshape` is emitted: every `pto.alloc_tile`
+  // already carries the desired `valid_row` / `valid_col` operands, and the
+  // partition_view above already reflects the same valid region.
+
+  return "";
+}
+
+std::string pto_ops_detail::GetLoadAttributes(const CallPtr& op, const std::string& pto_layout,
+                                              codegen::PTOCodegen& codegen) {
+  // The declared GM cache-access policy (pypto #2680). PTOAS >= v0.64 carries a
+  // streaming read as a `cache_policy` attribute on `pto.tload` plus an optional
+  // byte `offset` it adds to that one load's source address. On a2a3 the offset
+  // is the driver-owned distance to the page's uncached alias, threaded in as a
+  // synthetic kernel parameter (see PTOCodegen::GetL2CacheOffsetArgSSA); the
+  // attribute alone declares the policy but moves no address. Both are attached
+  // below, alongside the MX layout attribute when it applies.
+  const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
+  const auto l2_hint = GetPtoL2Hint(op, codegen.GetBackend(), false);
+
+  std::ostringstream tload_line;
   std::vector<std::string> attrs;
   if (l2_hint) {
     attrs.emplace_back("l2_hint = #pto.load_l2_hint<" + *l2_hint + ">");
   }
-  if (is_mx_load) {
+  if (!pto_layout.empty()) {
     attrs.push_back("layout = #pto.layout<" + pto_layout + ">");
   }
   if (policy == ir::CachePolicy::kBypass && !l2_hint) {
@@ -304,14 +336,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
       tload_line << " offset = " << l2_cache_offset << " : i64";
     }
   }
-  codegen.Emit(tload_line.str());
-  EndNonEmptyRegion(guarded, codegen);
-
-  // No follow-up `pto.set_validshape` is emitted: every `pto.alloc_tile`
-  // already carries the desired `valid_row` / `valid_col` operands, and the
-  // partition_view above already reflects the same valid region.
-
-  return "";
+  return tload_line.str();
 }
 
 // The 910 L1 DMA encodes the burst length and both gaps in 32-byte blocks.
@@ -521,14 +546,14 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   std::string tensor_view = codegen.GetOrCreateTensorView(output_tensor);
   std::string tile_buf = codegen.GetVarName(tile);
 
-  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
   std::string tile_buf_type = codegen.GetExprTypeAnnotation(op->args_[0]);
 
   auto result_var = codegen.GetCurrentResultVar();
   if (result_var != nullptr) {
     codegen.RegisterTensorView(result_var, tensor_view);
     codegen.RegisterVarToMlir(result_var, tensor_view);
-    codegen.RegisterBasePtr(result_var, codegen.GetTensorBasePtr(output_tensor));
+    codegen.InheritTensorBasePtr(result_var, output_tensor);
     // SSA-capture form ``data = pl.store(local, [0, 0], data)`` rebinds the
     // DistributedTensor LHS to a fresh Var; mirror the base-ptr alias so
     // ``pld.tile.remote_load`` etc. on the rebound name resolve the same
@@ -577,6 +602,9 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                                           partition_type, offset_codes, size_codes, codegen);
   } else {
     // Logical 1D/2D path, including MX views whose packing PTOAS owns.
+    INTERNAL_CHECK_SPAN(tensor_rank <= 2, op->span_)
+        << "Internal error: non-convolution tile.store to a rank-" << tensor_rank
+        << " tensor requires a partition shape from FlattenTileNdTo2D";
     std::string height_dim = "?", width_dim = "?";
     if (auto h = As<ir::ConstInt>(valid_shape[0])) height_dim = std::to_string(h->value_);
     if (auto w = As<ir::ConstInt>(valid_shape[1])) width_dim = std::to_string(w->value_);
@@ -588,7 +616,7 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                                           partition_type, offset_codes, size_codes, codegen);
   }
 
-  UseSingletonTransferView(tile_type, tensor_type, codegen, tile_buf, tile_buf_type);
+  UseSingletonTransferView(tile_type, tensor_type, tensor_view, codegen, tile_buf, tile_buf_type);
   std::ostringstream tstore_line;
   tstore_line << "pto.tstore ins(" << tile_buf;
   if (!tile_buf_type.empty()) {
@@ -687,7 +715,7 @@ static std::string MakeTileMscatterCodegenPTO(const CallPtr& op, codegen::Codege
 
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tensor_view = codegen.GetOrCreateTensorView(output_tensor);
-  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
 
   // Build pto.partition_view covering the entire tensor (mscatter uses per-element
   // indices, so the partition is the whole tensor — offsets all zero, sizes = shape).
@@ -734,7 +762,7 @@ static std::string MakeTileMscatterCodegenPTO(const CallPtr& op, codegen::Codege
   if (result_var != nullptr) {
     codegen.RegisterTensorView(result_var, tensor_view);
     codegen.RegisterVarToMlir(result_var, tensor_view);
-    codegen.RegisterBasePtr(result_var, codegen.GetTensorBasePtr(output_tensor));
+    codegen.InheritTensorBasePtr(result_var, output_tensor);
     codegen.RegisterCommCtxFor(result_var, codegen.GetCommCtxSSAFor(output_tensor.get()));
   }
 
@@ -807,7 +835,7 @@ static std::string MakeTileMgatherCodegenPTO(AscendPtoTarget pto_target, const C
     INTERNAL_CHECK(type) << "tile.mgather GM operand must be tensor-like";
     const std::string dtype = codegen.GetTypeString(type->dtype_);
     const std::string tensor_view = codegen.GetOrCreateTensorView(tensor);
-    const std::string tensor_view_type = codegen.GetTensorViewTypeString(type.get());
+    const std::string tensor_view_type = codegen.GetTensorViewTypeString(type.get(), tensor_view);
     std::vector<std::string> dims;
     std::vector<std::string> offsets;
     std::vector<std::string> sizes;
@@ -1014,6 +1042,39 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
 }
 
+// VPTO's DEV operations take a signless integer and an offset in elements.
+static void EmitScalarDeviceAccess(codegen::PTOCodegen& cg, DataType dtype, const std::string& base,
+                                   const std::string& offset, std::string value, const std::string& result) {
+  CHECK(cg.GetBackend().RequireExtension<AscendTargetSpec>().supports_scalar_dcache_bypass)
+      << "Scalar DCache bypass requires an A5 device kernel";
+  const auto type = cg.GetTypeString(dtype);
+  const auto bits = "i" + std::to_string(dtype.GetBit());
+  const auto pointer = "!pto.ptr<" + bits + ">";
+  auto address = base;
+  if (type != bits) {
+    address = cg.NewTemp();
+    cg.Emit(address + " = pto.castptr " + base + " : !pto.ptr<" + type + "> -> " + pointer);
+  }
+  const bool load = value.empty();
+  const auto loaded = load && type != bits ? cg.NewTemp() : result;
+  if (!load && type != bits) {
+    auto converted = cg.NewTemp();
+    cg.Emit(converted + " = builtin.unrealized_conversion_cast " + value + " : " + type + " to " + bits);
+    value = converted;
+  }
+  const auto symbol = cg.RegisterScalarAccess(bits, load);
+  const auto args = address + ", " + offset;
+  const auto params = pointer + ", index";
+  if (load) {
+    cg.Emit(loaded + " = func.call @" + symbol + "(" + args + ") : (" + params + ") -> " + bits);
+  } else {
+    cg.Emit("func.call @" + symbol + "(" + args + ", " + value + ") : (" + params + ", " + bits + ") -> ()");
+  }
+  if (load && type != bits) {
+    cg.Emit(result + " = builtin.unrealized_conversion_cast " + loaded + " : " + bits + " to " + type);
+  }
+}
+
 static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
@@ -1042,6 +1103,13 @@ static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenB
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
 
   std::ostringstream oss;
+  if (ir::op_predicates::IsDCacheBypassRead(op)) {
+    // Cast and comparison visitors can evaluate a load without an assignment LHS.
+    if (result.empty()) result = codegen.NewTemp();
+    EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, src, off, "", result);
+    codegen.SetCurrentExprValue(result);
+    return "";
+  }
   oss << result << " = pto.load " << src << "[" << off << "]";
   if (!src_type.empty()) {
     oss << " : " << src_type;
@@ -1076,15 +1144,19 @@ static std::string MakeTensorWriteCodegenPTO(const CallPtr& op, codegen::Codegen
 
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
 
-  std::ostringstream oss;
-  oss << "pto.store " << value << ", " << tensor << "[" << off << "]";
-  if (!tensor_type_str.empty() || !value_type.empty()) {
-    oss << " : ";
-    if (!tensor_type_str.empty()) oss << tensor_type_str;
-    oss << ", index, ";
-    if (!value_type.empty()) oss << value_type;
+  if (ir::op_predicates::IsDCacheBypassWrite(op)) {
+    EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, tensor, off, value, "");
+  } else {
+    std::ostringstream oss;
+    oss << "pto.store " << value << ", " << tensor << "[" << off << "]";
+    if (!tensor_type_str.empty() || !value_type.empty()) {
+      oss << " : ";
+      if (!tensor_type_str.empty()) oss << tensor_type_str;
+      oss << ", index, ";
+      if (!value_type.empty()) oss << value_type;
+    }
+    codegen.Emit(oss.str());
   }
-  codegen.Emit(oss.str());
 
   auto result_var = codegen.GetCurrentResultVar();
   if (result_var != nullptr) {
@@ -1350,12 +1422,20 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   reg("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileWriteCodegenPTO(op, codegen);
   });
-  reg("tensor.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTensorReadCodegenPTO(op, codegen);
-  });
-  reg("tensor.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTensorWriteCodegenPTO(op, codegen);
-  });
+  auto register_scalar_access = [&](const char* name, BackendCodegenFunc fn) {
+    if (!ShouldRegister(exclude_ops, name)) return;
+    backend.RegisterOp(name)
+        .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
+          if (call->GetKwarg<int>("cache") == static_cast<int>(ir::CachePolicy::kDCacheBypass) &&
+              !backend.RequireExtension<AscendTargetSpec>().supports_scalar_dcache_bypass) {
+            return {OpSupportStatus::Unsupported, "Scalar DCache bypass requires an A5 device kernel"};
+          }
+          return {OpSupportStatus::Supported, ""};
+        })
+        .f_codegen(std::move(fn));
+  };
+  register_scalar_access("tensor.read", MakeTensorReadCodegenPTO);
+  register_scalar_access("tensor.write", MakeTensorWriteCodegenPTO);
 
   // ``tensor.view`` (RFC #1300 section 3.3): pure metadata reinterpret over the
   // same physical buffer. A compiler pass may prepend a view at the top of an
@@ -1544,7 +1624,7 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     // operand is rejected outright, at parse without a type annotation and by
     // the lowering pass with one.
     const std::string tensor_view = codegen.GetOrCreateTensorView(tensor_var);
-    const std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+    const std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
     const std::string partition_type =
         MakePartitionTensorViewType(GetDimStrings(shapes_tuple->elements_), dtype_str);
     const std::string payload_view =

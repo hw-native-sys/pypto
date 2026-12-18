@@ -16,7 +16,6 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import (
     Call,
-    ConstFloat,
     ConstInt,
     Expr,
     MemorySpace,
@@ -28,6 +27,7 @@ from pypto.pypto_core.ir import (
 
 from ..utils import (
     _get_span_or_capture,
+    _normalize_const_to_dtype,
     _normalize_expr,
     _normalize_scalar_operand,
     _normalize_signless_same_width_scalar_operand,
@@ -111,7 +111,7 @@ create_tensor = create
 def full(
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     dtype: DataType,
-    value: int | float,
+    value: int | float | Expr,
     span: Span | None = None,
 ) -> Call:
     """Create a tensor of specified shape filled with a constant value.
@@ -119,7 +119,8 @@ def full(
     Args:
         shape: Shape of the tensor (list of int/Expr, or MakeTuple)
         dtype: Data type of tensor elements
-        value: Filling scalar value (int or float)
+        value: Numeric fill value, or the parser's already-folded scalar constant.
+            A non-constant runtime value is not supported.
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -127,10 +128,7 @@ def full(
     """
     actual_span = _get_span_or_capture(span)
     shape_tuple = _to_make_tuple(shape, actual_span)
-    if isinstance(value, int):
-        value_expr = ConstInt(value, dtype, actual_span)
-    else:
-        value_expr = ConstFloat(value, dtype, actual_span)
+    value_expr = _normalize_const_to_dtype(value, dtype, actual_span)
     kwargs: dict[str, Any] = {"dtype": dtype}
     return _ir_core.create_op_call("tensor.full", [shape_tuple, value_expr], kwargs, actual_span)
 
@@ -207,7 +205,11 @@ def random(
 
 
 def read(
-    tensor: Expr, indices: Expr | list[int | Expr] | _ir_core.MakeTuple, span: Span | None = None
+    tensor: Expr,
+    indices: Expr | list[int | Expr] | _ir_core.MakeTuple,
+    span: Span | None = None,
+    *,
+    cache: int | None = None,
 ) -> Call:
     """Read a scalar value from a tensor at given indices.
 
@@ -215,6 +217,7 @@ def read(
         tensor: Input tensor expression
         indices: A single index expression (for 1-D flat access), a list of index
             expressions (one per tensor dimension), or a MakeTuple
+        cache: Scalar DCache policy (DEFAULT or DCACHE_BYPASS).
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -229,7 +232,9 @@ def read(
     indices_tuple = _to_make_tuple(indices, actual_span)
 
     args = [tensor, indices_tuple]
-    return _ir_core.create_op_call("tensor.read", args, {}, actual_span)
+    return _ir_core.create_op_call(
+        "tensor.read", args, {} if cache is None else {"cache": cache}, actual_span
+    )
 
 
 def write(
@@ -237,6 +242,8 @@ def write(
     indices: Expr | list[int | Expr] | _ir_core.MakeTuple,
     value: Expr,
     span: Span | None = None,
+    *,
+    cache: int | None = None,
 ) -> Call:
     """Write a scalar value into a tensor at given indices.
 
@@ -245,6 +252,7 @@ def write(
         indices: A single index expression (for 1-D flat access), a list of index
             expressions (one per tensor dimension), or a MakeTuple
         value: Scalar value to write (ScalarType, must match tensor dtype)
+        cache: Scalar DCache policy (DEFAULT or DCACHE_BYPASS).
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -259,7 +267,9 @@ def write(
     indices_tuple = _to_make_tuple(indices, actual_span)
 
     args = [tensor, indices_tuple, value]
-    return _ir_core.create_op_call("tensor.write", args, {}, actual_span)
+    return _ir_core.create_op_call(
+        "tensor.write", args, {} if cache is None else {"cache": cache}, actual_span
+    )
 
 
 def dim(tensor: Expr, axis: int | Expr, span: Span | None = None) -> Call:
@@ -551,8 +561,8 @@ def matmul_mx(
 
     Raises:
         ValueError: If data tensors are not static 2D MX data tensors, the inner
-            dimensions do not agree, M is not divisible by 16 (32 for FP4), N is not
-            divisible by 16 (64 for FP4), K is not divisible by 64, or either scale tensor
+            dimensions do not agree, M is not divisible by 16, N is not
+            divisible by 16, K is not divisible by 64, or either scale tensor
             has the wrong dtype, shape, or MX layout.
     """
     actual_span = _get_span_or_capture(span)
@@ -2559,6 +2569,7 @@ def gather_row(  # noqa: PLR0913
     span: Span | None = None,
     *,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
+    cache: int | None = None,
 ) -> Call:
     """Gather one GM row into a sub-region of an on-chip accumulator (tensor-level, DPS).
 
@@ -2578,6 +2589,7 @@ def gather_row(  # noqa: PLR0913
             compile-time constant.
         valid_shape: Runtime transfer extent within ``shapes``, or a MakeTuple.
             May hold runtime ``Scalar[INDEX]`` values. Defaults to ``shapes``.
+        cache: Optional per-transfer GM read policy, as for tile loads.
         transpose: Place the GM row ``[r, c]`` as an L1 column ``[c, r]`` (for a
             matmul B-operand the consumer reads with ``b_trans``).
         span: Optional source span (auto-captured if not provided).
@@ -2592,7 +2604,10 @@ def gather_row(  # noqa: PLR0913
     args: list[Any] = [acc, src, dst_off, src_off, shapes_tuple]
     if valid_shape is not None:
         args.append(_to_make_tuple(valid_shape, actual_span))
-    return _ir_core.create_op_call("tensor.gather_row", args, {"transpose": transpose}, actual_span)
+    kwargs: dict[str, Any] = {"transpose": transpose}
+    if cache is not None:
+        kwargs["cache"] = cache
+    return _ir_core.create_op_call("tensor.gather_row", args, kwargs, actual_span)
 
 
 # ============================================================================

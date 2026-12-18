@@ -17,62 +17,23 @@ The persistent path is opt-in. The default `prepare()` behavior is unchanged.
 
 ## Lifecycle
 
-Each PyPTO submission builds its persistent orchestration synchronously in the
-calling thread and calls Simpler `Worker.submit()` directly. The returned
-`DistributedRunHandle` owns that request until its native completion fence and
-cleanup finish. The first use of a generated CommDomain allocates its physical
-window; later calls receive a retained lease for the same handle. Closing the
-prepared worker stops admission, drains every published handle, and then
-releases all retained domains. Request and domain-release errors are propagated
-to the caller.
+Generated HOST code calls `orch.get_or_allocate_domain` on every Run, passing
+`retain_after_run=persistent`. Simpler validates the domain configuration and
+records each use against the current Run, including cache hits.
 
-Generated HOST orchestration entries accept an internal `_domain_provider`
-keyword. Normal dispatch leaves it unset and continues to call
-`orch.allocate_domain`. Persistent dispatch supplies a provider keyed by the
-compiled program and generated domain name. Existing generated artifacts must
-be regenerated before they can use persistent execution.
+| Entry | Default | Lifetime |
+| ----- | ------- | -------- |
+| One-shot call or `compiled.prepare()` | `persistent=False` | Simpler releases the domain after the Run. The next Run allocates a fresh window. |
+| `compiled.prepare(persistent=True)` | Explicit opt-in | The prepared Worker retains the domain until close. |
+| `exported.bind(...)` | `persistent=True` | The caller can release the handle after its Runs finish or let Worker close reclaim it. Pass `persistent=False` for per-Run allocation. |
 
 ## Window contents
 
-Persistent execution restores each retained CommDomain window to zero before
-reuse by default. This gives every repeated dispatch fresh-window semantics,
-including programs whose communication buffers store synchronization state.
-The first dispatch uses the runtime's freshly initialized allocation and does
-not perform an additional reset.
-
-Disable the reset only when the program manages the reused communication-buffer
-contents itself:
-
-```python
-with decode.prepare(
-    persistent=True,
-    reset_persistent_windows=False,
-) as worker:
-    worker(x, weights, output)
-```
-
-When reset is disabled, later dispatches observe the previous contents
-unchanged. The caller must manually zero the affected communication buffers
-before reuse or use a protocol such as epochs that safely manages all retained
-signal and data state. Reusing stale state without either mechanism can produce
-incorrect results or deadlock.
-
-With the default reset enabled, PyPTO synchronously zeros every named local
-buffer before reuse. For each reset request, it creates one zero-filled
-POSIX-shared-memory host `Buffer` per distinct named-buffer size and reuses that
-staging `Buffer` across all matching domains and workers. The staging buffers
-remain live until the `Worker.run()` fence returns, so peak staging memory is
-the sum of those distinct sizes. The reset copies are part of each repeated
-request's host overhead.
-
-PyPTO resets each named buffer with `copy_to(dst, src)`, whose default transfer
-length is the source `Buffer` size. Generated domains cover the requested
-window exactly with named buffers. Reset rejects artifacts with unnamed slack
-inside that requested extent because it has no named buffer to restore there.
-The runtime's physical mapping may be larger due to allocation alignment, as
-on A5. Reset accepts this extra capacity and copies only the named buffers;
-it does not expose or reset the mapping's trailing padding. A physical mapping
-smaller than the requested window is rejected before copying that domain's buffers.
+A retained Host or Device window keeps its contents across Runs. Simpler runs
+the initializer once per allocation. The program must reset signals, advance
+epochs or otherwise distinguish fresh data from previous results. For example,
+a wait for a counter of one may complete immediately on the next Run if the
+previous notification remains in the window.
 
 ## Multiple compiled programs
 
@@ -98,15 +59,9 @@ runs can actually overlap.
 
 ## Runtime dependency
 
-This implementation does not modify Simpler. Each request uses the public
-`Worker.submit()` boundary, and its native handle remains attached to PyPTO's
-bounded dispatch handle until completion. Each request acquires its domains
-through `Orchestrator.get_or_allocate_domain(..., retain_after_run=True)`.
-Simpler validates the configuration on reuse, registers the domain with the
-current run's completion fence, and retains its allocation across successful
-runs. PyPTO releases the domains after draining all dispatch handles when the
-prepared worker closes; Simpler owns cleanup on failure. No private domain
-registry or run-resource journal is modified by PyPTO.
+PyPTO submits through `Worker.submit()` and drains outstanding dispatch handles
+before closing the Worker. Simpler owns the cached domain handles and releases
+them on close. Rebuild generated HOST artifacts to use this calling convention.
 
 ## Worker-owned external domains
 
@@ -114,7 +69,6 @@ A prepared worker can create a retained domain with `create_comm_domain` and pas
 its named windows to independently compiled HOST entries. Each entry declares a
 static, contiguous ND `pld.DistributedTensor` for each window. Each invocation
 selects the owner and slot through its actual `DomainTensor` arguments.
-Internal persistent-window reset applies only to program-owned allocations.
 
 The schema 4 sidecar marks external parameters with `is_distributed` in declaration order.
 Reload uses these parameters to reconstruct the scalar suffix. Each window
@@ -125,8 +79,10 @@ invocation the HOST entry resolves each distinct ref through the active
 orchestrator, materializes each member's named buffer and device context, and
 attaches one ordering buffer per distinct domain to a CHIP dispatch.
 HOST orchestration passes distributed windows from the start of their named buffer.
-Submissions sharing a domain wait for the previous use to complete. Release
-and worker close also drain accepted uses. Cold reload requires callers to
+Submissions sharing a domain can occupy both dispatch frames, including when both
+write the same window. Simpler orders device accesses in submission order. Domain
+release rejects new uses and drains its accepted dispatches before freeing the ordering
+buffers. Worker close drains all accepted dispatches. Cold reload requires callers to
 create the runtime resources and supply the windows again.
 
 An interrupted wait keeps the dispatch arguments and its domain alive. If native cancellation cannot confirm completion, the worker retains them until native teardown succeeds.

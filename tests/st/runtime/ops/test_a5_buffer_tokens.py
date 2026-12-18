@@ -81,14 +81,21 @@ def _token_case(slots: int, *, stage_l1: bool = False):
 
     # Distinct integer row and frame tags fit exactly in FP16 and survive
     # multiplication by identity. An early overwrite shows up in the old frame.
-    values = torch.arange(_FRAMES * _WIDTH * _WIDTH).reshape(_FRAMES * _WIDTH, _WIDTH)
-    data = ((values % 97) - 48).half()
+    data_shape = (_FRAMES * _WIDTH, _WIDTH)
     case_name = "static_id" if slots == 1 else "alternating_ids"
     return st.case(
         kernel,
-        data,
-        torch.eye(_WIDTH, dtype=torch.float16),
-        torch.full(data.shape, float("nan")),
+        inputs={
+            "data": st.tensor(
+                data_shape,
+                torch.float16,
+                init=lambda: ((torch.arange(_FRAMES * _WIDTH * _WIDTH).reshape(data_shape) % 97) - 48).half(),
+            ),
+            "identity": st.tensor(
+                (_WIDTH, _WIDTH), torch.float16, init=lambda: torch.eye(_WIDTH, dtype=torch.float16)
+            ),
+            "out": st.full(data_shape, float("nan"), torch.float32),
+        },
         name=f"l1_{case_name}" if stage_l1 else case_name,
         golden=lambda tensors: tensors["data"].float(),
         rtol=0,
@@ -106,7 +113,10 @@ def test_matrix_fix_slot_reuse(case_run):
 @st.cases(_token_case(1, stage_l1=True), _token_case(2, stage_l1=True))
 def test_l1_staging_slot_reuse(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is None:
+    if (
+        request.config.getoption("--precompile-workers") is None
+        and request.config.getoption("--prepared-cases") is None
+    ):
         return
     assert case_run.work_dir is not None
     (kernel,) = (case_run.work_dir / "kernels" / "aic").glob("*.cpp")
@@ -159,11 +169,13 @@ def _vector_token_case(slots: int):
         out = kernel(data, out)
         return out
 
-    data = torch.arange(_FRAMES * _WIDTH * 32, dtype=torch.float32).reshape(-1, 32)
+    vec_shape = (_FRAMES * _WIDTH, 32)
     return st.case(
         orchestrator,
-        data,
-        torch.full_like(data, float("nan")),
+        inputs={
+            "data": st.arange(_FRAMES * _WIDTH * 32, dtype=torch.float32, shape=vec_shape),
+            "out": st.full(vec_shape, float("nan"), torch.float32),
+        },
         name="aiv_static_id" if slots == 1 else "aiv_alternating_ids",
         golden=lambda tensors: tensors["data"] + 1.0,
         rtol=0,
@@ -207,7 +219,10 @@ def _assert_alternating_ub_addresses(pto):
 @st.cases(_vector_token_case(1), _vector_token_case(2))
 def test_vector_slot_reuse(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is None:
+    if (
+        request.config.getoption("--precompile-workers") is None
+        and request.config.getoption("--prepared-cases") is None
+    ):
         return  # The inline harness does not publish a compiled artifact.
     assert case_run.work_dir is not None
     (kernel,) = (case_run.work_dir / "kernels" / "aiv").glob("*.cpp")

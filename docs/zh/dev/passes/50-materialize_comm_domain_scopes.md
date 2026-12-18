@@ -37,9 +37,10 @@ Gather session 绑定到目标窗口。`remote_load`/`remote_store` 和
 MTE 只是编译器内部分类，不是运行时 workspace engine 名称。
 
 通信域按 **设备覆盖范围、内存来源和引擎** 分组。MTE、URMA、CCU_SCHED 和 CCU_MS
-各用独立的域。MTE 的工作区列表为空，URMA 请求 `urma`，两种 CCU 域分别请求带相应模式的 `ccu`。
+各用独立的域。除 [A2/A3 Host 远端窗口映射](#host-ddr-窗口)外，MTE 的工作区列表为空。
+URMA 请求 `urma`，两种 CCU 域分别请求带相应模式的 `ccu`。
 同一底层分配需要两种引擎时，编译器报错。在相同的设备覆盖范围和内存来源下，若只有一种引擎，
-仅供本地使用的窗口加入该引擎的域；若有多种引擎或没有引擎，则加入工作区列表为空的默认域。
+仅供本地使用的窗口加入该引擎的域；若有多种引擎或没有引擎，则加入默认域。
 域和窗口槽位的顺序由分配顺序确定。
 
 集合通信（collective）逐操作数收集引擎需求：普通 collective 的远端数据、signal
@@ -56,12 +57,17 @@ signal 和 send counts 使用 MTE。本地 input、receive counts 和 index 不�
 ## 流水线位置
 
 ```text
-... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify（最终）
+... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify（最终）
 ```
 
 本 pass 跑在默认 pipeline 的末尾阶段，位于
-[`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md) 和最后一次
-`Simplify` 之前。从 `InlineFunctions` 到这里之间的所有 pass 都不会触碰
+[`MaterializeAsyncSessions`](51-materialize_async_sessions.md)、
+[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 和最后一次
+`Simplify` 之前。`MaterializeAsyncSessions` 紧随其后，是因为它需要本 pass 物化出的
+comm domain 已经就位；它的键是 engine 与来源 window——即 session 的 context 是从哪个
+distributed tensor 查询而来，而不是 context 值本身——因此指向同一 domain 的两个不同
+context `Var` 会被合并。
+从 `InlineFunctions` 到这里之间的所有 pass 都不会触碰
 host_orch 的 alloc / window / dispatch 链：host_orch 本身不会被 tile lower，
 L2（chip 级）orchestration 也永远不会被 inline 进 L3，所以本 pass 需要的
 alloc / view / dispatch 点在此时仍然可见。放在较晚阶段还能让产生 IR 在描述符
@@ -223,6 +229,14 @@ Host 代码生成向 Simpler 请求 `AddressSpace.HOST`。Host 与 Device buffer
 按分配分析引擎及分组规则；仅使用 Host 存储不会申请 URMA。
 各 rank 的 `device_context(rank)` 使用通信域已配置的引擎，并跟踪上下文生命周期。
 
+在 A2/A3 上，用 `pld.tile.remote_load` 等操作读取编译器创建的 Host 域中其他 rank 的窗口时，
+Pass 会为该域申请 `workspace_engines=("sdma",)` 以映射远端窗口。访问本身仍使用
+MTE。用 `pl.load` 读取本地窗口、读取远端 Device 窗口均不会触发 SDMA 申请。
+只要有 Host 域请求 SDMA，代码生成就会给 `host_orch.py` 中的入口函数标记
+`_requires_sdma = True`。单次执行和预创建 L3 worker 都会在选择传输方式、启动 Simpler
+之前合并该标记和 L2 预取需求。[外部创建的通信域](../../user/distributed/03-execution.md#在程序之间共享外部表)
+在 worker 启动后才绑定内存来源，仍需显式配置。
+
 运行时 API 能力在 worker 初始化加载入口时检查一次，需要初始化时也检查 `initializer`
 参数；每次派发不再重复反射函数签名。平台和运行时组合由 Simpler 校验，当前 runtime
 子模块包含 Simpler #3146：未申请工作区引擎时，A5 Host 域会映射本地及 peer 窗口，
@@ -248,7 +262,7 @@ from pypto.runtime import DistributedWorker
 compiled = program.compile(...)  # 此时无需 shard 文件
 with ExitStack() as stack:
     shard_files = [stack.enter_context(open(path, "rb")) for path in shard_paths]
-    with DistributedWorker(compiled, persistent=True, reset_persistent_windows=False,
+    with DistributedWorker(compiled, persistent=True,
                            window_sources={"engram_l1": shard_files}) as worker:
         worker(...)  # 创建通信域、加载文件，然后提交 chip 任务
         worker(...)  # 复用已加载的 Host 域
@@ -280,10 +294,9 @@ PyPTO 接入 Simpler #2939 的创建时 initializer，从文件偏移零开始�
 未启用 `persistent=True` 时，每次派发都会创建并初始化新域，因此文件须保持打开。
 worker 创建时固定来源映射与文件列表，修改原来的字典或列表不会重新加载持久表；更新数据需创建新 worker。
 
-持久执行的复用校验包含内存来源、工作区引擎和初始化绑定。Host 与 Device 窗口遵循相同策略：
-`persistent=True` 保留分配，`reset_persistent_windows` 控制复用前是否清零（默认开启）。
-清零后不会重新执行初始化。若要保留已加载的 Engram 表，设置 `reset_persistent_windows=False`；
-这也会关闭 Device scratch/signal buffer 的重置，其状态须由调用者管理。通信域仍由 Simpler 负责释放。
+Simpler 复用通信域时校验内存来源和工作区引擎。开启 `persistent=True` 后，Host 表和
+Device 临时缓冲区、信号缓冲区都会保留上轮内容。初始化仅在分配时执行。
+程序负责信号复用与数据有效性，Simpler 负责释放通信域。
 
 ### CCU 引擎需求
 

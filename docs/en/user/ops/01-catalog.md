@@ -147,7 +147,7 @@ Tensor `pl.col_sum(x, is_binary=True)` selects binary-tree reduction with compil
 | [`batch_matmul`][pypto.language.batch_matmul] | `pl.` (t) | Batched multiply, **tile operands only**. For tensors call `pl.matmul` — rank > 2 dispatches to `tile.batch_matmul` during lowering |
 | [`gemv`][pypto.language.tile.gemv] [`gemv_acc`][pypto.language.tile.gemv_acc] [`gemv_bias`][pypto.language.tile.gemv_bias] | `pl.` (t) | Matrix-vector forms, `M == 1`. Same operand pairs as `matmul` (including the FP8 / HF8 pairs on Ascend950); the result, accumulator and bias are FP32 / INT32 |
 | [`matmul_mx`][pypto.language.matmul_mx] [`matmul_mx_acc`][pypto.language.tile.matmul_mx_acc] [`matmul_mx_bias`][pypto.language.tile.matmul_mx_bias] | `pl.` (T/t) | A5 MX block-scale multiply. Tensor `matmul_mx` uses oriented 2D data/scale tensors and returns FP32. Tensor accepts all four FP8E4M3FN/FP8E5M2 pairs and packed FP4 pairs (E2M1/E1M2, including mixed formats). Packed ND/DN tensor shapes count byte carriers, while scales and output use logical dimensions. The Tile API supports all four FP8E4M3FN/FP8E5M2 pairs and packed FP4 pairs, including the Tile-only `_acc` and `_bias` forms |
-| [`gemv_mx`][pypto.language.tile.gemv_mx] [`gemv_mx_acc`][pypto.language.tile.gemv_mx_acc] [`gemv_mx_bias`][pypto.language.tile.gemv_mx_bias] | `pl.` (t) | A5 one-row MX block-scale multiply with FP8 pairs or packed FP4 pairs. Use `MX_A_ND` scales for the left vector, a 512-byte-aligned physical vector width, and full valid K/N for native FP4. The FP32 accumulator has 16 physical rows and one valid row. The GEMV and GEMM MX tile variants accept `acc_phase=pl.AccPhase.Partial` or `Final`; consume a Final result with `pl.store(..., st_phase=pl.STPhase.Final)` |
+| [`gemv_mx`][pypto.language.tile.gemv_mx] [`gemv_mx_acc`][pypto.language.tile.gemv_mx_acc] [`gemv_mx_bias`][pypto.language.tile.gemv_mx_bias] | `pl.` (t) | A5 one-row MX block-scale multiply with FP8 pairs or packed FP4 pairs. Use `MX_A_ND` scales for the left vector. Mat-to-Left staging uses whole 512-byte blocks. Native FP4 accepts static K and N tails. The FP32 accumulator has 16 physical rows and one valid row. The GEMV and GEMM MX tile variants accept `acc_phase=pl.AccPhase.Partial` or `Final`; consume a Final result with `pl.store(..., st_phase=pl.STPhase.Final)` |
 
 `pl.tile.matmul`, `pl.tile.matmul_acc`, and the GEMV family accept producer
 phases through `acc_phase=pl.AccPhase`. `Unspecified` is the default and keeps
@@ -197,9 +197,13 @@ The mixed-kernel surface — AIC and AIV cooperating inside one InCore function.
 
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
-| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Push a tile to the peer core |
+| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Send a tile to the peer |
 | [`tpop_from_aic`][pypto.language.system.tpop_from_aic] [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] | `pl.` | Pop a tile pushed by the peer |
-| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | Release a popped slot back to the producer |
+| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | Release a popped tile slot back to the producer |
+| [`talloc_gm_entry_to_aiv`][pypto.language.system.talloc_gm_entry_to_aiv] [`talloc_gm_entry_to_aic`][pypto.language.system.talloc_gm_entry_to_aic] | `pl.` | Acquire a writable view of a GM FIFO slot |
+| [`tpush_gm_entry_to_aiv`][pypto.language.system.tpush_gm_entry_to_aiv] [`tpush_gm_entry_to_aic`][pypto.language.system.tpush_gm_entry_to_aic] | `pl.` | Notify the peer that the GM slot is ready |
+| [`tpop_gm_entry_from_aic`][pypto.language.system.tpop_gm_entry_from_aic] [`tpop_gm_entry_from_aiv`][pypto.language.system.tpop_gm_entry_from_aiv] | `pl.` | Wait for a readable view of the peer's GM slot |
+| [`tfree_gm_entry_to_aic`][pypto.language.system.tfree_gm_entry_to_aic] [`tfree_gm_entry_to_aiv`][pypto.language.system.tfree_gm_entry_to_aiv] | `pl.` | Release the GM slot after the last read |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | Set up the cross-core pipe |
 | `set_quant_scalar` `set_quant_vector` | `pl.` / `pl.system.` | Set FP32 scalar / packed 64-bit vector Fixpipe controls |
 | [`aiv_shard`][pypto.language.tile.aiv_shard] [`aic_gather`][pypto.language.tile.aic_gather] | `pl.` | Shard across AIV lanes / gather back on AIC |
@@ -239,7 +243,7 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 
 | Operation | API | Modes | ReduceOp | Atomic | Supported dtypes | Notes |
 | --------- | --- | ----- | -------- | ------ | ---------------- | ----- |
-| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` (InCore + HOST), `ring` (InCore + HOST) | `Sum`, `Max`, `Min`, `Prod` (mesh); `Sum` only (HOST ring) | — | FP16, FP32 (mesh; hard compile-time check); HOST ring: FP32 only (4-byte) | Mesh: O(N) remote traffic per step. Ring: O(N/P) remote traffic per step, 2(P-1) steps. |
+| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` and `ring` (InCore, CHIP, HOST) | `Sum`, `Max`, `Min`, `Prod` (HOST and CHIP ring only support `Sum`) | — | FP16, FP32 (HOST and CHIP ring only support FP32) | Both HOST modes take a static `core_num`. Both CHIP modes accept a runtime INT16 width and require an explicit signal. |
 | AllGather | [`pld.tensor.allgather`][pypto.language.distributed.op.tensor_ops.allgather] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Push-based. Input and target must be different buffers. |
 | ReduceScatter | [`pld.tensor.reduce_scatter`][pypto.language.distributed.op.tensor_ops.reduce_scatter] | — | `Sum`, `Max`, `Min`, `Prod` (InCore); `Sum` only (HOST builtin) | — | FP32 only (HOST builtin); any GM dtype (InCore) | Every rank stages all NR chunks before the call. |
 | Broadcast | [`pld.tensor.broadcast`][pypto.language.distributed.op.tensor_ops.broadcast] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Root stages data before the call. |
@@ -253,6 +257,7 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 | Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | Side-effect-only signal block. |
 | Deferred Wait | [`pld.system.defer_wait`][pypto.language.distributed.op.system_ops.defer_wait] | `Ge` only | — | — | INT32 signal | Register a monotonic counter condition without spinning the AIV; Simpler keeps the ordinary waiter TaskId incomplete and later work uses ordinary `deps=[wait_tid]`. |
 | Async GET | `pld.tile.get_async` | `cqe_policy`, `submit_mode`, `batch_size` | — | — | Dense GM | A5 single-peer Scatter GET with in-kernel wait or task completion. |
+| Async PUT | `pld.tile.put_async` | `cqe_policy`, `submit_mode`, `batch_size` | — | — | Dense GM | A5 single-peer Gather PUT with in-kernel wait or task completion. |
 | Remote Load | [`pld.tile.remote_load`][pypto.language.distributed.op.tile_ops.remote_load] | — | — | — | Any (tile) | Tile-level cross-rank load. |
 | Remote Store (tile) | [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store] | — | — | `None_` / `Add` | Any (tile) for `None_`; `Add` requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination (`bf16` needs Ascend910 A2/A3) | Tile-level cross-rank store. |
 | Remote Store (tensor) | [`pld.tensor.remote_store`][pypto.language.distributed.op.tensor_ops.remote_store] | — | — | `None_` / `Add` | All GM dtypes; `Add` requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination (`bf16` needs Ascend910 A2/A3) | Pushes a *computed* tensor-level value cross-rank; lowers 1:1 to [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store], so no GM round-trip in between. |

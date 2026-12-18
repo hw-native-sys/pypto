@@ -31,10 +31,16 @@ def _vector_dag_case():
     contract a case golden may use. That keeps one source of truth for the
     reference — the example — rather than a copy of it here.
     """
-    a = torch.full((128, 128), 2.0, dtype=torch.float32)
-    b = torch.full((128, 128), 3.0, dtype=torch.float32)
-    f = torch.zeros((128, 128), dtype=torch.float32)
-    return st.case(vector_dag, a, b, f, name="vector_dag_128", golden=golden)
+    return st.case(
+        vector_dag,
+        inputs={
+            "a": st.full((128, 128), 2.0, torch.float32),
+            "b": st.full((128, 128), 3.0, torch.float32),
+            "f": st.zeros((128, 128), torch.float32),
+        },
+        name="vector_dag_128",
+        golden=golden,
+    )
 
 
 @st.cases(_vector_dag_case())

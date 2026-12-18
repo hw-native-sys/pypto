@@ -98,12 +98,12 @@ described in [VF execution](../codegen/03-vpto-vf-integration.md#required-hardwa
 | Parameter | Meaning |
 | --------- | ------- |
 | `value`, `lhs`, `rhs` | Input VecRegs. Binary vector operands have identical dtype, signedness and lane count. |
-| `mask` | Governing BOOL MaskReg with the same lanes as the input vector. Optional only where the signature has `mask=None`. |
+| `mask` | Governing BOOL MaskReg with the same lane count as the vector. For `broadcast`, it matches the destination. |
 | `seed` | Required governing MaskReg for comparison; inactive seed lanes produce false result lanes. |
 | `scalar` | Scalar SSA value or numeric literal. Existing SSA dtype must match the required scalar dtype; there is no implicit cast. |
 | `dtype` | A dtype constant such as `pl.FP32`; specifies generator output or conversion destination dtype. |
 | `lanes` | Static positive logical element count, supplied by keyword for generators and loads. |
-| `pmode` | Inactive-result policy. Only `"zero"` is accepted, so inactive vector lanes become zero. |
+| `pmode` | The default `"zero"` clears inactive lanes. Only `bitwise_xor` also accepts `"merge"`, which requires an explicit mask and preserves `lhs` on inactive lanes. |
 
 `*` in a signature starts keyword-only parameters. Omitted optional masks mean
 all lanes participate. Except for conversion, reinterpretation, histograms,
@@ -131,15 +131,32 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes, block_stride=None)` | Read `lanes` consecutive elements or whole 32-byte blocks from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T`. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, and FP8E5M2. |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | Read contiguous elements, strided 32-byte blocks or one repeated block from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T` + FP8E4M3FN. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2 and FP8E5M2. |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
+`repeat_block=True` requires FP32 or UINT32, `lanes=64` and a static element
+offset. Omit `block_stride` in this mode. The address including view and
+allocation offsets must be 32-byte aligned. The load reads one complete,
+initialized block and produces `out[i] = tile[offset + i % 8]`.
+The memory effect covers `[offset, offset + 8)`. On A5 one `pto.vlds` with
+`BRC_BLK` repeats those eight elements in order eight times. Consecutive
+blocks advance the element offset by eight.
+
+A5 lowers the entire `reg_scope()` containing a repeated block to physical
+register instructions. Use full 256-byte vectors in that scope. Place operations
+that require VMI, including `block_stride` loads and stores, in a separate scope.
+
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
-in **32-byte blocks**. The `offset` is in elements. Omitting the stride selects
-contiguous access. For element size `E` and block width `B = 32 / E`, lane
+in **32-byte blocks**. The `offset` is in elements. Access is contiguous by
+default. For element size `E` and block width `B = 32 / E`, lane
 `i` addresses element `offset + (i // B) * block_stride * B + i % B`.
 A block-strided load requires `lanes` to be a multiple of `B` and each
 accessed block to be initialized. PTOAS lowers it to `vsldb`.
+For FP8E4M3FN, an explicit stride requires 256 lanes and a statically known
+32-byte aligned address including `MemRef.byte_offset_` and `TileView.start_offset`.
+For 288-byte records ending in 32 scale bytes, `block_stride=9` reads eight
+scale blocks per register. Offsets 256 and 2560 give bounding intervals
+`[256, 2304)` and `[2560, 4608)`. Only the scale bytes need initialization.
 The compiler proves sparse initialization up to 256 blocks or initialized
 intervals per access. A fully initialized bounding interval also proves the
 load safe.
@@ -240,11 +257,14 @@ contiguous UINT32 Vec Tile to `pl.reg.squeeze_store_status`. The count is in
 **bytes appended** and excludes the initial offset. An empty stream writes zero.
 The operation writes just the first word at the status view origin. Call
 `squeeze_store_status` in the same straight-line block as the flush, before
-initializing the next stream. The scalar read can occur later.
+initializing the next stream.
 
-With the default `auto_sync=True`, PTOAS determines which barriers to insert.
-In a manually synchronized scope, the kernel author can express the native
-flush, status store and scalar load ordering explicitly.
+You can read the first word of the returned status Tile inside the same VF
+or after the scope as shown above. Inside the VF, `pl.tile.read(status, [0])`
+lowers to `pto.load` from the same `!pto.ptr<ui32, ub>` address that
+`pto.sprsts "AR"` writes. This applies the status view origin exactly once.
+With `auto_sync=True`, PTOAS inserts `VST_LD` between the status store and
+the scalar load. With `auto_sync=False`, insert the barrier explicitly.
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -254,7 +274,7 @@ with pl.reg_scope(auto_sync=False):
     pl.reg.mem_bar("VST_VLD")
     status = pl.reg.squeeze_store_status(written, status)
     pl.reg.mem_bar("VST_LD")
-nbytes = pl.tile.read(status, [0])
+    nbytes = pl.tile.read(status, [0])
 ```
 
 The destination is a Tile, not a pointer. Only `init` accepts `offset`: it is
@@ -345,21 +365,32 @@ and [squeeze-store AR semantics](https://www.hiascend.com/doc_center/source/zh/C
 
 Squeeze-store uses physical micro instructions for its alignment state. A
 register scope containing a stream uses physical register codegen throughout.
-It currently supports contiguous full 256-byte loads/stores,
-scalar broadcast, index generation, reinterpretation, comparisons, selection,
-squeeze, and mask generation, logic and prefix counts. Other operations or
-partial register shapes are diagnosed. The verifier rejects `reg.add` anywhere in a scope containing a
-stream. Scopes without streams retain ordinary VMI lowering, including
-pure `squeeze`. Future PTOAS stream-aware VMI can preserve this public API.
+Supported operations include contiguous loads/stores, scalar broadcast, index
+generation, reinterpretation, comparisons, selection, squeeze, and mask
+generation, logic and prefix counts. The same scope also supports `add`,
+`adds`, `bitwise_xor`, `duplicate_highest` and `gather`, including while a
+stream is active. Each vector occupies 256 bytes and its mask has 64, 128
+or 256 lanes. The stream itself still appends only UINT16 or UINT32 values.
+For indexed reads, the scalar base and view origin shift the UB pointer once.
+Flush the stream before gathering from its destination or an alias.
+
+In this path, `duplicate_highest` emits `pto.vdup` with `position = "HIGHEST"`.
+Scopes without streams use VMI, where `vbrc` repeats the last lane index and
+`vselr` reads that lane. An optional mask selects which results to keep.
 
 ## Vector and mask generators
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `broadcast(scalar, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg into every lane. Input dtype must equal `dtype`. | VecReg | `T` |
-| `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i`. `order` accepts only `"ascending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. A squeeze-store scope requires a scalar input. | VecReg | `T` |
+| `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
+| `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i` for `"ascending"` or `base - i` for `"descending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | Activate the prefix `[0, active_lanes)` using a static or runtime INDEX count. Constants are checked against `[0, lanes]`; callers must keep runtime counts in that range. Zero creates an all-false mask; the input count is unchanged. | BOOL MaskReg | BOOL |
+
+An A5 VF can capture runtime scalars of integer, FP32 and INDEX types.
+For FP16 or BF16 `broadcast`, use a numeric literal with the requested
+`dtype` or a matching one-lane VecReg in VMI.
 
 ## Vector arithmetic
 
@@ -394,7 +425,8 @@ a VecReg. `value` is the input vector and `mask` is optional.
 
 The binary signature is `(lhs, rhs, mask=None, *, pmode="zero")`.
 `bitwise_not` has signature `(value, mask=None, *, pmode="zero")`.
-All return VecRegs, accept `I` only, and use optional same-lane masks.
+All return VecRegs and use optional same-lane masks. The binary operations accept `I`.
+`bitwise_not` also accepts FP16 and FP32 and complements their storage bits.
 For vector shifts, `rhs` supplies a separate integer shift amount for each lane
 and must match `lhs` in dtype and lanes.
 
@@ -403,7 +435,7 @@ and must match `lhs` in dtype and lanes.
 | `bitwise_and` | Integer bitwise AND | `I` |
 | `bitwise_or` | Integer bitwise OR | `I` |
 | `bitwise_xor` | Integer bitwise XOR | `I` |
-| `bitwise_not` | Integer bitwise complement | `I` |
+| `bitwise_not` | Bitwise complement of integer or FP16/FP32 storage bits | `I + FP16/FP32` |
 | `shift_left` | Left shift | `I` |
 | `shift_right` | Arithmetic right shift for signed input, logical right shift for unsigned input | `I` |
 
@@ -434,26 +466,60 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | ------------- | ----------------------- | ------ | ------ |
 | `compare(lhs, rhs, seed, *, predicate)` | Compare same-type vectors under required `seed`. `predicate` chooses the comparison. | BOOL MaskReg with input lanes | `C` |
 | `compares(value, scalar, seed, *, predicate)` | Compare each lane to `scalar`, whose dtype matches `value`, under required `seed`. | BOOL MaskReg with input lanes | `C` |
-| `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. True/false vectors must match in dtype and lanes. | VecReg | `F + I` and BF16 |
+| `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. At least one branch is a VecReg. A scalar branch broadcasts to its dtype and lane count. | VecReg | `F + I` and BF16 |
 | `gather_lanes(value, indices)` | Lane `i` is `value[indices[i]]`. `indices` is an integer vector with the same storage width and lanes as `value`; runtime indices must be within source lanes. | VecReg | `F + I`, with lane restrictions below |
+| `copy(dst, src, mask)` | Select `src` on active lanes and `dst` on inactive lanes. Vectors have the same dtype and lane count, and the mask matches that count. | VecReg | `T` |
+| `copy_mask(src_mask, control_mask)` | Copy source predicate bits selected by a same-lane control mask and clear other bits. | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
-| `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
+| `mask_or(lhs, rhs, control_mask=None)` | Boolean OR of same-lane masks. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | Boolean XOR of same-lane masks | BOOL MaskReg | BOOL |
-| `mask_not(value)` | Boolean inversion of a mask | BOOL MaskReg | BOOL |
+| `mask_not(value, control_mask=None)` | Invert the mask. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | Exclusive count of true lanes before each lane of a 64-lane MaskReg | INT32 VecReg, 64 lanes | BOOL |
+
+PTOAS 0.80 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
+emits `vxor` followed by `vsel` to recover inactive lanes from `lhs`.
+Masked `broadcast` uses `vbrc` followed by a zeroing `vor` with two identical
+operands. Floating-point values pass through same-width integer registers to
+preserve signed zero and NaN payloads. Controlled `mask_not` and `mask_or` apply
+`vand` with the control mask to the result. These sequences can lower to
+multiple instructions. In squeeze-store scopes, physical `vdup`, `pnot` and
+`por` take the governing mask directly, and merging XOR still uses `vsel`.
 
 `mask_prefix_sum` computes a count for every lane, including false lanes. For a
 mask starting with `[true, false, true, true]`, the result starts with
 `[0, 1, 1, 2]`. The last mask bit does not contribute to any output lane.
 The operation also supports RegScopes that contain a squeeze-store stream.
 
+Inside `pl.reg_scope()`, infix comparisons produce a MaskReg across all lanes.
+Combine masks with `&`, `|`, `^`, and `~`. Arithmetic (`+`, `-`, `*`, `/`, unary `-`)
+uses the corresponding register operation's dtype restrictions. A scalar on either
+side of a binary arithmetic operation broadcasts to the vector's lane count.
+Two vectors must have identical dtype and lanes. Literals adopt the vector dtype.
+Integer vectors require integer literals. A runtime Scalar must already match the dtype.
+
+```python
+with pl.reg_scope():
+    v = pl.reg.load(src, lanes=128)
+    shifted = pl.select(v > threshold, v - threshold, 0.0)
+    positive = pl.select(v < 0.0, 0.0, v)
+    clamped = pl.select(v < lower, lower, pl.select(v > upper, upper, v))
+```
+
+For FP16, BF16 and FP32, `==`, `<`, `<=`, `>`, and `>=` use `oeq`, `olt`, `ole`,
+`ogt`, and `oge` respectively. Unordered lanes are false. Floating-point `!=`
+inverts `oeq`, so a NaN in either operand yields true. PTOAS 0.80 lowers explicit
+`ne` and `one` to the same HIVM compare intrinsic for both vector and scalar comparisons.
+Integer infix operators use `eq`, `ne`, `lt`, `le`, `gt`, and `ge`.
+
 `predicate` is required. Integer and floating-point inputs accept `"eq"`, `"ne"`,
 `"lt"`, `"le"`, `"gt"` and `"ge"`. Integer comparisons follow the vector dtype
 signedness. Floating-point inputs also accept `"oeq"`, `"one"`, `"olt"`,
-`"ole"`, `"ogt"` and `"oge"`, which return false if either operand is NaN. A comparison's
-seed has the same lane count as its input and result. Mask logic has no additional
-predication mask or `pmode`; `select` uses both value operands and its mask is the
-selection condition, not an inactive-lane policy.
+`"ole"`, `"ogt"` and `"oge"`. A comparison's
+seed has the same lane count as its input and result.
+
+`mask_not` and `mask_or` accept an optional `control_mask` and return false
+outside it. Mask logic operations do not accept `pmode`. For each lane,
+`select` uses its mask to choose between its two value operands.
 
 `gather_lanes` maps to PTOAS `vselr`, a register permutation, and does not access
 memory. Its supported source/index lane counts depend on element storage width:
@@ -629,17 +695,17 @@ have zero in inactive lanes and preserve the bit patterns of active BF16
 values. Omitting the mask enables all lanes and preserves fusion opportunities.
 
 `tests/st/runtime/vpto/test_reg_interleave_onboard.py` checks both results for explicit and
-omitted masks, including raw bits and guard regions. The default run covers
-lengths at least as wide as one physical register. Short-vector code generation
-has compile coverage with PTOAS v0.77. A5 numerical validation for those lengths
-is pending. Use `--lanes 8` to run a targeted hardware regression. Build outside
+omitted masks, including raw bits and guard regions. The `@st.cases` matrix
+(`test_reg_interleave_onboard`) covers lengths at least as wide as one physical
+register. Short-vector code generation has compile coverage with PTOAS v0.77;
+A5 numerical validation for those lengths is pending. Prepare artifacts outside
 device allocation, then execute the saved artifacts on A5:
 
 ```bash
-task-submit --no-device --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --build build/interleave'
+python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py \
+  --platform=a5 --collect-only -q --prepared-cases=build/interleave --precompile-workers=16
 task-submit --device auto --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --worker build/interleave "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py --platform=a5 --prepared-cases=build/interleave --device="$TASK_DEVICE" -v'
 ```
 
 ```python

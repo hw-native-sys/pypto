@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <memory>
@@ -62,7 +63,6 @@ struct CalleeInfo {
   FunctionPtr function;
   std::vector<ParamDirection> directions;
   std::vector<std::optional<size_t>> returned_params;
-  size_t required_params = 0;
 };
 
 // Tuple projections/aliases introduced by outlining need not escape a launch.
@@ -167,7 +167,11 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
   ExprPtr VisitExpr_(const TupleGetItemExprPtr& op) override {
     if (auto var = AsVarLike(op->tuple_)) {
       auto it = tuple_results_.find(var.get());
-      if (it != tuple_results_.end()) return it->second.at(op->index_);
+      if (it != tuple_results_.end()) {
+        auto result = it->second.at(op->index_);
+        INTERNAL_CHECK_SPAN(result, op->span_) << "A branch-local workspace escaped the launch guard";
+        return result;
+      }
     }
     return IRMutator::VisitExpr_(op);
   }
@@ -177,6 +181,9 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
     if (scalar != scalar_results_.end()) return scalar->second;
     auto it = tuple_results_.find(op.get());
     if (it == tuple_results_.end()) return op;
+    INTERNAL_CHECK_SPAN(std::find(it->second.begin(), it->second.end(), nullptr) == it->second.end(),
+                        op->span_)
+        << "A tuple containing a branch-local workspace escaped the launch guard";
     return std::make_shared<MakeTuple>(it->second, op->span_);
   }
 
@@ -299,28 +306,12 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
 
     const auto& args = call ? call->args_ : submit->args_;
     const auto& params = info.function->params_;
-    INTERNAL_CHECK_SPAN(args.size() <= params.size() && args.size() >= info.required_params, expr->span_)
+    INTERNAL_CHECK_SPAN(args.size() == params.size(), expr->span_)
         << "Internal error: invalid SPMD argument coverage";
-    // Match the parser's optional Out/InOut binding: reserve arguments for
-    // every remaining required input, including a trailing CommCtx suffix.
-    // An omitted output need not be a trailing parameter — but the empty path
-    // must still name a preallocated buffer for every output.
-    std::vector<ExprPtr> arguments(params.size());
-    size_t arg_index = 0;
-    size_t remaining_required = info.required_params;
-    for (size_t i = 0; i < params.size(); ++i) {
-      if (info.function->param_directions_[i] == ParamDirection::In) {
-        --remaining_required;
-      } else if (args.size() - arg_index <= remaining_required) {
-        continue;
-      }
-      arguments[i] = args[arg_index++];
-    }
-    auto argument = [&](size_t index) -> ExprPtr { return arguments[index]; };
     std::ostringstream missing;
     for (size_t i = 0; i < params.size(); ++i) {
       if (info.directions[i] == ParamDirection::In || !AsTensorTypeLike(params[i]->GetType())) continue;
-      auto arg = argument(i);
+      auto arg = args[i];
       if (!arg || !AsTensorTypeLike(arg->GetType())) {
         missing << " '" << params[i]->name_hint_ << "' (parameter " << i << ")";
       }
@@ -385,7 +376,7 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
         if (scalar && scalar->dtype_ == DataType::TASK_ID) continue;
         if (AsTensorTypeLike(types[i]) && i < info.returned_params.size()) {
           const auto& parameter = info.returned_params[i];
-          if (parameter.has_value()) preserved[i] = argument(parameter.value());
+          if (parameter.has_value()) preserved[i] = args[parameter.value()];
         }
         CHECK_SPAN(preserved[i], expr->span_)
             << "LegalizeSpmdLaunches: launch '" << op->name_ << "' return " << i
@@ -408,10 +399,12 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
       }
       auto local = std::make_shared<Var>(lhs->name_hint_ + "_nonempty", result_type, lhs->span_);
       then_stmts.push_back(std::make_shared<AssignStmt>(local, launch, expr->span_));
-      // One then/else pair per declared result: the non-empty path defines
-      // fresh SSA names from the launch; the empty path reuses the caller's
-      // buffer (tensors) or a dependency-carrying dummy task (TaskIds).
+      // A compiler allocation moved into the non-empty branch has no
+      // empty-path value. Leave its unused slot out of the yields, keeping
+      // physical tuple indices (including Submit's trailing TaskId) stable.
+      std::vector<ExprPtr> projections(types.size());
       for (size_t i = 0; i < types.size(); ++i) {
+        if (tuple && preserved[i] && scratch_.creates.count(AsVarLike(preserved[i]).get())) continue;
         VarPtr true_value = local;
         VarPtr result = lhs;
         if (!tuple && result_type != lhs->GetType()) {
@@ -427,6 +420,7 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
           result =
               std::make_shared<Var>(lhs->name_hint_ + "_guarded_" + std::to_string(i), types[i], lhs->span_);
         }
+        projections[i] = result;
         results.push_back(result);
         then_values.push_back(true_value);
         auto scalar = As<ScalarType>(types[i]);
@@ -453,7 +447,7 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
           else_values.push_back(preserved[i]);
         }
       }
-      if (tuple) tuple_results_[lhs.get()] = std::vector<ExprPtr>(results.begin(), results.end());
+      if (tuple) tuple_results_[lhs.get()] = std::move(projections);
     } else {
       then_stmts.push_back(std::make_shared<EvalStmt>(launch, expr->span_));
     }
@@ -494,10 +488,7 @@ std::unordered_map<std::string, CalleeInfo> BuildCalleeInfo(const ProgramPtr& pr
     }
     auto dirs = effective.find(func.get());
     CalleeInfo info{func, dirs == effective.end() ? func->param_directions_ : dirs->second,
-                    return_lineage::ExplicitReturnedParamIndices(func), 0};
-    for (auto direction : func->param_directions_) {
-      if (direction == ParamDirection::In) ++info.required_params;
-    }
+                    return_lineage::ExplicitReturnedParamIndices(func)};
     callees.emplace(func->name_, std::move(info));
   }
   return callees;

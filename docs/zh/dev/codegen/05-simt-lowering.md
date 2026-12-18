@@ -74,17 +74,15 @@ LLVM 导出绕过 PTOAS 对象级 SIMT 大小修复。仅使用内建指令（in
 所有产物在当前 checkout 构建；执行前通过主机设备队列预留设备：
 
 ```bash
-PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_DEVICE_ID="$DEVICE_ID" \
-PYPTO_VPTO_TIMEOUT=600 python -m pytest \
-  tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k persistent -v
+PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_TIMEOUT=600 python -m pytest \
+  tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 --device="$DEVICE_ID" -k persistent -v
 ```
 
-`build` 变体使用 `PYPTO_RUN_VPTO_VF_VALIDATION=1`，不执行设备任务。
-若主机 pytest 在仅编译模式下也要求可见设备节点，可在已有输出目录上直接调用构建 worker：
+设置 `PYPTO_RUN_VPTO_VF_VALIDATION=1` 时，也可在不打开设备的情况下执行编译、缓存与目录迁移检查：
 
 ```bash
-python tests/st/runtime/vpto/test_simt_ir_onboard.py --worker build/simt-ir-runtime gm
-python tests/st/runtime/vpto/test_simt_ir_onboard.py --worker build/simt-ir-runtime ub
+PYPTO_RUN_VPTO_VF_VALIDATION=1 python -m pytest \
+  tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k persistent -v
 ```
 
 ## Warp 协作扩展
@@ -126,9 +124,8 @@ packed 值、可选顺序/scope 及跨 AIV 同步仍不属于当前前端契约�
 发布测试使用了会合，不能证明单独 fence 构成同步协议，也不承诺系统级可见性。
 
 `tests/st/runtime/vpto/test_simt_atomics_onboard.py` 提供竞争和屏障用例（15 项检查），
-`test_simt_atomic_edges_onboard.py` 提供边界用例（9 项检查）。两者均提供与其他
-SIMT 测试相同环境开关控制的 `build`/`persistent` pytest 变体，及
-`--worker OUTPUT [DEVICE]` 入口。JIT 单测在无设备时编译全部四个入口并导出原生 LLVM。
+`test_simt_atomic_edges_onboard.py` 提供边界用例（9 项检查）。两者均声明 `@st.cases`
+验收用例，通过下方两阶段 pytest harness 流程执行。JIT 单测在无设备时编译全部四个入口并导出原生 LLVM。
 结构回归拒绝只读或未初始化的原子捕获、嵌套屏障以及绕过屏障的退出。
 未验证无锁前进性保证。
 
@@ -158,16 +155,14 @@ Ballot 和 shuffle scan 两种实现共用独立 CPU 参考，检查稳定索引
 先不占卡准备产物，再通过本机队列回放：
 
 ```bash
-python tests/st/runtime/vpto/test_simt_collectives_onboard.py \
-  --compaction-worker build/simt-compaction
+python -m pytest tests/st/runtime/vpto/test_simt_collectives_onboard.py \
+  --platform=a5 -k test_simt_compaction \
+  --collect-only -q --prepared-cases=build/simt-compaction --precompile-workers=16
 task-submit --device auto --max-time 600 --run \
-  'python tests/st/runtime/vpto/test_simt_collectives_onboard.py --compaction-worker build/simt-compaction "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_simt_collectives_onboard.py --platform=a5 -k test_simt_compaction --prepared-cases=build/simt-compaction --device="$TASK_DEVICE" -v'
 ```
 
-两条命令均使用已配置的项目环境。在队列任务中设置
-`PYPTO_SIMT_COMPACTION_BENCH_ROUNDS=20`，即可为每种实现执行三轮预热、20 轮测量，
-将结果记录至 `result.json`。准备阶段将产物目录写入 `artifacts.json`，
-修改示例后需重新准备；回放通过 `CompiledProgram.from_dir` 使用这些产物。
+两条命令均使用已配置的项目环境。无卡准备阶段编译 `ballot` 与 `scan` 两个用例并将参考输入写入全新的产物目录（`build/simt-compaction`），修改示例后需指定新的目录重新准备；队列执行阶段在 `$TASK_DEVICE` 上直接回放预编译产物，无需重复编译。
 
 2026-11-16 在 A5、PTOAS v0.72、CANN 9.3.0 上的样本通过全部 126 项检查。
 设备总耗时 (device wall) 中位数分别为 ballot 63.03 µs、scan 63.47 µs，
@@ -182,22 +177,22 @@ task-submit --device auto --max-time 600 --run \
 两者均处理 `[8, 64]` FP32 数据和八个行系数，返回向量消费者处理后的更新 Tile，
 并保留旧 Tile 快照。系数行满足 32 字节对齐，不添加手工同步调用。
 
-`tests/st/runtime/vpto/test_simt_ir_onboard.py` 中的 `test_simt_integration`
-对两种行更新分别验证七种有效列数 (0/1/31/32/33/63/64) 和三组变化输入，
+`tests/st/runtime/vpto/test_simt_ir_onboard.py` 中的 `test_simt_row_update_onboard`
+与 `test_simt_ir_onboard` 对两种行更新分别验证七种有效列数 (0/1/31/32/33/63/64) 和三组变化输入，
 并对已有 GM copy、UB gather 分别回放七种长度及三组输入，共 **84 项设备检查**。
 参考结果检查输出、未写尾部、快照和未修改的行更新输入。GM copy 保留非零偏移
 保护区和下游 Tile load；UB gather 保留二维寻址、向量生产者和旧 Tile 读取。
 
 ```bash
-python tests/st/runtime/vpto/test_simt_ir_onboard.py \
-  --integration-worker build/simt-integration
+python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py \
+  --platform=a5 -k "test_simt_row_update_onboard or test_simt_ir_onboard" \
+  --collect-only -q --prepared-cases=build/simt-integration --precompile-workers=16
 task-submit --device auto --max-time 600 --run \
-  'PYPTO_SIMT_INTEGRATION_BENCH_ROUNDS=30 python tests/st/runtime/vpto/test_simt_ir_onboard.py --integration-worker build/simt-integration "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k "test_simt_row_update_onboard or test_simt_ir_onboard" --prepared-cases=build/simt-integration --device="$TASK_DEVICE" -v'
 ```
 
-两条命令使用已配置的项目环境。准备阶段不占卡，编译并装载全部四个程序；
-回放通过 `integration-artifacts.json` 重建产物。修改示例后需重新准备。
-`integration-result.json` 保留检查计数及全部测量样本。
+两条命令使用已配置的项目环境。准备阶段不占卡，编译全部四个 `@st.cases` 程序及参考输入；
+回放阶段在 `$TASK_DEVICE` 上直接执行 `build/simt-integration` 中的预编译产物。修改示例后需指定新的目录重新准备。
 
 2026-11-16 的 A5 样本（PTOAS v0.72、CANN 9.3.0）通过全部 84 项检查。
 每种实现及长度经过三轮预热、30 轮测量：
@@ -227,7 +222,7 @@ task-submit --device auto --max-time 600 --run \
 
 `tests/st/runtime/vpto/test_simt_math_onboard.py` 通过公开 JIT 覆盖全部 18 个 API，
 包括两种符号解释、五种舍入模式、饱和、NaN/Inf、负数整除/取模、融合算术和部分
-活跃线程块。build/persistent 变体沿用上述环境开关与设备排队要求。
+活跃线程块。该用例沿用上述两阶段 pytest 预编译与队列 A5 执行流程。
 JIT 单元测试 `test_public_math_native_compile` 覆盖原生 LLVM 导出。
 编译与设备执行属于不同的验证阶段。
 
@@ -254,16 +249,17 @@ FP32 输出，以及跨度为 352 的 INT32 线程标签。三个窗口的行、
 先在不占卡的情况下准备产物，再经队列分配设备执行：
 
 ```bash
-python tests/st/runtime/vpto/test_simt_ir_onboard.py \
-  --strided-worker build/simt-strided
+python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py \
+  --platform=a5 -k test_simt_strided_onboard \
+  --collect-only -q --prepared-cases=build/simt-strided --precompile-workers=16
 
 task-submit --device auto --max-time 600 --run \
-  'python tests/st/runtime/vpto/test_simt_ir_onboard.py --strided-worker build/simt-strided "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k test_simt_strided_onboard --prepared-cases=build/simt-strided --device="$TASK_DEVICE" -v'
 ```
 
-`strided-artifacts.json` 记录已准备的产物目录；`strided-result.json` 记录每种配置的
-检查数、设备和 runtime pin。显式启用的 pytest 用例为 `test_simt_strided`，沿用前述
-验收用例的 build/persistent 开关。
+`test_simt_strided_onboard` 在无卡准备阶段编译全部九种启动几何，并在队列分配的 A5
+设备上执行数值比对、生成 `.pto` 的 `pto.simt_launch` 目标检查以及链接后 ELF 的
+`check_simt_launch_size` 验证。
 
 编译器生成的 AIV 内核要求切片参数的物理步长为静态值，且同一参数在所有调用处一致。
 跨度需要变化时，请传入完整父张量并使用相对父张量的索引。外部 C++ AIV 内核的参数

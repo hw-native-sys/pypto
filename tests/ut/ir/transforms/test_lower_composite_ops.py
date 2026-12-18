@@ -1349,7 +1349,7 @@ def test_incore_allreduce_rejects_local_multicore_request():
         ):
             data = pld.tensor.allreduce(data, signal, core_num=4)
 
-    with pytest.raises(ValueError, match="supported only in a HOST orchestrator"):
+    with pytest.raises(ValueError, match="requires core_num=1.*HOST or CHIP orchestration"):
         passes.lower_composite_ops()(MultiCoreAllreduce)
 
 

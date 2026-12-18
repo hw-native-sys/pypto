@@ -15,6 +15,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
@@ -27,6 +29,27 @@ namespace ir {
 namespace op_predicates {
 
 using core_affinity::CrossCoreRole;
+
+bool IsDCacheBypassRead(const CallPtr& call) {
+  return IsOp(call, "tensor.read") &&
+         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kDCacheBypass);
+}
+
+bool IsDCacheBypassWrite(const CallPtr& call) {
+  return IsOp(call, "tensor.write") &&
+         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kDCacheBypass);
+}
+
+std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call) {
+  if (IsOp(call, "tile.matmul_mx") || IsOp(call, "tile.matmul_mx_bias") || IsOp(call, "tile.gemv_mx") ||
+      IsOp(call, "tile.gemv_mx_bias")) {
+    return {{0, 1}, {2, 3}};
+  }
+  if (IsOp(call, "tile.matmul_mx_acc") || IsOp(call, "tile.gemv_mx_acc")) {
+    return {{1, 2}, {3, 4}};
+  }
+  return {};
+}
 
 bool IsMxScaleGather(const CallPtr& call) {
   if (!IsOp(call, "tile.gather_row") || call->args_.size() < 2) return false;
@@ -65,6 +88,20 @@ bool IsTPop(const CallPtr& call) { return HasRole(call, CrossCoreRole::TPop); }
 bool IsTPush(const CallPtr& call) { return HasRole(call, CrossCoreRole::TPush); }
 bool IsTFree(const CallPtr& call) { return HasRole(call, CrossCoreRole::TFree); }
 bool IsInitializePipe(const CallPtr& call) { return HasRole(call, CrossCoreRole::InitializePipe); }
+
+bool IsGmFifoEntryOp(const CallPtr& call) {
+  if (!call) return false;
+  if (AsTensorTypeLike(call->GetType())) {
+    return IsOp(call, "system.talloc_to_aic") || IsOp(call, "system.talloc_to_aiv") || IsTPop(call);
+  }
+  return !call->args_.empty() && AsTensorTypeLike(call->args_.front()->GetType()) &&
+         (IsTPush(call) || IsTFree(call));
+}
+
+bool IsTilePipeInitializer(const CallPtr& call) {
+  return IsInitializePipe(call) &&
+         !(call->args_.size() == 1 && AsTensorTypeLike(call->args_.front()->GetType()));
+}
 
 bool IsBufferAliasingViewOp(const std::string& op_name) {
   auto& registry = OpRegistry::GetInstance();

@@ -43,9 +43,8 @@ scalar 和 tensor 类型中的隐式维度。替换是同时进行的：`[N, M] 
 第一个结果仍为 M，不能把调用者表达式继续按 callee 符号递归替换。
 绑定使用新增输出形参之前的原始签名。Tensor 参数也映射到对应实参，确保包装函数从
 更复杂的子函数签名获得的私有输出可以正确使用 `tensor.dim(x, 0)` 等表达式。每个输出
-完成存储分配后，将该形参绑定到新存储，再实例化后续输出和返回类型；这也覆盖原始 Out
-参数被省略的情况，同时不会递归替换调用者表达式内部的符号。不需要输出存储的调用保留原实参和调用者坐标下的
-返回类型；Submit 由运行时分配的输出仍保持省略。Spmd/Group 每一层转发分别使用当前调用者的符号坐标。更复杂的签名保留原有 lowering
+完成存储分配后，将该形参绑定到新存储，再实例化后续输出和返回类型。不需要新增存储的调用保留原实参和调用者坐标下的
+返回类型。Spmd/Group 每一层转发分别使用当前调用者的符号坐标。更复杂的签名保留原有 lowering
 路径及去重身份保护。
 
 ## API
@@ -155,7 +154,7 @@ output[0:1, 0:32] = staged
 
 如果不适合使用单次批量存储，也可以对所有元素统一使用 `tensor.write`。
 
-### 缓存策略声明 → `tile.load` 的 `cache` kwarg
+### 缓存策略声明 → `tile.load` 和 `tile.gather_row` 的 `cache` 参数
 
 本 pass 是声明式 GM 缓存策略从元数据变成访问本身的地方。
 [`OutlineIncoreScopes`](10-outline_incore_scopes.md) 把这些声明留在 InCore 函数的
@@ -167,8 +166,9 @@ body 中本就存在的任何 `tile.load`（用户手写的，或更早的 pass 
 变换后的函数时被**擦除** —— 下游不允许看到它，因为只要后续 pass 增长参数列表，其中的
 参数索引就会失效。
 
-优先级按单次访问判定：load 上已有的显式 `pl.load(..., cache=...)` kwarg 在两个方向上
-都优先于作用域声明，因此 `cache=pl.CachePolicy.DEFAULT` 可以在 bypass 作用域内把某一次
+`gather_row` 根据第二个操作数 `src` 查找 GM 读取策略。首个操作数是片上目标。
+`tensor.gather_row` 下降到 `tile.gather_row` 时保留显式的 `cache` 参数。
+`load` 和 `gather_row` 上的显式策略都优先于作用域声明，因此 `cache=pl.CachePolicy.DEFAULT` 可以在 bypass 作用域内把某一次
 读取单独放回缓存。A5 上单次 load 的显式 `cache` 也优先，因此本 pass 不会对该 load
 添加作用域的 `cache` kwarg。从这里开始，该 kwarg 只是像 `target_memory` 一样随 op 穿过剩余的
 pass 抵达 codegen。参见 [GM 缓存访问策略](../language/05-cache-policy.md)。
@@ -180,8 +180,7 @@ pass 抵达 codegen。参见 [GM 缓存访问策略](../language/05-cache-policy
 为各调用点所需的存储新增私有 `Out` 形参并转发。不同调用使用独立存储。
 包装函数内部不会插入 `tensor.create`，内部输出也不会增加逻辑返回 tuple 的长度。
 
-对于 `Submit`，先补齐原有省略的 Out 区间，再插入新增输出；即使被调函数没有新增
-输出，也会处理该省略区间。新增输出位于尾部通信 context 之前，同时调整实参位置
+对于 `Call` 和 `Submit`，新增输出位于尾部通信 context 之前，同时调整实参位置
 属性，保留 Submit 的 TaskId 返回位置。
 
 ### 阶段二b：更新编排函数调用点
@@ -199,6 +198,23 @@ InCore、AIC、AIV、Spmd、Group 函数在本阶段被跳过 —— 它们已�
 该 Pass 先推导被调用函数的方向。零拷贝 reshape 与原张量共用缓冲区。
 当初始方向为 In 的参数支撑 reshape 且子调用写入这块缓冲区时，
 编译器推导为 InOut，以保留输入内容。显式 Out 声明仍表示仅输出。
+
+推导结束后，pass 按 `In`、`InOut`、`Out` 的顺序排列张量参数，标量和通信上下文的位置保持不变。
+对于每个可写张量对应一个返回值的非空签名，新提升为可写的参数也会获得返回槽。
+pass 追踪原返回值的存储来源，同步更新 `Call` 和 `Submit`。例如，将 `tmp` 提升为 `Out` 后，
+`f(tmp, x, out) -> out` 变成 `f(x, tmp, out) -> (tmp, out)`。原来读取唯一结果的调用方
+改为读取槽位 1，Submit 的任务 ID 移至槽位 2。
+
+有些内核和 Group/Spmd 包装函数在转换时才获得可写参数。如果每个逻辑结果都能追溯到
+完整的张量形参，pass 也能补齐原本缺失或不完整的写回列表。函数按形参顺序返回每个
+可写缓冲区一次，包括通信信号和包装函数的私有存储。例如，原来返回
+`(input, fresh, fresh)` 的内核可以只返回新增的 `Out`。调用方直接复用只读实参
+作为第一个结果，后两个别名共用同一写回值。`Submit` 的任务 ID 仍在末尾。
+无返回值的函数保持原样。对于存储来源不明确的不完整签名，pass 保留原有结果。
+
+宿主按位置绑定没有 IR 调用方的编排入口。若提升方向会改变入口参数顺序或增加公开返回值，
+pass 会保留入口声明的方向。即使方向提升不改变参数顺序，入口也会保持原有的返回顺序。
+内部任务仍使用推导出的方向。
 
 ## 桥接 load 落在哪个空间
 
@@ -543,7 +559,7 @@ for i in [0, rows):                                    # ForStmt，iter_arg = ac
 | 算子 | 下降到 | 作用 |
 | ---- | ------ | ---- |
 | `tensor.create_l1(shape, dtype, transpose=...)` | `tile.create(target_memory=Mat, transpose=...)` | 初始化循环携带的 L1 累加器 |
-| `tensor.gather_row(acc, src, dst_off, src_off, shapes, valid_shape=..., transpose=...)` | `tile.gather_row`（DPS） | 把一条**调用方寻址**的 GM 行 DMA 进 `acc` |
+| `tensor.gather_row(acc, src, dst_off, src_off, shapes, transpose=..., valid_shape=..., cache=...)` | `tile.gather_row`（DPS） | 把一条**调用方寻址**的 GM 行 DMA 进 `acc` |
 
 两者都推导出 `TensorType`，因此聚合结果可与张量级 `tensor.matmul` / softmax 组合；两者都注册为 self-loading（`src` 保持为 GM）。调用方自行计算 `src_off` 与 `dst_off` 槽位，在自己的循环里逐行填充累加器。
 

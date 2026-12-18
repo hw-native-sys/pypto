@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -22,6 +23,7 @@
 
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/call_tensor_shape.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -33,6 +35,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/structural_comparison.h"
@@ -101,6 +104,27 @@ enum class NzDispatchArg {
   kWindow,         ///< A slice cutting inside the last two axes
 };
 
+// Input verification precedes scalar simplification. Normalize scalar aliases
+// for shape proofs without rewriting the caller or selecting a path at a join.
+class CallerShapeScalars : public IRMutator {
+ public:
+  void Bind(const Var* var, const ExprPtr& value) { var_remap_[var] = value; }
+
+ protected:
+  ExprPtr VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "tensor.dim") && call->args_.size() == 2) {
+      const auto tensor = AsTensorTypeLike(call->args_[0]->GetType());
+      const auto axis = GetConstantDimension(call->args_[1]);
+      if (tensor && axis) {
+        const auto rank = static_cast<int64_t>(tensor->shape_.size());
+        const auto index = *axis < 0 ? *axis + rank : *axis;
+        if (index >= 0 && index < rank) return VisitExpr(tensor->shape_[static_cast<size_t>(index)]);
+      }
+    }
+    return call;
+  }
+};
+
 /**
  * @brief Helper visitor class for type checking
  *
@@ -132,6 +156,7 @@ class TypeChecker : public IRVisitor {
   std::unordered_map<const Var*, std::vector<ExprPtr>> var_values_;
   std::unordered_set<const Var*> func_params_;
   bool var_values_built_ = false;
+  std::unique_ptr<CallerShapeScalars> caller_extents_;
   /// Memoized ``ClassifyNzDispatchArg`` result per Var.
   std::unordered_map<const Var*, NzDispatchArg> nz_dispatch_args_;
 
@@ -143,9 +168,9 @@ class TypeChecker : public IRVisitor {
 
   void CheckCcuArguments(const std::vector<ExprPtr>& args, const Span& span);
 
-  /// Check packed numerical formats independently of layouts and return types.
-  void CheckCallPackedFp4Formats(const OpPtr& callee_op, const std::vector<ExprPtr>& args, const Span& span,
-                                 bool is_submit);
+  /// Check tensor shapes and packed numerical formats on each bound operand.
+  void CheckCallArgTypes(const OpPtr& callee_op, const std::vector<ExprPtr>& args, const Span& span,
+                         bool worker_dispatch);
 
   /**
    * @brief Trace an ND argument of a ``worker=`` dispatch back to what it hands
@@ -192,6 +217,7 @@ void TypeChecker::VisitFunction(const FunctionPtr& func) {
   var_values_.clear();
   func_params_.clear();
   var_values_built_ = false;
+  caller_extents_.reset();
   nz_dispatch_args_.clear();
 
   for (size_t i = 0; i < func->params_.size(); ++i) {
@@ -297,6 +323,12 @@ void TypeChecker::CollectVarValues() {
   var_values_ = std::move(collector.values);
   if (func_) {
     for (const auto& param : func_->params_) func_params_.insert(param.get());
+  }
+  caller_extents_ = std::make_unique<CallerShapeScalars>();
+  for (const auto& [var, values] : var_values_) {
+    if (values.size() == 1 && As<ScalarType>(var->GetType()) && !func_params_.count(var)) {
+      caller_extents_->Bind(var, values.front());
+    }
   }
   var_values_built_ = true;
 }
@@ -448,8 +480,8 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
           "requires a preceding, unconsumed tile async transfer event in the same branch and loop iteration");
     }
     if (IsOp(op, "pld.system.defer_wait_event")) {
-      if (IsOp(submit, "pld.tile.get_async") && !submit->kwargs_.empty()) {
-        mismatch("requires wait_event when GET submission controls are specified");
+      if (!submit->kwargs_.empty()) {
+        mismatch("requires wait_event when submission controls are specified");
       }
       deferred_transfers.insert(AsVarLike(producer.identity).get());
     }
@@ -533,21 +565,14 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
   auto callee = program_->GetFunction(callee_op->name_);
   if (!callee) return;  // Opaque / external — no signature to compare.
 
-  // ``Call`` maps args to params by identity with full coverage; ``Submit``
-  // coverage is only bounded (``args_.size() <= params_.size()``), because a
-  // ``pl.submit`` may omit trailing runtime-allocated ``Out`` params. Identity
-  // still holds over the *leading* args, but once a gap and a trailing
-  // ``CommCtxType`` suffix coexist (after ``MaterializeDistTensorCtx``) the
-  // suffix args bind ``params_[i + gap]``. Rather than re-derive that mapping,
-  // stop before the suffix: those args carry no layout to compare anyway.
-  // See ``Submit::args_`` in include/pypto/ir/expr.h for the canonical rule.
-  size_t n = args.size() < callee->params_.size() ? args.size() : callee->params_.size();
   if (args.size() != callee->params_.size()) {
-    while (n > 0 && callee->params_[n - 1] && As<CommCtxType>(callee->params_[n - 1]->GetType())) {
-      --n;
-    }
+    RecordError(typecheck::ErrorType::SIZE_MISMATCH,
+                "Call to '" + callee->name_ + "' expects " + std::to_string(callee->params_.size()) +
+                    " argument(s), got " + std::to_string(args.size()),
+                span);
+    return;
   }
-  for (size_t i = 0; i < n; ++i) {
+  for (size_t i = 0; i < args.size(); ++i) {
     const auto& param = callee->params_[i];
     if (!param || !args[i]) continue;
     auto want = TensorLayoutOf(param->GetType());
@@ -628,45 +653,35 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
   }
 }
 
-void TypeChecker::CheckCallPackedFp4Formats(const OpPtr& callee_op, const std::vector<ExprPtr>& args,
-                                            const Span& span, bool is_submit) {
+void TypeChecker::CheckCallArgTypes(const OpPtr& callee_op, const std::vector<ExprPtr>& args,
+                                    const Span& span, bool worker_dispatch) {
   if (!program_ || !As<GlobalVar>(callee_op)) return;
   auto callee = program_->GetFunction(callee_op->name_);
   if (!callee) return;
 
-  // Match the parser's optional Out/InOut binding in one linear walk. Reserve
-  // actuals for all required inputs, including a trailing CommCtx suffix, so
-  // an omitted output never shifts a packed input onto the wrong formal.
-  size_t remaining_required = static_cast<size_t>(
-      std::count(callee->param_directions_.begin(), callee->param_directions_.end(), ParamDirection::In));
-  const bool omitted_outputs = is_submit && args.size() < callee->params_.size();
-  size_t arg_index = 0;
-  for (size_t param_index = 0; param_index < callee->params_.size() && arg_index < args.size();
-       ++param_index) {
-    if (omitted_outputs) {
-      if (callee->param_directions_[param_index] == ParamDirection::In) {
-        --remaining_required;
-      } else if (args.size() - arg_index <= remaining_required) {
-        continue;
-      }
-    }
-    const size_t actual_index = arg_index++;
-    const auto& param = callee->params_[param_index];
-    if (!param || !args[actual_index]) continue;
+  if (args.size() != callee->params_.size()) return;
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto& param = callee->params_[i];
+    if (!param || !args[i]) continue;
     auto expected = std::dynamic_pointer_cast<const ShapedType>(param->GetType());
-    auto actual = std::dynamic_pointer_cast<const ShapedType>(args[actual_index]->GetType());
+    auto actual = std::dynamic_pointer_cast<const ShapedType>(args[i]->GetType());
     // UINT8/INT8 storage still needs an explicit alias at a typed call boundary.
     if (!expected || !actual || (!expected->dtype_.IsPackedFp4() && !actual->dtype_.IsPackedFp4()) ||
         expected->dtype_ == actual->dtype_) {
       continue;
     }
     std::ostringstream msg;
-    msg << "Dtype mismatch at argument " << actual_index << " of call to '" << callee->name_
-        << "': parameter '" << param->name_hint_ << "' expects " << expected->dtype_.ToString()
-        << " but the argument is " << actual->dtype_.ToString()
+    msg << "Dtype mismatch at argument " << i << " of call to '" << callee->name_ << "': parameter '"
+        << param->name_hint_ << "' expects " << expected->dtype_.ToString() << " but the argument is "
+        << actual->dtype_.ToString()
         << "; packed FP4 formats must match; use an explicit numerical cast, "
            "or reinterpret_view for supported byte aliases";
     RecordError(typecheck::ErrorType::DTYPE_MISMATCH, msg.str(), span);
+  }
+  CollectVarValues();
+  if (auto error =
+          FindCallTensorShapeError(callee->params_, args, *callee, worker_dispatch, caller_extents_.get())) {
+    RecordError(error->kind, "Call to '" + callee->name_ + "': " + error->message, span);
   }
 }
 
@@ -695,7 +710,7 @@ void TypeChecker::VisitExpr_(const CallPtr& op) {
     }
     CheckCcuArguments(op->args_, op->span_);
     CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
-    CheckCallPackedFp4Formats(op->op_, op->args_, op->span_, false);
+    CheckCallArgTypes(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
   }
   IRVisitor::VisitExpr_(op);
 }
@@ -704,7 +719,7 @@ void TypeChecker::VisitExpr_(const SubmitPtr& op) {
   if (op) {
     CheckCcuArguments(op->args_, op->span_);
     CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
-    CheckCallPackedFp4Formats(op->op_, op->args_, op->span_, true);
+    CheckCallArgTypes(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
   }
   IRVisitor::VisitExpr_(op);
 }
@@ -1081,15 +1096,33 @@ class TypeCheckPropertyVerifierImpl : public PropertyVerifier {
   }
 };
 
-std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body) {
+namespace {
+/// One run of the handle walk, shared by both entry points so they cannot classify differently.
+std::pair<std::unordered_set<const Var*>, std::vector<Diagnostic>> RunAsyncHandleChecker(
+    const StmtPtr& body) {
   std::vector<Diagnostic> diagnostics;
   AsyncHandleChecker checker(body, diagnostics);
   checker.VisitStmt(body);
+  return {std::move(checker.deferred_transfers), std::move(diagnostics)};
+}
+}  // namespace
+
+TileTransferClassification ClassifyTileTransfers(const StmtPtr& body) {
+  auto [deferred, diagnostics] = RunAsyncHandleChecker(body);
+  return {std::move(deferred), diagnostics.empty()};
+}
+
+std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body) {
+  auto [deferred, diagnostics] = RunAsyncHandleChecker(body);
   if (!diagnostics.empty()) {
     const auto& diag = diagnostics.front();
-    CHECK_SPAN(false, diag.span) << diag.message;
+    // INTERNAL_, not CHECK_: the only production caller is MaterializeAsyncSessions, which
+    // runs after AsyncHandleProvenance has been verified, so a surviving handle defect is a
+    // compiler bug. A caller that may see unverified input takes ClassifyTileTransfers and
+    // reports the same diagnostics instead of raising.
+    INTERNAL_CHECK_SPAN(false, diag.span) << diag.message;
   }
-  return std::move(checker.deferred_transfers);
+  return std::move(deferred);
 }
 
 PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier() {

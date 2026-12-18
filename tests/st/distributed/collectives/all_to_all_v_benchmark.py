@@ -1070,7 +1070,6 @@ def _timed_session(  # noqa: PLR0913
     with compiled.prepare(
         config=run_config,
         persistent=True,
-        reset_persistent_windows=False,
     ) as runtime:
         runtime.run(compiled, inputs, send_counts, outputs, recv_out, config=run_config)
         if check:

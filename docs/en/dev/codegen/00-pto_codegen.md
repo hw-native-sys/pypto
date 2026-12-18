@@ -133,7 +133,7 @@ scalar packing are unchanged.
 
 ### Explicit Buffer input
 
-`GenerateBufferFunction` validates explicitly constructed Buffer IR before
+`BufferIREmitter::GenerateFunction` validates explicitly constructed Buffer IR before
 emission. Its GM path supports static, packed ND rank-2 FP16/BF16/FP32/INT32/INT8 Tensor parameters
 and normalized Tensor parameter returns. Tile and Buffer entry preparation maps declared
 parameters to native argument slots in stable tensors-first order and selects
@@ -172,7 +172,7 @@ destination as the first input, as PTOAS requires. `buffer.extract` renders as
 
 ### Shared native emission
 
-Tile and Buffer share [native metadata and formatting](../passes/58-lower_tile_to_buffer.md#shared-native-emission).
+Tile and Buffer share [native metadata and formatting](../passes/59-lower_tile_to_buffer.md#shared-native-emission).
 
 ### Class Structure
 
@@ -275,6 +275,7 @@ print(pto_code)
 | `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | Single-lane A5 FIXPIPE uses `pto.tmov` for the whole mailbox, `pto.textract` for `src_offset`, and `pto.tinsert` for a destination window. |
 | `tile.mark_remote_written(tile)` | No instruction; records peer-initialized UB for register analysis |
 | `tile.set_validshape(tile, vr, vc)` | `pto.set_validshape`; a view operand is rejected (see below) |
+| `tile.sel(mask, src0, src1, tmp)` | `pto.tsel` for matching data tile types with no subview backing, otherwise `pto.tpartsel` |
 | `tile.mul(lhs, rhs)` | `pto.tmul` |
 | `tile.addc(src0, src1, carry)` | `pto.taddc` (`src0 + src1 + carry`) |
 | `tile.subc(src0, src1, carry)` | `pto.tsubc` (`src0 - src1 + carry`) |
@@ -285,6 +286,10 @@ print(pto_code)
 | `tile.or_(lhs, rhs)` / `tile.ors(lhs, scalar)` | `pto.tor` / `pto.tors`; scalar is same-width signless `iN` |
 | `tile.xor(lhs, rhs, tmp)` / `tile.xors(lhs, scalar, tmp)` | `pto.txor` / `pto.txors`; scalar is same-width signless `iN` |
 | `tile.fillpad_expand(src, shape)` | `pto.tfillpad_expand ins(%src) outs(%dst)` (the `shape` tuple is type-deduction only; the larger `dst` and its pad come from the result type) |
+
+`tile.select` uses the same instruction selection when it lowers through `tile.sel`.
+`TSEL` requires a single native tile type for both data sources and the destination.
+`TPARTSEL` accepts independent types, including slices that retain the parent's physical row pitch.
 
 **`tile.slice` / `tile.assemble` lowering details.** `tile.slice` and fallback `tile.assemble` use `pto.subview`, a pure source alias with no data movement or extra `pto.alloc_tile`.
 The result `tile_buf` must share the source's `dtype`, `memory_space`, `blayout`, `slayout`, `fractal`, `pad`, and `compact`.
@@ -623,9 +628,9 @@ Two properties matter:
   accesses can share a slot, and that earns the rotation per-slot (dynamic) event ids —
   iteration *i*'s load overlapping iteration *i-1*'s compute.
 
-Under the PTOAS planner, `PlanMultiBufferRegions` decides eligibility before the body walk; a shape ptoas
-cannot describe (slots holding differently shaped tiles, slots declaring
-different valid shapes, a loop-carried slot prefetch, a space other than
+Under the PTOAS planner, `MultiBufferEmitter::PlanRegions` checks eligibility before walking the function body.
+A shape ptoas cannot describe (slots holding differently shaped tiles, slots declaring different valid shapes,
+a loop-carried slot prefetch, a space other than
 Vec / Mat / Acc, a runtime valid shape, a slot carried out of an `if` or loop as
 a phi, a count outside ptoas's `[2, 16]`) is a `ValueError` naming the shape,
 because falling back to per-slot `alloc_tile` would let ptoas plan the slots on
@@ -671,6 +676,14 @@ preload/main/drain transformation and its whole-loop fallback rules.
 `tile.load` selects a window of the tensor parameter's GM view with `pto.partition_view`,
 using the offsets and sizes from the IR. `pto.tload` reads that window into the result
 tile buffer identified by its MemRef and typed by its TileType.
+
+For a static `[1, 1]` load into a dense Vec vector, both block layouts address
+the same first element. If the GM and Vec layouts disagree, `pto.treshape`
+gives `pto.tload` a matching view of the same storage. For example, a DN load
+into a padded `[1, 64]` row uses a `[64, 1]` column view with one valid element.
+`pto.tfillpad` still consumes the original row. The transfer follows the selected
+GM view's layout. An explicit ND view of a `[1, 1]` parameter stays ND even
+when the parameter itself has an implicit DN view.
 
 ### Store Operation Transformation
 

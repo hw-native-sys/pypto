@@ -2,6 +2,8 @@
 
 What is supported where, and the types you will meet in dumps but rarely write.
 
+For interfaces by use case, see [A5 features](02-a5-features.md).
+
 ## Backends
 
 PyPTO targets two Ascend generations. `backend_type` selects which at compile time, and it
@@ -53,6 +55,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ascend.manual_buffer_token` | No | Yes |
 | `ascend.direct_peer_push` | No | Yes |
 | `ascend.extended_cache_policy` | No | Yes |
+| `ascend.scalar_dcache_bypass` | No | Yes |
 | `ascend.atomic_add_bf16` | Yes | No |
 | `ascend.high_precision_algorithm` | No | Yes |
 | `ascend.intra_block_pipe_s` | No | Yes |

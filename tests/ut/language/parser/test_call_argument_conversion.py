@@ -172,10 +172,10 @@ class TestAdmissionStaysNarrow:
         assert conversion_temp_name("offset", DataType.INDEX) == "_offset_index"
 
 
-def test_submit_omitted_output_preserves_scalar_parameter_binding():
+def test_submit_preserves_scalar_parameter_binding():
     source = """
 @pl.program
-class OmittedOutput:
+class ExplicitOutput:
     @pl.function(type=pl.FunctionType.InCore)
     def callee(
         self,
@@ -195,14 +195,14 @@ class OmittedOutput:
         out: pl.Out[pl.Tensor[[8], pl.FP32]],
     ):
         with pl.manual_scope():
-            result = pl.submit(self.callee, index, count, offset)
+            result = pl.submit(self.callee, index, count, offset, out)
         return out
 """
 
     printed = pl.parse_program(source).as_python()
     assert "_count_int32: pl.Scalar[pl.INT32] = pl.cast(count, pl.INT32)" in printed
     assert "_offset_index: pl.Scalar[pl.INDEX] = pl.cast(offset, pl.INDEX)" in printed
-    assert "pl.submit(self.callee, index, _count_int32, _offset_index)" in printed
+    assert "pl.submit(self.callee, index, _count_int32, _offset_index, out)" in printed
 
 
 def test_declared_return_scalar_uses_the_same_conversion_rule():

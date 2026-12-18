@@ -25,6 +25,7 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
@@ -33,7 +34,11 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/buffer_emitter.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
+#include "src/codegen/pto/reg_emitter.h"
+#include "src/codegen/pto/vf_emitter.h"
 
 namespace pypto::codegen {
 namespace {
@@ -44,17 +49,77 @@ class VFOperands : public var_collectors::VarDefUseCollector {
   std::vector<CallPtr> memory;
   std::map<const Var*, VarPtr> aliases;
   std::map<const Var*, VarPtr> references;
-  bool has_control_flow = false;
-  bool micro = false;
-  std::vector<ForStmtPtr> loops;
+  bool has_loop = false;
+  bool has_branch = false;
+  bool squeeze = false;
+  bool block_broadcast = false;
+  // A squeeze-store stream selects physical lowering for its whole scope,
+  // even when its initializer follows the first loop.
+  ForStmtPtr needs_micro;
 
-  void VisitStmt(const StmtPtr& stmt) override {
-    has_control_flow |= As<WhileStmt>(stmt) || As<IfStmt>(stmt);
-    if (auto loop = As<ForStmt>(stmt)) loops.push_back(loop);
-    var_collectors::VarDefUseCollector::VisitStmt(stmt);
-  }
+ private:
+  bool in_hardware_loop_ = false;
 
  protected:
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    has_loop = true;
+    const bool required = loop->hardware_loop_policy_ == HardwareLoopPolicy::Require;
+    const auto stop = As<ScalarType>(loop->stop_->GetType());
+    const auto iv = As<ScalarType>(loop->loop_var_->GetType());
+    CHECK_SPAN(HasCanonicalHardwareLoopBounds(loop) && stop &&
+                   (stop->dtype_.IsInt() || stop->dtype_ == DataType::INDEX) && iv &&
+                   iv->dtype_ == DataType::INDEX && loop->kind_ == ForKind::Sequential &&
+                   loop->attrs_.empty(),
+               loop->span_)
+        << "VF loops require a sequential integer range with start=0, step=1 and an INDEX induction variable";
+
+    // Keep a signed remainder in its own SCF iter_arg. Using the induction
+    // variable's index type would lose the signed comparison on short tails.
+    bool signed_state = false;
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      const auto& arg = loop->iter_args_[i];
+      if (As<RegType>(arg->GetType())) continue;
+      CHECK_SPAN(!required && !in_hardware_loop_, loop->span_)
+          << "VF hardware loops support register or mask loop-carried values only";
+      const auto scalar = As<ScalarType>(arg->GetType());
+      CHECK_SPAN(scalar && (scalar->dtype_ == DataType::INT32 || scalar->dtype_ == DataType::INT64),
+                 loop->span_)
+          << "VF range carries must be signed INT32/INT64 scalars, vector registers or masks";
+      // Direct bundle generation can bypass the general type checker. SCF
+      // cannot yield an index expression into an i32 or i64 carry.
+      const auto same_dtype = [&](const ExprPtr& value) {
+        auto type = As<ScalarType>(value->GetType());
+        return type && type->dtype_ == scalar->dtype_;
+      };
+      CHECK_SPAN(i < loop->body_->yield_values_.size() && i < loop->return_vars_.size() &&
+                     same_dtype(arg->initValue_) && same_dtype(loop->body_->yield_values_[i]) &&
+                     same_dtype(loop->return_vars_[i]),
+                 loop->span_)
+          << "VF range initializer, yield and result must match the signed carry dtype";
+      signed_state = true;
+    }
+    if (!required && !signed_state && !needs_micro) needs_micro = loop;
+    const bool previous = in_hardware_loop_;
+    in_hardware_loop_ |= required;
+    var_collectors::VarDefUseCollector::VisitStmt_(loop);
+    in_hardware_loop_ = previous;
+  }
+  void VisitStmt_(const IfStmtPtr& branch) override {
+    CHECK_SPAN(!in_hardware_loop_, branch->span_)
+        << "Runtime branches inside pl.hardware_loop are unsupported; use a scalar-carrying pl.range";
+    const auto condition = As<ScalarType>(branch->condition_->GetType());
+    CHECK_SPAN(condition && condition->dtype_ == DataType::BOOL, branch->span_)
+        << "VF branch condition must be a BOOL scalar";
+    // Both arms may access existing captures, but selecting a different
+    // storage alias at a join would require a different helper ABI.
+    for (const auto& result : branch->return_vars_) {
+      const auto& type = result->GetType();
+      CHECK_SPAN(As<ScalarType>(type) || IsVecRegType(type) || IsMaskRegType(type), result->span_)
+          << "VF branch results must be scalars, vector registers or masks";
+    }
+    has_branch = true;
+    var_collectors::VarDefUseCollector::VisitStmt_(branch);
+  }
   void VisitExpr_(const VarPtr& var) override {
     references.emplace(var.get(), var);
     var_collectors::VarDefUseCollector::VisitExpr_(var);
@@ -73,15 +138,18 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     var_collectors::VarDefUseCollector::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
-    micro |= IsOp(call, "reg.squeeze_store_init");
+    squeeze |= IsOp(call, "reg.squeeze_store_init");
+    block_broadcast |= IsBlockBroadcastLoad(call);
     if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
       // VMI adds the view origin when materializing an address. Its scalar
       // dependencies live in the Tile type, so ordinary operand traversal
       // would otherwise omit them from the helper's scalar captures.
       const auto tile = As<TileType>(GetRegMemoryEffect(call).target->GetType());
-      if (tile && tile->tile_view_ && tile->tile_view_->start_offset) {
-        VisitExpr(tile->tile_view_->start_offset);
+      if (tile) {
+        if (const auto& view = tile->tile_view_; view.has_value() && view->start_offset) {
+          VisitExpr(view->start_offset);
+        }
       }
     }
     IRVisitor::VisitExpr_(call);
@@ -90,66 +158,91 @@ class VFOperands : public var_collectors::VarDefUseCollector {
 
 }  // namespace
 
-bool PTOCodegen::TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result) {
+VFEmitter::VFEmitter(PTOCodegen& cg) : cg_(cg) {}
+
+void VFEmitter::ConfigureBundle(bool bundle_output, bool separate_vf) {
+  bundle_output_ = bundle_output;
+  separate_vf_ = separate_vf;
+}
+
+void VFEmitter::ResetForProgram(const ir::ProgramPtr& program) {
+  vf_helpers_.clear();
+  c2v_release_symbols_.clear();
+  vf_program_ = program;
+  bound_vf_regions_.clear();
+  entry_helpers_.clear();
+  entry_helper_uses_.clear();
+}
+
+void VFEmitter::RegisterEntry(const std::string& name) {
+  // Keep entries with no helper dependencies in the ownership map.
+  entry_helpers_.try_emplace(name);
+}
+
+void VFEmitter::RecordEntryHelperUse(const std::string& symbol) {
+  INTERNAL_CHECK(cg_.fs_->core.current_function) << "Internal error: helper use requires a current entry";
+  const auto& function = cg_.fs_->core.current_function;
+  const auto entry = entry_helpers_.find(function->name_);
+  INTERNAL_CHECK_SPAN(entry != entry_helpers_.end(), function->span_)
+      << "Internal error: helper use requires an emitted InCore entry: " << function->name_;
+  if (entry_helper_uses_.emplace(function->name_, symbol).second) {
+    entry->second.push_back(symbol);
+  }
+}
+
+size_t VFEmitter::AddHelper(VFHelper helper) {
+  const auto index = NextHelperIndex();
+  vf_helpers_.push_back(std::move(helper));
+  return index;
+}
+
+bool VFEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& result) {
   auto function = ir::ResolveVFCall(call, vf_program_);
   if (!function) return false;
   std::vector<std::pair<ir::VarPtr, ir::ExprPtr>> borrowed_args;
   auto scope = ir::BindVFRegion(function, call, &borrowed_args);
   bound_vf_regions_.push_back(scope);
   for (const auto& [borrowed, actual] : borrowed_args) {
-    BindVarToMlir(borrowed, GetExprAsCode(actual));
-    if (auto var = ir::AsVarLike(actual)) fs_.tile_aliases[borrowed.get()] = var;
+    cg_.BindVarToMlir(borrowed, cg_.GetExprAsCode(actual));
+    if (auto var = ir::AsVarLike(actual)) cg_.fs_->tile.tile_aliases[borrowed.get()] = var;
   }
   // Logical capture discovery belongs to OutlineRegScopes. The existing VMI
   // emitter now sees declaration arguments bound to the final caller storage.
-  VisitStmt_(scope);
+  cg_.VisitStmt_(scope);
   // Unused Tile captures may have no owner in the retained region. Erase their
   // raw-pointer keys before borrowed_args dies and an allocator can reuse them.
   for (const auto& [borrowed, actual] : borrowed_args) {
-    fs_.tile_aliases.erase(borrowed.get());
-    fs_.var_to_mlir.erase(borrowed.get());
+    cg_.fs_->tile.tile_aliases.erase(borrowed.get());
+    cg_.fs_->core.var_to_mlir.erase(borrowed.get());
   }
   auto aliases = ir::VFReturnedArguments(function, call);
   if (result && aliases.size() == 1) {
-    BindVarToMlir(result, GetExprAsCode(aliases[0]));
-    if (auto source = ir::AsVarLike(aliases[0])) fs_.tile_aliases[result.get()] = source;
+    cg_.BindVarToMlir(result, cg_.GetExprAsCode(aliases[0]));
+    if (auto source = ir::AsVarLike(aliases[0])) cg_.fs_->tile.tile_aliases[result.get()] = source;
   } else if (result) {
-    fs_.tuple_result_aliases[result.get()] = std::move(aliases);
+    cg_.fs_->tile.tuple_result_aliases[result.get()] = std::move(aliases);
   }
   return true;
 }
 
-void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
-  CHECK_SPAN(backend_->GetExtension<backend::AscendRegSpec>() != nullptr &&
-                 fs_.current_function->func_type_ == ir::FunctionType::AIV,
+void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
+  CHECK_SPAN(cg_.backend_->GetExtension<backend::AscendRegSpec>() != nullptr &&
+                 cg_.fs_->core.current_function->func_type_ == ir::FunctionType::AIV,
              scope->span_)
       << "VF execution requires an A5 AIV function";
   CHECK_SPAN(supported_vf_entries_, scope->span_)
       << "VF execution does not support grouped/peer functions other than one AIC/AIV pair";
-  CHECK_SPAN(emit_tile_addr_ && !fs_.buffer_ir, scope->span_)
+  CHECK_SPAN(cg_.emit_tile_addr_ && !cg_.buffer_emitter_->IsActive(), scope->span_)
       << "VF execution requires the PyPTO Tile memory planner";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
-  // Preserve canonical hardware loops in the generated PTO. Backend lowering
-  // and synchronization belong to PTOAS; runtime branches are not admitted here.
-  CHECK_SPAN(!operands.has_control_flow, scope->span_)
-      << "VF execution supports straight-line RegScope or canonical hardware loops nested up to four levels";
-  if (!operands.loops.empty()) {
-    for (const auto& loop : operands.loops) {
-      const auto stop_type = ir::As<ir::ScalarType>(loop->stop_->GetType());
-      CHECK_SPAN((loop->hardware_loop_policy_ == ir::HardwareLoopPolicy::Require ||
-                  (operands.micro && ir::HasCanonicalHardwareLoopBounds(loop))) &&
-                     stop_type && (stop_type->dtype_.IsInt() || stop_type->dtype_ == DataType::INDEX),
-                 loop->span_)
-          << "VF hardware loop lowering requires canonical integer loops";
-      // Register/mask carries remain inside the VF. Tile carries would need
-      // capture alias/effect analysis across iterations and are not admitted.
-      for (const auto& arg : loop->iter_args_) {
-        CHECK_SPAN(ir::As<ir::RegType>(arg->GetType()), loop->span_)
-            << "VF hardware loops support register or mask loop-carried values only";
-      }
-    }
+  if (operands.needs_micro) {
+    CHECK_SPAN(operands.squeeze, operands.needs_micro->span_)
+        << "VF pl.range requires a signed scalar carry or a squeeze-store stream; use pl.hardware_loop "
+           "for register-only loops";
   }
+  CHECK_SPAN(!operands.has_branch || !operands.squeeze, scope->span_)
+      << "Runtime branches are unsupported in squeeze-store scopes";
 
   // Collapse SSA store versions to their existing caller view. Memoization
   // bounds chained stores to O(N log N); identity, never names, identifies views.
@@ -157,30 +250,30 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   auto resolve = [&](ir::VarPtr var) {
     std::vector<ir::VarPtr> path;
     std::set<const ir::Var*> seen;
-    while (operands.aliases.count(var.get()) || fs_.tile_aliases.count(var.get())) {
+    while (operands.aliases.count(var.get()) || cg_.fs_->tile.tile_aliases.count(var.get())) {
       if (auto it = roots.find(var.get()); it != roots.end()) {
         var = it->second;
         break;
       }
       CHECK_SPAN(seen.insert(var.get()).second, scope->span_) << "Cyclic register Tile alias";
       path.push_back(var);
-      var =
-          operands.aliases.count(var.get()) ? operands.aliases.at(var.get()) : fs_.tile_aliases.at(var.get());
+      var = operands.aliases.count(var.get()) ? operands.aliases.at(var.get())
+                                              : cg_.fs_->tile.tile_aliases.at(var.get());
     }
     for (const auto& item : path) roots[item.get()] = var;
     return var;
   };
 
-  PTOCodegen helper(backend_);
-  helper.emit_source_loc_ = emit_source_loc_;
-  helper.inside_reg_scope_ = true;
-  helper.micro_reg_scope_ = operands.micro;
-  helper.fs_.current_function = fs_.current_function;
-  helper.fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
-  helper.fs_.constants_indent = "    ";
+  PTOCodegen helper(cg_.backend_);
+  helper.emit_source_loc_ = cg_.emit_source_loc_;
+  helper.reg_emitter_->EnterHelperScope(operands.squeeze || operands.block_broadcast);
+  helper.fs_->core.current_function = cg_.fs_->core.current_function;
+  helper.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
+  helper.fs_->core.constants_indent = "    ";
   helper.indent_level_ = 2;
   VFHelper artifact;
-  artifact.symbol = "__pypto_vf_" + fs_.current_function->name_ + "_" + std::to_string(vf_helpers_.size());
+  artifact.symbol =
+      "__pypto_vf_" + cg_.fs_->core.current_function->name_ + "_" + std::to_string(NextHelperIndex());
   artifact.adapter_symbol = artifact.symbol + "_tile_adapter";
   std::vector<std::string> arguments;
   std::map<const ir::Var*, size_t> captures;
@@ -207,34 +300,35 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     INTERNAL_CHECK_SPAN(tile, call->span_) << "VF memory capture must have Tile type";
     // Incoming Tile pointers have independent runtime addresses. Their MemRef
     // offsets (including those of derived views) are not planned UB addresses.
-    CHECK_SPAN(!IsParameterBackedTile(tile), call->span_)
+    CHECK_SPAN(!cg_.IsParameterBackedTile(tile), call->span_)
         << "VF shared-base captures do not support parameter-backed Tiles or their views";
     CHECK_SPAN(!operands.var_defs.count(root.get()), call->span_)
         << "VF Tile storage must be defined outside RegScope";
-    const auto handle = GetExprAsCode(root);
-    const auto fifo = fs_.c2v_views.find(handle);
-    const bool borrowed = fifo != fs_.c2v_views.end();
+    const auto handle = cg_.GetExprAsCode(root);
+    const auto fifo = cg_.fs_->cross_core.c2v_views.find(handle);
+    const bool borrowed = fifo != cg_.fs_->cross_core.c2v_views.end();
     const auto allocation = tile->memref_.value_or(nullptr);
     CHECK_SPAN(borrowed || allocation, call->span_)
         << "VF capture requires planned local UB or a contiguous view of a known AIV C2V receive";
     auto effect = ir::GetRegMemoryEffect(call);
     CHECK_SPAN((borrowed || effect.root) &&
-                   (effect.begin || !operands.loops.empty() || IsOp(call, "reg.gather") ||
+                   (effect.begin || operands.has_loop || IsOp(call, "reg.gather") ||
                     IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
                     IsOp(call, "reg.squeeze_store_flush") || IsOp(call, "reg.squeeze_store_status")),
                call->span_)
         << "Cannot prove register offset bounds or static VF capture address";
     if (borrowed) {
       const auto& view = fifo->second;
-      const auto pipe = fs_.c2v_buffers.find(view.pipe);
-      CHECK_SPAN(pipe != fs_.c2v_buffers.end(), call->span_)
+      const auto pipe = cg_.fs_->cross_core.c2v_buffers.find(view.pipe);
+      CHECK_SPAN(pipe != cg_.fs_->cross_core.c2v_buffers.end(), call->span_)
           << "VF C2V capture requires an initialized pipe with a reserved local Vec buffer covering its ring";
       const auto storage_bytes =
-          ir::cross_core_pipe::TryGetTileSlotSizeBytes(fs_.ssa_to_tile_type.at(view.received));
+          ir::cross_core_pipe::TryGetTileSlotSizeBytes(cg_.fs_->tile.ssa_to_tile_type.at(view.received));
       const auto access = ir::As<ir::TileType>(target->GetType());
       const auto view_bytes = ir::cross_core_pipe::TryGetTileSlotSizeBytes(access);
       const auto element_bytes = static_cast<int64_t>(access->dtype_.GetByte());
-      const auto start = access->tile_view_ ? access->tile_view_->start_offset : nullptr;
+      const auto& tile_view = access->tile_view_;
+      const auto start = tile_view.has_value() ? tile_view->start_offset : nullptr;
       const auto start_const = ir::As<ir::ConstInt>(start);
       // The pointer is runtime, but its maximum physical window is fixed by
       // this receive. Include any additional element origin used by VMI.
@@ -246,19 +340,33 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
                 start_const->value_ <= (*storage_bytes - view.byte_offset - *view_bytes) / element_bytes)),
           call->span_)
           << "VF C2V view must fit within the received tile";
+      const bool fp8_strided =
+          access->dtype_ == DataType::FP8E4M3FN && IsOp(call, "reg.load") && call->HasKwarg("block_stride");
+      if (fp8_strided || IsBlockBroadcastLoad(call)) {
+        // The FIFO slice displacement is recorded on the emitted handle,
+        // outside the TileView and MemRef seen by register type deduction.
+        // Check the first address and every subsequent slot in the ring.
+        const auto offset = ir::As<ir::ConstInt>(call->args_[1]);
+        const auto origin = pipe->second.reservation.first % 32 + view.byte_offset % 32 +
+                            (start_const ? (start_const->value_ % 32) * element_bytes : 0);
+        CHECK_SPAN(offset && (origin + (offset->value_ % 32) * element_bytes) % 32 == 0 &&
+                       pipe->second.slot_size % 32 == 0,
+                   call->span_)
+            << "Block reg.load requires a 32-byte aligned C2V address in every slot";
+      }
     }
     auto [it, inserted] = captures.emplace(root.get(), arguments.size());
     if (inserted) {
       Capture capture{tile, tile->dtype_, {}, 0};
       if (borrowed) {
         const auto& view = fifo->second;
-        reservations.emplace(view.pipe, fs_.c2v_buffers.at(view.pipe).reservation);
+        reservations.emplace(view.pipe, cg_.fs_->cross_core.c2v_buffers.at(view.pipe).reservation);
         capture.received = view.received;
-        fs_.vf_received_tiles.insert(view.received);
+        cg_.fs_->cross_core.vf_received_tiles.insert(view.received);
         capture.offset = view.byte_offset;
-        capture.base_dtype = fs_.ssa_to_tile_type.at(view.received)->dtype_;
+        capture.base_dtype = cg_.fs_->tile.ssa_to_tile_type.at(view.received)->dtype_;
         arguments.push_back(view.received);
-        artifact.caller_parameter_types.push_back(GetSSATileBufType(view.received));
+        artifact.caller_parameter_types.push_back(cg_.GetSSATileBufType(view.received));
       } else {
         const auto origin = ir::As<ir::ConstInt>(allocation->byte_offset_);
         CHECK_SPAN(origin && origin->value_ >= 0, call->span_)
@@ -266,7 +374,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
         capture.offset = origin->value_;
         capture.planned_bytes = allocation->size_;
         arguments.push_back(handle);
-        artifact.caller_parameter_types.push_back(GetExprTypeAnnotation(root));
+        artifact.caller_parameter_types.push_back(cg_.GetExprTypeAnnotation(root));
       }
       const size_t index = memory.size();
       auto [base, fresh] = base_operands.emplace(capture.received, index);
@@ -301,7 +409,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   }
 
   auto element_type = [&](DataType dtype) {
-    return dtype.IsSignedInt() ? "si" + std::to_string(dtype.GetBit()) : GetTypeString(dtype);
+    return dtype.IsSignedInt() ? "si" + std::to_string(dtype.GetBit()) : cg_.GetTypeString(dtype);
   };
   std::map<std::string, size_t> base_parameters;
   std::vector<std::string> addresses;
@@ -315,7 +423,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     if (fresh) {
       artifact.parameter_types.push_back("!pto.ptr<" + element + ", ub>");
       artifact.parameter_indices.push_back(caller);
-      helper.fs_.used_ssa_names.insert(argument);
+      helper.fs_->core.used_ssa_names.insert(argument);
     }
     // A FIFO parameter is always the canonical receive handle, even when the
     // first use is a slice. The VMI emitter separately adds TileView.start_offset.
@@ -346,7 +454,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   for (const auto& call : operands.memory) {
     const auto target = ir::AsVarLike(ir::GetRegMemoryEffect(call).target);
     const auto& address = addresses[captures.at(resolve(target).get())];
-    helper.reg_addresses_[target.get()] = address;
+    helper.reg_emitter_->BindAddress(target.get(), address);
     helper.BindVarToMlir(target, address);
   }
   for (const auto* raw : operands.var_uses_ordered) {
@@ -355,19 +463,21 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     auto scalar = ir::As<ir::ScalarType>(var->GetType());
     CHECK_SPAN(scalar, var->span_) << "VF captures must be UB views or supported scalars";
     const auto dtype = scalar->dtype_;
-    CHECK_SPAN(dtype.IsInt() || dtype == DataType::FP32 || dtype == DataType::INDEX, var->span_)
-        << "VF scalar capture supports integers, f32 and index only";
+    CHECK_SPAN(
+        dtype.IsInt() || dtype == DataType::BOOL || dtype == DataType::FP32 || dtype == DataType::INDEX,
+        var->span_)
+        << "VF scalar capture supports bool, integers, f32 and index only";
     // Reserve manually spelled parameters before body emission, just as the
     // normal function emitter does. Local DSL names may also be argN/captureN.
     const auto argument_name = "arg" + std::to_string(artifact.parameter_types.size());
-    helper.fs_.used_ssa_names.insert(argument_name);
+    helper.fs_->core.used_ssa_names.insert(argument_name);
     helper.BindVarToMlir(var, "%" + argument_name);
     artifact.parameter_indices.push_back(arguments.size());
     artifact.capture_base_indices.push_back(-1);
     artifact.capture_byte_offsets.push_back(0);
-    arguments.push_back(GetExprAsCode(var));
-    artifact.parameter_types.push_back(GetTypeString(dtype));
-    artifact.caller_parameter_types.push_back(GetTypeString(dtype));
+    arguments.push_back(cg_.GetExprAsCode(var));
+    artifact.parameter_types.push_back(cg_.GetTypeString(dtype));
+    artifact.caller_parameter_types.push_back(cg_.GetTypeString(dtype));
     artifact.parameter_effects.emplace_back("none");
   }
 
@@ -395,37 +505,61 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
                     "module attributes {pto.target_arch = \"a5\", pto.backend = \"vpto\"} {\n"
                     "  func.func @" +
                     artifact.symbol + "(" + signature + ") attributes {pto.aiv} {\n" +
-                    helper.fs_.constants_section.str() + helper.stream_.str() + "  }\n}\n";
+                    helper.fs_->core.constants_section.str() + helper.stream_.str() + "  }\n}\n";
   // The adapter's PIPE_V/effect contract lets PTOAS place dependencies here.
   // The A5 VF exits after its register instructions complete; this models the
   // caller boundary, not VF-internal UB hazards. Kernel-tail sync stays enabled.
-  Emit("func.call @" + artifact.adapter_symbol + "(" + values + ") : (" + types + ") -> ()");
+  cg_.Emit("func.call @" + artifact.adapter_symbol + "(" + values + ") : (" + types + ") -> ()");
   for (const auto& [raw, source] : operands.aliases) {
     const auto root = resolve(source);
     const auto& result = operands.references.at(raw);
-    BindVarToMlir(result, GetExprAsCode(root));
-    const auto ctx = GetCommCtxSSAFor(root.get());
-    if (!ctx.empty()) RegisterCommCtxFor(result, ctx);
+    cg_.BindVarToMlir(result, cg_.GetExprAsCode(root));
+    const auto ctx = cg_.GetCommCtxSSAFor(root.get());
+    if (!ctx.empty()) cg_.RegisterCommCtxFor(result, ctx);
   }
   RecordEntryHelperUse(artifact.symbol);
-  vf_helpers_.push_back(std::move(artifact));
+  AddHelper(std::move(artifact));
 }
 
-void PTOCodegen::EmitVFC2VRelease(const ir::ExprPtr& tile) {
-  if (fs_.vf_received_tiles.empty()) return;
-  const auto view = fs_.c2v_views.find(GetExprAsCode(tile));
-  if (view == fs_.c2v_views.end() || !fs_.vf_received_tiles.count(view->second.received)) return;
+void VFEmitter::EmitC2VRelease(const ir::ExprPtr& tile) {
+  if (cg_.fs_->cross_core.vf_received_tiles.empty()) return;
+  const auto view = cg_.fs_->cross_core.c2v_views.find(cg_.GetExprAsCode(tile));
+  if (view == cg_.fs_->cross_core.c2v_views.end() ||
+      !cg_.fs_->cross_core.vf_received_tiles.count(view->second.received)) {
+    return;
+  }
   const auto& received = view->second.received;
-  const auto type = GetSSATileBufType(received);
+  const auto type = cg_.GetSSATileBufType(received);
   auto [symbol, inserted] = c2v_release_symbols_.try_emplace(type);
   if (inserted) symbol->second = "__pypto_c2v_release_" + std::to_string(c2v_release_symbols_.size() - 1);
   // TFREE returns UB credit on PIPE_V, but its operandless PTO form does not
   // expose the clobber of the slot to InsertSync. This Tile effect lets PTOAS
   // order outstanding readers (including MTE3) before that credit is issued.
-  Emit("func.call @" + symbol->second + "(" + received + ") : (" + type + ") -> ()");
+  cg_.Emit("func.call @" + symbol->second + "(" + received + ") : (" + type + ") -> ()");
 }
 
-void PTOCodegen::EmitVFAdapter(const VFHelper& helper) {
+void VFEmitter::EmitC2VReleaseDeclarations() {
+  for (const auto& [type, symbol] : c2v_release_symbols_) {
+    for (const auto& [gvar, func] : vf_program_->functions_) {
+      CHECK_SPAN(func->name_ != symbol, func->span_) << "Reserved C2V release symbol: " << symbol;
+    }
+    cg_.stream_ << "  func.func private @" << symbol << "(%tile: " << type << ") attributes "
+                << "{pto.ptodsl.subkernel_helper = \"simd\", pto.tileop.effects = [\"readwrite\"]} {\n"
+                   "    return\n  }\n";
+  }
+}
+
+void VFEmitter::EmitAdapters() {
+  for (const auto& helper : vf_helpers_) {
+    for (const auto& [gvar, func] : vf_program_->functions_) {
+      CHECK_SPAN(func->name_ != helper.symbol && func->name_ != helper.adapter_symbol, func->span_)
+          << "Reserved VF helper/adapter symbol: " << func->name_;
+    }
+    if (helper.kind != "scalar") EmitVFAdapter(helper);
+  }
+}
+
+void VFEmitter::EmitVFAdapter(const VFHelper& helper) {
   const auto count = helper.parameter_types.size();
   const auto caller_count = helper.caller_parameter_types.size();
   INTERNAL_CHECK(helper.parameter_indices.size() == count &&
@@ -433,22 +567,22 @@ void PTOCodegen::EmitVFAdapter(const VFHelper& helper) {
                  helper.capture_base_indices.size() == caller_count &&
                  helper.capture_byte_offsets.size() == caller_count)
       << "VF adapter signatures and effects must have matching arity";
-  stream_ << "  func.func private @" << helper.symbol << "(";
+  cg_.stream_ << "  func.func private @" << helper.symbol << "(";
   for (size_t i = 0; i < count; ++i) {
-    if (i) stream_ << ", ";
-    stream_ << helper.parameter_types[i];
+    if (i) cg_.stream_ << ", ";
+    cg_.stream_ << helper.parameter_types[i];
   }
-  stream_ << ")\n  func.func private @" << helper.adapter_symbol << "(";
+  cg_.stream_ << ")\n  func.func private @" << helper.adapter_symbol << "(";
   for (size_t i = 0; i < caller_count; ++i) {
-    if (i) stream_ << ", ";
-    stream_ << "%arg" << i << ": " << helper.caller_parameter_types[i];
+    if (i) cg_.stream_ << ", ";
+    cg_.stream_ << "%arg" << i << ": " << helper.caller_parameter_types[i];
   }
-  stream_ << ") attributes {pto.ptodsl.subkernel_helper = \"simd\", pto.tileop.effects = [";
+  cg_.stream_ << ") attributes {pto.ptodsl.subkernel_helper = \"simd\", pto.tileop.effects = [";
   for (size_t i = 0; i < caller_count; ++i) {
-    if (i) stream_ << ", ";
-    stream_ << '"' << helper.parameter_effects[i] << '"';
+    if (i) cg_.stream_ << ", ";
+    cg_.stream_ << '"' << helper.parameter_effects[i] << '"';
   }
-  stream_ << "]} {\n";
+  cg_.stream_ << "]} {\n";
   // Emit a real PTO adapter definition, not a postprocessed C++ declaration.
   // PTOAS analyzes the annotated call before lowering Tile.data() in EmitC.
   for (size_t i = 0; i < count; ++i) {
@@ -458,8 +592,8 @@ void PTOCodegen::EmitVFAdapter(const VFHelper& helper) {
       if (helper.caller_parameter_types[caller].rfind("!pto.ptr<", 0) == 0) {
         // The EmitC caller's default GM space and the native SIMT ABI's
         // explicit GM space denote the same address, including its view origin.
-        stream_ << "    %ptr" << caller << " = pto.castptr %arg" << caller << " : "
-                << helper.caller_parameter_types[caller] << " -> " << helper.parameter_types[i] << "\n";
+        cg_.stream_ << "    %ptr" << caller << " = pto.castptr %arg" << caller << " : "
+                    << helper.caller_parameter_types[caller] << " -> " << helper.parameter_types[i] << "\n";
         continue;
       }
       // Tile storage spells signed integers as signless iN. Extract that
@@ -468,27 +602,28 @@ void PTOCodegen::EmitVFAdapter(const VFHelper& helper) {
       auto storage_type = parameter_type;
       const bool signed_pointer = parameter_type.rfind("!pto.ptr<si", 0) == 0;
       if (signed_pointer) storage_type.erase(std::string("!pto.ptr<").size(), 1);
-      stream_ << "    %" << (signed_pointer ? "storage" : "ptr") << caller << " = pto.tile_buf_addr %arg"
-              << caller << " : " << helper.caller_parameter_types[caller] << " -> " << storage_type << "\n";
+      cg_.stream_ << "    %" << (signed_pointer ? "storage" : "ptr") << caller << " = pto.tile_buf_addr %arg"
+                  << caller << " : " << helper.caller_parameter_types[caller] << " -> " << storage_type
+                  << "\n";
       if (signed_pointer) {
-        stream_ << "    %ptr" << caller << " = pto.castptr %storage" << caller << " : " << storage_type
-                << " -> " << parameter_type << "\n";
+        cg_.stream_ << "    %ptr" << caller << " = pto.castptr %storage" << caller << " : " << storage_type
+                    << " -> " << parameter_type << "\n";
       }
     }
   }
-  stream_ << "    func.call @" << helper.symbol << "(";
+  cg_.stream_ << "    func.call @" << helper.symbol << "(";
   for (size_t i = 0; i < count; ++i) {
-    if (i) stream_ << ", ";
+    if (i) cg_.stream_ << ", ";
     const auto caller = helper.parameter_indices[i];
-    stream_ << (helper.caller_parameter_types[caller] == helper.parameter_types[i] ? "%arg" : "%ptr")
-            << caller;
+    cg_.stream_ << (helper.caller_parameter_types[caller] == helper.parameter_types[i] ? "%arg" : "%ptr")
+                << caller;
   }
-  stream_ << ") : (";
+  cg_.stream_ << ") : (";
   for (size_t i = 0; i < count; ++i) {
-    if (i) stream_ << ", ";
-    stream_ << helper.parameter_types[i];
+    if (i) cg_.stream_ << ", ";
+    cg_.stream_ << helper.parameter_types[i];
   }
-  stream_ << ") -> ()\n    return\n  }\n";
+  cg_.stream_ << ") -> ()\n    return\n  }\n";
 }
 
 }  // namespace pypto::codegen

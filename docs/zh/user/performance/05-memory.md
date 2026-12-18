@@ -151,7 +151,7 @@ python runtime/simpler_setup/tools/scope_stats_plot.py \
 
 | 字段 | 单位 | 每项约束 |
 | ---- | ---- | -------- |
-| `ring_task_window` | 在飞任务槽 | 2 的幂，`>= 4` |
+| `ring_task_window` | 在飞任务槽 | `[4, INT32_MAX]` 范围内的 2 的幂 |
 | `ring_heap` | **字节** | 2 的幂，`>= 1024` |
 | `ring_dep_pool` | 依赖边条目 | 落在 `[4, INT32_MAX]` |
 
@@ -176,7 +176,9 @@ def scaled(a: pl.Tensor, out: pl.Out[pl.Tensor]):
 check(scaled, sized)
 ```
 
-字段留空（默认 `None`）会回落到运行时的编译期默认值。进程级的 `PTO2_RING_*` 环境变量已经退役、不再被读取，因此 `RunConfig` 是给环设尺寸的唯一途径。
+启动时，`None` 表示使用运行时默认值。Simpler 忽略已退役的 `PTO2_RING_*` 环境变量。
+同一 Worker 的[环形缓冲区容量](../../dev/05-runtime-ring-sizing.md)在其整个生命周期内固定。
+测试其他容量时，请创建新 Worker 或使用一次性执行。
 
 **代价：** 内存，而且算术是按环算的 —— 你以为「就整体大一点」的那个标量，会被应用四次。给环加尺寸也是**第二顺位**的修法：一个因为某个作用域里塞了上千个任务而溢出的任务窗口，拆成两个作用域比把它撑大更好。运行时失败时自己就是这么说的 —— *「raise `ring_task_window`（`runtime_env.ring_task_window`）or split the scope」*。
 
@@ -200,7 +202,7 @@ with pl.at(level=pl.Level.CORE_GROUP):
 ```
 
 `pl.set_cache_policy` 是写在 `pl.at(level=pl.Level.CORE_GROUP, ...)` 或
-`pl.spmd(...)` 作用域体**顶层**的独立语句 —— 位于该 body 自身的语句之中即可，不必是第一行。
+内联的 `pl.spmd(...)` 作用域体**顶层**的独立语句 —— 位于该 body 自身的语句之中即可，不必是第一行。
 它覆盖该作用域内对这个张量的每一次读取，因此张量层代码在访问点上无需任何改动 —— 这一点很
 关键，因为那些读取是隐式的：`pl.matmul`、`pl.assemble` 和下标切片都会发出 load，却没有可供
 标注的调用点。
@@ -227,7 +229,18 @@ load 上显式的 `cache=` 永远优先于作用域声明，两个方向都成�
 驱动返回 0，读取退化为普通的带缓存访问，结果依然正确。A5 使用 ISA 缓存控制模式，
 不使用地址别名偏移。未作声明的读取在所有目标上都逐字节不受影响。
 
-### A5 缓存模式
+### UB capacity (A5)
+
+当前 Ascend950 后端为每个 AIV 的 Vec 分配设置了 240 KiB 的上限。
+物理 UB 为 248 KiB，其中顶部约 8 KiB 留给 PTO-ISA。估算峰值时，计入同时存活的
+输入、输出、临时 Tile、为接收数据预留的 UB 槽位及对齐开销。
+例如，两个同时存活的 `[128, 512]` FP16 Tile 合计 256 KiB，已经超出上限。
+把行数减至 64 后，两块合计 128 KiB，仍需为其他缓冲区留出空间。
+
+### Cache policies (A5)
+
+如果 `pl.spmd` 调用预定义内核，在被调内核的 `pl.at` 作用域内声明策略，或在实际读取的
+`pl.load` 上指定 `cache=pl.CachePolicy.NOT_ALLOC_KEEP`。
 
 A5 的 load/store 使用 `cache=pl.CachePolicy...`。六种 load 模式为
 NORMAL_FIRST_VICTIM、NORMAL_LAST_VICTIM、NORMAL_PERSISTENT、NOT_ALLOC_KEEP、
@@ -235,6 +248,17 @@ NOT_ALLOC_CLEAN、NOT_ALLOC_DROP。Vec → GM store 支持三个 NORMAL 模式�
 NOT_ALLOC_CLEAN；KEEP/DROP 仅支持 load。当前固定版本的 PTO-ISA 在 ACC → GM store
 上也支持这四种模式，包括 ReLU 和量化写回。
 NOT_ALLOC_CLEAN 对应 load 编码 5、store 编码 4，前端语义 ID 不能作为 ISA 编码。
+
+`pl.gather_row` 和 `pl.tile.gather_row` 的 `cache` 只控制当前窗口的 GM 读取。
+下例将两个源的有效数据直接装入同一 UB tile。每行有 544 个元素，
+`valid_shape` 将读取宽度限制为 512。有效区域为空时跳过传输。
+
+```python
+kv = pl.tile.gather_row(kv, main_kv, [0, 0], [2, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
+kv = pl.tile.gather_row(kv, extra_kv, [2, 0], [0, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+```
 
 同一枚举在 A2/A3 上使用 `CachePolicy.DEFAULT` 或 `CachePolicy.BYPASS`。
 BYPASS 将运行时取得的 nocache offset 加到 load 地址上，不选择 A5 ISA 模式。

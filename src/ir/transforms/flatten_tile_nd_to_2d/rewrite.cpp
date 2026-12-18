@@ -223,7 +223,7 @@ VarPtr TryFoldNdAssembleOffset(const CallPtr& call, const AssignStmtPtr& assign,
                                std::vector<StmtPtr>* result) {
   if (!IsOp(call, "tile.assemble")) return nullptr;
   // Pre-substitution types are the ND ones the user wrote; the fold is expressed
-  // in that ND coordinate space (cf. the tile.store branch in TransformBody).
+  // in that ND coordinate space (cf. RewriteTileStore).
   auto orig_target_type = As<TileType>(call->args_[0]->GetType());
   if (!IsNdTile(orig_target_type)) return nullptr;
 
@@ -378,6 +378,55 @@ VarPtr EmitPackedAccumulatorDrain(const AccPackingPlan& plan, const CallPtr& cal
   INTERNAL_CHECK_SPAN(last_store, span)
       << "Internal error: a column-packed accumulator always has at least one page";
   return last_store;
+}
+
+/// Keep offsets and partition sizes in the destination's coordinates while
+/// flattening only the transfer tile. Substitution can erase singleton axes
+/// from the source tile, so capture its logical shape first.
+CallPtr RewriteTileStore(const CallPtr& call, const FlattenContext& ctx, const OpRegistry& op_registry,
+                         const Span& stmt_span, std::vector<StmtPtr>* result) {
+  const auto& span = call->span_;
+  INTERNAL_CHECK_SPAN(call->args_.size() >= 3, span)
+      << "Internal error: tile.store requires a tile, offsets and a destination";
+  auto orig_tile_type = As<TileType>(call->args_[0]->GetType());
+  std::vector<ExprPtr> new_args;
+  new_args.reserve(call->args_.size() + 1);
+  for (const auto& arg : call->args_) {
+    new_args.push_back(Substitute(arg, ctx.var_map));
+  }
+
+  // Hand-built IR can supply an ND tile without a producer for this pass to flatten.
+  auto tile_arg_type = As<TileType>(new_args[0]->GetType());
+  if (IsNdTile(tile_arg_type)) {
+    auto [merged, last] = ComputeMergedShape(tile_arg_type->shape_, "tile.store tile operand");
+    auto reshape_shape = MakeShapeTupleFromInts({merged, last}, span);
+    auto reshape_call = op_registry.Create("tile.reshape", {new_args[0], reshape_shape}, span);
+    auto flat_var = std::make_shared<Var>("flat_tile", reshape_call->GetType(), span);
+    result->push_back(std::make_shared<AssignStmt>(flat_var, reshape_call, stmt_span));
+    new_args[0] = flat_var;
+  }
+
+  // A DistributedTensor window has the same local GM partition rules as a plain tensor.
+  auto out_tensor_type = AsTensorTypeLike(new_args[2]->GetType());
+  const bool conv_store = out_tensor_type && out_tensor_type->tensor_view_ &&
+                          IsConvTensorLayout(out_tensor_type->tensor_view_->layout);
+  if (!conv_store && orig_tile_type && out_tensor_type && out_tensor_type->shape_.size() > 2 &&
+      (new_args.size() == 3 || !As<MakeTuple>(new_args[3]))) {
+    // Size the window from the valid rows of a tail tile, excluding physical padding.
+    // Insert before any optional FIXPIPE scale operand.
+    auto store_tile_view = tile_view_semantics::GetEffectiveTileView(*orig_tile_type);
+    // Keep the original axes, but bind dynamic extents to scalar definitions rebuilt by this pass.
+    for (auto& dim : store_tile_view.valid_shape) dim = Substitute(dim, ctx.var_map);
+    auto store_offsets = As<MakeTuple>(new_args[1]);
+    INTERNAL_CHECK_SPAN(store_offsets, span) << "Internal error: tile.store offsets must be a tuple";
+    auto shape = ComputeStorePartitionShape(store_tile_view.valid_shape, out_tensor_type->shape_,
+                                            store_offsets->elements_, span);
+    new_args.insert(new_args.begin() + 3, std::make_shared<MakeTuple>(std::move(shape), span));
+  }
+
+  auto out_type = new_args[2]->GetType();
+  auto new_call = std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, out_type, span);
+  return WithRemappedCallAttrs(call, new_call, ctx);
 }
 
 /// Map a logical row-window origin into the packed accumulator. Evaluate the
@@ -670,16 +719,20 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       continue;
     }
 
-    // ForStmt: recurse into body, substitute return_vars
-    if (auto for_stmt = As<ForStmt>(stmt)) {
-      auto new_start = Substitute(for_stmt->start_, ctx.var_map);
-      auto new_stop = Substitute(for_stmt->stop_, ctx.var_map);
-      auto new_step = Substitute(for_stmt->step_, ctx.var_map);
+    if (auto loop = As<LoopStmt>(stmt)) {
+      auto for_stmt = As<ForStmt>(loop);
+      auto while_stmt = As<WhileStmt>(loop);
+      ExprPtr new_start, new_stop, new_step, new_cond;
+      if (for_stmt) {
+        new_start = Substitute(for_stmt->start_, ctx.var_map);
+        new_stop = Substitute(for_stmt->stop_, ctx.var_map);
+        new_step = Substitute(for_stmt->step_, ctx.var_map);
+      }
 
       auto body_ctx = ctx;
       std::vector<IterArgPtr> new_iter_args;
-      new_iter_args.reserve(for_stmt->iter_args_.size());
-      for (const auto& ia : for_stmt->iter_args_) {
+      new_iter_args.reserve(loop->iter_args_.size());
+      for (const auto& ia : loop->iter_args_) {
         auto new_init = Substitute(ia->initValue_, ctx.var_map);
         auto new_ia = ia;
         if (new_init != ia->initValue_) {
@@ -691,15 +744,19 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         new_iter_args.push_back(new_ia);
       }
 
-      auto body_stmts = for_stmt->body_->stmts_->stmts_;
+      // The while condition can reference the rewritten carries.
+      if (while_stmt) {
+        new_cond = Substitute(while_stmt->condition_, body_ctx.var_map);
+      }
+      auto body_stmts = loop->body_->stmts_->stmts_;
       auto new_body_stmts = TransformBody(body_stmts, body_ctx, op_registry);
-      auto new_body = FinishBody(for_stmt->body_, std::move(new_body_stmts), body_ctx);
+      auto new_body = FinishBody(loop->body_, std::move(new_body_stmts), body_ctx);
 
       // Update return_vars types to match iter_arg types (positional matching)
       std::vector<VarPtr> new_return_vars;
-      new_return_vars.reserve(for_stmt->return_vars_.size());
-      for (size_t i = 0; i < for_stmt->return_vars_.size(); ++i) {
-        const auto& rv = for_stmt->return_vars_[i];
+      new_return_vars.reserve(loop->return_vars_.size());
+      for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
+        const auto& rv = loop->return_vars_[i];
         if (i < new_iter_args.size() && new_iter_args[i]->GetType() != rv->GetType()) {
           auto new_rv = std::make_shared<Var>(rv->name_hint_, new_iter_args[i]->GetType(), rv->span_);
           new_return_vars.push_back(new_rv);
@@ -709,64 +766,34 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         }
       }
 
-      auto new_for = MutableCopy(for_stmt);
-      new_for->start_ = new_start;
-      new_for->stop_ = new_stop;
-      new_for->step_ = new_step;
-      new_for->iter_args_ = new_iter_args;
-      new_for->body_ = new_body;
-      new_for->return_vars_ = new_return_vars;
-      result.push_back(new_for);
+      std::shared_ptr<LoopStmt> new_loop;
+      if (for_stmt) {
+        auto copy = MutableCopy(for_stmt);
+        copy->start_ = std::move(new_start);
+        copy->stop_ = std::move(new_stop);
+        copy->step_ = std::move(new_step);
+        new_loop = std::move(copy);
+      } else {
+        auto copy = MutableCopy(while_stmt);
+        copy->condition_ = std::move(new_cond);
+        new_loop = std::move(copy);
+      }
+      new_loop->iter_args_ = std::move(new_iter_args);
+      new_loop->body_ = std::move(new_body);
+      new_loop->return_vars_ = std::move(new_return_vars);
+      result.push_back(std::move(new_loop));
       continue;
     }
 
-    // WhileStmt: recurse into body, substitute return_vars
-    if (auto while_stmt = As<WhileStmt>(stmt)) {
-      auto body_ctx = ctx;
-      std::vector<IterArgPtr> new_iter_args;
-      new_iter_args.reserve(while_stmt->iter_args_.size());
-      for (const auto& ia : while_stmt->iter_args_) {
-        auto new_init = Substitute(ia->initValue_, ctx.var_map);
-        auto new_ia = ia;
-        if (new_init != ia->initValue_) {
-          new_ia = std::make_shared<IterArg>(ia->name_hint_, new_init->GetType(), new_init, ia->span_);
-          body_ctx.Insert(ia, new_ia);
-        } else {
-          body_ctx.Erase(ia);
-        }
-        new_iter_args.push_back(new_ia);
-      }
-
-      auto new_cond = Substitute(while_stmt->condition_, body_ctx.var_map);
-      auto body_stmts = while_stmt->body_->stmts_->stmts_;
-      auto new_body_stmts = TransformBody(body_stmts, body_ctx, op_registry);
-      auto new_body = FinishBody(while_stmt->body_, std::move(new_body_stmts), body_ctx);
-
-      // Update return_vars types to match iter_arg types (positional matching)
-      std::vector<VarPtr> new_return_vars;
-      new_return_vars.reserve(while_stmt->return_vars_.size());
-      for (size_t i = 0; i < while_stmt->return_vars_.size(); ++i) {
-        const auto& rv = while_stmt->return_vars_[i];
-        if (i < new_iter_args.size() && new_iter_args[i]->GetType() != rv->GetType()) {
-          auto new_rv = std::make_shared<Var>(rv->name_hint_, new_iter_args[i]->GetType(), rv->span_);
-          new_return_vars.push_back(new_rv);
-          ctx.Insert(rv, new_rv);
-        } else {
-          new_return_vars.push_back(rv);
-        }
-      }
-
-      auto new_while = MutableCopy(while_stmt);
-      new_while->condition_ = new_cond;
-      new_while->iter_args_ = new_iter_args;
-      new_while->body_ = new_body;
-      new_while->return_vars_ = new_return_vars;
-      result.push_back(new_while);
-      continue;
-    }
-
-    // EvalStmt: substitute variables in the expression
     if (auto eval = As<EvalStmt>(stmt)) {
+      // Bare pl.store in explicit InCore kernels is an EvalStmt. Rewrite it
+      // before substitution, even when an already-2D tile would be unchanged.
+      if (auto call = As<Call>(eval->expr_); call && IsOp(call, "tile.store")) {
+        auto new_call = RewriteTileStore(call, ctx, op_registry, eval->span_, &result);
+        result.push_back(std::make_shared<EvalStmt>(new_call, eval->span_));
+        continue;
+      }
+
       auto new_expr = Substitute(eval->expr_, ctx.var_map);
       if (new_expr != eval->expr_) {
         // Re-create tile ops via OpRegistry for proper type deduction
@@ -1003,11 +1030,6 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       continue;
     }
 
-    // ---- tile.store: inject original tensor-rank partition shape for rank>2 tensors ----
-    // tile.store semantics: (2D) tile -> rank>2 tensor. Original tensor-rank
-    // offsets are preserved; codegen uses the tensor view plus a partition_view
-    // over the original tensor-rank window to produce the 2D result.
-    // Signature: (tile, offsets, output_tensor[, shapes])
     if (IsOp(call, "tile.store")) {
       // ---- Column-packed batched accumulator: one store per batch page ----
       // See EmitPackedAccumulatorDrain for why the pages cannot share one 2D
@@ -1018,67 +1040,7 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         continue;
       }
 
-      auto orig_tile_type = As<TileType>(call->args_[0]->GetType());
-
-      std::vector<ExprPtr> new_args;
-      new_args.reserve(call->args_.size() + 1);
-      // Push all original args (tile, offsets, output_tensor) with substitution
-      for (const auto& arg : call->args_) {
-        new_args.push_back(Substitute(arg, ctx.var_map));
-      }
-
-      // If the (substituted) tile operand is still >2D, insert a
-      // ``tile.reshape`` to flatten it to 2D. Codegen for ``tile.store``
-      // requires a 2D tile; the original N-rank shape still flows through as
-      // the ``shapes`` partition operand built below from ``orig_tile_type``.
-      // This is a safety net for hand-built IR: every producer the DSL can
-      // write is flattened by its own branch above, a user-written
-      // ``pl.reshape(tile_2d, [B, 1, D])`` feeding ``pl.assemble`` into a
-      // rank>2 tensor view included.
-      auto tile_arg_type = As<TileType>(new_args[0]->GetType());
-      if (tile_arg_type && tile_arg_type->shape_.size() > 2) {
-        auto [merged, last] = ComputeMergedShape(tile_arg_type->shape_, "tile.store tile operand");
-        auto reshape_shape = MakeShapeTupleFromInts({merged, last}, span);
-        auto reshape_call = op_registry.Create("tile.reshape", {new_args[0], reshape_shape}, span);
-        auto flat_var = std::make_shared<Var>("flat_tile", reshape_call->GetType(), span);
-        result.push_back(std::make_shared<AssignStmt>(flat_var, reshape_call, assign->span_));
-        new_args[0] = flat_var;
-      }
-
-      auto out_tensor_type = As<TensorType>(new_args[2]->GetType());
-      const bool conv_store = out_tensor_type && out_tensor_type->tensor_view_ &&
-                              IsConvTensorLayout(out_tensor_type->tensor_view_->layout);
-      if (!conv_store && orig_tile_type && out_tensor_type && out_tensor_type->shape_.size() > 2 &&
-          (new_args.size() == 3 || !As<MakeTuple>(new_args[3]))) {
-        // Inject the tensor-rank partition shape tuple as the 4th argument. It
-        // must be a box the destination actually contains, and the offsets are
-        // part of deciding that — see ComputeStorePartitionShape for why
-        // aligning the tile's dims against the tensor's trailing dims is not
-        // enough once the tile's leading extent collapses several tensor dims.
-        //
-        // Derived from the tile's VALID shape, not its physical shape: the
-        // partition describes the region the store actually transfers, which is
-        // what the 2D path in codegen also sizes it from (`tile.store` reads
-        // GetEffectiveTileView(...).valid_shape there). A chunked tail block —
-        // physical [1, 16, 512] carrying valid [1, 10, 512] — writes 10 rows,
-        // and deriving the window from 16 would both overstate the destination
-        // region and refuse the store outright when 16 does not divide the axis
-        // it would have to span. GetEffectiveTileView falls back to the physical
-        // shape when no valid_shape is set, so the aligned case is unchanged.
-        const auto store_tile_view = tile_view_semantics::GetEffectiveTileView(*orig_tile_type);
-        auto store_offsets = As<MakeTuple>(new_args[1]);
-        INTERNAL_CHECK_SPAN(store_offsets, span) << "Internal error: tile.store offsets must be a tuple";
-        new_args.insert(new_args.begin() + 3,
-                        std::make_shared<MakeTuple>(
-                            ComputeStorePartitionShape(store_tile_view.valid_shape, out_tensor_type->shape_,
-                                                       store_offsets->elements_, span),
-                            span));
-      }
-
-      // Construct call directly: store result type = output tensor type (args[2])
-      auto out_type = new_args[2]->GetType();
-      CallPtr new_call = std::make_shared<Call>(call->op_, new_args, call->kwargs_, out_type, call->span_);
-      new_call = WithRemappedCallAttrs(call, new_call, ctx);
+      auto new_call = RewriteTileStore(call, ctx, op_registry, assign->span_, &result);
       auto new_type = WithRemappedAllocation(new_call->GetType(), assign->var_->GetType(), ctx);
       auto new_var = std::make_shared<Var>(assign->var_->name_hint_, new_type, assign->var_->span_);
       result.push_back(std::make_shared<AssignStmt>(new_var, new_call, assign->span_));

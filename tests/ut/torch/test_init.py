@@ -29,16 +29,21 @@ def framework(kernel_env, monkeypatch):
     )
     monkeypatch.setattr(interop, "_load_torch_npu", lambda: fake)
 
-    class CallConfig:
-        def __init__(self):
-            self.runtime_env = SimpleNamespace()
+    class RuntimeEnv:
+        def validate(self):
+            if fake.env_error is not None:
+                raise fake.env_error
 
+    class CallConfig:
         def validate(self):
             if fake.config_error is not None:
                 raise fake.config_error
 
     fake.config_error = None
-    monkeypatch.setattr(session, "require_runtime", lambda: SimpleNamespace(CallConfig=CallConfig))
+    fake.env_error = None
+    monkeypatch.setattr(
+        session, "require_runtime", lambda: SimpleNamespace(CallConfig=CallConfig, RuntimeEnv=RuntimeEnv)
+    )
     monkeypatch.setattr(
         launch,
         "_load_native",
@@ -50,15 +55,22 @@ def framework(kernel_env, monkeypatch):
     return fake
 
 
-@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framework, runtime):
+@pytest.mark.parametrize(
+    "platform,runtime",
+    [("a2a3", "tensormap_and_ringbuffer"), ("a2a3", "host_build_graph"), ("a5", "host_build_graph")],
+)
+def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framework, platform, runtime):
     framework.device = 3
-    init(runtime=runtime, ring_heap=4096)
-    init(device=3, runtime=runtime, ring_heap=(4096,) * 4)
+    with pytest.warns(DeprecationWarning, match="aicpu_thread_num") as notices:
+        init(platform=platform, runtime=runtime, ring_heap=4096, aicpu_thread_num=4)
+    assert len(notices) == 1 and notices[0].filename == __file__
+    init(device=3, platform=platform, runtime=runtime, ring_heap=(4096,) * 4)
     assert len(kernel_env.calls.inits) == 1
     assert kernel_env.state.require_config().device_id == 3
+    assert kernel_env.calls.inits[0].platform == platform
+    assert kernel_env.calls.inits[0].runtime == runtime
     with pytest.raises(ValueError, match="configuration conflict"):
-        init(runtime=runtime, aicpu_thread_num=4)
+        init(platform=platform, runtime=runtime, ring_heap=8192)
     kernel_env.state.close()
 
 
@@ -70,8 +82,12 @@ def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framewor
         ({"device": -1}, ValueError),
         ({"device": 1}, ValueError),
         ({"platform": "a2a3sim"}, ValueError),
+        ({"platform": "a5", "runtime": "tensormap_and_ringbuffer"}, ValueError),
+        ({"platform": "a5sim", "runtime": "host_build_graph"}, ValueError),
         ({"runtime": "missing"}, ValueError),
         ({"aicpu_thread_num": 1}, ValueError),
+        ({"calendar_pgo_mode": True}, TypeError),
+        ({"calendar_pgo_mode": "other"}, ValueError),
         ({"enable_dep_gen": 1}, TypeError),
         ({"enable_dump_args": -1}, ValueError),
         ({"enable_dump_args": 4}, ValueError),
@@ -110,6 +126,17 @@ def test_each_family_requires_output_dir(kernel_env, framework, options):
     assert not kernel_env.calls.workers
 
 
+def test_calendar_pgo_configuration_identity(kernel_env, framework):
+    init(platform="a5", runtime="host_build_graph", calendar_pgo_mode="disabled")
+    init(platform="a5", runtime="host_build_graph", calendar_pgo_mode=2)
+    assert len(kernel_env.calls.inits) == 1
+    config = kernel_env.state.require_config()
+    assert session.make_call_config(config, session.require_runtime().CallConfig).calendar_pgo_mode == 2
+    with pytest.raises(ValueError, match="configuration conflict"):
+        init(platform="a5", runtime="host_build_graph")
+    kernel_env.state.close()
+
+
 @pytest.mark.parametrize("value,level", [(True, 1), ("hybrid", 2), (3, 3)])
 def test_dfx_configuration_identity(kernel_env, framework, tmp_path, value, level):
     init(enable_dump_args=value, enable_pmu=2, enable_scope_stats=True, output_dir=tmp_path)
@@ -127,7 +154,9 @@ def test_dfx_configuration_identity(kernel_env, framework, tmp_path, value, leve
     kernel_env.state.close()
 
 
-@pytest.mark.parametrize("failure", ["capture", "framework", "runtime", "context", "shutdown", "call_config"])
+@pytest.mark.parametrize(
+    "failure", ["capture", "framework", "runtime", "context", "shutdown", "call_config", "runtime_env"]
+)
 def test_preflight_failure_is_retryable(kernel_env, framework, monkeypatch, failure):
     with monkeypatch.context() as patch:
         if failure == "capture":
@@ -135,7 +164,9 @@ def test_preflight_failure_is_retryable(kernel_env, framework, monkeypatch, fail
         elif failure == "framework":
             patch.setattr(framework, "__version__", "0.0.0")
         elif failure == "call_config":
-            patch.setattr(framework, "config_error", ValueError("invalid native ring sizing"))
+            patch.setattr(framework, "config_error", ValueError("invalid native DFX configuration"))
+        elif failure == "runtime_env":
+            patch.setattr(framework, "env_error", ValueError("invalid native ring sizing"))
         elif failure == "shutdown":
             patch.delattr(framework._C, "_npu_shutdown")
         elif failure == "runtime":
@@ -204,6 +235,17 @@ def test_native_loader_reports_missing_and_incomplete_adapter(monkeypatch):
         launch._load_native()
     monkeypatch.setattr(launch.importlib, "import_module", lambda name: SimpleNamespace())
     with pytest.raises(NotImplementedError, match="check_call"):
+        launch._load_native()
+    stale = SimpleNamespace(
+        check_call=bool,
+        borrow_context=int,
+        bind_context=int,
+        framework_alive=bool,
+        retain_until_exit=list,
+        StorageLease=object,
+    )
+    monkeypatch.setattr(launch.importlib, "import_module", lambda name: stale)
+    with pytest.raises(NotImplementedError, match=r"StorageLease\.native_owner"):
         launch._load_native()
 
 

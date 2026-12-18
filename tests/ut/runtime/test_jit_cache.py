@@ -83,7 +83,7 @@ class TestCompileOptionIdentity:
         off = _identity(memory_planner=planner, enable_buffer_ir=False)
         on = _identity(memory_planner=planner, enable_buffer_ir=True)
         assert off != on
-        assert ("buffer_ir_version", 16) in on
+        assert ("buffer_ir_version", 18) in on
         assert ("buffer_ir_version", 0) in off
 
     def test_runtime_splits_key(self):
@@ -381,7 +381,7 @@ def test_modern_compile_dimensions_match_ast_key(allow_reg_spill, sync_strategy)
     )
     assert identity == (key.platform, key.strategy, key.dist_config, *ast_shared)
     assert ("runtime", "host_build_graph") in identity
-    assert ("buffer_ir_version", 16) in identity
+    assert ("buffer_ir_version", 18) in identity
     assert ("gather_compare_scratch_version", 2) in identity
     assert ("allow_reg_spill", allow_reg_spill) in identity
     assert ("sync_strategy", sync_strategy.name.lower()) in identity

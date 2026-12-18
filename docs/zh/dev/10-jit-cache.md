@@ -47,8 +47,8 @@ AST 源码和全局变量来源、标量语义、依赖布局及产物存储仍�
 `.program`；从缓存恢复的对象 `.program is None`，包括其他进程赢得构建竞争的情况。
 需要 `compile()` 返回 IR 时关闭持久缓存；此时单独选择兼容的私有对象。
 
-对于 L3 分布式程序，持久缓存键排除 `DistributedConfig` 中仅用于运行时的字段
-`device_ids`、`num_sub_workers` 和 `aicpu_thread_num`。恢复时绑定调用方的配置，
+对于 L3 分布式程序，持久缓存键排除 `DistributedConfig` 中的
+`device_ids`、`num_sub_workers` 和已弃用的 `aicpu_thread_num` 字段。恢复时绑定调用方的配置，
 省略时使用默认值。配置不同的请求在进程内缓存中保留独立的对象。磁盘缓存键仍包含
 由 `PassContext` 选择的编译期 Simpler 运行时 ABI。
 
@@ -86,7 +86,7 @@ CPU 模拟器使用 SDK 提供的完整 incore 编译参数，包括请求的 A2
 | 原来继承的职责 | 当前负责方 |
 | -------------- | ---------- |
 | SDK 根目录、工具选择、目标参数、runtime 头文件和辅助源码 | Simpler 元数据查询，由 PyPTO 消费 |
-| AICore 编译和 `kernel_entry` 链接 | PyPTO `KernelCompiler.compile_incore` |
+| AICore 编译和 `kernel_entry` 链接 | PyPTO `KernelCompiler.compile_incore` 使用 Simpler 的参数和链接脚本把[入口放在偏移零处](language/07-external-kernel-contract.md#原始设备镜像入口) |
 | 模拟器 kernel 共享库 | PyPTO `KernelCompiler.compile_incore` |
 | Orchestration 共享库、Build-ID 和 Host 线程参数 | PyPTO `KernelCompiler.compile_orchestration` |
 | 成功或失败后的临时输出校验与清理 | PyPTO；可选 `build_dir` 指定临时目录的父目录，不保留中间文件 |
@@ -296,9 +296,10 @@ CLI 导入指定的可信模块，只解析显式列出的模块级 JIT 函数�
 可序列化的 `run_config` 字段为 `platform`、`strategy`、`memory_planner`、`sync_strategy`、`enable_software_pipeline`、
 `allow_reg_spill`、`distributed_config`、`dump_passes`、`dump_ptoas_passes`、`save_kernels`、
 `save_kernels_dir`；枚举使用 Python 成员名。分布式设置支持 `device_ids`、
-`num_sub_workers`、`runtime`、`aicpu_thread_num`。
-`allow_reg_spill` 默认为 `true`。设为 `false` 后，生成的 A5 `reg_scope` VF helper
-会使用 `--cce-disable-vf-stack-reserved-ubuf` 编译。Bisheng 编译失败保留原始诊断。
+`num_sub_workers` 和 `runtime`。旧配置仍可包含 `aicpu_thread_num`，但线程数由平台自动选择。
+`allow_reg_spill` 默认为 `false`，因此生成的 A5 `reg_scope` VF helper
+会使用 `--cce-disable-vf-stack-reserved-ubuf` 编译。设为 `true` 可允许寄存器 spill。
+两种设置使用不同的缓存键。Bisheng 编译失败时保留原始诊断。
 预热结果区分共享及私有准备，失败
 返回非零退出码。`stat` 仅读取 JSON 清单及声明的负载大小，不导入缓存代码、不获取
 写锁、不修复条目。

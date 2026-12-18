@@ -277,11 +277,26 @@ int64_t ResolveCubeNAlignment(const CallPtr& call, const InputSpaceReq& req, siz
 std::pair<int64_t, size_t> ResolveBoxedAxis(const CallPtr& call,
                                             const std::unordered_map<size_t, InputSpaceReq>& input_reqs,
                                             size_t idx, const InputSpaceReq& req) {
+  // MX FP4 dimensions in GM count byte carriers. The Cube boxes logical values
+  // after the Mat load repacks them along its contiguous axis.
+  auto input = AsTensorTypeLike(call->args_[idx]->GetType());
+  if (input && input->dtype_.IsPackedFp4() && IsOp(call, "tensor.matmul_mx")) {
+    const bool dn = input->tensor_view_ && input->tensor_view_->layout == TensorLayout::DN;
+    // DN stages into ZN, ND into NZ. The crossover orientation puts M or N
+    // on the 64-value axis of the Mat fractal (32 carriers in the GM view).
+    if ((idx == 0 && dn) || (idx == 2 && !dn)) return {32, idx == 0 ? 0 : 1};
+    return {0, 0};
+  }
   if (req.cube_m_axis) {
     return {ResolveCubeMAlignment(call, input_reqs, req.m_align_from_arg.value_or(idx)),
             CubeMAxis(call, req)};
   }
   if (req.cube_n_axis) {
+    if (req.n_extent_from_arg && *req.n_extent_from_arg < idx) {
+      const auto data = As<ShapedType>(call->args_[*req.n_extent_from_arg]->GetType());
+      // FP4 extraction trims the padded Mat payload to the scale's logical N.
+      if (data && data->dtype_.IsPackedFp4()) return {0, 0};
+    }
     return {ResolveCubeNAlignment(call, req, idx), CubeNAxis(call, req)};
   }
   return {0, 0};
@@ -384,7 +399,7 @@ void AppendCachePolicyKwarg(const ExprPtr& src, const CachePolicyByParam& polici
 }
 
 /**
- * @brief Stamp the declared policy onto a ``tile.load`` already in the body.
+ * @brief Stamp the declared policy onto a load or gather already in the body.
  *
  * A hand-written (or earlier-pass) load of a declared tensor must honour the
  * declaration exactly as a synthesised one does, unless it states its own
@@ -393,9 +408,14 @@ void AppendCachePolicyKwarg(const ExprPtr& src, const CachePolicyByParam& polici
  * launches a task through a ``GlobalVar`` callee and can never carry a tile op.
  */
 CallPtr StampCachePolicyOnLoad(const CallPtr& call, const CachePolicyByParam& policies) {
-  if (policies.empty() || !IsOp(call, "tile.load") || call->args_.empty()) return nullptr;
+  if (policies.empty()) return nullptr;
+  // Gather's operand 0 is its on-chip destination. Only the GM source
+  // contributes a read policy, before or after tensor-to-tile conversion.
+  const bool gather = IsOp(call, "tile.gather_row") || IsOp(call, "tensor.gather_row");
+  const size_t source = gather ? 1 : 0;
+  if ((!gather && !IsOp(call, "tile.load")) || call->args_.size() <= source) return nullptr;
   auto kwargs = call->kwargs_;
-  AppendCachePolicyKwarg(call->args_[0], policies, &kwargs);
+  AppendCachePolicyKwarg(call->args_[source], policies, &kwargs);
   // Unchanged when the source carries no declaration, or when the load already
   // states its own ``cache=``.
   if (kwargs.size() == call->kwargs_.size()) return nullptr;
@@ -525,20 +545,12 @@ class TensorArgsInConvertedOpsCollector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
     for (const auto& iter_arg : op->iter_args_) {
       iter_arg_to_init_[iter_arg.get()] = iter_arg->initValue_;
     }
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    for (const auto& iter_arg : op->iter_args_) {
-      iter_arg_to_init_[iter_arg.get()] = iter_arg->initValue_;
-    }
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
  private:
@@ -962,14 +974,18 @@ class TensorConversionAnalysis : public IRVisitor {
 
   [[nodiscard]] bool IsTile(const Var* var) const { return tiles_.count(var) != 0; }
   [[nodiscard]] bool IsTile(const VarPtr& var) const { return IsTile(var.get()); }
-  [[nodiscard]] bool HasOpaqueCalls() const { return has_opaque_calls_; }
+  [[nodiscard]] bool BlocksEntryPreloads() const { return blocks_entry_preloads_; }
   [[nodiscard]] bool MayWriteSource(const VarPtr& var) const {
     return written_sources_.count(var.get()) != 0;
   }
 
  protected:
   void VisitExpr_(const CallPtr& op) override {
-    if (std::dynamic_pointer_cast<const GlobalVar>(op->op_)) has_opaque_calls_ = true;
+    // A peer can publish a payload while this kernel polls a GM flag.
+    // Keep payload loads at their consumer across polling and memory fences.
+    if (As<GlobalVar>(op->op_) || op_predicates::IsDCacheBypassRead(op) || IsOp(op, "system.fence")) {
+      blocks_entry_preloads_ = true;
+    }
     if (const auto* entry = LookupOpEntry(op->op_)) {
       for (size_t i = 0; i < op->args_.size(); ++i) {
         if (!ArgEffectWrites(entry->GetArgEffect(i, op->kwargs_))) continue;
@@ -982,7 +998,7 @@ class TensorConversionAnalysis : public IRVisitor {
   }
 
   void VisitExpr_(const SubmitPtr& op) override {
-    has_opaque_calls_ = true;
+    blocks_entry_preloads_ = true;
     IRVisitor::VisitExpr_(op);
   }
 
@@ -1012,14 +1028,9 @@ class TensorConversionAnalysis : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     AddLoopFlows(op->body_, op->iter_args_, op->return_vars_);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    AddLoopFlows(op->body_, op->iter_args_, op->return_vars_);
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -1106,7 +1117,7 @@ class TensorConversionAnalysis : public IRVisitor {
   std::unordered_map<const Var*, std::vector<const Var*>> sources_;
   std::unordered_set<const Var*> written_sources_;
   std::vector<const Var*> write_worklist_;
-  bool has_opaque_calls_ = false;
+  bool blocks_entry_preloads_ = false;
 };
 
 // ============================================================================
@@ -1142,10 +1153,6 @@ class TensorToTileMutator : public TypePropagatingMutator {
   }
 
  protected:
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return ConvertLoop(op); }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return ConvertLoop(op); }
-
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto saved_targets = std::move(yield_tile_targets_);
     SetYieldTileTargets(op->return_vars_);
@@ -1183,10 +1190,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
     return transform_utils::AppendInTrailingScope(result->WithYieldValues(std::move(values)), appended);
   }
 
-  /// Honour a ``pl.set_cache_policy`` declaration on a ``tile.load`` that was
-  /// already in the body (user-written, or produced by an earlier pass) rather
-  /// than synthesised here. Hooked on the generic Call visit so the loads a
-  /// converter emits in its own prologue are covered too.
+  /// Honour ``pl.set_cache_policy`` on explicit loads and gathers as well
+  /// as loads a converter emits in its own prologue.
   ExprPtr VisitExpr_(const CallPtr& op) override {
     // Qualified with IRMutator: TypePropagatingMutator declares only the
     // IterArg overload, which hides the base Call one from name lookup.
@@ -1217,6 +1222,14 @@ class TensorToTileMutator : public TypePropagatingMutator {
     // Function calls (GlobalVar) pass through — only process op calls
     if (std::dynamic_pointer_cast<const GlobalVar>(call->op_)) {
       LOG_DEBUG << "[TensorToTileMutator] Skipping GlobalVar call: " << call->op_->name_;
+      return HandlePassThroughAssign(op, new_value);
+    }
+
+    // A DCache-bypassing access must keep its GM operand. Preserve the existing
+    // result binding as well: a loop may rebind its carried tensor to a store's alias.
+    if (op_predicates::IsDCacheBypassRead(call) || op_predicates::IsDCacheBypassWrite(call)) {
+      CHECK_SPAN(AsTensorTypeLike(call->args_[0]->GetType()), call->span_)
+          << "Scalar DCache bypass requires a GM tensor";
       return HandlePassThroughAssign(op, new_value);
     }
 
@@ -1477,10 +1490,15 @@ class TensorToTileMutator : public TypePropagatingMutator {
     for (const auto& var : vars) yield_tile_targets_.push_back(tile_values_.IsTile(var));
   }
 
-  template <typename LoopPtr>
-  StmtPtr ConvertLoop(const LoopPtr& op) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StmtPtr> stmts;
-    auto loop = MutableCopy(op);
+    // Preserve the header for the base mutator to visit after preparing the carry initializers.
+    std::shared_ptr<LoopStmt> loop;
+    if (auto for_stmt = As<ForStmt>(op)) {
+      loop = MutableCopy(for_stmt);
+    } else {
+      loop = MutableCopy(As<WhileStmt>(op));
+    }
     auto saved_targets = std::move(yield_tile_targets_);
     SetYieldTileTargets(op->return_vars_);
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
@@ -1497,9 +1515,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
         loop->iter_args_[i] = std::move(new_iter);
       }
     }
-    auto converted = std::dynamic_pointer_cast<typename LoopPtr::element_type>(
-        TypePropagatingMutator::VisitStmt_(LoopPtr(loop)));
-    INTERNAL_CHECK_SPAN(converted, op->span_) << "Internal error: loop conversion changed statement kind";
+    auto converted = As<LoopStmt>(TypePropagatingMutator::VisitLoopStmt_(loop));
+    INTERNAL_CHECK_SPAN(converted && converted->GetKind() == op->GetKind(), op->span_)
+        << "Internal error: loop conversion changed statement kind";
     if (!cache_policies_.empty()) {
       auto yield = converted->body_;
       if (yield) {
@@ -2667,7 +2685,7 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
   const auto& params_used_by_converted_ops = collector.GetUsed();
   for (const auto& var : func->params_) {
     if (!AsTensorTypeLike(var->GetType()) || tile_values.MayWriteSource(var) ||
-        tile_values.HasOpaqueCalls()) {
+        tile_values.BlocksEntryPreloads()) {
       continue;
     }
     if (params_used_by_converted_ops.count(var.get())) {
@@ -2794,6 +2812,13 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
               new_param_directions.begin() + static_cast<std::ptrdiff_t>(func->params_.size()),
               new_param_directions.end());
   UpgradeWrittenTensorParamDirections(new_stmts, new_params, new_param_directions);
+
+  // Do not infer a public return signature from a store through a partial
+  // or reshaped view. Keep the unannotated body and its store intact.
+  if (func->return_types_.empty() && added_outputs.empty() &&
+      std::any_of(outputs.begin(), outputs.end(), [](const auto& output) { return !output.storage_index; })) {
+    new_return_types.clear();
+  }
 
   auto new_body = SeqStmts::Flatten(std::move(new_stmts), span);
   auto attrs = EraseCachePolicyAttr(func->attrs_);

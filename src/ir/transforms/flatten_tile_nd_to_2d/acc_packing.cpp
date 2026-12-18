@@ -374,14 +374,8 @@ class ChainCollector {
         Walk(FlattenToStmts(scope->body_));
       } else if (auto if_stmt = As<IfStmt>(stmt)) {
         HandleIf(if_stmt);
-      } else if (auto for_stmt = As<ForStmt>(stmt)) {
-        RecordOtherUses(for_stmt->start_);
-        RecordOtherUses(for_stmt->stop_);
-        RecordOtherUses(for_stmt->step_);
-        HandleLoop(for_stmt);
-      } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-        RecordOtherUses(while_stmt->condition_);
-        HandleLoop(while_stmt);
+      } else if (auto loop = As<LoopStmt>(stmt)) {
+        HandleLoop(loop);
       } else if (auto ret = As<ReturnStmt>(stmt)) {
         for (const auto& value : ret->value_) RecordOtherUses(value);
       } else if (auto eval = As<EvalStmt>(stmt)) {
@@ -527,8 +521,12 @@ class ChainCollector {
     seeds_.push_back(std::move(seed));
   }
 
-  template <typename LoopPtr>
-  void HandleLoop(const LoopPtr& loop) {
+  void HandleLoop(const LoopStmtPtr& loop) {
+    if (auto for_stmt = As<ForStmt>(loop)) {
+      for (const auto& bound : {for_stmt->start_, for_stmt->stop_, for_stmt->step_}) RecordOtherUses(bound);
+    } else if (auto while_stmt = As<WhileStmt>(loop)) {
+      RecordOtherUses(while_stmt->condition_);
+    }
     const auto& yields = loop->body_->yield_values_;
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& iter_arg = loop->iter_args_[i];

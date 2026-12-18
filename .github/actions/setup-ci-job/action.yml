@@ -148,6 +148,24 @@ inputs:
       device jobs rely on the runner's ring env, propagated to the device run).
     required: false
     default: 'false'
+  wheel-build-parallel-level:
+    description: >-
+      CMAKE_BUILD_PARALLEL_LEVEL used only while ensure_slot builds a wheel on a
+      cache miss. ensure_slot holds a per-host flock on
+      $CI_CACHE_ROOT/wheels/.lock-* so at most one wheel build per slot runs per
+      host at a time, allowing higher parallelism than normal job steps.
+    required: false
+    default: '32'
+  with-torch-npu:
+    description: >-
+      When 'true', install pinned torch-npu into the job venv, build and cache
+      the optional pypto._torch_npu CMake extension under $CI_CACHE_ROOT/wheels
+      (flock-serialized across concurrent jobs on the same host), and export
+      TORCH_DEVICE_BACKEND_AUTOLOAD=0 in activate.sh so importing torch stays
+      device-free until a test explicitly imports torch_npu. Requires
+      needs-device='true' and install-toolchain='true'.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -165,8 +183,20 @@ runs:
         PTO_ISA_COMMIT_IN: ${{ inputs.pto-isa-commit }}
         PIP_CACHE_NAME: ${{ inputs.pip-cache-name }}
         TOOLCHAIN_IN: ${{ inputs.toolchain }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
       run: |
         set -uo pipefail
+        case "$WITH_TORCH_NPU" in
+          true|false) ;;
+          *)
+            echo "::error::with-torch-npu must be 'true' or 'false', got '$WITH_TORCH_NPU'"
+            exit 1
+            ;;
+        esac
+        if [ "$WITH_TORCH_NPU" = "true" ] && { [ "$NEEDS_DEVICE" != "true" ] || [ "$INSTALL_TOOLCHAIN" != "true" ]; }; then
+          echo "::error::with-torch-npu=true requires needs-device=true and install-toolchain=true"
+          exit 1
+        fi
         # A device job that installs the toolchain must have a pto-isa commit to
         # pin; fail here rather than clone HEAD or leave ccache mis-namespaced.
         if [ "$INSTALL_TOOLCHAIN" = "true" ] && [ -z "$PTO_ISA_COMMIT_IN" ]; then
@@ -260,6 +290,16 @@ runs:
           echo "PTOAS_CACHE_DIR=$CI_CACHE_ROOT/ptoas"
           echo "UV_CACHE_DIR=$CI_CACHE_ROOT/uv"
         } >> "$GITHUB_ENV"
+        # Steer per-job compiler, assembler, and pytest temporaries onto the
+        # runner's workspace disk instead of the host-shared tmpfs /tmp (which
+        # can exhaust its 1M-inode cap across concurrent jobs). GitHub Actions
+        # wipes RUNNER_TEMP automatically when each job finishes.
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          chmod a+x "$RUNNER_TEMP" 2>/dev/null || true
+          chmod 1777 "$RUNNER_TEMP/pypto-tmp"
+          echo "TMPDIR=$RUNNER_TEMP/pypto-tmp" >> "$GITHUB_ENV"
+        fi
         echo "runner config OK (checked: CI_CACHE_ROOT $required)"
         # Identity and storage of the host we landed on, made visible in every log:
         # these jobs run on a pool of self-hosted runners that are not necessarily
@@ -319,6 +359,7 @@ runs:
       env:
         NEEDS_DEVICE: ${{ inputs.needs-device }}
         UNSET_RING: ${{ inputs.unset-ring }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
         # Part of the runner's provisioning contract, like having task-submit
         # on PATH: the host provides a conda env under this name.
         CONDA_ENV: py310
@@ -346,6 +387,12 @@ runs:
           echo "_PYPTO_CONDA_ROOT=$CONDA_ROOT"
           echo "_PYPTO_CONDA_ENV=$CONDA_ENV"
         } > activate.sh
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          chmod a+x "$RUNNER_TEMP" 2>/dev/null || true
+          chmod 1777 "$RUNNER_TEMP/pypto-tmp"
+          echo "_PYPTO_TMPDIR=$RUNNER_TEMP/pypto-tmp" >> activate.sh
+        fi
         if [ "$NEEDS_DEVICE" = "true" ]; then
           echo "_PYPTO_CANN_ROOT=$CANN_ROOT" >> activate.sh
         fi
@@ -358,6 +405,11 @@ runs:
         # the source at a wrong/absent path. BASH_SOURCE is snapshot-independent.
         _PYPTO_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
         source "$_PYPTO_ENV_DIR/venv/bin/activate"
+        if [ -n "${_PYPTO_TMPDIR:-}" ]; then
+          mkdir -p "$_PYPTO_TMPDIR"
+          chmod 1777 "$_PYPTO_TMPDIR" 2>/dev/null || true
+          export TMPDIR="$_PYPTO_TMPDIR"
+        fi
         EOF
         # The codegen job needs no Ascend env, so only device jobs source set_env.sh.
         if [ "$NEEDS_DEVICE" = "true" ]; then
@@ -383,6 +435,9 @@ runs:
         if [ "$UNSET_RING" = "true" ]; then
           printf '%s\n' 'unset PTO2_RING_HEAP PTO2_RING_TASK_WINDOW PTO2_RING_DEP_POOL' >> activate.sh
         fi
+        if [ "$WITH_TORCH_NPU" = "true" ]; then
+          printf '%s\n' 'export TORCH_DEVICE_BACKEND_AUTOLOAD=0' >> activate.sh
+        fi
 
     - name: Enter the toolchain bundle + per-job venv + write activate.sh
       if: ${{ inputs.toolchain == 'bundle' }}
@@ -394,6 +449,7 @@ runs:
       env:
         NEEDS_DEVICE: ${{ inputs.needs-device }}
         UNSET_RING: ${{ inputs.unset-ring }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
       run: |
         # Assert what this build needs rather than a bundle version, so the
         # fleet can be upgraded without editing this file. ccache >= 4.8 is a
@@ -438,10 +494,79 @@ runs:
         uv venv --python python3.10 venv
         echo "PYPTO_USE_UV=true" >> "$GITHUB_ENV"
 
+        # Build an ELF linker shim in venv/bin/ld so standalone C++ binaries
+        # compiled by the bundle's g++-15 against a host /usr/bin/ld
+        # (--as-needed --no-copy-dt-needed-entries) resolve libgcc_s.so.1
+        # (_Unwind_Resume@@GCC_3.0), emit PT_GNU_EH_FRAME, and embed DT_RUNPATH
+        # to the bundle's GCC runtime directory instead of loading the host OS's
+        # older libgcc_s.so.1 at run time. Compiled as a native ELF image so
+        # PyPTO's JIT toolchain inventory ELF checks accept it transparently.
+        real_ld="$(command -v ld)"
+        gcc_stdcxx="$(g++-15 -print-file-name=libstdc++.so)"
+        gcc_libdir="$(dirname "$(realpath "$gcc_stdcxx")")"
+        toolchain_real="$(realpath "$PYPTO_TOOLCHAIN")"
+        case "$gcc_libdir" in
+          "$toolchain_real"/*) ;;
+          *)
+            echo "::error::g++-15 libstdc++.so resolved outside bundle ($gcc_libdir vs $toolchain_real)"
+            exit 1
+            ;;
+        esac
+        ld_shim_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-ld-shim.XXXXXX")"
+        cat > "$ld_shim_dir/ld_shim.c" <<'CEOF'
+        #include <stdbool.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+
+        int main(int argc, char **argv) {
+          bool inject = (argc > 1);
+          for (int i = 1; i < argc; ++i) {
+            const char *a = argv[i];
+            if (strcmp(a, "-v") == 0 || strcmp(a, "-V") == 0 ||
+                strcmp(a, "--version") == 0 || strcmp(a, "--help") == 0 ||
+                strcmp(a, "-r") == 0 || strcmp(a, "-i") == 0 ||
+                strcmp(a, "--relocatable") == 0 || strcmp(a, "-static") == 0) {
+              inject = false;
+              break;
+            }
+          }
+          if (!inject) {
+            argv[0] = REAL_LD;
+            execv(REAL_LD, argv);
+            return 127;
+          }
+          char **out = calloc((size_t)argc + 6, sizeof(char *));
+          if (!out) return 127;
+          int k = 0;
+          out[k++] = REAL_LD;
+          out[k++] = "--eh-frame-hdr";
+          out[k++] = "-rpath";
+          out[k++] = GCC_LIBDIR;
+          out[k++] = "--copy-dt-needed-entries";
+          for (int i = 1; i < argc; ++i) {
+            out[k++] = argv[i];
+          }
+          out[k] = NULL;
+          execv(REAL_LD, out);
+          return 127;
+        }
+        CEOF
+        gcc-15 -O2 -DREAL_LD="\"$real_ld\"" -DGCC_LIBDIR="\"$gcc_libdir\"" \
+          "$ld_shim_dir/ld_shim.c" -o venv/bin/ld
+        rm -rf "$ld_shim_dir"
+
         # PYPTO_TOOLCHAIN is written in as a literal, exactly as the conda roots
         # were: activate.sh is also sourced by task-submit children, whose env
         # snapshot is truncated and carries neither GITHUB_ENV nor this value.
         echo "_PYPTO_TOOLCHAIN=$PYPTO_TOOLCHAIN" > activate.sh
+        echo "_PYPTO_GCC_LIBDIR=$gcc_libdir" >> activate.sh
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          chmod a+x "$RUNNER_TEMP" 2>/dev/null || true
+          chmod 1777 "$RUNNER_TEMP/pypto-tmp"
+          echo "_PYPTO_TMPDIR=$RUNNER_TEMP/pypto-tmp" >> activate.sh
+        fi
         if [ "$NEEDS_DEVICE" = "true" ]; then
           echo "_PYPTO_CANN_ROOT=$CANN_ROOT" >> activate.sh
         fi
@@ -455,10 +580,42 @@ runs:
         fi
         cat >> activate.sh <<'EOF'
         source "$_PYPTO_TOOLCHAIN/activate.sh"
+        if [ -n "${_PYPTO_GCC_LIBDIR:-}" ] && [ -d "$_PYPTO_GCC_LIBDIR" ]; then
+          LD_LIBRARY_PATH="$_PYPTO_GCC_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+        # Strip empty colon-separated entries (leading, trailing, or repeated
+        # colons) left behind by the bundle's activate.sh when LD_LIBRARY_PATH
+        # was originally unset (e.g. device-free CPU jobs). POSIX ld.so
+        # interprets an empty entry (or an empty string) as the current working
+        # directory, which invalidates PyPTO's JIT build_context across chdir.
+        _PYPTO_LD_CLEAN=""
+        _PYPTO_LD_REST="${LD_LIBRARY_PATH:-}"
+        while [ -n "$_PYPTO_LD_REST" ]; do
+          _PYPTO_LD_ENTRY="${_PYPTO_LD_REST%%:*}"
+          if [ "$_PYPTO_LD_ENTRY" = "$_PYPTO_LD_REST" ]; then
+            _PYPTO_LD_REST=""
+          else
+            _PYPTO_LD_REST="${_PYPTO_LD_REST#*:}"
+          fi
+          if [ -n "$_PYPTO_LD_ENTRY" ]; then
+            _PYPTO_LD_CLEAN="${_PYPTO_LD_CLEAN:+${_PYPTO_LD_CLEAN}:}${_PYPTO_LD_ENTRY}"
+          fi
+        done
+        if [ -n "$_PYPTO_LD_CLEAN" ]; then
+          export LD_LIBRARY_PATH="$_PYPTO_LD_CLEAN"
+        else
+          unset LD_LIBRARY_PATH
+        fi
+        unset _PYPTO_LD_CLEAN _PYPTO_LD_REST _PYPTO_LD_ENTRY
         # BASH_SOURCE, not $GITHUB_WORKSPACE: a task-submit child's truncated
         # env snapshot may not carry the workspace path.
         _PYPTO_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
         source "$_PYPTO_ENV_DIR/venv/bin/activate"
+        if [ -n "${_PYPTO_TMPDIR:-}" ]; then
+          mkdir -p "$_PYPTO_TMPDIR"
+          chmod 1777 "$_PYPTO_TMPDIR" 2>/dev/null || true
+          export TMPDIR="$_PYPTO_TMPDIR"
+        fi
         # Put the venv's own site-packages at the FRONT of PYTHONPATH.
         #
         # CANN's set_env.sh (sourced above on device jobs) prepends its
@@ -492,6 +649,9 @@ runs:
         EOF
         if [ "$UNSET_RING" = "true" ]; then
           printf '%s\n' 'unset PTO2_RING_HEAP PTO2_RING_TASK_WINDOW PTO2_RING_DEP_POOL' >> activate.sh
+        fi
+        if [ "$WITH_TORCH_NPU" = "true" ]; then
+          printf '%s\n' 'export TORCH_DEVICE_BACKEND_AUTOLOAD=0' >> activate.sh
         fi
 
         # Prove the file works before ten minutes of building depend on it. This
@@ -531,7 +691,17 @@ runs:
             echo "::error::this ccache ignores CCACHE_NAMESPACE (needs >= 4.8)"
             echo "ccache: $(command -v ccache) $(ccache --version | head -1)"
             exit 1
-          fi )
+          fi
+          probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/pypto-eh-probe.XXXXXX")"
+          printf '%s\n' '#include <format>' '#include <string>' 'int main() { std::string s = std::format("{}", "probe"); try { throw s.c_str(); } catch (const char *m) { return m[0] == '\''p'\'' ? 0 : 1; } return 2; }' > "$probe_dir/probe.cpp"
+          if ! g++-15 -std=c++23 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || ! "$probe_dir/probe"; then
+            echo "::error::g++-15 standalone C++23 link/exception/GLIBCXX self-test failed"
+            g++-15 -v -std=c++23 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || true
+            ldd "$probe_dir/probe" || true
+            rm -rf "$probe_dir"
+            exit 1
+          fi
+          rm -rf "$probe_dir" )
         echo "toolchain: $(source activate.sh >/dev/null 2>&1; g++-15 -dumpversion) / $(source activate.sh >/dev/null 2>&1; python3.10 -V 2>&1)"
 
     - name: Install ptoas (local cache)
@@ -693,6 +863,8 @@ runs:
         INSTALL_TOOLCHAIN: ${{ inputs.install-toolchain }}
         PTO_ISA_COMMIT: ${{ inputs.pto-isa-commit }}
         RUNTIME_TARGETS: ${{ inputs.runtime-targets }}
+        WHEEL_BUILD_PARALLEL_LEVEL: ${{ inputs.wheel-build-parallel-level }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
       run: |
         source activate.sh
         rm -rf ./build ./_skbuild ./runtime/build ./runtime/_skbuild
@@ -868,7 +1040,7 @@ runs:
         # an unchanged pin. Key on what was actually resolved rather than on the
         # file that asks for it, and both holes close at once.
         build_inputs_id="$(printf '%s' "$build_inputs" | sha256sum | cut -c1-12)"
-        cache_epoch=1
+        cache_epoch=3
         cache_ready=true
         mkdir -p "$wheel_cache" 2>/dev/null || cache_ready=false
         # Guarded, not bare: an unresolvable tree must turn the cache off, not
@@ -909,6 +1081,37 @@ runs:
             cann_id="$cann_id-$(sha256sum "$cann_info" | cut -c1-12)"
           fi
           simpler_rt="sim-onboard-$cann_id"
+        fi
+        # Simpler builds A2/A3 by default on onboard hosts. An explicit
+        # target list overrides detection, including for simulator-only jobs.
+        if [[ "$INSTALL_TOOLCHAIN" == true &&
+              ( ";${RUNTIME_TARGETS:-};" == *";build_package_a2a3;"* ||
+                ( -z "${RUNTIME_TARGETS:-}" && "$simpler_rt" == sim-onboard-* ) ) ]]; then
+          bash runtime/tools/ci/prepare_a2a3_rdma.sh
+          source runtime/build/ci-rdma/env.sh
+          printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR" >> "$GITHUB_ENV"
+          # hccp_common.h includes infiniband/verbs.h. Stage the public headers
+          # from rdma-core v44.0 in this checkout, leaving runner packages alone.
+          rdma_revision=91392a91eb41affee3bd75dc7d03eb86b4854aea
+          rdma_sha256=ebe631315f12dd1eaae3c7231107a5d16623a948926c08606ca8d3556b888d64
+          rdma_dir="$PWD/runtime/build/ci-rdma"
+          curl --fail --location --retry 3 --max-time 120 \
+            "https://codeload.github.com/linux-rdma/rdma-core/tar.gz/$rdma_revision" \
+            -o "$rdma_dir/rdma-core.tar.gz"
+          echo "$rdma_sha256  $rdma_dir/rdma-core.tar.gz" | sha256sum -c - >/dev/null
+          mkdir -p "$rdma_dir/include"/{infiniband,rdma}
+          tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/infiniband" --strip-components=2 \
+            "rdma-core-$rdma_revision/libibverbs/"{verbs,verbs_api}.h
+          tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/rdma" --strip-components=3 \
+            "rdma-core-$rdma_revision/kernel-headers/rdma/"{ib_user_ioctl_verbs,ib_user_verbs}.h
+          mv "$rdma_dir/include/rdma/ib_user_ioctl_verbs.h" "$rdma_dir/include/infiniband/"
+          export CMAKE_INCLUDE_PATH="$rdma_dir/include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
+          printf 'CMAKE_INCLUDE_PATH=%s\n' "$CMAKE_INCLUDE_PATH" >> "$GITHUB_ENV"
+
+          # Both header sets change independently of the Simpler pin.
+          hcomm_revision="$(git -C runtime/build/ci-rdma/hcomm rev-parse HEAD)"
+          rdma_id="$(printf '%s-%s' "$hcomm_revision" "$rdma_sha256" | sha256sum | cut -c1-12)"
+          simpler_rt="${simpler_rt}-rdma$rdma_id"
         fi
         if [ -n "${RUNTIME_TARGETS:-}" ]; then
           # The target set changes what the wheel contains, so it is part of its
@@ -973,7 +1176,8 @@ runs:
             if [ "$2" = "./runtime" ] && [ -n "${RUNTIME_TARGETS:-}" ]; then
               _target_args=(--config-settings "build.targets=${RUNTIME_TARGETS}")
             fi
-            if ! py_build_wheel "$_build" "$2" "${_target_args[@]}"; then
+            if ! CMAKE_BUILD_PARALLEL_LEVEL="${WHEEL_BUILD_PARALLEL_LEVEL:-${CMAKE_BUILD_PARALLEL_LEVEL:-16}}" \
+                 py_build_wheel "$_build" "$2" "${_target_args[@]}"; then
               rm -rf "$_build"
               umask "$_old_umask"
               flock -u 9
@@ -1090,6 +1294,126 @@ runs:
           python -c "import pypto, simpler; print('env OK:', pypto.__file__)"
         else
           python -c "import pypto; print('env OK:', pypto.__file__)"
+        fi
+
+        if [ "$WITH_TORCH_NPU" = "true" ]; then
+          TORCH_NPU_PIN='torch-npu==2.10.0.post2'
+          TORCH_VER="$(python -c 'import importlib.metadata as m; print(m.version("torch"))')"
+          if [ "${PYPTO_USE_UV:-false}" = "true" ]; then
+            uv pip install \
+              --extra-index-url https://download.pytorch.org/whl/cpu \
+              --index-strategy unsafe-best-match \
+              "torch==${TORCH_VER}" "$TORCH_NPU_PIN"
+          else
+            pip install \
+              --extra-index-url https://download.pytorch.org/whl/cpu \
+              "torch==${TORCH_VER}" "$TORCH_NPU_PIN"
+          fi
+          PYPTO_PKG_DIR="$(python -c 'import pathlib, pypto; print(pathlib.Path(pypto.__file__).resolve().parent)')"
+          NANOBIND_CMAKE_DIR="$(python -m nanobind --cmake_dir)"
+          torch_npu_inputs="$(python -c 'import importlib.metadata as m; print(" ".join(f"{n}=={m.version(n)}" for n in ("torch", "torch-npu", "nanobind", "cmake", "ninja")))')"
+          torch_npu_inputs_id="$(printf '%s' "$torch_npu_inputs" | sha256sum | cut -c1-12)"
+          _tn_cann="$(basename "$(readlink -f "${CANN_ROOT:-}")" 2>/dev/null || echo unknown)"
+          _tn_cann_info=""
+          for _cand in "${CANN_ROOT:-}"/*-linux/ascend_toolkit_install.info; do
+            if [ -f "$_cand" ]; then
+              _tn_cann_info="$_cand"
+              break
+            fi
+          done
+          _tn_cache_ready="$cache_ready"
+          if [ -n "$_tn_cann_info" ]; then
+            _tn_cann="$_tn_cann-$(sha256sum "$_tn_cann_info" | cut -c1-12)"
+          else
+            echo "::warning::CANN install metadata not found under ${CANN_ROOT:-} — _torch_npu wheel cache disabled"
+            _tn_cache_ready=false
+          fi
+          torch_npu_key="torch-npu-${pypto_tree}-${simpler_tree}-${abi_tag}-${toolchain_id}-${_tn_cann}-g${debug_level}-t${torch_npu_inputs_id}-e${cache_epoch}"
+          torch_npu_slot="$wheel_cache/$torch_npu_key"
+
+          build_torch_npu_so() {  # <dest-dir> <parallel-level>
+            _dest="$1"
+            _jobs="$2"
+            _bdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-torch-npu-XXXXXX")" || return 1
+            rm -f python/pypto/_torch_npu*.so
+            if ! cmake -S . -B "$_bdir" -G Ninja \
+                 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                 -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+                 -DPYPTO_DEBUG_INFO_LEVEL="$debug_level" \
+                 -DPYPTO_BUILD_TORCH_NPU=ON \
+                 -DPython_EXECUTABLE="$(command -v python)" \
+                 -Dnanobind_DIR="$NANOBIND_CMAKE_DIR" ||
+               ! cmake --build "$_bdir" --target _torch_npu --parallel "$_jobs" ||
+               ! ls python/pypto/_torch_npu*.so >/dev/null 2>&1; then
+              rm -rf "$_bdir" python/pypto/_torch_npu*.so
+              return 1
+            fi
+            cp -f python/pypto/_torch_npu*.so "$_dest/" || {
+              rm -rf "$_bdir" python/pypto/_torch_npu*.so
+              return 1
+            }
+            rm -rf "$_bdir" python/pypto/_torch_npu*.so
+          }
+
+          ensure_torch_npu_slot() {  # <slot-dir>
+            [ "$_tn_cache_ready" = true ] || return 1
+            [ -f "$1/.ok" ] && return 0
+            _lock="$wheel_cache/.lock-$(basename "$1")"
+            { exec 8>&-; } 2>/dev/null || true
+            ( : >"$_lock" ) 2>/dev/null || return 1
+            exec 8>"$_lock" || return 1
+            if ! flock -w 1800 8; then
+              { exec 8>&-; } 2>/dev/null || true
+              echo "::warning::wheel cache: lock wait timed out for $(basename "$1")"
+              return 1
+            fi
+            if [ ! -f "$1/.ok" ]; then
+              _old_umask="$(umask)"
+              umask 000
+              _stage="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-tnpu-stage-XXXXXX")" ||
+                { umask "$_old_umask"; flock -u 8; { exec 8>&-; } 2>/dev/null || true; return 1; }
+              if ! build_torch_npu_so "$_stage" "${WHEEL_BUILD_PARALLEL_LEVEL:-${CMAKE_BUILD_PARALLEL_LEVEL:-16}}"; then
+                rm -rf "$_stage"
+                umask "$_old_umask"
+                flock -u 8
+                { exec 8>&-; } 2>/dev/null || true
+                echo "::error::building pypto._torch_npu failed"
+                return 2
+              fi
+              if _tmp="$(mktemp -d "$wheel_cache/.tmp-XXXXXX" 2>/dev/null)" &&
+                 cp "$_stage"/_torch_npu*.so "$_tmp/" 2>/dev/null &&
+                 touch "$_tmp/.ok" 2>/dev/null; then
+                mv -T "$_tmp" "$1" 2>/dev/null || rm -rf "$_tmp"
+              else
+                [ -n "${_tmp:-}" ] && rm -rf "$_tmp"
+                echo "::warning::could not publish $(basename "$1") to the wheel cache — the build itself was fine"
+              fi
+              rm -rf "$_stage"
+              umask "$_old_umask"
+            fi
+            flock -u 8
+            { exec 8>&-; } 2>/dev/null || true
+            [ -f "$1/.ok" ]
+          }
+
+          install_torch_npu_slot() {  # <slot-dir> <pkg-dir>
+            ls "$1"/_torch_npu*.so >/dev/null 2>&1 || return 1
+            touch "$1" 2>/dev/null || true
+            cp -f "$1"/_torch_npu*.so "$2/"
+          }
+
+          rc=0; ensure_torch_npu_slot "$torch_npu_slot" || rc=$?
+          case "$rc" in
+            0) echo "wheel cache: _torch_npu <- $torch_npu_key"
+               install_torch_npu_slot "$torch_npu_slot" "$PYPTO_PKG_DIR" || {
+                 echo "::warning::wheel cache slot vanished — building _torch_npu in place"
+                 build_torch_npu_so "$PYPTO_PKG_DIR" "${CMAKE_BUILD_PARALLEL_LEVEL:-16}"
+               } ;;
+            2) exit 1 ;;
+            *) echo "::warning::wheel cache unusable — building _torch_npu in place"
+               build_torch_npu_so "$PYPTO_PKG_DIR" "${CMAKE_BUILD_PARALLEL_LEVEL:-16}" ;;
+          esac
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -c 'import torch, torch_npu, pypto._torch_npu; assert torch.__version__.startswith("2.10.0"), torch.__version__; assert torch_npu.__version__.startswith("2.10.0.post2"), torch_npu.__version__; print("torch_npu adapter OK:", torch.__version__, torch_npu.__version__, pypto._torch_npu.__file__)'
         fi
 
 

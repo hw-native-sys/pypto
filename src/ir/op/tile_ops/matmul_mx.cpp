@@ -42,10 +42,7 @@ static bool IsSupportedMxDataType(const DataType& dtype) {
   return IsMxFp8DataType(dtype) || dtype.IsPackedFp4();
 }
 
-// Static-dim checks only: when either side is symbolic (non-ConstInt), the match
-// is skipped. Full PTOAS alignment (M%16 / K%64 / N%16 / ceil(K/32) groups) is
-// enforced solely for constant extents; dynamic shapes rely on the declared
-// scale tile geometry and later PTOAS verification.
+// Compare scale tile geometry when both extents are known at type inference.
 static void CheckDimMatch(const ExprPtr& expected, const ExprPtr& actual, const std::string& op_name,
                           const char* scale_name, const char* which, const char* axis) {
   auto e = As<ConstInt>(expected);
@@ -143,19 +140,6 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
     };
     CHECK(is_one_row(m_phys) && is_one_row(m_valid))
         << "The operator " << op_name << " requires lhs physical and valid M to be 1";
-    // PTOAS cannot give a packed FP4 descriptor an instruction-local static
-    // valid view with TRESHAPE. The assembler compares the physical extents
-    // of these descriptors, so packed inputs need matching full valid extents.
-    CHECK(!lhs_type->dtype_.IsPackedFp4() ||
-          (ProveValidExtentEqual(k_valid_lhs, k_phys_lhs) == ProofResult::kTrue &&
-           ProveValidExtentEqual(k_valid_rhs, k_phys_rhs) == ProofResult::kTrue &&
-           ProveValidExtentEqual(n_valid, n_phys) == ProofResult::kTrue))
-        << "The operator " << op_name << " requires full valid K and N for packed FP4";
-    // The standard one-row Mat-to-Left path loads a complete 512-byte block.
-    const int64_t k_align = lhs_type->dtype_.IsPackedFp4() ? 1024 : 512;
-    CHECK(!k_phys_lhs_c || (k_phys_lhs_c->value_ > 0 && k_phys_lhs_c->value_ % k_align == 0))
-        << "The operator " << op_name << " requires lhs physical K divisible by " << k_align
-        << " for a 512-byte L0A vector block";
   } else {
     auto m_phys_c = As<ConstInt>(m_phys);
     auto n_phys_c = As<ConstInt>(n_phys);
@@ -165,7 +149,7 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
           << " requires physical M divisible by 16 (ISA/PTOAS tmatmul_mx), but got M=" << m_phys_c->value_;
     }
     if (n_phys_c) {
-      int64_t n_align = rhs_type->dtype_.IsPackedFp4() ? 64 : 16;
+      int64_t n_align = 16;
       if (IsMxFp8DataType(rhs_type->dtype_)) {
         const auto box = tile_view_semantics::GetBoxedTileAlignment(*rhs_type);
         if (box && box->cols > n_align) n_align = box->cols;
@@ -204,7 +188,7 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
   }
   // Ascend C asc_mmad_mx requires k (the instruction's valid K) aligned to 64.
   constexpr int64_t kMaxValidExtent = 4095;
-  auto check_valid_k = [&](const ExprPtr& dim, const char* side) {
+  auto check_valid_k = [&](const ExprPtr& dim, const ConstIntPtr& physical, const char* side) {
     const auto extent = GetConstantDimension(dim);
     if (!extent) return;
     CHECK(*extent > 0) << "The operator " << op_name << " requires positive valid K, but got " << side
@@ -212,32 +196,19 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
     CHECK(*extent <= kMaxValidExtent && *extent % 64 == 0)
         << "The operator " << op_name << " requires valid K divisible by 64 and at most " << kMaxValidExtent
         << ", but got " << side << " valid K=" << *extent;
+    // GEMM uses the physical K for its scale groups and the live K for scale
+    // address binding. Both are 64-aligned, so equal group counts imply equal K.
+    CHECK(is_gemv || !physical || *extent == physical->value_)
+        << "The operator " << op_name << " requires " << side
+        << " valid K to use the same scale-group count as physical K, but got physical K=" << physical->value_
+        << " and valid K=" << *extent;
   };
-  check_valid_k(k_valid_lhs, "lhs");
-  check_valid_k(k_valid_rhs, "rhs");
+  check_valid_k(k_valid_lhs, k_phys_lhs_c, "lhs");
+  check_valid_k(k_valid_rhs, k_phys_rhs_c, "rhs");
   for (const auto& dim : {m_valid, n_valid}) {
     const auto extent = GetConstantDimension(dim);
     CHECK(!extent || (*extent > 0 && *extent <= kMaxValidExtent))
         << "The operator " << op_name << " requires valid M and N between 1 and " << kMaxValidExtent;
-  }
-  // PTOAS v0.48: matmul_mx derives the scale physical group count from physical K
-  // (ceil(K/32)), while tget_scale_addr derives it from valid K (ceil(validK/32)).
-  // They must agree; aligned valid K therefore equals physical K.
-  auto check_scale_group_agreement = [&](const ConstIntPtr& phys_c, const ConstIntPtr& valid_c,
-                                         const char* side) {
-    if (!phys_c || !valid_c) return;
-    const int64_t phys_groups = (phys_c->value_ + 31) / 32;
-    const int64_t valid_groups = (valid_c->value_ + 31) / 32;
-    CHECK(valid_groups == phys_groups)
-        << "The operator " << op_name << " requires " << side
-        << " valid K to round up to the same scale-group count as physical K "
-           "(ceil(validK/32) == ceil(physicalK/32)); otherwise the PTOAS matmul_mx and tget_scale_addr "
-           "verifiers conflict. Got physical K="
-        << phys_c->value_ << ", valid K=" << valid_c->value_;
-  };
-  if (!is_gemv) {
-    check_scale_group_agreement(k_phys_lhs_c, k_valid_lhs_c, "lhs");
-    check_scale_group_agreement(k_phys_rhs_c, k_valid_rhs_c, "rhs");
   }
 
   // GEMV scales cover the active K groups even if a staged operand has a
@@ -353,17 +324,10 @@ TypePtr DeduceTileMatMulMxBiasType(const std::vector<ExprPtr>& args,
   std::vector<ExprPtr> mx_args = {args[0], args[1], args[2], args[3]};
   auto out_type = DeduceTileMatMulMxType(mx_args, kwargs, op_name, is_gemv);
   auto out_tile = As<TileType>(out_type);
-  auto n_out = As<ConstInt>(out_tile->shape_[1]);
   auto bias_rows = As<ConstInt>(bias_type->shape_[0]);
-  auto bias_cols = As<ConstInt>(bias_type->shape_[1]);
   if (bias_rows) {
     CHECK(bias_rows->value_ == 1) << "The operator " << op_name << " requires bias shape [1, N]";
   }
-  if (n_out && bias_cols) {
-    CHECK(n_out->value_ == bias_cols->value_)
-        << "The operator " << op_name << " requires bias cols to match N";
-  }
-
   const auto out_valid = GetValidShape(out_tile);
   auto bias_valid_rows = As<ConstInt>(bias_valid[0]);
   if (bias_valid_rows) {
@@ -371,7 +335,8 @@ TypePtr DeduceTileMatMulMxBiasType(const std::vector<ExprPtr>& args,
         << "The operator " << op_name << " requires bias valid rows to be 1, but got "
         << bias_valid_rows->value_;
   }
-  CheckDimMatch(out_valid[1], bias_valid[1], op_name, "bias", "valid", "cols");
+  CHECK(ProveValidExtentLessEqual(out_valid[1], bias_valid[1]) != ProofResult::kFalse)
+      << "The operator " << op_name << " requires bias valid N to cover output valid N";
   return out_type;
 }
 
@@ -385,7 +350,7 @@ REGISTER_OP("tile.matmul_mx")
     .add_argument(
         "rhs",
         "Right-hand side tile (TileType, 2D, FP8 E4M3/E5M2 or packed FP4); physical K % 64 == 0, N % 16 "
-        "== 0 (64 for FP4)")
+        "== 0")
     .add_argument("rhs_scale", "Right scale tile (TileType, 2D, FP8E8M0); physical/valid [ceil(K/32), N]")
     .set_attr<int>("acc_phase")
     .set_input_memory(0, MemorySpace::Left)

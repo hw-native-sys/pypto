@@ -45,6 +45,7 @@
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -105,6 +106,7 @@ class CrossCoreSplitCollector : public IRVisitor {
  public:
   [[nodiscard]] std::optional<SplitMode> GetInferredMode() const { return inferred_mode_; }
   [[nodiscard]] bool HasFixpipe() const { return has_fixpipe_; }
+  [[nodiscard]] bool HasRowSplitGmEntry() const { return has_row_split_gm_entry_; }
 
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
@@ -120,9 +122,14 @@ class CrossCoreSplitCollector : public IRVisitor {
  private:
   std::optional<SplitMode> inferred_mode_;
   bool has_fixpipe_ = false;
+  bool has_row_split_gm_entry_ = false;
 
   void ConsiderCall(const CallPtr& call) {
     has_fixpipe_ |= call && call->HasKwarg("acc_push_epilogue");
+    if (op_predicates::IsGmFifoEntryOp(call)) {
+      has_row_split_gm_entry_ |= call->GetKwarg<int>("split", 0) == 1;
+      return;
+    }
     if (!call || !call->op_ || !IsCrossCoreSplitOp(call->op_)) return;
 
     auto mode = SplitModeFromInt(call->GetKwarg<int>("split", 0));
@@ -142,11 +149,7 @@ class CrossCoreSplitCollector : public IRVisitor {
 // Resolve the split mode for a standalone function: an explicit function
 // ``split`` attr takes precedence (and must not conflict with any pipe-op
 // inferred mode); otherwise the pipe-op inferred mode is used.
-std::optional<SplitMode> ResolveSplitMode(const FunctionPtr& func) {
-  CrossCoreSplitCollector collector;
-  if (func->body_) {
-    collector.VisitStmt(func->body_);
-  }
+std::optional<SplitMode> ResolveSplitMode(const FunctionPtr& func, const CrossCoreSplitCollector& collector) {
   auto inferred_mode = collector.GetInferredMode();
 
   auto func_split_mode = func->GetSplitMode();
@@ -160,6 +163,9 @@ std::optional<SplitMode> ResolveSplitMode(const FunctionPtr& func) {
   CHECK_SPAN(!inferred_mode || !collector.HasFixpipe(), func->span_)
       << "Structured Fixpipe requires an unsplit standalone kernel. Use separate kernels for split "
          "transfers.";
+  CHECK_SPAN(!inferred_mode || !collector.HasRowSplitGmEntry(), func->span_)
+      << "Row-split GM FIFO entries already use lane-local shapes. Use explicit split_aiv for a kernel "
+         "that also splits Tile transfers";
   return inferred_mode;
 }
 
@@ -514,35 +520,28 @@ std::vector<StmtPtr> BuildNoSplitLane1ReplayStmts(const std::vector<StmtPtr>& st
       continue;
     }
 
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
+    if (auto loop = As<LoopStmt>(stmt)) {
       auto loop_replacements = replacements;
-      auto new_iter_args = RebuildLane1LoopIterArgs(for_stmt->iter_args_, replacements, loop_replacements);
-      auto new_return_vars = RebuildLane1LoopReturnVars(for_stmt->return_vars_, new_iter_args, replacements);
-      auto new_body_stmts = BuildNoSplitLane1ReplayStmts(for_stmt->body_->stmts_->stmts_, loop_replacements);
-      auto new_for = MutableCopy(for_stmt);
-      new_for->start_ = SubstituteExprIfNeeded(for_stmt->start_, replacements);
-      new_for->stop_ = SubstituteExprIfNeeded(for_stmt->stop_, replacements);
-      new_for->step_ = SubstituteExprIfNeeded(for_stmt->step_, replacements);
-      new_for->iter_args_ = std::move(new_iter_args);
-      new_for->body_ = RebuildReplayBody(for_stmt->body_, std::move(new_body_stmts), loop_replacements);
-      new_for->return_vars_ = std::move(new_return_vars);
-      result.push_back(new_for);
-      continue;
-    }
+      auto new_iter_args = RebuildLane1LoopIterArgs(loop->iter_args_, replacements, loop_replacements);
+      auto new_return_vars = RebuildLane1LoopReturnVars(loop->return_vars_, new_iter_args, replacements);
+      auto new_body_stmts = BuildNoSplitLane1ReplayStmts(loop->body_->stmts_->stmts_, loop_replacements);
 
-    if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto loop_replacements = replacements;
-      auto new_iter_args = RebuildLane1LoopIterArgs(while_stmt->iter_args_, replacements, loop_replacements);
-      auto new_return_vars =
-          RebuildLane1LoopReturnVars(while_stmt->return_vars_, new_iter_args, replacements);
-      auto new_body_stmts =
-          BuildNoSplitLane1ReplayStmts(while_stmt->body_->stmts_->stmts_, loop_replacements);
-      auto new_while = MutableCopy(while_stmt);
-      new_while->condition_ = SubstituteExprIfNeeded(while_stmt->condition_, loop_replacements);
-      new_while->iter_args_ = std::move(new_iter_args);
-      new_while->body_ = RebuildReplayBody(while_stmt->body_, std::move(new_body_stmts), loop_replacements);
-      new_while->return_vars_ = std::move(new_return_vars);
-      result.push_back(new_while);
+      std::shared_ptr<LoopStmt> replay;
+      if (auto for_stmt = As<ForStmt>(loop)) {
+        auto new_for = MutableCopy(for_stmt);
+        new_for->start_ = SubstituteExprIfNeeded(for_stmt->start_, replacements);
+        new_for->stop_ = SubstituteExprIfNeeded(for_stmt->stop_, replacements);
+        new_for->step_ = SubstituteExprIfNeeded(for_stmt->step_, replacements);
+        replay = std::move(new_for);
+      } else {
+        auto new_while = MutableCopy(As<WhileStmt>(loop));
+        new_while->condition_ = SubstituteExprIfNeeded(new_while->condition_, loop_replacements);
+        replay = std::move(new_while);
+      }
+      replay->iter_args_ = std::move(new_iter_args);
+      replay->body_ = RebuildReplayBody(loop->body_, std::move(new_body_stmts), loop_replacements);
+      replay->return_vars_ = std::move(new_return_vars);
+      result.push_back(std::move(replay));
       continue;
     }
 
@@ -846,9 +845,20 @@ Pass SplitVectorKernel() {
       // need the per-lane halving here. Explicit split_aiv bodies were handled
       // above and cannot reach this branch.
       if (func->func_type_ == FunctionType::AIV || func->func_type_ == FunctionType::AIC) {
-        auto standalone_mode = ResolveSplitMode(func);
+        CrossCoreSplitCollector collector;
+        if (func->body_) collector.VisitStmt(func->body_);
+        auto standalone_mode = ResolveSplitMode(func, collector);
         if (standalone_mode.has_value() && standalone_mode.value() != SplitMode::None) {
           new_functions.push_back(ProcessStandaloneSplitFunction(func, standalone_mode.value()));
+          changed = true;
+          continue;
+        }
+        if (func->func_type_ == FunctionType::AIV && collector.HasRowSplitGmEntry()) {
+          // Both lanes execute the authored body; the FIFO already offsets each lane's GM view.
+          auto dual = MutableCopy(func);
+          dual->attrs_ = WithSplitAttrs(func, SplitMode::None, false);
+          dual->attrs_.emplace_back(kAttrDualAivDispatch, true);
+          new_functions.push_back(dual);
           changed = true;
           continue;
         }

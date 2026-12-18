@@ -18,17 +18,13 @@ Simplify pass: a proof from `remaining > 0` remains available for a count such a
 ## Output contract
 
 Every Tensor Out/InOut parameter must have a caller-provided argument, even
-when it is unused or absent from the return list. A missing output produces a
-source-located error naming the launch, tensor and zero-based parameter index.
-The diagnostic lists all missing outputs. Preallocate those tensors and pass
-them to the launch. A kernel with only Out parameters is supported.
+when it is unused or absent from the return list. This includes kernels with only Out parameters.
 
 Return slots map to parameters by Var identity using the canonical returns
 established by NormalizeReturnOrder, then to actual caller arguments. Multiple
 outputs, reordered returns and views retain their own mapping. An escaping
 return that cannot be mapped to an existing Tensor is rejected. The empty path
 does not initialize output bytes: a consumer sees the buffer's previous contents.
-A launch already proven positive can still use runtime-allocated outputs.
 
 Unused tuple projections and Tensor/tuple aliases do not make a launch result
 escape. The pass removes those dead bindings before deciding whether a result
@@ -69,7 +65,10 @@ Explicit manual scopes retain their authored dependencies.
 
 Compiler-injected GM pipe scratch used by a single launch moves into its
 positive branch so allocation sizing stays adjacent to dispatch. User output
-allocations stay outside the guard. Shared compiler scratch is rejected.
+allocations stay outside the guard. The launch still returns scratch, but
+the guard omits that unused slot from both yields because the empty branch
+has no allocation. Task ID projections keep their launch indices.
+Shared compiler scratch is rejected.
 Dynamic launches inside Graph functions remain subject to Graph validation.
 
 ## API and properties

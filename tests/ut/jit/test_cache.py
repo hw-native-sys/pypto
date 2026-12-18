@@ -181,7 +181,7 @@ class TestMakeCacheKey:
             ("buffer_ir_version", 0),
             ("gather_compare_scratch_version", 2),
             ("enable_software_pipeline", False),
-            ("allow_reg_spill", True),
+            ("allow_reg_spill", False),
         )
 
     def test_tensor_shape_in_key(self):
@@ -505,7 +505,7 @@ class TestMakeCacheKey:
         assert off != on
         assert off.compile_opts is not None and on.compile_opts is not None
         assert ("buffer_ir_version", 0) in off.compile_opts
-        assert ("buffer_ir_version", 16) in on.compile_opts
+        assert ("buffer_ir_version", 18) in on.compile_opts
 
     @pytest.mark.parametrize("planner", [MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP, MemoryPlanner.PTOAS])
     @pytest.mark.parametrize("enable_buffer_ir", [False, True])
@@ -1564,8 +1564,8 @@ def test_reg_spill_policy_splits_cache():
         source_hash="spill-case", param_names=[], tensor_shapes={}, tensor_dtypes={}, dynamic_dims=set()
     )
     default_key = make_cache_key(**kwargs)
-    assert default_key == make_cache_key(**kwargs, allow_reg_spill=True)
-    assert default_key != make_cache_key(**kwargs, allow_reg_spill=False)
+    assert default_key == make_cache_key(**kwargs, allow_reg_spill=False)
+    assert default_key != make_cache_key(**kwargs, allow_reg_spill=True)
 
 
 def test_structural_analysis_reuses_definition_across_dependency_lookups(monkeypatch):

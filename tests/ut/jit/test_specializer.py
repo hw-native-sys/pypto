@@ -2332,14 +2332,15 @@ class TestSpecializerExternReturnTypes:
     @pytest.mark.parametrize("annotation", ["", " -> pl.Tensor", " -> typing.Tuple"])
     @pytest.mark.parametrize("one_output", [False, True])
     def test_legacy_output_inference(self, annotation, one_output):
+        if annotation == " -> pl.Tensor" and not one_output:
+            with pytest.raises(ValueError, match="1 results for 2 Out/InOut"):
+                self._specialize(annotation)
+            return
         source = self._specialize(annotation, one_output=one_output)
         if one_output:
             assert "-> pl.Tensor[[16, 16], pl.INT8]:" in source
         else:
-            # The public legacy value remains y. The declaration now also
-            # returns z internally so callers can materialize its writeback.
             assert "-> tuple[pl.Tensor[[16, 16], pl.INT8], pl.Tensor[[16, 1], pl.FP32]]:" in source
-            assert "'external_return_params': [y, z]" in source
 
     @pytest.mark.parametrize(
         "annotation",

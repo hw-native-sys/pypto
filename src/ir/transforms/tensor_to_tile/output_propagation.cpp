@@ -96,28 +96,71 @@ class OutputParameterRewriter : public TypePropagatingMutator {
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     RetainVar(op->var_);
+    direct_ = op->value_.get();
     auto value = VisitExpr(op->value_);
-    std::vector<StmtPtr> prefix;
-    value = RewriteCall(value, prefix);
-    auto result = HandlePassThroughAssign(op, value);
-    if (prefix.empty()) return result;
-    prefix.push_back(result);
-    return SeqStmts::Flatten(std::move(prefix), op->span_);
+    direct_ = nullptr;
+    return WithPrefix(HandlePassThroughAssign(op, value));
   }
 
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
-    auto value = VisitExpr(op->expr_);
-    std::vector<StmtPtr> prefix;
-    value = RewriteCall(value, prefix);
-    if (prefix.empty() && value == op->expr_) return op;
-    auto result = MutableCopy(op);
-    result->expr_ = value;
-    if (prefix.empty()) return result;
-    prefix.push_back(result);
-    return SeqStmts::Flatten(std::move(prefix), op->span_);
+    direct_ = op->expr_.get();
+    auto stmt = IRMutator::VisitStmt_(op);
+    direct_ = nullptr;
+    return WithPrefix(stmt);
   }
 
+  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
+    // DirectionRewriter binds directly returned launches only if their
+    // result layout changes. Nested projections still need a receiver.
+    if (op->value_.size() == 1) direct_ = op->value_.front().get();
+    auto stmt = IRMutator::VisitStmt_(op);
+    direct_ = nullptr;
+    return WithPrefix(stmt);
+  }
+
+  StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+    return WithPrefix(TypePropagatingMutator::VisitStmt_(op));
+  }
+
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    return WithPrefix(TypePropagatingMutator::VisitLoopStmt_(op));
+  }
+
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    auto saved = std::exchange(prefix_, {});
+    auto result = IRMutator::VisitControlFlowBody(body);
+    result = transform_utils::AppendInTrailingScope(result, prefix_);
+    prefix_ = std::move(saved);
+    return result;
+  }
+
+  ExprPtr VisitExpr_(const CallPtr& op) override { return VisitLaunch(op); }
+  ExprPtr VisitExpr_(const SubmitPtr& op) override { return VisitLaunch(op); }
+
  private:
+  StmtPtr WithPrefix(const StmtPtr& stmt) {
+    if (prefix_.empty()) return stmt;
+    prefix_.push_back(stmt);
+    return SeqStmts::Flatten(std::exchange(prefix_, {}), stmt->span_);
+  }
+
+  template <typename T>
+  ExprPtr VisitLaunch(const std::shared_ptr<const T>& op) {
+    auto visited = IRMutator::VisitExpr_(op);
+    if (!As<GlobalVar>(op->op_)) return visited;
+    auto function = functions_.find(op->op_->name_);
+    if (function == functions_.end()) return visited;
+    const auto& callee = function->second;
+    auto launch = RewriteCall(visited, callee, prefix_);
+    if (op.get() == direct_ || callee->return_types_.empty()) return launch;
+    // Direction inference can widen the result even without allocating a
+    // new buffer. Bind inline kernels and wrappers before that rewrite.
+    if (!IsInCoreType(callee->func_type_) && !IsWrapperType(callee->func_type_)) return launch;
+    auto result = std::make_shared<Var>(op->op_->name_ + "_result", launch->GetType(), op->span_);
+    prefix_.push_back(std::make_shared<AssignStmt>(result, launch, op->span_));
+    return result;
+  }
+
   ExprPtr MakeStorage(const VarPtr& output, CallTypeSubstituter& arguments, CallShapeInstantiation* shapes,
                       const Span& span, size_t local_index, std::vector<StmtPtr>& prefix) {
     auto type = shapes ? shapes->InstantiateType(output->GetType()) : arguments.RemapType(output->GetType());
@@ -148,9 +191,14 @@ class OutputParameterRewriter : public TypePropagatingMutator {
       size_t new_size, const Span& span) const {
     auto attrs = source;
     const size_t inserted = new_size - old_size;
-    for (auto& [key, value] : attrs) {
+    for (auto it = attrs.begin(); it != attrs.end();) {
+      auto& [key, value] = *it;
       if (key == kAttrArgDirections) {
         auto* dirs = std::any_cast<std::vector<ArgDirection>>(&value);
+        if (dirs && dirs->empty()) {
+          it = attrs.erase(it);  // Infer the directions for the final signature.
+          continue;
+        }
         INTERNAL_CHECK_SPAN(dirs != nullptr && dirs->size() == old_size, span)
             << "Internal error: malformed arg_directions while materializing kernel outputs";
         dirs->insert(dirs->begin() + static_cast<std::ptrdiff_t>(prefix_size), inserted,
@@ -165,40 +213,29 @@ class OutputParameterRewriter : public TypePropagatingMutator {
           if (static_cast<size_t>(index) >= prefix_size) index += static_cast<int32_t>(inserted);
         }
       }
+      ++it;
     }
     return attrs;
   }
 
-  ExprPtr RewriteCall(const ExprPtr& value, std::vector<StmtPtr>& prefix) {
+  ExprPtr RewriteCall(const ExprPtr& value, const FunctionPtr& callee, std::vector<StmtPtr>& prefix) {
     auto call = As<Call>(value);
     auto submit = As<Submit>(value);
-    if (!call && !submit) return value;
-    auto op = call ? call->op_ : submit->op_;
-    auto global = As<GlobalVar>(op);
-    if (!global) return value;
-    auto function = functions_.find(global->name_);
-    if (function == functions_.end()) return value;
-    const auto& callee = function->second;
-    auto added = added_outputs_.find(global->name_);
+    auto added = added_outputs_.find(callee->name_);
     if (added == added_outputs_.end()) return value;
     const auto& bindings = added->second;
     const auto& old_args = call ? call->args_ : submit->args_;
     const Span& span = value->span_;
     const size_t ctx = transform_utils::TrailingCommCtxParamCount(callee);
     const size_t old_param_count = callee->params_.size() - bindings.size();
-    CHECK_SPAN(old_args.size() >= ctx && old_args.size() <= old_param_count, span)
-        << "Call to '" << global->name_ << "' has incompatible arguments before output materialization";
-    const size_t supplied = old_args.size() - ctx;
-    const size_t original_nonctx = old_param_count - ctx;
-    CHECK_SPAN(!call || old_args.size() == old_param_count, span)
-        << "Call to '" << global->name_ << "' must supply every original parameter";
-    // A Group's shared payload must also name outputs omitted by an inner
-    // Submit, even when this pass added no new outputs to that callee.
-    if (bindings.empty() && (!wrapper_ || supplied == original_nonctx)) return value;
+    CHECK_SPAN(old_args.size() == old_param_count, span)
+        << "Call to '" << callee->name_ << "' has incompatible arguments before output materialization";
+    const size_t original_nonctx_count = old_args.size() - ctx;
+    if (bindings.empty()) return value;
 
     // Bind the original signature. Added Out parameters must not alter the
     // admission contract or provide the size of their own allocation.
-    const auto& plan = shape_plans_.at(global->name_);
+    const auto& plan = shape_plans_.at(callee->name_);
     CallShapeMap shape_bindings;
     size_t shape_budget = kCallShapeBudget;
     std::unique_ptr<CallShapeInstantiation> shapes;
@@ -208,24 +245,15 @@ class OutputParameterRewriter : public TypePropagatingMutator {
     // Richer legacy signatures keep their existing lowering path; dedup retains
     // their symbol-identity guard and never relies on this fallback.
 
-    std::vector<ExprPtr> args(old_args.begin(), old_args.begin() + static_cast<std::ptrdiff_t>(supplied));
+    std::vector<ExprPtr> args(old_args.begin(),
+                              old_args.begin() + static_cast<std::ptrdiff_t>(original_nonctx_count));
     CallTypeSubstituter arguments;
-    for (size_t i = 0; i < supplied; ++i) arguments.Bind(callee->params_[i], old_args[i]);
+    for (size_t i = 0; i < original_nonctx_count; ++i) arguments.Bind(callee->params_[i], old_args[i]);
     const size_t new_nonctx = callee->params_.size() - ctx;
     for (size_t i = 0; i < ctx; ++i) {
-      arguments.Bind(callee->params_[new_nonctx + i], old_args[supplied + i]);
+      arguments.Bind(callee->params_[new_nonctx + i], old_args[original_nonctx_count + i]);
     }
     size_t local_index = 0;
-    // Fill the old omitted-Out gap BEFORE the newly inserted output params.
-    // Otherwise the first new output would incorrectly bind an old Out param.
-    for (size_t i = supplied; i < original_nonctx; ++i) {
-      CHECK_SPAN(callee->param_directions_[i] == ParamDirection::Out, span)
-          << "Cannot materialize omitted non-Out parameter " << i << " of '" << global->name_ << "'";
-      auto storage = MakeStorage(callee->params_[i], arguments, shapes.get(), span, local_index++, prefix);
-      args.push_back(storage);
-      arguments.Bind(callee->params_[i], storage);
-      if (shapes) shapes->BindOutput(callee->params_[i], storage);
-    }
     for (const auto& binding : bindings) {
       INTERNAL_CHECK_SPAN(binding.param_index == args.size() && binding.param_index < new_nonctx, span)
           << "Internal error: added output parameter positions do not precede the CommCtx suffix";
@@ -235,9 +263,10 @@ class OutputParameterRewriter : public TypePropagatingMutator {
       arguments.Bind(callee->params_[binding.param_index], storage);
       if (shapes) shapes->BindOutput(callee->params_[binding.param_index], storage);
     }
-    args.insert(args.end(), old_args.begin() + static_cast<std::ptrdiff_t>(supplied), old_args.end());
+    args.insert(args.end(), old_args.begin() + static_cast<std::ptrdiff_t>(original_nonctx_count),
+                old_args.end());
     const auto& attrs = call ? call->attrs_ : submit->attrs_;
-    auto new_attrs = RewriteAttrs(attrs, supplied, old_args.size(), args.size(), span);
+    auto new_attrs = RewriteAttrs(attrs, original_nonctx_count, old_args.size(), args.size(), span);
     // Return types, like newly allocated outputs, belong to this caller's
     // shape variables rather than the callee's scalar parameter identities.
     std::vector<TypePtr> types;
@@ -264,6 +293,8 @@ class OutputParameterRewriter : public TypePropagatingMutator {
                                     submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
   }
 
+  const Expr* direct_ = nullptr;
+  std::vector<StmtPtr> prefix_;
   const AddedOutputMap& added_outputs_;
   const std::unordered_map<std::string, FunctionPtr>& functions_;
   FunctionPtr wrapper_;

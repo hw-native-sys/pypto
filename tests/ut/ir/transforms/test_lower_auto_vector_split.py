@@ -14,6 +14,8 @@ localizes explicit boundary valid extents, without changing computation shapes
 or load/store addresses. Tests keep the print/parse roundtrip instrument enabled.
 """
 
+import re
+
 import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes
@@ -1689,7 +1691,7 @@ def test_region_membership_does_not_add_call_attributes():
 _E2E_M, _E2E_N, _E2E_K = 64, 64, 64
 
 
-def _e2e_kernel_text(fn):
+def _e2e_kernel_text(fn, *, enable_buffer_ir=None):
     """Lower ``fn`` for a2a3 (Ascend910) and return (aic_body_text, aiv_body_text).
 
     a2a3 rather than this file's ambient Ascend950 because 910 is the backend
@@ -1707,7 +1709,10 @@ def _e2e_kernel_text(fn):
     same way.
     """
     _backend.reset_for_testing()
-    with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
+    options = {} if enable_buffer_ir is None else {"enable_buffer_ir": enable_buffer_ir}
+    with passes.PassContext(
+        [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)], **options
+    ):
         program = fn.lower(config=RunConfig(platform="a2a3"))
 
     def body_of(func_type):
@@ -1754,7 +1759,8 @@ def test_e2e_none_region_v2c_crossing_lowers_to_split_zero_transport():
     assert "pl.tile.aic_gather" not in aic and "pl.tile.aic_gather" not in aiv
 
 
-def test_e2e_none_region_c2v_crossing_lowers_to_split_zero_transport():
+@pytest.mark.parametrize("enable_buffer_ir", [None, False], ids=["default", "tile"])
+def test_e2e_none_region_c2v_crossing_lowers_to_split_zero_transport(enable_buffer_ir):
     """Mirror of the V->C case: ``pl.aiv_shard`` in a NONE region, cube -> vector.
 
     ``pl.cross_core_slot`` sizes the c2v ring down; the default 8-slot depth of a
@@ -1779,10 +1785,18 @@ def test_e2e_none_region_c2v_crossing_lowers_to_split_zero_transport():
                 out[0:_E2E_M, 0:_E2E_N] = pl.exp(pl.aiv_shard(mm))
         return out
 
-    aic, aiv = _e2e_kernel_text(none_c2v)
-    assert '"tile.tpush_to_aiv"' in aic and '"split": 0' in aic
-    assert "pl.tile.tpop_from_aic(split=0)" in aiv
-    assert "pl.Tile[[64, 64], pl.FP32" in aiv
+    aic, aiv = _e2e_kernel_text(none_c2v, enable_buffer_ir=enable_buffer_ir)
+    if enable_buffer_ir is None:
+        for body, op in ((aic, "peer_push"), (aiv, "peer_pop")):
+            assert re.search(rf"pl\.buffer\.{op}\(\w+, \[64, 64\], split=0\)", body)
+        assert re.search(
+            r"BufferType\(\s*\[64, 64\],\s*pypto\.ir\.DataType\.FP32,[^)]*\) = pl\.buffer\.peer_pop",
+            aiv,
+        )
+    else:
+        assert '"tile.tpush_to_aiv"' in aic and '"split": 0' in aic
+        assert "pl.tile.tpop_from_aic(split=0)" in aiv
+        assert "pl.Tile[[64, 64], pl.FP32" in aiv
     assert "pl.tile.aiv_shard" not in aic and "pl.tile.aiv_shard" not in aiv
 
 

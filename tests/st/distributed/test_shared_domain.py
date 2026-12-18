@@ -15,6 +15,7 @@ The CLI separates card-free fixture/binary preparation from run-only acceptance.
 import argparse
 import io
 import json
+import shutil
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -24,6 +25,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
+from harness import st
 from pypto import DataType
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
 from pypto.runtime import DistributedWorker, DomainBufferSpec, RunConfig, runtime_pin_status
@@ -242,6 +244,18 @@ def run_large(root: Path, devices: list[int]) -> None:
 
 _PROGRAMS = (write_table, read_tables, read_pair, read_peer)
 
+_SHARED_DOMAIN_CASES = {
+    "write_table": st.case(write_table, name="shared_domain_write_table"),
+    "read_tables": st.case(read_tables, name="shared_domain_read_tables"),
+    "read_pair": st.case(read_pair, name="shared_domain_read_pair"),
+    "read_peer": st.case(read_peer, name="shared_domain_read_peer"),
+}
+
+
+def _save_tables(root: Path) -> None:
+    pattern = torch.arange(4 * 65, dtype=torch.int64).reshape(4, 1, 65)
+    torch.save([(pattern * 7 + tag).to(torch.uint8) for tag in (3, 115, 42)], root / "tables.pt")
+
 
 def prepare(root, platform, codegen_only=False):
     root.mkdir(exist_ok=True, parents=True)
@@ -252,8 +266,7 @@ def prepare(root, platform, codegen_only=False):
         entry.compile(config=RunConfig(platform=platform, save_kernels_dir=str(directory)))
         if not codegen_only:
             prepare_prebuilt(directory, platform, BuildKind.DISTRIBUTED)
-    pattern = torch.arange(4 * 65, dtype=torch.int64).reshape(4, 1, 65)
-    torch.save([(pattern * 7 + tag).to(torch.uint8) for tag in (3, 115, 42)], root / "tables.pt")
+    _save_tables(root)
 
 
 class CountingSource(io.BytesIO):
@@ -302,6 +315,7 @@ def run_prebuilt(root, devices, *, remote=False, persistent=False):
     count = 64 if remote else 65
     out = torch.zeros((2 if remote else 4, 1, count), dtype=torch.uint8).share_memory_()
     src = tables[2].clone().share_memory_()
+    first_src = src.bitwise_not().share_memory_()
     pair_out = torch.zeros((4, 2, 64), dtype=torch.uint8).share_memory_()
     order = tuple(range(n)) if remote else tuple(reversed(range(n)))
     sources = {
@@ -350,6 +364,9 @@ def run_prebuilt(root, devices, *, remote=False, persistent=False):
             # of the Device window happens through the separately compiled writer.
             with worker.create_comm_domain(members=order, buffers=[specs[1]]) as device_domain:
                 device_b = device_domain.tensor("b")
+                # Both writers target the same field. The subsequent reader must
+                # see the second payload even with no host wait between writers.
+                worker.submit(writer, first_src, device_b)
                 worker.submit(writer, src, device_b)
                 worker.submit(reader, a, 1, device_b, out).result()
                 assert torch.equal(out[:n], src[:n])
@@ -359,6 +376,7 @@ def run_prebuilt(root, devices, *, remote=False, persistent=False):
                 assert torch.equal(pair_out[:n, 0], tables[0][:n, 0, :64])
                 assert torch.equal(pair_out[:n, 1], src[:n, 0, :64])
                 assert device_b.domain_ref != b.domain_ref
+            worker.submit(writer, first_src, b)
             write = worker.submit(writer, src, b)
             read = worker.submit(reader, b, 1, b, out)
             domain.release()  # Finish all accepted work without a user-side wait.
@@ -370,13 +388,17 @@ def run_prebuilt(root, devices, *, remote=False, persistent=False):
             report_release("persistent" if persistent else "local", root, names, devices, domain, sources)
 
 
-@pytest.mark.platforms("a5")
-def test_shared_domain(test_config, device_ids, tmp_path):
-    prepare(tmp_path, "a5", test_config.codegen_only)
-    if test_config.codegen_only:
-        return
-    if len(device_ids) < 2:
-        pytest.skip("two devices required")
+@pytest.mark.platforms("a5", reason="Shared Host URMA comm domain targets A5")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.precompile(*_SHARED_DOMAIN_CASES.values())
+def test_shared_domain(test_runner, device_ids, tmp_path):
+    compiled_by_name = {name: test_runner.compile(case) for name, case in _SHARED_DOMAIN_CASES.items()}
+    for name, compiled in compiled_by_name.items():
+        dst = tmp_path / name
+        shutil.copytree(compiled.output_dir, dst)
+        prepare_prebuilt(dst, "a5", BuildKind.DISTRIBUTED)
+    _save_tables(tmp_path)
     run_prebuilt(tmp_path, device_ids[:2])
     run_prebuilt(tmp_path, device_ids[:2], remote=True)
     run_prebuilt(tmp_path, device_ids[:2], persistent=True)

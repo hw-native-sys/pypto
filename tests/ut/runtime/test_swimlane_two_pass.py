@@ -181,7 +181,66 @@ def test_build_args_spec_rejects_unknown_type(tmp_path):
         _build_args_spec(["not an arg"], tmp_path)  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
 
 
-def test_dep_capture_reconstructs_ring_config(tmp_path, monkeypatch, stub_device_runner):
+def test_ring_conflict_rejected_before_staging_capture_inputs(tmp_path, monkeypatch, stub_device_runner):
+    active = MagicMock()
+    active._config = _runner.RunConfig(ring_heap=4096)
+    monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", lambda **kwargs: active)
+    capture = MagicMock()
+    monkeypatch.setattr(_runner, "_capture_deps_subprocess", capture)
+
+    with pytest.raises(ValueError, match="ring_heap"):
+        _runner._execute_compiled(
+            tmp_path,
+            [torch.ones(4)],
+            platform="a2a3",
+            device_id=0,
+            dfx=DfxOptions(enable_chip_swimlane=True),
+            config=_runner.RunConfig(ring_heap=8192),
+        )
+
+    assert not list((tmp_path / "dfx_outputs").glob("*.pt"))
+    capture.assert_not_called()
+    stub_device_runner._execute_on_device.assert_not_called()
+
+
+def test_golden_capture_inherits_active_worker_capacities(tmp_path, monkeypatch, stub_device_runner):
+    active = MagicMock()
+    active._config = _runner.RunConfig(ring_heap=2**30, ring_task_window=[16, 32, 64, 128])
+    current = MagicMock(return_value=active)
+    monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", current)
+    stub_device_runner.build_orch_args_from_inputs = MagicMock(return_value=([], {}, {}, {}))
+    stub_device_runner.validate_golden = MagicMock()
+    monkeypatch.setattr(_runner, "_load_golden_module", MagicMock())
+    monkeypatch.setattr(_runner, "_collect_dfx_artifacts", MagicMock())
+    capture = MagicMock()
+    monkeypatch.setattr(_runner, "_capture_deps_subprocess", capture)
+
+    _runner._execute_golden_case(
+        tmp_path,
+        tmp_path / "golden.py",
+        object(),
+        "fake_runtime",
+        "a2a3",
+        3,
+        dfx=DfxOptions(enable_chip_swimlane=True),
+        validate=False,
+        enable_sdma=True,
+    )
+
+    current.assert_called_once_with(
+        level=2, platform="a2a3", device_id=3, runtime="fake_runtime", require_sdma=True
+    )
+    spec = capture.call_args.args[0]
+    assert spec["mode"] == "golden"
+    assert spec["ring_overrides"] == {
+        "ring_task_window": [16, 32, 64, 128],
+        "ring_heap": 2**30,
+        "ring_dep_pool": None,
+    }
+    stub_device_runner._execute_on_device.assert_called_once()
+
+
+def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_device_runner):
     stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
 
     spec_path = tmp_path / "capture.json"
@@ -194,6 +253,7 @@ def test_dep_capture_reconstructs_ring_config(tmp_path, monkeypatch, stub_device
                 "platform": "a2a3",
                 "device_id": 0,
                 "dfx_dir": str(tmp_path / "dfx"),
+                "calendar_pgo_mode": 1,
                 "ring_overrides": {
                     "ring_task_window": [16, 32, 64, 128],
                     "ring_heap": 512 * 1024 * 1024,
@@ -206,6 +266,7 @@ def test_dep_capture_reconstructs_ring_config(tmp_path, monkeypatch, stub_device
 
     assert _dep_gen_capture.main([str(spec_path)]) == 0
     config = stub_device_runner._execute_on_device.call_args.kwargs["config"]
+    assert config.calendar_pgo_mode == 1
     assert config.ring_task_window == [16, 32, 64, 128]
     assert config.ring_heap == 512 * 1024 * 1024
     assert config.ring_dep_pool == [64, 0, 0, 256]
@@ -221,6 +282,34 @@ def _converter_argv(monkeypatch, work_dir: Path, swimlane_dir: Path) -> list[str
     _generate_swimlane(work_dir, swimlane_dir, records)
     assert len(argv) == 1
     return argv[0]
+
+
+@pytest.mark.usefixtures("simpler_dfx_output")
+@pytest.mark.parametrize("host_graph", [True, False])
+def test_collect_current_recordings_only(tmp_path, monkeypatch, host_graph):
+    prefix = tmp_path / "dfx_outputs"
+    old = prefix / "recording_0/execution_1"
+    old.mkdir(parents=True)
+    (old / "deps.json").touch()
+    (old / "chip_swimlane_records.json").touch()
+    previous = _runner._dfx_executions(prefix)
+    graph = prefix if host_graph else prefix / "recording_3/execution_5"
+    graph.mkdir(parents=True, exist_ok=True)
+    deps = graph / "deps.json"
+    deps.touch()
+    timing = prefix / "recording_4/execution_9"
+    timing.mkdir(parents=True)
+    records = timing / "chip_swimlane_records.json"
+    records.touch()
+    convert = MagicMock()
+    monkeypatch.setattr(_runner, "_generate_swimlane", convert)
+    options = DfxOptions(enable_chip_swimlane=True)
+    _runner._collect_dfx_artifacts(prefix, "a2a3", options, previous)
+    convert.assert_called_once_with(tmp_path, prefix, records, func_names=None, deps_json=deps)
+
+    # Without the call boundary neither recording can be selected safely.
+    _runner._collect_dfx_artifacts(prefix, "a2a3", options)
+    assert convert.call_count == 1
 
 
 def test_generate_swimlane_passes_kernel_config_when_present(tmp_path, monkeypatch):

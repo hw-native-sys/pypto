@@ -17,15 +17,12 @@ NormalizeStmtStructure 后，它是默认流水线的第 **42** 个执行项；
 ## 输出契约
 
 每个 Tensor Out/InOut 参数都必须具有调用方提供的实参，即使它没有返回或
-没有被使用。遗漏时，编译错误列出所有缺失 Tensor 的名称、从零开始的参数
-位置、launch 名称和源码位置。应提前分配并传入这些 Tensor。
-只有 Out 参数而没有 In 参数的 kernel 同样受支持。
+没有被使用。只有 Out 参数的 kernel 同样受支持。
 
 返回值通过 NormalizeReturnOrder 建立的规范返回形式，按 Var 身份映射到
 callee 参数，再映射到调用方实参。多输出、重排返回和 view 分别保留对应关系。
 无法映射到现有 Tensor 的逃逸返回值会报错。空路径不会初始化输出内容，
-后续 consumer 看到的是 buffer 之前的内容。已经证明为正的 launch
-仍可使用 runtime 自动分配的输出。
+后续 consumer 看到的是 buffer 之前的内容。
 
 没有被使用的元组投影和 Tensor/元组别名不会使 launch 结果逃逸。
 此 pass 在判断结果是否需要保留之前清理这些无用绑定。如果没有结果逃逸，
@@ -61,7 +58,9 @@ AutoDeriveTaskDependencies 从相同的入口存储历史分别分析两条分�
 用户 manual scope 继续使用原有显式依赖。
 
 单一 launch 专用的编译器 GM pipe scratch 分配随 launch 移入正分支，
-以保持分配大小推导与 dispatch 相邻。用户输出分配保留在 guard 外；
+以保持分配大小推导与 dispatch 相邻。用户输出分配保留在 guard 外。
+launch 仍返回工作区，但空分支没有对应分配，所以两个分支都不 yield
+这个未使用的返回槽。任务 ID 投影仍使用原 launch 的索引。
 共享编译器 scratch 会报错。Graph 函数内的动态 launch 仍受 Graph 验证限制。
 
 ## API 与属性

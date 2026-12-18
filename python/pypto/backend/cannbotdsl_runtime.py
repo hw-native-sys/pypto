@@ -270,7 +270,7 @@ def compile_task(task: ExternalTask, compiler: "KernelCompiler", *, pto_isa_root
     build_submitter, and retain the callable and tensor storage through run.
     This direct path deliberately has no binary/preparation cache.
     """
-    from pypto.runtime.elf_parser import extract_text_section  # noqa: PLC0415
+    from pypto.runtime._device_image import extract_device_text  # noqa: PLC0415
 
     from .tmr_bridge import materialize  # noqa: PLC0415
 
@@ -287,7 +287,7 @@ def compile_task(task: ExternalTask, compiler: "KernelCompiler", *, pto_isa_root
     with materialize(task) as source:
         # Do not return a partial MIX build if either participant fails admission.
         return tuple(
-            extract_text_section(
+            extract_device_text(
                 compiler.compile_incore(
                     source.source,
                     core_type=core.value,

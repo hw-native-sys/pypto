@@ -18,22 +18,28 @@ The harness package (``harness.core.test_runner``) lives under ``tests/st``; add
 that dir to ``sys.path`` so this device-free unit test can import it directly.
 """
 
+import dataclasses
+import gc
 import importlib
 import json
 import os
 import queue
 import subprocess
 import sys
+import weakref
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import yaml
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact
 from pypto.runtime.runner import DfxOptions, RunConfig
+
+from tests.ci import run_suite
+from tests.ci.suites import SUITES
 
 _ST_DIR = Path(__file__).resolve().parents[2] / "st"
 if str(_ST_DIR) not in sys.path:
@@ -451,6 +457,7 @@ def fake_device_queue(tmp_path, monkeypatch):
         'exec bash -c "${10}"\n'
     )
     submit.chmod(0o755)
+    monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(tmp_path))
     monkeypatch.setenv("SUBMIT_LOG", str(submit_log))
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("PYTHONPATH", str(_ST_DIR.parent) + os.pathsep + os.getenv("PYTHONPATH", ""))
@@ -508,55 +515,138 @@ def test_device_workers_submit_once_and_bind_real_xdist_workers(
     assert [(tmp_path / f"gw{i}").read_text() for i in range(count)] == ids.split(",")
 
 
-def test_a5_workflow_runs_both_suites_in_one_allocation(tmp_path, monkeypatch, fake_device_queue):
+def test_device_workers_cards_per_worker_and_task_submit_device(tmp_path, monkeypatch, fake_device_queue):
+    """Multi-card slicing gives each xdist worker K cards and forwards --task-submit-device."""
+    workers = importlib.import_module("harness.device_workers")
+    assert workers.partition_allocation("7,2,5,0", 2, 2) == [[7, 2], [5, 0]]
+    with pytest.raises(pytest.UsageError, match="--cards-per-worker must be positive"):
+        workers.partition_allocation("7,2", 2, 0)
+
+    case = tmp_path / "test_multicard_workers.py"
+    case.write_text(
+        "import os\nfrom pathlib import Path\nimport pytest\n"
+        "@pytest.mark.multi_card(2)\n"
+        '@pytest.mark.parametrize("item", range(4))\n'
+        "def test_slice(item, device_ids, test_config, worker_id):\n"
+        "    expected = [int(x) for x in os.environ['TASK_DEVICE'].split(',')]\n"
+        "    assert len(expected) == 2\n"
+        "    assert device_ids == expected and test_config.device_id == expected[0]\n"
+        "    Path(worker_id).write_text(os.environ['TASK_DEVICE'])\n"
+    )
+    monkeypatch.setenv("TASK_DEVICE", "")
+    monkeypatch.setenv("IDS", "7,2,5,0")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "st.conftest",
+            case.name,
+            "-q",
+            "--device-workers=2",
+            "--cards-per-worker=2",
+            "--task-submit-device=0-7",
+            "--task-queue-timeout=25",
+            "--task-max-time=10",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fake_device_queue.read_text().splitlines() == [
+        "--device 0-7 --device-num 4 --timeout 25 --max-time 10 --run"
+    ]
+    assert [(tmp_path / "gw0").read_text(), (tmp_path / "gw1").read_text()] == ["7,2", "5,0"]
+
+    # Pre-existing TASK_DEVICE conflicts with an explicit non-auto --task-submit-device.
+    monkeypatch.setenv("TASK_DEVICE", "7,2,5,0")
+    conflict = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "st.conftest",
+            case.name,
+            "-q",
+            "--device-workers=2",
+            "--cards-per-worker=2",
+            "--task-submit-device=0-7",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert conflict.returncode != 0
+    assert "cannot apply --task-submit-device when TASK_DEVICE is already set" in conflict.stderr
+
+
+def test_a5_workflow_runs_both_suites_in_one_allocation(
+    tmp_path, tmp_path_factory, monkeypatch, fake_device_queue
+):
     workflow = yaml.safe_load((_ST_DIR.parents[1] / ".github/workflows/ci-full.yml").read_text())
     job = workflow["jobs"]["onboard-tests-a5"]
-    steps = job["steps"]
-    (onboard,) = [step for step in steps if "--device-workers=" in step.get("run", "")]
-    for prepare in ("prepare", "reg-extended-build"):
-        assert next(i for i, step in enumerate(steps) if step.get("id") == prepare) < steps.index(onboard)
+    (suite_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
+    assert suite_step["with"]["suite"] == "st-a5-onboard"
+    assert suite_step["with"]["task-submit-device"] == "auto"
+    assert "kill-orphaned-tasks" not in suite_step["with"]
+    (kill_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
+    assert kill_step.get("if") == "always()"
+    assert kill_step["with"] == {"checkout-path": "a5-checkout"}
 
-    # Run the workflow body through real pytest/xdist/forked with a tiny mixed suite.
-    (tmp_path / "activate.sh").touch()
-    for name in ("vf", "reg", "cases", "vpto"):
-        (tmp_path / name).mkdir()
-    (tmp_path / "cases/prepared.json").write_text("[]")
+    base_spec = SUITES["st-a5-onboard"]
+    assert base_spec.forked is False
+    plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
+    assert [step["stage"] for step in plan["commands"]] == ["prepare", "execute"]
+
+    # Exercise Stage 2 persistent-xdist task-submit dispatch end to end with a lightweight
+    # stand-in derived from SUITES["st-a5-onboard"]: prebuild_hooks and precompile_workers
+    # are disabled here (covered by build_suite_plan above) and device_workers is scaled
+    # from 4 to 2 so local unit runs stay device- and build-free.
+    controller_pid = os.getpid()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path_factory.mktemp("runner-temp")))
+    (tmp_path / "activate.sh").write_text('export TMPDIR="$RUNNER_TEMP"\n')
+    (tmp_path / "vpto").mkdir()
     (tmp_path / "test_ops.py").write_text(
-        "import os\ndef test_operator(test_config):\n"
+        "import os\nfrom pathlib import Path\ndef test_operator(test_config, tmp_path):\n"
+        "    assert tmp_path.is_relative_to(Path(__file__).resolve().parent)\n"
         "    assert test_config.device_id == int(os.environ['TASK_DEVICE'])\n"
     )
     (tmp_path / "vpto/test_suite.py").write_text(
         "import os\n"
         "worker_pid = os.getpid()\n"
-        "def test_persistent(): assert os.getpid() != worker_pid\n"
+        f"def test_persistent(): assert os.getpid() == worker_pid and worker_pid != {controller_pid}\n"
         "def test_reg_extended_onboard():\n"
-        "    assert os.getpid() != worker_pid\n"
+        f"    assert os.getpid() == worker_pid and worker_pid != {controller_pid}\n"
         "    assert False, 'injected register failure'\n"
         "def test_build_only(): assert False, 'unexpected selection'\n"
     )
     monkeypatch.setenv("PYTEST_ADDOPTS", "-p st.conftest")
     monkeypatch.setenv("TASK_DEVICE", "")
     monkeypatch.setenv("IDS", "7,2")
-    monkeypatch.setenv("A5_DEVICE_WORKERS", "2")
-    monkeypatch.setenv("A5_TEST_PATHS", "test_ops.py\nvpto")
-    monkeypatch.setenv("A5_TEST_FILTER", job["env"]["A5_TEST_FILTER"])
-    monkeypatch.setenv("OUTPUT", str(tmp_path))
-    # The workflow invokes python by name after sourcing activate.sh.
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", onboard["run"]],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=90,
+
+    mini_a5_spec = dataclasses.replace(
+        base_spec,
+        targets=("test_ops.py", "vpto"),
+        precompile_workers=0,
+        device_workers=2,
+        prebuild_hooks=(),
     )
-    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    out_dir = tmp_path / "ci-out"
+    rc = run_suite.execute_suite(mini_a5_spec, out_dir, task_submit_device="auto", cwd=tmp_path)
+    assert rc == pytest.ExitCode.TESTS_FAILED
     assert fake_device_queue.read_text().splitlines() == [
         "--device auto --device-num 2 --timeout 7200 --max-time 3600 --run"
     ]
-    report = tmp_path / "vf/junit.xml"
-    assert report.read_bytes() == (tmp_path / "reg/junit.xml").read_bytes()
+    report = out_dir / "junit.xml"
+    assert report.is_file() and (out_dir / "timings.json").is_file()
     cases = {node.attrib["name"]: node.find("failure") for node in ET.parse(report).iter("testcase")}
     assert set(cases) == {"test_operator", "test_persistent", "test_reg_extended_onboard"}
     assert cases["test_operator"] is None and cases["test_persistent"] is None
@@ -626,6 +716,58 @@ def test_prepared_case_uses_assigned_device_and_real_tolerance(tmp_path):
         missing = runner.run(case)
         assert not missing.passed and "No prepared artifact" in missing.error
         assert execute.call_count == 1
+
+        # Explicit codegen_only=True TestRunner calls bypass _run_prepared and compile inline.
+        codegen_runner = test_runner.TestRunner(RunConfig(platform="a5", codegen_only=True))
+        with patch.object(codegen_runner, "_run_inline") as run_inline:
+            run_inline.return_value = test_runner.RunResult(
+                passed=True, test_name="inline_codegen", execution_time=0.0
+            )
+            assert codegen_runner.run(case).passed
+            run_inline.assert_called_once()
+        assert execute.call_count == 1
+
+
+def test_prepare_only_persists_xfail_only_compile_error_for_stage2(tmp_path, monkeypatch):
+    case = _planner_case()
+    case.get_platform = lambda: "a2a3"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a2a3")
+    work_dir = tmp_path / key
+    artifact = test_runner.CompileArtifact(work_dir, "a2a3", error="ValueError: unsupported split")
+    monkeypatch.setattr(test_runner, "_compile_futures", {})
+    with (
+        patch("pypto.runtime.ensure_pto_isa_root"),
+        patch.object(test_runner, "set_backend_type"),
+        patch.object(test_runner, "_fused_compile_task", return_value=artifact),
+    ):
+        try:
+            test_runner.start_pipeline(
+                test_cases=[case],
+                cache_dir=tmp_path,
+                session_platform="a2a3",
+                dump_passes=False,
+                codegen_only=False,
+                pypto_log_level=test_runner.LogLevel.ERROR,
+                compile_workers=1,
+                device_pool=queue.Queue(),
+                execute_mode="prepare-only",
+                xfail_only_keys={key},
+            )
+            assert json.loads((tmp_path / "prepared.json").read_text()) == [key]
+            assert (work_dir / ".compile_error").read_text() == "ValueError: unsupported split"
+        finally:
+            test_runner.shutdown_pipeline()
+
+    test_runner.configure_prepared_cases(tmp_path, None)
+    test_runner.configure_session_defaults("a2a3", None)
+    runner = test_runner.TestRunner(RunConfig(platform="a2a3", device_id=0))
+    with patch.object(execute_artifact, "execute_artifact_dir") as execute:
+        res = runner.run(case)
+        assert not res.passed
+        assert res.error == "Pre-compilation failed: ValueError: unsupported split"
+        assert test_runner.artifact_work_dir(case) is None
+        execute.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -802,6 +944,307 @@ def test_classify_rc1_with_output_no_marker_is_marker_missing():
     err = test_runner._classify_task_submit_failure(1, "ImportError: boom", "traceback")
     assert "without a result marker" in err
     assert "queue wait timed out" not in err
+
+
+class _BoxedCallable:
+    """Weakref-capable stand-in for a native ``ChipCallable``."""
+
+
+class TestSessionWorkerLease:
+    """Verify ExitStack-based worker-session ``ChipWorker`` reuse, rotation, retention, and eviction."""
+
+    @pytest.fixture
+    def lease_mod(self):
+        mod = importlib.import_module("harness.worker_lease")
+        try:
+            yield mod
+        finally:
+            mod.shutdown_worker_lease()
+
+    @staticmethod
+    def _compiled_case(platform: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            platform=platform,
+            runtime_name="tensormap_and_ringbuffer",
+            runtime_config={},
+            chip_callable=_BoxedCallable(),
+            _build_orch_args=lambda *args, worker: (args, [], False),
+            _build_call_config=Mock(),
+            output_indices=(),
+        )
+
+    def test_registered_cases_share_worker_and_rotate_between_cases(self, lease_mod):
+        from pypto.backend import BackendType  # noqa: PLC0415
+        from pypto.runtime import ExecutionMode  # noqa: PLC0415
+
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+        config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
+        compiled = self._compiled_case(config.platform)
+        with patch("pypto.runtime.worker._SimplerWorker") as worker:
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(1)
+            compiled.chip_callable = _BoxedCallable()
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(2)
+                handle(3)
+            assert worker.call_count == 1
+            assert worker.return_value.register.call_count == 2
+            assert worker.return_value.run.call_count == mgr.dispatch_count == 3
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            assert mgr.active_worker is None and mgr.rotation_count == 1
+
+    def test_custom_ring_case_yields_default_worker_lease(self, lease_mod, fake_runtime_env):
+        from pypto.runtime import ExecutionMode  # noqa: PLC0415
+
+        mgr = lease_mod.install_worker_lease()
+        config = RunConfig(execution_mode=ExecutionMode.ONBOARD)
+        compiled = self._compiled_case(config.platform)
+        with patch("pypto.runtime.worker._SimplerWorker") as worker:
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(1)
+            assert mgr.active_worker is not None
+            custom = dataclasses.replace(config, ring_task_window=64)
+            with lease_mod.register_case_with_lease(compiled, custom) as handle:
+                handle(2, config=custom)
+            runtime_env = worker.return_value.init.call_args.kwargs["runtime_env"]
+            assert runtime_env.ring_task_window == 64
+            assert mgr.active_worker is None
+            assert worker.call_count == 2
+
+    def test_exitstack_reuse_rotation_callable_retention_and_eviction(self, lease_mod, tmp_path):
+        from pypto.runtime import ChipWorker  # noqa: PLC0415
+
+        impls: list[SimpleNamespace] = []
+
+        def make_impl(**kwargs):
+            state: dict[str, int] = {"inits": 0, "closes": 0, "runs": 0}
+            impl = SimpleNamespace(
+                kwargs=kwargs,
+                state=state,
+                init=lambda **_ikw: state.__setitem__("inits", state["inits"] + 1),
+                register=lambda _cc: object(),
+                run=lambda *_a: state.__setitem__("runs", state["runs"] + 1),
+                unregister=lambda _cid: None,
+                close=lambda: state.__setitem__("closes", state["closes"] + 1),
+                check_exports_retired=lambda: None,
+            )
+            impls.append(impl)
+            return impl
+
+        next_runtime = "tensormap_and_ringbuffer"
+        next_sdma = False
+        should_fail = False
+        seen_active: list[ChipWorker | None] = []
+
+        def fake_reconstruct(_wd, _plat):
+            return _BoxedCallable(), next_runtime, next_sdma
+
+        def fake_run_on_device(_wd, plat, dev, cc, rt, sdma, *, dfx, validate):
+            del _wd, validate
+            if dfx.any():
+                seen_active.append(None)
+                return
+            active = ChipWorker.current(
+                level=2,
+                platform=plat,
+                device_id=dev,
+                runtime=rt,
+                require_sdma=sdma,
+            )
+            assert active is not None, "ExitStack lease must publish ChipWorker to ChipWorker.current()"
+            seen_active.append(active)
+            if should_fail:
+                raise RuntimeError("device error 507901")
+            active._run_chip(cc, MagicMock(), MagicMock())
+
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+        with (
+            patch("pypto.runtime.worker._SimplerWorker", side_effect=make_impl),
+            patch.object(
+                execute_artifact, "_reconstruct_artifact", side_effect=fake_reconstruct
+            ) as recon_mock,
+            patch.object(execute_artifact, "_run_on_device", side_effect=fake_run_on_device) as run_mock,
+            patch.object(
+                execute_artifact,
+                "_execute_golden_case",
+                side_effect=lambda *_a, **_kw: None,
+            ),
+        ):
+            # 1) Item 1 & Item 2 reuse the same ChipWorker and retain strong callable refs across GC.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            ref1 = weakref.ref(mgr._live_callables[0])
+            lease_mod.finish_item_worker_lease()
+            recon_mock.reset_mock()
+            run_mock.reset_mock()
+            gc.collect()
+            assert ref1() is not None
+            assert len(impls) == 1 and impls[0].state == {"inits": 1, "closes": 0, "runs": 1}
+
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 1 and impls[0].state == {"inits": 1, "closes": 0, "runs": 2}
+            assert seen_active[0] is seen_active[1]
+
+            # 2) Item 3 hits max_dispatches=2 -> rotates at item boundary and releases old callables.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            recon_mock.reset_mock()
+            run_mock.reset_mock()
+            gc.collect()
+            assert impls[0].state["closes"] == 1 and mgr.rotation_count == 1
+            assert ref1() is None, "rotation must release retained callables after worker close"
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 2 and impls[1].state["inits"] == 1
+
+            # 3) SDMA upgrade (False -> True) rotates cleanly without raising RuntimeError.
+            next_sdma = True
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 3 and impls[1].state["closes"] == 1
+            assert impls[2].kwargs["enable_sdma"] is True
+
+            # 4) Runtime switch rotates cleanly on the same card.
+            next_runtime = "host_build_graph"
+            next_sdma = False
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 4 and impls[2].state["closes"] == 1
+            assert impls[3].kwargs["runtime"] == "host_build_graph"
+
+            # 5) Execution failure immediately evicts the poisoned worker and pops _ACTIVE_WORKERS.
+            should_fail = True
+            with pytest.raises(RuntimeError, match="507901"):
+                lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            should_fail = False
+            assert mgr.active_worker is None and impls[3].state["closes"] == 1
+            assert (
+                ChipWorker.current(
+                    level=2,
+                    platform="a2a3",
+                    device_id=0,
+                    runtime="host_build_graph",
+                )
+                is None
+            )
+
+            # 6) Suppressed items (non-runner / multi_card / DFX) evict before item setup.
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 5 and mgr.active_worker is not None
+            lease_mod.prepare_item_worker_lease(suppress_lease=True)
+            assert mgr.active_worker is None and impls[4].state["closes"] == 1
+            assert (
+                ChipWorker.current(
+                    level=2,
+                    platform="a2a3",
+                    device_id=0,
+                    runtime="host_build_graph",
+                )
+                is None
+            )
+            lease_mod.finish_item_worker_lease()
+
+            # 7) Inline golden execution (execute_golden_case_with_lease) reuses the leased ChipWorker too.
+            inline_active: list[ChipWorker | None] = []
+
+            def fake_golden_case(_wd, _gp, cc, rt, plat, dev, *, dfx, enable_sdma, validate, actual_out_dir):
+                del _wd, _gp, validate, actual_out_dir
+                if dfx.any():
+                    inline_active.append(None)
+                    return
+                active = ChipWorker.current(
+                    level=2,
+                    platform=plat,
+                    device_id=dev,
+                    runtime=rt,
+                    require_sdma=enable_sdma,
+                )
+                assert active is not None
+                inline_active.append(active)
+                active._run_chip(cc, MagicMock(), MagicMock())
+
+            with (
+                patch.object(lease_mod, "_execute_golden_case", fake_golden_case),
+                patch.object(lease_mod, "_ORIG_EXECUTE_GOLDEN_CASE", fake_golden_case),
+            ):
+                lease_mod.prepare_item_worker_lease(suppress_lease=False)
+                lease_mod.execute_golden_case_with_lease(
+                    fake_golden_case,
+                    tmp_path,
+                    tmp_path / "golden.py",
+                    _BoxedCallable(),
+                    "tensormap_and_ringbuffer",
+                    "a5",
+                    0,
+                )
+                lease_mod.finish_item_worker_lease()
+                lease_mod.prepare_item_worker_lease(suppress_lease=False)
+                lease_mod.execute_golden_case_with_lease(
+                    fake_golden_case,
+                    tmp_path,
+                    tmp_path / "golden.py",
+                    _BoxedCallable(),
+                    "tensormap_and_ringbuffer",
+                    "a5",
+                    0,
+                )
+                lease_mod.finish_item_worker_lease()
+                assert len(inline_active) == 2 and inline_active[0] is inline_active[1]
+                assert len(impls) == 6 and impls[5].state == {"inits": 1, "closes": 0, "runs": 2}
+
+
+def test_vpto_onboard_device_reconciliation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone VPTO onboard runs reconcile ``--device``, ``TASK_DEVICE``, and ``PYPTO_VPTO_DEVICE_ID``."""
+    import importlib.util  # noqa: PLC0415
+
+    vpto_conftest_path = Path(__file__).resolve().parents[2] / "st" / "runtime" / "vpto" / "conftest.py"
+    spec = importlib.util.spec_from_file_location("_vpto_conftest_test", vpto_conftest_path)
+    assert spec is not None and spec.loader is not None
+    vpto_conftest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vpto_conftest)
+
+    def _make_config(*, cli_args: tuple[str, ...] = (), device: str = "0", device_workers: int | None = None):
+        opt = SimpleNamespace(device=device, device_workers=device_workers)
+        opts = {"--device": device, "--device-workers": device_workers}
+
+        def _getoption(name: str, default=None):
+            if name == "--device":
+                return opt.device
+            return opts.get(name, default)
+
+        return SimpleNamespace(
+            option=opt,
+            invocation_params=SimpleNamespace(args=cli_args),
+            getoption=_getoption,
+        )
+
+    # 1. PYPTO_VPTO_DEVICE_ID=3 without explicit --device updates config.option.device to "3".
+    monkeypatch.setenv("PYPTO_VPTO_DEVICE_ID", "3")
+    monkeypatch.delenv("TASK_DEVICE", raising=False)
+    cfg = _make_config()
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg) == 3
+    assert cfg.option.device == "3"
+
+    # 2. Explicit --device=5 without PYPTO_VPTO_DEVICE_ID selects card 5 without KeyError.
+    monkeypatch.delenv("PYPTO_VPTO_DEVICE_ID", raising=False)
+    cfg_cli = _make_config(cli_args=("--device=5",), device="5")
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_cli) == 5
+    assert cfg_cli.option.device == "5"
+
+    # 3. TASK_DEVICE=6 without --device or PYPTO_VPTO_DEVICE_ID syncs config.option.device to "6".
+    monkeypatch.setenv("TASK_DEVICE", "6")
+    cfg_task = _make_config()
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_task) == 6
+    assert cfg_task.option.device == "6"
+
+    # 4. Conflicting explicit --device=2 and PYPTO_VPTO_DEVICE_ID=3 fails fast with UsageError.
+    monkeypatch.setenv("PYPTO_VPTO_DEVICE_ID", "3")
+    cfg_conflict = _make_config(cli_args=("--device", "2"), device="2")
+    with pytest.raises(pytest.UsageError, match="Conflicting VPTO device selection"):
+        vpto_conftest._reconcile_vpto_onboard_device(cfg_conflict)
+
+    # 5. --device-workers worker preserves its assigned slice even if PYPTO_VPTO_DEVICE_ID differs.
+    cfg_worker = _make_config(device="7", device_workers=4)
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_worker) == 7
 
 
 if __name__ == "__main__":

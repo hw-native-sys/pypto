@@ -380,17 +380,16 @@ def execute(args):
     heap_gib = args.ring_heap_gib or ([8] if args.runtime == "hbg" else [2, 2, 4, 2])
     heap_bytes = tuple(size << 30 for size in heap_gib)
     heap_budget = heap_bytes[0] if len(heap_bytes) == 1 else heap_bytes
-    run_config = RunConfig(
+    worker_config = RunConfig(
         ring_task_window=131072,
         ring_dep_pool=131072,
         ring_heap=heap_budget,
-        enable_scope_stats=args.scope_stats,
     )
+    run_config = RunConfig(enable_scope_stats=args.scope_stats)
     with DistributedWorker(
         list(programs.values()),
-        config=run_config,
+        config=worker_config,
         persistent=True,
-        reset_persistent_windows=False,
         startup_timeout_s=120,
         inherited_host_tensors=[ReadOnlyHostTensor(t) for t in layers.values()],
     ) as worker:

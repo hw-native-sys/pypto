@@ -803,6 +803,37 @@ def _matrix_alloc(pools, space, address, shape, dtype, valid, row_major, inner_r
                else pools[space][address:address + size])
     return _MatrixBuffer(storage, shape, dtype, valid, row_major, inner_row_major, fractal)
 
+class _PeerReserve:
+    def __init__(self, size):
+        self.storage = bytearray(size)
+        self.next_slot = 0
+        self.live = deque()
+
+    def initialize(self, stride, depth):
+        self.stride = stride
+        self.depth = depth
+
+    def pop(self, payload, shape, valid):
+        if len(self.live) >= self.depth:
+            raise ValueError("FIFO pop would overwrite a live borrow")
+        count = shape[0] * shape[1]
+        if count * payload.element_size() > self.stride:
+            raise ValueError("FIFO payload does not fit in one slot")
+        offset = self.next_slot * self.stride
+        # Slot starts are byte addresses and need not be multiples of the payload element size.
+        view = torch.frombuffer(self.storage, dtype=payload.dtype, count=count, offset=offset).view(shape)
+        rows, cols = _coerce_shape(valid)
+        view[:rows, :cols].copy_(payload[:rows, :cols])
+        view._peer_reserve = self
+        self.live.append(view)
+        self.next_slot = (self.next_slot + 1) % self.depth
+        return _buffer_set_valid(view, valid)
+
+    def free(self, view):
+        if not self.live or self.live[0] is not view:
+            raise ValueError("FIFO free requires the oldest live borrow")
+        self.live.popleft()
+
 def _buffer_alloc_slots(allocate, count, stride, pools, space, address, *descriptor):
     return tuple(allocate(pools, space, None if address is None else address + slot * stride, *descriptor)
                  for slot in range(count))
@@ -983,6 +1014,83 @@ def _tensor_view(tensor, shape, is_dn, valid_shape=None):
         result._pypto_valid_shape = _coerce_shape(valid_shape)
         result._pypto_full_shape = shape
     return result
+
+def _check_mrgsort_row(tensor, name):
+    if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2 or tensor.shape[0] != 1:
+        shape = getattr(tensor, "shape", type(tensor).__name__)
+        raise ValueError(f"mrgsort_format2 {name} must be a 2D single-row tensor, got {shape}")
+
+def _mrgsort_format2(srcs, out_shape, exhausted=False):
+    if not 2 <= len(srcs) <= 4:
+        raise ValueError(f"mrgsort_format2 expects 2-4 sources, got {len(srcs)}")
+    for k, src in enumerate(srcs):
+        _check_mrgsort_row(src, f"src{k}")
+        if src.dtype != srcs[0].dtype:
+            raise ValueError(f"mrgsort_format2 src{k} must match src0 dtype {srcs[0].dtype}, got {src.dtype}")
+    dtype = srcs[0].dtype
+    if dtype not in (torch.float16, torch.float32):
+        raise ValueError(f"mrgsort_format2 expects float16 or float32 sources, got {dtype}")
+
+    # Each 8-byte proposal is [FP32 key, uint32 index] or [FP16 key, FP16 pad, uint32 index].
+    STRUCT_BYTES = 8
+    elems_per_struct = STRUCT_BYTES // srcs[0].element_size()
+    src_counts = []
+    for src in srcs:
+        valid_shape = getattr(src, "_pypto_valid_shape", None)
+        cols = int(src.shape[-1])
+        valid_cols = int(valid_shape[-1]) if valid_shape is not None else cols
+        src_counts.append(max(0, min(valid_cols, cols)) // elems_per_struct)
+
+    # Tensor output spans all physical columns. Tile output is sized by tmp, so it
+    # may truncate the merge. Unwritten columns and partial proposals stay zero.
+    if out_shape is None:
+        out_shape = (1, sum(int(src.shape[-1]) for src in srcs))
+    out = torch.zeros(out_shape, dtype=dtype, device=srcs[0].device)
+    out_structs = int(out_shape[-1]) // elems_per_struct
+    if out_structs == 0 or (exhausted and 0 in src_counts):
+        return out
+
+    # Only keys enter floating-point comparisons. Move whole proposals as int64
+    # so padding and indices (even signaling NaN bit patterns) survive unchanged.
+    keys = []
+    raw_lists = []
+    for src, count in zip(srcs, src_counts):
+        row = src[0, :count * elems_per_struct]
+        keys.append(row[::elems_per_struct].tolist())
+        # A contiguous slice can still start at an unaligned storage offset.
+        if row.storage_offset() % elems_per_struct:
+            row = row.clone()
+        raw_lists.append(row.contiguous().view(torch.int64).tolist() if count else [])
+
+    pos = [0] * len(srcs)
+    chosen = []
+    while len(chosen) < out_structs:
+        pick, pick_key = -1, None
+        for k, count in enumerate(src_counts):
+            if pos[k] == count:
+                continue
+            key = keys[k][pos[k]]
+            # Strict comparison in source order gives lower indices priority on ties.
+            if pick < 0 or key > pick_key:
+                pick, pick_key = k, key
+        if pick < 0:
+            break
+        chosen.append(raw_lists[pick][pos[pick]])
+        pos[pick] += 1
+        # Suspend immediately after emitting the last proposal of the first depleted source.
+        if exhausted and pos[pick] == src_counts[pick]:
+            break
+    if chosen:
+        dst = out[0, :len(chosen) * elems_per_struct].view(torch.int64)
+        dst[:] = torch.tensor(chosen, dtype=torch.int64, device=out.device)
+    return out
+
+def _tile_mrgsort_format2(srcs, tmp, exhausted=False):
+    _check_mrgsort_row(tmp, "tmp")
+    return _mrgsort_format2(srcs, tuple(tmp.shape), exhausted)
+
+def _tensor_mrgsort_format2(srcs, exhausted=False):
+    return _mrgsort_format2(srcs, None, exhausted)
 
 def _fillpad(tensor, pad_mode="zero"):
     valid_shape = getattr(tensor, "_pypto_valid_shape", None)
@@ -1209,6 +1317,23 @@ def _handle_slice(a: list[str], _kw: dict[str, Any]) -> str:
     return f"_tensor_slice({a[0]}, {a[2]}, {a[1]})"
 
 
+def _handle_tile_mrgsort_format2(a: list[str], kw: dict[str, Any]) -> str:
+    if not 3 <= len(a) <= 5:
+        raise ValueError(f"tile.mrgsort_format2 expects 2-4 sources and tmp, got {len(a)} arguments")
+    srcs = ", ".join(a[:-1])
+    tmp = a[-1]
+    exhausted = bool(kw.get("exhausted", False))
+    return f"_tile_mrgsort_format2([{srcs}], {tmp}, exhausted={exhausted})"
+
+
+def _handle_tensor_mrgsort_format2(a: list[str], kw: dict[str, Any]) -> str:
+    if not 2 <= len(a) <= 4:
+        raise ValueError(f"tensor.mrgsort_format2 expects 2-4 sources, got {len(a)} arguments")
+    srcs = ", ".join(a)
+    exhausted = bool(kw.get("exhausted", False))
+    return f"_tensor_mrgsort_format2([{srcs}], exhausted={exhausted})"
+
+
 def _handle_tile_move(a: list[str], kw: dict[str, Any]) -> str:
     value = f"torch.relu({a[0]})" if kw.get("pre_relu") else a[0]
     dtype = kw.get("dtype")
@@ -1323,6 +1448,8 @@ def _handle_tpop_from_aiv(_a: list[str], kw: dict[str, Any]) -> str:
 # fails at import. A bare literal here would instead drop silently out of the membership test in
 # _collect_cross_core_split_from_expr and route the call down the wrong codegen path.
 _CROSS_CORE_SPLIT_OPS = {
+    _ir.get_op("buffer.peer_push").name,
+    _ir.get_op("buffer.peer_pop").name,
     _ir.get_op("tile.tpush_to_aiv").name,
     _ir.get_op("tile.tpush_to_aic").name,
     _ir.get_op("tile.tpop_from_aic").name,
@@ -1600,6 +1727,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tensor.create"] = _handle_create
     m["tensor.full"] = _handle_full
     m["tensor.slice"] = _handle_slice
+    m["tensor.mrgsort_format2"] = _handle_tensor_mrgsort_format2
     m["tensor.read"] = lambda a, _kw: f"{a[0]}[{a[1]}]"
     m["tensor.write"] = lambda a, _kw: f"_write_and_return({a[0]}, {a[1]}, {a[2]})"
 
@@ -1611,6 +1739,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.alloc"] = _handle_create
     m["tile.move"] = _handle_tile_move
     m["tile.slice"] = _handle_slice
+    m["tile.mrgsort_format2"] = _handle_tile_mrgsort_format2
     m["tile.extract"] = _handle_tile_extract
     m["tile.extract_into"] = lambda a, _kw: (
         f"{a[0]}.copy_(_tensor_slice({a[1]}, [{a[2]}, {a[3]}], {a[0]}.shape))"
@@ -1790,6 +1919,10 @@ def _register_ops() -> None:  # noqa: PLR0915
     ):
         m[op_name] = _noop(op_name.split(".")[-1])
 
+    m["buffer.peer_reserve"] = lambda _a, kw: f"_PeerReserve({kw['size']})"
+    m["buffer.peer_reserve_addr"] = lambda a, _kw: a[0]
+    m["buffer.peer_free"] = lambda a, _kw: f"{a[0]}._peer_reserve.free({a[0]})"
+    m["buffer.peer_push"] = lambda a, kw: _handle_tpush_to_aiv([f"_buffer_read({a[0]}, {a[1]})"], kw)
     m["system.aic_initialize_pipe"] = _handle_aic_initialize_pipe
 
 
@@ -1887,6 +2020,7 @@ class TorchCodegen(_ir.IRVisitor):
         self._seen_var_refs: list[_ir.Var] = []
         self._name_counter: dict[str, int] = {}
         self._buffer_pools_name = "buffer_storage"
+        self._has_buffer_reserve = False
         self._yield_targets: list[str] = []  # names to assign on yield
         self._check_shapes: bool = check_shapes
         self._group_meta: dict[str, dict[str, Any]] = group_meta or {}
@@ -2041,6 +2175,7 @@ class TorchCodegen(_ir.IRVisitor):
                 self._emit(f"{name} = {param_name}.shape[{axis}]")
 
     def visit_function(self, func: _ir.Function) -> None:
+        self._has_buffer_reserve = False
         for param in func.params:
             _validate_reference_type(param.type)
         for result_type in func.return_types:
@@ -2174,8 +2309,10 @@ class TorchCodegen(_ir.IRVisitor):
             f"{descriptor.slayout == _ir.TileLayout.row_major}, {descriptor.fractal}"
         )
 
-    def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str]) -> bool:
+    def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str], kw: dict[str, Any]) -> bool:
         op_name = op.op.name
+        if op_name == _ir.get_op("buffer.peer_reserve").name:
+            self._has_buffer_reserve = True
         if op_name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
             descriptor = self._buffer_descriptor(op)
             address = arg_strs[1] if len(arg_strs) == 2 else "None"
@@ -2197,6 +2334,17 @@ class TorchCodegen(_ir.IRVisitor):
             self._expr_result = (
                 f"{prefix}{self._buffer_pools_name}, {descriptor.memory_space.value}, {address}, {args})"
             )
+        elif (
+            self._has_buffer_reserve
+            and op_name == _ir.get_op("system.aiv_initialize_pipe").name
+            and kw.get("dir_mask") == 1
+        ):
+            depth = kw.get("local_slot_num", kw.get("slot_num", 8))
+            self._expr_result = f"{arg_strs[0]}.initialize({kw['slot_size']}, {depth})"
+        elif op_name == _ir.get_op("buffer.peer_pop").name:
+            payload = _handle_tpop_from_aic([], kw)
+            descriptor = self._buffer_descriptor(op)
+            self._expr_result = f"{arg_strs[0]}.pop({payload}, {tuple(descriptor.shape)!r}, {arg_strs[1]})"
         elif op_name == _ir.get_op("buffer.slot").name:
             self._expr_result = f"{arg_strs[0]}[{arg_strs[1]}]"
         elif op_name == _ir.get_op("buffer.subview").name:
@@ -2241,7 +2389,7 @@ class TorchCodegen(_ir.IRVisitor):
         arg_strs = [self._visit_expr_str(a) for a in op.args]
         kw = _reference_call_kwargs(op, arg_strs, self._a5_fixpipe)
 
-        if self._visit_buffer_call(op, arg_strs):
+        if self._visit_buffer_call(op, arg_strs, kw):
             return
         if op_name == _ir.get_op("tensor.view").name:
             if len(arg_strs) >= 4:

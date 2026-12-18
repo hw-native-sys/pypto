@@ -466,7 +466,7 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]):
                 pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
@@ -1782,18 +1782,18 @@ class TestAutoDeriveTaskDependencies:
             @pl.function(type=pl.FunctionType.InCore)
             def fill(
                 self,
-                out: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
+                out: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
+            ) -> pl.Tensor[[4, 8], pl.FP32]:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]):
                 pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
-                scratch: pl.Tensor[[64], pl.FP32],
+                scratch: pl.Tensor[[4, 8], pl.FP32],
                 src: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 8], pl.INT32],
             ):
@@ -1989,7 +1989,7 @@ class TestAutoDeriveTaskDependencies:
                 pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
+            def main(self, scratch: pl.Tensor[[4, 16], pl.FP32]):
                 with pl.scope():
                     produced = self.fill(scratch)
                 with pl.scope():
@@ -2056,12 +2056,12 @@ class TestAutoDeriveTaskDependencies:
             @pl.function(type=pl.FunctionType.InCore)
             def fill(
                 self,
-                out: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            def consume(self, x: pl.Tensor[[4, 16], pl.FP32]):
                 pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)

@@ -17,13 +17,14 @@ protection belong to the launch adapter, not to these Python frames.
 import ctypes
 import importlib
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from pypto.ir._artifact_metadata import ArtifactMetadata
 from pypto.ir.param_info import (
     _DATATYPE_TO_CTYPE,
     ParamInfo,
@@ -46,6 +47,7 @@ class TensorMetadata:
     param_index: int
     direction: ParamDirection
     dtype: DataType
+    torch_dtype: torch.dtype
     shape: tuple[int, ...]
     strides: tuple[int, ...]
     device_index: int
@@ -193,7 +195,7 @@ def _describe_tensor(
     # SHMEM's byte allocation has generic StorageImpl, without NPUStorageDesc.
     # Its validated contiguous views are ND; querying an NPU descriptor is invalid.
     tensor_format = 2 if raw_nd else int(npu.get_npu_format(tensor))
-    native_nz = tensor_format == 29 and info.layout == "NZ" and platform == "a2a3"
+    native_nz = tensor_format == 29 and info.layout == "NZ" and platform in ("a2a3", "a5")
     # torch_npu uses dense NCDHW storage for five-dimensional cache pools.
     if tensor_format not in (0, 2, 30) and not native_nz:
         raise ValueError(
@@ -210,12 +212,14 @@ def _describe_tensor(
     offset, itemsize = int(tensor.storage_offset()), tensor.element_size()
     nbytes, capacity = tensor.numel() * itemsize, storage.nbytes()
     if native_nz:
-        if info.direction != ParamDirection.In or tensor.dtype not in (
-            torch.float16,
-            torch.bfloat16,
-            torch.int8,
-        ):
-            raise ValueError(f"Parameter {info.name!r}: native NZ requires a read-only FP16/BF16/INT8 input")
+        # A5 has been qualified for borrowing BF16 weights only. Format 29 alone
+        # does not establish that the physical layout matches the kernel ABI.
+        dtypes = (torch.bfloat16,) if platform == "a5" else (torch.float16, torch.bfloat16, torch.int8)
+        if info.direction != ParamDirection.In or tensor.dtype not in dtypes:
+            raise ValueError(
+                f"Parameter {info.name!r}: native NZ on {platform} requires a read-only input "
+                f"with dtype in {dtypes}, got {info.direction} {tensor.dtype}"
+            )
         expected = block_nz_shape(tuple(tensor.shape), tensor.dtype)
         physical = _native_storage_shape(tensor)
         normalized = [math.prod(physical[:-4]), *physical[-4:]]
@@ -242,6 +246,7 @@ def _describe_tensor(
         index,
         info.direction,
         info.dtype,
+        tensor.dtype,
         tuple(tensor.shape),
         tuple(tensor.stride()),
         device,
@@ -253,6 +258,112 @@ def _describe_tensor(
         nbytes,
     )
     return TensorArgument(metadata, tensor, storage)
+
+
+def _bind_window_check(window: Any) -> Callable[[], None]:
+    from pypto.runtime.shmem_gloo import COMM_CONTEXT_SIZE, COMM_CTX_SLOT  # noqa: PLC0415
+
+    base, handle = window.tensor, window.handle
+    address, size = window.local_base, window.window_bytes
+    offset = window.offsets.get(COMM_CTX_SLOT)
+    context, pointer = window.device_ctx_tensor, window.device_ctx_ptr
+    if (
+        offset is None
+        or not 0 <= offset <= size - COMM_CONTEXT_SIZE
+        or pointer != address + offset
+        or context is None
+        or context.untyped_storage() is not base.untyped_storage()
+        or context.nbytes != COMM_CONTEXT_SIZE
+    ):
+        raise ValueError("Bound eager SHMEM context must occupy the reserved slot in its window")
+
+    def verify() -> None:
+        if (
+            window.tensor is not base
+            or window.handle is not handle
+            or window.local_base != address
+            or window.window_bytes != size
+            or window.offsets.get(COMM_CTX_SLOT) != offset
+            or window.device_ctx_tensor is not context
+            or window.device_ctx_ptr != pointer
+            or context.data_ptr() != pointer
+            or base.data_ptr() != address
+        ):
+            raise ValueError("Bound eager SHMEM allocation or communication context changed")
+
+    return verify
+
+
+def _check_context_slots(frame: CallFrame, metadata: ArtifactMetadata, windows: tuple[Any, ...]) -> None:
+    bindings = metadata.comm_context_bindings
+    if not bindings:
+        return
+    # TaskArgs copies two independent pools in tuple order. A missing ordinary
+    # scalar would shift every generated context, even with correct pointers.
+    tensor_slots = tuple(i for i, p in enumerate(metadata.parameters) if p.shape is not None)
+    scalar_slots = tuple(i for i, p in enumerate(metadata.parameters) if p.shape is None)
+    if (
+        tuple(arg.metadata.param_index for arg in frame.tensors) != tensor_slots
+        or tuple(arg.param_index for arg in frame.scalars) != scalar_slots
+    ):
+        raise ValueError("Bound eager SHMEM argument order must match the kernel signature")
+    by_tensor = dict(zip(tensor_slots, windows, strict=True))
+    by_scalar = dict(zip(scalar_slots, frame.scalars, strict=True))
+    for slot, index in bindings:
+        window = by_tensor[index]
+        scalar = by_scalar[slot]
+        if window is None or scalar.dtype != DataType.UINT64 or scalar.value != window.device_ctx_ptr:
+            raise ValueError(f"Bound eager SHMEM context slot {slot} must match tensor {index}'s window")
+
+
+def bind_view_check(frame: CallFrame, metadata: ArtifactMetadata) -> Callable[[], None]:
+    """Retain the mappings that supplied lowered context pointers and check every fixed view."""
+    from pypto.runtime.shmem_gloo import require_shmem_window  # noqa: PLC0415
+
+    npu = _load_torch_npu()
+    windows = tuple(getattr(arg.tensor, "_pypto_shmem_window", None) for arg in frame.tensors)
+    if {id(w) for w in windows if w is not None} != {id(w) for w in frame.owners}:
+        raise ValueError("Bound eager frame requires its original SHMEM owners")
+    _check_context_slots(frame, metadata, windows)
+    checks = tuple(_bind_window_check(window) for window in frame.owners)
+
+    def verify() -> None:
+        for check in checks:
+            check()
+        for arg, window in zip(frame.tensors, windows, strict=True):
+            tensor, meta = arg.tensor, arg.metadata
+            if getattr(tensor, "_pypto_shmem_window", None) is not window:
+                raise ValueError(f"SHMEM mapping changed for {meta.name!r}")
+            if window is not None:
+                require_shmem_window(tensor, meta.name, meta.device_index)
+            elif npu.get_npu_format(tensor) != meta.format:
+                raise ValueError(f"Storage format changed for {meta.name!r}")
+            if (
+                tensor.device.type != "npu"
+                or tensor.device.index != meta.device_index
+                or tensor.dtype != meta.torch_dtype
+                or tensor.layout != torch.strided
+                or not tensor.is_contiguous()
+                or tensor.is_conj()
+                or tensor.is_neg()
+                or (tensor.requires_grad and torch.is_grad_enabled())
+                or tuple(tensor.shape) != meta.shape
+                or tuple(tensor.stride()) != meta.strides
+                or tensor.storage_offset() != meta.storage_offset
+                or tensor.data_ptr() != meta.data_ptr
+                or tensor.untyped_storage() is not arg.storage
+                or arg.storage.data_ptr() != meta.storage_ptr
+                or arg.storage.nbytes() != meta.storage_nbytes
+            ):
+                raise ValueError(f"Bound eager view changed for {meta.name!r}")
+            if meta.format == 29:
+                physical = _native_storage_shape(tensor)
+                expected = block_nz_shape(meta.shape, tensor.dtype)
+                if len(physical) < 4 or [math.prod(physical[:-4]), *physical[-4:]] != expected:
+                    raise ValueError(f"Native NZ storage shape changed for {meta.name!r}")
+
+    verify()
+    return verify
 
 
 def _validate_aliases(tensors: Sequence[TensorArgument]) -> None:

@@ -112,9 +112,11 @@ A library of real-world models and primitive tensor functions built **on top of*
 cases in [`tests/ci/pypto_lib_compile.json`](../../../tests/ci/pypto_lib_compile.json).
 Coverage focuses on selected standalone operators, split by platform:
 
-- **A5:** 9 entries under `models/deepseek_v4_1_flash/`: `compressor`,
-  `sparse_attention`, `gate`, `expert_routed`, `expert_shared`, `hc`, `o_proj`,
-  `engram`, and `lm_head`.
+- **A5** runs eight cases under `models/deepseek_v4_1_flash/`, covering `compressor`,
+  `engram`, `mega_moe` (both `bounds` and `shared`), `gate`, `hc`, `lm_head`, and
+  `flashmla`. Restore `o_proj` to the list once the
+  [pypto-lib compile reuse fix](https://github.com/hw-native-sys/pypto-lib/pull/2275)
+  brings it within the 1,800-second limit.
 - **A2/A3:** 10 entries under `models/deepseek_v4_flash_lowlat/`:
   `decode_compressor_ratio128`, `decode_compressor_ratio4`, `decode_sparse_attn_swa`,
   `expert_routed`, `gate`, `hc_post`, `hc_pre`, `o_proj_tp`, `qkv_proj_rope`, and
@@ -260,6 +262,12 @@ Executes compiled programs on Ascend hardware. Manages the three-program executi
 - Handle device memory, synchronization, and handshake protocols
 
 **Interface with pypto:** The orchestration C++ code that pypto generates uses the simpler runtime API (`rt_submit_task`, `make_tensor_external`, etc.), which simpler implements. The runtime API is the contract between pypto's orchestration codegen and simpler.
+
+Building Simpler for A2/A3 hardware requires HCCP and libibverbs development
+headers even for SDMA-only workloads. Set `PTO_HCCP_INCLUDE_DIR` to the directory
+containing `hccp.h` and `hccp_common.h`. If `infiniband/verbs.h` is outside the
+default search path, add its include root to `CMAKE_INCLUDE_PATH` before building
+`runtime/`. Simulator-only builds do not need these headers.
 
 #### The runtime pin
 

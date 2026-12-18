@@ -41,8 +41,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 256  # matches ALLREDUCE_COUNT in simpler allreduce_ring_kernel.cpp
 
@@ -219,34 +218,31 @@ def _build_ring_allreduce_program(n_ranks: int):
     return RingAllReduce
 
 
-class TestL3RingAllReduce:
-    """L3 distributed runtime: N-rank ring allreduce via chunked RS+AG + notify/wait + remote_load."""
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_ring_allreduce(self, test_config, device_ids, n_ranks):
-        """Compile and run ring allreduce for P=2 or P=4; skip when devices are scarce."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"ring allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_ring_allreduce_program(n_ranks)
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks: _build_ring_allreduce_program(r),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _make_rank_inputs(r),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+                },
+                name=f"l3_hand_ring_allreduce_p{n_ranks}",
+                golden=lambda t: _expected_allreduce(t["inputs"]),
+                atol=1e-8,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_allreduce(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"ring allreduce P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_ring_allreduce(case_run):
+    """L3 distributed runtime: N-rank ring allreduce via chunked RS+AG + notify/wait + remote_load."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

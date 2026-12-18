@@ -841,7 +841,7 @@ class PipeFunctionFactsCollector : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (auto call = As<Call>(op->value_)) {
       facts_.definitions[op->var_.get()] = call;
-      if (IsOp(call, "tile.tpop_from_aiv")) {
+      if (IsOp(call, "tile.tpop_from_aiv") && !AsTensorTypeLike(op->var_->GetType())) {
         auto type = As<TileType>(op->var_->GetType());
         INTERNAL_CHECK_SPAN(type, op->span_) << "tile.tpop_from_aiv result must be a TileType";
         facts_.v2c_pops.emplace_back(call, type);
@@ -1247,6 +1247,9 @@ class AdaptManualVtoCPush : public IRMutator {
       return IRMutator::VisitStmt_(op);
     }
     const ExprPtr& source = call->args_[0];
+    // A Tensor push publishes an already-written GM entry; adapting it as a UB
+    // tile would introduce a spurious ND-to-NZ copy.
+    if (AsTensorTypeLike(source->GetType())) return IRMutator::VisitStmt_(op);
     auto src_type = As<TileType>(source->GetType());
     INTERNAL_CHECK_SPAN(src_type, op->span_) << "Internal error: tile.tpush_to_aic source must be a TileType";
 
@@ -2527,6 +2530,11 @@ class SyncPlacementValidator : public IRVisitor {
           << call->op_->name_ << " in a mixed kernel requires core_type=KernelType.AIC or "
           << "KernelType.AIV; an unpinned named event cannot be duplicated";
     }
+    if (op_predicates::IsDCacheBypassWrite(call)) {
+      CHECK_SPAN(ClassifyPlacedCall(call, placement_) != CoreAffinity::SHARED, call->span_)
+          << "A DCache-bypassing tensor.write in a mixed kernel requires a single publishing core. "
+          << "Use an explicitly typed AIC or AIV function, or publish inside pl.split_aiv.";
+    }
     if (core_affinity::IsBufferToken(call)) {
       CHECK_SPAN(ClassifyPlacedCall(call, placement_) != CoreAffinity::SHARED, call->span_)
           << call->op_->name_ << " on PIPE_MTE2 in a mixed kernel requires a single owning core. "
@@ -3333,7 +3341,9 @@ Pass ExpandMixedKernel() {
       func = adapted;
     }
 
-    return std::make_shared<Program>(new_functions, program->name_, program->span_);
+    auto expanded = std::make_shared<Program>(new_functions, program->name_, program->span_);
+    cross_core_pipe::ValidateGmFifoContracts(expanded);
+    return expanded;
   };
 
   return CreateProgramPass(pass_func, "ExpandMixedKernel", kExpandMixedKernelProperties);

@@ -9,11 +9,11 @@
 """Consumed surface of ``simpler.worker``."""
 
 from _task_interface import (
-    CallConfig,
     DeviceMemoryInfo,
+    RuntimeEnv,
 )
 
-from .buffer import Buffer, BufferLocation
+from .buffer import AccessMode, Buffer, BufferLocation
 from .buffer_export import BufferExport
 from .device_memory import DynamicDeviceMemory, FixedDeviceMemory
 from .task_interface import Tensor
@@ -37,7 +37,7 @@ class Worker:
     def __init__(self, level: int, **config: object) -> None: ...
     def init(
         self,
-        prewarm_config: CallConfig | None = ...,
+        runtime_env: RuntimeEnv | None = ...,
         *,
         _startup_deadline: float | None = ...,
         borrowed_context_generation: int | None = ...,
@@ -53,6 +53,9 @@ class Worker:
     def export_buffer(self, buffer: Buffer) -> BufferExport: ...
     def release_export(self, exported: BufferExport) -> None: ...
     def check_exports_retired(self) -> None: ...
+    def register_device_storage(
+        self, owner: object, *, address: int, nbytes: int, access: AccessMode = ...
+    ) -> Buffer: ...
     def release_buffer(self, buffer: Buffer) -> None: ...
     def create_buffer(self, nbytes: int) -> Buffer: ...
     def copy_to(

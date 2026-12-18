@@ -104,6 +104,9 @@ std::vector<std::string> GetSizeCodes(const std::vector<ir::ExprPtr>& exprs, cod
 bool BeginNonEmptyRegion(const std::vector<ir::ExprPtr>& extents, codegen::PTOCodegen& codegen,
                          const std::vector<std::string>& index_values = {});
 void EndNonEmptyRegion(bool guarded, codegen::PTOCodegen& codegen);
+/// Both tile.load and tile.gather_row lower to TLOAD. Render the L2 hint
+/// together with the layout and any A2/A3 bypass offset on this transfer.
+std::string GetLoadAttributes(const ir::CallPtr& op, const std::string& layout, codegen::PTOCodegen& codegen);
 bool ExprsEquivalentForSubview(const ir::ExprPtr& lhs, const ir::ExprPtr& rhs);
 codegen::TileTypeComponents InferSubviewTileTypeComponents(const ir::TileType& source_tile_type,
                                                            const ir::MakeTuple& shape_tuple,
@@ -157,6 +160,10 @@ std::string MaterializeSubviewOperandIfNeeded(const ir::ExprPtr& expr, codegen::
 void CheckSubviewTileCompat(const ir::TileType& source, const ir::TileType& result,
                             const std::string& op_name);
 std::string EmitIndexOperand(codegen::PTOCodegen& codegen, const ir::ExprPtr& expr, std::string_view context);
+
+void EmitPeerReserve(const ir::CallPtr& op, codegen::PTOCodegen& codegen);
+void EmitBufferPeerTransport(const ir::CallPtr& op, codegen::PTOCodegen& codegen,
+                             const std::pair<std::string, std::string>& valid = {});
 
 }  // namespace pto_ops_detail
 

@@ -9,8 +9,6 @@
 
 """Dynamic shape variables for use in type annotations."""
 
-from typing import Any
-
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import Expr, ScalarType, Span, Var
 
@@ -40,7 +38,7 @@ class DynVar(Scalar):
         # Lazily populated on first use by TypeResolver.  Once set, all parsers
         # that encounter this DynVar object share the same ir.Var instance,
         # ensuring structural equality across @pl.function boundaries.
-        self._ir_var: Any = None
+        self._ir_var: Var | None = None
         # Bypass Scalar.__init__ (which requires dtype or expr) and set
         # its fields directly.  The actual expr is provided lazily via unwrap().
         self.dtype = DataType.INDEX

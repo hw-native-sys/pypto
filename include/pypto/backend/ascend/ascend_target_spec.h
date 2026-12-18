@@ -66,6 +66,8 @@ struct AscendMemorySpec {
   uint32_t recommended_innermost_dim_bytes = 0;
   /// A5 also transfers boxed 64-bit integers and byte floats from Vec to NZ GM.
   bool supports_extended_nz_dma_types = false;
+  /// Host-backed domains need an SDMA workspace to map other ranks' windows.
+  bool requires_sdma_for_host_peers = false;
   [[nodiscard]] bool SupportsNzDmaDataType(DataType dtype) const;
 };
 
@@ -75,6 +77,7 @@ struct AscendTargetSpec {
   AscendMemorySpec memory;
   bool supports_matmul_tf32;
   bool supports_extended_cache_policy;
+  bool supports_scalar_dcache_bypass;
   bool supports_atomic_add_bf16;
   bool supports_intra_block_pipe_s;
   int max_intra_block_static_event_id;

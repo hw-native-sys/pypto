@@ -2073,6 +2073,68 @@ class TestInlineTileArgumentContracts:
 class TestInlineFunctionsDynamicTypes:
     """Inlined tensor types must reference the caller's values and dimensions."""
 
+    def test_tile_create_preserves_mx_layout_with_runtime_slot(self):
+        """A dynamic slot selects storage without changing the NN layout required by RightScale."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Inline)
+            def next_slot(self, i: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                return i + 1
+
+            @pl.function(type=pl.FunctionType.AIC)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                k = self.next_slot(i)
+                _page: pl.Tile[
+                    [128, 160],
+                    pl.FP8E8M0,
+                    pl.MemRef("scales", slots=2)[k % 2],
+                    pl.Mem.Mat,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
+                ] = pl.tile.create([128, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIC)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                k = i + 1
+                _page: pl.Tile[
+                    [128, 160],
+                    pl.FP8E8M0,
+                    pl.MemRef("scales", slots=2)[k % 2],
+                    pl.Mem.Mat,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
+                ] = pl.tile.create([128, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
+
+        after = passes.inline_functions()(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(passes.convert_to_ssa()(after), passes.convert_to_ssa()(Expected))
+
+    def test_tile_create_remaps_inline_valid_shape(self):
+        """A cloned allocation must keep its valid extent and bind it to the caller's expression."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Inline)
+            def allocate(self, rows: pl.Scalar[pl.INDEX]):
+                _scratch: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[rows, 64])] = (
+                    pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)
+                )
+
+            @pl.function(type=pl.FunctionType.AIV)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                self.allocate(i + 1)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIV)
+            def main(self, i: pl.Scalar[pl.INDEX]):
+                _scratch: pl.Tile[[16, 64], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[i + 1, 64])] = (
+                    pl.tile.create([16, 64], pl.FP32, target_memory=pl.Mem.Vec)
+                )
+
+        ir.assert_structural_equal(passes.inline_functions()(Before), Expected)
+
     def test_dynamic_tpop_preserves_declared_result_type(self):
         """Unknown op inference must retain the remapped explicit tile type."""
         formal_rows = pl.dynamic("FORMAL_ROWS")
@@ -3717,9 +3779,49 @@ class TestInlineFunctionsParamRebinding:
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_task_id_arguments_bind_once_for_spmd_dependencies(self):
+        """Scope deps need variables. Both consumers must share the same dummy task (#3830)."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Inline, auto_scope=False)
+            def consume(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                initial: pl.Scalar[pl.TASK_ID],
+                ready: pl.Scalar[pl.TASK_ID],
+                prior: pl.Scalar[pl.TASK_ID],
+            ):
+                with pl.spmd(1, deps=[initial, ready]):
+                    pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+                with pl.spmd(1, deps=[ready, prior]):
+                    pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                named = pl.system.task_dummy(deps=[])
+                self.consume(x, pl.system.task_invalid(), pl.system.task_dummy(deps=[]), named)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                named = pl.system.task_dummy(deps=[])
+                initial = pl.system.task_invalid()
+                ready = pl.system.task_dummy(deps=[])
+                with pl.spmd(1, deps=[initial, ready]):
+                    pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+                with pl.spmd(1, deps=[ready, named]):
+                    pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+
+        after = passes.inline_functions()(Before)
+        ir.assert_structural_equal(after, Expected)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SSAForm)
+        assert passes.PropertyVerifierRegistry.verify(props, passes.convert_to_ssa()(after)) == []
+
     def test_scalar_expression_arg_is_substituted_in_place(self):
-        """A read-only scalar arg is not bound: only computed tensor / tile args
-        are, so scalar expressions keep folding into the callee body."""
+        """Ordinary read-only scalar expressions keep folding into the callee body."""
 
         @pl.program
         class Before:

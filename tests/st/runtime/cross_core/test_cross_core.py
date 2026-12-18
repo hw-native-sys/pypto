@@ -31,6 +31,7 @@ import pytest
 import torch
 from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from pypto import ir
 from pypto.pypto_core.passes import MemoryPlanner
 
 M = 32
@@ -61,7 +62,11 @@ SLOTNUM_LOCAL_SLOT_NUM = 4
 SLOTNUM_BUFFER_SIZE = SLOTNUM_SLOT_SIZE * SLOTNUM_LOCAL_SLOT_NUM
 
 
-_LOAD_POLICIES = [policy for policy in pl.CachePolicy if int(policy) >= 2]
+_LOAD_POLICIES = [
+    policy
+    for policy in pl.CachePolicy
+    if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+]
 _STORE_POLICIES = [
     policy
     for policy in _LOAD_POLICIES
@@ -325,7 +330,10 @@ def c2v_nosplit(
     return c
 
 
-def _c2v_receive_wrap_case(dynamic_wait):
+def _c2v_receive_wrap_case(variant, planner, enabled):
+    dynamic_wait = variant == "dynamic_wait"
+    direct_store = variant == "direct_store"
+
     @pl.jit.incore(level=pl.Level.AIC)
     def cube(x: pl.Tensor[[48, 16], pl.FP16]):
         peer = pl.import_peer_buffer(name="ring", peer_func="vector")
@@ -350,9 +358,13 @@ def _c2v_receive_wrap_case(dynamic_wait):
         # Three distinct receive sites wrap the two-slot ring.
         for i in pl.unroll(3):
             value: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
-            doubled = pl.add(value, value)
-            pl.tfree_to_aic(value)
-            out = pl.store(doubled, [16 * i, 0], out)
+            if direct_store:
+                out = pl.store(value, [16 * i, 0], out)
+                pl.tfree_to_aic(value)
+            else:
+                doubled = pl.add(value, value)
+                pl.tfree_to_aic(value)
+                out = pl.store(doubled, [16 * i, 0], out)
         return out
 
     @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -368,18 +380,108 @@ def _c2v_receive_wrap_case(dynamic_wait):
 
     def golden(tensors):
         x = tensors["x"].float()
-        return 2 * (x @ x[:16])
+        product = x @ x[:16]
+        return product if direct_store else 2 * product
 
-    name = "c2v_receive_wrap_dynamic_wait" if dynamic_wait else "c2v_receive_wrap_plain"
-    return st.case(
-        main, torch.randn(48, 16, dtype=torch.float16), torch.zeros(48, 16), name=name, golden=golden
+    mode = "default" if enabled else "tile"
+    name = f"c2v_receive_wrap_{variant}_{planner.name.lower()}_{mode}"
+    case = st.case(
+        main,
+        inputs={
+            "x": st.randn((48, 16), torch.float16, seed=0),
+            "out": st.zeros((48, 16), torch.float32),
+        },
+        name=name,
+        golden=golden,
+    )
+    options = {} if enabled else {"enable_buffer_ir": False}
+    return pytest.param(
+        variant, planner, enabled, case, id=name, marks=pytest.mark.compile(memory_planner=planner, **options)
     )
 
 
+def _fifo_calls(body: ir.Stmt, *names: str) -> list[tuple[ir.AssignStmt | ir.EvalStmt, ir.Call]]:
+    """Find calls in statement order within one straight-line region."""
+    ops = {ir.get_op(name).name for name in names}
+    calls = []
+    for stmt in ir.flatten_to_stmts(body):
+        if isinstance(stmt, ir.AssignStmt):
+            expr = stmt.value
+        elif isinstance(stmt, ir.EvalStmt):
+            expr = stmt.expr
+        else:
+            continue
+        if isinstance(expr, ir.Call) and expr.op.name in ops:
+            calls.append((stmt, expr))
+    return calls
+
+
 @pytest.mark.platforms("a2a3", "a2a3sim")
-@st.cases(_c2v_receive_wrap_case(False), _c2v_receive_wrap_case(True))
-def test_c2v_receive_wrap(case_run):
+@pytest.mark.ci_unscheduled(
+    tier="quarantine",
+    reason="PTOAS can mix data from the first and third transfers when a C2V receive slot wraps.",
+    issue="https://github.com/hw-native-sys/PTOAS/issues/1875",
+)
+@pytest.mark.parametrize(
+    "variant, planner, enabled, _st_case",
+    [
+        _c2v_receive_wrap_case(variant, planner, enabled)
+        for variant in ("plain", "dynamic_wait", "direct_store")
+        for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
+        for enabled in (True, False)
+    ],
+)
+def test_c2v_receive_wrap(test_runner, _cache_case_run, variant, planner, enabled):
+    """Compare three transfers through two local slots against the same golden in both IR modes."""
+    case_run, work_dir = _cache_case_run
     case_run.assert_passed()
+    assert test_runner.config.memory_planner == case_run.case.get_memory_planner() == planner
+    assert case_run.case.get_enable_buffer_ir() == enabled
+    receipt = work_dir / "buffer_ir.msgpack"
+    if not enabled:
+        assert not receipt.exists()
+        return
+
+    # The harness permits whole-group fallback. Require the executed FIFO to use Buffer IR.
+    program = ir.deserialize(receipt.read_bytes())
+    assert isinstance(program, ir.Program)
+    (cube,) = [f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC]
+    (vector,) = [f for f in program.functions.values() if f.func_type == ir.FunctionType.AIV]
+    for endpoint in (cube, vector):
+        assert endpoint.ir_stage == ir.FunctionIRStage.Buffer
+        assert endpoint.params[-1].name_hint == "__gm_pipe_buffer"
+        assert endpoint.param_directions[-1] == ir.ParamDirection.Out
+
+    ((_, init),) = _fifo_calls(vector.body, "system.aiv_initialize_pipe")
+    assert init.kwargs["local_slot_num"] == 2
+    assert len(_fifo_calls(cube.body, "buffer.peer_push")) == 3
+    # The secondary lane replays empty receives but still owes all three FIFO credits.
+    assert vector.attrs["dual_aiv_dispatch"]
+    branch = ir.flatten_to_stmts(vector.body)[-1]
+    assert isinstance(branch, ir.IfStmt) and branch.has_else()
+    for lane, extent in ((branch.then_body.stmts, 16), (branch.else_body.stmts, 0)):
+        pops = _fifo_calls(lane, "buffer.peer_pop")
+        assert len(pops) == 3
+        for _, pop in pops:
+            valid = pop.args[1]
+            assert isinstance(valid, ir.MakeTuple) and len(valid.elements) == 2
+            assert all(isinstance(dim, ir.ConstInt) and dim.value == extent for dim in valid.elements)
+        assert len(_fifo_calls(lane, "buffer.peer_free")) == 3
+        if variant == "direct_store":
+            pop_op, store_op, free_op = "buffer.peer_pop", "buffer.store", "buffer.peer_free"
+            transfers = _fifo_calls(lane, pop_op, store_op, free_op)
+            # The replay lane pays back FIFO credits without writing the output.
+            lane_order = (pop_op, store_op, free_op) if extent else (pop_op, free_op)
+            order = [ir.get_op(name).name for name in lane_order]
+            assert [call.op.name for _, call in transfers] == order * 3
+            for i in range(0, len(transfers), len(order)):
+                pop_stmt, _ = transfers[i]
+                assert isinstance(pop_stmt, ir.AssignStmt)
+                for _, use in transfers[i + 1 : i + len(order)]:
+                    assert use.args[0].same_as(pop_stmt.var)
+        result = ir.flatten_to_stmts(lane)[-1]
+        assert isinstance(result, ir.ReturnStmt)
+        assert result.value[-1].same_as(vector.params[-1])
 
 
 class C2VNoSplitTest(PTOTestCase):
@@ -983,18 +1085,20 @@ def _l2_hint_case(load_hint, store_hint, planner):
     ) -> pl.Tensor[[64, 32], pl.FP32]:
         return hinted_kernel(x, y, out)
 
-    x = (torch.arange(64 * 32).reshape(64, 32) % 127 - 63).float()
-    y = (torch.arange(64 * 32).reshape(64, 32) % 31 - 15).float()
-    return st.case(
-        hinted_add,
-        x,
-        y,
-        torch.full_like(x, float("nan")),
-        name=f"l2_{load_hint.name}_{store_hint.name}_{planner.name}",
-        golden=lambda tensors: tensors["x"] + tensors["y"],
-        memory_planner=planner,
-        rtol=0.0,
-        atol=0.0,
+    return pytest.param(
+        st.case(
+            hinted_add,
+            inputs=lambda: {
+                "x": (torch.arange(64 * 32).reshape(64, 32) % 127 - 63).float(),
+                "y": (torch.arange(64 * 32).reshape(64, 32) % 31 - 15).float(),
+                "out": torch.full((64, 32), float("nan"), dtype=torch.float32),
+            },
+            name=f"l2_{load_hint.name}_{store_hint.name}_{planner.name}",
+            golden=lambda tensors: tensors["x"] + tensors["y"],
+            rtol=0.0,
+            atol=0.0,
+        ),
+        marks=pytest.mark.compile(memory_planner=planner),
     )
 
 
@@ -1024,6 +1128,63 @@ def test_l2_hints_preserve_results(_cache_case_run):
     assert "__pypto_l2_hint" not in cpp
 
 
+@pl.jit
+def _gather_cache_windows(
+    main_kv: pl.Tensor[[4, 512], pl.INT8],
+    extra_kv: pl.Tensor[[4, 512], pl.INT8],
+    seed: pl.Tensor[[6, 544], pl.INT8],
+    out: pl.Out[pl.Tensor[[6, 544], pl.INT8]],
+) -> pl.Tensor[[6, 544], pl.INT8]:
+    with pl.at(level=pl.Level.CORE_GROUP):
+        buf = pl.load(seed, [0, 0], [6, 544])
+        # Finish the sentinel DMA before the two partial writes reuse its UB
+        # addresses. The two gathers write disjoint rows and can run together.
+        pl.system.barrier(pipe=pl.PipeType.MTE2)
+        buf = pl.tile.gather_row(
+            buf,
+            main_kv,
+            [0, 0],
+            [2, 0],
+            [2, 544],
+            valid_shape=[2, 512],
+            cache=pl.CachePolicy.NORMAL_LAST_VICTIM,
+        )
+        buf = pl.tile.gather_row(
+            buf, extra_kv, [2, 0], [0, 0], [2, 544], valid_shape=[2, 512], cache=pl.CachePolicy.NOT_ALLOC_KEEP
+        )
+        out = pl.store(buf, [0, 0], out)
+    return out
+
+
+def _gather_cache_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    # Preserve both the 32-byte pitch gap and the two unaddressed rows.
+    expected = tensors["seed"].clone()
+    expected[:2, :512] = tensors["main_kv"][2:]
+    expected[2:4, :512] = tensors["extra_kv"][:2]
+    return expected
+
+
+@pytest.mark.platforms("a5", "a5sim")
+@st.cases(
+    st.case(
+        _gather_cache_windows,
+        inputs=lambda: {
+            "main_kv": (torch.arange(4 * 512).reshape(4, 512) % 101 + 1).to(torch.int8),
+            "extra_kv": -(torch.arange(4 * 512).reshape(4, 512) % 101 + 1).to(torch.int8),
+            "seed": torch.full((6, 544), 113, dtype=torch.int8),
+            "out": torch.zeros((6, 544), dtype=torch.int8),
+        },
+        name="l2_gather_padded_windows",
+        golden=_gather_cache_golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+)
+def test_gather_row_l2_hints_preserve_padding(case_run: st.CaseRun) -> None:
+    """Two differently hinted GM reads update disjoint windows of one UB tile."""
+    case_run.assert_passed()
+
+
 def _scope_rebind_case(policy, planner, explicit_default):
     override = pl.CachePolicy.DEFAULT if explicit_default else None
 
@@ -1040,18 +1201,28 @@ def _scope_rebind_case(policy, planner, explicit_default):
         return out
 
     name = f"l2_scope_rebind_{policy.name}_{explicit_default}_{planner.name}"
-    x = (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float()
     case = st.case(
         scoped_rebind,
-        x,
-        torch.full_like(x, float("nan")),
+        inputs={
+            "x": st.tensor(
+                (32, 32),
+                torch.float32,
+                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
+            ),
+            "out": st.full((32, 32), float("nan"), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["x"] * 4,
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, explicit_default, case, id=name)
+    return pytest.param(
+        policy,
+        explicit_default,
+        case,
+        id=name,
+        marks=pytest.mark.compile(memory_planner=planner),
+    )
 
 
 @pytest.fixture
@@ -1118,20 +1289,26 @@ def _scope_conditional_rebind_case(policy, planner, take_then):
         return out
 
     name = f"l2_scope_if_{take_then}_{policy.name}_{planner.name}"
-    x = (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float()
     factor = 4 if take_then else 6
     case = st.case(
         scoped_conditional_rebind,
-        x,
-        torch.tensor([int(take_then)], dtype=torch.int32),
-        torch.full_like(x, float("nan")),
+        inputs={
+            "x": st.tensor(
+                (32, 32),
+                torch.float32,
+                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
+            ),
+            "flags": st.tensor(
+                (1,), torch.int32, init=lambda: torch.tensor([int(take_then)], dtype=torch.int32)
+            ),
+            "out": st.full((32, 32), float("nan"), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["x"] * factor,
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, case, id=name)
+    return pytest.param(policy, case, id=name, marks=pytest.mark.compile(memory_planner=planner))
 
 
 @pytest.mark.platforms("a5", "a5sim")
@@ -1198,19 +1375,29 @@ def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps)
 
     kind = "while" if use_while else "for"
     name = f"l2_scope_loop_{kind}_{steps}_{policy.name}_{explicit_default}_{planner.name}"
-    x = (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float()
     case = st.case(
         scoped_loop_rebind,
-        x,
-        torch.tensor([steps], dtype=torch.int32),
-        torch.full_like(x, float("nan")),
+        inputs={
+            "x": st.tensor(
+                (32, 32),
+                torch.float32,
+                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
+            ),
+            "counts": st.tensor((1,), torch.int32, init=lambda: torch.tensor([steps], dtype=torch.int32)),
+            "out": st.full((32, 32), float("nan"), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["x"] * (4 + 2 * steps),
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, explicit_default, case, id=name)
+    return pytest.param(
+        policy,
+        explicit_default,
+        case,
+        id=name,
+        marks=pytest.mark.compile(memory_planner=planner),
+    )
 
 
 @pytest.mark.platforms("a5", "a5sim")
@@ -1268,16 +1455,21 @@ def _acc_store_cache_case(policy, planner, quantized, with_relu):
     name = f"l2_acc_{policy.name}_quant{quantized}_relu{with_relu}_{planner.name}"
     case = st.case(
         acc_writeback,
-        (torch.arange(16 * 64).reshape(16, 64) % 7 - 3).half(),
-        (torch.arange(32 * 64).reshape(32, 64) % 5 - 2).half(),
-        torch.full((16, 32), float("nan"), dtype=torch.float16),
+        inputs={
+            "x": st.tensor(
+                (16, 64), torch.float16, init=lambda: (torch.arange(16 * 64).reshape(16, 64) % 7 - 3).half()
+            ),
+            "y": st.tensor(
+                (32, 64), torch.float16, init=lambda: (torch.arange(32 * 64).reshape(32, 64) % 5 - 2).half()
+            ),
+            "out": st.full((16, 32), float("nan"), torch.float16),
+        },
         name=name,
         golden=golden,
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, case, id=name)
+    return pytest.param(policy, case, id=name, marks=pytest.mark.compile(memory_planner=planner))
 
 
 @pytest.mark.platforms("a5", "a5sim")
@@ -1365,9 +1557,11 @@ def _direct_push(final: bool, *, bf16: bool):
 
 
 def _direct_push_case(final: bool, *, bf16: bool = False):
-    a = torch.arange(1, 65, dtype=torch.bfloat16).reshape(64, 1).expand(64, 64).contiguous()
-    b = torch.arange(1, 129, dtype=torch.bfloat16).expand(64, 128).contiguous()
-    out = torch.zeros(64, 128, dtype=torch.bfloat16 if bf16 else torch.float32)
+    def build_inputs():
+        a = torch.arange(1, 65, dtype=torch.bfloat16).reshape(64, 1).expand(64, 64).contiguous()
+        b = torch.arange(1, 129, dtype=torch.bfloat16).expand(64, 128).contiguous()
+        out = torch.zeros(64, 128, dtype=torch.bfloat16 if bf16 else torch.float32)
+        return {"a": a, "b": b, "out": out}
 
     def golden(tensors):
         product = tensors["a"].float() @ tensors["b"].float()
@@ -1379,9 +1573,7 @@ def _direct_push_case(final: bool, *, bf16: bool = False):
     name = "direct_bf16_selected_lane" if bf16 else ("direct_final" if final else "direct_column_fragments")
     return st.case(
         _direct_push(final, bf16=bf16),
-        a,
-        b,
-        out,
+        inputs=build_inputs,
         name=name,
         golden=golden,
         rtol=0,
@@ -1475,16 +1667,24 @@ def _quantized_peer_windows(
 
 
 def _quantized_peer_case():
-    generator = torch.Generator().manual_seed(0)
-    a = torch.randint(-4, 5, (64, 64), dtype=torch.int8, generator=generator)
-    b = torch.randint(-4, 5, (64, 128), dtype=torch.int8, generator=generator)
-    factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
-    coefficient = torch.tensor([0.5], dtype=torch.float32)
-    factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
-    words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    def build_inputs():
+        generator = torch.Generator().manual_seed(0)
+        a = torch.randint(-4, 5, (64, 64), dtype=torch.int8, generator=generator)
+        b = torch.randint(-4, 5, (64, 128), dtype=torch.int8, generator=generator)
+        factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
+        coefficient = torch.tensor([0.5], dtype=torch.float32)
+        factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
+        words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+        return {
+            "a": a,
+            "b": b,
+            "coefficient": coefficient,
+            "words": words,
+            "out": torch.zeros(64, 64, dtype=torch.float16),
+        }
 
-    # pytest-forked collects every case in the parent. Compute the reference matmul in the case worker.
     def golden(tensors):
+        factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
         product = (tensors["a"].int() @ tensors["b"].int()).float()
         lane0 = product[:32, :64].relu() * 0.5
         lane0[:16, 32:] = product[48:, 64:96] * 0.125
@@ -1494,11 +1694,7 @@ def _quantized_peer_case():
 
     return st.case(
         _quantized_peer_windows,
-        a,
-        b,
-        coefficient,
-        words,
-        torch.zeros(64, 64, dtype=torch.float16),
+        inputs=build_inputs,
         golden=golden,
         atol=0,
         rtol=0,
@@ -1618,11 +1814,16 @@ def _layout_writeback(
             out = group(a, b, out)
         return out
 
-    generator = torch.Generator().manual_seed(369)
-    a = torch.randint(-4, 5, (32, 32), generator=generator).half()
-    b = torch.randint(-4, 5, (32, 64), generator=generator).half()
-    if integer:
-        a, b = a.to(torch.int8), b.to(torch.int8)
+    def build_inputs():
+        generator = torch.Generator().manual_seed(369)
+        a = torch.randint(-4, 5, (32, 32), generator=generator).half()
+        b = torch.randint(-4, 5, (32, 64), generator=generator).half()
+        if integer:
+            a, b = a.to(torch.int8), b.to(torch.int8)
+        out = torch.zeros(
+            2 * rows, cols, dtype=torch.int32 if integer else (torch.float32 if split else torch.float16)
+        )
+        return {"a": a, "b": b, "out": out}
 
     def packed(values):
         if layout == "dn":
@@ -1654,11 +1855,7 @@ def _layout_writeback(
 
     return st.case(
         main,
-        a,
-        b,
-        torch.zeros(
-            2 * rows, cols, dtype=torch.int32 if integer else (torch.float32 if split else torch.float16)
-        ),
+        inputs=build_inputs,
         name=f"direct_{layout}_split{split}_f{fractal}_partial{int(partial_source)}_{transfer}_i{int(integer)}",
         golden=golden,
         atol=0,

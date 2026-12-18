@@ -131,7 +131,7 @@ def test_deferred_symbols_are_namespace_qualified() -> None:
 
     ``is_deferred`` matches the fully qualified name only, so an entry never
     exempts the same bare name elsewhere. ``pld.tile.put_async`` was the original
-    negative case; it is now deferred in its own right, so the check uses
+    negative case; it is now documented with its V2 controls, so the check uses
     ``pld.tensor.put``, which shares a prefix with a deferred entry but is a
     different, documented operator.
 
@@ -140,6 +140,7 @@ def test_deferred_symbols_are_namespace_qualified() -> None:
     sit ready to suppress a real gap if the alias were added later.
     """
     assert coverage.is_deferred("pld.tensor.put_async")
+    assert not coverage.is_deferred("pld.tile.put_async")
     assert not coverage.is_deferred("pld.tile.get_async")
     assert not coverage.is_deferred("pld.put_async")
     assert not coverage.is_deferred("pl.put_async")

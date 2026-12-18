@@ -267,7 +267,33 @@ Pass SynthesizeAllReduceSignals();
 Pass MaterializeCommDomainScopes();
 
 /**
- * @brief Lower host-level ``pld.tensor.allreduce`` calls to internal builtin chip dispatches.
+ * @brief Collapse redundant ``pld.system.make_session`` calls onto a shared anchor.
+ *
+ * Keys a session by ``(engine, originating window)`` — the distributed tensor its communication
+ * context was queried from, not the context value. Two ``make_session`` calls with an equal key
+ * construct interchangeable sessions, since a session is peer-independent, carries no
+ * per-query state, and is reused across every submission issued on it. Runs right after
+ * ``MaterializeCommDomainScopes``: keeps the first call per key per anchor-visible region as
+ * the anchor and redirects every dominated duplicate's result onto it, dropping the duplicate
+ * statement where its enclosing block allows. Never moves a call, so this is redundant-call
+ * elimination only, not a hoist.
+ *
+ * The branch and loop boundary is **one-way**: an anchor established before a conditionally
+ * executed region dominates it and is reused inside, but an anchor the region constructs
+ * itself does not escape to code after it or to a sibling arm, since the region is not proven
+ * to run. A ``ScopeStmt`` boundary blocks both directions, because a scope may be dispatched
+ * on a different physical lane. Declining to merge is always correct, so both rules err that
+ * way. See ``materialize_async_sessions_pass.cpp`` for the exact anchor-visibility rules.
+ *
+ * A second stage then stamps each tile submission's completion mode and gives an event-only
+ * ``pld.system.wait_event`` the session its transfer was issued on. Both are IR-visible
+ * rewrites, so a caller running this pass gets more than duplicate removal.
+ */
+Pass MaterializeAsyncSessions();
+
+/**
+ * @brief Lower HOST collectives to per-rank dispatches. Mesh and ring AllReduce
+ * accept a static core_num. Ring uses one group of P signal columns per block.
  */
 Pass LowerHostTensorCollectives();
 
@@ -282,9 +308,15 @@ Pass LowerHostTensorCollectives();
  * own task DAG, so ``compute -> collective -> consume`` is ordered by ordinary
  * TensorMap dependencies and the host dispatches one pipeline per rank.
  *
- * ``pld.tensor.all_to_all_v`` is supported with a compile-time ``core_num``: the
- * pass folds the admitted block count ``B = CalAllToAllVBlocks(P, L)`` and launches
- * ``B`` blocks; a runtime ``core_num`` is rejected.
+ * Mesh and ring ``pld.tensor.allreduce`` require an explicit INT32 signal and
+ * take a positive constant or runtime ``Scalar[INT16]`` width per rank. The
+ * kernel checks the signal layout against the bound communication domain.
+ * Ring supports FP32 Sum with one group of P signal columns per block in
+ * each of ``2*(P-1)+1`` rows for P ranks.
+ *
+ * ``pld.tensor.all_to_all_v`` is supported with either a compile-time or a
+ * runtime ``core_num``. The first signal dimension must equal the destination
+ * communicator's rank count. Literal limits fold during lowering.
  */
 Pass LowerL2TensorCollectives();
 

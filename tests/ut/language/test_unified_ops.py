@@ -27,6 +27,7 @@ import pypto.language.op as language_op
 import pytest
 from pypto import DataType, ir
 from pypto.language.op import tile_ops, unified_ops
+from pypto.language.parser.diagnostics import ParserSyntaxError
 from pypto.language.typing import Scalar, Tensor, Tile
 
 
@@ -2186,6 +2187,59 @@ class TestCastSaturationMode:
         else:
             assert "saturation_mode" not in printed
         ir.assert_structural_equal(pl.parse(printed), kernel)
+
+
+def test_select_dispatch_register_values():
+    mask = pl.reg.full_mask(lanes=128)
+    v = pl.reg.broadcast(1, lanes=128, dtype=pl.FP32)
+    s = Scalar(expr=ir.Var("threshold", ir.ScalarType(pl.FP32), ir.Span.unknown()))
+    assert pl.select is language_op.select is unified_ops.select
+    for left, right in [(v, v), (s, v), (v, 2), (1.5, pl.select(mask, v, s))]:
+        ir.assert_structural_equal(
+            pl.select(mask, left, right).unwrap(), pl.reg.select(mask, left, right).unwrap()
+        )
+    with pytest.raises(TypeError, match="MaskReg condition"):
+        pl.select(v, v, 0)
+    with pytest.raises(TypeError, match="at least one VecReg"):
+        pl.select(mask, 1, 2)
+    with pytest.raises(TypeError, match="lanes"):
+        pl.select(pl.reg.full_mask(lanes=64), v, 0)
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        pl.select(mask, v, pl.reg.broadcast(1, lanes=128, dtype=pl.INT32))
+
+
+def test_select_dispatch_tile_tail():
+    view = ir.TileView(valid_shape=[11, 100], stride=[], start_offset=None)
+    t = Tile(expr=ir.Var("t", ir.TileType([16, 128], pl.FP32, tile_view=view), ir.Span.unknown()))
+    mask = pl.tile.cmps(t, 0.0, cmp_type=4)
+    for left, right in [(t, t), (t, 0.0), (0.0, t)]:
+        result = pl.select(mask, left, right).unwrap()
+        ir.assert_structural_equal(result, pl.tile.select(mask, left, right).unwrap())
+        assert isinstance(result.type, ir.TileType) and result.type.tile_view is not None
+        for actual, expected in zip(result.type.tile_view.valid_shape, view.valid_shape, strict=True):
+            ir.assert_structural_equal(actual, expected)
+
+
+@pytest.mark.parametrize("condition", ["tensor", "scalar"])
+def test_select_requires_predicate_condition(condition):
+    v = (
+        _tensor("v", [128])
+        if condition == "tensor"
+        else Scalar(expr=ir.Var("s", ir.ScalarType(pl.INT32), ir.Span.unknown()))
+    )
+    with pytest.raises(TypeError, match="expected a MaskReg or Tile condition"):
+        pl.select(v, 1, 2)  # type: ignore[arg-type]
+
+
+def test_unified_select_checks_scope_before_dispatch():
+    with pytest.raises(ParserSyntaxError, match="reg operations require RegScope"):
+        pl.parse("""
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(src: pl.Tile[[128], pl.FP32, pl.Mem.Vec]):
+    with pl.reg_scope():
+        v = pl.reg.load(src, lanes=128)
+    y = pl.select(condition=v, true_value=v, false_value=0)
+""")
 
 
 if __name__ == "__main__":

@@ -25,8 +25,7 @@ excludes simulator and a5 targets instead of treating either as a no-op path.
 
 import pypto.language as pl
 import pytest
-import torch
-from pypto import ir
+from harness import st
 
 ROWS = 1
 COLS = 128
@@ -63,20 +62,22 @@ class PrefetchAsyncProgram:
 
 
 @pytest.mark.platforms("a2a3")
-class TestPrefetchAsync:
-    """End-to-end async GM->L2 prefetch on device."""
-
-    def test_prefetch_async_does_not_perturb_data(self, test_config):
-        """Prefetching a region then copying it yields a bit-exact copy."""
-        compiled = ir.compile(PrefetchAsyncProgram, backend_type=test_config.backend_type)
-
-        a = torch.randn(ROWS, COLS, dtype=torch.float32)
-        out = torch.zeros(ROWS, COLS, dtype=torch.float32)
-
-        compiled(a, out, config=test_config)
-
-        # The prefetch must not perturb the data -- a plain copy is the golden.
-        assert torch.equal(out, a), f"max|err| = {(out - a).abs().max().item()}"
+@st.cases(
+    st.case(
+        PrefetchAsyncProgram,
+        inputs={
+            "a": st.randn((ROWS, COLS), pl.FP32, seed=0),
+            "out": st.zeros((ROWS, COLS), pl.FP32),
+        },
+        name="prefetch_async",
+        golden=lambda t: t["a"],
+        rtol=0,
+        atol=0,
+    ),
+)
+def test_prefetch_async_does_not_perturb_data(case_run: st.CaseRun) -> None:
+    """Prefetching a region then copying it yields a bit-exact copy."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

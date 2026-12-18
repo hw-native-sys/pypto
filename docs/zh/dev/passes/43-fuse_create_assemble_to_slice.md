@@ -36,13 +36,18 @@ program_fused = fuse_pass(program)
 
 1. **缓冲区根分析**：`BufferRootCollector` 遍历函数体，构建 `var → root` 映射。函数参数 (Parameter) 是自身的根；`tensor.create` 与 `tensor.slice` 的结果定义新根；变量别名 (Alias) 类的赋值继承其源的根；`tensor.assemble(target, source, offsets)` 的结果则继承 `target`（第 0 个参数）的根。该收集器还会沿 `ForStmt` / `WhileStmt` 的 iter args 传递根（关联 `iter_arg`、对应的 `return_var`、以及循环体中的使用），记录“返回 tuple 的函数调用”的输出 root，并在 `TupleGetItemExpr` 从这些调用结果解包时使用，还会沿 `Out` / `InOut` 方向的函数调用输出参数传递。最终结果是即使穿过循环、特定的 tuple 调用结果解包和跨函数别名，每个 `var` 也只有一个缓冲身份。
 
+   从 `Call` 或 `Submit` 返回的 tuple 中提取 tensor 时，收集器按被调函数的返回值与形参映射追踪缓冲区。
+   例如，后续 pass 可以为返回 `(a, b)` 的函数增加可写的临时参数，形成 `(scratch, a, b)`。
+   即使三个缓冲区的形状和数据类型完全相同，第 0 个结果也对应 `a`。
+   若无法确定结果对应的可写参数，则跳过该结果的融合。`Submit` 末尾的任务 ID 不对应任何缓冲区。
+
 2. **模式检测**：`AssemblePatternCollector` 扫描可融合的配对：
    - 每个 `tensor.create`，若其根解析到自身（即该 create 是该缓冲的源头），记录在 `create_vars` 中。
    - 每个 `tensor.assemble(target, source, offsets)`，若其 `source` 解析回某个已记录的 create 根，则记录为候选融合：`FuseInfo{target_expr, offset_tuple}`。
    - 若同一个 create 根出现在 ≥ 2 个 assemble 中，则从 `fusible_roots` 移到 `non_fusible_roots`，不参与改写。
 
 3. **改写**：`FuseCreateAssembleMutator` 完成 IR 变换：
-   - `tensor.create(shape, dtype)` → `tensor.slice(target, shape_tuple, offset_tuple)`。当 assemble 目标的 rank 大于 create 出来 tile 的 rank（如把 2D tile 装配到 3D 张量的 `[b, p, q]` 处），slice 的 shape 元组前面补齐若干 `1` 维度，使 shape 与 offset 的 rank 对齐。
+   - `tensor.create(shape, dtype)` → `tensor.slice(target, shape_tuple, offset_tuple)`。当 assemble 目标的 rank 大于 create 出来 tile 的 rank（如把 2D tile 装配到 3D 张量的 `[b, p, q]` 处），slice 的 shape 元组前面补齐若干 `1` 维度，使 shape 与 offset 的 rank 对齐，再通过 `drop_dims` 移除补入的轴，使结果与输出形参同 rank。
    - 匹配到的 `tensor.assemble` `AssignStmt` 替换为空的 `SeqStmts`；其原本绑定的变量 (Var) 被重映射到 slice 的 target，下游使用仍然看到同一身份。
    - 当在 `ForStmt` / `WhileStmt` body 中删除 assemble 后导致某个 yielded iter arg 变成 pass-through（`yield(iter_arg)` 而非 `yield(new_value)`），`StripPassThroughIterArgs` / `StripPassThroughWhileIterArgs` 会把该 iter arg 从循环中移除，丢掉对应的 `return_var`，并将 iter arg 的 `init_value` 替换进 body。携带真实循环状态的其它 iter args 保持不变。
 
@@ -108,7 +113,7 @@ class After:
 
 ### 高 rank target 的形状补齐（2D tile 装配到 3D target）
 
-当 assemble 目标比 create 多出一些 leading 维度时，slice 的 shape 会用 `1` 补齐前导维度，使其与 offset 对齐：
+当 assemble 目标比 create 多出一些 leading 维度时，slice 的 shape 会用 `1` 补齐前导维度，以便按 offset 定位；随后用 `drop_dims` 移除补入的轴：
 
 **改写前**：
 
@@ -140,7 +145,7 @@ def orch(
     for b in pl.range(2):
         for c in pl.range(2):
             col = c * 4
-            chunk: pl.Tensor[[1, 2, 4], pl.FP32] = pl.slice(out, [1, 2, 4], [b, 0, col])
+            chunk: pl.Tensor[[2, 4], pl.FP32] = pl.slice(out, [1, 2, 4], [b, 0, col], drop_dims=[0])
             chunk = self.compute(x, chunk)
     return out
 ```

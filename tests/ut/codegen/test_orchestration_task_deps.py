@@ -20,9 +20,133 @@ from _orchestration_codegen_common import (
     _generate_orch_from_transformed_program,
     _generate_orch_full_pipeline,
 )
-from pypto import backend, passes
+from pypto import backend, codegen, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+
+
+class TestDeferredLaunchRuntime:
+    @pytest.fixture(autouse=True)
+    def pass_verification_context(self):
+        """Exercise the public codegen entry point with no surrounding PassContext."""
+        yield
+
+    def test_deferred_waiter_launch(self, ascend_backend):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, signal: pld.DistributedTensor[[1, 1], pl.INT32], out: pl.Tensor[[1, 1], pl.INT32]):
+                with pl.manual_scope():
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="waiter") as wait_tid:
+                        pld.system.defer_wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="consumer", deps=[wait_tid]):
+                        pl.write(out, [0, 0], pl.read(signal, [0, 0]))
+
+        hbg = passes.RuntimeKind.HOST_BUILD_GRAPH
+        tmr = passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+        with passes.PassContext([], runtime=hbg):
+            program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+        main = program.get_function("main")
+        assert main is not None
+        assert passes.PassContext.current() is None
+        assert "set_may_defer" not in codegen.generate_orchestration(program, main, runtime=None).code
+        explicit = codegen.generate_orchestration(program, main, runtime=hbg).code
+        with passes.PassContext([], runtime=hbg):
+            inherited = codegen.generate_orchestration(program, main).code
+            tmr_cpp = codegen.generate_orchestration(program, main, runtime=tmr).code
+            assert "set_may_defer" not in tmr_cpp
+            assert "set_phase_anchor" not in tmr_cpp
+
+        for cpp in (explicit, inherited):
+            assert cpp.count("set_may_defer") == 1
+            assert cpp.count("set_phase_anchor") == 1
+            assert (
+                cpp.index("// Task 0: waiter")
+                < cpp.index("params_t0.launch_spec.set_may_defer(true);")
+                < cpp.index("params_t0.launch_spec.set_phase_anchor(true);")
+                < cpp.index("rt_submit_aiv_task(0, params_t0)")
+                < cpp.index("// Task 1: consumer")
+            )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_hbg_synchronous_peer_wait_anchors_each_launch(ascend_backend):
+    # The local DAG cannot show the peer that releases this wait. Even a
+    # repeated launch of the same synchronous kernel needs its own anchor.
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_peer(self, signal: pld.DistributedTensor[[16], pl.INT32]):
+            pld.system.wait(signal, offsets=[0], expected=1, cmp=pld.WaitCmp.Ge)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, signal: pld.DistributedTensor[[16], pl.INT32]):
+            self.wait_peer(signal)
+            self.wait_peer(signal)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        cpp = _generate_orch_code(passes.materialize_dist_tensor_ctx()(Program))
+    assert "set_may_defer" not in cpp
+    assert cpp.count("set_phase_anchor") == 2
+    for task in ("params_t0", "params_t1"):
+        assert cpp.index(f"{task}.launch_spec.set_phase_anchor(true);") < cpp.index(
+            f"rt_submit_aiv_task(0, {task})"
+        )
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "aic_waiter", "aiv_waiter"),
+    [
+        ("mixed", False, False),
+        ("mixed", True, False),
+        ("mixed", False, True),
+        ("mixed", True, True),
+        ("Spmd", False, False),
+        ("Spmd", False, True),
+        ("Group", False, False),
+        ("Group", False, True),
+    ],
+)
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.HOST_BUILD_GRAPH, passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER]
+)
+def test_wrapped_launch_may_defer(wrapper, aic_waiter, aiv_waiter, runtime, ascend_backend):
+    # Inspect already-lowered wrappers. Their launch metadata belongs to the
+    # wrapper, while the waiter attribute belongs to the dispatched core(s).
+    wrapper_type = "Group" if wrapper == "mixed" else wrapper
+    cube_call = "self.cube(x)" if wrapper == "mixed" else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, x: pl.Tensor[[16], pl.INT32]):
+        pl.func_attr({{"deferred_completion_waiter": {aic_waiter}}})
+        return
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, x: pl.Tensor[[16], pl.INT32]):
+        pl.func_attr({{"deferred_completion_waiter": {aiv_waiter}}})
+        return
+
+    @pl.function(type=pl.FunctionType.{wrapper_type})
+    def wrapper(self, x: pl.Tensor[[16], pl.INT32]):
+        {cube_call}
+        self.vector(x)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16], pl.INT32]):
+        self.wrapper(x)
+""")
+    with passes.PassContext([], runtime=runtime):
+        cpp = _generate_orch_code(program)
+    submit = (
+        "rt_submit_task(mixed_0, params_t0)" if wrapper == "mixed" else "rt_submit_aiv_task(0, params_t0)"
+    )
+    assert submit in cpp
+    may_defer = runtime == passes.RuntimeKind.HOST_BUILD_GRAPH and (aic_waiter or aiv_waiter)
+    assert cpp.count("set_may_defer") == int(may_defer)
+    if may_defer:
+        assert cpp.index("params_t0.launch_spec.set_may_defer(true);") < cpp.index(submit)
 
 
 def _assert_dep_edge_rejected(program, edge_name: str) -> str:

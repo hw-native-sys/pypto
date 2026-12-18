@@ -183,7 +183,7 @@ rings 0..3 independently, where a `0` entry leaves that ring at its default:
 
 | Field | Unit | Per-entry constraint |
 | ----- | ---- | -------------------- |
-| `ring_task_window` | In-flight task slots | Power of two, `>= 4` |
+| `ring_task_window` | In-flight task slots | Power of two in `[4, INT32_MAX]` |
 | `ring_heap` | **Bytes** | Power of two, `>= 1024` |
 | `ring_dep_pool` | Dependency-edge entries | In `[4, INT32_MAX]` |
 
@@ -208,9 +208,9 @@ def scaled(a: pl.Tensor, out: pl.Out[pl.Tensor]):
 check(scaled, sized)
 ```
 
-Leaving a field `None` (the default) defers to the runtime's compile-time default.
-The process-wide `PTO2_RING_*` environment variables are retired and no longer read,
-so `RunConfig` is the only way to size the rings.
+At startup, `None` selects the runtime default. Simpler ignores the retired
+`PTO2_RING_*` environment variables. A worker keeps its [ring capacities](../../dev/05-runtime-ring-sizing.md)
+for its entire lifetime. To test another size, use a new worker or a one-shot run.
 
 **Cost:** memory, and the arithmetic is per ring — a scalar you meant as "just make it
 bigger" is applied four times. Sizing the rings is also the *second* fix: a task window
@@ -241,7 +241,7 @@ with pl.at(level=pl.Level.CORE_GROUP):
 ```
 
 `pl.set_cache_policy` is a standalone statement at the top level of a
-`pl.at(level=pl.Level.CORE_GROUP, ...)` or `pl.spmd(...)` body — anywhere among
+`pl.at(level=pl.Level.CORE_GROUP, ...)` or inline `pl.spmd(...)` body — anywhere among
 that body's own statements, not necessarily the first line. It covers every read
 of that tensor in the scope, so tensor-level code needs no change at the access
 sites — which matters because those reads are implicit: `pl.matmul`,
@@ -277,7 +277,19 @@ zero, which leaves the read ordinary and correct. A5 selects an ISA cache mode
 instead of an address offset. A read that declares
 nothing is unaffected on every target, byte for byte.
 
-### A5 cache modes
+### UB capacity (A5)
+
+The current Ascend950 backend caps Vec allocations at 240 KiB per AIV.
+PTO-ISA reserves about 8 KiB at the top of the 248 KiB physical UB.
+Count all simultaneously live inputs, outputs, temporary tiles, reserved UB
+receive slots and alignment padding. Two live `[128, 512]` FP16 tiles alone
+need 256 KiB. Reducing each tile to 64 rows brings the pair to 128 KiB,
+leaving room for other buffers.
+
+### Cache policies (A5)
+
+When `pl.spmd` dispatches a predefined kernel, declare the policy in the
+callee’s `pl.at` scope or set `cache=pl.CachePolicy.NOT_ALLOC_KEEP` on its `pl.load`.
 
 Use `CachePolicy` with `cache=` on A5 loads and stores. Its six load modes
 are NORMAL_FIRST_VICTIM, NORMAL_LAST_VICTIM, NORMAL_PERSISTENT,
@@ -285,6 +297,18 @@ NOT_ALLOC_KEEP, NOT_ALLOC_CLEAN and NOT_ALLOC_DROP. Vec-to-GM stores support
 the three NORMAL modes and NOT_ALLOC_CLEAN; KEEP/DROP are load-only.
 The pinned PTO-ISA supports the same four modes for ACC-to-GM stores,
 including ReLU and quantized writeback. NOT_ALLOC_CLEAN maps to load encoding 5 and store encoding 4.
+
+On `pl.gather_row` and `pl.tile.gather_row`, `cache` controls the GM read for
+one window. These two sources load directly into the same UB tile. Each row
+has 544 elements and `valid_shape` limits the transfer to 512. Empty windows
+skip the transfer.
+
+```python
+kv = pl.tile.gather_row(kv, main_kv, [0, 0], [2, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
+kv = pl.tile.gather_row(kv, extra_kv, [2, 0], [0, 0], [2, 544],
+                        valid_shape=[2, 512], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+```
 
 The same `CachePolicy` enum provides `DEFAULT` and `BYPASS` on A2/A3.
 BYPASS adds the runtime-provided nocache offset to the load address and does

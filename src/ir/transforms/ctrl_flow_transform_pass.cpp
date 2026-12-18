@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -116,8 +117,7 @@ class BreakContinueScanner : public IRVisitor {
  protected:
   void VisitStmt_(const BreakStmtPtr& /*op*/) override { result_.has_break = true; }
   void VisitStmt_(const ContinueStmtPtr& /*op*/) override { result_.has_continue = true; }
-  void VisitStmt_(const ForStmtPtr& /*op*/) override {}
-  void VisitStmt_(const WhileStmtPtr& /*op*/) override {}
+  void VisitLoopStmt_(const LoopStmtPtr& /*op*/) override {}
 
  private:
   ScanResult result_;
@@ -538,48 +538,24 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
 
 class CtrlFlowTransformMutator : public IRMutator {
  public:
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     auto new_body = VisitControlFlowBody(op->body_);
+    auto for_stmt = As<ForStmt>(op);
 
-    // Only process sequential for loops
-    if (op->kind_ != ForKind::Sequential) {
-      return RebuildForIfChanged(op, new_body);
-    }
-
-    BreakContinueScanner scanner;
-    auto scan = scanner.Scan(new_body->stmts_);
-
-    if (!scan.has_break && !scan.has_continue) {
-      return RebuildForIfChanged(op, new_body);
-    }
-
-    if (scan.has_break) {
-      return LowerForWithBreak(op, new_body, scan.has_continue);
-    }
-
-    return LowerForWithContinue(op, new_body);
-  }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    auto new_body = VisitControlFlowBody(op->body_);
-
-    BreakContinueScanner scanner;
-    auto scan = scanner.Scan(new_body->stmts_);
-
-    if (!scan.has_break && !scan.has_continue) {
-      if (new_body.get() != op->body_.get()) {
-        auto result = MutableCopy(op);
-        result->body_ = new_body;
-        return result;
+    // Only lower breaks and continues in sequential for loops and while loops.
+    if (!for_stmt || for_stmt->kind_ == ForKind::Sequential) {
+      auto scan = BreakContinueScanner{}.Scan(new_body->stmts_);
+      if (scan.has_break || scan.has_continue) {
+        if (for_stmt) {
+          return scan.has_break ? LowerForWithBreak(for_stmt, new_body, scan.has_continue)
+                                : LowerForWithContinue(for_stmt, new_body);
+        }
+        auto while_stmt = As<WhileStmt>(op);
+        return scan.has_break ? LowerWhileWithBreak(while_stmt, new_body, scan.has_continue)
+                              : LowerWhileWithContinue(while_stmt, new_body);
       }
-      return op;
     }
-
-    if (scan.has_break) {
-      return LowerWhileWithBreak(op, new_body, scan.has_continue);
-    }
-
-    return LowerWhileWithContinue(op, new_body);
+    return new_body == op->body_ ? op : op->WithBody(std::move(new_body));
   }
 
  private:
@@ -587,15 +563,6 @@ class CtrlFlowTransformMutator : public IRMutator {
 
   std::string FreshInternalName(const std::string& base_name, const std::string& role) {
     return auto_name::BuildName(base_name, "", role, name_counter_++);
-  }
-
-  static StmtPtr RebuildForIfChanged(const ForStmtPtr& op, const ControlFlowBodyPtr& new_body) {
-    if (new_body.get() == op->body_.get()) {
-      return op;
-    }
-    auto result = MutableCopy(op);
-    result->body_ = new_body;
-    return result;
   }
 
   BodyResult ProcessBodyForBreakAndContinue(const ControlFlowBodyPtr& body,
@@ -715,9 +682,23 @@ class CtrlFlowTransformMutator : public IRMutator {
     auto bool_type = std::make_shared<ScalarType>(DataType::BOOL);
     auto break_var = std::make_shared<Var>(FreshInternalName("break", "tmp"), bool_type, span);
 
-    ExprPtr new_condition = MakeAndExpr(op->condition_, MakeNot(break_var, span), span);
+    auto active_body = body;
+    ExprPtr new_condition = MakeNot(break_var, span);
+    if (transform_utils::ExprContainsCallLike(op->condition_)) {
+      // A break must leave before the next condition call (e.g. a GM read at
+      // an index which has just reached its upper bound). An eager And cannot
+      // express this. Test the original condition only after entering.
+      auto exit = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{std::make_shared<BreakStmt>(span)},
+                                                    std::vector<ExprPtr>{}, span);
+      active_body = body->PrependStmt(std::make_shared<IfStmt>(MakeNot(op->condition_, span), exit,
+                                                               std::make_shared<ControlFlowBody>(span),
+                                                               std::vector<VarPtr>{}, span));
+    } else {
+      new_condition = MakeAndExpr(op->condition_, new_condition, span);
+    }
 
-    auto processed = ProcessBodyForBreakAndContinue(body, op->iter_args_, break_var, also_has_continue, span);
+    auto processed =
+        ProcessBodyForBreakAndContinue(active_body, op->iter_args_, break_var, also_has_continue, span);
     auto final_body = std::move(processed).ToBody(span);
 
     std::vector<StmtPtr> init_stmts;

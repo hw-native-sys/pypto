@@ -44,9 +44,9 @@ import sys
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedCompiledProgram, DistributedConfig
-from pypto.runtime import DistributedWorker, RunConfig
+from harness import st
+from pypto.ir import DistributedCompiledProgram
+from pypto.runtime import DistributedWorker
 
 from examples.runtime.multi_program_kv_cache import TILE, decode, prefill
 
@@ -108,6 +108,27 @@ class L3MultiChipProgram:
                 pl.assemble(sub_buf, pl.sub(a, b), [0, 0])
 
 
+_SINGLE_CHIP_CASE = st.case(L3AddProgram, name="l3_explicit_dispatch_single_chip")
+_MULTI_CHIP_CASE = st.case(L3MultiChipProgram, name="l3_explicit_dispatch_multi_chip")
+_PREFILL_CASE = st.case(
+    prefill,
+    inputs={
+        "prompt": st.zeros((TILE, TILE), pl.FP32),
+        "kv": st.zeros((TILE, TILE), pl.FP32),
+    },
+    name="l3_explicit_dispatch_kv_prefill",
+)
+_DECODE_CASE = st.case(
+    decode,
+    inputs={
+        "token": st.zeros((TILE, TILE), pl.FP32),
+        "kv": st.zeros((TILE, TILE), pl.FP32),
+        "logits": st.zeros((TILE, TILE), pl.FP32),
+    },
+    name="l3_explicit_dispatch_kv_decode",
+)
+
+
 @pytest.fixture
 def _no_leak_warning(caplog):
     """Fail if ``_close_owned_tensors`` logs a free-failure ("leaking") warning."""
@@ -117,21 +138,12 @@ def _no_leak_warning(caplog):
     assert not leaks, f"close() emitted owned-tensor leak warnings: {[r.getMessage() for r in leaks]}"
 
 
-def test_l3_explicit_dispatch_single_chip(test_config, device_ids, _no_leak_warning):
+@pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
+@pytest.mark.stages("compile")
+@st.cases(_SINGLE_CHIP_CASE)
+def test_l3_explicit_dispatch_single_chip(case_run, _no_leak_warning):
     """prepare → register → handle/run dispatch; close auto-frees; reuse-after-close raises."""
-    if not device_ids:
-        pytest.skip(f"L3 explicit-dispatch test needs >= 1 device, got {device_ids}")
-
-    compiled = ir.compile(
-        L3AddProgram,
-        platform=test_config.platform,
-        distributed_config=DistributedConfig(
-            device_ids=device_ids[:1],
-            num_sub_workers=1,
-            aicpu_thread_num=4,
-        ),
-    )
-
+    compiled = case_run.compiled
     # L3 uploads run inside the forked chip worker, so IO and init sources must
     # be CPU shared-memory tensors allocated BEFORE prepare().
     host_a = torch.full((M, M), 2.0, dtype=torch.float32).share_memory_()
@@ -173,25 +185,17 @@ def test_l3_explicit_dispatch_single_chip(test_config, device_ids, _no_leak_warn
     assert handle.closed, "handles must be marked closed by DistributedWorker.close()"
 
 
-def test_l3_explicit_dispatch_multi_chip(test_config, device_ids, _no_leak_warning):
+@pytest.mark.multi_card(2)
+@pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
+@pytest.mark.stages("compile")
+@st.cases(_MULTI_CHIP_CASE)
+def test_l3_explicit_dispatch_multi_chip(case_run, _no_leak_warning):
     """Explicit register/handle/run across a genuine 2-chip program (chip 0 add, chip 1 sub)."""
-    if len(device_ids) < 2:
-        pytest.skip(f"multi-chip L3 explicit-dispatch test needs >= 2 devices, got {device_ids}")
-
-    compiled = ir.compile(
-        L3MultiChipProgram,
-        platform=test_config.platform,
-        distributed_config=DistributedConfig(
-            device_ids=device_ids[:2],
-            num_sub_workers=1,
-            aicpu_thread_num=4,
-        ),
-    )
-
+    compiled = case_run.compiled
     a = torch.full((M, M), 2.0, dtype=torch.float32).share_memory_()
     b = torch.full((M, M), 3.0, dtype=torch.float32).share_memory_()
     sum_buf = torch.zeros((M, M), dtype=torch.float32).share_memory_()
-    sub_buf = torch.zeros((M, M), dtype=torch.float32).share_memory_()
+    sub_buf = torch.full((M, M), 0.0, dtype=torch.float32).share_memory_()
     expected_sum = torch.full((M, M), 5.0, dtype=torch.float32)
     expected_sub = torch.full((M, M), -1.0, dtype=torch.float32)
 
@@ -218,37 +222,27 @@ def test_l3_explicit_dispatch_multi_chip(test_config, device_ids, _no_leak_warni
         rt.register(compiled)
 
 
-def test_l3_multi_program_shared_kv_cache(test_config, device_ids, _no_leak_warning):
+@pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
+@pytest.mark.stages("compile")
+@st.precompile(_PREFILL_CASE, _DECODE_CASE)
+def test_l3_multi_program_shared_kv_cache(test_runner, _no_leak_warning):
     """Two programs on one worker share a resident KV cache across repeated run() calls.
 
     On-board guard for ``examples/runtime/multi_program_kv_cache.py``: the
-    example's ``@pl.jit.host`` kernels are imported and compiled here; prefill
-    writes a worker-resident DeviceTensor once, then several decode steps from a
-    *different* compiled program read it through ``rt.run(compiled, *args)``.
+    example's ``@pl.jit.host`` kernels are imported and precompiled in Stage 1;
+    prefill writes a worker-resident DeviceTensor once, then several decode steps
+    from a *different* compiled program read it through ``rt.run(compiled, *args)``.
     """
-    if not device_ids:
-        pytest.skip(f"multi-program L3 KV-cache test needs >= 1 device, got {device_ids}")
-
-    dc = DistributedConfig(
-        device_ids=device_ids[:1],
-        num_sub_workers=1,
-        aicpu_thread_num=4,
-    )
-    cfg = RunConfig(platform=test_config.platform, distributed_config=dc)
+    prefill_c = test_runner.compile(_PREFILL_CASE)
+    decode_c = test_runner.compile(_DECODE_CASE)
+    assert isinstance(prefill_c, DistributedCompiledProgram)
+    assert isinstance(decode_c, DistributedCompiledProgram)
 
     # Per-call IO buffers must be shared-memory host tensors allocated BEFORE
     # the worker forks inside DistributedWorker(...).
     host_prompt = torch.full((TILE, TILE), 2.0, dtype=torch.float32).share_memory_()
     host_token = torch.zeros((TILE, TILE), dtype=torch.float32).share_memory_()
     host_logits = torch.zeros((TILE, TILE), dtype=torch.float32).share_memory_()
-
-    # compile() specializes on sample shapes/dtypes without dispatching; the
-    # KV sample only provides metadata for the worker-resident DeviceTensor.
-    kv_sample = torch.zeros((TILE, TILE), dtype=torch.float32)
-    prefill_c = prefill.compile(host_prompt, kv_sample, config=cfg)
-    decode_c = decode.compile(host_token, kv_sample, host_logits, config=cfg)
-    assert isinstance(prefill_c, DistributedCompiledProgram)
-    assert isinstance(decode_c, DistributedCompiledProgram)
 
     rt = DistributedWorker([prefill_c, decode_c])
     try:

@@ -198,12 +198,27 @@ def test_feature_errors_preserve_user_span_and_target(name):
     assert name in error.message and "910" in error.message
 
 
+@pytest.mark.parametrize("op", ["read", "write"])
+def test_scalar_dcache_bypass_is_an_a5_tensor_access_option(op):
+    for target in (backend.BackendType.Ascend910, backend.BackendType.Ascend950):
+        a5 = target == backend.BackendType.Ascend950
+        assert caps.is_supported(f"pl.tensor.{op}", target)
+        assert caps.is_supported(f"pl.tensor.{op}", target, param="dcache_bypass") == a5
+        assert not _check_call(f"tensor.{op}", target, cache=int(pl.CachePolicy.DEFAULT))
+        diagnostics = _check_call(f"tensor.{op}", target, cache=int(pl.CachePolicy.DCACHE_BYPASS))
+        assert len(diagnostics) == (0 if a5 else 1)
+        if diagnostics:
+            assert "DCache bypass requires an A5" in diagnostics[0].message
+
+
 def test_target_specific_parameters_and_device_context():
     a = backend.BackendType.Ascend910
     b = backend.BackendType.Ascend950
     source = ir.Var("lhs", ir.TensorType([16, 32], pl.FP8E4M3FN), _SPAN)
     assert "operand dtypes" in _check_call("tensor.matmul", a, (source, source))[0].message
     assert not _check_call("tensor.matmul", b, (source, source))
+    invalid = ir.Var("rhs", ir.TensorType([32, 16], pl.INT32), _SPAN)
+    assert "supported Cube operand pair" in _check_call("tensor.matmul", b, (source, invalid))[0].message
     assert "tf32_mode" in _check_call("tensor.matmul", a, tf32_mode="round_even")[0].message
     assert (
         "normal_first_victim"

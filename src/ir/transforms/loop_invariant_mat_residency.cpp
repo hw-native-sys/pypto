@@ -47,6 +47,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -117,18 +118,14 @@ class CompleteVarUseCollector : public IRVisitor {
     if (op->HasElse() && op->else_body_) VisitControlFlowBody(op->else_body_);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    if (op->start_) VisitExpr(op->start_);
-    if (op->stop_) VisitExpr(op->stop_);
-    if (op->step_) VisitExpr(op->step_);
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (auto for_stmt = As<ForStmt>(op)) {
+      if (for_stmt->start_) VisitExpr(for_stmt->start_);
+      if (for_stmt->stop_) VisitExpr(for_stmt->stop_);
+      if (for_stmt->step_) VisitExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(op); while_stmt && while_stmt->condition_) {
+      VisitExpr(while_stmt->condition_);
     }
-    if (op->body_) VisitControlFlowBody(op->body_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (op->condition_) VisitExpr(op->condition_);
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
@@ -287,15 +284,15 @@ class LoopResidencyInventory : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    BindToCurrentLoop(op->return_vars_);
-    BindToCurrentLoop(op->iter_args_);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    BindToCurrentLoop(loop->return_vars_);
+    auto op = As<ForStmt>(loop);
+    if (!op) {
+      BindToCurrentLoop(loop->iter_args_);
+      IRVisitor::VisitLoopStmt_(loop);
+      return;
+    }
     const ForStmt* parent = current_loop_;
-    BindToCurrentLoop(op->return_vars_);
     auto& info = loop_info_[op.get()];
     info.preorder = next_order_++;
 
@@ -1123,6 +1120,8 @@ FunctionPtr RewriteFunction(const FunctionPtr& func, const ProgramPtr& program,
 
 ProgramPtr Apply(const ProgramPtr& program) {
   if (!program) return program;
+  // Both the safety analysis and the hoisters trace callees in the same input program.
+  return_lineage::ScopedTraceCache return_cache;
   const auto proven_safe_read_params = CollectProvenSafeReadParams(program);
   std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
   for (const auto& [gvar, func] : program->functions_) {

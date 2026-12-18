@@ -56,6 +56,48 @@ def plan():
     return program, params
 
 
+@pytest.mark.parametrize("dim_name", ["domain_prefix", "domain_prefix_", "persistent"])
+def test_domain_prefix_survives_host_bindings(dim_name):
+    """Neither recovered dimensions nor raw scalar names may replace the domain namespace."""
+    pytest.importorskip("simpler.task_interface")
+    dim = pl.dynamic(dim_name)
+
+    @pl.program
+    class Prefix:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, data: pld.DistributedTensor[[1], pl.INT32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[dim], pl.FP32], domain_prefix: pl.Scalar[pl.INT32]):
+            buf = pld.alloc_window_buffer(pl.INT32.get_byte())
+            data = pld.window(buf, [1], dtype=pl.INT32)
+            for r in pl.range(pld.world_size()):
+                self.chip(data, device=r)
+
+    program = passes.materialize_comm_domain_scopes()(Prefix)
+    module = {}
+    exec(codegen.DistributedCodegen().generate(passes.materialize_dist_tensor_ctx()(program)), module)
+    orch = MagicMock()
+    # Exercise acquisition without submitting any CHIP work.
+    for persistent in (False, True):
+        module["host"](
+            orch,
+            None,
+            None,
+            tensors={"x": SimpleNamespace(shape=(8,)), "domain_prefix": 3},
+            callables={},
+            sub_ids={},
+            _keep=[],
+            world_size=0,
+            domain_prefix="decode:",
+            persistent=persistent,
+        )
+        options = orch.get_or_allocate_domain.call_args.kwargs
+        assert options["name"] == "decode:comm_d0"
+        assert options["retain_after_run"] is persistent
+
+
 def test_public_parameter_metadata_follows_source_order():
     program, params = plan()
     host = codegen.DistributedCodegen().generate(program)
@@ -291,7 +333,7 @@ def test_external_parameter_and_local_scratch_have_separate_bindings():
     program = passes.materialize_comm_domain_scopes()(Mixed)
     program = passes.materialize_dist_tensor_ctx()(program)
     generated = codegen.DistributedCodegen().generate(program)
-    assert generated.count("with (_domain_provider or orch.allocate_domain)(") == 1
+    assert generated.count("orch.get_or_allocate_domain(") == 1
     assert 'CommBufferSpec(name="storage"' in generated
     assert "__domain_0[0].buffers[__slot_0].tensor(" in generated
     assert '__comm_d0[0].buffers["storage"].tensor(' in generated

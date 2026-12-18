@@ -215,7 +215,7 @@ def compile_option_identity(
     emit_source_loc: bool,
     enable_software_pipeline: bool,
     platform: str | None = None,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> tuple[Any, ...]:
     """Name the resolved options that change a compiled artifact.
@@ -237,7 +237,7 @@ def compile_option_identity(
         ("runtime", runtime_implementation_name(runtime, platform)),
         ("sync_strategy", sync_strategy.name.lower()),
         ("enable_buffer_ir", enable_buffer_ir),
-        ("buffer_ir_version", 16 if enable_buffer_ir else 0),
+        ("buffer_ir_version", 18 if enable_buffer_ir else 0),
         # Tile fallback also needs the full native compare-gather scratch backing.
         ("gather_compare_scratch_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),

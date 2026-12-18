@@ -21,7 +21,6 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -96,41 +95,6 @@ void ValidateIntScalarTupleElements(const MakeTuplePtr& tuple, const std::string
         << op_name << " " << role << " tuple element " << i << " must have integer dtype, but got "
         << scalar_type->dtype_.ToString();
   }
-}
-
-// A packed tile counts byte carriers along BLayout's contiguous axis. Changing
-// that axis must preserve logical rows/columns, not the raw carrier shape:
-// row-major [M,K/2] becomes column-major [M/2,K]. PTOAS expands only the
-// destination's packing axis when declaring the ISA tile.
-void RetargetPackedFp4Geometry(DataType dtype, TileLayout source_layout, TileLayout target_layout,
-                               std::vector<ExprPtr>& shape, TileView& view, const Span& span,
-                               const std::string& op_name) {
-  if (!dtype.IsPackedFp4() || source_layout == target_layout) return;
-  CHECK_SPAN(shape.size() >= 2, span)
-      << op_name << ": changing a packed FP4 packing axis requires at least two dimensions";
-  const size_t old_axis = source_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
-  const size_t new_axis = target_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
-  auto convert = [&](std::vector<ExprPtr>& dims) {
-    if (dims.empty()) return;
-    auto two = std::make_shared<ConstInt>(2, DataType::INDEX, span);
-    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
-    CHECK_SPAN(DimensionsEqual(MakeFloorMod(dims[new_axis], two, span), zero), span)
-        << op_name << ": packed FP4 layout conversion requires an even extent on the new packing axis";
-    if (auto extent = As<ConstInt>(dims[new_axis])) {
-      dims[new_axis] = std::make_shared<ConstInt>(extent->value_ / 2, extent->dtype(), span);
-    } else {
-      dims[new_axis] = MakeFloorDiv(dims[new_axis], two, span);
-    }
-    if (auto extent = As<ConstInt>(dims[old_axis])) {
-      CHECK_SPAN(extent->value_ <= std::numeric_limits<int64_t>::max() / 2, span)
-          << op_name << ": packed FP4 layout conversion extent overflows int64";
-      dims[old_axis] = std::make_shared<ConstInt>(extent->value_ * 2, extent->dtype(), span);
-    } else {
-      dims[old_axis] = MakeMul(dims[old_axis], two, span);
-    }
-  };
-  convert(shape);
-  convert(view.valid_shape);
 }
 
 }  // namespace
@@ -419,8 +383,9 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   // parser and hand-built or deserialized IR can hand over any int, and an
   // unknown one would otherwise surface at codegen with no context.
   const int cache = GetKwarg<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
-  CHECK(IsValidCachePolicy(cache)) << "The operator " << op_name << " has invalid CachePolicy value "
-                                   << cache;
+  CHECK(IsTileCachePolicy(cache))
+      << "The operator " << op_name << " has invalid CachePolicy value " << cache
+      << " for a tile transfer. DCACHE_BYPASS applies only to scalar tensor.read/write";
 
   RetargetPackedFp4Geometry(tensor_type->dtype_, source_is_dn ? TileLayout::col_major : TileLayout::row_major,
                             tile_view.blayout, tile_shape, tile_view, args[0]->span_, op_name);
@@ -817,8 +782,9 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   }
 
   const int cache = GetKwarg<int>(kwargs, "cache", 0);
-  CHECK(IsValidCachePolicy(cache)) << "The operator " << op_name << " has invalid CachePolicy value "
-                                   << cache;
+  CHECK(IsTileCachePolicy(cache))
+      << "The operator " << op_name << " has invalid CachePolicy value " << cache
+      << " for a tile transfer. DCACHE_BYPASS applies only to scalar tensor.read/write";
   CHECK(cache != static_cast<int>(CachePolicy::kNotAllocKeep) &&
         cache != static_cast<int>(CachePolicy::kNotAllocDrop))
       << "tile.store does not support load-only CachePolicy.NOT_ALLOC_KEEP/NOT_ALLOC_DROP";
@@ -1109,14 +1075,15 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
                               source_view.blayout == TileLayout::row_major && phys_rows &&
                               phys_rows->value_ == 1;
   const bool packed_left_vector = to_left_vector && out_dtype.IsPackedFp4();
-  if (packed_left_vector) {
+  if (to_left_vector) {
     const auto cols = As<ConstInt>(input_shape[1]);
     constexpr int64_t kCubeFractalBytes = 512;
-    // A5 copies a whole 512-byte L0A vector block even when fewer K values are
-    // active. Packed FP4 IR columns already count bytes.
-    CHECK_SPAN(!cols || (cols->value_ > 0 && cols->value_ % kCubeFractalBytes == 0), args[0]->span_)
-        << op_name
-        << " requires an A5 packed FP4 Mat-to-Left row vector to be physically "
+    // TExtractToAVector copies whole blocks for every payload type. For packed FP4,
+    // an IR column counts one byte carrier with two logical K values.
+    const auto block_cols = kCubeFractalBytes / static_cast<int64_t>(out_dtype.GetByte());
+    CHECK_SPAN(!cols || (cols->value_ > 0 && cols->value_ % block_cols == 0), args[0]->span_)
+        << op_name << " requires a " << out_dtype.ToString()
+        << " Mat-to-Left row vector to be physically "
            "padded to a multiple of 512 bytes; keep K in valid_shape";
   }
   if (!packed_left_vector) {
@@ -1877,25 +1844,6 @@ bool IsMgatherElementDtype(const DataType& dtype) {
          dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 || dtype == DataType::HF8;
 }
 
-bool IsStaticContiguousTensor(const TensorType& type) {
-  if (!type.tensor_view_.has_value()) return true;
-  const TensorView& view = *type.tensor_view_;
-  if (view.layout != TensorLayout::ND) return false;
-  if (view.stride.empty()) return true;
-  if (view.stride.size() != type.shape_.size()) return false;
-
-  int64_t expected_stride = 1;
-  for (size_t offset = 0; offset < type.shape_.size(); ++offset) {
-    const size_t dim_index = type.shape_.size() - 1 - offset;
-    auto stride = As<ConstInt>(view.stride[dim_index]);
-    auto dim = As<ConstInt>(type.shape_[dim_index]);
-    if (!stride || !dim) return false;
-    if (dim->value_ != 1 && stride->value_ != expected_stride) return false;
-    expected_stride *= dim->value_;
-  }
-  return true;
-}
-
 bool IsNdTensor(const TensorType& type) {
   return !type.tensor_view_.has_value() || type.tensor_view_->layout == TensorLayout::ND;
 }
@@ -2019,7 +1967,7 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
       CHECK(scratch_type) << "The operator " << op_name << " Mat elem scratch must be a GM tensor";
       CHECK(scratch_type->dtype_ == mem_type->dtype_)
           << "The operator " << op_name << " Mat elem scratch dtype must match mem dtype";
-      CHECK(IsStaticContiguousTensor(*scratch_type))
+      CHECK(tensor_view_semantics::IsStaticContiguousTensor(*scratch_type))
           << "The operator " << op_name << " Mat elem scratch must be a contiguous ND tensor";
       output_shape = idx_type->shape_;
       int64_t output_elements = 1;

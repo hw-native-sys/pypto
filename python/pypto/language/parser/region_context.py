@@ -67,6 +67,12 @@ class RegionContext:
         """Return whether parsing is currently nested inside the given scope kind."""
         return scope_kind in self.scope_kind_stack
 
+    def require_reg_scope(self, span: ir.Span) -> None:
+        if not self.is_inside_scope(ir.ScopeKind.Reg):
+            raise ParserSyntaxError(
+                "reg operations require RegScope; values cannot escape outside", span=span
+            )
+
     @contextmanager
     def incore_user_split_context(
         self, scope_kind: "ir.ScopeKind", split_mode: "ir.SplitMode | None"

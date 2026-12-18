@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -309,19 +310,80 @@ static std::string EmitAivLaneOperand(const CallPtr& op, codegen::PTOCodegen& co
   return " aiv_subblockid(" + codegen.GetExprAsCode(lane) + ")";
 }
 
-// tile.tpush_to_{aic,aiv}: Push a tile across cores (Cube<->Vector). `target`
-// is "aic" or "aiv" and selects both the emitted pto op name and diagnostics.
+// Global entries carry a live GM descriptor. TALLOC/TPOP assign its slot
+// address; the caller schedules the actual TSTORE/TLOAD before TPUSH/TFREE.
+static std::string EmitGlobalEntry(const CallPtr& op, codegen::PTOCodegen& codegen, const char* peer,
+                                   bool producer) {
+  const int id = op->GetKwarg<int>("id", 0);
+  const int split = op->GetKwarg<int>("split", 0);
+  const auto init = codegen.GetGlobalEntryPipe(id);
+  CHECK_SPAN(init, op->span_) << op->op_->name_ << " requires initialization with gm_slot_tensor for pipe "
+                              << id;
+  const bool v2c = std::string_view(peer) == (producer ? "aic" : "aiv");
+  CHECK_SPAN(std::string_view(peer) == "aiv" ? codegen.IsAICFunction() : codegen.IsAIVFunction(), op->span_)
+      << op->op_->name_ << " must run on the core opposite to its peer";
+  CHECK_SPAN(init->GetKwarg<int>("dir_mask") == (v2c ? 2 : 1), op->span_)
+      << "GM FIFO entry direction mismatch";
+  CHECK_SPAN(split == 0 || split == 1, op->span_) << "GM FIFO entry supports split=0 or row split=1";
+  const auto result = codegen.GetCurrentResultVar();
+  INTERNAL_CHECK_SPAN(result, op->span_) << "A GM FIFO entry must bind a Tensor";
+  const auto type = AsTensorTypeLike(result->GetType());
+  CHECK_SPAN(type && type->shape_.size() == 2, op->span_) << "GM FIFO entry requires a static 2D Tensor";
+  const auto rows = As<ir::ConstInt>(type->shape_[0]);
+  const auto cols = As<ir::ConstInt>(type->shape_[1]);
+  const auto bits = type->dtype_.GetBit();
+  const int lanes = split == 1 && !codegen.IsAICFunction() ? 2 : 1;
+  const int bytes = init->GetKwarg<int>("slot_size");
+  CHECK_SPAN(rows && cols && rows->value_ > 0 && cols->value_ > 0 && bits >= 8 && bits % 8 == 0 &&
+                 rows->value_ <= bytes / lanes / (bits / 8) / cols->value_,
+             op->span_)
+      << "GM FIFO entry does not fit the configured slot_size";
+  const std::string ssa = codegen.GetCurrentResultTarget();
+  codegen.RegisterFifoEntry(result, ssa, id, split, producer);
+  codegen.Emit(ssa + " = pto." + (producer ? "talloc_to_" : "tpop_from_") + peer + " " +
+               FormatFrontendPipeAttrs(op, split) + " -> " +
+               codegen.GetTensorViewTypeString(type.get(), ssa));
+  return "";
+}
+
+static std::string EmitGlobalEntryRelease(const CallPtr& op, codegen::PTOCodegen& codegen, const char* peer,
+                                          bool producer) {
+  CHECK_SPAN(std::string_view(peer) == "aiv" ? codegen.IsAICFunction() : codegen.IsAIVFunction(), op->span_)
+      << op->op_->name_ << " must run on the core opposite to its peer";
+  auto entry = AsVarLike(op->args_.front());
+  INTERNAL_CHECK_SPAN(entry, op->span_) << "A GM FIFO entry requires an SSA descriptor";
+  auto view = codegen.GetOrCreateTensorView(entry);
+  codegen.CheckFifoEntry(op, view, producer);
+  const auto type = AsTensorTypeLike(entry->GetType());
+  codegen.Emit(std::string("pto.") + (producer ? "tpush_to_" : "tfree_from_") + peer + "(" + view + " : " +
+               codegen.GetTensorViewTypeString(type.get(), view) + ") " +
+               FormatFrontendPipeAttrs(op, op->GetKwarg<int>("split", 0)));
+  return "";
+}
+
 static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
                                        codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   const std::string op_name = std::string("tpush_to_") + target;
 
   const bool aiv_side = std::string_view(target) == "aic";
-  INTERNAL_CHECK_SPAN(op->args_.size() == 1 || (aiv_side && op->args_.size() == 2), op->span_)
+  const bool buffer_push = ir::IsOp(op, "buffer.peer_push");
+  INTERNAL_CHECK_SPAN(
+      buffer_push ? op->args_.size() == 2 : (op->args_.size() == 1 || (aiv_side && op->args_.size() == 2)),
+      op->span_)
       << op_name << " requires a tile and, on AIV only, an optional aiv_subblockid operand";
   auto tile = AsVarLike(op->args_[0]);
   INTERNAL_CHECK_SPAN(tile, op->span_) << op_name << " first argument must be a Var or IterArg";
 
+  const int split = op->GetKwarg<int>("split", buffer_push ? 0 : -1);
+  const std::string lane =
+      !buffer_push && op->args_.size() == 2 ? EmitAivLaneOperand(op, codegen, tile->GetType(), split) : "";
+  if (AsTensorTypeLike(tile->GetType())) {
+    CHECK_SPAN(!op->HasKwarg("lane_stride"), op->span_) << "GM FIFO entries use the physical lane stride";
+    return EmitGlobalEntryRelease(op, codegen, target, true);
+  }
+  CHECK_SPAN(!codegen.GetGlobalEntryPipe(op->GetKwarg<int>("id", 0)), op->span_)
+      << "gm_slot_tensor pipe requires Tensor entries on every transfer";
   if (std::string_view(target) == "aiv" && codegen.GetC2VPipeDtype(op->GetKwarg<int>("id", 0)).has_value()) {
     auto source = GetTpushTileType(op->args_[0]);
     auto buffer = As<ir::BufferType>(op->args_[0]->GetType());
@@ -332,7 +394,6 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
         << "C2V epilogue producer must push an FP32 Acc tile";
   }
 
-  const int split = op->GetKwarg<int>("split", -1);
   CHECK(ir::IsValidSplitCode(split))
       << op_name
       << " requires 'split' attribute (0=none, 1=up-down, 2=left-right, 3=up-down/odd, "
@@ -355,9 +416,6 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
       ir::cross_core_pipe::GetA5C2VRowTailBoxStride(op->args_[0]->GetType()).has_value();
   const bool restore_valid_shape =
       !split_valid_rows && EmitTpushTransportValidShape(target, op, codegen, tile_buf, tile_type, split);
-  const std::string lane =
-      op->args_.size() == 2 ? EmitAivLaneOperand(op, codegen, op->args_[0]->GetType(), split) : "";
-
   std::ostringstream oss;
   oss << "pto.tpush_to_" << target << "(" << tile_buf;
   if (!tile_type.empty()) {
@@ -374,15 +432,32 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
 
 // tile.tpop_from_{aic,aiv}: Pop a tile another core pushed. `target` is "aic"
 // (from Cube into Vector) or "aiv" (from Vector into Cube).
-static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
-                                      codegen::CodegenBase& codegen_base) {
+static std::string MakeTpopCodegenPTO(
+    const char* target, const CallPtr& op, codegen::CodegenBase& codegen_base,
+    const std::optional<std::pair<std::string, std::string>>& buffer_valid = std::nullopt) {
   auto& codegen = AsPto(codegen_base);
   const std::string op_name = std::string("tpop_from_") + target;
 
   const bool aiv_side = std::string_view(target) == "aic";
-  INTERNAL_CHECK_SPAN(op->args_.empty() || (aiv_side && op->args_.size() == 1), op->span_)
+  INTERNAL_CHECK_SPAN(
+      buffer_valid ? op->args_.size() == 2 : (op->args_.empty() || (aiv_side && op->args_.size() == 1)),
+      op->span_)
       << op_name << " accepts only an optional AIV-side aiv_subblockid operand";
 
+  const int split = op->GetKwarg<int>("split", 0);
+  const auto entry_type = AsTensorTypeLike(op->GetType());
+  const auto result_tile_type = codegen.GetCurrentResultTileType();
+  const std::string lane =
+      buffer_valid || op->args_.empty()
+          ? ""
+          : EmitAivLaneOperand(op, codegen, entry_type ? op->GetType() : ir::TypePtr(result_tile_type),
+                               split);
+  if (entry_type) {
+    CHECK_SPAN(!op->HasKwarg("lane_stride"), op->span_) << "GM FIFO entries use the physical lane stride";
+    return EmitGlobalEntry(op, codegen, target, false);
+  }
+  CHECK_SPAN(!codegen.GetGlobalEntryPipe(op->GetKwarg<int>("id", 0)), op->span_)
+      << "gm_slot_tensor pipe requires Tensor entries on every transfer";
   if (std::string_view(target) == "aic") {
     if (auto dtype = codegen.GetC2VPipeDtype(op->GetKwarg<int>("id", 0))) {
       auto result = codegen.GetCurrentResultTileType();
@@ -392,7 +467,6 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
     }
   }
 
-  const int split = op->GetKwarg<int>("split", 0);
   CHECK(ir::IsValidSplitCode(split))
       << op_name
       << " requires 'split' attribute (0=none, 1=up-down, 2=left-right, 3=up-down/odd, "
@@ -405,7 +479,8 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
   std::string result_buf = codegen.GetCurrentResultTarget();
   INTERNAL_CHECK_SPAN(!result_buf.empty(), op->span_) << op_name << " requires assignment target (tile_buf)";
   std::string result_type = codegen.GetCurrentResultTileBufTypeString();
-  auto [logical_row, logical_col] = codegen.GetCurrentResultTpopValidShapeOperands();
+  auto [logical_row, logical_col] =
+      buffer_valid ? *buffer_valid : codegen.GetCurrentResultTpopValidShapeOperands();
 
   // The Cube->Vector producer transports the physical column box, while the
   // a2a3 FIFO pop derives its GM row pitch from runtime validCol (twice
@@ -413,8 +488,6 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
   // valid_shape, then restore the logical result before vector consumers.
   // Keep a statically empty pop empty: the dual-AIV no-split replay balances
   // the pipe, and a split lane with zero localized extent must also move nothing.
-  auto result_tile_type = codegen.GetCurrentResultTileType();
-  const std::string lane = !op->args_.empty() ? EmitAivLaneOperand(op, codegen, result_tile_type, split) : "";
   bool statically_empty = false;
   bool has_static_logical_shape = false;
   if (result_tile_type) {
@@ -567,6 +640,9 @@ static std::string MakeTfreeCodegenPTO(const char* target, const CallPtr& op,
   const int split = op->GetKwarg<int>("split", 0);
 
   std::ostringstream oss;
+  if (AsTensorTypeLike(op->args_.front()->GetType())) {
+    return EmitGlobalEntryRelease(op, codegen, target, false);
+  }
   if (std::string_view(target) == "aic") codegen.EmitVFC2VRelease(op->args_[0]);
   oss << "pto.tfree_from_" << target << " " << FormatFrontendPipeAttrs(op, split);
   codegen.Emit(oss.str());
@@ -612,6 +688,19 @@ static std::string MakeInitializePipeCodegenPTO(const char* target, const CallPt
   auto& codegen = AsPto(codegen_base);
   const std::string op_name = std::string(target) + "_initialize_pipe";
 
+  if (op->args_.size() == 1 && AsTensorTypeLike(op->args_.front()->GetType())) {
+    auto slots = AsVarLike(op->args_.front());
+    INTERNAL_CHECK_SPAN(slots, op->span_) << "gm_slot_tensor requires an SSA operand";
+    const auto view = codegen.GetOrCreateTensorView(slots);
+    const auto type = AsTensorTypeLike(slots->GetType());
+    codegen.RegisterGlobalEntryPipe(op->GetKwarg<int>("id", 0), op);
+    codegen.Emit("pto." + op_name + " " +
+                 FormatInitializePipeAttrs(op, op->GetKwarg<int>("dir_mask"), op->GetKwarg<int>("slot_size"),
+                                           codegen.GetBackend().RequireExtension<AscendCrossCoreSpec>()) +
+                 " (gm_slot_tensor = " + view + " : " + codegen.GetTensorViewTypeString(type.get(), view) +
+                 ")");
+    return "";
+  }
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
       << op_name << " requires 2 arguments (c2v_consumer_buf, v2c_consumer_buf), got " << op->args_.size();
   const int dir_mask = op->GetKwarg<int>("dir_mask", -1);
@@ -771,6 +860,63 @@ static const char* BufferTokenEndpoint(ir::PipeType pipe) {
   }
 }
 
+void pto_ops_detail::EmitPeerReserve(const CallPtr& op, codegen::PTOCodegen& codegen) {
+  INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
+      << "reserve_buffer takes no arguments, got " << op->args_.size();
+
+  const auto name = op->GetKwarg<std::string>("name");
+  const int size = op->GetKwarg<int>("size", -1);
+  const int base = op->GetKwarg<int>("base", -1);
+  // Under memory_planner=PtoAS, AllocateMemoryAddr is skipped and ptoas PlanMemory places the
+  // reserved region itself (`auto = true`, base absent — ptoas rejects both being present).
+  const bool auto_alloc = !codegen.EmitTileAddr();
+  CHECK(!name.empty()) << "reserve_buffer requires 'name' attribute";
+  CHECK(size > 0) << "reserve_buffer requires positive 'size' attribute, got " << size;
+  INTERNAL_CHECK_SPAN(auto_alloc || base >= 0, op->span_)
+      << "reserve_buffer requires AllocateMemoryAddr to resolve 'base' before PTO emission, got " << base;
+  CheckSafeIdentifier(name, "reserve_buffer 'name'");
+
+  std::string ssa_name = codegen.GetCurrentResultTarget();
+  if (ssa_name.empty()) {
+    // EvalStmt context — derive SSA name from buffer name hint
+    ssa_name = codegen.NewNamedTemp(name);
+  }
+
+  std::string location;
+  if (codegen.IsAICFunction()) {
+    location = "mat";
+  } else if (codegen.IsAIVFunction()) {
+    location = "vec";
+    if (!auto_alloc) {
+      codegen.RecordVecReservation(ssa_name, base, size);
+    }
+  } else {
+    location = "undefined";
+  }
+
+  std::ostringstream oss;
+  oss << ssa_name << " = pto.reserve_buffer {name = \"" << name << "\", size = " << size
+      << ", location = #pto.address_space<" << location << ">, auto = " << (auto_alloc ? "true" : "false");
+  if (!auto_alloc) {
+    oss << ", base = " << base;
+  }
+  oss << "} -> i32";
+  codegen.Emit(oss.str());
+}
+
+void pto_ops_detail::EmitBufferPeerTransport(const CallPtr& op, codegen::PTOCodegen& codegen,
+                                             const std::pair<std::string, std::string>& valid) {
+  const char* peer = codegen.IsAICFunction() ? "aiv" : "aic";
+  if (ir::IsOp(op, "buffer.peer_pop")) {
+    MakeTpopCodegenPTO(peer, op, codegen, valid);
+  } else if (ir::IsOp(op, "buffer.peer_push")) {
+    MakeTpushCodegenPTO(peer, op, codegen);
+  } else {
+    INTERNAL_CHECK_SPAN(ir::IsOp(op, "buffer.peer_free"), op->span_) << "Unknown Buffer peer operation";
+    MakeTfreeCodegenPTO(peer, op, codegen);
+  }
+}
+
 void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
                           const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
@@ -836,6 +982,12 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     return emit_buffer_lock(op, base, "rls_buf");
   });
 
+  reg("system.talloc_to_aic", [](const CallPtr& op, codegen::CodegenBase& cg) {
+    return EmitGlobalEntry(op, AsPto(cg), "aic", true);
+  });
+  reg("system.talloc_to_aiv", [](const CallPtr& op, codegen::CodegenBase& cg) {
+    return EmitGlobalEntry(op, AsPto(cg), "aiv", true);
+  });
   reg("tile.tpush_to_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTpushCodegenPTO("aiv", op, codegen);
   });
@@ -912,48 +1064,8 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string{};
   });
 
-  reg("system.reserve_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
-    auto& codegen = AsPto(codegen_base);
-    INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
-        << "reserve_buffer takes no arguments, got " << op->args_.size();
-
-    const auto name = op->GetKwarg<std::string>("name");
-    const int size = op->GetKwarg<int>("size", -1);
-    const int base = op->GetKwarg<int>("base", -1);
-    // Under memory_planner=PtoAS, AllocateMemoryAddr is skipped and ptoas PlanMemory places the
-    // reserved region itself (`auto = true`, base absent — ptoas rejects both being present).
-    const bool auto_alloc = !codegen.EmitTileAddr();
-    CHECK(!name.empty()) << "reserve_buffer requires 'name' attribute";
-    CHECK(size > 0) << "reserve_buffer requires positive 'size' attribute, got " << size;
-    INTERNAL_CHECK_SPAN(auto_alloc || base >= 0, op->span_)
-        << "reserve_buffer requires AllocateMemoryAddr to resolve 'base' before PTO emission, got " << base;
-    CheckSafeIdentifier(name, "reserve_buffer 'name'");
-
-    std::string ssa_name = codegen.GetCurrentResultTarget();
-    if (ssa_name.empty()) {
-      // EvalStmt context — derive SSA name from buffer name hint
-      ssa_name = codegen.NewNamedTemp(name);
-    }
-
-    std::string location;
-    if (codegen.IsAICFunction()) {
-      location = "mat";
-    } else if (codegen.IsAIVFunction()) {
-      location = "vec";
-      if (!auto_alloc) codegen.RecordVecReservation(ssa_name, base, size);
-    } else {
-      location = "undefined";
-    }
-
-    std::ostringstream oss;
-    oss << ssa_name << " = pto.reserve_buffer {name = \"" << name << "\", size = " << size
-        << ", location = #pto.address_space<" << location << ">, auto = " << (auto_alloc ? "true" : "false");
-    if (!auto_alloc) {
-      oss << ", base = " << base;
-    }
-    oss << "} -> i32";
-    codegen.Emit(oss.str());
-
+  reg("system.reserve_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    pto_ops_detail::EmitPeerReserve(op, AsPto(codegen));
     return std::string("");
   });
 

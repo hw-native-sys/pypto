@@ -43,6 +43,7 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/ir/verifier/reg_scope.h"
 
 namespace pypto::ir {
 namespace {
@@ -244,18 +245,21 @@ class SliceGeometry {
                         dense ? physical : prefix, prefix};
 }
 
-[[nodiscard]] std::optional<uint64_t> TripCount(const ForStmtPtr& loop) {
-  auto start = As<ConstInt>(loop->start_), stop = As<ConstInt>(loop->stop_), step = As<ConstInt>(loop->step_);
-  if (!start || !stop || !step || !step->value_) return std::nullopt;
-  const bool up = step->value_ > 0;
-  if (up ? start->value_ >= stop->value_ : start->value_ <= stop->value_) return 0;
-  const auto first = static_cast<uint64_t>(start->value_), last = static_cast<uint64_t>(stop->value_);
-  const auto stride = static_cast<uint64_t>(step->value_);
-  return 1 + ((up ? last - first : first - last) - 1) / (up ? stride : 0 - stride);
-}
-[[nodiscard]] std::optional<uint64_t> TripCount(const WhileStmtPtr& loop) {
-  auto cond = As<ConstBool>(loop->condition_);
-  if (cond && !cond->value_) return 0;
+[[nodiscard]] std::optional<uint64_t> TripCount(const LoopStmtPtr& loop) {
+  if (auto for_stmt = As<ForStmt>(loop)) {
+    auto start = As<ConstInt>(for_stmt->start_), stop = As<ConstInt>(for_stmt->stop_);
+    auto step = As<ConstInt>(for_stmt->step_);
+    if (!start || !stop || !step || !step->value_) return std::nullopt;
+    const bool up = step->value_ > 0;
+    if (up ? start->value_ >= stop->value_ : start->value_ <= stop->value_) return 0;
+    const auto first = static_cast<uint64_t>(start->value_), last = static_cast<uint64_t>(stop->value_);
+    const auto stride = static_cast<uint64_t>(step->value_);
+    return 1 + ((up ? last - first : first - last) - 1) / (up ? stride : 0 - stride);
+  }
+  if (auto while_stmt = As<WhileStmt>(loop)) {
+    auto cond = As<ConstBool>(while_stmt->condition_);
+    if (cond && !cond->value_) return 0;
+  }
   return std::nullopt;
 }
 [[nodiscard]] std::array<Body, 2> ReachableArms(const IfStmtPtr& stmt) {
@@ -329,8 +333,7 @@ class RegisterRoots : public RegMemoryVisitor {
       body_sizes[body.get()] = nodes_ - start;
     }
   }
-  template <typename Loop>
-  void RecordLoop(const Loop& stmt) {
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
     VisitInitializers(stmt->iter_args_);
     for (size_t i = 0; i < stmt->iter_args_.size(); ++i) {
       const auto& arg = stmt->iter_args_[i];
@@ -338,16 +341,19 @@ class RegisterRoots : public RegMemoryVisitor {
       if (i < stmt->return_vars_.size()) geometry.Alias(stmt->return_vars_[i], arg);
     }
     if (TripCount(stmt) == 0) return;
-    IRVisitor::VisitStmt_(stmt);
+    IRVisitor::VisitLoopStmt_(stmt);
     RecordYields(stmt->return_vars_, stmt->body_);
   }
-  void VisitStmt_(const ForStmtPtr& stmt) override { RecordLoop(stmt); }
-  void VisitStmt_(const WhileStmtPtr& stmt) override { RecordLoop(stmt); }
   void VisitExpr_(const CallPtr& call) override {
     ++nodes_;
     if (auto helper = ResolveVFCall(call, program)) {
       auto& region = bound_regions[call.get()];
-      if (!region) region = BindVFRegion(helper, call);
+      if (!region) {
+        region = BindVFRegion(helper, call);
+        // Distinct VF parameters can be views of the same caller allocation.
+        // Check before traversing memory effects, even for initialized Tiles.
+        CheckBoundSqueezeStreams(region);
+      }
       return VisitStmt(region);
     }
     if (IsRegMemoryAccess(call)) {
@@ -691,8 +697,6 @@ class InitializationChecker : public RegMemoryVisitor {
     }
     FinishDelta(std::move(parent));
   }
-  void VisitStmt_(const ForStmtPtr& stmt) override { VisitLoop(stmt); }
-  void VisitStmt_(const WhileStmtPtr& stmt) override { VisitLoop(stmt); }
   static constexpr size_t kMaxTrackedIntervalsPerRoot = 256;
   using States = std::unordered_map<const Var*, RootState>;
   using Roots = std::unordered_set<const Var*>;
@@ -985,14 +989,13 @@ class InitializationChecker : public RegMemoryVisitor {
       yields.clear();
     }
   }
-  template <typename Loop>
-  void VisitLoop(const Loop& stmt) {
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
     VisitInitializers(stmt->iter_args_);
     const auto trips = TripCount(stmt);
     if (trips == 0) return;
     auto parent = std::exchange(delta_, {});
     if (trips != 1) loops_.push_back({++clock_, {}, {}, {}});
-    IRVisitor::VisitStmt_(stmt);
+    IRVisitor::VisitLoopStmt_(stmt);
     TransferYields(stmt->return_vars_, stmt->body_, trips == 1 ? 0 : loops_.back().start);
     if (trips != 1) CheckBackedge(trips);
     if (!trips) DiscardGains();

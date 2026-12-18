@@ -358,6 +358,13 @@ present in the transformed IR and is not part of the source DSL.
 
 ### The store partition window
 
+Both `pl.store(...)` and `out = pl.store(...)` use the tile's valid shape before
+flattening. For example, reshaping `[2, 16]` to `[2, 1, 16]` preserves the middle
+axis in the partition even though the transfer tile becomes 2D. For a destination
+of rank greater than two, including a distributed tensor window, `TileOps2D`
+requires a fourth operand containing one size per destination axis in a
+`MakeTuple`. Convolution layouts can supply the window from the destination itself.
+
 The `shapes` operand is a **box in destination coordinates** — every size within
 its own axis's extent, anchored at the store's offsets. Codegen turns it into
 `pto.partition_view`, which can describe nothing else.

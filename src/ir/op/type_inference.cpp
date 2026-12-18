@@ -33,7 +33,9 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/arith/const_fold.h"
+#include "pypto/ir/call_tensor_shape.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
@@ -47,6 +49,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/verifier/verification_error.h"
 
 namespace pypto {
 namespace ir {
@@ -507,6 +510,10 @@ void ValidateDmaInnerStride(const TensorTypePtr& tensor, const Span& span, const
 void CheckGatherRowOperands(const std::vector<ExprPtr>& args,
                             const std::vector<std::pair<std::string, std::any>>& kwargs,
                             const std::string& op_name) {
+  const auto cache = GetKwargOr<int>(kwargs, "cache", 0);
+  CHECK_SPAN(IsTileCachePolicy(cache), args[1]->span_)
+      << op_name << " requires a tile load CachePolicy, got " << cache
+      << ". DCACHE_BYPASS applies only to scalar tensor.read/write";
   auto shapes = As<MakeTuple>(args[4]);
   CHECK(shapes) << "The operator " << op_name << " requires shapes to be a literal tuple, but got "
                 << args[4]->TypeName();
@@ -603,14 +610,11 @@ DataType MatmulAccumulatorDataType(DataType lhs, DataType rhs) {
 }
 
 DataType ValidateMatmulOperandDataTypes(DataType lhs, DataType rhs, const std::string& op_name) {
-  // Second arm: the legacy same-dtype contract. Narrowing it to the table alone
-  // would reject pairs that reach PTOAS today (e.g. INT32 x INT32), so the
-  // tightening is deliberately left out of the mixed-FP8 change.
-  CHECK(backend::FindCubeOperandPair(backend::CubeOpFamily::kMatmul, lhs, rhs) != nullptr || lhs == rhs)
-      << "The operator " << op_name << " requires identical lhs and rhs data types, or one of the mixed "
-      << "pairs the Cube multiplies (" << backend::DescribeCubeOperandPairs(backend::CubeOpFamily::kMatmul)
-      << "), but got " << lhs.ToString() << " and " << rhs.ToString();
-  return MatmulAccumulatorDataType(lhs, rhs);
+  const auto* pair = backend::FindCubeOperandPair(backend::CubeOpFamily::kMatmul, lhs, rhs);
+  CHECK(pair) << "The operator " << op_name << " requires a supported Cube operand pair ("
+              << backend::DescribeCubeOperandPairs(backend::CubeOpFamily::kMatmul) << "), but got "
+              << lhs.ToString() << " x " << rhs.ToString();
+  return pair->accumulator;
 }
 
 bool CubeWritebackSupportsDataType(DataType accumulator, DataType out) {
@@ -2441,6 +2445,132 @@ std::unordered_map<const Var*, ExprPtr> DeduceCallTypeBindings(const std::vector
   return var_map;
 }
 
+namespace {
+
+struct TensorCallOperand {
+  std::vector<ExprPtr> formal;
+  std::vector<ExprPtr> actual;
+  std::string name;
+};
+
+void CollectTensorCallOperands(const TypePtr& formal, const TypePtr& actual, const std::string& name,
+                               bool blocked_dispatch, std::vector<TensorCallOperand>& operands) {
+  if (auto tensor = AsTensorTypeLike(formal)) {
+    auto arg = AsTensorTypeLike(actual);
+    if (!arg) return;
+    auto& pair = operands.emplace_back(TensorCallOperand{tensor->shape_, arg->shape_, name});
+    const auto& view = tensor->tensor_view_;
+    if (blocked_dispatch && view && view->layout == TensorLayout::NZ &&
+        (!arg->tensor_view_ || arg->tensor_view_->layout == TensorLayout::ND) && pair.actual.size() >= 2 &&
+        tensor_view_semantics::IsBlockedNzShape(pair.formal, tensor->dtype_, view->c0)) {
+      // BlockNzTensorViews changes the CHIP signature to [B, C/c0, R/16, 16, c0].
+      // The HOST descriptor still describes whole matrices in logical coordinates.
+      const auto& blocked = tensor->shape_;
+      // A descriptor already carrying the physical fractal axes binds them
+      // directly, including when the batch extent is dynamic.
+      if (pair.actual.size() == blocked.size() &&
+          std::equal(blocked.begin() + 1, blocked.end(), pair.actual.begin() + 1, AreExprsEqual)) {
+        return;
+      }
+      const size_t row_axis = pair.actual.size() - 2;
+      ExprPtr batch = MakeIndexConst(1);
+      for (size_t i = 0; i < row_axis; ++i) {
+        batch = tensor_view_semantics::MakeIndexMul(batch, pair.actual[i]);
+      }
+      pair.actual = {batch, pair.actual[row_axis], pair.actual.back()};
+      pair.formal = {blocked[0], tensor_view_semantics::MakeIndexMul(blocked[2], blocked[3]),
+                     tensor_view_semantics::MakeIndexMul(blocked[1], blocked[4])};
+    }
+  } else if (auto tuple = As<TupleType>(formal)) {
+    if (auto arg = As<TupleType>(actual)) {
+      for (size_t i = 0; i < std::min(tuple->types_.size(), arg->types_.size()); ++i) {
+        CollectTensorCallOperands(tuple->types_[i], arg->types_[i], name + "[" + std::to_string(i) + "]",
+                                  blocked_dispatch, operands);
+      }
+    }
+  }
+}
+
+bool CallExtentsDisagree(const ExprPtr& expected, const ExprPtr& actual) {
+  if (expected == actual || !AreComparableIntegerScalarExprs(expected, actual)) return false;
+  const auto proof = ProveValidExtentEqual(expected, actual);
+  if (proof != ProofResult::kUnknown) return proof == ProofResult::kFalse;
+  // Equality requires the difference to contain zero. In particular, a
+  // formal 2*R cannot bind to an odd extent by truncating integer division.
+  return GeneralAnalyzer().modular_set(MakeSub(expected, actual)).base != 0;
+}
+
+}  // namespace
+
+std::optional<CallTensorShapeError> FindCallTensorShapeError(const std::vector<VarPtr>& params,
+                                                             const std::vector<ExprPtr>& args,
+                                                             const Function& callee, bool worker_dispatch,
+                                                             IRMutator* caller_extents) {
+  // LowerL2TensorCollectives shares one descriptor-driven template per dtype.
+  // Its sampled signature extents are not part of the builtin ABI.
+  if (callee.HasAttr(kAttrBuiltinTemplateDir) &&
+      callee.GetAttr<bool>(kAttrRequireContiguousOperands, false)) {
+    return std::nullopt;
+  }
+  const bool bind_symbols = caller_extents && callee.func_type_ != FunctionType::Inline;
+  CHECK(params.size() == args.size())
+      << "callee_params size (" << params.size() << ") must match args size (" << args.size() << ")";
+  const bool blocked_dispatch = worker_dispatch && callee.HasAttr(tensor_view_semantics::kNzBlockedAttr);
+  std::vector<TensorCallOperand> operands;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (params[i] && args[i]) {
+      CollectTensorCallOperands(params[i]->GetType(), args[i]->GetType(), params[i]->name_hint_,
+                                blocked_dispatch, operands);
+    }
+  }
+  TypeVarMap bindings;
+  if (bind_symbols) bindings = CollectCallScalarArgs(params, args);
+  std::vector<CallTypeBindingConstraint> constraints;
+  for (const auto& [formal, actual, name] : operands) {
+    if (formal.size() != actual.size()) {
+      return CallTensorShapeError{typecheck::ErrorType::SHAPE_DIMENSION_MISMATCH,
+                                  "parameter '" + name + "' expects rank " + std::to_string(formal.size()) +
+                                      ", got rank " + std::to_string(actual.size()) +
+                                      ". Match tensor ranks at the call site; use explicit indexing or "
+                                      "drop_dims for sliced unit axes."};
+    }
+    if (bind_symbols) {
+      CollectCallExprVectorBindings(formal, actual, name, bindings, constraints, true);
+    }
+  }
+  // Collect all operands first: a later tensor or scalar can determine an
+  // earlier compound extent. Unknown caller extents can still match at runtime.
+  CallTypeSubstitution subst(bindings);
+  auto caller_value = [&](const ExprPtr& expr) {
+    return caller_extents ? caller_extents->VisitExpr(expr) : expr;
+  };
+  for (const auto& [formal, actual, name] : operands) {
+    for (size_t axis = 0; axis < formal.size(); ++axis) {
+      const auto& dim = formal[axis];
+      if (!bind_symbols && !As<ConstInt>(dim)) continue;
+      const auto expected = bind_symbols ? caller_value(subst.VisitExpr(dim)) : dim;
+      const auto extent = caller_value(actual[axis]);
+      if (CallExtentsDisagree(expected, extent)) {
+        return CallTensorShapeError{typecheck::ErrorType::SHAPE_VALUE_MISMATCH,
+                                    "parameter '" + name + "' expects extent " + PythonPrint(expected) +
+                                        " at axis " + std::to_string(axis) + ", got " + PythonPrint(extent)};
+      }
+    }
+  }
+  for (const auto& constraint : constraints) {
+    if (constraint.existing == constraint.candidate) continue;
+    const auto first = caller_value(subst.VisitExpr(constraint.existing));
+    const auto next = caller_value(subst.VisitExpr(constraint.candidate));
+    if (!AreExprsEqual(first, next) && ProveValidExtentEqual(first, next) != ProofResult::kTrue) {
+      return CallTensorShapeError{typecheck::ErrorType::SHAPE_VALUE_MISMATCH,
+                                  "shape symbol '" + constraint.var->name_hint_ +
+                                      "' has conflicting bindings " + PythonPrint(first) + " and " +
+                                      PythonPrint(next) + " at " + constraint.context};
+    }
+  }
+  return std::nullopt;
+}
+
 std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_params,
                                           const std::vector<ExprPtr>& args,
                                           const std::vector<TypePtr>& return_types, bool is_inline) {
@@ -2554,6 +2684,41 @@ std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_para
   }
 
   return InstantiateCallReturnTypes(callee_params, args, return_types, var_map);
+}
+
+// A packed tile counts byte carriers along BLayout's contiguous axis. Changing
+// that axis must preserve logical rows/columns, not the raw carrier shape:
+// row-major [M,K/2] becomes column-major [M/2,K]. PTOAS expands only the
+// destination's packing axis when declaring the ISA tile.
+void RetargetPackedFp4Geometry(DataType dtype, TileLayout source_layout, TileLayout target_layout,
+                               std::vector<ExprPtr>& shape, TileView& view, const Span& span,
+                               const std::string& op_name) {
+  if (!dtype.IsPackedFp4() || source_layout == target_layout) return;
+  CHECK_SPAN(shape.size() >= 2, span)
+      << op_name << ": changing a packed FP4 packing axis requires at least two dimensions";
+  const size_t old_axis = source_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
+  const size_t new_axis = target_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
+  auto convert = [&](std::vector<ExprPtr>& dims) {
+    if (dims.empty()) return;
+    auto two = std::make_shared<ConstInt>(2, DataType::INDEX, span);
+    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+    CHECK_SPAN(DimensionsEqual(MakeFloorMod(dims[new_axis], two, span), zero), span)
+        << op_name << ": packed FP4 layout conversion requires an even extent on the new packing axis";
+    if (auto extent = As<ConstInt>(dims[new_axis])) {
+      dims[new_axis] = std::make_shared<ConstInt>(extent->value_ / 2, extent->dtype(), span);
+    } else {
+      dims[new_axis] = MakeFloorDiv(dims[new_axis], two, span);
+    }
+    if (auto extent = As<ConstInt>(dims[old_axis])) {
+      CHECK_SPAN(extent->value_ <= std::numeric_limits<int64_t>::max() / 2, span)
+          << op_name << ": packed FP4 layout conversion extent overflows int64";
+      dims[old_axis] = std::make_shared<ConstInt>(extent->value_ * 2, extent->dtype(), span);
+    } else {
+      dims[old_axis] = MakeMul(dims[old_axis], two, span);
+    }
+  };
+  convert(shape);
+  convert(view.valid_shape);
 }
 
 // Public shapes count byte carriers. MX arithmetic and scales count values;

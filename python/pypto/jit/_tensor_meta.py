@@ -30,7 +30,7 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
 
 from . import _arguments, _ast_analysis, _call_binding
-from ._call_syntax import dependency_call, unwrap_call_arg_marker
+from ._call_syntax import dependency_call, submit_target, unwrap_call_arg_marker
 from ._call_syntax import writeback_return_operand as _writeback_return_operand
 from ._scalar_meta import ScalarTypes
 from ._specialize_body import BodyTransformer, return_value
@@ -44,7 +44,6 @@ from .specializer import (
     _LangDynVar,
     _LangTensor,
     _LangTuple,
-    _legacy_inout_return_params,
     _return_site,
     _tuple_annotation_elements,
     func_name_lookup,
@@ -136,8 +135,7 @@ def scan_dep_io(
     ``output_param_names`` covers both ``pl.Out[...]`` and ``pl.InOut[...]``
     params — a caller can capture either from ``v = dep(...)`` — and is kept in
     declaration order for the ordinary positional output convention in
-    ``_dep_out_metas``. Explicit extern aliases bypass that convention and
-    propagate metadata from their returned parameter names instead.
+    ``_dep_out_metas``.
     A void callee has no output positions even when it writes tensor parameters.
 
     ``caller_func_type`` mirrors ``_discover_deps``'s gating: a host
@@ -296,57 +294,12 @@ def _dep_annotation_namespace(dep: "JITFunction", binding: Mapping[str, str]) ->
     return namespace
 
 
-def _omitted_output_metas(
-    dep: "JITFunction", call: ast.Call, binding: Mapping[str, str]
-) -> dict[str, TensorMeta]:
-    """Read only truly omitted Out slots; never repair an unknown supplied operand."""
-    supplied = _call_binding.build_param_mapping(
-        dep._param_names(),
-        _call_binding.call_arg_refs(
-            call,
-            orchestrator=dep._func_type == "orchestration",
-            graph=dep._func_type == "graph",
-        ),
-    )
-    definition = _ast_analysis.get_func_def(dep._func)
-    outputs = _classify_params(definition)[0]
-    outputs = [name for name in outputs if name not in supplied]
-    if not outputs:
-        return {}
-    signature = inspect.signature(dep._func)
-    source_annotations = {arg.arg: arg.annotation for arg in definition.args.args}
-    namespace = _dep_annotation_namespace(dep, binding)
-    dyn_map = _ast_analysis.build_dyndim_map_for_func(dep._func, tuple(outputs), include_annotations=False)
-    result: dict[str, TensorMeta] = {}
-    for name in outputs:
-        eager = signature.parameters[name].annotation
-        annotation = _arguments.resolve_call_annotation(
-            source_annotations.get(name), eager, namespace, binding
-        )
-        if (
-            isinstance(annotation, _LangTensor)
-            and annotation.shape is not None
-            and annotation.dtype is not None
-        ):
-            result[name] = _arguments.signature_tensor_meta(
-                annotation,
-                annotation.dtype,
-                dyn_map.get(name, {}),
-                _LangDynVar,
-                param_name=name,
-                func_name=dep.__name__,
-            )
-    return result
-
-
 def _dep_out_metas(
     call: ast.Call,
     dep_name: str,
     target: ast.expr,
     deps: _DepScan,
     local: Mapping[str, TensorMeta],
-    *,
-    submitted: bool = False,
 ) -> dict[str, TensorMeta]:
     """For ``v1, ..., vk = dep(args)`` where ``dep`` has ``k`` ``Out`` params,
     return each ``vi``'s meta from the caller arg passed to the matching ``Out``
@@ -359,16 +312,6 @@ def _dep_out_metas(
     dep_params, out_params = deps.io[dep_name]
     names = _target_names(target)
     dep = deps.funcs.get(dep_name)
-    if out_params and dep is not None and dep._func_type == "extern" and len(names) == 1:
-        definition = _ast_analysis.get_func_def(dep._func)
-        outputs, inouts, _, _, _ = _classify_params(definition)
-        if outputs:
-            # A signature-only single-result extern exposes its first Out.
-            out_params = outputs[:1]
-        else:
-            out_params = (
-                _legacy_inout_return_params(definition, inouts, func_name_lookup(dep._func)) or out_params
-            )
     if not names or not out_params or len(names) != len(out_params):
         return {}
     argument_metas = _call_tensor_metas(
@@ -380,8 +323,6 @@ def _dep_out_metas(
         graph=dep is not None and dep._func_type == "graph",
     )
     constexpr = _call_site_constexpr(dep, call, deps) if dep is not None else {}
-    if submitted and dep is not None:
-        argument_metas.update(_omitted_output_metas(dep, call, constexpr))
     output_metas = {name: argument_metas[name] for name in out_params if name in argument_metas}
     if dep is not None:
         # A returned Out buffer must retain the callee's declared packed format.
@@ -419,8 +360,7 @@ def _dep_return_metas(
 ) -> _DepReturn:
     """Resolve each ``vi`` in ``v1, ..., vk = dep(args)`` from the callee's return.
 
-    This also handles explicit extern aliases before the positional output
-    convention, retaining metadata for reordered and readonly parameters.
+    For explicit tensor returns, retain the descriptor of each returned operand.
 
     ``_dep_out_metas`` covers the in-place convention, where every returned
     tensor is also an ``Out`` parameter the *caller* allocated, so its meta is
@@ -486,7 +426,6 @@ def _dep_result_metas(
         graph=dep._func_type == "graph",
     )
     constexpr = _call_site_constexpr(dep, call, deps)
-    seed_meta.update(_omitted_output_metas(dep, call, constexpr))
     # Inline helpers can directly return a call/view without binding a name.
     # Resolve that expression just as for multi-result and entry summaries.
     track_returns = arity is None or dep._func_type in {"inline", "orchestration", "graph"}
@@ -680,10 +619,8 @@ def _dep_out_metas_or_return(
 ) -> _DepReturn:
     """Resolve one ``v1, ..., vk = dep(args)`` target from its return contract.
 
-    Explicit extern and CHIP orchestration returns may reorder, repeat, or select readonly parameters,
-    so their aliases take precedence over the positional Out/InOut convention.
-    Signature-only externs and ordinary kernels retain the existing Out rule,
-    which also validates the caller's buffer against the callee's packed format.
+    Prefer the callee's explicit return. Signature-only externs use the writable
+    parameter slots, retaining the packed format of the supplied arguments.
     """
     dep = deps.funcs.get(dep_name)
     if dep is not None and dep._func_type in {"extern", "orchestration"}:
@@ -1358,16 +1295,16 @@ def _submitted_value_metas(
     if dep._func_type != "extern":
         return _annotated_submit_metas(declared, call, deps.owner) if declared is not None else ()
 
-    # Signature-only externs use their public writable aliases, including
-    # trailing Out storage that the parser will allocate for this launch.
+    # A signature-only extern exposes its declared writable tensor results.
+    if _is_none_return_annotation(definition.returns):
+        return ()
     outputs, inouts, _, _, _ = _classify_params(definition)
-    legacy_single = bool(outputs) or bool(
-        _legacy_inout_return_params(definition, inouts, func_name_lookup(dep._func))
-    )
-    count = len(declared) if declared is not None else int(legacy_single)
+    count = len(outputs) + len(inouts) if outputs else 0
+    if declared is not None:
+        count = len(declared)
     names = [f"_submit_value_{index}" for index in range(count)]
     target = ast.Tuple(elts=[ast.Name(id=name, ctx=ast.Store()) for name in names], ctx=ast.Store())
-    inferred = _dep_out_metas(call, dep_name, target, deps, local, submitted=True)
+    inferred = _dep_out_metas(call, dep_name, target, deps, local)
     return tuple(inferred.get(name) for name in names)
 
 
@@ -2868,6 +2805,16 @@ def resolve_dep_call_metadata(  # noqa: PLR0913 — carries the caller's wrapper
         )
     )
 
+    if call_node is not None and submit_target(call_node) is not None and call_args is not None:
+        bound = _call_binding.build_param_mapping(dep_param_names, call_args)
+        constexpr_names = _arguments.constexpr_params(dep._func)
+        missing = [name for name in dep_param_names if name not in bound and name not in constexpr_names]
+        if missing:
+            raise ValueError(
+                f"Submit to {call_name!r} is missing runtime argument(s): {', '.join(missing)}. "
+                "pl.submit and pl.spmd_submit require all arguments, including trailing Out tensors."
+            )
+
     def remember_call(
         statement: ast.stmt,
         _live: Mapping[str, TensorMeta],
@@ -2976,7 +2923,6 @@ def resolve_dep_call_metadata(  # noqa: PLR0913 — carries the caller's wrapper
     scope = _StaticScope.of(caller_func, caller_constexpr)
     binding: dict[str, str] = {}
     # Caller storage can acquire declared or propagated descriptor axes.
-    # An omitted Out is instead allocated from its already-specialized type.
     _overlay_dep_declared_dyn_dims(dep_dyn_map, dep_tensor_meta)
     _overlay_dep_declared_layouts(dep, dep_tensor_meta)
     if call_node is not None:
@@ -2993,7 +2939,6 @@ def resolve_dep_call_metadata(  # noqa: PLR0913 — carries the caller's wrapper
                 orchestrator=orchestrator,
                 graph=graph,
             )
-        dep_tensor_meta.update(_omitted_output_metas(dep, call_node, binding))
 
     _validate_dep_packed_fp4_dtypes(dep, dep_tensor_meta, binding)
 

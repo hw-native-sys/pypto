@@ -6,7 +6,7 @@ Orchestration codegen follows the same principle as [PTO codegen](00-pto_codegen
 
 For example, return-to-parameter tracing (mapping callee return values back to `Out` parameters) is analysis that should be resolved by a pass before codegen sees the IR. The [`NormalizeReturnOrder`](../passes/30-normalize_return_order.md) pass now canonicalizes this before codegen, so orchestration codegen maps `return[i]` directly to `out_indices[i]` without tracing through `tile.store`/yield chains.
 
-Likewise, deciding whether a `ForStmt` iter_arg needs a materialised carry variable used to require an alias-equivalence fixpoint over the loop body. The [`ClassifyIterArgCarry`](../passes/55-classify_iter_arg_carry.md) pass now stamps that decision (and the TaskId fence-array extent) onto `ForStmt::attrs_`, so codegen reads `iter_arg_rebind_<i>` / `iter_arg_array_size_<i>` instead of deriving them.
+Likewise, deciding whether a `ForStmt` iter_arg needs a materialised carry variable used to require an alias-equivalence fixpoint over the loop body. The [`ClassifyIterArgCarry`](../passes/56-classify_iter_arg_carry.md) pass now stamps that decision (and the TaskId fence-array extent) onto `ForStmt::attrs_`, so codegen reads `iter_arg_rebind_<i>` / `iter_arg_array_size_<i>` instead of deriving them.
 
 ## Overview
 
@@ -141,7 +141,7 @@ const ChipTensor& tmp = alloc_0.get_ref(0);
 
 All task submission is wrapped in a top-level `SIMPLER_SCOPE()`. Codegen no longer
 decides scope placement from the `for` / `if` structure: the
-[MaterializeRuntimeScopes](../passes/54-materialize_runtime_scopes.md) pass
+[MaterializeRuntimeScopes](../passes/55-materialize_runtime_scopes.md) pass
 inserts explicit AUTO `RuntimeScopeStmt` nodes (the function body and each
 `for` / `if` body) into the IR, and codegen emits `SIMPLER_SCOPE` 1:1 from those
 nodes (manual scopes lower to `SIMPLER_SCOPE(ScopeMode::MANUAL)`):
@@ -253,9 +253,7 @@ not reference a param directly is an internal error, never a guess.
 Excluded from remap: a phi/loop-carry reassignment (it rebinds an lvalue the
 enclosing `if`/loop owns) keeps its `<name> = <src>;` form; and a tensor whose
 source is not valid in the reader's C++ scope (a manual-scope-local source —
-see *Cross-scope tensors and `manual_scope`* below) keeps the decl path. A
-runtime-allocated output bound to `task_<n>_outs.get_ref(k)` likewise keeps its
-`const ChipTensor&` binding.
+see *Cross-scope tensors and `manual_scope`* below) keeps the decl path.
 
 Copies of hoisted tensor carries inside a nested runtime scope remain distinct
 snapshots. When the source is valid outside that scope, codegen hoists the copy's
@@ -594,6 +592,20 @@ code = result.code
 # Access generated orchestration code
 orch_code = files["orchestration/orch_func_name.cpp"]
 ```
+
+The optional `runtime` argument selects the Simpler runtime ABI. If omitted, codegen uses the active
+`PassContext` runtime or the default `tensormap_and_ringbuffer` runtime. For `host_build_graph`,
+kernels marked `deferred_completion_waiter` set `may_defer` on their launch, including inside Graph bodies.
+CCU allgather lowering marks the AIV wrapper for both `CCU_SCHED` and `CCU_MS`. The wrapper registers
+the CCU DONE event with the runtime so the task can complete after the wrapper returns.
+
+HBG also sets `launch_spec.set_phase_anchor(true)` on tasks that publish or wait for a peer signal.
+Codegen checks each dispatched kernel for `pld.system.notify`, `pld.system.wait` and
+`pld.system.defer_wait`, including kernels inside SPMD and mixed groups. Managed AIV collectives
+and CCU allgather contain peer barriers in their native templates and receive the same flag.
+The local DAG cannot express these cross-rank dependencies. The A5 Calendar planner preserves
+the task's position relative to Graph boundaries and avoids optional waits between independent
+branches in the same phase, including inside a recorded Graph.
 
 The orchestration file is named `orchestration/<func_name>.cpp` in the generated file map.
 

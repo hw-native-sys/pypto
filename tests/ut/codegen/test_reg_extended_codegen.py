@@ -244,6 +244,64 @@ def kernel():
     assert definitions[predicate].startswith(producer)
 
 
+REG_PARITY_CASES = [
+    (
+        "FP32",
+        "src_reg = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)\n        y = pl.reg.copy(x, src_reg, m)",
+        "vsel",
+    ),
+    ("BF16", "y = pl.reg.copy(x, x, m)", "vsel"),
+    ("FP32", "copied = pl.reg.copy_mask(m, m)\n        y = pl.reg.select(copied, x, x)", "vand"),
+    ("FP16", "y = pl.reg.bitwise_not(x, m)", "vnot"),
+    ("FP32", "y = pl.reg.bitwise_not(x, m)", "vnot"),
+    ("FP32", 'y = pl.reg.index_gen(10.0, lanes=64, dtype=pl.FP32, order="descending")', "vci"),
+]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype,statement,opcode", REG_PARITY_CASES)
+def test_reg_parity_roundtrip_and_compile(dtype, statement, opcode, tmp_path):
+    function = frontend("parity", dtype, statement)
+    ir.assert_structural_equal(
+        function, pl.parse(python_print(function, format=False)), enable_auto_mapping=True
+    )
+    source = codegen.PTOCodegen().generate(lower(function), emit_source_loc=False)
+    assert f"pto.vmi.{opcode}" in source
+    if opcode == "vsel" and dtype == "FP32":
+        definitions = {
+            op: ssa for ssa, op in re.findall(r"(%[\w]+) = (pto\.vmi\.(?:vload|vbrc|create_mask))\b", source)
+        }
+        select = next(line for line in source.splitlines() if "pto.vmi.vsel " in line)
+        expected = [definitions[f"pto.vmi.{op}"] for op in ("create_mask", "vbrc", "vload")]
+        assert select.split("pto.vmi.vsel ", 1)[1].split(" : ", 1)[0].split(", ") == expected
+    if opcode == "vci":
+        assert 'order = "DESC"' in source
+    elif opcode == "vnot":
+        assert source.count("pto.vmi.vinterpret_cast") == 2
+
+    compiler = find_ptoas_binary()
+    if compiler is None:
+        pytest.skip("PTOAS is unavailable")
+    path = tmp_path / "parity.pto"
+    path.write_text(source)
+    result = subprocess.run(
+        [
+            compiler,
+            str(path),
+            "--pto-arch=a5",
+            "--pto-level=level3",
+            "--emit-vpto",
+            "-o",
+            str(tmp_path / "out"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     "name,dtype,statement",
     [case for case in CASES if case[0] in ("mull", "scatter", "gather") and case[1] != "INT8"],
@@ -408,38 +466,202 @@ def test_extended_ops_survive_default_pipeline(name, dtype, statement, tmp_path)
 )
 def test_extended_vf_helpers_compile_to_llvm(name, dtype, statement, tmp_path):
     # Widening variants above are covered through the direct VMI/VPTO path.
-    compiler = find_ptoas_binary()
-    if compiler is None:
-        pytest.skip("PTOAS is unavailable")
     bundle = codegen.PTOCodegen().generate_bundle(
         lower(frontend(name, dtype, statement)), emit_source_loc=False
     )
+    llvm = _compile_reg_helper(bundle.helpers[0].source, tmp_path)
+    if name == "mask_prefix_sum":
+        assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
+
+
+def _compile_reg_helper(source, tmp_path):
+    compiler = find_ptoas_binary()
+    if compiler is None:
+        pytest.skip("PTOAS is unavailable")
     path = tmp_path / "helper.pto"
-    path.write_text(bundle.helpers[0].source)
+    path.write_text(source)
+    output = tmp_path / "helper.ll"
     result = subprocess.run(
-        [
-            compiler,
-            str(path),
-            *ptoas_flags_for_source(bundle.helpers[0].source, emit_llvm=True),
-            "-o",
-            str(tmp_path / "helper.ll"),
-        ],
+        [compiler, str(path), *ptoas_flags_for_source(source, emit_llvm=True), "-o", str(output)],
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    if name == "mask_prefix_sum":
-        llvm = (tmp_path / "helper.ll").read_text()
-        assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
+    return output.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "dtype,lanes,masked",
+    [("UINT8", 256, True), ("INT16", 128, False), ("BF16", 128, True), ("FP32", 64, True)],
+)
+def test_duplicate_highest_vmi(dtype, lanes, masked, tmp_path):
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel():
+    src = pl.tile.full([{lanes}], pl.{dtype}, 1)
+    dst = pl.tile.full([{lanes}], pl.{dtype}, 0)
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes={lanes})
+        m = pl.reg.active_mask(7, lanes={lanes})
+        last = pl.reg.duplicate_highest(x{", m" if masked else ""})
+        written = pl.reg.store(dst, 0, last)
+""")
+    source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
+    assert f"arith.constant {lanes - 1} : i{2048 // lanes}" in source
+    assert "pto.vmi.vselr " in source
+    assert ("pto.vmi.vsel " in source) == masked
+    assert "@llvm.hivm.vselr" in _compile_reg_helper(source, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("bits", [8, 16, 32])
+@pytest.mark.parametrize("micro", [False, True], ids=["vmi", "squeeze"])
+def test_controlled_predication_codegen(bits, micro, tmp_path):
+    lanes = 2048 // bits
+    stream = (
+        """
+        words = pl.reg.interpret_cast(merged, dtype=pl.UINT32)
+        keep = pl.reg.full_mask(lanes=64)
+        state = pl.reg.squeeze_store_init(buffer)
+        state = pl.reg.squeeze_store_step(state, buffer, words, keep)
+        flushed = pl.reg.squeeze_store_flush(state, buffer)
+"""
+        if micro
+        else ""
+    )
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel():
+    src = pl.tile.full([{lanes}], pl.UINT{bits}, 1)
+    dst = pl.tile.full([{3 * lanes}], pl.UINT{bits}, 0)
+    buffer = pl.tile.full([64], pl.UINT32, 0)
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes={lanes})
+        full = pl.reg.full_mask(lanes={lanes})
+        active = pl.reg.active_mask(41, lanes={lanes})
+        m = pl.reg.compares(x, 3, full, predicate="lt")
+        inverse = pl.reg.mask_not(m, active)
+        combined = pl.reg.mask_or(m, inverse, active)
+        marked = pl.reg.broadcast(23, combined, lanes={lanes}, dtype=pl.UINT{bits})
+        flip = pl.reg.broadcast(127, lanes={lanes}, dtype=pl.UINT{bits})
+        zeroed = pl.reg.bitwise_xor(x, flip, m)
+        merged = pl.reg.bitwise_xor(x, flip, m, pmode="merge")
+        dst = pl.reg.store(dst, 0, marked)
+        dst = pl.reg.store(dst, {lanes}, zeroed)
+        dst = pl.reg.store(dst, {2 * lanes}, merged)
+{stream}
+""")
+    source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
+    prefix = "pto." if micro else "pto.vmi."
+    assert ("pto.vmi." in source) != micro
+    xors = re.findall(r"(%\w+) = pto\.(?:vmi\.)?vxor (%\w+), (%\w+), (%\w+) ", source)
+    assert len(xors) == 2
+    computed, lhs, rhs, mask = xors[1]
+    assert xors[0][1:] == (lhs, rhs, mask)
+    assert source.count(f"{prefix}vsel ") == 1
+    operands = f"{computed}, {lhs}, {mask}" if micro else f"{mask}, {computed}, {lhs}"
+    assert f"{prefix}vsel {operands} :" in source
+    guard_op = f"pto.plt_b{bits} " if micro else "pto.vmi.create_mask "
+    guard = next(line.split(",")[0].split()[0] for line in source.splitlines() if guard_op in line)
+    if micro:
+        for op in ("pnot", "por"):
+            assert any(f"pto.{op} " in line and f", {guard} :" in line for line in source.splitlines())
+        assert source.count("pto.vdup ") == source.count("pto.vbr ") == 1
+    else:
+        assert sum("pto.vmi.vxor " in line and 'pmode = "zero"' in line for line in source.splitlines()) == 2
+        assert source.count("pto.vmi.vbrc ") == 2
+        assert re.search(r'pto\.vmi\.vor (%\w+), \1, %\w+ \{pmode = "zero"\}', source)
+        assert sum("pto.vmi.vand " in line and f", {guard} :" in line for line in source.splitlines()) == 2
+    llvm = _compile_reg_helper(source, tmp_path)
+    assert "@llvm.hivm.vxor" in llvm
+    if micro:
+        assert "@llvm.hivm.vdups.z" in llvm
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "dtype,lanes,operand",
+    [("FP32", 64, "s"), ("FP16", 128, "-1.25"), ("BF16", 128, "-1.25"), ("FP32", 64, "total")],
+)
+def test_masked_float_broadcast_preserves_bits(dtype, lanes, operand, tmp_path):
+    # VF scalar captures support FP32. Use typed literals for FP16 and BF16.
+    params = "s: pl.Scalar[pl.FP32]" if operand == "s" else ""
+    reduction = ""
+    if operand == "total":
+        reduction = """
+        x = pl.reg.load(dst, lanes=64)
+        total = pl.reg.reduce_sum(x, mask, reassoc=True)
+"""
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel({params}):
+    dst = pl.tile.full([{lanes}], pl.{dtype}, 0)
+    with pl.reg_scope():
+        mask = pl.reg.active_mask(19, lanes={lanes})
+{reduction}
+        value = pl.reg.broadcast({operand}, mask, lanes={lanes}, dtype=pl.{dtype})
+        written = pl.reg.store(dst, 0, value)
+""")
+    source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
+    assert source.count("pto.vmi.vinterpret_cast ") == 2
+    assert f"pto.vmi.vreg<{lanes}xui{2048 // lanes}>" in source
+    assert "pto.vmi.vor " in source
+    assert "pto.vmi.vcvt " not in source
+    _compile_reg_helper(source, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("bits", [8, 16, 32])
+@pytest.mark.parametrize("masked", [False, True])
+def test_squeeze_compute_stream(bits, masked, tmp_path):
+    lanes = 2048 // bits
+    predicate = ", m" if masked else ""
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel():
+    src = pl.tile.full([{lanes}], pl.INT{bits}, 1)
+    dst = pl.tile.full([64], pl.UINT32, 0)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes={lanes})
+        m = pl.reg.active_mask(17, lanes={lanes})
+        state = pl.reg.squeeze_store_init(dst)
+        last = pl.reg.duplicate_highest(x{predicate})
+        added = pl.reg.add(x, last{predicate})
+        shifted = pl.reg.adds(added, 7, m)
+        mixed = pl.reg.bitwise_xor(shifted, x{predicate})
+        words = pl.reg.interpret_cast(mixed, dtype=pl.UINT32)
+        keep = pl.reg.active_mask(13, lanes=64)
+        state = pl.reg.squeeze_store_step(state, dst, words, keep)
+        written = pl.reg.squeeze_store_flush(state, dst)
+        stored = pl.reg.squeeze_store_status(written, status)
+        indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        selected = pl.reg.gather(written, indices, keep)
+        out = pl.reg.store(dst, 0, selected)
+""")
+    source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
+    assert "pto.vmi." not in source
+    assert 'position = "HIGHEST"' in source
+    assert source.index("pto.init_align") < source.index("pto.vdup ") < source.index("pto.vsqz ")
+    assert source.index("pto.vstar ") < source.index('pto.sprsts "AR"') < source.index("pto.vgather2 ")
+    active = next(line.split(",")[0].strip() for line in source.splitlines() if f"pto.plt_b{bits} " in line)
+    for opcode in ("vdup", "vadd", "vadds", "vxor"):
+        line = next(line for line in source.splitlines() if f"pto.{opcode} " in line)
+        predicate = line.split(", ")[1 if opcode == "vdup" else 2].split()[0]
+        if masked or opcode == "vadds":
+            assert predicate == active
+        else:
+            assert f'{predicate} = pto.pset_b{bits} "PAT_ALL"' in source
+    llvm = _compile_reg_helper(source, tmp_path)
+    for opcode in ("vdupm", "vadd", "vadds", "vxor", "vgather2", "vstur", "vstar"):
+        assert f"@llvm.hivm.{opcode}." in llvm or f"@llvm.hivm.{opcode}(" in llvm
 
 
 @pytest.mark.ptoas_compile
 def test_mask_prefix_sum_compiles_in_squeeze_store_scope(tmp_path):
-    compiler = find_ptoas_binary()
-    if compiler is None:
-        pytest.skip("PTOAS is unavailable")
     function = pl.parse("""
 @pl.function(type=pl.FunctionType.AIV)
 def kernel():
@@ -454,19 +676,7 @@ def kernel():
     consumer = pl.tile.add(written, written)
 """)
     artifact = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False)
-    path = tmp_path / "squeeze_prefix.pto"
-    source = artifact.helpers[0].source
-    path.write_text(source)
-    output = tmp_path / "squeeze_prefix.ll"
-    result = subprocess.run(
-        [compiler, str(path), *ptoas_flags_for_source(source, emit_llvm=True), "-o", str(output)],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    llvm = output.read_text()
+    llvm = _compile_reg_helper(artifact.helpers[0].source, tmp_path)
     assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
     assert "@llvm.hivm.vstur" in llvm
 

@@ -10,22 +10,26 @@
 """Separate VF execution bundles preserve caller storage and diagnostic codegen."""
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import textwrap
 from contextlib import ExitStack, nullcontext
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
 from pypto import DataType, backend, codegen, ir, passes
+from pypto._environment import toolchain_probe_env
 from pypto.backend import pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
-from pypto.runtime import ExecutionMode
-from pypto.runtime._vpto import ptoas_flags_for_source
+from pypto.runtime import ExecutionMode, pto_isa_include_dir
+from pypto.runtime._vpto import REG_SPILL_GUARD_FLAG, ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
 
@@ -87,6 +91,138 @@ def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     assert vpto.count("pto.vsldb ") == 2
     # The second physical load advances by stride * lanes per register.
     assert f"arith.constant {lanes} : index" in vpto
+    compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_bundle_fp8_scale_loads_use_typed_stride(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(src: pl.Tensor[[16, 288], pl.FP8E4M3FN]):
+        records = pl.tile.load(src, [0, 0], [16, 288], target_memory=pl.Mem.Vec)
+        dst = pl.tile.create([512], pl.UINT8, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            first = pl.reg.load(records, 256, lanes=256, block_stride=9)
+            second = pl.reg.load(records, 2560, lanes=256, block_stride=9)
+            lo = pl.reg.interpret_cast(first, dtype=pl.UINT8)
+            hi = pl.reg.interpret_cast(second, dtype=pl.UINT8)
+            updated = pl.reg.store(dst, value=lo)
+            _out = pl.reg.store(updated, 256, hi)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "ScaleGroups", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    loads = [line for line in vpto.splitlines() if "pto.vsldb " in line]
+    assert len(loads) == 2 and all("!pto.vreg<256xf8E4M3FN>" in line for line in loads)
+    compile_vf_bundle(bundle, tmp_path)
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    # The packed control word carries stride 9 in its high half. The two
+    # independent bases advance by 8 * 288 bytes without a post-update.
+    calls = [line for line in llvm.splitlines() if "call <256 x i8> @llvm.hivm.vsldb." in line]
+    assert len(calls) == 2 and all(f"i32 {9 << 16}, i32 0" in line for line in calls)
+    for offset in (256, 2560):
+        assert re.search(rf"getelementptr i8, .*i64 {offset}\b", llvm)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype,element", [(pl.FP32, "float"), (pl.UINT32, "i32")])
+def test_bundle_repeat_block_loads(dtype, element, tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(src: pl.Tensor[[1, 24], dtype]):
+        tile = pl.tile.load(src, [0, 0], [1, 24], target_memory=pl.Mem.Vec)
+        buf = pl.reshape(tile, [24])
+        dst = pl.tile.create([128], dtype, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            first = pl.reg.load(buf, 8, lanes=64, repeat_block=True)
+            last = pl.reg.load(buf, 16, lanes=64, repeat_block=True)
+            updated = pl.reg.store(dst, value=first)
+            _out = pl.reg.store(updated, 64, last)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "RepeatBlock", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    inline = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    for source in (inline, helper.source):
+        loads = [line for line in source.splitlines() if "pto.vlds " in line]
+        assert len(loads) == 2 and all('dist = "BRC_BLK"' in line for line in loads)
+        assert "pto.vmi." not in source and "pto.vgather" not in source
+    compile_vf_bundle(bundle, tmp_path)
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    calls = [line for line in llvm.splitlines() if f"call <64 x {element}> @llvm.hivm.vldsx1." in line]
+    assert len(calls) == 2 and all("i32 15, i32 0" in line for line in calls)
+    # The two RoPE blocks advance by eight words, independent of the 64-lane result.
+    for offset in (8, 16):
+        assert re.search(rf"getelementptr {element}, .*i64 {offset}\b", llvm)
+
+
+def test_repeat_block_rejects_strided_access_in_same_scope():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        src = pl.tile.full([128], pl.FP32, 1.0)
+        dst = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            x = pl.reg.load(src, lanes=64, block_stride=2)
+            factor = pl.reg.load(src, 120, lanes=64, repeat_block=True)
+            scaled = pl.reg.mul(x, factor)
+            _out = pl.reg.store(dst, value=scaled)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "MixedLoadModes", SPAN))
+    with pytest.raises(ValueError, match="micro lowering does not support block_stride"):
+        codegen.PTOCodegen().generate_bundle(program)
+
+
+@pytest.mark.ptoas_compile
+def test_repeat_block_preserves_strided_load_in_separate_scope(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        src = pl.tile.full([128], pl.FP32, 1.0)
+        dst = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            block = pl.reg.load(src, 120, lanes=64, repeat_block=True)
+            first = pl.reg.store(dst, value=block)
+        with pl.reg_scope():
+            strided = pl.reg.load(src, lanes=64, block_stride=2)
+            _out = pl.reg.store(first, 64, strided)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "SeparateLoadModes", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    physical, virtual = bundle.helpers
+    assert 'dist = "BRC_BLK"' in physical.source
+    assert "pto.vmi.vload " in virtual.source and "arith.constant 2 : i16" in virtual.source
+    compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_repeat_block_rope_and_index_mask(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        factors = pl.tile.full([16], pl.FP32, 1.0)
+        indices = pl.tile.full([8], pl.UINT32, 1)
+        data = pl.tile.full([128], pl.FP32, 2.0)
+        dst = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            cos = pl.reg.load(factors, 0, lanes=64, repeat_block=True)
+            sin = pl.reg.load(factors, 8, lanes=64, repeat_block=True)
+            ids = pl.reg.load(indices, lanes=64, repeat_block=True)
+            full = pl.reg.full_mask(lanes=64)
+            valid = pl.reg.compares(ids, 32, full, predicate="lt")
+            x = pl.reg.load(data, lanes=64)
+            y = pl.reg.load(data, 64, lanes=64)
+            acc = pl.reg.mul(x, cos)
+            neg_sin = pl.reg.neg(sin)
+            rotated = pl.reg.mula(acc, y, neg_sin)
+            _out = pl.reg.store(dst, value=rotated, mask=valid)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "BlockConsumers", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.source.count('dist = "BRC_BLK"') == 3
+    assert all(op in helper.source for op in ("pto.vcmps ", "pto.vmul ", "pto.vneg ", "pto.vmula "))
     compile_vf_bundle(bundle, tmp_path)
 
 
@@ -461,7 +597,7 @@ def test_unsupported_scalar_capture_reports_source(dtype):
     assert "register_kernel.py" in str(error.value)
 
 
-@pytest.mark.parametrize("control_flow", ["for", "while", "if"])
+@pytest.mark.parametrize("control_flow", ["for", "while"])
 def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     builder = IRBuilder()
     generator = codegen.PTOCodegen()
@@ -469,8 +605,7 @@ def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     # legal diagnostic IR but is outside executable helper admission.
     message = {
         "while": "WhileStmt.*RegScope",
-        "for": "hardware loop lowering requires",
-        "if": "straight-line RegScope",
+        "for": "requires a signed scalar carry",
     }[control_flow]
     with pytest.raises(ValueError, match=message):
         with builder.function("control_flow", span=SPAN, type=ir.FunctionType.AIV) as f:
@@ -478,10 +613,8 @@ def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
                 if control_flow == "for":
                     induction = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
                     context = builder.for_loop(induction, 0, 2, 1, span=SPAN)
-                elif control_flow == "while":
-                    context = builder.while_loop(ir.ConstBool(True, SPAN), span=SPAN)
                 else:
-                    context = builder.if_stmt(ir.ConstBool(True, SPAN), span=SPAN)
+                    context = builder.while_loop(ir.ConstBool(True, SPAN), span=SPAN)
                 with context:
                     builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 64}, SPAN)
         generator.generate_bundle(ir.Program([f.get_result()], "ControlFlow", SPAN))
@@ -510,6 +643,185 @@ def mixed_local_program():
     assert vector is not None
     cube = ir.Function("cube", [], [], ir.SeqStmts([], SPAN), SPAN, type=ir.FunctionType.AIC)
     return ir.Program([cube, vector], "MixedLocal", SPAN)
+
+
+def _generate_access_bundle(functions, tmp_path, *, group=False):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    program = ir.Program(functions, "MixedAccess", SPAN)
+    source, helpers, owners = _generate_pto_bundle(
+        program,
+        skip_ptoas=False,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        emit_source_loc=False,
+        is_group=group,
+    )
+    unit = pto_backend._CodegenUnit(
+        name=program.name,
+        pto_code=source,
+        funcs=functions,
+        is_group=group,
+        stage_record=pto_backend.StageRecord(name="test", start=0),
+        helpers=helpers,
+        entry_helpers=owners,
+    )
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
+    assert result.error is None, result.error
+    return unit, result.files
+
+
+def _access_bundle_compiler():
+    if os.environ.get("ASCEND_HOME_PATH") and shutil.which("ccec") and shutil.which("bisheng"):
+        compiler_module = pytest.importorskip("pypto.runtime.kernel_compiler")
+        return compiler_module.KernelCompiler("a5")
+    return None
+
+
+def _compile_access_bundle(compiler, unit, files, tmp_path):
+    for func in unit.funcs:
+        core = "aic" if func.func_type == pl.FunctionType.AIC else "aiv"
+        wrapper = f"kernels/{core}/{func.name}.cpp"
+        sources = unit.runtime_sources()[func.name]
+        for name in [wrapper, *sources]:
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(files[name])
+        image = compiler.compile_incore(
+            str(tmp_path / wrapper),
+            core_type=core,
+            pto_isa_root=str(Path(pto_isa_include_dir()).parent),
+            runtime_name="tensormap_and_ringbuffer",
+            vpto_sources=[str(tmp_path / name) for name in sources],
+        )
+        assert image.startswith(b"\x7fELF")
+
+
+def _emit_access_bundle(functions, tmp_path, *, group=False):
+    unit, files = _generate_access_bundle(functions, tmp_path, group=group)
+    compiler = _access_bundle_compiler()
+    if compiler is not None:
+        _compile_access_bundle(compiler, unit, files, tmp_path)
+    return unit, files
+
+
+def _compile_scalar_helper(helper, tmp_path):
+    source = tmp_path / "kernel.pto"
+    output = tmp_path / "kernel.ll"
+    source.write_text(helper.source)
+    pto_backend._run_ptoas(
+        str(source), str(output), ptoas_flags=["--pto-level=level3", "--emit-vpto-llvm-ir"]
+    )
+    return output.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("core", ["AIV", "AIC"])
+@pytest.mark.parametrize("width", [8, 16, 32, 64])
+@pytest.mark.parametrize("signed", [True, False])
+def test_scalar_device_helper_integer_widths(core, width, signed, tmp_path):
+    dtype = f"{'INT' if signed else 'UINT'}{width}"
+    program = pl.parse_program(f"""
+@pl.program
+class Width:
+    @pl.function(type=pl.FunctionType.{core})
+    def copy(self, flags: pl.InOut[pl.Tensor[[8], pl.{dtype}]], i: pl.Scalar[pl.INDEX]):
+        value = pl.tensor.read(flags, i, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.tensor.write(flags, 0, value, cache=pl.CachePolicy.DCACHE_BYPASS)
+""")
+    program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    unit, _ = _emit_access_bundle([program.get_function("copy")], tmp_path)
+    load, store = unit.helpers
+    assert load.kind == store.kind == "scalar"
+    assert "pto.ld_dev" in load.source and "pto.st_dev" in store.source
+    for helper in (load, store):
+        assert f"func.call @{helper.adapter_symbol}(" in unit.pto_code
+    assert f"call i64 @llvm.hivm.LD.DEV.u{width}.GM" in _compile_scalar_helper(load, tmp_path)
+    assert f"call void @llvm.hivm.ST.DEV.u{width}" in _compile_scalar_helper(store, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        peer = pl.import_peer_buffer(name="slot", peer_func="vector")
+        pl.tensor.write(flags, 0, peer, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        base = pl.reserve_buffer(name="slot", size=256, base=256)
+        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.tensor.write(flags, 1, observed + base, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    unit, files = _emit_access_bundle([cube, vector], tmp_path, group=True)
+    assert "pto.reserve_buffer" in unit.pto_code and "peer_func = @vector" in unit.pto_code
+    for name, sources in unit.runtime_sources().items():
+        core = "aic" if name == "cube" else "aiv"
+        assert len(sources) == (1 if name == "cube" else 2)
+        for path in sources:
+            assert path.endswith(f"_{core}.pto")
+            assert files[path].startswith("// pypto.device_callable: scalar ")
+            assert f"_mix_{core}(" in files[f"kernels/{core}/{name}.cpp"]
+
+
+@pytest.fixture
+def manual_vf_access_bundle(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        with pl.reg_scope(auto_sync=False):
+            pl.reg.mem_bar("VST_VLD")
+        pl.tensor.write(flags, 1, observed, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    return _generate_access_bundle([vector], tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_preserves_manual_vf_policy(manual_vf_access_bundle):
+    unit, files = manual_vf_access_bundle
+    sources = unit.runtime_sources()["vector"]
+    (vf,) = [path for path in sources if "// pypto.reg_auto_sync:" in files[path]]
+    assert "// pypto.reg_auto_sync: false" in files[vf]
+    assert 'pto.mem_bar "VST_VLD"' in files[vf]
+    assert all(path.endswith(".pto") for path in sources)
+    assert sum(files[p].startswith("// pypto.device_callable: scalar ") for p in sources) == 2
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_manual_vf_device_compile(manual_vf_access_bundle, tmp_path):
+    compiler = _access_bundle_compiler()
+    if compiler is None:
+        pytest.skip("A5 device toolchain is unavailable")
+
+    # CANN 9.0 Bisheng rejects the spill guard. Remove this probe once all runners support it.
+    _, bisheng = compiler._vpto_toolchain()
+    target = ["--cce-aicore-arch=dav-c310-vec", "--cce-aicore-only"]
+    probe = subprocess.run(
+        [bisheng, *target, REG_SPILL_GUARD_FLAG, "-fsyntax-only", "-x", "cce", os.devnull],
+        env=toolchain_probe_env(c_locale=True),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    unsupported = f"bisheng: error: unsupported option '{REG_SPILL_GUARD_FLAG}'"
+    if probe.returncode == 1 and probe.stderr.strip() == unsupported:
+        pytest.skip(f"Bisheng does not support {REG_SPILL_GUARD_FLAG}")
+    assert probe.returncode == 0, probe.stderr
+    unit, files = manual_vf_access_bundle
+    _compile_access_bundle(compiler, unit, files, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_single_aiv_group_with_scalar_access(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    unit, files = _emit_access_bundle([vector], tmp_path, group=True)
+    load, store = unit.runtime_sources()["vector"]
+    assert "pto.ld_dev" in files[load] and "pto.st_dev" in files[store]
+    assert "vector(" in files["kernels/aiv/vector.cpp"]
 
 
 @pytest.mark.ptoas_compile
@@ -744,7 +1056,7 @@ def test_bufid_replay_checks_manual_tokens_in_the_fifo_caller(tmp_path, pass_ver
     assert wrapper.read_text() == cpp
 
 
-def fifo_program(body, *, slot_size=1024, reserved=2048):
+def fifo_program(body, *, slot_size=1024, reserved=2048, shape=(4, 64), dtype="FP32"):
     return parse_program(
         f"""
 @pl.program
@@ -753,7 +1065,7 @@ class FIFO:
     def main(self, n: pl.Scalar[pl.INDEX]):
         buffer = pl.reserve_buffer(name="c2v", size={reserved}, base=0)
         pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_size}, slot_num=2)
-        received = pl.tpop_from_aic(shape=[4, 64], dtype=pl.FP32, split=0)
+        received = pl.tpop_from_aic(shape={list(shape)}, dtype=pl.{dtype}, split=0)
 """
         + textwrap.indent(textwrap.dedent(body), "        ")
     )
@@ -807,6 +1119,58 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
     assert bundle.caller_source.count("func.call @__pypto_c2v_release_") == 2
+
+
+@pytest.mark.parametrize("displacement", [8, 1])
+def test_fifo_repeat_block_checks_byte_alignment(displacement):
+    program = fifo_program(
+        f"""
+        window = pl.slice(received, [1, 8], [0, {displacement}])
+        flat = pl.reshape(window, [8])
+        with pl.reg_scope():
+            _values = pl.reg.load(flat, 0, lanes=64, repeat_block=True)
+        pl.tfree_to_aic(received, split=0)
+        """,
+        slot_size=4096,
+        reserved=8192,
+        shape=(1, 1024),
+    )
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(program)
+    if displacement == 1:
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            codegen.PTOCodegen().generate_bundle(program)
+    else:
+        (helper,) = codegen.PTOCodegen().generate_bundle(program).helpers
+        assert helper.capture_byte_offsets == [32]
+        assert 'dist = "BRC_BLK"' in helper.source
+
+
+@pytest.mark.parametrize("displacement", [32, 1])
+def test_fifo_fp8_scale_load_checks_slice_alignment(displacement):
+    # A borrowed FIFO slice has no MemRef. Its displacement becomes known
+    # to the VF emitter separately from the aligned register load offset.
+    program = fifo_program(
+        f"""
+        window = pl.slice(received, [1, 2304], [0, {displacement}])
+        with pl.reg_scope():
+            _scales = pl.reg.load(window, 256, lanes=256, block_stride=9)
+        pl.tfree_to_aic(received, split=0)
+        """,
+        slot_size=4096,
+        reserved=8192,
+        shape=(1, 4096),
+        dtype="FP8E4M3FN",
+    )
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(program)
+    if displacement == 1:
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            codegen.PTOCodegen().generate_bundle(program)
+    else:
+        (helper,) = codegen.PTOCodegen().generate_bundle(program).helpers
+        assert helper.capture_byte_offsets == [displacement]
+        assert "pto.vmi.vload " in helper.source
 
 
 @pytest.mark.parametrize(
@@ -1519,7 +1883,109 @@ def test_hardware_loop_bundle_carries_register_values(mask_carry, tmp_path):
     assert "scf.yield" in bundle.helpers[0].source
 
 
-def test_hardware_loop_bundle_rejects_scalar_carries():
+@pytest.mark.ptoas_compile
+def test_vf_signed_range_keeps_first_chunk_branch_and_signed_mask(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(chunks: pl.Scalar[pl.INDEX], valid: pl.Scalar[pl.INT32], fp8: pl.Scalar[pl.BOOL]):
+        dst = pl.tile.full([512], dtype=pl.INT32, value=-1)
+        with pl.reg_scope():
+            pos = pl.reg.index_gen(0, lanes=128, dtype=pl.INT32)
+            full = pl.reg.full_mask(lanes=128)
+            for t, (remaining,) in pl.range(chunks, init_values=(valid,)):
+                active = pl.reg.compares(pos, remaining, full, predicate="lt")
+                _out = pl.reg.store(dst, t * 128, pos, mask=active)
+                if fp8 and t == 0:
+                    _first = pl.reg.store(dst, 384, pos)
+                _final = pl.yield_(remaining - pl.const(128, pl.INT32))
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "SignedRange", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.source.count("pto.vecscope") == helper.source.count("scf.for ") == 1
+    loop = helper.source.split("scf.for ", 1)[1]
+    carry = re.search(r"iter_args\((%\w+) = %\w+\) -> \(i32\)", loop)
+    assert carry and f"conversion_cast {carry[1]} : i32 to si32" in loop
+    assert "pto.vmi.vcmps " in loop and 'cmp = "lt"' in loop
+    assert "arith.andi " in loop and "scf.if " in loop.split("scf.yield", 1)[0]
+    assert f"arith.subi {carry[1]}," in loop and "scf.yield " in loop
+    compile_vf_bundle(bundle, tmp_path)
+    # A signless VMI comparison silently maps negative tails to large unsigned lengths.
+    llvm = (tmp_path / "helper_0.ll").read_text()
+    assert llvm.count("call <256 x i1> @llvm.hivm.vcmp.lt.s.z.v64i32(") == 2
+
+
+def test_vf_signed_range_rejects_index_yield():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(valid: pl.Scalar[pl.INT32]):
+        with pl.reg_scope():
+            for t, (remaining,) in pl.range(3, init_values=(valid,)):
+                _final = pl.yield_(pl.cast(remaining, pl.INDEX) - t)
+
+    with pytest.raises(ValueError, match="must match the signed carry dtype"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([kernel], "WrongYield", SPAN))
+
+
+@pytest.mark.parametrize("start,step", [(1, 1), (0, 2)])
+def test_vf_signed_range_requires_canonical_bounds(start, step):
+    builder = IRBuilder()
+    with builder.function("bad_range", span=SPAN, type=ir.FunctionType.AIV) as f:
+        length = f.param("length", ir.ScalarType(DataType.INT32), span=SPAN)
+        with builder.reg_scope(SPAN):
+            iv = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
+            with builder.for_loop(iv, start, 9, step) as loop:
+                remaining = loop.iter_arg("remaining", length, span=SPAN)
+                loop.return_var("result", span=SPAN)
+                builder.set_yield([remaining], SPAN)
+    with pytest.raises(ValueError, match="start=0, step=1"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "BadRange", SPAN))
+
+
+@pytest.mark.parametrize("tile_join", [False, True])
+def test_vf_branch_checks_condition_and_results(tile_join):
+    builder = IRBuilder()
+    with builder.function("bad_branch", span=SPAN, type=ir.FunctionType.AIV) as f:
+        condition = f.param("condition", ir.ScalarType(DataType.BOOL if tile_join else DataType.INT32))
+        buf = builder.let("buf", tile.full([64], dtype=DataType.INT32, value=0))
+        with builder.reg_scope(SPAN):
+            with builder.if_stmt(condition, SPAN) as branch:
+                if tile_join:
+                    branch.return_var("out", buf.type, SPAN)
+                    builder.set_yield([buf], SPAN)
+                    branch.else_(SPAN)
+                    builder.set_yield([buf], SPAN)
+                else:
+                    builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 64}, SPAN)
+    with pytest.raises(ValueError, match="VF branch results" if tile_join else "BOOL scalar"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "BadBranch", SPAN))
+
+
+@pytest.mark.parametrize("kind", ["tile", "tensor", "unsigned", "index", "float"])
+def test_vf_range_rejects_unsupported_carries(kind):
+    builder = IRBuilder()
+    with builder.function("bad_carry", span=SPAN, type=ir.FunctionType.AIV) as f:
+        types = {
+            "tile": ir.TileType([64], DataType.INT32, memory_space=ir.MemorySpace.Vec),
+            "tensor": ir.TensorType([64], DataType.INT32),
+            "unsigned": ir.ScalarType(DataType.UINT32),
+            "index": ir.ScalarType(DataType.INDEX),
+            "float": ir.ScalarType(DataType.FP32),
+        }
+        init = f.param("init", types[kind], span=SPAN)
+        length = f.param("length", ir.ScalarType(DataType.INT32), span=SPAN)
+        with builder.reg_scope(SPAN):
+            with builder.for_loop(ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN), 0, 3, 1) as loop:
+                remaining = loop.iter_arg("remaining", length, span=SPAN)
+                extra = loop.iter_arg("extra", init, span=SPAN)
+                loop.return_var("result", span=SPAN)
+                loop.return_var("other", span=SPAN)
+                builder.set_yield([remaining, extra], SPAN)
+    with pytest.raises(ValueError, match="VF range carries"):
+        codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "BadCarry", SPAN))
+
+
+@pytest.mark.parametrize("dtype", [DataType.INDEX, DataType.INT32])
+def test_hardware_loop_bundle_rejects_scalar_carries(dtype):
     builder = IRBuilder()
     with builder.function("scalar_carry", span=SPAN, type=ir.FunctionType.AIV) as f:
         with builder.reg_scope(SPAN):
@@ -1530,7 +1996,7 @@ def test_hardware_loop_bundle_rejects_scalar_carries():
                 1,
                 hardware_loop_policy=ir.HardwareLoopPolicy.Require,
             ) as loop:
-                carry = loop.iter_arg("carry", ir.ConstInt(0, DataType.INDEX, SPAN), span=SPAN)
+                carry = loop.iter_arg("carry", ir.ConstInt(0, dtype, SPAN), span=SPAN)
                 loop.return_var("result", span=SPAN)
                 builder.set_yield([carry], SPAN)
     with pytest.raises(ValueError, match="register or mask loop-carried values only"):
@@ -1548,6 +2014,8 @@ def test_manual_scope_bundle_policy_and_barrier(tmp_path):
     assert len(bundle.helpers) == 1
     assert bundle.helpers[0].source.startswith("// pypto.reg_auto_sync: false\n")
     assert bundle.helpers[0].source.count('pto.mem_bar "VST_VLD"') == 1
+    review = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False, diagnostic_only=True)
+    assert [h.source for h in review.helpers] == [bundle.helpers[0].source]
     compile_vf_bundle(bundle, tmp_path)
     llvm = (tmp_path / "helper_0.ll").read_text()
     assert "llvm.hivm.mem.bar" in llvm

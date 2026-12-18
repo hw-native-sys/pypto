@@ -111,6 +111,90 @@ def generate(program):
     return codegen.PTOCodegen().generate(program, emit_tile_addr=False, emit_source_loc=False)
 
 
+@pytest.mark.parametrize("active", [0, 67, 128], ids=["all_false", "mixed", "all_true"])
+def test_elementwise_select_mask_lanes(active):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(src: pl.Tile[[128], pl.FP32, pl.Mem.Vec]):
+        with pl.reg_scope():
+            v = pl.reg.load(src, lanes=128)
+            mask = pl.reg.active_mask(active, lanes=128)
+            selected = pl.select(mask, -1.0, v)
+            _stored = pl.reg.store(src, value=selected)
+
+    with passes.PassContext([]):
+        program = passes.flatten_call_expr()(ir.Program([kernel], "SelectMask", SPAN))
+        source = codegen.PTOCodegen().generate(passes.init_mem_ref()(program), emit_source_loc=False)
+    assert "pto.vmi.vbrc " in source and "pto.vmi.vsel " in source
+    assert "!pto.vmi.mask<128xpred>" in source
+
+
+@pytest.mark.parametrize(
+    "dtype,lanes",
+    [
+        ("FP32", 128),
+        ("FP32", 256),
+        ("FP16", 256),
+        ("BF16", 256),
+        ("INT32", 128),
+        ("UINT32", 128),
+        ("INT16", 256),
+        ("UINT16", 256),
+        ("INT8", 512),
+        ("UINT8", 512),
+    ],
+)
+@pytest.mark.ptoas_compile
+def test_elementwise_select_full_pipeline(dtype, lanes, tmp_path):
+    if dtype in ("FP16", "BF16"):
+        # The VF helper ABI does not support half-precision runtime scalar captures.
+        scalar_params = ""
+        threshold, lower, upper = "1.0", "-2.0", "2.0"
+    else:
+        scalar_params = (
+            f", threshold: pl.Scalar[pl.{dtype}], lower: pl.Scalar[pl.{dtype}], upper: pl.Scalar[pl.{dtype}]"
+        )
+        threshold, lower, upper = "threshold", "lower", "upper"
+    program = pl.parse_program(f"""
+@pl.program
+class Select:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, src: pl.Tensor[[1, {lanes}], pl.{dtype}],
+               dst: pl.Out[pl.Tensor[[4, {lanes}], pl.{dtype}]]{scalar_params}):
+        tile = pl.load(src, [0, 0], [1, {lanes}], target_memory=pl.Mem.Vec)
+        flat = pl.reshape(tile, [{lanes}])
+        result = pl.tile.full([{4 * lanes}], dtype=pl.{dtype}, value=0)
+        with pl.reg_scope():
+            v = pl.reg.load(flat, lanes={lanes})
+            shift = pl.select(v > {threshold}, v - {threshold}, 0)
+            positive = pl.select(v < 0, 0, v)
+            clamp = pl.select(v < {lower}, {lower}, pl.select(v > {upper}, {upper}, v))
+            ne = pl.select(v != v, 7, v)
+            result = pl.reg.store(result, 0, shift)
+            result = pl.reg.store(result, {lanes}, positive)
+            result = pl.reg.store(result, {2 * lanes}, clamp)
+            result = pl.reg.store(result, {3 * lanes}, ne)
+        pl.store(pl.reshape(result, [4, {lanes}]), [0, 0], dst)
+""")
+    with passes.PassContext([]):
+        optimized = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    emitter = codegen.PTOCodegen()
+    source = emitter.generate(optimized, emit_source_loc=False)
+    bundle = emitter.generate_bundle(optimized, emit_source_loc=False)
+    assert len(bundle.helpers) == 1
+    helper = bundle.helpers[0].source
+    for pto in (source, helper):
+        for instruction in ("vcmps", "vcmp", "vbrc", "vsub", "vsel"):
+            assert f"pto.vmi.{instruction} " in pto
+        assert pto.count("pto.vmi.vsel ") == 5
+        assert ("pto.vmi.vnot " in pto) == getattr(pl, dtype).is_float()
+        assert f"!pto.vmi.mask<{lanes}xpred>" in pto
+        predicates = ("ogt", "olt", "oeq") if getattr(pl, dtype).is_float() else ("gt", "lt", "ne")
+        for predicate in predicates:
+            assert f'cmp = "{predicate}"' in pto
+    compile_review_pto(source, tmp_path, level="level3")
+    compile_review_pto(helper, tmp_path, level="level3")
+
+
 def test_typed_load_store_and_external_tile_alias():
     mlir = generate(build_kernel())
     before, region = mlir.split("pto.vecscope {", 1)
@@ -427,9 +511,7 @@ def test_review_parameter_view_keeps_caller_backing(tmp_path):
     compile_review_pto(source, tmp_path, level="level3")
 
 
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
-def test_tensor_frontend_default_pipeline(tmp_path, planner):
+def frontend_tensor_kernel():
     # Tensor parameters are the public GM ABI; Tile parameters above exercise
     # the lower-level caller-owned UB ABI. Both must reach valid codegen.
     @pl.function(type=pl.FunctionType.AIV)
@@ -449,9 +531,15 @@ def test_tensor_frontend_default_pipeline(tmp_path, planner):
             out = pl.reg.store(tile_dst, value=y)
         _stored = pl.tile.store(out, [0, 0], dst)
 
+    return ir.Program([register_tensor_kernel], "RegisterTensor", SPAN)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+def test_tensor_frontend_default_pipeline(tmp_path, planner):
     with passes.PassContext([], memory_planner=planner):
         ir.compile(
-            ir.Program([register_tensor_kernel], "RegisterTensor", SPAN),
+            frontend_tensor_kernel(),
             output_dir=str(tmp_path),
             backend_type=backend.BackendType.Ascend950,
             skip_ptoas=True,
@@ -640,7 +728,11 @@ def test_vf_comparison_predicates_compile(scalar, dtype, lanes, value, predicate
     assert ("pto.vmi.vcmps " if scalar else "pto.vmi.vcmp ") in source
     assert f"!pto.vmi.mask<{lanes}xpred>" in source
     assert "pto.vmi.vsel " in source
-    compile_review_pto(source, tmp_path)
+    if dtype.is_float() and predicate in ("ne", "one"):
+        llvm = compile_review_pto(source, tmp_path, emit=LLVM_IR_FLAG).read_text()
+        assert "@llvm.hivm.vcmp.ne." in llvm
+    else:
+        compile_review_pto(source, tmp_path)
 
 
 @pytest.mark.ptoas_compile
@@ -691,13 +783,13 @@ def test_non_a5_codegen_rejects_registers():
         generate(program)
 
 
-def compile_review_pto(source, tmp_path, level="level2", *, extra_flags=()):
+def compile_review_pto(source, tmp_path, level="level2", *, extra_flags=(), emit="--emit-vpto"):
     """Compile generated PTO through PTOAS."""
     compiler = find_ptoas_binary()
     if compiler is None:
         pytest.skip("PTOAS is unavailable")
     path = tmp_path / "review.pto"
-    output = tmp_path / "review.vpto"
+    output = tmp_path / ("review.ll" if emit == LLVM_IR_FLAG else "review.vpto")
     path.write_text(source)
     result = subprocess.run(
         [
@@ -706,7 +798,7 @@ def compile_review_pto(source, tmp_path, level="level2", *, extra_flags=()):
             "--pto-arch=a5",
             f"--pto-level={level}",
             *extra_flags,
-            "--emit-vpto",
+            emit,
             "-o",
             str(output),
         ],
@@ -1339,7 +1431,7 @@ def test_integer_scalar_compiles(op, dtype, tmp_path):
         ("exp", DataType.INT32),
         ("log", DataType.INT32),
         ("sqrt", DataType.INT32),
-        ("bitwise_not", DataType.FP32),
+        ("bitwise_not", DataType.BF16),
         ("shift_left", DataType.FP32),
         ("muls", DataType.INT8),
         ("reduce_sum", DataType.INT8),
@@ -1385,12 +1477,17 @@ def test_gather_rejects_unsupported_lanes_or_index_width(lanes, dtype):
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize(
     "direction,policy",
-    [("load", policy) for policy in pl.CachePolicy if int(policy) >= 2]
+    [
+        ("load", policy)
+        for policy in pl.CachePolicy
+        if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+    ]
     + [("load", pl.CachePolicy.BYPASS)]
     + [
         ("store", policy)
         for policy in pl.CachePolicy
-        if int(policy) >= 2 and policy not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP)
+        if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+        and policy not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP)
     ],
 )
 @pytest.mark.ptoas_compile
@@ -1666,11 +1763,34 @@ def select_positions():
     compile_review_pto(source, tmp_path)
 
 
+@pytest.mark.ptoas_compile
+def test_scalar_select_in_squeeze_store(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(s: pl.Scalar[pl.UINT16]):
+        dst = pl.tile.full([128], dtype=pl.UINT16, value=0)
+        with pl.reg_scope():
+            v = pl.reg.load(dst, lanes=128)
+            m = pl.reg.active_mask(65, lanes=128)
+            x = pl.select(m, s, v)
+            y = pl.select(m, x, 1)
+            state = pl.reg.squeeze_store_init(dst)
+            state = pl.reg.squeeze_store_step(state, dst, y, m)
+            _written = pl.reg.squeeze_store_flush(state, dst)
+
+    with passes.PassContext([]):
+        program = ir.Program([kernel], "SelectSqueeze", SPAN)
+        program = passes.convert_to_ssa()(passes.outline_reg_scopes()(program))
+        program = passes.init_mem_ref()(passes.flatten_call_expr()(program))
+    source = codegen.PTOCodegen().generate_bundle(program).helpers[0].source
+    assert source.count("pto.vsel ") == 2 and source.count("pto.vbr ") == 2
+    compile_review_pto(source, tmp_path)
+
+
 def test_squeeze_store_codegen_recovers_after_failed_generation():
     emitter = codegen.PTOCodegen()
     # The partial load fails in micro lowering after init has set the stream state.
     program = squeeze_store_program(partial_load=True)
-    with pytest.raises(ValueError, match="Squeeze-store micro lowering requires full 256-byte registers"):
+    with pytest.raises(ValueError, match="micro lowering requires full 256-byte registers"):
         emitter.generate(program, emit_tile_addr=False)
 
     source = emitter.generate(squeeze_store_program(), emit_tile_addr=False)
@@ -1716,6 +1836,70 @@ def squeeze_carried_value(rows: pl.Scalar[pl.INDEX]):
     assert "pto.vstar" in after
 
 
+@pytest.mark.parametrize("source_row", [0, 1])
+def test_squeeze_store_gather_checks_outlined_destination_window(source_row):
+    # Outlining gives the view and destination distinct formal parameters.
+    # Binding the caller's captures reveals which 512-byte windows overlap.
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def pending_view():
+    pool = pl.tile.full([2, 128], pl.UINT32, 7)
+    dst = pl.tile.slice(pool, [1, 128], [0, 0])
+    row = pl.tile.slice(pool, [1, 128], [{source_row}, 0])
+    view = pl.tile.reshape(row, [128])
+    with pl.reg_scope():
+        indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        one = pl.reg.active_mask(1, lanes=64)
+        state = pl.reg.squeeze_store_init(dst)
+        state = pl.reg.squeeze_store_step(state, dst, indices, one)
+        pending = pl.reg.gather(view, indices, one)
+        state = pl.reg.squeeze_store_step(state, dst, pending, one)
+        written = pl.reg.squeeze_store_flush(state, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "PendingView", SPAN))
+        program = passes.outline_reg_scopes()(program)
+        if source_row == 0:
+            with pytest.raises(ValueError, match="Flush the squeeze stream before accessing its destination"):
+                passes.init_mem_ref()(program)
+            return
+        program = passes.init_mem_ref()(program)
+    source = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
+    assert source.index("pto.vstur ") < source.index("pto.vgather2 ") < source.index("pto.vstar ")
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype,offset_dtype,lanes", [("FP32", "UINT32", 64), ("UINT8", "UINT16", 128)])
+def test_squeeze_gather_adds_view_and_dynamic_base_once(dtype, offset_dtype, lanes, tmp_path):
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def gather_stream(src: pl.Tile[[256], pl.{dtype}, pl.Mem.Vec, pl.TileView(start_offset=32)],
+                  dst: pl.Tile[[{lanes}], pl.{offset_dtype}, pl.Mem.Vec],
+                  base: pl.Scalar[pl.INDEX]):
+    with pl.reg_scope():
+        lane = pl.reg.index_gen(0, lanes={lanes}, dtype=pl.{offset_dtype})
+        keep = pl.reg.active_mask(17, lanes={lanes})
+        state = pl.reg.squeeze_store_init(dst)
+        values = pl.reg.gather(src, lane, keep, base_offset=base)
+        bits = pl.reg.interpret_cast(values, dtype=pl.{offset_dtype})
+        state = pl.reg.squeeze_store_step(state, dst, bits, keep)
+        written = pl.reg.squeeze_store_flush(state, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "GatherStream", SPAN))
+        program = passes.init_mem_ref()(program)
+        program = passes.allocate_memory_addr()(program)
+    source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    assert source.count("arith.addi") == 1 and "arith.constant 32 : index" in source
+    origin = next(line.split(" = ")[0].strip() for line in source.splitlines() if "arith.addi" in line)
+    pointer = next(line.split(" = ")[0].strip() for line in source.splitlines() if f", {origin} :" in line)
+    assert f"pto.vgather2 {pointer}," in source
+    assert "pto.vadds" not in source
+    compile_review_pto(source, tmp_path, level="level3")
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,lanes", [("UINT16", 128), ("UINT32", 64)])
 def test_squeeze_store_offset_adds_view_origin_once(dtype, lanes, tmp_path):
@@ -1734,6 +1918,7 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
         updated = pl.reg.squeeze_store_step(initial, dst, value, keep)
         written = pl.reg.squeeze_store_flush(updated, dst)
         stored = pl.reg.squeeze_store_status(written, status)
+        _count = pl.tile.read(stored, [0])
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
@@ -1756,10 +1941,61 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
         for line in source.splitlines()
         if "pto.addptr" in line and f", {origin} :" in line
     )
+    assert f"pto.load {status_ptr}[" in source
     assert f'pto.sprsts "AR", {status_ptr}[' in source
     store = next(line for line in source.splitlines() if "pto.vstur " in line)
     flush = next(line for line in source.splitlines() if "pto.vstar " in line)
     assert "%squeeze_base" in store and "%squeeze_base" in flush
+    compile_review_pto(source, tmp_path, level="level3")
+
+
+@pytest.mark.ptoas_compile
+def test_reg_copy_and_descending_in_squeeze_store_scope(tmp_path):
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(src: pl.Tile[[64], pl.FP32, pl.Mem.Vec], dst: pl.Tile[[128], pl.UINT32, pl.Mem.Vec]):
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst)
+        values = pl.reg.load(src, lanes=64)
+        full = pl.reg.full_mask(lanes=64)
+        first = pl.reg.active_mask(16, lanes=64)
+        keep = pl.reg.copy_mask(full, first)
+        inverted = pl.reg.bitwise_not(values, keep)
+        ramp = pl.reg.index_gen(10.0, lanes=64, dtype=pl.FP32, order="descending")
+        merged = pl.reg.copy(ramp, inverted, keep)
+        bits = pl.reg.interpret_cast(merged, dtype=pl.UINT32)
+        updated = pl.reg.squeeze_store_step(initial, dst, bits, keep)
+        written = pl.reg.squeeze_store_flush(updated, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([function], "SqueezeStoreRegCopy", SPAN))
+        program = passes.allocate_memory_addr()(program)
+    source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    for opcode in ("pto.pand ", "pto.vnot ", "pto.vsub ", "pto.vsel "):
+        assert opcode in source
+    compile_review_pto(source, tmp_path, level="level3")
+
+
+@pytest.mark.ptoas_compile
+def test_descending_byte_indices_in_squeeze_store_scope(tmp_path):
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(dst: pl.Tile[[128], pl.UINT32, pl.Mem.Vec]):
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst)
+        ramp = pl.reg.index_gen(255, lanes=256, dtype=pl.UINT8, order="descending")
+        bits = pl.reg.interpret_cast(ramp, dtype=pl.UINT32)
+        keep = pl.reg.full_mask(lanes=64)
+        updated = pl.reg.squeeze_store_step(initial, dst, bits, keep)
+        written = pl.reg.squeeze_store_flush(updated, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([function], "SqueezeStoreByteIndices", SPAN))
+        program = passes.allocate_memory_addr()(program)
+    source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    assert 'pto.pset_b8 "PAT_ALL" : !pto.mask<b8>' in source
     compile_review_pto(source, tmp_path, level="level3")
 
 
@@ -1775,6 +2011,67 @@ def test_squeeze_stream_state_serialization_and_simplify_preserve_effects(trips)
     source = generate(simplified)
     assert source.count("pto.vstur") == (0 if trips == 0 else 1)
     assert source.count("pto.vstar") == 1
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("auto_sync", [True, False])
+def test_squeeze_store_status_read_in_same_vf(auto_sync, tmp_path):
+    before = "" if auto_sync else 'pl.reg.mem_bar("VST_VLD")'
+    after = "" if auto_sync else 'pl.reg.mem_bar("VST_LD")'
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def read_status():
+    dst = pl.tile.create([128], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    out = pl.tile.create([128], dtype=pl.INT16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope(auto_sync={auto_sync}):
+        initial = pl.reg.squeeze_store_init(dst)
+        x = pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16)
+        keep = pl.reg.active_mask(17, lanes=128)
+        updated = pl.reg.squeeze_store_step(initial, dst, x, keep)
+        packed = pl.reg.squeeze_store_flush(updated, dst)
+        {before}
+        written = pl.reg.squeeze_store_status(packed, status)
+        {after}
+        count = pl.cast(pl.tile.read(written, [0]), pl.INT16)
+        value = pl.reg.broadcast(count, lanes=128, dtype=pl.INT16)
+        _stored = pl.reg.store(out, 0, value)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "ReadStatus", SPAN))
+        program = passes.outline_reg_scopes()(program)
+        program = passes.flatten_call_expr()(program)
+        program = passes.init_mem_ref()(program)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    source = helper.source
+    assert "pto.tgetval" not in source
+    assert 'pto.sprsts "AR"' in source
+    assert "index -> ui32" in source
+    flags = (f"--enable-vecscope-mem-bar={str(auto_sync).lower()}",)
+    lowered = compile_review_pto(source, tmp_path, extra_flags=flags).read_text()
+    store = lowered.index('pto.sprsts "AR"')
+    assert store < lowered.index('pto.mem_bar "VST_LD"', store) < lowered.index("pto.load ", store)
+
+
+def test_squeeze_store_status_read_in_same_vf_requires_first_word():
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def read_unwritten_word():
+    dst = pl.tile.create([128], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst)
+        packed = pl.reg.squeeze_store_flush(initial, dst)
+        written = pl.reg.squeeze_store_status(packed, status)
+        _count = pl.tile.read(written, [1])
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([function], "InvalidStatusRead", SPAN))
+    with pytest.raises(ValueError, match="first word"):
+        generate(program)
 
 
 @pytest.mark.ptoas_compile
@@ -1903,6 +2200,25 @@ def empty_squeeze():
     compile_review_pto(source, tmp_path)
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "options,policy", [({}, "deny"), ({"allow_reg_spill": True}, "allow")], ids=["default", "opt-in"]
+)
+def test_ir_compile_reg_spill_policy(tmp_path, options, policy):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+
+    ir.compile(
+        frontend_tensor_kernel(),
+        output_dir=str(tmp_path),
+        backend_type=backend.BackendType.Ascend950,
+        dump_passes=False,
+        **options,
+    )
+    (helper,) = (tmp_path / "vpto").rglob("*.pto")
+    assert helper.read_text().startswith(f"// pypto.reg_spill: {policy}\n")
+
+
 @pytest.mark.parametrize("allowed", [False, True])
 def test_reg_spill_policy_only_stamps_vf_helpers(tmp_path, monkeypatch, allowed):
     def helper(kind):
@@ -1984,7 +2300,7 @@ def test_reg_spill_policy_on_generated_reg_scope_helper(tmp_path, monkeypatch, a
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True)
     assert result.error is None
     source = result.files[f"vpto/register_kernel/{helper.symbol}.pto"]
-    policy = "deny" if allowed is False else "allow"
+    policy = "allow" if allowed is True else "deny"
     assert source == f"// pypto.reg_spill: {policy}\n" + helper.source
     manifest = json.loads(result.files["vpto/register_kernel/manifest.json"])
     assert manifest["helpers"][0]["source_sha256"] == hashlib.sha256(source.encode()).hexdigest()

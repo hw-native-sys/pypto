@@ -22,7 +22,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, overload
 
 import torch
 
@@ -36,7 +36,7 @@ from pypto._target import (
 )
 from pypto.backend import BackendType
 from pypto.pypto_core.ir import ParamDirection, Program, Role, level_to_linqu_level
-from pypto.runtime.device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
+from pypto.runtime.device_tensor import DeviceTensor, StackedDeviceTensor
 
 from ._artifact_metadata import (
     _DISTRIBUTED_META_FILENAME,
@@ -48,6 +48,7 @@ from ._artifact_metadata import (
 )
 from .compiled_program import (
     CallArg,
+    SimplerCallable,
     _default_platform,
     _extract_func_param_infos,
     _extract_param_infos,
@@ -68,9 +69,89 @@ _META_SCHEMA = 3
 _EXTERNAL_META_SCHEMA = 4
 
 if TYPE_CHECKING:
+    from _task_interface import ChipCallable
+    from simpler.worker import CallableHandle
+
     from pypto.runtime._artifact_runtime import ArtifactRuntime
     from pypto.runtime.distributed_runner import DistributedWorker, ReadOnlyHostTensor
     from pypto.runtime.runner import RunConfig
+
+
+@dataclass(frozen=True)
+class SimplerHostCallable:
+    """Generated HOST entry and the dependencies needed by a Simpler caller."""
+
+    entry: Callable[..., None]
+    alloc_intermediates: Callable[..., None] | None
+    parameter_names: tuple[str, ...]
+    chip_callables: Mapping[str, "ChipCallable"]
+    sub_workers: Mapping[str, Callable[..., None]]
+    required_callbacks: frozenset[str]
+    runtime_name: str
+    enable_sdma: bool
+    _host_tensor_indices: Mapping[str, frozenset[int]] = field(repr=False)
+
+    def bind_sub_workers(
+        self, callbacks: Mapping[str, Callable[..., None]] | None = None
+    ) -> dict[str, Callable[..., None]]:
+        """Resolve abstract SubWorkers and optional overrides before registration.
+
+        Each callback receives one Simpler MappedArgs argument. Register the
+        returned functions and pass their handles to `bind` as `sub_ids`.
+        """
+        from pypto.runtime.distributed_runner import _bind_sub_workers  # noqa: PLC0415
+
+        return _bind_sub_workers(dict(self.sub_workers), dict(callbacks or {}), set(self.required_callbacks))
+
+    def bind(
+        self,
+        *,
+        tensors: dict[str, Any],
+        callables: Mapping[str, "CallableHandle"],
+        sub_ids: Mapping[str, "CallableHandle"],
+        keepalive: list[Any],
+        world_size: int,
+        persistent: bool = True,
+        domain_prefix: str = "",
+        window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    ) -> Callable[..., None]:
+        """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
+
+        Supply the handles returned by the caller's Worker registration. The
+        binding preserves the generated tensor transfer contracts and logical
+        dispatch order. Keep tensors and temporary arguments live through completion.
+        When programs share a Worker, give each program with internal domains
+        a distinct domain prefix. Omit it for programs without internal domains.
+        By default windows keep their contents across Runs. Pass persistent=False
+        to release domains at Run completion.
+        """
+        from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
+            _ChipCallables,
+            _make_dispatch_orchestration,
+        )
+
+        missing_chips = self.chip_callables.keys() - callables.keys()
+        missing_subs = (self.sub_workers.keys() | self.required_callbacks) - sub_ids.keys()
+        if missing_chips or missing_subs:
+            raise ValueError(
+                f"Missing registered CHIP handles {sorted(missing_chips)} or "
+                f"SubWorker handles {sorted(missing_subs)}"
+            )
+        chip_cids = _ChipCallables()
+        chip_cids.update(callables)
+        chip_cids.host_tensor_indices.update(self._host_tensor_indices)
+        return _make_dispatch_orchestration(
+            self.entry,
+            tensors,
+            chip_cids,
+            dict(sub_ids),
+            None,
+            world_size,
+            keepalive,
+            persistent=persistent,
+            domain_prefix=domain_prefix,
+            window_sources=window_sources,
+        )
 
 
 def _host_entry_digest(entry: Path, params: list[_ParamInfo]) -> str:
@@ -97,10 +178,9 @@ class DistributedConfig:
             pipelining scenarios.
         runtime: Simpler runtime flavour. ``"tensormap_and_ringbuffer"`` (default)
             enables the tensor-map helpers and the ring-buffer DMA driver.
-        aicpu_thread_num: Number of AICPU threads allocated to the simpler
-            runtime. ``0`` (default) selects the architecture default (a2a3: 4;
-            a5: 5). Explicit normal-run values must be at least 2 and are
-            validated against the selected platform's limit by the runtime.
+        aicpu_thread_num: Deprecated. Retained for existing configurations and
+            saved artifacts. Simpler selects the thread count automatically
+            and PyPTO warns on nonzero values at dispatch.
     """
 
     device_ids: list[int] = field(default_factory=lambda: [0])
@@ -444,6 +524,71 @@ class DistributedCompiledProgram:
         """Artifact consumers declared at compilation, without initializing workers."""
         return self._execution_capabilities
 
+    @overload
+    def get_simpler_callable(self, entry: None = None) -> SimplerHostCallable: ...
+
+    @overload
+    def get_simpler_callable(self, entry: str) -> SimplerCallable: ...
+
+    def get_simpler_callable(self, entry: str | None = None) -> SimplerHostCallable | SimplerCallable:
+        """Export the generated HOST entry or a named CHIP entry for Simpler.
+
+        Omitting the name loads the HOST entry, its optional intermediate
+        allocator, the CHIP callables, and the SubWorker dependencies. Passing
+        a name exports the CHIP callable and its native signature. The caller
+        owns Worker construction, registration, arguments, and execution.
+        """
+        if entry is None:
+            from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
+                _assemble_chip_callables,
+                _load_orch_entry,
+                _load_required_callbacks,
+                _load_sub_worker_fns,
+                _requires_sdma,
+            )
+
+            host_entry, alloc_intermediates = _load_orch_entry(self.output_dir)
+            chips, runtime_name, chip_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
+            params, _, _ = self._get_metadata()
+            required = _load_required_callbacks(self.output_dir)
+            sub_workers = _load_sub_worker_fns(self.output_dir)
+            # Abstract SubWorker modules contain only a raising guard.
+            for name in required:
+                sub_workers.pop(name, None)
+            return SimplerHostCallable(
+                entry=host_entry,
+                alloc_intermediates=alloc_intermediates,
+                parameter_names=tuple(param.name for param in params),
+                chip_callables=chips,
+                sub_workers=sub_workers,
+                required_callbacks=frozenset(required),
+                runtime_name=runtime_name,
+                enable_sdma=_requires_sdma(host_entry, chip_sdma),
+                _host_tensor_indices=chips.host_tensor_indices,
+            )
+
+        from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime
+            BINARY_MANIFEST,
+            BuildKind,
+            chip_directories,
+            load_prebuilt,
+        )
+
+        kind = BuildKind.DISTRIBUTED
+        chips = chip_directories(self.output_dir, kind)
+        if entry not in chips:
+            raise KeyError(f"Unknown CHIP entry {entry!r}; available entries: {', '.join(chips)}")
+
+        if self._artifact_runtime is not None:
+            chip, runtime, _ = self._artifact_runtime.load()[entry]
+        elif (self.output_dir / BINARY_MANIFEST).is_file():
+            chip, runtime, _ = load_prebuilt(self.output_dir, self.platform, kind)[entry]
+        else:
+            from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
+
+            chip, runtime, _ = _compile_and_assemble(chips[entry], self.platform)
+        return SimplerCallable(chip, runtime)
+
     @property
     def output_dir(self) -> Path:
         return self._output_dir
@@ -516,9 +661,8 @@ class DistributedCompiledProgram:
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """Execute the distributed program via simpler Worker(level=3).
 
-        ``config`` is an optional per-dispatch :class:`RunConfig`; its per-task
-        ring-sizing overrides (``ring_task_window`` / ``ring_heap`` /
-        ``ring_dep_pool``) size this dispatch's runtime ring buffers, and its
+        The optional ``config`` sets the one-shot worker's ring capacities
+        (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) at startup. Its
         runtime-diagnostic DFX flags (``enable_dump_args`` / ``enable_pmu`` /
         ``enable_dep_gen`` / ``enable_scope_stats`` / ``enable_chip_swimlane``) are
         written per dispatch under ``<output_dir>/dfx_outputs/rank{r}/d{k}/``
@@ -546,7 +690,7 @@ class DistributedCompiledProgram:
         has_return = len(return_types) > 0
         return_style = has_return and len(args) == n_inputs
 
-        if any(isinstance(arg, (DeviceTensor, MpiDeviceTensor, StackedDeviceTensor)) for arg in args):
+        if any(isinstance(arg, (DeviceTensor, StackedDeviceTensor)) for arg in args):
             raise TypeError(
                 "One-shot DistributedCompiledProgram calls cannot accept DeviceTensor or "
                 "StackedDeviceTensor: their Buffer/provenance must belong to the same prepared "
@@ -582,14 +726,14 @@ class DistributedCompiledProgram:
 
         return collect_output_values(coerced, output_indices, return_style=return_style)
 
-    def prepare(
+    def prepare(  # noqa: PLR0913 - callbacks and its alias represent one option
         self,
         config: "RunConfig | None" = None,
         *,
         extra_compiled: Sequence["DistributedCompiledProgram"] = (),
         persistent: bool = False,
-        reset_persistent_windows: bool | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: "Sequence[torch.Tensor | ReadOnlyHostTensor] | None" = None,
@@ -616,13 +760,11 @@ class DistributedCompiledProgram:
         through an owned POSIX shared-memory ``Buffer``.
 
         Args:
-            config: Optional :class:`~pypto.runtime.RunConfig` used **only** to
-                prewarm the runtime-arena cache with its ring sizing, so the first
-                dispatch skips the ~800ms cold build. It is not stored: every
-                dispatch still takes its own ``config=``, so pass the same
-                ``RunConfig`` to both. ``None`` prewarms the program's baseline
-                sizing (env / compile-time fallback). The cache is single-slot, so
-                dispatches that alternate ring sizings rebuild on each switch.
+            config: Optional :class:`~pypto.runtime.RunConfig` specifying the ring
+                capacities for this worker and every prepared program. Omitted
+                sizes use Simpler defaults. Later dispatches may omit those
+                settings or repeat matching values. To change capacities, prepare
+                a new worker. Pass diagnostics and Calendar PGO mode at dispatch.
             extra_compiled: Additional compatible programs to prepare on the
                 same L3 worker (multi-program serving — e.g. ``prefill`` prepares
                 the worker and passes ``[decode]`` here so both share the worker
@@ -631,19 +773,15 @@ class DistributedCompiledProgram:
                 ``rt.run(other, *args)``. All must agree on platform, runtime,
                 and device ids. Defaults to none (single-program).
             persistent: Retain each compiled program's CommDomains across
-                dispatches. Every request still runs through its own
-                ``Worker.run`` completion fence. Retained Host and Device windows are
-                restored to zero before reuse by default.
-                Requires artifacts generated by a PyPTO version that supports the internal domain-provider
-                hook.
+                dispatches. Simpler records each Run's use and preserves the
+                contents of retained windows. The program manages signals,
+                counters and data validity. By default domains expire at Run completion.
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
-            reset_persistent_windows: Whether to restore retained CommDomain
-                windows to zero before every reuse. ``None`` (the default)
-                enables reset in persistent mode. Set to ``False`` only when
-                the caller manually clears or otherwise manages all reused
-                communication-buffer state.
+            enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
+                created later with ``workspace_engines=("sdma",)``. Any prepared
+                program that requires SDMA also enables it automatically.
             callbacks: Bind a callable to a SubWorker by name — e.g. a real
                 sampling closure. Abstract SubWorkers (declared with a ``...``
                 body) are runtime-bound callback points and MUST be supplied
@@ -682,8 +820,8 @@ class DistributedCompiledProgram:
             [self, *extra_compiled],
             config,
             persistent=persistent,
-            reset_persistent_windows=reset_persistent_windows,
             window_sources=window_sources,
+            enable_sdma=enable_sdma,
             callbacks=callbacks,
             sub_worker_overrides=sub_worker_overrides,
             inherited_host_tensors=inherited_host_tensors,

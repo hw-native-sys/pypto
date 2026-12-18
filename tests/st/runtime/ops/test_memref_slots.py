@@ -7,7 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Runtime st: a declared allocation's slots, selected by a *runtime* index.
+"""Runtime tests for slot selection within one declared allocation.
+
+The three-slot case checks Buffer and Tile execution against the same golden.
+Two constant slots are live together before the loop reuses their storage.
+The ping-pong cases below exercise the Tile path with two live indices per iteration.
 
 ``pl.MemRef("name", slots=2)`` reserves two equally-sized slots of one
 allocation and ``[i % 2]`` picks one per iteration. The index is an ordinary
@@ -19,7 +23,7 @@ index expression, so the address is computed per iteration -- PTOAS takes
     %2 = arith.addi  %c16384, %1        // + allocation base
     %lo = pto.alloc_tile addr = ...
 
-Both cases hold the two slots **co-live**: each iteration writes ``[i % 2]`` and
+Both ping-pong kernels hold the two slots **co-live**. Each iteration writes ``[i % 2]`` and
 ``[(i + 1) % 2]`` and only then consumes them. That is what makes the golden
 comparison a check of the addressing rather than a smoke test -- if the two slot
 addresses collapsed onto one (an index folded to a constant, a dropped dynamic
@@ -44,6 +48,7 @@ torch = pytest.importorskip("torch")
 
 import pypto.language as pl  # noqa: E402
 from harness import st  # noqa: E402
+from pypto import ir, passes  # noqa: E402
 
 # Acc case: [M, K] @ [K, N] in NT column tiles. One fp32 slot is M * TN * 4 = 16 KB,
 # so the pair fits L0C with room to spare.
@@ -100,6 +105,18 @@ def vector_slot_pingpong(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], tri
             pl.store(s, [i * TR, 0], out)
 
 
+def _make_acc_pingpong_inputs() -> dict[str, torch.Tensor]:
+    # Draw `a`, `a2`, `b` sequentially from one seed-0 generator so slot 0 and slot 1 see distinct operands.
+    gen = torch.Generator().manual_seed(0)
+    return {
+        "a": torch.randn(M, K, dtype=torch.float32, generator=gen),
+        "a2": torch.randn(M, K, dtype=torch.float32, generator=gen),
+        "b": torch.randn(K, N, dtype=torch.float32, generator=gen),
+        "out1": torch.zeros((M, N), dtype=torch.float32),
+        "out2": torch.zeros((M, N), dtype=torch.float32),
+    }
+
+
 def _acc_pingpong_case():
     """L0C ping-pong: each slot keeps its own matmul, so the two outputs differ.
 
@@ -107,21 +124,11 @@ def _acc_pingpong_case():
     own reference — the whole point of the test is that ``out2`` is ``a2 @ b``
     and not a second copy of ``a @ b``.
     """
-    torch.manual_seed(0)
-    a = torch.randn(M, K, dtype=torch.float32)
-    a2 = torch.randn(M, K, dtype=torch.float32)
-    b = torch.randn(K, N, dtype=torch.float32)
-    out1 = torch.zeros((M, N), dtype=torch.float32)
-    out2 = torch.zeros((M, N), dtype=torch.float32)
     return st.case(
         matmul_slot_pingpong,
-        a,
-        a2,
-        b,
-        out1,
-        out2,
+        inputs=_make_acc_pingpong_inputs,
         name="matmul_acc_slot_pingpong",
-        golden=lambda _: {"out1": a @ b, "out2": a2 @ b},
+        golden=lambda tensors: {"out1": tensors["a"] @ tensors["b"], "out2": tensors["a2"] @ tensors["b"]},
         rtol=1e-3,
         atol=1e-3,
     )
@@ -129,19 +136,17 @@ def _acc_pingpong_case():
 
 def _vec_pingpong_case(trips=NT):
     """UB ping-pong: the sum is ``a + b``, not ``b + b``."""
-    torch.manual_seed(0)
     rows = TR * trips
-    a = torch.randn(rows, TC, dtype=torch.float32)
-    b = torch.randn(rows, TC, dtype=torch.float32)
-    out = torch.zeros((rows, TC), dtype=torch.float32)
     return st.case(
         vector_slot_pingpong,
-        a,
-        b,
-        out,
-        trips,
+        inputs={
+            "a": st.randn((rows, TC), torch.float32, seed=0),
+            "b": st.randn((rows, TC), torch.float32, seed=1),
+            "out": st.zeros((rows, TC), torch.float32),
+            "trips": trips,
+        },
         name="vector_slot_pingpong" if trips == NT else "vector_slot_pingpong_odd",
-        golden=lambda _: a + b,
+        golden=lambda tensors: tensors["a"] + tensors["b"],
         rtol=1e-3,
         atol=1e-3,
     )
@@ -152,6 +157,112 @@ def _vec_pingpong_case(trips=NT):
 def test_slots_rotate_at_runtime(case_run):
     """Runtime-indexed slots of one declared allocation, on device."""
     case_run.assert_passed()
+
+
+@pl.jit
+def rotating_slots(x: pl.Tensor[[10, 64], pl.FP32], out: pl.InOut[pl.Tensor[[10, 64], pl.FP32]]):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        first: pl.Tile[[1, 64], pl.FP32, pl.MemRef("ring", slots=3)[0], pl.Mem.Vec] = pl.load(
+            x, [0, 0], [1, 64]
+        )
+        second: pl.Tile[[1, 64], pl.FP32, pl.MemRef("ring", slots=3)[1], pl.Mem.Vec] = pl.load(
+            x, [1, 0], [1, 64]
+        )
+        pl.store(pl.sub(first, second), [0, 0], out)
+        for i in pl.range(2, 9):
+            tile: pl.Tile[[1, 64], pl.FP32, pl.MemRef("ring", slots=3)[i % 3], pl.Mem.Vec] = pl.load(
+                x, [i, 0], [1, 64]
+            )
+            pl.store(pl.add(tile, 0.25), [i, 0], out)
+    return out
+
+
+def _rotating_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    x = tensors["x"]
+    expected = tensors["out"].clone()
+    expected[0] = x[0] - x[1]
+    expected[2:9] = x[2:9] + 0.25
+    return expected
+
+
+def _rotating_case(planner: passes.MemoryPlanner, enabled: bool):
+    mode = "default" if enabled else "tile"
+    name = f"rotating_slots_{planner.name.lower()}_{mode}"
+    case = st.case(
+        rotating_slots,
+        inputs={
+            "x": st.arange(10 * 64, dtype=pl.FP32, shape=(10, 64)),
+            "out": st.full((10, 64), -777.0, pl.FP32),
+        },
+        name=name,
+        golden=_rotating_golden,
+        rtol=0,
+        atol=0,
+    )
+    options = {} if enabled else {"enable_buffer_ir": False}
+    return pytest.param(
+        planner, enabled, case, id=name, marks=pytest.mark.compile(memory_planner=planner, **options)
+    )
+
+
+def _slot_indices(body: ir.Stmt, group: ir.Var) -> list[ir.Expr]:
+    indices = []
+    for stmt in ir.flatten_to_stmts(body):
+        if not isinstance(stmt, ir.AssignStmt) or not isinstance(stmt.value, ir.Call):
+            continue
+        if stmt.value.op.name == ir.get_op("buffer.slot").name:
+            base, index = stmt.value.args
+            assert base.same_as(group)
+            indices.append(index)
+    assert indices
+    return indices
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.parametrize(
+    "planner, enabled, _st_case",
+    [
+        _rotating_case(planner, enabled)
+        for planner in (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)
+        for enabled in (True, False)
+    ],
+)
+def test_rotating_slot_parity(case_run: st.CaseRun, planner: passes.MemoryPlanner, enabled: bool) -> None:
+    """Keep both initial values distinct and leave rows 1 and 9 untouched across two wraps."""
+    case_run.assert_passed()
+    assert case_run.case.get_memory_planner() == planner
+    assert case_run.case.get_enable_buffer_ir() == enabled
+    work_dir = case_run.work_dir
+    receipt = work_dir / "buffer_ir.msgpack"
+    if not enabled:
+        assert not receipt.exists()
+        return
+    program = ir.deserialize(receipt.read_bytes())
+    assert isinstance(program, ir.Program)
+    (kernel,) = [f for f in program.functions.values() if ir.is_incore_type(f.func_type)]
+    assert kernel.ir_stage == ir.FunctionIRStage.Buffer
+
+    # A fixed slot inside the loop can still give the right numbers. Check the actual selection.
+    (group,) = [v for v in ir.collect_def_vars(kernel.body) if isinstance(v.type, ir.MultiBufferType)]
+    initial = set()
+    for index in _slot_indices(kernel.body, group):
+        assert isinstance(index, ir.ConstInt)
+        initial.add(index.value)
+    assert initial == {0, 1}
+    (loop,) = [stmt for stmt in ir.flatten_to_stmts(kernel.body) if isinstance(stmt, ir.ForStmt)]
+    for index in _slot_indices(loop.body.stmts, group):
+        assert isinstance(index, ir.FloorMod) and index.left.same_as(loop.loop_var)
+        assert isinstance(index.right, ir.ConstInt) and index.right.value == 3
+
+    # Codegen-only runs without PTOAS leave the source under kernels/.
+    (source,) = list((work_dir / "ptoas").glob("*.pto")) or (work_dir / "kernels").rglob("*.pto")
+    native = source.read_text()
+    (region,) = (line for line in native.splitlines() if " = pto.alloc_multi_tile" in line)
+    assert "count=3>" in region
+    assert (" addr = " in region) == (planner != passes.MemoryPlanner.PTOAS)
+    before_loop, _, loop_body = native.partition("scf.for")
+    assert "pto.multi_tile_get" in before_loop
+    assert "pto.multi_tile_get" in loop_body
 
 
 if __name__ == "__main__":

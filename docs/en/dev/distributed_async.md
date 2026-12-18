@@ -33,12 +33,28 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 
 `pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
 
-For native submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
+For native GET and Gather PUT submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
 
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
 
-`pld.tile.put_async(dst, peer, src, session)` uses Simpler Gather PUT with `defer_wait_event`. It writes the source descriptor into a task-owned GM cache line reserved for the issuing AIV's PTO-ISA queue group. Both adapters use the AIV's native session by reference. The session takes its URMA workspace and remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a locally readable window in any communication domain. For either source type, the compiler orders potentially aliasing writes before submission. A pending MTE3 Tile store requires a GM fence. The compiler retains whole-cache maintenance and a fence when it cannot establish the write effects. Descriptor publication has separate synchronization.
+`pld.tile.put_async(dst, peer, src, session)` submits one Gather PUT and accepts the same per-call
+`cqe_policy`, `submit_mode`, and `batch_size` controls as GET on the native wait path.
+The native Gather PUT adapter maps those controls without a runtime-indexed enum table, so it does
+not inherit the A5 `.rodata` lookup defect tracked by issue #3808.
+Choose one completion operation per event. With `pld.system.wait_event(event)` or
+`pld.system.wait_event(event, session)`, the issuing AIV waits on the native
+`TPUT_ASYNC` event. A successful wait lets the kernel reuse `src`. The receiver
+still needs cross-rank synchronization before reading the data. With
+`pld.system.defer_wait_event(event)`, Simpler registers completion with the task,
+so keep `src` unchanged until that task retires.
+
+For native PUT and GET, PyPTO stores each event and each wait result in an EmitC local at the call site
+to work around [PTOAS #1817](https://github.com/hw-native-sys/PTOAS/issues/1817) in version 0.80.
+This preserves the order of submissions and waits even when the kernel only reads the success flag
+inside a loop that may run zero or more times.
+
+Both PUT paths write the source descriptor into a task-owned GM cache line reserved for the issuing AIV's PTO-ISA queue group. Both use the AIV's native session by reference. The session takes its URMA workspace and remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a locally readable window in any communication domain. For either source type, the compiler orders potentially aliasing writes before submission. A pending MTE3 Tile store requires a GM fence. The compiler retains whole-cache maintenance and a fence when it cannot establish the write effects. Descriptor publication has separate synchronization.
 
 Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. Before submission, the adapter checks that the computed byte count is in the range 1 byte through 256 MiB and that the full destination range fits within the communication window. Invalid requests report a task error. The caller must ensure that the source range fits its local allocation and that the destination stays within its own tensor view inside the window.
 
@@ -110,4 +126,8 @@ failures are loud; there is no silent SDMA/RDMA fallback.
 Capacity validation adds no generated-kernel ABI change; symbolic view/slot
 sizes are checked in host orchestration. Static window declarations are now
 validated at compile time, so an existing program whose window view exceeds its
-backing allocation is rejected instead of compiling. The explicit-session GET path is described above. Tensor-level explicit completion and multi-SGE transfers are future work.
+backing allocation is rejected instead of compiling. The explicit-session PUT and GET paths are described above. Tensor-level explicit completion and multi-SGE transfers are future work.
+
+## Session reuse
+
+The compiler may reuse a `pld.system.make_session` result for later calls with the same engine and the same originating window in one function — the distributed tensor the session's context was queried from, so two separate `pld.system.get_comm_ctx(w)` queries on one window share a session. A session is peer-independent, so one session can serve submissions to multiple peers. This optimization removes duplicate constructions without moving a construction site: a session created in a branch or loop remains local to that region, and sessions are not reused across lane-changing scopes or functions. The user still gets one completion event per async submission and must complete each event according to the explicit-session API contract.

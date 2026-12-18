@@ -116,8 +116,7 @@ def _prepare(directory: Path):
     return compiled
 
 
-def _numerics(worker, compiled, *, subtract: bool, stage: str) -> None:
-    handle = worker.register(compiled)
+def _numerics(handle, *, subtract: bool, stage: str) -> None:
     indices = torch.arange(1088, dtype=torch.float32).reshape(1, 1088)
     for repeat in range(3):
         lhs = indices.remainder(31) * 0.25 - 4 + repeat
@@ -135,6 +134,8 @@ def _numerics(worker, compiled, *, subtract: bool, stage: str) -> None:
 
 def _build_variants(output: Path, prepare=_prepare):
     # CPU-only collection/import checks do not require the optional runtime SDK.
+    from simpler_setup import extract_text_section  # noqa: PLC0415
+
     compiler_class = importlib.import_module("pypto.runtime.kernel_compiler").KernelCompiler
 
     output = output.resolve()
@@ -189,13 +190,18 @@ def _build_variants(output: Path, prepare=_prepare):
         assert len(calls) == 1
         binaries = list((directory / "cache").glob("incore_*.bin"))
         assert len(binaries) == 1, binaries
-        before = binaries[0].read_bytes()
-        assert before and not before.startswith(b"\x7fELF"), "CoreCallable must receive extracted .text"
+        cached_elf = binaries[0].read_bytes()
+        assert cached_elf == (output / "compilation-1/kernel.elf").read_bytes()
+        before = extract_text_section(cached_elf)
+        child = compiled.chip_callable.child(0)
+        assert child.binary_size == len(before)
+        assert child.binary_align == max(16, before.alignment)
         (output / "cold.text.bin").write_bytes(before)
         yield "cold", compiled
         warm = CompiledProgram.from_dir(directory)
         warm.load()
         assert len(calls) == 1, "Warm load compiled instead of using the binary cache"
+        assert warm.chip_callable.child(0).binary_align == child.binary_align
         yield "warm", warm
         helper = Path(read_kernel_config(directory / "kernel_config.py").KERNELS[0]["vpto_sources"][0])
         text = helper.read_text()
@@ -206,7 +212,9 @@ def _build_variants(output: Path, prepare=_prepare):
         changed.load()
         assert len(calls) == 2, "Changing helper contents must invalidate the binary cache"
         after_files = list((directory / "cache").glob("incore_*.bin"))
-        assert any(path.read_bytes() != before for path in after_files)
+        changed_elf = (output / "compilation-2/kernel.elf").read_bytes()
+        assert extract_text_section(changed_elf) != before
+        assert any(path.read_bytes() == changed_elf for path in after_files)
         yield "changed", changed
         # Move, rather than copy: stale absolute paths cannot keep working by accident.
         relocated = output / "relocated"
@@ -238,9 +246,9 @@ def _acceptance(output: Path, device_id: int, prepare=_prepare) -> None:
     # Build before opening a device; one persistent worker serves all four stages.
     stage, compiled = next(variants)
     with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-        _numerics(worker, compiled, subtract=False, stage=stage)
+        _numerics(worker.register(compiled), subtract=False, stage=stage)
         for stage, compiled in variants:
-            _numerics(worker, compiled, subtract=stage in ("changed", "relocated"), stage=stage)
+            _numerics(worker.register(compiled), subtract=stage in ("changed", "relocated"), stage=stage)
     (output / "result.json").write_text(
         json.dumps(
             {
@@ -253,6 +261,10 @@ def _acceptance(output: Path, device_id: int, prepare=_prepare) -> None:
     )
 
 
+@pytest.mark.ci_unscheduled(
+    tier="manual",
+    reason="host-only compiler cache preflight; covered on hardware by test_persistent_vpto_onboard",
+)
 def test_production_build_cache_relocation() -> None:
     if os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") != "1":
         pytest.skip("Opt in with PYPTO_RUN_VPTO_VF_VALIDATION=1")

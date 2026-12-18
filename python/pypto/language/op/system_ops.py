@@ -10,8 +10,8 @@
 """System operations for PyPTO Language DSL.
 
 Sync/barrier ops are straight pass-through (no Tensor/Tile args).
-tpush ops wrap the IR-level functions, unwrapping Tile to Expr.
-tpop ops accept optional shape/dtype kwargs to create typed results.
+Tile transfers and explicit GM FIFO entries have separate DSL names. Both
+lower to the same IR transfer ops, distinguished by their operand/result types.
 """
 
 from collections.abc import Sequence
@@ -62,6 +62,14 @@ __all__ = [
     "syncall",
     "tpush_to_aiv",
     "tpush_to_aic",
+    "talloc_gm_entry_to_aic",
+    "talloc_gm_entry_to_aiv",
+    "tpush_gm_entry_to_aic",
+    "tpush_gm_entry_to_aiv",
+    "tpop_gm_entry_from_aic",
+    "tpop_gm_entry_from_aiv",
+    "tfree_gm_entry_to_aic",
+    "tfree_gm_entry_to_aiv",
     "tpop_from_aic",
     "tpop_from_aiv",
     "aic_initialize_pipe",
@@ -418,6 +426,18 @@ def cacheinvalid(
     return _ir_ops.cacheinvalid(tensor.unwrap(), shp, off, span=span)
 
 
+def _fifo_tile(tile: object, gm_op: str) -> Expr:
+    if not isinstance(tile, Tile):
+        raise TypeError(f"Expected a Tile, got {type(tile).__name__}. Use pl.{gm_op} for a GM FIFO entry")
+    return tile.unwrap()
+
+
+def _gm_fifo_entry(entry: object, tile_op: str) -> Expr:
+    if not isinstance(entry, Tensor):
+        raise TypeError(f"Expected a GM FIFO entry, got {type(entry).__name__}. Use pl.{tile_op} for a Tile")
+    return entry.unwrap()
+
+
 def tpush_to_aiv(  # noqa: PLR0913
     tile: Tile,
     *,
@@ -433,7 +453,7 @@ def tpush_to_aiv(  # noqa: PLR0913
     st_phase: STPhase = STPhase.Unspecified,
     span: Span | None = None,
 ) -> Call:
-    """Push tile data from AIC to AIV.
+    """Send a Tile from AIC to AIV.
 
     Without ``dst``, this pushes a FIFO slot. For A5 FIXPIPE conversion, set
     matching ``acc_push_epilogue`` dictionaries on the AIC and AIV pipe
@@ -465,8 +485,7 @@ def tpush_to_aiv(  # noqa: PLR0913
     establish an upper bound of 65,535.
 
     Args:
-        tile: Tile to send. In FIFO mode its Cube-side buffer stays live
-            until the consumer frees the slot.
+        tile: Tile to send.
         split: pto-isa split code (0=none, 1/2=up-down/left-right, 3/4=the same
             axes over an odd extent). Direct writeback supports 0, 1 and 2.
         lane_stride: FIFO partition stride for a ragged boundary or existing box partition.
@@ -493,7 +512,7 @@ def tpush_to_aiv(  # noqa: PLR0913
         span: Optional source span.
     """
     return _ir_ops.tpush_to_aiv(
-        tile.unwrap(),
+        _fifo_tile(tile, "tpush_gm_entry_to_aiv"),
         split=split,
         lane_stride=lane_stride,
         id=id,
@@ -518,14 +537,13 @@ def tpush_to_aic(
     aiv_subblockid: IntLike | None = None,
     span: Span | None = None,
 ) -> Call:
-    """Push tile data from AIV to AIC via cross-core pipe.
+    """Send a Tile from AIV to AIC.
 
-    The Cube side receives it with [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] and releases the
-    slot with [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv]; ``split`` and ``id`` must match across all
-    three.
+    The Cube peer receives the Tile with ``tpop_from_aiv`` and releases the slot with ``tfree_to_aiv``.
+    Both peers must use the same ``split`` and ``id``.
 
     Args:
-        tile: Tile to send. Its Vector-side buffer stays live until the consumer frees the slot.
+        tile: Tile to send.
         split: Split mode (0=none, 1=up-down, 2=left-right). Selects the axis along
             which the two AIV lanes divide the tile; 0 sends it whole.
         id: Optional frontend pipe id. Omit to use PTOAS default id 0.
@@ -536,7 +554,9 @@ def tpush_to_aic(
         span: Optional source span
     """
     lane = aiv_subblockid.unwrap() if isinstance(aiv_subblockid, Scalar) else aiv_subblockid
-    return _ir_ops.tpush_to_aic(tile.unwrap(), split=split, id=id, aiv_subblockid=lane, span=span)
+    return _ir_ops.tpush_to_aic(
+        _fifo_tile(tile, "tpush_gm_entry_to_aic"), split=split, id=id, aiv_subblockid=lane, span=span
+    )
 
 
 def tfree_to_aic(
@@ -544,18 +564,18 @@ def tfree_to_aic(
 ) -> Call:
     """Release ring buffer slot back to AIC producer.
 
-    Call this once the tile from [`tpop_from_aic`][pypto.language.system.tpop_from_aic] has been consumed.
+    Call this after the final access to a Tile received from the AIC.
     Until it runs, the slot stays occupied and the producer blocks once the ring fills.
 
     Args:
-        tile: The tile returned by the matching [`tpop_from_aic`][pypto.language.system.tpop_from_aic].
+        tile: The Tile returned by ``tpop_from_aic``.
         span: Optional source span
         split: Leave ``None``. The ``StampTfreeSplit`` pass always takes this from
             the originating ``tpop``, so a value passed here cannot override it.
         id: Optional frontend pipe id, inherited from the originating ``tpop`` when
             omitted. Supplying one that disagrees with the ``tpop`` is rejected.
     """
-    return _ir_ops.tfree_to_aic(tile.unwrap(), split=split, id=id, span=span)
+    return _ir_ops.tfree_to_aic(_fifo_tile(tile, "tfree_gm_entry_to_aic"), split=split, id=id, span=span)
 
 
 def tfree_to_aiv(
@@ -563,18 +583,74 @@ def tfree_to_aiv(
 ) -> Call:
     """Release ring buffer slot back to AIV producer.
 
-    Call this once the tile from [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] has been consumed.
+    Call this after the final access to a Tile received from the AIV.
     Until it runs, the slot stays occupied and the producer blocks once the ring fills.
 
     Args:
-        tile: The tile returned by the matching [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv].
+        tile: The Tile returned by ``tpop_from_aiv``.
         span: Optional source span
         split: Leave ``None``. The ``StampTfreeSplit`` pass always takes this from
             the originating ``tpop``, so a value passed here cannot override it.
         id: Optional frontend pipe id, inherited from the originating ``tpop`` when
             omitted. Supplying one that disagrees with the ``tpop`` is rejected.
     """
-    return _ir_ops.tfree_to_aiv(tile.unwrap(), split=split, id=id, span=span)
+    return _ir_ops.tfree_to_aiv(_fifo_tile(tile, "tfree_gm_entry_to_aiv"), split=split, id=id, span=span)
+
+
+def talloc_gm_entry_to_aic(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Acquire a GM slot for the AIC. Store this lane's data before calling ``tpush_gm_entry_to_aic``."""
+    return Tensor(expr=_ir_ops.talloc_to_aic(shape=shape, dtype=dtype, split=split, id=id, span=span))
+
+
+def talloc_gm_entry_to_aiv(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Acquire a writable GM slot for the AIV. Store the data before calling ``tpush_gm_entry_to_aiv``."""
+    return Tensor(expr=_ir_ops.talloc_to_aiv(shape=shape, dtype=dtype, split=split, id=id, span=span))
+
+
+def tpush_gm_entry_to_aic(
+    entry: Tensor, *, split: int, id: int | None = None, span: Span | None = None
+) -> Call:
+    """Publish a GM slot to the AIC after the producer has stored the data. This only signals readiness."""
+    return _ir_ops.tpush_to_aic(_gm_fifo_entry(entry, "tpush_to_aic"), split=split, id=id, span=span)
+
+
+def tpush_gm_entry_to_aiv(
+    entry: Tensor, *, split: int, id: int | None = None, span: Span | None = None
+) -> Call:
+    """Publish a GM slot to the AIV after the producer has stored the data. This only signals readiness."""
+    return _ir_ops.tpush_to_aiv(_gm_fifo_entry(entry, "tpush_to_aiv"), split=split, id=id, span=span)
+
+
+def tpop_gm_entry_from_aic(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Wait for the AIC and return a GM view with this lane's shape. Load it before releasing the slot."""
+    return Tensor(expr=_ir_ops.tpop_entry_from_aic(shape=shape, dtype=dtype, split=split, id=id, span=span))
+
+
+def tpop_gm_entry_from_aiv(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Wait for the AIV and return a GM view. Load it into the desired L1 region before releasing the slot."""
+    return Tensor(expr=_ir_ops.tpop_entry_from_aiv(shape=shape, dtype=dtype, split=split, id=id, span=span))
+
+
+def tfree_gm_entry_to_aic(
+    entry: Tensor, span: Span | None = None, *, split: int | None = None, id: int | None = None
+) -> Call:
+    """Return the GM slot to the AIC after the last read. The matching pop supplies the split and pipe ID."""
+    return _ir_ops.tfree_to_aic(_gm_fifo_entry(entry, "tfree_to_aic"), split=split, id=id, span=span)
+
+
+def tfree_gm_entry_to_aiv(
+    entry: Tensor, span: Span | None = None, *, split: int | None = None, id: int | None = None
+) -> Call:
+    """Return the GM slot to the AIV after the last read. The matching pop supplies the split and pipe ID."""
+    return _ir_ops.tfree_to_aiv(_gm_fifo_entry(entry, "tfree_to_aiv"), split=split, id=id, span=span)
 
 
 def tpop_from_aic(

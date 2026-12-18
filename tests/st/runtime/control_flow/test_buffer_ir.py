@@ -232,28 +232,41 @@ _PROGRAMS = {
     "nested": _nested_entry,
     "fanout": _fanout_entry,
 }
-_GRID = torch.arange(_ROWS * _COLS, dtype=torch.float32).reshape(_ROWS, _COLS)
-_A = (_GRID.remainder(29) - 14) / 8
-_B = (_GRID.remainder(17) + 1) / 16
-_LOOP_CONFIG = torch.tensor([[0, 0], [1, 0], [2, 1], [3, 1]], dtype=torch.int64)
-_NESTED_CONFIG = torch.tensor([[0, 3], [1, 2], [2, 0], [2, 3]], dtype=torch.int64)
+
+
+def _make_a() -> torch.Tensor:
+    grid = torch.arange(_ROWS * _COLS, dtype=torch.float32).reshape(_ROWS, _COLS)
+    return (grid.remainder(29) - 14) / 8
+
+
+def _make_b() -> torch.Tensor:
+    grid = torch.arange(_ROWS * _COLS, dtype=torch.float32).reshape(_ROWS, _COLS)
+    return (grid.remainder(17) + 1) / 16
+
+
+def _make_config(kind: str) -> torch.Tensor:
+    rows = [[0, 3], [1, 2], [2, 0], [2, 3]] if kind == "nested" else [[0, 0], [1, 0], [2, 1], [3, 1]]
+    return torch.tensor(rows, dtype=torch.int64)
 
 
 @st.cases(
     *[
-        st.case(
-            program,
-            _A,
-            _B,
-            _NESTED_CONFIG if kind == "nested" else _LOOP_CONFIG,
-            torch.full((_CASES * _BAND, 64), -777.0),
-            torch.full((_CASES * _BAND, 64), -555.0),
-            name=f"buffer_{kind}_{planner.name.lower()}",
-            golden=lambda tensors, kind=kind: _golden(kind, tensors),
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=1e-6,
-            atol=1e-6,
+        pytest.param(
+            st.case(
+                program,
+                inputs={
+                    "a": st.tensor((_ROWS, _COLS), torch.float32, init=_make_a),
+                    "b": st.tensor((_ROWS, _COLS), torch.float32, init=_make_b),
+                    "config": st.tensor((_CASES, 2), torch.int64, init=lambda kind=kind: _make_config(kind)),
+                    "out": st.full((_CASES * _BAND, 64), -777.0, torch.float32),
+                    "saved": st.full((_CASES * _BAND, 64), -555.0, torch.float32),
+                },
+                name=f"buffer_{kind}_{planner.name.lower()}",
+                golden=lambda tensors, kind=kind: _golden(kind, tensors),
+                rtol=1e-6,
+                atol=1e-6,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for kind, program in _PROGRAMS.items()
         for planner in _PLANNERS
@@ -263,7 +276,10 @@ _NESTED_CONFIG = torch.tensor([[0, 3], [1, 2], [2, 0], [2, 3]], dtype=torch.int6
 def test_public_buffer_control_flow(case_run, request):
     case_run.assert_passed()
     assert case_run.case.get_enable_buffer_ir()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None, "Buffer case bypassed the precompile pipeline"
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -277,7 +293,7 @@ def test_public_buffer_control_flow(case_run, request):
         kind = case_run.case.get_name().split("_")[1]
         assert text.count("pto.tload ins(") == 2
         assert text.count("pto.tstore ins(") == (3 if kind in {"for", "while"} else 2)
-        assert (" addr = " in text) == (case_run.case.memory_planner != passes.MemoryPlanner.PTOAS)
+        assert (" addr = " in text) == (case_run.case.get_memory_planner() != passes.MemoryPlanner.PTOAS)
         headers = [line for line in text.splitlines() if "scf.for " in line or "scf.while " in line]
         assert len(headers) == {"branch": 0, "for": 1, "while": 1, "nested": 2, "fanout": 1}[kind]
         assert all("tile_buf" not in header for header in headers)

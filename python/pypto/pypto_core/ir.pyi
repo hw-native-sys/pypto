@@ -445,8 +445,9 @@ class PadValue(enum.Enum):
 class CachePolicy(enum.IntEnum):
     """GM cache policy. Supported modes depend on target and transfer direction.
 
-    DEFAULT/BYPASS retain IDs 0/1. The six A5 modes use semantic IDs,
-    not raw ISA encodings. KEEP and DROP are load-only.
+    DEFAULT/BYPASS retain IDs 0/1. The six A5 tile modes use semantic IDs,
+    not raw ISA encodings. KEEP and DROP are load-only. DCACHE_BYPASS applies
+    to A5 scalar GM reads and writes.
     """
 
     DEFAULT = 0
@@ -457,6 +458,7 @@ class CachePolicy(enum.IntEnum):
     NOT_ALLOC_KEEP = 5
     NOT_ALLOC_CLEAN = 6
     NOT_ALLOC_DROP = 7
+    DCACHE_BYPASS = 8
 
 class CompactMode(enum.Enum):
     """Partial-tile compact mode enumeration."""
@@ -2352,8 +2354,7 @@ class ScopeKind(enum.Enum):
     """Runtime orchestration scope (SIMPLER_SCOPE wrapper, manual on/off)."""
 
     CommDomain = 6
-    """Comm-domain scope (with orch.allocate_domain(...) wrapper for host_orch
-    window buffers)."""
+    """Comm-domain scope for HOST window buffers."""
 
     SplitAiv = 7
     """Explicit AIV-split region (pl.split_aiv, nestable in loops/conditionals)."""
@@ -2652,10 +2653,9 @@ class RuntimeScopeStmt(ScopeStmt):
 class CommDomainScopeStmt(ScopeStmt):
     """CommDomain scope: wraps host_orch use sites of a comm-domain's WindowBuffers.
 
-    Codegen lowers each instance to a
-    ``with orch.allocate_domain(name=..., workers=..., window_size=...,
-    buffers=[CommBufferSpec(...)]) as __comm_d<n>:`` block at the top of the
-    host orchestration function, then emits ``body`` inside that block.
+    Codegen acquires the domain before emitting ``body``. The generated HOST
+    entry reuses the Worker's domain unless the caller supplies a scoped
+    allocation policy.
 
     Synthesized by the ``MaterializeCommDomainScopes`` pass. The Python printer
     preserves it with private ``pl._dump.comm_domain(...)`` syntax, including
@@ -2848,11 +2848,7 @@ class Function(IRNode):
     """Function role (None = unspecified)."""
 
     attrs: Final[dict[str, Any]]
-    """Function-level attributes (key-value metadata).
-
-    ``external_return_params`` holds an ordered ``list[Var]`` referencing this
-    external function's parameters, one per returned tensor.
-    """
+    """Function-level attributes (key-value metadata)."""
 
     ir_stage: Final[FunctionIRStage]
     """Function body representation; defaults to Functional."""
@@ -4532,6 +4528,8 @@ def deduce_call_return_type(
     args: Sequence[Expr],
     return_types: Sequence[Type],
     is_inline: bool = False,
+    callee: Function | None = None,
+    worker_dispatch: bool = False,
 ) -> list[Type]:
     """Deduce return types for a cross-function call.
 
@@ -4544,6 +4542,8 @@ def deduce_call_return_type(
         return_types: Callee's declared return types
         is_inline: Keep conflicting generic Tile physical extents provisional
             until inline expansion recovers each actual result type
+        callee: Resolved callee for call-boundary validation
+        worker_dispatch: Whether this call dispatches to a child worker
 
     Returns:
         Substituted return types (unchanged if no dynamic vars found)

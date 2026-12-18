@@ -36,6 +36,7 @@
 #include "pypto/core/common.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/acc_push_epilogue.h"
+#include "pypto/ir/call_tensor_shape.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -118,11 +119,6 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
   std::vector<std::pair<std::string, std::any>> kwargs;
   for (auto item : kwargs_dict) {
     std::string key = nb::cast<std::string>(item.first);
-
-    if (key == kAttrExternalReturnParams && !nb::isinstance<nb::list>(item.second) &&
-        !nb::isinstance<nb::tuple>(item.second)) {
-      throw pypto::TypeError("external return parameters must be a list of parameter Vars");
-    }
 
     if (key == kAttrCcuBindings || key == kAttrCcuBindingsByWorker) {
       if (!nb::isinstance<nb::list>(item.second) && !nb::isinstance<nb::tuple>(item.second)) {
@@ -221,7 +217,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
         }
         kwargs.emplace_back(key, std::move(idxs));
       } else if (key == kAttrManualDepEdges || key == kAttrCompilerManualDepEdges ||
-                 key == kAttrArgDirOverrideVars || key == kAttrDumpVars || key == kAttrExternalReturnParams) {
+                 key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
         std::vector<VarPtr> vars;
         for (auto elem : seq) {
           if (!nb::isinstance<Var>(elem)) {
@@ -630,6 +626,7 @@ void BindIR(nb::module_& m) {
       .value("NOT_ALLOC_KEEP", CachePolicy::kNotAllocKeep)
       .value("NOT_ALLOC_CLEAN", CachePolicy::kNotAllocClean)
       .value("NOT_ALLOC_DROP", CachePolicy::kNotAllocDrop)
+      .value("DCACHE_BYPASS", CachePolicy::kDCacheBypass, "A5 scalar read/write bypassing the core DCache")
       .export_values();
 
   // TensorView - struct for tensor view information - must be before TensorType
@@ -1960,8 +1957,7 @@ void BindIR(nb::module_& m) {
       .value("Hierarchy", ScopeKind::Hierarchy, "Distributed hierarchy scope (uses level/role)")
       .value("Spmd", ScopeKind::Spmd, "SPMD dispatch scope (core_num/sync_start)")
       .value("Runtime", ScopeKind::Runtime, "Runtime orchestration scope (SIMPLER_SCOPE wrapper)")
-      .value("CommDomain", ScopeKind::CommDomain,
-             "Comm-domain scope (with orch.allocate_domain(...) wrapper for host_orch window buffers)")
+      .value("CommDomain", ScopeKind::CommDomain, "Comm-domain scope for HOST window buffers")
       .value("SplitAiv", ScopeKind::SplitAiv, "Explicit AIV-split region (pl.split_aiv)")
       .value("Graph", ScopeKind::Graph, "Recordable orchestration region (pl.graph)")
       .value("Reg", ScopeKind::Reg, "Register lexical region")
@@ -2191,9 +2187,8 @@ void BindIR(nb::module_& m) {
   auto comm_domain_scope_stmt_class = nb::class_<CommDomainScopeStmt, ScopeStmt>(
       ir, "CommDomainScopeStmt",
       "CommDomain scope: wraps host_orch use sites of a comm-domain's WindowBuffers. "
-      "Codegen lowers to `with orch.allocate_domain(name=..., workers=..., window_size=..., "
-      "buffers=[...]) as __comm_d<n>:`. Synthesized by MaterializeCommDomainScopes pass; no user DSL "
-      "surface.");
+      "The generated HOST entry reuses the Worker's domain unless the caller supplies a scoped "
+      "allocation policy. Synthesized by MaterializeCommDomainScopes.");
   comm_domain_scope_stmt_class.def(
       "__init__",
       [](CommDomainScopeStmt* self, std::vector<int64_t> devices, std::vector<WindowBufferPtr> slots,
@@ -2749,10 +2744,20 @@ void BindIR(nb::module_& m) {
   ir.def("make_call_result_type", &MakeCallResultType, nb::arg("return_types"), nb::arg("is_submit") = false,
          "Pack declared results into a Call or Submit type without flattening nested tuples.");
 
-  ir.def("deduce_call_return_type", &DeduceCallReturnType, nb::arg("callee_params"), nb::arg("args"),
-         nb::arg("return_types"), nb::arg("is_inline") = false,
-         "Deduce return types for a cross-function call by substituting "
-         "dynamic shape variables from callee params with actual arg shapes.");
+  ir.def(
+      "deduce_call_return_type",
+      [](const std::vector<VarPtr>& params, const std::vector<ExprPtr>& args,
+         const std::vector<TypePtr>& returns, bool is_inline, const FunctionPtr& callee,
+         bool worker_dispatch) {
+        if (callee) {
+          auto error = FindCallTensorShapeError(params, args, *callee, worker_dispatch);
+          CHECK(!error) << "Tensor call argument shape mismatch: " << error->message;
+        }
+        return DeduceCallReturnType(params, args, returns, is_inline);
+      },
+      nb::arg("callee_params"), nb::arg("args"), nb::arg("return_types"), nb::arg("is_inline") = false,
+      nb::arg("callee") = nullptr, nb::arg("worker_dispatch") = false,
+      "Validate a resolved tensor call and recover return types from its argument shapes.");
 }
 
 }  // namespace python

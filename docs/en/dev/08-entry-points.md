@@ -133,8 +133,8 @@ ir.DistributedCompiledProgram.from_dir(
 | Setting | `execute_compiled` | `CompiledProgram.__call__` |
 | ------- | ------------------ | -------------------------- |
 | `platform` | the explicit argument | `config.platform` when a config is passed, else the artifact's |
-| `device_id` / `dfx` / `aicpu_thread_num` | the explicit arguments | always from `config` |
-| ring overrides | from `config` | from `config` |
+| `device_id` / `dfx` | the explicit arguments | always from `config` |
+| ring sizes at worker startup | from `config` | from `config` |
 
 So a `config` passed for ring sizing alone silently takes over the rest, and
 `RunConfig.platform` defaults to `a2a3sim` — dropping the explicit arguments
@@ -154,10 +154,10 @@ cfg = dataclasses.replace(
 ir.CompiledProgram.from_dir(work_dir)(*args, config=cfg)
 ```
 
-`dfx` and `aicpu_thread_num` need no translation: the DFX toggles and
-`aicpu_thread_num` are already `RunConfig` fields. The target passed to
-`from_dir(backend_type=..., execution_mode=...)` applies to a call made
-*without* a config.
+Set the DFX toggles directly on `RunConfig`. Omit the deprecated
+`aicpu_thread_num` argument. The platform selects the AICPU thread count
+automatically. The target passed to `from_dir(backend_type=..., execution_mode=...)`
+applies to a call made *without* a config.
 
 ## Legacy platform examples
 
@@ -200,7 +200,7 @@ Its fields split three ways, and each way is a type:
 | Read by | Type | Fields |
 | ------- | ---- | ------ |
 | `ir.compile` | `CompileOptions` | `backend_type`, `execution_mode` (legacy `platform`), `strategy`, `dump_passes`, `dump_ptoas_passes`, `profiling` (`compile_profiling`), `diagnostic_phase`, `disabled_diagnostics`, `analyze_auto_scopes_for_deps`, `output_dir` (`save_kernels_dir`), `memory_planner`, `sync_strategy`, `distributed_config`, `allow_reg_spill` |
-| Dispatch | `RunOptions` | `platform`, `device_id`, `aicpu_thread_num`, the `ring_*` overrides ([Ring sizing](05-runtime-ring-sizing.md)), and a nested `DfxOptions` |
+| Worker setup and dispatch | `RunOptions` | `platform`, `device_id`, fixed [ring capacities](05-runtime-ring-sizing.md), `calendar_pgo_mode` and a nested `DfxOptions` |
 | A dispatch's diagnostics | `DfxOptions` | `enable_chip_swimlane`, `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, `enable_scope_stats` ([DFX](03-runtime-dfx.md)) |
 | The system-test harness only | — | `rtol`, `atol`, `golden_data_dir`, `save_kernels`, `codegen_only` |
 | Nobody — derived | — | `backend_type`, RunConfig’s constructor/read alias over its `arch` storage |
@@ -416,7 +416,7 @@ hand-constructed `simpler.worker.Worker` still gets `chip_callable`,
 - [Compiling](../user/execution/00-compile.md) — `ir.compile`'s parameters and the artifact directory.
 - [Running](../user/execution/01-run.md) — `CompiledProgram`, `ChipWorker`, `DeviceTensor`.
 - [Runtime DFX Flags](03-runtime-dfx.md) — the five diagnostic sub-features.
-- [Per-Task Ring Sizing](05-runtime-ring-sizing.md) — the three per-dispatch ring overrides.
+- [Worker Ring Sizing](05-runtime-ring-sizing.md) — set capacities once for all dispatches on a worker.
 
 ## Python return-style outputs
 
@@ -431,4 +431,4 @@ This execution ABI is distinct from logical IR returns: it does not evaluate
 tuples. Call/Submit result binding inside a program instead follows the
 callee's explicit return-to-parameter map.
 
-`allow_reg_spill` defaults to `True` and applies only to generated A5 RegScope VF helpers.
+`allow_reg_spill` defaults to `False` and applies only to generated A5 RegScope VF helpers.

@@ -112,18 +112,14 @@ class GMPipeConsumerIndex {
                                         const VarPtr& buffer, const ProgramPtr& program) const {
     auto it = graphs_.find(graph.get());
     if (it == graphs_.end()) {
-      GraphCollector collector(graph, program, layouts_);
+      GraphCollector collector(graph, program, workspace_indices_);
       collector.VisitStmt(graph->body_);
       it = graphs_.emplace(graph.get(), std::move(collector.consumers)).first;
     }
     std::optional<GMPipeCreateUse> result;
-    // CallerSuppliedArg excludes omitted Out parameters and the CommCtx suffix.
-    const size_t ctx = transform_utils::TrailingCommCtxParamCount(graph);
-    INTERNAL_CHECK_SPAN(graph_call->args_.size() >= ctx && graph_call->args_.size() <= graph->params_.size(),
-                        graph_call->span_)
+    INTERNAL_CHECK_SPAN(graph_call->args_.size() == graph->params_.size(), graph_call->span_)
         << "Invalid Graph argument coverage while resolving a GM pipe buffer";
-    const size_t supplied = graph_call->args_.size() - ctx;
-    for (size_t i = 0; i < supplied; ++i) {
+    for (size_t i = 0; i < graph_call->args_.size(); ++i) {
       auto actual = AsVarLike(graph_call->args_[i]);
       if (!actual || actual.get() != buffer.get()) continue;
       auto use = it->second.find(graph->params_[i].get());
@@ -136,7 +132,7 @@ class GMPipeConsumerIndex {
       GMPipeCreateUse candidate = *concrete_use;
       if (candidate.core_num) {
         std::unordered_map<const Var*, ExprPtr> arg_map;
-        for (size_t k = 0; k < supplied; ++k) {
+        for (size_t k = 0; k < graph_call->args_.size(); ++k) {
           arg_map.emplace(graph->params_[k].get(), graph_call->args_[k]);
         }
         if (!arg_map.empty()) {
@@ -166,16 +162,12 @@ class GMPipeConsumerIndex {
     return a.core_num && b.core_num && structural_equal(a.core_num, b.core_num);
   }
 
-  struct CalleeLayout {
-    size_t ctx = 0;
-    std::optional<size_t> workspace;
-  };
+  using WorkspaceIndices = std::unordered_map<const Function*, std::optional<size_t>>;
 
   class GraphCollector : public IRVisitor {
    public:
-    GraphCollector(const FunctionPtr& graph, ProgramPtr program,
-                   std::unordered_map<const Function*, CalleeLayout>& layouts)
-        : graph_(graph), program_(std::move(program)), layouts_(layouts) {
+    GraphCollector(const FunctionPtr& graph, ProgramPtr program, WorkspaceIndices& workspace_indices)
+        : graph_(graph), program_(std::move(program)), workspace_indices_(workspace_indices) {
       for (const auto& param : graph->params_) {
         if (AsTensorTypeLike(param->GetType())) consumers.emplace(param.get(), Consumer{});
       }
@@ -186,43 +178,36 @@ class GMPipeConsumerIndex {
    protected:
     void VisitExpr_(const CallPtr& op) override {
       IRVisitor::VisitExpr_(op);
-      Record(op, false);
+      Record(op);
     }
 
     void VisitExpr_(const SubmitPtr& op) override {
       IRVisitor::VisitExpr_(op);
-      Record(SubmitToCallView(op), true);
+      Record(SubmitToCallView(op));
     }
 
    private:
-    void Record(const CallPtr& call, bool is_submit) {
+    void Record(const CallPtr& call) {
       auto gv = As<GlobalVar>(call->op_);
       if (!gv) return;
       auto callee = program_->GetFunction(gv->name_);
       if (!callee) return;
       // The injection pass marks the workspace ABI parameter with this
       // reserved name. It identifies a role, never the caller's buffer identity.
-      auto [layout_it, inserted] = layouts_.try_emplace(callee.get());
+      auto [workspace_it, inserted] = workspace_indices_.try_emplace(callee.get());
       if (inserted) {
-        layout_it->second.ctx = transform_utils::TrailingCommCtxParamCount(callee);
         for (size_t i = 0; i < callee->params_.size(); ++i) {
           if (callee->params_[i]->name_hint_ == "__gm_pipe_buffer") {
-            layout_it->second.workspace = i;
+            workspace_it->second = i;
             break;
           }
         }
       }
-      const auto& layout = layout_it->second;
-      if (!layout.workspace) return;
-      const bool coverage_ok = is_submit ? call->args_.size() <= callee->params_.size()
-                                         : call->args_.size() == callee->params_.size();
-      INTERNAL_CHECK_SPAN(coverage_ok && call->args_.size() >= layout.ctx, call->span_)
+      const auto workspace = workspace_it->second;
+      if (!workspace) return;
+      INTERNAL_CHECK_SPAN(call->args_.size() == callee->params_.size(), call->span_)
           << "Invalid call argument coverage while resolving Graph GM pipe consumers";
-      // This is CallerSuppliedArg's prefix mapping, with the suffix count
-      // cached per callee. The omitted Out gap and CommCtx suffix are excluded.
-      const size_t supplied = call->args_.size() - layout.ctx;
-      if (*layout.workspace >= supplied) return;
-      auto arg = AsVarLike(call->args_[*layout.workspace]);
+      auto arg = AsVarLike(call->args_[*workspace]);
       if (!arg) return;
       auto found = consumers.find(arg.get());
       if (found == consumers.end()) return;
@@ -249,11 +234,11 @@ class GMPipeConsumerIndex {
     FunctionPtr graph_;
     ProgramPtr program_;
     graph_replay::ResourceCountResolver resource_counts_;
-    std::unordered_map<const Function*, CalleeLayout>& layouts_;
+    WorkspaceIndices& workspace_indices_;
   };
 
   mutable std::unordered_map<const Function*, std::unordered_map<const Var*, Consumer>> graphs_;
-  mutable std::unordered_map<const Function*, CalleeLayout> layouts_;
+  mutable WorkspaceIndices workspace_indices_;
 };
 
 /// Concrete consumer and effective launch width for one injected allocation,

@@ -99,6 +99,8 @@ PyPTO 会通过可重定位链接补上逻辑名。例如，调用方可用 `hel
 缺少定义时，链接器会在报错中给出未解析的符号名。
 源码快照、编译器版本、选项和原生对象 ABI 版本均参与二进制缓存标识。
 
+对于 A5 VPTO helper，PyPTO 将每个组件的 VMI 布局搜索 frontier 上限设为 512 项。
+
 运行时接收原始代码字节。本路径只提取 `.text`，因此链接后的镜像必须满足：
 
 - 非空 `.text`，可执行的小端 AI Core ELF64。
@@ -116,7 +118,7 @@ PyPTO 会通过可重定位链接补上逻辑名。例如，调用方可用 `hel
 | ---- | -------- |
 | 目标 | A5、AIV、ONBOARD、PyPTO Tile 内存规划器 |
 | 分组 | 独立 AIV，或包含一个 AIC 函数和一个 AIV 函数的 mixed Group；同一个 AIV 函数可以在一个或两个 vector lane 上执行 |
-| 作用域 | 寄存器操作和最多四层嵌套的规范硬件循环 |
+| 作用域 | 寄存器操作、有符号标量递推、标量分支和最多四层嵌套的硬件循环 |
 | 内存 | 前端与 PTOAS 支持的寄存器读写和索引访存；支持不同 dtype 及 FIFO 与局部 UB 混合捕获 |
 | 别名 | 同一接收值的别名共用指针、静态 view 位移、store SSA 别名 |
 | Mask 与标量 | 运行时 mask 与受支持的标量捕获 |
@@ -161,16 +163,27 @@ def mixed_reg(a: pl.Tensor[[32, 32], pl.BF16],
 缓存命中、helper 内容变更失效和产物迁移。直接接收 FP32 的用例在双槽环上连续传送七批不同数据，
 覆盖掩码写回、后续 Tile 消费以及归还槽位前的 MTE3 → V 事件。
 
+## 有符号循环状态
+
+普通顺序循环 `pl.range(stop, init_values=...)` 可同时传递 INT32 或 INT64 标量和寄存器。
+生成的 `scf.for` 从 0 开始、步长为 1，在 `iter_args` 中保留有符号状态的原始位宽。
+只有归纳变量和循环边界使用 `index`。例如，即使剩余长度降到零以下，
+`reg.compares` 仍按有符号 `si32` 比较 `i32` 剩余长度。
+
+标量 BOOL 条件在同一个 `pto.vecscope` 中生成 `scf.if`，也适用于单次迭代折叠后保留的分支。
+各分支可访问已捕获的 UB 存储，并返回标量、VecReg 或 MaskReg。
+分支合流和循环携带值均不支持 Tile 或 Tensor。含有 squeeze-store 的作用域不支持运行时分支。
+
 ## Required hardware loops
 
 A5 PTO codegen 支持 `pl.reg_scope()` 内的规范 `pl.hardware_loop(stop)`，
-最多嵌套四层。VF helper 可在迭代间携带 VecReg 和 MaskReg；不支持携带 Scalar、Tile
+最多嵌套四层。硬件循环可在迭代间携带 VecReg 和 MaskReg，不支持携带 Scalar、Tile
 和 Tensor。`start` 固定为 0，`step` 固定为 1。
 整数 stop 可以是静态或动态值。标量捕获 ABI 支持有符号和无符号的 8、16、32、64 位整数以及 index 值。
 对于非空循环，只有在静态算出的 stop 超过 65535 时才拒绝。静态求值在能够证明结果时遵循结果 dtype 的语义，
 包括窄位宽无符号整数的回绕。无法证明范围的 stop 继续放行；
 调用方需要保证计数和内存访问处于有效范围。
-运行时分支和 while 会被拒绝。
+硬件循环体不支持运行时分支。所有 VF helper 都不支持 `while`。
 
 指数为非负常量的整数幂（如 `n ** 2`）降低为标量乘法，不增加循环。
 标量 PTO emitter 当前不支持动态或负指数；这是算子实现限制，不是 hardware loop 的范围要求。

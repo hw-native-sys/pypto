@@ -39,13 +39,9 @@ The orchestration codegen generates identical orchestration C++ code using the s
 
 ## Runtime configuration (`kernel_config.py`)
 
-`kernel_config.py` exposes a `RUNTIME_CONFIG` dict that the dispatch path reads
-to launch the program.
-
-| Key | When emitted | Notes |
-| --- | ------------ | ----- |
-| `runtime` | Always | Resolved Simpler implementation name for the target platform. |
-| `aicpu_thread_num` | Always (`0`) | `0` selects the runtime's architecture default (a2a3: 4, a5: 5). Callers may override it. |
+The generated `kernel_config.py` records the Simpler implementation for the
+target platform in `RUNTIME_CONFIG["runtime"]`. The platform selects the AICPU
+thread count automatically, so the generator omits `aicpu_thread_num`.
 
 Select a `RuntimeKind` through `ir.compile(runtime=...)` or
 `PassContext([], runtime=...)`. Runtime-specific IR passes read that selection

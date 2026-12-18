@@ -20,9 +20,45 @@ from pypto.language.parser import ParserError
 
 def test_load_signature():
     params = inspect.signature(pl.reg.load).parameters
-    assert list(params) == ["tile", "offset", "lanes", "block_stride"]
+    assert list(params) == ["tile", "offset", "lanes", "block_stride", "repeat_block"]
     assert params["block_stride"].kind == inspect.Parameter.KEYWORD_ONLY
     assert params["block_stride"].default is None
+    assert params["repeat_block"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert params["repeat_block"].default is False
+
+
+@pytest.mark.parametrize("dtype", [pl.FP32, pl.UINT32])
+def test_repeat_block_load_roundtrip(dtype):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        src: pl.Tile[[16], dtype, pl.Mem.Vec],
+        dst: pl.InOut[pl.Tile[[64], dtype, pl.Mem.Vec]],
+    ):
+        with pl.reg_scope():
+            # The last eight elements of src fill the whole register.
+            value = pl.reg.load(src, 8, lanes=64, repeat_block=True)
+            _out = pl.reg.store(dst, value=value)
+
+    printed = python_print(kernel, format=False)
+    assert "repeat_block=True" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
+
+
+def test_load_omits_disabled_repeat_block():
+    src = ir.Var("src", ir.TileType([64], DataType.FP32, memory_space=ir.MemorySpace.Vec), ir.Span.unknown())
+    for load in (pl.reg.load(src, lanes=64), pl.reg.load(src, lanes=64, repeat_block=False)):
+        call = load.unwrap()
+        assert isinstance(call, ir.Call) and "repeat_block" not in call.kwargs
+    # Even a unit stride explicitly selects the strided load path.
+    with pytest.raises(ValueError, match="repeat_block.*block_stride"):
+        pl.reg.load(src, lanes=64, block_stride=1, repeat_block=True)
+
+
+@pytest.mark.parametrize("repeat", [0, 1, "True", None])
+def test_load_rejects_non_boolean_repeat_block(repeat):
+    src = ir.Var("src", ir.TileType([64], DataType.FP32, memory_space=ir.MemorySpace.Vec), ir.Span.unknown())
+    with pytest.raises(TypeError, match="repeat_block must be a compile-time bool"):
+        pl.reg.load(src, lanes=64, repeat_block=repeat)
 
 
 def test_dynamic_active_mask_roundtrip():
@@ -36,6 +72,28 @@ def test_dynamic_active_mask_roundtrip():
     printed = python_print(kernel, format=False)
     restored = pl.parse(printed)
     ir.assert_structural_equal(kernel, restored, enable_auto_mapping=True)
+
+
+def test_controlled_predication_roundtrip():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        src: pl.Tile[[256], pl.UINT8, pl.MemorySpace.Vec],
+        count: pl.Scalar[pl.INDEX],
+        bits: pl.Scalar[pl.UINT8],
+    ):
+        with pl.reg_scope():
+            x = pl.reg.load(src, lanes=256)
+            active = pl.reg.active_mask(count, lanes=256)
+            low = pl.reg.compares(x, 32, active, predicate="lt")
+            high = pl.reg.mask_not(low, control_mask=active)
+            selected = pl.reg.mask_or(low, high, control_mask=active)
+            flip = pl.reg.broadcast(bits, mask=high, lanes=256, dtype=pl.UINT8)
+            key = pl.reg.bitwise_xor(x, flip, selected, pmode="merge")
+            _out = pl.reg.store(src, value=key)
+
+    printed = python_print(kernel, format=False)
+    assert 'pmode="merge"' in printed or "pmode='merge'" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
 
 
 def test_reg_region_roundtrip():
@@ -639,6 +697,12 @@ def kernel(dst: pl.Tile[{shape}, pl.UINT32, pl.MemorySpace.Vec, {view}]):
     [
         ("other = pl.reg.squeeze_store_init(dst)", "cannot nest"),
         ("observed = pl.reg.load(dst, lanes=64)", "Flush"),
+        ("observed = pl.reg.gather(dst, value, keep)", "Flush"),
+        (
+            "observed = pl.cast(pl.tile.read(dst, [0]), pl.INT16)\n"
+            "        written = pl.reg.squeeze_store_flush(ureg, dst)",
+            "Flush the squeeze stream",
+        ),
         ("pass", "must be flushed"),
         ("return", "ReturnStmt is not supported"),
         ("if True:\n            written = pl.reg.squeeze_store_flush(ureg, dst)", "conditionals"),
@@ -709,11 +773,8 @@ def kernel(dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec]):
     assert python_print(function, format=False).count("pl.reg.squeeze_store_init(") == 5
 
 
-def test_squeeze_store_rejects_add_before_opening_stream():
-    with pytest.raises(
-        (ParserError, ValueError), match=r"reg\.add is not supported in a RegScope with squeeze-store"
-    ):
-        pl.parse("""
+def test_squeeze_store_accepts_arithmetic_before_and_during_stream():
+    function = pl.parse("""
 @pl.function(type=pl.FunctionType.AIV)
 def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
            dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec]):
@@ -722,8 +783,30 @@ def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
         added = pl.reg.add(value, value)
         keep = pl.reg.full_mask(lanes=64)
         initial = pl.reg.squeeze_store_init(dst)
-        updated = pl.reg.squeeze_store_step(initial, dst, added, keep)
+        last = pl.reg.duplicate_highest(added, keep)
+        updated = pl.reg.squeeze_store_step(initial, dst, last, keep)
         written = pl.reg.squeeze_store_flush(updated, dst)
+""")
+    printed = python_print(function, format=False)
+    assert "pl.reg.duplicate_highest(added, keep)" in printed
+    ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize(
+    "operation", ["add(x, x)", "adds(x, 7, m)", "bitwise_xor(x, x, m)", "gather(src, x, m)"]
+)
+def test_squeeze_store_rejects_partial_arithmetic_before_stream(operation):
+    with pytest.raises((ParserError, ValueError), match="requires one full 256-byte register"):
+        pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
+           dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec]):
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes=32)
+        m = pl.reg.full_mask(lanes=32)
+        partial = pl.reg.{operation}
+        initial = pl.reg.squeeze_store_init(dst)
+        written = pl.reg.squeeze_store_flush(initial, dst)
 """)
 
 
@@ -793,6 +876,204 @@ def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
             {yield_names} = pl.yield_({yield_values})
         written = pl.reg.squeeze_store_flush(final, dst)
 """)
+
+
+def _reg_expression(expression, dtype="FP32"):
+    return pl.parse(f"""
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(src: pl.Tile[[128], pl.{dtype}, pl.Mem.Vec], s: pl.Scalar[pl.{dtype}]):
+    with pl.reg_scope():
+        v = pl.reg.load(src, lanes=128)
+        m = pl.reg.full_mask(lanes=128)
+        result = {expression}
+""")
+
+
+@pytest.mark.parametrize("dtype", ["INT32", "FP16", "BF16", "FP32"])
+@pytest.mark.parametrize(
+    "symbol,pred,reverse",
+    [
+        ("==", "eq", "eq"),
+        ("!=", "ne", "ne"),
+        ("<", "lt", "gt"),
+        ("<=", "le", "ge"),
+        (">", "gt", "lt"),
+        (">=", "ge", "le"),
+    ],
+)
+@pytest.mark.parametrize("lhs,rhs", [("v", "v"), ("v", "s"), ("s", "v")])
+def test_register_infix_comparison(dtype, symbol, pred, reverse, lhs, rhs):
+    expected_pred = reverse if lhs == "s" else pred
+    unordered = dtype != "INT32" and pred == "ne"
+    if dtype != "INT32":
+        expected_pred = "oeq" if unordered else "o" + expected_pred
+    op, other = ("compare", "v") if lhs == rhs else ("compares", "s")
+    expected = f'pl.reg.{op}(v, {other}, pl.reg.full_mask(lanes=128), predicate="{expected_pred}")'
+    if unordered:
+        expected = f"pl.reg.mask_not({expected})"
+    ir.assert_structural_equal(
+        _reg_expression(f"{lhs} {symbol} {rhs}", dtype), _reg_expression(expected, dtype)
+    )
+
+
+@pytest.mark.parametrize("symbol,op", [("+", "add"), ("-", "sub"), ("*", "mul"), ("/", "div")])
+@pytest.mark.parametrize("lhs,rhs", [("v", "v"), ("v", "s"), ("2", "v")])
+def test_register_infix_arithmetic(symbol, op, lhs, rhs):
+    def vector(arg):
+        return arg if arg == "v" else f"pl.reg.broadcast({arg}, lanes=128, dtype=pl.FP32)"
+
+    expected = f"pl.reg.{op}({vector(lhs)}, {vector(rhs)})"
+    ir.assert_structural_equal(_reg_expression(f"{lhs} {symbol} {rhs}"), _reg_expression(expected))
+
+
+@pytest.mark.parametrize(
+    "expression,expected",
+    [
+        ("-v", "pl.reg.neg(v)"),
+        ("~m", "pl.reg.mask_not(m)"),
+        ("m & m", "pl.reg.mask_and(m, m)"),
+        ("m | m", "pl.reg.mask_or(m, m)"),
+        ("m ^ m", "pl.reg.mask_xor(m, m)"),
+        ("~v", "pl.reg.bitwise_not(v)"),
+        ("v & v", "pl.reg.bitwise_and(v, v)"),
+        ("v | v", "pl.reg.bitwise_or(v, v)"),
+        ("v ^ v", "pl.reg.bitwise_xor(v, v)"),
+        ("v << v", "pl.reg.shift_left(v, v)"),
+        ("v >> v", "pl.reg.shift_right(v, v)"),
+    ],
+)
+def test_register_unary_and_bitwise(expression, expected):
+    ir.assert_structural_equal(_reg_expression(expression, "INT32"), _reg_expression(expected, "INT32"))
+
+
+@pytest.mark.parametrize(
+    "expression,message",
+    [
+        *((f"m {op} m", "mask logic") for op in ("==", "!=", "<", "<=", ">", ">=")),
+        ("v ** 2", "Unsupported VecReg"),
+        ("v // 2", "Unsupported VecReg"),
+        ("v % 2", "Unsupported VecReg"),
+        ("v + True", "dtype|bool"),
+        ("False < v", "dtype|bool"),
+        ("v - 1.5", "integer constants"),
+        ("v >= 1.5", "integer constants"),
+        ("m | v", "mask logic"),
+    ],
+)
+def test_invalid_register_expression(expression, message):
+    with pytest.raises(ParserError, match=message):
+        _reg_expression(expression, "INT32")
+
+
+@pytest.mark.parametrize("operation", ["v >= s", "s < v", "v + s", "s - v", "pl.select(m, s, v)"])
+def test_register_operator_requires_matching_runtime_scalar_dtype(operation):
+    with pytest.raises(ParserError, match="dtype"):
+        pl.parse(f"""
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(src: pl.Tile[[128], pl.INT16, pl.Mem.Vec], s: pl.Scalar[pl.INT32]):
+    with pl.reg_scope():
+        v = pl.reg.load(src, lanes=128)
+        m = pl.reg.full_mask(lanes=128)
+        y = {operation}
+""")
+
+
+@pytest.mark.parametrize("expression", ["v < 2", "v + 1", "-v", "m & m", "~m"])
+def test_register_operator_requires_lexical_scope(expression):
+    with pytest.raises(ParserError, match="reg operations require RegScope"):
+        pl.parse(f"""
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(src: pl.Tile[[128], pl.FP32, pl.Mem.Vec]):
+    with pl.reg_scope():
+        v = pl.reg.load(src, lanes=128)
+        m = pl.reg.full_mask(lanes=128)
+    result = {expression}
+""")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "pl.select(v > threshold, v - threshold, 0.0)",
+        "pl.select(v < 0.0, 0.0, v)",
+        "pl.select(v < lower, lower, pl.select(v > upper, upper, v))",
+    ],
+)
+def test_register_select_roundtrip(expression):
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(src: pl.Tile[[128], pl.FP32, pl.Mem.Vec], threshold: pl.Scalar[pl.FP32],
+           lower: pl.Scalar[pl.FP32], upper: pl.Scalar[pl.FP32]):
+    with pl.reg_scope():
+        v = pl.reg.load(src, lanes=128)
+        y = {expression}
+        out = pl.reg.store(src, value=y)
+""")
+    ir.assert_structural_equal(
+        function, pl.parse(python_print(function, format=False)), enable_auto_mapping=True
+    )
+
+
+@pytest.mark.parametrize("dtype,literal", [(pl.INT16, 2), (pl.FP16, 1.5)])
+@pytest.mark.parametrize("scalar_first", [False, True])
+@pytest.mark.parametrize("runtime", [False, True])
+def test_reg_select_scalar_broadcast(dtype, literal, scalar_first, runtime):
+    scalar = pl.Scalar(expr=ir.Var("s", ir.ScalarType(dtype), ir.Span.unknown())) if runtime else literal
+    vector = pl.reg.broadcast(1, lanes=128, dtype=dtype)
+    mask = pl.reg.full_mask(lanes=128)
+    branches = (scalar, vector) if scalar_first else (vector, scalar)
+    expr = pl.reg.select(mask, *branches).unwrap()
+    assert isinstance(expr, ir.Call) and expr.op.name == ir.get_op("reg.select").name
+    broadcast = expr.args[1 if scalar_first else 2]
+    assert isinstance(broadcast, ir.Call) and broadcast.op.name == ir.get_op("reg.broadcast").name
+    assert broadcast.kwargs["lanes"] == 128 and broadcast.kwargs["dtype"] == dtype
+    if runtime:
+        assert broadcast.args[0] is scalar.unwrap()
+    else:
+        constant = broadcast.args[0]
+        assert isinstance(constant, (ir.ConstFloat, ir.ConstInt))
+        assert constant.value == literal and constant.dtype == dtype
+
+
+@pytest.mark.parametrize(
+    "branch,message",
+    [
+        ("True", "bool"),
+        ("0.5", "integer constants"),
+        ("m", "VecReg or scalar"),
+        ("src", "VecReg or scalar"),
+        ("pl.reg.load(src, lanes=64)", "lane"),
+        ("pl.reg.broadcast(1, lanes=128, dtype=pl.INT16)", "dtype"),
+    ],
+)
+def test_reg_select_invalid_branch(branch, message):
+    with pytest.raises(ParserError, match=message):
+        _reg_expression(f"pl.reg.select(m, v, {branch})", "INT32")
+
+
+def test_reg_select_scalar_dtype_and_mask_validation():
+    vec = pl.reg.broadcast(1, dtype=pl.INT32, lanes=128)
+    runtime = pl.Scalar(expr=ir.Var("s", ir.ScalarType(pl.INT16), ir.Span.unknown()))
+    mask = pl.reg.full_mask(lanes=128)
+    with pytest.raises(TypeError, match="dtype"):
+        pl.reg.select(mask, runtime, vec)
+    with pytest.raises(TypeError, match="lanes"):
+        pl.reg.select(pl.reg.full_mask(lanes=64), vec, 0)
+    with pytest.raises(TypeError, match="at least one VecReg"):
+        pl.reg.select(mask, 2, 3)
+    with pytest.raises(TypeError, match="MaskReg"):
+        pl.reg.select(vec, vec, 0)
+
+
+def test_scalar_comparison_in_if_remains_scalar():
+    @pl.function
+    def kernel(x: pl.Scalar[pl.INT32]):
+        if x > 2:
+            _z = x - 2
+
+    source = python_print(kernel, format=False)
+    assert "if " in source and "pl.reg." not in source
+    ir.assert_structural_equal(kernel, pl.parse(source), enable_auto_mapping=True)
 
 
 if __name__ == "__main__":

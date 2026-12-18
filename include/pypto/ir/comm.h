@@ -87,6 +87,12 @@ enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
 
 // Lowering records the unique completion mode of each tile transfer after SSA verification.
 inline constexpr char kAttrTileTransferCompletionMode[] = "completion_mode";
+// Its only two values. Named because the attribute is written by MaterializeAsyncSessions,
+// re-derived by the AsyncSessionsMaterialized verifier and read by the Ascend emitter to pick
+// the native versus adapter route: a typo in any one of them is a silent `false` that sends a
+// deferred transfer down the native path, which the compiler cannot catch.
+inline constexpr char kCompletionModeWait[] = "wait";
+inline constexpr char kCompletionModeDefer[] = "defer";
 
 // Underlying values are stored in tile.mgather's integer `coalesce` kwarg.
 enum class MgatherCoalesceMode : int {

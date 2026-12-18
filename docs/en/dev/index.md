@@ -28,7 +28,7 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [Runtime DFX Flags](03-runtime-dfx.md) | The five runtime diagnostic sub-features exposed through `RunConfig` |
 | [Replaying an Existing `build_output`](03-runtime-replay.md) | Re-run, edit, and re-measure a compiled build directory without recompiling |
 | [Simulator Trace Cleaning](04-simulator-trace-cleaning.md) | Converting MindStudio Insight binary dumps into readable traces |
-| [Per-Task Ring Sizing](05-runtime-ring-sizing.md) | The three ring-size overrides on `RunConfig` and when to tune them |
+| [Worker Ring Sizing](05-runtime-ring-sizing.md) | How to set ring capacities for one-shot runs and reusable workers |
 | [Persistent L3 execution](06-persistent-l3.md) | Reusing one worker across prepared distributed programs |
 | [Memory Map](07-memory-map.md) | Rendering a pass dump into an interactive HTML map of on-chip memory |
 | [Compile and Execution Entry Points](08-entry-points.md) | Every compile and execution entry point, the layer it belongs to, and when to reach for it |
@@ -116,9 +116,10 @@ can retry an interrupted request. A failed command receives a reply with the rea
 to the command logs. Editing an old comment does not start a new request.
 
 Full CI reuses the verified lint result. Core tests run even for documentation-only PRs.
-The suite includes wheel warm-up, unit, example, codegen, system, distributed, pypto-lib, A5
-onboard and simulator tests. A failed wheel warm-up is advisory because test jobs can build
-locally. `docs-examples` applies to docs changes. A `PTOAS_VERSION` change requires both
+The suite includes unit, example, codegen, system, distributed, pypto-lib, A5 onboard and
+simulator tests; self-hosted test jobs build or reuse wheels through each runner host's local
+cache during job setup rather than running separate wheel warm-up jobs. `docs-examples` applies
+to docs changes. A `PTOAS_VERSION` change requires both
 `serving-guard-a2a3` and `serving-guard-a5`. They call `hw-native-sys/pypto-serving@main`
 with the tested PyPTO merge SHA and select `unit-tests` on `npu-xp` and `v41-a5-smoke` on
 `npu-a5`, respectively. Classification compares pinned commits and enables conditional tests
@@ -129,7 +130,8 @@ conservatively if the file list is unavailable or capped.
 GitHub attaches the full workflow's job checks and log links directly to the PR. `ci/full`
 is the required commit status on the PR head. The command and the publishers load their
 own code from `main` on GitHub-hosted runners. PR test jobs use read-only permissions and
-`cache-mode: read`. Wheel artifacts stay within the run. Runner access policies govern which
+`cache-mode: read`, and rely on each runner host's local wheel cache during setup rather than
+cross-job wheel artifacts. Runner access policies govern which
 self-hosted runners a PR-authored workflow can target.
 
 `CI Full Status` verifies the bound run ID and attempt, the PR head and the merge parents.

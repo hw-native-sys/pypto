@@ -2,6 +2,8 @@
 
 什么在哪里被支持，以及那些你会在 dump 里读到、却很少手写的类型。
 
+按使用场景查找接口，请参见[A5 新特性](02-a5-features.md)。
+
 ## Backend
 
 PyPTO 面向两代 Ascend。`backend_type` 在编译期选择其一，它同时改变所跑的 pass 与所发出的 ISA。
@@ -50,6 +52,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ascend.manual_buffer_token` | 不支持 | 支持 |
 | `ascend.direct_peer_push` | 不支持 | 支持 |
 | `ascend.extended_cache_policy` | 不支持 | 支持 |
+| `ascend.scalar_dcache_bypass` | 不支持 | 支持 |
 | `ascend.atomic_add_bf16` | 支持 | 不支持 |
 | `ascend.high_precision_algorithm` | 不支持 | 支持 |
 | `ascend.intra_block_pipe_s` | 不支持 | 支持 |

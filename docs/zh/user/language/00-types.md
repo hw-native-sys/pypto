@@ -249,6 +249,16 @@ view = pl.TensorView(stride=[1024, 1], layout=pl.TensorLayout.ND, valid_shape=[1
 
 只要给了 `stride`、`valid_shape`、`pad` 三者之一，`layout=` 就是必填的。`pl.TensorLayout` 是这些布局常量所属的枚举 —— `pl.ND` 就是 `pl.TensorLayout.ND`。
 
+### MX scale layouts (A5)
+
+先按逻辑元素个数计算分组，再选择 GM 排布。以左矩阵 `[64,128]` 为例，沿 K
+连续打包的 FP4 数据占 `[64,64]` 个字节载体，每个载体保存两个数。每 32 个
+逻辑元素共用一个 FP8E8M0 系数，所以系数形状为 `[64,4]`。用载体列数除以 32
+会少算一半。两侧系数均沿 K 分组，右矩阵 `[128,256]` 对应 `[4,256]`。
+
+GM 的布局标签描述已有字节的排布。`pl.tensor.view` 建立别名，底层数据须已按
+该布局准备。搬入后的配对过程见[矩阵乘教程](../tutorials/02-matmul.md#mx-matmul-a5)。
+
 `pl.MX_A_ZZ`、`pl.MX_B_NN` 与 `pl.MX_A_ND` 标注 Ascend950 上 MX
 （microscaling）操作数的 **GM scale 张量**。`MX_A_ZZ` 对应左/A 侧 scale pack，
 `MX_B_NN` 对应右/B 侧，`MX_A_ND` 对应行主序左/A scales。Mat 到 scale 的

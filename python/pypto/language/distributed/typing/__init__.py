@@ -19,7 +19,15 @@ Exposes:
 Mirrors :mod:`pypto.language.typing` for the single-device DSL.
 """
 
+from pypto.language.typing.type_utils import register_facade
+from pypto.pypto_core.ir import CommCtxType, DistributedTensorType
+
 from .comm_ctx import CommCtx
 from .distributed_tensor import DistributedTensor
+
+# Register specialized types here so the shared typing layer stays independent
+# of distributed imports and wrapping preserves the distributed tensor subtype.
+register_facade(DistributedTensorType, DistributedTensor)
+register_facade(CommCtxType, CommCtx)
 
 __all__ = ["CommCtx", "DistributedTensor"]

@@ -40,12 +40,15 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/dead_code_elimination.h"
 #include "pypto/ir/transforms/utils/deferred_wait_contract.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scalar_output_hoist.h"
+#include "pypto/ir/transforms/utils/signature_symbols.h"
+#include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
@@ -61,6 +64,9 @@ std::vector<CallWriteTarget> CallWriteTargets(const CallPtr& call) {
   if (!entry) return targets;
   const bool buffer_stage = entry->GetIRStage() == OpIRStage::Buffer;
   if (!buffer_stage && !entry->WritesAnyArg()) return targets;
+  // Tile pipe initialization only reads its two i32 SRAM handles. The
+  // single-Tensor overload binds the GM storage accessed by the producer.
+  if (!buffer_stage && op_predicates::IsTilePipeInitializer(call)) return targets;
   for (size_t i = 0; i < call->args_.size(); ++i) {
     ArgEffect effect;
     if (buffer_stage) {
@@ -258,12 +264,18 @@ class ParamReadCollector : public IRVisitor {
     // Scalar assignments and computed tensor values still carry real reads.
     auto source = AsVarLike(op->value_);
     if (source && AsTensorTypeLike(source->GetType()) && aliases_.count(source.get()) != 0) return;
+    // Only a named view has an alias whose consumers we can inspect. An
+    // inline view in a read operand (e.g. the source of assemble) is consumed here.
+    auto call = As<Call>(op->value_);
+    if (call && aliases_.count(op->var_.get()) && op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
+      VisitCallOperands(call, true);
+      return;
+    }
     VisitExpr(op->value_);
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
-    // The induction variable, carries and results are definitions. Visit only
-    // the bounds or condition, carry initializers, and body as reads.
+    // Bounds and conditions consume their operands regardless of the carries.
     if (auto for_stmt = As<ForStmt>(op)) {
       VisitExpr(for_stmt->start_);
       VisitExpr(for_stmt->stop_);
@@ -271,10 +283,15 @@ class ParamReadCollector : public IRVisitor {
     } else if (auto while_stmt = As<WhileStmt>(op)) {
       VisitExpr(while_stmt->condition_);
     }
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
+    VisitStmt(op->body_->stmts_);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      // A tracked loop result forwards the same buffer on entry and on the
+      // back edge. Its consumers, not the forwarding itself, determine reads.
+      if (aliases_.count(op->return_vars_[i].get())) continue;
+      const auto& init = op->iter_args_[i]->initValue_;
+      if (init) VisitExpr(init);
+      VisitExpr(op->body_->yield_values_[i]);
     }
-    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -316,20 +333,12 @@ class ParamReadCollector : public IRVisitor {
   /// the resulting ``has_read`` to keep write-only captures ``Out`` — which is
   /// how a genuine body read next to a write-only call slot got lost.
   ///
-  /// Both call-like kinds are covered. ``Call`` maps ``args_[i]`` to
-  /// ``params_[i]`` with full coverage; ``Submit`` maps the same way over a
-  /// *prefix*, with ``args_.size() <= params_.size()`` — the omitted tail is
-  /// runtime-allocated and never appears as an argument here. The trailing
-  /// ``CommCtx`` params that would break that identity are materialised by
-  /// pass 46, long after any outliner runs, so the prefix mapping is exact at
-  /// this point (`.claude/rules/pass-submit-awareness.md`).
-  ///
+  /// Both call-like kinds bind every argument positionally.
   /// Anything that fails those constraints — no program to resolve the callee,
   /// a non-``GlobalVar`` callee, or a size that violates the coverage bound —
   /// yields no skips, leaving every argument on the read path. That
   /// over-approximates reads, which is the safe direction.
-  [[nodiscard]] std::set<size_t> CalleeWriteOnlySlots(const OpPtr& callee_op, size_t arg_count,
-                                                      bool is_submit) const {
+  [[nodiscard]] std::set<size_t> CalleeWriteOnlySlots(const OpPtr& callee_op, size_t arg_count) const {
     std::set<size_t> slots;
     if (!program_) return slots;
     auto gv = std::dynamic_pointer_cast<const GlobalVar>(callee_op);
@@ -337,8 +346,7 @@ class ParamReadCollector : public IRVisitor {
     auto callee = program_->GetFunction(gv->name_);
     if (!callee) return slots;
     const auto& dirs = callee->param_directions_;
-    const bool covered = is_submit ? (arg_count <= dirs.size()) : (arg_count == dirs.size());
-    if (!covered) return slots;
+    if (arg_count != dirs.size()) return slots;
     for (size_t i = 0; i < arg_count; ++i) {
       if (dirs[i] == ParamDirection::Out) slots.insert(i);
     }
@@ -365,16 +373,17 @@ class ParamReadCollector : public IRVisitor {
     return AsVarLike(call->args_[*index]);
   }
 
-  void VisitExpr_(const CallPtr& op) override {
+  void VisitExpr_(const CallPtr& op) override { VisitCallOperands(op, false); }
+
+  void VisitCallOperands(const CallPtr& op, bool tracked_view) {
     // The operand indices this call purely overwrites; every other operand is
     // walked as a read.
     const auto dst_slots = DestinationSlots(op);
-    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size(), /*is_submit=*/false);
-    const bool is_view = op_predicates::IsBufferAliasingViewOp(op->op_->name_);
+    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size());
     for (size_t i = 0; i < op->args_.size(); ++i) {
       // Constructing a view computes a descriptor, not a content read. Actual
       // consumers of its tracked alias determine whether the capture is read.
-      if (is_view && i == 0) continue;
+      if (tracked_view && i == 0) continue;
       // Skipping the whole operand, not just a bare Var in it, is deliberate:
       // the destination slot only ever holds the tensor being written, so
       // anything nested there is address computation, not a content read.
@@ -399,7 +408,7 @@ class ParamReadCollector : public IRVisitor {
   /// dependency of issue #2415, for exactly the ``manual_scope`` programs that
   /// launch work asynchronously.
   void VisitExpr_(const SubmitPtr& op) override {
-    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size(), /*is_submit=*/true);
+    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size());
     for (size_t i = 0; i < op->args_.size(); ++i) {
       if (callee_out_slots.count(i) > 0) continue;
       INTERNAL_CHECK_SPAN(op->args_[i], op->span_) << "Submit has null argument at index " << i;
@@ -672,10 +681,10 @@ VarPtr DescriptorBoundSymbol(const ExprPtr& dim) {
  *
  * On SSA input the two agree exactly: no Var is defined twice, so a variable
  * defined inside the body can never also be read ahead of that definition.
- * The traversal order deliberately mirrors ``VarDefUseCollector`` so the
- * derived parameter order is unchanged except that tensors referenced by a
- * captured variable's shape precede that variable. Definitions are recorded
- * after the assigned value is visited, matching ``SSAVerifier``.
+ * The traversal mirrors ``VarDefUseCollector`` for the initial capture order,
+ * with tensors referenced by a captured variable's shape preceding that
+ * variable. Definitions are recorded after the assigned value is visited,
+ * matching ``SSAVerifier``.
  */
 class UpwardExposedUseCollector : public IRVisitor {
  public:
@@ -839,6 +848,21 @@ ScopeOutliner::ScopeOutliner(std::string func_name, const std::unordered_map<con
       name_suffix_(std::move(name_suffix)),
       program_(std::move(program)),
       reserved_func_names_(std::move(reserved_func_names)) {}
+
+StmtPtr ScopeOutliner::OutlineBody(const StmtPtr& body) {
+  // Reusing a local tile name across kernels can seed an SSA loop carry
+  // even when each iteration overwrites it before use. Prune dead slots
+  // with whole-function liveness before treating a yield as a real export.
+  for (const auto& [var, type] : var_types_) {
+    if (var->GetKind() != ObjectKind::IterArg || !As<TileType>(type)) continue;
+    ScopeKindPresenceChecker presence(target_scope_kind_);
+    presence.VisitStmt(body);
+    if (!presence.Found()) break;
+    auto stmts = dce::EliminateDeadYieldSlots(transform_utils::FlattenToStmts(body));
+    return VisitStmt(SeqStmts::Flatten(std::move(stmts), body->span_));
+  }
+  return VisitStmt(body);
+}
 
 /**
  * @brief Substitute store-target variables that were renamed for SSA compliance.
@@ -1504,6 +1528,485 @@ std::string ScopeOutliner::DisambiguateOutlinedName(const std::string& candidate
   return NumericSuffix(candidate);
 }
 
+namespace {
+
+// Keep non-tensor slots fixed and first-use order within each direction. Do
+// this before building the callee, call arguments and index-based attributes.
+void OrderTensorCaptures(std::vector<VarPtr>& inputs, std::vector<ParamDirection>& directions) {
+  std::vector<std::pair<VarPtr, ParamDirection>> ordered;
+  ordered.reserve(inputs.size());
+  for (auto dir : {ParamDirection::In, ParamDirection::InOut, ParamDirection::Out}) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (directions[i] == dir && AsTensorTypeLike(inputs[i]->GetType())) {
+        ordered.emplace_back(inputs[i], dir);
+      }
+    }
+  }
+  size_t next = 0;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (!AsTensorTypeLike(inputs[i]->GetType())) continue;
+    inputs[i] = ordered[next].first;
+    directions[i] = ordered[next].second;
+    ++next;
+  }
+}
+
+// A captured view can refer to a later writable tensor after sorting. Resolve
+// just those forward references to the extent the descriptor would read.
+class CaptureTypeResolver : public IRMutator {
+ public:
+  TypePtr Declare(const VarPtr& input, const VarPtr& binding) {
+    // A previous dispatch can materialize a strided view into compact storage.
+    // Use its actual type, but keep references in the original body's namespace
+    // until all captures are substituted with fresh parameters.
+    auto type = RemapTypeViaVisitor(binding->GetType());
+    declared_.emplace(input.get(), input);
+    declared_.emplace(binding.get(), input);
+    return type;
+  }
+
+ protected:
+  ExprPtr VisitExpr_(const CallPtr& call) override {
+    if (auto extent = TensorDimExtent(call)) {
+      auto source = AsVarLike(call->args_[0]);
+      if (source && !declared_.count(source.get())) return VisitExpr(extent);
+    }
+    return IRMutator::VisitExpr_(call);
+  }
+  ExprPtr VisitExpr_(const VarPtr& var) override {
+    auto it = declared_.find(var.get());
+    return it == declared_.end() ? var : it->second;
+  }
+  ExprPtr VisitExpr_(const IterArgPtr& var) override {
+    return VisitExpr_(std::static_pointer_cast<const Var>(var));
+  }
+
+ private:
+  std::unordered_map<const Var*, VarPtr> declared_;
+};
+
+// Index aliases and writebacks together in SSA order. Two slices of the
+// same buffer can hold different values, so sharing a storage root determines
+// when to copy, while sharing a producer determines which names can coalesce.
+class ScopeStorage : public IRVisitor {
+ public:
+  explicit ScopeStorage(ProgramPtr program) : program_(std::move(program)) {}
+
+  std::unordered_map<const Var*, const Var*> roots;
+  std::vector<AssignStmtPtr> views;
+
+  VarPtr Producer(const VarPtr& var) const {
+    auto it = producers_.find(var.get());
+    return it == producers_.end() ? var : it->second;
+  }
+
+  const Stmt* WriteAfter(const VarPtr& var, bool is_kernel) const {
+    auto def = definitions_.find(var.get());
+    INTERNAL_CHECK_SPAN(def != definitions_.end(), var->span_) << "Missing definition for outlined output";
+    auto write = last_write_.find(Root(var));
+    const auto& site =
+        write != last_write_.end() && write->second.order > def->second.order ? write->second : def->second;
+    // Orchestration tensor.assemble does not copy data. A nested kernel
+    // can materialize a result only if the write stays inside that kernel.
+    CHECK_SPAN(is_kernel || site.in_kernel, var->span_)
+        << "Cannot export '" << var->name_hint_ << "' from an orchestration scope: "
+        << "the result needs a kernel copy. Write it to an explicit Out tensor inside a CORE_GROUP scope.";
+    return site.stmt;
+  }
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    auto saved = current_;
+    // A conditional write must be observed on both paths, a loop write
+    // after the last iteration, and a gathered cube tile outside split AIV.
+    if (!barrier_) current_ = {stmt.get(), ++order_, in_kernel_};
+    const bool saved_barrier = barrier_;
+    barrier_ |= As<ControlFlowStmt>(stmt) || As<SplitAivScopeStmt>(stmt);
+    IRVisitor::VisitStmt(stmt);
+    barrier_ = saved_barrier;
+    current_ = saved;
+  }
+
+ protected:
+  void VisitStmt_(const InCoreScopeStmtPtr& op) override {
+    const bool saved = std::exchange(in_kernel_, true);
+    IRVisitor::VisitStmt_(op);
+    in_kernel_ = saved;
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    for (const auto& arg : op->iter_args_) {
+      if (auto seed = AsVarLike(arg->initValue_)) roots.emplace(arg.get(), Root(seed));
+    }
+    IRVisitor::VisitLoopStmt_(op);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto& result = op->return_vars_[i];
+      definitions_[result.get()] = current_;
+      // Equal seed roots do not imply equal carries on later iterations.
+      // Accept only this carry or its invariant seed, including their aliases.
+      const auto& arg = op->iter_args_[i];
+      auto seed = AsVarLike(arg->initValue_);
+      auto yielded = AsVarLike(op->body_->yield_values_[i]);
+      if (!seed || !yielded || !AsTensorTypeLike(result->GetType())) continue;
+      const auto* origin = CarryOrigin(yielded);
+      if (origin == arg.get() || origin == CarryOrigin(seed)) {
+        RecordAlias(result, seed);
+      }
+    }
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    for (const auto& result : op->return_vars_) definitions_[result.get()] = current_;
+  }
+
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (op->var_ && AsTensorTypeLike(op->var_->GetType())) {
+      definitions_[op->var_.get()] = current_;
+      if (auto source = AliasSource(op->value_)) {
+        RecordAlias(op->var_, source);
+        auto call = As<Call>(op->value_);
+        const bool view = call && op_predicates::IsBufferAliasingViewOp(call->op_->name_);
+        if (AsVarLike(op->value_) || (view && (IsOp(call, "tensor.slice") || IsOp(call, "tensor.reshape") ||
+                                               IsOp(call, "tensor.view")))) {
+          views.push_back(op);
+        }
+        if (!view && structural_equal(source->GetType(), op->var_->GetType())) {
+          producers_.emplace(op->var_.get(), Producer(source));
+        }
+      }
+    }
+    if (op->var_ && As<TupleType>(op->var_->GetType())) tuple_defs_.emplace(op->var_.get(), op->value_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const CallPtr& call) override {
+    for (const auto& target : CallWriteTargets(call)) last_write_[Root(target.var)] = current_;
+    RecordCalleeWrites(call);
+    IRVisitor::VisitExpr_(call);
+  }
+
+  void VisitExpr_(const SubmitPtr& submit) override {
+    RecordCalleeWrites(SubmitToCallView(submit));
+    IRVisitor::VisitExpr_(submit);
+  }
+
+ private:
+  // Unlike storage roots, alias chains stop at each loop argument. A nested
+  // loop that forwards its argument resumes the enclosing chain at its seed.
+  std::unordered_map<const Var*, const Var*> carry_origins_;
+
+  const Var* CarryOrigin(const VarPtr& var) const {
+    auto it = carry_origins_.find(var.get());
+    return it == carry_origins_.end() ? var.get() : it->second;
+  }
+
+  void RecordAlias(const VarPtr& var, const VarPtr& source) {
+    roots.emplace(var.get(), Root(source));
+    carry_origins_.emplace(var.get(), CarryOrigin(source));
+  }
+
+  const Var* Root(const VarPtr& var) const {
+    auto it = roots.find(var.get());
+    return it == roots.end() ? var.get() : it->second;
+  }
+
+  void RecordCalleeWrites(const CallPtr& call) {
+    if (!program_ || !As<GlobalVar>(call->op_)) return;
+    auto callee = program_->GetFunction(call->op_->name_);
+    if (!callee) return;
+    for (size_t i = 0; i < callee->param_directions_.size(); ++i) {
+      if (callee->param_directions_[i] == ParamDirection::In) continue;
+      if (auto var = AsVarLike(transform_utils::CallerSuppliedArg(call, callee, i))) {
+        last_write_[Root(var)] = current_;
+      }
+    }
+  }
+
+  // Callee maps share a cache for this unchanged Program. Only returned
+  // parameters alias caller storage.
+  VarPtr ReturnedSource(const ExprPtr& expr, size_t position) {
+    auto call = transform_utils::AsCallOrSubmitView(expr);
+    if (!call || !program_ || !As<GlobalVar>(call->op_)) return nullptr;
+    auto callee = program_->GetFunction(call->op_->name_);
+    if (!callee) return nullptr;
+    auto param = return_lineage::ReturnedParamIndexAt(callee, program_, position);
+    if (!param) return nullptr;
+    return AsVarLike(transform_utils::CallerSuppliedArg(call, callee, *param));
+  }
+
+  VarPtr AliasSource(const ExprPtr& expr) {
+    if (auto projection = As<TupleGetItemExpr>(expr)) {
+      ExprPtr tuple = projection->tuple_;
+      if (auto var = AsVarLike(tuple)) {
+        auto it = tuple_defs_.find(var.get());
+        if (it != tuple_defs_.end()) tuple = it->second;
+      }
+      return ReturnedSource(tuple, projection->index_);
+    }
+    if (auto source = AsVarLike(op_predicates::GetBufferAliasSource(expr))) return source;
+    return ReturnedSource(expr, 0);
+  }
+
+  struct Location {
+    const Stmt* stmt = nullptr;
+    size_t order = 0;
+    bool in_kernel = false;
+  };
+  Location current_;
+  bool in_kernel_ = false;
+  size_t order_ = 0;
+  bool barrier_ = false;
+  ProgramPtr program_;
+  std::unordered_map<const Var*, Location> definitions_;
+  std::unordered_map<const Var*, Location> last_write_;
+  std::unordered_map<const Var*, VarPtr> producers_;
+  std::unordered_map<const Var*, ExprPtr> tuple_defs_;
+};
+
+// Schedule each copy inside the producing region after its final mutation.
+class OutputWriter : public IRMutator {
+ public:
+  std::unordered_map<const Stmt*, std::vector<StmtPtr>> writes;
+  void Lift(const VarPtr& allocation, const VarPtr& destination) {
+    var_remap_.emplace(allocation.get(), destination);
+  }
+
+ protected:
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    if (var_remap_.count(op->var_.get()) && IsOp(As<Call>(op->value_), "tensor.create")) {
+      return SeqStmts::Flatten({}, op->span_);
+    }
+    return AppendWrites(op, IRMutator::VisitStmt_(op));
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return AppendWrites(op, IRMutator::VisitStmt_(op)); }
+  StmtPtr VisitStmt_(const IfStmtPtr& op) override { return AppendWrites(op, IRMutator::VisitStmt_(op)); }
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    return AppendWrites(op, IRMutator::VisitLoopStmt_(op));
+  }
+  StmtPtr VisitStmt_(const SplitAivScopeStmtPtr& op) override {
+    return AppendWrites(op, IRMutator::VisitStmt_(op));
+  }
+
+ private:
+  StmtPtr AppendWrites(const StmtPtr& stmt, const StmtPtr& rewritten) {
+    auto it = writes.find(stmt.get());
+    if (it == writes.end()) return rewritten;
+    std::vector<StmtPtr> result{rewritten};
+    for (const auto& write : it->second) result.push_back(IRMutator::VisitStmt(write));
+    writes.erase(it);
+    return SeqStmts::Flatten(std::move(result), stmt->span_);
+  }
+};
+
+struct ScopeResults {
+  StmtPtr body;
+  std::vector<AssignStmtPtr> allocations;
+  std::unordered_set<const Var*> required_outputs;
+  std::vector<std::vector<VarPtr>> bindings;
+  std::vector<std::pair<VarPtr, VarPtr>> aliases;
+  std::vector<AssignStmtPtr> caller_views;
+  std::unordered_set<const Var*> view_parents;
+};
+
+struct ScopeAllocation {
+  AssignStmtPtr assignment;
+  bool forward = false;
+};
+
+// SPMD regions nested in a cluster share its dispatch. Include their
+// allocations, but never move an allocation out of a loop or a branch.
+void CollectOutputAllocations(const StmtPtr& body, std::vector<ScopeAllocation>& allocations) {
+  for (const auto& stmt : transform_utils::FlattenToStmts(body)) {
+    if (auto spmd = As<SpmdScopeStmt>(stmt)) {
+      CollectOutputAllocations(spmd->body_, allocations);
+    } else if (auto assign = As<AssignStmt>(stmt);
+               assign && IsOp(As<Call>(assign->value_), "tensor.create")) {
+      allocations.push_back({assign});
+    }
+  }
+}
+
+// Orchestration cannot copy a view with tensor.assemble. Rebuild its
+// descriptor on the caller's post-dispatch parent instead. Prove in SSA
+// order that the whole chain depends only on captured values, then emit
+// just the live chains in definition order. Shared prefixes appear once.
+void PlanCallerViews(const ScopeStorage& storage, const std::unordered_set<const Var*>& local_defs,
+                     const std::unordered_map<const Var*, size_t>& positions,
+                     const std::vector<ParamDirection>& directions, std::vector<std::vector<VarPtr>>& fresh,
+                     ScopeResults& plan) {
+  std::unordered_map<const Var*, VarPtr> parents;
+  for (const auto& def : storage.views) {
+    auto call = As<Call>(def->value_);
+    auto source = AsVarLike(op_predicates::GetBufferAliasSource(def->value_));
+    if (!source) continue;
+    auto parent = parents.find(source.get());
+    auto root = parent == parents.end() ? source : parent->second;
+    if (!positions.count(root.get())) continue;
+    var_collectors::VarDefUseCollector refs;
+    bool replayable = true;
+    for (size_t i = 1; call && i < call->args_.size(); ++i) {
+      replayable &= !transform_utils::ExprContainsCallLike(call->args_[i]);
+      refs.VisitExpr(call->args_[i]);
+    }
+    if (!replayable) continue;
+    auto deps = var_collectors::CollectTypeVars(def->var_->GetType());
+    deps.insert(refs.var_uses.begin(), refs.var_uses.end());
+    const auto is_local = [&](const Var* var) { return local_defs.count(var) != 0; };
+    if (std::any_of(deps.begin(), deps.end(), is_local)) continue;
+    parents.emplace(def->var_.get(), root);
+  }
+  std::unordered_set<const Var*> live;
+  for (auto& group : fresh) {
+    auto producer = storage.Producer(group.front());
+    auto parent = parents.find(producer.get());
+    if (parent == parents.end()) continue;
+    if (directions[positions.at(parent->second.get())] != ParamDirection::In) {
+      plan.view_parents.insert(parent->second.get());
+    }
+    live.insert(producer.get());
+    for (const auto& name : group) {
+      if (name != producer) plan.aliases.emplace_back(name, producer);
+    }
+    group.clear();
+  }
+  for (auto it = storage.views.rbegin(); it != storage.views.rend(); ++it) {
+    if (!live.count((*it)->var_.get())) continue;
+    plan.caller_views.push_back(*it);
+    live.insert(AsVarLike(op_predicates::GetBufferAliasSource((*it)->value_)).get());
+  }
+  std::reverse(plan.caller_views.begin(), plan.caller_views.end());
+}
+
+// Trace against the original body while nested scopes and loop carries are
+// still visible. Each storage root owns one ABI slot, even when several SSA
+// names escape. A value with no such root needs a caller-owned destination.
+ScopeResults PlanScopeResults(const StmtPtr& body, const std::vector<VarPtr>& outputs,
+                              const ProgramPtr& program, const ScopeStorage& storage, bool is_kernel,
+                              const std::vector<ScopeAllocation>& allocations,
+                              const std::unordered_set<const Var*>& local_defs, std::vector<VarPtr>& inputs,
+                              std::vector<ParamDirection>& directions,
+                              std::unordered_set<std::string>& names) {
+  ScopeResults plan;
+  plan.body = body;
+  if (outputs.empty() && allocations.empty()) return plan;
+
+  const size_t captured = inputs.size();
+  auto roots = inputs;
+  for (const auto& allocation : allocations) roots.push_back(allocation.assignment->var_);
+  auto indices = return_lineage::TraceExprsToParamIndices(
+      std::vector<ExprPtr>(outputs.begin(), outputs.end()), body, roots, program, captured,
+      /*trace_if_merges=*/true);
+  std::unordered_map<const Var*, size_t> positions;
+  for (size_t i = 0; i < captured; ++i) positions.emplace(inputs[i].get(), i);
+  std::vector<std::vector<VarPtr>> by_root(roots.size());
+  std::vector<std::vector<VarPtr>> fresh;
+  std::unordered_map<const Var*, size_t> fresh_slots;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    const auto& value = outputs[i];
+    CHECK_SPAN(AsTensorTypeLike(value->GetType()), value->span_)
+        << "Cannot export '" << value->name_hint_ << "' from an outlined scope: expected a Tensor, got "
+        << value->GetType()->TypeName();
+    auto index = indices[i];
+    // A pre-SSA store may rebind the captured destination more than once.
+    if (auto it = positions.find(value.get()); it != positions.end()) {
+      index = it->second;
+    }
+    if (!index || !structural_equal(roots[*index]->GetType(), value->GetType())) {
+      auto producer = storage.Producer(value);
+      auto [slot, inserted] = fresh_slots.emplace(producer.get(), fresh.size());
+      if (inserted) fresh.emplace_back();
+      fresh[slot->second].push_back(value);
+    } else if (*index < captured && directions[*index] == ParamDirection::In) {
+      plan.aliases.emplace_back(value, inputs[*index]);
+    } else {
+      by_root[*index].push_back(value);
+      plan.required_outputs.insert(value.get());
+    }
+  }
+
+  OutputWriter writer;
+  auto make_var = [&](const VarPtr& value, const std::string& role, const TypePtr& type) {
+    auto name = auto_name::BuildName(auto_name::GetBaseName(value->name_hint_), "", role);
+    if (names.count(name)) name = auto_name::GenerateFreshNameLike(name, names);
+    names.insert(name);
+    return std::make_shared<Var>(name, type, value->span_);
+  };
+  auto allocate = [&](const VarPtr& value, const ExprPtr& create) {
+    for (const Var* dependency : var_collectors::CollectTypeVars(create->GetType())) {
+      CHECK_SPAN(!local_defs.count(dependency), value->span_)
+          << "Cannot allocate outlined output '" << value->name_hint_ << "' in the caller: dimension '"
+          << dependency->name_hint_ << "' is local to the scope. Pass the extent or an explicit Out tensor.";
+    }
+    auto buffer = make_var(value, "out", create->GetType());
+    plan.allocations.push_back(std::make_shared<AssignStmt>(buffer, create, value->span_));
+    inputs.push_back(buffer);
+    directions.push_back(ParamDirection::Out);
+    return buffer;
+  };
+
+  if (!is_kernel && !fresh.empty()) PlanCallerViews(storage, local_defs, positions, directions, fresh, plan);
+  const bool nonvoid =
+      !plan.view_parents.empty() ||
+      std::any_of(by_root.begin(), by_root.end(), [](const auto& group) { return !group.empty(); }) ||
+      std::any_of(fresh.begin(), fresh.end(), [](const auto& group) { return !group.empty(); });
+  for (size_t i = 0; i < roots.size(); ++i) {
+    if (i >= captured) {
+      // Group/Spmd have no allocator. Even intermediate kernel outputs
+      // consumed only by the next member must be supplied by the caller.
+      const auto& allocation = allocations[i - captured];
+      if (!allocation.forward && by_root[i].empty()) continue;
+      auto buffer = allocate(roots[i], allocation.assignment->value_);
+      writer.Lift(roots[i], buffer);
+    } else if (directions[i] == ParamDirection::In || !AsTensorTypeLike(roots[i]->GetType())) {
+      continue;
+    }
+    if (plan.view_parents.count(roots[i].get()) &&
+        std::find(by_root[i].begin(), by_root[i].end(), roots[i]) == by_root[i].end()) {
+      by_root[i].push_back(roots[i]);
+    }
+    if (nonvoid) plan.bindings.push_back(std::move(by_root[i]));
+  }
+
+  auto& registry = OpRegistry::GetInstance();
+  for (auto& group : fresh) {
+    if (group.empty()) continue;
+    auto value = storage.Producer(group.front());
+    if (!local_defs.count(value.get())) value = group.front();
+    const auto& span = value->span_;
+    auto tensor = As<TensorType>(value->GetType());
+    CHECK_SPAN(tensor, span) << "Cannot allocate a fresh distributed output '" << value->name_hint_
+                             << "' in the caller. Provide an explicit output window.";
+    const auto* site = storage.WriteAfter(value, is_kernel);
+    auto shape = tile_conversion_utils::MakeShapeTuple(tensor->shape_, span);
+    auto layout = tensor->tensor_view_ ? tensor->tensor_view_->layout : TensorLayout::ND;
+    auto create =
+        registry.Create("tensor.create", {shape}, {{"dtype", tensor->dtype_}, {"layout", layout}}, span);
+    if (tensor->tensor_view_) {
+      // A new allocation is dense. Preserve the logical extent, padding and
+      // layout (including NZ c0), but never reuse the source storage stride.
+      auto view = *tensor->tensor_view_;
+      view.stride.clear();
+      auto dense = std::make_shared<TensorType>(tensor->shape_, tensor->dtype_, std::nullopt, view);
+      create =
+          std::make_shared<Call>(create->op_, create->args_, create->kwargs_, create->attrs_, dense, span);
+    }
+    auto buffer = allocate(value, create);
+    plan.bindings.push_back(std::move(group));
+    auto offsets = tile_conversion_utils::MakeZeroOffsets(tensor->shape_.size(), span);
+    auto write = registry.Create("tensor.assemble", {buffer, value, offsets}, span);
+    auto stored = make_var(value, "store", write->GetType());
+    writer.writes[site].push_back(std::make_shared<AssignStmt>(stored, write, span));
+  }
+  if (!plan.allocations.empty()) {
+    plan.body = writer.VisitStmt(body);
+    INTERNAL_CHECK_SPAN(writer.writes.empty(), body->span_) << "Missing definition for outlined output";
+  }
+  return plan;
+}
+
+}  // namespace
+
 /**
  * @brief Outline a single scope into a separate function.
  *
@@ -1532,7 +2035,13 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     reserved_func_names_->insert(outlined_func_name);
   }
 
-  auto deferred_wait = DeferredWaitContractValidator::Validate(op->body_, op->span_);
+  // A Graph is an orchestration body. Its nested CORE_GROUP tasks are outlined
+  // next and validated individually. ExpandMixedKernel rejects any registration
+  // that remains directly in the Graph instead of a marked kernel.
+  DeferredWaitContractValidator::Result deferred_wait;
+  if (op->GetScopeKind() != ScopeKind::Graph) {
+    deferred_wait = DeferredWaitContractValidator::Validate(op->body_, op->span_);
+  }
   if (deferred_wait.has_deferred_wait) {
     CHECK_SPAN(op->GetScopeKind() == ScopeKind::InCore, op->span_)
         << "pld.system.defer_wait must be the body of a CORE_GROUP / InCore task";
@@ -1583,7 +2092,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // Deliberately NOT ``var_uses \ var_defs``; see UpwardExposedUseCollector
   // for why that flow-insensitive difference drops a rebound capture.
   //
-  // Iterate in first-read order to preserve the callee's parameter ordering.
+  // First-read order breaks ties between captures with the same direction.
   // var_objects_ is a pure identity symbol table (never rewritten with
   // renames), so obj_it->second is the same Var that appears in the body —
   // input_vars[i].get() is the body pointer, the key used for both the body
@@ -1714,6 +2223,35 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     }
   }
 
+  // Resolve inline callee returns (e.g. return pl.store(...)) without
+  // rewriting the callee. Share the proof across direction and result analysis.
+  return_lineage::ScopedTraceCache trace_cache(/*require_terminal_returns=*/false,
+                                               /*trace_inline_calls=*/true);
+  std::vector<ScopeAllocation> allocations;
+  if (!output_vars.empty() || IsWrapperType(outlined_func_type_)) {
+    CollectOutputAllocations(scope_body, allocations);
+  }
+  // Include wrapper-local storage in the same effect analysis as captures.
+  // Only written buffers can be forwarded as intermediate kernel outputs.
+  const size_t captured = input_vars.size();
+  if (IsWrapperType(outlined_func_type_)) {
+    for (const auto& allocation : allocations) input_vars.push_back(allocation.assignment->var_);
+  }
+  ScopeStorage storage(program_);
+  storage.VisitStmt(scope_body);
+  auto input_param_directions = InferParamDirections(input_vars, scope_body, store_output_set, storage.roots);
+  for (size_t i = captured; i < input_vars.size(); ++i) {
+    allocations[i - captured].forward = input_param_directions[i] != ParamDirection::In;
+  }
+  input_vars.resize(captured);
+  input_param_directions.resize(captured);
+  OrderTensorCaptures(input_vars, input_param_directions);
+  auto results = PlanScopeResults(scope_body, output_vars, program_, storage,
+                                  IsInCoreType(outlined_func_type_), allocations, body_collector.var_defs,
+                                  input_vars, input_param_directions, known_names_);
+  store_output_set.insert(results.view_parents.begin(), results.view_parents.end());
+  for (const auto& allocation : results.allocations) RegisterVar(allocation->var_);
+
   // Recursively transform the scope body (handles nested scopes).
   // Save/restore state so nested scopes get their own hierarchical names and counters.
   // Also overlay the current scope's symbol table while recursing so nested
@@ -1744,11 +2282,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   store_target_renames_.clear();
   renamed_by_value_.clear();
   // Propagate output requirements so nested scopes know what's needed
-  required_outputs_.clear();
-  for (const auto& var : output_vars) {
-    required_outputs_.insert(var.get());
-  }
-  auto recursed_body = VisitStmt(scope_body);
+  required_outputs_ = std::move(results.required_outputs);
+  auto recursed_body = VisitStmt(results.body);
   func_name_ = saved_func_name;
   scope_counter_ = saved_scope_counter;
   var_types_ = saved_var_types;
@@ -1760,17 +2295,13 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   var_remap_ = std::move(saved_var_remap);
 
   // Create fresh parameters for the outlined function.
-  // Infer param directions from the inner callee when possible (requires program_).
-  std::vector<ParamDirection> inferred_directions =
-      InferParamDirections(input_vars, scope_body, store_output_set);
+  CaptureTypeResolver capture_types;
   std::vector<VarPtr> input_params;
-  std::vector<ParamDirection> input_param_directions;
   std::unordered_map<const Var*, VarPtr> var_substitution_map;
-  for (size_t i = 0; i < input_vars.size(); ++i) {
-    const auto& input_var = input_vars[i];
-    auto param_var = std::make_shared<Var>(input_var->name_hint_, input_var->GetType(), op->span_);
+  for (const auto& input_var : input_vars) {
+    auto param_var = std::make_shared<Var>(
+        input_var->name_hint_, capture_types.Declare(input_var, ResolveCallerBinding(input_var)), op->span_);
     input_params.push_back(param_var);
-    input_param_directions.push_back(inferred_directions[i]);
     // input_var.get() is the body pointer (var_objects_ is identity), so the
     // substitution reaches the actual use-site in the scope body.
     var_substitution_map[input_var.get()] = param_var;
@@ -1784,51 +2315,24 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   }
   outlined_used_names.insert(scope_var_collector.known_names.begin(), scope_var_collector.known_names.end());
 
-  // Create fresh output variables for the outlined function
-  std::vector<VarPtr> outlined_output_vars;
-  for (const auto& out_var : output_vars) {
-    bool is_store = store_output_set.count(out_var.get()) > 0;
-    TypePtr var_type;
-    if (is_store) {
-      // Store target: external variable, look up from outer symbol table
-      auto type_it = var_types_.find(out_var.get());
-      CHECK(type_it != var_types_.end())
-          << "Variable " << out_var->name_hint_ << " not found in symbol table";
-      var_type = type_it->second;
-    } else {
-      // Regular output: defined in scope body
-      var_type = out_var->GetType();
+  // Give the definition inside the callee a distinct identity from its
+  // caller binding. Store targets keep their input identity until the store.
+  std::unordered_map<const Var*, VarPtr> store_target_vars;
+  for (const auto& output : output_vars) {
+    auto target = store_body_ptrs.find(output.get());
+    if (target == store_body_ptrs.end()) {
+      var_substitution_map[output.get()] =
+          std::make_shared<Var>(output->name_hint_, output->GetType(), op->span_);
+      continue;
     }
-    // For store targets, create a fresh variable with a unique "_store_ret" suffix
-    // to avoid redefining the input parameter in SSA form.
-    std::string out_var_name;
-    if (is_store) {
-      out_var_name = auto_name::BuildName(auto_name::GetBaseName(out_var->name_hint_), "", "store");
-      if (outlined_used_names.count(out_var_name)) {
-        out_var_name = auto_name::GenerateFreshNameLike(out_var_name, outlined_used_names);
-      }
-    } else {
-      out_var_name = out_var->name_hint_;
-    }
-    outlined_used_names.insert(out_var_name);
-    auto outlined_var = std::make_shared<Var>(out_var_name, var_type, op->span_);
-    outlined_output_vars.push_back(outlined_var);
-    if (!is_store) {
-      var_substitution_map[out_var.get()] = outlined_var;
-    }
+    auto name = auto_name::BuildName(auto_name::GetBaseName(output->name_hint_), "", "store");
+    if (outlined_used_names.count(name)) name = auto_name::GenerateFreshNameLike(name, outlined_used_names);
+    outlined_used_names.insert(name);
+    store_target_vars[target->second] = std::make_shared<Var>(name, output->GetType(), op->span_);
   }
 
-  // Convert EvalStmt/AssignStmt(tile.store) to assign _store_ret vars BEFORE
-  // Substitute, since store_body_ptrs uses the original body Var pointers.
   auto pre_sub_body = recursed_body;
-  if (!store_output_set.empty()) {
-    std::unordered_map<const Var*, VarPtr> store_target_vars;
-    for (size_t idx = 0; idx < output_vars.size(); ++idx) {
-      auto body_it = store_body_ptrs.find(output_vars[idx].get());
-      if (body_it != store_body_ptrs.end()) {
-        store_target_vars[body_it->second] = outlined_output_vars[idx];
-      }
-    }
+  if (!store_target_vars.empty()) {
     StoreEvalToAssignMutator store_mutator(store_target_vars, outlined_used_names);
     pre_sub_body = store_mutator.VisitStmt(pre_sub_body);
   }
@@ -1852,141 +2356,76 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     }
     [[nodiscard]] const std::unordered_map<const Expr*, ExprPtr>& GetVarRemap() const { return var_remap_; }
     TypePtr RemapType(const TypePtr& type) { return RemapTypeViaVisitor(type); }
+
+   protected:
+    ExprPtr VisitExpr_(const CallPtr& op) override {
+      auto value = IRMutator::VisitExpr_(op);
+      if (!IsOp(op, "tile.store") || op->args_.size() < 3) return value;
+      auto store = As<Call>(value);
+      if (structural_equal(op->args_[2]->GetType(), store->args_[2]->GetType())) return value;
+      // The new destination supplies the stride. The store may also extend
+      // its valid region, so copying the destination type is insufficient.
+      const auto& deduce = OpRegistry::GetInstance().GetEntry("tile.store").GetDeduceType();
+      return std::make_shared<Call>(store->op_, store->args_, store->kwargs_, store->attrs_,
+                                    deduce(store->args_, store->kwargs_), store->span_);
+    }
+
+    StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+      auto stmt = As<AssignStmt>(IRMutator::VisitStmt_(op));
+      // StoreEvalToAssignMutator also binds aliases of explicit store results.
+      if ((!IsOp(As<Call>(stmt->value_), "tile.store") && !AsVarLike(stmt->value_)) ||
+          !AsTensorTypeLike(stmt->var_->GetType()) ||
+          structural_equal(stmt->var_->GetType(), stmt->value_->GetType())) {
+        return stmt;
+      }
+      auto var = std::make_shared<Var>(stmt->var_->name_hint_, stmt->value_->GetType(), stmt->var_->span_);
+      var_remap_[op->var_.get()] = var;
+      return std::make_shared<AssignStmt>(var, stmt->value_, stmt->span_);
+    }
   };
   TrackingSubstituteMutator subst_mutator(var_substitution_map);
   // Remap annotations even for parameters that are only used through types.
   for (const auto& input_var : input_vars) subst_mutator.VisitExpr(input_var);
   auto transformed_body = subst_mutator.VisitStmt(pre_sub_body);
 
-  // Reconcile param/output Vars with any freshened versions created during
-  // substitution. ResolveVarRemapHit memoizes the resolved (final) Var back
-  // into var_remap_ keyed by the original Var, so the chain
-  //   old → seed (initial param/outlined) → freshened (after type remap)
-  // collapses to old → freshened. Pick that out and replace the stale
-  // entry in input_params / outlined_output_vars.
+  // A seeded parameter may have been freshened again to remap its shape.
   const auto& post_remap = subst_mutator.GetVarRemap();
-  auto resolve_to_freshened = [&](const VarPtr& original, const VarPtr& seeded) -> VarPtr {
-    auto it = post_remap.find(original.get());
-    if (it == post_remap.end()) return seeded;
-    auto freshened = AsVarLike(it->second);
-    if (!freshened) return seeded;
-    return freshened;
-  };
   for (size_t i = 0; i < input_vars.size(); ++i) {
-    input_params[i] = resolve_to_freshened(input_vars[i], input_params[i]);
-  }
-  for (size_t i = 0; i < output_vars.size(); ++i) {
-    bool is_store = store_output_set.count(output_vars[i].get()) > 0;
-    if (is_store) {
-      // Store targets aren't seeded into var_substitution_map, but their types
-      // may still embed remapped shape vars that trigger freshening during
-      // substitution. Check only the outlined var key; the original key may
-      // alias an input param (InOut parameters) and produce a false match.
-      auto it = post_remap.find(outlined_output_vars[i].get());
-      if (it != post_remap.end()) {
-        if (auto freshened = AsVarLike(it->second)) {
-          outlined_output_vars[i] = freshened;
-        }
-      }
-      continue;
-    }
-    auto freshened = resolve_to_freshened(output_vars[i], outlined_output_vars[i]);
-    outlined_output_vars[i] = freshened;
+    auto it = post_remap.find(input_vars[i].get());
+    INTERNAL_CHECK_SPAN(it != post_remap.end(), op->span_) << "Missing outlined parameter";
+    input_params[i] = AsVarLike(it->second);
+    INTERNAL_CHECK_SPAN(input_params[i], op->span_) << "Outlined parameter must remain a variable";
   }
 
   // Map each captured input Var to its positional index. The index is exact for
   // BOTH surfaces the translations below need: ``input_params`` is built
   // index-parallel to ``input_vars`` and is what the outlined ``Function`` is
   // constructed from, and ``call_args`` is built from ``input_vars`` in the same
-  // order. Built once here and reused by output canonicalization and the attr
-  // translations further down.
+  // order. Reuse the index for every positional attribute translation.
   std::unordered_map<const Var*, int32_t> input_var_to_idx;
   input_var_to_idx.reserve(input_vars.size());
   for (size_t i = 0; i < input_vars.size(); ++i) {
     input_var_to_idx[input_vars[i].get()] = static_cast<int32_t>(i);
   }
 
-  // Build outlined function body (transformed body + return statement).
-  //
-  // Return params, not SSA result vars: every tensor output the scope
-  // produces is physically one of the function's params (store targets are
-  // InOut inputs; call results write through Out/InOut args). Returning
-  // the param makes the return->param mapping explicit by pointer identity
-  // so orchestration codegen never re-derives it heuristically (#1702).
-  StmtPtr outlined_body;
+  // A non-void boundary always returns its own writable parameters, including
+  // slots the caller does not project.
+  auto outlined_body = transformed_body;
   std::vector<TypePtr> return_types;
-  if (outlined_output_vars.empty()) {
-    outlined_body = transformed_body;
-  } else {
-    // Trace every generated result in one indexed walk. ConvertToSSA may order
-    // If phis by SSA name while captures stay in first-read order; branch
-    // consensus proves which captured buffer each phi still represents.
-    auto return_param_indices = return_lineage::TraceToParamIndicesForOutlining(
-        outlined_output_vars, transformed_body, input_params, program_,
-        /*trace_if_merges=*/outlined_func_type_ == FunctionType::InCore);
-    std::vector<ExprPtr> return_exprs(outlined_output_vars.begin(), outlined_output_vars.end());
-    for (size_t i = 0; i < output_vars.size(); ++i) {
-      auto& ret = return_exprs[i];
-      auto& param_idx = return_param_indices[i];
-      if (store_output_set.count(output_vars[i].get())) {
-        // Store target: also an input, so the param is known directly.
-        auto param_it = input_var_to_idx.find(output_vars[i].get());
-        param_idx = param_it == input_var_to_idx.end()
-                        ? std::nullopt
-                        : std::optional<size_t>(static_cast<size_t>(param_it->second));
-      }
-      if (!param_idx || *param_idx >= input_params.size() || !AsTensorTypeLike(ret->GetType()) ||
-          !structural_equal(ret->GetType(), input_params[*param_idx]->GetType())) {
-        param_idx.reset();
+  const auto& result_bindings = results.bindings;
+  if (!result_bindings.empty()) {
+    std::vector<ExprPtr> values;
+    for (size_t i = 0; i < input_params.size(); ++i) {
+      if (input_param_directions[i] == ParamDirection::In || !AsTensorTypeLike(input_params[i]->GetType())) {
         continue;
       }
-      ret = input_params[*param_idx];
+      values.push_back(input_params[i]);
+      return_types.push_back(input_params[i]->GetType());
     }
-
-    // An outlined InCore function and its caller are generated together, so
-    // canonicalize their shared output contract here. Out/InOut parameter
-    // declaration order is the ABI order; SSA phi names and definition order
-    // are not. Stay conservative when any result is fresh, scalar, ambiguous,
-    // or duplicates another result's parameter.
-    bool can_order = outlined_func_type_ == FunctionType::InCore;
-    std::unordered_set<size_t> seen_params;
-    for (const auto& param_idx : return_param_indices) {
-      if (!param_idx || *param_idx >= input_param_directions.size() ||
-          (input_param_directions[*param_idx] != ParamDirection::Out &&
-           input_param_directions[*param_idx] != ParamDirection::InOut) ||
-          !seen_params.insert(*param_idx).second) {
-        can_order = false;
-        break;
-      }
-    }
-    if (can_order) {
-      std::vector<size_t> order(return_exprs.size());
-      for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-      std::stable_sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
-        return return_param_indices[lhs].value() < return_param_indices[rhs].value();
-      });
-      auto reorder = [&](auto& values) {
-        auto original = values;
-        for (size_t i = 0; i < order.size(); ++i) values[i] = original[order[i]];
-      };
-      reorder(output_vars);
-      reorder(return_exprs);
-    }
-    return_types.reserve(return_exprs.size());
-    for (const auto& ret : return_exprs) return_types.push_back(ret->GetType());
-    auto return_stmt = std::make_shared<ReturnStmt>(return_exprs, op->span_);
-
-    std::vector<StmtPtr> body_stmts;
-    if (auto seq_stmts = std::dynamic_pointer_cast<const SeqStmts>(transformed_body)) {
-      body_stmts = seq_stmts->stmts_;
-    } else {
-      body_stmts.push_back(transformed_body);
-    }
-    body_stmts.push_back(return_stmt);
-    outlined_body = std::make_shared<SeqStmts>(body_stmts, op->span_);
+    auto ret = std::make_shared<ReturnStmt>(values, op->span_);
+    outlined_body = SeqStmts::Flatten({transformed_body, ret}, op->span_);
   }
 
-  // Register the outlined function (propagate level/role from ScopeStmt, convert split/core_num to attrs)
   std::vector<std::pair<std::string, std::any>> outlined_attrs;
   auto append_split_attr = [&](SplitMode split) {
     if (split != SplitMode::None) {
@@ -2133,6 +2572,13 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
                                                   return_types, outlined_body, op->span_, outlined_func_type_,
                                                   outlined_level, outlined_role, std::move(outlined_attrs));
   outlined_functions_.push_back(outlined_func);
+
+  // Rewrite both the allocation type and its shape expression with the
+  // incoming bindings. Creating result projections later renames store
+  // targets, which cannot be referenced before this dispatch.
+  std::vector<StmtPtr> sequence;
+  sequence.reserve(results.allocations.size() + 1 + results.aliases.size());
+  for (const auto& allocation : results.allocations) sequence.push_back(VisitStmt(allocation));
 
   // Build the call site in the parent function
   auto global_var = std::make_shared<GlobalVar>(outlined_func_name);
@@ -2377,6 +2823,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   auto resolve_call_site_var = [&](const VarPtr& out_var) -> VarPtr {
     bool is_store = store_output_set.count(out_var.get()) > 0;
     if (!is_store) {
+      if (var_remap_.count(out_var.get())) return ResolveCallerBinding(out_var);
       auto var_it = scope_var_collector.var_objects.find(out_var.get());
       if (var_it != scope_var_collector.var_objects.end()) {
         return var_it->second;
@@ -2391,6 +2838,19 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     return CreateFreshStoreTargetVar(ext_it->second, op->span_);
   };
 
+  // The caller's result type reflects both compact storage and any earlier
+  // dispatch that rebound a shape operand. Redirect subsequent uses of local
+  // outputs to that type. Captured store targets get their own SSA rename.
+  for (size_t i = 0; i < result_bindings.size(); ++i) {
+    for (const auto& value : result_bindings[i]) {
+      if (!store_output_set.count(value.get()) &&
+          !structural_equal(value->GetType(), effective_return_types[i])) {
+        var_remap_[value.get()] =
+            std::make_shared<Var>(value->name_hint_, effective_return_types[i], value->span_);
+      }
+    }
+  }
+
   // Create assignments for output variables in the parent function.
   // We assemble the result first, then register deferred post-store alias
   // renames once — each alias maps to a store target whose fresh var is
@@ -2398,47 +2858,49 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // store_target_renames_, so the registration must happen after all
   // resolve_call_site_var calls.
   StmtPtr result;
-  if (scope_task_id_var) {
-    // ``with pl.at(...) as tid:`` always goes through the temp+unpack path
-    // even for ≤1 output: the producer TaskId is an extra trailing element
-    // that needs its own ``TupleGetItem``, and we cannot bind it inline.
-    auto ret_var =
-        std::make_shared<Var>(auto_name::BuildName("ret", "", "tmp", 0), call_return_type, op->span_);
-    std::vector<StmtPtr> stmts;
-    stmts.push_back(std::make_shared<AssignStmt>(ret_var, call_expr, op->span_));
-    for (size_t i = 0; i < output_vars.size(); ++i) {
-      auto tuple_get = std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(i), op->span_);
-      auto output_var = resolve_call_site_var(output_vars[i]);
-      stmts.push_back(std::make_shared<AssignStmt>(output_var, tuple_get, op->span_));
-    }
-    // The TaskId element sits at the flat tuple's trailing position.
-    auto tid_get =
-        std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(output_vars.size()), op->span_);
-    stmts.push_back(std::make_shared<AssignStmt>(scope_task_id_var, tid_get, op->span_));
-    result = std::make_shared<SeqStmts>(stmts, op->span_);
-  } else if (output_vars.empty()) {
+  if (!scope_task_id_var && return_types.empty()) {
     result = std::make_shared<EvalStmt>(call_expr, op->span_);
-  } else if (output_vars.size() == 1) {
-    auto output_var = resolve_call_site_var(output_vars[0]);
+  } else if (!scope_task_id_var && return_types.size() == 1) {
+    INTERNAL_CHECK_SPAN(!result_bindings.front().empty(), op->span_) << "Missing single result binding";
+    auto output_var = resolve_call_site_var(result_bindings.front().front());
     result = std::make_shared<AssignStmt>(output_var, call_expr, op->span_);
   } else {
-    // Assign call result to a temporary variable, then unpack with TupleGetItem
+    // A single live output can still occupy a nonzero slot. Submit appends
+    // the TaskId after the full signature, including unobserved writebacks.
     auto ret_var =
         std::make_shared<Var>(auto_name::BuildName("ret", "", "tmp", 0), call_return_type, op->span_);
     std::vector<StmtPtr> stmts;
     stmts.push_back(std::make_shared<AssignStmt>(ret_var, call_expr, op->span_));
-    for (size_t i = 0; i < output_vars.size(); ++i) {
+    for (size_t i = 0; i < result_bindings.size(); ++i) {
+      if (result_bindings[i].empty()) continue;
       auto tuple_get = std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(i), op->span_);
-      auto output_var = resolve_call_site_var(output_vars[i]);
+      auto output_var = resolve_call_site_var(result_bindings[i].front());
       stmts.push_back(std::make_shared<AssignStmt>(output_var, tuple_get, op->span_));
+    }
+    if (scope_task_id_var) {
+      auto tid_get =
+          std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(return_types.size()), op->span_);
+      stmts.push_back(std::make_shared<AssignStmt>(scope_task_id_var, tid_get, op->span_));
     }
     result = std::make_shared<SeqStmts>(stmts, op->span_);
   }
 
-  // For each scope-local SSA post-store alias we elided from output_vars,
-  // look up the already-renamed store target and map the alias body
-  // pointer to that fresh var so later parent-function references resolve
-  // correctly.
+  // Bind extra SSA aliases without adding tuple slots or duplicate projections.
+  sequence.push_back(result);
+  for (const auto& bindings : result_bindings) {
+    for (size_t i = 1; i < bindings.size(); ++i) {
+      sequence.push_back(std::make_shared<AssignStmt>(resolve_call_site_var(bindings[i]),
+                                                      ResolveCallerBinding(bindings.front()), op->span_));
+    }
+  }
+  for (const auto& view : results.caller_views) {
+    sequence.push_back(std::make_shared<AssignStmt>(view->var_, VisitExpr(view->value_), view->span_));
+  }
+  for (const auto& [alias, source] : results.aliases) {
+    sequence.push_back(std::make_shared<AssignStmt>(alias, ResolveCallerBinding(source), op->span_));
+  }
+  if (sequence.size() > 1) result = SeqStmts::Flatten(std::move(sequence), op->span_);
+
   for (const auto& [alias_ptr, target_ptr] : deferred_post_store_aliases) {
     auto rename_it = store_target_renames_.find(target_ptr);
     if (rename_it != store_target_renames_.end()) {
@@ -2608,7 +3070,8 @@ std::string ScopeOutliner::GenerateHierarchySuffix(Level level, const std::optio
 /// enclosing ``InOut`` param.
 std::vector<ParamDirection> ScopeOutliner::InferParamDirections(
     const std::vector<VarPtr>& input_vars, const StmtPtr& body,
-    const std::unordered_set<const Var*>& store_output_set) const {
+    const std::unordered_set<const Var*>& store_output_set,
+    const std::unordered_map<const Var*, const Var*>& storage_roots) const {
   std::vector<ParamDirection> directions(input_vars.size(), ParamDirection::In);
 
   // Build input_var pointer → index map (shared by every inference step below).
@@ -2617,59 +3080,11 @@ std::vector<ParamDirection> ScopeOutliner::InferParamDirections(
     var_to_idx[input_vars[i].get()] = i;
   }
 
-  // Resolve region-local views and writeback results to captured storage before
-  // collecting effects. The map belongs to this scope; fresh computations do
-  // not inherit an operand's identity. SSA definition order makes one pass
-  // sufficient for chains of aliases.
-  class ParamAliasCollector : public IRVisitor {
-   public:
-    ParamAliasCollector(std::unordered_map<const Var*, size_t>& aliases, ProgramPtr program)
-        : aliases_(aliases), program_(std::move(program)) {}
-
-   protected:
-    void VisitStmt_(const AssignStmtPtr& op) override {
-      auto source = AliasSource(op->value_);
-      if (source && op->var_ && AsTensorTypeLike(op->var_->GetType())) {
-        auto it = aliases_.find(source.get());
-        if (it != aliases_.end()) aliases_.emplace(op->var_.get(), it->second);
-      }
-      if (op->var_ && As<TupleType>(op->var_->GetType())) tuple_defs_.emplace(op->var_.get(), op->value_);
-      IRVisitor::VisitStmt_(op);
-    }
-
-   private:
-    // Callee maps share a cache for this unchanged Program. Only returned
-    // parameters alias caller storage; fresh results and omitted Submit Out
-    // parameters have no caller-owned backing buffer.
-    VarPtr ReturnedSource(const ExprPtr& expr, size_t position) {
-      auto call = transform_utils::AsCallOrSubmitView(expr);
-      if (!call || !program_ || !As<GlobalVar>(call->op_)) return nullptr;
-      auto callee = program_->GetFunction(call->op_->name_);
-      if (!callee) return nullptr;
-      auto param = return_lineage::ReturnedParamIndexAt(callee, program_, position);
-      if (!param) return nullptr;
-      return AsVarLike(transform_utils::CallerSuppliedArg(call, callee, *param));
-    }
-
-    VarPtr AliasSource(const ExprPtr& expr) {
-      if (auto projection = As<TupleGetItemExpr>(expr)) {
-        ExprPtr tuple = projection->tuple_;
-        if (auto var = AsVarLike(tuple)) {
-          auto it = tuple_defs_.find(var.get());
-          if (it != tuple_defs_.end()) tuple = it->second;
-        }
-        return ReturnedSource(tuple, projection->index_);
-      }
-      if (auto source = AsVarLike(op_predicates::GetBufferAliasSource(expr))) return source;
-      return ReturnedSource(expr, 0);
-    }
-
-    std::unordered_map<const Var*, size_t>& aliases_;
-    ProgramPtr program_;
-    std::unordered_map<const Var*, ExprPtr> tuple_defs_;
-  };
-  return_lineage::ScopedTraceCache trace_cache;
-  ParamAliasCollector(var_to_idx, program_).VisitStmt(body);
+  // Project the shared storage index onto the captures in this signature.
+  for (const auto& [alias, root] : storage_roots) {
+    auto it = var_to_idx.find(root);
+    if (it != var_to_idx.end()) var_to_idx.emplace(alias, it->second);
+  }
 
   // Step 0: which captured vars does the body read? A written param earns
   // ``InOut`` only when it is also read; write-only earns ``Out``.
@@ -2732,10 +3147,7 @@ std::vector<ParamDirection> ScopeOutliner::InferParamDirections(
     /// visitor's Submit handler does not forward here (see
     /// `.claude/rules/pass-submit-awareness.md`), so a `pl.submit` inside an
     /// outlined scope would otherwise contribute no callee direction at all.
-    /// The view is transient — the merge below only reads its `op_` and
-    /// `args_`, and it is never stored in the IR. Its arguments are a
-    /// positional *prefix* of the callee's parameters; the merge is already
-    /// bounded by both sizes.
+    /// The transient view shares the original positional arguments.
     void VisitExpr_(const SubmitPtr& submit) override {
       Record(SubmitToCallView(submit));
       IRVisitor::VisitExpr_(submit);

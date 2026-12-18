@@ -47,10 +47,13 @@ Marker               ``ArgDirection``
 User-facing parameter direction is still expressed via ``pl.Out[T]`` /
 ``pl.InOut[T]`` on the *callee*'s parameter list — those map to
 ``ir.ParamDirection`` and remain the recommended way to declare a
-function's contract.
+function's contract. :func:`param_directions` recovers exactly those
+declared parameter directions from a kernel's source when the runtime
+annotations cannot carry them.
 """
 
-from __future__ import annotations
+import inspect
+import types
 
 from pypto.pypto_core import ir as _ir
 
@@ -80,14 +83,105 @@ NAME_TO_DIRECTION: dict[str, ArgDirection] = {
 DIRECTION_TO_NAME: dict[ArgDirection, str] = {v: k for k, v in NAME_TO_DIRECTION.items()}
 
 
+def _mangle_prefix(func: types.FunctionType) -> str | None:
+    """The class-body name-mangling prefix of ``func``'s enclosing class, or None.
+
+    CPython rewrites a ``__name`` identifier (two leading underscores, at most
+    one trailing) inside a class body to ``_<classname>__name`` — classname
+    stripped of its own leading underscores — in every compiled name
+    (``co_varnames``, ``__annotations__``, hence ``inspect.signature``), while
+    the source text and its AST keep the original spelling. The parser reads
+    the source; tracing reads the compiled object, so the two frontends
+    disagree on a dunder-leading *parameter name* unless the signature
+    inspection un-mangles it back.
+    """
+    qualname = getattr(func, "__qualname__", "")
+    if "." not in qualname:
+        return None
+    enclosing = qualname.rsplit(".", 1)[0]
+    cls = enclosing.rsplit(".", 1)[-1].lstrip("_")
+    return f"_{cls}__" if cls else None
+
+
+def unmangle_param_name(func: types.FunctionType, name: str) -> str:
+    """Undo class-body name mangling on one parameter name.
+
+    No-op outside a class body or when the name carries no matching prefix
+    (a user-written ``_Cls__x`` in class ``Cls`` is indistinguishable from a
+    mangled ``__x`` — CPython's own ambiguity, resolved the same way: the
+    mangled spelling wins).
+    """
+    prefix = _mangle_prefix(func)
+    if prefix is not None and name.startswith(prefix):
+        return "__" + name[len(prefix) :]
+    return name
+
+
+def unmangle_hints(func: types.FunctionType, hints: dict[str, object]) -> dict[str, object]:
+    """Rebuild an annotation map keyed by un-mangled parameter names."""
+    prefix = _mangle_prefix(func)
+    if prefix is None:
+        return hints
+    return {unmangle_param_name(func, k) if k.startswith(prefix) else k: v for k, v in hints.items()}
+
+
+def freevar_localns(func: types.FunctionType) -> dict[str, object] | None:
+    """Resolve annotation names captured by the kernel's defining scope.
+
+    The kernel's own closure cells: the names a PEP 563 string annotation may
+    reference from its enclosing scope, visible even when the defining frame
+    is gone (derivation after the fact)."""
+    if not func.__closure__:
+        return None
+    localns: dict[str, object] = {}
+    for name, cell in zip(func.__code__.co_freevars, func.__closure__):
+        try:
+            localns[name] = cell.cell_contents
+        except ValueError:
+            continue
+    return localns
+
+
+def param_directions(
+    func: types.FunctionType, localns: dict[str, object] | None = None
+) -> dict[str, _ir.ParamDirection]:
+    """Recover ``Out``/``InOut`` directions from resolved annotations.
+
+    Direction wrappers attach their marker to the returned facade or dynamic
+    facade subclass. Postponed annotations are evaluated in the function's
+    globals, with closure values and caller-provided names available as
+    locals. An unresolvable annotation raises during evaluation.
+    """
+    merged = freevar_localns(func) or {}
+    if localns:
+        merged.update(localns)
+    hints = unmangle_hints(func, inspect.get_annotations(func))
+    result: dict[str, _ir.ParamDirection] = {}
+    for name, hint in hints.items():
+        # Python 3.10's get_type_hints rejects facade instances. Resolve
+        # strings directly, including explicit quotes in postponed annotations.
+        seen: set[str] = set()
+        while isinstance(hint, str) and hint not in seen:
+            seen.add(hint)
+            hint = eval(hint, func.__globals__, merged)
+        direction = getattr(hint, "_param_direction", None)
+        if direction == "Out":
+            result[name] = _ir.ParamDirection.Out
+        elif direction == "InOut":
+            result[name] = _ir.ParamDirection.InOut
+    return result
+
+
 __all__ = [
     "ArgDirection",
     "DIRECTION_TO_NAME",
     "NAME_TO_DIRECTION",
+    "freevar_localns",
     "inout",
     "input",
     "no_dep",
     "output",
     "output_existing",
+    "param_directions",
     "scalar",
 ]

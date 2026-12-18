@@ -11,6 +11,7 @@
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import CoreType, Expr, Function, Program, Var
+from pypto.pypto_core.passes import RuntimeKind
 
 def _shmem_comm_layout() -> tuple[int, int, int, int, int, int, int, int]:
     """Return size, rank capacity, field offsets, and communication buffer alignment."""
@@ -19,7 +20,7 @@ def data_type_to_mlir(dtype: DataType) -> str:
     """Return the PTO MLIR spelling of an element data type."""
 
 class VFHelper:
-    """No-Bridge VF/SIMT helper and adapter with ordered storage effects."""
+    """VPTO compilation unit for a VF helper, SIMT helper, or scalar GM access helper."""
 
     @property
     def kind(self) -> str: ...
@@ -74,9 +75,13 @@ class PTOCodegen:
         """Supply caller and launch facts for separately emitted kernel units."""
 
     def generate_bundle(
-        self, program: Program, emit_tile_addr: bool = True, emit_source_loc: bool = True
+        self,
+        program: Program,
+        emit_tile_addr: bool = True,
+        emit_source_loc: bool = True,
+        diagnostic_only: bool = False,
     ) -> PTOCodegenBundle:
-        """Generate an EmitC caller and separate typed-VMI helpers for A5/AIV."""
+        """Generate all PTO modules, keeping VF/SIMT regions together for diagnostic output."""
 
     def generate(
         self,
@@ -227,7 +232,9 @@ class DistributedCodegen:
         """Return builtin ``next_levels`` variants referenced by the generated host orchestration."""
         ...
 
-def generate_orchestration(program: Program, func: Function) -> OrchestrationResult:
+def generate_orchestration(
+    program: Program, func: Function, runtime: RuntimeKind | None = None
+) -> OrchestrationResult:
     """Generate C++ orchestration code for a function.
 
     Uses simpler runtime API. This is backend-agnostic.
@@ -235,6 +242,7 @@ def generate_orchestration(program: Program, func: Function) -> OrchestrationRes
     Args:
         program: The IR Program containing all functions
         func: The orchestration function to generate code for
+        runtime: Target runtime. Defaults to the active PassContext or the default runtime.
 
     Returns:
         OrchestrationResult with generated code and function metadata

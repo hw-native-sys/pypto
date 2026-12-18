@@ -31,9 +31,7 @@ import sys
 
 import pypto.language as pl
 import pytest
-import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 
 @pl.program
@@ -85,34 +83,23 @@ class L3TupleReturnProgram:
 class TestL3TupleReturn:
     """L3 distributed runtime: tuple-return worker calls."""
 
-    def test_execute(self, test_config, device_ids):
-        """End-to-end: compile + execute, verify out_sum = a+b, out_diff = a-b."""
-        compiled = ir.compile(
+    @pytest.mark.compile(aicpu_thread_num=4)
+    @st.cases(
+        st.case(
             L3TupleReturnProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                aicpu_thread_num=4,
-            ),
-        )
-
-        a = torch.full((128, 64), 2.0, dtype=torch.float32)
-        b = torch.full((128, 64), 3.0, dtype=torch.float32)
-        out_sum = torch.zeros((128, 64), dtype=torch.float32)
-        out_diff = torch.zeros((128, 64), dtype=torch.float32)
-
-        compiled(a, b, out_sum, out_diff)
-
-        expected_sum = torch.full((128, 64), 5.0, dtype=torch.float32)
-        expected_diff = torch.full((128, 64), -1.0, dtype=torch.float32)
-        assert torch.allclose(out_sum, expected_sum, rtol=1e-5, atol=1e-5), (
-            f"Tuple return sum failed: expected a + b = 5.0, "
-            f"got max diff = {(out_sum - expected_sum).abs().max().item()}"
-        )
-        assert torch.allclose(out_diff, expected_diff, rtol=1e-5, atol=1e-5), (
-            f"Tuple return diff failed: expected a - b = -1.0, "
-            f"got max diff = {(out_diff - expected_diff).abs().max().item()}"
-        )
+            name="l3_tuple_return",
+            inputs={
+                "a": st.full((128, 64), 2.0, pl.FP32),
+                "b": st.full((128, 64), 3.0, pl.FP32),
+                "out_sum": st.zeros((128, 64), pl.FP32),
+                "out_diff": st.zeros((128, 64), pl.FP32),
+            },
+            golden=lambda t: {"out_sum": t["a"] + t["b"], "out_diff": t["a"] - t["b"]},
+        ),
+    )
+    def test_execute(self, case_run):
+        """End-to-end: compile + execute, verify out_sum = a+b, out_diff = a-b."""
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

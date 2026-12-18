@@ -54,10 +54,11 @@ order-independent.
 
 The runtime writes every artefact under a single directory passed via
 `CallConfig.output_prefix`. PyPTO sets that prefix to
-`<work_dir>/dfx_outputs/` and the constituent subpaths are fixed per the
-table above. Most artefacts are flat files directly under the prefix;
-`scope_stats` is the exception — its collector writes a `scope_stats/`
-subdir holding `scope_stats.jsonl`. Simpler's `CallConfig::validate()`
+`<work_dir>/dfx_outputs/`. Ascend Device collectors write the paths in the
+table under `recording_N/execution_M/` within that prefix. This includes
+TMR `deps.json`. The HBG Host graph, name maps and converted swimlanes stay
+at the prefix. Use the execution directory for Device files in the commands
+below. Simpler's `CallConfig::validate()`
 rejects the call if any
 flag is enabled but `output_prefix` is empty; PyPTO mirrors that contract
 on the Python side and raises `ValueError` from `_execute_on_device`
@@ -86,7 +87,7 @@ across runs, so its numbering **continues** and a later run's directories
 start above zero. Every dispatch is filed under the chip that ran it: a `device=`
 pinned dispatch under its own rank, and a comm-less one (no `device=`)
 under the chip it was placed on — those are handed out round-robin over
-the program's chips in submit order. Each leaf holds the flat artefacts
+the program's chips in submit order. Each leaf holds the artefacts
 from the table above, so the L2 contract applies unchanged within one
 dispatch directory.
 
@@ -136,8 +137,8 @@ transparently:
    args-dump / scope-stats), dep_gen forced off, producing the clean
    `chip_swimlane_records.json` whose timing is reported. Runs in-process.
 
-Both passes write into the same `dfx_outputs/`, so `swimlane_converter`
-auto-joins the sibling `deps.json` with the records. Adding `--enable-dep-gen`
+Both passes share `dfx_outputs/` but can produce separate recordings. PyPTO
+passes the graph path to `swimlane_converter` explicitly. Adding `--enable-dep-gen`
 explicitly changes nothing about the passes (the graph pass already produced
 `deps.json`); it only makes the run additionally print the `deps_viewer` render
 hint. Simulator platforms (`*sim`) stay single-pass — swimlane conversion is
@@ -149,10 +150,8 @@ A prepared `DistributedWorker` keeps its resident handles and forked hierarchy,
 but enters two separate `Worker.run()` fences: dep-gen-only first, then
 swimlane with dep_gen forced off. The per-card dispatch counter spans the
 child process, so the two passes land in *different* `rank{r}/d{k}` directories;
-a post-pass pairs them through the child's identity sidecars and folds the
-timing artefacts forward into the graph capture, which restores one directory
-per dispatch. The timing pass's own program marker is kept alongside as
-`dispatch_program.timing.json`.
+a post-pass pairs them through the child's identity sidecars. Recordings stay
+with their original dispatches; only legacy flat captures are folded together.
 Both passes execute the program; mutable arguments are not restored between
 them, matching the existing one-shot L3 replay semantics.
 

@@ -26,9 +26,7 @@ import sys
 
 import pypto.language as pl
 import pytest
-import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 M = pl.dynamic("M")
 N = pl.dynamic("N")
@@ -97,36 +95,24 @@ def _build_program():
 class TestL3CompositeShapeDim:
     """L3 distributed runtime (2 devices): composite parameter shape dim."""
 
-    def test_execute(self, test_config, device_ids):
+    @pytest.mark.multi_card(NRANKS)
+    @pytest.mark.compile(aicpu_thread_num=4)
+    @st.cases(
+        st.case(
+            _build_program,
+            name="l3_composite_shape_dim",
+            inputs={
+                "a": st.full((128, 128), 5.0, pl.FP32),
+                "b": st.full((128, 128), 3.0, pl.FP32),
+                "f": st.zeros((128, 128), pl.FP32),
+                "g": st.zeros((128, 128), pl.FP32),
+            },
+            golden=lambda t: {"f": t["a"] + t["b"], "g": t["a"] - t["b"]},
+        ),
+    )
+    def test_execute(self, case_run):
         """2-device end-to-end: device 0 -> a+b, device 1 -> a-b, with M * 2 dims."""
-        if len(device_ids) < NRANKS:
-            pytest.skip(f"composite-dim 2-device test needs {NRANKS} devices, got {device_ids}")
-
-        compiled = ir.compile(
-            _build_program(),
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:NRANKS],
-                num_sub_workers=0,
-                aicpu_thread_num=4,
-            ),
-        )
-
-        a = torch.full((128, 128), 5.0, dtype=torch.float32)
-        b = torch.full((128, 128), 3.0, dtype=torch.float32)
-        f = torch.zeros((128, 128), dtype=torch.float32)
-        g = torch.zeros((128, 128), dtype=torch.float32)
-
-        compiled(a, b, f, g)
-
-        expected_f = torch.full((128, 128), 8.0, dtype=torch.float32)  # a + b
-        expected_g = torch.full((128, 128), 2.0, dtype=torch.float32)  # a - b
-        assert torch.allclose(f, expected_f, rtol=1e-5, atol=1e-5), (
-            f"device-0 add failed: max diff = {(f - expected_f).abs().max().item()}"
-        )
-        assert torch.allclose(g, expected_g, rtol=1e-5, atol=1e-5), (
-            f"device-1 sub failed: max diff = {(g - expected_g).abs().max().item()}"
-        )
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

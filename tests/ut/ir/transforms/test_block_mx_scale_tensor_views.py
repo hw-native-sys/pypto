@@ -154,6 +154,7 @@ def test_tensor_quant_mx_scale_return_materializes_a_blocked_store():
     assert store.args[2].type.tensor_view.layout == ir.TensorLayout.MX_A_ZZ
     assert _values(store.args[2].type.shape) == [1, 1, 1, 16, 2]
     assert _values(_elements(store.args[1])) == [0, 0, 0, 0, 0]
+    assert _values(_elements(store.args[3])) == [1, 1, 1, 16, 2]
 
 
 def test_tensor_quant_mx_feeds_tensor_matmul_mx_as_tiles():

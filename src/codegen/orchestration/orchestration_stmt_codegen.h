@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -37,6 +38,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/type.h"
 
@@ -56,11 +58,14 @@ std::string GraphFunctionSymbol(const std::string& func_name);
 class KernelRegistrations {
  public:
   int GetOrCreate(const std::string& name, ir::CoreType core_type, std::vector<std::string> signature);
+  bool UsesRemoteSignal(const ir::FunctionPtr& kernel);
 
   std::vector<KernelRegistration> entries;
 
  private:
   std::map<std::tuple<std::string, ir::CoreType, std::vector<std::string>>, int> ids_;
+  // An entry and its Graphs may dispatch the same immutable kernel many times.
+  std::unordered_map<const ir::Function*, bool> remote_signals_;
 };
 
 // Private statement visitor shared by entry and Graph emission. Implementations
@@ -93,7 +98,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
                                     std::unordered_map<const ir::Var*, std::string> param_to_emit_name,
                                     std::set<std::string> param_name_set,
                                     std::map<std::string, int> param_name_to_orch_index,
-                                    std::unordered_map<std::string, std::string> dist_param_to_ctx_param);
+                                    std::unordered_map<std::string, std::string> dist_param_to_ctx_param,
+                                    ir::RuntimeKind runtime = ir::kDefaultRuntimeKind);
 
   void SetCallTupleElements(const std::map<std::string, std::vector<TupleElement>>& elements);
 
@@ -229,13 +235,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   std::set<const ir::Var*> CollectDumpVarSet(const ir::CallPtr& call);
 
-  size_t CountTrailingCommCtxParams(const ir::FunctionPtr& callee_func) const;
-
   std::vector<std::string> CollectSelectiveDumpValues(const std::vector<ParamEntry>& params);
 
   void EmitSelectiveDumpCall(const std::string& task_var, const std::vector<ParamEntry>& params);
-
-  ParamEntry EmitSubmitSynthOutputEntry(const ir::FunctionPtr& callee_func, size_t param_idx);
 
   static const char* ArgDirectionToRuntimeName(ir::ArgDirection dir);
 
@@ -297,8 +299,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   [[nodiscard]] std::pair<ir::ExprPtr, bool> EffectiveLaunchSpec(const ir::CallPtr& call,
                                                                  const ir::FunctionPtr& launch_func) const;
 
-  void EmitLaunchSpec(const std::string& task_var, const ir::ExprPtr& core_num_expr, bool sync_start);
-
   void EmitEarlyResolveHint(const std::string& task_var, const ir::CallPtr& call);
 
   // Selective device timing (pl.submit(..., timing_slot=N)). The runtime folds
@@ -346,6 +346,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
     ir::CallPtr call;
     ir::ExprPtr launch_core_num;
     bool launch_sync_start{false};
+    bool launch_may_defer{false};
+    bool launch_phase_anchor{false};
     std::string submit_expr;
     bool capture_outputs{false};
     /// Direct kernel calls emit ``set_dependencies`` *before* the launch spec;
@@ -365,12 +367,15 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   std::string CurrentTaskVarName() const;
 
+  void EmitLaunchSpec(const TaskDispatchPlan& plan);
+
   void AppendExternalPreflight(TaskDispatchPlan& plan, const ir::FunctionPtr& kernel_func);
 
   TaskDispatchPlan BuildTaskDispatchPlan(const std::string& comment, const ir::CallPtr& call,
                                          std::vector<ParamEntry>&& params, const ir::ExprPtr& launch_core_num,
                                          bool launch_sync_start, const std::string& submit_expr,
-                                         bool capture_outputs, std::vector<std::string>&& pre_lines = {});
+                                         bool capture_outputs, std::vector<std::string>&& pre_lines,
+                                         std::initializer_list<ir::FunctionPtr> kernels);
 
   /// A submit expression plus the lines that must precede it (emitted by
   /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).
@@ -580,6 +585,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   void RegisterArrayCarry(const ir::Var* var, const std::string& array_name, int64_t size);
 
   const ir::ProgramPtr& program_;
+  ir::RuntimeKind runtime_;
   bool require_task_completion_{false};
   KernelRegistrations* registrations_;
   std::unordered_map<const ir::Var*, std::string> emit_name_map_;

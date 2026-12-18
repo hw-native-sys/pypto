@@ -115,7 +115,7 @@ PTO codegen 和 wrapper 共享 `collect_tensor_shape_dyn_vars`，确定最后一
 
 ### 显式 Buffer 输入
 
-`GenerateBufferFunction` 在发射前验证显式构造的 Buffer IR。GM 路径支持
+`BufferIREmitter::GenerateFunction` 在发射前验证显式构造的 Buffer IR。GM 路径支持
 物理形状静态、紧密 ND 布局的二维 FP16/BF16/FP32/INT32/INT8 Tensor 参数，以及规范化的 Tensor
 参数返回值。Tile 和 Buffer 共用入口准备逻辑，按 Tensor 在前、其余参数在后的顺序将声明参数映射到原生参数槽，
 保留组内声明顺序，并选择函数体需要的 GM 视图。未使用的 Tensor 仍占用参数槽。Tensor 返回值保留在 IR 中供编排处理别名，不产生原生返回值。
@@ -146,7 +146,7 @@ Mat 到 Left/Right 的 `buffer.copy` 发射为 `pto.tmov`。
 
 ### 共享原生发射
 
-Tile 与 Buffer 共用[原生元数据和格式化器](../passes/58-lower_tile_to_buffer.md#共享原生发射)。
+Tile 与 Buffer 共用[原生元数据和格式化器](../passes/59-lower_tile_to_buffer.md#共享原生发射)。
 
 ### 类结构
 
@@ -249,6 +249,7 @@ print(pto_code)
 | `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | A5 单 lane FIXPIPE 将整块写回转换为 `pto.tmov`，将 `src_offset` 源窗口转换为 `pto.textract`，将目标窗口转换为 `pto.tinsert`。 |
 | `tile.mark_remote_written(tile)` | 不产生指令；为寄存器分析标记对端已初始化的 UB 区间 |
 | `tile.set_validshape(tile, vr, vc)` | 发 `pto.set_validshape`；操作数是视图时报错（见下） |
+| `tile.sel(mask, src0, src1, tmp)` | 数据 tile 类型一致且均无子视图底层存储时发射 `pto.tsel`，否则发射 `pto.tpartsel` |
 | `tile.mul(lhs, rhs)` | `pto.tmul` |
 | `tile.addc(src0, src1, carry)` | `pto.taddc`（`src0 + src1 + carry`） |
 | `tile.subc(src0, src1, carry)` | `pto.tsubc`（`src0 - src1 + carry`） |
@@ -259,6 +260,10 @@ print(pto_code)
 | `tile.or_(lhs, rhs)` / `tile.ors(lhs, scalar)` | `pto.tor` / `pto.tors`；scalar 使用同位宽 signless `iN` |
 | `tile.xor(lhs, rhs, tmp)` / `tile.xors(lhs, scalar, tmp)` | `pto.txor` / `pto.txors`；scalar 使用同位宽 signless `iN` |
 | `tile.fillpad_expand(src, shape)` | `pto.tfillpad_expand ins(%src) outs(%dst)`（`shape` 元组仅用于类型推导；更大的 `dst` 及其 pad 来自结果类型） |
+
+`tile.select` 经由 `tile.sel` 下沉时使用相同的指令选择规则。
+`TSEL` 要求两个数据源和目标使用同一个原生 tile 类型。
+`TPARTSEL` 支持独立的类型，包括保留父 tile 物理行跨度的切片。
 
 **`tile.slice` / `tile.assemble` 下沉细节。** `tile.slice` 和 `tile.assemble` 的回退路径通过 `pto.subview`
 下沉，它是源 tile 的纯视图别名（不搬数据，也不会额外发 `pto.alloc_tile`）。
@@ -580,8 +585,8 @@ scf.for %i = %c0_index to %c4_index step %c1_index {
   不会乘以槽位的字节数。ptoas 识别下标（`i % 2`）以判断哪些访问可能落在同一槽位，这才是轮转能拿到按槽位的（动态）event id 的原因
   ——第 *i* 轮的 load 由此与第 *i-1* 轮的计算重叠。
 
-PTOAS planner 下，`PlanMultiBufferRegions` 在遍历函数体之前判定适用性；ptoas 无法描述的形态（各槽位 tile 形状
-不一致、各槽位声明的 valid shape 不一致、槽位跨迭代预取、内存空间不属于
+PTOAS planner 下，`MultiBufferEmitter::PlanRegions` 在遍历函数体之前判定适用性。ptoas 无法描述的形态（各槽位 tile 形状不一致、
+各槽位声明的 valid shape 不一致、槽位跨迭代预取、内存空间不属于
 Vec / Mat / Acc、valid shape 是运行期值、某个槽位作为 phi 被带出 `if` 或循环、槽位数不在
 ptoas 的 `[2, 16]` 内）会报 `ValueError` 并指明具体形态，因为回退成逐槽位
 `alloc_tile` 会让 ptoas 有机会把这些槽位规划到同一块内存上。
@@ -617,6 +622,12 @@ codegen 校验静态等大几何信息、region 固定基地址、
 
 `tile.load` 使用 IR 中的偏移量和大小，通过 `pto.partition_view` 从张量参数的 GM 视图中选取窗口。
 `pto.tload` 将该窗口读入结果 tile buffer，其存储由 MemRef 指定，类型由 TileType 确定。
+
+当加载到连续 Vec 向量的窗口静态为 `[1, 1]` 时，行主序和列主序访问的是同一个首元素。
+若 GM 与 Vec 的布局不匹配，`pto.treshape` 为 `pto.tload` 创建共享原存储的匹配视图。
+例如，从 DN 张量加载一个元素到带填充的 `[1, 64]` 行向量时，搬运使用只有一个有效元素的
+`[64, 1]` 列视图，后续 `pto.tfillpad` 仍使用原始行向量。
+搬运遵循所选 GM 视图的布局。即使 `[1, 1]` 参数的默认视图为 DN，基于该参数显式创建的 ND 视图仍按 ND 搬运。
 
 ### 存储操作转换
 

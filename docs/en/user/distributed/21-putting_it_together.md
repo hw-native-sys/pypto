@@ -132,13 +132,12 @@ kernel.
 > must be 1 (one cell per rank)". The check is skipped when `shape[1]` is
 > symbolic, and that is the case where it goes silent. **Fix:** one window per
 > *layout*, not per call.
-> (The HOST builtin allreduce is a separate case — it is not yet
-> self-clearing, so it remains rejected inside `for` / `while`.)
+> HOST and CHIP mesh AllReduce also clear their own signal credits.
 
 | Symptom | Likely cause | Fix |
 | ------- | ------------ | --- |
 | `signal shape[1] must be 1 (one cell per rank)` at compile time | A ring-shaped `[2*(nr-1), nr]` window passed to a mesh-layout collective | Give each layout its own window; back-to-back reuse by InCore composites is safe (self-clearing) |
-| Second/third collective passes early | A HOST-path signal reused in a loop, or a layout mismatch the compiler could not see because `shape[1]` is symbolic | Keep the column count static so the check fires, or one window per layout |
+| Second/third collective passes early | A layout mismatch the compiler could not see because `shape[1]` is symbolic | Keep the column count static so the check fires, or one window per layout |
 | `allred` wrong but `gathered` right | Allreduce source not staged / wrong op | Stage `x` into `ar_data`; `op=Sum`; `mode="mesh"` |
 | `gathered` wrong but `allred` right | Broadcast weight not applied, or wrong row | `chunk = pl.mul(chunk, w)` for every row |
 | `pld.tensor.allgather` source rejected | Tile passed instead of a tensor | Pass the plain `x` tensor |

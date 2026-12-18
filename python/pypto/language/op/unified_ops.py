@@ -85,6 +85,7 @@ __all__ = [
     "col_argmin",
     "cast",
     "cmp",
+    "select",
     "and_",
     "ands",
     "or_",
@@ -117,7 +118,8 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import AccPhase, AtomicType, CompactMode, PadValue, TensorLayout
 
-from ..typing import BoolLike, IntLike, Scalar, Tensor, Tile
+from ..typing import BoolLike, IntLike, Reg, Scalar, Tensor, Tile
+from . import reg_ops as _reg
 from . import tensor_ops as _tensor
 from . import tile_ops as _tile
 
@@ -145,6 +147,8 @@ def _raise_type_dispatch_error(op_name: str, *args: object) -> NoReturn:
     has_tensor = any(isinstance(a, Tensor) for a in args)
     has_tile = any(isinstance(a, Tile) for a in args)
     types = ", ".join(type(a).__name__ for a in args)
+    if op_name == "select":
+        raise TypeError(f"{qualified}: expected a MaskReg or Tile condition, got ({types})")
     if has_tensor and has_tile:
         raise TypeError(
             f"{qualified}: cannot mix Tensor and Tile arguments "
@@ -1784,6 +1788,41 @@ def cast(
 
 
 @overload
+def select(
+    condition: Reg,
+    true_value: Reg | Scalar | _ir_core.Expr | int | float,
+    false_value: Reg | Scalar | _ir_core.Expr | int | float,
+) -> Reg: ...
+
+
+@overload
+def select(
+    condition: Tile,
+    true_value: Tile | Scalar | _ir_core.Expr | int | float,
+    false_value: Tile | Scalar | _ir_core.Expr | int | float,
+) -> Tile: ...
+
+
+def select(condition: object, true_value: Any, false_value: Any) -> Reg | Tile:
+    """Choose a value per lane using a register comparison or a packed Tile predicate.
+
+    At least one branch must be a vector or tile. A register scalar branch can
+    be a literal or a runtime scalar matching the vector dtype. A tile scalar
+    branch must be constant. Both branches are evaluated.
+    """
+    if isinstance(condition, Reg):
+        reg_type = condition.unwrap().type
+        if not isinstance(reg_type, _ir_core.RegType) or reg_type.kind != _ir_core.RegKind.MaskReg:
+            raise TypeError(
+                "pl.select requires a MaskReg condition. Compare first to produce a predicate mask."
+            )
+        return _reg.select(condition, true_value, false_value)
+    if isinstance(condition, Tile):
+        return _tile.select(condition, true_value, false_value)
+    _raise_type_dispatch_error("select", condition, true_value, false_value)
+
+
+@overload
 def cmp(lhs: Tensor, rhs: Tensor | int | float | Scalar, cmp_type: int = 0) -> Tensor: ...
 @overload
 def cmp(lhs: Tile, rhs: Tile | int | float | Scalar, cmp_type: int = 0) -> Tile: ...
@@ -2006,13 +2045,18 @@ def set_validshape(input: object, valid_rows: IntLike, valid_cols: IntLike) -> T
 
 
 @overload
-def read(src: Tensor, offset: IntLike | Sequence[IntLike]) -> Scalar: ...
+def read(
+    src: Tensor, offset: IntLike | Sequence[IntLike], *, cache: _ir_core.CachePolicy | None = None
+) -> Scalar: ...
 @overload
 def read(src: Tile, offset: IntLike | Sequence[IntLike]) -> Scalar: ...
-def read(src: object, offset: IntLike | Sequence[IntLike]) -> Scalar:
+def read(
+    src: object, offset: IntLike | Sequence[IntLike], *, cache: _ir_core.CachePolicy | None = None
+) -> Scalar:
     """Read a scalar value at given indices, dispatched by source type.
 
     Args:
+        cache: DEFAULT or DCACHE_BYPASS for a scalar GM access.
         src: Source tensor (global memory) or tile (unified buffer)
         offset: A single index expression (for 1-D flat access) or index list
             (one per dimension) into the source
@@ -2021,8 +2065,10 @@ def read(src: object, offset: IntLike | Sequence[IntLike]) -> Scalar:
         Scalar wrapping the read value
     """
     if isinstance(src, Tensor):
-        return _tensor.read(src, offset)
+        return _tensor.read(src, offset, cache=cache)
     if isinstance(src, Tile):
+        if cache is not None:
+            raise TypeError("pl.read cache applies only to GM tensors")
         return _tile.read(src, offset)
     raise TypeError(f"pl.read: expected Tensor or Tile, got {type(src).__name__}")
 
@@ -2031,7 +2077,9 @@ def read(src: object, offset: IntLike | Sequence[IntLike]) -> Scalar:
 def write(
     dst: Tensor,
     offset: IntLike | Sequence[IntLike],
-    value: Scalar,
+    value: IntLike,
+    *,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> _ir_core.Expr: ...
 @overload
 def write(
@@ -2042,11 +2090,14 @@ def write(
 def write(
     dst: object,
     offset: IntLike | Sequence[IntLike],
-    value: Scalar,
+    value: IntLike,
+    *,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> _ir_core.Expr:
     """Write a scalar value to a tensor or tile at given indices.
 
     Args:
+        cache: DEFAULT or DCACHE_BYPASS for a scalar GM access.
         dst: Destination tensor (global memory) or tile (unified buffer)
         offset: A single index expression (for 1-D flat access) or index list
             (one per dimension) into the destination
@@ -2057,8 +2108,12 @@ def write(
         callers ignore it; the DSL parser surfaces it as an ``EvalStmt``.
     """
     if isinstance(dst, Tensor):
-        return _tensor.write(dst, offset, value)
+        return _tensor.write(dst, offset, value, cache=cache)
     if isinstance(dst, Tile):
+        if cache is not None:
+            raise TypeError("pl.write cache applies only to GM tensors")
+        if isinstance(value, int):
+            raise TypeError("pl.write on a Tile requires a scalar expression")
         return _tile.write(dst, offset, value)
     raise TypeError(f"pl.write: expected Tensor or Tile, got {type(dst).__name__}")
 
@@ -2155,6 +2210,7 @@ def gather_row(
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> Tensor: ...
 @overload
 def gather_row(
@@ -2166,6 +2222,7 @@ def gather_row(
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> Tile: ...
 def gather_row(
     dst: object,
@@ -2176,17 +2233,19 @@ def gather_row(
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> Tensor | Tile:
     """Load a GM window into a sub-region of an on-chip accumulator in place.
 
-    Dispatches on the type of ``dst``. For a tile destination, see
+    The optional ``cache`` keyword applies the same GM read policies as ``pl.load``
+    to this transfer. Dispatches on the type of ``dst``. For a tile destination, see
     ``pypto.language.op.tile_ops.gather_row`` for ``MX_A_ND`` requirements.
     """
     args = (src, dst_offset, src_offset, shapes, transpose)
     if isinstance(dst, Tensor):
-        return _tensor.gather_row(dst, *args, valid_shape=valid_shape)
+        return _tensor.gather_row(dst, *args, valid_shape=valid_shape, cache=cache)
     if isinstance(dst, Tile):
-        return _tile.gather_row(dst, *args, valid_shape=valid_shape)
+        return _tile.gather_row(dst, *args, valid_shape=valid_shape, cache=cache)
     raise TypeError(f"pl.gather_row: expected Tensor or Tile destination, got {type(dst).__name__}")
 
 

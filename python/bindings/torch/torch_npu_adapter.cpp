@@ -11,20 +11,25 @@
 
 // Optional Torch queue bridge using Simpler's same-build native submission interface.
 #include <acl/acl.h>
+#include <c10/util/intrusive_ptr.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/vector.h>
+#include <torch/csrc/Storage.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/core/npu/sys_ctrl/npu_sys_ctrl.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
+#include <unistd.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_set>
 
 #include "pypto/core/error.h"
+#include "worker/native_storage.h"
 #include "worker/native_submission.h"
 
 namespace nb = nanobind;
@@ -75,6 +80,69 @@ aclmdlRI CaptureModel(aclrtStream stream) {
   return status == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE ? model : nullptr;
 }
 
+// The capsule and each accepted Worker registration own independent references.
+// Simpler copies the descriptor, so its callbacks must not depend on the capsule.
+void RetainStorage(void* context) noexcept {
+  c10::raw::intrusive_ptr::incref(static_cast<c10::StorageImpl*>(context));
+}
+
+void ReleaseStorage(void* context) noexcept {
+  c10::raw::intrusive_ptr::decref(static_cast<c10::StorageImpl*>(context));
+}
+
+// Held by the session source, never by the framework queue callback. A storage
+// reference alone does not freeze its allocation: resize_ can replace the data.
+class StorageLease {
+ public:
+  StorageLease(nb::handle object, uintptr_t base, size_t bytes, int32_t device)
+      : storage_(Unpack(object)), base_(base), bytes_(bytes) {
+    Require(storage_.device_type() == c10::DeviceType::PrivateUse1 && storage_.device().index() == device,
+            "Kernel storage must belong to the session NPU");
+    CheckSpan();
+  }
+
+  void Validate(nb::handle object, uintptr_t pointer) const {
+    Require(THPVariable_Check(object.ptr()), "Kernel arguments must be torch tensors");
+    const auto& tensor = THPVariable_Unpack(object.ptr());
+    Require(tensor.storage().unsafeGetStorageImpl() == storage_.unsafeGetStorageImpl(),
+            "Kernel tensor storage owner changed before enqueue");
+    CheckSpan();
+    Require(reinterpret_cast<uintptr_t>(tensor.data_ptr()) == pointer,
+            "Kernel tensor view changed before enqueue");
+  }
+
+  nb::capsule NativeOwner(uint64_t generation) const {
+    CheckSpan();
+    auto descriptor = std::make_unique<SimplerNativeStorage>(SimplerNativeStorage{
+        base_, bytes_, static_cast<uint64_t>(getpid()), generation, storage_.device().index(),
+        storage_.unsafeGetStorageImpl(), RetainStorage, ReleaseStorage});
+    nb::capsule capsule(descriptor.get(), SIMPLER_NATIVE_STORAGE_CAPSULE, [](void* ptr) noexcept {
+      auto* owner = static_cast<SimplerNativeStorage*>(ptr);
+      ReleaseStorage(owner->context);
+      delete owner;
+    });
+    RetainStorage(descriptor->context);
+    descriptor.release();
+    return capsule;
+  }
+
+ private:
+  static c10::Storage Unpack(nb::handle object) {
+    Require(THPStorage_CheckExact(object.ptr()), "Kernel lease requires an untyped Torch storage");
+    return THPStorage_Unpack(object.ptr());
+  }
+
+  void CheckSpan() const {
+    Require(base_ != 0 && bytes_ != 0 && reinterpret_cast<uintptr_t>(storage_.data()) == base_ &&
+                storage_.nbytes() == bytes_,
+            "Kernel storage span differs from the call frame");
+  }
+
+  c10::Storage storage_;
+  uintptr_t base_;
+  size_t bytes_;
+};
+
 // Python owners stay in PendingTicket. Queue copies and destruction own only
 // NativeSubmissionRef, whose entire lifetime is independent of Python/GIL.
 void Enqueue(nb::list objects, int64_t stream_id, int32_t device_id, uintptr_t context,
@@ -112,7 +180,17 @@ void Enqueue(nb::list objects, int64_t stream_id, int32_t device_id, uintptr_t c
 }  // namespace
 
 NB_MODULE(_torch_npu, m) {
+  nb::class_<StorageLease>(m, "StorageLease")
+      .def(nb::init<nb::handle, uintptr_t, size_t, int32_t>())
+      .def("native_owner", &StorageLease::NativeOwner)
+      .def("validate", &StorageLease::Validate);
   m.def("enqueue", &Enqueue);
+  m.def("retain_stream", [](int64_t stream_id, int32_t device_id) {
+    // Observation can run on the lifecycle thread, whose current stream is unrelated.
+    return nb::cpp_function([stream = CallStream(stream_id, device_id)]() {
+      return reinterpret_cast<uintptr_t>(stream.stream(false));
+    });
+  });
   m.def("caller_stream", [](int64_t stream_id, int32_t device_id) {
     // false avoids draining the host queue before preparation/admission.
     return reinterpret_cast<uintptr_t>(CallStream(stream_id, device_id).stream(false));

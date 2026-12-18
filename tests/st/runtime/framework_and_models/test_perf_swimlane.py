@@ -87,7 +87,7 @@ class _MatmulPTO(PTOTestCase):
 _MATMUL_CASE = st.from_legacy(_MatmulPTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestSwimlaneOutput:
     """Validate the structure and content of chip_swimlane_records.json."""
 
@@ -100,7 +100,7 @@ class TestSwimlaneOutput:
 
     @st.cases(_MATMUL_CASE)
     def test_name_map_generated(self, case_run):
-        """A name_map_*.json (func_id→kernel name) is written next to the records.
+        """A name_map_*.json (func_id→kernel name) is written at the call prefix.
 
         pypto does not use simpler's SceneTest harness, so it synthesises the
         name map from ``kernel_config.py``. Without it the profiling tools
@@ -110,7 +110,9 @@ class TestSwimlaneOutput:
         """
         import json  # noqa: PLC0415
 
-        dfx_dir = case_run.dfx("chip_swimlane_records.json").parent
+        case_run.dfx("chip_swimlane_records.json")
+        assert case_run.work_dir is not None
+        dfx_dir = case_run.work_dir / "dfx_outputs"
         name_maps = list(dfx_dir.glob("name_map_*.json"))
         assert name_maps, f"No name_map_*.json generated in {dfx_dir}"
         data = json.loads(name_maps[0].read_text(encoding="utf-8"))

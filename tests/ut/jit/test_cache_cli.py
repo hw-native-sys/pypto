@@ -70,6 +70,39 @@ def test_metadata_only_warmup_and_relative_paths(tmp_path, cli_kernel, platform)
     assert calls[0]["config"].cache_config.extra_source_paths == (tmp_path / "sources",)
 
 
+def test_warmup_accepts_bare_directed_tensor_annotations(tmp_path, monkeypatch):
+    """Direction metadata must not hide a bare Tensor from CLI argument checks."""
+
+    @pl.jit
+    def kernel(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+        return out
+
+    module = ModuleType("cache_cli_bare_direction_fixture")
+    vars(module)["kernel"] = kernel
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    calls = []
+
+    def prepare(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(output_dir="private")
+
+    # Exercise CLI metadata validation before binary preparation, as the other
+    # CLI tests do. Compile the resulting normal JIT call below as well.
+    monkeypatch.setattr(kernel, "warmup", prepare)
+    path = _write(
+        tmp_path,
+        [{"kernel": "kernel", "tensors": {n: {"shape": [16, 16], "dtype": "FP32"} for n in ("x", "out")}}],
+    )
+    assert warm(module.__name__, path)["requests"][0]["storage"] == "private"
+    assert len(calls) == 1
+    assert calls[0]["out"].device.type == "meta"
+    compiled = kernel.compile(**calls[0])
+    # Without PTOAS, compilation writes the PTO source directly to kernels.
+    assert any(compiled.output_dir.glob("ptoas/*.pto")) or any(compiled.output_dir.glob("kernels/**/*.pto"))
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_warmup_preserves_software_pipeline_option(tmp_path, cli_kernel, enabled):
     module, calls = cli_kernel

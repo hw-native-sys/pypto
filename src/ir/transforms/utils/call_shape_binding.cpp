@@ -179,7 +179,7 @@ CallShapeBindingPlan::CallShapeBindingPlan(FunctionPtr function) : function_(std
 CallShapeStatus CallShapeBindingPlan::Bind(const std::vector<ExprPtr>& args, CallShapeMap& bindings,
                                            size_t& budget) const {
   if (!supported_) return CallShapeStatus::Unsupported;
-  if (args.size() > function_->params_.size()) return CallShapeStatus::Conflict;
+  if (args.size() != function_->params_.size()) return CallShapeStatus::Conflict;
   ShapeMatcher matcher(budget);
   CallShapeMap result;
   for (size_t i = 0; i < args.size(); ++i) {
@@ -191,11 +191,7 @@ CallShapeStatus CallShapeBindingPlan::Bind(const std::vector<ExprPtr>& args, Cal
     // as substitution sources too, even when the original signature is simple.
     result.emplace(param.get(), args[i]);
   }
-  for (size_t i = args.size(); i < function_->params_.size(); ++i) {
-    if (function_->param_directions_[i] != ParamDirection::Out) return CallShapeStatus::Conflict;
-  }
-  // Out parameters omitted by Submit (or just added by tensor-to-tile) cannot
-  // supply their own size. Every symbol must come from an existing actual.
+  // Newly added outputs must get their sizes from the original arguments.
   for (const auto& var : required_) {
     if (budget == 0) return CallShapeStatus::BudgetExhausted;
     --budget;

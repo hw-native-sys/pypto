@@ -33,7 +33,7 @@ There are **seventeen ops** and **five ABI enums**:
 | `pld.tensor.put` | push (write local → peer) | `Unknown` (side effect) | TPUT |
 | `pld.tensor.get_async` | asynchronous pull (peer → local GM) | aliases `dst` | URMA (A5); external helper + adapter |
 | `pld.tensor.put_async` | asynchronous push (local → peer GM) | aliases `dst` | URMA (A5); external helper + adapter |
-| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | builtin collective |
+| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | composite / HOST builtin / CHIP builtin |
 | `pld.tensor.barrier` | synchronise visibility of window data across ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.broadcast` | replicate root rank's data to all ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.reduce_scatter` | reduce and scatter chunks across ranks | `DistributedTensorType` (same as src) | builtin collective |
@@ -51,14 +51,14 @@ exist for their cross-rank effect, not for an SSA value a consumer reads.
 
 See [Async transfer validation](distributed_async.md) for the supported transfer matrix, usage pattern, ABI notes and failure diagnostics.
 
-### Explicit PUT and GET completion (frontend and IR)
+### Explicit PUT and GET completion
 
 | Operation | Result |
 | --------- | ------ |
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`; tuple element 0 aliases the local destination |
-| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
-| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
+| `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
+| `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement handing completion to the issuing task |
 
@@ -67,9 +67,20 @@ one peer. PUT takes a remote destination window and GET takes a remote source wi
 Both directions can reuse a session across peers and views of the same InCore
 `DistributedTensor` parameter. Build a separate session for each distinct remote
 window parameter, even when the host places both windows in the same domain.
-For tensor GET, call `wait_event(event)` or `defer_wait_event(event)`. For tile PUT and GET,
-wait and defer also accept the session that submitted the transfer. An in-kernel wait returns success to the caller. Deferring hands completion
-to the task so its consumers can use the destination after logical completion. On A5 TMR, tile GETs consumed by `wait_event` use native PTOAS Scatter GET and wait. Those consumed by `defer_wait_event` use Simpler's combined submission and completion registration. Each waitable GET requires exactly one completion in its branch and loop iteration. A5 TMR lowers tile PUT with `defer_wait_event` through Simpler Gather PUT. Tensor event GET has frontend and IR support only.
+The compiler may remove duplicate `make_session` calls for the same engine and
+originating window; this does not change the one-event-per-submission
+completion contract.
+
+On A5 TMR, complete each waitable tile PUT or GET event exactly once in the same
+branch and loop iteration. Both completion operations accept an optional second
+argument naming the submitting session.
+
+- `wait_event(event)` waits on the native Gather PUT or Scatter GET event in the
+  current kernel and returns a success flag.
+- `defer_wait_event(event)` lets Simpler register completion with the issuing task.
+  Dependent tasks can use the result after that task retires.
+
+For tensor GET, both completion operations take just the event. Support is limited to the frontend and IR.
 
 One session can fetch from different peers. In the example below, both GET events are consumed by `defer_wait_event`, so Simpler registers their completion with the issuing task. Dependent tasks can consume both destinations after that task retires.
 
@@ -241,7 +252,7 @@ sequential calls.
 | Constraint | Why |
 | ---------- | --- |
 | One signal must not be shared between mesh (`[NR, 1]`) and ring (`[2*(NR-1), NR]`) allreduce | Mesh addresses `[rank, 0]`; ring addresses `[row, rank]` — a shape mismatch, checked at lowering time |
-| A call aborted mid-flight (error / timeout) leaves the signal non-zero | Credits leak; recover via a host-side reset (`reset_persistent_windows`) before the next dispatch |
+| A call aborted mid-flight (error / timeout) leaves the signal non-zero | After outstanding work has stopped, recreate the domain before reusing the signal |
 
 Because the protocol is call-local, InCore collectives support rank-uniform
 `for` / `while` / `if` — each call is a closed cycle, so the same compile-time
@@ -560,10 +571,10 @@ actually running. Both rails apply the identical two-sided clamp and the same
 **InCore composite** (`LowerCompositeOps`): the primitive above, decomposed
 into `pld.tile.put` + `pld.system.notify`/`wait` inside a chip kernel.
 
-`core_num` is the requested AIV block limit `L` — a maximum, not a promise: the
-admitted block count `B` is the entry's `CalAllToAllVBlocks(NR, L)`, i.e. `L`
-itself while `L < NR`, and otherwise the largest multiple of `NR` not exceeding
-`L`.
+`core_num` is the requested AIV block limit `L`. **For each exchange, all participating ranks
+must pass the same positive value of `L`.** The value can change between exchanges.
+Given the target domain's rank count `P`, the admitted block count `B` is `L` when
+`L < P`, and otherwise the largest multiple of `P` that does not exceed `L`.
 It is a genuine dynamic argument (`int | Scalar[INDEX]`, mirroring
 `pld.tensor.remote_store`'s `peer` parameter), so one compiled binary serves any
 `L` without recompilation: neither `L` nor `B` enters the builtin variant name.
@@ -609,10 +620,10 @@ unchanged; the per-lane completion surface stays the `AtomicAdd(-2)`
 self-clearing credit lanes.
 
 The InCore composite rail rejects any `core_num` other than a compile-time `1`,
-naming the CHIP rail in the diagnostic. The CHIP/L2 rail (below) accepts a
-compile-time `core_num`: it folds the same `B = CalAllToAllVBlocks(P, L)` at
-lowering and attaches it as the launch spec (`core_num=B`, `sync_start`) when
-`B > 1`. A runtime `core_num` is not supported on that rail yet — see
+naming the CHIP rail in the diagnostic. The CHIP/L2 rail (below) accepts either
+form. The CHIP orchestration computes `B = CalAllToAllVBlocks(P, L)` with `P = signal.shape[0]`. The signal view must have exactly one row per rank in the target domain.
+Literal limits fold during lowering; dynamic limits are evaluated before submit.
+See
 [`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md).
 
 **CHIP builtin** (`LowerL2TensorCollectives`): the same call written one level
@@ -647,11 +658,11 @@ reusable across sequential calls, and InCore calls support rank-uniform loops.
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
 ```
 
 Reduces every participating rank's window-bound `src` slice in place and returns
-the same type as `src`. The `mode` keyword selects the lowering algorithm:
+the same type as `src`. The following chunking rules describe InCore lowering.
 
 Fully-valid packed mesh targets are viewed as one logical `[1, N]` stream and
 processed in UB chunks of at most 16 KiB. A statically known `N` smaller than
@@ -701,41 +712,27 @@ dynamic physical target dimension is bound from that tensor parameter.
   self-clearing epilogue subtracts the call's total credit count back out of
   every row of the signal afterward.
 
-Host-orchestrator user code may omit `signal` outside `for` and `while` loops;
-the [`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
-pass inserts a private INT32 signal window with semantic shape
-`[world_size, core_num]`
-for that call (mesh mode only — `mode="ring"` requires an explicit signal). The
-pass binds `world_size = pld.world_size()` as a standalone statement and uses
-that variable in the synthesized buffer size and window shape. The
-self-clearing protocol (see [Barrier-signal protocol](#barrier-signal-protocol))
-makes every call a stateless cycle, so calls inside `for` / `while` loops are
-supported like any other collective. Explicit
-`signal` remains the internal form used by InCore lowering and by tests that
-intentionally construct the internal protocol. Comm-domain materialisation then
-keeps the signal buffer in the same domain as `src`, even when it is not passed
-to a user chip kernel. InCore mesh, InCore ring, and host-builtin mesh all
-support FP16 and FP32 with `ReduceOp.Sum`, `Max`, `Min`, and `Prod` for
-arbitrary positive element counts. The one exception is **host-builtin
-ring** (`mode="ring"` lowered to `builtin.tensor.allreduce_ring`), which
-currently supports only `ReduceOp.Sum` with `dtype=FP32` — `Max`/`Min`/`Prod`
-and FP16 are not yet available on that specific path. InCore lowering uses
-UB-bounded chunks; the host builtin uses
-256-element chunks. InCore mesh and ring round only the physical FP16 remote
-tail span to 32 bytes. The host builtin rounds ragged FP16 and FP32 load spans
-to 32 bytes. Both preserve the logical valid shape. The host builtin accepts
-either a rank-1 `[world_size]` signal or a rank-2
-`[world_size, signal_stride]` signal. Ring mode (`mode="ring"`) for the host
-orchestrator lowers to `builtin.tensor.allreduce_ring` and requires an explicit
-rank-2 `[2 * (NR - 1) + 1, NR]` INT32 signal (one extra row for the return
-barrier).
+Only HOST mesh calls may omit `signal`, including in `for` and `while` loops.
+[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
+hoists one INT32 signal window per data buffer outside loops and sizes it for
+the widest implicit launch on that buffer. The self-clearing
+[barrier protocol](#barrier-signal-protocol) permits ordered reuse.
 
-#### Host multi-core AllReduce (`core_num`)
+All mesh paths and InCore ring support FP16 and FP32 with `ReduceOp.Sum`,
+`Max`, `Min` and `Prod`. InCore uses UB-bounded chunks and rounds FP16 remote
+tail reads to 32 bytes. The mesh builtin
+rounds FP16 and FP32 tail reads to 32 bytes. Both preserve the logical size.
+HOST ring supports only FP32 `Sum` and requires an explicit INT32 signal
+`[2 * (NR - 1) + 1, NR*S]` with an extra row for the return barrier.
 
-`core_num` selects how many AIV blocks one HOST `pld.tensor.allreduce` dispatch
-uses **on each rank**. It does not change the task hierarchy: `device=r` still
-selects the card and the call still lowers to one builtin orchestration task per
-rank; that task now launches a synchronized SPMD grid of `core_num` blocks.
+#### HOST and CHIP multi-core AllReduce (`core_num`)
+
+`core_num` sets the exact number of AIV blocks **on each rank**. HOST dispatches
+a builtin orchestration task per rank. In CHIP orchestration,
+[`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
+submits a mesh or [ring](passes/44-lower_l2_tensor_collectives.md#ring-allreduce)
+kernel as one task inside the existing pipeline. CHIP requires separate,
+fully valid, contiguous data and signal windows.
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -743,20 +740,26 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | Constraint | Rule |
 | ---------- | ---- |
-| Range | Positive compile-time integer, default `1` (pre-existing behavior) |
-| Schedule | Mesh only — `mode="ring"` requires `core_num == 1` |
+| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INT16]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
+| Schedule | HOST and CHIP support multiple blocks in both modes. HOST requires a static width |
 | Capacity | At most the backend's AIV core count (submitted via `rt_submit_aiv_task`, so one block = one AIV core) |
 | InCore | Must stay `1`. An InCore collective is single-block; one inside a multi-block `pl.spmd` launch is rejected by `LowerCompositeOps`. A collective in the launch wrapper body (outside the launched kernel) is rejected at any width, including `1`, because codegen emits only the wrapper's inner call |
 
-**Signal layout.** The signal is a peer-major, lane-contiguous
+**HOST and CHIP ring.** Use FP32 `Sum` and an INT32 signal of shape
+`[2*(P-1)+1, P*S]` for `2 <= P <= 16` ranks and `S >= core_num`.
+Block `b` owns columns `[b*P, (b+1)*P)` in each row and processes
+256-element tiles cyclically within each rank chunk. CHIP requires a static
+signal shape. The AIV kernel checks it against the actual communication
+domain before any data transfer. An invalid layout fails the dispatch.
+
+**Mesh signal layout.** The signal is a peer-major, lane-contiguous
 `[world_size, signal_stride]` matrix with `signal_stride >= core_num`. Block `b`
 waits on `signal_base + peer * signal_stride + b` and notifies peer `p` at
 `signal_base + my_rank * signal_stride + b`, so every `(peer, block)` pair owns
 an independent counter. A rank-1 `[world_size]` signal (stride 1) is valid only
-for `core_num == 1`. A synthesized signal is exactly `[world_size, core_num]`;
-an explicit signal may be wider.
+for `core_num == 1`. An explicit signal may have spare lanes.
 
-**Kernel partitioning.** Blocks own 256-element tiles block-cyclically — block
+**Mesh kernel partitioning.** Blocks own 256-element tiles block-cyclically — block
 `b` processes tiles `b, b + C, b + 2C, ...` for `C` launched blocks — so no two
 blocks touch the same chunk. Each block runs the ready barrier once, then a
 read-done barrier per chunk. That per-chunk barrier must stay **before** the
@@ -944,7 +947,7 @@ slots on separate A2/A3 D-cache lines: a scalar store followed by DCCI writes
 back a whole 64-byte line and must not overwrite an adjacent signal slot's
 credits. The padding also covers 32-byte remote-transfer alignment and tails.
 Host-level tensor collectives are then lowered by
-[`LowerHostTensorCollectives`](passes/51-lower_host_tensor_collectives.md) into internal builtin chip
+[`LowerHostTensorCollectives`](passes/52-lower_host_tensor_collectives.md) into internal builtin chip
 dispatches before the final `Simplify`.
 
 ## Testing

@@ -190,7 +190,7 @@ class TestPlAtDepsPipeline:
 _PL_AT_DEPS_CASE = st.from_legacy(_PlAtDepsPipelinePTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestPlAtDepsSwimlane:
     """Validate the on-board execution graph for the pl.at-block pipeline.
 
@@ -395,7 +395,7 @@ class TestPhaseFencePlAtDeps:
 _PHASE_FENCE_PL_AT_CASE = st.from_legacy(_PhaseFencePlAtDepsPTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestPhaseFencePlAtSwimlane:
     """Validate phase-fence ordering using the pl.at-deps interface.
 
@@ -607,7 +607,7 @@ def _reconstruct_linear_chains(tasks: list[dict], *, expected: int) -> list[list
     return chains
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestBranchChainPlAtSwimlane:
     """Validate per-branch linear chain + cross-branch parallelism (pl.at-deps)."""
 

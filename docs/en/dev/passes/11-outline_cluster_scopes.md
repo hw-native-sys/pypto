@@ -46,13 +46,16 @@ operations stay in their original scopes.
 
 **Naming**: `{original_func}_cluster_{counter}` (e.g., `main_cluster_0`)
 
-**Param-explicit returns**: like `OutlineIncoreScopes`, the
-outlined Group/Spmd functions return their own parameters whenever a tensor
-output writes through a parameter — store targets return the param directly,
-other outputs are traced via the shared `return_lineage` utility; only
-kernel-allocated outputs keep their SSA value. This keeps the
-`ReturnParamsExplicit` invariant so orchestration codegen maps returns to
-args by pointer identity.
+A Group or Spmd wrapper passes the caller's output storage directly to the
+producing kernel. If the kernel already writes into a local allocation,
+outlining moves that allocation to the caller and reuses it as an `Out`
+parameter. This also applies to an Spmd region inside a Group.
+
+The [capture and writeback rules](10-outline_incore_scopes.md) also apply to
+Group and Spmd wrappers. For example, a wrapper that writes `(scratch, a, b)`
+and exports only `a` and `b` returns all three parameters. The caller projects
+slots 1 and 2. A `Submit` places its task ID at slot 3. The unused scratch slot
+requires no caller assignment.
 
 ## Example
 
@@ -62,11 +65,13 @@ args by pointer identity.
 @pl.program
 class Before:
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.cluster():
             with pl.at(level=pl.Level.CORE_GROUP):
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+        return pl.assemble(dst, y, [0])
 ```
 
 **After**:
@@ -75,15 +80,21 @@ class Before:
 @pl.program
 class After:
     @pl.function(type=pl.FunctionType.Group)
-    def main_cluster_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main_cluster_0(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP):
-            y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+            y = pl.add(x, x)
+            _stored = pl.assemble(dst, y, [0])
+        return dst
 
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x)
-        return y
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        buf = pl.create_tensor([64], dtype=pl.FP32)
+        y = self.main_cluster_0(x, buf)
+        return pl.assemble(dst, y, [0])
 ```
 
 Note: InCore scopes inside the Cluster are preserved in the outlined Group function. Run `OutlineIncoreScopes` first to outline InCore scopes before clustering, or after to outline them within Group functions.

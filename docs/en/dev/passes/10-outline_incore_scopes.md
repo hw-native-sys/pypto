@@ -47,8 +47,8 @@ program_outlined = outline_pass(program)
    defined inside, used outside) — after the scalar-output hoist below has removed
    the Scalars the caller can compute for itself
 4. **Create Function**: Extract scope body into new `Function(scope_type=InCore)` with:
-   - Parameters = input variables
-   - Returns = output variables
+   - Parameters = captures in the direction order described below
+   - Returns = all writable tensor parameters in order, or no values
    - Body = scope body
 5. **Replace Scope**: Replace `InCoreScopeStmt` with:
    - Call to outlined function with input arguments
@@ -200,6 +200,12 @@ alias names the same buffer, and a read over a region the scope never wrote does
 need the incoming contents. Unrecognised uses count as reads, so the inference
 can only err towards `InOut`.
 
+When a loop yields the same storage it received, carrying the buffer does not
+read its contents. Reads through the loop result still count, including an
+inline slice consumed by another operation. If the seed and yield cannot be
+traced to the same buffer on every iteration, both remain on the read path.
+Two carries can start from the same buffer and diverge on a later iteration.
+
 Two keys are excluded: `dump_vars` and `arg_direction_overrides_vars` name a
 tensor as bookkeeping (dump marking, `NoDep` opt-out) rather than accessing it.
 
@@ -237,10 +243,7 @@ handing a capture to a write-only slot is not itself counted as a read.
 That skip covers `pl.submit` as well as a plain call. The base visitor does not
 forward `Submit` to the `Call` handler, so a launch needs its own rule or every
 launch argument counts as a read and a capture handed only to an `Out` slot
-comes back `InOut`. `Submit` maps `args_[i]` to `params_[i]` over a prefix
-(`args_.size() <= params_.size()`; the omitted tail is runtime-allocated), and
-the trailing `CommCtx` params that would break that identity are materialised by
-pass 48, long after any outliner runs. Its `deps_` are always read — they are
+comes back `InOut`. Each `Submit` argument binds the parameter at the same index. Its `deps_` are
 TaskId values the launch consumes, never a write destination.
 
 **Hierarchy scopes are an exception.** `OutlineScope` deliberately leaves
@@ -261,20 +264,34 @@ per-rank slices of one `pl.Out` tensor into a cross-rank write dependency
 sequential ancestor, behind a prior writer of the same root, or when the root is
 an enclosing `InOut` parameter.
 
-**Param-explicit returns**: the outlined function returns its
-own parameters, not SSA result vars, whenever a tensor output writes through
-a parameter — store-target outputs return the param directly, other outputs
-are traced via the shared `return_lineage` utility. Kernel-allocated outputs
-keep their SSA value. This makes the return→param mapping a pointer-identity
-lookup for orchestration codegen (`ReturnParamsExplicit` invariant).
+**Tensor parameters and results**. All four scope outliners order tensors
+by `In`, `InOut`, then `Out`, preserving first use within each group. Scalars
+keep their positions. If the type of an input view references a later
+parameter via `tensor.dim(state, 0)`, its annotation uses the corresponding
+extent of `state`. Call arguments, cache policies and direction overrides
+use the final parameter order.
 
-For a generated InCore function, when every returned value is a tensor that
-uniquely resolves to a distinct captured `Out`/`InOut` parameter, the outliner
-orders returns, return types, and caller projections together by parameter
-order. An `IfStmt` result resolves only when all branches agree. Otherwise —
-including fresh, scalar, ambiguous, untraceable, or duplicate outputs — the
-original contract is preserved, so SSA order never becomes a guessed
-Out-writeback ABI.
+The outliner traces SSA names through loop carries, both branches of an
+`if`, and Call or Submit results. A non-void function returns each writable
+tensor parameter exactly once, including unused slots. Repeated aliases
+share one slot. The caller binds the requested slots and any Submit task ID
+follows the complete tuple. A scope with no results stays void.
+
+Inside a kernel, a fresh computation or a branch with conflicting storage roots gets a new
+`Out` parameter. The caller allocates its buffer and the producer writes
+into it after the last in-place write. Aliases of one result share this
+destination. Distinct slices keep their own offsets. A dense kernel copy
+keeps the valid shape, padding and layout, including NZ block width, and
+uses the destination's stride. At an orchestration boundary, the caller
+rebuilds views from the updated parent when all view operands are available
+there. This preserves aliasing without an orchestration-level data copy.
+If a result still needs a copy outside a kernel (for example, a merge of
+distinct buffers or a slice with a scope-local offset), outlining fails.
+Write that result to an explicit `Out` tensor inside a `CORE_GROUP` scope.
+Existing output allocations move to the caller before dispatch, so their
+shapes use the incoming values of any tensors updated by the dispatch. Tiles and registers
+must stay inside the kernel. The outliner prunes dead loop carries before
+checking for escaping tiles, preserving live completion IDs.
 
 **Caller result types**: return types on the generated Call or Submit substitute the outlined function's fresh parameters with the actual caller arguments. Dynamic shape/view expressions must refer to caller variables, including inside tuple results; callee signatures keep their own parameter identities.
 
@@ -316,8 +333,8 @@ function attr is the single carrier, until
 `cache` kwarg on each `tile.load` and erases it. Param indices are only valid
 across that window — later passes both append to
 ([`InjectGMPipeBuffer`](27-inject_gm_pipe_buffer.md),
-[`MaterializeDistTensorCtx`](52-materialize_dist_tensor_ctx.md)) and prepend onto
-([`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md)) param
+[`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md)) and prepend onto
+([`MaterializeValidShapeSymbols`](58-materialize_valid_shape_symbols.md)) param
 lists. Two user errors are rejected here with `CHECK_SPAN`: a declaration naming
 a tensor the scope body does not capture (it is neither read nor written, so no parameter
 carries the policy), and `BYPASS` on a parameter `InferParamDirections` resolved
@@ -328,81 +345,34 @@ sibling `OutlineHierarchyScopes` path stamps the attr the same way. See
 
 ## Example
 
-### Basic Outlining
+### Mixed fresh results and writebacks
 
-**Before**:
-
-```python
-@pl.program
-class Before:
-    @pl.function  # Opaque function
-    def main(self, x: Tensor[[64], FP32]) -> Tensor[[64], FP32]:
-        y = x + 1
-
-        with pl.at(level=pl.Level.CORE_GROUP):  # InCore scope
-            tile = pl.load(y, [0], [64])
-            tile_sq = pl.mul(tile, tile)
-            result_tile = tile_sq + 1
-            result = pl.store(result_tile, [0], x)
-
-        z = result + 2
-        return z
-```
-
-**After**:
-
-```python
-@pl.program
-class After:
-    @pl.function(type=pl.FunctionType.Orchestration)  # promoted from Opaque
-    def main(self, x: Tensor[[64], FP32]) -> Tensor[[64], FP32]:
-        y = x + 1
-
-        # Scope replaced with call + assignments
-        result = self.main_incore_0(y, x)  # Call outlined function
-
-        z = result + 2
-        return z
-
-    @pl.function(scope_type=InCore)  # Outlined InCore function
-    def main_incore_0(self, y: Tensor[[64], FP32], x: Tensor[[64], FP32]) -> Tensor[[64], FP32]:
-        # Scope body moved here
-        tile = pl.load(y, [0], [64])
-        tile_sq = pl.mul(tile, tile)
-        result_tile = tile_sq + 1
-        result = pl.store(result_tile, [0], x)
-        return x  # store target: returns the param, not `result`
-```
-
-### Multiple Outputs
-
-**Before**:
+Before outlining
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP):
-    a_tile = pl.load(a, [0], [64])
-    b_tile = pl.load(b, [0], [64])
-    c_tile = pl.add(a_tile, b_tile)
-    out_a = pl.store(c_tile, [0], out)
-    out_b = pl.mul(c_tile, 2.0)
-# Both out_a and out_b used after scope
-x = out_a + out_b
+    fresh = pl.add(x, x)
+    updated = pl.assemble(out, x, [0])
 ```
 
-**After**:
+After outlining
 
 ```python
-out_a, out_b = self.main_incore_0(a, b, out)  # Multiple outputs
-x = out_a + out_b
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(
+    self,
+    x: pl.Tensor[[64], pl.FP32],
+    out: pl.Out[pl.Tensor[[64], pl.FP32]],
+    buf: pl.Out[pl.Tensor[[64], pl.FP32]],
+) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+    fresh = pl.add(x, x)
+    _stored = pl.assemble(buf, fresh, [0])
+    _updated = pl.assemble(out, x, [0])
+    return out, buf
 
-# Outlined function:
-def main_incore_0(self, a, b, out):
-    a_tile = pl.load(a, [0], [64])
-    b_tile = pl.load(b, [0], [64])
-    c_tile = pl.add(a_tile, b_tile)
-    out_a = pl.store(c_tile, [0], out)
-    out_b = pl.mul(c_tile, 2.0)
-    return (out, out_b)  # out_a → param `out`; out_b is kernel-local, kept as-is
+
+buf = pl.create_tensor([64], dtype=pl.FP32)
+updated, fresh = self.kernel(x, out, buf)
 ```
 
 ### Store Targets Written Inside Control Flow
@@ -456,7 +426,7 @@ Rules the carry follows:
 
 **Codegen is unchanged.** The yielded value is the call's result on a parameter
 the callee returns, so
-[`ClassifyIterArgCarry`](55-classify_iter_arg_carry.md) puts it in the iter_arg's
+[`ClassifyIterArgCarry`](56-classify_iter_arg_carry.md) puts it in the iter_arg's
 alias class (its written-arg and `TupleGetItemExpr` rules) and marks the carry
 **trivial**: iter_arg and return_var both emit as the init value's name. The carry
 is SSA bookkeeping, not a new buffer. Nothing miscompiled without it either --

@@ -160,6 +160,33 @@ To say that a case genuinely cannot run on an architecture, restrict its tests
 with `@pytest.mark.platforms(..., reason=...)` — the limitation belongs to the
 test, not to a backend field on the case.
 
+### Two-rank KERNEL SHMEM tests
+
+Full CI runs the eager and graph replay SHMEM tests on two real `a2a3` NPUs
+with each KERNEL runtime (`tensormap_and_ringbuffer` and `host_build_graph`).
+Both ranks check peer writes (TSTORE and TPUT) and an all-reduce against expected
+values. The graph test changes its input between replays, and runs with both
+`TASK_QUEUE_ENABLE=0` and `1`. The eager test does not read that variable.
+
+These tests need two torchrun processes, CPU-prepared kernels, the PyPTO Torch
+NPU adapter and the CANN SHMEM library on `LD_LIBRARY_PATH`. The
+`system-tests-direct` job prepares the kernels before requesting cards and runs
+each combination in fresh processes. Its CI launcher activates the same toolchain
+from a clean environment in both phases. The two local ranks use an IPv4
+loopback rendezvous with a dynamically allocated port. For a local run, keep `PYTHONPATH` and `LD_LIBRARY_PATH`
+identical in both phases because the eager cache key includes both. Run from
+the repository root:
+
+```bash
+suite=tests/st/runtime/kernel/run_gloo_shmem_st.sh
+artifacts="$PWD/build/gloo-shmem-st"
+bash "$suite" prepare "$artifacts"
+task-submit --device auto --device-num 2 --timeout 3600 --max-time 1800 \
+  --run "cd '$PWD' && bash '$suite' run '$artifacts'"
+```
+
+The run phase writes one JUnit report per rank under `<artifacts>/reports`.
+
 ### Verbose Output
 
 Control output verbosity for debugging:
@@ -190,7 +217,7 @@ pytest tests/st/ -v --forked -k "matmul"
 pytest tests/st/ -v --forked -k "not matmul"
 
 # Run tests with specific marker
-pytest tests/st/ -v --forked -m "slow"
+pytest tests/st/ -v --forked -m "dfx"
 
 # Filter by parametrized platform id (works because variants are
 # named after the platform, e.g. ``test_foo[a5sim]``)
@@ -319,9 +346,9 @@ needs no explicit value:
 pytest tests/st/ -v --forked --save-kernels --dump-passes
 ```
 
-A test case can pin its strategy by implementing `get_strategy()`; the hook
-exists so a future strategy can be opted into per test without touching the
-harness.
+A test can override compile options per test, class, or `pytest.param(...)` entry with
+`@pytest.mark.compile(strategy=..., memory_planner=..., enable_buffer_ir=..., enable_pypto_l0c_double_buffer=...)`
+(legacy `PTOTestCase` subclasses can also implement `get_strategy()`).
 
 ### Parameterized Testing
 
@@ -340,9 +367,51 @@ pytest tests/st/ -v --forked -k "64"
 
 ## Writing New Tests
 
-### Test Structure
+### Declarative Cases (`@st.cases` + `st.case`)
 
-System tests inherit from `PTOTestCase` and implement required methods. See the example below:
+Write new system-test workloads on the `@pl.jit` surface (`@pl.jit`, `@pl.jit.incore`, `@pl.jit.host`) and declare them with `@st.cases(...)` + `st.case(kernel, *, inputs=..., name=..., golden=..., rtol=..., atol=..., compare=...)`. (`st.case` also accepts `@pl.program` classes and raw `ir.Program` objects only for legacy migrations and narrowly scoped parser/printer round-trip tests, not for new workloads.) Pass named parameter dictionaries (`inputs={"a": ..., "b": ...}` or `inputs=lambda: {"a": ..., "b": ...}`) with zero-allocation tensor descriptors (`st.randn`, `st.rand`, `st.randint`, `st.zeros`, `st.ones`, `st.full`, `st.empty`, `st.arange`, `st.tensor`) so collection performs zero `torch.*` tensor allocations before `fork()`:
+
+```python
+import pypto.language as pl
+from harness import st
+
+
+@pl.jit.incore
+def add_kernel(
+    a: pl.Tensor[[64, 64], pl.FP32],
+    b: pl.Tensor[[64, 64], pl.FP32],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+):
+    return pl.store(pl.add(pl.load(a, [0, 0], [64, 64]), pl.load(b, [0, 0], [64, 64])), [0, 0], out)
+
+
+@pl.jit
+def add_entry(
+    a: pl.Tensor[[64, 64], pl.FP32],
+    b: pl.Tensor[[64, 64], pl.FP32],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+):
+    return add_kernel(a, b, out)
+
+
+@st.cases(
+    st.case(
+        add_entry,
+        inputs={
+            "a": st.randn((64, 64), pl.FP32, seed=0),
+            "b": st.randn((64, 64), pl.FP32, seed=1),
+        },
+        name="add_64x64_fp32",
+        golden=lambda tensors: tensors["a"] + tensors["b"],
+    ),
+)
+def test_add(case_run):
+    case_run.assert_passed()
+```
+
+### Legacy `PTOTestCase` Class Structure
+
+Existing class-based system tests inherit from `PTOTestCase` and implement required methods. See the example below:
 
 ```python
 """
@@ -453,8 +522,10 @@ Refer to existing tests for more examples:
 
 The [`conftest.py`](conftest.py) provides useful fixtures:
 
-- `test_config`: Session-scoped `RunConfig` built from CLI options
-- `test_runner`: `TestRunner` bound to this item's platform (the compile cache it consults is process-wide, so per-item instances still share compiled binaries)
+- `test_config`: Function-scoped `RunConfig` resolving the current item's active platform, effective compile options (`@pytest.mark.compile(...) > CLI flags`), effective DFX options (`@pytest.mark.dfx(...) > CLI flags`), and any declared `@st.cases(...)` `Case` tolerance overrides (`rtol`, `atol`), matching `test_runner` and `case_run.config`
+- `test_runner`: Function-scoped `TestRunner(test_config)` directly wrapping this item's effective `test_config` (Stage 1 compilation is shared across DFX and non-DFX runs, while Stage 2 DFX execution runs in isolated `<work_dir>/runs/<dfx_tag>/` directories)
+- `case_run`: Runs a declared `@st.cases(...)` `Case` and exposes numeric verification (`case_run.assert_passed()`), effective configuration (`case_run.config`), and per-run DFX artifacts (`case_run.dfx(...)`, `case_run.swimlane()`)
+- Use `case_handle` with `@pytest.mark.stages("compile")` to call a single-chip case repeatedly with different inputs. The harness registers the program once per test and reuses the session worker when eligible. Under `--codegen-only`, the fixture returns `None`.
 - `optimization_strategy`: Current optimization strategy string from `--strategy`
 - `tensor_shape`: Parameterized fixture yielding standard shapes `(64,64)`, `(128,128)`, `(256,256)`
 
@@ -474,8 +545,24 @@ def test_ascend950_specific(test_runner):
 def test_runs_everywhere_fails_on_950(test_runner):
     ...
 
-@pytest.mark.slow  # Long-running test
-def test_large_model(test_runner):
+# Override Stage 1 compile knobs per test, class, or pytest.param(..., marks=...).
+@pytest.mark.compile(memory_planner="pypto", enable_buffer_ir=True)
+def test_with_pypto_planner(case_run):
+    ...
+
+# Enable runtime DFX collection per test or class (skips under --codegen-only).
+@pytest.mark.dfx(swimlane=True)
+def test_swimlane_profile(case_run):
+    ...
+
+# Run a stateful or multi-runtime test in an isolated forked subprocess.
+@pytest.mark.isolated_process(reason="switches ChipWorker runtime bindings")
+def test_multi_runtime(test_config):
+    ...
+
+# Classify tests scheduled outside default PR gating (enforced via PYPTO_CI_TIER).
+@pytest.mark.ci_unscheduled(tier="daily", reason="long stress run")
+def test_daily_stress(case_run):
     ...
 ```
 

@@ -61,8 +61,9 @@ retains `.program`; a restored object has `.program is None`, including when
 another process wins the build race. Disable persistence when `compile()` must
 return IR. Disabling persistence selects compatible private objects separately.
 
-For L3 distributed programs, the persistent cache key excludes the runtime-only
-`DistributedConfig` fields `device_ids`, `num_sub_workers`, and `aicpu_thread_num`.
+For L3 distributed programs, the persistent cache key excludes three fields
+of `DistributedConfig` — `device_ids`, `num_sub_workers`, and the deprecated
+`aicpu_thread_num`.
 Restoration binds the caller's configuration, using defaults when it is omitted.
 Requests with different configurations keep separate live objects in the process
 cache. The disk key still includes the compile-time Simpler runtime ABI selected
@@ -113,7 +114,7 @@ so its forced target header uses the same instruction definitions as the runtime
 | Previous inherited responsibility | Current owner |
 | --------------------------------- | ------------- |
 | SDK root, tool selection, target flags, runtime headers and helper sources | Simpler metadata queries, consumed by PyPTO |
-| AICore compilation and `kernel_entry` linking | PyPTO `KernelCompiler.compile_incore` |
+| AICore compilation and `kernel_entry` linking | PyPTO `KernelCompiler.compile_incore` uses Simpler's flags and linker script to place [the entry at offset zero](language/07-external-kernel-contract.md#raw-device-image-entry) |
 | Simulator kernel shared libraries | PyPTO `KernelCompiler.compile_incore` |
 | Orchestration shared libraries, Build-ID and host threading flags | PyPTO `KernelCompiler.compile_orchestration` |
 | Temporary output validation and cleanup on success/failure | PyPTO; optional `build_dir` selects the temporary parent, not retained intermediates |
@@ -374,10 +375,11 @@ unless the request also names sample tensors, which makes the binding positional
 Serializable `run_config` fields are `platform`, `strategy`, `memory_planner`, `sync_strategy`, `enable_software_pipeline`,
 `allow_reg_spill`, `distributed_config`, `dump_passes`, `dump_ptoas_passes`, `save_kernels`, and
 `save_kernels_dir`; enums use their Python member names. Distributed settings
-accept `device_ids`, `num_sub_workers`, `runtime`, and `aicpu_thread_num`.
-`allow_reg_spill` defaults to `true`. Set it to `false` to compile generated A5
-`reg_scope` VF helpers with `--cce-disable-vf-stack-reserved-ubuf`. Bisheng compilation
-failures retain their original diagnostics.
+accept `device_ids`, `num_sub_workers`, and `runtime`. Existing configurations
+can include `aicpu_thread_num`, but the platform selects the thread count automatically.
+`allow_reg_spill` defaults to `false`, so generated A5 `reg_scope` VF helpers compile
+with `--cce-disable-vf-stack-reserved-ubuf`. Set it to `true` to allow register spills.
+The two settings use separate cache keys. Bisheng compilation failures retain their original diagnostics.
 Warmup reports shared versus private preparation and exits nonzero on failure.
 `stat` reads JSON manifests and declared payload sizes without importing cached
 code, acquiring write locks or repairing entries.

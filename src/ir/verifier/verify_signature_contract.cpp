@@ -141,7 +141,7 @@ class SubmitVisitor : public IRVisitor {
 
   void VisitExpr_(const SubmitPtr& submit) override {
     // The base visitor requires every operand to exist. Still diagnose the
-    // argument gap when a malformed submit contains a null argument.
+    // argument count when a malformed submit contains a null argument.
     const auto& args = submit->args_;
     if (std::find(args.begin(), args.end(), nullptr) == args.end()) {
       IRVisitor::VisitExpr_(submit);
@@ -161,7 +161,7 @@ class SubmitVisitor : public IRVisitor {
       return;
     }
 
-    // Only contexts present on both sides belong to the materialized suffix.
+    // When reporting malformed raw IR, exclude matching context operands from the missing parameter names.
     size_t ctx = 0;
     while (ctx < supplied) {
       const auto& param = params[params.size() - ctx - 1];

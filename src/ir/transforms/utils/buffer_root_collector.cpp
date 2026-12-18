@@ -187,22 +187,21 @@ void BufferRootCollector::VisitStmt_(const AssignStmtPtr& assign) {
         ShareRootCandidates(assign->var_, call->args_[0]);
       }
     } else if (!IsBuiltinOp(op_name)) {
-      auto out_roots = CollectCallOutputRoots(call);
       if (As<TupleType>(call->GetType())) {
         TupleOutputRoots tuple;
+        // Lowering can add writable scratch without a return slot (#3824).
+        // Keep the call so each projection uses its actual returned parameter.
+        tuple.call = call;
         if (follow_reshape_) {
-          tuple.call = call;
           // Collect a single fallback for all projections. The return type's
           // arity does not affect the cost of recording a call.
-          for (const auto& output : out_roots) {
+          for (const auto& output : CollectCallOutputRoots(call)) {
             tuple.writable_roots = UnionCandidates(tuple.writable_roots, output.roots);
           }
-        } else {
-          tuple.outputs = std::move(out_roots);
         }
         tuple_output_roots_[assign->var_.get()] = std::make_shared<const TupleOutputRoots>(std::move(tuple));
       } else {
-        RecordCallReturnRoots(assign->var_, out_roots, call);
+        RecordCallReturnRoots(assign->var_, CollectCallOutputRoots(call), call);
       }
     }
   } else if (auto tuple_get = As<TupleGetItemExpr>(assign->value_)) {
@@ -343,6 +342,15 @@ BufferRootCollector::OutputRoot BufferRootCollector::ResolveTupleOutputRoot(cons
     if (param < arg_count) {
       const auto& arg = tuple.call->args_[param];
       const auto& roots = ResolveRootCandidates(arg);
+      if (!follow_reshape_) {
+        // Only writable arguments can supply an output buffer for fusion.
+        // A forwarded input is not a writeback, even if its type matches.
+        if (param >= callee->param_directions_.size() ||
+            callee->param_directions_[param] == ParamDirection::In) {
+          return {};
+        }
+        return {arg, roots, IsAmbiguous(arg)};
+      }
       if (HasStorageProof(arg)) return {arg, roots, false};
       return {arg, UnionCandidates(roots, tuple.writable_roots), true};
     }

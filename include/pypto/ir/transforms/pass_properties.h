@@ -69,6 +69,40 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
     .required = {IRProperty::CommDomainScopesMaterialized},
     .produced = {IRProperty::CommDomainScopesMaterialized}};
 
+// Runs right after MaterializeCommDomainScopes, before LowerHostTensorCollectives: merges
+// redundant make_session calls that share an engine and an originating window within the
+// anchor-visibility rules documented on the pass itself. Removes calls only, never moves or
+// adds one, so merging needs nothing CommDomainScopesMaterialized didn't already establish.
+// It then stamps each tile submission's completion mode, which classifies the submission by
+// the consumer of its event -- hence AsyncHandleProvenance, produced by the same earlier
+// pass, which is what guarantees that consumer is unique and statically traceable.
+//
+// NoNestedCalls is what lets the pass assume every session operand is already a Var:
+// FlattenCallExpr owns argument extraction, so an inline make_session(...) operand is bound
+// to a temporary long before this pass runs, instead of this pass re-rolling the binding.
+//
+// Declaring it required states that dependency; it does not by itself police it. PassPipeline
+// verifies produced ∩ GetVerifiedProperties() (passes.cpp), and NoNestedCalls is not in that
+// set, so FlattenCallExpr producing it is not automatically checked either. A required property
+// is checked at pass entry only when a VerificationInstrument is installed in BEFORE mode.
+//
+// What the property buys is that a *submission's* session operand is a Var, which is what a
+// completion can later name. It is not a guard on the merge: SessionOrigins resolves an inline
+// make_session(get_comm_ctx(w)) without any dataflow, so un-flattened constructions do merge,
+// and correctly. Run on un-flattened IR the pass's own produced property is what fails --
+// CheckSessionOperand reports the operand that is not a Var -- rather than a wrong merge being
+// made.
+//
+// Ordering note: AsyncHandleProvenance's event/session pairing check must run BEFORE this
+// pass deduplicates. A GET submitted on s1 followed by wait_event(e, s2) has to be reported
+// even when s1 and s2 share a reuse key -- merging first would rewrite s2 to s1 and erase
+// the mismatch. MaterializeCommDomainScopes produces (and the pipeline verifies) that
+// property one slot earlier, which is what keeps the distinction visible.
+inline const PassProperties kMaterializeAsyncSessionsProperties{
+    .required = {IRProperty::NoNestedCalls, IRProperty::CommDomainScopesMaterialized,
+                 IRProperty::AsyncHandleProvenance},
+    .produced = {IRProperty::AsyncSessionsMaterialized}};
+
 // -- LowerL2TensorCollectives pass (runs before DeriveCallDirections)
 //    Rewrites a managed collective written in a CHIP/L2 orchestration body into a
 //    call to a synthesized AIV kernel backed by the builtin template source. It
@@ -76,13 +110,10 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
 //    emitted call gets its argument directions and task edges derived like any
 //    other kernel call — that is what orders compute -> collective -> consume.
 //    That ordering constraint is a pipeline-position fact, not an IRProperty.
-//    The rewrite swaps one call for another within the existing vocabulary, and
-//    the synthesized function returns its InOut `target` parameter through an
-//    explicit ReturnStmt, so nothing is produced or invalidated. The contiguity
-//    check reads each kernel's writeback map off its ReturnStmt, hence the
-//    ReturnParamsExplicit requirement.
+//    FlattenCallExpr lifts collective calls out of returns. NormalizeReturnOrder
+//    makes kernel writebacks explicit for the operand contiguity check.
 inline const PassProperties kLowerL2TensorCollectivesProperties{
-    .required = {IRProperty::ReturnParamsExplicit}};
+    .required = {IRProperty::NoNestedCalls, IRProperty::ReturnParamsExplicit}};
 
 // Rebuild control flow before direction/dependency/runtime-scope analysis.
 // ReturnParamsExplicit supplies the unambiguous return-slot -> parameter map.

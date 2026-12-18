@@ -142,11 +142,7 @@ std::vector<OutParamReturnMapping> BuildOutParamReturnMappings(const FunctionPtr
 
   std::unordered_map<const Var*, ExprPtr> loop_return_to_init;
   for (const auto& stmt : body_stmts) {
-    if (auto loop = As<ForStmt>(stmt)) {
-      for (size_t i = 0; i < loop->return_vars_.size() && i < loop->iter_args_.size(); ++i) {
-        loop_return_to_init[loop->return_vars_[i].get()] = loop->iter_args_[i]->initValue_;
-      }
-    } else if (auto loop = As<WhileStmt>(stmt)) {
+    if (auto loop = As<LoopStmt>(stmt)) {
       for (size_t i = 0; i < loop->return_vars_.size() && i < loop->iter_args_.size(); ++i) {
         loop_return_to_init[loop->return_vars_[i].get()] = loop->iter_args_[i]->initValue_;
       }

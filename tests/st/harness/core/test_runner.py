@@ -18,9 +18,11 @@ Orchestrates the full test execution pipeline:
 5. Validate results
 """
 
+import fcntl
 import json
 import logging
 import math
+import os
 import queue
 import shlex
 import shutil
@@ -30,8 +32,9 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -46,13 +49,12 @@ from pypto.backend import (
     reset_for_testing,
     set_backend_type,
 )
+from pypto.ir.pass_manager import OptimizationStrategy
 from pypto.pypto_core import LogLevel, _set_thread_log_level
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime.golden_writer import (
     _data_dir_has_files,
-    _extract_compute_golden,
     _materialize_tensors,
-    _save_data_files,
     generate_golden_source,
 )
 from pypto.runtime.runner import (
@@ -64,8 +66,10 @@ from pypto.runtime.runner import (
 )
 from pypto.runtime.tensor_spec import TensorSpec as RuntimeTensorSpec
 
+from harness.core.case import top_distributed_orchestrator
 from harness.core.environment import activated_shell_command
 from harness.core.harness import PTOTestCase, platform_to_backend
+from harness.core.kernel_source import TensorDescriptor
 from harness.core.kernel_source import program_build_lock as _get_program_lock
 
 # tests/st/harness/core/test_runner.py -> tests/st/ -> project root
@@ -131,6 +135,15 @@ _executed_device: dict[str, int] = {}
 # future. This gives the device-pool path the same property.
 _execute_futures: "dict[str, tuple[Future, tuple[float, float]]]" = {}
 _execute_futures_lock = threading.Lock()
+_exec_dfx_by_key: dict[str, DfxOptions] = {}
+_prepared_executed: set[str] = set()
+_inline_exec_dirs: dict[str, Path] = {}
+_temp_inline_dirs: list[Path] = []
+_exec_dir_lock = threading.Lock()
+_golden_write_lock = threading.Lock()
+_EXEC_DIR_SKIP_NAMES = frozenset(
+    {"runs", "data", "dfx_outputs", "golden.py", "execute.log", ".runs.lock", ".golden.lock"}
+)
 
 # Single-slot stash of the device id the most-recently-resolved test ran on.
 # pytest's item loop is single-threaded, so one slot is enough: TestRunner.run
@@ -143,6 +156,8 @@ _device_pool: "queue.Queue[int] | None" = None
 _execute_pool: ThreadPoolExecutor | None = None
 _compile_pools: list[ThreadPoolExecutor] = []
 _pipeline_ctx: dict = {}
+_pipeline_pid: int | None = None
+_submitter_thread: threading.Thread | None = None
 
 # Upper bound on the task-submit execute pool size.  In task-submit mode every
 # case's device run is submitted at once (task-submit schedules them), so the
@@ -160,10 +175,61 @@ _DEFAULT_EXECUTE_WORKERS = 0
 # writes to isolated dirs and runs concurrently.
 
 
+@dataclass(frozen=True)
+class CompileOverrides:
+    """Resolved ``@pytest.mark.compile(...)`` knobs and explicit override keys for a test item."""
+
+    strategy: OptimizationStrategy = OptimizationStrategy.Default
+    memory_planner: MemoryPlanner | None = None
+    enable_pypto_l0c_double_buffer: bool | None = None
+    enable_buffer_ir: bool = True
+    codegen_only: bool = False
+    dump_passes: bool = False
+    sync_strategy: passes.AutoSyncStrategy | None = None
+    enable_software_pipeline: bool | None = None
+    runtime: passes.RuntimeKind | None = None
+    num_sub_workers: int = 0
+    aicpu_thread_num: int = 0
+    explicit_keys: frozenset[str] = frozenset()
+
+
+def bind_compile_overrides(test_case: Any, overrides: CompileOverrides | None) -> None:
+    """Attach per-item explicit ``@pytest.mark.compile(...)`` overrides onto *test_case*."""
+    if overrides is not None and overrides.explicit_keys:
+        test_case._compile_overrides = overrides
+
+
+def bind_multi_card(test_case: Any, multi_card: int | None) -> None:
+    """Attach per-item ``@pytest.mark.multi_card(n)`` device count onto *test_case*."""
+    if multi_card is not None:
+        test_case._bound_multi_card = multi_card
+
+
+def _with_work_dir(result: RunResult, work_dir: Path | None) -> RunResult:
+    """Attach *work_dir* onto *result* so ``CaseRun.work_dir`` always resolves to a ``Path``."""
+    if work_dir is not None:
+        object.__setattr__(result, "_work_dir", work_dir)
+    return result
+
+
+def _effective_compile_overrides(
+    test_case: Any, explicit: CompileOverrides | None = None
+) -> CompileOverrides | None:
+    if explicit is not None and explicit.explicit_keys:
+        return explicit
+    attached = getattr(test_case, "_compile_overrides", None)
+    if isinstance(attached, CompileOverrides) and attached.explicit_keys:
+        return attached
+    return None
+
+
 def _cache_key(
     tc: PTOTestCase,
     resolved_platform: str | None = None,
     session_memory_planner: MemoryPlanner | None = None,
+    compile_overrides: CompileOverrides | None = None,
+    *,
+    session_software_pipeline: bool = False,
 ) -> str:
     """Key the test name, platform, planner and optional Buffer representation.
 
@@ -187,25 +253,404 @@ def _cache_key(
             resolved_platform = None
     if not resolved_platform:
         raise ValueError(f"cannot key an artifact for {tc.get_name()}: no platform resolved or bound")
-    planner = _resolve_case_memory_planner(tc, session_memory_planner)
+    planner = _resolve_case_memory_planner(tc, session_memory_planner, compile_overrides)
     planner_tag = planner.name.lower() if planner is not None else "default"
-    representation = "@buffer_ir" if _case_uses_buffer_ir(tc) else ""
-    return f"{tc.get_name()}@{resolved_platform}@{planner_tag}{representation}"
+    sw_pipe = _resolve_case_software_pipeline(tc, compile_overrides)
+    eff_sw = sw_pipe if sw_pipe is not None else (True if session_software_pipeline else None)
+    representation = (
+        "@buffer_ir" if _case_uses_buffer_ir(tc, compile_overrides, enable_software_pipeline=eff_sw) else ""
+    )
+    strategy = _resolve_case_strategy(tc, compile_overrides)
+    strategy_tag = (
+        f"@{strategy.name.lower()}"
+        if strategy is not None and strategy != OptimizationStrategy.Default
+        else ""
+    )
+    l0c_db = _resolve_case_l0c_double_buffer(tc, compile_overrides)
+    l0c_tag = f"@l0cdb{int(l0c_db)}" if l0c_db is not None else ""
+    cg_tag = "@cgonly" if _case_is_codegen_only(tc, compile_overrides) else ""
+    dp_tag = "@dumppasses" if _case_dumps_passes(tc, compile_overrides) else ""
+    sync = _resolve_case_sync_strategy(tc, compile_overrides)
+    sync_tag = f"@sync_{sync.name.lower()}" if sync is not None else ""
+    sw_tag = f"@swpipe{int(eff_sw)}" if eff_sw is not None else ""
+    rt = _resolve_case_runtime(tc, compile_overrides)
+    rt_tag = f"@rt_{passes.runtime_kind_to_name(rt)}" if rt is not None else ""
+    subw = _resolve_case_num_sub_workers(tc, compile_overrides)
+    subw_tag = f"@subw{subw}" if subw else ""
+    aicpu = _resolve_case_aicpu_thread_num(tc, compile_overrides)
+    aicpu_tag = f"@aicpu{aicpu}" if aicpu else ""
+    mc = _resolve_case_multi_card(tc)
+    mc_tag = f"@mc{mc}" if mc is not None else ""
+    return (
+        f"{tc.get_name()}@{resolved_platform}@{planner_tag}{representation}"
+        f"{strategy_tag}{l0c_tag}{cg_tag}{dp_tag}{sync_tag}{sw_tag}{rt_tag}{subw_tag}{aicpu_tag}{mc_tag}"
+    )
 
 
-def _case_uses_buffer_ir(test_case: PTOTestCase) -> bool:
-    """Keep older duck-typed cases on their existing compile path."""
+def _extract_case_dfx(tc: Any) -> DfxOptions | None:
+    """Return any explicit per-case :class:`DfxOptions` carried by a legacy ``PTOTestCase``."""
+    getter = getattr(tc, "get_dfx_options", None)
+    if callable(getter):
+        dfx = getter()
+        if isinstance(dfx, DfxOptions):
+            return dfx
+    cfg_dfx_fn = getattr(getattr(tc, "config", None), "dfx_options", None)
+    if callable(cfg_dfx_fn):
+        cfg_dfx = cfg_dfx_fn()
+        if isinstance(cfg_dfx, DfxOptions) and cfg_dfx.any():
+            return cfg_dfx
+    return None
+
+
+def _resolve_case_dfx(tc: Any, base_dfx: DfxOptions | None = None) -> DfxOptions:
+    """Resolve effective :class:`DfxOptions` for *tc* over *base_dfx*.
+
+    ``Case`` carries no DFX settings (DFX is configured via
+    ``@pytest.mark.dfx(...)`` or CLI flags). Legacy ``PTOTestCase`` subclasses
+    that pass ``RunConfig(enable_...)`` still merge non-zero / ``True`` fields
+    over *base_dfx*.
+    """
+    base = base_dfx if isinstance(base_dfx, DfxOptions) else DfxOptions()
+    case_dfx = _extract_case_dfx(tc)
+    if case_dfx is None:
+        return base
+    return DfxOptions(
+        enable_chip_swimlane=case_dfx.enable_chip_swimlane or base.enable_chip_swimlane,
+        enable_dump_args=case_dfx.enable_dump_args or base.enable_dump_args,
+        enable_pmu=case_dfx.enable_pmu or base.enable_pmu,
+        enable_dep_gen=case_dfx.enable_dep_gen or base.enable_dep_gen,
+        enable_scope_stats=case_dfx.enable_scope_stats or base.enable_scope_stats,
+    )
+
+
+def _dfx_run_tag(dfx: DfxOptions | None) -> str:
+    """Return a deterministic Stage 2 execution directory tag, or ``""`` when off."""
+    if dfx is None or not dfx.any():
+        return ""
+    return (
+        f"dfx_sw{dfx.enable_chip_swimlane}"
+        f"_da{dfx.enable_dump_args}"
+        f"_pmu{dfx.enable_pmu}"
+        f"_dep{int(dfx.enable_dep_gen)}"
+        f"_sc{int(dfx.enable_scope_stats)}"
+    )
+
+
+def _exec_cache_key(cache_k: str, dfx: DfxOptions | None) -> str:
+    """Combine Stage 1 *cache_k* with Stage 2 *dfx* tag for execution isolation."""
+    tag = _dfx_run_tag(dfx)
+    return f"{cache_k}@{tag}" if tag else cache_k
+
+
+def _symlink_if_missing(link_path: Path, target: Path) -> None:
+    if link_path.exists() or link_path.is_symlink():
+        return
+    try:
+        link_path.symlink_to(target)
+    except FileExistsError:
+        pass
+
+
+def _execution_work_dir(compiled_work_dir: Path, dfx: DfxOptions | None) -> Path:
+    """Materialize and return the Stage 2 execution view for *(compiled_work_dir, dfx)*."""
+    tag = _dfx_run_tag(dfx)
+    if not tag:
+        return compiled_work_dir
+    exec_dir = compiled_work_dir / "runs" / tag
+    with _exec_dir_lock, (compiled_work_dir / ".runs.lock").open("a") as flock_fh:
+        fcntl.flock(flock_fh, fcntl.LOCK_EX)
+        exec_dir.mkdir(parents=True, exist_ok=True)
+        if (compiled_work_dir / "kernel_config.py").exists():
+            (compiled_work_dir / "cache").mkdir(exist_ok=True)
+        for entry in compiled_work_dir.iterdir():
+            if entry.name in _EXEC_DIR_SKIP_NAMES or entry.name.startswith(".execute"):
+                continue
+            _symlink_if_missing(exec_dir / entry.name, Path("..") / ".." / entry.name)
+        src_golden = compiled_work_dir / "golden.py"
+        dst_golden = exec_dir / "golden.py"
+        if src_golden.is_file() and not dst_golden.exists():
+            tmp_golden = exec_dir / f".golden.py.{os.getpid()}.{threading.get_ident()}.tmp"
+            shutil.copy2(src_golden, tmp_golden)
+            tmp_golden.replace(dst_golden)
+        src_data = compiled_work_dir / "data"
+        if src_data.is_dir():
+            dst_data = exec_dir / "data"
+            dst_data.mkdir(exist_ok=True)
+            for sub in ("in", "out"):
+                if (src_data / sub).exists():
+                    _symlink_if_missing(dst_data / sub, Path("..") / ".." / ".." / "data" / sub)
+    return exec_dir
+
+
+def _case_uses_buffer_ir(
+    test_case: PTOTestCase,
+    compile_overrides: CompileOverrides | None = None,
+    *,
+    enable_software_pipeline: bool | None = None,
+) -> bool:
+    """Keep older duck-typed cases on their existing compile path unless overridden by marker."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "enable_buffer_ir" in ovr.explicit_keys:
+        return ovr.enable_buffer_ir
+    eff_sw = (
+        enable_software_pipeline
+        if enable_software_pipeline is not None
+        else _resolve_case_software_pipeline(test_case, compile_overrides)
+    )
+    if eff_sw is True and not getattr(test_case, "_bound_enable_buffer_ir_explicit", False):
+        return False
     getter = getattr(test_case, "get_enable_buffer_ir", None)
     return getter is not None and getter() is True
 
 
+def _case_is_codegen_only(test_case: Any, compile_overrides: CompileOverrides | None = None) -> bool:
+    """Return True when per-item ``@pytest.mark.compile(codegen_only=True)`` is active."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "codegen_only" in ovr.explicit_keys:
+        return ovr.codegen_only
+    getter = getattr(test_case, "get_codegen_only", None)
+    return (getter() is True) if callable(getter) else False
+
+
+def _case_dumps_passes(test_case: Any, compile_overrides: CompileOverrides | None = None) -> bool:
+    """Return True when per-item ``@pytest.mark.compile(dump_passes=True)`` is active."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "dump_passes" in ovr.explicit_keys:
+        return ovr.dump_passes
+    getter = getattr(test_case, "get_dump_passes", None)
+    return (getter() is True) if callable(getter) else False
+
+
+def _case_is_stage1_only(test_case: Any) -> bool:
+    """Return True only when *test_case* explicitly carries ``_stage1_only is True``."""
+    return getattr(test_case, "_stage1_only", False) is True
+
+
+def _resolve_case_strategy(
+    test_case: PTOTestCase, compile_overrides: CompileOverrides | None = None
+) -> OptimizationStrategy:
+    """Resolve ``OptimizationStrategy`` with ``@pytest.mark.compile`` beating legacy getters."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "strategy" in ovr.explicit_keys:
+        return ovr.strategy
+    getter = getattr(test_case, "get_strategy", None)
+    strategy = getter() if callable(getter) else None
+    return strategy if strategy is not None else OptimizationStrategy.Default
+
+
+def _resolve_case_l0c_double_buffer(
+    test_case: PTOTestCase, compile_overrides: CompileOverrides | None = None
+) -> bool | None:
+    """Resolve ``enable_pypto_l0c_double_buffer`` with ``@pytest.mark.compile`` beating legacy getters."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "enable_pypto_l0c_double_buffer" in ovr.explicit_keys:
+        return ovr.enable_pypto_l0c_double_buffer
+    getter = getattr(test_case, "get_enable_pypto_l0c_double_buffer", None)
+    return getter() if callable(getter) else None
+
+
+def _resolve_case_sync_strategy(
+    test_case: Any, compile_overrides: CompileOverrides | None = None
+) -> passes.AutoSyncStrategy | None:
+    """Resolve ``sync_strategy`` from ``@pytest.mark.compile`` or case config."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "sync_strategy" in ovr.explicit_keys:
+        return ovr.sync_strategy
+    getter = getattr(test_case, "get_sync_strategy", None)
+    if callable(getter):
+        val = getter()
+        if isinstance(val, passes.AutoSyncStrategy):
+            return val
+    cfg_val = getattr(getattr(test_case, "config", None), "sync_strategy", None)
+    return cfg_val if isinstance(cfg_val, passes.AutoSyncStrategy) else None
+
+
+def _resolve_case_software_pipeline(
+    test_case: Any, compile_overrides: CompileOverrides | None = None
+) -> bool | None:
+    """Resolve ``enable_software_pipeline`` from ``@pytest.mark.compile`` or case config."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "enable_software_pipeline" in ovr.explicit_keys:
+        return ovr.enable_software_pipeline
+    getter = getattr(test_case, "get_enable_software_pipeline", None)
+    if callable(getter):
+        val = getter()
+        if type(val) is bool:
+            return val
+    cfg_val = getattr(getattr(test_case, "config", None), "enable_software_pipeline", None)
+    return cfg_val if type(cfg_val) is bool else None
+
+
+def _resolve_case_runtime(
+    test_case: Any, compile_overrides: CompileOverrides | None = None
+) -> passes.RuntimeKind | None:
+    """Resolve ``runtime`` (:class:`RuntimeKind`) from ``@pytest.mark.compile`` or case bindings."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "runtime" in ovr.explicit_keys:
+        return ovr.runtime
+    getter = getattr(test_case, "get_runtime", None)
+    if callable(getter):
+        val = getter()
+        if isinstance(val, passes.RuntimeKind):
+            return val
+    return None
+
+
+def _resolve_case_num_sub_workers(test_case: Any, compile_overrides: CompileOverrides | None = None) -> int:
+    """Resolve ``num_sub_workers`` for L3+ distributed compilation and execution."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "num_sub_workers" in ovr.explicit_keys:
+        return ovr.num_sub_workers
+    getter = getattr(test_case, "get_num_sub_workers", None)
+    if callable(getter):
+        val = getter()
+        if type(val) is int:
+            return val
+    return 0
+
+
+def _resolve_case_aicpu_thread_num(test_case: Any, compile_overrides: CompileOverrides | None = None) -> int:
+    """Resolve ``aicpu_thread_num`` for L3+ distributed compilation and execution."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "aicpu_thread_num" in ovr.explicit_keys:
+        return ovr.aicpu_thread_num
+    getter = getattr(test_case, "get_aicpu_thread_num", None)
+    if callable(getter):
+        bound_val = getter()
+        if type(bound_val) is int and bound_val:
+            return bound_val
+    cfg_val = getattr(getattr(test_case, "config", None), "aicpu_thread_num", None)
+    return cfg_val if type(cfg_val) is int else 0
+
+
+def _resolve_case_multi_card(test_case: Any) -> int | None:
+    """Return the bound ``@pytest.mark.multi_card(n)`` rank count, or ``None``."""
+    getter = getattr(test_case, "get_multi_card", None)
+    if callable(getter):
+        bound = getter()
+        if type(bound) is int:
+            return bound
+    direct = getattr(test_case, "_bound_multi_card", None)
+    if type(direct) is int:
+        return direct
+    return _current_item_multi_card["value"]
+
+
+def _is_distributed_program(program: Any) -> bool:
+    """Return True when *program* contains an L3+ hierarchy function."""
+    if not isinstance(program, ir.Program):
+        return False
+    return top_distributed_orchestrator(program) is not None or any(
+        f.level is not None and ir.level_to_linqu_level(f.level) >= 3 for f in program.functions.values()
+    )
+
+
+def _is_distributed_artifact_dir(work_dir: Path) -> bool:
+    """Return True when *work_dir* holds an L3+ ``distributed_meta.json`` artifact."""
+    return (work_dir / "distributed_meta.json").is_file()
+
+
+def _static_dynamic_leading_rank_count(test_case: Any, program: ir.Program) -> int | None:
+    """Derive a dynamic leading rank count from static ``inputs`` descriptors without Torch allocation."""
+    import torch  # noqa: PLC0415
+    from pypto.ir.param_info import _extract_func_param_infos  # noqa: PLC0415
+
+    top_orch = top_distributed_orchestrator(program)
+    if top_orch is None:
+        return None
+    raw_inputs = getattr(test_case, "inputs", None)
+    if not isinstance(raw_inputs, dict):
+        return None
+    param_infos, _, _ = _extract_func_param_infos(top_orch, host_entry=True)
+    for info in param_infos:
+        if info.shape is None or not info.shape or info.shape[0] != -1:
+            continue
+        val = raw_inputs.get(info.name)
+        if isinstance(val, TensorDescriptor) and len(val.shape) == len(info.shape) and val.shape[0] >= 1:
+            return int(val.shape[0])
+        if isinstance(val, torch.Tensor) and len(val.shape) == len(info.shape) and int(val.shape[0]) >= 1:
+            return int(val.shape[0])
+    return None
+
+
+def _resolve_compile_rank_count(test_case: Any, program: ir.Program) -> int:
+    """Resolve Stage 1 placeholder rank count for an L3+ program."""
+    mc = _resolve_case_multi_card(test_case)
+    if mc is not None:
+        return mc
+    dyn_ranks = _static_dynamic_leading_rank_count(test_case, program)
+    if dyn_ranks is not None:
+        return dyn_ranks
+    return 1
+
+
+def _discover_leaf_chip_dirs(work_dir: Path) -> list[Path]:
+    """Recursively discover chip directories containing ``kernel_config.py`` under ``next_levels/``."""
+    next_levels = work_dir / "next_levels"
+    if not next_levels.is_dir():
+        return []
+    return [kc.parent for kc in sorted(next_levels.rglob("kernel_config.py"))]
+
+
+def _prebuild_distributed_chips(work_dir: Path, resolved_platform: str) -> None:
+    """Prebuild all leaf chip C++ binaries under ``next_levels/`` card-free on CPU."""
+    chip_dirs = _discover_leaf_chip_dirs(work_dir)
+    if not chip_dirs:
+        return
+    from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
+
+    for chip_dir in chip_dirs:
+        _compile_and_assemble(chip_dir, resolved_platform)
+
+
+def _verify_compiled_artifacts(
+    work_dir: Path,
+    test_name: str,
+    *,
+    is_distributed: bool,
+    codegen_only: bool,
+) -> None:
+    """Verify expected codegen outputs exist in *work_dir* for L2 or L3+ builds."""
+    if is_distributed or _is_distributed_artifact_dir(work_dir):
+        if not (work_dir / "distributed_meta.json").is_file():
+            raise ValueError(f"No distributed_meta.json generated for {test_name}")
+        if not (work_dir / "orchestration" / "host_orch.py").is_file():
+            raise ValueError(f"No distributed host_orch.py generated for {test_name}")
+        return
+
+    # External kernels are referenced in the manifest at their original path
+    # (not copied into the artifact), so accept them even when no kernel .cpp is
+    # generated under kernels/.
+    config_path = work_dir / "kernel_config.py"
+    kernels_in_manifest = config_path.exists() and '"func_id"' in config_path.read_text()
+    has_kernel_sources = bool(list((work_dir / "kernels").rglob("*.cpp"))) or (
+        codegen_only and bool(list((work_dir / "kernels").rglob("*.pto")))
+    )
+    if not has_kernel_sources and not kernels_in_manifest:
+        raise ValueError(f"No kernels generated for {test_name}")
+    if not list((work_dir / "orchestration").glob("*.cpp")):
+        raise ValueError(
+            f"No orchestration generated for {test_name}. "
+            "Ensure your @pl.program includes an orchestration function "
+            "(decorated with @pl.function(type=pl.FunctionType.Orchestration))."
+        )
+
+
+def _coalesce(*values: Any) -> Any:
+    """Return the first non-``None`` value in *values*, or ``None``."""
+    return next((v for v in values if v is not None), None)
+
+
 def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs: Any) -> Any:
-    """Apply the case's representation in the thread that actually compiles it.
+    """Apply the case's representation and compile knobs in the thread that compiles it.
 
     A parent-thread PassContext cannot configure the precompile pool. Capture
     the actual final pass output so numerical success cannot hide a legacy run.
     """
-    enabled = _case_uses_buffer_ir(test_case)
+    compile_overrides: CompileOverrides | None = kwargs.pop("compile_overrides", None)
+    codegen_only = bool(kwargs.pop("codegen_only", False)) or _case_is_codegen_only(
+        test_case, compile_overrides
+    )
 
     final_program: ir.Program | None = None
 
@@ -216,19 +661,80 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
     outer = passes.PassContext.current()
     instruments = list(outer.get_instruments()) if outer is not None else []
     instruments.append(passes.CallbackInstrument(after_pass=capture_final, name="BufferAcceptance"))
-    planner = kwargs.pop("memory_planner", None)
-    if planner is None:
-        planner = outer.get_memory_planner() if outer is not None else MemoryPlanner.PYPTO
-    inherited: dict[str, Any] = {}
+
+    planner = _coalesce(
+        kwargs.pop("memory_planner", None),
+        outer.get_memory_planner() if outer is not None else None,
+        MemoryPlanner.PYPTO,
+    )
+    l0c_db = _coalesce(
+        kwargs.pop("enable_pypto_l0c_double_buffer", None),
+        _resolve_case_l0c_double_buffer(test_case, compile_overrides),
+        outer.get_enable_pypto_l0c_double_buffer() if outer is not None else None,
+        False,
+    )
+    sw_pipe = _coalesce(
+        kwargs.pop("enable_software_pipeline", None),
+        _resolve_case_software_pipeline(test_case, compile_overrides),
+        outer.get_enable_software_pipeline() if outer is not None else None,
+        False,
+    )
+    enabled = _case_uses_buffer_ir(test_case, compile_overrides, enable_software_pipeline=sw_pipe)
+    rt_kind = _coalesce(
+        kwargs.pop("runtime", None),
+        _resolve_case_runtime(test_case, compile_overrides),
+        outer.get_runtime() if outer is not None else None,
+        passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
+    )
+    sync_strat = _coalesce(
+        kwargs.pop("sync_strategy", None),
+        _resolve_case_sync_strategy(test_case, compile_overrides),
+        outer.get_sync_strategy() if outer is not None else None,
+        passes.AutoSyncStrategy.EVENT,
+    )
+
+    if codegen_only and "skip_ptoas" not in kwargs:
+        from pypto.jit.decorator import _ptoas_available  # noqa: PLC0415
+
+        if not _ptoas_available():
+            kwargs["skip_ptoas"] = True
+
+    if _is_distributed_program(program) and "distributed_config" not in kwargs:
+        from pypto.ir.distributed_compiled_program import DistributedConfig  # noqa: PLC0415
+
+        n_ranks = _resolve_compile_rank_count(test_case, program)
+        kwargs["distributed_config"] = DistributedConfig(
+            device_ids=list(range(n_ranks)),
+            num_sub_workers=_resolve_case_num_sub_workers(test_case, compile_overrides),
+            runtime=passes.runtime_kind_to_name(rt_kind),
+            aicpu_thread_num=_resolve_case_aicpu_thread_num(test_case, compile_overrides),
+        )
+
     if outer is not None:
-        inherited = {
-            "verification_level": outer.get_verification_level(),
-            "diagnostic_phase": outer.get_diagnostic_phase(),
-            "disabled_diagnostics": outer.get_disabled_diagnostics(),
-            "enable_pypto_l0c_double_buffer": outer.get_enable_pypto_l0c_double_buffer(),
-            "runtime": outer.get_runtime(),
-        }
-    with passes.PassContext(instruments, memory_planner=planner, enable_buffer_ir=enabled, **inherited):
+        vlevel = outer.get_verification_level()
+        dphase = outer.get_diagnostic_phase()
+        disabled_diag = outer.get_disabled_diagnostics()
+        report_hw_loops = outer.get_report_hardware_loops()
+    else:
+        vlevel = passes.get_default_verification_level()
+        dphase = passes.get_default_diagnostic_phase()
+        disabled_diag = passes.DiagnosticCheckSet()
+        disabled_diag.insert(passes.DiagnosticCheck.UnusedControlFlowResult)
+        report_hw_loops = False
+
+    with passes.PassContext(
+        instruments,
+        verification_level=vlevel,
+        diagnostic_phase=dphase,
+        disabled_diagnostics=disabled_diag,
+        memory_planner=planner,
+        enable_pypto_l0c_double_buffer=l0c_db,
+        runtime=rt_kind,
+        enable_buffer_ir=enabled,
+        enable_software_pipeline=sw_pipe,
+        report_hardware_loops=report_hw_loops,
+        sync_strategy=sync_strat,
+    ):
         compiled = ir.compile(program, **kwargs)
 
     if not enabled:
@@ -237,23 +743,28 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
     if final_program is None:
         raise ValueError(f"Buffer case {test_case.get_name()} produced no final pass output")
     devices = [f for f in final_program.functions.values() if ir.is_incore_type(f.func_type)]
-    if not devices or any(
+    if (not devices and not _is_distributed_program(final_program)) or any(
         f.ir_stage != ir.FunctionIRStage.Buffer
         and ("buffer_ir_selected" not in f.attrs or f.attrs["buffer_ir_selected"])
         for f in devices
     ):
         raise ValueError(f"Buffer case {test_case.get_name()} did not select/convert every device function")
-    receipt = Path(kwargs["output_dir"]) / "buffer_ir.msgpack"
-    receipt.write_bytes(ir.serialize(final_program))
+    if devices:
+        receipt = Path(kwargs["output_dir"]) / "buffer_ir.msgpack"
+        receipt.write_bytes(ir.serialize(final_program))
     return compiled
 
 
-# The platform of the item pytest is currently setting up or running, published
-# by the system-test ``pytest_runtest_setup`` hook. This is how a per-item
-# platform reaches the session-scoped ``test_runner`` fixture: module- and
-# session-scoped fixtures in the suite request that fixture, so it cannot itself
-# be function-scoped without turning every one of them into a ScopeMismatch.
+# The platform and effective DFX of the item pytest is currently setting up or
+# running, published by ``pytest_runtest_setup`` so module-level helpers like
+# ``artifact_work_dir`` and standalone ``TestRunner()`` instances agree with the
+# active item's function-scoped ``test_config`` and ``test_runner`` fixtures.
 _current_item_platform: dict[str, str | None] = {"value": None}
+_current_item_dfx: dict[str, DfxOptions | None] = {"value": None}
+_current_item_compile: dict[str, CompileOverrides | None] = {"value": None}
+_current_item_multi_card: dict[str, int | None] = {"value": None}
+_current_item_precompile_cases: dict[str, tuple[Any, ...]] = {"value": ()}
+_current_item_stages: dict[str, tuple[str, ...] | None] = {"value": None}
 
 
 def set_current_item_platform(platform: str | None) -> None:
@@ -263,6 +774,36 @@ def set_current_item_platform(platform: str | None) -> None:
         platform: The item's platform, or ``None`` between items.
     """
     _current_item_platform["value"] = platform
+
+
+def set_current_item_dfx(dfx: DfxOptions | None) -> None:
+    """Publish (or, with ``None``, retract) the effective DFX of the running item."""
+    _current_item_dfx["value"] = dfx
+
+
+def set_current_item_compile(overrides: CompileOverrides | None) -> None:
+    """Publish (or, with ``None``, retract) the ``@pytest.mark.compile`` state of the running item."""
+    _current_item_compile["value"] = overrides
+
+
+def set_current_item_multi_card(multi_card: int | None) -> None:
+    """Publish (or, with ``None``, retract) the ``@pytest.mark.multi_card(n)`` count of the running item."""
+    _current_item_multi_card["value"] = multi_card
+
+
+def set_current_item_precompile_cases(cases: tuple[Any, ...]) -> None:
+    """Publish (or, with ``()``, retract) the ``@st.precompile(...)`` cases of the running item."""
+    _current_item_precompile_cases["value"] = cases
+
+
+def set_current_item_stages(stages: tuple[str, ...] | None) -> None:
+    """Publish (or, with ``None``, retract) the effective ``@pytest.mark.stages(...)`` tuple of the item."""
+    _current_item_stages["value"] = stages
+
+
+def get_current_item_stages() -> tuple[str, ...] | None:
+    """Return the effective ``@pytest.mark.stages(...)`` tuple published for the running item."""
+    return _current_item_stages["value"]
 
 
 def _install_backend(backend_type: BackendType) -> None:
@@ -344,16 +885,22 @@ def _resolve_platform(config_platform: str, test_case: PTOTestCase | None = None
 def _resolve_case_memory_planner(
     test_case: PTOTestCase,
     session_memory_planner: MemoryPlanner | None,
+    compile_overrides: CompileOverrides | None = None,
 ) -> MemoryPlanner | None:
     """Resolve planner precedence for a system-test compilation.
 
-    A test case that deliberately selects a planner remains authoritative.
-    Otherwise a planner carried by the case's own ``RunConfig`` wins, followed
-    by the session-wide ``--memory-planner`` override. Returning ``None`` keeps
-    the normal compiler default.
+    An explicit ``@pytest.mark.compile(memory_planner=...)`` override on the
+    active test item (including ``None`` / ``"default"``) always wins. Next, a
+    test case that deliberately selects a planner (including an explicit
+    ``Case.bind_item(memory_planner=None)`` reset) remains authoritative over
+    its ``RunConfig``, followed by the session-wide ``--memory-planner``
+    override. Returning ``None`` keeps the normal compiler default.
     """
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "memory_planner" in ovr.explicit_keys:
+        return ovr.memory_planner
     planner = test_case.get_memory_planner()
-    if planner is not None:
+    if planner is not None or getattr(test_case, "_bound_memory_planner_explicit", False):
         return planner
     case_config = getattr(test_case, "config", None)
     planner = getattr(case_config, "memory_planner", None)
@@ -371,14 +918,15 @@ def _default_work_dir(test_name: str) -> Path:
 def _inline_work_dir(config: RunConfig, test_name: str, resolved_platform: str) -> "tuple[Path, bool]":
     """Pick the ``_run_inline`` build directory. Returns ``(work_dir, is_temp)``.
 
-    - ``--save-kernels``: a persistent, named directory (never cleaned up here).
-    - otherwise a temp dir. When the case will borrow a card via task-submit, the
-      device step runs in a separate host process (via runuser) that must READ
-      work_dir, and a private-/tmp ``mkdtemp`` isn't guaranteed cross-user
-      visible — so mirror the pipeline path and place it under the repo-local
-      ``build_output``. A plain /tmp dir is fine for the in-process device run.
+    - ``--save-kernels`` (or explicit ``save_kernels_dir``): a persistent, named directory.
+    - otherwise a temp dir retained for the pytest item and cleaned up via fixture finalizer.
+      When the case will borrow a card via task-submit, place it under repo-local
+      ``build_output`` so cross-user child processes can read it.
     """
-    if config.save_kernels:
+    persist_kernels = bool(config.save_kernels_dir) or bool(
+        getattr(config, "_cli_save_kernels", config.save_kernels)
+    )
+    if persist_kernels:
         if config.save_kernels_dir:
             work_dir = Path(config.save_kernels_dir) / test_name
         else:
@@ -393,64 +941,130 @@ def _inline_work_dir(config: RunConfig, test_name: str, resolved_platform: str) 
     return Path(tempfile.mkdtemp(prefix=f"pypto_test_{test_name}_", dir=base_dir)), True
 
 
-def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> None:
-    """Generate and write golden.py for *test_case*.
+_DATA_FILE_COMPUTE_GOLDEN_SRC = (
+    "def compute_golden(tensors, params):\n"
+    '    """Load pre-computed expected outputs from data/out/."""\n'
+    "    for name in __outputs__:\n"
+    '        tensors[name][:] = torch.load(_DATA_DIR / "out" / f"{name}.pt", weights_only=True)'
+)
 
-    Converts harness TensorSpec (DataType) to runtime TensorSpec (torch.dtype),
-    extracts compute_golden from the compute_expected method, and writes golden.py.
 
-    Args:
-        test_case: The PTOTestCase to generate golden for.
-        output_path: Destination path for the generated golden.py.
-    """
-    runtime_specs = [
-        RuntimeTensorSpec(
-            name=spec.name,
-            shape=spec.shape,
-            dtype=spec.dtype.torch_dtype,
-            init_value=spec.init_value,
-            is_output=spec.is_output,
-        )
-        for spec in test_case.tensor_specs
-    ]
+def _atomic_save_data_files(tensors: dict[str, Any], directory: Path) -> None:
+    """Persist ``{name}.pt`` files atomically so concurrent readers never observe partial files."""
+    if not tensors:
+        return
+    import torch  # noqa: PLC0415
 
-    try:
-        compute_golden_src = _extract_compute_golden(test_case.compute_expected)
-    except RuntimeError:
-        output_specs = [s for s in test_case.tensor_specs if s.is_output]
-        lines = [
-            "def compute_golden(tensors, params):",
-            '    """Compute expected outputs - PLACEHOLDER."""',
-            "    # TODO: Could not extract compute_expected source.",
-            "    # Please implement the expected computation here.",
+    directory.mkdir(parents=True, exist_ok=True)
+    suffix = f"{os.getpid()}.{threading.get_ident()}"
+    for name, tensor in tensors.items():
+        tmp_pt = directory / f".{name}.pt.{suffix}.tmp"
+        torch.save(tensor, tmp_pt)
+        tmp_pt.replace(directory / f"{name}.pt")
+
+
+def _write_golden_for_test_case(
+    test_case: PTOTestCase,
+    output_path: Path,
+    *,
+    compute_expected: bool = True,
+) -> None:
+    """Materialize input/expected ``.pt`` files and write data-backed ``golden.py`` for *test_case*."""
+    import torch  # noqa: PLC0415
+
+    from harness.core.case import Case  # noqa: PLC0415 — avoids a module-level cycle
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = output_path.parent / ".golden.lock"
+    with _golden_write_lock, lock_path.open("a") as flock_fh:
+        fcntl.flock(flock_fh, fcntl.LOCK_EX)
+        runtime_specs = [
+            RuntimeTensorSpec(
+                name=spec.name,
+                shape=spec.shape,
+                dtype=spec.dtype.torch_dtype,
+                init_value=spec.init_value,
+                is_output=spec.is_output,
+            )
+            for spec in test_case.tensor_specs
         ]
-        for spec in output_specs:
-            lines.append(f'    # tensors["{spec.name}"][:] = ...')
-        lines.append("")
-        lines.append('    raise NotImplementedError("compute_expected source extraction failed")')
-        compute_golden_src = "\n".join(lines)
 
-    data_dir = output_path.parent / "data"
-    if not _data_dir_has_files(data_dir, runtime_specs):
-        data = _materialize_tensors(runtime_specs)
-        in_data = {s.name: data[s.name] for s in runtime_specs if not s.is_output or s.init_value is not None}
-        _save_data_files(in_data, data_dir / "in")
+        data_dir = output_path.parent / "data"
+        out_dir = data_dir / "out"
+        canonical_data_dir = out_dir.resolve().parent if out_dir.is_symlink() else data_dir
+        has_golden = not isinstance(test_case, Case) or test_case.golden is not None
+        should_compute = compute_expected and has_golden
+        no_golden_marker = canonical_data_dir / ".no_golden"
+        in_specs = [s for s in runtime_specs if not s.is_output or s.init_value is not None]
+        has_saved_inputs = all((canonical_data_dir / "in" / f"{s.name}.pt").is_file() for s in in_specs)
 
-        # Compute golden outputs and save to data/out/
-        test_case.compute_expected(data)
-        out_data = {s.name: data[s.name] for s in runtime_specs if s.is_output}
-        _save_data_files(out_data, data_dir / "out")
+        if not _data_dir_has_files(canonical_data_dir, runtime_specs) or (
+            should_compute and no_golden_marker.is_file()
+        ):
+            if has_saved_inputs and should_compute and no_golden_marker.is_file():
+                data = {
+                    s.name: torch.load(canonical_data_dir / "in" / f"{s.name}.pt", weights_only=True).clone()
+                    for s in in_specs
+                }
+                missing_specs = [s for s in runtime_specs if s.name not in data]
+                if missing_specs:
+                    data.update(_materialize_tensors(missing_specs))
+            else:
+                data = _materialize_tensors(runtime_specs)
+                in_data = {s.name: data[s.name] for s in in_specs}
+                _atomic_save_data_files(in_data, canonical_data_dir / "in")
 
-    write_golden_src = generate_golden_source(
-        runtime_specs,
-        None,
-        test_case.config.rtol,
-        test_case.config.atol,
-        compute_golden_src=compute_golden_src,
-        scalar_specs=test_case.scalar_specs or None,
-        use_data_files=True,
-    )
-    output_path.write_text(write_golden_src, encoding="utf-8")
+            if should_compute:
+                # Compute golden outputs in memory and save to data/out/
+                test_case.compute_expected(data)
+                no_golden_marker.unlink(missing_ok=True)
+            else:
+                canonical_data_dir.mkdir(parents=True, exist_ok=True)
+                no_golden_marker.touch()
+            out_data = {s.name: data[s.name] for s in runtime_specs if s.is_output}
+            _atomic_save_data_files(out_data, canonical_data_dir / "out")
+
+        write_golden_src = generate_golden_source(
+            runtime_specs,
+            None,
+            test_case.config.rtol,
+            test_case.config.atol,
+            compute_golden_src=_DATA_FILE_COMPUTE_GOLDEN_SRC,
+            scalar_specs=test_case.scalar_specs or None,
+            use_data_files=True,
+        )
+        tmp_golden = output_path.parent / f".{output_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_golden.write_text(write_golden_src, encoding="utf-8")
+        tmp_golden.replace(output_path)
+
+
+def _ensure_base_golden(
+    test_case: PTOTestCase,
+    base_work_dir: Path,
+    *,
+    compute_expected: bool = True,
+) -> None:
+    """Materialize Stage 1 ``golden.py`` and ``data/`` on demand (e.g. post-fork)."""
+    from harness.core.case import Case  # noqa: PLC0415 — avoids a module-level cycle
+
+    if not isinstance(test_case, (PTOTestCase, Case)):
+        return
+    has_golden = not isinstance(test_case, Case) or test_case.golden is not None
+    out_dir = base_work_dir / "data" / "out"
+    canonical_base = out_dir.resolve().parent.parent if out_dir.is_symlink() else base_work_dir
+    if compute_expected and has_golden and (canonical_base / "data" / ".no_golden").is_file():
+        _write_golden_for_test_case(test_case, canonical_base / "golden.py")
+    if not (base_work_dir / "golden.py").is_file():
+        if compute_expected:
+            _write_golden_for_test_case(test_case, base_work_dir / "golden.py")
+        else:
+            _write_golden_for_test_case(
+                test_case,
+                base_work_dir / "golden.py",
+                compute_expected=False,
+            )
+        if canonical_base != base_work_dir and (base_work_dir / "data" / ".no_golden").is_file():
+            (base_work_dir / "data" / ".no_golden").unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -458,13 +1072,16 @@ def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def _compile_for_cache(
+def _compile_for_cache(  # noqa: PLR0913
     test_case: "PTOTestCase",
     work_dir: Path,
     resolved_platform: str,
     dump_passes: bool,
     analyze_auto_scopes_for_deps: bool,
     session_memory_planner: MemoryPlanner | None = None,
+    *,
+    codegen_only: bool = False,
+    skip_golden: bool = False,
 ) -> None:
     """Compile one test case into *work_dir* for *resolved_platform*.
 
@@ -481,32 +1098,34 @@ def _compile_for_cache(
             f"Test case {test_case.get_name()} must implement get_program() "
             "to return a @pl.program class or ir.Program"
         )
+    effective_codegen_only = bool(codegen_only or _case_is_codegen_only(test_case))
+    effective_dump_passes = bool(dump_passes or _case_dumps_passes(test_case))
     _compile_case_program(
         test_case,
         program,
         output_dir=str(work_dir),
-        strategy=test_case.get_strategy(),
+        strategy=_resolve_case_strategy(test_case),
         backend_type=backend_type,
         execution_mode=_parse_platform(resolved_platform)[1],
-        dump_passes=dump_passes,
+        dump_passes=effective_dump_passes,
         analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         memory_planner=_resolve_case_memory_planner(test_case, session_memory_planner),
-        enable_pypto_l0c_double_buffer=test_case.get_enable_pypto_l0c_double_buffer(),
+        enable_pypto_l0c_double_buffer=_resolve_case_l0c_double_buffer(test_case),
+        codegen_only=effective_codegen_only,
     )
-    # External kernels are referenced in the manifest at their original path
-    # (not copied into the artifact), so accept them even when no kernel .cpp is
-    # generated under kernels/.
-    config_path = work_dir / "kernel_config.py"
-    kernels_in_manifest = config_path.exists() and '"func_id"' in config_path.read_text()
-    if not list((work_dir / "kernels").rglob("*.cpp")) and not kernels_in_manifest:
-        raise ValueError(f"No kernels generated for {test_case.get_name()}")
-    if not list((work_dir / "orchestration").glob("*.cpp")):
-        raise ValueError(
-            f"No orchestration generated for {test_case.get_name()}. "
-            "Ensure your @pl.program includes an orchestration function "
-            "(decorated with @pl.function(type=pl.FunctionType.Orchestration))."
-        )
-    _write_golden_for_test_case(test_case, work_dir / "golden.py")
+    is_dist = _is_distributed_artifact_dir(work_dir) or _is_distributed_program(program)
+    _verify_compiled_artifacts(
+        work_dir,
+        test_case.get_name(),
+        is_distributed=is_dist,
+        codegen_only=effective_codegen_only,
+    )
+    stage1_only = _case_is_stage1_only(test_case)
+    if not effective_codegen_only and not skip_golden and not stage1_only and not is_dist:
+        if getattr(test_case, "_needs_golden", True):
+            _write_golden_for_test_case(test_case, work_dir / "golden.py")
+        else:
+            _write_golden_for_test_case(test_case, work_dir / "golden.py", compute_expected=False)
 
 
 @dataclass
@@ -523,15 +1142,19 @@ class CompileArtifact:
     runtime_name: str | None = None
     chip_callable: Any | None = None
     enable_sdma: bool = False
+    is_distributed: bool = False
+    codegen_only: bool = False
+    stage1_only: bool = False
 
 
-def _fused_compile_task(
+def _fused_compile_task(  # noqa: PLR0913
     tc: "PTOTestCase",
     cache_dir: Path,
     session_platform: str,
     dump_passes: bool,
     analyze_auto_scopes_for_deps: bool,
     session_memory_planner: MemoryPlanner | None = None,
+    skip_golden: bool = False,
 ) -> CompileArtifact:
     """Compile IR → kernels/orch C++ → golden.py → .so for one test case.
 
@@ -544,6 +1167,8 @@ def _fused_compile_task(
     _bind_item_platform(tc, resolved)
     work_dir = cache_dir / _cache_key(tc, resolved, session_memory_planner)
     work_dir.mkdir(parents=True, exist_ok=True)
+    effective_codegen_only = bool(_pipeline_ctx.get("codegen_only", False) or _case_is_codegen_only(tc))
+    is_stage1_only = _case_is_stage1_only(tc)
     try:
         _compile_for_cache(
             tc,
@@ -552,16 +1177,31 @@ def _fused_compile_task(
             dump_passes,
             analyze_auto_scopes_for_deps,
             session_memory_planner,
+            codegen_only=effective_codegen_only,
+            skip_golden=skip_golden or effective_codegen_only or is_stage1_only,
         )
+        is_dist = _is_distributed_artifact_dir(work_dir)
         # Codegen-only runs skip assembly: the .so is never loaded by the
         # execute task (see _fused_execute_task) and assembling here would
         # both waste work and force a pto-isa checkout the run never needs
         # (start_pipeline skips the pre-resolve under codegen_only).
-        if _pipeline_ctx.get("codegen_only"):
+        if effective_codegen_only:
             return CompileArtifact(
                 work_dir=work_dir,
                 resolved_platform=resolved,
                 error=None,
+                is_distributed=is_dist,
+                codegen_only=True,
+                stage1_only=is_stage1_only,
+            )
+        if is_dist:
+            _prebuild_distributed_chips(work_dir, resolved_platform=resolved)
+            return CompileArtifact(
+                work_dir=work_dir,
+                resolved_platform=resolved,
+                error=None,
+                is_distributed=True,
+                stage1_only=is_stage1_only,
             )
         from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
@@ -574,6 +1214,7 @@ def _fused_compile_task(
             runtime_name=runtime_name,
             chip_callable=chip_callable,
             enable_sdma=enable_sdma,
+            stage1_only=is_stage1_only,
         )
     except Exception as exc:
         return CompileArtifact(
@@ -599,6 +1240,7 @@ def _fused_compile_task(
 # case failure apart from an infra kill (queue timeout / watchdog / missing
 # binary).  Keep in sync with execute_artifact._RESULT_PREFIX.
 _RESULT_MARKER_PREFIX = "PYPTO_EXEC_RESULT"
+_PREPARED_COMPILE_ERROR_FILE = ".compile_error"
 
 
 def _dfx_to_cli(dfx: "DfxOptions") -> list[str]:
@@ -954,10 +1596,20 @@ def _compare_persisted_outputs(work_dir: Path, comparator: Any) -> None:
     comparator(actual, expected)
 
 
+def _require_golden_or_compare(tc: Any) -> None:
+    """Ensure a Stage 3 validated :class:`Case` defines at least ``golden=`` or ``compare=``."""
+    from harness.core.case import Case  # noqa: PLC0415 — avoids a module-level cycle
+
+    if isinstance(tc, Case) and tc.golden is None and tc.compare is None:
+        tc.compute_expected({})
+
+
 def _validate_after_device_run(
     tc: "PTOTestCase",
     work_dir: Path,
     execution_time: float,
+    *,
+    validate: bool = True,
 ) -> RunResult:
     """Validate persisted device outputs with *tc*'s real check (split path).
 
@@ -967,8 +1619,12 @@ def _validate_after_device_run(
     eager run — with the case's own comparator when it has one, otherwise
     elementwise at its ``RunConfig`` rtol/atol.
     """
+    if not validate:
+        return RunResult(passed=True, test_name=tc.get_name(), execution_time=execution_time)
     comparator = _case_comparator(tc)
     try:
+        _require_golden_or_compare(tc)
+        _ensure_base_golden(tc, work_dir)
         if comparator is not None:
             _compare_persisted_outputs(work_dir, comparator)
         else:
@@ -988,6 +1644,8 @@ def _fused_execute_task(
     tc: "PTOTestCase",
     cache_key: str,
     artifact: "CompileArtifact",
+    *,
+    validate: bool = True,
 ) -> RunResult:
     """Acquire a device slot, execute on device.
 
@@ -1007,11 +1665,14 @@ def _fused_execute_task(
             error=f"Pre-compilation failed: {artifact.error}",
             execution_time=time.time() - start,
         )
-    if _pipeline_ctx.get("codegen_only"):
-        return RunResult(
-            passed=True,
-            test_name=name,
-            execution_time=time.time() - start,
+    if _pipeline_ctx.get("codegen_only") or artifact.codegen_only:
+        return _with_work_dir(
+            RunResult(
+                passed=True,
+                test_name=name,
+                execution_time=time.time() - start,
+            ),
+            artifact.work_dir,
         )
 
     # Local device-pool path (the legacy lazy mode + sim under task-submit).
@@ -1019,38 +1680,55 @@ def _fused_execute_task(
     assert _device_pool is not None, "device pool not initialised"
     device_id = _device_pool.get()
     comparator = _case_comparator(tc)
+    eff_dfx = _exec_dfx_by_key.get(cache_key)
+    if eff_dfx is None:
+        base_dfx = (
+            _current_item_dfx["value"]
+            if _current_item_dfx["value"] is not None
+            else _pipeline_ctx.get("dfx", DfxOptions())
+        )
+        eff_dfx = _resolve_case_dfx(tc, base_dfx)
+        exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
+    else:
+        exec_dir = artifact.work_dir
     try:
         _executed_device[cache_key] = device_id
+        if validate:
+            _require_golden_or_compare(tc)
         # A case with its own comparator runs validation-free and persists the
         # actual outputs, so the comparator sees the same (actual, expected)
-        # pair here as it does on the batched path. Without the split,
-        # _execute_golden_case would apply golden.py's elementwise rtol/atol and
-        # the comparator would never be consulted.
+        # pair here as it does on the batched path.
         _execute_golden_case(
-            artifact.work_dir,
-            artifact.work_dir / "golden.py",
+            exec_dir,
+            exec_dir / "golden.py",
             artifact.chip_callable,
             artifact.runtime_name,
             artifact.resolved_platform,
             device_id,
-            dfx=_pipeline_ctx.get("dfx", DfxOptions()),
+            dfx=eff_dfx,
             enable_sdma=artifact.enable_sdma,
-            validate=comparator is None,
-            actual_out_dir=(artifact.work_dir / "data" / "actual") if comparator is not None else None,
+            validate=validate and comparator is None,
+            actual_out_dir=(exec_dir / "data" / "actual") if (validate and comparator is not None) else None,
         )
-        if comparator is not None:
-            _compare_persisted_outputs(artifact.work_dir, comparator)
-        return RunResult(
-            passed=True,
-            test_name=name,
-            execution_time=time.time() - start,
+        if validate and comparator is not None:
+            _compare_persisted_outputs(exec_dir, comparator)
+        return _with_work_dir(
+            RunResult(
+                passed=True,
+                test_name=name,
+                execution_time=time.time() - start,
+            ),
+            exec_dir,
         )
     except Exception as exc:
-        return RunResult(
-            passed=False,
-            test_name=name,
-            error=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
-            execution_time=time.time() - start,
+        return _with_work_dir(
+            RunResult(
+                passed=False,
+                test_name=name,
+                error=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                execution_time=time.time() - start,
+            ),
+            exec_dir,
         )
     finally:
         _device_pool.put(device_id)
@@ -1060,6 +1738,9 @@ def _schedule_exec_after_golden(
     tc: "PTOTestCase",
     cache_key: str,
     artifact: "CompileArtifact",
+    dfx: DfxOptions | None = None,
+    *,
+    validate: bool = True,
 ) -> Future:
     """Rewrite ``golden.py`` for *tc* and submit the execute task.
 
@@ -1069,29 +1750,54 @@ def _schedule_exec_after_golden(
     tolerances; rewriting here picks up the real ``RunConfig`` passed by
     the test body.
 
-    Memoised on *cache_key*, so several test functions declaring one case share
-    a single device run and a single ``dfx_outputs/`` -- see
-    :data:`_execute_futures`.
+    Memoised on ``(cache_key, dfx_tag)``, so several test functions declaring one
+    case with the same effective DFX share a single device run and a single
+    isolated ``dfx_outputs/`` -- while non-DFX and DFX runs stay isolated.
     """
+    base_dfx = (
+        dfx
+        if dfx is not None
+        else (
+            _current_item_dfx["value"]
+            if _current_item_dfx["value"] is not None
+            else _pipeline_ctx.get("dfx", DfxOptions())
+        )
+    )
+    eff_dfx = _resolve_case_dfx(tc, base_dfx)
+    exec_key = _exec_cache_key(cache_key, eff_dfx)
+    memo_key = exec_key if validate else f"{exec_key}@noval"
     tolerance = (tc.config.rtol, tc.config.atol)
     with _execute_futures_lock:
-        memo = _execute_futures.get(cache_key)
+        memo = _execute_futures.get(memo_key)
         if memo is not None:
             fut, ran_with = memo
-            # Same key, different tolerance means two distinct cases share a
-            # name. They already share the compile artifact and its golden.py,
-            # so reusing the run would silently validate one case against the
-            # other's threshold. Name the collision instead.
             assert ran_with == tolerance, (
                 f"two cases named {tc.get_name()!r} on the same platform disagree on tolerance: "
                 f"rtol/atol {ran_with} already ran, {tolerance} requested. Give them distinct names."
             )
             return fut
-        if artifact.error is None and not _pipeline_ctx.get("codegen_only"):
-            _write_golden_for_test_case(tc, artifact.work_dir / "golden.py")
+        if (
+            artifact.error is None
+            and not _pipeline_ctx.get("codegen_only")
+            and not artifact.codegen_only
+            and not artifact.is_distributed
+        ):
+            _ensure_base_golden(tc, artifact.work_dir, compute_expected=validate)
+            exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
+            if validate:
+                _write_golden_for_test_case(tc, exec_dir / "golden.py")
+            else:
+                _write_golden_for_test_case(tc, exec_dir / "golden.py", compute_expected=False)
+            exec_artifact = replace(artifact, work_dir=exec_dir)
+        else:
+            exec_artifact = artifact
         assert _execute_pool is not None, "execute pool not initialised"
-        fut = _execute_pool.submit(_fused_execute_task, tc, cache_key, artifact)
-        _execute_futures[cache_key] = (fut, tolerance)
+        _exec_dfx_by_key[exec_key] = eff_dfx
+        if validate:
+            fut = _execute_pool.submit(_fused_execute_task, tc, exec_key, exec_artifact)
+        else:
+            fut = _execute_pool.submit(_fused_execute_task, tc, exec_key, exec_artifact, validate=False)
+        _execute_futures[memo_key] = (fut, tolerance)
         return fut
 
 
@@ -1135,7 +1841,9 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
     try:
         assert _execute_pool is not None, "execute pool not initialised"
         device = _pipeline_ctx.get("task_submit_device", "auto")
-        dfx = _pipeline_ctx.get("dfx", DfxOptions())
+        default_dfx = _pipeline_ctx.get("dfx", DfxOptions())
+        has_explicit_runs = "runs_by_key" in _pipeline_ctx
+        runs_by_key: dict[str, list[tuple[Any, DfxOptions]]] = _pipeline_ctx.get("runs_by_key", {})
         max_time = _pipeline_ctx.get("task_max_time", 600)
         queue_timeout = _pipeline_ctx.get("task_queue_timeout", 1800)
         # A 0 / negative batch size would never fill a batch (``len(pending) >= 0``
@@ -1143,7 +1851,7 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
         # hanging every task-submit test on ``_batches_ready``. Clamp to a minimum.
         batch_size = max(1, batch_size)
 
-        def _submit(chunk: "list[tuple[str, Path, str]]", idx: int) -> None:
+        def _submit(chunk: "list[tuple[str, Path, str]]", batch_dfx: DfxOptions, idx: int) -> None:
             entries = [(wd, plat) for _, wd, plat in chunk]
             manifest_path = cache_dir / f"batch_{idx}.json"
             # ``--task-max-time`` is a PER-CASE budget, but a batch runs all its
@@ -1157,7 +1865,7 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
                 entries,
                 manifest_path,
                 device,
-                dfx,
+                batch_dfx,
                 batch_max_time,
                 queue_timeout,
             )
@@ -1167,13 +1875,9 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
         key_by_fut = {cfut: key for key, cfut in _compile_futures.items()}
         batch_idx = 0
         # A batch child opens ONE ChipWorker from its first entry, so a batch must
-        # never mix the (platform, runtime, enable_sdma) that determines whether
-        # that worker can run every artifact. ChipWorker reuse matches on (level,
-        # platform, device_id, runtime), then rejects an SDMA-required dispatch
-        # when the matching worker lacks that capability. level/device_id are fixed
-        # per batch child, so bucket by the remaining binding and capability fields.
-        # (platform, runtime, enable_sdma) → list of (key, wd, platform)
-        pending: dict[tuple[str, str | None, bool], list[tuple[str, Path, str]]] = {}
+        # never mix the (platform, runtime, enable_sdma, dfx) that determines whether
+        # that worker and DFX invocation can run every artifact.
+        pending: dict[tuple[str, str | None, bool, DfxOptions], list[tuple[str, Path, str]]] = {}
 
         # Consume in completion order: fill a batch as cases finish compiling and
         # submit it immediately, so execution and compilation overlap.
@@ -1182,28 +1886,87 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
                 artifact = cfut.result()
             except Exception:  # noqa: BLE001 — run() re-raises the compile crash with context
                 continue
-            if artifact.error is not None or _pipeline_ctx.get("codegen_only"):
+            if (
+                artifact.error is not None
+                or _pipeline_ctx.get("codegen_only")
+                or artifact.codegen_only
+                or artifact.is_distributed
+                or artifact.stage1_only
+            ):
                 continue
             if artifact.resolved_platform.endswith("sim"):
                 continue
-            bucket_key = (
-                artifact.resolved_platform,
-                artifact.runtime_name,
-                artifact.enable_sdma,
-            )
-            bucket = pending.setdefault(bucket_key, [])
-            bucket.append((key_by_fut[cfut], artifact.work_dir, artifact.resolved_platform))
-            if len(bucket) >= batch_size:
-                _submit(bucket[:batch_size], batch_idx)
-                batch_idx += 1
-                pending[bucket_key] = bucket[batch_size:]
+            compile_key = key_by_fut[cfut]
+            case_runs = runs_by_key.get(compile_key, [] if has_explicit_runs else [(None, default_dfx)])
+            for tc, req_dfx in case_runs:
+                eff_dfx = _resolve_case_dfx(tc, req_dfx) if tc is not None else req_dfx
+                exec_key = _exec_cache_key(compile_key, eff_dfx)
+                exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
+                bucket_key = (
+                    artifact.resolved_platform,
+                    artifact.runtime_name,
+                    artifact.enable_sdma,
+                    eff_dfx,
+                )
+                bucket = pending.setdefault(bucket_key, [])
+                bucket.append((exec_key, exec_dir, artifact.resolved_platform))
+                if len(bucket) >= batch_size:
+                    _submit(bucket[:batch_size], eff_dfx, batch_idx)
+                    batch_idx += 1
+                    pending[bucket_key] = bucket[batch_size:]
 
-        for leftover in pending.values():  # final short batch per worker capability
+        for (_, _, _, batch_dfx), leftover in pending.items():  # final short batch per worker capability
             if leftover:
-                _submit(leftover, batch_idx)
+                _submit(leftover, batch_dfx, batch_idx)
                 batch_idx += 1
     finally:
         _batches_ready.set()
+
+
+def _build_runs_by_key(
+    pool_cases: "dict[str, PTOTestCase]",
+    exec_runs: "list[tuple[PTOTestCase, DfxOptions]] | None",
+    session_platform: str,
+    memory_planner: MemoryPlanner | None,
+    default_dfx: DfxOptions,
+) -> "dict[str, list[tuple[PTOTestCase, DfxOptions]]]":
+    """Group deduplicated ``(case, effective_dfx)`` Stage 2 runs by Stage 1 compile key."""
+    if exec_runs is None:
+        return {key: [(tc, _resolve_case_dfx(tc, default_dfx))] for key, tc in pool_cases.items()}
+    runs_by_key: dict[str, list[tuple[PTOTestCase, DfxOptions]]] = {}
+    seen_exec: set[str] = set()
+    for tc, req_dfx in exec_runs:
+        resolved = _resolve_platform(session_platform, tc)
+        _bind_item_platform(tc, resolved)
+        key = _cache_key(tc, resolved, memory_planner)
+        eff = _resolve_case_dfx(tc, req_dfx)
+        ek = _exec_cache_key(key, eff)
+        if ek not in seen_exec:
+            seen_exec.add(ek)
+            runs_by_key.setdefault(key, []).append((tc, eff))
+    return runs_by_key
+
+
+def _publish_prepared_manifest(
+    cache_dir: Path,
+    pool_cases: "dict[str, PTOTestCase]",
+    xfail_only_keys: "set[str] | frozenset[str] | None" = None,
+) -> None:
+    """Drain Stage 1 compiles and publish ``prepared.json`` for ``prepare-only`` mode."""
+    allowed_error_keys = xfail_only_keys or frozenset()
+    for key in pool_cases:
+        artifact = _compile_futures[key].result()
+        err_file = artifact.work_dir / _PREPARED_COMPILE_ERROR_FILE
+        if artifact.error is not None:
+            if key not in allowed_error_keys:
+                raise pytest.UsageError(f"Failed to prepare {key}: {artifact.error}")
+            artifact.work_dir.mkdir(parents=True, exist_ok=True)
+            err_file.write_text(artifact.error, encoding="utf-8")
+        elif err_file.exists():
+            err_file.unlink()
+    manifest = cache_dir / "prepared.json.tmp"
+    manifest.write_text(json.dumps(list(pool_cases)), encoding="utf-8")
+    manifest.replace(cache_dir / "prepared.json")
 
 
 def start_pipeline(  # noqa: PLR0913
@@ -1229,6 +1992,9 @@ def start_pipeline(  # noqa: PLR0913
     execute_batch_size: int = 64,
     execute_workers: int = _DEFAULT_EXECUTE_WORKERS,
     memory_planner: MemoryPlanner | None = None,
+    exec_runs: "list[tuple[PTOTestCase, DfxOptions]] | None" = None,
+    fork_mode: bool = False,
+    xfail_only_keys: "set[str] | frozenset[str] | None" = None,
 ) -> None:
     """Spin up the compile pipeline and populate :data:`_compile_futures`.
 
@@ -1244,9 +2010,11 @@ def start_pipeline(  # noqa: PLR0913
     ``set_backend_type`` single-shot invariant without stalling pytest's
     progress reporting during collection.
     """
-    global _device_pool, _execute_pool, _pipeline_ctx  # noqa: PLW0603
+    global _device_pool, _execute_pool, _pipeline_ctx, _pipeline_pid, _submitter_thread  # noqa: PLW0603
 
     _batch_stats.clear()  # fresh per session; read by pytest_terminal_summary
+    _pipeline_pid = os.getpid()
+    _submitter_thread = None
 
     # Resolve the pinned pto-isa checkout once on the main thread, before any
     # compile worker starts.  Correctness no longer depends on this — the
@@ -1254,7 +2022,10 @@ def start_pipeline(  # noqa: PLR0913
     # here keeps the one-time clone off the critical path and surfaces a
     # missing/unobtainable pin as a clean session error rather than as N
     # identical per-test compile failures.
-    if not codegen_only:
+    all_codegen_only = codegen_only or (
+        bool(test_cases) and all(_case_is_codegen_only(tc) for tc in test_cases)
+    )
+    if not all_codegen_only:
         from pypto.runtime import ensure_pto_isa_root  # noqa: PLC0415
 
         ensure_pto_isa_root()
@@ -1278,6 +2049,7 @@ def start_pipeline(  # noqa: PLR0913
         "task_max_time": task_max_time,
         "task_queue_timeout": task_queue_timeout,
         "task_submit_device": task_submit_device,
+        "fork_mode": fork_mode,
         # In task-submit mode route the undiscovered-case tail through task-submit
         # too, so EVERY device run goes through task-submit's per-card lock. An
         # in-process device run would bypass that lock and collide with the
@@ -1291,7 +2063,8 @@ def start_pipeline(  # noqa: PLR0913
     # once and task-submit owns the cross-card scheduling.  Device-pool mode keeps
     # tracking the local card count.
     if execute_mode == "task-submit":
-        n_batches = max(1, math.ceil(len(test_cases) / max(1, execute_batch_size)))
+        total_exec = len(exec_runs) if exec_runs is not None else len(test_cases)
+        n_batches = max(1, math.ceil(total_exec / max(1, execute_batch_size)))
         n_exec = min(n_batches, _MAX_TASK_SUBMIT_INFLIGHT)
     else:
         # One worker per card by default. Concurrency here was unreachable before
@@ -1320,14 +2093,22 @@ def start_pipeline(  # noqa: PLR0913
     # Keyed exactly as the compile cache is, so the device-pool submitter can
     # pair a resolved compile future back to the case that golden.py needs.
     pool_cases: dict[str, PTOTestCase] = {}
-
-    groups: dict[BackendType, list[PTOTestCase]] = {}
+    groups: dict[BackendType, list[tuple[str, PTOTestCase]]] = {}
     for tc in test_cases:
         # Bind before grouping so each case carries the platform whose backend
         # the compile pool will install globally for its group.
         resolved = _resolve_platform(session_platform, tc)
         _bind_item_platform(tc, resolved)
-        groups.setdefault(platform_to_backend(resolved), []).append(tc)
+        key = _cache_key(tc, resolved, memory_planner)
+        pool_cases[key] = tc
+        groups.setdefault(platform_to_backend(resolved), []).append((key, tc))
+
+    runs_by_key: dict[str, list[tuple[PTOTestCase, DfxOptions]]] = {}
+    if execute_mode != "prepare-only":
+        runs_by_key = _build_runs_by_key(
+            pool_cases, exec_runs, session_platform, memory_planner, _pipeline_ctx["dfx"]
+        )
+        _pipeline_ctx["runs_by_key"] = runs_by_key
 
     group_items = list(groups.items())
     for i, (backend_type, group) in enumerate(group_items):
@@ -1341,9 +2122,11 @@ def start_pipeline(  # noqa: PLR0913
         )
         _compile_pools.append(compile_pool)
         group_futs: list[Future] = []
-        for tc in group:
-            key = _cache_key(tc, _resolve_platform(session_platform, tc), memory_planner)
-            pool_cases[key] = tc
+        for key, tc in group:
+            skip_golden = codegen_only or (
+                execute_mode != "prepare-only"
+                and (fork_mode or (exec_runs is not None and key not in runs_by_key))
+            )
             cfut = compile_pool.submit(
                 _fused_compile_task,
                 tc,
@@ -1352,6 +2135,7 @@ def start_pipeline(  # noqa: PLR0913
                 dump_passes,
                 analyze_auto_scopes_for_deps,
                 memory_planner,
+                skip_golden,
             )
             _compile_futures[key] = cfut
             group_futs.append(cfut)
@@ -1368,15 +2152,13 @@ def start_pipeline(  # noqa: PLR0913
         reset_for_testing()
 
     if execute_mode == "prepare-only":
-        # Collection ends immediately in this mode. Drain every compiler before
-        # pytest_sessionfinish cancels outstanding work. Publish only a complete run.
-        for key in pool_cases:
-            artifact = _compile_futures[key].result()
-            if artifact.error is not None:
-                raise pytest.UsageError(f"Failed to prepare {key}: {artifact.error}")
-        manifest = cache_dir / "prepared.json.tmp"
-        manifest.write_text(json.dumps(list(pool_cases)), encoding="utf-8")
-        manifest.replace(cache_dir / "prepared.json")
+        _publish_prepared_manifest(cache_dir, pool_cases, xfail_only_keys)
+        return
+
+    if fork_mode:
+        # Under --forked every item executes in a forked child via _run_compiled_direct;
+        # keep the parent free of tensor materialization and eager device runs before fork.
+        _batches_ready.set()
         return
 
     # task-submit mode: a background thread waits for all compiles, groups the
@@ -1384,92 +2166,151 @@ def start_pipeline(  # noqa: PLR0913
     # the background so pytest's per-item loop starts immediately; TestRunner.run
     # waits on _batches_ready before reading _case_to_batch.
     if execute_mode == "task-submit":
-        threading.Thread(
+        _submitter_thread = threading.Thread(
             target=_batch_submitter,
             args=(execute_batch_size, cache_dir),
             name="pypto-batch-submitter",
             daemon=True,
-        ).start()
+        )
+        _submitter_thread.start()
     elif not codegen_only:
         # device-pool mode: without this, submission is driven by pytest's
         # sequential item loop -- ``run`` submits one execution and immediately
         # awaits it, so the pool never holds more than one task and every card
         # past the first sits idle. Measured over 19 swimlane cases: 123.9s on
         # one card, 122.2s on four.
-        threading.Thread(
+        _submitter_thread = threading.Thread(
             target=_pool_submitter,
-            args=(pool_cases,),
+            args=(runs_by_key,),
             name="pypto-pool-submitter",
             daemon=True,
-        ).start()
+        )
+        _submitter_thread.start()
 
 
-def _pool_submitter(cases: "dict[str, PTOTestCase]") -> None:
-    """Submit every compiled case's device run, in compile-completion order.
-
-    The device-pool counterpart of :func:`_batch_submitter`, and it exists for
-    the same reason: the card should start working while later cases are still
-    compiling, and several cards should work at once. Concurrency is bounded
-    where it already was -- the execute pool is sized to the card count and
-    ``_fused_execute_task`` blocks on ``_device_pool.get()`` -- so this only
-    fills a queue that was never allowed to hold more than one entry.
-
-    ``_schedule_exec_after_golden`` is memoised on the cache key, so a case
-    submitted here and then reached by ``run`` yields the same future: the test
-    awaits work that is already flying rather than starting its own.
-
-    Nothing is raised out of this daemon thread. A compile that failed, or a
-    case with no artifact, is left to ``run``, which reports it against the test
-    that asked for it -- the same division of labour ``_batch_submitter`` uses.
-    """
-    pending = {cfut: key for key, cfut in _compile_futures.items() if key in cases}
+def _pool_submitter(runs_by_key: "dict[str, list[tuple[PTOTestCase, DfxOptions]]]") -> None:
+    """Submit every compiled case's device run(s), in compile-completion order."""
+    pending = {cfut: key for key, cfut in _compile_futures.items() if key in runs_by_key}
     for cfut in as_completed(list(pending)):
         key = pending[cfut]
         try:
             artifact = cfut.result()
         except Exception:  # noqa: BLE001 — surfaces on the case's own run()
             continue
-        if artifact.error is not None:
+        if (
+            artifact.error is not None
+            or artifact.codegen_only
+            or artifact.is_distributed
+            or artifact.stage1_only
+        ):
             continue
-        try:
-            _schedule_exec_after_golden(cases[key], key, artifact)
-        except Exception:  # noqa: BLE001 — likewise; run() re-raises in context
-            continue
+        for tc, eff_dfx in runs_by_key[key]:
+            try:
+                _schedule_exec_after_golden(tc, key, artifact, dfx=eff_dfx)
+            except Exception:  # noqa: BLE001 — likewise; run() re-raises in context
+                continue
 
 
-def artifact_work_dir(test_case: Any) -> "Path | None":
-    """Return the compiled artifact directory for *test_case*, if it has one.
+def artifact_work_dir(test_case: Any, dfx: DfxOptions | None = None) -> "Path | None":
+    """Return the effective execution directory for *test_case*, if it has one.
 
-    Where the generated kernels, ``golden.py``, ``data/`` and any
-    ``dfx_outputs/`` for this case live. Only populated for a case the
-    pre-compile pipeline picked up; a case that fell to the inline path
-    compiles into a directory it does not publish, so this returns ``None``.
-
-    Args:
-        test_case: The case to look up — anything with the ``get_name`` /
-            ``get_platform`` / ``get_memory_planner`` surface.
-
-    Returns:
-        The artifact directory, or ``None`` when the case was not pre-compiled
-        or its compile task failed.
+    Resolves to ``<compiled_work_dir>`` when DFX is off and
+    ``<compiled_work_dir>/runs/<dfx_tag>`` when DFX is active for the current
+    item (or legacy ``PTOTestCase``).
     """
+    resolved = _resolve_platform(_pipeline_ctx.get("session_platform", ""), test_case) or None
     try:
-        cache_k = _cache_key(test_case, None, _pipeline_ctx.get("memory_planner"))
+        cache_k = _cache_key(
+            test_case,
+            resolved,
+            _pipeline_ctx.get("memory_planner"),
+            _current_item_compile["value"],
+        )
     except ValueError:
         return None  # no platform bound yet — nothing was compiled for it
-    if "prepared_cases" in _pipeline_ctx:
-        return _pipeline_ctx["prepared_cases"].get(cache_k)
-    fut = _compile_futures.get(cache_k)
-    if fut is None or not fut.done():
+    base_dfx = (
+        dfx
+        if dfx is not None
+        else (
+            _current_item_dfx["value"]
+            if _current_item_dfx["value"] is not None
+            else _pipeline_ctx.get("dfx", DfxOptions())
+        )
+    )
+    eff_dfx = _resolve_case_dfx(test_case, base_dfx)
+    compiled_dir: Path | None = None
+    inline_dir = _inline_exec_dirs.get(_exec_cache_key(cache_k, eff_dfx))
+    if inline_dir is not None:
+        return inline_dir
+    stage1_inline_dir = _inline_exec_dirs.get(cache_k)
+    if stage1_inline_dir is not None:
+        compiled_dir = stage1_inline_dir
+    elif "prepared_cases" in _pipeline_ctx:
+        candidate = _pipeline_ctx["prepared_cases"].get(cache_k)
+        if candidate is not None and not (candidate / _PREPARED_COMPILE_ERROR_FILE).is_file():
+            compiled_dir = candidate
+    elif "cache_dir" in _pipeline_ctx or _compile_futures:
+        fut = _compile_futures.get(cache_k)
+        if fut is not None and fut.done():
+            try:
+                artifact = fut.result()
+            except Exception:  # noqa: BLE001 — a crashed compile has no artifact to point at
+                compiled_dir = None
+            else:
+                compiled_dir = artifact.work_dir if artifact.error is None else None
+    else:
         return None
-    try:
-        artifact = fut.result()
-    except Exception:  # noqa: BLE001 — a crashed compile has no artifact to point at
+    if compiled_dir is None:
         return None
-    return artifact.work_dir if artifact.error is None else None
+    effective_codegen_only = bool(
+        _pipeline_ctx.get("codegen_only") or _case_is_codegen_only(test_case, _current_item_compile["value"])
+    )
+    stage1_only = _current_item_stages["value"] == ("compile",)
+    if effective_codegen_only or stage1_only or not eff_dfx.any():
+        return compiled_dir
+    run_dir = compiled_dir / "runs" / _dfx_run_tag(eff_dfx)
+    return run_dir if run_dir.exists() else _execution_work_dir(compiled_dir, eff_dfx)
 
 
-def configure_prepared_cases(directory: Path, memory_planner: MemoryPlanner | None) -> None:
+def configure_session_defaults(
+    session_platform: str,
+    memory_planner: MemoryPlanner | None,
+    *,
+    device_ids: list[int] | None = None,
+) -> None:
+    """Record session platform, memory planner, and allocated device IDs."""
+    _pipeline_ctx["session_platform"] = session_platform
+    _pipeline_ctx["memory_planner"] = memory_planner
+    if device_ids is not None:
+        _pipeline_ctx["device_ids"] = list(device_ids)
+
+
+def quiesce_pipeline_before_fork() -> None:
+    """Drain background compile and execute tasks in the owning parent before ``os.fork()``."""
+    from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+    evict_worker_lease()
+    if _pipeline_pid != os.getpid():
+        return
+    if _compile_futures:
+        wait(list(_compile_futures.values()))
+    if _submitter_thread is not None and _submitter_thread.is_alive():
+        _submitter_thread.join()
+    with _execute_futures_lock:
+        exec_futs = [fut for fut, _ in _execute_futures.values()]
+    if exec_futs:
+        wait(exec_futs)
+    if _case_to_batch:
+        wait([fut for fut, _ in _case_to_batch.values()])
+
+
+def configure_prepared_cases(
+    directory: Path,
+    memory_planner: MemoryPlanner | None,
+    *,
+    session_id: str | None = None,
+    device_ids: list[int] | None = None,
+) -> None:
     """Load the manifest published by a completed, card-free preparation."""
     directory = directory.resolve()
     manifest = directory / "prepared.json"
@@ -1478,6 +2319,10 @@ def configure_prepared_cases(directory: Path, memory_planner: MemoryPlanner | No
     keys = json.loads(manifest.read_text(encoding="utf-8"))
     _pipeline_ctx["prepared_cases"] = {key: directory / key for key in keys}
     _pipeline_ctx["memory_planner"] = memory_planner
+    _pipeline_ctx["prepared_session_id"] = session_id or uuid.uuid4().hex
+    if device_ids is not None:
+        _pipeline_ctx["device_ids"] = list(device_ids)
+    _prepared_executed.clear()
 
 
 def configure_inline_task_submit(
@@ -1511,23 +2356,42 @@ def configure_inline_task_submit(
     _batches_ready.set()
 
 
+def cleanup_inline_exec_dirs() -> None:
+    """Remove per-item inline temporary execution directories (safe in forked children)."""
+    _inline_exec_dirs.clear()
+    for tmp_dir in _temp_inline_dirs:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    _temp_inline_dirs.clear()
+
+
 def shutdown_pipeline() -> None:
     """Tear down compile/execute pools; called from ``pytest_sessionfinish``."""
-    global _execute_pool, _compile_pools  # noqa: PLW0603
-    for pool in _compile_pools:
-        pool.shutdown(wait=False, cancel_futures=True)
+    global _execute_pool, _compile_pools, _pipeline_pid, _submitter_thread  # noqa: PLW0603
+    from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+    evict_worker_lease()
+    if _pipeline_pid is None or os.getpid() == _pipeline_pid:
+        for pool in _compile_pools:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if _execute_pool is not None:
+            _execute_pool.shutdown(wait=False, cancel_futures=True)
     _compile_pools = []
-    if _execute_pool is not None:
-        _execute_pool.shutdown(wait=False, cancel_futures=True)
     _execute_pool = None
+    _pipeline_pid = None
+    _submitter_thread = None
     _case_to_batch.clear()
     _pipeline_ctx.pop("prepared_cases", None)
+    _pipeline_ctx.pop("prepared_session_id", None)
+    _pipeline_ctx.pop("runs_by_key", None)
+    _prepared_executed.clear()
+    cleanup_inline_exec_dirs()
     if _pipeline_ctx.get("execute_mode") == "prepare-only":
         _compile_futures.clear()
     # The memoised futures belong to the pool just shut down; a later session in
     # this process must schedule its own runs rather than await dead ones.
     with _execute_futures_lock:
         _execute_futures.clear()
+        _exec_dfx_by_key.clear()
     _batches_ready.clear()
     # NOTE: _batch_stats is intentionally NOT cleared here — pytest_terminal_summary
     # runs *after* sessionfinish (which calls this) and reads it. It is reset at
@@ -1572,15 +2436,627 @@ class TestRunner:
 
     __test__ = False  # Not a pytest test class
 
-    def __init__(self, config: RunConfig | None = None):
+    def __init__(
+        self,
+        config: RunConfig | None = None,
+        compile_overrides: CompileOverrides | None = None,
+    ):
         """Initialize test runner.
 
         Args:
             config: Test configuration. If None, uses default config.
+            compile_overrides: Explicit ``@pytest.mark.compile(...)`` overrides for the active item.
         """
         self.config = config or RunConfig()
+        self._compile_overrides: CompileOverrides | None = (
+            compile_overrides
+            if compile_overrides is not None
+            else getattr(config, "_compile_overrides", None)
+        )
 
-    def run(self, test_case: PTOTestCase) -> RunResult:
+    def _item_compile_overrides(self) -> CompileOverrides | None:
+        return (
+            self._compile_overrides if self._compile_overrides is not None else _current_item_compile["value"]
+        )
+
+    def _effective_dfx(self, test_case: PTOTestCase) -> DfxOptions:
+        base_dfx = (
+            _current_item_dfx["value"]
+            if _current_item_dfx["value"] is not None
+            else self.config.dfx_options()
+        )
+        return _resolve_case_dfx(test_case, base_dfx)
+
+    def _available_device_ids(self) -> list[int]:
+        """Return the device IDs available to this worker (matching ``conftest.device_ids``)."""
+        cfg_ids = getattr(self.config, "_available_device_ids", None)
+        if isinstance(cfg_ids, list) and cfg_ids:
+            return [int(d) for d in cfg_ids]
+        ctx_ids = _pipeline_ctx.get("device_ids")
+        if isinstance(ctx_ids, list) and ctx_ids:
+            return [int(d) for d in ctx_ids]
+        env_raw = os.environ.get("TASK_DEVICE", "").strip()
+        if env_raw:
+            parsed = [int(tok.strip()) for tok in env_raw.split(",") if tok.strip().isdigit()]
+            if parsed:
+                return parsed
+        return [int(self.config.device_id)]
+
+    def _resolve_runtime_rank_count(
+        self,
+        test_case: PTOTestCase,
+        compiled_dir: Path,
+    ) -> int:
+        """Resolve Stage 2 rank count for an L3+ artifact."""
+        from pypto.ir.distributed_compiled_program import DistributedCompiledProgram  # noqa: PLC0415
+
+        mc = _resolve_case_multi_card(test_case)
+        if mc is not None:
+            return mc
+        reloaded = DistributedCompiledProgram.from_dir(compiled_dir)
+        param_infos, _, _ = reloaded._get_metadata()
+        tensor_params = [p for p in param_infos if p.shape is not None]
+        if any(p.shape and p.shape[0] == -1 for p in tensor_params):
+            specs = test_case.tensor_specs
+            for info, spec in zip(tensor_params, specs, strict=False):
+                if info.shape and info.shape[0] == -1 and spec.shape and spec.shape[0] >= 1:
+                    return int(spec.shape[0])
+        return 1
+
+    def _validate_distributed_outputs(
+        self,
+        test_case: PTOTestCase,
+        actual_outputs: dict[str, Any],
+        expected_outputs: dict[str, Any],
+        elapsed: float,
+        work_dir: Path,
+    ) -> RunResult:
+        """Run Stage 3 validation on L3+ output tensors using L2's exact comparison rules."""
+        from pypto.runtime.device_runner import validate_golden  # noqa: PLC0415
+
+        comparator = _case_comparator(test_case)
+        try:
+            if comparator is not None:
+                comparator(actual_outputs, expected_outputs)
+            else:
+                validate_golden(
+                    actual_outputs,
+                    expected_outputs,
+                    rtol=test_case.config.rtol,
+                    atol=test_case.config.atol,
+                )
+        except Exception as exc:  # noqa: BLE001 — surfaced as a test failure
+            how = (
+                "custom compare"
+                if comparator is not None
+                else f"rtol={test_case.config.rtol}, atol={test_case.config.atol}"
+            )
+            return _with_work_dir(
+                RunResult(
+                    passed=False,
+                    test_name=test_case.get_name(),
+                    error=f"golden validation failed ({how}):\n{exc}\n{traceback.format_exc()}",
+                    execution_time=elapsed,
+                ),
+                work_dir,
+            )
+        return _with_work_dir(
+            RunResult(passed=True, test_name=test_case.get_name(), execution_time=elapsed),
+            work_dir,
+        )
+
+    @staticmethod
+    def _recompute_distributed_expected_from_snapshot(
+        test_case: PTOTestCase,
+        exec_dir: Path,
+        runtime_specs: list[RuntimeTensorSpec],
+        output_names: list[str],
+    ) -> dict[str, Any]:
+        """Compute expected distributed outputs from persisted ``data/in/*.pt`` inputs."""
+        import torch  # noqa: PLC0415
+
+        in_specs = [s for s in runtime_specs if not s.is_output or s.init_value is not None]
+        has_saved_in = all((exec_dir / "data" / "in" / f"{s.name}.pt").is_file() for s in in_specs)
+        if has_saved_in:
+            recomputed = {
+                s.name: torch.load(exec_dir / "data" / "in" / f"{s.name}.pt", weights_only=True)
+                .cpu()
+                .contiguous()
+                .clone()
+                for s in in_specs
+            }
+            missing = [s for s in runtime_specs if s.name not in recomputed]
+            if missing:
+                recomputed.update({k: v.cpu().contiguous() for k, v in _materialize_tensors(missing).items()})
+        else:
+            recomputed = {
+                name: tensor.cpu().contiguous()
+                for name, tensor in _materialize_tensors(runtime_specs).items()
+            }
+        test_case.compute_expected(recomputed)
+        expected_outputs = {name: recomputed[name] for name in output_names}
+        _atomic_save_data_files(expected_outputs, exec_dir / "data" / "out")
+        (exec_dir / "data" / ".no_golden").unlink(missing_ok=True)
+        return expected_outputs
+
+    def _execute_and_validate_distributed(  # noqa: PLR0912, PLR0913
+        self,
+        test_case: PTOTestCase,
+        compiled_dir: Path,
+        exec_dir: Path,
+        resolved_platform: str,
+        eff_dfx: DfxOptions,
+        ovr: CompileOverrides | None,
+        *,
+        persist_outputs: bool = False,
+        already_ran: bool = False,
+        validate: bool = True,
+    ) -> RunResult:
+        """Stage 2 execution + Stage 3 validation for L3+ ``DistributedCompiledProgram`` artifacts."""
+        import torch  # noqa: PLC0415
+        from pypto.ir.distributed_compiled_program import (  # noqa: PLC0415
+            DistributedCompiledProgram,
+            DistributedConfig,
+        )
+
+        from harness.core.case import Case  # noqa: PLC0415
+
+        start = time.monotonic()
+        n_ranks = self._resolve_runtime_rank_count(test_case, compiled_dir)
+        if resolved_platform.endswith("sim"):
+            target_device_ids = list(range(n_ranks))
+        else:
+            available = self._available_device_ids()
+            if len(available) < n_ranks:
+                _last_device["value"] = None
+                pytest.skip(f"{test_case.get_name()} requires {n_ranks} devices, got {available}")
+            target_device_ids = available[:n_ranks]
+
+        _last_device["value"] = target_device_ids[0] if target_device_ids else None
+        output_names = [s.name for s in test_case.tensor_specs if s.is_output]
+        comparator = _case_comparator(test_case)
+        has_golden = not isinstance(test_case, Case) or test_case.golden is not None
+        no_golden_marker = exec_dir / "data" / ".no_golden"
+        runtime_specs = [
+            RuntimeTensorSpec(
+                name=spec.name,
+                shape=spec.shape,
+                dtype=spec.dtype.torch_dtype,
+                init_value=spec.init_value,
+                is_output=spec.is_output,
+            )
+            for spec in test_case.tensor_specs
+        ]
+
+        if already_ran and persist_outputs:
+            if not validate:
+                return _with_work_dir(
+                    RunResult(
+                        passed=True,
+                        test_name=test_case.get_name(),
+                        execution_time=time.monotonic() - start,
+                    ),
+                    exec_dir,
+                )
+            try:
+                _require_golden_or_compare(test_case)
+            except Exception as exc:  # noqa: BLE001 — surfaced as a test failure
+                return _with_work_dir(
+                    RunResult(
+                        passed=False,
+                        test_name=test_case.get_name(),
+                        error=f"golden validation failed:\n{exc}\n{traceback.format_exc()}",
+                        execution_time=time.monotonic() - start,
+                    ),
+                    exec_dir,
+                )
+            actual_outputs = {
+                name: torch.load(exec_dir / "data" / "actual" / f"{name}.pt", weights_only=True)
+                for name in output_names
+            }
+            if has_golden and no_golden_marker.is_file():
+                expected_outputs = self._recompute_distributed_expected_from_snapshot(
+                    test_case, exec_dir, runtime_specs, output_names
+                )
+            else:
+                expected_outputs = {
+                    name: torch.load(exec_dir / "data" / "out" / f"{name}.pt", weights_only=True)
+                    for name in output_names
+                }
+            return self._validate_distributed_outputs(
+                test_case, actual_outputs, expected_outputs, time.monotonic() - start, exec_dir
+            )
+
+        arch, exec_mode = _parse_platform(resolved_platform)
+        rt_kind = _resolve_case_runtime(test_case, ovr)
+        if rt_kind is not None:
+            runtime_str = passes.runtime_kind_to_name(rt_kind)
+        else:
+            runtime_str = DistributedCompiledProgram.from_dir(compiled_dir)._distributed_config.runtime
+
+        dc = DistributedConfig(
+            device_ids=list(target_device_ids),
+            num_sub_workers=_resolve_case_num_sub_workers(test_case, ovr),
+            runtime=runtime_str,
+            aicpu_thread_num=_resolve_case_aicpu_thread_num(test_case, ovr),
+        )
+        compiled = DistributedCompiledProgram.from_dir(
+            exec_dir,
+            backend_type=arch,
+            execution_mode=exec_mode,
+            distributed_config=dc,
+        )
+
+        actual_tensors = {
+            name: tensor.cpu().contiguous() for name, tensor in _materialize_tensors(runtime_specs).items()
+        }
+        expected_tensors = {name: tensor.clone() for name, tensor in actual_tensors.items()}
+        ordered_args = [actual_tensors[spec.name] for spec in test_case.tensor_specs]
+
+        exec_run_config = replace(
+            self.config,
+            arch=arch,
+            execution_mode=exec_mode,
+            enable_chip_swimlane=eff_dfx.enable_chip_swimlane,
+            enable_dump_args=eff_dfx.enable_dump_args,
+            enable_pmu=eff_dfx.enable_pmu,
+            enable_dep_gen=eff_dfx.enable_dep_gen,
+            enable_scope_stats=eff_dfx.enable_scope_stats,
+        )
+        from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+        evict_worker_lease()
+        compiled(*ordered_args, config=exec_run_config)
+
+        in_snapshot = {
+            s.name: expected_tensors[s.name]
+            for s in runtime_specs
+            if not s.is_output or s.init_value is not None
+        }
+        actual_outputs = {name: actual_tensors[name] for name in output_names}
+        if not validate:
+            if persist_outputs:
+                _atomic_save_data_files(in_snapshot, exec_dir / "data" / "in")
+                _atomic_save_data_files(actual_outputs, exec_dir / "data" / "actual")
+                _atomic_save_data_files(
+                    {name: expected_tensors[name] for name in output_names},
+                    exec_dir / "data" / "out",
+                )
+                no_golden_marker.parent.mkdir(parents=True, exist_ok=True)
+                no_golden_marker.touch()
+            return _with_work_dir(
+                RunResult(
+                    passed=True,
+                    test_name=test_case.get_name(),
+                    execution_time=time.monotonic() - start,
+                ),
+                exec_dir,
+            )
+
+        if has_golden or comparator is None:
+            test_case.compute_expected(expected_tensors)
+        expected_outputs = {name: expected_tensors[name] for name in output_names}
+        if persist_outputs:
+            _atomic_save_data_files(in_snapshot, exec_dir / "data" / "in")
+            _atomic_save_data_files(actual_outputs, exec_dir / "data" / "actual")
+            _atomic_save_data_files(expected_outputs, exec_dir / "data" / "out")
+            if has_golden:
+                no_golden_marker.unlink(missing_ok=True)
+
+        return self._validate_distributed_outputs(
+            test_case, actual_outputs, expected_outputs, time.monotonic() - start, exec_dir
+        )
+
+    def _run_compiled_distributed(  # noqa: PLR0913
+        self,
+        test_case: PTOTestCase,
+        cache_k: str,
+        compiled_dir: Path,
+        resolved_platform: str,
+        eff_dfx: DfxOptions,
+        ovr: CompileOverrides | None,
+        *,
+        validate: bool = True,
+    ) -> RunResult:
+        """Execute a precompiled Stage 1 L3+ artifact (pipeline / forked mode)."""
+        start = time.monotonic()
+        exec_k = _exec_cache_key(cache_k, eff_dfx)
+        exec_dir = _execution_work_dir(compiled_dir, eff_dfx)
+        try:
+            if eff_dfx.any():
+                _inline_exec_dirs[exec_k] = exec_dir
+            return self._execute_and_validate_distributed(
+                test_case,
+                compiled_dir,
+                exec_dir,
+                resolved_platform,
+                eff_dfx,
+                ovr,
+                validate=validate,
+            )
+        except Exception as exc:
+            return _with_work_dir(
+                RunResult(
+                    passed=False,
+                    test_name=test_case.get_name(),
+                    error=f"Distributed execution of {exec_k} failed: {exc}\n{traceback.format_exc()}",
+                    execution_time=time.monotonic() - start,
+                ),
+                exec_dir,
+            )
+
+    def _run_prepared_distributed(  # noqa: PLR0913
+        self,
+        case: PTOTestCase,
+        key: str,
+        compiled_dir: Path,
+        platform: str,
+        eff_dfx: DfxOptions,
+        ovr: CompileOverrides | None,
+        *,
+        validate: bool = True,
+    ) -> RunResult:
+        """Execute a prepared Stage 1 L3+ artifact with cross-item session deduplication."""
+        n_ranks = self._resolve_runtime_rank_count(case, compiled_dir)
+        if not platform.endswith("sim"):
+            available = self._available_device_ids()
+            if len(available) < n_ranks:
+                _last_device["value"] = None
+                pytest.skip(f"{case.get_name()} requires {n_ranks} devices, got {available}")
+
+        exec_k = _exec_cache_key(key, eff_dfx)
+        session_id = _pipeline_ctx.get("prepared_session_id") or ""
+        exec_dir = _execution_work_dir(compiled_dir, eff_dfx)
+        with (exec_dir / ".execute.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            done_marker = exec_dir / ".executed.session"
+            recorded_id = done_marker.read_text(encoding="utf-8").strip() if done_marker.is_file() else ""
+            already_ran = exec_k in _prepared_executed or (bool(session_id) and recorded_id == session_id)
+            if already_ran and not (exec_dir / "data" / "actual").is_dir():
+                already_ran = False
+            if not already_ran:
+                outputs = exec_dir / "dfx_outputs"
+                if _dfx_run_tag(eff_dfx) and outputs.is_dir():
+                    archive = Path(tempfile.mkdtemp(prefix="previous-", dir=exec_dir))
+                    outputs.rename(archive / outputs.name)
+            result = self._execute_and_validate_distributed(
+                case,
+                compiled_dir,
+                exec_dir,
+                platform,
+                eff_dfx,
+                ovr,
+                persist_outputs=True,
+                already_ran=already_ran,
+                validate=validate,
+            )
+            if not already_ran and result.passed:
+                if session_id:
+                    done_marker.write_text(f"{session_id}\n", encoding="utf-8")
+            if result.passed:
+                _prepared_executed.add(exec_k)
+            return result
+
+    def _compile_inline_stage1(
+        self,
+        working_case: PTOTestCase,
+        resolved_platform: str,
+        cache_k: str,
+        ovr: CompileOverrides | None,
+        *,
+        effective_codegen_only: bool,
+    ) -> Path:
+        """Compile *working_case* inline (Stage 1 only: codegen + C++ binaries, no golden)."""
+        cached_dir = _inline_exec_dirs.get(cache_k)
+        if cached_dir is not None and cached_dir.is_dir():
+            return cached_dir
+
+        work_dir, use_temp = _inline_work_dir(self.config, working_case.get_name(), resolved_platform)
+        _pipeline_ctx.setdefault("session_platform", resolved_platform)
+        if "cache_dir" not in _pipeline_ctx and "prepared_cases" not in _pipeline_ctx:
+            _pipeline_ctx.setdefault("memory_planner", self.config.memory_planner)
+        if use_temp and work_dir not in _temp_inline_dirs:
+            _temp_inline_dirs.append(work_dir)
+
+        backend_type = platform_to_backend(resolved_platform)
+        _install_backend(backend_type)
+        program = working_case.get_program()
+        if program is None:
+            raise ValueError(
+                f"Test case {working_case.get_name()} must implement get_program() "
+                "to return a @pl.program class or ir.Program"
+            )
+        _compile_case_program(
+            working_case,
+            program,
+            output_dir=str(work_dir),
+            strategy=_resolve_case_strategy(working_case, ovr),
+            backend_type=backend_type,
+            execution_mode=_parse_platform(resolved_platform)[1],
+            dump_passes=bool(self.config.dump_passes or _case_dumps_passes(working_case, ovr)),
+            analyze_auto_scopes_for_deps=self.config.analyze_auto_scopes_for_deps,
+            memory_planner=_resolve_case_memory_planner(working_case, self.config.memory_planner, ovr),
+            enable_pypto_l0c_double_buffer=_resolve_case_l0c_double_buffer(working_case, ovr),
+            sync_strategy=_resolve_case_sync_strategy(working_case, ovr) or self.config.sync_strategy,
+            enable_software_pipeline=(
+                _resolve_case_software_pipeline(working_case, ovr)
+                if _resolve_case_software_pipeline(working_case, ovr) is not None
+                else self.config.enable_software_pipeline
+            ),
+            compile_overrides=ovr,
+            codegen_only=effective_codegen_only,
+        )
+        is_dist = _is_distributed_artifact_dir(work_dir) or _is_distributed_program(program)
+        _verify_compiled_artifacts(
+            work_dir,
+            working_case.get_name(),
+            is_distributed=is_dist,
+            codegen_only=effective_codegen_only,
+        )
+        if not effective_codegen_only:
+            if is_dist:
+                _prebuild_distributed_chips(work_dir, resolved_platform)
+            else:
+                from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
+
+                _compile_and_assemble(work_dir, resolved_platform)
+        _inline_exec_dirs[cache_k] = work_dir
+        return work_dir
+
+    def _resolve_stage1_work_dir(
+        self,
+        test_case: PTOTestCase,
+        ovr: CompileOverrides | None,
+    ) -> tuple[PTOTestCase, str, Path, bool]:
+        """Resolve or compile the Stage 1 artifact directory for *test_case*."""
+        from harness.core.case import Case  # noqa: PLC0415
+
+        resolved_platform = _resolve_platform(self.config.platform, test_case)
+        if isinstance(test_case, Case):
+            working_case: PTOTestCase = (
+                test_case
+                if test_case.get_platform() is not None
+                else test_case.for_platform(resolved_platform)
+            )
+        else:
+            _bind_item_platform(test_case, resolved_platform)
+            working_case = test_case
+
+        cache_k = _cache_key(
+            working_case,
+            resolved_platform,
+            self.config.memory_planner,
+            ovr,
+            session_software_pipeline=bool(self.config.enable_software_pipeline),
+        )
+        per_item_codegen_only = _case_is_codegen_only(working_case, ovr)
+        effective_codegen_only = bool(
+            self.config.codegen_only or _pipeline_ctx.get("codegen_only") or per_item_codegen_only
+        )
+        in_forked_child = _pipeline_pid is not None and os.getpid() != _pipeline_pid
+        use_prepared = (
+            "prepared_cases" in _pipeline_ctx
+            and not _pipeline_ctx.get("codegen_only")
+            and (
+                not self.config.codegen_only
+                or (per_item_codegen_only and cache_k in _pipeline_ctx["prepared_cases"])
+            )
+        )
+
+        if use_prepared:
+            compiled_dir = _pipeline_ctx["prepared_cases"].get(cache_k)
+            if compiled_dir is None:
+                raise ValueError(f"No prepared artifact for {cache_k}")
+            err_file = compiled_dir / _PREPARED_COMPILE_ERROR_FILE
+            if err_file.is_file():
+                _last_device["value"] = None
+                err = err_file.read_text(encoding="utf-8")
+                raise AssertionError(f"Pre-compilation of {cache_k} failed:\n{err}")
+            work_dir = compiled_dir
+        elif (cfut := _compile_futures.get(cache_k)) is not None and (not in_forked_child or cfut.done()):
+            artifact = cfut.result()
+            if artifact.error is not None:
+                _last_device["value"] = None
+                raise AssertionError(f"Pre-compilation of {cache_k} failed:\n{artifact.error}")
+            work_dir = artifact.work_dir
+        else:
+            work_dir = self._compile_inline_stage1(
+                working_case,
+                resolved_platform,
+                cache_k,
+                ovr,
+                effective_codegen_only=effective_codegen_only,
+            )
+        return working_case, resolved_platform, work_dir, effective_codegen_only
+
+    def compile_stage1(self, test_case: PTOTestCase) -> RunResult:
+        """Run Stage 1 compilation only and return a :class:`RunResult` carrying ``work_dir``."""
+        start = time.monotonic()
+        _last_device["value"] = None
+        ovr = self._item_compile_overrides()
+        try:
+            working_case, _plat, work_dir, _cg = self._resolve_stage1_work_dir(test_case, ovr)
+        except Exception as exc:  # noqa: BLE001 — surfaced via CaseRun.assert_passed() / .compiled
+            return _with_work_dir(
+                RunResult(
+                    passed=False,
+                    test_name=test_case.get_name(),
+                    error=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                    execution_time=time.monotonic() - start,
+                ),
+                artifact_work_dir(test_case),
+            )
+        return _with_work_dir(
+            RunResult(
+                passed=True,
+                test_name=working_case.get_name(),
+                execution_time=time.monotonic() - start,
+            ),
+            work_dir,
+        )
+
+    def compile(self, test_case: PTOTestCase) -> Any:
+        """Run Stage 1 only and return a ready-to-dispatch compiled program."""
+        ovr = self._item_compile_overrides()
+        working_case, resolved_platform, work_dir, effective_codegen_only = self._resolve_stage1_work_dir(
+            test_case, ovr
+        )
+
+        if effective_codegen_only:
+            for sibling in _current_item_precompile_cases["value"]:
+                if sibling.get_name() != working_case.get_name():
+                    self._resolve_stage1_work_dir(sibling, ovr)
+            _last_device["value"] = None
+            pytest.skip(
+                f"{working_case.get_name()}: Stage 1 codegen succeeded; "
+                "skipping runtime execution under codegen_only"
+            )
+
+        arch, exec_mode = _parse_platform(resolved_platform)
+        if _is_distributed_artifact_dir(work_dir):
+            from pypto.ir.distributed_compiled_program import (  # noqa: PLC0415
+                DistributedCompiledProgram,
+                DistributedConfig,
+            )
+
+            n_ranks = self._resolve_runtime_rank_count(working_case, work_dir)
+            if resolved_platform.endswith("sim"):
+                target_device_ids = list(range(n_ranks))
+            else:
+                available = self._available_device_ids()
+                if len(available) < n_ranks:
+                    _last_device["value"] = None
+                    pytest.skip(f"{working_case.get_name()} requires {n_ranks} devices, got {available}")
+                target_device_ids = available[:n_ranks]
+            _last_device["value"] = target_device_ids[0] if target_device_ids else None
+
+            rt_kind = _resolve_case_runtime(working_case, ovr)
+            if rt_kind is not None:
+                runtime_str = passes.runtime_kind_to_name(rt_kind)
+            else:
+                runtime_str = DistributedCompiledProgram.from_dir(work_dir)._distributed_config.runtime
+            dc = DistributedConfig(
+                device_ids=list(target_device_ids),
+                num_sub_workers=_resolve_case_num_sub_workers(working_case, ovr),
+                runtime=runtime_str,
+                aicpu_thread_num=_resolve_case_aicpu_thread_num(working_case, ovr),
+            )
+            from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+            evict_worker_lease()
+            return DistributedCompiledProgram.from_dir(
+                work_dir,
+                backend_type=arch,
+                execution_mode=exec_mode,
+                distributed_config=dc,
+            )
+
+        from pypto.ir.compiled_program import CompiledProgram  # noqa: PLC0415
+
+        _last_device["value"] = self.config.device_id
+        return CompiledProgram.from_dir(work_dir, backend_type=arch, execution_mode=exec_mode)
+
+    def run(self, test_case: PTOTestCase, *, validate: bool = True) -> RunResult:
         """Run a test case and return results.
 
         When the test case was discovered at collection time, this method
@@ -1598,11 +3074,33 @@ class TestRunner:
         """
         resolved_platform = _resolve_platform(self.config.platform, test_case)
         _bind_item_platform(test_case, resolved_platform)
-        cache_k = _cache_key(test_case, resolved_platform, self.config.memory_planner)
-        if "prepared_cases" in _pipeline_ctx:
-            return self._run_prepared(test_case, cache_k, resolved_platform)
+        ovr = self._item_compile_overrides()
+        cache_k = _cache_key(
+            test_case,
+            resolved_platform,
+            self.config.memory_planner,
+            ovr,
+            session_software_pipeline=bool(self.config.enable_software_pipeline),
+        )
+        eff_dfx = self._effective_dfx(test_case)
+        exec_k = _exec_cache_key(cache_k, eff_dfx)
+        per_item_codegen_only = _case_is_codegen_only(test_case, ovr)
+        effective_codegen_only = bool(
+            self.config.codegen_only or _pipeline_ctx.get("codegen_only") or per_item_codegen_only
+        )
+        use_prepared = (
+            "prepared_cases" in _pipeline_ctx
+            and not _pipeline_ctx.get("codegen_only")
+            and (
+                not self.config.codegen_only
+                or (per_item_codegen_only and cache_k in _pipeline_ctx["prepared_cases"])
+            )
+        )
+        if use_prepared:
+            return self._run_prepared(test_case, cache_k, resolved_platform, eff_dfx, validate=validate)
+        in_forked_child = _pipeline_pid is not None and os.getpid() != _pipeline_pid
         cfut = _compile_futures.get(cache_k)
-        if cfut is not None:
+        if cfut is not None and (not in_forked_child or cfut.done()):
             try:
                 artifact = cfut.result()
             except Exception as exc:
@@ -1620,18 +3118,38 @@ class TestRunner:
             # but was not assigned to any batch" instead of its real traceback.
             if artifact.error is not None:
                 _last_device["value"] = None
-                return RunResult(
-                    passed=False,
-                    test_name=test_case.get_name(),
-                    error=f"Pre-compilation failed: {artifact.error}",
-                    execution_time=0.0,
+                return _with_work_dir(
+                    RunResult(
+                        passed=False,
+                        test_name=test_case.get_name(),
+                        error=f"Pre-compilation failed: {artifact.error}",
+                        execution_time=0.0,
+                    ),
+                    artifact.work_dir,
                 )
-            if _pipeline_ctx.get("codegen_only"):
+            if effective_codegen_only or artifact.codegen_only:
                 _last_device["value"] = None
-                return RunResult(
-                    passed=True,
-                    test_name=test_case.get_name(),
-                    execution_time=0.0,
+                return _with_work_dir(
+                    RunResult(
+                        passed=True,
+                        test_name=test_case.get_name(),
+                        execution_time=0.0,
+                    ),
+                    artifact.work_dir,
+                )
+            if artifact.is_distributed or _is_distributed_artifact_dir(artifact.work_dir):
+                return self._run_compiled_distributed(
+                    test_case,
+                    cache_k,
+                    artifact.work_dir,
+                    artifact.resolved_platform,
+                    eff_dfx,
+                    ovr,
+                    validate=validate,
+                )
+            if in_forked_child:
+                return self._run_compiled_direct(
+                    test_case, cache_k, artifact, eff_dfx, await_batches=False, validate=validate
                 )
             if _pipeline_ctx.get("execute_mode") == "task-submit" and not artifact.resolved_platform.endswith(
                 "sim"
@@ -1643,96 +3161,285 @@ class TestRunner:
                 # real tolerance.  The device run itself was tolerance-independent
                 # and ran (with its whole batch) in one hot process.
                 _batches_ready.wait()
-                entry = _case_to_batch.get(cache_k)
+                entry = _case_to_batch.get(exec_k)
                 if entry is not None:
                     batch_fut, work_dir = entry
                     try:
                         batch_results = batch_fut.result()
                     except Exception as exc:
                         _last_device["value"] = None
-                        return RunResult(
-                            passed=False,
-                            test_name=test_case.get_name(),
-                            error=f"batch execute crashed: {exc}\n{traceback.format_exc()}",
-                            execution_time=0.0,
+                        return _with_work_dir(
+                            RunResult(
+                                passed=False,
+                                test_name=test_case.get_name(),
+                                error=f"batch execute crashed: {exc}\n{traceback.format_exc()}",
+                                execution_time=0.0,
+                            ),
+                            work_dir,
                         )
                     ok, error, device = batch_results.get(
                         str(work_dir), (False, "no batch result for case", None)
                     )
                     _last_device["value"] = device
                     if not ok:
-                        return RunResult(
-                            passed=False,
-                            test_name=test_case.get_name(),
-                            error=error,
-                            execution_time=0.0,
+                        return _with_work_dir(
+                            RunResult(
+                                passed=False,
+                                test_name=test_case.get_name(),
+                                error=error,
+                                execution_time=0.0,
+                            ),
+                            work_dir,
                         )
-                    return _validate_after_device_run(test_case, work_dir, 0.0)
-                # Compiled OK but not assigned to a batch — shouldn't happen.
-                _last_device["value"] = None
-                return RunResult(
-                    passed=False,
-                    test_name=test_case.get_name(),
-                    error="task-submit mode: case compiled but was not assigned to any batch",
-                    execution_time=0.0,
+                    return _with_work_dir(
+                        _validate_after_device_run(test_case, work_dir, 0.0)
+                        if validate
+                        else RunResult(passed=True, test_name=test_case.get_name(), execution_time=0.0),
+                        work_dir,
+                    )
+                return self._run_compiled_direct(
+                    test_case, cache_k, artifact, eff_dfx, await_batches=True, validate=validate
                 )
             # device-pool / sim / codegen-only: legacy lazy per-item path
             # (run() rewrites golden + submits + validates in-process).
-            exec_fut = _schedule_exec_after_golden(test_case, cache_k, artifact)
+            exec_fut = _schedule_exec_after_golden(
+                test_case, cache_k, artifact, dfx=eff_dfx, validate=validate
+            )
             try:
                 result = exec_fut.result()
             except Exception as exc:
                 _last_device["value"] = None
-                return RunResult(
-                    passed=False,
-                    test_name=test_case.get_name(),
-                    error=f"execute task crashed: {exc}\n{traceback.format_exc()}",
-                    execution_time=0.0,
+                return _with_work_dir(
+                    RunResult(
+                        passed=False,
+                        test_name=test_case.get_name(),
+                        error=f"execute task crashed: {exc}\n{traceback.format_exc()}",
+                        execution_time=0.0,
+                    ),
+                    _execution_work_dir(artifact.work_dir, eff_dfx),
                 )
-            _last_device["value"] = _executed_device.get(cache_k)
-            return result
+            _last_device["value"] = _executed_device.get(exec_k)
+            return _with_work_dir(result, _execution_work_dir(artifact.work_dir, eff_dfx))
         _last_device["value"] = self.config.device_id
-        return self._run_inline(test_case, resolved_platform)
+        return self._run_inline(test_case, resolved_platform, eff_dfx, validate=validate)
 
-    def _run_prepared(self, case: PTOTestCase, key: str, platform: str) -> RunResult:
-        import fcntl  # noqa: PLC0415
-
-        from pypto.runtime.execute_artifact import execute_artifact_dir  # noqa: PLC0415
+    def _run_compiled_direct(  # noqa: PLR0913
+        self,
+        test_case: PTOTestCase,
+        cache_k: str,
+        artifact: CompileArtifact,
+        eff_dfx: DfxOptions,
+        *,
+        await_batches: bool,
+        validate: bool = True,
+    ) -> RunResult:
+        """Execute an already-compiled Stage 1 artifact directly without parent pools."""
+        from harness.worker_lease import execute_artifact_with_lease  # noqa: PLC0415
 
         start = time.monotonic()
         _last_device["value"] = self.config.device_id
+        exec_k = _exec_cache_key(cache_k, eff_dfx)
+        exec_dir = artifact.work_dir
         try:
-            work_dir = _pipeline_ctx["prepared_cases"].get(key)
-            if work_dir is None:
-                raise ValueError(f"No prepared artifact for {key}")
-            # Distinct pytest items can share a case. Its data/actual belongs to
-            # one execution through validation, even across forked xdist workers.
-            with (work_dir / ".execute.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                execute_artifact_dir(
-                    work_dir, platform, self.config.device_id, dfx=self.config.dfx_options(), validate=False
+            _ensure_base_golden(test_case, artifact.work_dir, compute_expected=validate)
+            exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
+            if validate:
+                _write_golden_for_test_case(test_case, exec_dir / "golden.py")
+            else:
+                _write_golden_for_test_case(test_case, exec_dir / "golden.py", compute_expected=False)
+            if _pipeline_ctx.get("execute_mode") == "task-submit" and not artifact.resolved_platform.endswith(
+                "sim"
+            ):
+                if await_batches:
+                    _await_all_batches()
+                passed, error, device = _run_artifact_via_task_submit(
+                    exec_dir,
+                    artifact.resolved_platform,
+                    eff_dfx,
+                    _pipeline_ctx.get("task_max_time", 600),
+                    _pipeline_ctx.get("task_queue_timeout", 1800),
+                    _pipeline_ctx.get("task_submit_device", "auto"),
                 )
-                return _validate_after_device_run(case, work_dir, time.monotonic() - start)
+                _last_device["value"] = device
+                if not passed:
+                    return _with_work_dir(
+                        RunResult(
+                            passed=False,
+                            test_name=test_case.get_name(),
+                            error=error,
+                            execution_time=time.monotonic() - start,
+                        ),
+                        exec_dir,
+                    )
+            else:
+                execute_artifact_with_lease(
+                    exec_dir,
+                    artifact.resolved_platform,
+                    self.config.device_id,
+                    dfx=eff_dfx,
+                    validate=False,
+                )
+            if eff_dfx.any():
+                _inline_exec_dirs[exec_k] = exec_dir
+            elapsed = time.monotonic() - start
+            return _with_work_dir(
+                _validate_after_device_run(test_case, exec_dir, elapsed)
+                if validate
+                else RunResult(passed=True, test_name=test_case.get_name(), execution_time=elapsed),
+                exec_dir,
+            )
         except Exception as exc:
-            return RunResult(
-                passed=False,
-                test_name=case.get_name(),
-                error=f"Prepared execution of {key} failed: {exc}\n{traceback.format_exc()}",
-                execution_time=time.monotonic() - start,
+            return _with_work_dir(
+                RunResult(
+                    passed=False,
+                    test_name=test_case.get_name(),
+                    error=f"Direct compiled execution of {exec_k} failed: {exc}\n{traceback.format_exc()}",
+                    execution_time=time.monotonic() - start,
+                ),
+                exec_dir,
             )
 
-    def _run_inline(self, test_case: PTOTestCase, resolved_platform: str) -> RunResult:
+    def _run_prepared(
+        self,
+        case: PTOTestCase,
+        key: str,
+        platform: str,
+        dfx: DfxOptions | None = None,
+        *,
+        validate: bool = True,
+    ) -> RunResult:
+        from harness.worker_lease import execute_artifact_with_lease  # noqa: PLC0415
+
+        start = time.monotonic()
+        _last_device["value"] = self.config.device_id
+        eff_dfx = dfx if dfx is not None else self._effective_dfx(case)
+        ovr = self._item_compile_overrides()
+        effective_codegen_only = bool(
+            self.config.codegen_only or _pipeline_ctx.get("codegen_only") or _case_is_codegen_only(case, ovr)
+        )
+        exec_k = _exec_cache_key(key, eff_dfx)
+        session_id = _pipeline_ctx.get("prepared_session_id") or ""
+        exec_dir: Path | None = None
+        try:
+            compiled_dir = _pipeline_ctx["prepared_cases"].get(key)
+            if compiled_dir is None:
+                raise ValueError(f"No prepared artifact for {key}")
+            err_file = compiled_dir / _PREPARED_COMPILE_ERROR_FILE
+            if err_file.is_file():
+                _last_device["value"] = None
+                return _with_work_dir(
+                    RunResult(
+                        passed=False,
+                        test_name=case.get_name(),
+                        error=f"Pre-compilation failed: {err_file.read_text(encoding='utf-8')}",
+                        execution_time=0.0,
+                    ),
+                    compiled_dir,
+                )
+            if effective_codegen_only:
+                _last_device["value"] = None
+                return _with_work_dir(
+                    RunResult(
+                        passed=True,
+                        test_name=case.get_name(),
+                        execution_time=0.0,
+                    ),
+                    compiled_dir,
+                )
+            if _is_distributed_artifact_dir(compiled_dir):
+                return self._run_prepared_distributed(
+                    case, key, compiled_dir, platform, eff_dfx, ovr, validate=validate
+                )
+
+            # Materialize or upgrade golden.py in compiled_dir before building DFX run views.
+            _ensure_base_golden(case, compiled_dir, compute_expected=validate)
+            exec_dir = _execution_work_dir(compiled_dir, eff_dfx)
+            if exec_dir != compiled_dir:
+                _ensure_base_golden(case, exec_dir, compute_expected=validate)
+            # Distinct pytest items (and sibling xdist workers in this consumer
+            # invocation) can share a (case, dfx), while a subsequent consumer
+            # invocation carries a fresh session_id and re-executes on hardware.
+            with (exec_dir / ".execute.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                done_marker = exec_dir / ".executed.session"
+                recorded_id = done_marker.read_text(encoding="utf-8").strip() if done_marker.is_file() else ""
+                already_ran = exec_k in _prepared_executed or (bool(session_id) and recorded_id == session_id)
+                if not already_ran:
+                    # Keep previous recordings out of CaseRun's lookup, but preserve
+                    # their sidecars together for offline analysis across sessions.
+                    outputs = exec_dir / "dfx_outputs"
+                    if _dfx_run_tag(eff_dfx) and outputs.is_dir():
+                        archive = Path(tempfile.mkdtemp(prefix="previous-", dir=exec_dir))
+                        outputs.rename(archive / outputs.name)
+                    execute_artifact_with_lease(
+                        exec_dir, platform, self.config.device_id, dfx=eff_dfx, validate=False
+                    )
+                    if session_id:
+                        done_marker.write_text(f"{session_id}\n", encoding="utf-8")
+                _prepared_executed.add(exec_k)
+                elapsed = time.monotonic() - start
+                return _with_work_dir(
+                    _validate_after_device_run(case, exec_dir, elapsed)
+                    if validate
+                    else RunResult(passed=True, test_name=case.get_name(), execution_time=elapsed),
+                    exec_dir,
+                )
+        except Exception as exc:
+            return _with_work_dir(
+                RunResult(
+                    passed=False,
+                    test_name=case.get_name(),
+                    error=f"Prepared execution of {key} failed: {exc}\n{traceback.format_exc()}",
+                    execution_time=time.monotonic() - start,
+                ),
+                exec_dir,
+            )
+
+    def _register_inline_work_dir(
+        self,
+        test_case: PTOTestCase,
+        resolved_platform: str,
+        eff_dfx: DfxOptions,
+        work_dir: Path,
+        use_temp: bool,
+    ) -> None:
+        """Register *work_dir* in ``_inline_exec_dirs`` for the duration of the active test item."""
+        _pipeline_ctx.setdefault("session_platform", resolved_platform)
+        if "cache_dir" not in _pipeline_ctx and "prepared_cases" not in _pipeline_ctx:
+            _pipeline_ctx.setdefault("memory_planner", self.config.memory_planner)
+        cache_k = _cache_key(
+            test_case,
+            resolved_platform,
+            self.config.memory_planner,
+            self._item_compile_overrides(),
+            session_software_pipeline=bool(self.config.enable_software_pipeline),
+        )
+        _inline_exec_dirs[_exec_cache_key(cache_k, eff_dfx)] = work_dir
+        if use_temp and work_dir not in _temp_inline_dirs:
+            _temp_inline_dirs.append(work_dir)
+
+    def _run_inline(
+        self,
+        test_case: PTOTestCase,
+        resolved_platform: str,
+        dfx: DfxOptions | None = None,
+        *,
+        validate: bool = True,
+    ) -> RunResult:
         """Compile + execute on the calling thread.
 
         Used when ``--precompile-workers`` was not passed (pipeline disabled)
         or for test cases that were not discoverable at collection time
-        (e.g. constructed dynamically inside a test body).  Single device only:
-        ``self.config.device_id`` (the first id in ``--device``).
+        (e.g. constructed dynamically inside a test body).
         """
         start_time = time.time()
         test_name = test_case.get_name()
+        eff_dfx = dfx if dfx is not None else self._effective_dfx(test_case)
+        ovr = self._item_compile_overrides()
+        effective_codegen_only = bool(self.config.codegen_only or _case_is_codegen_only(test_case, ovr))
 
         work_dir, use_temp = _inline_work_dir(self.config, test_name, resolved_platform)
+        self._register_inline_work_dir(test_case, resolved_platform, eff_dfx, work_dir, use_temp)
 
         try:
             backend_type = platform_to_backend(resolved_platform)
@@ -1745,7 +3452,7 @@ class TestRunner:
                     "to return a @pl.program class or ir.Program"
                 )
 
-            strategy = test_case.get_strategy()
+            strategy = _resolve_case_strategy(test_case, ovr)
             _compile_case_program(
                 test_case,
                 program,
@@ -1753,35 +3460,58 @@ class TestRunner:
                 strategy=strategy,
                 backend_type=backend_type,
                 execution_mode=_parse_platform(resolved_platform)[1],
-                dump_passes=self.config.dump_passes,
+                dump_passes=bool(self.config.dump_passes or _case_dumps_passes(test_case, ovr)),
                 analyze_auto_scopes_for_deps=self.config.analyze_auto_scopes_for_deps,
-                memory_planner=_resolve_case_memory_planner(test_case, self.config.memory_planner),
-                enable_pypto_l0c_double_buffer=test_case.get_enable_pypto_l0c_double_buffer(),
+                memory_planner=_resolve_case_memory_planner(test_case, self.config.memory_planner, ovr),
+                enable_pypto_l0c_double_buffer=_resolve_case_l0c_double_buffer(test_case, ovr),
+                sync_strategy=_resolve_case_sync_strategy(test_case, ovr) or self.config.sync_strategy,
+                enable_software_pipeline=(
+                    _resolve_case_software_pipeline(test_case, ovr)
+                    if _resolve_case_software_pipeline(test_case, ovr) is not None
+                    else self.config.enable_software_pipeline
+                ),
+                compile_overrides=ovr,
+                codegen_only=effective_codegen_only,
             )
 
-            # External kernels are referenced in the manifest at their original
-            # path (not copied into the artifact), so accept them even when no
-            # kernel .cpp is generated under kernels/.
-            config_path = work_dir / "kernel_config.py"
-            kernels_in_manifest = config_path.exists() and '"func_id"' in config_path.read_text()
-            if not list((work_dir / "kernels").rglob("*.cpp")) and not kernels_in_manifest:
-                raise ValueError(f"No kernels generated for {test_name}")
-            if not list((work_dir / "orchestration").glob("*.cpp")):
-                raise ValueError(
-                    f"No orchestration generated for {test_name}. "
-                    "Ensure your @pl.program includes an orchestration function "
-                    "(decorated with @pl.function(type=pl.FunctionType.Orchestration))."
+            is_dist = _is_distributed_artifact_dir(work_dir) or _is_distributed_program(program)
+            _verify_compiled_artifacts(
+                work_dir,
+                test_name,
+                is_distributed=is_dist,
+                codegen_only=effective_codegen_only,
+            )
+
+            if effective_codegen_only:
+                _last_device["value"] = None
+                return _with_work_dir(
+                    RunResult(
+                        passed=True,
+                        test_name=test_name,
+                        execution_time=time.time() - start_time,
+                    ),
+                    work_dir,
                 )
 
-            golden_path = work_dir / "golden.py"
-            _write_golden_for_test_case(test_case, golden_path)
-
-            if self.config.codegen_only:
-                return RunResult(
-                    passed=True,
-                    test_name=test_name,
-                    execution_time=time.time() - start_time,
+            if is_dist:
+                _prebuild_distributed_chips(work_dir, resolved_platform)
+                return self._execute_and_validate_distributed(
+                    test_case,
+                    work_dir,
+                    work_dir,
+                    resolved_platform,
+                    eff_dfx,
+                    ovr,
+                    validate=validate,
                 )
+
+            if validate:
+                _require_golden_or_compare(test_case)
+                golden_path = work_dir / "golden.py"
+                _write_golden_for_test_case(test_case, golden_path)
+            else:
+                golden_path = work_dir / "golden.py"
+                _write_golden_for_test_case(test_case, golden_path, compute_expected=False)
 
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
@@ -1790,77 +3520,75 @@ class TestRunner:
                 resolved_platform,
             )
             enable_sdma = bool(runtime_config.get("enable_sdma", False))
-            # Undiscovered cases (the minority the collection scan can't see)
-            # borrow a card via task-submit too, so EVERY device run goes through
-            # task-submit's per-card lock. Running these in-process would bypass
-            # that lock and collide with the batch processes on the same card
-            # (halMemCtl EACCES). One mechanism, one lock, no contention. Sim
-            # never needs a card, so it always stays in-process.
             if _pipeline_ctx.get("inline_via_task_submit") and not resolved_platform.endswith("sim"):
-                # Run this undiscovered case's device step only AFTER every batch
-                # has drained, so its task-submit child doesn't cold-init the card
-                # concurrently with the batch processes (2+ device inits at once
-                # on a busy card → halMemCtl EACCES). Keeps init one-at-a-time.
                 _await_all_batches()
                 passed, error, device = _run_artifact_via_task_submit(
                     work_dir,
                     resolved_platform,
-                    self.config.dfx_options(),
+                    eff_dfx,
                     _pipeline_ctx.get("task_max_time", 600),
                     _pipeline_ctx.get("task_queue_timeout", 1800),
                     _pipeline_ctx.get("task_submit_device", "auto"),
                 )
-                # Report the card task-submit actually lent (run() optimistically
-                # stashed config.device_id before delegating here), so the
-                # [DEVICE] line and per-device summary reflect the real card.
                 if device is not None:
                     _last_device["value"] = device
                 if not passed:
-                    return RunResult(
-                        passed=False,
-                        test_name=test_name,
-                        error=error,
-                        execution_time=time.time() - start_time,
+                    return _with_work_dir(
+                        RunResult(
+                            passed=False,
+                            test_name=test_name,
+                            error=error,
+                            execution_time=time.time() - start_time,
+                        ),
+                        work_dir,
                     )
-                # Device run (--no-validate) persisted outputs; validate here.
-                return _validate_after_device_run(test_case, work_dir, time.time() - start_time)
-            # RunTiming was dropped (simpler #1177): _execute_golden_case returns
-            # None now; timing is read from the runtime's [STRACE] log markers.
-            # A case carrying its own comparator runs validation-free and
-            # persists its actual outputs, so the comparator sees the same
-            # (actual, expected) pair the batched path gives it.
+                elapsed = time.time() - start_time
+                return _with_work_dir(
+                    _validate_after_device_run(test_case, work_dir, elapsed)
+                    if validate
+                    else RunResult(passed=True, test_name=test_name, execution_time=elapsed),
+                    work_dir,
+                )
+            from harness.worker_lease import execute_golden_case_with_lease  # noqa: PLC0415
+
             comparator = _case_comparator(test_case)
-            _execute_golden_case(
+            execute_golden_case_with_lease(
+                _execute_golden_case,
                 work_dir,
                 golden_path,
                 chip_callable,
                 runtime_name,
                 resolved_platform,
                 self.config.device_id,
-                dfx=self.config.dfx_options(),
+                dfx=eff_dfx,
                 enable_sdma=enable_sdma,
-                validate=comparator is None,
-                actual_out_dir=(work_dir / "data" / "actual") if comparator is not None else None,
+                validate=validate and comparator is None,
+                actual_out_dir=(work_dir / "data" / "actual")
+                if (validate and comparator is not None)
+                else None,
             )
-            if comparator is not None:
+            if validate and comparator is not None:
                 _compare_persisted_outputs(work_dir, comparator)
 
-            return RunResult(
-                passed=True,
-                test_name=test_name,
-                execution_time=time.time() - start_time,
+            return _with_work_dir(
+                RunResult(
+                    passed=True,
+                    test_name=test_name,
+                    execution_time=time.time() - start_time,
+                ),
+                work_dir,
             )
 
         except Exception as e:
-            return RunResult(
-                passed=False,
-                test_name=test_name,
-                error=f"{type(e).__name__}: {e}\n{traceback.format_exc()}",
-                execution_time=time.time() - start_time,
+            return _with_work_dir(
+                RunResult(
+                    passed=False,
+                    test_name=test_name,
+                    error=f"{type(e).__name__}: {e}\n{traceback.format_exc()}",
+                    execution_time=time.time() - start_time,
+                ),
+                work_dir,
             )
-        finally:
-            if use_temp and work_dir.exists():
-                shutil.rmtree(work_dir)
 
 
 class TestSuite:

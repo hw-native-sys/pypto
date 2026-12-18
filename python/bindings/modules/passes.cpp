@@ -190,7 +190,12 @@ void BindPass(nb::module_& m) {
       .value("BackendCapabilitiesValid", IRProperty::BackendCapabilitiesValid,
              "IR is supported by the selected backend")
       .value("SignatureContractValid", IRProperty::SignatureContractValid,
-             "Tensor parameters, return slots, and submit arguments satisfy the signature contract");
+             "Tensor parameters, return slots, and submit arguments satisfy the signature contract")
+      .value("AsyncSessionsMaterialized", IRProperty::AsyncSessionsMaterialized,
+             "Every submission and completion resolves its session operand to an earlier "
+             "make_session result; every tile submission carries a completion mode agreeing with "
+             "its event's consumer; a tile wait names the session its transfer was submitted on; "
+             "and a transfer's remote endpoint resolves to the same window as its session");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -757,8 +762,15 @@ void BindPass(nb::module_& m) {
              "body in nested CommDomainScopeStmts (one per inferred comm domain). Runs\n"
              "late in the default pipeline after phase-fence expansion and before\n"
              "LowerHostTensorCollectives, while the host dispatch chain is still intact.");
+  passes.def("materialize_async_sessions", &pass::MaterializeAsyncSessions,
+             "Collapse redundant pld.system.make_session calls that share an engine and an\n"
+             "originating window onto one anchor, redirecting every dominated duplicate's\n"
+             "result. Never hoists or moves a call across a loop, branch, or ScopeStmt\n"
+             "boundary. Also stamps each tile submission's completion mode and gives an\n"
+             "event-only wait_event the session its transfer was issued on. Runs after\n"
+             "MaterializeCommDomainScopes and before LowerHostTensorCollectives.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,
-             "Lower host-level pld.tensor.allreduce calls to builtin tensor collective dispatches.");
+             "Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths.");
   passes.def("legalize_spmd_launches", &pass::LegalizeSpmdLaunches,
              "Guard SPMD launches unless arith proves core_num positive.\n"
              "Potentially empty launches require caller-provided output tensors.");
@@ -766,6 +778,9 @@ void BindPass(nb::module_& m) {
   passes.def("lower_l2_tensor_collectives", &pass::LowerL2TensorCollectives,
              "Lower managed pld.tensor.* collectives written in a CHIP/L2 orchestration body\n"
              "into one local builtin AIV task (no per-device fan-out, no nested L2 dispatch).\n"
+             "Mesh and ring allreduce require an explicit INT32 signal and take a positive\n"
+             "constant or runtime Scalar[INT16] width. The kernel checks the bound domain.\n"
+             "Ring supports FP32 Sum only.\n"
              "Runs before DeriveCallDirections so the emitted call gets its\n"
              "argument directions and TensorMap task edges derived like any kernel call.");
   passes.def("materialize_dist_tensor_ctx", &pass::MaterializeDistTensorCtx,

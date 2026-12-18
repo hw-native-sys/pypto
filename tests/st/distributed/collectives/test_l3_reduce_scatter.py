@@ -42,8 +42,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64  # matches COUNT_PER_RANK in simpler reduce_scatter_kernel.cpp
 NR = pl.dynamic("NR")
@@ -152,33 +151,31 @@ class ReduceScatterMesh:
         return outputs
 
 
-class TestL3ReduceScatter:
-    """L3 distributed runtime: N-rank reduce-scatter via stage-in + notify/wait + remote_load."""
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_reduce_scatter(self, test_config, device_ids, n_ranks):
-        """Compile and run mesh reduce-scatter for P=2 or P=4; skip when devices are scarce."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"reduce-scatter P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        compiled = ir.compile(
-            ReduceScatterMesh,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                ReduceScatterMesh,
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, n_ranks * SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _make_rank_inputs(r),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+                },
+                name=f"l3_mesh_reduce_scatter_p{n_ranks}",
+                golden=lambda t: _expected_reduce_scatter(t["inputs"]),
+                atol=1e-8,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_reduce_scatter(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"reduce-scatter P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_reduce_scatter(case_run):
+    """L3 distributed runtime: N-rank reduce-scatter via stage-in + notify/wait + remote_load."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

@@ -146,7 +146,7 @@ def _spec(kind=BuildKind.SINGLE_CHIP):
 
 
 @pytest.fixture
-def fake_runtime(monkeypatch):
+def fake_runtime(monkeypatch, device_elf):
     task_interface: Any = ModuleType("simpler.task_interface")
     task_interface.ArgDirection = Direction
     task_interface.CoreCallable = SimpleNamespace(build=Mock(side_effect=lambda **kwargs: kwargs))
@@ -170,7 +170,7 @@ def fake_runtime(monkeypatch):
             root,
             platform,
             config.ORCHESTRATION,
-            [(k, b"kernel bytes") for k in config.KERNELS],
+            [(k, b"kernel bytes" if platform.endswith("sim") else device_elf()) for k in config.KERNELS],
             b"orchestration bytes",
             "test_runtime",
             config.RUNTIME_CONFIG,
@@ -192,6 +192,133 @@ def test_single_chip_restore_rejects_distributed_config(tmp_path):
     store, handle = _publish(tmp_path, BuildKind.SINGLE_CHIP)
     with pytest.raises(ValueError, match="distributed_config is only valid for distributed artifacts"):
         restore_artifact(store, handle, tmp_path / "runs", distributed_config=DistributedConfig())
+
+
+def test_export_named_ready_chip_without_loading_host_entry(tmp_path, fake_runtime, monkeypatch):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    entry = tmp_path / "orchestration" / "host_orch.py"
+    entry.write_text("raise AssertionError('HOST entry loaded during CHIP export')\n")
+    right = tmp_path / "next_levels" / "right" / "kernel_config.py"
+    right.write_text(right.read_text().replace("function_name='entry'", "function_name='right_entry'"))
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
+    fake_runtime.interface.ChipCallable.build.side_effect = lambda **args: SimpleNamespace(
+        **args, sig_count=len(args["signature"]), sig=args["signature"].__getitem__
+    )
+    monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", None)
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    compiled = DistributedCompiledProgram.from_dir(tmp_path)
+    with pytest.raises(KeyError, match="Unknown CHIP entry 'other'"):
+        compiled.get_simpler_callable("other")
+    exported = compiled.get_simpler_callable("right")
+
+    assert exported.callable.func_name == "right_entry"
+    assert exported.runtime_name == "test_runtime"
+    assert exported.abi == (Direction.INOUT,)
+
+
+def test_export_generated_chip_builds_only_the_selected_entry(tmp_path, fake_runtime, monkeypatch):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    chip = SimpleNamespace(sig_count=0)
+    fake_runtime.runner._compile_and_assemble.side_effect = None
+    fake_runtime.runner._compile_and_assemble.return_value = (chip, "test_runtime", {})
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable("right")
+
+    assert exported.callable is chip
+    assert exported.abi == ()
+    fake_runtime.runner._compile_and_assemble.assert_called_once_with(
+        tmp_path / "next_levels/right", "a2a3sim"
+    )
+
+
+@pytest.mark.parametrize("host_sdma", [False, True], ids=["no-sdma", "host-only"])
+def test_export_host_sdma_without_chip_prefetch(tmp_path, fake_runtime, simpler_elf, host_sdma):
+    _generated(tmp_path, BuildKind.DISTRIBUTED, platform="a2a3")
+    # Neither CHIP uses prefetch. Only the HOST entry can request peer mappings.
+    for config in (tmp_path / "next_levels").glob("*/kernel_config.py"):
+        config.write_text(config.read_text().replace("enable_sdma=True, ", ""))
+    if host_sdma:
+        entry = tmp_path / "orchestration/host_orch.py"
+        entry.write_text(entry.read_text() + "\nentry._requires_sdma = True\n")
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3", BuildKind.DISTRIBUTED)
+
+    exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable()
+    assert exported.enable_sdma is host_sdma
+
+
+def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runtime, monkeypatch):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    _write(
+        tmp_path / "orchestration/host_orch.py",
+        "def _alloc_intermediates(tensors, world_size=1): tensors['scratch'] = [0] * world_size\n"
+        "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
+        "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
+        "entry._pypto_distributed_entry = True\n",
+    )
+    _write(tmp_path / "sub_workers/inspect.py", "def inspect(args): raise RuntimeError('unbound')\n")
+    _write(tmp_path / "sub_workers/record.py", "def record(args): return args\n")
+    _write(tmp_path / "sub_workers/__required__.json", '["inspect"]')
+    kernel_config = tmp_path / "next_levels/right/kernel_config.py"
+    kernel_config.write_text(
+        kernel_config.read_text().replace("enable_sdma=True", "host_tensor_indices=[0], enable_sdma=True")
+    )
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
+    monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", None)
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable()
+    assert exported.entry.__name__ == "entry"
+    assert exported.runtime_name == "test_runtime"
+    assert exported.enable_sdma
+    assert set(exported.chip_callables) == {"left", "right"}
+    assert exported.required_callbacks == {"inspect"}
+    assert set(exported.sub_workers) == {"record"}
+    with pytest.raises(ValueError, match="inspect.*must be supplied"):
+        exported.bind_sub_workers()
+    with pytest.raises(ValueError, match="typo"):
+        exported.bind_sub_workers({"typo": lambda args: None})
+    with pytest.raises(TypeError, match="inspect.*single positional"):
+        exported.bind_sub_workers({"inspect": lambda: None})
+    callback = Mock()
+    bound = exported.bind_sub_workers({"inspect": callback})
+    assert bound == {"record": exported.sub_workers["record"], "inspect": callback}
+    assert exported.alloc_intermediates is not None
+    tensors: dict[str, Any] = {}
+    exported.alloc_intermediates(tensors, world_size=2)
+    assert tensors == {"scratch": [0, 0]}
+
+    chips: dict[str, Any] = {"left": object(), "right": object()}
+    subs: dict[str, Any] = {name: object() for name in bound}
+    keepalive: list[Any] = []
+    with pytest.raises(ValueError, match="SubWorker handles.*inspect"):
+        exported.bind(
+            tensors=tensors,
+            callables=chips,
+            sub_ids={"record": subs["record"]},
+            keepalive=keepalive,
+            world_size=2,
+        )
+    run = exported.bind(tensors=tensors, callables=chips, sub_ids=subs, keepalive=keepalive, world_size=2)
+    orch = SimpleNamespace(record=Mock())
+    args, config = object(), object()
+    run(orch, args, config)
+    orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
+    assert orch.record.call_args.args[3].host_tensor_indices["right"] == {0}
+    assert (orch._pypto_chip_count, orch._pypto_commless_seq) == (2, 0)
+
+
+def test_export_single_chip_reuses_loaded_callable(tmp_path, fake_runtime, monkeypatch):
+    store, generated = _publish(tmp_path, BuildKind.SINGLE_CHIP)
+    compiled = restore_artifact(store, generated, tmp_path / "runs")
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    exported = compiled.get_simpler_callable()
+
+    assert exported.callable is compiled.chip_callable
+    assert exported.runtime_name == "test_runtime"
+    fake_runtime.runner._compile_and_assemble.assert_called_once()
 
 
 @pytest.mark.parametrize("kind", list(BuildKind))
@@ -217,6 +344,8 @@ def test_promote_all_children_and_restore_readonly(tmp_path, fake_runtime, monke
     restored = restore_artifact(readonly, runtime.handle, tmp_path / "readonly-runs")
     assert restored.program is None
     assert restored._artifact_runtime.load() == chips
+    if isinstance(restored, DistributedCompiledProgram):
+        assert restored.get_simpler_callable("right").callable == chips["right"][0]
     assert not list(store.root.rglob("__pycache__"))
     assert not (tmp_path / "readonly-runs").exists()
 
@@ -308,7 +437,7 @@ def test_invalid_prebuilt_fails_before_any_callable(tmp_path, fake_runtime, dama
 
 
 def test_legacy_experimental_hbg_prebuilt_rejected_by_schema_not_name(tmp_path, fake_runtime):
-    """Schema 3 rejects binaries for the retired A5 scheduler even when their
+    """Current manifests reject binaries for the retired A5 scheduler even when their
     manifest records the current runtime name, ``host_build_graph``.
     """
     _chip(tmp_path)
@@ -338,11 +467,12 @@ def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
+@pytest.mark.parametrize("schema", [1, 3])
 @pytest.mark.parametrize("legacy_manifest", ["single", "parent", "child"])
 def test_pre_entry_validation_prebuilt_rejected_before_callable(
-    tmp_path, fake_runtime, platform, legacy_manifest
+    tmp_path, fake_runtime, platform, legacy_manifest, schema
 ):
-    """A byte-authenticated legacy READY artifact has no entry-validation proof."""
+    """Legacy READY artifacts lack entry validation or alignment metadata."""
     kind = BuildKind.SINGLE_CHIP if legacy_manifest == "single" else BuildKind.DISTRIBUTED
     _generated(tmp_path, kind)
     _prebuilt.prepare_prebuilt(tmp_path, platform, kind)
@@ -351,7 +481,7 @@ def test_pre_entry_validation_prebuilt_rejected_before_callable(
     root = tmp_path / "next_levels/left" if legacy_manifest == "child" else tmp_path
     manifest = root / _prebuilt.BINARY_MANIFEST
     data = json.loads(manifest.read_text())
-    data["schema"] = 1
+    data["schema"] = schema
     manifest.write_text(json.dumps(data))
 
     with pytest.raises(ValueError, match="[Rr]ebuild"):
@@ -734,6 +864,26 @@ def test_implicit_simpler_runtime_quoted_includes_are_not_copied(tmp_path, monke
     assert kernel["extra_include_dirs"] == []
 
 
+def test_package_implicit_cann_header(tmp_path, cann_root, monkeypatch):
+    from pypto.jit import _toolchain  # noqa: PLC0415
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    compiler = SimpleNamespace(
+        project_root=runtime,
+        get_incore_include_dirs=lambda: [str(cann_root / "asc")],
+    )
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: compiler)
+    source = tmp_path / "workspace/kernel.cpp"
+    _write(source, '#include "sdk.h"\n')
+    kernel = {"source": str(source)}
+    artifact = tmp_path / "artifact"
+    roots = {"cann": _toolchain.SdkRoot(cann_root.resolve(), "build1")}
+    _package_external(artifact, kernel, 0, sdk_roots=roots, platform="a5")
+    assert (artifact / "extern/0/kernel.cpp").is_file()
+    assert not list(artifact.rglob("sdk.h"))
+
+
 def test_implicit_runtime_include_precedence_and_containment(tmp_path, monkeypatch):
     from pypto.jit import _toolchain  # noqa: PLC0415
 
@@ -817,15 +967,22 @@ def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_pat
     from pypto.jit._toolchain import SdkRoot, implicit_extern_include_dirs  # noqa: PLC0415
 
     monkeypatch.setitem(sys.modules, "simpler_setup", None)
+    # The compiler may already have imported Simpler in a previous test.
+    monkeypatch.setitem(sys.modules, "pypto.runtime.kernel_compiler", None)
     assert implicit_extern_include_dirs() == ()
     assert implicit_extern_include_dirs("a2a3", "tensormap_and_ringbuffer") == ()
 
     isa_root = tmp_path / "pto-isa"
     (isa_root / "include/pto").mkdir(parents=True)
-    dirs = implicit_extern_include_dirs(sdk_roots={"pto_isa": SdkRoot(isa_root.resolve(), "rev1")})
+    (isa_root / "pkg_inc/pto").mkdir(parents=True)
+    roots = {"pto_isa": SdkRoot(isa_root.resolve(), "rev1")}
+    dirs = implicit_extern_include_dirs("a2a3", sdk_roots=roots)
+    assert implicit_extern_include_dirs("a2a3sim", sdk_roots=roots) == dirs[:2]
     assert dirs == (
         ((isa_root / "include").resolve(), isa_root.resolve()),
         ((isa_root / "include/pto").resolve(), isa_root.resolve()),
+        ((isa_root / "pkg_inc").resolve(), isa_root.resolve()),
+        ((isa_root / "pkg_inc/pto").resolve(), isa_root.resolve()),
     )
 
 
@@ -875,7 +1032,7 @@ def test_pinned_isa_discovery_only_resolves_an_explicit_artifact_ref(tmp_path, m
 
 @pytest.mark.parametrize("platform", ["a2a3", "a2a3sim"])
 def test_sdk_aliases_share_ready_hits_and_version_changes_rebuild(
-    tmp_path, fake_runtime, cann_root, monkeypatch, platform
+    tmp_path, fake_runtime, cann_root, monkeypatch, platform, device_elf, simpler_elf
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
@@ -2180,6 +2337,30 @@ def test_generated_hit_checks_capabilities_of_ready_payload(tmp_path, fake_runti
     load.assert_not_called()
 
 
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_prebuilt_preserves_distinct_alignments_for_identical_text(
+    tmp_path, fake_runtime, device_elf, simpler_elf, platform
+):
+    _chip(tmp_path)
+    images = [device_elf(alignment=alignment) for alignment in (64, 256, 64)]
+    _prebuilt.write_chip_binaries(
+        tmp_path,
+        platform,
+        {"source": "main.cpp", "function_name": "entry"},
+        [({"func_id": i}, image) for i, image in enumerate(images)],
+        b"orchestration",
+        "test_runtime",
+        {},
+    )
+    loaded = _prebuilt.load_prebuilt(tmp_path, platform, BuildKind.SINGLE_CHIP)
+    children = [child["binary"] for _, child in loaded["."][0]["children"]]
+    assert all(type(child) is simpler_elf.ExtractedText for child in children)
+    assert [child.alignment for child in children] == [64, 256, 64]
+    assert children[0] == children[1] == children[2]
+    assert children[0] is children[2]
+    assert len(list((tmp_path / "prebuilt").glob("kernel_*.bin"))) == 2
+
+
 def test_shared_binary_keeps_distinct_registrations(tmp_path, fake_runtime):
     kernels = [
         ({"func_id": 0, "name": "step", "signature": [Direction.IN]}, b"same code"),
@@ -2451,7 +2632,7 @@ def test_private_output_base_inside_cache_keeps_runtime_outside(
     assert not (root / "runs").exists()
 
 
-def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
+def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime, device_elf, simpler_elf):
     _chip(tmp_path)
     modules = [{"ccu_id": i, "source": f"ccu/module_{i}.cpp"} for i in range(2)]
     for module in modules:
@@ -2471,7 +2652,7 @@ def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
         tmp_path,
         "a5",
         config.ORCHESTRATION,
-        [(kernel, b"aiv") for kernel in config.KERNELS],
+        [(kernel, device_elf()) for kernel in config.KERNELS],
         b"orchestration",
         "test_runtime",
         config.RUNTIME_CONFIG,

@@ -23,13 +23,22 @@ from unittest.mock import Mock
 
 import pytest
 from pypto.backend._ptoas_locate import PTOAS_MIN_VERSION
-from pypto.runtime._device_image import validate_device_image
+from pypto.runtime._device_image import extract_device_text, validate_device_image
 from pypto.runtime._stack_usage import validate_stack_usage
+from pypto.runtime._vpto import device_callable_llvm
 from pypto.runtime.elf_parser import extract_text_section
 
 
+def test_native_callable_preserves_device_alignment(device_elf):
+    """Only Simpler's exact ExtractedText type carries alignment across the native boundary."""
+    native = pytest.importorskip("_task_interface")
+    for alignment in (64, 256):
+        code = extract_device_text(device_elf(alignment=alignment))
+        assert native.CoreCallable.build(signature=[], binary=code).binary_align == alignment
+
+
 @pytest.fixture
-def compiler_module(monkeypatch, tmp_path):
+def compiler_module(monkeypatch, tmp_path, simpler_elf):
     """Exercise PyPTO commands without requiring an installed device SDK."""
     monkeypatch.delenv("PYPTO_COMPILER_TIMEOUT", raising=False)
     tool = SimpleNamespace(
@@ -47,14 +56,31 @@ def compiler_module(monkeypatch, tmp_path):
         gxx15=host,
         host_gxx=host,
         ccu=SimpleNamespace(host_toolchain=host),
+        get_ascend_incore_include_dirs=lambda: [str(tmp_path / "ascend include")],
         get_incore_include_dirs=lambda: [str(tmp_path / "sdk include")],
         get_orchestration_cache_inputs=lambda runtime: ([], []),
         _orchestration_toolchain=lambda runtime: host if runtime == "host_build_graph" else tool,
-        incore_compile_cache_token=lambda core_type: {
-            "flags": ["-shared", "-fPIC", "-DSDK_SIM_TARGET", "-include", "sdk_target.h"]
-        },
     )
-    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(KernelCompiler=lambda platform: sdk))
+
+    def make_sdk(platform):
+        sdk.incore_compile_cache_token = lambda core_type: {
+            "flags": ["-shared", "-fPIC", "-DSDK_SIM_TARGET", "-include", "sdk_target.h"]
+            if platform.endswith("sim")
+            else [
+                *tool.get_compile_flags(core_type=core_type),
+                "-ffunction-sections",
+                "-DPTO_RDMA_SUPPORTED",
+            ],
+            "linker": None
+            if platform.endswith("sim")
+            else {
+                "flags": ["-e", "kernel_entry"],
+                "script": "SECTIONS { .text : { *(.text.kernel_entry) *(.text .text.*) } }",
+            },
+        }
+        return sdk
+
+    simpler_elf.KernelCompiler = make_sdk
     monkeypatch.setitem(
         sys.modules,
         "simpler_setup.compile_paths",
@@ -96,6 +122,13 @@ def test_incore_build_and_link_are_owned_by_pypto(
         commands.append(command)
         assert kwargs["cwd"] == tmp_path
         assert kwargs["timeout"] == 900
+        if command[0] == "linker":
+            script = Path(command[command.index("-T") + 1])
+            assert script.is_absolute()
+            assert script.read_text().startswith(
+                compiler.sdk.incore_compile_cache_token("aiv")["linker"]["script"]
+            )
+            assert "ASSERT(DEFINED(kernel_entry)" in script.read_text()
         Path(command[command.index("-o") + 1]).write_bytes(
             device_elf() if command[0] == "linker" else b"object"
         )
@@ -103,14 +136,27 @@ def test_incore_build_and_link_are_owned_by_pypto(
 
     monkeypatch.setattr(compiler_module.subprocess, "run", run)
     compiler = compiler_module.KernelCompiler(platform)
-    result = compiler.compile_incore(_source(tmp_path), pto_isa_root=str(tmp_path), build_dir=str(tmp_path))
+    (tmp_path / "pkg_inc").mkdir()
+    monkeypatch.chdir(tmp_path)
+    result = compiler.compile_incore(
+        _source(tmp_path),
+        pto_isa_root=str(tmp_path),
+        build_dir=".",
+        extra_include_dirs=[str(tmp_path / "include")],
+    )
     assert result == (b"object" if platform.endswith("sim") else device_elf())
     assert len(commands) == (1 if platform.endswith("sim") else 2)
     assert f"-I{tmp_path / 'sdk include'}" in commands[0]
+    assert commands[0].count(f"-I{tmp_path / 'include'}") == 1
+    assert (f"-I{tmp_path / 'pkg_inc'}" in commands[0]) == (not platform.endswith("sim"))
+    assert (f"-I{tmp_path / 'pkg_inc/pto'}" in commands[0]) == (not platform.endswith("sim"))
+    assert ("-DPTO_RDMA_SUPPORTED" in commands[0]) == (not platform.endswith("sim"))
+    assert (f"-I{tmp_path / 'ascend include'}" in commands[0]) == (not platform.endswith("sim"))
     assert ("-DSDK_SIM_TARGET" in commands[0]) == platform.endswith("sim")
     if platform.endswith("sim"):
         assert commands[0][commands[0].index("-include") + 1] == "sdk_target.h"
     if not platform.endswith("sim"):
+        assert commands[0].count("-ffunction-sections") == 1
         assert commands[1][1:3] == ["-e", "kernel_entry"]
         assert commands[1][-1] == commands[0][commands[0].index("-o") + 1]
     assert not list(tmp_path.glob("pypto-incore-*"))
@@ -551,8 +597,8 @@ def test_text_only_compile_validates_before_return_and_cleans_outputs(
                 )
         else:
             output.write_bytes(b"bad image" if failure == "image" else _text_only_elf())
-            order = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--symbol-ordering"))
-            assert Path(order).read_text() == "kernel_entry\n"
+            script = Path(command[command.index("-T") + 1])
+            assert "*(.text.kernel_entry) *(.text .text.*)" in script.read_text()
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(compiler_module.subprocess, "run", run)
@@ -747,8 +793,10 @@ def test_real_cannbotdsl_runtime_bridge_compile(compiler_module, tmp_path, dynam
 @pytest.mark.parametrize("platform,core", [("a5sim", "aiv"), ("a2a3", "aiv"), ("a5", "aic")])
 def test_vpto_rejects_unsupported_targets(compiler_module, tmp_path, platform, core):
     compiler = compiler_module.KernelCompiler(platform)
+    helper = tmp_path / "helper.pto"
+    helper.write_text("module {}")
     with pytest.raises(ValueError, match="VPTO helpers require"):
-        compiler.compile_incore(_source(tmp_path), core_type=core, vpto_sources=["helper.pto"])
+        compiler.compile_incore(_source(tmp_path), core_type=core, vpto_sources=[str(helper)])
 
 
 @pytest.mark.parametrize("helper_kind", ["vf", "simt_intrinsics", "simt_asm"])
@@ -779,6 +827,7 @@ def test_vpto_compilation_links_helpers(compiler_module, monkeypatch, tmp_path, 
         commands.append(command)
         output = Path(command[command.index("-o") + 1])
         if command[0] == "ptoas":
+            assert "--vmi-layout-max-frontier-entries=512" in command
             if "--emit-vpto-device-object" in command:
                 assert "--emit-vpto-llvm-ir" not in command
                 assert ("--vpto-fix-vfsimt-size=auto" in command) == (helper_kind == "simt_asm")
@@ -793,10 +842,8 @@ def test_vpto_compilation_links_helpers(compiler_module, monkeypatch, tmp_path, 
             if command[0] == "linker" and "-r" in command:
                 assert "--defsym=entry=entry.vector" in command
             elif command[0] == "linker":
-                order = next(
-                    arg.split("=", 1)[1] for arg in command if arg.startswith("--symbol-ordering-file=")
-                )
-                assert Path(order).read_text() == "kernel_entry\n"
+                script = Path(command[command.index("-T") + 1])
+                assert "*(.text.kernel_entry) *(.text .text.*)" in script.read_text()
             output.write_bytes(device_elf() if command[0] == "linker" else b"object")
         return SimpleNamespace(returncode=0)
 
@@ -982,8 +1029,8 @@ def test_device_image_rejects_invalid_entry_container(device_elf, damage):
         validate_device_entry(bytes(data))
 
 
-@pytest.mark.parametrize("with_decoy", [False, True])
-def test_real_native_entry_layout(tmp_path, with_decoy):
+@pytest.mark.parametrize("with_decoy,missing_entry", [(False, False), (True, False), (True, True)])
+def test_real_native_entry_layout(tmp_path, with_decoy, missing_entry):
     """Compile the issue's A5/AIV reduction without allocating or executing on an NPU."""
     pytest.importorskip("simpler_setup")
     if shutil.which("ccec") is None:
@@ -1004,8 +1051,9 @@ def test_real_native_entry_layout(tmp_path, with_decoy):
     )
     compiler = KernelCompiler("a5")
     pto_isa_root = str(Path(pto_isa_include_dir()).parent)
-    if with_decoy:
-        with pytest.raises(ValueError, match="kernel_entry.*offset=0x8"):
+    if missing_entry:
+        source.write_text(source.read_text().replace("kernel_entry", "kernel_entry_typo"))
+        with pytest.raises(RuntimeError, match=r"(?s)Incore-link.*missing kernel_entry"):
             compiler.compile_incore(str(source), core_type="aiv", pto_isa_root=pto_isa_root)
     else:
         validate_device_entry(
@@ -1080,9 +1128,16 @@ def test_vpto_cache_tracks_contents_options_and_versions(compiler_module, monkey
     identities.append(key())
     monkeypatch.setattr(compiler_module._vpto, "DEVICE_FLAGS", ("-O3",))
     identities.append(key())
-    monkeypatch.setattr(compiler_module._vpto, "CALLER_FLAGS", ())
+    token = compiler.sdk.incore_compile_cache_token("aiv")
+    monkeypatch.setattr(compiler.sdk, "incore_compile_cache_token", lambda _: token)
+    token["identity"] = {"stderr": "pid 123: loader diagnostics"}
+    token["linker"]["identity"] = {"stderr": "pid 456: loader diagnostics"}
+    assert key() == identities[-1]
+    token["flags"].append("-O3")
     identities.append(key())
-    monkeypatch.setattr(compiler_module._vpto, "LINK_SYMBOL_ORDER", ("another_entry",))
+    token["linker"]["flags"].append("--gc-sections")
+    identities.append(key())
+    token["linker"]["script"] = "SECTIONS { .text : { *(.text.*) } }"
     identities.append(key())
     monkeypatch.setattr(compiler_module._vpto, "PTOAS_FLAGS", ("--enable-vecscope-mem-bar=true",))
     identities.append(key())
@@ -1090,7 +1145,7 @@ def test_vpto_cache_tracks_contents_options_and_versions(compiler_module, monkey
     identities.append(key())
     monkeypatch.setattr(compiler_module._vpto, "SIMT_OBJECT_FLAGS", ())
     identities.append(key())
-    assert len(set(identities)) == 9
+    assert len(set(identities)) == 10
 
 
 def test_vpto_identity_excludes_loader_diagnostics(compiler_module, monkeypatch, tmp_path):
@@ -1164,6 +1219,20 @@ def test_actual_compilation_inherits_runtime_injection(compiler_module, monkeypa
     monkeypatch.setattr(compiler_module.subprocess, "run", run)
     compiler = compiler_module.KernelCompiler("a2a3")
     assert compiler.compile_incore(_source(tmp_path), pto_isa_root=str(tmp_path)) == device_elf()
+
+
+def test_scalar_helper_preserves_caller_control_and_other_function_annotations():
+    ctrl = "  call void @llvm.hivm.SET.CTRL(i64 %1)\n"
+    text = (
+        "!hivm.annotations = !{!1, !2, !3, !4}\n"
+        '!1 = !{ptr @body_mix_aiv, !"kernel", i32 1}\n'
+        '!2 = !{ptr @body_mix_aiv, !"kernel_with_simd", i32 1}\n'
+        '!3 = !{ptr @vf, !"vector", i32 1}\n'
+        '!4 = !{ptr @another_entry, !"kernel", i32 1}\n'
+    )
+    assert device_callable_llvm(ctrl + text, "body_mix_aiv") == text.replace("!{!1, !2, !3, !4}", "!{!3, !4}")
+    with pytest.raises(ValueError, match="launch annotation"):
+        device_callable_llvm(text, "body_mix_aic")
 
 
 @pytest.mark.parametrize("effect", ["none", "read", "write", "argmem: read, inaccessiblemem: write"])

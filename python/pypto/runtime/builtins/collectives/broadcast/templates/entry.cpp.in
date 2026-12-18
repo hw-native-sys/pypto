@@ -34,6 +34,7 @@ void submit_broadcast_kernel(const ChipTaskArgs &orch_args) {
   int32_t core_num = static_cast<int32_t>(orch_args.scalar(3));
   params.launch_spec.{{launch_core_count_method}}(core_num);
   params.launch_spec.set_require_sync_start(true);
+  {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }
 

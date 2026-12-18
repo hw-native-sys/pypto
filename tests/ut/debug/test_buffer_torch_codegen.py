@@ -135,6 +135,26 @@ def test_hf32_buffer_matmul_reference(mode, accumulate):
     torch.testing.assert_close(result, torch.full_like(result, expected), rtol=0, atol=0)
 
 
+def test_fifo_replay_preserves_distinct_slots_and_wraps_with_odd_byte_stride():
+    namespace = {}
+    exec(torch_codegen(ir.Program([], "fifo", ir.Span.unknown())), namespace)  # noqa: S102
+    reserve = namespace["_PeerReserve"](34)
+    reserve.initialize(stride=17, depth=2)
+    first, second, third = (torch.full((2, 2), value, dtype=torch.float32) for value in (1, 2, 3))
+
+    first_view = reserve.pop(first, (2, 2), (2, 2))
+    second_view = reserve.pop(second, (2, 2), (2, 2))
+    assert second_view.data_ptr() - first_view.data_ptr() == 17
+    torch.testing.assert_close(first_view, first)
+    reserve.free(first_view)
+    third_view = reserve.pop(third, (2, 2), (2, 2))
+    assert third_view.data_ptr() == first_view.data_ptr()
+    torch.testing.assert_close(third_view, third)
+    torch.testing.assert_close(second_view, second)
+    reserve.free(second_view)
+    reserve.free(third_view)
+
+
 def test_buffer_storage_views_alias_bytes_and_destination_writes():
     span = ir.Span.unknown()
     byte_type = ir.BufferType([4, 32], pl.UINT8, ir.MemorySpace.Vec)

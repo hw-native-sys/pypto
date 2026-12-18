@@ -34,6 +34,7 @@
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
 #include "pypto/ir/transforms/dsa/reuse_penalty_recognizer.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
+#include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 
@@ -73,6 +74,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
                              const backend::Backend* backend) {
   INTERNAL_CHECK(func != nullptr) << "DSA-RP cannot analyze a null function";
 
+  const auto mx_bases = memref_collectors::CollectMxFp8Bases(func->body_);
   PreparedProblem prepared;
   std::vector<std::optional<dsa::BufferId>> buffer_by_interval(allocation_plan.intervals.size());
   std::map<MemorySpace, dsa::Pool> pools;
@@ -93,7 +95,9 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
         << "DSA-RP expected representative '" << lifetime.variable->name_hint_ << "' to carry a MemRef";
     const MemRefPtr memref = GetDefinedMemRef(tile_type);
 
-    const uint64_t alignment = std::max<uint64_t>(1, policy.AlignAddress(1, lifetime.memory_space));
+    const uint64_t alignment =
+        std::max<uint64_t>(mx_bases.count(memref->base_.get()) ? kMxFp8OperandAlignment : 1,
+                           policy.AlignAddress(1, lifetime.memory_space));
     prepared.strict_problem.buffers.push_back(
         {id, lifetime.size, alignment, ToPoolId(lifetime.memory_space), ConvertLifetime(lifetime)});
     buffer_by_interval[index] = id;
@@ -109,7 +113,7 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
       pool.reserved_ranges.push_back({0, reserved->second});
       fallback_capacity[lifetime.memory_space] = reserved->second;
     }
-    const uint64_t aligned_size = policy.AlignAddress(lifetime.size, lifetime.memory_space);
+    const uint64_t aligned_size = (lifetime.size + alignment - 1) & ~(alignment - 1);
     fallback_capacity[lifetime.memory_space] =
         SaturatingAdd(fallback_capacity[lifetime.memory_space], aligned_size);
   }

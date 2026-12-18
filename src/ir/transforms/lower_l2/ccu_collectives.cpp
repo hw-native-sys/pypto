@@ -19,7 +19,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -38,14 +37,13 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
-#include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/lower_l2/collective_lowerer.h"
 
 namespace pypto::ir {
 namespace {
@@ -66,37 +64,20 @@ TypePtr OrderType(const Span& span) {
   return std::make_shared<TensorType>(std::vector<ExprPtr>{Index(1, span)}, DataType::UINT8);
 }
 
-class Names : public IRVisitor {
- public:
-  std::set<std::string> used;
-  std::string Fresh(const std::string& prefix) {
-    while (true) {
-      auto name = prefix + std::to_string(next_++);
-      if (used.insert(name).second) return name;
-    }
-  }
-
- protected:
-  void VisitVarLike_(const VarPtr& var) override {
-    used.insert(var->name_hint_);
-    used.insert(auto_name::GetCompatibleBaseName(var->name_hint_));
-  }
-  void VisitExpr_(const CallPtr& call) override {
-    if (IsOp(call, "pld.tensor.alloc_window_buffer")) used.insert(call->GetKwarg<std::string>("name"));
-    IRVisitor::VisitExpr_(call);
-  }
-
- private:
-  size_t next_ = 0;
-};
-
 // Discovery also rejects control flow before rewriting it. A branch may make
 // participants execute different CCU sequences; repeated device execution is
 // not qualified yet. Host rank-dispatch loops are handled separately below.
 class CcuFinder : public IRVisitor {
  public:
   explicit CcuFinder(FunctionPtr func) : func_(std::move(func)) {}
-  bool found = false;
+  CallPtr last_call;
+
+  void VisitStmt(const StmtPtr& op) override {
+    const bool nested = IsA<ControlFlowStmt>(op);
+    depth_ += nested;
+    IRVisitor::VisitStmt(op);
+    depth_ -= nested;
+  }
 
  protected:
   void VisitExpr_(const CallPtr& call) override {
@@ -105,7 +86,7 @@ class CcuFinder : public IRVisitor {
           << "CCU collective is supported only in CHIP orchestration, not HOST/InCore";
       CHECK_SPAN(depth_ == 0, call->span_) << "CHIP CCU collective requires a straight-line sequence; loops "
                                               "and conditional calls are unsupported";
-      found = true;
+      last_call = call;
     }
     IRVisitor::VisitExpr_(call);
   }
@@ -114,17 +95,8 @@ class CcuFinder : public IRVisitor {
         << "CCU collective direct-op Submit is unsupported; submit a CHIP callable instead";
     IRVisitor::VisitExpr_(submit);
   }
-  void VisitStmt_(const ForStmtPtr& op) override { Nested(op); }
-  void VisitStmt_(const WhileStmtPtr& op) override { Nested(op); }
-  void VisitStmt_(const IfStmtPtr& op) override { Nested(op); }
 
  private:
-  template <typename T>
-  void Nested(const T& op) {
-    ++depth_;
-    IRVisitor::VisitStmt_(op);
-    --depth_;
-  }
   FunctionPtr func_;
   int depth_ = 0;
 };
@@ -164,35 +136,40 @@ std::string ValidateView(const DistributedTensorTypePtr& type, const std::vector
   return key;
 }
 
-using Chips = std::set<std::string>;
-
-class CcuLowerer : public IRMutator {
+class CcuLowerer : public lower_l2::CollectiveLowerer {
  public:
-  CcuLowerer(Names* names, std::map<std::string, FunctionPtr>* kernels) : names_(names), kernels_(kernels) {}
+  CcuLowerer(lower_l2::CollectiveContext& context, std::map<std::string, FunctionPtr>* kernels)
+      : CollectiveLowerer(context), kernels_(kernels) {}
 
-  StmtPtr Lower(const FunctionPtr& func) {
+  StmtPtr Lower(const FunctionPtr& func, const CallPtr& last_call) {
     for (const auto& param : func->params_) {
       if (auto type = As<DistributedTensorType>(param->GetType())) {
         strides_[param.get()] = tensor_view_semantics::BuildRowMajorStrides(type->shape_);
       }
     }
-    auto lowered = VisitStmt(func->body_);
-    allocations_.push_back(lowered);
-    return SeqStmts::Flatten(std::move(allocations_), func->body_->span_);
+    // The order token is local to this CHIP invocation. Thread its writeback
+    // through every request, even when successive calls use disjoint windows.
+    const auto& span = last_call->span_;
+    auto shape = std::make_shared<MakeTuple>(std::vector<ExprPtr>{Index(1, span)}, span);
+    auto alloc = OpRegistry::GetInstance().Create(
+        "tensor.create", {shape}, {{"dtype", DataType::UINT8}, {"layout", TensorLayout::ND}}, span);
+    order_ = std::make_shared<Var>(context_.Fresh("_ccu_order_"), alloc->GetType(), span);
+    context_.last_call[order_.get()] = last_call.get();
+    auto init = std::make_shared<AssignStmt>(order_, alloc, span);
+    return SeqStmts::Flatten({init, VisitStmt(func->body_)}, func->body_->span_);
   }
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    auto stmt = IRMutator::VisitStmt_(op);
+    auto stmt = CollectiveLowerer::VisitStmt_(op);
     if (IsA<DistributedTensorType>(op->var_->GetType())) {
       strides_[op->var_.get()] = KnownStrides(op->value_);
     }
     return stmt;
   }
 
-  ExprPtr VisitExpr_(const CallPtr& op) override {
-    auto call = As<Call>(IRMutator::VisitExpr_(op));
-    return IsCcuAllGather(call) ? LowerAllGather(call) : call;
+  CallPtr LowerKernel(const CallPtr& call) override {
+    return IsCcuAllGather(call) ? LowerAllGather(call) : nullptr;
   }
 
  private:
@@ -222,19 +199,7 @@ class CcuLowerer : public IRMutator {
     return tensor_view_semantics::BuildRowMajorStrides(type->shape_);
   }
 
-  VarPtr Order(const std::string& key, const Span& span) {
-    auto [token, inserted] = tokens_.try_emplace(key);
-    if (inserted) {
-      auto shape = std::make_shared<MakeTuple>(std::vector<ExprPtr>{Index(1, span)}, span);
-      auto alloc = OpRegistry::GetInstance().Create(
-          "tensor.create", {shape}, {{"dtype", DataType::UINT8}, {"layout", TensorLayout::ND}}, span);
-      token->second = std::make_shared<Var>(names_->Fresh("_ccu_order_"), alloc->GetType(), span);
-      allocations_.push_back(std::make_shared<AssignStmt>(token->second, alloc, span));
-    }
-    return token->second;
-  }
-
-  ExprPtr LowerAllGather(const CallPtr& call) {
+  CallPtr LowerAllGather(const CallPtr& call) {
     const auto& span = call->span_;
     auto input = As<DistributedTensorType>(call->args_[0]->GetType());
     auto target = As<DistributedTensorType>(call->args_[1]->GetType());
@@ -261,7 +226,6 @@ class CcuLowerer : public IRMutator {
     const std::string mode = CcuModeName(engine);
     const std::string entry =
         "dtype_cpp=bfloat16_t,nranks_cpp=" + std::to_string(nranks) + ",ccu_mode=" + mode;
-    auto token = Order("chip", span);
     const auto suffix = std::to_string(nranks) + shape_key + "_" + mode;
     auto name = "__builtin_allgather_ccu__bf16_p" + suffix;
     if (!kernels_->count(name)) {
@@ -289,69 +253,71 @@ class CcuLowerer : public IRMutator {
                                            {kAttrBuiltinTemplateDir, std::string(kCcuAllGatherTemplate)},
                                            {kAttrBuiltinTemplateVars, entry}});
       }
-      auto result = std::make_shared<Var>("result", params[1]->GetType(), span);
       auto invoke = std::make_shared<Call>(
           std::make_shared<GlobalVar>(definition_name), std::vector<ExprPtr>{params[0], params[1]},
           std::vector<std::pair<std::string, std::any>>{}, std::vector<std::pair<std::string, std::any>>{},
-          result->GetType(), span);
+          params[1]->GetType(), span);
       // Preserve the native request as an effectful statement; the returned
       // target alias is already represented by the wrapper signature.
-      auto body = SeqStmts::Flatten({std::make_shared<EvalStmt>(invoke, span),
-                                     std::make_shared<ReturnStmt>(std::vector<ExprPtr>{params[1]}, span)},
-                                    span);
+      auto body = SeqStmts::Flatten(
+          {std::make_shared<EvalStmt>(invoke, span),
+           std::make_shared<ReturnStmt>(std::vector<ExprPtr>{params[1], params[2], params[3]}, span)},
+          span);
       (*kernels_)[name] = std::make_shared<Function>(
           name, params,
           std::vector<ParamDirection>{ParamDirection::In, ParamDirection::InOut, ParamDirection::InOut,
                                       ParamDirection::InOut},
-          std::vector<TypePtr>{params[1]->GetType()}, body, span, FunctionType::AIV, std::nullopt,
-          std::nullopt,
+          std::vector<TypePtr>{params[1]->GetType(), params[2]->GetType(), params[3]->GetType()}, body, span,
+          FunctionType::AIV, std::nullopt, std::nullopt,
           std::vector<std::pair<std::string, std::any>>{
-              {kAttrBuiltinTemplateDir, std::string(kCcuAllGatherTemplate)}, {kAttrBufferIrSelected, false}});
+              {kAttrBuiltinTemplateDir, std::string(kCcuAllGatherTemplate)},
+              {kAttrBufferIrSelected, false},
+              // The AIV wrapper registers CCU DONE before triggering the mission.
+              {kAttrDeferredCompletionWaiter, true}});
     }
     return std::make_shared<Call>(
         std::make_shared<GlobalVar>(name),
-        std::vector<ExprPtr>{call->args_[0], call->args_[1], call->args_[2], token},
+        std::vector<ExprPtr>{call->args_[0], call->args_[1], call->args_[2], order_},
         std::vector<std::pair<std::string, std::any>>{},
-        std::vector<std::pair<std::string, std::any>>{{kAttrCoreNum, Index(1, span)}}, call->GetType(), span);
+        std::vector<std::pair<std::string, std::any>>{{kAttrCoreNum, Index(1, span)}},
+        MakeCallResultType({call->GetType(), call->args_[2]->GetType(), order_->GetType()}), span);
   }
 
   // Each Lowerer instance owns one CHIP invocation's scheduling token.
   // A shared InOut tensor conservatively orders every CCU request in that CHIP.
   // No remote access, Host parameter, communication window or ctx is needed.
-  Names* names_;
-  std::map<std::string, VarPtr> tokens_;
+  VarPtr order_;
   std::unordered_map<const Var*, std::vector<ExprPtr>> strides_;
-  std::vector<StmtPtr> allocations_;
   std::map<std::string, FunctionPtr>* kernels_;
 };
 
 }  // namespace
 
 ProgramPtr LowerCcuCollectives(const ProgramPtr& program) {
-  Chips chips;
-  Names names;
-  names.VisitProgram(program);
+  std::map<std::string, CallPtr> last_calls;
+  lower_l2::CollectiveContext context;
+  context.VisitProgram(program);
   for (const auto& [gvar, func] : program->functions_) {
     CcuFinder finder(func);
     finder.VisitStmt(func->body_);
-    if (!finder.found) continue;
+    if (!finder.last_call) continue;
     // Re-running after ctx materialization would require remapping the suffix;
     // normal reruns are a no-op because public CCU ops have already disappeared.
     CHECK_SPAN(std::none_of(func->params_.begin(), func->params_.end(),
                             [](const auto& param) { return As<CommCtxType>(param->GetType()) != nullptr; }),
                func->span_)
         << "LowerL2TensorCollectives must run before MaterializeDistTensorCtx for CCU allgather";
-    chips.insert(func->name_);
+    last_calls.emplace(func->name_, finder.last_call);
   }
-  if (chips.empty()) return program;
+  if (last_calls.empty()) return program;
 
   std::map<std::string, FunctionPtr> kernels;
   auto result = MutableCopy(program);
   for (const auto& [gvar, func] : program->functions_) {
     auto updated = MutableCopy(func);
-    if (chips.count(func->name_)) {
-      CcuLowerer lowerer(&names, &kernels);
-      updated->body_ = lowerer.Lower(func);
+    if (auto it = last_calls.find(func->name_); it != last_calls.end()) {
+      CcuLowerer lowerer(context, &kernels);
+      updated->body_ = lowerer.Lower(func, it->second);
     }
     result->functions_[gvar] = updated;
   }

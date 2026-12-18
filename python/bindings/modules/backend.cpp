@@ -267,11 +267,14 @@ void BindBackend(nb::module_& m) {
           [](const AscendTargetSpec& spec) { return spec.toolchain.honors_high_precision_algorithm; })
       .def_ro("supports_matmul_tf32", &AscendTargetSpec::supports_matmul_tf32)
       .def_ro("supports_extended_cache_policy", &AscendTargetSpec::supports_extended_cache_policy)
+      .def_ro("supports_scalar_dcache_bypass", &AscendTargetSpec::supports_scalar_dcache_bypass)
       .def_ro("supports_atomic_add_bf16", &AscendTargetSpec::supports_atomic_add_bf16)
       .def_ro("supports_intra_block_pipe_s", &AscendTargetSpec::supports_intra_block_pipe_s)
       .def_ro("max_intra_block_static_event_id", &AscendTargetSpec::max_intra_block_static_event_id)
       .def_prop_ro("supports_packed_fp4_incore",
                    [](const AscendTargetSpec& spec) { return spec.toolchain.supports_packed_fp4_incore; })
+      .def_prop_ro("requires_sdma_for_host_peers",
+                   [](const AscendTargetSpec& spec) { return spec.memory.requires_sdma_for_host_peers; })
       .def_prop_ro("gm_access_granularity_bytes",
                    [](const AscendTargetSpec& spec) { return spec.memory.gm_access_granularity_bytes; })
       .def_prop_ro("l2_cache_line_bytes",

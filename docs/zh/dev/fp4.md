@@ -212,7 +212,7 @@ axis0 每 32 个有效行分组；`interleave=True` 要求 FP16/BF16 的物理�
 原生 FP4 矩阵乘通过 Tensor 和 Tile API 提供。`tensor.matmul_mx` 接受静态二维
 ND/DN 数据：ND 载体形状为 `[M,K/2]` / `[K,N/2]`，DN 为 `[M/2,K]` / `[K/2,N]`。
 缩放形状按逻辑值计，为 `[M,K/32]` / `[K/32,N]`；输出为 FP32 `[M,N]`。
-逻辑 M/K/N 分别要求是 32/64/64 的倍数（M 须填满现有载体行分块）。累加和 bias 仍仅通过 Tile API 提供。
+逻辑 M/K/N 分别要求是 16/64/16 的倍数。累加和 bias 仍仅通过 Tile API 提供。
 量化结果仍受通用混合核 FP4 Vec→Mat 搬运限制。
 
 ## 另见

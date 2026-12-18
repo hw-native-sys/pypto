@@ -53,6 +53,7 @@
 #include "pypto/ir/simt.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/python_printer.h"
@@ -101,6 +102,21 @@ const char* CoreTypeToKernelMember(const std::string& value, bool is_syncall) {
   if (value == "aic") return "AIC";
   if (value == "aiv") return "AIV";
   return nullptr;
+}
+
+// The IR shares transfer ops between tiles and GM descriptors. Recover the
+// explicit GM API when printing so a reparse preserves who moves the data.
+const char* GmEntryDslName(const CallPtr& op) {
+  if (op_predicates::IsTPush(op)) {
+    return IsOp(op, "tile.tpush_to_aic") ? "system.tpush_gm_entry_to_aic" : "system.tpush_gm_entry_to_aiv";
+  }
+  if (op_predicates::IsTPop(op)) {
+    return IsOp(op, "tile.tpop_from_aic") ? "system.tpop_gm_entry_from_aic" : "system.tpop_gm_entry_from_aiv";
+  }
+  if (op_predicates::IsTFree(op)) {
+    return IsOp(op, "system.tfree_to_aic") ? "system.tfree_gm_entry_to_aic" : "system.tfree_gm_entry_to_aiv";
+  }
+  return IsOp(op, "system.talloc_to_aic") ? "system.talloc_gm_entry_to_aic" : "system.talloc_gm_entry_to_aiv";
 }
 
 /// Whether an op's printed DSL spelling needs a trailing underscore.
@@ -650,6 +666,10 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // Operations are stored with internal names like "tensor.adds" or "tile.matmul"
   // and are printed in parseable format like "pl.tensor.adds"
   std::string op_name = op->op_->name_;
+  const bool gm_entry = op_predicates::IsGmFifoEntryOp(op);
+  if (gm_entry) op_name = GmEntryDslName(op);
+  const bool gm_init = op->args_.size() == 1 && AsTensorTypeLike(op->args_.front()->GetType()) &&
+                       (IsOp(op, "system.aic_initialize_pipe") || IsOp(op, "system.aiv_initialize_pipe"));
   // Keep the direct mailbox transfer behind the same public tpush entry
   // point as the FIFO form. The extra operands are public keyword arguments;
   // printing the internal spelling would not round-trip through the DSL.
@@ -839,21 +859,34 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // because pl.FP32 as positional is rejected by the parser (standalone attribute access)
   if ((IsOp(op, "tile.full") || IsOp(op, "tensor.full")) && op->args_.size() >= 2) {
     VisitExpr(op->args_[0]);  // shape (positional)
+    bool has_dtype = false;
+    DataType declared_dtype = DataType::FP32;
     for (const auto& [key, val] : op->kwargs_) {
       if (key == "dtype") {
-        stream_ << ", dtype=" << prefix_ << "."
-                << DataTypeToString(AnyCast<DataType>(val, op->op_->name_ + " dtype"));
+        declared_dtype = AnyCast<DataType>(val, op->op_->name_ + " dtype");
+        has_dtype = true;
+        stream_ << ", dtype=" << prefix_ << "." << DataTypeToString(declared_dtype);
         break;
       }
     }
     stream_ << ", value=";
-    // tile.full preserves the fill's own dtype, which may differ from the tile dtype.
-    // Even FP32 needs explicit typing here: a bare keyword literal is retyped by full.
-    // tensor.full still requires a bare numeric value at its Python API boundary.
     const auto& val_expr = op->args_[1];
     const auto cf = As<ConstFloat>(val_expr);
     const auto ci = As<ConstInt>(val_expr);
-    const bool typed_fill = IsOp(op, "tile.full") && (cf || ci);
+    const DataType fill_dtype = cf ? cf->dtype() : (ci ? ci->dtype() : DataType::FP32);
+    // A bare keyword literal is reparsed into a ConstInt/ConstFloat whose dtype
+    // and node kind are chosen from the destination dtype. That is lossless
+    // only when the fill already has both the destination dtype and the matching
+    // node kind; otherwise it must stay typed or print/parse changes the IR.
+    const bool fill_kind_matches_dtype =
+        (cf && declared_dtype.IsFloat()) ||
+        (ci && (declared_dtype.IsInt() || declared_dtype == DataType::INDEX));
+    // tile.full preserves the fill's own dtype, which may differ from the tile
+    // dtype, so it always needs the typed form. tensor.full only needs it when
+    // the bare form would not round-trip.
+    const bool typed_fill =
+        (cf || ci) &&
+        (IsOp(op, "tile.full") || (has_dtype && (fill_dtype != declared_dtype || !fill_kind_matches_dtype)));
     if (typed_fill) stream_ << prefix_ << ".const(";
     if (cf) {
       stream_ << FormatFloatValue(cf->value_, prefix_);
@@ -933,10 +966,11 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // compiler-generated scratch operand likewise prints as keyword-only tmp.
   const bool cast_kw_tmp = IsOp(op, "tile.cast") && op->args_.size() == 2;
   const bool sort32_kw_tmp = IsOp(op, "tile.sort32") && op->args_.size() == 3;
-  // pld.tensor.all_to_all_v carries its requested block limit as a keyword-only
-  // 6th operand; printing it positionally would re-parse as too many arguments.
-  const bool a2av_kw_core_num = (IsOp(op, "pld.tensor.all_to_all_v") && op->args_.size() == 6) ||
-                                (IsOp(op, "pld.tensor.indexed_all_to_all_v") && op->args_.size() == 7);
+  // Collective launch counts carried as the last SSA operand are still
+  // keyword-only at the DSL boundary.
+  const bool collective_kw_core_num = (IsOp(op, "pld.tensor.allreduce") && op->args_.size() == 3) ||
+                                      (IsOp(op, "pld.tensor.all_to_all_v") && op->args_.size() == 6) ||
+                                      (IsOp(op, "pld.tensor.indexed_all_to_all_v") && op->args_.size() == 7);
   const bool mgather = IsOp(op, "tile.mgather");
   const int mgather_coalesce = mgather ? op->GetKwarg<int>("coalesce", 0) : 0;
   const bool mgather_kw_scratch = mgather && mgather_coalesce == 1 && op->args_.size() >= 3;
@@ -968,10 +1002,12 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (ci_kw_tmp && i == 2) continue;
     if (cast_kw_tmp && i == 1) continue;
     if (sort32_kw_tmp && i == 2) continue;
-    if (a2av_kw_core_num && i + 1 == op->args_.size()) continue;
+    if (collective_kw_core_num && i + 1 == op->args_.size()) continue;
     if (mgather && i >= 2) continue;
     if (gather_kw_index && i == 1) continue;
     if (i > 0) stream_ << ", ";
+
+    if (gm_init) stream_ << "gm_slot_tensor=";
 
     // Runtime and per-column scales are SSA operands; pre_quant is keyword-only in the DSL.
     // The same store slot can instead hold the positional ND partition shape.
@@ -1006,6 +1042,14 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
 
   // Print kwargs as keyword arguments
   bool need_comma = op->args_.size() > (aiv_lane ? 1U : 0U);
+  // Only allocate and pop return a descriptor with an explicit shape and dtype.
+  if (const auto entry_type = gm_entry ? AsTensorTypeLike(op->GetType()) : nullptr) {
+    std::ostringstream shape;
+    PrintShapeDims(shape, entry_type->shape_);
+    stream_ << "shape=[" << shape.str() << "], dtype=" << prefix_ << "."
+            << DataTypeToString(entry_type->dtype_);
+    need_comma = true;
+  }
   if (aiv_lane) {
     stream_ << (need_comma ? ", " : "") << "aiv_subblockid=";
     VisitExpr(op->args_.back());
@@ -1036,7 +1080,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     VisitExpr(op->args_[2]);
     need_comma = true;
   }
-  if (a2av_kw_core_num) {
+  if (collective_kw_core_num) {
     stream_ << ", core_num=";
     VisitExpr(op->args_.back());
     need_comma = true;
@@ -1136,7 +1180,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         stream_ << "pld.CommEngine." << CommEngineToString(static_cast<CommEngine>(int_val));
       } else if (key == "acc_phase") {
         stream_ << prefix_ << ".AccPhase." << AccPhaseToString(static_cast<AccPhase>(int_val));
-      } else if (key == "cache" && (int_val > 1 || IsOp(op, "tile.store"))) {
+      } else if (key == "cache" && (int_val > 1 || IsOp(op, "tile.store") || IsOp(op, "tensor.read") ||
+                                    IsOp(op, "tensor.write"))) {
         stream_ << prefix_ << ".CachePolicy."
                 << AttrValueToEnumMember(CachePolicyToString(static_cast<CachePolicy>(int_val)));
       } else if (key == "st_phase") {

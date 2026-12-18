@@ -13,12 +13,14 @@
 #define PYPTO_CODEGEN_ORCHESTRATION_ORCHESTRATION_CODEGEN_H_
 
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "pypto/ir/function.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/transforms/pass_context.h"
 
 namespace pypto {
 namespace codegen {
@@ -84,10 +86,12 @@ struct OrchestrationResult {
  *
  * @param program The IR Program (used to resolve callee functions and validate references)
  * @param func The orchestration function to generate code for
+ * @param runtime Target runtime, defaulting to the active PassContext or kDefaultRuntimeKind
  * @return OrchestrationResult containing generated code and function metadata
  * @throws ValueError if referenced functions are missing from the program
  */
-OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const ir::FunctionPtr& func);
+OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const ir::FunctionPtr& func,
+                                          std::optional<ir::RuntimeKind> runtime = std::nullopt);
 
 /**
  * @brief Infer the core type of a function from operand MemorySpace

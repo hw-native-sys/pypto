@@ -445,18 +445,28 @@ def _split_case(kernel, valid_rows: int, name: str, *, runtime_extent: bool = Fa
     INT8 x INT8 over one 256-wide K block is bounded by 256 * 127 * 127 < 2**24,
     so the FP32 result is exact and compared without tolerance.
     """
-    x, w = _split_operands(128)
-    expected = torch.zeros(M_TILE, N_TILE, dtype=torch.float32)
-    expected[:valid_rows] = (x[:valid_rows].int() @ w.int().T).float()
-    extent = [torch.tensor([valid_rows], dtype=torch.int32)] if runtime_extent else []
+
+    def build_inputs():
+        x, w = _split_operands(128)
+        result: dict[str, torch.Tensor] = {
+            "x": x,
+            "w": w,
+            "out": torch.zeros(M_TILE, N_TILE, dtype=torch.float32),
+        }
+        if runtime_extent:
+            result["valid_rows"] = torch.tensor([valid_rows], dtype=torch.int32)
+        return result
+
+    def golden(tensors):
+        expected = torch.zeros(M_TILE, N_TILE, dtype=torch.float32)
+        expected[:valid_rows] = (tensors["x"][:valid_rows].int() @ tensors["w"].int().T).float()
+        return expected
+
     return st.case(
         kernel,
-        x,
-        w,
-        *extent,
-        torch.zeros(M_TILE, N_TILE, dtype=torch.float32),
+        inputs=build_inputs,
         name=name,
-        golden=lambda _: expected,
+        golden=golden,
         rtol=0.0,
         atol=0.0,
     )

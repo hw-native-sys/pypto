@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_MEMORY_SPACE_H_
 #define PYPTO_IR_MEMORY_SPACE_H_
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -46,6 +47,12 @@ enum class MemorySpace {
   Scaling = 10,     ///< Packed 64-bit Fixpipe controls (__fbuf__), distinct from MX scales
   RightScale = 9,   ///< L0B-side MX block-scale buffer (A5)
 };
+
+/// Cube instruction operand base alignments in bytes, shared by memory planning and emission.
+inline constexpr uint64_t kCubeOperandAlignment = 512;
+inline constexpr uint64_t kMxFp8OperandAlignment = 1024;
+inline constexpr uint64_t kCubeAccAlignment = 1024;
+inline constexpr uint64_t kCubeBiasAlignment = 64;
 
 /**
  * @brief Convert MemorySpace enum to string

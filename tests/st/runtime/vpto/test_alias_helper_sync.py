@@ -16,8 +16,9 @@ the planner while the adapter retains the separate Tile effects.
 import json
 import os
 import re
-import runpy
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pypto.language as pl
@@ -25,54 +26,104 @@ import pytest
 import torch
 from pypto import CacheConfig
 from pypto.backend import BackendType
-from pypto.runtime import ChipWorker, ExecutionMode, RunConfig, _vpto
-from pypto.runtime.runtime_pin import check_runtime_pin
-from test_tile_helper_sync import _environment, _record_compilation
-from test_vpto_vf_onboard import FIXTURE, ROOT
+from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.pto_backend import _check_ptoas_version
+from pypto.runtime import ExecutionMode, RunConfig, _vpto
+from test_tile_helper_sync import _record_compilation
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="VPTO helpers require the A5 AIV backend")
 
+STATIC_CASES = [(kind, offset) for kind in ("wr", "rw", "ww") for offset in (0, 32, 64, 128)]
+_STATIC_REPEATS = 10
 
-def _diagnostic_llvm(evidence: Path) -> str:
-    """Export IR for barrier assertions from the retained production helper source."""
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
-    source = evidence / "helper-0.pto"
-    llvm = evidence / "diagnostic.ll"
-    flags = _vpto.ptoas_flags_for_source(source.read_text(), emit_llvm=True)
-    support["run"](evidence, "diagnostic-llvm", [support["require_ptoas"](), source, *flags, "-o", llvm])
-    return llvm.read_text()
+MASK_LENGTHS = (-1, 0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 1023, 1024)
+COMPLEX_CASES = (
+    [(kind, offset, False, False) for kind in ("wr", "rw", "ww") for offset in (0, 8, 32, 56, 64, 96)]
+    + [(kind, 32, True, False) for kind in ("wr", "rw", "ww")]
+    + [("chain", offset, False, False) for offset in (8, 32, 64)]
+    + [("ww", offset, False, True) for offset in (0, 32, 64)]
+)
+EXTENDED_CASES = [("ww", 32, True, True), ("triangle", 32, False, False), ("triangle", 64, False, False)]
 
 
-def _audit_machine_code(evidence: Path, kind: str, offset: int) -> dict[str, list[str]]:
-    """Check the helper object and linked image, allowing observed dead-code elimination."""
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
-    objdump = Path(os.environ["ASCEND_HOME_PATH"]) / "bin/llvm-objdump"
+def _available_ptoas() -> str | None:
+    ptoas = find_ptoas_binary()
+    if ptoas is None:
+        return None
+    try:
+        _check_ptoas_version(ptoas)
+    except RuntimeError:
+        return None
+    return ptoas
+
+
+def _export_helper_llvm(ptoas: str, helper_source: Path) -> str:
+    flags = _vpto.ptoas_flags_for_source(helper_source.read_text(), emit_llvm=True)
+    with tempfile.TemporaryDirectory(prefix="pypto_alias_ll_") as tmp:
+        llvm_path = Path(tmp) / "diagnostic.ll"
+        result = subprocess.run(
+            [ptoas, str(helper_source), *flags, "-o", str(llvm_path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"ptoas diagnostic LLVM export failed:\n{result.stdout}\n{result.stderr}"
+        )
+        return llvm_path.read_text()
+
+
+def _disassemble_elf(objdump: Path, elf_path: Path, *, no_raw: bool = False) -> str:
+    cmd = [str(objdump), "-d", "-r"]
+    if no_raw:
+        cmd.append("--no-show-raw-insn")
+    cmd.append(str(elf_path))
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, f"llvm-objdump failed:\n{result.stdout}\n{result.stderr}"
+    return result.stdout
+
+
+def _check_static_disassembly(disassembly: str, kind: str, offset: int, filename: str) -> list[str]:
     expected_kind = {"wr": "VST_VLD", "rw": "VLD_VST", "ww": "VST_VST"}[kind]
     expected = [expected_kind] if offset < 64 else []
-    results = {}
-    for filename in ("vpto_0.o", "kernel.elf"):
-        disassembly = support["run"](
-            evidence,
-            f"{filename}-disassembly",
-            [objdump, "-d", "-r", "--no-show-raw-insn", evidence / filename],
+    barriers = re.findall(r"\bSMEM_BAR\.([A-Z_]+)", disassembly)
+    if offset == 0 and kind in ("wr", "ww") and not barriers:
+        # A missing barrier is valid if the same-address load was forwarded (WR)
+        # or the overwritten store was removed (WW). Padding after SEND can decode as VST.
+        thread = re.search(r"<[^<>\n]+\.thread>:\n([^<]*?)\bSEND\b", disassembly)
+        assert thread is not None, (kind, offset, filename)
+        accesses = re.findall(r"(?m)^\s*[0-9a-f]+:[ \t]+(VLD|VST)", thread[1])
+        expected_stores = 2 if kind == "wr" else 1
+        assert accesses == ["VST"] * expected_stores, (kind, offset, filename, accesses)
+    else:
+        assert barriers == expected, (kind, offset, filename, barriers)
+    return barriers
+
+
+def _alias_disassembly(work_dir: Path, source: Path, *, no_raw: bool = False) -> tuple[str, str]:
+    """Check the unlinked helper as well as the exact image used for dispatch."""
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    objdump = Path(os.environ["ASCEND_HOME_PATH"]) / "bin/llvm-objdump"
+    (image,) = (work_dir / "cache").glob("incore_*.bin")
+    # Stage 1 retains the linked image but discards the temporary helper object.
+    compiler = KernelCompiler("a5")
+    with tempfile.TemporaryDirectory() as tmp:
+        (obj,) = compiler._compile_vpto_helpers((str(source),), Path(tmp))
+        return (
+            _disassemble_elf(objdump, obj, no_raw=no_raw),
+            _disassemble_elf(objdump, image, no_raw=no_raw),
         )
-        barriers = re.findall(r"\bSMEM_BAR\.([A-Z_]+)", disassembly)
-        if offset == 0 and kind in ("wr", "ww") and not barriers:
-            # A missing barrier is valid if the same-address load was forwarded (WR)
-            # or the overwritten store was removed (WW). Padding after SEND can decode as VST.
-            thread = re.search(r"<[^<>\n]+\.thread>:\n([^<]*?)\bSEND\b", disassembly)
-            assert thread is not None, (kind, offset, filename)
-            accesses = re.findall(r"(?m)^\s*[0-9a-f]+:[ \t]+(VLD|VST)", thread[1])
-            expected_stores = 2 if kind == "wr" else 1
-            assert accesses == ["VST"] * expected_stores, (kind, offset, filename, accesses)
-        else:
-            assert barriers == expected, (kind, offset, filename, barriers)
-        results[filename] = barriers
-    assert results["vpto_0.o"] == results["kernel.elf"], (kind, offset, results)
-    return results
 
 
-def _prepare(directory: Path, kind: str, offset: int):
+def _static_body(kind: str, offset: int):
     if kind == "wr":
 
         @pl.jit.incore
@@ -134,6 +185,11 @@ def _prepare(directory: Path, kind: str, offset: int):
 
     else:
         raise ValueError(f"Unsupported hazard kind: {kind}")
+    return body
+
+
+def _static_program(kind: str, offset: int):
+    body = _static_body(kind, offset)
 
     @pl.jit
     def dispatch(
@@ -146,117 +202,7 @@ def _prepare(directory: Path, kind: str, offset: int):
         out = pl.assemble(out, result, [0, 32])
         return out
 
-    return dispatch.compile(
-        config=RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            cache_config=CacheConfig(enabled=False),
-            save_kernels_dir=str(directory),
-        )
-    )
-
-
-def _run(output: Path, device: int) -> None:
-    pin = check_runtime_pin(checkout_root=ROOT)
-    assert pin.matches and pin.pinned == pin.installed, pin
-    (output / "executed-test-source.py").write_bytes(Path(__file__).read_bytes())
-    records = []
-    programs = []
-    for kind in ("wr", "rw", "ww"):
-        for offset in (0, 32, 64, 128):
-            case = output / f"{kind}-{offset}"
-            compiled = _prepare(case / "artifact", kind, offset)
-            with _record_compilation(case / "objects") as calls:
-                compiled.load()
-                assert len(calls) == 1
-            evidence = case / "objects/compilation-1"
-            llvm = _diagnostic_llvm(evidence)
-            barriers = [line.strip() for line in llvm.splitlines() if "call " in line and "mem.bar" in line]
-            assert len(barriers) == (1 if offset < 64 else 0), barriers
-            machine_barriers = _audit_machine_code(evidence, kind, offset)
-            manifest = json.loads((case / "artifact/vpto/body/manifest.json").read_text())
-            helper = manifest["helpers"][0]
-            assert manifest["schema_version"] == 5
-            assert helper["parameter_types"].count("!pto.ptr<f32, ub>") == 1
-            expected_offsets = [0, offset * 4] + ([1024] if kind != "ww" else [])
-            assert helper["capture_byte_offsets"][: len(expected_offsets)] == expected_offsets
-            assert len([e for e in helper["parameter_effects"] if e != "none"]) == len(expected_offsets)
-            (case / "artifact/alias-check.json").write_text(
-                json.dumps({"kind": kind, "offset": offset, "barriers": barriers}, indent=2) + "\n"
-            )
-            programs.append((compiled, kind, offset))
-            records.append(
-                {"kind": kind, "offset": offset, "barriers": barriers, "machine_barriers": machine_barriers}
-            )
-
-    checks = 0
-    config = RunConfig(
-        backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-    )
-    with ChipWorker(config=config, runtime=programs[0][0].runtime_name) as worker:
-        for compiled, kind, offset in programs:
-            handle = worker.register(compiled)
-            for repeat in range(10):
-                out = torch.arange(384, dtype=torch.float32).reshape(1, 384) + repeat * 100
-                out[:, :32] = -777
-                out[:, 352:] = -888
-                expected = out.clone()
-                view = expected[:, 32:352]
-                first, second = float(1000 + repeat), float(-2000 - repeat)
-                if kind == "wr":
-                    view[:, :64] = first
-                    view[:, 256:320] = view[:, offset : offset + 64].clone()
-                elif kind == "rw":
-                    old = view[:, :64].clone()
-                    view[:, offset : offset + 64] = first
-                    view[:, 256:320] = old
-                else:
-                    view[:, :64] = first
-                    view[:, offset : offset + 64] = second
-                handle(out, first, second)
-                torch.testing.assert_close(out, expected, rtol=0, atol=0)
-                checks += 1
-                print(f"PASS {kind} offset={offset} repeat={repeat} guards=32", flush=True)
-    assert checks == 120
-    (output / "result.json").write_text(
-        json.dumps(
-            {
-                "device_id": device,
-                "runtime_pin": pin.installed,
-                "runtime_pin_matches": pin.matches,
-                "hardware_executed": True,
-                "numerical_checks": checks,
-                "cases": records,
-                "generated_source_rewritten": False,
-                "automatic_view_merging": True,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-
-
-def test_static_alias_persistent_onboard():
-    device, timeout, output = _environment()
-    runpy.run_path(str(FIXTURE / "test_validation.py"))["run"](
-        output,
-        "alias-worker",
-        [sys.executable, Path(__file__).resolve(), "--worker", output, device],
-        timeout=timeout,
-    )
-    assert json.loads((output / "result.json").read_text())["numerical_checks"] == 120
-
-
-MASK_LENGTHS = (-1, 0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 1023, 1024)
-COMPLEX_CASES = (
-    [(kind, offset, False, False) for kind in ("wr", "rw", "ww") for offset in (0, 8, 32, 56, 64, 96)]
-    + [(kind, 32, True, False) for kind in ("wr", "rw", "ww")]
-    + [("chain", offset, False, False) for offset in (8, 32, 64)]
-    + [("ww", offset, False, True) for offset in (0, 32, 64)]
-)
-
-
-EXTENDED_CASES = [("ww", 32, True, True), ("triangle", 32, False, False), ("triangle", 64, False, False)]
+    return dispatch
 
 
 def _triangle_body(left_offset: int, right_offset: int):
@@ -298,7 +244,7 @@ def _triangle_body(left_offset: int, right_offset: int):
     return body
 
 
-def _prepare_complex(directory: Path, kind: str, offset: int, reverse: bool, split: bool):
+def _complex_body(kind: str, offset: int, reverse: bool, split: bool):
     left_offset, right_offset = (offset, 0) if reverse else (0, offset)
     second_predicate = "ge" if split else "lt"
     if kind == "wr":
@@ -420,6 +366,11 @@ def _prepare_complex(directory: Path, kind: str, offset: int, reverse: bool, spl
 
     else:
         raise ValueError(kind)
+    return body
+
+
+def _masked_program(kind: str, offset: int, reverse: bool, split: bool):
+    body = _complex_body(kind, offset, reverse, split)
 
     @pl.jit
     def dispatch(
@@ -433,15 +384,7 @@ def _prepare_complex(directory: Path, kind: str, offset: int, reverse: bool, spl
         out = pl.assemble(out, updated, [0, 32])
         return out
 
-    return dispatch.compile(
-        config=RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            cache_config=CacheConfig(enabled=False),
-            save_kernels_dir=str(directory),
-            dump_passes=True,
-        )
-    )
+    return dispatch
 
 
 def _complex_expected(out, kind, offset, reverse, split, first, second, n):
@@ -482,123 +425,146 @@ def _complex_expected(out, kind, offset, reverse, split, first, second, n):
     return expected
 
 
-def _run_complex(output: Path, device: int, *, extended: bool = False) -> None:
-    selected_cases = EXTENDED_CASES if extended else COMPLEX_CASES
-    pin = check_runtime_pin(checkout_root=ROOT)
-    assert pin.matches and pin.pinned == pin.installed, pin
-    (output / "executed-complex-test-source.py").write_bytes(Path(__file__).read_bytes())
-    records, programs = [], []
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
-    for kind, offset, reverse, split in selected_cases:
-        name = f"{kind}-{offset}-reverse{int(reverse)}-split{int(split)}"
-        case = output / name
-        compiled = _prepare_complex(case / "artifact", kind, offset, reverse, split)
-        with _record_compilation(case / "objects") as calls:
-            compiled.load()
-            assert len(calls) == 1
-        evidence = case / "objects/compilation-1"
-        llvm = _diagnostic_llvm(evidence)
-        barriers = re.findall(r"call void @llvm.hivm.mem.bar.([a-z.]+)\(\)", llvm)
-        if kind not in ("chain", "triangle"):
-            assert len(barriers) == (1 if offset < 64 else 0), (name, barriers)
-        else:
-            expected = ["vld.vst", "vst.vld", "vld.vst"]
-            if offset < 64:
-                expected = ["vld.vst", "vst.vld"] + expected
-            assert barriers == expected, (name, barriers)
-        machine = {}
-        for filename in ("vpto_0.o", "kernel.elf"):
-            disassembly = support["run"](
-                evidence,
-                f"{filename}-disassembly",
-                [Path(os.environ["ASCEND_HOME_PATH"]) / "bin/llvm-objdump", "-d", "-r", evidence / filename],
-            )
-            observed = re.findall(r"\bSMEM_BAR.([A-Z_]+)", disassembly)
+def _audit_static_alias_artifact(work_dir: Path, kind: str, offset: int, *, codegen_only: bool) -> None:
+    manifest = json.loads((work_dir / "vpto/body/manifest.json").read_text())
+    helper = manifest["helpers"][0]
+    assert manifest["schema_version"] == 5
+    assert helper["parameter_types"].count("!pto.ptr<f32, ub>") == 1
+    expected_offsets = [0, offset * 4] + ([1024] if kind != "ww" else [])
+    assert helper["capture_byte_offsets"][: len(expected_offsets)] == expected_offsets
+    assert len([e for e in helper["parameter_effects"] if e != "none"]) == len(expected_offsets)
+
+    ptoas = _available_ptoas()
+    if ptoas is None:
+        assert codegen_only, "A5 alias validation requires PTOAS"
+        return
+    helper_path = work_dir / "vpto/body" / helper["source"]
+    llvm = _export_helper_llvm(ptoas, helper_path)
+    barriers = [line.strip() for line in llvm.splitlines() if "call " in line and "mem.bar" in line]
+    assert len(barriers) == (1 if offset < 64 else 0), (kind, offset, barriers)
+
+    if not codegen_only:
+        obj, image = _alias_disassembly(work_dir, helper_path, no_raw=True)
+        assert _check_static_disassembly(obj, kind, offset, "vpto_0.o") == _check_static_disassembly(
+            image, kind, offset, "kernel.elf"
+        )
+
+
+def _audit_masked_alias_artifact(
+    work_dir: Path, kind: str, offset: int, *, name: str, codegen_only: bool
+) -> None:
+    helper = json.loads((work_dir / "vpto/body/manifest.json").read_text())["helpers"][0]
+    memory_offsets = [
+        b
+        for b, effect in zip(helper["capture_byte_offsets"], helper["parameter_effects"], strict=True)
+        if effect != "none"
+    ]
+    assert helper["parameter_types"].count("!pto.ptr<f32, ub>") == 1
+    expected_offsets = {0, offset * 4}
+    if kind != "ww":
+        expected_offsets.add(256 * 4)
+    if kind in ("chain", "triangle"):
+        expected_offsets.update((384 * 4, 512 * 4))
+    if kind == "triangle":
+        expected_offsets.add(16 * 4)
+    assert set(memory_offsets) == expected_offsets, (name, memory_offsets)
+
+    ptoas = _available_ptoas()
+    if ptoas is None:
+        assert codegen_only, "A5 alias validation requires PTOAS"
+        return
+    helper_path = work_dir / "vpto/body" / helper["source"]
+    llvm = _export_helper_llvm(ptoas, helper_path)
+    barriers = re.findall(r"call void @llvm\.hivm\.mem\.bar\.([a-z.]+)\(\)", llvm)
+    if kind not in ("chain", "triangle"):
+        assert len(barriers) == (1 if offset < 64 else 0), (name, barriers)
+    else:
+        expected = ["vld.vst", "vst.vld", "vld.vst"]
+        if offset < 64:
+            expected = ["vld.vst", "vst.vld", *expected]
+        assert barriers == expected, (name, barriers)
+
+    if not codegen_only:
+        for disassembly in _alias_disassembly(work_dir, helper_path):
+            observed = re.findall(r"\bSMEM_BAR\.([A-Z_]+)", disassembly)
             if kind not in ("chain", "triangle") and offset >= 64:
                 assert not observed, (name, observed)
             assert observed == [bar.upper().replace(".", "_") for bar in barriers], (name, observed, barriers)
-            machine[filename] = observed
-        helper = json.loads((case / "artifact/vpto/body/manifest.json").read_text())["helpers"][0]
-        memory_offsets = [
-            b
-            for b, effect in zip(helper["capture_byte_offsets"], helper["parameter_effects"], strict=True)
-            if effect != "none"
-        ]
-        assert helper["parameter_types"].count("!pto.ptr<f32, ub>") == 1
-        expected_offsets = {0, offset * 4}
-        if kind != "ww":
-            expected_offsets.add(256 * 4)
-        if kind in ("chain", "triangle"):
-            expected_offsets.update((384 * 4, 512 * 4))
-        if kind == "triangle":
-            expected_offsets.add(16 * 4)
-        assert set(memory_offsets) == expected_offsets, (name, memory_offsets)
-        records.append(
-            {
-                "name": name,
-                "barriers": barriers,
-                "machine_barriers": machine,
-                "capture_byte_offsets": memory_offsets,
-                "parameter_indices": helper["parameter_indices"],
-            }
-        )
-        programs.append((compiled, kind, offset, reverse, split))
 
-    checks = 0
-    config = RunConfig(
-        backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
+
+_STATIC_CASE_SPECS = {f"static_alias_{kind}_{offset}": (kind, offset) for kind, offset in STATIC_CASES}
+_COMPLEX_CASE_SPECS = {
+    f"complex_alias_{kind}_{offset}_rev{int(reverse)}_split{int(split)}": (kind, offset, reverse, split)
+    for kind, offset, reverse, split in COMPLEX_CASES
+}
+_EXTENDED_CASE_SPECS = {
+    f"extended_alias_{kind}_{offset}_rev{int(reverse)}_split{int(split)}": (kind, offset, reverse, split)
+    for kind, offset, reverse, split in EXTENDED_CASES
+}
+
+
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_static_program(*spec), name=name) for name, spec in _STATIC_CASE_SPECS.items()])
+def test_static_alias_onboard(case_run: st.CaseRun, case_handle) -> None:
+    kind, offset = _STATIC_CASE_SPECS[case_run.case.name]
+    _audit_static_alias_artifact(case_run.work_dir, kind, offset, codegen_only=case_handle is None)
+    if case_handle is None:
+        return
+    for repeat in range(_STATIC_REPEATS):
+        out = torch.arange(384, dtype=torch.float32).reshape(1, 384) + repeat * 100
+        out[:, :32] = -777
+        out[:, 352:] = -888
+        expected = out.clone()
+        view = expected[:, 32:352]
+        first, second = float(1000 + repeat), float(-2000 - repeat)
+        if kind == "wr":
+            view[:, :64] = first
+            view[:, 256:320] = view[:, offset : offset + 64].clone()
+        elif kind == "rw":
+            old = view[:, :64].clone()
+            view[:, offset : offset + 64] = first
+            view[:, 256:320] = old
+        else:
+            view[:, :64] = first
+            view[:, offset : offset + 64] = second
+        case_handle(out, first, second)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def _run_masked_alias(case_run: st.CaseRun, handle, spec: tuple[str, int, bool, bool]) -> None:
+    kind, offset, reverse, split = spec
+    _audit_masked_alias_artifact(
+        case_run.work_dir, kind, offset, name=case_run.case.name, codegen_only=handle is None
     )
-    with ChipWorker(config=config, runtime=programs[0][0].runtime_name) as worker:
-        for compiled, kind, offset, reverse, split in programs:
-            handle = worker.register(compiled)
-            for repeat in range(3):
-                for n in MASK_LENGTHS:
-                    out = torch.arange(704, dtype=torch.float32).reshape(1, 704) + repeat * 100
-                    out[:, :32] = -777
-                    out[:, 672:] = -888
-                    first, second = float(1000 + repeat), float(-2000 - repeat)
-                    expected = _complex_expected(out, kind, offset, reverse, split, first, second, n)
-                    handle(out, first, second, n)
-                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
-                    checks += 1
-                print(
-                    f"PASS {kind} offset={offset} reverse={reverse} split={split} repeat={repeat}", flush=True
-                )
-    assert checks == len(selected_cases) * len(MASK_LENGTHS) * 3
-    (output / "complex-result.json").write_text(
-        json.dumps(
-            {
-                "device_id": device,
-                "runtime_pin": pin.installed,
-                "runtime_pin_matches": pin.matches,
-                "hardware_executed": True,
-                "numerical_checks": checks,
-                "cases": records,
-                "mask_lengths": MASK_LENGTHS,
-                "generated_source_rewritten": False,
-                "nested_tile_view_offset": 64,
-                "tensor_offset": 32,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    if handle is None:
+        return
+    for repeat in range(3):
+        for n in MASK_LENGTHS:
+            out = torch.arange(704, dtype=torch.float32).reshape(1, 704) + repeat * 100
+            out[:, :32] = -777
+            out[:, 672:] = -888
+            first, second = float(1000 + repeat), float(-2000 - repeat)
+            expected = _complex_expected(out, kind, offset, reverse, split, first, second, n)
+            handle(out, first, second, n)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-def test_complex_masked_alias_persistent_onboard():
-    device, timeout, output = _environment()
-    runpy.run_path(str(FIXTURE / "test_validation.py"))["run"](
-        output,
-        "complex-alias-worker",
-        [sys.executable, Path(__file__).resolve(), "--complex-worker", output, device],
-        timeout=timeout,
-    )
-    assert (
-        json.loads((output / "complex-result.json").read_text())["numerical_checks"]
-        == len(COMPLEX_CASES) * len(MASK_LENGTHS) * 3
-    )
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_masked_program(*spec), name=name) for name, spec in _COMPLEX_CASE_SPECS.items()])
+def test_complex_masked_alias_onboard(case_run: st.CaseRun, case_handle) -> None:
+    _run_masked_alias(case_run, case_handle, _COMPLEX_CASE_SPECS[case_run.case.name])
 
 
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_masked_program(*spec), name=name) for name, spec in _EXTENDED_CASE_SPECS.items()])
+def test_extended_masked_alias_onboard(case_run: st.CaseRun, case_handle) -> None:
+    _run_masked_alias(case_run, case_handle, _EXTENDED_CASE_SPECS[case_run.case.name])
+
+
+@pytest.mark.ci_unscheduled(
+    tier="manual",
+    reason="host compiler preflight; covered on hardware by test_complex_masked_alias_onboard",
+)
 @pytest.mark.skipif(
     os.environ.get("PYPTO_RUN_VPTO_ALIAS_VALIDATION") != "1", reason="Opt in to A5 compiler validation"
 )
@@ -613,37 +579,22 @@ def test_complex_masked_alias_persistent_onboard():
         ("triangle", 64, False, False),
     ],
 )
-def test_complex_masked_alias_compilation(case):
+def test_complex_masked_alias_compilation(case: tuple[str, int, bool, bool]) -> None:
     output = Path(os.environ["PYPTO_VPTO_ALIAS_OUTPUT"]) / ("preflight-" + "-".join(map(str, case)))
-    compiled = _prepare_complex(output / "artifact", *case)
+    compiled = _masked_program(*case).compile(
+        config=RunConfig(
+            backend_type=BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            cache_config=CacheConfig(enabled=False),
+            save_kernels_dir=str(output / "artifact"),
+            dump_passes=True,
+        )
+    )
     with _record_compilation(output / "objects") as calls:
         compiled.load()
         assert len(calls) == 1
     assert (output / "objects/compilation-1/kernel.elf").stat().st_size > 0
 
 
-def test_extended_masked_alias_persistent_onboard():
-    device, timeout, output = _environment()
-    output = output / "extended"
-    output.mkdir(parents=True, exist_ok=True)
-    runpy.run_path(str(FIXTURE / "test_validation.py"))["run"](
-        output,
-        "extended-alias-worker",
-        [sys.executable, Path(__file__).resolve(), "--extended-worker", output, device],
-        timeout=timeout,
-    )
-    assert (
-        json.loads((output / "complex-result.json").read_text())["numerical_checks"]
-        == len(EXTENDED_CASES) * len(MASK_LENGTHS) * 3
-    )
-
-
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--worker":
-        _run(Path(sys.argv[2]), int(sys.argv[3]))
-    elif len(sys.argv) == 4 and sys.argv[1] == "--complex-worker":
-        _run_complex(Path(sys.argv[2]), int(sys.argv[3]))
-    elif len(sys.argv) == 4 and sys.argv[1] == "--extended-worker":
-        _run_complex(Path(sys.argv[2]), int(sys.argv[3]), extended=True)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

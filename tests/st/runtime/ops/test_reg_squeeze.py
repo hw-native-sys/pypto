@@ -126,6 +126,66 @@ def _append_golden(tensors):
     return {"out": expected}
 
 
+def _compute_stream_entry(bits):
+    dtype = pl.UINT16 if bits == 16 else pl.UINT32
+    carrier = pl.INT16 if bits == 16 else pl.INT32
+    lanes = 2048 // bits
+    capacity = 5 * lanes + 64
+
+    @pl.jit(auto_scope=False)
+    def entry(src: pl.Tensor[[2, lanes], carrier], out: pl.Out[pl.Tensor[[1, capacity], carrier]]):
+        with pl.spmd(1):
+            worker = pl.tile.get_block_idx()
+            raw = pl.load(src, [worker * 2, 0], [2, lanes], target_memory=pl.Mem.Vec)
+            source = pl.reinterpret_view(pl.reshape(raw, [2 * lanes]), dtype)
+            guarded = pl.tile.full([capacity], dtype=carrier, value=123)
+            destination = pl.reinterpret_view(guarded, dtype)
+            status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                x = pl.reg.load(source, lanes=lanes)
+                lane = pl.reg.index_gen(0, lanes=lanes, dtype=dtype)
+                flip = pl.reg.broadcast(lanes - 1, lanes=lanes, dtype=dtype)
+                reverse = pl.reg.bitwise_xor(lane, flip)
+                # Include eight inactive result lanes in each append. The
+                # source of duplicate_highest lies outside the output mask.
+                active = pl.reg.active_mask(lanes - 11, lanes=lanes)
+                keep = pl.reg.active_mask(lanes - 3, lanes=lanes)
+                state = pl.reg.squeeze_store_init(destination, offset=7)
+                gathered = pl.reg.gather(source, reverse, active, base_offset=lanes)
+                state = pl.reg.squeeze_store_step(state, destination, gathered, keep)
+                last = pl.reg.duplicate_highest(x, active)
+                state = pl.reg.squeeze_store_step(state, destination, last, keep)
+                added = pl.reg.add(x, gathered, active)
+                state = pl.reg.squeeze_store_step(state, destination, added, keep)
+                incremented = pl.reg.adds(x, 7, active)
+                state = pl.reg.squeeze_store_step(state, destination, incremented, keep)
+                flipped = pl.reg.bitwise_xor(x, flip, active)
+                state = pl.reg.squeeze_store_step(state, destination, flipped, keep)
+                destination = pl.reg.squeeze_store_flush(state, destination)
+                status = pl.reg.squeeze_store_status(destination, status)
+                nbytes = pl.cast(pl.tile.read(status, [0]), dtype)
+                counts = pl.reg.broadcast(nbytes, lanes=lanes, dtype=dtype)
+                first = pl.reg.active_mask(1, lanes=lanes)
+                _written = pl.reg.store(destination, 0, counts, first)
+            _out = pl.store(pl.reshape(guarded, [1, capacity]), [0, 0], out)
+        return out
+
+    return entry
+
+
+def _compute_stream_golden(tensors):
+    x, row = tensors["src"]
+    lanes = x.numel()
+    gathered = row.flip(0)
+    values = torch.stack((gathered, x[-1].expand_as(x), x + gathered, x + 7, x ^ (lanes - 1)))
+    values[:, lanes - 11 :] = 0
+    selected = values[:, : lanes - 3].reshape(-1)
+    expected = torch.full_like(tensors["out"], 123)
+    expected[0, 0] = selected.numel() * selected.element_size()
+    expected[0, 7 : 7 + selected.numel()] = selected
+    return {"out": expected}
+
+
 def _runtime_rows_entry(bits):
     dtype = pl.UINT16 if bits == 16 else pl.UINT32
     carrier = pl.INT16 if bits == 16 else pl.INT32
@@ -250,72 +310,91 @@ def _cases():
     for bits in (16, 32):
         lanes = 2048 // bits
         carrier = torch.int16 if bits == 16 else torch.int32
-        src, _, _ = _inputs(bits, "mixed")
+        yield st.case(
+            _compute_stream_entry(bits),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: {
+                "src": _inputs(b, "mixed")[0][:2].contiguous(),
+                "out": torch.empty((1, 5 * ln + 64), dtype=cr),
+            },
+            name=f"squeeze_store_u{bits}_compute_stream",
+            golden=_compute_stream_golden,
+            rtol=0,
+            atol=0,
+        )
         yield st.case(
             _append_entry(bits),
-            src[:4].contiguous(),
-            torch.tensor([lanes // 2 + 1], dtype=torch.int32),
-            torch.full((1, 4 * lanes + 64), 123, dtype=carrier),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: {
+                "src": _inputs(b, "mixed")[0][:4].contiguous(),
+                "counts": torch.tensor([ln // 2 + 1], dtype=torch.int32),
+                "out": torch.full((1, 4 * ln + 64), 123, dtype=cr),
+            },
             name=f"squeeze_store_u{bits}_mixed_prefixes",
             golden=_append_golden,
-            enable_buffer_ir=False,
             rtol=0,
             atol=0,
         )
         yield st.case(
             _runtime_rows_entry(bits),
-            src[:3].contiguous(),
-            torch.tensor([2, 0], dtype=torch.int32),
-            torch.empty((2, 2 * lanes + 64), dtype=carrier),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: {
+                "src": _inputs(b, "mixed")[0][:3].contiguous(),
+                "row_counts": torch.tensor([2, 0], dtype=torch.int32),
+                "out": torch.empty((2, 2 * ln + 64), dtype=cr),
+            },
             name=f"squeeze_store_u{bits}_runtime_zero_trip",
             golden=_runtime_rows_golden,
-            enable_buffer_ir=False,
             rtol=0,
             atol=0,
         )
         # A full stream crosses the row boundary of a contiguous 2D target;
         # the guard and reopen checks still refer to its flat backing storage.
-        src, flags, _ = _inputs(bits, "full")
         yield st.case(
             _stream_entry(bits, destination_2d=True),
-            src,
-            flags,
-            torch.full((1, 7 * lanes + 64), 123, dtype=carrier),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: dict(
+                zip(
+                    ("src", "flags", "out"),
+                    (*_inputs(b, "full")[:2], torch.full((1, 7 * ln + 64), 123, dtype=cr)),
+                    strict=True,
+                )
+            ),
             name=f"squeeze_store_u{bits}_contiguous_2d",
             golden=partial(_golden, stream=True),
-            enable_buffer_ir=False,
             rtol=0,
             atol=0,
         )
         for pattern in ("mixed", "empty", "full", "zero_trip"):
-            src, flags, counts = _inputs(bits, pattern)
             yield st.case(
                 _stream_entry(bits, trips=0 if pattern == "zero_trip" else 7),
-                src,
-                flags,
-                torch.full((1, 7 * lanes + 64), 123, dtype=carrier),
+                inputs=lambda b=bits, p=pattern, ln=lanes, cr=carrier: dict(
+                    zip(
+                        ("src", "flags", "out"),
+                        (*_inputs(b, p)[:2], torch.full((1, 7 * ln + 64), 123, dtype=cr)),
+                        strict=True,
+                    )
+                ),
                 name=f"squeeze_stream_u{bits}_{pattern}",
                 golden=partial(_golden, stream=True, trips=0 if pattern == "zero_trip" else 7),
-                enable_buffer_ir=False,
                 rtol=0,
                 atol=0,
             )
             if pattern == "mixed":
                 yield st.case(
                     _register_entry(bits),
-                    src,
-                    flags,
-                    counts,
-                    torch.full((7, lanes + 64), 123, dtype=carrier),
+                    inputs=lambda b=bits, p=pattern, ln=lanes, cr=carrier: dict(
+                        zip(
+                            ("src", "flags", "counts", "out"),
+                            (*_inputs(b, p), torch.full((7, ln + 64), 123, dtype=cr)),
+                            strict=True,
+                        )
+                    ),
                     name=f"squeeze_register_u{bits}",
                     golden=partial(_golden, stream=False),
-                    enable_buffer_ir=False,
                     rtol=0,
                     atol=0,
                 )
 
 
 @pytest.mark.platforms("a5")
+@pytest.mark.compile(enable_buffer_ir=False)
 @st.cases(*_cases())
 def test_squeeze(case_run):
     case_run.assert_passed()

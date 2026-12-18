@@ -15,10 +15,14 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -28,8 +32,10 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
@@ -38,8 +44,11 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/core_side_ops.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -109,15 +118,8 @@ int RequiredConsumerDepth(const std::vector<StmtPtr>& stmts, core_affinity::Core
         ++fifo.next_free;
       }
     }
-    if (auto loop = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      visit_body(loop->body_->stmts_);
-    } else if (auto loop = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      visit_body(loop->body_->stmts_);
-    } else if (auto branch = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      visit_body(branch->then_body_->stmts_);
-      if (branch->HasElse()) {
-        visit_body(branch->else_body_->stmts_);
-      }
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) { visit_body(body->stmts_); });
     }
   }
   return peak;
@@ -259,6 +261,177 @@ int GetPtoasImplicitSlotNum(int dir_mask) {
   return dir_mask == (core_affinity::kDirMaskC2V | core_affinity::kDirMaskV2C) ? 4 : 8;
 }
 
+namespace {
+
+struct GmPipeContract {
+  CallPtr init;
+  // dtype, full slot rows, columns, split (an AIV describes only its own rows).
+  std::optional<std::tuple<DataType, int64_t, int64_t, int>> entry_layout;
+};
+using GmPipeContracts = std::map<int, GmPipeContract>;
+
+DataType GetGmRingDtype(const CallPtr& init) {
+  const auto slots = AsTensorTypeLike(init->args_.front()->GetType());
+  INTERNAL_CHECK_SPAN(slots, init->span_) << "GM FIFO initializer requires a tensor";
+  return slots->dtype_;
+}
+
+void CheckGmRingConfig(const CallPtr& first, const CallPtr& next, int id) {
+  const auto first_dtype = GetGmRingDtype(first);
+  const auto next_dtype = GetGmRingDtype(next);
+  CHECK_SPAN(first_dtype == next_dtype, next->span_)
+      << "GM FIFO pipe " << id << " requires matching gm_slot_tensor dtype, got "
+      << DataTypeToString(first_dtype) << " and " << DataTypeToString(next_dtype);
+  const int direction = first->GetKwarg<int>("dir_mask");
+  CHECK_SPAN(next->GetKwarg<int>("dir_mask") == direction, next->span_)
+      << "GM FIFO pipe " << id << " requires matching dir_mask";
+  CHECK_SPAN(first->GetKwarg<int>("slot_size") == next->GetKwarg<int>("slot_size"), next->span_)
+      << "GM FIFO pipe " << id << " requires matching slot_size";
+  const int implicit_slots = GetPtoasImplicitSlotNum(direction);
+  CHECK_SPAN(
+      first->GetKwarg<int>("slot_num", implicit_slots) == next->GetKwarg<int>("slot_num", implicit_slots),
+      next->span_)
+      << "GM FIFO pipe " << id << " requires matching effective slot_num";
+  CHECK_SPAN(first->GetKwarg<bool>("nosplit", false) == next->GetKwarg<bool>("nosplit", false), next->span_)
+      << "GM FIFO pipe " << id << " requires matching nosplit";
+}
+
+class GmPipeContractCollector : public IRVisitor {
+ public:
+  explicit GmPipeContractCollector(FunctionType core) : core_(core) {}
+
+  GmPipeContracts Collect(const StmtPtr& body, const ProgramPtr& program) {
+    VisitStmt(body);
+    if (!entries_.empty() && !transposed_reads_.empty()) {
+      std::vector<ExprPtr> sources;
+      sources.reserve(transposed_reads_.size());
+      for (const auto& read : transposed_reads_) sources.push_back(read->args_[1]);
+      const auto origins =
+          return_lineage::TraceExprsToParamIndices(sources, body, entries_, program, 0, true);
+      for (size_t i = 0; i < origins.size(); ++i) {
+        CHECK_SPAN(!origins[i].has_value(), transposed_reads_[i]->span_)
+            << "tile.gather_row with transpose=True cannot read a GM FIFO entry; use transpose=False";
+      }
+    }
+    return std::move(pipes_);
+  }
+
+ private:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    const auto call = As<Call>(op->value_);
+    if (op_predicates::IsGmFifoEntryOp(call) && AsTensorTypeLike(call->GetType())) {
+      entries_.push_back(op->var_);
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    auto incoming = initialized_;
+    VisitExpr(op->condition_);
+    VisitControlFlowBody(op->then_body_);
+    incoming.swap(initialized_);
+    VisitControlFlowBody(op->else_body_);
+    std::set<int> on_both_paths;
+    std::set_intersection(incoming.begin(), incoming.end(), initialized_.begin(), initialized_.end(),
+                          std::inserter(on_both_paths, on_both_paths.end()));
+    initialized_.swap(on_both_paths);
+  }
+
+  void VisitStmt_(const ForStmtPtr& op) override {
+    ++loop_depth_;
+    IRVisitor::VisitStmt_(op);
+    --loop_depth_;
+  }
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    ++loop_depth_;
+    IRVisitor::VisitStmt_(op);
+    --loop_depth_;
+  }
+
+  void VisitExpr_(const CallPtr& call) override {
+    IRVisitor::VisitExpr_(call);
+    if (IsOp(call, "tile.gather_row") && call->GetKwarg<bool>("transpose", false)) {
+      transposed_reads_.push_back(call);
+    }
+    if (op_predicates::IsInitializePipe(call) && !op_predicates::IsTilePipeInitializer(call)) {
+      const int id = call->GetKwarg<int>("id", 0);
+      CHECK_SPAN(loop_depth_ == 0, call->span_)
+          << "Initialize GM FIFO pipe " << id << " outside the transfer loop";
+      CHECK_SPAN(initialized_.insert(id).second, call->span_)
+          << "GM FIFO pipe " << id << " is already initialized";
+      auto& pipe = pipes_[id];
+      if (pipe.init) CheckGmRingConfig(pipe.init, call, id);
+      pipe.init = call;
+      return;
+    }
+    // Operand-only TFREE inherits its id from TPOP later in the pipeline.
+    if (!op_predicates::IsGmFifoEntryOp(call) || (op_predicates::IsTFree(call) && !call->HasKwarg("id"))) {
+      return;
+    }
+    const int id = call->GetKwarg<int>("id", 0);
+    CHECK_SPAN(initialized_.count(id), call->span_)
+        << call->op_->name_ << " requires a dominating gm_slot_tensor initializer for pipe " << id;
+    const auto type = AsTensorTypeLike(call->GetType());
+    if (!type) return;
+    CHECK_SPAN(type->shape_.size() == 2, call->span_) << "GM FIFO entry requires a static 2D shape";
+    auto& pipe = pipes_.at(id);
+    const auto ring_dtype = GetGmRingDtype(pipe.init);
+    CHECK_SPAN(type->dtype_ == ring_dtype, call->span_)
+        << "GM FIFO pipe " << id << " entry dtype " << DataTypeToString(type->dtype_)
+        << " must match gm_slot_tensor dtype " << DataTypeToString(ring_dtype);
+    const auto rows = TryGetNonNegativeConstInt(type->shape_[0]);
+    const auto cols = TryGetNonNegativeConstInt(type->shape_[1]);
+    const int split = call->GetKwarg<int>("split", 0);
+    const int lanes = core_ == FunctionType::AIV && split == 1 ? 2 : 1;
+    CHECK_SPAN(rows && cols && *rows > 0 && *cols > 0 && *rows <= std::numeric_limits<int64_t>::max() / lanes,
+               call->span_)
+        << "GM FIFO entry requires positive static dimensions within the slot extent";
+    const auto layout = std::make_tuple(type->dtype_, *rows * lanes, *cols, split);
+    auto& saved = pipe.entry_layout;
+    CHECK_SPAN(!saved || *saved == layout, call->span_)
+        << "GM FIFO pipe " << id << " requires matching entry dtype, shape and split";
+    saved = layout;
+  }
+
+  FunctionType core_;
+  int loop_depth_ = 0;
+  std::set<int> initialized_;
+  GmPipeContracts pipes_;
+  std::vector<VarPtr> entries_;
+  std::vector<CallPtr> transposed_reads_;
+};
+
+}  // namespace
+
+void ValidateGmFifoContracts(const ProgramPtr& program) {
+  std::map<std::string, GmPipeContracts> kernels;
+  for (const auto& [name, func] : program->functions_) {
+    if (!func->body_ || func->HasAttr(kAttrExternalSource) ||
+        (func->func_type_ != FunctionType::AIC && func->func_type_ != FunctionType::AIV)) {
+      continue;
+    }
+    kernels.emplace(name->name_, GmPipeContractCollector(func->func_type_).Collect(func->body_, program));
+  }
+  for (const auto& [name, func] : program->functions_) {
+    if (func->func_type_ != FunctionType::Group) continue;
+    const auto peers = FindGroupCallees(func, program);
+    const auto aic = kernels.find(peers.aic_name);
+    const auto aiv = kernels.find(peers.aiv_name);
+    if (aic == kernels.end() || aiv == kernels.end()) continue;
+    CHECK_SPAN(aic->second.size() == aiv->second.size(), func->span_)
+        << "GM FIFO peers in " << name->name_ << " must initialize the same pipe IDs";
+    for (const auto& [id, pipe] : aic->second) {
+      const auto peer = aiv->second.find(id);
+      CHECK_SPAN(peer != aiv->second.end(), pipe.init->span_) << "GM FIFO peer is missing pipe " << id;
+      CheckGmRingConfig(pipe.init, peer->second.init, id);
+      CHECK_SPAN(
+          !pipe.entry_layout || !peer->second.entry_layout || pipe.entry_layout == peer->second.entry_layout,
+          pipe.init->span_)
+          << "GM FIFO peers on pipe " << id << " require matching entry dtype, shape and split";
+    }
+  }
+}
+
 std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metadata) {
   std::optional<int64_t> common_slot_size;
   for (const auto* direction : {&metadata.c2v, &metadata.v2c}) {
@@ -340,6 +513,11 @@ void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePi
       call = std::dynamic_pointer_cast<const Call>(eval->expr_);
     }
     auto op = call ? std::dynamic_pointer_cast<const Op>(call->op_) : nullptr;
+    // A GM descriptor does not carry a Tile requiring reserve/import storage.
+    // Only Tile transfers participate in automatic consumer-buffer sizing.
+    if (op_predicates::IsGmFifoEntryOp(call)) {
+      continue;
+    }
     if (op) {
       if (IsOp(op, "system.reserve_buffer")) {
         metadata.has_reserve_buffer = true;
@@ -378,16 +556,10 @@ void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePi
       }
     }
 
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      CollectCrossCorePipeMetadata(for_stmt->body_->stmts_->stmts_, metadata);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      CollectCrossCorePipeMetadata(if_stmt->then_body_->stmts_->stmts_, metadata);
-      const auto& else_body = if_stmt->else_body_;
-      if (else_body) {
-        CollectCrossCorePipeMetadata(else_body->stmts_->stmts_, metadata);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      CollectCrossCorePipeMetadata(while_stmt->body_->stmts_->stmts_, metadata);
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
+        CollectCrossCorePipeMetadata(body->stmts_->stmts_, metadata);
+      });
     }
   }
 }
@@ -422,6 +594,47 @@ CrossCorePipeMetadata CollectDominatingPipeSetupMetadata(const std::vector<StmtP
     }
   }
   return metadata;
+}
+
+std::pair<ReturnStmtPtr, ReturnStmtPtr> TerminalPeerLaneReturns(const FunctionPtr& function) {
+  if (function->func_type_ != FunctionType::AIV || !function->GetAttr<bool>(kAttrDualAivDispatch)) {
+    return {};
+  }
+  const auto statements = transform_utils::FlattenToStmts(function->body_);
+  const auto branch = statements.empty() ? nullptr : As<IfStmt>(statements.back());
+  if (!branch || !branch->HasElse() || !branch->return_vars_.empty()) {
+    return {};
+  }
+  const auto tail_return = [](const StmtPtr& arm) -> ReturnStmtPtr {
+    const auto body = transform_utils::FlattenToStmts(arm);
+    return body.empty() ? nullptr : As<ReturnStmt>(body.back());
+  };
+  const auto then_return = tail_return(branch->then_body_->stmts_);
+  const auto else_return = tail_return(branch->else_body_->stmts_);
+  if (!then_return || !else_return || then_return->value_ != else_return->value_) {
+    return {};
+  }
+  return {then_return, else_return};
+}
+
+// InjectGMPipeBuffer appends a rank-one FP32 Out formal. Its extent is an
+// ABI placeholder; orchestration derives the byte footprint from the pipe initializers.
+bool IsGMPipeWorkspaceParameter(const Function& function, std::size_t index) {
+  const auto& param = function.params_[index];
+  const auto type = As<TensorType>(param->GetType());
+  return param->name_hint_ == "__gm_pipe_buffer" &&
+         function.param_directions_[index] == ParamDirection::Out && type && type->dtype_ == DataType::FP32 &&
+         type->shape_.size() == 1 && transform_utils::EvalConstInt(type->shape_.front()) == 1;
+}
+
+bool IsNativePeerSetup(const CallPtr& call) {
+  return IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer") ||
+         IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe");
+}
+
+bool IsBufferPeerOperation(const CallPtr& call) {
+  return IsOp(call, "buffer.peer_reserve") || IsOp(call, "buffer.peer_reserve_addr") ||
+         IsOp(call, "buffer.peer_push") || IsOp(call, "buffer.peer_pop") || IsOp(call, "buffer.peer_free");
 }
 
 std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {

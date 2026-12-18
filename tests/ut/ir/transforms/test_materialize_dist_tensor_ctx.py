@@ -100,44 +100,6 @@ def _derive_and_materialize(program: ir.Program) -> ir.Program:
     return passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(program))
 
 
-def test_tile_wait_materializes_the_submitting_session():
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            ctx = pld.get_comm_ctx(src)
-            session = pld.system.make_session(ctx)
-            first = pld.tile.get_async(dst, 1, src, session)
-            second = pld.tile.get_async(dst, 1, src, pld.system.make_session(ctx))
-            pair_alias = first
-            event = pair_alias[1]
-            alias = event
-            pld.system.wait_event(second[1])
-            pld.system.wait_event(alias)
-
-    body = _get_func(_apply(P), "kernel").body
-    first, second = _collect_calls(body, "pld.tile.get_async")
-    wait_second, wait_first = _collect_calls(body, "pld.system.wait_event")
-    assert len(_collect_calls(body, "pld.system.make_session")) == 2
-    assert first.args[3] is not second.args[3]
-    assert isinstance(second.args[3], ir.Var)
-    assert wait_second.args[1] is second.args[3]
-    assert wait_first.args[1] is first.args[3]
-
-
-def test_tensor_wait_keeps_its_implicit_session():
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            _, event = pld.tensor.get_async_event(dst, 1, src)
-            pld.system.wait_event(event)
-
-    body = _get_func(_apply(P), "kernel").body
-    (wait,) = _collect_calls(body, "pld.system.wait_event")
-    assert len(wait.args) == 1
-
-
 def test_host_dispatch_materializes_comm_ctx_args():
     @pl.program
     class P:
@@ -844,9 +806,8 @@ def test_device_call_without_materialized_context_rejects_synthesized_prefix():
         passes.materialize_dist_tensor_ctx()(program)
 
 
-def test_submit_prefix_runtime_out_keeps_ctx_after_passed_args():
-    """The materialized ctx param lands *after* the runtime-allocated ``Out``
-    param, and the Submit forwards it right after the caller-supplied args."""
+def test_submit_explicit_out_keeps_ctx_after_passed_args():
+    """Materialization appends the context after the explicit Out tensor."""
 
     @pl.program
     class Before:
@@ -859,9 +820,9 @@ def test_submit_prefix_runtime_out_keeps_ctx_after_passed_args():
             return scratch
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, data: pld.DistributedTensor[[4], pl.FP32]):
+        def main(self, data: pld.DistributedTensor[[4], pl.FP32], scratch: pl.Out[pl.Tensor[[4], pl.FP32]]):
             with pl.manual_scope():
-                out, _tid = pl.submit(self.stage, data)
+                out, _tid = pl.submit(self.stage, data, scratch)
             return out
 
     @pl.program
@@ -876,13 +837,19 @@ def test_submit_prefix_runtime_out_keeps_ctx_after_passed_args():
             return scratch
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, data: pld.DistributedTensor[[4], pl.FP32], data_ctx: pld.CommCtx):
+        def main(
+            self,
+            data: pld.DistributedTensor[[4], pl.FP32],
+            scratch: pl.Out[pl.Tensor[[4], pl.FP32]],
+            data_ctx: pld.CommCtx,
+        ):
             with pl.manual_scope():
                 out, _tid = pl.submit(
                     self.stage,
                     data,
+                    scratch,
                     data_ctx,
-                    attrs={"arg_directions": [pl.adir.input, pl.adir.scalar]},
+                    attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing, pl.adir.scalar]},
                 )
             return out
 

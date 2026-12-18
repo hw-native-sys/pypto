@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from pypto._environment import toolchain_probe_env
+from pypto._external_source import pto_isa_include_dirs
+from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_locate import check_ptoas_version, find_ptoas_binary
 
 from . import _device_image, _stack_usage, _vpto
@@ -45,6 +47,10 @@ from simpler_setup.compile_paths import compiler_visible_path
 from simpler_setup.toolchain import GxxToolchain
 
 logger = logging.getLogger(__name__)
+
+# LLD otherwise warns and uses address zero for a missing entry. With .text
+# starting at zero, that fallback would also pass the ELF offset check.
+_REQUIRE_ENTRY = 'ASSERT(DEFINED(kernel_entry), "missing kernel_entry")'
 
 
 class KernelCompiler:
@@ -79,7 +85,10 @@ class KernelCompiler:
 
     def get_incore_include_dirs(self) -> list[str]:
         """Return the SDK's shared kernel headers."""
-        return self.sdk.get_incore_include_dirs()
+        includes = self.sdk.get_incore_include_dirs()
+        if not self.platform.endswith("sim"):
+            includes = [*includes, *self.sdk.get_ascend_incore_include_dirs()]
+        return includes
 
     def get_orchestration_cache_inputs(self, runtime_name: str) -> tuple[list[str], list[str]]:
         """Return the exact SDK headers and helper sources consumed by the build."""
@@ -191,7 +200,7 @@ class KernelCompiler:
         SDK toolchains supply fixed target flags. PyPTO owns the invocation,
         output validation and cleanup, including failed compiles and links.
         ``build_dir`` optionally selects the parent for temporary build files.
-        ``vpto_sources`` supplies A5 AIV device functions. The device linker
+        ``vpto_sources`` supplies A5 VF/SIMT or scalar GM access helpers. The device linker
         resolves references across the caller and helper objects before the
         persistent loader extracts .text.
         ``text_only=True`` admits only A5 compiler-produced, static zero-stack
@@ -204,9 +213,9 @@ class KernelCompiler:
         if text_only and (self.platform != "a5" or helpers):
             raise ValueError("text_only requires platform='a5' without separately compiled VPTO helpers")
         if helpers:
-            _vpto.validate_target(self.platform, core_type)
             if _vpto_snapshot is None:
                 _vpto_snapshot = _vpto.snapshot_sources(helpers)
+            _vpto.validate_target(self.platform, core_type, helpers, _vpto_snapshot)
         if core_type not in ("aic", "aiv"):
             raise ValueError(f"Unknown core_type: {core_type!r}; expected 'aic' or 'aiv'")
         simulation = self.platform.endswith("sim")
@@ -214,20 +223,15 @@ class KernelCompiler:
             raise ValueError("pto_isa_root is required for incore compilation")
         toolchain = self.sdk.gxx15 if simulation else self.sdk.ccec
         assert toolchain is not None, f"SDK did not provide an incore toolchain for {self.platform}"
-        if simulation:
-            # The generic GCC flags omit the simulator family and the loader's
-            # required metadata. Consume the SDK's complete command description
-            # while retaining PyPTO ownership of the actual compiler process.
-            compile_flags = cast("list[str]", self.sdk.incore_compile_cache_token(core_type)["flags"])
-            if pto_isa_root is None:
-                from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
+        # Simpler adds architecture-specific RDMA defines and simulator metadata
+        # on top of the bare toolchain flags.
+        token = self.sdk.incore_compile_cache_token(core_type)
+        compile_flags = cast("list[str]", token["flags"])
+        if pto_isa_root is None:
+            from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
-                pto_isa_root = ensure_pto_isa_root()
-        else:
-            compile_flags = toolchain.get_compile_flags(core_type=core_type)
-        includes: list[str] = []
-        if pto_isa_root is not None:
-            includes.extend([str(Path(pto_isa_root) / "include"), str(Path(pto_isa_root) / "include/pto")])
+            pto_isa_root = ensure_pto_isa_root()
+        includes = [str(path) for path in pto_isa_include_dirs(pto_isa_root, self.platform)]
         includes.extend(self.get_incore_include_dirs())
         if runtime_name is not None:
             includes.extend(self.get_kernel_include_dirs(runtime_name))
@@ -237,12 +241,12 @@ class KernelCompiler:
             cmd = [
                 toolchain.cxx_path,
                 *compile_flags,
-                *(_vpto.CALLER_FLAGS if helpers or text_only else ()),
                 # CCEC otherwise keeps a frame-pointer save around VF calls even
                 # without spills. Still require compiler evidence of zero stack.
                 *(("-fdata-sections", "-fstack-usage", "-fomit-frame-pointer") if text_only else ()),
                 *self._sanitizer_flags(toolchain),
-                *self._include_flags(includes),
+                # External kernels can also request SDK roots. Keep the first occurrence.
+                *dict.fromkeys(self._include_flags(includes)),
                 "-o",
                 str(output),
                 str(compiler_visible_path(source)),
@@ -253,13 +257,16 @@ class KernelCompiler:
             assert self.sdk.ccec is not None, "Device linking requires the CCEC toolchain"
             linked = output.with_suffix(".elf")
             helper_objects = (
-                self._compile_vpto_helpers(helpers, Path(directory), _vpto_snapshot) if helpers else []
+                self._compile_vpto_helpers(helpers, Path(directory), _vpto_snapshot, core_type)
+                if helpers
+                else []
             )
-            link_flags: list[str] = []
-            if helpers or text_only:
-                order = Path(directory) / "entry.order"
-                order.write_text("\n".join(_vpto.LINK_SYMBOL_ORDER) + "\n")
-                link_flags.append(f"--symbol-ordering-file={order}")
+            # The loader starts at offset zero. Use the same section order as
+            # Simpler for every hardware caller, including those with helpers.
+            linker = cast("dict[str, object]", token["linker"])
+            script = output.parent / "incore.ld"
+            script.write_text(f"{linker['script']}\n{_REQUIRE_ENTRY}\n", encoding="utf-8")
+            link_flags = [*cast("list[str]", linker["flags"]), "-T", str(script)]
             if text_only:
                 # CANN headers may define unused allocated data (g_tilingKey).
                 # GC removes only unreachable sections; it does not establish
@@ -268,8 +275,6 @@ class KernelCompiler:
             binary = self._run(
                 [
                     self.sdk.ccec.linker_path,
-                    "-e",
-                    "kernel_entry",
                     *link_flags,
                     "-o",
                     str(linked),
@@ -333,8 +338,8 @@ class KernelCompiler:
         assumed immutable. Rebuilding a tool under an unchanged version is
         outside this version-based identity contract.
         """
-        _vpto.validate_target(self.platform, core_type)
         snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(sources)
+        _vpto.validate_target(self.platform, core_type, sources, snapshots)
         effective_flags = tuple(_vpto.ptoas_flags_for_source(text) for text in snapshots)
         ptoas, bisheng = self._vpto_toolchain()
         result = subprocess.run(
@@ -349,10 +354,16 @@ class KernelCompiler:
         # Hash the exact snapshots later written to compiler inputs. Helpers are
         # self-contained PTO modules, with no C/C++ include closure.
         digest = hashlib.sha256()
+        # SDK identity probes can contain process-specific loader diagnostics.
+        # Only consume the build options here. Tool versions are probed above.
+        token = self.sdk.incore_compile_cache_token(core_type)
+        linker = cast("dict[str, object]", token["linker"])
         metadata = (
             "reg-auto-sync-v1",
             repr(effective_flags),
             "native-vf-and-simt-object-abi-v2",
+            core_type,
+            "scalar-device-function-abi-v1",
             _vpto.DEVICE_OBJECT_FLAG,
             repr(_vpto.SIMT_OBJECT_FLAGS),
             "reg-spill-policy-v1",
@@ -364,9 +375,10 @@ class KernelCompiler:
             result.stderr,
             repr(_vpto.PTOAS_FLAGS),
             repr(_vpto.DEVICE_FLAGS),
-            repr(_vpto.CALLER_FLAGS),
-            repr(_vpto.LINK_SYMBOL_ORDER),
-            repr(self.sdk.ccec.get_compile_flags(core_type=core_type)),
+            repr(token["flags"]),
+            repr(linker["flags"]),
+            cast(str, linker["script"]),
+            _REQUIRE_ENTRY,
         )
         for item in metadata:
             payload = item.encode()
@@ -379,13 +391,17 @@ class KernelCompiler:
         return digest.hexdigest()
 
     def _compile_vpto_helpers(
-        self, sources: tuple[str, ...], directory: Path, snapshot: tuple[str, ...] | None = None
+        self,
+        sources: tuple[str, ...],
+        directory: Path,
+        snapshot: tuple[str, ...] | None = None,
+        core_type: str = "aiv",
     ) -> list[Path]:
         """Keep all helper outputs in the caller's bounded, temporary build."""
         ptoas, bisheng = self._vpto_toolchain()
         objects: list[Path] = []
         snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(sources)
-        for index, (_, source_text) in enumerate(zip(sources, snapshots, strict=True)):
+        for index, (path, source_text) in enumerate(zip(sources, snapshots, strict=True)):
             flags = _vpto.ptoas_flags_for_source(source_text)
             snapshot_path = directory / f"vpto_{index}.pto"
             snapshot_path.write_text(source_text)
@@ -393,11 +409,26 @@ class KernelCompiler:
             objects.append(obj)
             if _vpto.LLVM_IR_FLAG in flags:
                 llvm = directory / f"vpto_{index}.ll"
+                header = _vpto.device_callable_header(source_text)
+                if header:
+                    flags = tuple(resolve_buffer_id_flags(ptoas, snapshot_path, list(flags)))
+                    if header.dump:
+                        source = Path(path).resolve()
+                        root = source.parents[2] if source.parent.parent.name == "vpto" else source.parent
+                        dump_dir = root / "ptoas_passes" / source.parent.name / source.stem
+                        dump_dir.mkdir(parents=True, exist_ok=True)
+                        flags += ("--mlir-print-ir-after-all", f"--mlir-print-ir-tree-dir={dump_dir}")
                 self._run([ptoas, str(snapshot_path), *flags, "-o", str(llvm)], llvm, "VPTO lowering")
                 llvm_text = llvm.read_text()
-                if not re.search(r"\basm\s", llvm_text):
-                    llvm.write_text(_vpto.prepare_llvm_for_bisheng(llvm_text))
-                    command = [bisheng, *_vpto.DEVICE_FLAGS, "-c", "-x", "ir", str(llvm), "-o", str(obj)]
+                if header or not re.search(r"\basm\s", llvm_text):
+                    device_flags = _vpto.DEVICE_FLAGS
+                    if header:
+                        llvm.write_text(_vpto.device_callable_llvm(llvm_text, header.symbol))
+                        if core_type == "aic":
+                            device_flags = ("--cce-aicore-arch=dav-c310-cube", *_vpto.DEVICE_FLAGS[1:])
+                    else:
+                        llvm.write_text(_vpto.prepare_llvm_for_bisheng(llvm_text))
+                    command = [bisheng, *device_flags, "-c", "-x", "ir", str(llvm), "-o", str(obj)]
                     self._run(command, obj, "VPTO device compilation")
                     continue
                 # PTOAS repairs VF_SIMT launch sizes when compiling inline assembly.

@@ -240,8 +240,9 @@ def alloc_window_buffer(  # type: ignore[no-redef]
             and the call normalizes to the canonical byte form.
         dtype: (Convenience form, required) Element data type. Must be
             ``None`` (default) in the canonical byte form.
-        memory_source: Physical backing, "device" (default) or "host". Host domains
-            require A5 TMR and automatically allocate URMA resources for peer access.
+        memory_source: Physical backing, "device" (default) or "host". On A2/A3,
+            peer reads from Host windows automatically request SDMA for the domain
+            and worker. Local reads require no SDMA.
         init: Non-empty runtime source key for a Host window. Bind rank-ordered binary files or
             contiguous CPU tensors through DistributedWorker(window_sources=...) after compilation.
             Sources are copied only when the domain is created, not on reuse.
@@ -775,7 +776,7 @@ def allreduce(
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
-    core_num: int = 1,
+    core_num: IntLike = 1,
 ) -> DistributedTensor: ...
 
 
@@ -785,7 +786,7 @@ def allreduce(
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
-    core_num: int = 1,
+    core_num: IntLike = 1,
 ) -> DistributedTensor:
     """In-place cross-rank allreduce of a window-bound DistributedTensor.
 
@@ -795,23 +796,29 @@ def allreduce(
 
     .. code-block:: python
 
-        pub = pld.tensor.allreduce(pub, sig, op=pld.ReduceOp.Sum)
-        pub = pld.tensor.allreduce(pub, sig, op=pld.ReduceOp.Sum, mode="ring")
+        # CHIP orchestration, four AIV blocks per rank.
+        pub = pld.tensor.allreduce(pub, sig, op=pld.ReduceOp.Sum, core_num=4)
 
-        # Mesh mode on the host orchestrator can omit the signal argument:
+        # InCore ring with a dedicated ring signal.
+        pub = pld.tensor.allreduce(pub, ring_sig, op=pld.ReduceOp.Sum, mode="ring")
+
+        # HOST mesh can omit the signal.
         pub = pld.tensor.allreduce(pub, op=pld.ReduceOp.Sum)
 
-    **Signal shape:** host builtins accept rank-1 ``[world_size]`` or rank-2
-    ``[world_size, 1]`` (the compiler-synthesized signal is rank-2). InCore
-    composites take rank-2 ``[nranks, 1]`` for mesh -- the rank count may be
-    dynamic -- and ``[2*(NR-1), NR]`` for ring, where ``NR`` must be a
-    compile-time constant.
+    **Mesh signals.** HOST and CHIP use an INT32 window of shape
+    ``[NR, S]`` with a constant ``S >= core_num``. A rank-1 ``[NR]`` signal is
+    also valid for one block. InCore uses ``[NR, 1]``. Allocate data and signal
+    in separate buffers. Zero-initialize the signal once and reuse it across
+    ordered calls, including loop iterations. All ranks must agree on the call
+    sequence, shapes, reduction and block count.
 
-    **Signal reuse:** InCore composites use the self-clearing credit-barrier
-    protocol (see below), so their signal is reusable across back-to-back
-    calls — including inside ``for`` / ``while`` / ``if``. The HOST builtin
-    allreduce is not yet self-clearing, so a HOST allreduce (explicit or
-    synthesized signal) is still rejected inside ``for`` / ``while`` loops.
+    **CHIP orchestration.** Use full, contiguous data and signal windows.
+    Mesh supports up to 16 ranks. Ring supports FP32 Sum for 2 to 16 ranks.
+    For ``P`` ranks, CHIP ring requires a static INT32 signal of shape
+    ``[2*(P-1)+1, P*S]`` with ``S >= core_num``. Each block owns a separate
+    group of ``P`` columns in every row. Each call launches one AIV task
+    that distributes 256-element tiles cyclically across its blocks,
+    restarting the distribution within each rank chunk for ring.
 
     .. seealso::
 
@@ -826,112 +833,76 @@ def allreduce(
     (b) the NCCL-style 2(P-1)-step
     chunked reduce-scatter + allgather ring schedule for ``mode="ring"``.
     In both modes the kernel sees only the lowered primitives.
-    Host-orchestrator code can omit ``signal`` outside ``for`` / ``while``
-    loops; the compiler synthesizes a private INT32 signal window of shape
-    ``[pld.world_size(), 1]`` for that call (mesh mode only — ring mode on the
-    HOST rail is delivered by a subsequent host builtin).
+    For HOST mesh calls that omit ``signal``, the compiler hoists a shared
+    INT32 window outside loops and sizes it for the widest launch on that
+    data buffer.
 
-    Mesh signal shape is ``[NR, 1]``. The InCore ring schedule uses
-    ``[2 * (NR − 1), NR]`` (one row per ring round). The host builtin ring
-    schedule uses ``[2 * (NR − 1) + 1, NR]`` (one extra row for the return
-    barrier). The mesh and ring shapes address cells differently, so one
-    buffer must not be shared between the two conventions.
+    InCore ring uses ``[2 * (NR - 1), NR]`` with a static rank count. HOST
+    ring uses the same ``[2 * NR - 1, NR * S]`` layout as CHIP. Give each
+    layout its own signal. The shared kernel checks the bound domain size
+    before the first barrier and reports invalid signal layouts as errors.
 
-    .. note::
-
-        The host-builtin ring schedule currently supports only
-        ``ReduceOp.Sum`` with ``dtype=FP32``.  ``ReduceOp.Max``,
-        ``ReduceOp.Min``, ``ReduceOp.Prod``, and ``FP16`` are not yet
-        available with ``mode="ring"``.
-
-    Fully-valid packed mesh targets are viewed as one logical 1D stream and
-    processed in chunks of at most 16 KiB. For statically known smaller targets,
+    InCore processes fully valid packed mesh targets as a linear stream in
+    chunks of at most 16 KiB. For statically known smaller targets,
     the physical chunk width shrinks to the smallest 32-byte-aligned width that
     covers the target. The final chunk uses ``valid_shape`` so arbitrary element
     counts do not read or store past the end.
 
     See ``docs/en/dev/distributed_ops.md`` and
-    ``docs/en/dev/passes/15-lower_composite_ops.md`` for the mesh partial-valid /
-    symbolic-extent target constraints (unchanged by this PR).
+    ``docs/en/dev/passes/15-lower_composite_ops.md`` for InCore mesh
+    partial-valid and symbolic-extent target constraints.
 
-    **Barrier protocol (self-clearing credit barrier):** every call's
-    barriers count a call-local generation ``g`` starting at 1 —
-    ``AtomicAdd(1) → WaitGe(g)`` — and a trailing epilogue subtracts the
-    call's total credit ``N`` back out of every non-self cell with a single
-    ``AtomicAdd(-N)``. Adds and subtracts commute, so the signal is provably
-    all-zero again once every rank finishes its epilogue: **the next call on
-    the same signal also starts at generation 1**, with no cross-call state
-    to go stale. ``N`` may be a runtime scalar, so a mesh allreduce's
-    per-chunk credit count does not need to be a compile-time constant.
+    **Signal reuse.** Each call starts at generation 1. Each barrier adds
+    one credit per peer and waits for the current generation with ``WaitGe``.
+    The epilogue subtracts this call's credits with ``AtomicAdd``, preserving
+    any credits already sent by a faster peer for the next call.
 
-    In mesh mode, the ready barrier is generation 1; every reduced chunk then
-    barriers on the next generation before storing that chunk (``1 +
-    chunk_count`` credits total for a fully-valid call; the partial-valid
-    rectangle path issues exactly 2). In ring mode, every subchunk of every
-    round barriers on its own call-local ready + read-complete generation
-    pair; the epilogue subtracts ``2 * chunk_count`` (uniform across rounds)
-    from every row of the ``[2*(NR-1), NR]`` signal.
+    InCore mesh uses one ready barrier followed by one barrier per reduced
+    chunk before storing it. Each InCore ring subchunk uses a pair of
+    barriers for readiness and read completion in each round. The epilogue
+    subtracts ``2 * chunk_count`` credits per peer in each round's signal row.
 
-    Ring mode first views a packed ND target as one linear stream, then
+    InCore ring first views a packed ND target as one linear stream, then
     traverses each segment in physical subchunks of at most 16 KiB. FP32 uses
     balanced logical segment boundaries. FP16 aligns every non-empty segment
     start and remote tail span to 32 bytes while restoring the logical
     ``valid_shape`` before reduction and store. This also covers ``SIZE < NR``
     without changing the packed public layout or dropping elements.
 
-    For InCore composites, a signal buffer is safely reusable across
-    back-to-back allreduce calls — including inside ``for`` / ``while`` /
-    ``if`` — since every call is a stateless cycle starting from all-zero.
-    A call aborted mid-flight (error or timeout) leaves credits on the signal;
-    recover with a host-side reset (``reset_persistent_windows``) before the
-    next dispatch.
+    A call aborted by an error or timeout may leave credits on the signal.
+    Release the affected domain and reinitialize it before the next dispatch.
 
     Args:
         target: Window-bound :class:`pld.DistributedTensor` holding per-rank
             FP16 or FP32 data. The C++ verifier refuses a plain
             :class:`pl.Tensor` and unsupported dtypes.
-        signal: Optional window-bound INT32 :class:`pld.DistributedTensor`.
-            In InCore code this remains required. In host-orchestrator code
-            outside ``for`` / ``while`` loops, omitting it lets the compiler
-            synthesize a private signal of shape
-            ``[pld.world_size(), core_num]``.
+        signal: Window-bound INT32 :class:`pld.DistributedTensor`. Required
+            for CHIP, InCore and HOST ring. Only HOST mesh may omit it.
         op: :class:`pld.ReduceOp` selecting element-wise ``Sum``, ``Max``,
             ``Min``, or ``Prod`` (keyword-only). Defaults to
             :attr:`pld.ReduceOp.Sum`.
-        mode: Algorithm selector (keyword-only). ``"mesh"`` (default) for
-            direct all-to-all exchange; ``"ring"`` for the NCCL-style
-            chunked reduce-scatter + allgather ring schedule. ``"ring"``
-            requires an explicit ``signal`` — host signal synthesis is
-            mesh-only, so omitting the signal with ``mode="ring"`` is
-            rejected.
-        core_num: Number of AIV blocks used by a HOST AllReduce builtin
-            (keyword-only). Must be a positive compile-time Python integer and
-            may not exceed the configured backend's AIV core count. Defaults to
-            1. Multicore is ``mode="mesh"`` only — ``mode="ring"`` requires
-            ``core_num=1``. InCore calls must keep this value at 1: an InCore
-            collective is single-block, and one inside a multi-block
-            :func:`pl.spmd` launch is rejected at compile time.
+        mode: Algorithm selector (keyword-only). ``"mesh"`` (default) uses
+            direct exchange. ``"ring"`` runs reduce-scatter followed by
+            allgather. HOST and CHIP ring support only FP32 Sum.
+        core_num: AIV blocks per rank for HOST and CHIP mesh or ring.
+            A static count must be a positive Python integer (default 1).
+            CHIP also accepts a runtime ``pl.Scalar[pl.INT16]``. Ensure any
+            explicit conversion fits INT16. All ranks must use the same count.
+            A width that folds to a nonpositive constant is rejected. A
+            nonpositive value at runtime skips the task and preserves the input.
+            Reserve enough signal lanes for the widest planned launch and stay
+            within the AIV capacity. InCore requires 1. InCore collectives in a multi-block
+            :func:`pl.spmd` launch are rejected at compile time.
 
     Returns:
         The rebound :class:`pld.DistributedTensor` view of ``target`` —
         identical shape / dtype / window-buffer binding, post-reduce content.
     """
-    # bool is an int subclass and must not pose as a core count; the isinstance
-    # pair is a mistyped-input guard (the annotation is the contract).
-    if (
-        not isinstance(core_num, int)  # pyright: ignore[reportUnnecessaryIsInstance]
-        or isinstance(core_num, bool)
-    ):
-        raise TypeError(
-            "pld.tensor.allreduce core_num must be a positive compile-time int, "
-            f"got {type(core_num).__name__}"
-        )
-    if core_num <= 0:
-        raise ValueError(f"pld.tensor.allreduce core_num must be positive, got {core_num}")
-
     if signal is _ALLREDUCE_SIGNAL_MISSING:
+        if not isinstance(core_num, int):
+            raise TypeError("pld.tensor.allreduce with a runtime core_num requires an explicit CHIP signal")
         # Host signal synthesis produces a mesh-shaped [world_size, core_num]
-        # signal. Ring mode needs a [2*(NR-1), NR] signal, so it must be
+        # signal. Ring mode needs a different layout, so it must be
         # passed explicitly — reject the synthesized-signal path for it.
         if mode != "mesh":
             raise ValueError(
@@ -950,7 +921,7 @@ def allreduce(
     target_expr, signal_expr = _unwrap_distributed_tensors(
         "pld.tensor.allreduce", target=target, signal=signal
     )
-    call = _ir_tensor.allreduce(target_expr, signal_expr, op, mode=mode, core_num=core_num)
+    call = _ir_tensor.allreduce(target_expr, signal_expr, op, mode=mode, core_num=_unwrap(core_num))
     return DistributedTensor(expr=call)
 
 
@@ -1296,7 +1267,8 @@ def all_to_all_v(
             exchange).
         target: :class:`pld.DistributedTensor` [NR*MAX_RECV, SIZE] —
             flat 2D staging window (InOut); returned as the result.
-        signal: :class:`pld.DistributedTensor` [NR, 1] INT32 barrier (InOut).
+        signal: INT32 barrier view [P, S] (InOut). P must equal the number of ranks in
+            the target communication domain. Provide at least one column per launched block.
         send_counts: INT32 [NR] or [NR, 1] rows-per-destination counts (Input).
             A plain :class:`pl.Tensor` or a window-bound
             :class:`pld.DistributedTensor` (e.g. counts published by a
@@ -1311,9 +1283,12 @@ def all_to_all_v(
         core_num: Requested AIV block *limit* ``L`` for the managed CHIP/L2 or
             HOST rail — a maximum, not a promise: the admitted block count
             ``B`` is computed at the entry (``CalAllToAllVBlocks``) and may be
-            less than ``L``. Accepts a compile-time :class:`int` or a runtime
+            less than ``L``. For each exchange, all participating ranks must pass
+            the same positive value of ``L``. Accepts a compile-time :class:`int` or a runtime
             :class:`pld.Scalar`/:class:`ir.Expr` (``Scalar[INDEX]``) — a
             dynamic value is type-checked but not evaluated at compile time.
+            In a recorded Graph, a runtime limit must be available at the Graph boundary.
+            The derived block count is part of the Graph configuration.
             Called from an InCore function, the composite rail expands the
             exchange into point-to-point primitives and requires
             ``core_num=1`` (compile-time only).  On the HOST and managed CHIP

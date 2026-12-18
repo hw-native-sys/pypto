@@ -1553,42 +1553,7 @@ class TestDerivePreservesExplicit:
 # Derive pass: Submit (pl.submit) call-like nodes
 # ---------------------------------------------------------------------------
 #
-# These cases exercise the dedicated VisitExpr_(SubmitPtr) handler
-# (derive_call_directions_pass.cpp:341). They are built with raw ``ir.*``
-# builders rather than the ``@pl.program`` DSL because the DSL frontend
-# rejects a ``pl.submit`` whose positional args are a strict *prefix* of the
-# callee signature ("Function 'stage1' expects 2 argument(s), got 1") — the
-# runtime-allocated tail Out form is synthesised by an internal IR builder
-# (e.g. ConvertTensorToTileOps appends the Out param at the tail), never
-# written by hand in the DSL. So both Before and Expected are assembled
-# directly as ``ir.Submit`` nodes.
-#
-# Key semantic facts derived from the pass / the pass-submit-awareness rule:
-#   * The handler PRESERVES Submit-ness (pass-submit-awareness.md rule 3):
-#     After carries an ``ir.Submit`` with ``arg_directions`` added to its
-#     attrs — never a lowered plain ``ir.Call``. The TASK_ID-augmented
-#     return tuple and ``deps_`` stay first-class on the rewritten Submit.
-#   * Submit.args_ is a positional *prefix* of callee->params_. The size guard
-#     is relaxed to ``args.size() <= params.size()`` for Submit
-#     (derive_call_directions_pass.cpp:404-407), so only the caller-supplied
-#     prefix args receive an ArgDirection. Tail callee Out params
-#     (runtime-allocated outputs, materialised via the Submit return tuple)
-#     are NOT in args_ and therefore get NO direction — the derived
-#     ``arg_directions`` vector length equals ``len(args)``, not
-#     ``len(callee params)``.
-#   * Submit.deps_ is a typed field, not an attr: a Submit never stores a
-#     ``manual_dep_edges`` attr and plain GlobalVar Calls never carry one
-#     (ManualDepsOnSubmitOnly invariant), so the only attr the pass adds is
-#     ``arg_directions``. Downstream consumers that need a Call-shaped view
-#     funnel through ``SubmitToCallView``.
-
-
 _SUBMIT_SPAN = ir.Span.unknown()
-
-
-def _t256():
-    """Shared [16, 256] FP32 tensor type for the Submit cases."""
-    return ir.TensorType([16, 256], DataType.FP32)
 
 
 def _t64():
@@ -1612,159 +1577,6 @@ class TestDeriveSubmit:
     the rewritten Submit; downstream consumers funnel through
     ``SubmitToCallView`` where they need the Call-shaped view.
     """
-
-    def test_submit_runtime_allocated_tail_out(self):
-        """A ``pl.submit`` whose only declared-Out callee param is a
-        runtime-allocated *tail* output.
-
-        Callee ``stage1(x: In, scratch: Out)`` is submitted with a single
-        positional arg ``a`` — ``scratch`` is NOT passed (it is the
-        runtime-allocated tail Out, materialised as a return-tuple element).
-        The pass KEEPS the Submit and derives directions only for the prefix
-        args: ``x`` is callee In + tensor -> ``Input``. ``scratch`` gets no slot
-        in the vector, so ``arg_directions == [Input]`` (length 1, matching
-        ``args``), not length 2. This is the args-side dual of the Submit
-        return-type asymmetry — the canonical FOCUS scenario.
-        """
-        span = _SUBMIT_SPAN
-
-        def build_stage1():
-            x = ir.Var("x", _t256(), span)
-            scratch = ir.Var("scratch", _t256(), span)
-            return ir.Function(
-                "stage1",
-                [(x, ir.ParamDirection.In), (scratch, ir.ParamDirection.Out)],
-                [_t256()],
-                ir.ReturnStmt([scratch], span),
-                span,
-                ir.FunctionType.InCore,
-            )
-
-        # scratch IS the callee's single return, not an extra return slot.
-        submit_ret = ir.TupleType([_t256(), ir.ScalarType(DataType.TASK_ID)])
-
-        # --- Before: pl.submit(self.stage1, a) with prefix args [a] ---
-        a = ir.Var("a", _t256(), span)
-        res = ir.Var("res", submit_ret, span)
-        submit = ir.Submit(ir.GlobalVar("stage1"), [a], [], submit_ret, span)
-        before_main = ir.Function(
-            "main",
-            [(a, ir.ParamDirection.In)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res, submit, span), ir.ReturnStmt([res], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Before = ir.Program([build_stage1(), before_main], "submit_runtime_out", span)
-
-        # --- Expected: Submit preserved, arg_directions=[Input] (prefix only) ---
-        a2 = ir.Var("a", _t256(), span)
-        res2 = ir.Var("res", submit_ret, span)
-        submit_after = ir.Submit(
-            ir.GlobalVar("stage1"),
-            [a2],
-            [],
-            {},
-            {"arg_directions": [ir.ArgDirection.Input]},
-            submit_ret,
-            span,
-        )
-        exp_main = ir.Function(
-            "main",
-            [(a2, ir.ParamDirection.In)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res2, submit_after, span), ir.ReturnStmt([res2], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Expected = ir.Program([build_stage1(), exp_main], "submit_runtime_out", span)
-
-        ir.assert_structural_equal(Before, pl.parse_program(ir.python_print(Before)))
-        After = passes.derive_call_directions()(Before)
-        ir.assert_structural_equal(After, pl.parse_program(ir.python_print(After)))
-        ir.assert_structural_equal(After, Expected)
-
-    def test_submit_caller_allocated_out_plus_runtime_tail_out(self):
-        """A ``pl.submit`` mixing a caller-allocated Out arg with a
-        runtime-allocated tail Out.
-
-        Callee ``stage1(x: In, out: Out, scratch: Out)`` is submitted with
-        ``[a, dst]`` — ``scratch`` is the runtime-allocated tail Out (index 2,
-        not passed). Derivation over the 2-arg prefix:
-          * ``x``  -> ``Input`` (callee In + tensor).
-          * ``dst`` -> ``OutputExisting``: callee Out, rooted at ``main``'s
-            param ``dst``, single call (no R-seq: no sequential ancestor; no
-            R-prior: first writer; no R-enclosing: ``dst`` declared Out, not
-            InOut). So it stays at the OutputExisting default.
-        The tail ``scratch`` gets no slot, so ``arg_directions ==
-        [Input, OutputExisting]`` (length 2). Confirms the prefix invariant
-        holds even when a real caller-allocated Out is present in the prefix.
-        """
-        span = _SUBMIT_SPAN
-
-        def build_stage1():
-            x = ir.Var("x", _t256(), span)
-            out = ir.Var("out", _t256(), span)
-            scratch = ir.Var("scratch", _t256(), span)
-            return ir.Function(
-                "stage1",
-                [
-                    (x, ir.ParamDirection.In),
-                    (out, ir.ParamDirection.Out),
-                    (scratch, ir.ParamDirection.Out),
-                ],
-                [_t256()],
-                ir.ReturnStmt([scratch], span),
-                span,
-                ir.FunctionType.InCore,
-            )
-
-        # Only scratch is returned; caller-allocated dst is an argument, not
-        # another logical return. Allocation ownership does not add results.
-        submit_ret = ir.TupleType([_t256(), ir.ScalarType(DataType.TASK_ID)])
-
-        # --- Before: pl.submit(self.stage1, a, dst) — prefix args [a, dst] ---
-        a = ir.Var("a", _t256(), span)
-        dst = ir.Var("dst", _t256(), span)
-        res = ir.Var("res", submit_ret, span)
-        submit = ir.Submit(ir.GlobalVar("stage1"), [a, dst], [], submit_ret, span)
-        before_main = ir.Function(
-            "main",
-            [(a, ir.ParamDirection.In), (dst, ir.ParamDirection.Out)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res, submit, span), ir.ReturnStmt([res], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Before = ir.Program([build_stage1(), before_main], "submit_caller_runtime_out", span)
-
-        # --- Expected: Submit preserved, arg_directions=[Input, OutputExisting] ---
-        a2 = ir.Var("a", _t256(), span)
-        dst2 = ir.Var("dst", _t256(), span)
-        res2 = ir.Var("res", submit_ret, span)
-        submit_after = ir.Submit(
-            ir.GlobalVar("stage1"),
-            [a2, dst2],
-            [],
-            {},
-            {"arg_directions": [ir.ArgDirection.Input, ir.ArgDirection.OutputExisting]},
-            submit_ret,
-            span,
-        )
-        exp_main = ir.Function(
-            "main",
-            [(a2, ir.ParamDirection.In), (dst2, ir.ParamDirection.Out)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res2, submit_after, span), ir.ReturnStmt([res2], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Expected = ir.Program([build_stage1(), exp_main], "submit_caller_runtime_out", span)
-
-        ir.assert_structural_equal(Before, pl.parse_program(ir.python_print(Before)))
-        After = passes.derive_call_directions()(Before)
-        ir.assert_structural_equal(After, pl.parse_program(ir.python_print(After)))
-        ir.assert_structural_equal(After, Expected)
 
     def test_submit_with_deps_preserves_submit_with_arg_directions(self):
         """A ``pl.submit(..., deps=[t])`` keeps its dep edge AND the Submit kind
@@ -1852,8 +1664,7 @@ class TestDeriveSpmdSubmit:
     Lowering to a plain Call would fold the launch spec into attrs and leave a
     Tuple-annotated plain call that cannot survive print -> reparse. Runs under
     the repo conftest's default roundtrip instrument, so ``pl.spmd_submit(...)``
-    also round-trips after the pass (sibling roundtrip-asymmetry tests in
-    ``TestDeriveSubmit`` cover the prefix-args case that does not).
+    also round-trips after the pass.
     """
 
     def test_spmd_submit_launch_spec_and_deps_survive_with_derived_directions(self):
@@ -2659,11 +2470,11 @@ class TestMaterializeWrapperDirections:
                 self,
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
                 scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 r = self.kernel(
                     scratch, out, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]}
                 )
-                return r
+                return r, scratch
 
             @pl.function
             def main(
@@ -2675,14 +2486,234 @@ class TestMaterializeWrapperDirections:
                 # `a` resolves to OutputExisting *because* group's `scratch`
                 # survived as Out — the monotone-merge guarantee, observable at
                 # the call site.
-                r = self.group(
+                results = self.group(
                     dst, a, attrs={"arg_directions": [pl.adir.output_existing, pl.adir.output_existing]}
                 )
+                r = results[0]
                 return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
         _verify_call_directions(After)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, After, "DeriveCallDirections")
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_promoted_out_moves_before_same_type_output(self, packed):
+        """The old (a, b) payload must stay observable when b becomes InOut."""
+        pair = "pl.Tuple" if packed else "tuple"
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def update(self, b: pl.InOut[pl.Tensor[[8], pl.FP32]]):
+        return
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> {pair}[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        self.update(b)
+        return a, b
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        with pl.manual_scope():
+            first = pl.submit(self.group, a, b)
+            done = first[{1 if packed else 2}]
+            second = pl.submit(self.group, a, b, deps=[done])
+            {"results = second[0]" if packed else ""}
+            x = {"results" if packed else "second"}[0]
+            y = {"results" if packed else "second"}[1]
+        return x, y
+""")
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def update(self, b: pl.InOut[pl.Tensor[[8], pl.FP32]]):
+        return
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, b: pl.InOut[pl.Tensor[[8], pl.FP32]], a: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        self.update(b, attrs={{"arg_directions": [pl.adir.inout]}})
+        return b, a
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        with pl.manual_scope():
+            first = pl.submit(
+                self.group, b, a, attrs={{"arg_directions": [pl.adir.inout, pl.adir.output_existing]}}
+            )
+            done = first[2]
+            second = pl.submit(
+                self.group, b, a, deps=[done], attrs={{"arg_directions": [pl.adir.inout, pl.adir.inout]}}
+            )
+            {"results = (second[1], second[0])" if packed else ""}
+            x = {"results[0]" if packed else "second[1]"}
+            y = {"results[1]" if packed else "second[0]"}
+        return x, y
+""")
+        after = passes.derive_call_directions()(before)
+        ir.assert_structural_equal(after, expected)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "DeriveCallDirections")
+        _verify_call_directions(after)
+        group = after["group"]
+        main = after["main"]
+        assert group is not None and main is not None
+        assert [p.name_hint for p in group.params] == ["b", "a"]
+        assert ir.returned_param_indices(group, after) == [0, 1]
+        assert ir.returned_param_indices(main, after) == [0, 1]
+        ir.assert_structural_equal(passes.derive_call_directions()(after), after)
+
+    @pytest.mark.parametrize("reversed_pair", [False, True])
+    def test_packed_variable_preserves_writeback_sources(self, reversed_pair):
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def update(self, b: pl.InOut[pl.Tensor[[8], pl.FP32]]):
+        return
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        self.update(b)
+        res = {"(b, a)" if reversed_pair else "(a, b)"}
+        return res
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, a: pl.Out[pl.Tensor[[8], pl.FP32]], b: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        pair = self.group(a, b)
+        return pair[0], pair[1]
+""")
+        after = passes.derive_call_directions()(before)
+        main, group, update = after["main"], after["group"], after["update"]
+        assert main is not None and group is not None and update is not None
+        assert [p.name_hint for p in group.params] == ["b", "a"]
+        assert ir.returned_param_indices(main, after) == ([1, 0] if reversed_pair else [0, 1])
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.ReturnParamsExplicit)
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(
+            props, ir.Program([group, update], "Device", group.span), "DeriveCallDirections"
+        )
+
+    def test_direct_return_of_widened_call_runs_once(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def write(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                return
+
+            @pl.function(type=pl.FunctionType.Group)
+            def group(
+                self,
+                tmp: pl.Tensor[[8], pl.FP32],
+                x: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+            ) -> pl.Tensor[[8], pl.FP32]:
+                self.write(tmp)
+                return out
+
+            @pl.function(type=pl.FunctionType.Spmd)
+            def forward(
+                self,
+                tmp: pl.Tensor[[8], pl.FP32],
+                x: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+            ) -> pl.Tensor[[8], pl.FP32]:
+                result = self.group(tmp, x, out)
+                return result
+
+        # Exercise the pre-SSA form even if the parser binds the call first.
+        forward = Before["forward"]
+        group, write = Before["group"], Before["write"]
+        assert forward is not None and group is not None and write is not None
+        assert isinstance(forward.body, ir.SeqStmts)
+        assign = forward.body.stmts[0]
+        assert isinstance(assign, ir.AssignStmt) and isinstance(assign.value, ir.Call)
+        direct = ir.Function(
+            "forward",
+            list(zip(forward.params, forward.param_directions, strict=True)),
+            forward.return_types,
+            ir.ReturnStmt([assign.value], forward.span),
+            forward.span,
+            ir.FunctionType.Spmd,
+        )
+        after = passes.derive_call_directions()(ir.Program([write, group, direct], "Direct", forward.span))
+        wrapper = after["forward"]
+        assert wrapper is not None
+        assert isinstance(wrapper.body, ir.SeqStmts)
+        launch, projection, ret = wrapper.body.stmts
+        assert isinstance(launch, ir.AssignStmt) and isinstance(launch.value, ir.Call)
+        assert launch.value.op.name == "group"
+        assert isinstance(projection, ir.AssignStmt) and isinstance(projection.value, ir.TupleGetItemExpr)
+        assert projection.value.tuple is launch.var and projection.value.index == 1
+        assert isinstance(ret, ir.ReturnStmt)
+        assert ir.returned_param_indices(wrapper, after) == [1, 2]
+
+    def test_first_writeback_preserves_empty_tuple_payload(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def write(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                return
+
+            @pl.function(type=pl.FunctionType.Group)
+            def group(self, dst: pl.Tensor[[8], pl.FP32]) -> pl.Tuple[()]:
+                self.write(dst)
+                empty = ()
+                return empty
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                with pl.manual_scope():
+                    launch = pl.submit(self.group, dst)
+                    _payload = launch[0]
+                    done = launch[1]
+                    _fence = pl.system.task_dummy(deps=[done])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIV)
+            def write(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                return
+
+            @pl.function(type=pl.FunctionType.Group)
+            def group(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+                self.write(dst, attrs={"arg_directions": [pl.adir.output_existing]})
+                _empty = ()
+                return dst
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]):
+                with pl.manual_scope():
+                    launch = pl.submit(self.group, dst, attrs={"arg_directions": [pl.adir.output_existing]})
+                    _payload = ()
+                    done = launch[1]
+                    _fence = pl.system.task_dummy(deps=[done])
+
+        after = passes.derive_call_directions()(Before)
+        ir.assert_structural_equal(after, Expected)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "DeriveCallDirections")
+        _verify_call_directions(after)
+        group = after["group"]
+        assert group is not None and ir.returned_param_indices(group, after) == [0]
 
     def test_mutually_recursive_wrappers_reach_a_fixed_point(self):
         """A wrapper cycle must not lose a write dependency, whatever the visit order.

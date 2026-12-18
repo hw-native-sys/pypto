@@ -117,7 +117,7 @@ auto used = memref_collectors::CollectUsedBasePtrs(func->body_);
 `scalar_offset_facts.h` 在 `pypto::ir::scalar_offset_facts` 命名空间提供
 `ScalarOffsetFactStore`。每次处理输入程序时构造一次。`Facts()` 返回的回调借用该对象，
 可查询标量的唯一定义、循环的符号起点和步长、块编号与块数，以及各 `Call` 和 `Submit`
-调用点去重后的标量实参。匹配 Submit 实参时会跳过末尾通信上下文之前省略的输出参数。
+调用点去重后的标量实参，实参按位置与形参匹配。
 只有当目标数据类型能无损表示绑定或实参的整数值时，才会传递相应的事实。
 
 `IsProvableMultipleOf` 检查以 2 的幂为因子的对齐性，`IsProvableNonNegative` 检查

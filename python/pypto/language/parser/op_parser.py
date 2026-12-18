@@ -14,6 +14,7 @@ import inspect
 from typing import Any, TypeGuard, cast
 
 from pypto.ir import op as ir_op
+from pypto.ir.utils import _const_at_dtype  # noqa: PLC2701
 from pypto.language.distributed import op as _dsl_pld
 from pypto.language.op import array_ops as _dsl_array
 from pypto.language.op import mx_ops as _dsl_mx
@@ -88,11 +89,7 @@ class OpParser:
 
     def parse_reg_op(self, name: str, call: ast.Call) -> ir.Expr:
         """Require a lexical register region before schema-validated dispatch."""
-        if not self.regions.is_inside_scope(ir.ScopeKind.Reg):
-            raise ParserSyntaxError(
-                "reg operations require RegScope; values cannot escape outside",
-                span=self.services.span_tracker.get_span(call),
-            )
+        self.regions.require_reg_scope(self.services.span_tracker.get_span(call))
         if name == "mem_bar":
             span = self.services.span_tracker.get_span(call)
             if len(call.args) == 1 and not call.keywords:
@@ -815,8 +812,14 @@ class OpParser:
         attrs = self.attrs.parse_op_attrs(call)
         op_func = getattr(module, op_name)
         span = self.services.span_tracker.get_span(call)
+        if module_name == "pl" and any(
+            isinstance(arg, ir.Expr) and isinstance(arg.type, ir.RegType) for arg in (*args, *kwargs.values())
+        ):
+            self.regions.require_reg_scope(span)
         try:
             result = invoke_dsl(op_func, args, kwargs, span)
+            if module_name == "pl" and isinstance(result, ir.Expr) and isinstance(result.type, ir.RegType):
+                self.regions.require_reg_scope(span)
             if preserve_omitted_kwargs and isinstance(result, ir.Call):
                 # DSL wrappers materialize conversion defaults, but raw IR may
                 # intentionally omit them. Keep only attributes present in the
@@ -1356,13 +1359,13 @@ class OpParser:
         return self.dispatch_op(_pl_op, "pl", op_name, call)
 
     def parse_typed_constant(self, call: ast.Call) -> ir.Expr:
-        """Parse pl.const(value, dtype) → ConstInt or ConstFloat.
+        """Parse pl.const(value, dtype) → ConstBool, ConstInt, or ConstFloat.
 
         Args:
             call: Call AST node for pl.const(value, dtype)
 
         Returns:
-            ConstInt or ConstFloat with the specified dtype
+            ConstBool, ConstInt, or ConstFloat with the specified dtype
         """
         span = self.services.span_tracker.get_span(call)
 
@@ -1397,10 +1400,14 @@ class OpParser:
         # Resolve dtype from second argument
         dtype = self.services.type_resolver.resolve_dtype(call.args[1])
 
-        if isinstance(value, float):
-            return ir.ConstFloat(value, dtype, span)
-        else:
-            return ir.ConstInt(value, dtype, span)
+        if isinstance(constant, ir.ConstBool):
+            if dtype != DataType.BOOL:
+                raise ParserTypeError("boolean constants require dtype=pl.BOOL", span=span)
+            return ir.ConstBool(bool(value), span)
+        try:
+            return _const_at_dtype(value, dtype, span)
+        except ValueError as e:
+            raise ParserTypeError(str(e), span=span) from e
 
     def parse_dtype_get_byte(self, dtype_name: str, call: ast.Call) -> ir.Expr:
         """Parse ``pl.<DataType>.get_byte()`` as a compile-time int constant.

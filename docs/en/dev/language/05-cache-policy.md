@@ -1,8 +1,8 @@
 # GM Cache-Access Policy and L2 Hints
 
-A **declared** policy for how a kernel reads a tensor out of global memory
-(GM). `CachePolicy.BYPASS` says "stream this tensor — do not spend cache on
-it"; `CachePolicy.DEFAULT` is the ordinary cached access every read gets today.
+Use `cache=pl.CachePolicy.BYPASS` to stream a tile from global memory (GM).
+Use `cache=pl.CachePolicy.DCACHE_BYPASS` on an A5 scalar read or write to bypass the core’s DCache.
+Omit `cache` for an ordinary access.
 
 The policy is a *contract the author states*, never a hint the compiler infers.
 It is therefore written explicitly, at one of two granularities, and is carried
@@ -19,7 +19,7 @@ unchanged from the DSL to codegen.
 
 ## Architecture-specific cache policies
 
-`pl.CachePolicy` is the shared enum for both targets. Its eight members use
+`pl.CachePolicy` is the shared enum for both targets. Its nine members use
 semantic IDs rather than raw ISA encodings.
 
 On A2/A3, only `DEFAULT=0` and `BYPASS=1` are supported. BYPASS adds the
@@ -101,9 +101,11 @@ path; forced Buffer lowering rejects unsupported transfer policies.
 
 | Surface | Granularity | Written as | Use when |
 | ------- | ----------- | ---------- | -------- |
-| `pl.set_cache_policy(t, policy)` | every read of `t` in the enclosing scope | a standalone statement at the top level of a `pl.at(...)` / `pl.spmd(...)` body | Tensor programming — the GM reads are implicit (`pl.matmul`, `pl.assemble`, slicing) and there is no load call to annotate |
+| `pl.set_cache_policy(t, policy)` | tile loads from `t` in the enclosing scope | a standalone statement at the top level of a `pl.at(...)` / `pl.spmd(...)` body | Tensor programming — the GM reads are implicit (`pl.matmul`, `pl.assemble`, slicing) and there is no load call to annotate |
 | `pl.load(..., cache=policy)` | one read | a kwarg on the load | Tile programming — you already name the access |
+| `pl.gather_row(..., cache=policy)` | one window read | keyword only | Set the GM policy for each transfer directly into a UB or L1 subwindow |
 | `pl.store(..., cache=policy)` | one write | a kwarg on the store | Explicit A5 store cache control |
+| `pl.tensor.read/write(..., cache=policy)` | one GM element | a keyword on a scalar access | Read or write through the A5 scalar DCache with `DEFAULT`, or bypass it with `DCACHE_BYPASS` |
 
 `pl.slice` / `tensor.slice` deliberately take **no** `cache=` kwarg: a slice
 computes an address descriptor, it moves no data. The policy belongs to the op
@@ -235,15 +237,15 @@ a reason; none of them is interchangeable with the others.
 pl.set_cache_policy(b, BYPASS)                 statement, consumed at parse
   -> ScopeStmt.attrs_["cache_policy_vars"]     parse .. pass 9   (Var identity)
   -> Function attr "cache_policy"              pass 9 .. pass 11 (param INDICES)
-  -> tile.load kwarg "cache"                   pass 11 .. codegen
-  -> codegen: `cache_policy` attribute on each emitted `pto.tload`
+  -> tile.load or tile.gather_row "cache"      pass 11 .. codegen
+  -> codegen: A2/A3 `cache_policy` or A5 `l2_hint` on each emitted `pto.tload`
 ```
 
 | Hop | Carrier | Payload type | Written by | Consumed by |
 | --- | ------- | ------------ | ---------- | ----------- |
 | 1 | `ScopeStmt.attrs_[kAttrCachePolicyVars]` | `vector<pair<VarPtr, int>>` | DSL parser | [`OutlineIncoreScopes`](../passes/10-outline_incore_scopes.md) (pass 9) |
 | 2 | `Function.attrs_[kAttrCachePolicyParams]` | `vector<pair<int32_t, int>>`, sorted by index | pass 9 | [`ConvertTensorToTileOps`](../passes/13-convert_tensor_to_tile_ops.md) (pass 11) |
-| 3 | `tile.load` kwarg `cache` | `int` (`ir::CachePolicy`) | pass 11 | PTO codegen |
+| 3 | `tile.load` / `tile.gather_row` kwarg `cache` | `int` (`ir::CachePolicy`) | pass 11 | PTO codegen |
 
 Design notes that keep the chain honest:
 
@@ -257,9 +259,9 @@ Design notes that keep the chain honest:
   `OutlineClusterScopes` sits between them, and it does not mutate an outlined
   InCore param list. Downstream passes *do*:
   [`InjectGMPipeBuffer`](../passes/27-inject_gm_pipe_buffer.md) and
-  [`MaterializeDistTensorCtx`](../passes/52-materialize_dist_tensor_ctx.md)
+  [`MaterializeDistTensorCtx`](../passes/53-materialize_dist_tensor_ctx.md)
   append, and
-  [`MaterializeValidShapeSymbols`](../passes/57-materialize_valid_shape_symbols.md)
+  [`MaterializeValidShapeSymbols`](../passes/58-materialize_valid_shape_symbols.md)
   *prepends*. That is why pass 11 erases the attr after converting it.
 - **The kwarg is an `int`, not the enum.** It follows `tile.store`'s `atomic`
   kwarg, so the serializer, deserializer, `structural_hash` and
@@ -387,7 +389,7 @@ an error that names both versions.
 ### Limits
 
 - Only an **InCore** kernel's loads pick the declaration up:
-  `ConvertTensorToTileOps` is what turns GM reads into `tile.load`, and it
+  `ConvertTensorToTileOps` is what turns GM reads into `tile.load` or `tile.gather_row`. It
   transforms InCore functions. Declare the policy on the scope that becomes the
   device kernel (a `CORE_GROUP` `pl.at`, or a `pl.spmd` inline body).
 - Scope declarations govern **reads**; per-store policies are supported on A5.
@@ -398,16 +400,70 @@ an error that names both versions.
 | Layer | File |
 | ----- | ---- |
 | Enum, attr keys | `include/pypto/ir/expr.h` (`CachePolicy`, `kAttrCachePolicyVars`, `kAttrCachePolicyParams`) |
-| Op registration | `src/ir/op/tile_ops/memory.cpp` (`tile.load` `.set_attr<int>("cache")`) |
-| DSL | `python/pypto/language/op/tensor_ops.py` (`set_cache_policy`), `python/pypto/language/op/_tile_memory.py` (`load(cache=...)`) |
+| Op registration | `src/ir/op/tile_ops/memory.cpp`, `src/ir/op/tile_ops/paged_gather.cpp`, `src/ir/op/tensor_ops/paged_gather.cpp` |
+| DSL | `python/pypto/language/op/tensor_ops.py` (`set_cache_policy`), `python/pypto/language/op/_tile_memory.py` (`load(cache=...)`, `gather_row(cache=...)`) |
 | Parser | `python/pypto/language/parser/ast_parser.py` (marker hoisting + rejections) |
 | Outlining | `src/ir/transforms/utils/scope_outline_utils.cpp` |
 | Lowering | `src/ir/transforms/tensor_to_tile/incore_conversion.cpp` |
 | Printer | `src/ir/transforms/python_printer_stmt.cpp` (`PrintScopeCachePolicyStmts`) |
-| Codegen | `src/backend/ascend/pto_ops_memory.cpp` (`MakeTileLoadCodegenPTO`) |
-| Synthetic param | `src/codegen/pto/pto_codegen.cpp` (`MemRefCollectorVisitor::UsesL2BypassLoad`, signature emission) |
+| Codegen | `src/backend/ascend/pto_ops_memory.cpp` (`GetLoadAttributes`), `src/backend/ascend/pto_ops_datamove.cpp` (`MakeGatherRowCodegenPTO`) |
+| Synthetic param | `src/backend/ascend/ascend_kernel_abi.cpp` (`uses_l2_cache_offset`), `src/codegen/pto/pto_codegen.cpp` |
 | Kernel wrapper | `python/pypto/backend/pto_backend.py` (`_uses_l2_cache_offset`, `_generate_kernel_wrapper`) |
 | Runtime accessor | `runtime/src/a2a3/runtime/*/common/intrinsic.h` (`get_l2_cache_offset`), `runtime/docs/l2-cache-bypass.md` |
+
+## Bypassing the scalar DCache on A5
+
+On scalar GM accesses, `cache=pl.CachePolicy.DCACHE_BYPASS` selects `pto.ld_dev` for a read
+and `pto.st_dev` for a write. Omitting `cache` or using `CachePolicy.DEFAULT` selects
+`pto.load` and `pto.store`. The device instructions leave L2 policy unspecified. Polling across cores still requires explicit ordering.
+
+An ordinary read can leave a copy in DCache. A bypass write to the same element updates GM
+while the copy can still hold the old value. [InsertCommFence](../passes/57-insert_comm_fence.md)
+rejects a subsequent ordinary read when it detects this sequence on the same core in one
+lowered kernel. A fence alone leaves the cached copy valid.
+
+Use ordinary accesses throughout for private data. For a shared flag, use bypass for all
+accesses and order dependent operations with a GM fence. If you mix policies, the check
+recognizes `pl.system.cacheinvalid(a, [1], [i])` followed by `pl.system.fence()` for `a[i]`,
+or whole-cache invalidation followed by a fence. Target the exact address. A region only
+invalidates the line containing its start, and the tensor base may be unaligned.
+
+Inside AIC and AIV kernels, `pl.tensor.read(tensor, indices, cache=pl.CachePolicy.DCACHE_BYPASS)` reads one GM element
+and returns a scalar of the element type. `pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.DCACHE_BYPASS)`
+writes one element and returns a tensor alias of the destination. Both operations
+support signed and unsigned 8-, 16-, 32- and 64-bit integers. Use a single index
+for a rank-one tensor or one coordinate per dimension.
+
+In a mixed kernel, publish inside an explicit `pl.split_aiv` region, or place the store
+in an AIC or AIV function. Copying a flag store to both cores could publish early.
+
+Each access bypasses the issuing core's scalar data cache (DCache). The caller must order
+payload writes before publishing a ready flag and payload reads after observing it.
+The example uses scalar device accesses for both the payload and the flag. Start with
+the flag set to zero and launch the producer and consumer on separate cores.
+
+```python
+@pl.jit.incore(level=pl.Level.AIC)
+def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+    pl.tensor.write(payload, 0, 42, cache=pl.CachePolicy.DCACHE_BYPASS)
+    pl.system.fence()
+    pl.tensor.write(flag, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
+    ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+    while ready == 0:
+        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+    pl.system.fence()
+    value = pl.tensor.read(payload, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+    pl.tensor.write(out, 0, value, cache=pl.CachePolicy.DCACHE_BYPASS)
+```
+
+EmitC generates the kernel entry, loop and fences. Each bypass access calls a typed device function with the
+GM pointer and element offset. A store also passes the value, and a load returns a scalar to the caller.
+PTOAS lowers the helper’s `pto.ld_dev` or `pto.st_dev` to LLVM. Bisheng compiles the helper and links it
+with the EmitC caller.
 
 ## See Also
 

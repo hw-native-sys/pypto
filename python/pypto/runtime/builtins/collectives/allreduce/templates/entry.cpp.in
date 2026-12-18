@@ -29,15 +29,25 @@ void submit_allreduce_kernel(const ChipTaskArgs &orch_args) {
   const Tensor &data = orch_args.tensor(0).ref();
   const Tensor &signal = orch_args.tensor(1).ref();
 
+  const auto nranks = orch_args.scalar<int64_t>(0);
+  if (nranks < 1 || nranks > 16 || signal.shapes[0] < nranks) {
+    rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS,
+                    "mesh allreduce: expected 1..16 ranks and at least one signal row per rank, got %lld ranks",
+                    static_cast<long long>(nranks));
+    return;
+  }
+
   CoreTaskArgs params;
   params.add_inout(data);
   params.add_inout(signal);
-  params.add_scalar(orch_args.scalar(0));  // nranks
+  // Preserve the HOST entry ABI. The shared AIV kernel gets its rank count
+  // from the data context, so the CHIP launch needs no extra scalar.
   params.add_scalar(orch_args.scalar(1));  // Data/target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
-  int32_t core_num = static_cast<int32_t>(orch_args.scalar(3));
+  const auto core_num = orch_args.scalar<int16_t>(3);
   params.launch_spec.{{launch_core_count_method}}(core_num);
   params.launch_spec.set_require_sync_start(true);
+  {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }
 

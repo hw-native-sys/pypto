@@ -48,7 +48,8 @@ def _prepare(monkeypatch, device):
     importlib.import_module("torch_npu")
     torch.npu.set_device(device)
     dist.init_process_group("gloo")
-    pypto.torch.init(device=device, runtime=artifacts["local_compute"].runtime_name)
+    runtime = os.environ.get("PYPTO_SHMEM_RUNTIME", artifacts["local_compute"].runtime_name)
+    pypto.torch.init(device=device, runtime=runtime)
     state = get_process_kernel_state()
     config = state.require_config()
     for artifact in artifacts.values():
@@ -84,6 +85,7 @@ def _check_unplayed_graph(record, reset_graphs, call, x, data, out, window):
     assert reference() is None
 
 
+@pytest.mark.platforms("a2a3", reason="Torch KERNEL SHMEM requires the onboard a2a3 runtime")
 @pytest.mark.skipif(
     os.environ.get("WORLD_SIZE") not in {"2", "4", "8"} or not os.environ.get("PYPTO_SHMEM_EAGER_ARTIFACTS"),
     reason="requires 2/4/8 allocated NPUs and CPU-prepared artifacts",

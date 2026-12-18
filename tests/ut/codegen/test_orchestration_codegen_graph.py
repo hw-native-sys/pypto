@@ -45,6 +45,7 @@ from pypto import backend
 from pypto.backend import BackendType, pto_backend
 from pypto.ir.compile import compile as ir_compile
 from pypto.ir.compiled_program import CompiledProgram
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.ir.printer import python_print
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import codegen, passes
@@ -239,6 +240,57 @@ def test_generated_orchestration_compiles_against_the_pinned_runtime(artifact_ro
     confirms instead of catching.
     """
     _assert_orchestration_compiles(artifact_root / "orchestration" / "main.cpp")
+
+
+def test_graph_deferred_waiter_marks_only_its_recorded_launch(tmp_path, ascend_backend):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, signal: pld.DistributedTensor[[1, 1], pl.INT32], out: pl.Tensor[[1, 1], pl.INT32]):
+            with pl.manual_scope():
+                with pl.graph("layer"):
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="waiter") as wait_tid:
+                        pld.system.defer_wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="consumer", deps=[wait_tid]):
+                        pl.write(out, [0, 0], pl.read(signal, [0, 0]))
+
+    runtime = passes.RuntimeKind.HOST_BUILD_GRAPH
+    with passes.PassContext([], runtime=runtime):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    # compile() also leaves its lowering context before invoking the backend.
+    files = pto_backend.generate(program, str(tmp_path), skip_ptoas=True, runtime=runtime)
+    source = files["orchestration/main.cpp"]
+    cpp = tmp_path / "main.cpp"
+    cpp.write_text(source)
+    body = _graph_body(source)
+    assert source.count("set_may_defer") == 1
+    # A plain read of the same distributed signal has no peer wait. Only the
+    # waiter gets an anchor, on its recorded CoreTaskArgs inside the Graph.
+    assert source.count("set_phase_anchor") == 1
+    assert (
+        body.index("// Task 0: waiter")
+        < body.index("g0_params_t0.launch_spec.set_may_defer(true);")
+        < body.index("g0_params_t0.launch_spec.set_phase_anchor(true);")
+        < body.index("rt_submit_aiv_task(0, g0_params_t0)")
+        < body.index("// Task 1: consumer")
+    )
+    assert "rt_submit_graph(&pypto_graph_layer" in _entry_body(source)
+    _assert_orchestration_compiles(cpp)
+
+
+def test_graph_rejects_defer_wait_outside_a_kernel(ascend_backend):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, signal: pld.DistributedTensor[[1, 1], pl.INT32]):
+            with pl.graph("layer"):
+                pld.system.defer_wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+
+    with (
+        passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
+        pytest.raises(ValueError, match="bypasses the deferred-waiter task contract"),
+    ):
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
 
 
 @pytest.mark.parametrize(
@@ -498,7 +550,7 @@ class _RegionAllocs:
         return c
 
 
-def _compile_orch(program, *, platform: str = "a2a3") -> str:
+def _compile_orch(program, *, platform: str = "a2a3", auto_deps: bool = False) -> str:
     """Compile one program for host_build_graph and return orchestration/main.cpp."""
     out_dir = tempfile.mkdtemp()
     with (
@@ -508,7 +560,14 @@ def _compile_orch(program, *, platform: str = "a2a3") -> str:
         ),
         passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
     ):
-        ir_compile(program, skip_ptoas=False, platform=platform, output_dir=out_dir, dump_passes=False)
+        ir_compile(
+            program,
+            skip_ptoas=False,
+            platform=platform,
+            output_dir=out_dir,
+            dump_passes=False,
+            analyze_auto_scopes_for_deps=auto_deps,
+        )
     return (Path(out_dir) / "orchestration" / "main.cpp").read_text()
 
 
@@ -859,6 +918,43 @@ def test_multi_param_graph_returns_bind_to_the_right_call_site_tensors():
     # The consumer is where the mapping shows. `consume(qq, pp, out)` must read
     # qq -> q and pp -> p; `["p", "q"]` here is exactly the swap this fixes.
     assert _task_args(entry, "CoreTaskArgs params_t1")[:2] == ["q", "p"], entry
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["single", "tuple"])
+def test_hoisted_graph_result_preserves_compiler_dependency(pair):
+    """The downstream manual dependency must capture the widened launch's task ID."""
+    tensor = "pl.Tensor[[128, 128], pl.FP32]"
+    extra = f", other: pl.InOut[{tensor}]" if pair else ""
+    results = f"tuple[{tensor}, {tensor}]" if pair else tensor
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def copy(self, x: {tensor}, dst: pl.InOut[{tensor}]) -> {tensor}:
+        t = pl.load(x, [0, 0], [128, 128])
+        dst = pl.store(t, [0, 0], dst)
+        return dst
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: {tensor}, out: pl.InOut[{tensor}]{extra}) -> {results}:
+        scratch = pl.create_tensor([128, 128], pl.FP32)
+        scratch = self.copy(a, scratch)
+        out = self.copy(scratch, out)
+        {"other = self.copy(scratch, other)" if pair else ""}
+        return {"out, other" if pair else "out"}
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: {tensor}, out: pl.InOut[{tensor}]{extra}, dst: pl.InOut[{tensor}]):
+        produced = self.layer(a, out{", other" if pair else ""})
+        self.copy({"produced[0]" if pair else "produced"}, dst)
+""")
+    entry = _entry_body(_compile_orch(program, auto_deps=True))
+    launch = re.search(r"(task_\d+_outs)\.set_task_id\(rt_submit_graph\(", entry)
+    assert launch, entry
+    assert "ScopeMode::MANUAL" in entry and ".add_no_dep(ext_out)" in entry, entry
+    dep = re.search(r"params_t\d+_deps\[params_t\d+_deps_count\+\+\] = (\w+);", entry)
+    assert dep, entry
+    assert f"{dep[1]} = {launch[1]}.task_id();" in entry[launch.end() : dep.start()], entry
 
 
 def test_a_region_allocation_is_hoisted_to_the_call_site():
@@ -1480,6 +1576,11 @@ def test_graph_distributed_context_is_replay_linked(tmp_path):
 
     orch = _compile_orch(Prog)
     body = orch[orch.index("static void pypto_graph_publish") : orch.index("aicpu_orchestration_entry")]
+    # A synchronous publisher must preserve peer ordering even with no
+    # completion condition of its own.
+    assert orch.count("set_phase_anchor") == 1
+    assert body.index(".launch_spec.set_phase_anchor(true);") < body.index("rt_submit_aiv_task(")
+    assert "set_may_defer" not in orch
     assert "const auto signal_ctx = args.scalar(0);" in body
     assert re.search(r"\.add_scalar\(signal_ctx\)", body)
     # Encoding the pointer as a construction value would make every window
@@ -2153,6 +2254,45 @@ def test_direct_codegen_rejects_graph_hints_before_wrapper_dispatch(kind, hint, 
         pytest.raises(ValueError, match=rf"{hint} is only valid on FunctionType.Graph"),
     ):
         _generate_orch_code(pl.parse_program(source))
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_hoisted_writeback_omits_unobserved_parent_from_graph_task_args(dynamic):
+    """A varying offset between bank and view would split the Graph replay key."""
+    rows = pl.dynamic("rows") if dynamic else 512
+
+    @pl.program
+    class PerLayerWrite:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self, x: pl.Tensor[[128, 128], pl.FP32], dst: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
+        ) -> pl.Tensor[[128, 128], pl.FP32]:
+            tile = pl.load(x, [0, 0], [128, 128])
+            pl.store(tile, [0, 0], dst)
+            return dst
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            x: pl.Tensor[[128, 128], pl.FP32],
+            bank: pl.InOut[pl.Tensor[[rows, 128], pl.FP32]],
+            out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+        ) -> tuple[pl.Tensor[[rows, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+            for i in pl.range(4):
+                with pl.graph("layer"):
+                    view = pl.slice(bank, [128, 128], [i * 128, 0])
+                    _written = self.copy(x, view)
+                    out = self.copy(x, out)
+            return bank, out
+
+    entry = _entry_body(_compile_orch(PerLayerWrite, platform="a5"))
+    view = re.search(r"Tensor (\w+) = ext_bank\.view\(", entry)
+    assert view is not None, entry
+    assert re.findall(r"\.add_(input|output|inout)\((\w+)\)", entry) == [
+        ("input", "ext_x"),
+        ("inout", view.group(1)),
+        ("inout", "ext_out"),
+    ]
 
 
 def test_hoisted_per_layer_slice_omits_dead_parent_from_graph_task_args(tmp_path):

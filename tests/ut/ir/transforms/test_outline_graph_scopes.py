@@ -172,21 +172,27 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Graph)
-            def layer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+            def layer(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.layer(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.layer(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -203,10 +209,9 @@ class TestOutlineGraphScopes:
         distant codegen assertion.
 
         Full structural equality holds here because the region captures its one
-        value in the same position the decorator form declares it. In general the
-        outliner appends parameters in *capture* order, so a region capturing
-        several values can produce a permutation of the declared signature; the
-        ST asserts boundary arity rather than order for that reason.
+        value in the same position the decorator form declares it. Captures
+        within a direction group can still differ in order from an explicit
+        signature, so the system test compares boundary arity.
         """
 
         @pl.program
@@ -223,16 +228,20 @@ class TestOutlineGraphScopes:
         @pl.program
         class DecoratorForm:
             @pl.function(type=pl.FunctionType.Graph)
-            def layer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def layer(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.layer(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.layer(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         outlined = passes.outline_graph_scopes()(passes.convert_to_ssa()(ScopeForm))
@@ -255,7 +264,8 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 return pl.assemble(destination, y, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
@@ -281,7 +291,8 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 return pl.assemble(destination, y, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
@@ -446,9 +457,11 @@ class TestOutlineGraphScopes:
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.graph("layer"):
-                    z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
                 return pl.assemble(destination, z, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
@@ -467,7 +480,8 @@ class TestOutlineGraphScopes:
             ) -> pl.Tensor[[64], pl.FP32]:
                 for _ in pl.range(4):
                     with pl.graph("layer"):
-                        x = pl.add(x, x)
+                        with pl.at(level=pl.Level.CORE_GROUP):
+                            x = pl.add(x, x)
                 return pl.assemble(destination, x, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
@@ -969,7 +983,7 @@ class TestGraphArrayEscapeGuard:
             graphs = _graph_funcs(outlined)
             assert len(graphs) == 1
             lowered = passes.outline_incore_scopes()(outlined)
-            with pytest.raises(ValueError, match="returns a value it computed"):
+            with pytest.raises(ValueError, match="writes an external TaskId array"):
                 passes.legalize_graph_boundary()(passes.normalize_return_order()(lowered))
 
 

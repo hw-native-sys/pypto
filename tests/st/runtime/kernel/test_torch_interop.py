@@ -83,6 +83,59 @@ def test_real_npu_empty_slice_storage_offset(npu_context, column_start):
     assert frame.alias_result() is view
 
 
+def test_native_storage_lease_retains_exact_npu_allocation(npu_context, test_config):
+    from torch.multiprocessing.reductions import StorageWeakRef  # noqa: PLC0415
+
+    native = pytest.importorskip("pypto._torch_npu")
+    base = torch.empty((4, 3), device="npu")
+    view = base[1:]
+    storage = base.untyped_storage()
+    ref = StorageWeakRef(storage)
+    ptr, size = storage.data_ptr(), storage.nbytes()
+    device = test_config.device_id
+    with pytest.raises(ValueError, match="storage span"):
+        native.StorageLease(storage, ptr, size - 1, device)
+    with pytest.raises(ValueError, match="session NPU"):
+        native.StorageLease(storage, ptr, size, device + 1)
+    lease = native.StorageLease(storage, ptr, size, device)
+    lease.validate(view, view.data_ptr())
+    with pytest.raises(ValueError, match="tensor view changed"):
+        lease.validate(view, ptr)
+    with pytest.raises(ValueError, match="storage owner changed"):
+        lease.validate(torch.empty_like(view), view.data_ptr())
+    del storage, base, view
+    assert not ref.expired()
+    del lease
+    assert ref.expired()
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_native_worker_retains_torch_storage(npu_context, test_config, runtime):
+    from simpler import Worker  # noqa: PLC0415
+    from torch.multiprocessing.reductions import StorageWeakRef  # noqa: PLC0415
+
+    if test_config.platform != "a2a3":
+        pytest.skip("native storage registration requires A2/A3")
+    native = pytest.importorskip("pypto._torch_npu")
+    device = test_config.device_id
+    storage = torch.empty((32, 16), device="npu").untyped_storage()
+    ref = StorageWeakRef(storage)
+    ptr, size = storage.data_ptr(), storage.nbytes()
+    lease = native.StorageLease(storage, ptr, size, device)
+    worker = Worker(level=2, platform="a2a3", runtime=runtime, device_id=device, enable_sdma=False)
+    worker.init(borrowed_context_generation=77)
+    try:
+        with pytest.raises(ValueError, match="borrowed context"):
+            worker.register_device_storage(lease.native_owner(78), address=ptr, nbytes=size)
+        buffer = worker.register_device_storage(lease.native_owner(77), address=ptr, nbytes=size)
+        del storage, lease
+        assert not ref.expired()
+        worker.release_buffer(buffer)
+        assert ref.expired()
+    finally:
+        worker.close()
+
+
 def test_real_npu_rejects_transposed_input(npu_context):
     """A noncontiguous NPU view is rejected rather than copied or normalized."""
     value = torch.empty((3, 2), device="npu").t()

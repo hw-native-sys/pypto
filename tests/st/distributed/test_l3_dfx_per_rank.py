@@ -18,17 +18,17 @@ is the card's k-th dispatch, so even multiple dispatches to one card stay
 separate. Each rank here runs exactly one dispatch, so the dir is ``d0``:
 
     dfx_outputs/
-      rank0/d0/deps.json
-      rank0/d0/scope_stats/scope_stats.jsonl
-      rank1/d0/deps.json
-      rank1/d0/scope_stats/scope_stats.jsonl
+      rank0/d0/recording_N/execution_M/deps.json
+      rank0/d0/recording_N/execution_M/scope_stats/scope_stats.jsonl
+      rank1/d0/recording_N/execution_M/deps.json
+      rank1/d0/recording_N/execution_M/scope_stats/scope_stats.jsonl
 
 This exercises the driver wiring (``_make_call_config`` setting the DFX flags +
 base ``output_prefix``) and the runtime wiring that splits it into
 ``/rank{worker}/d{k}`` per dispatch.
 
 ``enable_chip_swimlane`` is also covered: on L3 it co-enables dep_gen and emits
-``rank{r}/d{k}/chip_swimlane_records.json`` + ``rank{r}/d{k}/deps.json`` per
+``chip_swimlane_records.json`` and ``deps.json`` in separate recordings per
 dispatch; onboard it is additionally converted to
 ``rank{r}/d{k}/merged_swimlane_*.json`` (conversion is skipped on the simulator,
 which does not ship the converter's task metadata).
@@ -40,9 +40,8 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
+from pypto.runtime.runner import _dfx_file
 
 ROWS = 16
 COLS = 32
@@ -88,96 +87,103 @@ def _build_per_rank_program():
     return PerRankAddOne
 
 
+def _rank_input(n_ranks: int):
+    shape = (n_ranks, ROWS, COLS)
+    return st.tensor(shape, pl.FP32, init=lambda: torch.randn(shape, dtype=torch.float32))
+
+
+_CASE_P2 = st.case(
+    _build_per_rank_program,
+    name="l3_dfx_per_rank_p2",
+    inputs={
+        "x": _rank_input(2),
+        "y": st.zeros((2, ROWS, COLS), pl.FP32),
+    },
+    golden=lambda t: t["x"] + 1.0,
+    atol=1e-8,
+)
+_CASE_P4 = st.case(
+    _build_per_rank_program,
+    name="l3_dfx_per_rank_p4",
+    inputs={
+        "x": _rank_input(4),
+        "y": st.zeros((4, ROWS, COLS), pl.FP32),
+    },
+    golden=lambda t: t["x"] + 1.0,
+    atol=1e-8,
+)
+_RANKS_BY_CASE = {
+    "l3_dfx_per_rank_p2": 2,
+    "l3_dfx_per_rank_p4": 4,
+}
+
+
 class TestL3DfxPerRank:
     """L3 distributed runtime: DFX artifacts are isolated per dispatch."""
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_dfx_artifacts_isolated_per_rank(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"per-rank DFX P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_per_rank_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = torch.randn((n_ranks, ROWS, COLS), dtype=torch.float32)
-        outputs = torch.zeros((n_ranks, ROWS, COLS), dtype=torch.float32)
-
-        run_config = RunConfig(
-            platform=test_config.platform,
-            enable_dep_gen=True,
-            enable_scope_stats=True,
-        )
-        compiled(inputs, outputs, config=run_config)
-
-        # Compute is still correct with DFX enabled.
-        assert torch.allclose(outputs, inputs + 1.0), (
-            f"per-rank DFX P={n_ranks} mismatch: max diff = {(outputs - inputs).abs().max().item()}"
-        )
+    @pytest.mark.dfx(dep_gen=True, scope_stats=True)
+    @st.cases(
+        pytest.param(_CASE_P2, marks=pytest.mark.multi_card(2), id="2"),
+        pytest.param(_CASE_P4, marks=pytest.mark.multi_card(4), id="4"),
+    )
+    def test_dfx_artifacts_isolated_per_rank(self, case_run):
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
         # Each rank's single dispatch owns a distinct ``rank{r}/d0`` subdir with
         # non-empty diagnostic artifacts.
-        dfx_base = compiled.output_dir / "dfx_outputs"
+        dfx_base = case_run.work_dir / "dfx_outputs"
         assert dfx_base.is_dir(), f"missing DFX base dir: {dfx_base}"
+        n_ranks = _RANKS_BY_CASE[case_run.case.name]
         for r in range(n_ranks):
             disp_dir = dfx_base / f"rank{r}" / "d0"
             assert disp_dir.is_dir(), f"missing per-dispatch DFX dir: {disp_dir}"
 
-            deps = disp_dir / "deps.json"
-            assert deps.is_file() and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}: {deps}"
+            deps = _dfx_file(disp_dir, "deps.json")
+            assert deps is not None and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}"
 
-            scope_stats = disp_dir / "scope_stats" / "scope_stats.jsonl"
-            assert scope_stats.is_file() and scope_stats.stat().st_size > 0, (
+            scope_stats = _dfx_file(disp_dir, "scope_stats/scope_stats.jsonl")
+            assert scope_stats is not None and scope_stats.stat().st_size > 0, (
                 f"empty/missing scope_stats.jsonl for rank {r}: {scope_stats}"
             )
 
-    def test_swimlane_per_rank(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.dfx(swimlane=True)
+    @st.cases(
+        st.case(
+            _build_per_rank_program,
+            name="l3_dfx_swimlane_p2",
+            inputs={
+                "x": _rank_input(2),
+                "y": st.zeros((2, ROWS, COLS), pl.FP32),
+            },
+            golden=lambda t: t["x"] + 1.0,
+            atol=1e-8,
+        ),
+    )
+    def test_swimlane_per_rank(self, case_run):
         """Swimlane on L3 co-enables dep_gen and produces per-dispatch records.
 
         On a real device the records are additionally converted to
         ``rank{r}/d0/merged_swimlane_*.json``; on the simulator conversion is
         skipped (no task metadata), so only the raw records are asserted.
         """
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
         n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"swimlane P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_per_rank_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = torch.randn((n_ranks, ROWS, COLS), dtype=torch.float32)
-        outputs = torch.zeros((n_ranks, ROWS, COLS), dtype=torch.float32)
-
-        # User asks for swimlane only; dep_gen is co-enabled by the driver.
-        run_config = RunConfig(platform=test_config.platform, enable_chip_swimlane=True)
-        compiled(inputs, outputs, config=run_config)
-
-        assert torch.allclose(outputs, inputs + 1.0)
-
-        is_sim = test_config.platform.endswith("sim")
-        dfx_base = compiled.output_dir / "dfx_outputs"
+        platform = case_run.case.platform or (case_run.config.platform if case_run.config is not None else "")
+        is_sim = platform.endswith("sim")
+        dfx_base = case_run.work_dir / "dfx_outputs"
         for r in range(n_ranks):
             disp_dir = dfx_base / f"rank{r}" / "d0"
-            records = disp_dir / "chip_swimlane_records.json"
-            assert records.is_file() and records.stat().st_size > 0, (
+            records = _dfx_file(disp_dir, "chip_swimlane_records.json")
+            assert records is not None and records.stat().st_size > 0, (
                 f"empty/missing chip_swimlane_records.json for rank {r}: {records}"
             )
             # dep_gen is co-enabled so the converter has a task graph.
-            deps = disp_dir / "deps.json"
-            assert deps.is_file() and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}: {deps}"
+            deps = _dfx_file(disp_dir, "deps.json")
+            assert deps is not None and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}"
 
             if not is_sim:
                 merged = list(disp_dir.glob("merged_swimlane_*.json"))

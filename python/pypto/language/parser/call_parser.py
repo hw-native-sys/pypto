@@ -12,7 +12,11 @@
 import ast
 from typing import TYPE_CHECKING, Any
 
-from pypto._function_attrs import EXTERNAL_RETURN_PARAMS_ATTR
+from pypto._function_attrs import (
+    BUILTIN_TEMPLATE_DIR_ATTR,
+    EXTERNAL_SOURCE_ATTR,
+    REQUIRE_CONTIGUOUS_OPERANDS_ATTR,
+)
 from pypto.language import _dump
 from pypto.language.scalar_conversion import conversion_temp_name
 from pypto.pypto_core import DataType, ir
@@ -67,7 +71,7 @@ class CallParser:
         # object (not id()) keeps a strong reference, so there is no id-reuse
         # hazard from a collected-and-reallocated Function.
         self.derived_return_types_cache: dict[ir.Function, list[ir.Type]] = {}
-        self.external_return_indices: dict[ir.Function, tuple[int, ...]] = {}
+        self.kernel_writeback_indices: dict[ir.Function, tuple[int, ...]] = {}
         self.inline_return_provenance_cache: dict[
             ir.Function, tuple[tuple[ir.Expr, ...], frozenset[int], dict[int, ir.Expr]]
         ] = {}
@@ -300,106 +304,20 @@ class CallParser:
             )
 
     @staticmethod
-    def call_args_for_return_deduction(
-        func_obj: ir.Function,
-        args: list[ir.Expr],
-        *,
-        as_submit: bool,
-    ) -> tuple[list[ir.Var], list[ir.Expr]]:
-        """Pair callee params with actual args for return-type substitution."""
-        bindings = CallParser.call_arg_bindings(func_obj, args, as_submit=as_submit)
-        return [binding[1] for binding in bindings], [binding[3] for binding in bindings]
-
-    @staticmethod
-    def call_arg_bindings(
-        func_obj: ir.Function,
-        args: list[ir.Expr],
-        *,
-        as_submit: bool,
-    ) -> list[tuple[int, ir.Var, ir.ParamDirection, ir.Expr]]:
-        """Return call-site indexes paired with their effective callee params."""
-        # Submit.args covers a positional prefix and, after distributed
-        # lowering, a trailing CommCtx suffix. Output directions do not shift
-        # supplied arguments. See the Submit contract in ir/expr.h.
-        context_count = 0
-        if as_submit and len(args) != len(func_obj.params):
-            for param in reversed(func_obj.params):
-                if not isinstance(param.type, ir.CommCtxType):
-                    break
-                context_count += 1
-        prefix_count = len(args) - context_count
-        gap = len(func_obj.params) - len(args)
-        return [
-            (
-                index,
-                func_obj.params[index if index < prefix_count else index + gap],
-                func_obj.param_directions[index if index < prefix_count else index + gap],
-                arg,
-            )
-            for index, arg in enumerate(args)
-        ]
-
     def validate_kernel_call_arity(
-        self,
-        method_name: str,
-        func_obj: Any,
-        n_args: int,
-        span: ir.Span,
-        as_submit: bool,
+        method_name: str, func_obj: ir.Function, n_args: int, span: ir.Span, as_submit: bool = False
     ) -> None:
-        """Check a ``self.<method>(...)`` call site's positional-argument count.
-
-        One place decides the call flavour; the resulting ``(lo, hi)`` window
-        then covers all three checks — an exact-arity check is just ``lo == hi``.
-
-        Args:
-            method_name: Callee name, for the diagnostic.
-            func_obj: The callee ``ir.Function``.
-            n_args: Positional argument count at the call site.
-            span: Source span of the call.
-            as_submit: Whether the site is ``pl.submit`` / ``pl.spmd_submit``.
-
-        Raises:
-            ParserTypeError: The argument count is outside the callee's window.
-        """
         n_params = len(func_obj.params)
-        if as_submit and self.function.func_level == ir.Level.HOST:
-            # A distributed HOST submit dispatches to L3, which allocates no
-            # output tensors, so it cannot omit Out/InOut params the way an
-            # Orchestration-level submit can.
-            flavour, lo, hi = "host_submit", n_params, n_params
-        elif as_submit:
-            # For submit (pl.submit / pl.spmd_submit), Out- and InOut-directed
-            # parameters are runtime-allocated outputs that MAY be omitted at
-            # the call site. The lower bound is the count of non-Out/InOut
-            # params; the upper bound is all params (when Out params are passed
-            # explicitly).
-            flavour = "submit"
-            lo = sum(
-                1
-                for d in func_obj.param_directions
-                if d not in (ir.ParamDirection.Out, ir.ParamDirection.InOut)
-            )
-            hi = n_params
-        else:
-            flavour, lo, hi = "call", n_params, n_params
-
-        if lo <= n_args <= hi:
+        if n_args == n_params:
             return
-
-        param_info = [f"{p.name_hint}: {d.name}" for p, d in zip(func_obj.params, func_obj.param_directions)]
-        hint = f"Parameters: {param_info}"
-        if flavour == "host_submit":
-            message = (
-                "Distributed HOST pl.submit(...) requires every callee argument, including "
-                f"Out/InOut tensors; function '{method_name}' expects {hi} argument(s), got {n_args}"
+        message = f"Function '{method_name}' expects {n_params} argument(s), got {n_args}"
+        if as_submit:
+            message += (
+                ". Each pl.submit or pl.spmd_submit requires every callee argument, including "
+                "Out/InOut tensors. Pass trailing Out tensors explicitly."
             )
-        elif flavour == "submit":
-            message = f"Function '{method_name}' expects {lo}..{hi} argument(s), got {n_args}"
-            hint += ". Out/InOut params may be omitted in submit calls."
-        else:
-            message = f"Function '{method_name}' expects {hi} argument(s), got {n_args}"
-        raise ParserTypeError(message, span=span, hint=hint)
+        param_info = [f"{p.name_hint}: {d.name}" for p, d in zip(func_obj.params, func_obj.param_directions)]
+        raise ParserTypeError(message, span=span, hint=f"Parameters: {param_info}")
 
     def parse_kernel_call(
         self,
@@ -469,7 +387,7 @@ class CallParser:
         # their indices for the arg_direction_overrides attr.
         unwrapped_args, no_dep_indices = self.strip_call_arg_markers(arg_nodes)
         args = [self.callbacks.expression(arg) for arg in unwrapped_args]
-        args = self.coerce_declared_scalar_args(func_obj, args, method_name, span, as_submit=as_submit)
+        args = self.coerce_declared_scalar_args(func_obj, args, method_name, span)
         # ``pl.submit`` parses the optional ``deps=[tid, ...]`` (explicit-edge
         # attr) and ``dumps=[tensor, ...]`` (selective dump) kwargs. A plain
         # Call recovers its selective-dump targets from the machine-only
@@ -546,24 +464,19 @@ class CallParser:
         # governed by pl.submit conventions, not by the callee's implicit return.
         if func_obj is not None and not return_types and not as_submit:
             return_types = self.effective_return_types(func_obj)
-        # Argument format checks also apply to void calls and submits whose
-        # only result is a TaskId; retain the existing omitted-output mapping.
         if func_obj is not None:
-            callee_params_for_return, args_for_return = self.call_args_for_return_deduction(
-                func_obj,
-                args,
-                as_submit=as_submit,
-            )
             # Void inline wrappers can still carry independent placeholders.
             # Defer their Tile contracts to expansion; format checks run in either mode.
             return_types = ir.deduce_call_return_type(
-                callee_params_for_return,
-                args_for_return,
+                list(func_obj.params),
+                args,
                 return_types,
                 is_inline=bool(return_types) and func_obj.func_type == ir.FunctionType.Inline,
+                callee=func_obj,
+                worker_dispatch=worker_expr is not None,
             )
-            return_types = self.inline_argument_return_types(func_obj, args, return_types)
-            return_types = self.external_argument_return_types(func_obj, args, return_types)
+            return_types = self.argument_bound_return_types(func_obj, args, return_types)
+            return_types = self.kernel_writeback_types(func_obj, args, return_types)
         return self.make_call_with_return_type(
             gvar,
             args,
@@ -588,8 +501,6 @@ class CallParser:
         args: list[ir.Expr],
         fn_name: str,
         span: ir.Span,
-        *,
-        as_submit: bool = False,
     ) -> list[ir.Expr]:
         """Apply annotated-binding conversion to supplied call arguments.
 
@@ -600,10 +511,9 @@ class CallParser:
             return args
 
         converted = list(args)
-        for arg_index, param, direction, arg in self.call_arg_bindings(func, args, as_submit=as_submit):
-            # A shifted non-scalar argument belongs to the existing call/submit
-            # structural validation. Scalar tuple elements still recurse through
-            # the shared converter below.
+        for arg_index, (param, direction, arg) in enumerate(
+            zip(func.params, func.param_directions, args, strict=True)
+        ):
             if isinstance(param.type, ir.ScalarType) and not isinstance(
                 arg.type, (ir.ScalarType, ir.UnknownType)
             ):
@@ -641,34 +551,37 @@ class CallParser:
             self.derived_return_types_cache[func] = cached
         return list(cached)
 
-    def external_argument_return_types(
+    def kernel_writeback_types(
         self, func: ir.Function, args: list[ir.Expr], return_types: list[ir.Type]
     ) -> list[ir.Type]:
-        """Keep explicit external aliases in the actual argument's descriptor type.
+        """Recover kernel writebacks in the descriptor types of their actual arguments.
 
-        Native deduction above still validates the call. Its symbol substitution
-        can choose a local dimension alias shared by multiple arguments; a
-        writeback must retain its own argument's type to remain assignable.
+        External kernels and shared collective templates return writable parameters
+        in ABI order. A local Tensor formal may alias a DistributedTensor window,
+        and each call can have different shapes or window metadata.
         """
-        if len(args) != len(func.params):
+        if not func.return_types or len(args) != len(func.params):
             return return_types
-        if func not in self.external_return_indices:
-            parameters = {param.unique_id: index for index, param in enumerate(func.params)}
-            aliases = func.attrs.get(EXTERNAL_RETURN_PARAMS_ATTR, [])
-            self.external_return_indices[func] = tuple(
-                parameters[alias.unique_id]
-                for alias in aliases
-                if isinstance(alias, ir.Var) and alias.unique_id in parameters
+        if EXTERNAL_SOURCE_ATTR not in func.attrs and not (
+            func.attrs.get(BUILTIN_TEMPLATE_DIR_ATTR) and func.attrs.get(REQUIRE_CONTIGUOUS_OPERANDS_ATTR)
+        ):
+            return return_types
+        if func not in self.kernel_writeback_indices:
+            self.kernel_writeback_indices[func] = tuple(
+                index
+                for direction in (ir.ParamDirection.InOut, ir.ParamDirection.Out)
+                for index, (param, param_dir) in enumerate(zip(func.params, func.param_directions))
+                if param_dir == direction and isinstance(param.type, ir.TensorType)
             )
-        indices = self.external_return_indices[func]
+        indices = self.kernel_writeback_indices[func]
         if len(indices) != len(return_types):
             return return_types
         return [args[index].type for index in indices]
 
-    def inline_argument_return_types(
+    def argument_bound_return_types(
         self, func: ir.Function, args: list[ir.Expr], return_types: list[ir.Type]
     ) -> list[ir.Type]:
-        """Keep direct inline/Group parameter returns in the caller's descriptor type.
+        """Keep direct parameter returns in the descriptor type passed by the caller.
 
         Different inline operands may specialize one generic symbol differently.
         An unresolved callee symbol cannot survive in a caller's temporary type,
@@ -677,9 +590,9 @@ class CallParser:
         through immutable aliases) are required; computed values and competing
         return paths retain native inference.
         """
-        if func.func_type not in (ir.FunctionType.Inline, ir.FunctionType.Group) or len(args) != len(
-            func.params
-        ):
+        if len(args) != len(func.params):
+            return return_types
+        if func.func_type not in (ir.FunctionType.Inline, ir.FunctionType.Group):
             return return_types
         cached = self.inline_return_provenance_cache.get(func)
         if cached is None:
@@ -1084,25 +997,6 @@ class CallParser:
             return result
         return []
 
-    @staticmethod
-    def validate_call_arg_count(func_name: str, func: ir.Function, got: int, span: ir.Span) -> None:
-        """Validate that the number of call arguments matches the function's parameter count.
-
-        Args:
-            func_name: Name used at the call site (for error messages)
-            func: The target ir.Function
-            got: Number of arguments provided at the call site
-            span: Source span of the call (for error location)
-        """
-        expected = len(func.params)
-        if got != expected:
-            param_info = [f"{p.name_hint}: {d.name}" for p, d in zip(func.params, func.param_directions)]
-            raise ParserTypeError(
-                f"Function '{func_name}' expects {expected} argument(s), got {got}",
-                span=span,
-                hint=f"Parameters: {param_info}",
-            )
-
     def parse_external_function_call(
         self, _local_name: str, ext_func: ir.Function, call: ast.Call
     ) -> ir.Expr:
@@ -1150,10 +1044,10 @@ class CallParser:
             self.dispatch.record_calendar_hash_attr(func_name, call.keywords, extra_attrs, span)
         else:
             self.reject_keyword_args(func_name, call, span)
-        self.validate_call_arg_count(func_name, ext_func, len(call.args), span)
+        self.validate_kernel_call_arity(func_name, ext_func, len(call.args), span)
 
         args = [self.callbacks.expression(arg) for arg in call.args]
-        args = self.coerce_declared_scalar_args(ext_func, args, func_name, span, as_submit=False)
+        args = self.coerce_declared_scalar_args(ext_func, args, func_name, span)
 
         gvar = ir.GlobalVar(func_name)
         return_types = self.effective_return_types(ext_func)
@@ -1164,8 +1058,10 @@ class CallParser:
             # Match method calls: void wrappers validate Tile contracts only
             # after expansion supplies their final arguments. Format checks remain active.
             is_inline=bool(return_types) and ext_func.func_type == ir.FunctionType.Inline,
+            callee=ext_func,
         )
-        return_types = self.inline_argument_return_types(ext_func, args, return_types)
+        return_types = self.argument_bound_return_types(ext_func, args, return_types)
+        return_types = self.kernel_writeback_types(ext_func, args, return_types)
         return self.make_call_with_return_type(gvar, args, return_types, span, extra_attrs=extra_attrs)
 
     @staticmethod

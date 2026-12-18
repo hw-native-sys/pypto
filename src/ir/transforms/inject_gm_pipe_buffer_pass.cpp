@@ -20,19 +20,21 @@
  *
  *   1. Finds every function that issues initialize_pipe ops.
  *   2. Adds a fresh __gm_pipe_buffer Out-tensor parameter to each, propagating
- *      the parameter upward through callers except Orchestration functions,
+ *      the parameter upward through callers except Graph and Orchestration,
  *      which instead get a per-call-site placeholder tensor.create. Codegen
  *      owns the real hardware workspace size and per-pipe offsets.
  *
- * For A5 Scatter GET, the backend supplies the exact size of the sender slots.
+ * For A5 URMA transfers, the backend supplies the exact size of the sender slots.
  * Orchestration allocates that tensor before each dispatch. MIX members share
  * the same argument layout and select their slot by physical sender ID.
  */
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -54,6 +56,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
@@ -62,6 +65,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
 namespace ir {
@@ -79,12 +83,9 @@ struct ScratchSpec {
   int64_t elements;
   DataType dtype;
   bool (*matches)(const CallPtr&);
-  // New scratch arguments precede the user prefix so a Submit can still omit
-  // its trailing Out parameters. Pipe callers keep their existing trailing ABI.
-  bool prepend = false;
 };
 const ScratchSpec kPipeScratch{kGMPipeBufferName, "gm_pipe_buffer_", 1, DataType::FP32,
-                               op_predicates::IsInitializePipe};
+                               op_predicates::IsTilePipeInitializer};
 
 class ScratchUseFinder : public IRVisitor {
  public:
@@ -118,32 +119,6 @@ OpPtr GetCallLikeOpFromStmt(const StmtPtr& stmt) {
   return nullptr;
 }
 
-StmtPtr CloneScopeWithBody(const ScopeStmtPtr& scope, const StmtPtr& body) {
-  if (auto incore = As<InCoreScopeStmt>(scope)) {
-    return std::make_shared<InCoreScopeStmt>(incore->split_, incore->name_hint_, body, incore->span_,
-                                             incore->leading_comments_, incore->attrs_);
-  }
-  if (auto cluster = As<ClusterScopeStmt>(scope)) {
-    return std::make_shared<ClusterScopeStmt>(cluster->name_hint_, body, cluster->span_,
-                                              cluster->leading_comments_, cluster->attrs_);
-  }
-  if (auto hierarchy = As<HierarchyScopeStmt>(scope)) {
-    return std::make_shared<HierarchyScopeStmt>(hierarchy->level_, hierarchy->role_, hierarchy->name_hint_,
-                                                body, hierarchy->span_, hierarchy->leading_comments_,
-                                                hierarchy->attrs_);
-  }
-  if (auto spmd = As<SpmdScopeStmt>(scope)) {
-    return std::make_shared<SpmdScopeStmt>(spmd->core_num_, spmd->sync_start_, spmd->name_hint_, body,
-                                           spmd->span_, spmd->leading_comments_, spmd->attrs_);
-  }
-  if (auto runtime = As<RuntimeScopeStmt>(scope)) {
-    return std::make_shared<RuntimeScopeStmt>(runtime->manual_, runtime->name_hint_, body, runtime->span_,
-                                              runtime->leading_comments_, runtime->attrs_);
-  }
-  INTERNAL_CHECK_SPAN(false, scope->span_) << "Unsupported ScopeStmt kind in InjectGMPipeBuffer";
-  return scope;
-}
-
 void BuildCallGraphFromFunctions(const std::vector<FunctionPtr>& functions,
                                  std::unordered_map<std::string, std::unordered_set<std::string>>& callers,
                                  std::unordered_map<std::string, std::unordered_set<std::string>>& callees) {
@@ -159,14 +134,8 @@ void BuildCallGraphFromFunctions(const std::vector<FunctionPtr>& functions,
             callers[gv->name_].insert(func->name_);
           }
         }
-        if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-          walk(for_stmt->body_->stmts_->stmts_);
-        } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-          walk(if_stmt->then_body_->stmts_->stmts_);
-          const auto& else_body = if_stmt->else_body_;
-          if (!else_body->IsEmpty()) walk(else_body->stmts_->stmts_);
-        } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-          walk(while_stmt->body_->stmts_->stmts_);
+        if (auto control = As<ControlFlowStmt>(stmt)) {
+          control->ForEachBody([&](const ControlFlowBodyPtr& body) { walk(body->stmts_->stmts_); });
         } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
           walk(FlattenBody(scope->body_));
         }
@@ -176,139 +145,33 @@ void BuildCallGraphFromFunctions(const std::vector<FunctionPtr>& functions,
   }
 }
 
-FunctionPtr AddScratchParam(const FunctionPtr& func, const ScratchSpec& scratch) {
-  auto gm_type = std::make_shared<TensorType>(std::vector<int64_t>{scratch.elements}, scratch.dtype,
-                                              std::nullopt, std::nullopt);
-  auto gm_var = std::make_shared<Var>(scratch.param, gm_type, func->span_);
-  auto new_params = func->params_;
-  new_params.insert(scratch.prepend ? new_params.begin() : new_params.end(), gm_var);
-  auto new_directions = func->param_directions_;
-  new_directions.insert(scratch.prepend ? new_directions.begin() : new_directions.end(), ParamDirection::Out);
+// Keep all old writable indices stable, including for URMA. CommCtx arguments
+// are a separately materialized suffix and must stay at the end.
+struct ScratchBinding {
+  VarPtr param;
+  std::ptrdiff_t position;
+  bool writeback;
+};
+using ScratchBindings = std::unordered_map<std::string, ScratchBinding>;
+
+ScratchBinding AddScratchParam(FunctionPtr& func, const ScratchSpec& scratch) {
+  auto type = std::make_shared<TensorType>(std::vector<int64_t>{scratch.elements}, scratch.dtype,
+                                           std::nullopt, std::nullopt);
+  auto param = std::make_shared<Var>(scratch.param, type, func->span_);
+  const auto position =
+      static_cast<std::ptrdiff_t>(func->params_.size() - transform_utils::TrailingCommCtxParamCount(func));
   auto result = MutableCopy(func);
-  result->params_ = new_params;
-  result->param_directions_ = new_directions;
-  return result;
-}
-
-template <typename CallLike>
-ExprPtr WithScratchOperand(const std::shared_ptr<const CallLike>& call, const VarPtr& gm_param,
-                           bool prepend) {
-  auto updated = MutableCopy(call);
-  auto& args = updated->args_;
-  args.insert(prepend ? args.begin() : args.end(), gm_param);
-  for (auto& [key, value] : updated->attrs_) {
-    if (key == kAttrArgDirections) {
-      auto& directions = std::any_cast<std::vector<ArgDirection>&>(value);
-      directions.insert(prepend ? directions.begin() : directions.end(), ArgDirection::OutputExisting);
-    } else if (prepend && key == kAttrArgDirectionOverrides) {
-      for (auto& index : std::any_cast<std::vector<int32_t>&>(value)) ++index;
-    }
+  result->params_.insert(result->params_.begin() + position, param);
+  result->param_directions_.insert(result->param_directions_.begin() + position, ParamDirection::Out);
+  const bool writeback = !func->return_types_.empty();
+  // A single pl.Tuple declaration and N flat results both describe N
+  // writeback slots. Make the extended signature explicit in both cases.
+  if (func->return_types_.size() == 1) {
+    if (auto tuple = As<TupleType>(func->return_types_.front())) result->return_types_ = tuple->types_;
   }
-  return updated;
-}
-
-/// Forward @p gm_param to every call/submit of a function in @p modified_funcs.
-///
-/// Walks one statement level and recurses only into bodies that can hold a
-/// call. Rewritten nodes are mutable copies; a subtree that produces no change
-/// is returned by pointer so unchanged statements stay shared.
-StmtPtr RewriteCallsForGMBuffer(const StmtPtr& body, const std::unordered_set<std::string>& modified_funcs,
-                                const VarPtr& gm_param, bool prepend) {
-  auto stmts = FlattenBody(body);
-  std::vector<StmtPtr> new_stmts;
-  bool any_changed = false;
-  // A call site is rewritten only when its callee took the injected GM pipe parameter.
-  auto should_rewrite = [&](const OpPtr& op) -> bool {
-    auto gv = std::dynamic_pointer_cast<const GlobalVar>(op);
-    return gv && modified_funcs.count(gv->name_);
-  };
-  // Copy-on-write for the two call-like kinds; Submit is not a Call subclass
-  // and must keep its kind and deps.
-  auto try_rewrite_expr = [&](const ExprPtr& expr) -> ExprPtr {
-    if (!expr) return nullptr;
-    if (auto call = std::dynamic_pointer_cast<const Call>(expr)) {
-      if (!should_rewrite(call->op_)) return nullptr;
-      return WithScratchOperand(call, gm_param, prepend);
-    }
-    if (auto submit = std::dynamic_pointer_cast<const Submit>(expr)) {
-      if (!should_rewrite(submit->op_)) return nullptr;
-      return WithScratchOperand(submit, gm_param, prepend);
-    }
-    return nullptr;
-  };
-  auto rewrite_body = [&](const ControlFlowBodyPtr& region) {
-    auto stmts = EnsureFlatSeqStmts(
-        RewriteCallsForGMBuffer(region->stmts_, modified_funcs, gm_param, prepend), region->stmts_);
-    return stmts == region->stmts_ ? region : region->WithStmts(stmts);
-  };
-  // Dispatch on statement kind, recursing into control-flow and scope bodies.
-  for (const auto& stmt : stmts) {
-    if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
-      if (auto rw = try_rewrite_expr(assign->value_)) {
-        auto new_assign = MutableCopy(assign);
-        new_assign->value_ = rw;
-        new_stmts.push_back(std::move(new_assign));
-        any_changed = true;
-        continue;
-      }
-    } else if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) {
-      if (auto rw = try_rewrite_expr(eval->expr_)) {
-        auto new_eval = MutableCopy(eval);
-        new_eval->expr_ = rw;
-        new_stmts.push_back(std::move(new_eval));
-        any_changed = true;
-        continue;
-      }
-    }
-    // Control-flow and scope statements: recurse into the body, and rebuild
-    // the node only when that body changed.
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto nb = rewrite_body(for_stmt->body_);
-      if (nb != for_stmt->body_) {
-        auto new_for = MutableCopy(for_stmt);
-        new_for->body_ = nb;
-        new_stmts.push_back(new_for);
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto nt = rewrite_body(if_stmt->then_body_);
-      auto ne = rewrite_body(if_stmt->else_body_);
-      if (nt != if_stmt->then_body_ || ne != if_stmt->else_body_) {
-        auto new_if = MutableCopy(if_stmt);
-        new_if->then_body_ = nt;
-        new_if->else_body_ = ne;
-        new_stmts.push_back(new_if);
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto nb = rewrite_body(while_stmt->body_);
-      if (nb != while_stmt->body_) {
-        auto new_while = MutableCopy(while_stmt);
-        new_while->body_ = nb;
-        new_stmts.push_back(new_while);
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
-      auto nb = RewriteCallsForGMBuffer(scope->body_, modified_funcs, gm_param, prepend);
-      if (nb != scope->body_) {
-        new_stmts.push_back(CloneScopeWithBody(scope, nb));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else {
-      new_stmts.push_back(stmt);
-    }
-  }
-  // Nothing changed: keep the original node so callers can compare by pointer.
-  if (!any_changed) return body;
-  return SeqStmts::Flatten(std::move(new_stmts), body->span_);
+  if (writeback) result->return_types_.push_back(type);
+  func = result;
+  return {param, position, writeback};
 }
 
 CallPtr CreateScratchTensor(const ScratchSpec& scratch, const Span& span) {
@@ -321,129 +184,133 @@ CallPtr CreateScratchTensor(const ScratchSpec& scratch, const Span& span) {
                                           span);
 }
 
-/// Allocate a private GM buffer for each call/submit of a function in
-/// @p modified_funcs.
-///
-/// Unlike :func:`RewriteCallsForGMBuffer`, each rewritten call gets its own
-/// allocation (``gm_pipe_buffer_<counter>``), returned alongside the rewritten
-/// expression so the caller can place it next to the call it serves.
-StmtPtr RewriteCallsWithPerCallGMBuffer(const StmtPtr& body,
-                                        const std::unordered_set<std::string>& modified_funcs,
-                                        const ScratchSpec& scratch, const Span& span, int& counter) {
-  auto gm_type = std::make_shared<TensorType>(std::vector<int64_t>{scratch.elements}, scratch.dtype,
-                                              std::nullopt, std::nullopt);
-  auto stmts = FlattenBody(body);
-  std::vector<StmtPtr> new_stmts;
-  bool any_changed = false;
-
-  auto should_rewrite = [&](const OpPtr& op) -> bool {
-    auto gv = std::dynamic_pointer_cast<const GlobalVar>(op);
-    return gv && modified_funcs.count(gv->name_);
-  };
-  auto make_gm_create = [&]() -> std::pair<StmtPtr, VarPtr> {
-    std::string var_name = std::string(scratch.prefix) + std::to_string(counter++);
-    auto gm_var = std::make_shared<Var>(var_name, gm_type, span);
-    auto create_call = CreateScratchTensor(scratch, span);
-    auto create_stmt = std::make_shared<AssignStmt>(gm_var, create_call, span);
-    return std::make_pair(StmtPtr(create_stmt), gm_var);
-  };
-  auto try_rewrite = [&](const ExprPtr& expr) -> std::pair<StmtPtr, ExprPtr> {
-    if (!expr) return std::make_pair(StmtPtr{}, ExprPtr{});
-
-    if (auto call = std::dynamic_pointer_cast<const Call>(expr)) {
-      if (!should_rewrite(call->op_)) return std::make_pair(StmtPtr{}, ExprPtr{});
-      auto [create_stmt, gm_var] = make_gm_create();
-
-      // Preserve the original Call's kwargs_ / attrs_ (compiler metadata such as
-      // Call::arg_directions_) by copying rather than reconstructing.
-      return std::make_pair(create_stmt, WithScratchOperand(call, gm_var, scratch.prepend));
-    }
-    if (auto submit = std::dynamic_pointer_cast<const Submit>(expr)) {
-      if (!should_rewrite(submit->op_)) return std::make_pair(StmtPtr{}, ExprPtr{});
-      auto [create_stmt, gm_var] = make_gm_create();
-      return std::make_pair(create_stmt, WithScratchOperand(submit, gm_var, scratch.prepend));
-    }
-    return std::make_pair(StmtPtr{}, ExprPtr{});
-  };
-
-  auto rewrite_body = [&](const ControlFlowBodyPtr& region) {
-    auto rewritten = RewriteCallsWithPerCallGMBuffer(region->stmts_, modified_funcs, scratch, span, counter);
-    auto stmts = EnsureFlatSeqStmts(rewritten, region->stmts_);
-    return stmts == region->stmts_ ? region : region->WithStmts(stmts);
-  };
-  // Dispatch on statement kind, threading each call's allocation in front of
-  // the statement that uses it.
-  for (const auto& stmt : stmts) {
-    if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
-      auto [create, rw] = try_rewrite(assign->value_);
-      if (rw) {
-        new_stmts.push_back(create);
-        auto new_assign = MutableCopy(assign);
-        new_assign->value_ = rw;
-        new_stmts.push_back(std::move(new_assign));
-        any_changed = true;
-        continue;
-      }
-    } else if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) {
-      auto [create, rw] = try_rewrite(eval->expr_);
-      if (rw) {
-        new_stmts.push_back(create);
-        auto new_eval = MutableCopy(eval);
-        new_eval->expr_ = rw;
-        new_stmts.push_back(std::move(new_eval));
-        any_changed = true;
-        continue;
-      }
-    }
-    // Control-flow and scope statements: recurse into the body, and rebuild
-    // the node only when that body changed.
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto nb = rewrite_body(for_stmt->body_);
-      if (nb != for_stmt->body_) {
-        auto new_for = MutableCopy(for_stmt);
-        new_for->body_ = nb;
-        new_stmts.push_back(std::move(new_for));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto nt = rewrite_body(if_stmt->then_body_);
-      auto ne = rewrite_body(if_stmt->else_body_);
-      if (nt != if_stmt->then_body_ || ne != if_stmt->else_body_) {
-        auto new_if = MutableCopy(if_stmt);
-        new_if->then_body_ = nt;
-        new_if->else_body_ = ne;
-        new_stmts.push_back(std::move(new_if));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto nb = rewrite_body(while_stmt->body_);
-      if (nb != while_stmt->body_) {
-        auto new_while = MutableCopy(while_stmt);
-        new_while->body_ = nb;
-        new_stmts.push_back(std::move(new_while));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
-      auto nb = RewriteCallsWithPerCallGMBuffer(scope->body_, modified_funcs, scratch, span, counter);
-      if (nb != scope->body_) {
-        new_stmts.push_back(CloneScopeWithBody(scope, nb));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else {
-      new_stmts.push_back(stmt);
+// The same rewrite handles forwarding inside a Group and per-launch allocation
+// in Graph/Orchestration. The input is SSA with normalized statement bodies.
+class ScratchRewriter : public WritebackRewriter {
+ public:
+  ScratchRewriter(const ScratchSpec& scratch, const ScratchBindings& bindings, const FunctionPtr& func)
+      : scratch_(scratch), bindings_(bindings), flat_returns_(func->return_types_.size() > 1) {
+    auto it = bindings.find(func->name_);
+    if (it != bindings.end()) {
+      param_ = it->second.param;
+      writeback_ = it->second.writeback;
     }
   }
-  if (!any_changed) return body;
-  return SeqStmts::Flatten(std::move(new_stmts), body->span_);
-}
+
+ protected:
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    auto stmt = IRMutator::VisitStmt_(op);
+    auto assign = As<AssignStmt>(stmt);
+    std::vector<StmtPtr> prefix;
+    auto value = RewriteLaunch(assign->value_, prefix);
+    if (value == assign->value_) return stmt;
+
+    auto var = assign->var_;
+    if (value->GetType() != assign->value_->GetType()) {
+      auto types = As<TupleType>(value->GetType());
+      std::vector<int> slots(types ? types->types_.size() - (As<Submit>(value) ? 2 : 1) : 0);
+      std::iota(slots.begin(), slots.end(), 0);
+      value = BindResult(var, value, std::move(slots), prefix);
+      if (!value) return SeqStmts::Flatten(std::move(prefix), op->span_);
+    }
+    auto updated = MutableCopy(assign);
+    updated->value_ = value;
+    prefix.push_back(updated);
+    return SeqStmts::Flatten(std::move(prefix), op->span_);
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
+    auto stmt = IRMutator::VisitStmt_(op);
+    auto eval = As<EvalStmt>(stmt);
+    std::vector<StmtPtr> prefix;
+    auto value = RewriteLaunch(eval->expr_, prefix);
+    if (value == eval->expr_) return stmt;
+    auto updated = MutableCopy(eval);
+    updated->expr_ = value;
+    prefix.push_back(updated);
+    return SeqStmts::Flatten(std::move(prefix), op->span_);
+  }
+
+  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
+    auto stmt = IRMutator::VisitStmt_(op);
+    if (!writeback_ && stmt == op) return stmt;
+    auto updated = MutableCopy(As<ReturnStmt>(stmt));
+    auto& values = updated->value_;
+    if (writeback_ || flat_returns_) FlattenResults(values, op->span_);
+    if (writeback_) values.push_back(param_);
+    return updated;
+  }
+
+ private:
+  ExprPtr RewriteLaunch(const ExprPtr& value, std::vector<StmtPtr>& prefix) {
+    auto call = As<Call>(value);
+    auto submit = As<Submit>(value);
+    if (!call && !submit) return value;
+    auto gv = As<GlobalVar>(call ? call->op_ : submit->op_);
+    auto it = gv ? bindings_.find(gv->name_) : bindings_.end();
+    if (it == bindings_.end()) return value;
+    const auto& binding = it->second;
+    const auto& span = value->span_;
+    VarPtr workspace = param_;
+    if (!workspace) {
+      workspace =
+          std::make_shared<Var>(scratch_.prefix + std::to_string(counter_++), binding.param->GetType(), span);
+      prefix.push_back(std::make_shared<AssignStmt>(workspace, CreateScratchTensor(scratch_, span), span));
+    }
+    auto args = call ? call->args_ : submit->args_;
+    auto attrs = call ? call->attrs_ : submit->attrs_;
+    INTERNAL_CHECK_SPAN(binding.position <= static_cast<std::ptrdiff_t>(args.size()), span)
+        << "Missing arguments for workspace injection into " << gv->name_;
+    args.insert(args.begin() + binding.position, workspace);
+    for (auto iter = attrs.begin(); iter != attrs.end();) {
+      auto& [key, attr] = *iter;
+      if (key == kAttrArgDirections) {
+        auto& dirs = std::any_cast<std::vector<ArgDirection>&>(attr);
+        // An explicit empty list requests inference. DeriveCallDirections
+        // only infers directions when the attribute is absent.
+        if (dirs.empty()) {
+          iter = attrs.erase(iter);
+          continue;
+        }
+        dirs.insert(dirs.begin() + binding.position, ArgDirection::OutputExisting);
+      } else if (key == kAttrArgDirectionOverrides) {
+        for (auto& index : std::any_cast<std::vector<int32_t>&>(attr)) {
+          if (index >= binding.position) ++index;
+        }
+      }
+      ++iter;
+    }
+
+    auto type = value->GetType();
+    if (binding.writeback) {
+      // Preserve caller-local shape symbols and the trailing completion handle.
+      auto tuple = As<TupleType>(type);
+      auto types = tuple ? tuple->types_ : std::vector<TypePtr>{type};
+      INTERNAL_CHECK_SPAN(!submit || types.size() >= 2, span) << "Missing Submit writeback or task ID";
+      if (submit) {
+        types.pop_back();  // MakeCallResultType appends the task ID after all writebacks.
+        if (types.size() == 1) {
+          if (auto packed = As<TupleType>(types.front())) types = packed->types_;
+        }
+      }
+      types.push_back(workspace->GetType());
+      type = MakeCallResultType(types, submit != nullptr);
+    }
+    if (submit) {
+      return std::make_shared<Submit>(submit->op_, std::move(args), submit->deps_, submit->kwargs_,
+                                      std::move(attrs), type, span, submit->core_num_, submit->sync_start_,
+                                      submit->allow_early_resolve_, submit->predicate_);
+    }
+    return std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, std::move(attrs), type, span);
+  }
+
+  const ScratchSpec& scratch_;
+  const ScratchBindings& bindings_;
+  bool flat_returns_;
+  bool writeback_ = false;
+  VarPtr param_;
+  int counter_ = 0;
+};
 
 bool InjectScratchInPlace(std::vector<FunctionPtr>& functions, const ScratchSpec& scratch) {
   std::unordered_map<std::string, FunctionPtr*> func_by_name;
@@ -490,53 +357,21 @@ bool InjectScratchInPlace(std::vector<FunctionPtr>& functions, const ScratchSpec
     }
   }
 
+  ScratchBindings bindings;
   for (auto& func : functions) {
     if (needs_gm_param.count(func->name_) && !HasScratchParam(func, scratch)) {
-      func = AddScratchParam(func, scratch);
+      auto binding = AddScratchParam(func, scratch);
+      bindings.emplace(func->name_, std::move(binding));
     }
   }
-
   for (auto& func : functions) {
-    if (!needs_gm_param.count(func->name_)) continue;
-
-    VarPtr gm_param;
-    for (const auto& p : func->params_) {
-      if (p->name_hint_ == scratch.param) {
-        gm_param = p;
-        break;
-      }
+    if (!func->body_ ||
+        (!needs_gm_param.count(func->name_) && !orch_needs_tensor_create.count(func->name_))) {
+      continue;
     }
-    INTERNAL_CHECK_SPAN(gm_param, func->span_)
-        << "Internal error: " << func->name_ << " should have " << scratch.param;
-
-    std::unordered_set<std::string> mod_callees;
-    auto ci = callees.find(func->name_);
-    if (ci != callees.end()) {
-      for (const auto& c : ci->second) {
-        if (needs_gm_param.count(c)) mod_callees.insert(c);
-      }
-    }
-
-    if (!mod_callees.empty()) {
-      auto nb = RewriteCallsForGMBuffer(func->body_, mod_callees, gm_param, scratch.prepend);
-      auto updated = MutableCopy(func);
-      updated->body_ = nb;
-      func = updated;
-    }
-  }
-
-  for (auto& func : functions) {
-    // Must stay in lockstep with the boundary marking above: widening only one
-    // side leaves a caller passing the old arity to a rewritten ``__gm_pipe_buffer``.
-    if (!orch_needs_tensor_create.count(func->name_)) continue;
-
-    const std::unordered_set<std::string>& mod_callees = needs_gm_param;
-    if (mod_callees.empty()) continue;
-
-    int counter = 0;
-    auto new_body = RewriteCallsWithPerCallGMBuffer(func->body_, mod_callees, scratch, func->span_, counter);
+    ScratchRewriter rewriter(scratch, bindings, func);
     auto updated = MutableCopy(func);
-    updated->body_ = new_body;
+    updated->body_ = rewriter.VisitStmt(func->body_);
     func = updated;
   }
   return true;
@@ -562,14 +397,14 @@ Pass InjectGMPipeBuffer() {
     bool changed = cc && cc->requires_gm_pipe_buffer && InjectScratchInPlace(functions, kPipeScratch);
     const auto bytes = urma ? urma->scatter_scratch_bytes : 0;
     if (bytes > 0) {
-      changed |= InjectScratchInPlace(
-          functions, {backend::kUrmaScatterScratchParam, "urma_scatter_scratch_", bytes, DataType::UINT8,
-                      [](const CallPtr& op) {
-                        // One shared scratch serves both directions: the slot is per
-                        // physical AIV and a Gather pair fits the same 64-byte line.
-                        return IsOp(op, "pld.tile.get_async") || IsOp(op, "pld.tile.put_async");
-                      },
-                      true});
+      changed |= InjectScratchInPlace(functions, {backend::kUrmaScatterScratchParam, "urma_scatter_scratch_",
+                                                  bytes, DataType::UINT8, [](const CallPtr& op) {
+                                                    // One shared scratch serves both directions: the slot is
+                                                    // per physical AIV and a Gather pair fits the same
+                                                    // 64-byte line.
+                                                    return IsOp(op, "pld.tile.get_async") ||
+                                                           IsOp(op, "pld.tile.put_async");
+                                                  }});
     }
     if (!changed) return program;
     return std::make_shared<Program>(functions, program->name_, program->span_);

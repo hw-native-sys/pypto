@@ -49,6 +49,10 @@ bool CopiesAgreeOnOverlap(const ExprPtr& first_src, const ExprPtr& first_dst, co
 // hardware memory space, even when their MemRef windows match.
 bool SameKnownTileMemorySpace(const TileTypePtr& lhs, const TileTypePtr& rhs);
 
+// After packing, publish the common Acc window of both visited arms to subsequent uses.
+IfStmtPtr RefreshAccumulatorIfResults(const IfStmtPtr& branch,
+                                      const std::function<void(size_t, const VarPtr&)>& remap);
+
 // One collection and a monotonically increasing suffix avoid repeated name
 // scans when fanout transfers share a source or reconciliation runs after reuse.
 class StorageNameSupply : public IRVisitor {

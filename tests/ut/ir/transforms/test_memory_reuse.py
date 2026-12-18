@@ -7562,6 +7562,41 @@ class TestForbidOutputAlias:
             f"row_sum output must not alias its tmp buffer, but both bind to {bases['s']}"
         )
 
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("rows", [63, 64])
+    def test_a5_binary_col_sum_output_is_disjoint_from_scratch(self, rows, planner):
+        scratch_rows = (rows + 1) // 2
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[rows, 192], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 192], pl.FP32]],
+                kept: pl.Out[pl.Tensor[[rows, 192], pl.FP32]],
+            ) -> tuple[pl.Tensor[[1, 192], pl.FP32], pl.Tensor[[rows, 192], pl.FP32]]:
+                source = pl.load(x, [0, 0], [rows, 192])
+                scratch = pl.tile.create([scratch_rows, 192], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                result = pl.tile.col_sum(source, scratch)
+                sums = pl.store(result, [0, 0], out)
+                # Keep the source live so the planner has only scratch available for reuse at col_sum.
+                incremented = pl.add(source, 1)
+                saved = pl.store(incremented, [0, 0], kept)
+                return sums, saved
+
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            after = passes.infer_tile_memory_space()(Before)
+            after = passes.init_mem_ref()(after)
+            after = passes.materialize_semantic_aliases()(after)
+            if planner == passes.MemoryPlanner.PYPTO:
+                after = passes.memory_reuse()(after)
+            after = passes.allocate_memory_addr()(after)
+        ranges = _collect_allocated_tile_ranges(after)
+        scratch_start, scratch_size = ranges["scratch"]
+        result_start, result_size = ranges["result"]
+        assert result_start + result_size <= scratch_start or scratch_start + scratch_size <= result_start
+
     def test_forbidden_input_reached_through_view_is_honored(self):
         """A not_inplace_safe op reading a VIEW of its input must still not alias it.
 
@@ -9517,6 +9552,47 @@ class TestChainedInPlaceIfPhis:
     sibling arm with a same-space `tile.move` no target can lower, and leaves the
     phi buffer unwritten on the taken arm.
     """
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    @pytest.mark.parametrize("nested_loop", [False, True])
+    def test_chained_conditional_matmul_acc_reuses_previous_acc(
+        self, ascend_backend, buffer_ir, nested_loop, pass_verification_instruments
+    ):
+        """The first if's Acc result feeds the next update directly or through a loop init (#3877)."""
+        update = "acc = pl.matmul_acc(acc, lhs, rhs)"
+        if nested_loop:
+            update = f"for _half in pl.range(2):\n                    {update}"
+        before = pl.parse_program(f"""
+@pl.program
+class Projection:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(
+        self,
+        x: pl.Tensor[[64, 256], pl.BF16],
+        y: pl.Tensor[[128, 64], pl.BF16],
+        z: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
+    ) -> pl.Tensor[[64, 128], pl.FP32]:
+        a = pl.load(x, [0, 0], [64, 256], target_memory=pl.Mem.Mat)
+        b = pl.load(y, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.extract(a, 0, 0, [64, 128], target_memory=pl.Mem.Left)
+        rhs = pl.tile.extract(b, 0, 0, [128, 64], target_memory=pl.Mem.Right)
+        first = pl.tile.extract(a, 0, 128, [64, 128], target_memory=pl.Mem.Left)
+        prev = pl.matmul(first, rhs)
+        z = pl.store(prev, [0, 0], z)
+        acc = pl.create_tile([64, 64], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+        for wave in pl.range(4):
+            if wave == 0:
+                acc = pl.matmul(lhs, rhs)
+            if wave > 0:
+                {update}
+        z = pl.store(acc, [0, 64], z)
+        return z
+""")
+        with passes.PassContext(pass_verification_instruments, enable_buffer_ir=buffer_ir):
+            after = _run_pipeline(passes.convert_to_ssa()(before))
+        _assert_single_acc_buffer_no_move(after, "chained conditional matmul_acc")
+        _assert_if_phi_arms_write_the_phi_buffer(after)
 
     def test_chained_conditional_gather_row_shares_one_l1_buffer(self, ascend_backend):
         """Two chained `if`s over one in-place `gather_row` keep a single L1 buffer.

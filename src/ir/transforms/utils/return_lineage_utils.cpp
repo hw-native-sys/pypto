@@ -37,6 +37,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace ir {
@@ -47,7 +48,7 @@ namespace {
 using op_predicates::IsBuiltinOp;
 
 // Borrow the original operands without allocating a Call view for each tuple
-// projection. Submit keeps its original compact argument list and result type.
+// projection. Submit keeps its original argument list and result type.
 struct CallLikeView {
   OpPtr op;
   const std::vector<ExprPtr>* args = nullptr;
@@ -68,38 +69,25 @@ ParamIndexMap IndexParams(const std::vector<VarPtr>& params) {
   return result;
 }
 
-// External functions have no executable IR body. Their result identities are
-// a declaration contract, not an inference from the set of writable arguments.
-// A missing contract is unambiguous only for a complete, ordered set of writable
-// parameters; subsets and reordered results require explicit references.
+// A declaration-only kernel's writable tensor parameters define its result identities.
 std::vector<std::optional<size_t>> ExternalReturnedParamIndices(const FunctionPtr& func) {
-  std::vector<VarPtr> returned;
-  if (func->HasAttr(kAttrExternalReturnParams)) {
-    returned = func->GetAttr<std::vector<VarPtr>>(kAttrExternalReturnParams);
-  } else {
-    if (func->return_types_.empty()) return {};
+  if (func->return_types_.empty()) return {};
+  std::vector<size_t> writable;
+  for (auto direction : {ParamDirection::InOut, ParamDirection::Out}) {
     for (size_t i = 0; i < func->params_.size(); ++i) {
-      const auto direction = func->param_directions_[i];
-      if (direction == ParamDirection::Out || direction == ParamDirection::InOut) {
-        returned.push_back(func->params_[i]);
+      if (func->param_directions_[i] == direction && AsTensorTypeLike(func->params_[i]->GetType())) {
+        writable.push_back(i);
       }
     }
   }
-  CHECK_SPAN(returned.size() == func->return_types_.size(), func->span_)
-      << "External kernel '" << func->name_ << "' declares " << func->return_types_.size()
-      << " results but its returned parameter contract has " << returned.size()
-      << " entries. Declare the returned tensor parameters explicitly with " << kAttrExternalReturnParams;
-
-  const auto param_indices = IndexParams(func->params_);
-  std::vector<std::optional<size_t>> result;
-  result.reserve(returned.size());
-  for (size_t i = 0; i < returned.size(); ++i) {
-    auto it = param_indices.find(returned[i].get());
-    CHECK_SPAN(it != param_indices.end(), func->span_)
-        << "External kernel '" << func->name_ << "' return " << i << " must reference its own parameter";
-    const auto param_type = AsTensorTypeLike(returned[i]->GetType());
+  CHECK_SPAN(writable.size() == func->return_types_.size(), func->span_)
+      << "External kernel '" << func->name_ << "' declares " << func->return_types_.size() << " results for "
+      << writable.size() << " writable tensor parameters";
+  for (size_t i = 0; i < writable.size(); ++i) {
+    const auto param_type = AsTensorTypeLike(func->params_[writable[i]]->GetType());
     const auto return_type = AsTensorTypeLike(func->return_types_[i]);
-    CHECK_SPAN(param_type && return_type && param_type->dtype_ == return_type->dtype_ &&
+    CHECK_SPAN(return_type && param_type->GetKind() == return_type->GetKind() &&
+                   param_type->dtype_ == return_type->dtype_ &&
                    param_type->shape_.size() == return_type->shape_.size(),
                func->span_)
         << "External kernel '" << func->name_ << "' return " << i
@@ -107,13 +95,14 @@ std::vector<std::optional<size_t>> ExternalReturnedParamIndices(const FunctionPt
     // MemRefs and lowering-specific views may differ after memory assignment;
     // the declaration promises the logical tensor shape, not storage metadata.
     for (size_t axis = 0; axis < param_type->shape_.size(); ++axis) {
-      CHECK_SPAN(structural_equal(param_type->shape_[axis], return_type->shape_[axis]), func->span_)
+      CHECK_SPAN(
+          ProveValidExtentEqual(param_type->shape_[axis], return_type->shape_[axis]) == ProofResult::kTrue,
+          func->span_)
           << "External kernel '" << func->name_ << "' return " << i
           << " has a different shape from its returned parameter at axis " << axis;
     }
-    result.emplace_back(it->second);
   }
-  return result;
+  return {writable.begin(), writable.end()};
 }
 
 // Per-body index: topmost ReturnStmt, per-var defining AssignStmt, loop-carry
@@ -157,13 +146,9 @@ class BodyIndexCollector : public IRVisitor {
     }
     IRVisitor::VisitStmt_(launch);
   }
-  void VisitStmt_(const ForStmtPtr& for_stmt) override {
-    RecordCarries(for_stmt->iter_args_, for_stmt->return_vars_, for_stmt->body_);
-    IRVisitor::VisitStmt_(for_stmt);
-  }
-  void VisitStmt_(const WhileStmtPtr& while_stmt) override {
-    RecordCarries(while_stmt->iter_args_, while_stmt->return_vars_, while_stmt->body_);
-    IRVisitor::VisitStmt_(while_stmt);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    RecordCarries(loop->iter_args_, loop->return_vars_, loop->body_);
+    IRVisitor::VisitLoopStmt_(loop);
   }
   void VisitStmt_(const IfStmtPtr& if_stmt) override {
     if (collect_if_merges_) RecordMergeSources(if_stmt);
@@ -231,25 +216,33 @@ struct TraceContext {
   std::vector<const Function*> call_stack;
   std::unordered_set<const Function*> active_functions;
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> memo;
-  std::unordered_map<const Function*, size_t> trailing_ctx_counts;
   std::optional<structural_comparison_detail::TypeComparisonCache> type_comparisons;
   size_t query_depth = 0;
   bool require_terminal_returns = false;
+  bool trace_inline_calls = false;
+  // Inline analysis can prove more aliases than substitution, but can keep
+  // ambiguous host returns unknown. Neither other mode can reuse its results.
+  decltype(memo) inline_memo;
+  decltype(memo) inline_tuple_memo;
   // Strict queries must not reuse maps computed without recursive validation.
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> strict_memo;
 
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> strict_tuple_memo;
 
   auto& ReturnMaps(bool project_tuple = false) {
+    if (trace_inline_calls && !require_terminal_returns) {
+      return project_tuple ? inline_tuple_memo : inline_memo;
+    }
     if (project_tuple) return strict_tuple_memo;
     return require_terminal_returns ? strict_memo : memo;
   }
 
   void ClearCache() {
     memo.clear();
+    inline_memo.clear();
+    inline_tuple_memo.clear();
     strict_memo.clear();
     strict_tuple_memo.clear();
-    trailing_ctx_counts.clear();
     type_comparisons.reset();
   }
 };
@@ -263,21 +256,11 @@ TraceContext& Ctx() {
 // nested function query must not clear maps still needed by the outer batch.
 using TraceQueryGuard = ScopedTraceCache;
 
-// Map a callee parameter back to its actual argument using Submit::args_'s
-// prefix / omitted-Out gap / CommCtx suffix contract. Call's full coverage is
-// the gap==0 case; wrapper Call views use this same compact-list mapping.
 ExprPtr ParamArgument(const CallLikeView& call, const FunctionPtr& callee, size_t param_index) {
-  if (!call.args || param_index >= callee->params_.size()) return nullptr;
-  const auto& args = *call.args;
-  auto& counts = Ctx().trailing_ctx_counts;
-  auto [it, inserted] = counts.try_emplace(callee.get(), 0);
-  if (inserted) it->second = transform_utils::TrailingCommCtxParamCount(callee);
-  const size_t ctx_count = it->second;
-  if (args.size() < ctx_count || args.size() > callee->params_.size()) return nullptr;
-  const size_t prefix = args.size() - ctx_count;
-  if (param_index < prefix) return args[param_index];
-  if (param_index < callee->params_.size() - ctx_count) return nullptr;
-  return args[param_index - (callee->params_.size() - args.size())];
+  if (!call.args || call.args->size() != callee->params_.size() || param_index >= call.args->size()) {
+    return nullptr;
+  }
+  return (*call.args)[param_index];
 }
 
 std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& func,
@@ -440,7 +423,7 @@ ExprPtr ResolveTupleElement(const ExprPtr& tuple, int64_t position, const BodyIn
   // may ask for its separate element map through ordinary Calls. For an
   // unannotated Call, distinguish one inferred tuple value from flat results
   // using the flat map's arity and the parser's inferred Call type.
-  const bool can_project = Ctx().require_terminal_returns && As<Call>(source);
+  const bool can_project = Ctx().trace_inline_calls && As<Call>(source);
   const bool declared_tuple = callee->return_types_.size() == 1 && As<TupleType>(callee->return_types_[0]);
   if (declared_tuple && !can_project) return nullptr;
   const bool inferred_tuple = can_project && callee->return_types_.empty() &&
@@ -550,7 +533,7 @@ std::optional<VarLineage> TraceTupleControlElement(const ExprPtr& tuple, int64_t
                                                    const BodyIndexCollector& index,
                                                    const ParamIndexMap& param_indices,
                                                    const ProgramPtr& program, LineageMemo& memo) {
-  if (!Ctx().require_terminal_returns || position < 0) return std::nullopt;
+  if (!Ctx().trace_inline_calls || position < 0) return std::nullopt;
   const auto source = AsVarLike(ResolveTupleSource(tuple, index, program, memo.tuple_sources));
   if (!source) return std::nullopt;
   auto merge = index.tuple_merge_srcs.find(source.get());
@@ -792,12 +775,12 @@ VarLineage TraceExpr(const ExprPtr& expr, const BodyIndexCollector& index, const
     if (auto merged = TraceTupleControlElement(projection->tuple_, projection->index_, index, param_indices,
                                                program, memo)) {
       lineage = *merged;
-    } else if (Ctx().require_terminal_returns || !transform_utils::ExprContainsCallLike(expr)) {
+    } else if (Ctx().trace_inline_calls || !transform_utils::ExprContainsCallLike(expr)) {
       auto selected =
           ResolveTupleElement(projection->tuple_, projection->index_, index, program, memo.tuple_sources);
       lineage = TraceExpr(selected, index, param_indices, program, memo);
     }
-  } else if (Ctx().require_terminal_returns) {
+  } else if (Ctx().trace_inline_calls) {
     // Raw HOST binding analyzes the callee without rewriting it. A direct
     // call has no SSA result Var, but uses the same return and writeback
     // contracts as assigned calls. Normalization must keep its side effects.
@@ -1098,7 +1081,7 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     if (!projected_type) return record({});
     return record(TraceReturnSiteParamIndices(index, param_indices, program, &projected_type->types_));
   }
-  if (ctx.require_terminal_returns && declared_arity > 1) {
+  if (ctx.trace_inline_calls && declared_arity > 1) {
     return record(TraceReturnSiteParamIndices(index, param_indices, program, &func->return_types_));
   }
   if (index.returns.size() > 1) {
@@ -1133,16 +1116,19 @@ std::vector<std::optional<size_t>> TraceBodyExprsToParamIndices(
 
 }  // namespace
 
-ScopedTraceCache::ScopedTraceCache(bool require_terminal_returns)
-    : previous_require_terminal_returns_(Ctx().require_terminal_returns) {
+ScopedTraceCache::ScopedTraceCache(bool require_terminal_returns, bool trace_inline_calls)
+    : previous_require_terminal_returns_(Ctx().require_terminal_returns),
+      previous_trace_inline_calls_(Ctx().trace_inline_calls) {
   ++Ctx().query_depth;
   Ctx().require_terminal_returns |= require_terminal_returns;
+  Ctx().trace_inline_calls |= require_terminal_returns || trace_inline_calls;
 }
 
 ScopedTraceCache::~ScopedTraceCache() {
   auto& ctx = Ctx();
   --ctx.query_depth;
   ctx.require_terminal_returns = previous_require_terminal_returns_;
+  ctx.trace_inline_calls = previous_trace_inline_calls_;
   if (ctx.query_depth == 0 && ctx.call_stack.empty()) ctx.ClearCache();
 }
 

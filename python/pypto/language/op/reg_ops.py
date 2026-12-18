@@ -65,14 +65,25 @@ def load(
     *,
     lanes: int,
     block_stride: int | None = None,
+    repeat_block: bool = False,
 ) -> Reg:
     """Read initialized elements from a Vec Tile.
 
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
     VMI layout lowering selects the physical load distribution.
     With block_stride, read whole 32-byte blocks with a static stride in blocks.
+    A block-strided FP8E4M3FN load requires 256 lanes and a statically known
+    32-byte aligned address, including the Tile view and allocation offsets.
+
+    With repeat_block=True, read one aligned 32-byte block of FP32 or UINT32
+    at a static element offset. Each of the 64 lanes reads tile[offset + i % 8].
+    Omit block_stride in this mode.
     """
-    kwargs = {"lanes": _lanes(lanes)}
+    if type(repeat_block) is not bool:
+        raise TypeError(f"repeat_block must be a compile-time bool, got {type(repeat_block).__name__}")
+    kwargs: dict[str, Any] = {"lanes": _lanes(lanes)}
+    if repeat_block:
+        kwargs["repeat_block"] = True
     stride = _normalize_reg_block_stride(block_stride)
     if stride is not None:
         kwargs["block_stride"] = stride
@@ -106,15 +117,39 @@ def store(
     return Tile(expr=_call("store", args, **kwargs))
 
 
-def broadcast(scalar: Reg | Scalar | ir.Expr | int | float, *, lanes: int, dtype: DataType) -> Reg:
-    """Broadcast a scalar or one-lane VecReg without implicitly casting its dtype."""
-    return Reg(_call("broadcast", [_expr(scalar, dtype)], lanes=_lanes(lanes), dtype=dtype))
+def broadcast(
+    scalar: Reg | Scalar | ir.Expr | int | float,
+    mask: Reg | ir.Expr | None = None,
+    *,
+    lanes: int,
+    dtype: DataType,
+) -> Reg:
+    """Broadcast a scalar or one-lane VecReg without implicitly casting its dtype.
+
+    The optional destination mask selects active lanes. Inactive lanes become zero.
+    """
+    args = [_expr(scalar, dtype)]
+    if mask is not None:
+        args.append(_expr(mask))
+    return Reg(_call("broadcast", args, lanes=_lanes(lanes), dtype=dtype))
+
+
+def duplicate_highest(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None) -> Reg:
+    """Broadcast the last lane of a full 256-byte VecReg to active output lanes.
+
+    The optional mask controls the destination only. Inactive lanes become
+    zero even when the highest source lane is outside the mask.
+    """
+    args = [_expr(value)]
+    if mask is not None:
+        args.append(_expr(mask))
+    return Reg(_call("duplicate_highest", args))
 
 
 def index_gen(
     base: Scalar | ir.Expr | int | float, *, lanes: int, dtype: DataType, order: str = "ascending"
 ) -> Reg:
-    """Generate ascending lane indices beginning at base."""
+    """Generate `base + i` (ascending) or `base - i` (descending) at lane i."""
     return Reg(_call("index_gen", [_expr(base, dtype)], lanes=_lanes(lanes), dtype=dtype, order=order))
 
 
@@ -273,9 +308,59 @@ def compare(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, seed: Reg | ir.Expr, *, pred
     return Reg(_call("compare", [_expr(lhs), _expr(rhs), _expr(seed)], predicate=predicate))
 
 
-def select(mask: Reg | ir.Expr, true_value: Reg | ir.Expr, false_value: Reg | ir.Expr) -> Reg:
-    """Select each lane from true_value or false_value."""
-    return Reg(_call("select", [_expr(mask), _expr(true_value), _expr(false_value)]))
+def _vector_type(value: object) -> ir.RegType | None:
+    expr = value.unwrap() if isinstance(value, Reg) else value
+    if (
+        isinstance(expr, ir.Expr)
+        and isinstance(expr.type, ir.RegType)
+        and expr.type.kind == ir.RegKind.VecReg
+    ):
+        return expr.type
+    return None
+
+
+def select(
+    mask: Reg | ir.Expr,
+    true_value: Reg | Scalar | ir.Expr | int | float,
+    false_value: Reg | Scalar | ir.Expr | int | float,
+) -> Reg:
+    """Select lanes under a MaskReg, broadcasting a scalar branch to the other VecReg's type."""
+    mask_expr = _expr(mask)
+    if not isinstance(mask_expr.type, ir.RegType) or mask_expr.type.kind != ir.RegKind.MaskReg:
+        raise TypeError("reg.select requires a MaskReg condition")
+    true_type = _vector_type(true_value)
+    false_type = _vector_type(false_value)
+    if true_type is not None and false_type is not None:
+        return Reg(_call("select", [mask_expr, _expr(true_value), _expr(false_value)]))
+
+    vector = true_type or false_type
+    if vector is None:
+        raise TypeError("reg.select requires at least one VecReg value operand")
+    lanes, dtype = vector.shape, vector.dtype
+    assert lanes is not None and dtype is not None  # VecReg geometry
+    if lanes != mask_expr.type.shape:
+        raise TypeError(f"reg.select mask has {mask_expr.type.shape} lanes, but VecReg has {lanes} lanes")
+    scalar = _expr(false_value if true_type is not None else true_value, dtype)
+    if isinstance(scalar, ir.ConstBool):
+        raise TypeError("reg.select does not accept bool values")
+    if not isinstance(scalar.type, ir.ScalarType) or scalar.type.dtype != dtype:
+        raise TypeError(f"reg.select requires a VecReg or scalar with dtype {dtype}, got {scalar.type}")
+    expanded = broadcast(scalar, lanes=lanes, dtype=dtype).unwrap()
+    branches = [_expr(true_value), expanded] if true_type is not None else [expanded, _expr(false_value)]
+    return Reg(_call("select", [mask_expr, *branches]))
+
+
+def copy(dst: Reg | ir.Expr, src: Reg | ir.Expr, mask: Reg | ir.Expr) -> Reg:
+    """Return src on active lanes and dst on inactive lanes.
+
+    The vectors must have the same dtype and the mask must match their lane count.
+    """
+    return Reg(_call("copy", [_expr(dst), _expr(src), _expr(mask)]))
+
+
+def copy_mask(src_mask: Reg | ir.Expr, control_mask: Reg | ir.Expr) -> Reg:
+    """Copy the source predicate on active control lanes and clear other lanes."""
+    return Reg(_call("copy_mask", [_expr(src_mask), _expr(control_mask)]))
 
 
 def mask_and(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr) -> Reg:
@@ -283,9 +368,12 @@ def mask_and(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr) -> Reg:
     return Reg(_call("mask_and", [_expr(lhs), _expr(rhs)]))
 
 
-def mask_or(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr) -> Reg:
-    """Compute boolean mask or."""
-    return Reg(_call("mask_or", [_expr(lhs), _expr(rhs)]))
+def mask_or(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, control_mask: Reg | ir.Expr | None = None) -> Reg:
+    """Compute boolean OR and clear lanes outside the optional control mask."""
+    args = [_expr(lhs), _expr(rhs)]
+    if control_mask is not None:
+        args.append(_expr(control_mask))
+    return Reg(_call("mask_or", args))
 
 
 def mask_xor(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr) -> Reg:
@@ -293,9 +381,12 @@ def mask_xor(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr) -> Reg:
     return Reg(_call("mask_xor", [_expr(lhs), _expr(rhs)]))
 
 
-def mask_not(value: Reg | ir.Expr) -> Reg:
-    """Invert a boolean mask."""
-    return Reg(_call("mask_not", [_expr(value)]))
+def mask_not(value: Reg | ir.Expr, control_mask: Reg | ir.Expr | None = None) -> Reg:
+    """Invert a boolean mask and clear lanes outside the optional control mask."""
+    args = [_expr(value)]
+    if control_mask is not None:
+        args.append(_expr(control_mask))
+    return Reg(_call("mask_not", args))
 
 
 def mask_prefix_sum(mask: Reg | ir.Expr) -> Reg:
@@ -345,7 +436,7 @@ def sqrt(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str 
 
 
 def bitwise_not(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero") -> Reg:
-    """Apply bitwise_not lane-wise; inactive masked lanes become zero."""
+    """Invert integer or FP16/FP32 storage bits; inactive lanes become zero."""
     return _unary("bitwise_not", value, mask, pmode)
 
 
@@ -366,7 +457,11 @@ def bitwise_or(
 def bitwise_xor(
     lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero"
 ) -> Reg:
-    """Apply bitwise_xor to same-type integer registers with optional predication."""
+    """XOR same-type integer registers on active lanes.
+
+    Inactive lanes become zero by default. With an explicit mask and
+    ``pmode="merge"``, inactive lanes retain the bits of ``lhs``.
+    """
     return _binary("bitwise_xor", lhs, rhs, mask, pmode)
 
 

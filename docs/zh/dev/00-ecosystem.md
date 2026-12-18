@@ -112,9 +112,10 @@ Python DSL → IR（不可变树）→ Pass Pipeline（20+ passes）→ CodeGen
 [`tests/ci/pypto_lib_compile.json`](../../../tests/ci/pypto_lib_compile.json)
 中列出的命名用例，按平台看护精选的独立算子：
 
-- **A5：** `models/deepseek_v4_1_flash/` 下的 9 个入口：`compressor`、
-  `sparse_attention`、`gate`、`expert_routed`、`expert_shared`、`hc`、`o_proj`、
-  `engram` 和 `lm_head`。
+- **A5** 运行 `models/deepseek_v4_1_flash/` 下的 8 个用例，覆盖 `compressor`、
+  `engram`、`mega_moe`（`bounds` 和 `shared` 两个用例）、`gate`、`hc`、`lm_head`
+  和 `flashmla`。等 [pypto-lib 的编译复用修复](https://github.com/hw-native-sys/pypto-lib/pull/2275)
+  使 `o_proj` 能在 1800 秒内完成编译后，将其加回清单。
 - **A2/A3：** `models/deepseek_v4_flash_lowlat/` 下的 10 个入口：
   `decode_compressor_ratio128`、`decode_compressor_ratio4`、`decode_sparse_attn_swa`、
   `expert_routed`、`gate`、`hc_post`、`hc_pre`、`o_proj_tp`、`qkv_proj_rope` 和
@@ -246,6 +247,11 @@ ISA 头文件；但它永远不会被*读取* —— 环境里的值不等于 pi
 - 管理设备内存、同步和握手协议
 
 **与 pypto 的接口：** pypto 生成的 orchestration C++ 代码使用 simpler runtime API（`rt_submit_task`、`make_tensor_external` 等），simpler 实现该 API。运行时 API 是 pypto orchestration codegen 和 simpler 之间的契约。
+
+为 A2/A3 真机构建 Simpler 时，即使只用 SDMA，也需要 HCCP 和 libibverbs 开发头文件。
+构建 `runtime/` 前，将 `PTO_HCCP_INCLUDE_DIR` 设为 `hccp.h` 和 `hccp_common.h` 所在的目录。
+如果默认搜索路径中找不到 `infiniband/verbs.h`，将包含 `infiniband/` 的目录加入
+`CMAKE_INCLUDE_PATH`。仅构建模拟器时无需这些头文件。
 
 #### runtime pin {#the-runtime-pin}
 

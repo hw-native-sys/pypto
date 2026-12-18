@@ -48,7 +48,8 @@ def alloc_window_buffer(
         size: Per-rank allocation size in bytes (``int`` or scalar
             :class:`ir.Expr`).
         name: Unique buffer identifier, kwarg-only.
-        memory_source: Physical backing, "device" or "host". Host requires URMA resources.
+        memory_source: Physical backing, "device" or "host". The compiler infers
+            workspace requirements from the target and the window's uses.
         init: Non-empty runtime source key for a Host window. Bind rank-ordered binary files or
             contiguous CPU tensors through DistributedWorker(window_sources=...) after compilation.
         span: Optional source span (auto-captured if absent).
@@ -428,7 +429,7 @@ def allreduce(
     op: ReduceOp = ReduceOp.Sum,
     *,
     mode: str = "mesh",
-    core_num: int = 1,
+    core_num: int | Expr = 1,
     span: Span | None = None,
 ) -> Call: ...
 
@@ -444,15 +445,11 @@ def allreduce(
 ) -> Call:
     """Build a ``pld.tensor.allreduce(target[, signal])`` Call.
 
-    In-place cross-rank allreduce: after the call, every rank's slice of
-    ``target`` holds the reduced value. ``signal``, when provided, is a
-    window-bound INT32 matrix used as the cross-rank barrier. Host-level calls
-    may omit it; SynthesizeAllReduceSignals inserts a private signal before
-    downstream lowering. The signal is self-clearing: the lowering restores
-    its cells to zero after each call, so one buffer can be reused across
-    back-to-back calls and inside for/while loops. Only an omitted signal is
-    loop-bound on the HOST rail: synthesis cannot allocate one per dynamic
-    iteration, so pass an explicit signal when calling inside a loop. ``op``
+    Each rank's ``target`` window receives the reduced value in place.
+    CHIP and InCore require an explicit INT32 signal window. HOST mesh may
+    omit it, including in loops, because SynthesizeAllReduceSignals hoists
+    a shared signal outside the loop. The kernel clears its signal credits
+    after each call so ordered calls can reuse the same window. ``op``
     (:class:`ir.ReduceOp`) selects the reduction operator, defaults to
     ``ReduceOp.Sum``, and is packed as an ``int`` attr. ``mode`` selects the
     lowering algorithm: ``"mesh"`` (direct exchange, O(P) windows) or
@@ -463,22 +460,20 @@ def allreduce(
     Explicit-signal InCore allreduce is expanded by LowerCompositeOps into a
     ready barrier followed by UB-sized remote-load/accumulate chunks, each with
     a monotonic AtomicAdd/wait before store (mesh), or the 2(P−1)-step
-    reduce-scatter + allgather ring schedule (ring). Host-level
-    allreduce is lowered later by LowerHostTensorCollectives after signal
+    reduce-scatter + allgather ring schedule (ring). LowerL2TensorCollectives
+    turns CHIP mesh and ring calls into one AIV task per call with
+    ``core_num`` blocks per rank. HOST and CHIP ring require FP32 Sum and an INT32
+    ``[2*(P-1)+1, P*S]`` signal for ``2 <= P <= 16`` ranks and ``S >= core_num``.
+    CHIP requires a static ring signal shape and accepts an INT16 scalar for
+    ``core_num``. This is a third SSA operand so passes can track its uses.
+    Python integers retain the static ``core_num`` keyword representation.
+    Host-level allreduce is lowered by LowerHostTensorCollectives after signal
     synthesis and comm-domain materialization. Any symbolic target or
     partial-valid extent that survives lowering must be runtime-bound by a
     kernel scalar, loop variable, or physical tensor-shape parameter; a
     type-metadata-only symbol is rejected during PTO codegen. A fully dynamic
     physical target dimension is bound from that tensor parameter.
     """
-    if not isinstance(core_num, int) or isinstance(core_num, bool):
-        raise TypeError(
-            "pld.tensor.allreduce core_num must be a positive compile-time int, "
-            f"got {type(core_num).__name__}"
-        )
-    if core_num <= 0:
-        raise ValueError(f"pld.tensor.allreduce core_num must be positive, got {core_num}")
-
     actual_span = _get_span_or_capture(span, frame_offset=1)
     if signal is _ALLREDUCE_SIGNAL_MISSING:
         args = [target]
@@ -490,6 +485,19 @@ def allreduce(
         args = [target, signal]
     else:
         raise TypeError(f"pld.tensor.allreduce signal must be an Expr, got {type(signal).__name__}")
+    if isinstance(core_num, Expr):
+        if len(args) != 2:
+            raise ValueError("pld.tensor.allreduce with a runtime core_num requires an explicit CHIP signal")
+        return _ir_core.create_op_call(
+            "pld.tensor.allreduce", [*args, core_num], {"op": int(op), "mode": mode}, actual_span
+        )
+    if not isinstance(core_num, int) or isinstance(core_num, bool):
+        raise TypeError(
+            "pld.tensor.allreduce core_num must be a positive compile-time int or a CHIP INT16 scalar, "
+            f"got {type(core_num).__name__}"
+        )
+    if core_num <= 0:
+        raise ValueError(f"pld.tensor.allreduce core_num must be positive, got {core_num}")
     return _ir_core.create_op_call(
         "pld.tensor.allreduce",
         args,
@@ -656,7 +664,8 @@ def all_to_all_v(
 
     5-arg window-as-result intrinsic: 2D Tensor or DistributedTensor
     [NR*MAX_RECV, SIZE] input, DistributedTensor [NR*MAX_RECV, SIZE] target
-    (staging window / result), INT32 barrier signal [NR, 1], INT32
+    (staging window / result), INT32 barrier signal [NR, S] with one row per rank in the
+    target communication domain and at least one column per launched block, INT32
     ``send_counts`` [NR] / [NR, 1] holding the number of rows to send to each
     destination, and window-bound INT32 ``recv_counts`` [NR, 1] that receives
     per-source valid-row counts after the barrier. The hand-written builtin
@@ -695,11 +704,16 @@ def all_to_all_v(
     CHIP/L2 or HOST rail (``LowerL2TensorCollectives`` /
     ``LowerHostTensorCollectives``) — a maximum, not a promise: the admitted
     block count ``B`` is computed at the entry (``CalAllToAllVBlocks``) and may
-    be less than ``L``. Accepts a compile-time positive ``int`` or a genuine
+    be less than ``L``. For each exchange, all participating ranks must pass the
+    same positive value of ``L``. Accepts a compile-time positive ``int`` or a genuine
     ``Scalar[INDEX]`` ``Expr`` — a dynamic value is type-checked here but not
-    evaluated at compile time; its positivity is validated at the runtime
-    entry instead. The InCore composite rail requires a compile-time
-    ``core_num == 1`` and is rejected otherwise by ``LowerCompositeOps``.
+    evaluated at compile time; its validity — including positivity — is the
+    caller's responsibility, and only compile-time values are diagnosed here.
+    A recorded Graph keys its launch on the width derived from the boundary inputs.
+    Ordinary CHIP orchestration skips a non-positive dynamic width; the HOST entry
+    validates it at runtime. The InCore composite rail requires a
+    compile-time ``core_num == 1`` and is rejected otherwise by
+    ``LowerCompositeOps``.
     """
     if isinstance(core_num, bool):
         raise TypeError("pld.tensor.all_to_all_v core_num must be a positive int, got bool")

@@ -32,6 +32,52 @@ import pypto.language as pl
 
 ## 类型系统
 
+### Python 声明与值的转换
+
+`pypto.language.typing.type_utils` 为执行 Python DSL 的调用方提供共享转换接口，
+保留现有 IR 类型与外观包装器（facade wrapper）的语义：
+
+| 入口 | 契约 |
+| ---- | ---- |
+| `annotation_to_type(annotation)` | 将具体的外观类型注解转换为 IR 类型，保留布局与视图元数据。 |
+| `to_expr(value)` / `from_expr(value)` | 解包外观对象；原样保留 IR 表达式或裸 Python 标量。 |
+| `wrap_expr(expr, type)` | 包装表达式，不求值或发射其生产者；注册的子类型优先于基类型匹配。 |
+| `from_int(value, dtype)` | 构造显式指定类型的常量，并用 `Scalar` 包装。 |
+| `to_int(value)` / `as_int(value)` | 读取静态整数；对动态值或布尔值报错或返回 `None`。 |
+
+```python
+import pypto.language as pl
+from pypto.language.typing.type_utils import annotation_to_type, from_int, to_expr
+
+scalar = from_int(3, pl.INT32)
+expr = to_expr(scalar + scalar)
+tensor_type = annotation_to_type(pl.Tensor[[16, 32], pl.FP32])
+```
+
+`annotation_to_return_types` 将 `pl.Tuple[T1, T2]` 保留为单个 `TupleType` 返回值，
+而内置 `tuple[T1, T2]` 描述两个返回槽位。运行时 `pl.Tuple(a, b)` 从外观值或 IR 表达式
+构造暂存元组。索引和解包产生具有对应类型的投影。未绑定生产者的投影共享绑定钩子，
+仅为生产者命名一次；已绑定 IR 变量的投影不需要新临时变量。结构转换 `wrap_expr` 不发射 IR。
+`DynVar` 转换保留对象身份，以及解析器的程序内缓存。
+异步句柄（`PrefetchAsyncContext`、`AsyncEvent` 和 `AsyncSession`）也支持通过注解转换
+和表达式包装进行往返转换，不替换其生产者表达式。
+
+在 Python 运行时，`Out[T]` 与 `InOut[T]` 在复制的注解实例或裸外观类的子类上保留方向元数据。
+`param_directions` 从已解析的函数注解读取这些元数据，无需函数源码。
+它支持在 Python 3.10 及更高版本中求值延迟解析的外观类型注解。
+`unwrap_direction` 为 AST JIT 的共享注解解析器恢复原始注解，保留既有张量识别与特化行为。
+这些转换辅助函数本身不实现追踪前端。
+
+执行张量或 Tile 下标时，全秩标量索引构造标量读取，其他索引构造切片视图。
+Tile 视图计算有效范围的交集，并保持至少二维。切片步长和 Tile 动态下界会被拒绝。
+张量 `.shape` 折叠静态维度，对动态维度构造 `tensor.dim`；`bind_dynamic` 接受已有动态维度，
+拒绝覆盖静态维度。张量顺序比较使用已有比较算子。
+
+张量和 Tile 切片赋值需要活动追踪帧（tracing frame），通过该帧重新绑定目标局部变量。
+标量索引写入以及与窗口形状不符的源会被拒绝。数组元素赋值使用相同帧契约，
+直接在宿主 Python 中使用时仍更新包装表达式。这些值侧钩子是后续追踪驱动的前置条件，
+不启用完整追踪前端。静态 `pl.Tuple[T1, T2]` 注解保留 AST 前端使用的异构内置元组视图。
+
 ### 标量类型
 
 ```python
@@ -234,6 +280,9 @@ tile: pl.Tile[
   shape / memory-space 组合推导。
 - 显式写出的 `pl.TileView()`（或只是在重复这些隐式默认值的写法）与省略写法在语义上等价。
   parser / printer 的往返过程中，二者可能会被规范化为同一种打印形式。
+- 显式指定的布局（layout）和分形（fractal）字段即使等于构造函数的默认值，也会保留为覆盖值。
+  例如，在 `pl.Mem.Acc` 中使用 `pl.TileView(fractal=512)` 会保留 `512`；省略 `fractal`
+  则采用累加器默认值 `1024`。执行得到的 Python 类型注解与解析得到的注解遵循相同规则。
 - `compact=pl.CompactMode.normal` 表示部分 boxed tile 的 PTO 紧凑传输格式。PyPTO 会为
   L0A/L0B 中部分有效的 `tile.extract` 结果自动推导该值，kernel 通常不应直接设置它。
 

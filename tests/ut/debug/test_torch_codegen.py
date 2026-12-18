@@ -1012,6 +1012,169 @@ def test_tile_get_block_idx():
 
 
 # ---------------------------------------------------------------------------
+# Test: format-2 merge sort
+# ---------------------------------------------------------------------------
+
+
+def _proposals(dtype: torch.dtype, keys: list[int], indices: list[int]) -> torch.Tensor:
+    """Pack 8-byte proposals without converting index bits to floating-point values."""
+    records = torch.empty((len(keys), 2), dtype=torch.int32)
+    records[:, 1] = torch.tensor(indices, dtype=torch.int32)
+    lanes = records.view(dtype)
+    lanes[:, 0] = torch.tensor(keys, dtype=dtype)
+    if dtype == torch.float16:
+        # Nonzero padding includes signaling NaNs to catch floating-point round trips.
+        records.view(torch.int16)[:, 1] = torch.arange(len(keys), dtype=torch.int16) + 0x7C01
+    return lanes.reshape(1, -1)
+
+
+def test_tile_mrgsort_format2_issue_3926() -> None:
+    """The gate reference slices a 32-column result out of a wider scratch tile."""
+
+    @pl.jit
+    def merge(x: pl.Tensor[[1, 32], pl.FP32], y: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
+        for row in pl.spmd(1):
+            first = pl.load(x, [row, 0], [1, 16], target_memory=pl.Mem.Vec)
+            second = pl.load(x, [row, 16], [1, 16], target_memory=pl.Mem.Vec)
+            scratch = pl.create_tile([1, 48], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            merged = pl.tile.mrgsort(first, second, tmp=scratch)
+            y = pl.store(pl.tile.slice(merged, [1, 32], [0, 0]), [row, 0], y)
+        return y
+
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(merge.specialize(), check_shapes=True), namespace)
+    indices = [0, 1, 2, 0x7FC01234, 0x7F800001, *range(5, 16)]
+    even = _proposals(torch.float32, list(range(16, 0, -2)), indices[::2])
+    odd = _proposals(torch.float32, list(range(15, 0, -2)), indices[1::2])
+    x = torch.cat([even, odd], dim=1)
+    actual = namespace["merge"](x, torch.empty_like(x))
+    assert torch.equal(actual[0, ::2], torch.arange(16, 0, -1, dtype=torch.float32))
+    assert torch.equal(actual.view(torch.int32)[0, 1::2], torch.tensor(indices, dtype=torch.int32))
+
+
+def _run_mrgsort_format2(
+    srcs: list[torch.Tensor], *, tmp_cols: int | None = None, exhausted: bool = False
+) -> torch.Tensor:
+    """Run the IR call with the deduced result type so shape checks cover both forms."""
+    dtype = DataType.FP16 if srcs[0].dtype == torch.float16 else DataType.FP32
+    make_var = _tensor_var if tmp_cols is None else _tile_var
+    params = [make_var(f"src{k}", list(src.shape), dtype) for k, src in enumerate(srcs)]
+    args = list(srcs)
+    if tmp_cols is None:
+        call = ir.op.tensor.mrgsort_format2(*params, exhausted=exhausted)
+    else:
+        # Only the shape of tmp contributes to the result, even when its dtype differs.
+        params.append(_tile_var("tmp", [1, tmp_cols], DataType.INT32))
+        args.append(torch.ones((1, tmp_cols), dtype=torch.int32))
+        call = ir.op.tile.mrgsort_format2(*params, exhausted=exhausted)
+    out = ir.Var("out", call.type, _span())
+    body = ir.SeqStmts([ir.AssignStmt(out, call, _span()), ir.ReturnStmt([out], _span())], _span())
+    func = _simple_function("merge", params, body, [out.type])
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(func, check_shapes=True), namespace)
+    return namespace["merge"](*args)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("tile", [True, False], ids=["tile", "tensor"])
+@pytest.mark.parametrize(
+    ("ways", "order"),
+    [
+        (2, [4, 0, 1, 2, 5, 3, 6]),
+        (3, [4, 0, 7, 1, 2, 5, 8, 3, 6]),
+        (4, [9, 4, 0, 7, 1, 2, 5, 8, 10, 3, 6]),
+    ],
+)
+def test_mrgsort_format2_stable_proposals(
+    dtype: torch.dtype, tile: bool, ways: int, order: list[int]
+) -> None:
+    # Positions in the concatenated inputs. At key 5 src0's larger indices win
+    # in FIFO order, while at key 1 its smaller index wins. Neither uses index order.
+    srcs = [
+        _proposals(dtype, [9, 5, 5, 1], [1, 9, 8, 0]),
+        _proposals(dtype, [10, 5, 1], [0x7F800001, 2, 0x7FC01234]),
+        _proposals(dtype, [8, 5], [3, 4]),
+        _proposals(dtype, [11, 5], [5, 6]),
+    ][:ways]
+    records = torch.cat([src.view(torch.uint8).reshape(-1, 8) for src in srcs])
+    expected = records[order].reshape(1, -1).view(dtype)
+    # A slice starting one lane into storage is contiguous but unaligned for int64.
+    srcs[1] = torch.cat([torch.zeros((1, 1), dtype=dtype), srcs[1]], dim=1)[:, 1:]
+    if tile:
+        expected = torch.cat([expected, torch.zeros((1, 8), dtype=dtype)], dim=1)
+    actual = _run_mrgsort_format2(srcs, tmp_cols=expected.shape[1] if tile else None)
+    assert actual.dtype == dtype
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("tmp_cols", [1, 4, 5])
+def test_tile_mrgsort_format2_truncation(tmp_cols: int) -> None:
+    srcs = [_proposals(torch.float32, [8, 6], [1, 2]), _proposals(torch.float32, [9, 7], [3, 4])]
+    actual = _run_mrgsort_format2(srcs, tmp_cols=tmp_cols)
+    # A leftover column cannot hold half of a proposal.
+    expected = torch.zeros((1, tmp_cols))
+    if tmp_cols >= 4:
+        expected[:, :4] = _proposals(torch.float32, [9, 8], [3, 1])
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("tmp_cols", [None, 10], ids=["tensor", "tile"])
+def test_mrgsort_format2_exhausted(tmp_cols: int | None) -> None:
+    srcs = [_proposals(torch.float32, [8, 6, 4], [1, 2, 3]), _proposals(torch.float32, [9, 7], [4, 5])]
+    actual = _run_mrgsort_format2(srcs, tmp_cols=tmp_cols, exhausted=True)
+    # The second source runs out at 7, leaving 6 and 4 unread.
+    expected = _proposals(torch.float32, [9, 8, 7, 0, 0], [4, 1, 5, 0, 0])
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("valid_cols", [0, 8, 9])
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_tile_mrgsort_format2_valid_shape(valid_cols: int, exhausted: bool) -> None:
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen_module._PREAMBLE, namespace)
+    x = _proposals(torch.float32, list(range(8, 0, -1)), list(range(8)))
+    first = namespace["_tile_load"](x, (0, 0), (1, 16), (1, valid_cols))
+    # Masked zeros would outrank the negative key if the merge read beyond valid_shape.
+    second = _proposals(torch.float32, [-1], [42])
+    actual = _run_mrgsort_format2([first, second], tmp_cols=18, exhausted=exhausted)
+    expected = torch.zeros((1, 18))
+    complete_cols = valid_cols // 2 * 2
+    expected[:, :complete_cols] = x[:, :complete_cols]
+    if not exhausted:
+        expected[:, complete_cols : complete_cols + 2] = second
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("count", [1, 5])
+def test_mrgsort_format2_handler_arity(count: int) -> None:
+    srcs = [f"src{k}" for k in range(count)]
+    with pytest.raises(ValueError, match="2-4 sources and tmp"):
+        torch_codegen_module._handle_tile_mrgsort_format2([*srcs, "tmp"], {})
+    with pytest.raises(ValueError, match="2-4 sources"):
+        torch_codegen_module._handle_tensor_mrgsort_format2(srcs, {})
+
+
+def test_mrgsort_format2_invalid_inputs() -> None:
+    # Exercise runtime checks directly, since IR type deduction rejects mixed dtypes.
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen_module._PREAMBLE, namespace)
+    merge = namespace["_tile_mrgsort_format2"]
+    src = torch.zeros((1, 16))
+    multirow = torch.zeros((2, 16))
+    for count in (1, 5):
+        with pytest.raises(ValueError, match="2-4 sources"):
+            merge([src] * count, src)
+    with pytest.raises(ValueError, match="src1.*single-row"):
+        merge([src, multirow], src)
+    with pytest.raises(ValueError, match="tmp.*single-row"):
+        merge([src, src], multirow)
+    with pytest.raises(ValueError, match="float16 or float32.*int32"):
+        merge([src.int(), src.int()], src)
+    with pytest.raises(ValueError, match="src1.*match src0 dtype"):
+        merge([src, src.half()], src)
+
+
+# ---------------------------------------------------------------------------
 # Test: SSA for loop conversion
 # ---------------------------------------------------------------------------
 

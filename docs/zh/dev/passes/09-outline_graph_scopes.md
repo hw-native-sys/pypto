@@ -16,9 +16,13 @@ Call/Submit —— 因此 `LegalizeGraphBoundary`、Graph 验证器与编排代�
 哪一种形式。两种形式并存是出于书写习惯而非语义差异：装饰器适合本身已是独立函数的
 layer；作用域适合用户不愿拆分出去的、较大编排函数体中的一段。
 
-唯一**不会**对齐的是形参**顺序**：outliner 按捕获顺序追加形参，而装饰器形式用的是用户
-声明的签名。两者的边界互为排列，而下游不依赖这一点 —— 所有消费方都通过
-`param_directions_` 而非位置来读取形参。
+Graph 作用域遵循共享的[捕获与写回规则](10-outline_incore_scopes.md)。
+提取器将张量按 `In`、`InOut`、`Out` 分组，组内保留捕获顺序，标量位置不变。
+若 `tensor.dim` 引用后面才声明的参数，则用该参数的对应维度替换。显式声明的 Graph 函数沿用用户签名。
+
+非空返回的 Graph 按形参顺序返回所有可写张量。例如，Graph 返回 `(state, scratch, out)` 时，
+调用方可以只绑定第 0 和第 2 槽，Submit 的完成号位于第 3 槽。新计算的结果由生成该结果的
+内核写入显式目标。外部可写 TaskId 数组不能跨图回放传递录制时的任务 ID。
 
 边界方向推断会追踪局部缓冲区别名，包括 reshape、slice 链和原地写回结果。
 内置算子的写入，以及普通调用或提交任务声明的参数方向，均作用于捕获的底层张量。
@@ -97,8 +101,8 @@ program_outlined = outline_pass(program)
    `required` 仅在开启校验时才被检查，这个错误属性在关闭校验时会一路流到代码
    生成而无人察觉。
 4. **提取**：以 `ScopeKind::Graph` / `FunctionType::Graph` / 后缀 `_graph_`
-   运行共享的 `outline_utils::ScopeOutliner`。被捕获的值成为形参，区域之后仍被
-   使用的值成为返回值，作用域被替换为 Call，存在派发元数据时使用 Submit。
+   运行共享的 `outline_utils::ScopeOutliner`。被捕获的值成为形参，作用域被替换为
+   Call 或 Submit，调用方绑定相应的返回槽。
 
 提取出的函数不需要额外补 level/role：`Function` 的构造函数会为任何编排类类型推导出
 `Level::CHIP` + `Role::Orchestrator`，因此这里产生的 Graph 天然带着与解析器给
@@ -191,6 +195,6 @@ def entry(self, w, acc):
 
 - [10-outline_incore_scopes.md](10-outline_incore_scopes.md) —— 紧接着运行；在提取
   Graph 函数体内的 InCore 作用域时保持其 `Graph` 类型
-- [53-legalize_graph_boundary.md](53-legalize_graph_boundary.md) —— 对提取出的函数
+- [54-legalize_graph_boundary.md](54-legalize_graph_boundary.md) —— 对提取出的函数
   强制执行运行时边界契约
 - [00-pass_manager.md](00-pass_manager.md) —— 属性表中的 `GraphOutlined` IRProperty

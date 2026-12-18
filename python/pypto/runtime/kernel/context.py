@@ -22,8 +22,10 @@ from pypto._artifact_contract import ArtifactExecutionMode
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.runtime._execution_mode import claim_kernel_mode
 
+from .arguments import BorrowedArguments
 from .callable import KernelRegistration, artifact_identity
 from .capture import CaptureInUseError
+from .pending import PendingTicket
 from .session import KernelConfig, _BorrowedWorkerSession
 
 
@@ -37,6 +39,7 @@ class KernelState(Enum):
 
 
 _generations = itertools.count(1)
+_MAX_PENDING_EAGER = 16
 _NOT_INITIALIZED = (
     "Kernel execution is not initialized; call pypto.torch.init(...) once in this process "
     "before the first kernel call, outside graph capture"
@@ -64,6 +67,7 @@ class _ProcessKernelState:
         # growing list of recorded nodes or changing their retirement order.
         self._warmup_submissions: list[Any] = []
         self._submission_lock = threading.Lock()
+        self._bound_inputs: dict[BorrowedArguments, Callable[[], None]] = {}
 
     def _check_pid(self) -> None:
         if self.pid != os.getpid():
@@ -179,11 +183,7 @@ class _ProcessKernelState:
             # runs retire. Serialize fresh registration with submission. The
             # hit path above remains asynchronous and live graph owners survive.
             with self._submission_lock:
-                try:
-                    self._wait_submissions(allow_live_captures=True)
-                except BaseException as exc:
-                    self._fail_admission(exc)
-                    raise
+                self._drain_eager_locked()
                 handle = worker.prepare(callable_)
             registration = KernelRegistration(
                 identity, self.pid, self.generation, handle, self, callable_, artifact
@@ -259,6 +259,38 @@ class _ProcessKernelState:
             if self.state is not KernelState.CLOSING:
                 self.state = KernelState.FAILED
 
+    def bind_eager_inputs(
+        self, registration: KernelRegistration, frame: Any, drop_owners: Callable[[], None]
+    ) -> BorrowedArguments:
+        """Acquire persistent sources under the same lock as admission and shutdown."""
+        self._check_pid()
+        with self._submission_lock:
+            self.require_registration(registration)
+            self._worker.check_context()
+            self._worker.check_eager_admission()
+            inputs = BorrowedArguments(frame, self._worker.sources, self._worker.device_location)
+            self._bound_inputs[inputs] = drop_owners
+            return inputs
+
+    def _release_inputs_locked(self, inputs: BorrowedArguments) -> None:
+        # A failed release keeps the entry and every external owner for retry.
+        inputs.release()
+        drop_owners = self._bound_inputs.pop(inputs)
+        drop_owners()
+
+    def release_eager_inputs(
+        self, inputs: BorrowedArguments, ticket: PendingTicket | None, stream: int
+    ) -> None:
+        """Drain and revoke a binding once, serialized with admission and shutdown."""
+        self._check_pid()
+        with self._submission_lock:
+            if inputs in self._bound_inputs:
+                self._worker.check_context()
+                if ticket is not None and not ticket.retired:
+                    self._worker.check_drain_stream(stream)
+                    self._drain_eager_locked()
+                self._release_inputs_locked(inputs)
+
     def check_eager_admission(self, config: KernelConfig) -> None:
         with self._submission_lock:
             self.bound_worker(config).check_eager_admission()
@@ -283,6 +315,13 @@ class _ProcessKernelState:
                     self._warmup_submissions = [
                         ticket for ticket in self._submissions if getattr(ticket, "capture", None) is None
                     ]
+                    # Bound retained frames even if Torch stops dispatching callbacks.
+                    # Only pressure takes the checked blocking path, never graph tickets.
+                    if len(self._warmup_submissions) >= _MAX_PENDING_EAGER and self._worker.defer_observation:
+                        oldest = self._warmup_submissions[0]
+                        self._worker.wait(oldest)
+                        self._submissions.remove(oldest)
+                        self._warmup_submissions.pop(0)
             except BaseException as exc:
                 self._submissions = [
                     ticket for ticket in self._submissions if not getattr(ticket, "retired", False)
@@ -318,8 +357,25 @@ class _ProcessKernelState:
                     error = exc
         self._submissions = pending
         self._warmup_submissions = [ticket for ticket in pending if getattr(ticket, "capture", None) is None]
+        if self._worker is not None and not self._warmup_submissions:
+            try:
+                self._worker.observe_streams()
+            except BaseException as observation_error:
+                if error is not None:
+                    raise error from observation_error
+                raise
         if error is not None:
             raise error
+
+    def _drain_eager_locked(self) -> None:
+        # A queued stream join can hide capture from the caller. Refuse before
+        # touching any ticket, outside the terminal retirement error handler.
+        self._worker.check_eager_admission()
+        try:
+            self._wait_submissions(allow_live_captures=True)
+        except BaseException as exc:
+            self._fail_admission(exc)
+            raise
 
     def drain(self) -> None:
         """Wait eager work and reclaim destroyed graphs, retaining live graph owners."""
@@ -327,11 +383,7 @@ class _ProcessKernelState:
         with self._submission_lock:
             if self._worker is not None:
                 self._worker.check_context()
-            try:
-                self._wait_submissions(allow_live_captures=True)
-            except BaseException as exc:
-                self._fail_admission(exc)
-                raise
+                self._drain_eager_locked()
 
     def close(self) -> None:
         """Stop admission, join in-flight operations and finalize on the native owner."""
@@ -360,14 +412,19 @@ class _ProcessKernelState:
         try:
             with self._submission_lock:
                 retirement_error = None
+                worker_close_error = None
                 try:
                     self._wait_submissions()
                 except BaseException as exc:
-                    if self._submissions:
+                    if self._submissions or (self._worker is not None and self._worker.has_pending_streams):
                         raise
                     retirement_error = exc
+                # Tickets have retired. Release persistent input leases before closing
+                # the session, including bindings whose callers omitted close().
+                for inputs in tuple(self._bound_inputs):
+                    self._release_inputs_locked(inputs)
                 if self._worker is not None:
-                    self._worker.close()
+                    worker_close_error = self._worker.close()
                 self._submissions.clear()
         except BaseException as exc:
             with self._condition:
@@ -387,6 +444,8 @@ class _ProcessKernelState:
 
         if retirement_error is not None:
             raise retirement_error
+        if worker_close_error is not None:
+            raise worker_close_error
 
     def retain_shutdown_failure(self, error: BaseException) -> None:
         """Stop admission without touching device resources after unsafe teardown."""

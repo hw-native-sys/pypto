@@ -321,6 +321,8 @@ in [Persistent JIT Cache](../10-jit-cache.md).
 
 ## Functions
 
+Tensor arguments to a function or `pl.submit` must have the same rank as their parameters. Dynamic dimensions bind at the call site. For a parameter `[R, 64]`, pass `data[b]` or `pl.slice(data, [1, R, 64], [b, 0, 0], drop_dims=[0])` to select a plane from a three-dimensional tensor.
+
 ```python
 # Single return type
 def function_name(param1: pl.INT64, param2: pl.FP32) -> pl.INT64:
@@ -489,14 +491,13 @@ before the first pass, even when `disabled_diagnostics` disables all warnings.
    must match the corresponding parameter's tensor kind, dtype, rank, and provably equal extent on every axis.
    The check compares signature types only.
 3. **Task arguments (`SubmitOmittedOut`).** Pass every callee parameter to `pl.submit` and
-   `pl.spmd_submit`. Allocate a temporary output explicitly when needed. In distributed IR, any omitted
-   outputs precede the materialized trailing `CommCtx` arguments.
+   `pl.spmd_submit`. The parser checks arity. Rule 1007 also checks programmatically constructed IR.
 
 ```python
 # kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
 out = pl.create_tensor([16, 128], dtype=pl.FP32)
 (state, out), tid = pl.submit(self.kernel, x, state, out)
-# Omitting out here raises SubmitOmittedOut (1007).
+# Pass the temporary output explicitly.
 ```
 
 Putting `out` before `x` raises `ParamDirectionOrder` (1005). Declaring only `out` as the return

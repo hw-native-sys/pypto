@@ -912,6 +912,10 @@ class InlineCallsMutator : public IRMutator {
           var_collectors::CollectTypeVars(call->GetType()).empty()) {
         return call;
       }
+      // tile.create's only operand is a static shape. The base mutator already
+      // remapped the slot index and view expressions in its result type. Inferring
+      // from the shape and kwargs again would lose the declared layout or valid region.
+      if (IsOp(call, "tile.create")) return call;
       type = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_)->GetType();
     }
     // Some ops infer UnknownType and rely on an explicit result annotation.
@@ -939,9 +943,6 @@ class InlineCallsMutator : public IRMutator {
     var_remap_[op.get()] = fresh;
     return fresh;
   }
-
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return RetypeLoop(op); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return RetypeLoop(op); }
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto result = As<IfStmt>(IRMutator::VisitStmt_(op));
@@ -1113,15 +1114,7 @@ class InlineCallsMutator : public IRMutator {
         for (const auto& value : ret->value_) returns.push_back(value->GetType());
       }
     }
-    auto params = callee->params_;
-    if (submit && args.size() < params.size()) {
-      // Submit may omit trailing Out buffers before its CommCtx suffix.
-      const size_t contexts = transform_utils::TrailingCommCtxParamCount(callee);
-      INTERNAL_CHECK_SPAN(args.size() >= contexts, callee->span_) << "Invalid Submit context arguments";
-      params.erase(params.begin() + static_cast<std::ptrdiff_t>(args.size() - contexts),
-                   params.end() - static_cast<std::ptrdiff_t>(contexts));
-    }
-    returns = DeduceCallReturnType(params, args, returns);
+    returns = DeduceCallReturnType(callee->params_, args, returns);
     if (submit) returns.push_back(std::make_shared<ScalarType>(DataType::TASK_ID));
     if (returns.empty()) return nullptr;
     if (!submit && returns.size() == 1) return returns.front();
@@ -1142,9 +1135,8 @@ class InlineCallsMutator : public IRMutator {
     return fresh;
   }
 
-  template <typename LoopPtr>
-  StmtPtr RetypeLoop(const LoopPtr& op) {
-    auto result = std::static_pointer_cast<typename LoopPtr::element_type>(IRMutator::VisitStmt_(op));
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto result = std::static_pointer_cast<const LoopStmt>(IRMutator::VisitLoopStmt_(op));
     auto vars = result->return_vars_;
     bool changed = false;
     for (size_t i = 0; i < vars.size() && i < result->iter_args_.size(); ++i) {
@@ -1154,9 +1146,7 @@ class InlineCallsMutator : public IRMutator {
       vars[i] = std::move(var);
     }
     if (!changed) return result;
-    auto copy = MutableCopy(result);
-    copy->return_vars_ = std::move(vars);
-    return copy;
+    return result->WithLoopState(result->iter_args_, result->body_, std::move(vars));
   }
 
   // Clone and visit the inline body before the SpliceInlineCall* helpers wire
@@ -1213,7 +1203,9 @@ class InlineCallsMutator : public IRMutator {
     //          it at every use, inside the callee's `pl.spmd` / `pl.pipeline` /
     //          `pl.at` bodies, moving the view from the call site into the
     //          outlined kernel.
-    //      Read-only scalar and constant args stay substituted, so shape
+    //        * A computed TaskId. Scope dependency lists hold Vars, so bind
+    //          the producer once even when multiple scopes depend on it.
+    //      Other read-only scalar and constant args stay substituted, so shape
     //      expressions that read a param keep folding to the caller's value.
     //    - Dynamic dimensions in parameter types → actual argument dimensions,
     //      using the same binding rules as cross-function return-type deduction.
@@ -1232,6 +1224,9 @@ class InlineCallsMutator : public IRMutator {
       const bool rebound = bindings.rebound.count(param.get()) > 0;
       const bool computed_shaped =
           As<Call>(actual) && actual_type && (AsTensorTypeLike(actual_type) || As<TileType>(actual_type));
+      const auto scalar_type = As<ScalarType>(actual_type);
+      const bool computed_task_id =
+          scalar_type && scalar_type->dtype_ == DataType::TASK_ID && !AsVarLike(actual);
       // Scalar value rebinding and shaped-handle rebinding stay callee-local.
       // Direction alone cannot classify the latter: @pl.jit.inline strips
       // Out/InOut, and even an explicitly annotated output can be rebound to
@@ -1244,7 +1239,7 @@ class InlineCallsMutator : public IRMutator {
       const bool shaped_value_rebind = (AsTensorTypeLike(param_type) || As<TileType>(param_type)) &&
                                        bindings.local_bindings.count(param.get()) > 0;
       const bool pass_by_value_rebind = scalar_value_rebind || shaped_value_rebind;
-      if ((rebound && (!assignable || pass_by_value_rebind)) || computed_shaped) {
+      if ((rebound && (!assignable || pass_by_value_rebind)) || computed_shaped || computed_task_id) {
         INTERNAL_CHECK_SPAN(actual_type, actual->span_)
             << "Internal error: argument bound at the call site for inline parameter '" << param->name_hint_
             << "' of '" << callee->name_ << "' has no type";

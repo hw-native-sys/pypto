@@ -36,35 +36,44 @@ from harness import st
 
 def _add_scale_case():
     """Fused add and scale: c = (a + b) * 2.0."""
-    a = torch.full((128, 128), 2.0, dtype=torch.float32)
-    b = torch.full((128, 128), 3.0, dtype=torch.float32)
-    c = torch.zeros((128, 128), dtype=torch.float32)
-    return st.case(fused_add_scale, a, b, c, name="fused_add_scale", golden=lambda _: (a + b) * 2.0)
+    return st.case(
+        fused_add_scale,
+        inputs={
+            "a": st.full((128, 128), 2.0, torch.float32),
+            "b": st.full((128, 128), 3.0, torch.float32),
+            "c": st.zeros((128, 128), torch.float32),
+        },
+        name="fused_add_scale",
+        golden=lambda t: (t["a"] + t["b"]) * 2.0,
+    )
 
 
 def _add_relu_case():
     """Fused add and relu: c = relu(a + b)."""
-    a = torch.full((128, 128), 2.0, dtype=torch.float32)
-    b = torch.full((128, 128), 3.0, dtype=torch.float32)
-    c = torch.zeros((128, 128), dtype=torch.float32)
-    return st.case(fused_add_relu, a, b, c, name="fused_add_relu", golden=lambda _: torch.relu(a + b))
+    return st.case(
+        fused_add_relu,
+        inputs={
+            "a": st.full((128, 128), 2.0, torch.float32),
+            "b": st.full((128, 128), 3.0, torch.float32),
+            "c": st.zeros((128, 128), torch.float32),
+        },
+        name="fused_add_relu",
+        golden=lambda t: torch.relu(t["a"] + t["b"]),
+    )
 
 
 def _matmul_bias_case():
     """Fused matmul and bias add: c = matmul(a, b) + bias."""
-    torch.manual_seed(0)
-    a = torch.full((64, 64), 2.0, dtype=torch.float32)
-    b = torch.full((64, 64), 3.0, dtype=torch.float32)
-    bias = torch.randn(64, 64, dtype=torch.float32)
-    c = torch.zeros((64, 64), dtype=torch.float32)
     return st.case(
         fused_matmul_bias,
-        a,
-        b,
-        bias,
-        c,
+        inputs={
+            "a": st.full((64, 64), 2.0, torch.float32),
+            "b": st.full((64, 64), 3.0, torch.float32),
+            "bias": st.randn((64, 64), torch.float32, seed=0),
+            "c": st.zeros((64, 64), torch.float32),
+        },
         name="fused_matmul_bias",
-        golden=lambda _: torch.matmul(a, b) + bias,
+        golden=lambda t: torch.matmul(t["a"], t["b"]) + t["bias"],
         rtol=1e-3,
         atol=1e-3,
     )
@@ -72,19 +81,16 @@ def _matmul_bias_case():
 
 def _linear_relu_case():
     """Fused linear layer with relu: y = relu(matmul(x, w) + bias)."""
-    torch.manual_seed(0)
-    x = torch.full((64, 64), 2.0, dtype=torch.float32)
-    w = torch.full((64, 64), 3.0, dtype=torch.float32)
-    bias = torch.randn(64, 64, dtype=torch.float32)
-    y = torch.zeros((64, 64), dtype=torch.float32)
     return st.case(
         fused_linear_relu,
-        x,
-        w,
-        bias,
-        y,
+        inputs={
+            "x": st.full((64, 64), 2.0, torch.float32),
+            "w": st.full((64, 64), 3.0, torch.float32),
+            "bias": st.randn((64, 64), torch.float32, seed=0),
+            "y": st.zeros((64, 64), torch.float32),
+        },
         name="fused_linear_relu",
-        golden=lambda _: torch.relu(torch.matmul(x, w) + bias),
+        golden=lambda t: torch.relu(torch.matmul(t["x"], t["w"]) + t["bias"]),
         rtol=1e-3,
         atol=1e-3,
     )

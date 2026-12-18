@@ -13,9 +13,9 @@ End-to-end exercise of the multi-comm-domain codegen. The N4 ``MaterializeCommDo
 pass clusters allocs by their dispatch device subset; this test produces two
 distinct (and intentionally *overlapping*) comm domains and validates that:
 
-* Host_orch python emits two nested ``with orch.allocate_domain(...)`` blocks
+* Host_orch python acquires two separate domains
   (one per group; verified at codegen-text level by
-  ``test_two_groups_emit_nested_allocate_domain``).
+  ``test_two_groups_emit_domain_acquisitions``).
 * The simpler runtime brings up two independent HCCL communicators (one per
   group). The shared device participates in BOTH communicators without window
   aliasing — each group's window is fully isolated.
@@ -54,8 +54,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 
@@ -128,78 +127,59 @@ def _build_two_group_swap_program():
 
             # Group A: devices {0, 1}. Within-group rank == r, peer = 1 - r.
             for r in pl.range(2):
-                scratch = pld.window(scratch_a_buf, [SIZE], dtype=pl.FP32)
-                signal = pld.window(signal_a_buf, [1], dtype=pl.INT32)
+                scratch = pld.window(scratch_a_buf, [1, SIZE], dtype=pl.FP32)
+                signal = pld.window(signal_a_buf, [1, 1], dtype=pl.INT32)
                 self.chip_orch(inputs[r], scratch, signal, outputs_a[r], 1 - r, device=r)
 
             # Group B: devices {1, 2} — overlaps group A on device 1.
             # Within-group rank = r - 1, peer = 2 - r.
             for r in pl.range(1, 3):
-                scratch = pld.window(scratch_b_buf, [SIZE], dtype=pl.FP32)
-                signal = pld.window(signal_b_buf, [1], dtype=pl.INT32)
+                scratch = pld.window(scratch_b_buf, [1, SIZE], dtype=pl.FP32)
+                signal = pld.window(signal_b_buf, [1, 1], dtype=pl.INT32)
                 self.chip_orch(inputs[r], scratch, signal, outputs_b[r], 2 - r, device=r)
 
     return TwoGroupSwap
 
 
+def _make_three_group_inputs() -> torch.Tensor:
+    # Per-device constant payloads — disjoint value ranges across devices
+    # make any cross-group aliasing visible in the golden check.
+    return torch.stack(
+        [
+            torch.full((1, SIZE), 10.0, dtype=torch.float32),  # device 0
+            torch.full((1, SIZE), 11.0, dtype=torch.float32),  # device 1
+            torch.full((1, SIZE), 12.0, dtype=torch.float32),  # device 2
+        ]
+    )
+
+
+def _two_group_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    inputs = tensors["inputs"]
+    zero = torch.zeros((1, SIZE), dtype=torch.float32)
+    expected_a = torch.stack([inputs[1], inputs[0], zero])
+    expected_b = torch.stack([zero, inputs[2], inputs[1]])
+    return {"outputs_a": expected_a, "outputs_b": expected_b}
+
+
 class TestL3MultiGroup:
-    """L3 distributed runtime: two disjoint 2-rank CommGroups peer-swap."""
+    """L3 distributed runtime: two overlapping 2-rank CommGroups peer-swap."""
 
-    def test_two_groups_independent_swap(self, test_config, device_ids):
-        if len(device_ids) < 3:
-            pytest.skip(f"overlapping two-group swap needs 3 devices, got {device_ids}")
-
-        program = _build_two_group_swap_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:3],
-                num_sub_workers=0,
-            ),
-        )
-
-        # Per-device constant payloads — disjoint value ranges across devices
-        # make any cross-group aliasing visible in the golden check.
-        inputs = torch.stack(
-            [
-                torch.full((1, SIZE), 10.0, dtype=torch.float32),  # device 0
-                torch.full((1, SIZE), 11.0, dtype=torch.float32),  # device 1
-                torch.full((1, SIZE), 12.0, dtype=torch.float32),  # device 2
-            ]
-        )
-        outputs_a = torch.zeros((3, 1, SIZE), dtype=torch.float32)
-        outputs_b = torch.zeros((3, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs_a, outputs_b)
-
-        # Group A swap on devices {0, 1}: dev r reads from dev (1 - r).
-        expected_a = torch.stack(
-            [
-                inputs[1],  # outputs_a[0] = dev 1's input
-                inputs[0],  # outputs_a[1] = dev 0's input
-                torch.zeros((1, SIZE), dtype=torch.float32),  # outputs_a[2] untouched
-            ]
-        )
-        # Group B swap on devices {1, 2}: dev r reads from dev (3 - r) globally.
-        expected_b = torch.stack(
-            [
-                torch.zeros((1, SIZE), dtype=torch.float32),  # outputs_b[0] untouched
-                inputs[2],  # outputs_b[1] = dev 2's input
-                inputs[1],  # outputs_b[2] = dev 1's input
-            ]
-        )
-
-        assert torch.allclose(outputs_a, expected_a), (
-            f"group A swap mismatch: max diff = "
-            f"{(outputs_a - expected_a).abs().max().item()}\n"
-            f"outputs_a={outputs_a}\nexpected_a={expected_a}"
-        )
-        assert torch.allclose(outputs_b, expected_b), (
-            f"group B swap mismatch: max diff = "
-            f"{(outputs_b - expected_b).abs().max().item()}\n"
-            f"outputs_b={outputs_b}\nexpected_b={expected_b}"
-        )
+    @pytest.mark.multi_card(3)
+    @st.cases(
+        st.case(
+            _build_two_group_swap_program,
+            inputs={
+                "inputs": st.tensor((3, 1, SIZE), pl.FP32, init=_make_three_group_inputs),
+                "outputs_a": st.zeros((3, 1, SIZE), pl.FP32),
+                "outputs_b": st.zeros((3, 1, SIZE), pl.FP32),
+            },
+            golden=_two_group_golden,
+            atol=1e-8,
+            name="l3_two_groups_independent_swap",
+        ),
+    )
+    def test_two_groups_independent_swap(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

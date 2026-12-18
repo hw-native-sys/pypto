@@ -255,10 +255,11 @@ the parent without live IR. Persist supported individual children instead.
 3. Compile all chip builds with the existing runtime compiler, bypassing inherited
    mutable binary caches and source-adjacent binaries even when their legacy
    context stamp matches. A generated identity does not certify those bytes.
-   Record the exact
-   final kernel bytes handed to `CoreCallable.build` and orchestration bytes
-   handed to `ChipCallable.build`. Compilation and assembly do not execute on a
-   device. After releasing each private compiler lock, remove its `cache/`
+   Store each hardware kernel as a linked ELF so Simpler can recover the
+   alignment of `.text` on load. Store simulator kernels as shared libraries
+   and keep the orchestration bytes passed to `ChipCallable.build`.
+   Compilation and assembly run on the host. After releasing each private
+   compiler lock, remove its `cache/`
    directory (including context stamps and locks) and generated source-adjacent
    `.o`/`.so` outputs. Keep sources, configuration, extern inputs, binary manifests,
    and one copy of each final binary under `prebuilt/`. Inherited cache/sidecar
@@ -268,8 +269,10 @@ the parent without live IR. Persist supported individual children instead.
    constructing any callable. Records include relative binary paths, sizes,
    SHA-256 digests, platform, runtime configuration, function IDs, signatures,
    and diagnostic names. Distributed parents list their complete chip set.
-5. Reconstruct callables from bytes. Ready loading does not resolve PTO-ISA,
-   construct a compiler, acquire a writable cache lock, rewrite headers, execute
+5. For hardware, pass the aligned `.text` extracted by Simpler to
+   `CoreCallable.build`. For simulators, pass the shared library bytes directly.
+   Ready loading does not resolve PTO-ISA, construct a compiler, acquire
+   a writable cache lock, rewrite headers, execute
    `kernel_config.py`, or write binary-context stamps or bytecode. It still
    requires the compatible runtime libraries identified by the supplied key.
 

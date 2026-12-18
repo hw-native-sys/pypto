@@ -69,13 +69,13 @@ class TestManualScopeCodegen:
         assert code.count("params_t0.dump(ext_x);") == 1
         assert "params_t1.dump(" not in code
 
-    def test_submit_runtime_out_after_materialized_comm_ctx_aliases_task_output(self):
-        """Runtime Out aliases must ignore trailing materialized CommCtx args."""
+    def test_submit_out_before_materialized_comm_ctx_aliases_argument(self):
+        """A materialized CommCtx follows the caller-provided output."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
 
         @pl.program
-        class SubmitRuntimeOutWithCtxProgram:
+        class SubmitWithCtxProgram:
             @pl.function(type=pl.FunctionType.AIV)
             def producer(
                 self,
@@ -95,19 +95,17 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[64], pl.FP32],
                 signal: pld.DistributedTensor[[1], pl.INT32],
             ):
+                buf = pl.create_tensor([64], dtype=pl.FP32)
                 with pl.manual_scope():
-                    y, _tid = pl.submit(self.producer, x, signal)
+                    y, _tid = pl.submit(self.producer, x, signal, buf)
                 self.consumer(y)
 
-        # Codegen still handles a legacy omitted Out before the materialized context suffix.
-        # Construct that IR directly because pipeline input verification rejects the omission.
-        with passes.PassContext([]):
-            transformed = passes.materialize_dist_tensor_ctx()(SubmitRuntimeOutWithCtxProgram)
-            code = _generate_orch_code(transformed)
+        transformed = passes.materialize_dist_tensor_ctx()(SubmitWithCtxProgram)
+        code = _generate_orch_code(transformed)
 
         assert code.count("params_t0.add_scalar(signal_ctx);") == 1, code
-        assert "const Tensor& y = task_0_outs.get_ref(0);" in code, code
-        assert "params_t1.add_input(y);" in code, code
+        assert "params_t0.add_output(buf);" in code, code
+        assert "params_t1.add_input(buf);" in code, code
         assert "signal_ctx.get_ref" not in code, code
 
     def test_manual_scope_emits_manual_pto2_scope_and_task_id_capture(self):
@@ -1526,56 +1524,6 @@ class TestManualScopeCodegen:
         dump_lines = [ln for ln in code.split("\n") if ".dump(" in ln]
         assert dump_lines, code
         assert any("ext_x" in ln for ln in dump_lines), code
-
-    def test_submit_runtime_allocated_out_synths_add_output_and_get_ref_alias(self):
-        """Codegen synthesizes an omitted output and aliases only that output via TaskOutputTensors."""
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
-
-        @pl.program
-        class GapProgram:
-            @pl.function(type=pl.FunctionType.AIV)
-            def producer(
-                self,
-                x: pl.Tensor[[64], pl.FP32],
-                ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                return ret0__out
-
-            @pl.function(type=pl.FunctionType.AIV)
-            def consumer(
-                self,
-                a: pl.Tensor[[64], pl.FP32],
-                o: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ):
-                at = pl.load(a, [0], [64], [64], target_memory=pl.Mem.Vec)
-                pl.store(pl.tile.add(at, at), [0], o)
-
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self,
-                x: pl.Tensor[[64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ):
-                with pl.manual_scope():
-                    # ``ret0__out`` deliberately not supplied: args=1, params=2.
-                    a, a_tid = pl.submit(self.producer, x)
-                    _tid = pl.submit(self.consumer, a, out, deps=[a_tid])
-
-        # Exercise the codegen entry point on legacy IR. The normal pipeline rejects it at input.
-        with passes.PassContext([]):
-            code = _generate_orch_code(GapProgram)
-
-        # Task 0, region 2 (runtime-allocated): synthesised TensorCreateInfo,
-        # consumed by add_output, and the result aliased through get_ref.
-        assert "TensorCreateInfo params_t0_synth_out_1(" in code, code
-        assert "params_t0.add_output(params_t0_synth_out_1);" in code, code
-        assert "task_0_outs.get_ref(0)" in code, code
-
-        # Task 1, region 1 (caller-allocated): ``out`` was passed positionally,
-        # so it aliases to the arg, never through TaskOutputTensors.
-        assert "params_t1.add_output(ext_out);" in code, code
-        assert "task_1_outs.get_ref(" not in code, code
 
 
 if __name__ == "__main__":

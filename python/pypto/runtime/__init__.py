@@ -37,7 +37,7 @@ handle with :meth:`pypto.ir.CompiledProgram.from_dir` or
 work, and forward to the same implementation, but each emits a
 ``DeprecationWarning`` and will be removed in a future release. Migrating
 ``execute_compiled`` means moving its explicit ``platform`` / ``device_id`` /
-``dfx`` / ``aicpu_thread_num`` onto the :class:`RunConfig` first — see its
+``dfx`` onto the :class:`RunConfig` first — see its
 docstring for why a plain rename changes where the run lands.
 
 ``RunConfig`` aggregates three concerns, and ``compile_options()`` /
@@ -62,7 +62,7 @@ from . import log_config as _log_config
 from . import shmem_gloo
 from .bench import BenchmarkStats, TraceInvocation, TraceSpan, benchmark
 from .comm_domain import CommDomain, DomainBufferSpec, DomainTensor
-from .device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
+from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_runner import (
     DistributedRunHandle,
     DistributedWorker,
@@ -113,7 +113,6 @@ __all__ = [
     "TraceSpan",
     "ChipWorker",
     "DeviceTensor",
-    "MpiDeviceTensor",
     "StackedDeviceTensor",
     "DistributedWorker",
     "CommDomain",

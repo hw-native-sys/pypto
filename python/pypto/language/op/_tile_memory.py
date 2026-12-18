@@ -31,7 +31,7 @@ from pypto.pypto_core.ir import (
 
 from ..typing import IntLike, Ptr, Scalar, Tensor, Tile
 from ._tile_common import _TensorT
-from ._utils import _normalize_intlike
+from ._utils import _normalize_intlike, _tile_read_cache_policy
 
 
 def alloc(
@@ -213,8 +213,6 @@ def load(
         >>> # streaming read, no cache reuse expected
         >>> tile = load(tensor, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
     """
-    if cache is not None and type(cache) not in (CachePolicy, int):
-        raise TypeError("load cache must be CachePolicy")
     if valid_shape is None:
         valid_shape = shapes
     call_expr = _ir_ops.load(
@@ -224,7 +222,7 @@ def load(
         _normalize_intlike(valid_shape),
         target_memory,
         clamp=clamp,
-        cache=None if cache is None else int(cache),
+        cache=_tile_read_cache_policy(cache, "load"),
     )
     return Tile(expr=call_expr)
 
@@ -409,6 +407,7 @@ def gather_row(  # noqa: PLR0913
     transpose: bool = False,
     *,
     valid_shape: Sequence[IntLike] | None = None,
+    cache: CachePolicy | None = None,
 ) -> Tile:
     """Load a GM window directly into a sub-region of an on-chip tile.
 
@@ -433,6 +432,7 @@ def gather_row(  # noqa: PLR0913
         valid_shape: How much of that window to actually transfer, defaulting to
             all of it. Ordinary layouts may use runtime ``Scalar`` values.
             Requires ``transpose=False``.
+        cache: Optional per-transfer GM read policy, as for tile loads.
         transpose: Place the GM row ``[r, c]`` as an on-chip column ``[c, r]`` —
             fills a matmul ``b_trans`` B-operand without a GM round-trip
             (Mat/L1 only).
@@ -447,6 +447,7 @@ def gather_row(  # noqa: PLR0913
         _normalize_intlike(src_offset),
         _normalize_intlike(shapes),
         transpose,
+        cache=_tile_read_cache_policy(cache, "gather_row"),
         valid_shape=_normalize_intlike(valid_shape) if valid_shape is not None else None,
     )
     return Tile(expr=call_expr)

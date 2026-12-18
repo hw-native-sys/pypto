@@ -190,16 +190,16 @@ class MixedPrefetchProgram:
     @pl.function(type=pl.FunctionType.InCore)
     def main(
         self,
-        a: pl.Tensor[[1, 128], pl.FP16],
-        b: pl.Tensor[[128, 128], pl.FP16],
+        a: pl.Tensor[[1, 256], pl.FP16],
+        b: pl.Tensor[[256, 128], pl.FP16],
         out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
     ) -> pl.Tensor[[1, 128], pl.FP32]:
         ctx = pl.prefetch.make_context()
         evt = pl.prefetch.async_prefetch(a, ctx)
         session = pl.prefetch.session(ctx)
         pl.prefetch.wait(evt, session)
-        tile_a = pl.load(a, [0, 0], [1, 128])
-        tile_b = pl.load(b, [0, 0], [128, 128])
+        tile_a = pl.load(a, [0, 0], [1, 256])
+        tile_b = pl.load(b, [0, 0], [256, 128])
         return pl.store(pl.tile.matmul(tile_a, tile_b), [0, 0], out)
 
 

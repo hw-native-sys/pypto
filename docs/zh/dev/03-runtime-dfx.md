@@ -48,9 +48,10 @@ flag。字段名与 Simpler 保持一致；旧拼写 `enable_l2_swimlane` /
 ## 产物契约
 
 runtime 把所有产物写到 `CallConfig.output_prefix` 指向的同一目录。
-PyPTO 将该 prefix 设为 `<work_dir>/dfx_outputs/`，其下的子路径按上表
-固定。多数产物是 prefix 下的扁平文件；`scope_stats` 例外——其采集器
-写入 `scope_stats/` 子目录，内含 `scope_stats.jsonl`。Simpler 的
+PyPTO 将该 prefix 设为 `<work_dir>/dfx_outputs/`。Ascend 设备采集器将上表中的
+产物写入此前缀下的 `recording_N/execution_M/`，包括 TMR 的 `deps.json`。
+HBG 的 Host 依赖图、名称映射和转换后的泳道仍保留在前缀目录。下文命令读取
+设备产物时请使用对应的执行目录。Simpler 的
 `CallConfig::validate()` 在任一 flag 开启但
 `output_prefix` 为空时拒绝调用；PyPTO 在 Python 侧镜像该契约，
 `_execute_on_device` 会**先于** C++ 边界抛 `ValueError`，让 traceback
@@ -76,7 +77,7 @@ prepared / persistent worker 跨 run 复用同一个子进程，因此计数会*
 后续 run 的目录编号不从 0 开始。
 每次 dispatch 都归档在实际运行它的芯片下：带 `device=` 的按自身 rank，
 comm-less 的（没有 `device=`）则按被分配到的芯片——这类 dispatch 按提交
-顺序在程序的各芯片间轮询分配。每个叶子目录内是上表所述的扁平产物，
+顺序在程序的各芯片间轮询分配。每个叶子目录内是上表所述的产物，
 因此在单个 dispatch 目录内 L2 契约完全适用。
 
 prepared worker 开启芯片泳道后，每次调用都写入
@@ -119,8 +120,8 @@ join——device 热路径不再记录 per-task fanout，因此没有 dep_gen �
    DFX），强制关闭 dep_gen，产出耗时干净的 `chip_swimlane_records.json`，这一趟的耗时
    才会被上报，在本进程内运行。
 
-两趟写入同一个 `dfx_outputs/`，因此 `swimlane_converter` 会自动把同目录的
-`deps.json` 与记录 join 起来。额外加 `--enable-dep-gen` 不会改变这两趟（抓图趟已经
+两趟共用 `dfx_outputs/`，但可写入不同的录制目录。PyPTO 显式向 `swimlane_converter`
+传入依赖图路径。额外加 `--enable-dep-gen` 不会改变这两趟（抓图趟已经
 产出了 `deps.json`），只是让本次运行额外打印 `deps_viewer` 的渲染提示。仿真平台
 （`*sim`）保持单趟——那里本来就会跳过泳道转换。
 
@@ -129,9 +130,8 @@ join——device 热路径不再记录 per-task fanout，因此没有 dep_gen �
 resident handle 和已 fork 的层级，但进入两个独立的 `Worker.run()` fence：
 先仅开 dep-gen，再开泳道并强制关闭 dep-gen。每张卡的 dispatch 计数跨子进程
 延续，因此两趟会落在**不同**的 `rank{r}/d{k}` 目录；随后的后处理依据子进程的
-身份 sidecar 将两者配对，并把计时产物前向折叠进抓图目录，从而恢复「每次
-dispatch 一个目录」的布局。计时趟自身的 program 标记以
-`dispatch_program.timing.json` 的名字一并保留。两趟都会实际
+身份 sidecar 将两者配对。各录制目录保留在原 dispatch 下，仅旧版扁平产物
+会合并到同一目录。两趟都会实际
 执行程序，且不会在中间恢复可写参数，这与现有 one-shot L3 replay 语义一致。
 
 L2 子进程用两种方式重建编排实参：被 pytest harness 驱动时从 `golden.py` 重新生成

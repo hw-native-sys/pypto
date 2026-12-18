@@ -81,8 +81,7 @@ active lane 共用同一份 `CoreTaskArgs` payload。因此，两个已编译 ke
 手写 `pl.cluster()` 则可能提交源签名不同的成员，例如
 `cube(q, k, v, sink, task)` 与 `vec(out, task)`；outline 后的 Group 会捕获这些值的
 并集。本 Pass 会把两个 DSL 成员都归一化为该 Group 签名，并改写两个内层 `Call`
-或 `Submit`，使其转发完整参数列表。未使用的参数仍是合法的 wrapper 参数；克隆后的
-函数体依旧只引用原调用实际使用的值。
+或 `Submit`，使其转发完整参数列表。克隆后的成员仍只用原调用的实参参与计算。
 
 归一化还会使用与内联展开相同的类型绑定规则，将成员形参类型中的动态维度绑定到
 改写后的 Group 实参。绑定同时应用于局部别名、循环携带值、表达式类型和声明的返回
@@ -91,6 +90,13 @@ active lane 共用同一份 `CoreTaskArgs` payload。因此，两个已编译 ke
 未绑定的成员局部符号 `N`。替换只应用一次，以保留调用者尺寸表达式的原始含义。
 扩展参数后的 `Call`/`Submit` 结果及接收结果的别名也使用归一化后的成员返回类型，
 并保留 Submit 末尾的 TaskId。
+
+当成员返回形参写回值时，adapter 按 Group 形参顺序返回所有可写张量。例如，
+Group 有 `sink: InOut` 和 `out: Out` 时，两个成员都返回 `(sink, out)`。只写
+`out` 的成员直接透传 `sink`，无需复制。Group 从下标 1 读取该成员原来的结果，
+从下标 2 读取 `Submit` 的任务 ID。Pass 追踪原返回值对应的调用实参，即使多个
+张量同型或多个结果互为别名，也能选中正确的返回位置。该映射只在改写期间使用。
+无返回值的成员保持原样。
 
 本 Pass 首先保存 producer 每个返回位置及其所属函数中的 SSA 表达式、类型和可选
 输出形参绑定。`GroupOutputBindings` 沿 consumer 实参的 SSA 别名和 tuple 投影，
@@ -102,7 +108,7 @@ active lane 共用同一份 `CoreTaskArgs` payload。因此，两个已编译 ke
 和 store。该 Pass 将内部输出存储提升为 Group 形参，由外层调用者分配，即使 Group
 不返回它也可以传递。已有完整参数的写回复用原存储。这同样覆盖 `Call`/`Submit`
 的乱序 tuple 返回、直接传入的 `pair[i]`，以及局部 tuple 别名或嵌套 tuple 投影。
-`pl.no_dep` 使用相同映射，同时考虑 Submit 的省略输出区间和尾部通信 context。
+`pl.no_dep` 使用相同的位置映射。
 被调函数的摘要只在一次归一化过程中共享，结束后释放。view 和 slice 不作为完整参数
 别名；没有调用者可见输出载体的结果会明确报错，避免生成自由变量（free variable）。
 按现有 kernel 返回约定，设备计算的标量结果需要显式 Tensor 输出。

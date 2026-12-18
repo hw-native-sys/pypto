@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -18,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/core/dtype.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -33,8 +33,10 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/buffer_root_collector.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace ir {
@@ -48,6 +50,25 @@ using buffer_root::BufferRootCollector;
 // Records (source_root -> {target_expr, offset_tuple}) for creates
 // assembled exactly once; marks roots with multiple assembles.
 // ---------------------------------------------------------------------------
+
+// A slice can erase a padded axis only when its one element is valid. A
+// partially valid target can still be assembled into without making a view.
+bool CanDropPaddedAxes(const Var* created, const ExprPtr& target, const MakeTuplePtr& offsets) {
+  const auto tile = AsTensorTypeLike(created->GetType());
+  const auto parent = AsTensorTypeLike(target->GetType());
+  const size_t rank = offsets->elements_.size();
+  if (!tile || !parent || tile->shape_.size() >= rank) return true;
+  if (tile->shape_.empty() || parent->shape_.size() != rank) return false;
+  const auto& valid = GetEffectiveTensorValidShape(*parent);
+  for (size_t axis = 0; axis < rank - tile->shape_.size(); ++axis) {
+    if (!AreExprsEqual(valid[axis], parent->shape_[axis]) &&
+        ProveValidExtentLessEqual(MakeAdd(offsets->elements_[axis], MakeIndexConst(1)), valid[axis]) !=
+            ProofResult::kTrue) {
+      return false;
+    }
+  }
+  return true;
+}
 
 struct FuseInfo {
   ExprPtr target_expr;
@@ -81,7 +102,8 @@ class AssemblePatternCollector : public IRVisitor {
           // tensor.slice (RewriteAssembleToAlias) would silently drop the
           // atomic combine mode and degrade split-K accumulation to a plain
           // overwrite. Mark the root non-fusible so it is never eliminated.
-          if (call->GetKwarg<int>("atomic", 0) != static_cast<int>(AtomicType::kNone)) {
+          if (call->GetKwarg<int>("atomic", 0) != static_cast<int>(AtomicType::kNone) ||
+              !CanDropPaddedAxes(source_root, call->args_[0], offset_tuple)) {
             fusible_roots.erase(source_root);
             non_fusible_roots.insert(source_root);
           } else {
@@ -169,14 +191,9 @@ class FuseCreateAssembleMutator : public IRMutator {
     return IRMutator::VisitStmt_(op);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    auto result = IRMutator::VisitStmt_(op);
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto result = IRMutator::VisitLoopStmt_(op);
     return StripPassThroughIterArgs(result);
-  }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    auto result = IRMutator::VisitStmt_(op);
-    return StripPassThroughWhileIterArgs(result);
   }
 
  private:
@@ -197,9 +214,11 @@ class FuseCreateAssembleMutator : public IRMutator {
     // leading singleton dimensions so that shape and offset ranks match
     // in the resulting tensor.slice.
     std::vector<ExprPtr> shape_elements;
+    std::vector<ExprPtr> drop_dims;
     shape_elements.reserve(std::max(ndim, offset_ndim));
     for (size_t i = ndim; i < offset_ndim; ++i) {
-      shape_elements.push_back(std::make_shared<ConstInt>(1, DataType::INDEX, assign->span_));
+      drop_dims.push_back(MakeIndexConst(static_cast<int64_t>(i - ndim), assign->span_));
+      shape_elements.push_back(MakeIndexConst(1, assign->span_));
     }
     for (const auto& dim : result_type->shape_) {
       shape_elements.push_back(dim);
@@ -208,7 +227,14 @@ class FuseCreateAssembleMutator : public IRMutator {
 
     ExprPtr target = VisitExpr(info.target_expr);
 
-    auto slice_call = op_registry.Create("tensor.slice", {target, shape_tuple, offset_tuple}, assign->span_);
+    std::vector<ExprPtr> args{target, shape_tuple, offset_tuple};
+    if (!drop_dims.empty()) {
+      // The offsets address the full target. Drop only the axes inserted above
+      // so the kernel receives the original output rank and its physical pitches.
+      args.push_back(std::make_shared<MakeTuple>(std::vector<ExprPtr>{}, assign->span_));
+      args.push_back(std::make_shared<MakeTuple>(std::move(drop_dims), assign->span_));
+    }
+    auto slice_call = op_registry.Create("tensor.slice", args, assign->span_);
 
     if (offset_ndim > ndim) {
       auto new_var =
@@ -225,22 +251,22 @@ class FuseCreateAssembleMutator : public IRMutator {
     return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, assign->span_);
   }
 
-  // After mutation, a for loop's yield may pass an iter_arg through unchanged
+  // After mutation, a loop's yield may pass an iter_arg through unchanged
   // (yield(iter_arg) instead of yield(new_value)). This happens when the
   // assemble that produced the new value was eliminated. Strip such iter_args
   // from the loop since they carry no state.
   StmtPtr StripPassThroughIterArgs(const StmtPtr& stmt) {
-    auto for_stmt = As<ForStmt>(stmt);
-    if (!for_stmt || for_stmt->iter_args_.empty()) return stmt;
+    auto loop = As<LoopStmt>(stmt);
+    if (!loop || loop->iter_args_.empty()) return stmt;
 
-    auto yield = for_stmt->body_;
-    if (!yield || yield->yield_values_.size() != for_stmt->iter_args_.size()) return stmt;
+    auto yield = loop->body_;
+    if (!yield || yield->yield_values_.size() != loop->iter_args_.size()) return stmt;
 
-    std::vector<bool> is_pass_through(for_stmt->iter_args_.size(), false);
+    std::vector<bool> is_pass_through(loop->iter_args_.size(), false);
     bool any = false;
-    for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       auto yielded = AsVarLike(yield->yield_values_[i]);
-      if (yielded && yielded.get() == for_stmt->iter_args_[i].get()) {
+      if (yielded && yielded.get() == loop->iter_args_[i].get()) {
         is_pass_through[i] = true;
         any = true;
       }
@@ -251,72 +277,23 @@ class FuseCreateAssembleMutator : public IRMutator {
     std::vector<VarPtr> new_return_vars;
     std::vector<ExprPtr> new_yield_values;
     std::unordered_map<const Var*, ExprPtr> body_subst;
-    for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       if (is_pass_through[i]) {
-        var_remap_[for_stmt->return_vars_[i].get()] = for_stmt->iter_args_[i]->initValue_;
-        body_subst[for_stmt->iter_args_[i].get()] = for_stmt->iter_args_[i]->initValue_;
+        var_remap_[loop->return_vars_[i].get()] = loop->iter_args_[i]->initValue_;
+        body_subst[loop->iter_args_[i].get()] = loop->iter_args_[i]->initValue_;
         continue;
       }
-      new_iter_args.push_back(for_stmt->iter_args_[i]);
-      new_return_vars.push_back(for_stmt->return_vars_[i]);
+      new_iter_args.push_back(loop->iter_args_[i]);
+      new_return_vars.push_back(loop->return_vars_[i]);
       new_yield_values.push_back(yield->yield_values_[i]);
     }
 
-    auto new_body = for_stmt->body_->WithYieldValues(std::move(new_yield_values));
+    auto new_body = loop->body_->WithYieldValues(std::move(new_yield_values));
     if (!body_subst.empty()) {
       new_body = transform_utils::Substitute(new_body, body_subst);
     }
 
-    auto new_for = MutableCopy(for_stmt);
-    new_for->iter_args_ = std::move(new_iter_args);
-    new_for->body_ = std::move(new_body);
-    new_for->return_vars_ = std::move(new_return_vars);
-    return new_for;
-  }
-
-  StmtPtr StripPassThroughWhileIterArgs(const StmtPtr& stmt) {
-    auto while_stmt = As<WhileStmt>(stmt);
-    if (!while_stmt || while_stmt->iter_args_.empty()) return stmt;
-
-    auto yield = while_stmt->body_;
-    if (!yield || yield->yield_values_.size() != while_stmt->iter_args_.size()) return stmt;
-
-    std::vector<bool> is_pass_through(while_stmt->iter_args_.size(), false);
-    bool any = false;
-    for (size_t i = 0; i < while_stmt->iter_args_.size(); ++i) {
-      auto yielded = AsVarLike(yield->yield_values_[i]);
-      if (yielded && yielded.get() == while_stmt->iter_args_[i].get()) {
-        is_pass_through[i] = true;
-        any = true;
-      }
-    }
-    if (!any) return stmt;
-
-    std::vector<IterArgPtr> new_iter_args;
-    std::vector<VarPtr> new_return_vars;
-    std::vector<ExprPtr> new_yield_values;
-    std::unordered_map<const Var*, ExprPtr> body_subst;
-    for (size_t i = 0; i < while_stmt->iter_args_.size(); ++i) {
-      if (is_pass_through[i]) {
-        var_remap_[while_stmt->return_vars_[i].get()] = while_stmt->iter_args_[i]->initValue_;
-        body_subst[while_stmt->iter_args_[i].get()] = while_stmt->iter_args_[i]->initValue_;
-        continue;
-      }
-      new_iter_args.push_back(while_stmt->iter_args_[i]);
-      new_return_vars.push_back(while_stmt->return_vars_[i]);
-      new_yield_values.push_back(yield->yield_values_[i]);
-    }
-
-    auto new_body = while_stmt->body_->WithYieldValues(std::move(new_yield_values));
-    if (!body_subst.empty()) {
-      new_body = transform_utils::Substitute(new_body, body_subst);
-    }
-
-    auto new_while = MutableCopy(while_stmt);
-    new_while->iter_args_ = std::move(new_iter_args);
-    new_while->body_ = std::move(new_body);
-    new_while->return_vars_ = std::move(new_return_vars);
-    return new_while;
+    return loop->WithLoopState(std::move(new_iter_args), std::move(new_body), std::move(new_return_vars));
   }
 
   [[nodiscard]] const Var* ResolveVar(const Var* var) const {
@@ -340,6 +317,9 @@ class FuseCreateAssembleMutator : public IRMutator {
 // ---------------------------------------------------------------------------
 
 ProgramPtr TransformFuseCreateAssembleToSlice(const ProgramPtr& program) {
+  // All collectors query the same immutable input. Share the return map when
+  // multiple orchestration functions project results of the same kernel.
+  return_lineage::ScopedTraceCache return_cache;
   bool any_changed = false;
   std::vector<FunctionPtr> new_functions;
   new_functions.reserve(program->functions_.size());

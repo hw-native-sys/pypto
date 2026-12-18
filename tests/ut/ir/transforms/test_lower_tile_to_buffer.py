@@ -28,6 +28,21 @@ pytestmark = pytest.mark.usefixtures("ascend_backend")
 _PLANNERS = [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
 
 
+@pytest.mark.parametrize(
+    ("operation", "diagnostic"),
+    [
+        ("system.reserve_buffer", "reserve_buffer must bind its address"),
+        ("tile.tpop_from_aic", "FIFO pop must bind its borrowed tile"),
+    ],
+)
+def test_discarded_peer_definition_reports_diagnostic(operation, diagnostic):
+    span = ir.Span.unknown()
+    call = ir.Call(ir.Op(operation), [], {}, ir.ScalarType(DataType.INT32), span)
+    function = ir.Function("vector", [], [], ir.EvalStmt(call, span), span, ir.FunctionType.AIV)
+    with pytest.raises(ValueError, match=diagnostic):
+        passes.lower_tile_to_buffer()(ir.Program([function], "discarded", span))
+
+
 @pl.program
 class StraightLine:
     @pl.function(type=pl.FunctionType.InCore)

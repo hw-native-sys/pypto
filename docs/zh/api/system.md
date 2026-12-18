@@ -1,6 +1,7 @@
 # `pl.system`
 
-同步、cache 与跨核原语。它们是产生副作用的语句而非产值算子 —— 多数没有返回值。
+同步、cache 与跨核原语。多数操作提交任务或通知对端。普通 pop 返回本地 Tile。
+申请或弹出 GM 条目时，返回的是当前槽的 Tensor 视图。
 
 流水线屏障统一使用 `pl.system.barrier(pipe=...)`，接受 `pl.PipeType` 的任意成员。
 屏障按流水生效而非按算子生效：它排空该流水上已发出的一切，因此一次搬运由哪条
@@ -11,6 +12,31 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 原有 `bar_v()`、`bar_m()`、`bar_all()` 接口已移除。具有源、目标方向的事件
 交接仍使用独立的 `set_flag` / `wait_flag` 配对，参见
 [流水线定序](../user/language/04-scopes.md#跨-lane-的定序同样由你负责)。
+
+## AIC and AIV communication (A5)
+
+在混合内核中，Cube 核（AIC）和 Vector 核（AIV）通过片上 FIFO 交接 Tile。
+下表的接口均使用 `pl.system.` 前缀。由消费者在最后一次使用后释放槽位，生产者才能复用。
+
+| 通路 | 生产者发送 | 消费者接收 | 消费者释放 |
+| ---- | ---------- | ---------- | ---------- |
+| UB → L1，Vec → Mat | `tpush_to_aic` | `tpop_from_aiv` | `tfree_to_aiv` |
+| L0C → UB，Acc → Vec | `tpush_to_aiv` | `tpop_from_aic` | `tfree_to_aic` |
+
+### 单个 AIV 与 AIC 的事件配对
+
+`set_intra_block(event_id, pipe=..., core_type=...)` 在生产流水完成后发出事件，
+`wait_intra_block` 在消费流水等待。事件传递就绪信号，数据地址由两端另行约定。
+例如，
+AIC 用 MTE1 发出请求，选中的 AIV 在 MTE2 等待，完成 MTE3 写回后应答。
+
+| 选中的 AIV | 请求 ID（AIC 发 → AIV 等） | 应答 ID（AIV 发 → AIC 等） |
+| ---------- | -------------------------- | -------------------------- |
+| AIV0 | 4 → 4 | 5 → 5 |
+| AIV1 | 20 → 4 | 5 → 21 |
+
+示例在 AIC 侧为 AIV1 的本地编号加 16。若与 FIFO 共用同一执行块，手动事件须避开
+FIFO 已占用的编号。核内多条流水复用同一个存储槽位时，参见下节的缓冲区令牌。
 
 ## A5 manual buffer tokens
 
@@ -55,6 +81,49 @@ MTE2 令牌没有明确的所属核。手动循环使用 `pl.range`，调度器�
 | AIC L0C 复用 | M 写入累加器，FIX 读出，使用 mode 0 令牌并启用自动事件。 |
 | AIC L1 暂存与 L0C 复用 | MTE2 → MTE1 → M → FIX 之间的交接使用手动令牌，显式事件仅用于循环前后。 |
 | AIV UB 复用 | MTE2 → V → MTE3 的交接使用手动令牌，最后一次写回由一对显式 MTE3 → S 事件排空。双槽用例的输入 ID 0/1 和输出 ID 2/3 分别对应两组独立的物理 UB 槽位。 |
+
+## GM FIFO 条目
+
+普通的 `tpush_to_*` 和 `tpop_from_*` 负责搬运 Tile。使用带 `gm_entry` 的接口时，生产端先用
+`tile.store` 写入 GM 槽，再发布。消费端取得槽的视图后，用 `tile.load` 或 `tile.gather_row`
+把数据读到指定位置。
+
+AIC 和 AIV 初始化时将同一个采用 ND 布局的连续二维 Tensor 传给 `gm_slot_tensor`。
+环形缓冲区与条目的 dtype 必须一致。缓冲区可容纳多个槽，因此形状可以与单个条目不同。
+每个方向使用独立的 pipe ID 和环形缓冲区。缓冲区的静态容量至少为 `slot_size * slot_num` 字节。
+两端的 `slot_size` 和实际生效的 `slot_num` 必须一致，单向 pipe 的默认槽数为 8。
+每条可能执行传输的路径都要先在循环外初始化一次。生产端将环形缓冲区标记为任务的读写参数。
+若后续任务要复用同一个环，
+在每个返回该缓冲区的函数中，将对应参数声明为 `pl.InOut[...]`。把返回值传给下一次调用，
+运行时就会按序执行这两个任务。
+并发执行的核组应各自使用独立缓冲区。FIFO 槽位于 GM，片上只需为实际参与搬运和计算的 Tile 分配空间。
+
+下面的 BF16 V2C 示例中，两个物理 AIV lane 各写 16 行，AIC 一次拿到 32 行并装入已有的
+`[128, 512]` Mat tile。每端初始化一次，每个分块执行一次各自的传输语句。
+
+```python
+# AIV 生产端
+pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+pl.tile.store(lane_tile, [0, 0], entry)
+pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
+
+# AIC 消费端
+pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+entry = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+assembled = pl.tile.gather_row(assembled, entry, [chunk * 32, 0], [0, 0], [32, 512])
+pl.tfree_gm_entry_to_aiv(entry)
+```
+
+两端的 dtype、split 和 pipe ID 必须匹配。条目形状是当前核看到的静态二维形状。
+按行拆分时（split 1），每个 AIV 的行数为 AIC 的一半，两端的列数一致。每个 AIV 按本 lane
+的形状读写。C2V 使用 `dir_mask=1`、
+`talloc_gm_entry_to_aiv`、`tpush_gm_entry_to_aiv`、`tpop_gm_entry_from_aic` 和 `tfree_gm_entry_to_aic`。
+生产端写完再发布，消费端读完再释放槽。通过 tile load、store 或 `gather_row(..., transpose=False)`
+访问条目。转置 gather 的源必须是有 GM 基址指针的 Tensor。
+标量裸指针访问和按列拆分的 GM 条目仍需后端支持。当前 PTO-ISA 的 A5 TALLOC 会在 split 0
+时施加 lane 偏移，A5 V2C 因此要求按行拆分。参见[传输矩阵](../reference/pto-isa/01-tpush_tpop.md#a5-支持与验证记录)
+和[双向用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py)。
 
 ## 显式 AIV lane
 
@@ -156,8 +225,10 @@ C2V 用例使用匹配的物理 lane。A3、A5 的运行结果必须分别记录
   当原始 GM 输入仍可用时，可以单独编写在 AIV 重新读取的算法，
   但这不等于复制已有的任意 L1 tile。
 
-本次不添加内存图边或隐式 staging。这些编译器限制不能证明硬件没有相关
-能力。扩展该路径仍需后端指令和协议证据，并明确外部 L1→UB 需求所指机制。
+PTOAS v0.79 的 VPTO 路径能将 A5 DMA 指令 `pto.mte_l1_ub` 降低为
+`copy_cbuf_to_ubuf`。用 PyPTO 的 level-3 EmitC 路径启用自动同步编译相同指令时，
+后端在 `pto.mte_l1_ub` 的合法化阶段报错。DMA 接入进度见
+[#3543](https://github.com/hw-native-sys/pypto/pull/3543)。
 
 ::: pypto.language.system
     options:

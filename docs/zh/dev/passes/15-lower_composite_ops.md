@@ -293,7 +293,7 @@ signal 使用互不兼容的 cell 寻址方式，因此共享同一个 buffer �
 | `pl.spmd_submit(self.kernel, ..., core_num=N)` | `Submit::core_num_` |
 | 以上任一形式，**在 `OutlineClusterScopes` 之前**（直接调用本 Pass，或管线中本 Pass 更早运行） | `SpmdScopeStmt::core_num_`，优先于 dispatch 上已有的 spec |
 
-运行期宽度无法证明为 1，因此会被拒绝；`pl.spmd(1)` 仅在**集合通信位于被 launch 的 kernel 内部**时被接受。若集合通信位于 launch wrapper 自身函数体（或其 dispatch 的嵌套 Group/Spmd wrapper）中，则无论宽度为何（包括 `1`）都会被拒绝：orchestration codegen 只发出 wrapper 的内层调用，它会因此被静默丢弃。搜索会从被 launch 的 kernel 沿调用进入其调用的函数，并跳过 orchestration 函数体（其中的集合通信由托管通路处理）。Launch 点来自与 `HardSyncallOccupancy` verifier 相同的 `ForEachSpmdLaunch`（`utils/spmd_launch_utils.h`）。仅 mesh 模式的 `pld.tensor.allreduce` 接受 HOST 通路 `core_num`；`all_to_all_v` / `indexed_all_to_all_v` 是托管 CHIP/L2 的多核形式。其余 InCore 集合通信没有多核通路。
+运行期宽度无法证明为 1，因此会被拒绝；`pl.spmd(1)` 仅在**集合通信位于被 launch 的 kernel 内部**时被接受。若集合通信位于 launch wrapper 自身函数体（或其 dispatch 的嵌套 Group/Spmd wrapper）中，则无论宽度为何（包括 `1`）都会被拒绝：orchestration codegen 只发出 wrapper 的内层调用，它会因此被静默丢弃。搜索会从被 launch 的 kernel 沿调用进入其调用的函数，并跳过 orchestration 函数体（其中的集合通信由托管通路处理）。Launch 点来自与 `HardSyncallOccupancy` verifier 相同的 `ForEachSpmdLaunch`（`utils/spmd_launch_utils.h`）。要使用多核 mesh `pld.tensor.allreduce`，请在 HOST 或 [CHIP 编排](44-lower_l2_tensor_collectives.md#mesh-allreduce)中指定 `core_num`。
 
 该检查**与是否已外提无关**：在 `OutlineClusterScopes` 之前运行时，`ForEachSpmdLaunch` 会把尚未外提的 `SpmdScopeStmt` 及其 `core_num_` 作为该 launch 点的宽度上报——scope 优先于 dispatch 上已有的任何 spec，因为外提正是把该 scope 变成 launch，codegen 读取的是它写入的宽度。随后按外提后该 body 的载体分类：位于 `InCoreScopeStmt` 之下则成为被 launch 的 kernel（按 kernel 规则，一个 block 被接受），否则成为 launch wrapper（按 wrapper 规则，任何宽度都被拒绝）。因此两种顺序下的拒绝信息完全一致——这也是本 Pass 不声明 `ClusterOutlined` 前置属性的原因。需要注意，required 属性只在 `VerificationInstrument` 启用时才会被校验，声明前置条件只能记录这一隐患，无法阻止自定义 Pass 顺序下的错误编译。
 

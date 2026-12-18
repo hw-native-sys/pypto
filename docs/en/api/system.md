@@ -1,7 +1,7 @@
 # `pl.system`
 
-Synchronization, cache and cross-core primitives. These are side-effecting statements
-rather than value-producing operators — most return nothing.
+Synchronization, cache and cross-core primitives. Most operations enqueue work or signal a peer.
+Tile pops return a local Tile. GM entry allocation and pop return a Tensor view of the current slot.
 
 Use `pl.system.barrier(pipe=...)` with any `pl.PipeType` member for a pipeline
 barrier. A barrier is pipe-scoped: it drains whatever was issued on that pipe,
@@ -12,6 +12,34 @@ pipelines on the current core; cross-core arrival uses `pl.system.syncall(...)`.
 The old `bar_v()`, `bar_m()`, and `bar_all()` APIs have been removed.
 Directional event handoffs still use a separate
 `set_flag` / `wait_flag` pair; see [pipeline ordering](../user/language/04-scopes.md#cross-lane-ordering-is-yours-too).
+
+## AIC and AIV communication (A5)
+
+In a mixed kernel, Cube (AIC) and Vector (AIV) exchange tiles through an
+on-chip FIFO. Prefix the calls below with `pl.system.`. The consumer releases
+the slot after its last use so the producer can reuse it.
+
+| Path | Producer sends | Consumer receives | Consumer releases |
+| ---- | -------------- | ----------------- | ----------------- |
+| UB → L1, Vec → Mat | `tpush_to_aic` | `tpop_from_aiv` | `tfree_to_aiv` |
+| L0C → UB, Acc → Vec | `tpush_to_aiv` | `tpop_from_aic` | `tfree_to_aic` |
+
+### Pairing events between AIC and one AIV
+
+`set_intra_block(event_id, pipe=..., core_type=...)` signals completion on
+the producer pipe. `wait_intra_block` waits on the consumer pipe. Events
+signal readiness. The peers agree on data addresses separately.
+For example, AIC sends a request on MTE1. The selected AIV waits on MTE2 and acknowledges
+after the MTE3 store completes.
+
+| Selected AIV | Request ID (AIC sends → AIV waits) | Reply ID (AIV sends → AIC waits) |
+| ------------ | ---------------------------------- | -------------------------------- |
+| AIV0 | 4 → 4 | 5 → 5 |
+| AIV1 | 20 → 4 | 5 → 21 |
+
+The example adds 16 to AIV1's local IDs on the AIC side. When sharing a
+block with a FIFO, reserve manual event IDs outside the FIFO's allocation.
+For multiple pipes reusing a slot on one core, see buffer tokens below.
 
 ## A5 manual buffer tokens
 
@@ -60,6 +88,53 @@ tests used PTOAS 0.79 and the earlier AIV tests used a companion 0.74 build.
 | AIC L0C reuse | M writes and FIX drains the accumulator with mode-0 tokens and automatic events enabled. |
 | AIC L1 staging and L0C reuse | Manual tokens order the MTE2 → MTE1 → M → FIX handoffs. Explicit flags cover prologue and tail only. |
 | AIV UB reuse | Manual tokens order MTE2 → V → MTE3. One explicit MTE3 → S event drains the final store. In the alternating case, input IDs 0/1 and output IDs 2/3 follow separate pairs of physical UB slots. |
+
+## GM FIFO entries
+
+Use `tpush_to_*` and `tpop_from_*` to transfer tiles. With the `gm_entry` APIs, the producer
+writes the GM slot with `tile.store` and then publishes it. The consumer pops a view and chooses
+where to load the data with `tile.load` or `tile.gather_row`.
+
+Pass the same contiguous 2D tensor in ND layout as `gm_slot_tensor` to both peer initializers.
+The ring and its entries must have the same dtype. Their shapes may differ because the ring
+holds multiple slots. Each direction uses its own pipe ID and ring. The ring needs at least
+`slot_size * slot_num` bytes of static storage.
+Both peers must agree on `slot_size` and the effective `slot_num` (8 by default for a one-way pipe).
+Initialize each pipe once, outside loops, on every path that reaches a transfer.
+The producer marks the ring as read-write at task submission. To reuse it in another launch, declare
+the ring parameter as `pl.InOut[...]` in each function that returns it. Pass the returned ring to
+the next launch so the runtime orders the two tasks.
+Use separate ring storage for core groups that execute concurrently. Only the payload tiles consume
+on-chip storage. The FIFO slots are in GM.
+
+For a BF16 V2C transfer, two physical AIV lanes each write 16 rows. The AIC pops all 32 rows
+and loads them into its existing `[128, 512]` Mat tile. The following statements belong in the
+respective kernels. The initialization runs once per peer and the transfer runs once per chunk.
+
+```python
+# AIV producer
+pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+pl.tile.store(lane_tile, [0, 0], entry)
+pl.tpush_gm_entry_to_aic(entry, split=1, id=2)
+
+# AIC consumer
+pl.aic_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+entry = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+assembled = pl.tile.gather_row(assembled, entry, [chunk * 32, 0], [0, 0], [32, 512])
+pl.tfree_gm_entry_to_aiv(entry)
+```
+
+Use the same dtype, split and pipe ID on both peers. Entry shapes are static 2D shapes local to
+the calling core. With row split 1, each AIV supplies half the AIC row count and the same column count.
+Keep loads and stores at that lane-local shape. For C2V, use `dir_mask=1`,
+`talloc_gm_entry_to_aiv`, `tpush_gm_entry_to_aiv`, `tpop_gm_entry_from_aic` and `tfree_gm_entry_to_aic`.
+Finish all stores before publishing and all reads before releasing a slot. Access the descriptor using a tile load,
+store or `gather_row(..., transpose=False)`. A transposed gather requires a GM tensor with a raw base
+pointer. Scalar pointer access and column-split GM entries require further backend support.
+A5 V2C requires row split 1 because the pinned A5 TALLOC applies a lane offset for split 0.
+See the [transport matrix](../reference/pto-isa/01-tpush_tpop.md#a5-support-and-evidence) and the
+[two-direction example](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py).
 
 ## Explicit AIV lane
 
@@ -177,10 +252,10 @@ The alternatives require separate contracts:
   separately authored algorithm when that input is still available; it does
   not copy an arbitrary existing L1 tile.
 
-No new memory-graph edge or implicit staging is introduced. These compiler
-limits do not establish a hardware capability limit. Backend instruction and
-protocol evidence, including the intended meaning of the external L1→UB
-request, remains necessary before extending this path.
+PTOAS v0.79 lowers the A5 DMA op `pto.mte_l1_ub` through VPTO to
+`copy_cbuf_to_ubuf`. Compiling the same op through PyPTO's level-3 EmitC path with
+automatic synchronization fails to legalize `pto.mte_l1_ub`. The DMA integration is
+tracked in [#3543](https://github.com/hw-native-sys/pypto/pull/3543).
 
 ::: pypto.language.system
     options:

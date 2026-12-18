@@ -6,7 +6,7 @@
 
 例如，返回值到参数的追踪（将被调用者返回值映射回 `Out` 参数）是分析工作，应由代码生成之前的 Pass 解决。[`NormalizeReturnOrder`](../passes/30-normalize_return_order.md) pass 现在会在代码生成之前完成此规范化，使编排代码生成可以直接将 `return[i]` 映射到 `out_indices[i]`，无需追踪 `tile.store`/yield 链。
 
-同样，判断一个 `ForStmt` iter_arg 是否需要物化 carry 变量，过去要在循环体上跑别名等价不动点。[`ClassifyIterArgCarry`](../passes/55-classify_iter_arg_carry.md) pass 现在把该判定（以及 TaskId fence 数组的 extent）打在 `ForStmt::attrs_` 上，codegen 直接读 `iter_arg_rebind_<i>` / `iter_arg_array_size_<i>`，不再自行推导。
+同样，判断一个 `ForStmt` iter_arg 是否需要物化 carry 变量，过去要在循环体上跑别名等价不动点。[`ClassifyIterArgCarry`](../passes/56-classify_iter_arg_carry.md) pass 现在把该判定（以及 TaskId fence 数组的 extent）打在 `ForStmt::attrs_` 上，codegen 直接读 `iter_arg_rebind_<i>` / `iter_arg_array_size_<i>`，不再自行推导。
 
 ## 概述
 
@@ -138,7 +138,7 @@ const ChipTensor& tmp = alloc_0.get_ref(0);
 ### 阶段 6–8：任务提交与控制流
 
 所有任务提交包裹在顶层 `SIMPLER_SCOPE()` 中。codegen 不再依据 `for` / `if` 结构
-决定 scope 位置：[MaterializeRuntimeScopes](../passes/54-materialize_runtime_scopes.md)
+决定 scope 位置：[MaterializeRuntimeScopes](../passes/55-materialize_runtime_scopes.md)
 pass 会向 IR 中插入显式的 AUTO `RuntimeScopeStmt` 节点（函数体以及每个
 `for` / `if` 体），codegen 从这些节点 1:1 地 emit `SIMPLER_SCOPE`（manual scope
 降级为 `SIMPLER_SCOPE(ScopeMode::MANUAL)`）：
@@ -243,8 +243,7 @@ IR 层，只服务于在该属性建立**之前**运行的那些 pass。
 
 不参与重映射的情形：phi/循环 carry 的重赋值（它重新绑定外层 `if`/循环所拥有的左值）
 保留 `<name> = <src>;` 形式；源在读取者的 C++ 作用域中无效的张量（manual scope 局部
-的源——见下文*跨作用域张量与 `manual_scope`*）保留声明路径；绑定到
-`task_<n>_outs.get_ref(k)` 的运行时分配输出同样保留其 `const ChipTensor&` 绑定。
+的源——见下文*跨作用域张量与 `manual_scope`*）保留声明路径。
 
 在嵌套 runtime scope 中复制已提升的 tensor carry 时,副本仍是独立快照。
 如果源在该 scope 外仍有效,codegen 复用 `EmitMutableTensorCarryDecl` 提升副本声明,
@@ -565,6 +564,19 @@ code = result.code
 # 访问生成的编排代码
 orch_code = files["orchestration/orch_func_name.cpp"]
 ```
+
+可选参数 `runtime` 指定 Simpler 运行时 ABI。省略时使用当前 `PassContext` 的运行时，若无上下文则使用默认的
+`tensormap_and_ringbuffer`。在 `host_build_graph` 下，带有 `deferred_completion_waiter` 属性的内核在提交时设置
+`may_defer`，Graph 函数体内的提交也遵循此规则。
+在 `CCU_SCHED` 和 `CCU_MS` 两种模式下，CCU allgather 降级时都会给 AIV 包装函数加上该属性。
+包装函数向运行时注册 CCU 的 DONE 事件，任务可以在包装函数返回后才完成。
+
+对发布或等待对端信号的任务，HBG 还会设置 `launch_spec.set_phase_anchor(true)`。
+代码生成器检查各个实际调度的内核是否调用 `pld.system.notify`、`pld.system.wait` 或
+`pld.system.defer_wait`，也会检查 SPMD 和混合核组内的内核。托管的 AIV 集合通信内核和
+CCU allgather 在原生模板中包含跨卡屏障，因此也会设置此标志。本地 DAG 无法表达这些跨
+rank 的依赖。A5 Calendar 调度器会保持任务相对 Graph 边界的提交顺序，并避免在同一阶段的
+独立分支之间添加可选等待。录制的 Graph 内部也遵循这一规则。
 
 编排文件在生成的文件映射中命名为 `orchestration/<func_name>.cpp`。
 
