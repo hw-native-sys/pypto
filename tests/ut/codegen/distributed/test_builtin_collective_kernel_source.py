@@ -395,6 +395,67 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
     assert ".launch_spec.set_require_sync_start(true)" in orch
 
 
+def test_mesh_allreduce_drains_remote_loads_before_read_done_notify(tmp_path):
+    """Mesh AllReduce must drain PIPE_MTE2 remote TLOADs before signaling read-done.
+
+    TNOTIFY issues st_atomic/atomicAdd on PIPE_S before its own trailing
+    pipe_barrier(PIPE_ALL), while MTE2/V flags do not stall PIPE_S. Without a
+    pipe_barrier(PIPE_ALL) between the peer TLOAD loop and the read-done TNOTIFY
+    loop, a rank can notify peers early while its remote TLOAD is still queued
+    behind the prior chunk's TSTORE, letting a faster peer overwrite its chunk
+    in-place before this rank reads it.
+    """
+
+    @pl.program
+    class MeshAllReduce:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
+        ):
+            pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="mesh", core_num=4)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            signal_buf = pld.alloc_window_buffer(NR * 4 * pl.INT32.get_byte())
+            data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [NR, 4], dtype=pl.INT32)
+            for r in pl.range(pld.world_size()):
+                rank_data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
+                rank_signal = pld.window(signal_buf, [NR, 4], dtype=pl.INT32)
+                self.chip_pipeline(rank_data, rank_signal, worker=r)
+            pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="mesh", core_num=4)
+
+    result = _compile(MeshAllReduce, tmp_path, "mesh")
+    root = result.output_dir / "next_levels"
+    chip_source = (
+        root / "chip_pipeline" / "kernels" / "aiv" / "__builtin_allreduce__sum__fp32.cpp"
+    ).read_text()
+    host_source = _sole_file(
+        root / "builtin.tensor.allreduce__sum__fp32" / "kernels" / "aiv", "*.cpp"
+    ).read_text()
+    assert chip_source == host_source
+    source = host_source
+
+    remote_load_pos = source.index("TLOAD(recv_tile, remote_g);")
+    remote_loop_end = source.index("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", remote_load_pos)
+    read_done_wait = source.index("TWAIT(sig, read_done_expected,", remote_loop_end)
+    between_reduce_and_wait = source[remote_loop_end:read_done_wait]
+    notify_loop = between_reduce_and_wait.index("for (int peer = 0; peer < nranks; ++peer)")
+    assert (
+        "pto::comm::TNOTIFY(sig, static_cast<int32_t>(1), pto::comm::NotifyOp::AtomicAdd);"
+        in between_reduce_and_wait[notify_loop:]
+    )
+    assert re.search(
+        r"^\s*pipe_barrier\(PIPE_ALL\);\s*$", between_reduce_and_wait[:notify_loop], re.MULTILINE
+    ), (
+        "mesh allreduce must drain PIPE_MTE2 remote TLOADs with pipe_barrier(PIPE_ALL) "
+        "before the read-done TNOTIFY loop"
+    )
+
+
 @pytest.mark.parametrize(("mode", "rows", "cols"), [("mesh", 2, 4), ("ring", 3, 8)])
 def test_dynamic_allreduce_uses_spmd_guard(tmp_path, mode, rows, cols):
     @pl.program
