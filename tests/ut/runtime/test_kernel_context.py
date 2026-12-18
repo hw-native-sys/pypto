@@ -51,7 +51,15 @@ def test_kernel_lookup_waits_for_concurrent_initialization(kernel_env, monkeypat
 
 
 @pytest.mark.parametrize(
-    "change", [{"device_id": 1}, {"runtime": "host_build_graph"}, {"workspace_budget_bytes": 4096}]
+    "change",
+    [
+        {"device_id": 1},
+        {"runtime": "host_build_graph"},
+        {"workspace_budget_bytes": 4096},
+        {"ring_task_window": 64},
+        {"ring_heap": 4096},
+        {"ring_dep_pool": 64},
+    ],
 )
 def test_existing_configuration_is_immutable(kernel_env, change):
     state, config, calls, _ = (kernel_env.state, kernel_env.config, kernel_env.calls, kernel_env.worker_cls)
@@ -554,7 +562,7 @@ def test_specialization_cannot_publish_or_resolve_foreign_registration(kernel_en
 
 
 def test_kernel_config_normalizes_ring_sizing():
-    # Scalar sizing broadcasts to all four rings, matching RunOptions.
+    # Simpler snapshots a scalar capacity across all four rings at startup.
     config = KernelConfig("a2a3", "tensormap_and_ringbuffer", 0, ring_heap=64 * 1024 * 1024)
     assert config.ring_heap == (64 * 1024 * 1024,) * 4
     assert config.ring_task_window is None and config.ring_dep_pool is None

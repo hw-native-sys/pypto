@@ -221,6 +221,7 @@ def patched_setup():
     task_interface = ModuleType("simpler.task_interface")
     setattr(task_interface, "TaskArgs", MagicMock)
     setattr(task_interface, "DataType", SimpleNamespace(UINT8=object()))
+    setattr(task_interface, "RuntimeEnv", SimpleNamespace)
     setattr(simpler, "task_interface", task_interface)
     # `simpler.buffer` is the zero-copy naming path: a test can tell a named range from a
     # staged copy by which of these two the worker was handed.
@@ -439,7 +440,7 @@ class TestAsyncDispatchHandle:
         arg = _resident(rt, (16, 16))
         first = rt.submit(compiled, arg)
         second = rt.submit(compiled, arg)
-        assert m["make_call_config"].call_count == 3  # prepare + two accepted dispatches
+        assert m["make_call_config"].call_count == 2  # two accepted dispatches
 
         third_result: list[DistributedRunHandle] = []
         third_error: list[BaseException] = []
@@ -455,7 +456,7 @@ class TestAsyncDispatchHandle:
         assert natives[0].result_started.wait(timeout=2)
         # Backpressure happens before a CallConfig or frame-local tensor map is
         # created for the third dispatch.
-        assert m["make_call_config"].call_count == 3
+        assert m["make_call_config"].call_count == 2
         assert not third_result
 
         natives[0].complete()
@@ -464,7 +465,7 @@ class TestAsyncDispatchHandle:
         assert not third_error
         assert len(third_result) == 1
         assert first.done is True
-        assert m["make_call_config"].call_count == 4
+        assert m["make_call_config"].call_count == 3
 
         natives[1].complete()
         natives[2].complete()
@@ -628,70 +629,77 @@ class TestAsyncDispatchHandle:
         m["worker"].close.assert_called_once_with()
 
 
-class TestPerTaskRingSizing:
-    """A per-dispatch ``RunConfig`` sizes that dispatch's runtime ring buffers.
-
-    ``_make_call_config`` runs once at construction to build the program's
-    prewarm baseline. Every accepted asynchronous dispatch receives a fresh
-    snapshot; a ``RunConfig`` adds that dispatch's overrides.
-    """
+class TestWorkerRingSizing:
+    """Each dispatch gets a fresh CallConfig while the worker keeps its ring capacities."""
 
     # ``_submit_dispatch(w, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
     _CALL_CONFIG_ARG = 5
 
-    def test_no_config_snapshots_prepared_baseline(self, patched_setup):
+    def test_no_config_builds_fresh_call_config_for_each_dispatch(self, patched_setup):
         m = patched_setup
         compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
-        # Construction builds the baseline exactly once.
-        assert m["make_call_config"].call_count == 1
-        baseline = m["make_call_config"].return_value
-        fresh = MagicMock(name="FreshCallConfig")
-        m["make_call_config"].return_value = fresh
-
-        rt(_resident(rt, (16, 16)))
+        with DistributedWorker(compiled) as rt:
+            m["worker"].init.assert_called_once_with(runtime_env=None)
+            m["make_call_config"].assert_not_called()
+            first, second = object(), object()
+            m["make_call_config"].side_effect = [first, second]
+            arg = _resident(rt, (16, 16))
+            rt(arg)
+            rt(arg)
 
         assert m["make_call_config"].call_count == 2
-        assert fresh is not baseline
-        assert m["submit_dispatch"].call_args.args[self._CALL_CONFIG_ARG] is fresh
-        rt.close()
+        assert [c.args[self._CALL_CONFIG_ARG] for c in m["submit_dispatch"].call_args_list] == [first, second]
 
-    def test_per_dispatch_config_rebuilds_call_config(self, patched_setup):
-        from pypto.runtime import RunConfig  # noqa: PLC0415
-
+    def test_matching_capacities_allow_per_dispatch_config(self, patched_setup):
         m = patched_setup
         compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
-        assert m["make_call_config"].call_count == 1  # baseline at construction
+        initial = RunConfig(ring_task_window=64, ring_heap=4 * 1024 * 1024)
+        with DistributedWorker(compiled, config=initial) as rt:
+            rc = RunConfig(ring_task_window=[64] * 4, calendar_pgo_mode="graph_only")
+            rt(_resident(rt, (16, 16)), config=rc)
 
-        rc = RunConfig(platform="a2a3sim", ring_task_window=64, ring_heap=4 * 1024 * 1024)
-        rt(_resident(rt, (16, 16)), config=rc)
-
-        # A per-dispatch config rebuilds from (program DistributedConfig, rc).
-        assert m["make_call_config"].call_count == 2
+        m["make_call_config"].assert_called_once()
         rebuild = m["make_call_config"].call_args
         assert rebuild.args[0] is compiled._distributed_config
         assert rebuild.args[1] is rc
-        # The freshly built config (not None) is what reaches _dispatch.
         assert (
             m["submit_dispatch"].call_args.args[self._CALL_CONFIG_ARG] is m["make_call_config"].return_value
         )
-        rt.close()
 
-    def test_run_method_forwards_per_dispatch_config(self, patched_setup):
-        from pypto.runtime import RunConfig  # noqa: PLC0415
-
+    def test_run_inherits_capacities_across_prepared_programs(self, patched_setup):
         m = patched_setup
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
-
-        rc = RunConfig(platform="a2a3sim", ring_dep_pool=256)
-        rt.run(compiled, _resident(rt, (16, 16)), config=rc)
-
-        # rt.run(...) honors the same per-dispatch ring sizing as rt(...).
+        first = _fake_compiled([], [])
+        second = _fake_compiled([], [])
+        rc = RunConfig(ring_dep_pool=256)
+        with DistributedWorker([first, second], config=rc) as rt:
+            rt.run(first, config=rc)
+            rt.run(second)
+            with pytest.raises(ValueError, match="ring_dep_pool"):
+                rt.register(second)(config=RunConfig(ring_dep_pool=512))
+        m["worker"].init.assert_called_once()
         assert m["make_call_config"].call_count == 2
-        assert m["make_call_config"].call_args.args[1] is rc
-        rt.close()
+        assert m["make_call_config"].call_args_list[0].args[1] is rc
+        assert m["submit_dispatch"].call_count == 2
+
+    def test_mutating_preparation_config_cannot_resize_worker(self, patched_setup):
+        compiled = _fake_compiled([], [])
+        initial = RunConfig(ring_heap=[4096, 0, 8192, 0])
+        with DistributedWorker(compiled, config=initial) as rt:
+            assert isinstance(initial.ring_heap, list)
+            initial.ring_heap[0] *= 2
+            with pytest.raises(ValueError, match="ring_heap"):
+                rt.submit(compiled, config=initial)
+            patched_setup["submit_dispatch"].assert_not_called()
+            rt(config=RunConfig(ring_heap=[4096, 0, 8192, 0]))
+        patched_setup["submit_dispatch"].assert_called_once()
+
+    def test_default_worker_rejects_late_sizes_before_dispatch(self, patched_setup):
+        compiled = _fake_compiled([], [])
+        with DistributedWorker(compiled) as rt:
+            with pytest.raises(ValueError, match="ring_task_window"):
+                rt(config=RunConfig(ring_task_window=64))
+            patched_setup["make_call_config"].assert_not_called()
+            patched_setup["submit_dispatch"].assert_not_called()
 
 
 class TestPreparedSwimlaneTwoPass:
@@ -941,41 +949,29 @@ class TestPreparedSwimlaneTwoPass:
         rt.close()
 
 
-class TestArenaPrewarm:
-    """``init`` prewarms the prebuilt runtime-arena cache with the ring sizing the
-    first dispatch will use, so the ~800ms cold build lands at prepare() time
-    rather than inside the first (usually timed) dispatch.
-    """
+class TestRuntimeEnvAtInit:
+    @pytest.mark.parametrize("one_shot", [True, False], ids=["one-shot", "prepared"])
+    def test_ring_capacities_reach_worker_initialization(self, patched_setup, one_shot):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
-    def test_prewarms_with_prepared_baseline_when_no_config(self, patched_setup):
-        m = patched_setup
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
+        compiled = _fake_compiled([], [])
+        rc = RunConfig(ring_task_window=[64] * 4, ring_heap=[4096, 0, 8192, 0], ring_dep_pool=[256] * 4)
+        if one_shot:
+            _execute_distributed(compiled, [], config=rc)
+            patched_setup["dispatch"].assert_called_once()
+        else:
+            with DistributedWorker(compiled, config=rc) as rt:
+                patched_setup["make_call_config"].assert_not_called()
+                rt()
+            patched_setup["submit_dispatch"].assert_called_once()
 
-        # No worker RunConfig → the program's baseline CallConfig (the same one
-        # config-less dispatches reuse) is what init prewarms with; no rebuild.
-        assert m["make_call_config"].call_count == 1
-        assert m["worker"].init.call_args.kwargs["prewarm_config"] is m["make_call_config"].return_value
-        rt.close()
-
-    def test_prewarms_with_worker_config_ring_sizing(self, patched_setup):
-        from pypto.runtime import RunConfig  # noqa: PLC0415
-
-        m = patched_setup
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rc = RunConfig(platform="a2a3sim", ring_heap=4 * 1024 * 1024)
-
-        rt = DistributedWorker(compiled, rc)
-
-        # A worker RunConfig builds a second CallConfig from (program
-        # DistributedConfig, rc) — the same construction a dispatch with rc uses,
-        # so the prewarmed arena's sizing key matches that dispatch's.
-        assert m["make_call_config"].call_count == 2
-        prewarm_build = m["make_call_config"].call_args
-        assert prewarm_build.args[0] is compiled._distributed_config
-        assert prewarm_build.args[1] is rc
-        assert m["worker"].init.call_args.kwargs["prewarm_config"] is m["make_call_config"].return_value
-        rt.close()
+        init = patched_setup["worker"].init
+        init.assert_called_once()
+        env = init.call_args.kwargs["runtime_env"]
+        assert env.ring_task_window == [64] * 4
+        assert env.ring_heap == [4096, 0, 8192, 0]
+        assert env.ring_dep_pool == [256] * 4
+        patched_setup["make_call_config"].assert_called_once()
 
 
 class TestPerCallValidation:
@@ -3553,7 +3549,6 @@ class _BoolStrictCallConfig:
         self.enable_scope_stats = False
         self.enable_chip_swimlane: Any = 0
         self.output_prefix = ""
-        self.runtime_env = SimpleNamespace(ring_task_window=0, ring_heap=0, ring_dep_pool=0)
         self._enable_dep_gen = False
 
     @property

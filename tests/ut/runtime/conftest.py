@@ -61,6 +61,12 @@ def device_elf():
 
 
 @pytest.fixture
+def fake_runtime_env(monkeypatch):
+    """Capture the startup capacities at the optional Simpler binding boundary."""
+    monkeypatch.setitem(sys.modules, "simpler.task_interface", SimpleNamespace(RuntimeEnv=SimpleNamespace))
+
+
+@pytest.fixture
 def simpler_dfx_output(monkeypatch):
     """Use the pinned discovery code without installing the Simpler package."""
     source = Path(__file__).resolve().parents[3] / "runtime/simpler_setup/tools/dfx_output.py"

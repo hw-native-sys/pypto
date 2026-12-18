@@ -86,7 +86,7 @@ CPU 模拟器使用 SDK 提供的完整 incore 编译参数，包括请求的 A2
 | 原来继承的职责 | 当前负责方 |
 | -------------- | ---------- |
 | SDK 根目录、工具选择、目标参数、runtime 头文件和辅助源码 | Simpler 元数据查询，由 PyPTO 消费 |
-| AICore 编译和 `kernel_entry` 链接 | PyPTO `KernelCompiler.compile_incore` |
+| AICore 编译和 `kernel_entry` 链接 | PyPTO `KernelCompiler.compile_incore` 使用 Simpler 的参数和链接脚本把[入口放在偏移零处](language/07-external-kernel-contract.md#原始设备镜像入口) |
 | 模拟器 kernel 共享库 | PyPTO `KernelCompiler.compile_incore` |
 | Orchestration 共享库、Build-ID 和 Host 线程参数 | PyPTO `KernelCompiler.compile_orchestration` |
 | 成功或失败后的临时输出校验与清理 | PyPTO；可选 `build_dir` 指定临时目录的父目录，不保留中间文件 |

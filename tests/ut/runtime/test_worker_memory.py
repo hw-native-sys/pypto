@@ -56,11 +56,7 @@ def fake_tensor_arg_modules():
 @pytest.fixture
 def fake_simpler_worker():
     """Patch ``simpler.worker.Worker`` so ChipWorker construction does not touch a device."""
-    with (
-        patch("pypto.runtime.worker._SimplerWorker") as cls,
-        # init() builds a prewarm CallConfig; patch the cache so no simpler import happens.
-        patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
-    ):
+    with patch("pypto.runtime.worker._SimplerWorker") as cls:
         instance = MagicMock()
         cls.return_value = instance
         yield instance
@@ -273,10 +269,7 @@ class TestAllocTensor:
         old_impl = MagicMock(name="old_impl")
         new_impl = MagicMock(name="new_impl")
         old_impl.malloc.return_value = FakeBuffer(0x9500)
-        with (
-            patch("pypto.runtime.worker._SimplerWorker", side_effect=[old_impl, new_impl]),
-            patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
-        ):
+        with patch("pypto.runtime.worker._SimplerWorker", side_effect=[old_impl, new_impl]):
             worker = ChipWorker(config=RunConfig(platform="a2a3sim"))
             tensor = worker.alloc_tensor((4,), torch.float32)
             worker.close()

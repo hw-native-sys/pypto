@@ -120,7 +120,7 @@ ir.DistributedCompiledProgram.from_dir(
 | ------ | ------------------ | -------------------------- |
 | `platform` | 显式传入的参数 | 传了 config 就取 `config.platform`，否则取产物自带的 |
 | `device_id` / `dfx` | 显式传入的参数 | 一律取自 `config` |
-| ring 覆写项 | 取自 `config` | 取自 `config` |
+| Worker 启动时的 ring 容量 | 取自 `config` | 取自 `config` |
 
 也就是说，仅为 ring 尺寸而传的 `config` 会顺带接管其余各项；而
 `RunConfig.platform` 默认为 `a2a3sim`，直接丢掉那些显式参数会把这次运行悄悄挪到
@@ -182,7 +182,7 @@ compiled(*tensors, config=config)
 | 由谁读取 | 类型 | 字段 |
 | -------- | ---- | ---- |
 | `ir.compile` | `CompileOptions` | `backend_type`、`execution_mode`（兼容旧 `platform`）、`strategy`、`dump_passes`、`dump_ptoas_passes`、`profiling`（`compile_profiling`）、`diagnostic_phase`、`disabled_diagnostics`、`analyze_auto_scopes_for_deps`、`output_dir`（`save_kernels_dir`）、`memory_planner`、`sync_strategy`、`distributed_config`, `allow_reg_spill` |
-| 派发 | `RunOptions` | `platform`、`device_id`、`ring_*` 覆写项（[Ring 尺寸](05-runtime-ring-sizing.md)），以及内嵌的 `DfxOptions` |
+| Worker 初始化与派发 | `RunOptions` | `platform`、`device_id`、固定的[环形缓冲区容量](05-runtime-ring-sizing.md)、`calendar_pgo_mode` 和内嵌的 `DfxOptions` |
 | 一次派发采集哪些诊断 | `DfxOptions` | `enable_chip_swimlane`、`enable_dump_args`、`enable_pmu`、`enable_dep_gen`、`enable_scope_stats`（[DFX](03-runtime-dfx.md)） |
 | 仅系统测试 harness | —— | `rtol`、`atol`、`golden_data_dir`、`save_kernels`、`codegen_only` |
 | 无人读取 —— 派生 | —— | `backend_type`，是 RunConfig 的 `arch` 存储字段的构造及读取别名 |
@@ -369,7 +369,7 @@ ID 的函数，PTOAS v0.79 会跳过含静态手动 ID 的函数，继续为其�
 - [编译](../user/execution/00-compile.md) —— `ir.compile` 的参数与产物目录。
 - [运行](../user/execution/01-run.md) —— `CompiledProgram`、`ChipWorker`、`DeviceTensor`。
 - [运行时 DFX 开关](03-runtime-dfx.md) —— 五个诊断子特性。
-- [每任务 Ring 尺寸](05-runtime-ring-sizing.md) —— 三个逐次派发的 ring 覆写项。
+- [Worker 的环形缓冲区定容](05-runtime-ring-sizing.md) —— 同一 Worker 的所有派发共用启动时设置的容量。
 
 ## Python return-style 输出
 

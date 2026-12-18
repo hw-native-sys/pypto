@@ -9,8 +9,8 @@
 """Consumed surface of ``simpler.worker``."""
 
 from _task_interface import (
-    CallConfig,
     DeviceMemoryInfo,
+    RuntimeEnv,
 )
 
 from .buffer import AccessMode, Buffer, BufferLocation
@@ -37,7 +37,7 @@ class Worker:
     def __init__(self, level: int, **config: object) -> None: ...
     def init(
         self,
-        prewarm_config: CallConfig | None = ...,
+        runtime_env: RuntimeEnv | None = ...,
         *,
         _startup_deadline: float | None = ...,
         borrowed_context_generation: int | None = ...,

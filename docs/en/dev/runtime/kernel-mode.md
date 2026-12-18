@@ -132,8 +132,9 @@ The default runtime and simulator targets are rejected for A5 kernel execution.
 An explicit `device` must equal the framework's current device. Initialization
 never selects a device. Calling `init()` during graph capture raises
 `NotImplementedError` before a process mode is claimed.
-Shared `CallConfig.validate()` checks native ring-size
-constraints during preflight. Invalid configuration, missing capabilities and stale
+During preflight, `RuntimeEnv.validate()` checks the ring capacities fixed at
+startup, and `CallConfig.validate()` checks per-submission diagnostics and Calendar
+settings. Invalid configuration, missing capabilities and stale
 runtime identity also fail during preflight. Internal/runtime exceptions retain
 their original types.
 
@@ -182,7 +183,7 @@ share one lock: one mode wins and the other raises before native Worker
 initialization. An inherited KERNEL claim is never reset.
 
 The lifecycle owner thread binds the borrowed RTS context before public
-`Worker(level=2).init(prewarm_config=..., borrowed_context_generation=...)`,
+`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`,
 `Worker.register(callable)` and `Worker.close()`. Simpler owns runtime binaries,
 slots and native cleanup. Registration loads `CompiledArtifact` through its
 existing shared loader, requires KERNEL capability and matching platform/runtime,

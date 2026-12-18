@@ -92,12 +92,12 @@ ring; peaks well under capacity mean the ring is not your problem.
 
 ## Step 4: change one thing
 
-Each ring has a matching override. They are per-invocation, so you can sweep without
-recompiling:
+Each worker fixes its ring capacities at startup. To sweep sizes without
+recompiling, use a fresh worker or a one-shot call for each configuration.
 
 | Knob | Units | Constraint |
 | ---- | ----- | ---------- |
-| `ring_task_window` | In-flight task slots | Power of two, `>= 4` |
+| `ring_task_window` | In-flight task slots | Power of two in `[4, INT32_MAX]` |
 | `ring_heap` | **Bytes** | Power of two, `>= 1024` |
 | `ring_dep_pool` | Dependency-edge capacity | `[4, INT32_MAX]` |
 

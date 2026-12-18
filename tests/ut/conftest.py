@@ -476,10 +476,11 @@ def eager_env(monkeypatch):
         _C=SimpleNamespace(_npu_shutdown=lambda: None, _npu_shutdown_synchronize=lambda: None),
     )
 
-    class CallConfig:
-        def __init__(self):
-            self.runtime_env = SimpleNamespace()
+    class RuntimeEnv:
+        def validate(self):
+            pass
 
+    class CallConfig:
         def validate(self):
             pass
 
@@ -616,7 +617,8 @@ def eager_env(monkeypatch):
             self.options = options
             env.workers.append(self)
 
-        def init(self, prewarm_config=None, *, borrowed_context_generation=None):
+        def init(self, runtime_env=None, *, borrowed_context_generation=None):
+            self.runtime_env = runtime_env
             self.generation = borrowed_context_generation
             self.storage_owners = {}
             env.events.append("init")
@@ -703,6 +705,7 @@ def eager_env(monkeypatch):
     api = SimpleNamespace(
         Worker=Worker,
         CallConfig=CallConfig,
+        RuntimeEnv=RuntimeEnv,
         RunHandle=RunHandle,
         PreparedSubmission=PreparedSubmission,
         RunPreparationRefused=RunPreparationRefused,

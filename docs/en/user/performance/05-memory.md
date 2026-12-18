@@ -183,7 +183,7 @@ rings 0..3 independently, where a `0` entry leaves that ring at its default:
 
 | Field | Unit | Per-entry constraint |
 | ----- | ---- | -------------------- |
-| `ring_task_window` | In-flight task slots | Power of two, `>= 4` |
+| `ring_task_window` | In-flight task slots | Power of two in `[4, INT32_MAX]` |
 | `ring_heap` | **Bytes** | Power of two, `>= 1024` |
 | `ring_dep_pool` | Dependency-edge entries | In `[4, INT32_MAX]` |
 
@@ -208,9 +208,9 @@ def scaled(a: pl.Tensor, out: pl.Out[pl.Tensor]):
 check(scaled, sized)
 ```
 
-Leaving a field `None` (the default) defers to the runtime's compile-time default.
-The process-wide `PTO2_RING_*` environment variables are retired and no longer read,
-so `RunConfig` is the only way to size the rings.
+At startup, `None` selects the runtime default. Simpler ignores the retired
+`PTO2_RING_*` environment variables. A worker keeps its [ring capacities](../../dev/05-runtime-ring-sizing.md)
+for its entire lifetime. To test another size, use a new worker or a one-shot run.
 
 **Cost:** memory, and the arithmetic is per ring — a scalar you meant as "just make it
 bigger" is applied four times. Sizing the rings is also the *second* fix: a task window

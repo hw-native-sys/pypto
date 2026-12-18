@@ -114,7 +114,7 @@ so its forced target header uses the same instruction definitions as the runtime
 | Previous inherited responsibility | Current owner |
 | --------------------------------- | ------------- |
 | SDK root, tool selection, target flags, runtime headers and helper sources | Simpler metadata queries, consumed by PyPTO |
-| AICore compilation and `kernel_entry` linking | PyPTO `KernelCompiler.compile_incore` |
+| AICore compilation and `kernel_entry` linking | PyPTO `KernelCompiler.compile_incore` uses Simpler's flags and linker script to place [the entry at offset zero](language/07-external-kernel-contract.md#raw-device-image-entry) |
 | Simulator kernel shared libraries | PyPTO `KernelCompiler.compile_incore` |
 | Orchestration shared libraries, Build-ID and host threading flags | PyPTO `KernelCompiler.compile_orchestration` |
 | Temporary output validation and cleanup on success/failure | PyPTO; optional `build_dir` selects the temporary parent, not retained intermediates |

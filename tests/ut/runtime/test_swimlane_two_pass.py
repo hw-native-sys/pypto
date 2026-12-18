@@ -181,6 +181,65 @@ def test_build_args_spec_rejects_unknown_type(tmp_path):
         _build_args_spec(["not an arg"], tmp_path)  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
 
 
+def test_ring_conflict_rejected_before_staging_capture_inputs(tmp_path, monkeypatch, stub_device_runner):
+    active = MagicMock()
+    active._config = _runner.RunConfig(ring_heap=4096)
+    monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", lambda **kwargs: active)
+    capture = MagicMock()
+    monkeypatch.setattr(_runner, "_capture_deps_subprocess", capture)
+
+    with pytest.raises(ValueError, match="ring_heap"):
+        _runner._execute_compiled(
+            tmp_path,
+            [torch.ones(4)],
+            platform="a2a3",
+            device_id=0,
+            dfx=DfxOptions(enable_chip_swimlane=True),
+            config=_runner.RunConfig(ring_heap=8192),
+        )
+
+    assert not list((tmp_path / "dfx_outputs").glob("*.pt"))
+    capture.assert_not_called()
+    stub_device_runner._execute_on_device.assert_not_called()
+
+
+def test_golden_capture_inherits_active_worker_capacities(tmp_path, monkeypatch, stub_device_runner):
+    active = MagicMock()
+    active._config = _runner.RunConfig(ring_heap=2**30, ring_task_window=[16, 32, 64, 128])
+    current = MagicMock(return_value=active)
+    monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", current)
+    stub_device_runner.build_orch_args_from_inputs = MagicMock(return_value=([], {}, {}, {}))
+    stub_device_runner.validate_golden = MagicMock()
+    monkeypatch.setattr(_runner, "_load_golden_module", MagicMock())
+    monkeypatch.setattr(_runner, "_collect_dfx_artifacts", MagicMock())
+    capture = MagicMock()
+    monkeypatch.setattr(_runner, "_capture_deps_subprocess", capture)
+
+    _runner._execute_golden_case(
+        tmp_path,
+        tmp_path / "golden.py",
+        object(),
+        "fake_runtime",
+        "a2a3",
+        3,
+        dfx=DfxOptions(enable_chip_swimlane=True),
+        validate=False,
+        enable_sdma=True,
+    )
+
+    current.assert_called_once_with(
+        level=2, platform="a2a3", device_id=3, runtime="fake_runtime", require_sdma=True
+    )
+    spec = capture.call_args.args[0]
+    assert spec["mode"] == "golden"
+    assert spec["ring_overrides"] == {
+        "ring_task_window": [16, 32, 64, 128],
+        "ring_heap": 2**30,
+        "ring_dep_pool": None,
+    }
+    stub_device_runner._execute_on_device.assert_called_once()
+
+
 def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_device_runner):
     stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
 

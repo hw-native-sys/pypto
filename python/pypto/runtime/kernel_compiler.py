@@ -48,6 +48,10 @@ from simpler_setup.toolchain import GxxToolchain
 
 logger = logging.getLogger(__name__)
 
+# LLD otherwise warns and uses address zero for a missing entry. With .text
+# starting at zero, that fallback would also pass the ELF offset check.
+_REQUIRE_ENTRY = 'ASSERT(DEFINED(kernel_entry), "missing kernel_entry")'
+
 
 class KernelCompiler:
     """Build program binaries without initializing or submitting to a Worker."""
@@ -221,7 +225,8 @@ class KernelCompiler:
         assert toolchain is not None, f"SDK did not provide an incore toolchain for {self.platform}"
         # Simpler adds architecture-specific RDMA defines and simulator metadata
         # on top of the bare toolchain flags.
-        compile_flags = cast("list[str]", self.sdk.incore_compile_cache_token(core_type)["flags"])
+        token = self.sdk.incore_compile_cache_token(core_type)
+        compile_flags = cast("list[str]", token["flags"])
         if pto_isa_root is None:
             from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
@@ -236,7 +241,6 @@ class KernelCompiler:
             cmd = [
                 toolchain.cxx_path,
                 *compile_flags,
-                *(_vpto.CALLER_FLAGS if helpers or text_only else ()),
                 # CCEC otherwise keeps a frame-pointer save around VF calls even
                 # without spills. Still require compiler evidence of zero stack.
                 *(("-fdata-sections", "-fstack-usage", "-fomit-frame-pointer") if text_only else ()),
@@ -257,11 +261,12 @@ class KernelCompiler:
                 if helpers
                 else []
             )
-            link_flags: list[str] = []
-            if helpers or text_only:
-                order = Path(directory) / "entry.order"
-                order.write_text("\n".join(_vpto.LINK_SYMBOL_ORDER) + "\n")
-                link_flags.append(f"--symbol-ordering-file={order}")
+            # The loader starts at offset zero. Use the same section order as
+            # Simpler for every hardware caller, including those with helpers.
+            linker = cast("dict[str, object]", token["linker"])
+            script = output.parent / "incore.ld"
+            script.write_text(f"{linker['script']}\n{_REQUIRE_ENTRY}\n", encoding="utf-8")
+            link_flags = [*cast("list[str]", linker["flags"]), "-T", str(script)]
             if text_only:
                 # CANN headers may define unused allocated data (g_tilingKey).
                 # GC removes only unreachable sections; it does not establish
@@ -270,8 +275,6 @@ class KernelCompiler:
             binary = self._run(
                 [
                     self.sdk.ccec.linker_path,
-                    "-e",
-                    "kernel_entry",
                     *link_flags,
                     "-o",
                     str(linked),
@@ -351,6 +354,10 @@ class KernelCompiler:
         # Hash the exact snapshots later written to compiler inputs. Helpers are
         # self-contained PTO modules, with no C/C++ include closure.
         digest = hashlib.sha256()
+        # SDK identity probes can contain process-specific loader diagnostics.
+        # Only consume the build options here. Tool versions are probed above.
+        token = self.sdk.incore_compile_cache_token(core_type)
+        linker = cast("dict[str, object]", token["linker"])
         metadata = (
             "reg-auto-sync-v1",
             repr(effective_flags),
@@ -368,9 +375,10 @@ class KernelCompiler:
             result.stderr,
             repr(_vpto.PTOAS_FLAGS),
             repr(_vpto.DEVICE_FLAGS),
-            repr(_vpto.CALLER_FLAGS),
-            repr(_vpto.LINK_SYMBOL_ORDER),
-            repr(self.sdk.ccec.get_compile_flags(core_type=core_type)),
+            repr(token["flags"]),
+            repr(linker["flags"]),
+            cast(str, linker["script"]),
+            _REQUIRE_ENTRY,
         )
         for item in metadata:
             payload = item.encode()

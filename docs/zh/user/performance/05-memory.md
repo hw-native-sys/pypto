@@ -151,7 +151,7 @@ python runtime/simpler_setup/tools/scope_stats_plot.py \
 
 | 字段 | 单位 | 每项约束 |
 | ---- | ---- | -------- |
-| `ring_task_window` | 在飞任务槽 | 2 的幂，`>= 4` |
+| `ring_task_window` | 在飞任务槽 | `[4, INT32_MAX]` 范围内的 2 的幂 |
 | `ring_heap` | **字节** | 2 的幂，`>= 1024` |
 | `ring_dep_pool` | 依赖边条目 | 落在 `[4, INT32_MAX]` |
 
@@ -176,7 +176,9 @@ def scaled(a: pl.Tensor, out: pl.Out[pl.Tensor]):
 check(scaled, sized)
 ```
 
-字段留空（默认 `None`）会回落到运行时的编译期默认值。进程级的 `PTO2_RING_*` 环境变量已经退役、不再被读取，因此 `RunConfig` 是给环设尺寸的唯一途径。
+启动时，`None` 表示使用运行时默认值。Simpler 忽略已退役的 `PTO2_RING_*` 环境变量。
+同一 Worker 的[环形缓冲区容量](../../dev/05-runtime-ring-sizing.md)在其整个生命周期内固定。
+测试其他容量时，请创建新 Worker 或使用一次性执行。
 
 **代价：** 内存，而且算术是按环算的 —— 你以为「就整体大一点」的那个标量，会被应用四次。给环加尺寸也是**第二顺位**的修法：一个因为某个作用域里塞了上千个任务而溢出的任务窗口，拆成两个作用域比把它撑大更好。运行时失败时自己就是这么说的 —— *「raise `ring_task_window`（`runtime_env.ring_task_window`）or split the scope」*。
 

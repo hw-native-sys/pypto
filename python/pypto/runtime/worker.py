@@ -53,6 +53,7 @@ from pypto.backend import BackendType
 from pypto.ir.param_info import collect_output_values
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
+from . import _ring_config
 from .runner import RunConfig, _dfx_executions
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 
@@ -71,7 +72,6 @@ if TYPE_CHECKING:
 # would make ``simpler`` a hard import-time dependency of ``pypto.runtime`` and
 # break unit-test environments that do not install simpler.
 _SimplerWorker: type | None = None
-_SimplerCallConfig: type | None = None
 
 
 def _get_simpler_worker_cls() -> type:
@@ -84,18 +84,6 @@ def _get_simpler_worker_cls() -> type:
         _SimplerWorker = _W
     assert _SimplerWorker is not None
     return _SimplerWorker
-
-
-def _get_simpler_call_config_cls() -> type:
-    global _SimplerCallConfig  # noqa: PLW0603 - module-level cache that tests patch directly
-    if _SimplerCallConfig is None:
-        from .task_interface import (  # noqa: PLC0415
-            CallConfig as _CC,
-        )
-
-        _SimplerCallConfig = _CC
-    assert _SimplerCallConfig is not None
-    return _SimplerCallConfig
 
 
 # Stack of active ChipWorkers (most-recent last). ContextVar gives correct
@@ -168,8 +156,9 @@ class ChipWorker(Worker):
        through ``pypto.runtime.task_interface``.
 
     Args:
-        config: Run configuration providing ``platform`` and ``device_id``.
-            Defaults to :class:`RunConfig` defaults.
+        config: Run configuration providing the platform, device ID and ring
+            capacities. Each dispatch inherits this worker's ring capacities.
+            Create a new worker to change them.
         level: Hierarchy level. Only ``2`` (single-chip) is currently
             supported on ``ChipWorker``; pass ``level=2`` explicitly or rely
             on the default. L3+ goes through
@@ -201,7 +190,9 @@ class ChipWorker(Worker):
 
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
 
-        self._config = config or RunConfig()
+        # Reuse checks must compare against the capacities supplied to Simpler,
+        # even if the caller later edits the RunConfig or its per-ring lists.
+        self._config = _ring_config.snapshot(config or RunConfig())
         self._level = level
         self._runtime = runtime
         self._enable_sdma = bool(enable_sdma)
@@ -281,21 +272,13 @@ class ChipWorker(Worker):
             self._impl = self._new_impl()
             self._impl_finalizer = weakref.finalize(self, _close_simpler_worker_best_effort, self._impl)
             self._impl_needs_rebuild = False
-        # Prewarm the prebuilt runtime-arena cache so the first run() hits it
-        # instead of paying the ~800ms cold build inside a (usually timed)
-        # dispatch. Only ring sizing keys the cache, and dispatch takes its ring
-        # sizing from the *per-call* RunConfig (``_dispatch``) — never from this
-        # worker's ``_config`` — so a bare CallConfig is what an unsized dispatch
-        # resolves to (runtime_env 0 -> the runtime's compile-time default).
-        # Transcribing ``_config``'s rings here would instead build an arena no
-        # dispatch asks for. A per-call RunConfig that sizes the rings differently
-        # rebuilds once, as before. No-op without a prebuilt arena.
         from ._execution_mode import claim_program_mode  # noqa: PLC0415
 
+        runtime_env = _ring_config.build_runtime_env(self._config)
         claim_program_mode()
         try:
             with _device_init_lock:
-                self._impl.init(prewarm_config=_get_simpler_call_config_cls()())
+                self._impl.init(runtime_env=runtime_env)
         except BaseException:
             # Simpler marks a partially failed startup terminal. Drive its
             # retryable cleanup immediately; if cleanup itself fails, retain
@@ -606,8 +589,9 @@ class ChipWorker(Worker):
         or a tuple of tensors otherwise.
 
         Raises:
-            ValueError: ``compiled.platform`` != ``self.platform`` or
-                ``compiled.runtime_name`` != ``self.runtime``.
+            ValueError: The program's platform or runtime differs from this
+                worker's binding, or the requested ring capacities differ
+                from those fixed at worker initialization.
             RuntimeError: ChipWorker not initialized, or the compiled program
                 requires SDMA but this worker was created without it.
         """
@@ -631,6 +615,7 @@ class ChipWorker(Worker):
         """
         self._require_initialized(op)
         self._check_binding(compiled)
+        _ring_config.check_compatible(self._config, config)
 
         # Import lazily to avoid a cycle: compiled_program imports from
         # pypto.runtime.runner which imports worker for ChipWorker.current.
