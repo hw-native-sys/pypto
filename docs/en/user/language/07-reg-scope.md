@@ -162,7 +162,7 @@ insert synchronization.
 In the QuickStart, MTE2 loads the input before the RegScope call on V reads
 it. MTE3 waits for V to finish writing the result Tile before storing it.
 PTOAS can enforce these dependencies with paired `set_flag` and `wait_flag`
-events. On A5, v0.82 can also insert a `PIPE_ALL` barrier on each side of an
+events. On A5, v0.84 can also insert a `PIPE_ALL` barrier on each side of an
 adapter call when it cannot analyze the nested helper. These dependencies
 apply with either `auto_sync` setting.
 
@@ -278,7 +278,8 @@ repeats the last eight elements in order eight times. In comparison,
 
 A5 lowers the entire `reg_scope()` containing a repeated block to physical
 register instructions. Use full 256-byte vectors in that scope. Place operations
-that require VMI, including `block_stride` loads and stores, in a separate scope.
+that require VMI in a separate scope. These include strided loads and stores
+and `squeeze_store` streams.
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
 in **32-byte blocks**. The `offset` is in elements. Access is contiguous by

@@ -154,7 +154,8 @@ blocks advance the element offset by eight.
 
 A5 lowers the entire `reg_scope()` containing a repeated block to physical
 register instructions. Use full 256-byte vectors in that scope. Place operations
-that require VMI, including `block_stride` loads and stores, in a separate scope.
+that require VMI in a separate scope. These include strided loads and stores
+and `squeeze_store` streams.
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
 in **32-byte blocks**. The `offset` is in elements. Access is contiguous by
@@ -305,7 +306,7 @@ Outside the loop, consume the result bound by `pl.yield_` (`final_ureg` above).
 Call `flush` exactly once after the loop. PyPTO applies the view origin and
 initial offset once. Each `step` emits `pto.vmi.compress_store` at offset zero
 and passes the returned UB pointer to the next step. The loop carries that
-pointer. The final pointer has no further uses, allowing PTOAS 0.82 to emit one
+pointer. The final pointer has no further uses, allowing PTOAS 0.84 to emit one
 alignment initialization, a `vstur "POST_UPDATE"` per append and a final
 `vstar`. The `flush` result aliases the destination Tile and preserves unwritten
 capacity. The caller guarantees total output capacity and reads only the
@@ -355,7 +356,7 @@ the destination or its aliases while the chain is active. Every for loop
 enclosing a stream opening must be sequential. Carry state with `init_values` and
 `pl.yield_`, with at most four nested loop levels. Use lane masks for filtering
 while a chain is active. Put all steps of one stream in the opening block or
-in one directly nested sequential loop. PTOAS 0.82 can reset the byte count
+in one directly nested sequential loop. PTOAS 0.84 can reset the byte count
 between blocks, so an append after that loop requires a new stream.
 
 The current AR-based lowering supports one **active** append chain at a time.
@@ -475,7 +476,7 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `mask_not(value, control_mask=None)` | Invert the mask. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | Exclusive count of true lanes before each lane of a 64-lane MaskReg | INT32 VecReg, 64 lanes | BOOL |
 
-PTOAS 0.82 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
+PTOAS 0.84 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
 emits `vxor` followed by `vsel` to recover inactive lanes from `lhs`.
 Masked `broadcast` uses `vbrc` followed by a zeroing `vor` with two identical
 operands. Floating-point values pass through same-width integer registers to
@@ -633,7 +634,7 @@ Every supported conversion accepts a `mask` with one predicate per source
 lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
 both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
 governs one BF16 value before adjacent lanes are packed.
-PyPTO passes the source predicate directly to `pto.vmi.vcvt` when PTOAS v0.82
+PyPTO passes the source predicate directly to `pto.vmi.vcvt` when PTOAS v0.84
 has a masked layout. For integer widening, non-saturating integer narrowing,
 INT8 to FP16, FP16 ↔ BF16, FP32 to BF16 or FP8, FP16 or FP32 to HF8, and
 packed FP4 encoding, PyPTO first clears inactive input bits with a predicated

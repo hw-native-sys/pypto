@@ -137,7 +137,7 @@ API 表未列出的 dtype 均不代表已支持。
 
 A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
 该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
-`block_stride` 的读写）放在单独的寄存器作用域中。
+`block_stride` 的读写和 `squeeze_store` 写出流）放在单独的寄存器作用域中。
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
 `offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、
@@ -294,7 +294,7 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `mask_not(value, control_mask=None)` | 掩码布尔取反。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | 对 64 lane MaskReg，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
 
-PTOAS 0.82 的 VMI XOR 仅支持将非激活 lane 清零。`pmode="merge"` 先生成
+PTOAS 0.84 的 VMI XOR 仅支持将非激活 lane 清零。`pmode="merge"` 先生成
 `vxor`，再用 `vsel` 从 `lhs` 恢复非激活 lane。带掩码的 `broadcast` 先用
 `vbrc` 广播，再将结果同时作为带掩码的 `vor` 的两个操作数，使非激活 lane 清零。
 浮点值通过等位宽整数寄存器传递，保留零的符号位和 NaN 的载荷。
@@ -437,7 +437,7 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
 packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
 BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
-当 PTOAS v0.82 支持带掩码的转换布局时，PyPTO 将源掩码直接传给 `pto.vmi.vcvt`。
+当 PTOAS v0.84 支持带掩码的转换布局时，PyPTO 将源掩码直接传给 `pto.vmi.vcvt`。
 对于整数拓宽、非饱和整数收窄、INT8 转 FP16、FP16 与 BF16 互转、FP32 转 BF16
 或 FP8、FP16 或 FP32 转 HF8 以及 packed FP4 编码，PyPTO 先用带谓词的 `vor`
 清零未激活的输入位。这样可以保留激活浮点数的位模式，并在 BF16 配对前应用掩码。
@@ -662,7 +662,7 @@ Tile。每次 `step` 必须消费当前循环携带的 UReg 值并返回后继�
 循环结束后恰好调用一次 `flush`。
 PyPTO 在初始化时只加一次视图起点和初始偏移。每次 `step` 生成一条偏移为零的
 `pto.vmi.compress_store`，将返回的 UB 指针传给下一次追加。循环携带这个指针。
-最后一个指针没有后续使用者，PTOAS 0.82 据此为整条流生成一次对齐初始化、
+最后一个指针没有后续使用者，PTOAS 0.84 据此为整条流生成一次对齐初始化、
 每次追加的 `vstur "POST_UPDATE"` 和最后一次 `vstar`。
 `flush` 返回目标 Tile 的别名，保留未写入区域的内容。调用方负责保证输出容量，并只读取已写入的前缀。
 
@@ -700,7 +700,7 @@ offset 包含 Tile View 起点；入口检查静态容量边界。
 读写、重绑定目标或其别名。流的开启点只能被顺序 for 循环包围，通过 `init_values` 和
 `pl.yield_` 显式携带状态，最多嵌套四层。活动链要求直线控制流或顺序 for 循环，
 通过 lane mask 筛选。同一条流的所有追加操作须位于初始化所在的顺序代码块中，
-或位于其直接嵌套的同一个顺序循环中。PTOAS 0.82 可能在不同代码块间重置字节计数，
+或位于其直接嵌套的同一个顺序循环中。PTOAS 0.84 可能在不同代码块间重置字节计数，
 因此循环结束后如需继续追加，请先结束当前流再开启新流。
 
 当前基于 AR 的 lowering 同时支持一条**活动**追加链。如果需要读取写入字节数，

@@ -1747,9 +1747,12 @@ def test_squeeze_store_fused_by_ptoas(dtype, lanes, tmp_path):
     assert lowered.count('pto.sprclr "AR"') == 1
     assert lowered.count("pto.init_align") == lowered.count("pto.vstar") == 1
     assert lowered.count("pto.vsqz") == lowered.count("pto.vstur") == 1
-    # Tile initialization can introduce other loops before the stream.
-    stream = lowered.split("pto.init_align", 1)[1]
-    assert stream.index("scf.for") < stream.index("pto.vsqz") < stream.index("pto.vstur")
+    # Tile initialization can introduce other loops before the stream. A
+    # single static SPRCLR inside the append loop would reset AR on every trip.
+    loop = lowered.index("scf.for", lowered.index("pto.init_align"))
+    assert lowered.index('pto.sprclr "AR"') < loop
+    stream = lowered[loop:]
+    assert stream.index("pto.vsqz") < stream.index("pto.vstur")
     assert stream.index("pto.vstur") < stream.index("scf.yield") < stream.index("pto.vstar")
     assert '"POST_UPDATE"' in lowered
 
@@ -2105,11 +2108,14 @@ def read_status():
     (helper,) = bundle.helpers
     source = helper.source
     assert "pto.tgetval" not in source
-    assert 'pto.sprsts "AR"' in source
+    assert (
+        source.index("pto.vmi.compress_store ") < source.index('pto.sprsts "AR"') < source.index("pto.load ")
+    )
     assert "index -> ui32" in source
     flags = (f"--enable-vecscope-mem-bar={str(auto_sync).lower()}",)
     lowered = compile_review_pto(source, tmp_path, extra_flags=flags).read_text()
     store = lowered.index('pto.sprsts "AR"')
+    assert lowered.index("pto.vstar ") < store
     assert store < lowered.index('pto.mem_bar "VST_LD"', store) < lowered.index("pto.load ", store)
 
 
@@ -2194,6 +2200,17 @@ def reopen_stream():
         source, tmp_path, extra_flags=(f"--enable-vecscope-mem-bar={policy}",)
     ).read_text()
     assert lowered.count("pto.init_align") == lowered.count("pto.vstar") == 2
+    # Preserve the first stream's cumulative byte count until it is read.
+    # The second stream starts from an independent counter.
+    clear = 'pto.sprclr "AR"'
+    assert lowered.count(clear) == 2
+    assert (
+        lowered.index(clear)
+        < lowered.index("scf.for")
+        < lowered.index("scf.yield")
+        < lowered.index("pto.vstar")
+    )
+    assert lowered.index('pto.sprsts "AR"') < lowered.rindex(clear) < lowered.rindex("pto.vstar")
     for tail in lowered.split("pto.vstar ")[1:]:
         assert tail.count('pto.sprsts "AR"') == 1
 

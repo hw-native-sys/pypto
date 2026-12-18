@@ -119,7 +119,7 @@ PTO 汇编器（PTOAS）结合外层 Tile 操作识别依赖并插入同步指�
 
 以 QuickStart 为例，MTE2 将输入从 GM 搬入 `Vec` 后，V 流水上的 RegScope 才能读取输入。
 MTE3 在 V 写完结果 Tile 后才能将其搬出。PTOAS 可以通过配对的 `set_flag` 和 `wait_flag`
-事件保证上述顺序。在 A5 上，如果无法分析适配器内嵌套的 helper，PTOAS v0.82 也可能在
+事件保证上述顺序。在 A5 上，如果无法分析适配器内嵌套的 helper，PTOAS v0.84 也可能在
 适配器调用前后各插入一个 `PIPE_ALL` 屏障。两种 `auto_sync` 设置下都保留这些依赖。
 
 ### RegScope 内的访存
@@ -222,7 +222,7 @@ API 表未列出的 dtype 均不代表已支持。
 
 A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
 该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
-`block_stride` 的读写）放在单独的寄存器作用域中。
+`block_stride` 的读写和 `squeeze_store` 写出流）放在单独的寄存器作用域中。
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**。
 `offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、

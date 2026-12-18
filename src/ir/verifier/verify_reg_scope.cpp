@@ -490,7 +490,7 @@ class SqueezeStreamChecker : public IRVisitor {
         state_.reset();
         destination_.reset();
       } else {
-        // PTOAS 0.82 fuses a straight-line chain or one loop with a dead
+        // PTOAS 0.84 fuses a straight-line chain or one loop with a dead
         // final cursor. Splitting a chain across blocks can reset AR between
         // appends and make squeeze_store_status report only the last block.
         const auto* loop = depth_ == init_depth_ ? nullptr : loops_.back();
