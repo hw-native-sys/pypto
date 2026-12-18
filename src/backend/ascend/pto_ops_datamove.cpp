@@ -1435,9 +1435,10 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
                                                int64_t pitch, int64_t valid_rows, int64_t valid_cols,
                                                const std::string& name) {
   const auto tile = As<ir::TileType>(operand->GetType());
-  const auto rows = As<ir::ConstInt>(tile->shape_[0])->value_;
-  const auto cols = As<ir::ConstInt>(tile->shape_[1])->value_;
-  const int64_t elements = rows * cols;
+  // A singleton vector can have a padded physical pitch. The reshape must
+  // describe all bytes of the emitted allocation, including this padding.
+  const auto physical = codegen::ExtractTileTypeInfo(*tile);
+  const int64_t elements = physical.rows * physical.cols;
   // A partial final pitch may contain the tail of the last vector load.
   // TQUANT derives its pitch from the source, so expose all available bytes.
   if (pitch == 0 || elements % pitch != 0) {
@@ -1445,6 +1446,11 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
     valid_cols *= valid_rows;
     valid_rows = 1;
   }
+  constexpr int64_t kBlockBytes = 32;
+  const int64_t block = kBlockBytes / tile->dtype_.GetByte();
+  CHECK_SPAN(pitch % block == 0, operand->span_)
+      << "TQUANT scratch requires a 32-byte aligned physical row width; pad the workspace to a multiple of "
+      << block << " elements";
   auto dim = [&](int64_t value) -> ExprPtr {
     return std::make_shared<ir::ConstInt>(value, DataType::INDEX, operand->span_);
   };
@@ -1457,10 +1463,28 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   const auto target_type = descriptor(elements / pitch, pitch, view);
   auto value = codegen.GetExprAsCode(operand);
   auto type = GetViewSourceType(codegen, operand);
+  const bool unboxed = physical.slayout == ir::TileLayout::none_box;
+  // Flattening can hide an illegal row width in a multi-row allocation.
+  if (unboxed && codegen.IsMutableTileName(value) && !codegen.IsTileViewName(value)) {
+    const auto width = physical.blayout == ir::TileLayout::col_major ? physical.rows : physical.cols;
+    CHECK_SPAN(width % block == 0, operand->span_)
+        << "TQUANT scratch requires a 32-byte aligned contiguous extent in its allocation";
+  }
+  auto backing = tile;
   for (const auto* window = codegen.FindSubviewAncestor(value); window;
        window = codegen.FindSubviewAncestor(window->source_ssa)) {
+    backing = window->source_tile;
     const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*window->source_tile);
     const bool column_major = layout.blayout == ir::TileLayout::col_major;
+    // Column-major slices advance by rows within a block. The logical MemRef
+    // displacement alone cannot establish their physical address. PTOAS checks
+    // symbolic offsets against the original subview chain.
+    if (unboxed && layout.slayout == ir::TileLayout::none_box) {
+      const auto inner = As<ir::ConstInt>(column_major ? window->row_offset : window->col_offset);
+      CHECK_SPAN(!inner || (inner->value_ % kBlockBytes) * backing->dtype_.GetByte() % kBlockBytes == 0,
+                 operand->span_)
+          << "TQUANT scratch requires a 32-byte aligned subview offset";
+    }
     // Subviews use whole fractals when boxed. One outer group of rows (or
     // columns in DN) occupies consecutive bytes even for a partial-width cut.
     const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*window->source_tile);
@@ -1472,9 +1496,15 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
     CHECK_SPAN(contiguous, operand->span_)
         << "TQUANT scratch must occupy contiguous storage within its parent tile";
   }
+  if (unboxed && codegen.EmitTileAddr() && !codegen.IsParameterBackedTile(backing)) {
+    const auto memref = backing->memref_.value_or(nullptr);
+    const auto offset = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr;
+    CHECK_SPAN(!offset || (offset->value_ >= 0 && offset->value_ % kBlockBytes == 0), operand->span_)
+        << "TQUANT scratch requires a 32-byte aligned local base address";
+  }
   if (type == target_type) return {value, type};
   const auto target = codegen.NewNamedTemp(name);
-  if (ir::tile_view_semantics::GetEffectiveTileView(*tile).slayout == ir::TileLayout::none_box) {
+  if (unboxed) {
     codegen.Emit(target + " = pto.treshape " + value + " : " + type + " -> " + target_type);
   } else {
     // Rebinding a boxed tile through tile_buf_addr/castptr loses the base

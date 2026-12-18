@@ -280,7 +280,7 @@ E1M2、FP8E5M2 目标及不满足直接路径约束的 E2M1 源描述符仍使�
 缩放因子；axis0 输入 `[N,K]` 时，返回 `[K,N]` 数据与 `MX_B_NN[K/32,N]` 缩放因子。
 选择 `dtype=pl.fp4e2m1x2` 会将数据的最后一个维度减半，缩放因子不变。FP4 要求输入为
 FP16/BF16、区域完全有效、`K%64==0`、axis1 的 `M%16==0` 及 axis0 的 `N%64==0`。
-默认采用 OCP；FP16/BF16 的 NV 仅支持 axis0。不支持 E1M2 量化。
+默认采用 OCP。输出为 FP4E2M1X2 时，两个轴均可使用 NV。不支持 E1M2 量化。
 打包输出需要 PYPTO/DSA_RP 静态分配。`pl.tile.quant_mx_raw` 提供原始 UINT8 指数和显式工作区。
 Tensor `pl.matmul_mx` 接受 FP8E4M3FN/FP8E5M2 的四种配对或两个打包 FP4 操作数，使用 FP8E8M0 缩放因子，返回二维 FP32 张量。
 FP8 和打包 FP4 的逻辑有效 K 均须为正的 64 倍数，且在当前 scale 绑定契约下等于物理 K。

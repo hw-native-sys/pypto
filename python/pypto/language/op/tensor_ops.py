@@ -838,7 +838,7 @@ def quant_mx(
             for B/RHS data.
         dtype: Quantized MX data dtype. Defaults to ``FP8E4M3FN``. ``FP8E5M2`` uses OCP scaling.
             ``FP4E2M1X2`` requires FP16/BF16 input and halves the output's last dimension.
-        quant_scale_alg: ``"ocp"`` (default) or ``"nv"``. FP16/BF16 NV requires axis 0.
+        quant_scale_alg: ``"ocp"`` (default) or ``"nv"`` on either axis.
             FP8E5M2 requires ``"ocp"``.
 
     Returns:
