@@ -112,20 +112,7 @@ def _build_execute_cmd(  # noqa: PLR0913
 
 
 def _prebuild_hook_command(hook: str, out_dir: Path, python_exe: str) -> list[str]:
-    if hook == "vpto_reg_extended":
-        return [
-            python_exe,
-            "tests/st/runtime/vpto/test_reg_extended_onboard.py",
-            "--build",
-            str(out_dir / "reg"),
-        ]
-    if hook == "vpto_reg_interleave":
-        return [
-            python_exe,
-            "tests/st/runtime/vpto/test_reg_interleave_onboard.py",
-            "--build",
-            str(out_dir / "interleave"),
-        ]
+    del out_dir
     if hook == "verify_sim_toolchain":
         script = "; ".join(
             (
@@ -156,11 +143,7 @@ def build_suite_plan(
     env_overrides = dict(suite.extra_env)
     env_overrides.setdefault("PYPTO_CI_TIER", _TIER_TO_ENV[suite.tier])
     env_overrides["PYPTO_CI_SUITE_NAME"] = suite.name
-    if "vpto_reg_extended" in suite.prebuild_hooks:
-        env_overrides["PYPTO_REG_EXTENDED_ARTIFACTS"] = str(resolved_out / "reg")
-        env_overrides["PYPTO_VPTO_RUNTIME_OUTPUT"] = str(resolved_out / "vf")
-    if "vpto_reg_interleave" in suite.prebuild_hooks:
-        env_overrides["PYPTO_REG_INTERLEAVE_ARTIFACTS"] = str(resolved_out / "interleave")
+    if suite.name == "st-a5-onboard":
         env_overrides.setdefault("PYPTO_VPTO_RUNTIME_OUTPUT", str(resolved_out / "vf"))
     if suite.name == "st-a5-dist-optin":
         env_overrides.setdefault("ASCEND_PROCESS_LOG_PATH", str(resolved_out / "ascend"))
@@ -585,38 +568,11 @@ def _run_stage_step(
         stage_env["PYPTO_CI_DIAGNOSTICS_JSON"] = str(resolved_out / "diagnostics.json")
     print(f"[ci:{suite_name}] Stage '{stage}': {step['shell']}", flush=True)
     stage_t0 = time.monotonic()
-    transcript = (
-        resolved_out / "reg" / "build.log"
-        if stage == "prebuild" and step.get("name") == "vpto_reg_extended"
-        else (
-            resolved_out / "reg" / "interleave-build.log"
-            if stage == "prebuild" and step.get("name") == "vpto_reg_interleave"
-            else None
-        )
-    )
     try:
-        return run_streaming_command(cmd, env=stage_env, cwd=cwd, transcript_path=transcript)
+        return run_streaming_command(cmd, env=stage_env, cwd=cwd)
     except OSError as exc:
         output = f"{type(exc).__name__}: {exc}"
-        if transcript is not None:
-            transcript.parent.mkdir(parents=True, exist_ok=True)
-            transcript.write_text(output + "\n", encoding="utf-8")
         return 127, output, round(max(0.0, time.monotonic() - stage_t0), 3)
-
-
-def _prepare_suite_output_dirs(suite: SuiteSpec, resolved_out: Path) -> None:
-    resolved_out.mkdir(parents=True, exist_ok=True)
-    clear_report_bundle(resolved_out)
-    shutil.rmtree(resolved_out / "prepared_cases", ignore_errors=True)
-    if "vpto_reg_extended" in suite.prebuild_hooks:
-        (resolved_out / "reg").mkdir(parents=True, exist_ok=True)
-        (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
-    if "vpto_reg_interleave" in suite.prebuild_hooks:
-        shutil.rmtree(resolved_out / "interleave", ignore_errors=True)
-        (resolved_out / "reg").mkdir(parents=True, exist_ok=True)
-        (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
-    if suite.name == "st-a5-dist-optin":
-        (resolved_out / "ascend").mkdir(parents=True, exist_ok=True)
 
 
 def execute_suite(
@@ -630,7 +586,13 @@ def execute_suite(
     """Execute *suite* through prebuild, preparation, execution, and artifact finalization."""
     resolved_out = out_dir.resolve()
     work_cwd = cwd or _REPO_ROOT
-    _prepare_suite_output_dirs(suite, resolved_out)
+    resolved_out.mkdir(parents=True, exist_ok=True)
+    clear_report_bundle(resolved_out)
+    shutil.rmtree(resolved_out / "prepared_cases", ignore_errors=True)
+    if suite.name == "st-a5-onboard":
+        (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
+    if suite.name == "st-a5-dist-optin":
+        (resolved_out / "ascend").mkdir(parents=True, exist_ok=True)
 
     plan = build_suite_plan(
         suite, resolved_out, task_submit_device=task_submit_device, extra_pytest_args=extra_pytest_args

@@ -60,6 +60,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/codegen/pto/buffer_emitter.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
@@ -344,7 +345,9 @@ class BufferEmissionPreflight : public ir::IRVisitor {
           << "Direct Buffer IR return values must match the declared GM tensor results";
       for (size_t i = 0; i < ret->value_.size(); ++i) {
         auto value = ir::AsVarLike(ret->value_[i]);
-        CHECK_SPAN(value && tensor_parameters_.count(value.get()) != 0 &&
+        // A pipe workspace is a raw pointer for transport, but it is still a
+        // writable tensor parameter in the function's return contract.
+        CHECK_SPAN(value && (value.get() == workspace || tensor_parameters_.count(value.get()) != 0) &&
                        ir::structural_equal(ir::CloneTypeWithoutMemRef(value->GetType()),
                                             ir::CloneTypeWithoutMemRef(function_->return_types_[i])),
                    ret->span_)
@@ -536,15 +539,27 @@ class BufferEmissionPreflight : public ir::IRVisitor {
 
 }  // namespace
 
-bool PTOCodegen::UsesBufferIR(const ir::FunctionPtr& func) {
-  if (func->ir_stage_ == ir::FunctionIRStage::Buffer) return true;
+BufferIREmitter::BufferIREmitter(PTOCodegen& cg) : cg_(cg) {}
+
+void BufferIREmitter::Reset() { active_ = false; }
+
+bool BufferIREmitter::UsesBufferIR(const ir::FunctionPtr& func) {
+  if (func->ir_stage_ == ir::FunctionIRStage::Buffer) {
+    return true;
+  }
   // Transitional compatibility for manually constructed, unmarked Buffer IR.
   BufferFunctionDetector detector;
   detector.VisitFunction(func);
   return detector.found;
 }
 
-void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
+void BufferIREmitter::GenerateFunction(const ir::FunctionPtr& func) {
+  struct ActiveScope {
+    bool& active;
+    const bool previous;
+    ~ActiveScope() { active = previous; }
+  } active_scope{active_, std::exchange(active_, true)};
+
   auto program =
       std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{func}, "BufferCodegen", func->span_);
   std::vector<Diagnostic> diagnostics;
@@ -558,9 +573,10 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
         << "Direct Buffer IR codegen currently supports only scalar and ordinary GM tensor parameters; "
            "the device buffer-parameter ABI is not yet implemented";
   }
-  const auto* buffer_ir = backend_->GetExtension<backend::AscendBufferIrSpec>();
+  const auto& target = cg_.GetBackend();
+  const auto* buffer_ir = target.GetExtension<backend::AscendBufferIrSpec>();
   BufferEmissionPreflight preflight(
-      func, buffer_ir != nullptr && buffer_ir->supports_conversion_and_indexed_ops, backend_);
+      func, buffer_ir != nullptr && buffer_ir->supports_conversion_and_indexed_ops, &target);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
   std::set<const ir::Var*> raw_parameters;
@@ -569,90 +585,101 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   }
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, raw_parameters);
 
-  fs_->Reset();
+  auto& state = *cg_.fs_;
+  state.Reset();
+  auto& core = state.core;
+  auto& stream = cg_.stream_;
   if (preflight.has_slots) {
     ir::CanonicalSlotCollector slots;
     slots.VisitFunction(func);
     CHECK_SPAN(slots.unsupported_bases.empty(), func->span_)
         << "Direct Buffer slot selection requires a bounded constant or a canonical nonnegative loop index";
-    fs_->core.unsigned_slot_remainders = std::move(slots.remainders);
+    core.unsigned_slot_remainders = std::move(slots.remainders);
   }
-  fs_->core.buffer_ir = true;
-  fs_->core.current_function = func;
-  fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
-  stream_ << "  func.func @" << func->name_ << "(";
+  core.current_function = func;
+  core.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
+  stream << "  func.func @" << func->name_ << "(";
   for (size_t i = 0; i < parameters.abi_order.size(); ++i) {
     const auto& param = parameters.abi_order[i];
     const std::string name = "%arg" + std::to_string(i);
-    fs_->core.used_ssa_names.insert(name.substr(1));
-    BindVarToMlir(param, name);
-    if (i != 0) stream_ << ", ";
-    stream_ << name << ": ";
+    core.used_ssa_names.insert(name.substr(1));
+    cg_.BindVarToMlir(param, name);
+    if (i != 0) {
+      stream << ", ";
+    }
+    stream << name << ": ";
     if (auto tensor = As<ir::TensorType>(param->GetType())) {
-      stream_ << "!pto.ptr<" << GetTypeString(tensor->dtype_) << ">";
-      RegisterBasePtr(param, name);
+      stream << "!pto.ptr<" << cg_.GetTypeString(tensor->dtype_) << ">";
+      cg_.RegisterBasePtr(param, name);
       if (param.get() == preflight.workspace) {
-        RecordGMSlotBufferSSA(name, tensor->dtype_);
+        cg_.RecordGMSlotBufferSSA(name, tensor->dtype_);
       }
     } else {
-      stream_ << GetTypeString(As<ir::ScalarType>(param->GetType())->dtype_);
+      stream << cg_.GetTypeString(As<ir::ScalarType>(param->GetType())->dtype_);
     }
   }
   // The wrapper supplies SPMD identities after all user parameters.
-  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
+  const auto abi = backend::AnalyzeAscendKernelAbi(func, target);
   bool has_parameters = !parameters.abi_order.empty();
   const auto append_identity = [&](std::string& binding, const char* name) {
     binding = std::string("%") + name;
-    fs_->core.used_ssa_names.insert(name);
-    if (has_parameters) stream_ << ", ";
-    stream_ << binding << ": i32";
+    core.used_ssa_names.insert(name);
+    if (has_parameters) {
+      stream << ", ";
+    }
+    stream << binding << ": i32";
     has_parameters = true;
   };
   if (abi.uses_spmd_block_ops) {
-    append_identity(fs_->abi.spmd_block_idx_arg, "__pypto_spmd_block_idx");
-    append_identity(fs_->abi.spmd_block_num_arg, "__pypto_spmd_block_num");
+    append_identity(state.abi.spmd_block_idx_arg, "__pypto_spmd_block_idx");
+    append_identity(state.abi.spmd_block_num_arg, "__pypto_spmd_block_num");
   }
   if (abi.uses_subblock_param) {
-    append_identity(fs_->abi.spmd_subblock_idx_arg, "__pypto_spmd_subblock_idx");
+    append_identity(state.abi.spmd_subblock_idx_arg, "__pypto_spmd_subblock_idx");
   }
   // Reserve every ABI name before assigning view names.
   for (const auto& view : parameters.views) {
-    BindTensorView(view.parameter, NewNamedTemp(view.parameter->name_hint_ + "_view"));
+    cg_.BindTensorView(view.parameter, cg_.NewNamedTemp(view.parameter->name_hint_ + "_view"));
   }
-  stream_ << ")";
+  stream << ")";
   if (func->func_type_ == ir::FunctionType::AIC) {
-    stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
+    stream << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
   } else if (func->func_type_ == ir::FunctionType::AIV) {
-    stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";
+    stream << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";
   }
-  stream_ << " {\n";
-  ++indent_level_;
-  fs_->core.constants_indent = GetIndent();
-  auto saved_stream = std::move(stream_);
-  stream_ = std::move(fs_->core.body_section);
-  EmitMakeTensorViews(parameters.views);
-  if (func->body_) VisitStmt(func->body_);
-  const std::string body = stream_.str();
-  stream_ = std::move(saved_stream);
-  stream_ << fs_->core.constants_section.str() << body << GetIndent() << "return\n";
-  --indent_level_;
-  stream_ << "  }\n";
+  stream << " {\n";
+  ++cg_.indent_level_;
+  core.constants_indent = cg_.GetIndent();
+  auto saved_stream = std::move(stream);
+  stream = std::move(core.body_section);
+  cg_.EmitMakeTensorViews(parameters.views);
+  if (func->body_) {
+    cg_.VisitStmt(func->body_);
+  }
+  const std::string body = stream.str();
+  stream = std::move(saved_stream);
+  stream << core.constants_section.str() << body << cg_.GetIndent() << "return\n";
+  --cg_.indent_level_;
+  stream << "  }\n";
 }
 
-std::string PTOCodegen::BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
-                                            const ir::ExprPtr& destination, const std::string& attributes) {
+std::string BufferIREmitter::BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
+                                                 const ir::ExprPtr& destination,
+                                                 const std::string& attributes) {
   return BufferInsOutsClause(inputs, std::vector<ir::ExprPtr>{destination}, attributes);
 }
 
-std::string PTOCodegen::BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
-                                            const std::vector<ir::ExprPtr>& destinations,
-                                            const std::string& attributes) {
+std::string BufferIREmitter::BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
+                                                 const std::vector<ir::ExprPtr>& destinations,
+                                                 const std::string& attributes) {
   const auto resolve = [this](const std::vector<ir::ExprPtr>& operands) {
     std::vector<std::pair<std::string, std::string>> values;
     values.reserve(operands.size());
-    for (const auto& operand : operands) values.emplace_back(GetExprAsCode(operand), "");
+    for (const auto& operand : operands) {
+      values.emplace_back(cg_.GetExprAsCode(operand), "");
+    }
     for (size_t i = 0; i < operands.size(); ++i) {
-      values[i].second = GetExprTypeAnnotation(operands[i]);
+      values[i].second = cg_.GetExprTypeAnnotation(operands[i]);
     }
     return values;
   };
@@ -662,55 +689,57 @@ std::string PTOCodegen::BufferInsOutsClause(const std::vector<ir::ExprPtr>& inpu
   return backend::pto_ops_detail::FormatInsOutsClause(ins, outs, attributes);
 }
 
-bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& result) {
-  if (!call) return false;
+bool BufferIREmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& result) {
+  if (!active_ || !call) {
+    return false;
+  }
   const auto& registry = ir::OpRegistry::GetInstance();
   if (As<ir::GlobalVar>(call->op_) || !registry.IsRegistered(call->op_->name_) ||
       registry.GetEntry(call->op_->name_).GetIRStage() != ir::OpIRStage::Buffer) {
     return false;
   }
-  SpanScope call_loc(this, &call->span_);
+  PTOCodegen::SpanScope call_loc(&cg_, &call->span_);
   if (ir::IsOp(call, "buffer.peer_reserve") || ir::IsOp(call, "buffer.peer_pop")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer receive storage requires an SSA result";
-    const auto name = NewNamedTemp(result->name_hint_);
-    BindVarToMlir(result, name);
-    fs_->tile.current_result_buf = name;
+    const auto name = cg_.NewNamedTemp(result->name_hint_);
+    cg_.BindVarToMlir(result, name);
+    cg_.SetCurrentResultBuf(name);
     if (ir::IsOp(call, "buffer.peer_reserve")) {
-      backend::pto_ops_detail::EmitPeerReserve(call, *this);
+      backend::pto_ops_detail::EmitPeerReserve(call, cg_);
     } else {
       const auto type = As<ir::BufferType>(result->GetType());
-      RegisterTileBufType(name, BufferTypeString(type, call->span_));
+      cg_.RegisterTileBufType(name, BufferTypeString(type, call->span_));
       std::pair<std::string, std::string> valid;
       if (type->valid_shape_ != type->shape_) {
         const auto extents = As<ir::MakeTuple>(call->args_[1]);
-        valid.first = EmitArithOperand(extents->elements_[0], "index");
-        valid.second = EmitArithOperand(extents->elements_[1], "index");
+        valid.first = cg_.EmitArithOperand(extents->elements_[0], "index");
+        valid.second = cg_.EmitArithOperand(extents->elements_[1], "index");
       }
-      backend::pto_ops_detail::EmitBufferPeerTransport(call, *this, valid);
+      backend::pto_ops_detail::EmitBufferPeerTransport(call, cg_, valid);
     }
-    fs_->tile.current_result_buf.clear();
+    cg_.SetCurrentResultBuf("");
   } else if (ir::IsOp(call, "buffer.peer_reserve_addr")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer reserve address requires an SSA result";
-    BindVarToMlir(result, GetExprAsCode(call->args_[0]));
+    cg_.BindVarToMlir(result, cg_.GetExprAsCode(call->args_[0]));
   } else if (ir::IsOp(call, "buffer.peer_push") || ir::IsOp(call, "buffer.peer_free")) {
-    backend::pto_ops_detail::EmitBufferPeerTransport(call, *this);
+    backend::pto_ops_detail::EmitBufferPeerTransport(call, cg_);
   } else if (ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num") ||
              ir::IsOp(call, "buffer.get_subblock_idx")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: Buffer SPMD query needs an SSA result";
-    const std::string argument = ir::IsOp(call, "buffer.get_block_idx")   ? GetSpmdBlockIdxArgSSA()
-                                 : ir::IsOp(call, "buffer.get_block_num") ? GetSpmdBlockNumArgSSA()
-                                                                          : GetSpmdSubblockIdxArgSSA();
+    const std::string argument = ir::IsOp(call, "buffer.get_block_idx")   ? cg_.GetSpmdBlockIdxArgSSA()
+                                 : ir::IsOp(call, "buffer.get_block_num") ? cg_.GetSpmdBlockNumArgSSA()
+                                                                          : cg_.GetSpmdSubblockIdxArgSSA();
     INTERNAL_CHECK_SPAN(!argument.empty(), call->span_)
         << "Internal error: Buffer SPMD query requires a kernel ABI parameter";
-    const auto name = NewNamedTemp(result->name_hint_);
-    Emit(name + " = arith.index_cast " + argument + " : i32 to index");
-    BindVarToMlir(result, name);
+    const auto name = cg_.NewNamedTemp(result->name_hint_);
+    cg_.Emit(name + " = arith.index_cast " + argument + " : i32 to index");
+    cg_.BindVarToMlir(result, name);
   } else if (ir::IsOp(call, "buffer.alloc_multi")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: multi-buffer allocation needs an SSA result";
     const auto multi = As<ir::MultiBufferType>(result->GetType());
     INTERNAL_CHECK_SPAN(multi, call->span_) << "Internal error: multi-buffer allocation has wrong result";
-    const std::string address = call->args_.size() == 2 ? EmitArithOperand(call->args_[1], "i64") : "";
-    const std::string name = NewNamedTemp(result->name_hint_);
+    const std::string address = call->args_.size() == 2 ? cg_.EmitArithOperand(call->args_[1], "i64") : "";
+    const std::string name = cg_.NewNamedTemp(result->name_hint_);
     const std::string element = BufferTypeString(multi->element_type_, call->span_);
     // A one-slot family is still useful to the analysis, but PTOAS's multi
     // descriptor requires count >= 2. Its unique slot is the ordinary allocation.
@@ -718,26 +747,26 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
         multi->slot_count_ == 1
             ? element
             : FormatMultiTileBufTypeString(element, static_cast<uint64_t>(multi->slot_count_));
-    Emit(name + (multi->slot_count_ == 1 ? " = pto.alloc_tile" : " = pto.alloc_multi_tile") +
-         (address.empty() ? "" : " addr = " + address) + " : " + descriptor);
-    BindVarToMlir(result, name);
-    RegisterTileBufType(name, descriptor);
+    cg_.Emit(name + (multi->slot_count_ == 1 ? " = pto.alloc_tile" : " = pto.alloc_multi_tile") +
+             (address.empty() ? "" : " addr = " + address) + " : " + descriptor);
+    cg_.BindVarToMlir(result, name);
+    cg_.RegisterTileBufType(name, descriptor);
   } else if (ir::IsOp(call, "buffer.slot")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: slot selection needs an SSA result";
     const auto multi = As<ir::MultiBufferType>(call->args_[0]->GetType());
     INTERNAL_CHECK_SPAN(multi, call->span_) << "Internal error: slot selection requires a multi-buffer";
-    const std::string source = GetExprAsCode(call->args_[0]);
+    const std::string source = cg_.GetExprAsCode(call->args_[0]);
     const std::string element = BufferTypeString(multi->element_type_, call->span_);
     if (multi->slot_count_ == 1) {
-      BindVarToMlir(result, source);
+      cg_.BindVarToMlir(result, source);
     } else {
-      const std::string index = EmitArithOperand(call->args_[1], "index");
-      const std::string name = NewNamedTemp(result->name_hint_);
-      Emit(name + " = pto.multi_tile_get " + source + "[" + index +
-           "] : " + FormatMultiTileBufTypeString(element, static_cast<uint64_t>(multi->slot_count_)) +
-           " -> " + element);
-      BindVarToMlir(result, name);
-      RegisterTileBufType(name, element);
+      const std::string index = cg_.EmitArithOperand(call->args_[1], "index");
+      const std::string name = cg_.NewNamedTemp(result->name_hint_);
+      cg_.Emit(name + " = pto.multi_tile_get " + source + "[" + index +
+               "] : " + FormatMultiTileBufTypeString(element, static_cast<uint64_t>(multi->slot_count_)) +
+               " -> " + element);
+      cg_.BindVarToMlir(result, name);
+      cg_.RegisterTileBufType(name, element);
     }
   } else if (ir::IsOp(call, "buffer.alloc")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: buffer.alloc needs its explicit SSA result";
@@ -752,97 +781,100 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     const size_t first_native_axis = 2 - type->shape_.size();
     for (size_t axis = 0; axis < type->valid_shape_.size(); ++axis) {
       if (type->valid_shape_[axis] == -1) {
-        dimensions[first_native_axis + axis] = EmitArithOperand(valid->elements_[dynamic++], "index");
+        dimensions[first_native_axis + axis] = cg_.EmitArithOperand(valid->elements_[dynamic++], "index");
       }
     }
-    const std::string address = call->args_.size() == 2 ? EmitArithOperand(call->args_[1], "i64") : "";
-    const std::string name = NewNamedTemp(result->name_hint_);
+    const std::string address = call->args_.size() == 2 ? cg_.EmitArithOperand(call->args_[1], "i64") : "";
+    const std::string name = cg_.NewNamedTemp(result->name_hint_);
     const std::string descriptor = BufferTypeString(type, call->span_);
-    Emit(name + " = pto.alloc_tile" + (address.empty() ? "" : " addr = " + address) +
-         (dimensions[0].empty() ? "" : " valid_row = " + dimensions[0]) +
-         (dimensions[1].empty() ? "" : " valid_col = " + dimensions[1]) + " : " + descriptor);
-    BindVarToMlir(result, name);
-    RegisterTileBufType(name, descriptor);
+    cg_.Emit(name + " = pto.alloc_tile" + (address.empty() ? "" : " addr = " + address) +
+             (dimensions[0].empty() ? "" : " valid_row = " + dimensions[0]) +
+             (dimensions[1].empty() ? "" : " valid_col = " + dimensions[1]) + " : " + descriptor);
+    cg_.BindVarToMlir(result, name);
+    cg_.RegisterTileBufType(name, descriptor);
   } else if (ir::IsOp(call, "buffer.subview") || ir::IsOp(call, "buffer.reshape")) {
     const auto type = As<ir::BufferType>(call->GetType());
     const std::string descriptor = BufferTypeString(type, call->span_);
-    const std::string name = NewNamedTemp(result->name_hint_);
-    const std::string source = GetExprAsCode(call->args_[0]);
-    const std::string source_type = GetExprTypeAnnotation(call->args_[0]);
+    const std::string name = cg_.NewNamedTemp(result->name_hint_);
+    const std::string source = cg_.GetExprAsCode(call->args_[0]);
+    const std::string source_type = cg_.GetExprTypeAnnotation(call->args_[0]);
     if (ir::IsOp(call, "buffer.subview")) {
       const auto offsets = As<ir::MakeTuple>(call->args_[1]);
-      const auto row = EmitArithOperand(offsets->elements_[0], "index");
-      const auto col = EmitArithOperand(offsets->elements_[1], "index");
+      const auto row = cg_.EmitArithOperand(offsets->elements_[0], "index");
+      const auto col = cg_.EmitArithOperand(offsets->elements_[1], "index");
       // PTOAS types each result valid dimension from the explicit clause:
       // a constant operand for a static dimension, an SSA value for `?`.
       std::string valid;
       if (call->args_.size() == 3) {
         const auto extents = As<ir::MakeTuple>(call->args_[2]);
-        valid = " valid [" + EmitArithOperand(extents->elements_[0], "index") + ", " +
-                EmitArithOperand(extents->elements_[1], "index") + "]";
+        valid = " valid [" + cg_.EmitArithOperand(extents->elements_[0], "index") + ", " +
+                cg_.EmitArithOperand(extents->elements_[1], "index") + "]";
       }
-      Emit(name + " = pto.subview " + source + "[" + row + ", " + col + "] sizes [" +
-           std::to_string(type->shape_[0]) + ", " + std::to_string(type->shape_[1]) + "]" + valid + " : " +
-           source_type + " -> " + descriptor);
+      cg_.Emit(name + " = pto.subview " + source + "[" + row + ", " + col + "] sizes [" +
+               std::to_string(type->shape_[0]) + ", " + std::to_string(type->shape_[1]) + "]" + valid +
+               " : " + source_type + " -> " + descriptor);
     } else {
-      Emit(name + " = pto.treshape " + source + " : " + source_type + " -> " + descriptor);
+      cg_.Emit(name + " = pto.treshape " + source + " : " + source_type + " -> " + descriptor);
     }
-    BindVarToMlir(result, name);
-    RegisterTileBufType(name, descriptor);
+    cg_.BindVarToMlir(result, name);
+    cg_.RegisterTileBufType(name, descriptor);
   } else if (ir::IsOp(call, "buffer.set_validshape")) {
     const auto shape = As<ir::MakeTuple>(call->args_[1]);
     std::vector<std::string> dimensions;
-    if (shape->elements_.size() == 1) dimensions.push_back(GetOrEmitConstant(int64_t{1}, DataType::INDEX));
-    for (const auto& extent : shape->elements_) {
-      dimensions.push_back(EmitArithOperand(extent, "index"));
+    if (shape->elements_.size() == 1) {
+      dimensions.push_back(cg_.GetOrEmitConstant(int64_t{1}, DataType::INDEX));
     }
-    Emit("pto.set_validshape " + GetExprAsCode(call->args_[0]) + ", " + dimensions[0] + ", " + dimensions[1] +
-         " : " + GetExprTypeAnnotation(call->args_[0]));
+    for (const auto& extent : shape->elements_) {
+      dimensions.push_back(cg_.EmitArithOperand(extent, "index"));
+    }
+    cg_.Emit("pto.set_validshape " + cg_.GetExprAsCode(call->args_[0]) + ", " + dimensions[0] + ", " +
+             dimensions[1] + " : " + cg_.GetExprTypeAnnotation(call->args_[0]));
   } else if (ir::IsOp(call, "buffer.load") || ir::IsOp(call, "buffer.store")) {
     const bool load = ir::IsOp(call, "buffer.load");
     const auto tensor = ir::AsVarLike(call->args_[load ? 0 : 3]);
     const auto buffer = call->args_[load ? 3 : 0];
     const auto offsets = As<ir::MakeTuple>(call->args_[1]);
     const auto extents = As<ir::MakeTuple>(call->args_[2]);
-    if (ir::tile_view_semantics::HasZeroValidExtent(extents->elements_)) return true;
+    if (ir::tile_view_semantics::HasZeroValidExtent(extents->elements_)) {
+      return true;
+    }
     std::vector<std::string> offset_values;
     std::vector<std::string> extent_values;
     for (const auto& offset : offsets->elements_) {
-      offset_values.push_back(EmitArithOperand(offset, "index"));
+      offset_values.push_back(cg_.EmitArithOperand(offset, "index"));
     }
     for (const auto& extent : extents->elements_) {
-      extent_values.push_back(EmitArithOperand(extent, "index"));
+      extent_values.push_back(cg_.EmitArithOperand(extent, "index"));
     }
     const auto type = As<ir::TensorType>(tensor->GetType());
     const std::string partition_type = backend::pto_ops_detail::MakePartitionTensorViewType(
-        backend::pto_ops_detail::GetDimStrings(extents->elements_), GetTypeString(type->dtype_));
+        backend::pto_ops_detail::GetDimStrings(extents->elements_), cg_.GetTypeString(type->dtype_));
     // Cache the shared tensor view outside the guard so later accesses can
     // reuse it without referring to a value defined only in this branch.
-    const auto tensor_view = GetOrCreateTensorView(tensor);
-    const bool guarded =
-        backend::pto_ops_detail::BeginNonEmptyRegion(extents->elements_, *this, extent_values);
+    const auto tensor_view = cg_.GetOrCreateTensorView(tensor);
+    const bool guarded = backend::pto_ops_detail::BeginNonEmptyRegion(extents->elements_, cg_, extent_values);
     const std::string partition = backend::pto_ops_detail::EmitPartitionViewPTO(
-        tensor->name_hint_, tensor_view, GetTensorViewTypeString(type.get()), partition_type, offset_values,
-        extent_values, *this);
-    const std::string buffer_operand = GetExprAsCode(buffer) + " : " + GetExprTypeAnnotation(buffer);
+        tensor->name_hint_, tensor_view, cg_.GetTensorViewTypeString(type.get()), partition_type,
+        offset_values, extent_values, cg_);
+    const std::string buffer_operand = cg_.GetExprAsCode(buffer) + " : " + cg_.GetExprTypeAnnotation(buffer);
     const std::string tensor_operand = partition + " : " + partition_type;
-    Emit(load ? "pto.tload ins(" + tensor_operand + ") outs(" + buffer_operand + ")"
-              : "pto.tstore ins(" + buffer_operand + ") outs(" + tensor_operand + ")");
-    backend::pto_ops_detail::EndNonEmptyRegion(guarded, *this);
+    cg_.Emit(load ? "pto.tload ins(" + tensor_operand + ") outs(" + buffer_operand + ")"
+                  : "pto.tstore ins(" + buffer_operand + ") outs(" + tensor_operand + ")");
+    backend::pto_ops_detail::EndNonEmptyRegion(guarded, cg_);
   } else if (const auto* indexed = backend::FindBufferIndexedRecipe(call->op_->name_)) {
     if (indexed->compare) {
       // The complete scratch backing is an explicit effect operand. Native
       // TGATHER receives its mask view; the remaining scratch regions follow
       // that view in the same allocation, as checked by the Buffer verifier.
       const std::string mode = call->GetKwarg<int>("cmp_mode") == 0 ? "eq" : "gt";
-      Emit(std::string(indexed->native_op) + " " +
-           BufferInsOutsClause({call->args_[0], call->args_[1], call->args_[2]},
-                               std::vector<ir::ExprPtr>{call->args_[4], call->args_[5]}) +
-           " {cmpMode = #pto<cmp " + mode +
-           ">, offset = " + std::to_string(call->GetKwarg<int>("offset", 0)) + " : i32}");
+      cg_.Emit(std::string(indexed->native_op) + " " +
+               BufferInsOutsClause({call->args_[0], call->args_[1], call->args_[2]},
+                                   std::vector<ir::ExprPtr>{call->args_[4], call->args_[5]}) +
+               " {cmpMode = #pto<cmp " + mode +
+               ">, offset = " + std::to_string(call->GetKwarg<int>("offset", 0)) + " : i32}");
     } else {
-      Emit(std::string(indexed->native_op) + " " +
-           BufferInsOutsClause({call->args_.begin(), call->args_.end() - 1}, call->args_.back()));
+      cg_.Emit(std::string(indexed->native_op) + " " +
+               BufferInsOutsClause({call->args_.begin(), call->args_.end() - 1}, call->args_.back()));
     }
   } else if (const auto* conversion = backend::FindBufferConversionRecipe(call->op_->name_)) {
     std::string attributes;
@@ -855,28 +887,31 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       attributes = "{cmpMode = #pto<cmp " +
                    backend::pto_ops_detail::cmp_modes.at(call->GetKwarg<int>("cmp_type")) + ">}";
     }
-    Emit(std::string(conversion->native_op) + " " +
-         BufferInsOutsClause({call->args_.begin(), call->args_.end() - 1}, call->args_.back(), attributes));
+    cg_.Emit(
+        std::string(conversion->native_op) + " " +
+        BufferInsOutsClause({call->args_.begin(), call->args_.end() - 1}, call->args_.back(), attributes));
   } else if (ir::IsOp(call, "buffer.matmul") || ir::IsOp(call, "buffer.matmul_acc")) {
-    CheckCubeInstruction(call, 0, 1);
+    cg_.CheckCubeInstruction(call, 0, 1);
     // The accumulating form names its destination as the running-sum input:
     // PTOAS requires ins(acc) and outs to be the same tile.
     const bool accumulate = ir::IsOp(call, "buffer.matmul_acc");
     std::vector<ir::ExprPtr> inputs{call->args_[0], call->args_[1]};
-    if (accumulate) inputs.insert(inputs.begin(), call->args_[2]);
-    Emit(std::string(accumulate ? "pto.tmatmul.acc " : "pto.tmatmul ") +
-         BufferInsOutsClause(inputs, call->args_[2]) +
-         FormatMatmulTf32Attr(call,
-                              backend_->RequireExtension<backend::AscendTargetSpec>().supports_matmul_tf32));
+    if (accumulate) {
+      inputs.insert(inputs.begin(), call->args_[2]);
+    }
+    cg_.Emit(std::string(accumulate ? "pto.tmatmul.acc " : "pto.tmatmul ") +
+             BufferInsOutsClause(inputs, call->args_[2]) +
+             FormatMatmulTf32Attr(
+                 call, cg_.GetBackend().RequireExtension<backend::AscendTargetSpec>().supports_matmul_tf32));
   } else if (ir::IsOp(call, "buffer.extract")) {
-    const std::string row = EmitArithOperand(call->args_[1], "index");
-    const std::string col = EmitArithOperand(call->args_[2], "index");
-    Emit("pto.textract ins(" + GetExprAsCode(call->args_[0]) + ", " + row + ", " + col + " : " +
-         GetExprTypeAnnotation(call->args_[0]) + ", index, index) outs(" + GetExprAsCode(call->args_[3]) +
-         " : " + GetExprTypeAnnotation(call->args_[3]) + ")");
+    const std::string row = cg_.EmitArithOperand(call->args_[1], "index");
+    const std::string col = cg_.EmitArithOperand(call->args_[2], "index");
+    cg_.Emit("pto.textract ins(" + cg_.GetExprAsCode(call->args_[0]) + ", " + row + ", " + col + " : " +
+             cg_.GetExprTypeAnnotation(call->args_[0]) + ", index, index) outs(" +
+             cg_.GetExprAsCode(call->args_[3]) + " : " + cg_.GetExprTypeAnnotation(call->args_[3]) + ")");
   } else if (ir::IsOp(call, "buffer.transpose")) {
-    Emit(std::string(backend::GetPtoNativeOpSpec("tile.transpose").native_op) + " " +
-         BufferInsOutsClause({call->args_[0], call->args_[1]}, call->args_[2]));
+    cg_.Emit(std::string(backend::GetPtoNativeOpSpec("tile.transpose").native_op) + " " +
+             BufferInsOutsClause({call->args_[0], call->args_[1]}, call->args_[2]));
   } else {
     const auto* recipe = backend::FindBufferElementwiseRecipe(call->op_->name_);
     const auto* axis_recipe = backend::FindBufferAxisRecipe(call->op_->name_);
@@ -898,11 +933,11 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       // Report the logical op, not `recipe->buffer_op`: the user wrote
       // `tile.div`, and lowering it through Buffer IR must not change what the
       // diagnostic names.
-      WarnIfHighPrecisionIgnored(recipe->logical_op, recipe->native_op, call->span_);
+      cg_.WarnIfHighPrecisionIgnored(recipe->logical_op, recipe->native_op, call->span_);
     }
-    Emit(line.str());
+    cg_.Emit(line.str());
   }
-  fs_->core.current_expr_value.clear();
+  cg_.fs_->core.current_expr_value.clear();
   return true;
 }
 

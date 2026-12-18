@@ -14,8 +14,8 @@ import os
 import re
 import runpy
 import sys
-import tempfile
 from pathlib import Path
+from typing import Any
 
 import pypto.language as pl
 import pytest
@@ -24,14 +24,40 @@ from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.ir.compiled_program import CompiledProgram
 from pypto.jit._artifact_manifest import BuildKind
-from pypto.runtime import ChipWorker, ExecutionMode, RunConfig, benchmark
-from pypto.runtime._artifact_sources import read_kernel_config, validate_generated_sources
+from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
+from pypto.runtime._artifact_sources import validate_generated_sources
 from pypto.runtime.runtime_pin import check_runtime_pin
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="SIMT lowering requires A5")
 ROOT = Path(__file__).resolve().parents[4]
 FIXTURE = ROOT / "tests/ut/backend/vpto_vf_validation"
 LENGTHS = (0, 1, 31, 32, 33, 127, 128)
+ROW_VALIDS = (0, 1, 31, 32, 33, 63, 64)
+STRIDED_DIMS = [(n, 1, 1) for n in (1, 256, 257, 512, 513, 1024, 1025, 2048)] + [(8, 4, 8)]
+STRIDED_LENGTHS = (0, 1, 255, 256, 257, 2047, 2048)
+
+_ROW_EXAMPLE: dict[str, Any] | None = None
+_STRIDED_EXAMPLE: dict[str, Any] | None = None
+
+
+def _get_row_example() -> dict[str, Any]:
+    global _ROW_EXAMPLE  # noqa: PLW0603
+    if _ROW_EXAMPLE is None:
+        _ROW_EXAMPLE = runpy.run_path(str(ROOT / "examples/a5/03_simt_row_update.py"))
+    return _ROW_EXAMPLE
+
+
+def _get_strided_example() -> dict[str, Any]:
+    global _STRIDED_EXAMPLE  # noqa: PLW0603
+    if _STRIDED_EXAMPLE is None:
+        _STRIDED_EXAMPLE = runpy.run_path(str(ROOT / "examples/a5/04_simt_strided_copy.py"))
+    return _STRIDED_EXAMPLE
 
 
 @pl.jit.aiv
@@ -121,7 +147,7 @@ def compile_scope(directory: Path, case: str) -> CompiledProgram:
 
 
 def compile_row_update(directory: Path, use_simt: bool) -> CompiledProgram:
-    example = runpy.run_path(str(ROOT / "examples/a5/03_simt_row_update.py"))
+    example = _get_row_example()
     return example["row_update"].compile(
         USE_SIMT=use_simt,
         config=RunConfig(
@@ -149,118 +175,27 @@ def check_row_update(args, valid: int):
     torch.testing.assert_close(snapshot, seed, rtol=0, atol=0)
 
 
-def integration_acceptance(output: Path, device: int | None):
-    """Prepare CPU-side once, then replay the exact artifacts on a reserved card."""
-    artifact_file = output / "integration-artifacts.json"
-    artifacts = json.loads(artifact_file.read_text()) if device is not None else {}
-    checks = {}
-    timings = {}
-    for case in ("gm", "ub", "row_simt", "row_simd"):
-        if device is None:
-            compiled = (
-                compile_row_update(output / case, case == "row_simt")
-                if case.startswith("row_")
-                else compile_scope(output / case, case)
-            )
-        else:
-            compiled = CompiledProgram.from_dir(artifacts[case])
-        compiled.load()
-        if device is None:
-            artifacts[case] = str(compiled.output_dir.resolve())
-            continue
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            if case in ("gm", "ub"):
-                checks[case] = _numerics(worker, compiled, case, "integration-replay")
-                continue
-            handle = worker.register(compiled)
-            checks[case] = 0
-            for repeat in range(3):
-                for valid in (0, 1, 31, 32, 33, 63, 64):
-                    args = row_inputs(repeat)
-                    inputs = [arg.clone() for arg in args[:3]]
-                    handle(*args, valid)
-                    check_row_update(args, valid)
-                    for actual, original in zip(args[:3], inputs):
-                        torch.testing.assert_close(actual, original, rtol=0, atol=0)
-                    checks[case] += 1
-        rounds = int(os.environ.get("PYPTO_SIMT_INTEGRATION_BENCH_ROUNDS", "0"))
-        if rounds:
-            timings[case] = {}
-            for valid in (0, 33, 64):
-                args = row_inputs(1)
-                stats = benchmark(compiled, (*args, valid), rounds=rounds, warmup=3, config=config)
-                check_row_update(args, valid)
-                timings[case][str(valid)] = {
-                    "device_wall_us": stats.samples,
-                    "median_us": stats.device_us_median,
-                }
-    if device is None:
-        artifact_file.write_text(json.dumps(artifacts))
-    (output / "integration-result.json").write_text(json.dumps({"checks": checks, "timings": timings}))
-
-
-STRIDED_DIMS = [(n, 1, 1) for n in (1, 256, 257, 512, 513, 1024, 1025, 2048)] + [(8, 4, 8)]
-STRIDED_LENGTHS = (0, 1, 255, 256, 257, 2047, 2048)
-
-
-def strided_acceptance(output: Path, device: int | None):
-    """Check physical pitches and origins across every register-budget boundary."""
-    output.mkdir(parents=True, exist_ok=True)
-    pin = check_runtime_pin(checkout_root=ROOT)
-    assert pin.matches and pin.installed == pin.pinned, pin
-    example = runpy.run_path(str(ROOT / "examples/a5/04_simt_strided_copy.py"))
-    manifest = output / "strided-artifacts.json"
-    artifacts = json.loads(manifest.read_text()) if device is not None else {}
-    checks = {}
-    for dims in STRIDED_DIMS:
-        name = "x".join(str(n) for n in dims)
-        config = RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            device_id=device if device is not None else 0,
-            cache_config=CacheConfig(enabled=False),
-            save_kernels_dir=str(output / name),
-        )
-        if device is None:
-            compiled = example["strided_copy"].compile(X=dims[0], Y=dims[1], Z=dims[2], config=config)
-            helpers = list((compiled.output_dir / "vpto").rglob("*.pto"))
-            assert len(helpers) == 1
-            target = re.findall(r"pto\.simt_launch @([\w]+)<<<", helpers[0].read_text())
-            assert len(target) == 1
-            # Retain real device objects and validate the linked launch length,
-            # not just emitted resource annotations or a successful PTO parse.
-            record = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
-            with record(output / name) as calls:
-                compiled.load()
-                assert len(calls) == 1
-                validation = runpy.run_path(str(FIXTURE / "simt_validation.py"))
-                validation["check_simt_launch_size"](output / name / "compilation-1", target[0])
-            artifacts[name] = str(compiled.output_dir.resolve())
-            continue
-        compiled = CompiledProgram.from_dir(artifacts[name])
-        compiled.load()
-        with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            handle = worker.register(compiled)
-            checks[name] = 0
-            for repeat in range(2):
-                for valid in STRIDED_LENGTHS:
-                    src, dst, tags = example["inputs"](repeat)
-                    original = src.clone()
-                    expected, expected_tags = example["expected_outputs"](src, dst, tags, valid, dims)
-                    handle(src, dst, tags, valid)
-                    torch.testing.assert_close(src, original, rtol=0, atol=0)
-                    torch.testing.assert_close(dst, expected, rtol=0, atol=0)
-                    torch.testing.assert_close(tags, expected_tags, rtol=0, atol=0)
-                    checks[name] += 1
-            print(f"PASS strided SIMT dims={dims}: {checks[name]} checks", flush=True)
-    if device is None:
-        manifest.write_text(json.dumps(artifacts, indent=2))
-    (output / "strided-result.json").write_text(
-        json.dumps({"checks": checks, "runtime": pin.installed, "device": device}, indent=2)
-    )
+def _check_simt_ir_codegen(directory: Path, case: str) -> list[str]:
+    helpers = sorted((directory / "vpto").rglob("*.pto"))
+    assert len(helpers) == 1
+    manifest = json.loads(helpers[0].with_name("manifest.json").read_text())
+    assert manifest["helpers"][0]["kind"] == "simt"
+    assert manifest["effect_scope"] == "whole-storage"
+    config_text = (directory / "kernel_config.py").read_text()
+    assert '"core_type": "aiv"' in config_text or "'core_type': 'aiv'" in config_text
+    assert "vpto_sources" in config_text
+    wrappers = sorted((directory / "kernels/aiv").glob("*.cpp"))
+    assert len(wrappers) == 1 and not list((directory / "kernels/aic").glob("*.cpp"))
+    native = helpers[0].read_text()
+    assert "pto.simt_entry" in native and "pto.simt_launch" in native
+    assert ("pto.ldg" if case == "gm" else "pto.load") in native
+    launch_targets = re.findall(r"pto\.simt_launch @([\w]+)<<<", native)
+    assert len(launch_targets) == 1
+    caller = wrappers[0].read_text()
+    pipes = ("PIPE_V, PIPE_MTE2",) if case == "gm" else ("PIPE_MTE2, PIPE_V", "PIPE_V, PIPE_MTE3")
+    for pair in pipes:
+        assert f"set_flag({pair}," in caller and f"wait_flag({pair}," in caller
+    return launch_targets
 
 
 def _variants(output: Path, case: str):
@@ -269,28 +204,13 @@ def _variants(output: Path, case: str):
     directory = output / "original"
     compiled = compile_scope(directory, case)
     assert isinstance(compiled, CompiledProgram)
-    helpers = list((directory / "vpto").rglob("*.pto"))
-    assert len(helpers) == 1
-    manifest = json.loads(helpers[0].with_name("manifest.json").read_text())
-    assert manifest["helpers"][0]["kind"] == "simt"
-    assert manifest["effect_scope"] == "whole-storage"
-    kernels = read_kernel_config(directory / "kernel_config.py").KERNELS
-    assert len(kernels) == 1 and kernels[0]["core_type"] == "aiv"
-    native = helpers[0].read_text()
-    assert "pto.simt_entry" in native and "pto.simt_launch" in native
-    assert ("pto.ldg" if case == "gm" else "pto.load") in native
-    launch_targets = re.findall(r"pto\.simt_launch @([\w]+)<<<", native)
-    assert len(launch_targets) == 1
+    launch_targets = _check_simt_ir_codegen(directory, case)
     record = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
     with record(output) as calls:
         compiled.load()
         assert len(calls) == 1
         validation = runpy.run_path(str(FIXTURE / "simt_validation.py"))
         validation["check_simt_launch_size"](output / "compilation-1", launch_targets[0])
-        caller = (output / "compilation-1/caller.cpp").read_text()
-        pipes = ("PIPE_V, PIPE_MTE2",) if case == "gm" else ("PIPE_MTE2, PIPE_V", "PIPE_V, PIPE_MTE3")
-        for pair in pipes:
-            assert f"set_flag({pair}," in caller and f"wait_flag({pair}," in caller
         yield "cold", compiled
         warm = CompiledProgram.from_dir(directory)
         warm.load()
@@ -305,8 +225,71 @@ def _variants(output: Path, case: str):
         yield "relocated", moved
 
 
-def _numerics(worker, compiled, case, stage):
-    handle = worker.register(compiled)
+@pytest.mark.stages("compile")
+@st.cases(st.case(copy_entry, name="simt_ir_gm"), st.case(gather_entry, name="simt_ir_ub"))
+def test_simt_ir_onboard(case_run: st.CaseRun, case_handle) -> None:
+    case_kind = "gm" if case_run.case.name == "simt_ir_gm" else "ub"
+    _check_simt_ir_codegen(case_run.work_dir, case_kind)
+    if case_handle is not None:
+        _numerics(case_handle, case_kind)
+
+
+@pytest.mark.stages("compile")
+@st.cases(
+    st.case(_get_row_example()["row_update"], inputs={"USE_SIMT": True}, name="simt_row_update_simt"),
+    st.case(_get_row_example()["row_update"], inputs={"USE_SIMT": False}, name="simt_row_update_simd"),
+)
+def test_simt_row_update_onboard(case_handle) -> None:
+    if case_handle is None:
+        return
+    for repeat in range(3):
+        for valid in ROW_VALIDS:
+            args = row_inputs(repeat)
+            inputs = [arg.clone() for arg in args[:3]]
+            case_handle(*args, valid)
+            check_row_update(args, valid)
+            for actual, original in zip(args[:3], inputs, strict=True):
+                torch.testing.assert_close(actual, original, rtol=0, atol=0)
+
+
+@pytest.mark.stages("compile")
+@st.cases(
+    *[
+        st.case(
+            _get_strided_example()["strided_copy"],
+            inputs={"X": x, "Y": y, "Z": z},
+            name=f"simt_strided_{x}x{y}x{z}",
+        )
+        for x, y, z in STRIDED_DIMS
+    ]
+)
+def test_simt_strided_onboard(case_run: st.CaseRun, tmp_path: Path, case_handle) -> None:
+    helpers = list((case_run.work_dir / "vpto").rglob("*.pto"))
+    assert len(helpers) == 1
+    target = re.findall(r"pto\.simt_launch @([\w]+)<<<", helpers[0].read_text())
+    assert len(target) == 1
+    if case_handle is None:
+        return
+    cache_dir = case_run.work_dir / "cache"
+    (binary,) = cache_dir.glob("incore_*.bin")
+    (tmp_path / "kernel.elf").write_bytes(binary.read_bytes())
+    validation = runpy.run_path(str(FIXTURE / "simt_validation.py"))
+    validation["check_simt_launch_size"](tmp_path, target[0])
+
+    example = _get_strided_example()
+    dims = tuple(case_run.case.inputs[axis] for axis in ("X", "Y", "Z"))
+    for repeat in range(2):
+        for valid in STRIDED_LENGTHS:
+            src, dst, tags = example["inputs"](repeat)
+            original = src.clone()
+            expected, expected_tags = example["expected_outputs"](src, dst, tags, valid, dims)
+            case_handle(src, dst, tags, valid)
+            torch.testing.assert_close(src, original, rtol=0, atol=0)
+            torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+            torch.testing.assert_close(tags, expected_tags, rtol=0, atol=0)
+
+
+def _numerics(handle, case: str) -> int:
     checks = 0
     for repeat in range(3):
         for n in LENGTHS:
@@ -332,88 +315,39 @@ def _numerics(worker, compiled, case, stage):
             torch.testing.assert_close(dst, expected, rtol=0, atol=0)
             torch.testing.assert_close(snapshot, saved, rtol=0, atol=0)
             checks += 1
-            print(f"PASS SIMT IR {case} {stage} repeat={repeat} n={n}", flush=True)
     return checks
 
 
-def _acceptance(root: Path, case: str, device: int | None):
-    output = Path(tempfile.mkdtemp(prefix=f"simt-ir-{case}-", dir=root))
-    variants = _variants(output, case)
-    checks = 0
-    if device is None:
-        for stage, _ in variants:
-            print(f"PASS SIMT IR {case} build {stage}", flush=True)
-    else:
-        stage, compiled = next(variants)
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            checks += _numerics(worker, compiled, case, stage)
-            for stage, compiled in variants:
-                checks += _numerics(worker, compiled, case, stage)
-    (root / f"{case}-result.json").write_text(json.dumps({"checks": checks, "directory": str(output)}))
-
-
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
 @pytest.mark.parametrize("case", ["gm", "ub"])
-def test_simt_ir(case, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    device = int(os.environ["PYPTO_VPTO_DEVICE_ID"]) if onboard else None
-    output = Path(os.environ.get("PYPTO_VPTO_RUNTIME_OUTPUT", ROOT / "build/simt-ir-runtime")).resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, Path(__file__).resolve(), "--worker", output, case]
-    if device is not None:
-        command.append(str(device))
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
-    support["run"](
-        output, f"simt-ir-{case}", command, timeout=int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600"))
+def test_simt_ir_persistent_cache_relocation(case: str, tmp_path: Path, test_config: RunConfig) -> None:
+    if test_config.codegen_only:
+        pytest.skip("--codegen-only skips binary launch-size and relocation check")
+    run_onboard = os.environ.get("PYPTO_RUN_VPTO_ONBOARD") == "1"
+    run_validation = os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") == "1"
+    if not run_onboard and not run_validation:
+        pytest.skip("Opt in with PYPTO_RUN_VPTO_ONBOARD=1 or PYPTO_RUN_VPTO_VF_VALIDATION=1")
+    variants = _variants(tmp_path, case)
+    if not run_onboard:
+        stages = [stage for stage, _ in variants]
+        assert stages == ["cold", "warm", "relocated"]
+        return
+
+    stage, compiled = next(variants)
+    stages = [stage]
+    config = RunConfig(
+        backend_type=BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        device_id=int(os.environ.get("PYPTO_VPTO_DEVICE_ID", test_config.device_id)),
     )
-    report = json.loads((output / f"{case}-result.json").read_text())
-    assert report["checks"] == (63 if onboard else 0)
-
-
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_integration(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
-    command = [sys.executable, Path(__file__).resolve(), "--integration-worker", tmp_path]
-    timeout = int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600"))
-    support["run"](tmp_path, "integration-build", command, timeout=timeout)
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-        support["run"](tmp_path, "integration-onboard", command, timeout=timeout)
-    result = json.loads((tmp_path / "integration-result.json").read_text())
-    assert result["checks"] == ({"gm": 21, "ub": 21, "row_simt": 21, "row_simd": 21} if onboard else {})
-
-
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_strided(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
-    command = [sys.executable, Path(__file__).resolve(), "--strided-worker", tmp_path]
-    timeout = int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600"))
-    support["run"](tmp_path, "strided-build", command, timeout=timeout)
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-        support["run"](tmp_path, "strided-onboard", command, timeout=timeout)
-    result = json.loads((tmp_path / "strided-result.json").read_text())
-    expected = {"x".join(str(n) for n in dims): 14 for dims in STRIDED_DIMS} if onboard else {}
-    assert result["checks"] == expected
+    checks = 0
+    with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
+        checks += _numerics(worker.register(compiled), case)
+        for stage, compiled in variants:
+            stages.append(stage)
+            checks += _numerics(worker.register(compiled), case)
+    assert stages == ["cold", "warm", "relocated"]
+    assert checks == 63
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--strided-worker":
-        strided_acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    elif len(sys.argv) in (3, 4) and sys.argv[1] == "--integration-worker":
-        integration_acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    elif len(sys.argv) in (4, 5) and sys.argv[1] == "--worker":
-        _acceptance(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]) if len(sys.argv) == 5 else None)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

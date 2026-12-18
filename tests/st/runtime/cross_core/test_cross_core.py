@@ -31,6 +31,7 @@ import pytest
 import torch
 from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from pypto import ir
 from pypto.pypto_core.passes import MemoryPlanner
 
 M = 32
@@ -329,7 +330,10 @@ def c2v_nosplit(
     return c
 
 
-def _c2v_receive_wrap_case(dynamic_wait):
+def _c2v_receive_wrap_case(variant, planner, enabled):
+    dynamic_wait = variant == "dynamic_wait"
+    direct_store = variant == "direct_store"
+
     @pl.jit.incore(level=pl.Level.AIC)
     def cube(x: pl.Tensor[[48, 16], pl.FP16]):
         peer = pl.import_peer_buffer(name="ring", peer_func="vector")
@@ -354,9 +358,13 @@ def _c2v_receive_wrap_case(dynamic_wait):
         # Three distinct receive sites wrap the two-slot ring.
         for i in pl.unroll(3):
             value: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
-            doubled = pl.add(value, value)
-            pl.tfree_to_aic(value)
-            out = pl.store(doubled, [16 * i, 0], out)
+            if direct_store:
+                out = pl.store(value, [16 * i, 0], out)
+                pl.tfree_to_aic(value)
+            else:
+                doubled = pl.add(value, value)
+                pl.tfree_to_aic(value)
+                out = pl.store(doubled, [16 * i, 0], out)
         return out
 
     @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -372,10 +380,12 @@ def _c2v_receive_wrap_case(dynamic_wait):
 
     def golden(tensors):
         x = tensors["x"].float()
-        return 2 * (x @ x[:16])
+        product = x @ x[:16]
+        return product if direct_store else 2 * product
 
-    name = "c2v_receive_wrap_dynamic_wait" if dynamic_wait else "c2v_receive_wrap_plain"
-    return st.case(
+    mode = "default" if enabled else "tile"
+    name = f"c2v_receive_wrap_{variant}_{planner.name.lower()}_{mode}"
+    case = st.case(
         main,
         inputs={
             "x": st.randn((48, 16), torch.float16, seed=0),
@@ -384,12 +394,94 @@ def _c2v_receive_wrap_case(dynamic_wait):
         name=name,
         golden=golden,
     )
+    options = {} if enabled else {"enable_buffer_ir": False}
+    return pytest.param(
+        variant, planner, enabled, case, id=name, marks=pytest.mark.compile(memory_planner=planner, **options)
+    )
+
+
+def _fifo_calls(body: ir.Stmt, *names: str) -> list[tuple[ir.AssignStmt | ir.EvalStmt, ir.Call]]:
+    """Find calls in statement order within one straight-line region."""
+    ops = {ir.get_op(name).name for name in names}
+    calls = []
+    for stmt in ir.flatten_to_stmts(body):
+        if isinstance(stmt, ir.AssignStmt):
+            expr = stmt.value
+        elif isinstance(stmt, ir.EvalStmt):
+            expr = stmt.expr
+        else:
+            continue
+        if isinstance(expr, ir.Call) and expr.op.name in ops:
+            calls.append((stmt, expr))
+    return calls
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
-@st.cases(_c2v_receive_wrap_case(False), _c2v_receive_wrap_case(True))
-def test_c2v_receive_wrap(case_run):
+@pytest.mark.ci_unscheduled(
+    tier="quarantine",
+    reason="PTOAS can mix data from the first and third transfers when a C2V receive slot wraps.",
+    issue="https://github.com/hw-native-sys/PTOAS/issues/1875",
+)
+@pytest.mark.parametrize(
+    "variant, planner, enabled, _st_case",
+    [
+        _c2v_receive_wrap_case(variant, planner, enabled)
+        for variant in ("plain", "dynamic_wait", "direct_store")
+        for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
+        for enabled in (True, False)
+    ],
+)
+def test_c2v_receive_wrap(test_runner, _cache_case_run, variant, planner, enabled):
+    """Compare three transfers through two local slots against the same golden in both IR modes."""
+    case_run, work_dir = _cache_case_run
     case_run.assert_passed()
+    assert test_runner.config.memory_planner == case_run.case.get_memory_planner() == planner
+    assert case_run.case.get_enable_buffer_ir() == enabled
+    receipt = work_dir / "buffer_ir.msgpack"
+    if not enabled:
+        assert not receipt.exists()
+        return
+
+    # The harness permits whole-group fallback. Require the executed FIFO to use Buffer IR.
+    program = ir.deserialize(receipt.read_bytes())
+    assert isinstance(program, ir.Program)
+    (cube,) = [f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC]
+    (vector,) = [f for f in program.functions.values() if f.func_type == ir.FunctionType.AIV]
+    for endpoint in (cube, vector):
+        assert endpoint.ir_stage == ir.FunctionIRStage.Buffer
+        assert endpoint.params[-1].name_hint == "__gm_pipe_buffer"
+        assert endpoint.param_directions[-1] == ir.ParamDirection.Out
+
+    ((_, init),) = _fifo_calls(vector.body, "system.aiv_initialize_pipe")
+    assert init.kwargs["local_slot_num"] == 2
+    assert len(_fifo_calls(cube.body, "buffer.peer_push")) == 3
+    # The secondary lane replays empty receives but still owes all three FIFO credits.
+    assert vector.attrs["dual_aiv_dispatch"]
+    branch = ir.flatten_to_stmts(vector.body)[-1]
+    assert isinstance(branch, ir.IfStmt) and branch.has_else()
+    for lane, extent in ((branch.then_body.stmts, 16), (branch.else_body.stmts, 0)):
+        pops = _fifo_calls(lane, "buffer.peer_pop")
+        assert len(pops) == 3
+        for _, pop in pops:
+            valid = pop.args[1]
+            assert isinstance(valid, ir.MakeTuple) and len(valid.elements) == 2
+            assert all(isinstance(dim, ir.ConstInt) and dim.value == extent for dim in valid.elements)
+        assert len(_fifo_calls(lane, "buffer.peer_free")) == 3
+        if variant == "direct_store":
+            pop_op, store_op, free_op = "buffer.peer_pop", "buffer.store", "buffer.peer_free"
+            transfers = _fifo_calls(lane, pop_op, store_op, free_op)
+            # The replay lane pays back FIFO credits without writing the output.
+            lane_order = (pop_op, store_op, free_op) if extent else (pop_op, free_op)
+            order = [ir.get_op(name).name for name in lane_order]
+            assert [call.op.name for _, call in transfers] == order * 3
+            for i in range(0, len(transfers), len(order)):
+                pop_stmt, _ = transfers[i]
+                assert isinstance(pop_stmt, ir.AssignStmt)
+                for _, use in transfers[i + 1 : i + len(order)]:
+                    assert use.args[0].same_as(pop_stmt.var)
+        result = ir.flatten_to_stmts(lane)[-1]
+        assert isinstance(result, ir.ReturnStmt)
+        assert result.value[-1].same_as(vector.params[-1])
 
 
 class C2VNoSplitTest(PTOTestCase):
@@ -1037,6 +1129,63 @@ def test_l2_hints_preserve_results(_cache_case_run):
     assert f"TLOAD<pto::TLoadL2Hint::{load_hint}" in cpp
     assert f"TSTORE<pto::TStoreL2Hint::{store_hint}" in cpp
     assert "__pypto_l2_hint" not in cpp
+
+
+@pl.jit
+def _gather_cache_windows(
+    main_kv: pl.Tensor[[4, 512], pl.INT8],
+    extra_kv: pl.Tensor[[4, 512], pl.INT8],
+    seed: pl.Tensor[[6, 544], pl.INT8],
+    out: pl.Out[pl.Tensor[[6, 544], pl.INT8]],
+) -> pl.Tensor[[6, 544], pl.INT8]:
+    with pl.at(level=pl.Level.CORE_GROUP):
+        buf = pl.load(seed, [0, 0], [6, 544])
+        # Finish the sentinel DMA before the two partial writes reuse its UB
+        # addresses. The two gathers write disjoint rows and can run together.
+        pl.system.barrier(pipe=pl.PipeType.MTE2)
+        buf = pl.tile.gather_row(
+            buf,
+            main_kv,
+            [0, 0],
+            [2, 0],
+            [2, 544],
+            valid_shape=[2, 512],
+            cache=pl.CachePolicy.NORMAL_LAST_VICTIM,
+        )
+        buf = pl.tile.gather_row(
+            buf, extra_kv, [2, 0], [0, 0], [2, 544], valid_shape=[2, 512], cache=pl.CachePolicy.NOT_ALLOC_KEEP
+        )
+        out = pl.store(buf, [0, 0], out)
+    return out
+
+
+def _gather_cache_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    # Preserve both the 32-byte pitch gap and the two unaddressed rows.
+    expected = tensors["seed"].clone()
+    expected[:2, :512] = tensors["main_kv"][2:]
+    expected[2:4, :512] = tensors["extra_kv"][:2]
+    return expected
+
+
+@pytest.mark.platforms("a5", "a5sim")
+@st.cases(
+    st.case(
+        _gather_cache_windows,
+        inputs=lambda: {
+            "main_kv": (torch.arange(4 * 512).reshape(4, 512) % 101 + 1).to(torch.int8),
+            "extra_kv": -(torch.arange(4 * 512).reshape(4, 512) % 101 + 1).to(torch.int8),
+            "seed": torch.full((6, 544), 113, dtype=torch.int8),
+            "out": torch.zeros((6, 544), dtype=torch.int8),
+        },
+        name="l2_gather_padded_windows",
+        golden=_gather_cache_golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+)
+def test_gather_row_l2_hints_preserve_padding(case_run: st.CaseRun) -> None:
+    """Two differently hinted GM reads update disjoint windows of one UB tile."""
+    case_run.assert_passed()
 
 
 def _scope_rebind_case(policy, planner, explicit_default):

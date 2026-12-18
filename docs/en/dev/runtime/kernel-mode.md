@@ -132,15 +132,16 @@ The default runtime and simulator targets are rejected for A5 kernel execution.
 An explicit `device` must equal the framework's current device. Initialization
 never selects a device. Calling `init()` during graph capture raises
 `NotImplementedError` before a process mode is claimed.
-Shared `CallConfig.validate()` checks native ring-size
-constraints during preflight. Invalid configuration, missing capabilities and stale
+During preflight, `RuntimeEnv.validate()` checks the ring capacities fixed at
+startup, and `CallConfig.validate()` checks per-submission diagnostics and Calendar
+settings. Invalid configuration, missing capabilities and stale
 runtime identity also fail during preflight. Internal/runtime exceptions retain
 their original types.
 
-The configuration includes AICPU threads, ring task-window/heap/dependency-pool sizing
-and an optional `workspace_budget_bytes`. Ring scalars broadcast to four scope-depth
-rings. The workspace budget follows the public Worker's minimum of 1024 bytes and
-excludes borrowed tensor storage.
+The platform selects the AICPU thread count automatically. You can configure the
+ring task window, heap, dependency pool and optional `workspace_budget_bytes`.
+Scalar ring settings apply to all four scope depths. The workspace budget follows
+the public Worker's minimum of 1024 bytes and excludes borrowed tensor storage.
 
 `pypto.torch.init()` supports five diagnostic families for eager Kernel execution.
 `enable_chip_swimlane` selects a timing level, `enable_dump_args` selects an argument dump mode
@@ -182,7 +183,7 @@ share one lock: one mode wins and the other raises before native Worker
 initialization. An inherited KERNEL claim is never reset.
 
 The lifecycle owner thread binds the borrowed RTS context before public
-`Worker(level=2).init(prewarm_config=..., borrowed_context_generation=...)`,
+`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`,
 `Worker.register(callable)` and `Worker.close()`. Simpler owns runtime binaries,
 slots and native cleanup. Registration loads `CompiledArtifact` through its
 existing shared loader, requires KERNEL capability and matching platform/runtime,

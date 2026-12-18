@@ -208,16 +208,6 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   INTERNAL_CHECK_SPAN(!shapes_tuple->elements_.empty(), op->span_)
       << "tile.load shapes tuple must have at least one element";
 
-  // The declared GM cache-access policy (pypto #2680). PTOAS >= v0.64 carries a
-  // streaming read as a `cache_policy` attribute on `pto.tload` plus an optional
-  // byte `offset` it adds to that one load's source address. On a2a3 the offset
-  // is the driver-owned distance to the page's uncached alias, threaded in as a
-  // synthetic kernel parameter (see PTOCodegen::GetL2CacheOffsetArgSSA); the
-  // attribute alone declares the policy but moves no address. Both are attached
-  // below, alongside the MX layout attribute when it applies.
-  const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
-  const auto l2_hint = GetPtoL2Hint(op, codegen.GetBackend(), false);
-
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tile_buf = codegen.GetCurrentResultTarget();
   INTERNAL_CHECK_SPAN(!tile_buf.empty(), op->span_) << "tile.load requires assignment target (tile_buf)";
@@ -245,7 +235,6 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
           << "use LegalizeMxScaleTensorViews for PTOAS v0.74";
     }
   }
-  const bool is_mx_load = !pto_layout.empty();
 
   // RFC #1300 P7: the IR's offsets / shapes / valid_shape are already in
   // canonical coordinates (matching the source TensorType's shape). There is
@@ -280,6 +269,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
     pto_layout = "nd";
   }
 
+  const auto attributes = pto_ops_detail::GetLoadAttributes(op, pto_layout, codegen);
   if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape_tuple->elements_)) return "";
   const bool guarded = BeginNonEmptyRegion(valid_shape_tuple->elements_, codegen, size_codes);
   std::string partition_type = MakePartitionTensorViewType(partition_dims, dtype_str);
@@ -290,13 +280,35 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
                            tile_buf_type, valid_shape_tuple->elements_);
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(";
-  tload_line << tile_buf << " : " << tile_buf_type << ")";
+  tload_line << tile_buf << " : " << tile_buf_type << ")" << attributes;
+  codegen.Emit(tload_line.str());
+  EndNonEmptyRegion(guarded, codegen);
 
+  // No follow-up `pto.set_validshape` is emitted: every `pto.alloc_tile`
+  // already carries the desired `valid_row` / `valid_col` operands, and the
+  // partition_view above already reflects the same valid region.
+
+  return "";
+}
+
+std::string pto_ops_detail::GetLoadAttributes(const CallPtr& op, const std::string& pto_layout,
+                                              codegen::PTOCodegen& codegen) {
+  // The declared GM cache-access policy (pypto #2680). PTOAS >= v0.64 carries a
+  // streaming read as a `cache_policy` attribute on `pto.tload` plus an optional
+  // byte `offset` it adds to that one load's source address. On a2a3 the offset
+  // is the driver-owned distance to the page's uncached alias, threaded in as a
+  // synthetic kernel parameter (see PTOCodegen::GetL2CacheOffsetArgSSA); the
+  // attribute alone declares the policy but moves no address. Both are attached
+  // below, alongside the MX layout attribute when it applies.
+  const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
+  const auto l2_hint = GetPtoL2Hint(op, codegen.GetBackend(), false);
+
+  std::ostringstream tload_line;
   std::vector<std::string> attrs;
   if (l2_hint) {
     attrs.emplace_back("l2_hint = #pto.load_l2_hint<" + *l2_hint + ">");
   }
-  if (is_mx_load) {
+  if (!pto_layout.empty()) {
     attrs.push_back("layout = #pto.layout<" + pto_layout + ">");
   }
   if (policy == ir::CachePolicy::kBypass && !l2_hint) {
@@ -324,14 +336,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
       tload_line << " offset = " << l2_cache_offset << " : i64";
     }
   }
-  codegen.Emit(tload_line.str());
-  EndNonEmptyRegion(guarded, codegen);
-
-  // No follow-up `pto.set_validshape` is emitted: every `pto.alloc_tile`
-  // already carries the desired `valid_row` / `valid_col` operands, and the
-  // partition_view above already reflects the same valid region.
-
-  return "";
+  return tload_line.str();
 }
 
 // The 910 L1 DMA encodes the burst length and both gaps in 32-byte blocks.
@@ -597,6 +602,9 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                                           partition_type, offset_codes, size_codes, codegen);
   } else {
     // Logical 1D/2D path, including MX views whose packing PTOAS owns.
+    INTERNAL_CHECK_SPAN(tensor_rank <= 2, op->span_)
+        << "Internal error: non-convolution tile.store to a rank-" << tensor_rank
+        << " tensor requires a partition shape from FlattenTileNdTo2D";
     std::string height_dim = "?", width_dim = "?";
     if (auto h = As<ir::ConstInt>(valid_shape[0])) height_dim = std::to_string(h->value_);
     if (auto w = As<ir::ConstInt>(valid_shape[1])) width_dim = std::to_string(w->value_);

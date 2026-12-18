@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -79,7 +80,16 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
 TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args,
                            const std::vector<std::pair<std::string, std::any>>& kwargs) {
   CheckArity(kPutAsyncOp, "dst, peer, src, session", 4, args);
-  CHECK_SPAN(kwargs.empty(), args[0]->span_) << kPutAsyncOp << " takes no kwargs";
+  int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
+  int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
+  CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final))
+      << kPutAsyncOp << " invalid cqe_policy";
+  CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))
+      << kPutAsyncOp << " invalid submit_mode";
+  // An omitted threshold uses the backend default, which is positive in every mode.
+  int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
+  CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
+      << kPutAsyncOp << " batch_size must be nonnegative and nonzero for deferred submission";
   comm_op::ValidateAsyncPeer(args[1], kPutAsyncOp);
   auto dst_type = As<DistributedTensorType>(args[0]->GetType());
   CHECK_SPAN(dst_type, args[0]->span_) << kPutAsyncOp << " dst must be a window-bound DistributedTensor, got "
@@ -161,6 +171,9 @@ REGISTER_OP("pld.tile.put_async")
     .add_argument("peer", "Remote rank for this submission")
     .add_argument("src", "Local GM source with the destination's shape and dtype")
     .add_argument("session", "URMA session for the destination communication domain")
+    .set_attr<int>("cqe_policy")
+    .set_attr<int>("submit_mode")
+    .set_attr<int>("batch_size")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .no_memory_spec()
     // The destination is written in place; the source is only read. The IR keeps

@@ -25,6 +25,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/comm.h"
@@ -39,6 +42,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
@@ -229,7 +233,7 @@ EngineUses EnginesFor(const BufferEngines& engines, const Var* buffer) {
 
 CommEngine EngineForDomain(const EngineUses& uses, const EngineUses& combined) {
   // Only a local-only slot may inherit the sole engine in its coverage group.
-  // With mixed coverage it joins MTE's default (no-workspace) domain.
+  // With mixed coverage it joins the default domain with the MTE slots.
   const auto& required = uses.any() ? uses : combined;
   if (required.count() == 1) {
     if (required[kUrma]) return CommEngine::kURMA;
@@ -237,6 +241,17 @@ CommEngine EngineForDomain(const EngineUses& uses, const EngineUses& combined) {
     if (required[kCcuMs]) return CommEngine::kCCU_MS;
   }
   return CommEngine::kDefault;
+}
+
+// MTE describes the access. On some targets Simpler needs SDMA to map the peer
+// addresses for that access. Decide per physical domain after grouping so a
+// local-only Host domain never inherits a Device window's peer requirement.
+bool NeedsHostSdma(const std::vector<WindowBufferPtr>& slots, const BufferEngines& engines) {
+  if (slots.front()->memory_source_ != "host" || !backend::BackendConfig::IsConfigured()) return false;
+  const auto* spec = PassContext::CurrentBackend()->GetExtension<backend::AscendTargetSpec>();
+  return spec && spec->memory.requires_sdma_for_host_peers &&
+         std::any_of(slots.begin(), slots.end(),
+                     [&](const auto& slot) { return EnginesFor(engines, slot->base_.get()).test(kMte); });
 }
 
 /// A host-orchestration function in PyPTO is declared as either
@@ -352,11 +367,27 @@ class BufferEngineCollector : public IRVisitor {
     return aliases_->ResolveCtx(expr).get();
   }
 
+  // LowerL2TensorCollectives replaces the registered op with a GlobalVar.
+  // Recover the op from the callee's template so specialization names never
+  // determine which windows require MTE or URMA.
+  static OpPtr CollectiveBuiltin(const FunctionPtr& callee) {
+    if (!callee || !callee->HasAttr(kAttrBuiltinTemplateDir)) return nullptr;
+    const auto dir = callee->GetAttr<std::string>(kAttrBuiltinTemplateDir);
+    for (const char* name : {"builtin.tensor.allreduce", "builtin.tensor.allreduce_ring",
+                             "builtin.tensor.all_to_all_v", "pld.tensor.indexed_all_to_all_v"}) {
+      const auto& entry = OpRegistry::GetInstance().GetEntry(name);
+      if (entry.GetTemplateDir() == dir) return entry.GetOp();
+    }
+    return nullptr;
+  }
+
   void Analyze(const OpPtr& op, const std::vector<ExprPtr>& args, const Span& span) {
     if (IsOp(op, "pld.system.make_session")) {
       session_contexts_.push_back(args[0]);
       return;
     }
+    auto global = As<GlobalVar>(op);
+    auto callee = global ? program_->GetFunction(global->name_) : nullptr;
     if (auto roles = GetCollectiveOperandRoles(op)) {
       for (size_t index : roles->context_args) {
         INTERNAL_CHECK_SPAN(index < args.size(), span) << "Collective is missing a remote operand";
@@ -365,14 +396,22 @@ class BufferEngineCollector : public IRVisitor {
         }
       }
     }
-    if (auto global = As<GlobalVar>(op)) {
-      auto callee = program_->GetFunction(global->name_);
+    if (global) {
       auto plan = plans_.find(global->name_);
       if (!callee || plan == plans_.end()) return;
       INTERNAL_CHECK_SPAN(args.size() == callee->params_.size(), span) << "Invalid call argument count";
       const auto wrapper = ccu_wrappers_.find(global->name_);
+      // Synthesized AIV functions group inputs before writebacks. Use the
+      // signature's remote operands, since the public op has a different order.
+      const auto builtin = GetCollectiveOperandRoles(CollectiveBuiltin(callee));
+      bool needs_urma = builtin && builtin->target_uses_urma;
       for (size_t index : plan->second.dist_param_indices) {
+        // Only the first writable window (target) uses URMA. Counts and
+        // synchronization signals use MTE even when their types coincide.
+        const bool target = needs_urma && callee->param_directions_[index] != ParamDirection::In;
+        if (target) needs_urma = false;
         if (const auto* actual = Resolve(args[index])) {
+          if (builtin) Record(actual, target ? kUrma : kMte);
           callers_[callee->params_[index].get()].push_back(actual);
           // The signal window shares the communicator even though the native
           // definition only consumes the input and target windows.
@@ -945,13 +984,18 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
         auto engines = updated->engines_;
         const bool had_urma = std::find(engines.begin(), engines.end(), "urma") != engines.end();
         const bool had_ccu = std::find(engines.begin(), engines.end(), "ccu") != engines.end();
+        const bool host = updated->slots_.front()->memory_source_ == "host";
+        const bool had_host_sdma = host && std::find(engines.begin(), engines.end(), "sdma") != engines.end();
         const auto first = groups.front().first;
         if (groups.size() == 1 && (first == CommEngine::kURMA) == had_urma &&
-            (!had_ccu || IsCcuEngine(first))) {
+            NeedsHostSdma(updated->slots_, engines_) == had_host_sdma && (!had_ccu || IsCcuEngine(first))) {
           return updated;
         }
         engines.erase(std::remove(engines.begin(), engines.end(), "urma"), engines.end());
         engines.erase(std::remove(engines.begin(), engines.end(), "ccu"), engines.end());
+        // Explicit Device workspaces can belong to opaque kernels. Only
+        // recompute the Host mapping requirement for each new subgroup.
+        if (had_host_sdma) engines.erase(std::remove(engines.begin(), engines.end(), "sdma"), engines.end());
         // A previously bound CCU scope can now contain slots for another engine.
         // Carry the CCU workspace and mode only onto its new CCU subgroups.
         auto attrs = updated->attrs_;
@@ -973,6 +1017,7 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
           scope->attrs_ = attrs;
           const auto engine = groups[i].first;
           if (engine == CommEngine::kURMA) scope->engines_.emplace_back("urma");
+          if (NeedsHostSdma(scope->slots_, engines_)) scope->engines_.emplace_back("sdma");
           if (IsCcuEngine(engine) && had_ccu) {
             scope->engines_.emplace_back("ccu");
             scope->attrs_.emplace_back(kAttrCcuMode, std::string(CcuModeName(engine)));
@@ -1190,10 +1235,12 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
   for (size_t i = pending.size(); i-- > 0;) {
     auto& g = pending[i];
     std::string name_hint = "comm_d" + std::to_string(i);
+    std::vector<std::string> workspaces;
+    if (g.uses_urma) workspaces.emplace_back("urma");
+    if (NeedsHostSdma(g.slots, engines)) workspaces.emplace_back("sdma");
     new_body = std::make_shared<const CommDomainScopeStmt>(
         g.desc.ToDevices(), std::move(g.slots), std::move(name_hint), new_body, g.span,
-        std::vector<std::string>{}, std::vector<std::pair<std::string, std::any>>{},
-        g.uses_urma ? std::vector<std::string>{"urma"} : std::vector<std::string>{});
+        std::vector<std::string>{}, std::vector<std::pair<std::string, std::any>>{}, std::move(workspaces));
   }
 
   if (new_body.get() == func->body_.get()) return func;

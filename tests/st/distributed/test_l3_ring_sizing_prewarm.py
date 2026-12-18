@@ -7,29 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""End-to-end L3 arena prewarm via ``DistributedCompiledProgram.prepare(config=...)``.
-
-Exercises the runtime-arena prewarm path: ``prepare(rc)`` eagerly builds the
-prebuilt runtime arena for ``rc``'s ring sizing at worker ``init``, and each
-dispatch passes the **same** ``rc`` so its sizing key matches the prewarmed
-arena (first dispatch hits the cache instead of paying the cold build). Keeping
-the sizing constant across the worker's dispatches is the single-slot-cache
-guidance from ``docs/en/dev/05-runtime-ring-sizing.md``.
-
-This is a **functional** check — it asserts the prewarm-then-dispatch path with
-an explicit, non-default ring sizing produces correct results
-(``f = a + b``). It does not assert timing (the ~800ms cold-build saving is not
-observable without flakiness). On the host simulator the prewarm is a no-op
-(no prebuilt arena); the dispatch path still runs and is validated there.
-"""
+"""Verify L3 ring capacities set at Worker startup across repeated dispatches."""
 
 import sys
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 from pypto.runtime import RunConfig
 
 
@@ -70,35 +55,14 @@ class L3AddProgram:
         return out_f
 
 
-class TestL3RingSizingPrewarm:
-    """prepare(config=ring-sized) prewarms; dispatches reuse that sizing."""
+class TestL3RingSizing:
+    @pytest.mark.compile(num_sub_workers=0)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(L3AddProgram, name="l3_ring_sizing_add"))
+    def test_prepared_worker_keeps_ring_capacities(self, case_run, test_config):
+        """Inherit or repeat startup capacities and reject a change before dispatch."""
+        compiled = case_run.compiled
 
-    def test_prewarmed_sizing_matches_dispatch(self, test_config, device_ids):
-        """``f = a + b`` over two dispatches under an explicit, prewarmed ring sizing.
-
-        Verifies that:
-        1. ``prepare(rc)`` accepts a ring-sized ``RunConfig`` and prewarms it at
-           ``init`` (the prebuilt-arena build lands in setup, onboard).
-        2. Dispatching with the **same** ``rc`` — the sizing the arena was
-           prewarmed for — computes correctly across repeated reuse of the
-           handle (first dispatch hits the prewarmed arena onboard).
-        """
-        if not device_ids:
-            pytest.skip("L3 ring-sizing prewarm test needs at least one device")
-
-        compiled = ir.compile(
-            L3AddProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=0,
-                aicpu_thread_num=4,
-            ),
-        )
-
-        # A non-default, valid ring sizing (power-of-2 window/heap; dep_pool in
-        # range). The same rc is passed to prepare() (prewarm) and to every
-        # dispatch, so the prewarmed arena's sizing key matches the run's.
         rc = RunConfig(
             platform=test_config.platform,
             ring_task_window=64,
@@ -114,11 +78,14 @@ class TestL3RingSizingPrewarm:
         host_out = torch.zeros((128, 128), dtype=torch.float32).share_memory_()
 
         with compiled.prepare(rc) as rt:
-            for a_val, b_val in ((2.0, 3.0), (7.0, 4.0)):
+            with pytest.raises(ValueError, match="ring_task_window"):
+                rt(host_a, host_b, host_out, config=RunConfig(ring_task_window=128))
+
+            for a_val, b_val, config in ((2.0, 3.0, rc), (7.0, 4.0, None)):
                 host_a.fill_(a_val)
                 host_b.fill_(b_val)
                 host_out.zero_()
-                rt(host_a, host_b, host_out, config=rc)
+                rt(host_a, host_b, host_out, config=config)
 
                 expected = torch.full((128, 128), a_val + b_val, dtype=torch.float32)
                 torch.testing.assert_close(host_out, expected, rtol=1e-5, atol=1e-5)

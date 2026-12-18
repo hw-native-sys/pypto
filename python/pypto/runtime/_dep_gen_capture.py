@@ -127,20 +127,16 @@ def main(argv: list[str]) -> int:
     else:
         raise ValueError(f"Unknown spec mode: {spec['mode']!r}")
 
-    # A caller-supplied aicpu_thread_num takes precedence; fall back to the
-    # value baked into kernel_config.py so the captured graph matches the
-    # in-process run's scheduling.
-    aicpu_thread_num = spec.get("aicpu_thread_num")
-    if aicpu_thread_num is None:
-        aicpu_thread_num = runtime_config.get("aicpu_thread_num")
-
     from pypto._target import _parse_platform  # noqa: PLC0415
 
     from .runner import RunConfig  # noqa: PLC0415
 
     backend_type, execution_mode = _parse_platform(platform)
     config = RunConfig(
-        backend_type=backend_type, execution_mode=execution_mode, **spec.get("ring_overrides", {})
+        backend_type=backend_type,
+        execution_mode=execution_mode,
+        calendar_pgo_mode=spec.get("calendar_pgo_mode", 0),
+        **spec.get("ring_overrides", {}),
     )
 
     dfx_dir.mkdir(parents=True, exist_ok=True)
@@ -151,7 +147,6 @@ def main(argv: list[str]) -> int:
         runtime_name,
         device_id,
         level=level,
-        aicpu_thread_num=aicpu_thread_num,
         enable_sdma=enable_sdma,
         host_tensor_indices=runtime_config.get("host_tensor_indices", ()),
         output_prefix=str(dfx_dir),

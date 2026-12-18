@@ -35,6 +35,7 @@
 #include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/collective_launch.h"
 
 namespace pypto {
 namespace codegen {
@@ -46,38 +47,6 @@ using ir::ExprPtr;
 using ir::MakeTuple;
 
 namespace {
-
-struct AllReduceOpVariant {
-  const char* suffix;
-  const char* cpp;
-  const char* instruction;
-};
-
-AllReduceOpVariant GetAllReduceOpVariant(int reduce_op) {
-  switch (static_cast<ir::ReduceOp>(reduce_op)) {
-    case ir::ReduceOp::kSum:
-      return {"sum", "ReduceOp::kSum", "TADD"};
-    case ir::ReduceOp::kMax:
-      return {"max", "ReduceOp::kMax", "TMAX"};
-    case ir::ReduceOp::kMin:
-      return {"min", "ReduceOp::kMin", "TMIN"};
-    case ir::ReduceOp::kProd:
-      return {"prod", "ReduceOp::kProd", "TMUL"};
-    default:
-      throw pypto::ValueError("unsupported builtin.tensor.allreduce ReduceOp " + std::to_string(reduce_op));
-  }
-}
-
-struct AllReduceDTypeVariant {
-  const char* suffix;
-  const char* cpp;
-};
-
-AllReduceDTypeVariant GetAllReduceDTypeVariant(const DataType& dtype) {
-  if (dtype == DataType::FP16) return {"fp16", "half"};
-  if (dtype == DataType::FP32) return {"fp32", "float"};
-  throw pypto::ValueError("unsupported builtin.tensor.allreduce dtype " + dtype.ToString());
-}
 
 std::string ReduceScatterOpSuffix(int reduce_op) {
   CHECK(reduce_op == static_cast<int>(ir::ReduceOp::kSum))
@@ -233,11 +202,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   if (core_num.has_value()) {
     codegen.Emit(ta_var + ".add_scalar(" + std::to_string(*core_num) + ")");
   }
-  // Route through ``_submit_chip`` — the wrapper every CHIP dispatch uses — so
-  // this dispatch carries the run's DFX ``output_prefix`` and gets its
-  // per-dispatch ``rank{w}/d{k}`` program marker. A fresh ``CallConfig()`` here
-  // copied only ``aicpu_thread_num``, which dropped every DFX field and bypassed
-  // the marker, leaving the builtin collective's swimlane anonymous.
+  // _submit_chip preserves the run's DFX output_prefix and assigns the
+  // rank{w}/d{k} marker that identifies this collective in the swimlane.
   codegen.Emit("_keep.append(" + ta_var + ")");
   codegen.Emit("_submit_chip(orch, callables[\"" + variant + "\"], " + ta_var + ", config, " + rank_expr +
                ")");
@@ -245,12 +211,22 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
 
 }  // namespace
 
+REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
+  auto& dist_codegen = dynamic_cast<DistributedCodegen&>(codegen);
+  const auto callable = op->GetKwarg<std::string>("chip_callee");
+  const auto [domain_handle, ccu_id] = dist_codegen.ResolveCcuRegistration(op, callable);
+  const auto device = dist_codegen.ResolveRankExpr(op);
+  INTERNAL_CHECK_SPAN(!device.empty(), op->span_) << "CCU registration requires an explicit device";
+  return domain_handle + ".get_or_register_ccu(callables[\"" + callable +
+         "\"], ccu_id=" + std::to_string(ccu_id) + ", worker=" + device + ")";
+}
+
 // ============================================================================
 // pld.tensor.alloc_window_buffer — host-side marker, no runtime emission.
 //
 // The alloc op is consumed at compile time by ``MaterializeCommDomainScopes``; the
-// resulting ``WindowBuffer`` metadata is emitted by ``EmitCommDomainAllocations``
-// as part of the ``orch.allocate_domain(buffers=[CommBufferSpec(...), ...])``
+// resulting ``WindowBuffer`` metadata is emitted as part of the domain's
+// ``buffers=[CommBufferSpec(...), ...]``
 // spec list wrapping the host_orch body. The host_orch.py module never needs
 // to reach for the IR-level alloc op again — chip dispatch reads the device
 // wire view from ``__comm_d0[r].buffers["<name>"].tensor(...)`` instead. Returning
@@ -280,39 +256,26 @@ REGISTER_DISTRIBUTED_OP(pld_tensor_window, "pld.tensor.window") {
 
 /// Emit the chip dispatch shared by the mesh and ring host AllReduce builtins.
 ///
-/// ``multicore`` is set only for the mesh builtin, which launches a synchronized
-/// SPMD AIV grid of ``core_num`` blocks. The ring builtin stays single-block, so
-/// it neither carries a ``core_num`` attr nor renders a launch-spec method.
-/// ``core_num`` itself is validated by ``LowerHostTensorCollectives`` — including
-/// the backend capacity bound — so codegen only forwards it.
+/// Both algorithms take a static block count in the last HOST scalar slot.
 std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const CallPtr& op,
-                                      bool include_reduce_inst, bool multicore) {
+                                      bool include_reduce_inst) {
   const int reduce_op = op->GetAttr<int>("op");
   const auto dtype = op->GetAttr<DataType>("dtype");
-  const auto reduce_variant = GetAllReduceOpVariant(reduce_op);
-  const auto dtype_variant = GetAllReduceDTypeVariant(dtype);
-  const std::string variant = op->op_->name_ + "__" + reduce_variant.suffix + "__" + dtype_variant.suffix;
+  const auto reduce_variant = ir::GetAllReduceOpVariant(reduce_op);
+  const std::string variant = op->op_->name_ + "__" + reduce_variant.suffix + "__" + dtype.ToString();
 
-  std::optional<int> core_num;
-  if (multicore) {
-    const int requested = op->GetAttr<int>("core_num");
-    INTERNAL_CHECK_SPAN(requested > 0, op->span_)
-        << "Internal error: builtin.tensor.allreduce core_num must be positive, got " << requested
-        << "; LowerHostTensorCollectives should have rejected it";
-    core_num = requested;
-  }
+  const int core_num = op->GetAttr<int>("core_num");
+  INTERNAL_CHECK_SPAN(core_num > 0, op->span_) << "Internal error: invalid HOST allreduce block count";
 
   if (dist_codegen.MarkBuiltinEmitted(variant)) {
     std::map<std::string, std::string> template_vars{{"op_cpp", reduce_variant.cpp},
-                                                     {"dtype_cpp", dtype_variant.cpp}};
+                                                     {"dtype_cpp", dtype.ToCTypeString()}};
     if (include_reduce_inst) {
       template_vars["reduce_inst"] = reduce_variant.instruction;
     }
-    if (multicore) {
-      template_vars["launch_core_count_method"] = backend::GetBackend()
-                                                      ->RequireExtension<backend::AscendTargetSpec>()
-                                                      .toolchain.launch_spec_core_count_method;
-    }
+    template_vars["launch_core_count_method"] = backend::GetBackend()
+                                                    ->RequireExtension<backend::AscendTargetSpec>()
+                                                    .toolchain.launch_spec_core_count_method;
     dist_codegen.RecordBuiltinNextLevel(op, variant, std::move(template_vars));
   }
   EmitBuiltinWindowCollectiveDispatch(dist_codegen, op, variant, core_num);
@@ -322,8 +285,7 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
 REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce, "builtin.tensor.allreduce") {
   auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
   INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/true,
-                                   /*multicore=*/true);
+  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/true);
 }
 
 // ============================================================================
@@ -332,8 +294,7 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce, "builtin.tensor.allreduce") {
 REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce_ring, "builtin.tensor.allreduce_ring") {
   auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
   INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce_ring codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/false,
-                                   /*multicore=*/false);
+  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/false);
 }
 
 // ============================================================================

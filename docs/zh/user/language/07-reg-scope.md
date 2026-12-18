@@ -62,9 +62,23 @@ with pl.reg_scope():
 
 在设备执行上下文中使用，例如 InCore AIV 函数或混合核的 AIV 部分。可用 `pl.at(level=pl.Level.CORE_GROUP)` 建立设备执行上下文。作用域内可以使用外部 Vec Tile 和只读 Scalar。寄存器和作用域内定义的 Scalar 仅在该作用域内有效。寄存器作用域不能嵌套，也不能直接用于编排。
 
+### 在 `pl.range` 中传递有符号状态
+
+在 RegScope 中使用 `pl.range(chunks, init_values=(valid_len,))` 传递 INT32 或 INT64 长度。
+循环从 0 开始，步长为 1。以每块 128 个索引为例，长度和位置都使用 INT32。先用 `pl.reg.compares` 将各 lane 的位置与当前剩余长度比较，
+再用 `pl.yield_(remaining - pl.const(128, pl.INT32))` 传递下一轮的长度。显式指定减数类型可保持 INT32 结果。
+剩余长度为负时，所有 lane 都被屏蔽。
+调用方应保证计算不超出有符号类型的范围。使用 INT64 计数时，应先确认余量在 INT32 范围内，再转换为向量元素类型。
+零次循环保留初值。如果空解码段仍需写出一个全部屏蔽的块，
+传入 `chunks=1` 和 `valid_len=0`。
+
+可在同一个 VF 内用标量 BOOL 条件（如 `if fp8 and t == 0`）执行首块检查。
+分支可以返回标量、VecReg 或 MaskReg。逐 lane 选择使用掩码。分支合流和循环携带值均不支持 Tile 或 Tensor。
+含有 squeeze-store 的作用域不支持运行时分支。
+
 ### `pl.hardware_loop(stop, *, init_values=None)`
 
-在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递 VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。连续写出的对齐状态用第 7.5 节的顺序 `pl.range` 模式。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持运行时分支和 `while`。
+在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递 VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。连续写出的对齐状态用第 7.5 节的顺序 `pl.range` 模式。硬件循环体不支持运行时分支。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持 `while`。
 
 [控制流](02-control-flow.md) · [硬件循环约束](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 
@@ -165,12 +179,12 @@ with pl.reg_scope(auto_sync=False):
 | 参数 | 含义 |
 | ---- | ---- |
 | `value`、`lhs`、`rhs` | 输入 VecReg。二元向量输入的 dtype、signedness 和 lane 数必须相同。 |
-| `mask` | 控制操作生效 lane 的 BOOL MaskReg，lane 数与输入向量一致。只有签名带 `mask=None` 时才可省略。 |
+| `mask` | 控制操作生效 lane 的 BOOL MaskReg，lane 数与向量一致。`broadcast` 的掩码与目标向量的 lane 数一致。 |
 | `seed` | 比较操作必需的控制掩码。seed 为 false 的 lane，其比较结果为 false。 |
 | `scalar` | Scalar 或数值字面量。Scalar 的 dtype 必须满足操作要求。 |
 | `dtype` | 如 `pl.FP32` 的 dtype 常量，指定生成器输出或转换目标类型。 |
 | `lanes` | 静态正整数逻辑元素数。load 和生成器通过关键字传入。 |
-| `pmode` | 非激活结果 lane 的处理策略。仅接受 `"zero"`，即非激活向量 lane 清零。 |
+| `pmode` | 默认值 `"zero"` 将非激活 lane 清零。仅 `bitwise_xor` 还支持 `"merge"`，此时必须显式传入掩码，非激活 lane 保留 `lhs` 的原值。 |
 
 签名中的 `*` 表示之后的参数只能按关键字传入。省略可选 mask 时所有 lane 参与。
 逐元素算术通常保留输入向量的 dtype 和 lane 数。输出类型或宽度有变化时，见各操作的约束。DSL 数值字面量会归一化为要求的 scalar dtype。整数参数不接受 Python
@@ -194,13 +208,27 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes)` | `tile`，`Vec` 空间中的源 Tile。`offset`，起始元素索引，支持 INDEX Scalar 或整数字面量。读取连续 `lanes` 个元素。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2 |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`，目标 Vec Tile。`offset`，起始元素索引。`value`，必需的 VecReg，虽然 Python 默认值为 None。`mask`，可选写掩码。仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`。value 与 Tile dtype 必须一致 |
 
+`repeat_block=True` 要求 FP32 或 UINT32 源数据、`lanes=64` 和静态元素偏移，
+并且不能同时指定 `block_stride`。计入视图和分配偏移后的地址须按 32 字节对齐。
+只读取一个完整且已初始化的块，结果满足 `out[i] = tile[offset + i % 8]`。
+例如在有 16 个元素的 Tile 上，`pl.reg.load(tile, 8, lanes=64, repeat_block=True)`
+将最后八个元素按原顺序重复八次。`group_broadcast` 则在每组内重复单个值。
+
+A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
+该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
+`block_stride` 的读写）放在单独的寄存器作用域中。
+
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**。
-`offset` 的单位仍是元素。省略时保留连续写入行为。令元素字节数为 `E`、
-块宽为 `B = 32 / E`，活动 lane `i` 写入元素
+`offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、
+块宽为 `B = 32 / E`，活动 lane `i` 访问元素
 `offset + (i // B) * block_stride * B + i % B`。
+跨步读取的每个块都必须完整且已初始化。FP8E4M3FN 跨步读取要求 256 个 lane，
+计入视图和分配偏移后的起始地址须静态可知且按 32 字节对齐。
+例如 `pl.reg.load(records, 256, lanes=256, block_stride=9)`
+从连续八条 288 字节记录中分别读取末尾的 32 字节。
 非活动 lane 和块间空隙保留原值。静态边界检查包含最后一个跨步块，初始化检查
 仅认可实际写入的活动块。调用方保证动态 offset 在范围内。省略掩码时所有 lane 均生效。例如
 `pl.reg.store(dst, 16, values, mask, block_stride=16)` 将 128 个 BF16 lane
@@ -255,11 +283,15 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `broadcast(scalar, *, lanes, dtype)` | 将标量或单 lane VecReg 广播到所有 lane。输入 dtype 必须等于 `dtype`。 | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。含 squeeze-store 流的作用域仅支持标量输入。 | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 在 `"ascending"` 时为 `base + i`，在 `"descending"` 时为 `base - i`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | 使用静态或运行时 INDEX 数量激活前缀 `[0, active_lanes)`。常量检查范围 `[0, lanes]`。运行时数量由调用者保证在该范围内。零产生全 false 掩码，输入数量保持不变。 | BOOL MaskReg | BOOL |
+
+A5 VF 仅能捕获整数、FP32 和 INDEX 类型的运行时标量。
+使用 FP16 或 BF16 的 `broadcast` 时，可传入数值字面量并指定 `dtype`，
+也可在 VMI 中传入同类型的单 lane VecReg。
 
 #### 向量算术
 
@@ -336,10 +368,15 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 | `copy_mask(src_mask, control_mask)` | 复制同 lane 数的控制 mask 选中的源谓词，并清零其他位。 | BOOL MaskReg | BOOL |
 | `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量。运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
-| `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
+| `mask_or(lhs, rhs, control_mask=None)` | 对 lane 数相同的掩码做布尔 OR。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |
-| `mask_not(value)` | 掩码布尔取反 | BOOL MaskReg | BOOL |
+| `mask_not(value, control_mask=None)` | 掩码布尔取反。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | 对 64-lane 谓词，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
+
+例如，`pl.reg.bitwise_xor(digit, flip, selected, pmode="merge")` 仅对选中的字节执行异或，
+其余字节保留 `digit` 的原值。使用同一掩码时，
+`pl.reg.broadcast(1, selected, lanes=256, dtype=pl.UINT8)` 在选中的位置写入 1，
+其余位置写入 0。两者都支持运行时计算的掩码。
 
 `mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位
 为 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
@@ -366,9 +403,10 @@ with pl.reg_scope():
 `predicate` 必需。整数和浮点输入均接受 `"eq"`、`"ne"`、`"lt"`、`"le"`、`"gt"` 和 `"ge"`。
 整数比较遵循向量 dtype 的有符号性。浮点输入还接受有序谓词 `"oeq"`、`"one"`、`"olt"`、
 `"ole"`、`"ogt"` 和 `"oge"`。
-seed 与比较输入、输出具有相同 lane 数。掩码逻辑没有额外的
-predication mask 或 `pmode`。`select` 使用两个值操作数，mask 表示选择条件，
-不是非激活 lane 处理策略。
+seed 与比较输入、输出具有相同 lane 数。
+
+`mask_not` 和 `mask_or` 接受可选的 `control_mask`，未选中的 lane 返回 false。
+掩码逻辑操作不接受 `pmode`。`select` 根据掩码逐 lane 从两个值操作数中选择结果。
 
 `gather_lanes` 在寄存器内重排元素。源向量与索引的 lane 数取决于元素存储位宽。
 
@@ -548,6 +586,16 @@ with pl.reg_scope():
 
 这个片段从已初始化的 256 元素 UINT32 Vec Tile `src` 读取数据。每轮追加 9 个元素，
 共写出 36 个元素，占据 `dst[7:43]`。目标是容量至少 43 的连续 UINT32 Vec Tile。
+
+要在同一个 RegScope 内读取写出的字节数，请在进入作用域前创建形状为 `[8]` 的连续
+UINT32 Vec Tile `status`。在 flush 后调用 `counts = pl.reg.squeeze_store_status(written, status)`，
+再用 `nbytes = pl.tile.read(counts, [0])` 读取第一个字。使用 `auto_sync=False` 时，
+请在这两次调用之间插入 `pl.reg.mem_bar("VST_LD")`。
+
+上例中 `nbytes` 为 144（36 个元素 × 4 字节）。读取第一个字时，每一维的索引都应为零。
+如果状态 Tile 的形状为 `[2, 8]`，请使用 `pl.tile.read(counts, [0, 0])`。
+也可以在作用域外读取 `counts`。
+
 当前后端要求循环内的 step 至少有一个 value 或 mask 输入随迭代变化，同一作用域内
 各 step 也要使用可区分的 value/mask 生产者。
 

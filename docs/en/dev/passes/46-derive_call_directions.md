@@ -70,6 +70,22 @@ Every wrapper is resolved against the *pre-phase-0 snapshot* of the program, so 
 
 This establishes the invariant that **`callee->param_directions_` is the single source of truth for every callee kind**. The three sub-passes below, plus `AutoDeriveTaskDependencies`, the `CallDirectionsResolved` verifier, and orchestration codegen, all read that field directly instead of recomputing the effective view — which is what keeps codegen a strict 1-to-1 translation. The verifier re-checks the invariant on every program it inspects.
 
+Before collecting buffer roots, the pass reconciles the promoted signatures
+with every call site. It reorders the tensor arguments, remaps `no_dep`
+indices and preserves the caller's logical result order, including for
+same-type outputs. A split AIC/AIV pair shares one positional argument
+buffer, so a promotion on the vector side can also move a read-only tensor
+on the cube side.
+
+For positional mixed Groups, both members must accept one tensor order,
+even when the Group signature stays unchanged. External kernels keep their
+fixed order. Incompatible direction constraints produce a compile-time error.
+
+The pass traces each packed tuple element to its source parameter. When
+flattening a proven writeback it returns that parameter directly. A forwarded
+call with a widened result executes once before the wrapper selects its
+original result slots.
+
 ### 1. Buffer-root collection
 
 `BufferRootCollector` (defined in `include/pypto/ir/transforms/utils/buffer_root_collector.h`) walks the function body and maps every `Var*` to the `Var*` that owns its underlying buffer, propagating root identity through assignments, loops, and call outputs. The pass also builds a `param_vars` set from the function's formal parameters for fast *"rooted at a function param?"* lookups.

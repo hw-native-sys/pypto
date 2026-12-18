@@ -17,24 +17,136 @@ from pathlib import Path
 
 import pytest
 
+_VPTO_DIR = Path(__file__).resolve().parent
+
+
+def _has_explicit_cli_device(config: pytest.Config) -> bool:
+    raw_args = tuple(getattr(getattr(config, "invocation_params", None), "args", ()) or ())
+    return any(arg == "--device" or arg.startswith("--device=") for arg in raw_args)
+
+
+def _parse_vpto_device_spec(raw: str | int, *, source: str) -> list[int]:
+    text = str(raw).strip()
+    if not text:
+        raise pytest.UsageError(f"{source} must not be empty")
+    devices: list[int] = []
+    for raw_token in text.split(","):
+        token = raw_token.strip()
+        if not token:
+            continue
+        try:
+            if "-" in token and not token.startswith("-"):
+                start_str, end_str = token.split("-", 1)
+                start, end = int(start_str), int(end_str)
+                if start < 0 or end < start:
+                    raise pytest.UsageError(f"Invalid device range in {source}: {token!r}")
+                devices.extend(range(start, end + 1))
+            else:
+                dev = int(token)
+                if dev < 0:
+                    raise pytest.UsageError(f"{source} requires nonnegative device IDs, got {token!r}")
+                devices.append(dev)
+        except ValueError:
+            raise pytest.UsageError(f"Invalid device ID in {source}: {token!r}") from None
+    if not devices:
+        raise pytest.UsageError(f"{source} yielded no device IDs: {raw!r}")
+    return list(dict.fromkeys(devices))
+
+
+def _set_config_device(config: object, value: str) -> None:
+    opt = getattr(config, "option", None)
+    if opt is not None:
+        opt.device = value
+
+
+def _reconcile_vpto_onboard_device(
+    config: pytest.Config, *, fallback_devices: list[int] | None = None
+) -> int:
+    """Resolve and synchronize ``--device`` and ``PYPTO_VPTO_DEVICE_ID`` for VPTO onboard runs."""
+    if config.getoption("--device-workers"):
+        if fallback_devices:
+            return fallback_devices[0]
+        return _parse_vpto_device_spec(config.getoption("--device"), source="--device")[0]
+
+    raw_vpto = os.environ.get("PYPTO_VPTO_DEVICE_ID", "").strip()
+    vpto_device: int | None = None
+    if raw_vpto:
+        try:
+            vpto_device = int(raw_vpto)
+        except ValueError:
+            raise pytest.UsageError(
+                f"PYPTO_VPTO_DEVICE_ID must be a nonnegative integer, got {raw_vpto!r}"
+            ) from None
+        if vpto_device < 0:
+            raise pytest.UsageError(f"PYPTO_VPTO_DEVICE_ID must be a nonnegative integer, got {raw_vpto!r}")
+
+    if _has_explicit_cli_device(config):
+        cli_devices = _parse_vpto_device_spec(config.getoption("--device"), source="--device")
+        if vpto_device is not None and (len(cli_devices) != 1 or cli_devices[0] != vpto_device):
+            raise pytest.UsageError(
+                f"Conflicting VPTO device selection: --device={config.getoption('--device')!r} "
+                f"vs PYPTO_VPTO_DEVICE_ID={raw_vpto!r}"
+            )
+        return cli_devices[0]
+
+    if vpto_device is not None:
+        _set_config_device(config, str(vpto_device))
+        return vpto_device
+
+    raw_task_device = os.environ.get("TASK_DEVICE", "").strip()
+    if raw_task_device:
+        task_devices = _parse_vpto_device_spec(raw_task_device, source="TASK_DEVICE")
+        _set_config_device(config, str(task_devices[0]))
+        return task_devices[0]
+
+    raw_device = config.getoption("--device")
+    if raw_device is None:
+        return fallback_devices[0] if fallback_devices else 0
+    return _parse_vpto_device_spec(raw_device, source="--device")[0]
+
+
+def _item_in_vpto_tree(item: pytest.Item) -> bool:
+    raw_path = getattr(item, "path", None) or getattr(item, "fspath", None)
+    if raw_path is None:
+        return False
+    resolved = Path(str(raw_path)).resolve()
+    return resolved == _VPTO_DIR or _VPTO_DIR in resolved.parents
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Synchronize ``--device`` before the ST harness builds its session device pool."""
+    if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
+        return
+    if getattr(session.config.option, "collectonly", False) or session.config.getoption("--codegen-only"):
+        return
+    if not hasattr(session.config, "workerinput") and getattr(session.config.option, "dist", "no") not in (
+        None,
+        "no",
+    ):
+        return
+    if not any(_item_in_vpto_tree(item) for item in session.items):
+        return
+    _reconcile_vpto_onboard_device(session.config)
+
 
 @pytest.fixture(scope="session")
 def vpto_onboard_session(request: pytest.FixtureRequest, device_ids: list[int]) -> Path | None:
-    if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
+    if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1" or getattr(
+        getattr(request.config, "option", None), "codegen_only", False
+    ):
         return None
     output = Path(
         os.environ.get(
             "PYPTO_VPTO_RUNTIME_OUTPUT", Path(__file__).resolve().parents[4] / "build/vpto-onboard"
         )
     ).resolve()
+    device = _reconcile_vpto_onboard_device(request.config, fallback_devices=device_ids)
     if request.config.getoption("--device-workers"):
-        device = device_ids[0]
         output = output / f"card-{device}"
-        env = pytest.MonkeyPatch()
-        env.setenv("PYPTO_VPTO_DEVICE_ID", str(device))
-        request.addfinalizer(env.undo)
-    else:
-        device = int(os.environ["PYPTO_VPTO_DEVICE_ID"])
+    env = pytest.MonkeyPatch()
+    env.setenv("PYPTO_VPTO_DEVICE_ID", str(device))
+    request.addfinalizer(env.undo)
     assert device >= 0, "VF acceptance requires an explicit nonnegative device ID"
     output.mkdir(parents=True, exist_ok=True)
     # Probe in a bounded child so the pytest parent never retains an NPU context.

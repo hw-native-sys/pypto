@@ -13,15 +13,14 @@ No peer read is issued: allocation must establish the URMA resources, and each
 rank writes then reads its own mapped Host window through separate tasks.
 """
 
-import dataclasses
 from contextlib import ExitStack
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import DistributedWorker, RunConfig
+from harness import st
+from pypto.runtime import DistributedWorker
 
 
 @pl.jit.incore
@@ -62,30 +61,26 @@ def host_table_program(
     return outputs
 
 
-@pytest.fixture
-def test_config(test_config: RunConfig, _st_platform: str) -> RunConfig:
-    """Target the item's resolved platform, not the session's first ``--platform`` id."""
-    return dataclasses.replace(test_config, platform=_st_platform)
+def _compare_exact_outputs(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    assert torch.equal(actual["outputs"], expected["outputs"])
 
 
-@pytest.mark.platforms("a5")
-def test_host_domain_local_mte(test_config, device_ids):
-    if len(device_ids) < 2:
-        pytest.skip("Host domain smoke test requires two A5 devices")
-    inputs = torch.arange(128, dtype=torch.float32).reshape(2, 1, 64)
-    outputs = torch.zeros_like(inputs)
-    compiled = host_table_program.compile(
-        inputs,
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-        ),
-    )
-    if test_config.codegen_only:
-        pytest.skip("--codegen-only disables distributed runtime execution")
-    compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-    assert torch.equal(outputs, inputs)
+@pytest.mark.platforms("a5", reason="Host-source URMA comm domain requires A5")
+@pytest.mark.multi_card(2)
+@st.cases(
+    st.case(
+        host_table_program,
+        inputs={
+            "inputs": st.arange(128, dtype=pl.FP32, shape=(2, 1, 64)),
+            "outputs": st.zeros((2, 1, 64), pl.FP32),
+        },
+        golden=lambda t: t["inputs"].clone(),
+        compare=_compare_exact_outputs,
+        name="host_domain_local_mte",
+    ),
+)
+def test_host_domain_local_mte(case_run):
+    case_run.assert_passed()
 
 
 @pl.jit
@@ -107,23 +102,19 @@ def initialized_host_program(
     return outputs
 
 
-@pytest.mark.platforms("a5")
+_INITIALIZED_HOST_CASE = st.case(initialized_host_program, name="initialized_host_program")
+
+
+@pytest.mark.platforms("a5", reason="Host-source URMA comm domain requires A5")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
 @pytest.mark.parametrize("source_kind", ["file", "tensor"])
-@pytest.mark.parametrize("reset", [None, False, True])
-def test_host_domain_runtime_file_initialization(test_config, device_ids, tmp_path, source_kind, reset):
-    if len(device_ids) < 2:
-        pytest.skip("Host initialization smoke test requires two A5 devices")
+@st.precompile(_INITIALIZED_HOST_CASE)
+def test_host_domain_runtime_file_initialization(test_runner, tmp_path, source_kind):
+    compiled = test_runner.compile(_INITIALIZED_HOST_CASE)
     expected = torch.arange(128, dtype=torch.float32).reshape(2, 1, 64)
     outputs = torch.zeros_like(expected).share_memory_()
-    compiled = initialized_host_program.compile(
-        outputs,
-        config=RunConfig(
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-        ),
-    )
-    if test_config.codegen_only:
-        pytest.skip("--codegen-only disables distributed runtime execution")
+
     # The files need not even exist until compilation has completed.
     with ExitStack() as stack:
         sources = []
@@ -134,9 +125,7 @@ def test_host_domain_runtime_file_initialization(test_config, device_ids, tmp_pa
                 path = tmp_path / f"rank{rank}.bin"
                 path.write_bytes(expected[rank].numpy().tobytes())
                 sources.append(stack.enter_context(path.open("rb")))
-        with DistributedWorker(
-            compiled, persistent=True, reset_persistent_windows=reset, window_sources={"engram_l1": sources}
-        ) as worker:
+        with DistributedWorker(compiled, persistent=True, window_sources={"engram_l1": sources}) as worker:
             worker(outputs)
             assert torch.equal(outputs, expected)
             for source in sources:
@@ -146,8 +135,7 @@ def test_host_domain_runtime_file_initialization(test_config, device_ids, tmp_pa
                     source.close()
             outputs.fill_(-1)
             worker(outputs)
-            expected_reuse = expected if reset is False else torch.zeros_like(expected)
-            assert torch.equal(outputs, expected_reuse)
+            assert torch.equal(outputs, expected)
 
 
 if __name__ == "__main__":

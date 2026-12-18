@@ -219,18 +219,28 @@ struct TraceContext {
   std::optional<structural_comparison_detail::TypeComparisonCache> type_comparisons;
   size_t query_depth = 0;
   bool require_terminal_returns = false;
+  bool trace_inline_calls = false;
+  // Inline analysis can prove more aliases than substitution, but can keep
+  // ambiguous host returns unknown. Neither other mode can reuse its results.
+  decltype(memo) inline_memo;
+  decltype(memo) inline_tuple_memo;
   // Strict queries must not reuse maps computed without recursive validation.
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> strict_memo;
 
   std::unordered_map<const Function*, std::vector<std::optional<size_t>>> strict_tuple_memo;
 
   auto& ReturnMaps(bool project_tuple = false) {
+    if (trace_inline_calls && !require_terminal_returns) {
+      return project_tuple ? inline_tuple_memo : inline_memo;
+    }
     if (project_tuple) return strict_tuple_memo;
     return require_terminal_returns ? strict_memo : memo;
   }
 
   void ClearCache() {
     memo.clear();
+    inline_memo.clear();
+    inline_tuple_memo.clear();
     strict_memo.clear();
     strict_tuple_memo.clear();
     type_comparisons.reset();
@@ -413,7 +423,7 @@ ExprPtr ResolveTupleElement(const ExprPtr& tuple, int64_t position, const BodyIn
   // may ask for its separate element map through ordinary Calls. For an
   // unannotated Call, distinguish one inferred tuple value from flat results
   // using the flat map's arity and the parser's inferred Call type.
-  const bool can_project = Ctx().require_terminal_returns && As<Call>(source);
+  const bool can_project = Ctx().trace_inline_calls && As<Call>(source);
   const bool declared_tuple = callee->return_types_.size() == 1 && As<TupleType>(callee->return_types_[0]);
   if (declared_tuple && !can_project) return nullptr;
   const bool inferred_tuple = can_project && callee->return_types_.empty() &&
@@ -523,7 +533,7 @@ std::optional<VarLineage> TraceTupleControlElement(const ExprPtr& tuple, int64_t
                                                    const BodyIndexCollector& index,
                                                    const ParamIndexMap& param_indices,
                                                    const ProgramPtr& program, LineageMemo& memo) {
-  if (!Ctx().require_terminal_returns || position < 0) return std::nullopt;
+  if (!Ctx().trace_inline_calls || position < 0) return std::nullopt;
   const auto source = AsVarLike(ResolveTupleSource(tuple, index, program, memo.tuple_sources));
   if (!source) return std::nullopt;
   auto merge = index.tuple_merge_srcs.find(source.get());
@@ -765,12 +775,12 @@ VarLineage TraceExpr(const ExprPtr& expr, const BodyIndexCollector& index, const
     if (auto merged = TraceTupleControlElement(projection->tuple_, projection->index_, index, param_indices,
                                                program, memo)) {
       lineage = *merged;
-    } else if (Ctx().require_terminal_returns || !transform_utils::ExprContainsCallLike(expr)) {
+    } else if (Ctx().trace_inline_calls || !transform_utils::ExprContainsCallLike(expr)) {
       auto selected =
           ResolveTupleElement(projection->tuple_, projection->index_, index, program, memo.tuple_sources);
       lineage = TraceExpr(selected, index, param_indices, program, memo);
     }
-  } else if (Ctx().require_terminal_returns) {
+  } else if (Ctx().trace_inline_calls) {
     // Raw HOST binding analyzes the callee without rewriting it. A direct
     // call has no SSA result Var, but uses the same return and writeback
     // contracts as assigned calls. Normalization must keep its side effects.
@@ -1071,7 +1081,7 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     if (!projected_type) return record({});
     return record(TraceReturnSiteParamIndices(index, param_indices, program, &projected_type->types_));
   }
-  if (ctx.require_terminal_returns && declared_arity > 1) {
+  if (ctx.trace_inline_calls && declared_arity > 1) {
     return record(TraceReturnSiteParamIndices(index, param_indices, program, &func->return_types_));
   }
   if (index.returns.size() > 1) {
@@ -1106,16 +1116,19 @@ std::vector<std::optional<size_t>> TraceBodyExprsToParamIndices(
 
 }  // namespace
 
-ScopedTraceCache::ScopedTraceCache(bool require_terminal_returns)
-    : previous_require_terminal_returns_(Ctx().require_terminal_returns) {
+ScopedTraceCache::ScopedTraceCache(bool require_terminal_returns, bool trace_inline_calls)
+    : previous_require_terminal_returns_(Ctx().require_terminal_returns),
+      previous_trace_inline_calls_(Ctx().trace_inline_calls) {
   ++Ctx().query_depth;
   Ctx().require_terminal_returns |= require_terminal_returns;
+  Ctx().trace_inline_calls |= require_terminal_returns || trace_inline_calls;
 }
 
 ScopedTraceCache::~ScopedTraceCache() {
   auto& ctx = Ctx();
   --ctx.query_depth;
   ctx.require_terminal_returns = previous_require_terminal_returns_;
+  ctx.trace_inline_calls = previous_trace_inline_calls_;
   if (ctx.query_depth == 0 && ctx.call_stack.empty()) ctx.ClearCache();
 }
 

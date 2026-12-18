@@ -7,33 +7,23 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""A5 numerical acceptance for extended registers, scalar bases and unmasked rearrangements.
+"""A5 numerical acceptance for extended registers, scalar bases and unmasked rearrangements."""
 
-Build with --build OUTPUT in a task-submit --no-device job. Execute the saved
-artifacts with --worker OUTPUT DEVICE in a task-submit --device auto job, using
-TASK_DEVICE. Compilation never reserves a device; execution never skips pin
-validation or substitutes simulator code. Inputs and outputs are CPU tensors
-transferred by the production ChipWorker, as in test_reg_scope_onboard.py.
-"""
-
-import json
-import os
-import runpy
 import sys
-import tempfile
-import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig
-from pypto.backend import BackendType
-from pypto.ir.compiled_program import CompiledProgram
-from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
-from pypto.runtime._artifact_sources import read_kernel_config
-from pypto.runtime.runtime_pin import check_runtime_pin
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="Extended VMI operations require A5 hardware")
 ROOT = Path(__file__).resolve().parents[4]
@@ -71,6 +61,22 @@ MNEMONICS = {
     "mask_prefix_sum": "active_prefix_index",
 }
 
+_CASE_SRC_DTYPES: dict[str, Any] = {
+    "integer_u32": pl.UINT32,
+    "integer_i32": pl.INT32,
+    "mask_prefix_sum": pl.INT32,
+    "indexed_u32": pl.UINT32,
+    "indexed_f16": pl.FP16,
+    "indexed_base_f32": pl.FP32,
+    "indexed_base_f16": pl.FP16,
+    "histogram128": pl.UINT8,
+    "histogram256": pl.UINT8,
+    "reinterpret": pl.UINT32,
+    "unmasked_bf16": pl.UINT16,
+    "block_stride128": pl.UINT16,
+    "block_stride256": pl.UINT16,
+}
+
 
 def _mask_prefix_sum_body():
     @pl.jit.incore
@@ -93,7 +99,7 @@ def _mask_prefix_sum_body():
     return body
 
 
-def _histogram_body(bins):
+def _histogram_body(bins: int):
     dtype, output_dtype = pl.UINT8, pl.UINT16
 
     @pl.jit.incore
@@ -276,15 +282,7 @@ def _indexed_base_body(dtype):
 
 
 def _mx_quant_body():
-    """MX group scaling entirely in registers: grouped amax, broadcast, divide.
-
-    This is the shape that could not be expressed before. The per-group maximum
-    had no in-register form at all: `reduce_max` collapses to one lane, and a
-    one-lane result cannot be re-spread, because binary ops require matching
-    lane counts and 32-bit `gather_lanes` is restricted to 64 lanes. The only
-    alternative was a five-step rotate-and-max butterfly, ten register ops per
-    64 lanes in the innermost loop of every MX-quantized kernel.
-    """
+    """MX group scaling entirely in registers: grouped amax, broadcast, divide."""
 
     @pl.jit.incore
     def body(
@@ -301,24 +299,15 @@ def _mx_quant_body():
             limit = pl.reg.broadcast(n, lanes=64, dtype=pl.INT32)
             active = pl.reg.compare(idx, limit, full, predicate="lt")
             magnitude = pl.reg.abs(value, full)
-            # The MX geometry: 64 lanes in groups of 32, hence two groups. Both
-            # reductions run under a full mask, because an empty group's
-            # identity (-inf or the dtype minimum) is deliberately not part of
-            # the contract this test pins down.
             amax = pl.reg.reduce_max(magnitude, full, group_size=32)
             total = pl.reg.reduce_sum(value, full, reassoc=True, group_size=32)
             scale = pl.reg.group_broadcast(amax, lanes=64)
             sums = pl.reg.group_broadcast(total, lanes=64)
-            # Only the scaling is masked, so inactive lanes leave an exact zero
-            # and the reduction results stay independent of the active count.
             scaled = pl.reg.div(value, scale, active)
             c = pl.reg.store(c, offset=64, value=value)
             c = pl.reg.store(c, offset=128, value=scale)
             c = pl.reg.store(c, offset=192, value=scaled)
             c = pl.reg.store(c, offset=256, value=sums)
-            # Two lanes, not 64: a grouped reduction holds one lane per group in
-            # group order. A bug that broadcast lane 0 over the whole register
-            # could satisfy the stores above but not this one.
             c = pl.reg.store(c, offset=320, value=amax)
         c = pl.reshape(c, [1, 1024])
         pl.store(c, [0, 0], out)
@@ -360,57 +349,141 @@ def _unmasked_body(dtype):
     return body
 
 
-def _program(case):
+def _float32_body():
+    @pl.jit.incore
+    def body(
+        src: pl.Tensor[[1, 256], pl.FP32],
+        out: pl.InOut[pl.Tensor[[1, 1024], pl.FP32]],
+        n: pl.Scalar[pl.INT32],
+    ) -> pl.Tensor[[1, 1024], pl.FP32]:
+        a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
+        c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
+        with pl.reg_scope():
+            x = pl.reg.load(a, offset=0, lanes=64)
+            y = pl.reg.load(a, offset=64, lanes=64)
+            z = pl.reg.load(a, offset=128, lanes=64)
+            idx = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
+            limit = pl.reg.broadcast(n, lanes=64, dtype=pl.INT32)
+            seed = pl.reg.full_mask(lanes=64)
+            mask = pl.reg.compare(idx, limit, seed, predicate="lt")
+            e = pl.reg.expdif(x, y, mask)
+            ax = pl.reg.axpy(x, y, 0.75, mask)
+            ma = pl.reg.mula(z, x, y, mask)
+            lr = pl.reg.lrelu(x, 0.125, mask)
+            pr = pl.reg.prelu(x, y, mask)
+            c = pl.reg.store(c, offset=64, value=e)
+            c = pl.reg.store(c, offset=128, value=ax)
+            c = pl.reg.store(c, offset=192, value=ma)
+            c = pl.reg.store(c, offset=256, value=lr)
+            c = pl.reg.store(c, offset=320, value=pr)
+        c = pl.reshape(c, [1, 1024])
+        pl.store(c, [0, 0], out)
+        return out
+
+    return body
+
+
+def _integer_body(dtype):
+    @pl.jit.incore
+    def body(
+        src: pl.Tensor[[1, 256], dtype],
+        out: pl.InOut[pl.Tensor[[1, 1024], dtype]],
+        n: pl.Scalar[pl.INT32],
+    ) -> pl.Tensor[[1, 1024], dtype]:
+        a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
+        c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
+        with pl.reg_scope():
+            x = pl.reg.load(a, offset=0, lanes=64)
+            y = pl.reg.load(a, offset=64, lanes=64)
+            ci = pl.reg.load(a, offset=128, lanes=64)
+            idx = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
+            limit = pl.reg.broadcast(n, lanes=64, dtype=pl.INT32)
+            seed = pl.reg.full_mask(lanes=64)
+            mask = pl.reg.compare(idx, limit, seed, predicate="lt")
+            zero = pl.reg.broadcast(0, lanes=64, dtype=dtype)
+            one = pl.reg.broadcast(1, lanes=64, dtype=dtype)
+            carry_in = pl.reg.compare(ci, zero, seed, predicate="ne")
+            lo, hi = pl.reg.mull(x, y, mask)
+            add, ac = pl.reg.addc(x, y, mask)
+            sub, sc = pl.reg.subc(x, y, mask)
+            adds, asc = pl.reg.addcs(x, y, carry_in, mask)
+            subs, ssc = pl.reg.subcs(x, y, carry_in, mask)
+            il, ih = pl.reg.intlv(x, y, mask)
+            de, do = pl.reg.dintlv(x, y, mask)
+            acv = pl.reg.select(ac, one, zero)
+            scv = pl.reg.select(sc, one, zero)
+            ascv = pl.reg.select(asc, one, zero)
+            sscv = pl.reg.select(ssc, one, zero)
+            c = pl.reg.store(c, offset=64, value=lo)
+            c = pl.reg.store(c, offset=128, value=hi)
+            c = pl.reg.store(c, offset=192, value=add)
+            c = pl.reg.store(c, offset=256, value=acv)
+            c = pl.reg.store(c, offset=320, value=sub)
+            c = pl.reg.store(c, offset=384, value=scv)
+            c = pl.reg.store(c, offset=448, value=adds)
+            c = pl.reg.store(c, offset=512, value=ascv)
+            c = pl.reg.store(c, offset=576, value=subs)
+            c = pl.reg.store(c, offset=640, value=sscv)
+            c = pl.reg.store(c, offset=704, value=il)
+            c = pl.reg.store(c, offset=768, value=ih)
+            c = pl.reg.store(c, offset=832, value=de)
+            c = pl.reg.store(c, offset=896, value=do)
+        c = pl.reshape(c, [1, 1024])
+        pl.store(c, [0, 0], out)
+        return out
+
+    return body
+
+
+def _block_stride_body(lanes: int):
+    @pl.jit.incore
+    def body(
+        src: pl.Tensor[[1, 256], pl.UINT16],
+        out: pl.InOut[pl.Tensor[[1, 4096], pl.BF16]],
+        n: pl.Scalar[pl.INT32],
+    ) -> pl.Tensor[[1, 4096], pl.BF16]:
+        a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
+        c = pl.reshape(pl.load(out, [0, 0], [1, 4096], target_memory=pl.MemorySpace.Vec), [4096])
+        active = pl.cast(n, pl.INDEX)
+        with pl.reg_scope():
+            raw = pl.reg.load(a, lanes=lanes)
+            decoded = pl.reg.interpret_cast(raw, dtype=pl.BF16)
+            scale = pl.reg.broadcast(2.0, lanes=lanes, dtype=pl.BF16)
+            values = pl.reg.mul(decoded, scale)
+            mask = pl.reg.active_mask(active, lanes=lanes)
+            c = pl.reg.store(c, 16, values, mask, block_stride=16)
+        c = pl.reshape(c, [1, 4096])
+        pl.store(c, [0, 0], out)
+        return out
+
+    return body
+
+
+def _block_stride_program(lanes: int):
+    body = _block_stride_body(lanes)
+
+    @pl.jit
+    def dispatch(
+        src: pl.Tensor[[1, 256], pl.UINT16],
+        out: pl.InOut[pl.Tensor[[1, 4096], pl.BF16]],
+        n: pl.Scalar[pl.INT32],
+    ) -> pl.Tensor[[1, 4096], pl.BF16]:
+        return body(src, out, n)
+
+    return dispatch
+
+
+def _case_types_and_body(case: str) -> tuple[Any, Any, int, Any]:
     if case.startswith("block_stride"):
-        return _block_stride_program(int(case.removeprefix("block_stride")))
-    dtype = {
-        "integer_u32": pl.UINT32,
-        "integer_i32": pl.INT32,
-        "mask_prefix_sum": pl.INT32,
-        "indexed_u32": pl.UINT32,
-        "indexed_f16": pl.FP16,
-        "indexed_base_f32": pl.FP32,
-        "indexed_base_f16": pl.FP16,
-        "histogram128": pl.UINT8,
-        "histogram256": pl.UINT8,
-        "reinterpret": pl.UINT32,
-        "unmasked_bf16": pl.UINT16,
-    }.get(case, pl.FP32)
+        lanes = int(case.removeprefix("block_stride"))
+        return pl.UINT16, pl.BF16, 4096, _block_stride_body(lanes)
+    dtype = _CASE_SRC_DTYPES.get(case, pl.FP32)
     output_dtype = pl.UINT16 if case.startswith("histogram") else dtype
     bins = 128 if case == "histogram128" else 256
     if case == "mask_prefix_sum":
         body = _mask_prefix_sum_body()
     elif case == "float32":
-
-        @pl.jit.incore
-        def body(
-            src: pl.Tensor[[1, 256], dtype],
-            out: pl.InOut[pl.Tensor[[1, 1024], dtype]],
-            n: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, 1024], dtype]:
-            a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
-            c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
-            with pl.reg_scope():
-                x = pl.reg.load(a, offset=0, lanes=64)
-                y = pl.reg.load(a, offset=64, lanes=64)
-                z = pl.reg.load(a, offset=128, lanes=64)
-                idx = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
-                limit = pl.reg.broadcast(n, lanes=64, dtype=pl.INT32)
-                seed = pl.reg.full_mask(lanes=64)
-                mask = pl.reg.compare(idx, limit, seed, predicate="lt")
-                e = pl.reg.expdif(x, y, mask)
-                ax = pl.reg.axpy(x, y, 0.75, mask)
-                ma = pl.reg.mula(z, x, y, mask)
-                lr = pl.reg.lrelu(x, 0.125, mask)
-                pr = pl.reg.prelu(x, y, mask)
-                c = pl.reg.store(c, offset=64, value=e)
-                c = pl.reg.store(c, offset=128, value=ax)
-                c = pl.reg.store(c, offset=192, value=ma)
-                c = pl.reg.store(c, offset=256, value=lr)
-                c = pl.reg.store(c, offset=320, value=pr)
-            c = pl.reshape(c, [1, 1024])
-            pl.store(c, [0, 0], out)
-            return out
+        body = _float32_body()
     elif case.startswith("histogram"):
         body = _histogram_body(bins)
     elif case == "reinterpret":
@@ -422,142 +495,65 @@ def _program(case):
     elif case.startswith("indexed_base_"):
         body = _indexed_base_body(dtype)
     elif case.startswith("integer_"):
-
-        @pl.jit.incore
-        def body(
-            src: pl.Tensor[[1, 256], dtype],
-            out: pl.InOut[pl.Tensor[[1, 1024], dtype]],
-            n: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, 1024], dtype]:
-            a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
-            c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
-            with pl.reg_scope():
-                x = pl.reg.load(a, offset=0, lanes=64)
-                y = pl.reg.load(a, offset=64, lanes=64)
-                ci = pl.reg.load(a, offset=128, lanes=64)
-                idx = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
-                limit = pl.reg.broadcast(n, lanes=64, dtype=pl.INT32)
-                seed = pl.reg.full_mask(lanes=64)
-                mask = pl.reg.compare(idx, limit, seed, predicate="lt")
-                zero = pl.reg.broadcast(0, lanes=64, dtype=dtype)
-                one = pl.reg.broadcast(1, lanes=64, dtype=dtype)
-                carry_in = pl.reg.compare(ci, zero, seed, predicate="ne")
-                lo, hi = pl.reg.mull(x, y, mask)
-                add, ac = pl.reg.addc(x, y, mask)
-                sub, sc = pl.reg.subc(x, y, mask)
-                adds, asc = pl.reg.addcs(x, y, carry_in, mask)
-                subs, ssc = pl.reg.subcs(x, y, carry_in, mask)
-                il, ih = pl.reg.intlv(x, y, mask)
-                de, do = pl.reg.dintlv(x, y, mask)
-                acv = pl.reg.select(ac, one, zero)
-                scv = pl.reg.select(sc, one, zero)
-                ascv = pl.reg.select(asc, one, zero)
-                sscv = pl.reg.select(ssc, one, zero)
-                c = pl.reg.store(c, offset=64, value=lo)
-                c = pl.reg.store(c, offset=128, value=hi)
-                c = pl.reg.store(c, offset=192, value=add)
-                c = pl.reg.store(c, offset=256, value=acv)
-                c = pl.reg.store(c, offset=320, value=sub)
-                c = pl.reg.store(c, offset=384, value=scv)
-                c = pl.reg.store(c, offset=448, value=adds)
-                c = pl.reg.store(c, offset=512, value=ascv)
-                c = pl.reg.store(c, offset=576, value=subs)
-                c = pl.reg.store(c, offset=640, value=sscv)
-                c = pl.reg.store(c, offset=704, value=il)
-                c = pl.reg.store(c, offset=768, value=ih)
-                c = pl.reg.store(c, offset=832, value=de)
-                c = pl.reg.store(c, offset=896, value=do)
-            c = pl.reshape(c, [1, 1024])
-            pl.store(c, [0, 0], out)
-            return out
+        body = _integer_body(dtype)
     else:
         body = _indexed_body(dtype)
+    return dtype, output_dtype, 1024, body
+
+
+def _program(case: str):
+    if case.startswith("block_stride"):
+        return _block_stride_program(int(case.removeprefix("block_stride")))
+    dtype, output_dtype, out_cols, body = _case_types_and_body(case)
 
     @pl.jit
     def dispatch(
         src: pl.Tensor[[1, 256], dtype],
-        out: pl.InOut[pl.Tensor[[1, 1024], output_dtype]],
+        out: pl.InOut[pl.Tensor[[1, out_cols], output_dtype]],
         n: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, 1024], output_dtype]:
+    ) -> pl.Tensor[[1, out_cols], output_dtype]:
         return body(src, out, n)
 
     return dispatch
 
 
-def _environment():
-    assert os.environ.get("PYPTO_SKIP_RUNTIME_PIN_CHECK", "0") == "0"
-    for key in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
-        assert not any(
-            token in os.environ.get(key, "").lower() for token in ("simulator", "camodel", "msopprof")
-        )
-    pin = check_runtime_pin(checkout_root=ROOT)
-    assert pin.matches and pin.pinned == pin.installed, pin
-    return pin
+def _expected_ops(case: str) -> tuple[str, ...]:
+    if case == "float32":
+        return FLOAT_OPS
+    if case.startswith("integer_"):
+        return INTEGER_OPS
+    if case.startswith("histogram"):
+        return ("chist", "dhist", "create_group_mask")
+    if case == "reinterpret":
+        return ("interpret_cast", "create_group_mask")
+    if case == "mx_quant":
+        return MX_OPS
+    if case.startswith("block_stride"):
+        return ("mul", "store")
+    if case.startswith("unmasked_"):
+        return ("intlv", "dintlv")
+    if case == "mask_prefix_sum":
+        return ("mask_prefix_sum",)
+    return ("gather", "scatter")
 
 
-def _build(output):
-    pin = _environment()
-    output.mkdir(parents=True, exist_ok=True)
-    manifest = {"runtime_commit": pin.installed, "cases": []}
-    recorder = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
-    for case in CASES:
-        directory = output / case
-        compiled = _program(case).compile(
-            config=RunConfig(
-                backend_type=BackendType.Ascend950,
-                execution_mode=ExecutionMode.ONBOARD,
-                cache_config=CacheConfig(enabled=False),
-                save_kernels_dir=str(directory),
-                dump_passes=True,
-            )
-        )
-        config = read_kernel_config(directory / "kernel_config.py")
-        helpers = [Path(p).read_text() for kernel in config.KERNELS for p in kernel["vpto_sources"]]
-        ops = (
-            FLOAT_OPS
-            if case == "float32"
-            else INTEGER_OPS
-            if case.startswith("integer_")
-            else ("chist", "dhist", "create_group_mask")
-            if case.startswith("histogram")
-            else ("interpret_cast", "create_group_mask")
-            if case == "reinterpret"
-            else MX_OPS
-            if case == "mx_quant"
-            else ("mul", "store")
-            if case.startswith("block_stride")
-            else ("intlv", "dintlv")
-            if case.startswith("unmasked_")
-            else ("mask_prefix_sum",)
-            if case == "mask_prefix_sum"
-            else ("gather", "scatter")
-        )
-        for op in ops:
-            mnemonic = MNEMONICS.get(op, f"v{op}")
-            assert any(f"pto.vmi.{mnemonic}" in helper for helper in helpers), (case, op)
-        if case == "mx_quant":
-            # The grouped forms must carry the group COUNT, not the group width,
-            # and the reduction result must be narrowed to one lane per group.
-            assert any("{group = 2" in helper for helper in helpers), case
-            assert any("vreg<2xf32>" in helper for helper in helpers), case
-        if case.startswith("indexed_"):
-            assert all('pto.mem_bar "VV_ALL"' not in helper for helper in helpers)
-        evidence = Path(tempfile.mkdtemp(prefix="compilation-", dir=directory))
-        with recorder(evidence):
-            compiled.load()  # Compile and link the native VF helper before reserving the device.
-        manifest["cases"].append(
-            {
-                "name": case,
-                "directory": str(directory.resolve()),
-                "runtime": compiled.runtime_name,
-                "ops": list(ops),
-            }
-        )
-        print(f"BUILT {case}: {', '.join(ops)}", flush=True)
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+def _check_emitted_vpto(case: str, work_dir: Path) -> None:
+    helpers = [p.read_text() for p in sorted((work_dir / "vpto").rglob("*.pto"))]
+    assert helpers, case
+    assert "vpto_sources" in (work_dir / "kernel_config.py").read_text(), case
+    for op in _expected_ops(case):
+        mnemonic = MNEMONICS.get(op, f"v{op}")
+        assert any(f"pto.vmi.{mnemonic}" in helper for helper in helpers), (case, op)
+    if case == "mx_quant":
+        # The grouped forms must carry the group COUNT, not the group width,
+        # and the reduction result must be narrowed to one lane per group.
+        assert any("{group = 2" in helper for helper in helpers), case
+        assert any("vreg<2xf32>" in helper for helper in helpers), case
+    if case.startswith("indexed_"):
+        assert all('pto.mem_bar "VV_ALL"' not in helper for helper in helpers), case
 
 
-def _inputs(case, repeat):
+def _inputs(case: str, repeat: int) -> np.ndarray:
     if case == "mask_prefix_sum":
         # n=0 and n=64 exercise the empty and full masks. For repeat 0,
         # n=1 sets only the last bit. Other lengths produce sparse masks.
@@ -575,20 +571,12 @@ def _inputs(case, repeat):
         dtype = np.float16 if case.endswith("f16") else np.float32
         return (np.arange(256) * 3 - 256 + repeat * 1024).astype(dtype)
     if case == "mx_quant":
-        # Dyadic values, so every quotient below is exact and the golden stays
-        # an equality check. The two groups have DIFFERENT maxima (8.0 and 1.0):
-        # a broadcast that wrongly spread lane 0 across all 64 lanes would still
-        # satisfy a single-maximum input. Rolling by repeat permutes each group
-        # without changing its multiset, so the expected maxima and sums stay
-        # the same while the data layout differs.
         pattern = np.array([8.0, -4.0, 2.0, -1.0, 0.0, 6.0, -5.0, 3.0], dtype=np.float32)
         values = np.zeros(256, dtype=np.float32)
         values[:32] = np.resize(np.roll(pattern, repeat), 32)
         values[32:64] = np.resize(np.roll(pattern / 8.0, repeat), 32)
         return values
     if case.startswith("histogram"):
-        # A permutation makes every misplaced lane visible in the 256-bin result.
-        # Repeated boundary values also exercise multiple hits and accumulator wraparound.
         if repeat == 0:
             return (np.arange(256, dtype=np.uint16) * 127).astype(np.uint8)
         return np.resize(np.array([0, 1, 126, 127, 128, 129, 254, 255], dtype=np.uint8), 256)
@@ -600,7 +588,8 @@ def _inputs(case, repeat):
         return np.resize(np.roll(patterns, repeat), 256)
     if case.startswith("integer_"):
         patterns = np.array(
-            [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 123456789, 0xFFFFFFFE, 987654321], dtype=np.uint32
+            [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 123456789, 0xFFFFFFFE, 987654321],
+            dtype=np.uint32,
         )
         data = np.resize(np.roll(patterns, repeat), 256)
         data[64:128] = np.resize(np.roll(patterns, 3 + repeat), 64)
@@ -615,7 +604,7 @@ def _inputs(case, repeat):
     return values
 
 
-def _initial(case, data):
+def _initial(case: str, data: np.ndarray) -> np.ndarray:
     if case.startswith("block_stride"):
         return np.full(4096, 0xA55A, dtype=np.uint16)
     if case == "unmasked_bf16":
@@ -628,17 +617,13 @@ def _initial(case, data):
     return np.full(1024, 0xDEADBEEF if data.dtype == np.uint32 else -777, dtype=data.dtype)
 
 
-def _golden(case, data, n):
+def _golden(case: str, data: np.ndarray, n: int) -> np.ndarray:
     expected = _initial(case, data)
     if case == "mask_prefix_sum":
         expected[0] = 0
         expected[1:64] = np.cumsum(data[:63] < n)
         return expected
     if case.startswith("block_stride"):
-        # Independent ND -> NZ reference: [row, panel, column] is transposed
-        # to [panel, row, column]. Row 1 matches the C++ producer's row*16
-        # base and eight 32B blocks per vsstb at nz_rows=16. These finite normal
-        # BF16 words scale exactly by 2 via incrementing the exponent by one.
         nd = expected.reshape(16, 256).copy()
         nd[1, :n] = data[:n] + np.uint16(0x80)
         return nd.reshape(16, 16, 16).transpose(1, 0, 2).copy().reshape(-1)
@@ -654,8 +639,6 @@ def _golden(case, data, n):
         offsets = 127 - np.arange(64) * 2
         fixed = 32 + 16 + offsets
         dynamic = 32 + 32 + n + offsets
-        # Compare both shifted scatter regions, including overlapping writes,
-        # and every untouched guard element in the complete output allocation.
         expected[fixed[:n]] = data[fixed[:n]]
         expected[dynamic[:n]] = data[dynamic[:n]]
         for start, indices in ((384, fixed), (512, dynamic), (640, fixed), (768, dynamic)):
@@ -665,14 +648,10 @@ def _golden(case, data, n):
     if case == "mx_quant":
         lane = np.arange(64)
         first_group = lane < 32
-        # Group 0 holds the pattern, group 1 the same pattern scaled by 1/8, so
-        # the maxima are 8.0 and 1.0 and the sums 4 * 9.0 and 4 * 1.125. Every
-        # value is exactly representable, so a reassociated sum is exact too.
         scale = np.where(first_group, 8.0, 1.0).astype(np.float32)
         sums = np.where(first_group, 36.0, 4.5).astype(np.float32)
         expected[64:128] = data[:64]
         expected[128:192] = scale
-        # Inactive lanes carry an exact zero, because the div is masked.
         expected[192:256] = np.where(lane < n, data[:64] / scale, 0.0)
         expected[256:320] = sums
         expected[320:322] = (8.0, 1.0)
@@ -701,6 +680,10 @@ def _golden(case, data, n):
         for offset in (128, 192, 256):
             expected[offset : offset + 64] = data[:64]
         return expected
+    return _golden_arithmetic_or_indexed(case, data, expected, n)
+
+
+def _golden_arithmetic_or_indexed(case: str, data: np.ndarray, expected: np.ndarray, n: int) -> np.ndarray:
     x, y, z = (data[start : start + 64] for start in (0, 64, 128))
     if case == "float32":
         xd, yd, zd = x.astype(np.float64), y.astype(np.float64), z.astype(np.float64)
@@ -760,142 +743,126 @@ def _golden(case, data, n):
     return expected
 
 
-def _run(output, device):
-    pin = _environment()
-    manifest = json.loads((output / "manifest.json").read_text())
-    assert manifest["runtime_commit"] == pin.installed
-    assert {case["name"] for case in manifest["cases"]} == set(CASES)
-    config = RunConfig(
-        backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-    )
-    checks = []
-    failures = []
-    with ChipWorker(config=config, runtime=manifest["cases"][0]["runtime"]) as worker:
-        for entry in manifest["cases"]:
-            case = entry["name"]
-            compiled = CompiledProgram.from_dir(entry["directory"])
-            handle = worker.register(compiled)
-            for repeat in range(2):
-                data = _inputs(case, repeat)
-                src = torch.from_numpy(data.reshape(1, 256).copy())
-                strided = case.startswith("block_stride")
-                lengths = LENGTHS
-                if strided:
-                    lanes = int(case.removeprefix("block_stride"))
-                    lengths = tuple(n for n in (0, 1, 15, 16, 17, 37, 127, 128, 129, 255, 256) if n <= lanes)
-                for n in lengths:
-                    expected = _golden(case, data, n)
-                    actual = torch.from_numpy(_initial(case, data).reshape(1, -1))
-                    if strided:
-                        actual = actual.view(torch.bfloat16)
-                    handle(src, actual, n)
-                    actual_array = actual.view(torch.uint16).numpy()[0] if strided else actual.numpy()[0]
-                    try:
-                        if case == "float32":
-                            np.testing.assert_allclose(
-                                actual_array,
-                                expected,
-                                rtol=3e-5,
-                                atol=2e-6,
-                                err_msg=f"{case}, repeat={repeat}, n={n}",
-                            )
-                        else:
-                            np.testing.assert_array_equal(
-                                actual_array, expected, err_msg=f"{case}, repeat={repeat}, n={n}"
-                            )
-                    except AssertionError as error:
-                        mismatches = (
-                            np.flatnonzero(~np.isclose(actual_array, expected, rtol=3e-5, atol=2e-6))
-                            if case == "float32"
-                            else np.flatnonzero(actual_array != expected)
-                        )
-                        failures.append(
-                            {
-                                "case": case,
-                                "repeat": repeat,
-                                "active_lanes": n,
-                                "error": str(error),
-                                "offsets": mismatches[:16].tolist(),
-                                "actual": actual_array[mismatches[:16]].tolist(),
-                                "expected": expected[mismatches[:16]].tolist(),
-                            }
-                        )
-                        print(
-                            f"FAIL {case} repeat={repeat} n={n} offsets={mismatches[:8].tolist()}", flush=True
-                        )
-                    else:
-                        print(
-                            f"PASS {case} repeat={repeat} n={n} (results, inactive lanes, guards)", flush=True
-                        )
-                    checks.append({"case": case, "repeat": repeat, "active_lanes": n, "ops": entry["ops"]})
-    (output / "result.json").write_text(
-        json.dumps(
-            {
-                "device_id": device,
-                "hardware_executed": True,
-                "runtime_commit": pin.installed,
-                "numerical_checks": len(checks),
-                "checks": checks,
-                "failures": failures,
-                "passed_checks": len(checks) - len(failures),
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-
-    (output / f"result-{time.time_ns()}.json").write_bytes((output / "result.json").read_bytes())
-    assert not failures, f"{len(failures)} of {len(checks)} hardware numerical cases failed; see result.json"
+def _case_lengths(case: str) -> tuple[int, ...]:
+    if case.startswith("block_stride"):
+        lanes = int(case.removeprefix("block_stride"))
+        return tuple(n for n in (0, 1, 15, 16, 17, 37, 127, 128, 129, 255, 256) if n <= lanes)
+    return LENGTHS
 
 
-def test_reg_extended_onboard(vpto_onboard_session: Path | None):
-    if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
-        pytest.skip("Build first, then opt in with PYPTO_RUN_VPTO_ONBOARD=1 under task-submit")
-    # The autouse fixture redirects the per-test output environment. This
-    # precompiled acceptance consumes the original session artifact directory.
-    assert vpto_onboard_session is not None
-    # Four-card CI assigns the test after preparation. Its shared manifest is
-    # independent of the xdist worker's private VF output directory.
-    artifacts = Path(os.environ.get("PYPTO_REG_EXTENDED_ARTIFACTS", vpto_onboard_session))
-    _run(artifacts, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_program(c), name=f"reg_extended_{c}") for c in CASES])
+def test_reg_extended_onboard(case_run: st.CaseRun, case_handle) -> None:
+    case = case_run.case.name.removeprefix("reg_extended_")
+    _check_emitted_vpto(case, case_run.work_dir)
+    if case_handle is None:
+        return
+    strided = case.startswith("block_stride")
+    for repeat in range(2):
+        data = _inputs(case, repeat)
+        src = torch.from_numpy(data.reshape(1, 256).copy())
+        for n in _case_lengths(case):
+            expected = _golden(case, data, n)
+            actual = torch.from_numpy(_initial(case, data).reshape(1, -1))
+            if strided:
+                actual = actual.view(torch.bfloat16)
+            case_handle(src, actual, n)
+            observed = actual.view(torch.uint16).numpy()[0] if strided else actual.numpy()[0]
+            label = f"{case}, repeat={repeat}, n={n}"
+            if case == "float32":
+                np.testing.assert_allclose(observed, expected, rtol=3e-5, atol=2e-6, err_msg=label)
+            else:
+                np.testing.assert_array_equal(observed, expected, err_msg=label)
 
 
-def _block_stride_program(lanes):
+@pl.jit.incore
+def _load_fp8_scales(
+    src: pl.Tensor[[16, 288], pl.INT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
+) -> pl.Tensor[[2, 256], pl.UINT8]:
+    raw = pl.load(src, [0, 0], [16, 288], target_memory=pl.Mem.Vec)
+    records = pl.reinterpret_view(raw, pl.FP8E4M3FN)
+    dst = pl.tile.create([512], pl.UINT8, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        first = pl.reg.load(records, 256, lanes=256, block_stride=9)
+        second = pl.reg.load(records, 2560, lanes=256, block_stride=9)
+        lo = pl.reg.interpret_cast(first, dtype=pl.UINT8)
+        hi = pl.reg.interpret_cast(second, dtype=pl.UINT8)
+        dst = pl.reg.store(dst, value=lo)
+        dst = pl.reg.store(dst, 256, hi)
+    pl.store(pl.reshape(dst, [2, 256]), [0, 0], out)
+    return out
+
+
+@pl.jit
+def _fp8_scales(
+    src: pl.Tensor[[16, 288], pl.INT8], out: pl.Out[pl.Tensor[[2, 256], pl.UINT8]]
+) -> pl.Tensor[[2, 256], pl.UINT8]:
+    return _load_fp8_scales(src, out)
+
+
+@pytest.mark.stages("compile")
+@st.cases(st.case(_fp8_scales, name="reg_fp8_scale_load"))
+def test_fp8_scale_load_onboard(case_run: st.CaseRun, case_handle) -> None:
+    (helper,) = (case_run.work_dir / "vpto").rglob("*.pto")
+    loads = [line for line in helper.read_text().splitlines() if "pto.vmi.vload " in line]
+    assert len(loads) == 2 and all("!pto.vmi.vreg<256xf8E4M3FN>" in line for line in loads)
+    if case_handle is None:
+        return
+    # Reserve 0xff for the payload. The scale pattern shifts between groups
+    # and includes NaN encodings, so compare the bytes without decoding them.
+    records = torch.full((16, 288), 255, dtype=torch.uint8)
+    records[:, 256:] = (torch.arange(512) % 255).reshape(16, 32).to(torch.uint8)
+    actual = torch.full((2, 256), 255, dtype=torch.uint8)
+    case_handle(records.view(torch.int8), actual)
+    torch.testing.assert_close(actual, records[:, 256:].reshape(2, 256), rtol=0, atol=0)
+
+
+def _repeat_block_program(dtype: pl.DataType):
     @pl.jit.incore
     def body(
-        src: pl.Tensor[[1, 256], pl.UINT16],
-        out: pl.InOut[pl.Tensor[[1, 4096], pl.BF16]],
-        n: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, 4096], pl.BF16]:
-        a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
-        c = pl.reshape(pl.load(out, [0, 0], [1, 4096], target_memory=pl.MemorySpace.Vec), [4096])
-        active = pl.cast(n, pl.INDEX)
+        src: pl.Tensor[[1, 64], dtype], out: pl.Out[pl.Tensor[[2, 64], dtype]]
+    ) -> pl.Tensor[[2, 64], dtype]:
+        data = pl.reshape(pl.load(src, [0, 0], [1, 64], target_memory=pl.Mem.Vec), [64])
+        dst = pl.tile.create([128], dtype, target_memory=pl.Mem.Vec)
         with pl.reg_scope():
-            raw = pl.reg.load(a, lanes=lanes)
-            decoded = pl.reg.interpret_cast(raw, dtype=pl.BF16)
-            scale = pl.reg.broadcast(2.0, lanes=lanes, dtype=pl.BF16)
-            values = pl.reg.mul(decoded, scale)
-            mask = pl.reg.active_mask(active, lanes=lanes)
-            c = pl.reg.store(c, 16, values, mask, block_stride=16)
-        c = pl.reshape(c, [1, 4096])
-        pl.store(c, [0, 0], out)
+            first = pl.reg.load(data, 0, lanes=64, repeat_block=True)
+            # Exactly one 32-byte block remains at this offset.
+            last = pl.reg.load(data, 56, lanes=64, repeat_block=True)
+            dst = pl.reg.store(dst, 0, first)
+            dst = pl.reg.store(dst, 64, last)
+        pl.store(pl.reshape(dst, [2, 64]), [0, 0], out)
         return out
 
     @pl.jit
     def dispatch(
-        src: pl.Tensor[[1, 256], pl.UINT16],
-        out: pl.InOut[pl.Tensor[[1, 4096], pl.BF16]],
-        n: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, 4096], pl.BF16]:
-        return body(src, out, n)
+        src: pl.Tensor[[1, 64], dtype], out: pl.Out[pl.Tensor[[2, 64], dtype]]
+    ) -> pl.Tensor[[2, 64], dtype]:
+        return body(src, out)
 
     return dispatch
 
 
+@pytest.mark.stages("compile")
+@st.cases(
+    st.case(_repeat_block_program(pl.FP32), name="reg_repeat_block_fp32"),
+    st.case(_repeat_block_program(pl.UINT32), name="reg_repeat_block_uint32"),
+)
+def test_repeat_block_onboard(case_run: st.CaseRun, case_handle: Callable | None) -> None:
+    (helper,) = (case_run.work_dir / "vpto").rglob("*.pto")
+    loads = [line for line in helper.read_text().splitlines() if "pto.vlds " in line]
+    assert len(loads) == 2 and all('dist = "BRC_BLK"' in line for line in loads)
+    if case_handle is None:
+        return
+    # Distinct lanes distinguish block repetition from scalar or grouped broadcasts.
+    # Viewing negative floats as UINT32 also exercises words with the high bit set.
+    data = np.arange(64, dtype=np.float32) - 31.5
+    if case_run.case.name == "reg_repeat_block_uint32":
+        data = data.view(np.uint32)
+    actual = torch.from_numpy(np.zeros((2, 64), dtype=data.dtype))
+    case_handle(torch.from_numpy(data.reshape(1, 64)), actual)
+    expected = np.tile(np.stack((data[:8], data[-8:])), (1, 8))
+    np.testing.assert_array_equal(actual.numpy(), expected)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--build":
-        _build(Path(sys.argv[2]).resolve())
-    elif len(sys.argv) == 4 and sys.argv[1] == "--worker":
-        _run(Path(sys.argv[2]).resolve(), int(sys.argv[3]))
-    else:
-        pytest.main([__file__, "-v", *sys.argv[1:]])
+    pytest.main([__file__, "-v"])

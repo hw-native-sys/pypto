@@ -33,8 +33,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 N_RANKS = 2
 D = 64
@@ -105,37 +104,50 @@ def _build_repro():
     return Repro
 
 
-def test_remote_store_window_raw_device(test_config, device_ids):
-    """The reader must observe the window the cross-rank push filled (issue #1670).
-
-    Rank r pushes src[r][r, :] into peer=(r+1)%N's window at row r. With the fix
-    the writer produces the window, so read_step is ordered after the push +
-    barrier and sees the filled value; before the fix it raced on an unfilled
-    window and returned non-deterministic zeros/garbage.
-    """
-    if len(device_ids) < 2:
-        pytest.skip(f"window RAW repro needs 2 devices, got {device_ids}")
-    program = _build_repro()
-    compiled = ir.compile(
-        program,
-        platform=test_config.platform,
-        distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-    )
-    srcs = (
+def _make_srcs() -> torch.Tensor:
+    return (
         torch.arange(N_RANKS * N_RANKS * D, dtype=torch.float32)
         .reshape(N_RANKS, N_RANKS, D)
         .to(torch.bfloat16)
     )
-    outs = torch.zeros((N_RANKS, N_RANKS, D), dtype=torch.bfloat16)
-    compiled(srcs, outs)
-    # Rank q's window row (q+1)%N is the one a peer pushed into; it must equal
-    # that peer's own row. Unwritten rows stay at the zero-initialised window.
+
+
+def _expected_window_raw(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    srcs = tensors["srcs"]
+    exp = torch.zeros_like(tensors["outs"])
     for q in range(N_RANKS):
         written_row = (q + 1) % N_RANKS
-        assert torch.equal(outs[q][written_row], srcs[written_row][written_row]), (
+        exp[q, written_row] = srcs[written_row, written_row]
+    return exp
+
+
+def _compare_window_raw(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    outs = actual["outs"]
+    exp = expected["outs"]
+    for q in range(N_RANKS):
+        written_row = (q + 1) % N_RANKS
+        assert torch.equal(outs[q][written_row], exp[q][written_row]), (
             f"rank {q}: window row {written_row} not filled before read "
             "(missing RAW edge -> raced on unfilled window?)"
         )
+
+
+@pytest.mark.multi_card(N_RANKS)
+@st.cases(
+    st.case(
+        _build_repro,
+        name="l3_remote_store_window_raw",
+        inputs={
+            "srcs": st.tensor((N_RANKS, N_RANKS, D), pl.BF16, init=_make_srcs),
+            "outs": st.zeros((N_RANKS, N_RANKS, D), pl.BF16),
+        },
+        golden=_expected_window_raw,
+        compare=_compare_window_raw,
+    ),
+)
+def test_remote_store_window_raw_device(case_run):
+    """The reader must observe the window the cross-rank push filled (issue #1670)."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

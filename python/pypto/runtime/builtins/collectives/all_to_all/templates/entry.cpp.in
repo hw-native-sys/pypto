@@ -30,6 +30,7 @@ void submit_all_to_all_kernel(const ChipTaskArgs &orch_args) {
   params.add_scalar(orch_args.scalar(0));  // nranks
   params.add_scalar(orch_args.scalar(1));  // Data/target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
+  {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }
 

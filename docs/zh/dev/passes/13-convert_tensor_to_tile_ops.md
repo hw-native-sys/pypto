@@ -154,7 +154,7 @@ output[0:1, 0:32] = staged
 
 如果不适合使用单次批量存储，也可以对所有元素统一使用 `tensor.write`。
 
-### 缓存策略声明 → `tile.load` 的 `cache` kwarg
+### 缓存策略声明 → `tile.load` 和 `tile.gather_row` 的 `cache` 参数
 
 本 pass 是声明式 GM 缓存策略从元数据变成访问本身的地方。
 [`OutlineIncoreScopes`](10-outline_incore_scopes.md) 把这些声明留在 InCore 函数的
@@ -166,8 +166,9 @@ body 中本就存在的任何 `tile.load`（用户手写的，或更早的 pass 
 变换后的函数时被**擦除** —— 下游不允许看到它，因为只要后续 pass 增长参数列表，其中的
 参数索引就会失效。
 
-优先级按单次访问判定：load 上已有的显式 `pl.load(..., cache=...)` kwarg 在两个方向上
-都优先于作用域声明，因此 `cache=pl.CachePolicy.DEFAULT` 可以在 bypass 作用域内把某一次
+`gather_row` 根据第二个操作数 `src` 查找 GM 读取策略。首个操作数是片上目标。
+`tensor.gather_row` 下降到 `tile.gather_row` 时保留显式的 `cache` 参数。
+`load` 和 `gather_row` 上的显式策略都优先于作用域声明，因此 `cache=pl.CachePolicy.DEFAULT` 可以在 bypass 作用域内把某一次
 读取单独放回缓存。A5 上单次 load 的显式 `cache` 也优先，因此本 pass 不会对该 load
 添加作用域的 `cache` kwarg。从这里开始，该 kwarg 只是像 `target_memory` 一样随 op 穿过剩余的
 pass 抵达 codegen。参见 [GM 缓存访问策略](../language/05-cache-policy.md)。
@@ -197,6 +198,16 @@ InCore、AIC、AIV、Spmd、Group 函数在本阶段被跳过 —— 它们已�
 该 Pass 先推导被调用函数的方向。零拷贝 reshape 与原张量共用缓冲区。
 当初始方向为 In 的参数支撑 reshape 且子调用写入这块缓冲区时，
 编译器推导为 InOut，以保留输入内容。显式 Out 声明仍表示仅输出。
+
+推导结束后，pass 按 `In`、`InOut`、`Out` 的顺序排列张量参数，标量和通信上下文的位置保持不变。
+对于每个可写张量对应一个返回值的非空签名，新提升为可写的参数也会获得返回槽。
+pass 追踪原返回值的存储来源，同步更新 `Call` 和 `Submit`。例如，将 `tmp` 提升为 `Out` 后，
+`f(tmp, x, out) -> out` 变成 `f(x, tmp, out) -> (tmp, out)`。原来读取唯一结果的调用方
+改为读取槽位 1，Submit 的任务 ID 移至槽位 2。
+
+宿主按位置绑定没有 IR 调用方的编排入口。若提升方向会改变入口参数顺序或增加公开返回值，
+pass 会保留入口声明的方向。即使方向提升不改变参数顺序，入口也会保持原有的返回顺序。
+内部任务仍使用推导出的方向。
 
 ## 桥接 load 落在哪个空间
 
@@ -541,7 +552,7 @@ for i in [0, rows):                                    # ForStmt，iter_arg = ac
 | 算子 | 下降到 | 作用 |
 | ---- | ------ | ---- |
 | `tensor.create_l1(shape, dtype, transpose=...)` | `tile.create(target_memory=Mat, transpose=...)` | 初始化循环携带的 L1 累加器 |
-| `tensor.gather_row(acc, src, dst_off, src_off, shapes, valid_shape=..., transpose=...)` | `tile.gather_row`（DPS） | 把一条**调用方寻址**的 GM 行 DMA 进 `acc` |
+| `tensor.gather_row(acc, src, dst_off, src_off, shapes, transpose=..., valid_shape=..., cache=...)` | `tile.gather_row`（DPS） | 把一条**调用方寻址**的 GM 行 DMA 进 `acc` |
 
 两者都推导出 `TensorType`，因此聚合结果可与张量级 `tensor.matmul` / softmax 组合；两者都注册为 self-loading（`src` 保持为 GM）。调用方自行计算 `src_off` 与 `dst_off` 槽位，在自己的循环里逐行填充累加器。
 

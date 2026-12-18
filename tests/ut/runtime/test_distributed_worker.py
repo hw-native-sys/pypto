@@ -38,7 +38,7 @@ from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import _ParamInfo
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor, tensor_arg
+from pypto.runtime import DeviceTensor, StackedDeviceTensor, tensor_arg
 from pypto.runtime._prebuilt import _BINARY_SCHEMA
 from pypto.runtime.bench import (
     _L3_SWIMLANE_GRAPH_BEGIN,
@@ -221,6 +221,7 @@ def patched_setup():
     task_interface = ModuleType("simpler.task_interface")
     setattr(task_interface, "TaskArgs", MagicMock)
     setattr(task_interface, "DataType", SimpleNamespace(UINT8=object()))
+    setattr(task_interface, "RuntimeEnv", SimpleNamespace)
     setattr(simpler, "task_interface", task_interface)
     # `simpler.buffer` is the zero-copy naming path: a test can tell a named range from a
     # staged copy by which of these two the worker was handed.
@@ -439,7 +440,7 @@ class TestAsyncDispatchHandle:
         arg = _resident(rt, (16, 16))
         first = rt.submit(compiled, arg)
         second = rt.submit(compiled, arg)
-        assert m["make_call_config"].call_count == 3  # prepare + two accepted dispatches
+        assert m["make_call_config"].call_count == 2  # two accepted dispatches
 
         third_result: list[DistributedRunHandle] = []
         third_error: list[BaseException] = []
@@ -455,7 +456,7 @@ class TestAsyncDispatchHandle:
         assert natives[0].result_started.wait(timeout=2)
         # Backpressure happens before a CallConfig or frame-local tensor map is
         # created for the third dispatch.
-        assert m["make_call_config"].call_count == 3
+        assert m["make_call_config"].call_count == 2
         assert not third_result
 
         natives[0].complete()
@@ -464,7 +465,7 @@ class TestAsyncDispatchHandle:
         assert not third_error
         assert len(third_result) == 1
         assert first.done is True
-        assert m["make_call_config"].call_count == 4
+        assert m["make_call_config"].call_count == 3
 
         natives[1].complete()
         natives[2].complete()
@@ -628,70 +629,77 @@ class TestAsyncDispatchHandle:
         m["worker"].close.assert_called_once_with()
 
 
-class TestPerTaskRingSizing:
-    """A per-dispatch ``RunConfig`` sizes that dispatch's runtime ring buffers.
-
-    ``_make_call_config`` runs once at construction to build the program's
-    prewarm baseline. Every accepted asynchronous dispatch receives a fresh
-    snapshot; a ``RunConfig`` adds that dispatch's overrides.
-    """
+class TestWorkerRingSizing:
+    """Each dispatch gets a fresh CallConfig while the worker keeps its ring capacities."""
 
     # ``_submit_dispatch(w, entry_fn, tensors, chip_cids, sub_ids, call_config, ...)``
     _CALL_CONFIG_ARG = 5
 
-    def test_no_config_snapshots_prepared_baseline(self, patched_setup):
+    def test_no_config_builds_fresh_call_config_for_each_dispatch(self, patched_setup):
         m = patched_setup
         compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
-        # Construction builds the baseline exactly once.
-        assert m["make_call_config"].call_count == 1
-        baseline = m["make_call_config"].return_value
-        fresh = MagicMock(name="FreshCallConfig")
-        m["make_call_config"].return_value = fresh
-
-        rt(_resident(rt, (16, 16)))
+        with DistributedWorker(compiled) as rt:
+            m["worker"].init.assert_called_once_with(runtime_env=None)
+            m["make_call_config"].assert_not_called()
+            first, second = object(), object()
+            m["make_call_config"].side_effect = [first, second]
+            arg = _resident(rt, (16, 16))
+            rt(arg)
+            rt(arg)
 
         assert m["make_call_config"].call_count == 2
-        assert fresh is not baseline
-        assert m["submit_dispatch"].call_args.args[self._CALL_CONFIG_ARG] is fresh
-        rt.close()
+        assert [c.args[self._CALL_CONFIG_ARG] for c in m["submit_dispatch"].call_args_list] == [first, second]
 
-    def test_per_dispatch_config_rebuilds_call_config(self, patched_setup):
-        from pypto.runtime import RunConfig  # noqa: PLC0415
-
+    def test_matching_capacities_allow_per_dispatch_config(self, patched_setup):
         m = patched_setup
         compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
-        assert m["make_call_config"].call_count == 1  # baseline at construction
+        initial = RunConfig(ring_task_window=64, ring_heap=4 * 1024 * 1024)
+        with DistributedWorker(compiled, config=initial) as rt:
+            rc = RunConfig(ring_task_window=[64] * 4, calendar_pgo_mode="graph_only")
+            rt(_resident(rt, (16, 16)), config=rc)
 
-        rc = RunConfig(platform="a2a3sim", ring_task_window=64, ring_heap=4 * 1024 * 1024)
-        rt(_resident(rt, (16, 16)), config=rc)
-
-        # A per-dispatch config rebuilds from (program DistributedConfig, rc).
-        assert m["make_call_config"].call_count == 2
+        m["make_call_config"].assert_called_once()
         rebuild = m["make_call_config"].call_args
         assert rebuild.args[0] is compiled._distributed_config
         assert rebuild.args[1] is rc
-        # The freshly built config (not None) is what reaches _dispatch.
         assert (
             m["submit_dispatch"].call_args.args[self._CALL_CONFIG_ARG] is m["make_call_config"].return_value
         )
-        rt.close()
 
-    def test_run_method_forwards_per_dispatch_config(self, patched_setup):
-        from pypto.runtime import RunConfig  # noqa: PLC0415
-
+    def test_run_inherits_capacities_across_prepared_programs(self, patched_setup):
         m = patched_setup
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
-
-        rc = RunConfig(platform="a2a3sim", ring_dep_pool=256)
-        rt.run(compiled, _resident(rt, (16, 16)), config=rc)
-
-        # rt.run(...) honors the same per-dispatch ring sizing as rt(...).
+        first = _fake_compiled([], [])
+        second = _fake_compiled([], [])
+        rc = RunConfig(ring_dep_pool=256)
+        with DistributedWorker([first, second], config=rc) as rt:
+            rt.run(first, config=rc)
+            rt.run(second)
+            with pytest.raises(ValueError, match="ring_dep_pool"):
+                rt.register(second)(config=RunConfig(ring_dep_pool=512))
+        m["worker"].init.assert_called_once()
         assert m["make_call_config"].call_count == 2
-        assert m["make_call_config"].call_args.args[1] is rc
-        rt.close()
+        assert m["make_call_config"].call_args_list[0].args[1] is rc
+        assert m["submit_dispatch"].call_count == 2
+
+    def test_mutating_preparation_config_cannot_resize_worker(self, patched_setup):
+        compiled = _fake_compiled([], [])
+        initial = RunConfig(ring_heap=[4096, 0, 8192, 0])
+        with DistributedWorker(compiled, config=initial) as rt:
+            assert isinstance(initial.ring_heap, list)
+            initial.ring_heap[0] *= 2
+            with pytest.raises(ValueError, match="ring_heap"):
+                rt.submit(compiled, config=initial)
+            patched_setup["submit_dispatch"].assert_not_called()
+            rt(config=RunConfig(ring_heap=[4096, 0, 8192, 0]))
+        patched_setup["submit_dispatch"].assert_called_once()
+
+    def test_default_worker_rejects_late_sizes_before_dispatch(self, patched_setup):
+        compiled = _fake_compiled([], [])
+        with DistributedWorker(compiled) as rt:
+            with pytest.raises(ValueError, match="ring_task_window"):
+                rt(config=RunConfig(ring_task_window=64))
+            patched_setup["make_call_config"].assert_not_called()
+            patched_setup["submit_dispatch"].assert_not_called()
 
 
 class TestPreparedSwimlaneTwoPass:
@@ -924,7 +932,7 @@ class TestPreparedSwimlaneTwoPass:
         with (
             patch.object(
                 rt,
-                "_submit_persistent",
+                "_submit_prepared_native",
                 return_value=_ImmediateNativeHandle(),
             ) as submit_persistent,
             patch("pypto.runtime.distributed_runner._collect_l3_swimlane"),
@@ -941,41 +949,29 @@ class TestPreparedSwimlaneTwoPass:
         rt.close()
 
 
-class TestArenaPrewarm:
-    """``init`` prewarms the prebuilt runtime-arena cache with the ring sizing the
-    first dispatch will use, so the ~800ms cold build lands at prepare() time
-    rather than inside the first (usually timed) dispatch.
-    """
+class TestRuntimeEnvAtInit:
+    @pytest.mark.parametrize("one_shot", [True, False], ids=["one-shot", "prepared"])
+    def test_ring_capacities_reach_worker_initialization(self, patched_setup, one_shot):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
-    def test_prewarms_with_prepared_baseline_when_no_config(self, patched_setup):
-        m = patched_setup
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled)
+        compiled = _fake_compiled([], [])
+        rc = RunConfig(ring_task_window=[64] * 4, ring_heap=[4096, 0, 8192, 0], ring_dep_pool=[256] * 4)
+        if one_shot:
+            _execute_distributed(compiled, [], config=rc)
+            patched_setup["dispatch"].assert_called_once()
+        else:
+            with DistributedWorker(compiled, config=rc) as rt:
+                patched_setup["make_call_config"].assert_not_called()
+                rt()
+            patched_setup["submit_dispatch"].assert_called_once()
 
-        # No worker RunConfig → the program's baseline CallConfig (the same one
-        # config-less dispatches reuse) is what init prewarms with; no rebuild.
-        assert m["make_call_config"].call_count == 1
-        assert m["worker"].init.call_args.kwargs["prewarm_config"] is m["make_call_config"].return_value
-        rt.close()
-
-    def test_prewarms_with_worker_config_ring_sizing(self, patched_setup):
-        from pypto.runtime import RunConfig  # noqa: PLC0415
-
-        m = patched_setup
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rc = RunConfig(platform="a2a3sim", ring_heap=4 * 1024 * 1024)
-
-        rt = DistributedWorker(compiled, rc)
-
-        # A worker RunConfig builds a second CallConfig from (program
-        # DistributedConfig, rc) — the same construction a dispatch with rc uses,
-        # so the prewarmed arena's sizing key matches that dispatch's.
-        assert m["make_call_config"].call_count == 2
-        prewarm_build = m["make_call_config"].call_args
-        assert prewarm_build.args[0] is compiled._distributed_config
-        assert prewarm_build.args[1] is rc
-        assert m["worker"].init.call_args.kwargs["prewarm_config"] is m["make_call_config"].return_value
-        rt.close()
+        init = patched_setup["worker"].init
+        init.assert_called_once()
+        env = init.call_args.kwargs["runtime_env"]
+        assert env.ring_task_window == [64] * 4
+        assert env.ring_heap == [4096, 0, 8192, 0]
+        assert env.ring_dep_pool == [256] * 4
+        patched_setup["make_call_config"].assert_called_once()
 
 
 class TestPerCallValidation:
@@ -1958,6 +1954,43 @@ class TestWorkerConstruction:
         assert patched_setup["construct"].call_args.kwargs["startup_timeout_s"] == 1800.0
         rt.close()
 
+    def test_prepare_enables_sdma_before_transport_selection(self, patched_setup):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a2a3"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+
+        with DistributedCompiledProgram.prepare(compiled, enable_sdma=True):
+            options = patched_setup["construct"].call_args.kwargs
+            assert options["enable_sdma"] is True
+            assert options["use_direct_mpi"] is False
+
+    @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
+    @pytest.mark.parametrize("peer", [False, True], ids=["local", "mapped-peer"])
+    def test_internal_host_domain_sdma_without_prefetch(self, patched_setup, one_shot, peer):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
+
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a2a3"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+        entry = SimpleNamespace(_requires_host_domain=True)
+        if peer:
+            entry._requires_sdma = True
+        patched_setup["load_entry"].return_value = (entry, None)
+
+        if one_shot:
+            _execute_distributed(compiled, [])
+        else:
+            # Only the second program has a Host domain. Its requirements must
+            # affect the shared worker before the transport is chosen.
+            first = _fake_compiled([], [])
+            first.platform = compiled.platform
+            patched_setup["load_entry"].side_effect = [(SimpleNamespace(), None), (entry, None)]
+            with DistributedWorker([first, compiled]):
+                assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (not peer)
+        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is peer
+
     @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
     def test_mpi_startup_error_preserves_cause_and_suggests_mailbox(self, patched_setup, one_shot):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
@@ -2421,7 +2454,6 @@ class TestMultiProgram:
         with patch("pypto.runtime.distributed_runner.DistributedWorker") as fake_worker:
             DistributedCompiledProgram.prepare(primary, persistent=True)
         assert fake_worker.call_args.kwargs["persistent"] is True
-        assert fake_worker.call_args.kwargs["reset_persistent_windows"] is None
 
     def test_prepare_forwards_inherited_host_tensors(self):
         """The documented entry point is ``compiled.prepare(inherited_host_tensors=...)``.
@@ -2801,49 +2833,20 @@ class TestDfxCounterWiring:
         monkeypatch.setattr(dr, "_submit_dispatch", _fake_submit)
         worker = dr.DistributedWorker.__new__(dr.DistributedWorker)
         worker._persistent = False
+        worker._persistent_error = None
         worker._w = object()
         worker._dfx_dispatch_idx = {}
-        state = {"entry_fn": None, "chip_cids": {}, "sub_ids": {}, "device_nums": 1, "window_sources": {}}
-
-        assert worker._submit_prepared_native(state, {}, None, [], []) == "handle"
-        assert seen["dfx_dispatch_idx"] is worker._dfx_dispatch_idx
-
-    def test_persistent_request_passes_the_worker_counter(self, monkeypatch):
-        import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
-
-        seen: dict[str, object] = {}
-
-        def _fake_reset(_orch: object, _chip_cids: object, **kwargs: object) -> None:
-            seen.update(kwargs)
-
-        class _FakeWorker:
-            def submit(self, request):  # noqa: ANN001
-                request(object(), None, None)
-                return "handle"
-
-        monkeypatch.setattr(dr, "_reset_dfx_dispatch_state", _fake_reset)
-        worker = dr.DistributedWorker.__new__(dr.DistributedWorker)
-        worker._persistent_error = None
-        worker._persistent_error_reported = False
-        worker._persistent_domains_by_program = {}
-        worker._reset_persistent_windows = False
-        worker._dfx_dispatch_idx = {}
-        worker._w = _FakeWorker()
-
-        def _entry(*_args: object, **_kwargs: object) -> None:
-            return None
-
         state = {
-            "persistent_id": "p",
+            "entry_fn": None,
             "chip_cids": {},
             "sub_ids": {},
             "device_nums": 1,
-            "entry_fn": _entry,
             "window_sources": {},
+            "domain_prefix": "",
         }
 
-        assert worker._submit_persistent(state, {}, None, [], []) == "handle"
-        assert seen["dispatch_idx"] is worker._dfx_dispatch_idx
+        assert worker._submit_prepared_native(state, {}, None, []) == "handle"
+        assert seen["dfx_dispatch_idx"] is worker._dfx_dispatch_idx
 
 
 def _write_dfx_dispatch_dirs(dfx: Path, *rels: str) -> None:
@@ -3541,13 +3544,11 @@ class _BoolStrictCallConfig:
     """
 
     def __init__(self) -> None:
-        self.aicpu_thread_num = 0
         self.enable_dump_args = 0
         self.enable_pmu = 0
         self.enable_scope_stats = False
         self.enable_chip_swimlane: Any = 0
         self.output_prefix = ""
-        self.runtime_env = SimpleNamespace(ring_task_window=0, ring_heap=0, ring_dep_pool=0)
         self._enable_dep_gen = False
 
     @property
@@ -3689,7 +3690,6 @@ class _PersistentDomainHandle:
         self.released = False
         self.freed = False
         self.release_error: BaseException | None = None
-        self.free_on_release = True
 
     def buffer_range(self, name):
         offset = 0
@@ -3717,18 +3717,16 @@ class _PersistentDomainHandle:
                 if self.worker._live_domains.get(self.name) is self:
                     self.worker._live_domains.pop(self.name)
                 return
-        self._free_from_global_registry(from_close=False)
+        self._free_from_global_registry()
 
     def close_sweep(self) -> None:
         """Model Worker.close()'s direct global live-domain sweep."""
         self.close_sweep_count += 1
         self.released = True
-        self._free_from_global_registry(from_close=True)
+        self._free_from_global_registry()
 
-    def _free_from_global_registry(self, *, from_close: bool) -> None:
+    def _free_from_global_registry(self) -> None:
         if self.freed:
-            return
-        if not from_close and not self.free_on_release:
             return
         if self.backend_release_count == 0:
             self.backend_release_count = 1
@@ -3744,8 +3742,6 @@ class _PersistentOrch:
         self.worker = worker
         self.allocate_calls: list[dict[str, Any]] = []
         self.reuse_calls: list[dict[str, Any]] = []
-        self.copy_calls: list[tuple[_FakeBuffer, _FakeBuffer, bytes]] = []
-        self.host_buffer_ids: set[int] = set()
         self.handles: list[_PersistentDomainHandle] = []
         self.resources: list[_PersistentRunResources] = []
         self.worker.close.side_effect = self._close_live_domains
@@ -3789,8 +3785,7 @@ class _PersistentOrch:
         raise RuntimeError("run finalization abandoned")
 
     def get_or_allocate_domain(self, **kwargs):
-        # Match Simpler's physical-size constraints so lifecycle tests cannot
-        # reach reset/reuse assertions with domains the real runtime rejects.
+        # Apply the physical-size constraints used by Simpler.
         if kwargs["window_size"] % 64:
             raise ValueError("domain window_size must be a multiple of 64 bytes")
         for buffer in kwargs["buffers"]:
@@ -3814,10 +3809,6 @@ class _PersistentOrch:
                 resources,
                 list(kwargs["buffers"]),
             )
-            if kwargs.get("memory_source") == "host":
-                self.host_buffer_ids.update(
-                    id(buffer) for context in handle.contexts.values() for buffer in context.buffers.values()
-                )
             if initializer := kwargs.get("initializer"):
                 initializer(handle)
             self.handles.append(handle)
@@ -3828,14 +3819,6 @@ class _PersistentOrch:
         resources.live_domains[handle.name] = handle
         resources.requires_ordered_cleanup = True
         return handle
-
-    def copy_to(self, dst: _FakeBuffer, src: _FakeBuffer) -> None:
-        if id(dst) in self.host_buffer_ids:
-            raise ValueError(
-                "Worker.copy_to: use Buffer.shm.buf for CPU copies of Host-source domain buffers"
-            )
-        payload = ctypes.string_at(int(src.base), int(src.nbytes))
-        self.copy_calls.append((dst, src, payload))
 
     def _close_live_domains(self) -> None:
         first_error: BaseException | None = None
@@ -3868,25 +3851,27 @@ def _persistent_entry(
         sub_ids,
         _keep,
         world_size,
-        _domain_provider=None,
+        persistent,
+        domain_prefix,
     ):
-        del orch, _args, config, tensors, callables, sub_ids, _keep
-        assert _domain_provider is not None
+        del _args, config, tensors, callables, sub_ids, _keep
         resource_kwargs = (
             {} if memory_source is None else {"memory_source": memory_source, "workspace_engines": ("urma",)}
         )
-        with _domain_provider(
+        domain = orch.get_or_allocate_domain(
             **resource_kwargs,
-            name="comm_d0",
-            workers=[*range(world_size)],
+            name=domain_prefix + "comm_d0",
+            retain_after_run=persistent,
+            members=[*range(world_size)],
             window_size=window_size,
             buffers=[
                 SimpleNamespace(name=f"buffer_{index}", dtype="opaque", count=size, nbytes=size)
                 for index, size in enumerate(sizes)
             ],
-        ) as domain:
-            seen_handles.append(domain)
+        )
+        seen_handles.append(domain)
 
+    setattr(entry, "_has_internal_domains", True)
     return entry
 
 
@@ -3895,7 +3880,7 @@ def test_window_sources_are_forwarded_only_at_runtime(patched_setup, persistent)
     m = patched_setup
     seen = []
 
-    def entry(*args, _window_sources, _domain_provider=None, **kwargs):
+    def entry(*args, _window_sources, **kwargs):
         seen.append(_window_sources)
 
     setattr(entry, "_window_source_keys", ("engram",))
@@ -3928,11 +3913,13 @@ def test_window_sources_validate_before_worker_init(patched_setup, bindings, pat
 
 
 class TestPersistentDistributedWorker:
-    @pytest.mark.parametrize("reset", [None, False, True])
-    def test_host_domain_reuse_and_reset_policy(self, patched_setup, reset):
+    @pytest.fixture(autouse=True)
+    def _use_real_submit(self, patched_setup):
+        patched_setup["submit_dispatch"].side_effect = _submit_dispatch
+
+    def test_host_domain_reuse_preserves_window_contents(self, patched_setup):
         m = patched_setup
         m["worker"]._live_domains = {}
-        m["worker"].create_buffer.side_effect = lambda size: _FakeBuffer(0, size, host=True)
         orch = _PersistentOrch(m["worker"])
 
         def worker_submit(fn):
@@ -3947,32 +3934,28 @@ class TestPersistentDistributedWorker:
         )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-        rt = DistributedWorker(compiled, persistent=True, reset_persistent_windows=reset)
+        rt = DistributedWorker(compiled, persistent=True)
         arg = _resident(rt, (16, 16))
         try:
             rt(arg)
-            for worker_id, data in handles[0].host_data.items():
-                data[:] = b"\xa5" * 320
-                handles[0][worker_id].actual_window_size = 320
+            for data in handles[0].host_data.values():
+                data[:] = b"\xa5" * len(data)
             m["worker"].create_buffer.reset_mock()
             rt(arg)
             assert handles[0] is handles[1]
             assert len(orch.allocate_calls) == 1
-            assert orch.allocate_calls[0]["memory_source"] == "host"
-            assert orch.allocate_calls[0]["workspace_engines"] == ("urma",)
-            assert orch.copy_calls == []
+            assert len(orch.reuse_calls) == 2
+            for request in orch.reuse_calls:
+                assert request["memory_source"] == "host"
+                assert request["workspace_engines"] == ("urma",)
             m["worker"].create_buffer.assert_not_called()
-            expected_window = b"\xa5" * 256 if reset is False else bytes(256)
             for data in handles[0].host_data.values():
-                assert data == expected_window + b"\xa5" * 64
-                # A leaked memoryview export would prevent resizing on cleanup.
-                data.extend(b"done")
+                assert data == b"\xa5" * 256
         finally:
             rt.close()
 
     @pytest.mark.parametrize("tensor_source", [False, True])
-    @pytest.mark.parametrize("reset", [None, False, True])
-    def test_initialized_host_and_device_reuse_share_reset_policy(self, patched_setup, tensor_source, reset):
+    def test_initialized_window_is_loaded_only_once(self, patched_setup, tensor_source):
         from pypto.runtime.window_sources import make_window_initializer  # noqa: PLC0415
 
         m = patched_setup
@@ -3984,27 +3967,27 @@ class TestPersistentDistributedWorker:
         device_entry = _persistent_entry(64, [])
         loaded = []
 
-        def entry(orch, *args, _window_sources, _domain_provider, **kwargs):
+        def entry(orch, *args, _window_sources, persistent, domain_prefix, **kwargs):
             initializer = make_window_initializer(_window_sources, (("data", "engram", 5),), 1)
             spec = SimpleNamespace(name="data", dtype="opaque", count=5, nbytes=64)
-            with _domain_provider(
-                name="host_table",
-                workers=[1],
+            domain = orch.get_or_allocate_domain(
+                name=domain_prefix + "host_table",
+                retain_after_run=persistent,
+                members=[1],
                 window_size=64,
                 buffers=[spec],
                 memory_source="host",
                 workspace_engines=("urma",),
                 initializer=initializer,
-            ) as domain:
-                loaded.append(domain.host_data[1][:5])
-            device_entry(orch, *args, _domain_provider=_domain_provider, **kwargs)
+            )
+            loaded.append(domain.host_data[1][:5])
+            device_entry(orch, *args, persistent=persistent, domain_prefix=domain_prefix, **kwargs)
 
+        setattr(entry, "_has_internal_domains", True)
         setattr(entry, "_window_source_keys", ("engram",))
         m["load_entry"].return_value = (entry, None)
         compiled = _fake_compiled([_param("a", [16, 16])], [])
-        with DistributedWorker(
-            compiled, persistent=True, reset_persistent_windows=reset, window_sources={"engram": [source]}
-        ) as rt:
+        with DistributedWorker(compiled, persistent=True, window_sources={"engram": [source]}) as rt:
             arg = _resident(rt, (16, 16))
             rt(arg)
             # Reuse must neither reread a closed file nor copy mutated tensor data.
@@ -4013,26 +3996,9 @@ class TestPersistentDistributedWorker:
             else:
                 source.close()
             rt(arg)
-            assert loaded == [b"table", b"table" if reset is False else bytes(5)]
+            assert loaded == [b"table", b"table"]
             assert len(orch.allocate_calls) == 2
-            # Host bytes above follow the same reset policy as the Device
-            # window, but only the Device window may use orch.copy_to.
-            expected_copies = [] if reset is False else [(0, 64)]
-            assert [(dst.owner_worker_id, dst.nbytes) for dst, _src, _payload in orch.copy_calls] == (
-                expected_copies
-            )
-            assert all(payload == bytes(dst.nbytes) for dst, _src, payload in orch.copy_calls)
             assert len(orch.reuse_calls) == 4
-
-    def test_window_reset_requires_persistent_mode(self):
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        with pytest.raises(ValueError, match="requires persistent=True"):
-            DistributedWorker(compiled, reset_persistent_windows=True)
-
-    def test_rejects_artifact_without_domain_provider_hook(self, patched_setup):
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        with pytest.raises(ValueError, match="requires regenerated host orchestration"):
-            DistributedWorker(compiled, persistent=True)
 
     def test_initialization_does_not_require_private_retention_hooks(self, patched_setup):
         m = patched_setup
@@ -4045,26 +4011,9 @@ class TestPersistentDistributedWorker:
         m["worker"].init.assert_called_once()
         rt.close()
 
-    def test_request_run_fences_reuse_and_zero_domain_by_default(self, patched_setup):
+    def test_request_run_fences_reused_domain(self, patched_setup):
         m = patched_setup
         m["worker"]._live_domains = {}
-        created_zero_buffers: list[_FakeBuffer] = []
-        released_zero_buffers: list[_FakeBuffer] = []
-
-        def create_dirty_host_buffer(nbytes: int) -> _FakeBuffer:
-            buffer = _FakeBuffer(0, nbytes, host=True)
-            ctypes.memset(int(buffer.base), 0xA5, nbytes)
-            created_zero_buffers.append(buffer)
-            return buffer
-
-        def release_host_buffer(buffer: _FakeBuffer) -> None:
-            # Simpler holds a non-reentrant submit lock during the callback, so
-            # release is only safe after its run journal has been retired.
-            assert m["worker"]._building_run_resources is None
-            released_zero_buffers.append(buffer)
-
-        m["worker"].create_buffer.side_effect = create_dirty_host_buffer
-        m["worker"].release_buffer.side_effect = release_host_buffer
         orch = _PersistentOrch(m["worker"])
         submit_threads: list[int] = []
 
@@ -4107,28 +4056,10 @@ class TestPersistentDistributedWorker:
         assert [call["name"] for call in orch.allocate_calls] == ["p0:comm_d0"]
         assert len(seen_handles) == 2
         assert seen_handles[0] is seen_handles[1]
-        # The first request receives the freshly-zeroed allocation. The second
-        # resets each of its two named buffers on both workers through Buffer
-        # handles, reusing one runtime-owned host buffer per distinct size.
-        assert [(dst.owner_worker_id, dst.nbytes) for dst, _src, _payload in orch.copy_calls] == [
-            (0, 1 << 20),
-            (1, 1 << 20),
-            (0, 64),
-            (1, 64),
-        ]
-        assert all(payload == bytes(dst.nbytes) for dst, _src, payload in orch.copy_calls)
-        assert [src for _dst, src, _payload in orch.copy_calls] == [
-            created_zero_buffers[0],
-            created_zero_buffers[0],
-            created_zero_buffers[1],
-            created_zero_buffers[1],
-        ]
-        assert released_zero_buffers == created_zero_buffers
-        assert [call.args[0] for call in m["worker"].release_buffer.call_args_list] == created_zero_buffers
         # A retained domain survives both request run-fences and is released
         # once when the persistent worker closes.
-        assert handle.release_count == 1
-        assert handle.close_sweep_count == 0
+        assert handle.release_count == 0
+        assert handle.close_sweep_count == 1
         assert handle.backend_release_count == 1
         assert handle.freed
         assert m["worker"]._live_domains == {}
@@ -4172,146 +4103,9 @@ class TestPersistentDistributedWorker:
         closer.join(timeout=2)
 
         assert not closer.is_alive()
-        assert domain.release_count == 1
+        assert domain.close_sweep_count == 1
         assert domain.backend_release_count == 1
         assert domain.freed
-
-    def test_reused_domain_skips_window_reset_when_disabled(self, patched_setup):
-        m = patched_setup
-        m["worker"]._live_domains = {}
-        orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
-        seen_handles: list[Any] = []
-        m["load_entry"].return_value = (_persistent_entry(64, seen_handles), None)
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-
-        rt = DistributedWorker(compiled, persistent=True, reset_persistent_windows=False)
-        arg = _resident(rt, (16, 16))
-        rt(arg)
-        rt(arg)
-        rt.close()
-
-        assert len(orch.allocate_calls) == 1
-        assert seen_handles[0] is seen_handles[1]
-        assert orch.copy_calls == []
-        assert m["worker"].submit.call_count == 2
-
-    @pytest.mark.parametrize("mapping_nbytes", [4096, 2 << 20])
-    def test_reset_accepts_aligned_physical_window(self, patched_setup, mapping_nbytes):
-        m = patched_setup
-        m["worker"]._live_domains = {}
-        orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
-        seen_handles: list[Any] = []
-        m["load_entry"].return_value = (_persistent_entry(64, seen_handles), None)
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-        rt = DistributedWorker(compiled, persistent=True)
-        arg = _resident(rt, (16, 16))
-        try:
-            rt(arg)
-            # A5 reports its aligned physical mapping; named buffers still
-            # cover only the requested extent, so padding must not be copied.
-            for context in orch.handles[0].contexts.values():
-                context.actual_window_size = mapping_nbytes
-            rt(arg)
-
-            assert len(orch.allocate_calls) == 1
-            assert seen_handles[0] is seen_handles[1]
-            assert [(dst.owner_worker_id, len(payload)) for dst, _src, payload in orch.copy_calls] == [
-                (0, 64),
-                (1, 64),
-            ]
-            assert all(payload == bytes(64) for _dst, _src, payload in orch.copy_calls)
-        finally:
-            rt.close()
-        assert orch.handles[0].backend_release_count == 1
-        assert orch.handles[0].freed
-
-    def test_reset_rejects_undersized_physical_window(self, patched_setup):
-        m = patched_setup
-        m["worker"]._live_domains = {}
-        orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-        rt = DistributedWorker(compiled, persistent=True)
-        arg = _resident(rt, (16, 16))
-        try:
-            rt(arg)
-            # Validate every rank before any copy, including a short mapping
-            # on a later rank after an earlier rank passed the size check.
-            orch.handles[0].contexts[1].actual_window_size = 32
-            with pytest.raises(RuntimeError, match="window.*worker 1"):
-                rt(arg)
-            assert orch.copy_calls == []
-        finally:
-            rt.close()
-
-    def test_reset_rejects_unnamed_window_slack(self, patched_setup):
-        m = patched_setup
-        m["worker"]._live_domains = {}
-        orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
-        m["load_entry"].return_value = (
-            _persistent_entry(128, [], buffer_nbytes=(64,)),
-            None,
-        )
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled, persistent=True)
-        arg = _resident(rt, (16, 16))
-        rt(arg)
-        m["worker"].create_buffer.reset_mock()
-
-        with pytest.raises(RuntimeError, match="named buffers to cover its window"):
-            rt(arg)
-
-        m["worker"].create_buffer.assert_not_called()
-        assert m["worker"].submit.call_count == 1
-        rt.close()
-
-    def test_reset_buffer_is_released_after_failed_run(self, patched_setup):
-        m = patched_setup
-        m["worker"]._live_domains = {}
-        orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled, persistent=True)
-        arg = _resident(rt, (16, 16))
-        rt(arg)
-
-        created: list[_FakeBuffer] = []
-        released: list[_FakeBuffer] = []
-
-        def create_dirty_host_buffer(nbytes: int) -> _FakeBuffer:
-            buffer = _FakeBuffer(0, nbytes, host=True)
-            ctypes.memset(int(buffer.base), 0xA5, nbytes)
-            created.append(buffer)
-            return buffer
-
-        def release_after_run(buffer: _FakeBuffer) -> None:
-            assert m["worker"]._building_run_resources is None
-            released.append(buffer)
-
-        m["worker"].create_buffer.side_effect = create_dirty_host_buffer
-        m["worker"].release_buffer.side_effect = release_after_run
-        original_copy_to = orch.copy_to
-
-        def fail_copy(dst: _FakeBuffer, src: _FakeBuffer) -> None:
-            original_copy_to(dst, src)
-            raise RuntimeError("persistent reset copy failed")
-
-        orch.copy_to = fail_copy
-        with pytest.raises(RuntimeError, match="persistent reset copy failed"):
-            rt(arg)
-
-        assert len(created) == 1
-        assert released == created
-        assert orch.copy_calls[-1][2] == bytes(64)
-        rt.close()
 
     def test_task_args_stay_alive_through_request_drain(self, patched_setup):
         m = patched_setup
@@ -4332,9 +4126,8 @@ class TestPersistentDistributedWorker:
             sub_ids,
             _keep,
             world_size,
-            _domain_provider=None,
         ):
-            del orch, _args, config, tensors, callables, sub_ids, world_size, _domain_provider
+            del orch, _args, config, tensors, callables, sub_ids, world_size
             nonlocal task_args_ref
             task_args = TaskArgsSentinel()
             task_args_ref = weakref.ref(task_args)
@@ -4382,7 +4175,6 @@ class TestPersistentDistributedWorker:
         rt = DistributedWorker(
             [compiled_a, compiled_b],
             persistent=True,
-            reset_persistent_windows=True,
         )
         arg = _resident(rt, (16, 16))
         rt.run(compiled_a, arg)
@@ -4394,15 +4186,10 @@ class TestPersistentDistributedWorker:
         assert [call["name"] for call in orch.allocate_calls] == ["p0:comm_d0", "p1:comm_d0"]
         assert seen_a[0] is seen_a[1]
         assert seen_a[0] is not seen_b[0]
-        # Only program A is reused; program B's first use needs no reset.
-        assert [(dst.owner_worker_id, dst.nbytes) for dst, _src, _payload in orch.copy_calls] == [
-            (0, 64),
-            (1, 64),
-        ]
         # Isolation does not change final ownership: each retained domain is
         # released exactly once when the shared persistent worker closes.
-        assert [handle.release_count for handle in orch.handles] == [1, 1]
-        assert [handle.close_sweep_count for handle in orch.handles] == [0, 0]
+        assert [handle.release_count for handle in orch.handles] == [0, 0]
+        assert [handle.close_sweep_count for handle in orch.handles] == [1, 1]
         assert [handle.backend_release_count for handle in orch.handles] == [1, 1]
 
     def test_domain_release_error_reaches_close(self, patched_setup):
@@ -4420,34 +4207,11 @@ class TestPersistentDistributedWorker:
         with pytest.raises(RuntimeError, match="persistent domain release failed"):
             rt.close()
 
-        assert handle.release_count == 1
+        assert handle.release_count == 0
         assert handle.close_sweep_count == 1
-        # Worker.close() observes the cached backend failure instead of
-        # issuing the collective release a second time.
         assert handle.backend_release_count == 1
         assert not handle.freed
         assert m["worker"]._live_domains == {"p0:comm_d0": handle}
-        m["worker"].close.assert_called_once_with()
-
-    def test_unfreed_domain_release_reaches_close(self, patched_setup):
-        m = patched_setup
-        orch = _PersistentOrch(m["worker"])
-        m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
-        m["load_entry"].return_value = (_persistent_entry(64, []), None)
-        compiled = _fake_compiled([_param("a", [16, 16])], [])
-        rt = DistributedWorker(compiled, persistent=True)
-        rt(_resident(rt, (16, 16)))
-        handle = orch.handles[0]
-        handle.free_on_release = False
-
-        with pytest.raises(RuntimeError, match="did not free.*p0:comm_d0"):
-            rt.close()
-
-        assert handle.release_count == 1
-        assert handle.close_sweep_count == 1
-        assert handle.backend_release_count == 1
-        assert handle.freed
-        assert m["worker"]._live_domains == {}
         m["worker"].close.assert_called_once_with()
 
     def test_dispatch_error_defers_domain_to_worker_close(self, patched_setup):
@@ -4456,28 +4220,13 @@ class TestPersistentDistributedWorker:
         orch = _PersistentOrch(m["worker"])
         m["worker"].submit.side_effect = lambda fn: (orch.run(fn), _ImmediateNativeHandle())[1]
 
-        def failing_entry(
-            orch,
-            _args,
-            config,
-            *,
-            tensors,
-            callables,
-            sub_ids,
-            _keep,
-            world_size,
-            _domain_provider=None,
-        ):
-            del orch, _args, config, tensors, callables, sub_ids, _keep
-            assert _domain_provider is not None
-            with _domain_provider(
-                name="comm_d0",
-                workers=[*range(world_size)],
-                window_size=64,
-                buffers=[SimpleNamespace(name="signal", dtype="opaque", count=64, nbytes=64)],
-            ):
-                raise RuntimeError("persistent dispatch failed")
+        acquire = _persistent_entry(64, [])
 
+        def failing_entry(*args, **kwargs):
+            acquire(*args, **kwargs)
+            raise RuntimeError("persistent dispatch failed")
+
+        setattr(failing_entry, "_has_internal_domains", True)
         m["load_entry"].return_value = (failing_entry, None)
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled, persistent=True)
@@ -4554,9 +4303,8 @@ class TestPersistentDistributedWorker:
             sub_ids,
             _keep,
             world_size,
-            _domain_provider=None,
         ):
-            del orch, _args, config, tensors, callables, sub_ids, _keep, world_size, _domain_provider
+            del orch, _args, config, tensors, callables, sub_ids, _keep, world_size
 
         m["load_entry"].return_value = (persistent_entry, None)
         compiled = _fake_compiled([_param("a", [16, 16])], [])
@@ -5153,12 +4901,44 @@ def test_host_domain_runtime_capability_check():
     validate_host_domain_runtime(InitializingOrch, initialized=True)
 
 
-def test_persistent_domain_identity_includes_source_and_workspace():
-    base = {"workers": [0, 1], "window_size": 256, "buffers": []}
-    device = DistributedWorker._persistent_domain_spec(base)
-    host = DistributedWorker._persistent_domain_spec({**base, "memory_source": "host"})
-    urma = DistributedWorker._persistent_domain_spec({**base, "workspace_engines": ("urma",)})
-    assert len({device, host, urma}) == 3
+def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_path):
+    from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
+
+    # remote_load requires mapped peers but does not request a prefetch workspace.
+    param = _ParamInfo("table", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)
+    compiled = _fake_compiled([param], [])
+    compiled.output_dir = tmp_path
+    compiled.platform = "a2a3"
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+    entry, _ = patched_setup["load_entry"].return_value
+    entry._window_requirements = {0: (True, (), "mapped")}
+
+    monkeypatch.setitem(
+        sys.modules, "simpler.comm_domain", SimpleNamespace(normalize_workspace_engines=tuple)
+    )
+    interface = sys.modules["simpler.task_interface"]
+    monkeypatch.setattr(interface, "MAX_TENSOR_DIMS", 5, raising=False)
+    monkeypatch.setattr(interface, "AddressSpace", SimpleNamespace(HOST="host"), raising=False)
+    monkeypatch.setattr(interface, "CommBufferSpec", SimpleNamespace, raising=False)
+    allocate = patched_setup["worker"]._orch.allocate_domain
+    native = allocate.return_value
+    native.ref = MagicMock(owner_instance_id=b"instance", domain_id=1, generation=1)
+    native.freed = False
+    native.release.side_effect = lambda: setattr(native, "freed", True)
+
+    with DistributedWorker(compiled, enable_sdma=True) as worker:
+        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is True
+        with worker.create_comm_domain(
+            members=[0, 1],
+            buffers=[DomainBufferSpec("table", (4,), DataType.FP32)],
+            memory_source="host",
+            workspace_engines=("sdma",),
+            window_sources={"table": [torch.zeros(4), torch.ones(4)]},
+        ) as domain:
+            assert allocate.call_args.kwargs["workspace_engines"] == ("sdma",)
+            worker.submit(compiled, domain.tensor("table")).result()
+            patched_setup["submit_dispatch"].assert_called_once()
 
 
 def _external_window_domain(worker, domain_id):
@@ -5317,10 +5097,8 @@ def test_abandoned_submit_retains_resources_through_close_retry(patched_setup, e
     native = MagicMock(done=True, _finalization_abandoned=True)
     native.result.side_effect = RuntimeError("native cancellation unsettled")
     native_worker = patched_setup["worker"]
-    cleanup = MagicMock()
 
-    def abandon(_state, _tensors, _config, _keepalive, callbacks):
-        callbacks.append(cleanup)
+    def abandon(_state, _tensors, _config, _keepalive):
         native_worker._abandoned_run_handles.append(native)
         raise KeyboardInterrupt("submit interrupted")
 
@@ -5338,7 +5116,6 @@ def test_abandoned_submit_retains_resources_through_close_retry(patched_setup, e
     with pytest.raises(RuntimeError, match="teardown not complete"):
         worker.close()
     assert frame.in_use and frame.keepalive
-    cleanup.assert_not_called()
     domain._native.release.assert_not_called()
     native_worker.release_buffer.assert_not_called()
 
@@ -5346,8 +5123,6 @@ def test_abandoned_submit_retains_resources_through_close_retry(patched_setup, e
     worker.close()
     assert not frame.in_use
     assert not frame.keepalive
-    assert not frame.cleanup
-    cleanup.assert_not_called()  # Native whole-worker teardown reclaimed the buffers.
 
 
 def test_terminal_failure_retires_frame_before_concurrent_release(patched_setup, external_window_worker):
@@ -5451,7 +5226,11 @@ def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
     monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", release)
 
     tensor = worker.alloc_tensor((4,), torch.float32, worker_id=1)
-    assert isinstance(tensor, MpiDeviceTensor)
+    assert type(tensor) is DeviceTensor and tensor.is_mpi
+    assert tensor.worker_id == 1 and tensor.buffer is handle
+    with pytest.raises(AttributeError, match="data_ptr"):
+        _ = tensor.data_ptr
+    handles = {tensor}
     allocate.assert_called_once_with(worker._w, 16, worker_id=7)
     with pytest.raises(ValueError, match="owning logical rank 1, got worker_id=0"):
         worker.free_tensor(tensor, worker_id=0)
@@ -5462,6 +5241,7 @@ def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
     worker.free_tensor(tensor)
     worker.free_tensor(tensor)
     assert release.call_count == 2
+    assert tensor in handles and tensor.buffer is handle and tensor.worker_id == 1
     assert all(
         entry.args == (worker._w, handle) and entry.kwargs == {"worker_id": 7}
         for entry in release.call_args_list
@@ -5499,7 +5279,7 @@ def test_mpi_copy_keeps_temporary_host_tensor_alive(patched_setup, monkeypatch, 
     copy = MagicMock(side_effect=copy_with_live_host)
     with DistributedWorker(_fake_compiled([_param("a", [2, 4])], [])) as rt:
         device = rt.alloc_tensor((4,), torch.float32)
-        assert isinstance(device, MpiDeviceTensor)
+        assert type(device) is DeviceTensor and device.is_mpi
         with pytest.raises(TypeError, match=r"require a host torch\.Tensor, got int"):
             if upload:
                 rt.copy_to(device, 0)
@@ -5549,7 +5329,7 @@ def test_mpi_copy_reports_invalid_range(
     host = torch.zeros(4, dtype=torch.float32)
     with DistributedWorker(_fake_compiled([], [])) as rt:
         device = rt.alloc_tensor((6,), torch.float32)
-        assert isinstance(device, MpiDeviceTensor)
+        assert type(device) is DeviceTensor and device.is_mpi
         with pytest.raises(ValueError, match=expected):
             if upload:
                 rt.copy_to(device, host, nbytes, dst_offset=device_offset, src_offset=host_offset)

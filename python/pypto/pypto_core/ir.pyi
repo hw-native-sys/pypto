@@ -2354,8 +2354,7 @@ class ScopeKind(enum.Enum):
     """Runtime orchestration scope (SIMPLER_SCOPE wrapper, manual on/off)."""
 
     CommDomain = 6
-    """Comm-domain scope (with orch.allocate_domain(...) wrapper for host_orch
-    window buffers)."""
+    """Comm-domain scope for HOST window buffers."""
 
     SplitAiv = 7
     """Explicit AIV-split region (pl.split_aiv, nestable in loops/conditionals)."""
@@ -2654,10 +2653,9 @@ class RuntimeScopeStmt(ScopeStmt):
 class CommDomainScopeStmt(ScopeStmt):
     """CommDomain scope: wraps host_orch use sites of a comm-domain's WindowBuffers.
 
-    Codegen lowers each instance to a
-    ``with orch.allocate_domain(name=..., workers=..., window_size=...,
-    buffers=[CommBufferSpec(...)]) as __comm_d<n>:`` block at the top of the
-    host orchestration function, then emits ``body`` inside that block.
+    Codegen acquires the domain before emitting ``body``. The generated HOST
+    entry reuses the Worker's domain unless the caller supplies a scoped
+    allocation policy.
 
     Synthesized by the ``MaterializeCommDomainScopes`` pass. The Python printer
     preserves it with private ``pl._dump.comm_domain(...)`` syntax, including

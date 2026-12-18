@@ -58,7 +58,9 @@ AutoDeriveTaskDependencies 从相同的入口存储历史分别分析两条分�
 用户 manual scope 继续使用原有显式依赖。
 
 单一 launch 专用的编译器 GM pipe scratch 分配随 launch 移入正分支，
-以保持分配大小推导与 dispatch 相邻。用户输出分配保留在 guard 外；
+以保持分配大小推导与 dispatch 相邻。用户输出分配保留在 guard 外。
+launch 仍返回工作区，但空分支没有对应分配，所以两个分支都不 yield
+这个未使用的返回槽。任务 ID 投影仍使用原 launch 的索引。
 共享编译器 scratch 会报错。Graph 函数内的动态 launch 仍受 Graph 验证限制。
 
 ## API 与属性

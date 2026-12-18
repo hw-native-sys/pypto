@@ -34,7 +34,7 @@ Program layers:
 
 Golden: ``c[r] == torch.matmul(a[r], b)`` for ``r in {0, 1}``.
 
-Driven by 2 devices via ``DistributedConfig(device_ids=device_ids[:2], ...)``.
+Driven by 2 devices via ``@pytest.mark.multi_card(2)``.
 """
 
 import sys
@@ -43,14 +43,20 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 M0 = 64
 K = 64
 N = 64
 # INT32 Vec tiles: cols * 4 must be >= 32 bytes for row alignment (8 cols -> 32 B).
 COMM_ANCHOR_COLS = 8
+
+
+def _gemm_inputs() -> tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(42)
+    a = torch.randn(2, M0, K, dtype=torch.float32, generator=generator)
+    b = torch.randn(K, N, dtype=torch.float32, generator=generator)
+    return a, b
 
 
 def _expected_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -120,31 +126,22 @@ def _build_gemm_program():
 class TestL3Gemm:
     """L3 distributed runtime: 2-rank sharded-A GEMM."""
 
-    def test_gemm_two_rank_sharded_a(self, test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"two-rank GEMM needs 2 devices, got {device_ids}")
-
-        program = _build_gemm_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        torch.manual_seed(42)
-        a = torch.randn(2, M0, K, dtype=torch.float32)  # shard dim 0 == rank
-        b = torch.randn(K, N, dtype=torch.float32)  # shared across ranks
-        c = torch.zeros(2, M0, N, dtype=torch.float32)
-
-        compiled(a, b, c)
-
-        expected = _expected_gemm(a, b)
-        assert torch.allclose(c, expected, rtol=1e-5, atol=1e-5), (
-            f"GEMM mismatch: max diff = {(c - expected).abs().max().item()}"
-        )
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_gemm_program,
+            inputs={
+                ("a", "b"): _gemm_inputs,
+                "c": st.zeros((2, M0, N), pl.FP32),
+            },
+            golden=lambda t: _expected_gemm(t["a"], t["b"]),
+            rtol=1e-5,
+            atol=1e-5,
+            name="l3_gemm_two_rank_sharded_a",
+        ),
+    )
+    def test_gemm_two_rank_sharded_a(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

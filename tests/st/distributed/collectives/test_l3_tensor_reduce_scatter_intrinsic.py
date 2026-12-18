@@ -23,8 +23,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 
@@ -132,48 +131,37 @@ def _build_reduce_scatter_program(n_ranks: int, reduce_op):
     return ReduceScatterIntrinsicNRank
 
 
-class TestL3TensorReduceScatterIntrinsic:
-    """L3 distributed runtime: N-rank reduce-scatter via ``pld.tensor.reduce_scatter``.
-
-    Validates that the lowered composite produces an on-board result
-    bit-identical to the hand-written ``test_l3_reduce_scatter.py`` reference.
-    """
-
-    @pytest.mark.parametrize(
-        ("reduce_op", "op_name"),
-        [
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks, op=reduce_op: _build_reduce_scatter_program(r, op),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, n_ranks * SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks, on=op_name: _make_rank_inputs(r, on),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+                },
+                name=f"l3_tensor_rs_intrinsic_{op_name}_p{n_ranks}",
+                golden=lambda t, op=reduce_op: _expected_reduce_scatter(t["inputs"], op),
+                atol=1e-8,
+            ),
+            marks=pytest.mark.multi_card(n_ranks),
+        )
+        for reduce_op, op_name in (
             (pld.ReduceOp.Sum, "sum"),
             (pld.ReduceOp.Max, "max"),
             (pld.ReduceOp.Min, "min"),
             (pld.ReduceOp.Prod, "prod"),
-        ],
-    )
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_reduce_scatter_intrinsic(self, test_config, device_ids, n_ranks, reduce_op, op_name):
-        """Compile and run mesh reduce-scatter for P=2 or P=4; skip when devices are scarce."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"reduce-scatter P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_reduce_scatter_program(n_ranks, reduce_op)
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
         )
-
-        inputs = _make_rank_inputs(n_ranks, op_name)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_reduce_scatter(inputs, reduce_op)
-        assert torch.allclose(outputs, expected), (
-            f"reduce-scatter intrinsic ({op_name}) P={n_ranks} mismatch: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_reduce_scatter_intrinsic(case_run):
+    """L3 distributed runtime: N-rank reduce-scatter via ``pld.tensor.reduce_scatter``."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

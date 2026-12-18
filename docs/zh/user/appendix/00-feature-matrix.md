@@ -2,6 +2,8 @@
 
 什么在哪里被支持，以及那些你会在 dump 里读到、却很少手写的类型。
 
+按使用场景查找接口，请参见[A5 新特性](02-a5-features.md)。
+
 ## Backend
 
 PyPTO 面向两代 Ascend。`backend_type` 在编译期选择其一，它同时改变所跑的 pass 与所发出的 ISA。

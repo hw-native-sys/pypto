@@ -20,9 +20,45 @@ from pypto.language.parser import ParserError
 
 def test_load_signature():
     params = inspect.signature(pl.reg.load).parameters
-    assert list(params) == ["tile", "offset", "lanes", "block_stride"]
+    assert list(params) == ["tile", "offset", "lanes", "block_stride", "repeat_block"]
     assert params["block_stride"].kind == inspect.Parameter.KEYWORD_ONLY
     assert params["block_stride"].default is None
+    assert params["repeat_block"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert params["repeat_block"].default is False
+
+
+@pytest.mark.parametrize("dtype", [pl.FP32, pl.UINT32])
+def test_repeat_block_load_roundtrip(dtype):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        src: pl.Tile[[16], dtype, pl.Mem.Vec],
+        dst: pl.InOut[pl.Tile[[64], dtype, pl.Mem.Vec]],
+    ):
+        with pl.reg_scope():
+            # The last eight elements of src fill the whole register.
+            value = pl.reg.load(src, 8, lanes=64, repeat_block=True)
+            _out = pl.reg.store(dst, value=value)
+
+    printed = python_print(kernel, format=False)
+    assert "repeat_block=True" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
+
+
+def test_load_omits_disabled_repeat_block():
+    src = ir.Var("src", ir.TileType([64], DataType.FP32, memory_space=ir.MemorySpace.Vec), ir.Span.unknown())
+    for load in (pl.reg.load(src, lanes=64), pl.reg.load(src, lanes=64, repeat_block=False)):
+        call = load.unwrap()
+        assert isinstance(call, ir.Call) and "repeat_block" not in call.kwargs
+    # Even a unit stride explicitly selects the strided load path.
+    with pytest.raises(ValueError, match="repeat_block.*block_stride"):
+        pl.reg.load(src, lanes=64, block_stride=1, repeat_block=True)
+
+
+@pytest.mark.parametrize("repeat", [0, 1, "True", None])
+def test_load_rejects_non_boolean_repeat_block(repeat):
+    src = ir.Var("src", ir.TileType([64], DataType.FP32, memory_space=ir.MemorySpace.Vec), ir.Span.unknown())
+    with pytest.raises(TypeError, match="repeat_block must be a compile-time bool"):
+        pl.reg.load(src, lanes=64, repeat_block=repeat)
 
 
 def test_dynamic_active_mask_roundtrip():
@@ -36,6 +72,28 @@ def test_dynamic_active_mask_roundtrip():
     printed = python_print(kernel, format=False)
     restored = pl.parse(printed)
     ir.assert_structural_equal(kernel, restored, enable_auto_mapping=True)
+
+
+def test_controlled_predication_roundtrip():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        src: pl.Tile[[256], pl.UINT8, pl.MemorySpace.Vec],
+        count: pl.Scalar[pl.INDEX],
+        bits: pl.Scalar[pl.UINT8],
+    ):
+        with pl.reg_scope():
+            x = pl.reg.load(src, lanes=256)
+            active = pl.reg.active_mask(count, lanes=256)
+            low = pl.reg.compares(x, 32, active, predicate="lt")
+            high = pl.reg.mask_not(low, control_mask=active)
+            selected = pl.reg.mask_or(low, high, control_mask=active)
+            flip = pl.reg.broadcast(bits, mask=high, lanes=256, dtype=pl.UINT8)
+            key = pl.reg.bitwise_xor(x, flip, selected, pmode="merge")
+            _out = pl.reg.store(src, value=key)
+
+    printed = python_print(kernel, format=False)
+    assert 'pmode="merge"' in printed or "pmode='merge'" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
 
 
 def test_reg_region_roundtrip():
@@ -640,6 +698,11 @@ def kernel(dst: pl.Tile[{shape}, pl.UINT32, pl.MemorySpace.Vec, {view}]):
         ("other = pl.reg.squeeze_store_init(dst)", "cannot nest"),
         ("observed = pl.reg.load(dst, lanes=64)", "Flush"),
         ("observed = pl.reg.gather(dst, value, keep)", "Flush"),
+        (
+            "observed = pl.cast(pl.tile.read(dst, [0]), pl.INT16)\n"
+            "        written = pl.reg.squeeze_store_flush(ureg, dst)",
+            "Flush the squeeze stream",
+        ),
         ("pass", "must be flushed"),
         ("return", "ReturnStmt is not supported"),
         ("if True:\n            written = pl.reg.squeeze_store_flush(ureg, dst)", "conditionals"),

@@ -196,7 +196,8 @@ class P:
         for stmt in _iter_stmts(kernel.body)
         if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint.startswith("result_ctx")
     )
-    assert ctx.value is kernel.params[-2]  # dst_ctx, followed by src_ctx
+    assert kernel.params[1].name_hint.startswith("dst")
+    assert ctx.value is kernel.params[-1]  # src_ctx, followed by dst_ctx
 
 
 @pytest.mark.parametrize("op", ["pld.tensor.get_async_event", "pld.tile.get_async", "pld.tile.put_async"])
@@ -306,6 +307,7 @@ def test_verifier_pairs_tile_transfer_in_its_branch_and_iteration(
             _verify_async_handles(program)
 
 
+@pytest.mark.parametrize("direction", ["get", "put"])
 @pytest.mark.parametrize(
     "policy,completion,error",
     [
@@ -317,16 +319,18 @@ def test_verifier_pairs_tile_transfer_in_its_branch_and_iteration(
         ("Final", "wait_event", None),
     ],
 )
-def test_controlled_tile_get_completion(ascend_backend, policy, completion, error):
+def test_controlled_tile_async_completion(ascend_backend, direction, policy, completion, error):
+    dst_type, src_type, window = _TILE_TRANSFER_SIGNATURES[direction]
     done = f"pld.system.{completion}(event)" if completion else ""
     program = pl.parse_program(f"""
 @pl.program
 class P:
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-        session = pld.system.make_session(pld.system.get_comm_ctx(src))
-        _, event = pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.{policy},
-                                      submit_mode=pld.AsyncSubmitMode.DeferAndSubmit, batch_size=2147483647)
+    def kernel(self, dst: {dst_type}, src: {src_type}):
+        session = pld.system.make_session(pld.system.get_comm_ctx({window}))
+        _, event = pld.tile.{direction}_async(
+            dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.{policy},
+            submit_mode=pld.AsyncSubmitMode.DeferAndSubmit, batch_size=2147483647)
         {done}
 """)
     ir.assert_structural_equal(program, pl.parse_program(str(program)))

@@ -286,6 +286,40 @@ def test_binary_schema(name):
         call(name, [vec(), vec()], pmode="merge")
 
 
+def test_xor_merge_requires_explicit_mask_and_is_xor_only():
+    x = vec(256, DataType.UINT8)
+    args = [x, x, mask(256)]
+    result = reg_type(call("bitwise_xor", args, pmode="merge"))
+    assert result.lanes == 256 and result.dtype == DataType.UINT8
+    with pytest.raises(ValueError, match="requires a mask"):
+        call("bitwise_xor", [x, x], pmode="merge")
+    with pytest.raises(ValueError, match="pmode"):
+        call("bitwise_xor", args, pmode="unknown")
+    for name in ("bitwise_and", "bitwise_or", "shift_left", "shift_right"):
+        with pytest.raises(ValueError, match="pmode"):
+            call(name, args, pmode="merge")
+
+
+@pytest.mark.parametrize(
+    "name,args,kwargs",
+    [
+        ("mask_not", [mask()], {}),
+        ("mask_or", [mask(), mask()], {}),
+        ("broadcast", [typed_integer(7, DataType.INT32)], {"lanes": 64, "dtype": DataType.INT32}),
+    ],
+)
+def test_optional_control_mask_validation(name, args, kwargs):
+    result = reg_type(call(name, [*args, mask()], **kwargs))
+    assert result.lanes == 64
+    assert result.kind == (ir.RegKind.VecReg if name == "broadcast" else ir.RegKind.MaskReg)
+    with pytest.raises(ValueError, match="Expected MaskReg"):
+        call(name, [*args, vec()], **kwargs)
+    with pytest.raises(ValueError, match="lane"):
+        call(name, [*args, mask(128)], **kwargs)
+    with pytest.raises(ValueError, match="operand count"):
+        call(name, [*args, mask(), mask()], **kwargs)
+
+
 def test_mask_compare_select_convert_and_generators():
     full = call("full_mask", lanes=64)
     active = call("active_mask", [integer(32)], lanes=64)
@@ -587,6 +621,91 @@ def test_block_strided_load_checks_only_accessed_valid_shape():
     assert reg_type(call("load", [src, integer(0)], lanes=64, block_stride=2)).lanes == 64
     with pytest.raises(ValueError, match="valid_shape"):
         call("load", [src, integer(1)], lanes=64, block_stride=2)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP32, DataType.UINT32])
+def test_repeat_block_reads_one_complete_block(dtype):
+    src = ir.Var("src", ir.TileType([24], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    for offset in (8, 16):
+        loaded = call("load", [src, integer(offset)], lanes=64, repeat_block=True)
+        assert (reg_type(loaded).dtype, reg_type(loaded).lanes) == (dtype, 64)
+        effect = ir.get_reg_memory_effect(loaded)
+        assert effect["access"] == ir.ArgEffect.Read
+        assert (effect["begin"], effect["end"]) == (offset, offset + 8)
+    short = ir.Var("short", ir.TileType([23], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="capacity bounds"):
+        call("load", [short, integer(16)], lanes=64, repeat_block=True)
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        call("load", [src, integer(9)], lanes=64, repeat_block=True)
+
+
+def test_repeat_block_respects_view_and_allocation():
+    base = ir.Var("base", ir.PtrType(), SPAN)
+
+    def load(byte_offset=16, size=48, valid=10):
+        memref = ir.MemRef(base, byte_offset, size, SPAN)
+        view = ir.TileView([valid], [1], integer(2))
+        src = ir.Var("src", ir.TileType([10], DataType.UINT32, memref, view, ir.MemorySpace.Vec), SPAN)
+        return call("load", [src, integer(2)], lanes=64, repeat_block=True)
+
+    # The first address is 16 bytes + (2 + 2) * 4 bytes. Only the final
+    # address needs block alignment. The read ends at the allocation boundary.
+    effect = ir.get_reg_memory_effect(load())
+    assert effect["root"] is base
+    assert (effect["begin"], effect["end"]) == (8, 16)
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        load(byte_offset=12)
+    with pytest.raises(ValueError, match="root capacity"):
+        load(size=47)
+    with pytest.raises(ValueError, match="valid_shape"):
+        load(valid=9)
+
+
+def test_repeat_block_rejects_invalid_load_modes():
+    with pytest.raises(ValueError, match="block_stride"):
+        call("load", [tile(), integer(0)], lanes=64, repeat_block=True, block_stride=1)
+    with pytest.raises(ValueError, match="repeat_block"):
+        call("load", [tile(), integer(0)], lanes=32, repeat_block=True)
+    signed = ir.Var("signed", ir.TileType([64], DataType.INT32, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="FP32 or UINT32"):
+        call("load", [signed, integer(0)], lanes=64, repeat_block=True)
+    dynamic = ir.Var("offset", ir.ScalarType(DataType.INDEX), SPAN)
+    with pytest.raises(ValueError, match="static integer"):
+        call("load", [tile(), dynamic], lanes=64, repeat_block=True)
+
+
+@pytest.mark.parametrize("offset, end", [(256, 2304), (2560, 4608)])
+def test_fp8_scale_load_bounds(offset, end):
+    # Eight records have 256 payload bytes and 32 scale bytes each. Dependencies
+    # span the intervening payloads up to the last byte of the eighth scale.
+    def load(size, lanes=256):
+        src = ir.Var("src", ir.TileType([size], DataType.FP8E4M3FN, memory_space=ir.MemorySpace.Vec), SPAN)
+        return call("load", [src, integer(offset)], lanes=lanes, block_stride=9)
+
+    loaded = load(end)
+    assert (reg_type(loaded).dtype, reg_type(loaded).lanes) == (DataType.FP8E4M3FN, 256)
+    effect = ir.get_reg_memory_effect(loaded)
+    assert (effect["begin"], effect["end"]) == (offset, end)
+    with pytest.raises(ValueError, match="capacity bounds"):
+        load(end - 1)
+    with pytest.raises(ValueError, match="256 lanes"):
+        load(end, lanes=255)
+
+
+@pytest.mark.parametrize("base, origin, offset", [(1, 0, 256), (0, 1, 256), (0, 0, 255)])
+def test_fp8_scale_load_checks_effective_address(base, origin, offset):
+    memref = ir.MemRef(ir.Var("base", ir.PtrType(), SPAN), base, 4608, SPAN)
+    view = ir.TileView([2304], [1], integer(origin))
+    src = ir.Var("src", ir.TileType([2304], DataType.FP8E4M3FN, memref, view, ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        call("load", [src, integer(offset)], lanes=256, block_stride=9)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+def test_other_encoded_loads_remain_contiguous(dtype):
+    src = ir.Var("src", ir.TileType([2304], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="Unsupported block-strided load dtype"):
+        call("load", [src, integer(256)], lanes=256, block_stride=9)
 
 
 def test_schema_fixture_declares_scope_and_future_emitter():

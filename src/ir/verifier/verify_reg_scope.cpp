@@ -519,22 +519,6 @@ class SqueezeStreamChecker : public IRVisitor {
       }
       Error("Squeeze-store state cannot be copied or constructed by another operation", stmt->span_);
     }
-    if (state_ && call &&
-        (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
-         IsOp(call, "reg.scatter"))) {
-      auto target = GetRegMemoryEffect(call).target;
-      auto source_type = As<TileType>(target->GetType());
-      auto dst_type = As<TileType>(destination_->GetType());
-      bool aliases = target == destination_;
-      // Disjoint slices can share an allocation. Overlapping or unknown
-      // windows may observe the pending partial block before flush.
-      if (source_type->memref_ && dst_type->memref_) {
-        aliases |= MemRef::MayAlias(*source_type->memref_, *dst_type->memref_);
-      }
-      if (aliases) {
-        Error("Flush the squeeze stream before accessing its destination or an alias", stmt->span_);
-      }
-    }
     RecordDependencies(stmt->var_.get(), stmt->value_);
     canonical_values_.Record(stmt->var_, stmt->value_);
   }
@@ -649,6 +633,23 @@ class SqueezeStreamChecker : public IRVisitor {
     }
     if (IsOp(call, "reg.squeeze_store_status")) {
       Error("Assign squeeze_store_status to a Tile variable before using it", call->span_);
+    }
+    // A scalar read can be nested in a cast instead of being the assignment RHS.
+    if (state_ && !call->args_.empty() &&
+        (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
+         IsOp(call, "reg.scatter") || IsOp(call, "tile.read"))) {
+      auto target = IsOp(call, "tile.read") ? call->args_[0] : GetRegMemoryEffect(call).target;
+      auto source_type = As<TileType>(target->GetType());
+      auto dst_type = As<TileType>(destination_->GetType());
+      bool aliases = target == destination_;
+      // Disjoint slices can share an allocation. Overlapping or unknown
+      // windows may observe the pending partial block before flush.
+      if (source_type && dst_type && source_type->memref_ && dst_type->memref_) {
+        aliases |= MemRef::MayAlias(*source_type->memref_, *dst_type->memref_);
+      }
+      if (aliases) {
+        Error("Flush the squeeze stream before accessing its destination or an alias", call->span_);
+      }
     }
     if (dependent_ && (IsOp(call, "reg.load") || IsOp(call, "reg.gather"))) {
       dependencies_[dependent_].insert(loops_.begin(), loops_.end());

@@ -28,7 +28,7 @@ buffer 的 signal credit。同一个 buffer 内共享缓存行的多个 view 仍
 | `pld.tensor.put` | push（写本地 → peer） | `Unknown`（副作用） | TPUT |
 | `pld.tensor.get_async` | 异步拉取（peer → 本地 GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
 | `pld.tensor.put_async` | 异步推送（本地 → peer GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
-| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType`（同 src） | builtin collective |
+| `pld.tensor.allreduce` | 对各 rank 的窗口分片做归约 | `DistributedTensorType`（同 src） | 组合算子 / HOST 内置算子 / CHIP 内置算子 |
 | `pld.tensor.barrier` | 跨 rank 同步窗口数据可见性 | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.broadcast` | 将 root rank 的数据复制到所有 rank | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.reduce_scatter` | 跨 rank 规约并分散 | `DistributedTensorType`（同 src） | builtin collective |
@@ -47,14 +47,14 @@ SSA 值而存在。
 
 支持的传输矩阵、使用模式、ABI 说明和失败诊断见[异步传输校验](distributed_async.md)。
 
-### PUT 和 GET 的显式完成（前端与 IR）
+### PUT 和 GET 的显式完成
 
 | 操作 | 结果 |
 | ---- | ---- |
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用 |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`，元组第 0 项与本地目标别名相同 |
-| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
-| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
+| `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
+| `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
 | `pld.system.wait_event(event[, session])` | 在当前核等待，返回 `BOOL` 成功标志 |
 | `pld.system.defer_wait_event(event[, session])` | 将完成责任移交给发起传输的 task |
 
@@ -63,9 +63,14 @@ PUT 的目标与 GET 的源分别位于远端窗口。对同一 InCore `Distribu
 不同的远端窗口形参分别创建 session，即使 HOST 将它们放在同一通信域。
 对于 engine 和来源 window 相同的重复 `make_session` 调用，编译器可以将其合并；
 每次提交仍遵守一个提交对应一个 event 的完成契约。
-Tensor GET 的事件使用 `wait_event(event)` 或 `defer_wait_event(event)`。对于 Tile PUT 和 GET，
-等待和移交也可传入发起该次提交的 session。核内等待返回成功标志；
-移交将完成责任交给 task，依赖方在发起 task 逻辑完成后可以使用目标。A5 TMR 上，接 `wait_event` 的 tile GET 生成 PTOAS 原生 Scatter GET 和 wait，接 `defer_wait_event` 的 tile GET 调用 Simpler 完成提交和登记。每个可等待的 GET 必须在同一分支、同一次循环迭代中完成一次配对。A5 TMR 通过 Simpler Gather PUT 生成接 `defer_wait_event` 的 tile PUT。Tensor 层的事件 GET 目前仅支持前端和 IR。
+
+在 A5 TMR 上，每个可等待的 Tile PUT 或 GET 事件都必须在同一分支、同一次循环迭代中完成一次配对。
+两种完成操作都可以将发起传输的 session 作为第二个参数传入。
+
+- `wait_event(event)` 在当前核内等待原生 Gather PUT 或 Scatter GET 事件，返回成功标志。
+- `defer_wait_event(event)` 由 Simpler 将完成条件登记到发起传输的任务。依赖该任务的下游任务在其退役后可以使用结果。
+
+Tensor GET 的完成操作只接受事件参数，目前仅支持前端和 IR。
 
 同一个 session 可以依次从不同 peer 取数。下例中，两个 GET 的 event 都交给了 `defer_wait_event`，因此 Simpler 会为发起任务登记这两次传输的完成条件。依赖该任务的下游任务在其逻辑完成后可以使用两个目标张量。
 
@@ -216,7 +221,7 @@ cell 上 —— set 可能会覆盖已经被推高的计数器。
 | 约束 | 原因 |
 | ---- | ---- |
 | 同一个 signal 不能在 mesh（`[NR, 1]`）和 ring（`[2*(NR-1), NR]`）allreduce 之间共享 | mesh 寻址 `[rank, 0]`；ring 寻址 `[row, rank]` —— 形状不匹配，在降级时检查 |
-| 调用在中途被中止（错误/超时）会留下 signal 为非零 | 信用泄漏；在下一次 dispatch 之前通过 host 端重置（`reset_persistent_windows`）恢复 |
+| 调用在中途被中止（错误/超时）会留下 signal 为非零 | 确认未完成的任务已停止后，重新建域再复用信号 |
 
 由于协议是调用局部的，InCore 集合通信支持 rank 间一致执行的 `for` / `while` /
 `if` —— 每次调用都是封闭循环，因此相同的编译期 `expected` 值在每次迭代中复用。
@@ -485,9 +490,10 @@ InCore 路径是一个 `pld.tile.put`，其传输形状为运行时计数，通�
 **InCore composite**（`LowerCompositeOps`）：上述原语在芯片内核中被分解为
 `pld.tile.put` + `pld.system.notify`/`wait`。
 
-`core_num` 是请求的 AIV block 上限 `L`——它是一个上限，而非承诺：已准入的 block
-数 `B` 由 entry 的 `CalAllToAllVBlocks(NR, L)` 给出，即当 `L < NR` 时就是 `L` 本身，否则是
-不超过 `L` 的 `NR` 的最大倍数。它是真正的动态参数（`int | Scalar[INDEX]`，与
+`core_num` 是请求的 AIV block 上限 `L`。**同一次交换中，所有参与的 rank 必须传入相同的正整数 `L`。**
+不同次交换可以使用不同的 `L`。设目标通信域的 rank 数为 `P`，当 `L < P` 时，启动块数 `B = L`；
+否则，`B` 为不超过 `L` 的最大 `P` 的倍数。
+它是真正的动态参数（`int | Scalar[INDEX]`，与
 `pld.tensor.remote_store` 的 `peer` 参数模式一致），因此同一个编译产物可服务任意
 `L`，无需重新编译：`L` 与 `B` 都不会进入 builtin 变体名。
 
@@ -521,9 +527,8 @@ block 会触发缓存行写回互相覆盖的缺陷类）。屏障、credit 与�
 完成面仍是 `AtomicAdd(-2)` 的自清零 credit 车道。
 
 InCore 复合路径只接受编译期的 `core_num = 1`，其他取值会被直接拒绝，并在诊断
-信息中指明 CHIP 路径。下文的 CHIP/L2 路径接受编译期的 `core_num`：它在降级时折叠出
-同一个 `B = CalAllToAllVBlocks(P, L)`，并在 `B > 1` 时把它作为启动规格
-（`core_num=B`、`sync_start`）附加到调用上。该路径暂不支持运行期 `core_num`——见
+信息中指明 CHIP 路径。下文的 CHIP/L2 路径两种形式都接受。CHIP 编排取 `P = signal.shape[0]` 计算
+`B = CalAllToAllVBlocks(P, L)`，signal 视图行数须等于目标通信域的 rank 数。字面量上限在降级时折叠，动态上限在提交前计算。详见
 [`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md)。
 
 **CHIP builtin**（`LowerL2TensorCollectives`）：同样的调用写在下一层——CHIP
@@ -553,15 +558,15 @@ variant 混入。暂不支持在 `host_orch` 的 `for`/`while` 循环内调用�
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
 ```
 
-完全有效的 packed mesh 目标会被视为一个逻辑 `[1, N]` 线性流，并按最大
+InCore 路径将完全有效的 packed mesh 目标视为一个逻辑 `[1, N]` 线性流，并按最大
 16 KiB 的 UB 块处理。若静态已知的 `N` 小于该预算，物理块宽度会收缩到能够
 覆盖 `N` 的最小 32-byte 对齐宽度；更大或动态的输入仍使用最大块宽。最后一块保持所选物理宽度不变，同时携带
 `valid_shape=[1, min(chunk, N-offset)]`，因此任意元素数量都不会越界读写。
 
-对于 mesh 降级，如果 packed ND 目标的 partial `TensorView.valid_shape` 能通过折叠
+对于 InCore mesh 降级，如果 packed ND 目标的 partial `TensorView.valid_shape` 能通过折叠
 leading dimensions 表示为单个 2D 矩形，且静态有界的物理 tile 可放入一个 16-KiB
 chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩形。符号型有效范围会在
 源 tensor 的物理矩形能放入预算时回退使用该物理矩形；过大的 partial 矩形、strided 目标、DN partial view
@@ -595,34 +600,23 @@ chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩�
   和 read-complete generation 做屏障，从而避免写后读 (WAR) 竞态。自清理
   尾声随后把本次调用的总信用数从 signal 的每一行中减去。
 
-host-orchestrator 用户代码可以省略 `signal`，包括在 `for` / `while`
-循环内；
-[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md) 阶段会为该 call 插入 private INT32 signal window，
-语义 shape 为 `[world_size, core_num]`（仅 mesh 模式 — `mode="ring"` 必须显式传入
-signal）。该阶段会先插入 standalone `world_size = pld.world_size()` binding，
-再用该变量构造 buffer size 和 window shape。自清理协议（参见
-[屏障-信号协议](#屏障-信号协议)）使每次调用都是无状态循环，
-因此 `for` / `while` 循环内的调用与其他集合通信一样受支持。显式 `signal`
-仍然是 InCore lowering 和内部测试使用的形态。通信域物化会把该 signal buffer
-保留在与 `src` 相同的 comm-domain 中，即使它没有传给用户自定义
-chip kernel。InCore mesh、InCore ring 和 host builtin mesh 路径均支持
-FP16、FP32，以及任意正元素数量下的 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`。
-唯一的例外是 **host builtin ring**（`mode="ring"` 降级为
-`builtin.tensor.allreduce_ring`），目前只支持 `ReduceOp.Sum` 配合
-`dtype=FP32` —— 该路径尚不支持 `Max`/`Min`/`Prod` 和 FP16。InCore lowering
-使用受 UB 上限约束的分块，host builtin 使用 256 元素分块。InCore mesh 和 ring 只把 FP16 remote
-尾块的物理范围向上对齐到 32 字节；host builtin 会把 FP16 和 FP32 的 ragged load
-范围都对齐到 32 字节。两者都保留逻辑 valid shape。host builtin 接受 rank-1
-`[world_size]` 或 rank-2 `[world_size, signal_stride]` signal。Ring 模式
-（`mode="ring"`）在 host orchestrator 中降级为 `builtin.tensor.allreduce_ring`，
-要求显式 rank-2 `[2 * (NR - 1) + 1, NR]` INT32 signal（额外增加一行用于返回屏障）。
+只有 HOST mesh 可以省略 `signal`，包括在 `for` 和 `while` 循环中。
+[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
+在循环外为每个数据缓冲区合成一个 INT32 信号窗口，其宽度取该缓冲区上所有
+省略信号的调用中最大的 `core_num`。[自清理屏障协议](#屏障-信号协议)允许按序复用信号。
 
-#### HOST 多核 AllReduce（`core_num`）
+InCore 的 mesh 和 ring、HOST 和 CHIP 的 mesh 内核均支持 FP16 和 FP32，
+归约运算可选 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`。InCore 按 UB 容量分块，
+将 FP16 远端尾块的读取范围向上对齐到 32 字节。mesh 内置内核对 FP16 和 FP32
+尾块读取均做 32 字节对齐。两者均保留逻辑大小。HOST ring 只支持 FP32 `Sum`，
+要求显式传入形状为 `[2 * (NR - 1) + 1, NR*S]` 的 INT32 信号，额外一行用于返回屏障。
 
-`core_num` 表示**每个 rank** 上一次 HOST `pld.tensor.allreduce` 分发使用多少个
-AIV block。它不改变任务层级：`device=r` 仍然选择卡，调用仍然为每个 rank 降级为
-一个 builtin orchestration task，只是该 task 现在启动一个包含 `core_num` 个
-block 的同步 SPMD grid。
+#### HOST 和 CHIP 多核 AllReduce（`core_num`）
+
+`core_num` 指定**每个 rank** 实际启动的 AIV block 数。HOST 为每个 rank 下发一个
+内置编排任务。在 CHIP 编排中，
+[`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
+将 mesh 或 [ring](passes/44-lower_l2_tensor_collectives.md#ring-allreduce) 内核作为一个任务插入当前流水线。CHIP 要求数据和信号使用独立、完整且连续的窗口。
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -630,20 +624,24 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | 约束 | 规则 |
 | ---- | ---- |
-| 取值 | 编译期正整数，默认 `1`（与既有行为一致） |
-| 调度 | 仅 mesh —— `mode="ring"` 要求 `core_num == 1` |
+| 取值 | Python 正整数（默认 `1`）。CHIP 也支持[运行时 `Scalar[INT16]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
+| 调度 | HOST 和 CHIP 的两种模式均支持多核。HOST 要求静态核数 |
 | 容量 | 不超过 backend 的 AIV 核数（经 `rt_submit_aiv_task` 提交，一个 block 对应一个 AIV 核） |
 | InCore | 必须保持 `1`。InCore collective 是单 block 的；位于多 block `pl.spmd` launch 中的会被 `LowerCompositeOps` 拒绝。位于 launch wrapper 函数体（被 launch 的 kernel 之外）的集合通信无论宽度为何（包括 `1`）都会被拒绝，因为 codegen 只发出 wrapper 的内层调用 |
 
-**Signal 布局。** signal 是 peer-major、lane 连续的
+**HOST 和 CHIP ring。** 仅支持 FP32 `Sum`。INT32 信号的形状为 `[2*(P-1)+1, P*S]`，
+其中 rank 数 `2 <= P <= 16`，`S >= core_num`。block `b` 使用每行的
+`[b*P, (b+1)*P)` 列，在每个 rank 分块内轮转处理 256 元素的 tile。CHIP 要求静态信号形状。
+AIV 内核在传输前根据实际通信域检查信号布局，布局不匹配会使本次执行失败。
+
+**Mesh 信号布局。** signal 是 peer-major、lane 连续的
 `[world_size, signal_stride]` 矩阵，且 `signal_stride >= core_num`。block `b` 在
 `signal_base + peer * signal_stride + b` 上等待，并在
 `signal_base + my_rank * signal_stride + b` 上通知 peer `p`，因此每个
 `(peer, block)` 组合拥有一个独立计数器。rank-1 `[world_size]` signal（stride 为
-1）仅在 `core_num == 1` 时有效。自动合成的 signal 恰好是
-`[world_size, core_num]`；显式 signal 可以更宽。
+1）仅在 `core_num == 1` 时有效。显式信号可以包含额外的空闲槽位。
 
-**Kernel 切分。** block 以 block-cyclic 方式拥有 256 元素 tile：block `b` 处理
+**Mesh 内核切分。** block 以 block-cyclic 方式拥有 256 元素 tile：block `b` 处理
 tile `b, b + C, b + 2C, ...`（`C` 为启动的 block 数），因此任意两个 block 不会
 触碰同一个 chunk。每个 block 执行一次 ready barrier，然后每个 chunk 执行一次
 read-done barrier。该 per-chunk barrier 必须保持在 store **之前**：否则某个 rank

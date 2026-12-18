@@ -596,6 +596,16 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 The optional `runtime` argument selects the Simpler runtime ABI. If omitted, codegen uses the active
 `PassContext` runtime or the default `tensormap_and_ringbuffer` runtime. For `host_build_graph`,
 kernels marked `deferred_completion_waiter` set `may_defer` on their launch, including inside Graph bodies.
+CCU allgather lowering marks the AIV wrapper for both `CCU_SCHED` and `CCU_MS`. The wrapper registers
+the CCU DONE event with the runtime so the task can complete after the wrapper returns.
+
+HBG also sets `launch_spec.set_phase_anchor(true)` on tasks that publish or wait for a peer signal.
+Codegen checks each dispatched kernel for `pld.system.notify`, `pld.system.wait` and
+`pld.system.defer_wait`, including kernels inside SPMD and mixed groups. Managed AIV collectives
+and CCU allgather contain peer barriers in their native templates and receive the same flag.
+The local DAG cannot express these cross-rank dependencies. The A5 Calendar planner preserves
+the task's position relative to Graph boundaries and avoids optional waits between independent
+branches in the same phase, including inside a recorded Graph.
 
 The orchestration file is named `orchestration/<func_name>.cpp` in the generated file map.
 

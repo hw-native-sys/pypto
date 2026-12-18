@@ -181,6 +181,7 @@ nav:
           - en/user/language/05-directives.md
           - en/user/language/06-syntax.md
           - en/user/language/07-reg-scope.md
+          - en/user/language/08-simt-scope.md
       - Tutorials:
           - en/user/tutorials/index.md
           - en/user/tutorials/00-elementwise.md
@@ -229,6 +230,7 @@ nav:
       - Appendix:
           - en/user/appendix/index.md
           - en/user/appendix/00-feature-matrix.md
+          - en/user/appendix/02-a5-features.md
           - en/user/appendix/01-faq.md
       - Distributed:
           - en/user/distributed/index.md

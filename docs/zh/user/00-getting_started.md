@@ -239,8 +239,8 @@ stats = benchmark(compiled, [a, b, c], rounds=100, warmup=3,
 print(stats.device_wall_us_median, stats.device_wall_us_min, len(stats.samples))
 ```
 
-常见情况传 `platform=` / `device_id=`；需要 `aicpu_thread_num` 等
-精细控制时传完整的 `RunConfig`（通过 `config=`）——两者不能同时给。聚合指标同时
+在 L2 路径上，可以传入 `platform=` 和 `device_id=`，也可以通过 `config=` 传入
+`RunConfig` 来调整环的尺寸。两种方式不能混用。聚合指标同时
 以 `device_wall_us_*` 和更短的 `device_us_*` 两套命名暴露，`samples` 是原始
 `device_wall_us` 列表的别名。
 
@@ -526,6 +526,6 @@ with DistributedWorker([prefill_c, decode_c]) as rt:    # 一个 worker,一次 f
 - [快速上手](02-quickstart.md) —— 编写并编译在这里派发的那些 kernel。
 - [编程模型](03-programming-model.md) —— 为什么决定执行顺序的是运行时而不是语句顺序。
 - [运行时 DFX](../dev/03-runtime-dfx.md) —— 本页计时与性能分析背后的诊断开关。
-- [逐任务 Ring Sizing](../dev/05-runtime-ring-sizing.md) —— 调整运行时的逐任务环形缓冲区。
+- [Worker 的环形缓冲区定容](../dev/05-runtime-ring-sizing.md) —— 在 Worker 初始化时设置容量。
 - [持久化 L3 执行](../dev/06-persistent-l3.md) —— 在多个已 prepare 的分布式程序间复用同一个 worker。
 - [运行时文档](https://hw-native-sys.github.io/simpler/) —— 运行时自身的内部机制。

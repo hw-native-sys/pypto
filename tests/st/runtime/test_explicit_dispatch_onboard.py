@@ -44,13 +44,12 @@ or on the host simulator with ``--platform a2a3sim`` (no device lock).
 import logging
 import os
 import sys
-import tempfile
 import time
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
+from harness import st
 from pypto.runtime import ChipWorker, Worker, ensure_pto_isa_root
 from pypto.runtime.runner import RunConfig
 
@@ -107,6 +106,10 @@ class BackwardMulProgram:
         return c
 
 
+_FWD_CASE = st.case(ForwardAddProgram, name="l2_explicit_dispatch_fwd_add")
+_BWD_CASE = st.case(BackwardMulProgram, name="l2_explicit_dispatch_bwd_mul")
+
+
 @pytest.fixture(autouse=True)
 def _pto_isa_root(test_config):
     """Resolve the pinned pto-isa checkout before any on-board runtime build.
@@ -116,7 +119,7 @@ def _pto_isa_root(test_config):
     here drive ChipWorker directly, so mirror that bootstrap. The simulator
     build does not need it, so skip the resolution for ``*sim``.
     """
-    if str(test_config.platform).endswith("sim"):
+    if test_config.codegen_only or str(test_config.platform).endswith("sim"):
         return
     ensure_pto_isa_root()
 
@@ -139,80 +142,77 @@ def _register_through_worker(rt: Worker, compiled):
     return rt.register(compiled)
 
 
-def test_l2_training_loop_explicit_dispatch(test_config, _no_leak_warning):
+@pytest.mark.stages("compile")
+@st.precompile(_FWD_CASE, _BWD_CASE)
+def test_l2_training_loop_explicit_dispatch(test_runner, test_config, _no_leak_warning):
     """Weights uploaded once, two callables registered, sustained dispatch loop."""
-    platform = test_config.platform
-    with tempfile.TemporaryDirectory(prefix="pypto_l2_dispatch_") as work_dir:
-        fwd = ir.compile(
-            ForwardAddProgram, output_dir=f"{work_dir}/fwd", platform=platform, dump_passes=False
+    fwd = test_runner.compile(_FWD_CASE)
+    bwd = test_runner.compile(_BWD_CASE)
+
+    a = torch.full((M, M), 2.0, dtype=torch.float32)
+    b = torch.full((M, M), 3.0, dtype=torch.float32)
+
+    worker = ChipWorker(
+        config=RunConfig(platform=test_config.platform, device_id=test_config.device_id),
+        runtime=_RUNTIME,
+    )
+    try:
+        assert worker.aicpu_dlopen_count == 0, "no callable dlopened before any dispatch"
+
+        # Static weights: uploaded once, reused for every dispatch in the loop.
+        a_dev = worker.alloc_tensor((M, M), torch.float32, init=a)
+        b_dev = worker.alloc_tensor((M, M), torch.float32, init=b)
+        assert len(worker._owned_tensors) == 2
+
+        # Register through the Worker-ABC-typed helper to exercise the
+        # shared base-type surface, not just the concrete ChipWorker.
+        h_fwd = _register_through_worker(worker, fwd)
+        h_bwd = _register_through_worker(worker, bwd)
+
+        c_fwd = torch.zeros((M, M), dtype=torch.float32)
+        c_bwd = torch.zeros((M, M), dtype=torch.float32)
+
+        # First dispatch of each distinct callable triggers its (single) dlopen.
+        h_fwd(a_dev, b_dev, c_fwd)
+        h_bwd(a_dev, b_dev, c_bwd)
+        assert torch.allclose(c_fwd, a + b, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(c_bwd, a * b, rtol=1e-5, atol=1e-5)
+
+        dlopen_after_first = worker.aicpu_dlopen_count
+        assert dlopen_after_first == 2, (
+            f"two distinct callables must dlopen exactly twice, got {dlopen_after_first}"
         )
-        bwd = ir.compile(
-            BackwardMulProgram, output_dir=f"{work_dir}/bwd", platform=platform, dump_passes=False
-        )
 
-        a = torch.full((M, M), 2.0, dtype=torch.float32)
-        b = torch.full((M, M), 3.0, dtype=torch.float32)
-
-        worker = ChipWorker(
-            config=RunConfig(platform=platform, device_id=test_config.device_id), runtime=_RUNTIME
-        )
-        try:
-            assert worker.aicpu_dlopen_count == 0, "no callable dlopened before any dispatch"
-
-            # Static weights: uploaded once, reused for every dispatch in the loop.
-            a_dev = worker.alloc_tensor((M, M), torch.float32, init=a)
-            b_dev = worker.alloc_tensor((M, M), torch.float32, init=b)
-            assert len(worker._owned_tensors) == 2
-
-            # Register through the Worker-ABC-typed helper to exercise the
-            # shared base-type surface, not just the concrete ChipWorker.
-            h_fwd = _register_through_worker(worker, fwd)
-            h_bwd = _register_through_worker(worker, bwd)
-
-            c_fwd = torch.zeros((M, M), dtype=torch.float32)
-            c_bwd = torch.zeros((M, M), dtype=torch.float32)
-
-            # First dispatch of each distinct callable triggers its (single) dlopen.
+        # Sustained loop: dispatch both handles repeatedly. The dlopen count
+        # must stay flat (no re-dlopen on cached callables) and no tensor is
+        # leaked or double-allocated.
+        start = time.perf_counter()
+        for _ in range(LOOP_ITERS):
             h_fwd(a_dev, b_dev, c_fwd)
             h_bwd(a_dev, b_dev, c_bwd)
-            assert torch.allclose(c_fwd, a + b, rtol=1e-5, atol=1e-5)
-            assert torch.allclose(c_bwd, a * b, rtol=1e-5, atol=1e-5)
+        elapsed = time.perf_counter() - start
 
-            dlopen_after_first = worker.aicpu_dlopen_count
-            assert dlopen_after_first == 2, (
-                f"two distinct callables must dlopen exactly twice, got {dlopen_after_first}"
-            )
+        assert worker.aicpu_dlopen_count == 2, (
+            f"dlopen count grew across loop: {dlopen_after_first} -> {worker.aicpu_dlopen_count}"
+        )
+        assert torch.allclose(c_fwd, a + b, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(c_bwd, a * b, rtol=1e-5, atol=1e-5)
+        assert len(worker._owned_tensors) == 2, "owned-tensor set must be stable across the loop"
 
-            # Sustained loop: dispatch both handles repeatedly. The dlopen count
-            # must stay flat (no re-dlopen on cached callables) and no tensor is
-            # leaked or double-allocated.
-            start = time.perf_counter()
-            for _ in range(LOOP_ITERS):
-                h_fwd(a_dev, b_dev, c_fwd)
-                h_bwd(a_dev, b_dev, c_bwd)
-            elapsed = time.perf_counter() - start
+        per_dispatch_us = elapsed / (LOOP_ITERS * 2) * 1e6
+        _log.info(
+            "%d iters x 2 handles: %.3fs total, %.1f us/dispatch "
+            "(host wall, registered-handle path); aicpu_dlopen_count=%d",
+            LOOP_ITERS,
+            elapsed,
+            per_dispatch_us,
+            worker.aicpu_dlopen_count,
+        )
+    finally:
+        worker.close()
 
-            assert worker.aicpu_dlopen_count == 2, (
-                f"dlopen count grew across loop: {dlopen_after_first} -> {worker.aicpu_dlopen_count}"
-            )
-            assert torch.allclose(c_fwd, a + b, rtol=1e-5, atol=1e-5)
-            assert torch.allclose(c_bwd, a * b, rtol=1e-5, atol=1e-5)
-            assert len(worker._owned_tensors) == 2, "owned-tensor set must be stable across the loop"
-
-            per_dispatch_us = elapsed / (LOOP_ITERS * 2) * 1e6
-            _log.info(
-                "%d iters x 2 handles: %.3fs total, %.1f us/dispatch "
-                "(host wall, registered-handle path); aicpu_dlopen_count=%d",
-                LOOP_ITERS,
-                elapsed,
-                per_dispatch_us,
-                worker.aicpu_dlopen_count,
-            )
-        finally:
-            worker.close()
-
-        # close() auto-freed both weights without an explicit free_tensor.
-        assert len(worker._owned_tensors) == 0, "close() must reclaim all owned DeviceTensors"
+    # close() auto-freed both weights without an explicit free_tensor.
+    assert len(worker._owned_tensors) == 0, "close() must reclaim all owned DeviceTensors"
 
 
 if __name__ == "__main__":

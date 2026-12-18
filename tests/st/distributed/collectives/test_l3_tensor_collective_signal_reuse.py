@@ -32,8 +32,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 
@@ -268,81 +267,105 @@ def _build_reduce_scatter_twice(n_ranks: int):
     return ReduceScatterSignalReuse
 
 
-def _compile(program, test_config, device_ids, n_ranks):
-    return ir.compile(
-        program,
-        platform=test_config.platform,
-        distributed_config=DistributedConfig(
-            device_ids=device_ids[:n_ranks],
-            num_sub_workers=0,
-        ),
-    )
-
-
-class TestL3TensorCollectiveSignalReuse:
-    """Back-to-back collectives on a shared signal buffer stay correct."""
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_all_to_all_back_to_back(self, test_config, device_ids, n_ranks):
-        """The second all-to-all must reflect only the second inputs.
-
-        The program also brackets the pair with ``pld.tensor.barrier`` on the
-        same signal, so the signal is reset by two different collectives'
-        epilogues.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"all-to-all P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        compiled = _compile(_build_all_to_all_twice(n_ranks), test_config, device_ids, n_ranks)
-        firsts = _all_to_all_inputs(n_ranks, 0.0)
-        seconds = _all_to_all_inputs(n_ranks, SECOND_CALL_OFFSET)
-        outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-
-        compiled(firsts, seconds, outputs)
-
-        expected = _expected_all_to_all(n_ranks, SECOND_CALL_OFFSET)
-        assert torch.allclose(outputs, expected), (
-            f"back-to-back all-to-all P={n_ranks} leaked first-call data: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks: _build_all_to_all_twice(r),
+                inputs={
+                    "firsts": st.tensor(
+                        (n_ranks, n_ranks, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _all_to_all_inputs(r, 0.0),
+                    ),
+                    "seconds": st.tensor(
+                        (n_ranks, n_ranks, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _all_to_all_inputs(r, SECOND_CALL_OFFSET),
+                    ),
+                    "outputs": st.zeros((n_ranks, n_ranks, SIZE), pl.FP32),
+                },
+                name=f"l3_signal_reuse_all_to_all_p{n_ranks}",
+                golden=lambda _t, r=n_ranks: _expected_all_to_all(r, SECOND_CALL_OFFSET),
+                atol=1e-8,
+            ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_all_to_all_back_to_back(case_run):
+    """The second all-to-all must reflect only the second inputs.
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_allgather_back_to_back(self, test_config, device_ids, n_ranks):
-        """The second all-gather must reflect only the second local chunks."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+    The program also brackets the pair with ``pld.tensor.barrier`` on the
+    same signal, so the signal is reset by two different collectives'
+    epilogues.
+    """
+    case_run.assert_passed()
 
-        compiled = _compile(_build_allgather_twice(n_ranks), test_config, device_ids, n_ranks)
-        firsts = _allgather_inputs(n_ranks, 0.0)
-        seconds = _allgather_inputs(n_ranks, SECOND_CALL_OFFSET)
-        outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
 
-        compiled(firsts, seconds, outputs)
-
-        expected = _expected_allgather(n_ranks, SECOND_CALL_OFFSET)
-        assert torch.allclose(outputs, expected), (
-            f"back-to-back allgather P={n_ranks} leaked first-call data: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks: _build_allgather_twice(r),
+                inputs={
+                    "firsts": st.tensor(
+                        (n_ranks, 1, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _allgather_inputs(r, 0.0),
+                    ),
+                    "seconds": st.tensor(
+                        (n_ranks, 1, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _allgather_inputs(r, SECOND_CALL_OFFSET),
+                    ),
+                    "outputs": st.zeros((n_ranks, n_ranks, SIZE), pl.FP32),
+                },
+                name=f"l3_signal_reuse_allgather_p{n_ranks}",
+                golden=lambda _t, r=n_ranks: _expected_allgather(r, SECOND_CALL_OFFSET),
+                atol=1e-8,
+            ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_allgather_back_to_back(case_run):
+    """The second all-gather must reflect only the second local chunks."""
+    case_run.assert_passed()
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_reduce_scatter_back_to_back(self, test_config, device_ids, n_ranks):
-        """The second reduce-scatter must reduce only the re-staged chunks."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"reduce-scatter P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
-        compiled = _compile(_build_reduce_scatter_twice(n_ranks), test_config, device_ids, n_ranks)
-        firsts = _reduce_scatter_inputs(n_ranks, 0.0)
-        seconds = _reduce_scatter_inputs(n_ranks, SECOND_CALL_OFFSET)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        compiled(firsts, seconds, outputs)
-
-        expected = _expected_reduce_scatter(seconds)
-        assert torch.allclose(outputs, expected), (
-            f"back-to-back reduce-scatter P={n_ranks} mixed in first-call data: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks: _build_reduce_scatter_twice(r),
+                inputs={
+                    "firsts": st.tensor(
+                        (n_ranks, 1, n_ranks * SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _reduce_scatter_inputs(r, 0.0),
+                    ),
+                    "seconds": st.tensor(
+                        (n_ranks, 1, n_ranks * SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _reduce_scatter_inputs(r, SECOND_CALL_OFFSET),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+                },
+                name=f"l3_signal_reuse_reduce_scatter_p{n_ranks}",
+                golden=lambda t: _expected_reduce_scatter(t["seconds"]),
+                atol=1e-8,
+            ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_reduce_scatter_back_to_back(case_run):
+    """The second reduce-scatter must reduce only the re-staged chunks."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

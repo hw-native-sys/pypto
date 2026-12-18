@@ -28,7 +28,7 @@ import subprocess
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-from pypto import DataType, arith, backend, codegen, ir, passes
+from pypto import DataType, InternalError, arith, backend, codegen, ir, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import (
@@ -927,6 +927,49 @@ def test_pto_codegen_tile_store_lowering():
     assert "pto.tstore" in mlir_code
     assert "ins(" in mlir_code
     assert "outs(" in mlir_code
+
+
+def test_a5_bare_store_preserves_rank3_partition(tmp_path):
+    """#3922: the AIV store needs three sizes even though the transfer tile is 2D."""
+    backend.reset_for_testing()
+
+    @pl.jit.incore(level=pl.Level.AIV)
+    def write_rank3(x: pl.Tensor, y: pl.Out[pl.Tensor]):
+        data = pl.load(x, [0, 0], [2, 16], target_memory=pl.Mem.Vec)
+        line = pl.reshape(data, [2, 1, 16])
+        pl.store(line, [0, 1, 0], y)
+        return y
+
+    @pl.jit
+    def outer(x: pl.Tensor[[2, 16], pl.FP32], y: pl.Out[pl.Tensor[[2, 2, 16], pl.FP32]]):
+        with pl.spmd(1):
+            y = write_rank3(x, y)
+        return y
+
+    ir.compile(
+        outer.specialize(),
+        output_dir=str(tmp_path),
+        backend_type=BackendType.Ascend950,
+        dump_passes=False,
+        skip_ptoas=find_ptoas_binary() is None,
+    )
+    (kernel,) = tmp_path.rglob("*.pto")
+    pto = kernel.read_text()
+    assert "offsets = [%c0_index, %c1_index, %c0_index], sizes = [%c2_index, %c1_index, %c16_index]" in pto
+    assert "!pto.partition_tensor_view<2x1x16xf32>" in pto
+
+
+def test_pto_codegen_rejects_missing_store_partition():
+    """Bypass the pass pipeline to exercise the emitter's own rank check."""
+    ib = IRBuilder()
+    with ib.function("write", type=ir.FunctionType.InCore) as f:
+        x = f.param("x", ir.TensorType([2, 16], DataType.FP32))
+        out = f.param("out", ir.TensorType([2, 2, 16], DataType.FP32))
+        data = ib.let("data", tile.load(x, [0, 0], [2, 16], target_memory=ir.MemorySpace.Vec))
+        ib.eval_stmt(tile.store(data, [0, 0, 0], out))
+    program = ir.Program([f.get_result()], "missing_partition", ir.Span.unknown())
+    with pytest.raises(InternalError, match=r"tile\.store.*partition shape from FlattenTileNdTo2D"):
+        _generate_mlir(program)
 
 
 def test_pto_codegen_plain_tensor_alias_resolves_store_view():
@@ -5053,7 +5096,7 @@ def test_pto_codegen_tensor_write_dynamic_view_default_pipeline():
             return out
 
     lines = _get_mlir_lines(_generate_default_mlir(RuntimeTensorView))
-    view_line = _single_line(lines, "pto.make_tensor_view %arg0, shape = [%c2_index,")
+    view_line = _single_line(lines, "pto.make_tensor_view %arg1, shape = [%c2_index,")
     shape_stride = re.search(r"shape = \[%c2_index, (%\w+)\], strides = \[(%\w+), %c1_index\]", view_line)
     assert shape_stride, f"Expected a dynamic 2D GM view, got: {view_line}"
     pitch_ssa, row_stride = shape_stride.groups()

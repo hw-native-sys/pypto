@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pypto.backend import BackendType
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner
+from pypto.runtime import _ring_config
 from pypto.runtime.runner import (
     CompileOptions,
     DfxOptions,
@@ -322,13 +323,7 @@ class TestSwimlaneAliasDeprecation:
 
 
 class TestRunConfigRingSizing:
-    """Verify per-task ring-sizing overrides on ``RunConfig``.
-
-    ``None`` (default) means "unset" so the runtime falls back to its
-    compile-time default. Provided values must
-    satisfy the same constraints the runtime's ``RuntimeEnv::validate()``
-    enforces — ``RunConfig`` checks them early for a clear error message.
-    """
+    """Verify startup ring capacities and early RunConfig validation."""
 
     def test_ring_fields_default_none(self):
         cfg = RunConfig(platform="a2a3sim")
@@ -358,7 +353,7 @@ class TestRunConfigRingSizing:
         assert cfg.ring_heap == 1024
         assert cfg.ring_dep_pool == 4
 
-    @pytest.mark.parametrize("bad", [3, 5, 0, 6, 100])
+    @pytest.mark.parametrize("bad", [3, 5, 0, 6, 100, 2**31])
     def test_ring_task_window_must_be_pow2_ge4(self, bad):
         with pytest.raises(ValueError, match="ring_task_window must be a power of 2 >= 4"):
             RunConfig(platform="a2a3sim", ring_task_window=bad)
@@ -460,17 +455,8 @@ class TestRunConfigPerRingList:
             RunConfig(platform="a2a3sim", **{field: bad_list})
 
 
-class _SpyRuntimeEnv:
-    """Records writes to ``ring_*`` fields; defaults mirror the runtime (0)."""
-
-    def __init__(self) -> None:
-        self.ring_task_window = 0
-        self.ring_heap = 0
-        self.ring_dep_pool = 0
-
-
 class _SpyCallConfig:
-    """Stand-in for simpler's ``CallConfig`` with a nested ``runtime_env``.
+    """Stand-in for Simpler's per-dispatch ``CallConfig``.
 
     Carries the same DFX defaults as the real ``CallConfig`` (all off,
     ``output_prefix`` empty) so tests can assert the builder leaves them
@@ -478,7 +464,6 @@ class _SpyCallConfig:
     """
 
     def __init__(self) -> None:
-        self.runtime_env = _SpyRuntimeEnv()
         self.enable_chip_swimlane = False
         self.enable_dump_args = 0
         self.enable_pmu = 0
@@ -498,47 +483,54 @@ def _build_with_fake_callconfig(run_config, monkeypatch, **kwargs):
     return _build_call_config(run_config, runtime_config={}, **kwargs)
 
 
-class TestBuildCallConfigRing:
-    """Verify ``_build_call_config`` transcribes ring sizing into ``runtime_env``."""
+class TestWorkerRingConfig:
+    """Only initialization configures the native worker's ring capacities."""
 
-    def test_unset_leaves_runtime_env_at_zero(self, monkeypatch):
-        cfg = _build_with_fake_callconfig(RunConfig(platform="a2a3sim"), monkeypatch)
-        assert cfg.runtime_env.ring_task_window == 0
-        assert cfg.runtime_env.ring_heap == 0
-        assert cfg.runtime_env.ring_dep_pool == 0
+    def test_unset_uses_runtime_defaults(self):
+        assert _ring_config.build_runtime_env(None) is None
+        assert _ring_config.build_runtime_env(RunConfig()) is None
 
-    def test_set_values_transcribed(self, monkeypatch):
-        run_config = RunConfig(
-            platform="a2a3sim",
-            ring_task_window=16,
-            ring_heap=1024 * 1024,
-            ring_dep_pool=64,
-        )
-        cfg = _build_with_fake_callconfig(run_config, monkeypatch)
-        assert cfg.runtime_env.ring_task_window == 16
-        assert cfg.runtime_env.ring_heap == 1024 * 1024
-        assert cfg.runtime_env.ring_dep_pool == 64
+    @pytest.mark.parametrize(
+        "window,heap,pool",
+        [
+            (16, 1024 * 1024, 64),
+            (None, 2 * 1024 * 1024, None),
+            ([16, 32, 128, 256], None, [8, 0, 0, 64]),
+        ],
+    )
+    def test_ring_settings_only_reach_worker_init(self, monkeypatch, fake_runtime_env, window, heap, pool):
+        config = RunConfig(ring_task_window=window, ring_heap=heap, ring_dep_pool=pool)
+        env = _ring_config.build_runtime_env(config)
+        assert env is not None
+        assert env.ring_task_window == (window or 0)
+        assert env.ring_heap == (heap or 0)
+        assert env.ring_dep_pool == (pool or 0)
+        assert not hasattr(_build_with_fake_callconfig(config, monkeypatch), "runtime_env")
 
-    def test_partial_set_only_touches_provided_fields(self, monkeypatch):
-        run_config = RunConfig(platform="a2a3sim", ring_heap=2 * 1024 * 1024)
-        cfg = _build_with_fake_callconfig(run_config, monkeypatch)
-        assert cfg.runtime_env.ring_heap == 2 * 1024 * 1024
-        # Unset fields stay at the runtime's 0 default.
-        assert cfg.runtime_env.ring_task_window == 0
-        assert cfg.runtime_env.ring_dep_pool == 0
+    def test_runtime_pin_checked_before_binding_access(self):
+        from pypto.runtime.runtime_pin import RuntimePinMismatch  # noqa: PLC0415
 
-    def test_per_ring_list_transcribed_unchanged(self, monkeypatch):
-        # A per-ring list flows straight through to runtime_env; the runtime's
-        # RuntimeEnv setter accepts both a scalar (broadcast) and a 4-list.
-        run_config = RunConfig(
-            platform="a2a3sim",
-            ring_task_window=[16, 32, 128, 256],
-            ring_dep_pool=[8, 0, 0, 64],
-        )
-        cfg = _build_with_fake_callconfig(run_config, monkeypatch)
-        assert cfg.runtime_env.ring_task_window == [16, 32, 128, 256]
-        assert cfg.runtime_env.ring_dep_pool == [8, 0, 0, 64]
-        assert cfg.runtime_env.ring_heap == 0
+        config = RunConfig(ring_heap=1024)
+        with (
+            patch.object(_ring_config, "check_runtime_pin", side_effect=RuntimePinMismatch("wrong pin")),
+            pytest.raises(RuntimePinMismatch, match="wrong pin"),
+        ):
+            _ring_config.build_runtime_env(config)
+
+    def test_reuse_accepts_inherited_or_equivalent_sizes(self):
+        initial = RunConfig(ring_heap=1024, ring_task_window=[4, 8, 16, 32])
+        snapshot = _ring_config.snapshot(initial)
+        assert isinstance(initial.ring_task_window, list)
+        initial.ring_task_window[0] = 16
+        _ring_config.check_compatible(snapshot, None)
+        _ring_config.check_compatible(snapshot, RunConfig(ring_heap=[1024] * 4))
+        _ring_config.check_compatible(snapshot, RunConfig(ring_task_window=(4, 8, 16, 32)))
+        _ring_config.check_compatible(None, RunConfig(ring_dep_pool=[0] * 4))
+        with pytest.raises(ValueError, match="ring_task_window") as error:
+            _ring_config.check_compatible(snapshot, initial)
+        assert "Expected (4, 8, 16, 32), got (16, 8, 16, 32)" in str(error.value)
+        with pytest.raises(ValueError, match="ring_dep_pool"):
+            _ring_config.check_compatible(snapshot, RunConfig(ring_dep_pool=128))
 
 
 def _make_dist_call_config_with_fake(dc, run_config, monkeypatch, *, dfx_base=None):
@@ -558,61 +550,63 @@ def _make_dist_call_config_with_fake(dc, run_config, monkeypatch, *, dfx_base=No
     return _make_call_config(dc, run_config, dfx_base=dfx_base)
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("default", 0), ("graph_only", 1), ("disabled", 2), (0, 0), (1, 1), (2, 2)],
+)
+def test_calendar_pgo_is_dispatch_only(mode, expected, monkeypatch):
+    from pypto.ir import DistributedConfig  # noqa: PLC0415
+
+    config = RunConfig(backend_type=BackendType.Ascend950, calendar_pgo_mode=mode)
+    assert config.run_options().calendar_pgo_mode == expected
+    assert config.compile_kwargs() == RunConfig(backend_type=BackendType.Ascend950).compile_kwargs()
+    assert not config.any_dfx_enabled()
+    assert _build_with_fake_callconfig(config, monkeypatch).calendar_pgo_mode == expected
+    assert (
+        _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch).calendar_pgo_mode
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        (1.0, TypeError),
+        (-1, ValueError),
+        (3, ValueError),
+        ("1", ValueError),
+    ],
+)
+def test_invalid_calendar_pgo_mode(mode, error):
+    with pytest.raises(error, match="calendar_pgo_mode"):
+        RunConfig(calendar_pgo_mode=mode)
+
+
 class TestMakeCallConfigRing:
-    """Verify L3 ``_make_call_config`` overlays per-dispatch ring sizing.
+    """Distributed dispatch keeps ring sizes out of the native CallConfig."""
 
-    The ``aicpu_thread_num`` baseline always comes from the
-    program's :class:`DistributedConfig`; a per-dispatch :class:`RunConfig`
-    overlays the ``ring_*`` overrides on top. ``None`` leaves every ring field
-    at the runtime's ``0`` default.
-    """
-
-    def test_no_run_config_leaves_runtime_env_at_zero(self, monkeypatch):
+    @pytest.mark.parametrize("window", [None, 32, [16, 32, 128, 256]])
+    def test_ring_sizes_are_worker_only(self, monkeypatch, window):
         from pypto.ir import DistributedConfig  # noqa: PLC0415
 
-        cfg = _make_dist_call_config_with_fake(DistributedConfig(), None, monkeypatch)
-        assert cfg.aicpu_thread_num == 0
-        assert cfg.runtime_env.ring_task_window == 0
-        assert cfg.runtime_env.ring_heap == 0
-        assert cfg.runtime_env.ring_dep_pool == 0
+        config = RunConfig(ring_task_window=window, ring_heap=2**20, ring_dep_pool=128) if window else None
+        cfg = _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch)
+        assert not hasattr(cfg, "aicpu_thread_num")
+        assert not hasattr(cfg, "runtime_env")
 
-    def test_run_config_ring_overrides_transcribed(self, monkeypatch):
+    @pytest.mark.parametrize("baseline,override", [(3, None), (0, 4), (3, 4)])
+    def test_legacy_thread_count_ignored_with_worker_ring_settings(self, monkeypatch, baseline, override):
         from pypto.ir import DistributedConfig  # noqa: PLC0415
 
-        run_config = RunConfig(
-            platform="a2a3sim",
-            ring_task_window=32,
-            ring_heap=2 * 1024 * 1024,
-            ring_dep_pool=128,
-        )
-        cfg = _make_dist_call_config_with_fake(DistributedConfig(), run_config, monkeypatch)
-        assert cfg.runtime_env.ring_task_window == 32
-        assert cfg.runtime_env.ring_heap == 2 * 1024 * 1024
-        assert cfg.runtime_env.ring_dep_pool == 128
-
-    def test_baseline_preserved_and_partial_ring_overlay(self, monkeypatch):
-        from pypto.ir import DistributedConfig  # noqa: PLC0415
-
-        dc = DistributedConfig(aicpu_thread_num=3)
-        run_config = RunConfig(platform="a2a3sim", ring_heap=1024 * 1024)
-        cfg = _make_dist_call_config_with_fake(dc, run_config, monkeypatch)
-        # DistributedConfig baseline is preserved.
-        assert cfg.aicpu_thread_num == 3
-        # Only the provided ring field is written; the rest stay at 0.
-        assert cfg.runtime_env.ring_heap == 1024 * 1024
-        assert cfg.runtime_env.ring_task_window == 0
-        assert cfg.runtime_env.ring_dep_pool == 0
-
-    def test_per_ring_list_overlaid_on_l3_dispatch(self, monkeypatch):
-        # A per-program L3 dispatch can size each scope-depth ring independently
-        # (e.g. a wider task window for prefill than decode).
-        from pypto.ir import DistributedConfig  # noqa: PLC0415
-
-        run_config = RunConfig(platform="a2a3sim", ring_task_window=[16, 32, 128, 256])
-        cfg = _make_dist_call_config_with_fake(DistributedConfig(), run_config, monkeypatch)
-        assert cfg.runtime_env.ring_task_window == [16, 32, 128, 256]
-        assert cfg.runtime_env.ring_heap == 0
-        assert cfg.runtime_env.ring_dep_pool == 0
+        dc = DistributedConfig(aicpu_thread_num=baseline)
+        run_config = RunConfig(platform="a2a3sim", ring_heap=1024 * 1024, aicpu_thread_num=override)
+        with pytest.warns(DeprecationWarning, match="aicpu_thread_num") as notices:
+            cfg = _make_dist_call_config_with_fake(dc, run_config, monkeypatch)
+        assert len(notices) == 1 and notices[0].filename == __file__
+        assert not hasattr(cfg, "aicpu_thread_num")
+        assert not hasattr(cfg, "runtime_env")
 
 
 class TestMakeCallConfigDfx:
@@ -685,8 +679,7 @@ class TestMakeCallConfigDfx:
         cfg = _make_dist_call_config_with_fake(
             DistributedConfig(), run_config, monkeypatch, dfx_base=dfx_base
         )
-        # Ring sizing applied, DFX untouched, and no artifact dir materialized.
-        assert cfg.runtime_env.ring_heap == 1024 * 1024
+        assert not hasattr(cfg, "runtime_env")
         assert cfg.output_prefix == ""
         assert not dfx_base.exists()
 
@@ -757,6 +750,14 @@ class TestRunConfigCompileForwarding:
 
         assert set(kwargs) <= accepted
 
+    def test_replay_warns_on_legacy_run_config(self, tmp_path, stub_device_runner):
+        config = RunConfig(platform="a2a3sim", aicpu_thread_num=4)
+        stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
+        with pytest.warns(DeprecationWarning, match="aicpu_thread_num") as notices:
+            _execute_compiled(tmp_path, [], platform="a2a3sim", device_id=0, config=config)
+        assert len(notices) == 1 and notices[0].filename == __file__
+        assert "aicpu_thread_num" not in stub_device_runner._execute_on_device.call_args.kwargs
+
     def test_execute_compiled_accepts_auto_scope_deps_switch(self, tmp_path, stub_device_runner):
         config = RunConfig(platform="a2a3sim", ring_heap=1024 * 1024)
         stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
@@ -773,11 +774,12 @@ class TestRunConfigCompileForwarding:
         assert stub_device_runner._compile_and_assemble.call_args.args[1] == "a2a3sim"
         execute_call = stub_device_runner._execute_on_device.call_args
         assert execute_call.args[3] == "fake_runtime"
-        assert execute_call.kwargs["aicpu_thread_num"] is None
+        assert "aicpu_thread_num" not in execute_call.kwargs
         assert execute_call.kwargs["config"] is config
 
-    def test_execute_compiled_serializes_ring_config_for_dep_capture(
-        self, tmp_path, monkeypatch, stub_device_runner
+    @pytest.mark.parametrize("reuse", [False, True])
+    def test_execute_compiled_serializes_dispatch_config_for_dep_capture(
+        self, tmp_path, monkeypatch, stub_device_runner, reuse
     ):
         captured: dict = {}
         stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
@@ -793,10 +795,15 @@ class TestRunConfigCompileForwarding:
 
         config = RunConfig(
             platform="a2a3",
+            calendar_pgo_mode="graph_only",
             ring_task_window=[16, 32, 64, 128],
             ring_heap=512 * 1024 * 1024,
             ring_dep_pool=[64, 0, 0, 256],
         )
+        if reuse:
+            active = types.SimpleNamespace(_config=config)
+            monkeypatch.setattr("pypto.runtime.worker.ChipWorker.current", lambda **kwargs: active)
+            config = RunConfig(platform="a2a3", calendar_pgo_mode="graph_only")
         _execute_compiled(
             tmp_path,
             [],
@@ -807,6 +814,8 @@ class TestRunConfigCompileForwarding:
         )
 
         assert stub_device_runner._execute_on_device.call_args.kwargs["config"] is config
+        assert "aicpu_thread_num" not in captured["spec"]
+        assert captured["spec"]["calendar_pgo_mode"] == 1
         assert captured["spec"]["ring_overrides"] == {
             "ring_task_window": [16, 32, 64, 128],
             "ring_heap": 512 * 1024 * 1024,
@@ -1179,6 +1188,30 @@ class TestExecuteOnDeviceDfxValidation:
             assert worker.init.called
             assert worker.run.called
             assert worker.close.called
+            assert worker.run.call_args.args[2].calendar_pgo_mode == 0
+
+    def test_one_shot_rejects_mutated_empty_ring_sizes(self):
+        config = RunConfig(ring_heap=[4096] * 4)
+        assert isinstance(config.ring_heap, list)
+        config.ring_heap.clear()
+        with pytest.raises(ValueError, match="ring_heap"):
+            _ring_config.build_runtime_env(config)
+
+    def test_one_shot_splits_worker_rings_and_dispatch_calendar(self):
+        from pypto.runtime import device_runner  # noqa: PLC0415
+
+        config = RunConfig(backend_type=BackendType.Ascend950, calendar_pgo_mode="graph_only", ring_heap=2048)
+        with (
+            patch.object(device_runner, "Worker") as worker_cls,
+            patch("pypto.runtime.worker.ChipWorker.current", return_value=None),
+        ):
+            device_runner._execute_on_device(
+                MagicMock(), MagicMock(), config.platform, "host_build_graph", 0, config=config
+            )
+        worker = worker_cls.return_value
+        assert worker.init.call_args.kwargs["runtime_env"].ring_heap == [2048] * 4
+        assert not hasattr(worker.run.call_args.args[2], "runtime_env")
+        assert worker.run.call_args.args[2].calendar_pgo_mode == 1
 
     @pytest.mark.parametrize("value,error", _INVALID_DUMP_LEVELS)
     def test_rejects_invalid_dump_args_before_prefix_check(self, value, error):
@@ -1208,7 +1241,8 @@ class TestExecuteOnDeviceDfxValidation:
                     enable_chip_swimlane=True,
                 )
 
-        call_config = worker.init.call_args.kwargs["prewarm_config"]
+        worker.init.assert_called_once_with(runtime_env=None)
+        call_config = worker.run.call_args.args[2]
         # Simpler maps bool True to its full chip-swimlane collection level.
         assert call_config.enable_chip_swimlane == 4
         assert call_config.enable_dump_args == expected

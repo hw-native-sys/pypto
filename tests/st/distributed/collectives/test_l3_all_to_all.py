@@ -35,8 +35,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64
 NR = pl.dynamic("NR")
@@ -134,37 +133,31 @@ class AllToAllMesh:
         return outputs
 
 
-class TestL3AllToAll:
-    """L3 distributed runtime: hand-rolled push-based mesh all-to-all.
-
-    Validates that the raw DSL primitives (``pld.tensor.put`` /
-    ``pld.system.notify`` / ``pld.system.wait`` / ``pl.load`` / ``pl.store``)
-    produce the correct rank-ordered personalized exchange.
-    """
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_all_to_all(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"all-to-all P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        compiled = ir.compile(
-            AllToAllMesh,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                AllToAllMesh,
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, n_ranks, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _make_rank_inputs(r),
+                    ),
+                    "outputs": st.zeros((n_ranks, n_ranks, SIZE), pl.FP32),
+                },
+                name=f"l3_mesh_all_to_all_p{n_ranks}",
+                golden=lambda t: _expected_all_to_all(t["inputs"]),
+                atol=1e-8,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_all_to_all(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"all-to-all P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for n_ranks in (2, 4)
+    ]
+)
+def test_all_to_all(case_run):
+    """L3 distributed runtime: hand-rolled push-based mesh all-to-all."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

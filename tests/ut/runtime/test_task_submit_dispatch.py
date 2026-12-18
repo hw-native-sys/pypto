@@ -603,7 +603,7 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     base_spec = SUITES["st-a5-onboard"]
     assert base_spec.forked is False
     plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
-    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prebuild", "prepare", "execute"]
+    assert [step["stage"] for step in plan["commands"]] == ["prepare", "execute"]
 
     # Exercise Stage 2 persistent-xdist task-submit dispatch end to end with a lightweight
     # stand-in derived from SUITES["st-a5-onboard"]: prebuild_hooks and precompile_workers
@@ -768,44 +768,6 @@ def test_prepare_only_persists_xfail_only_compile_error_for_stage2(tmp_path, mon
         assert res.error == "Pre-compilation failed: ValueError: unsupported split"
         assert test_runner.artifact_work_dir(case) is None
         execute.assert_not_called()
-
-    # Multiple non-deferred prepare-only compile errors are all drained and reported together.
-    case_a, case_b = _planner_case(), _planner_case()
-    case_a.get_name = lambda: "bad_case_a"
-    case_b.get_name = lambda: "bad_case_b"
-    for c in (case_a, case_b):
-        c.get_platform = lambda: "a5"
-        c.bind_platform = lambda _platform: None
-    key_a, key_b = test_runner._cache_key(case_a, "a5"), test_runner._cache_key(case_b, "a5")
-    art_map = {
-        key_a: test_runner.CompileArtifact(tmp_path / key_a, "a5", error="first compile error"),
-        key_b: test_runner.CompileArtifact(tmp_path / key_b, "a5", error="second compile error"),
-    }
-    monkeypatch.setattr(test_runner, "_compile_futures", {})
-    with (
-        patch("pypto.runtime.ensure_pto_isa_root"),
-        patch.object(test_runner, "set_backend_type"),
-        patch.object(
-            test_runner,
-            "_fused_compile_task",
-            side_effect=lambda tc, *_args: art_map[test_runner._cache_key(tc, "a5")],
-        ),
-    ):
-        try:
-            with pytest.raises(pytest.UsageError, match="first compile error[\\s\\S]*second compile error"):
-                test_runner.start_pipeline(
-                    test_cases=[case_a, case_b],
-                    cache_dir=tmp_path / "multi-err",
-                    session_platform="a5",
-                    dump_passes=False,
-                    codegen_only=False,
-                    pypto_log_level=test_runner.LogLevel.ERROR,
-                    compile_workers=2,
-                    device_pool=queue.Queue(),
-                    execute_mode="prepare-only",
-                )
-        finally:
-            test_runner.shutdown_pipeline()
 
 
 # ---------------------------------------------------------------------------
@@ -999,6 +961,56 @@ class TestSessionWorkerLease:
         finally:
             mod.shutdown_worker_lease()
 
+    @staticmethod
+    def _compiled_case(platform: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            platform=platform,
+            runtime_name="tensormap_and_ringbuffer",
+            runtime_config={},
+            chip_callable=_BoxedCallable(),
+            _build_orch_args=lambda *args, worker: (args, [], False),
+            _build_call_config=Mock(),
+            output_indices=(),
+        )
+
+    def test_registered_cases_share_worker_and_rotate_between_cases(self, lease_mod):
+        from pypto.backend import BackendType  # noqa: PLC0415
+        from pypto.runtime import ExecutionMode  # noqa: PLC0415
+
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+        config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
+        compiled = self._compiled_case(config.platform)
+        with patch("pypto.runtime.worker._SimplerWorker") as worker:
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(1)
+            compiled.chip_callable = _BoxedCallable()
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(2)
+                handle(3)
+            assert worker.call_count == 1
+            assert worker.return_value.register.call_count == 2
+            assert worker.return_value.run.call_count == mgr.dispatch_count == 3
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            assert mgr.active_worker is None and mgr.rotation_count == 1
+
+    def test_custom_ring_case_yields_default_worker_lease(self, lease_mod, fake_runtime_env):
+        from pypto.runtime import ExecutionMode  # noqa: PLC0415
+
+        mgr = lease_mod.install_worker_lease()
+        config = RunConfig(execution_mode=ExecutionMode.ONBOARD)
+        compiled = self._compiled_case(config.platform)
+        with patch("pypto.runtime.worker._SimplerWorker") as worker:
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(1)
+            assert mgr.active_worker is not None
+            custom = dataclasses.replace(config, ring_task_window=64)
+            with lease_mod.register_case_with_lease(compiled, custom) as handle:
+                handle(2, config=custom)
+            runtime_env = worker.return_value.init.call_args.kwargs["runtime_env"]
+            assert runtime_env.ring_task_window == 64
+            assert mgr.active_worker is None
+            assert worker.call_count == 2
+
     def test_exitstack_reuse_rotation_callable_retention_and_eviction(self, lease_mod, tmp_path):
         from pypto.runtime import ChipWorker  # noqa: PLC0415
 
@@ -1048,7 +1060,6 @@ class TestSessionWorkerLease:
         mgr = lease_mod.install_worker_lease(max_dispatches=2)
         with (
             patch("pypto.runtime.worker._SimplerWorker", side_effect=make_impl),
-            patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
             patch.object(
                 execute_artifact, "_reconstruct_artifact", side_effect=fake_reconstruct
             ) as recon_mock,
@@ -1179,6 +1190,61 @@ class TestSessionWorkerLease:
                 lease_mod.finish_item_worker_lease()
                 assert len(inline_active) == 2 and inline_active[0] is inline_active[1]
                 assert len(impls) == 6 and impls[5].state == {"inits": 1, "closes": 0, "runs": 2}
+
+
+def test_vpto_onboard_device_reconciliation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone VPTO onboard runs reconcile ``--device``, ``TASK_DEVICE``, and ``PYPTO_VPTO_DEVICE_ID``."""
+    import importlib.util  # noqa: PLC0415
+
+    vpto_conftest_path = Path(__file__).resolve().parents[2] / "st" / "runtime" / "vpto" / "conftest.py"
+    spec = importlib.util.spec_from_file_location("_vpto_conftest_test", vpto_conftest_path)
+    assert spec is not None and spec.loader is not None
+    vpto_conftest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vpto_conftest)
+
+    def _make_config(*, cli_args: tuple[str, ...] = (), device: str = "0", device_workers: int | None = None):
+        opt = SimpleNamespace(device=device, device_workers=device_workers)
+        opts = {"--device": device, "--device-workers": device_workers}
+
+        def _getoption(name: str, default=None):
+            if name == "--device":
+                return opt.device
+            return opts.get(name, default)
+
+        return SimpleNamespace(
+            option=opt,
+            invocation_params=SimpleNamespace(args=cli_args),
+            getoption=_getoption,
+        )
+
+    # 1. PYPTO_VPTO_DEVICE_ID=3 without explicit --device updates config.option.device to "3".
+    monkeypatch.setenv("PYPTO_VPTO_DEVICE_ID", "3")
+    monkeypatch.delenv("TASK_DEVICE", raising=False)
+    cfg = _make_config()
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg) == 3
+    assert cfg.option.device == "3"
+
+    # 2. Explicit --device=5 without PYPTO_VPTO_DEVICE_ID selects card 5 without KeyError.
+    monkeypatch.delenv("PYPTO_VPTO_DEVICE_ID", raising=False)
+    cfg_cli = _make_config(cli_args=("--device=5",), device="5")
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_cli) == 5
+    assert cfg_cli.option.device == "5"
+
+    # 3. TASK_DEVICE=6 without --device or PYPTO_VPTO_DEVICE_ID syncs config.option.device to "6".
+    monkeypatch.setenv("TASK_DEVICE", "6")
+    cfg_task = _make_config()
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_task) == 6
+    assert cfg_task.option.device == "6"
+
+    # 4. Conflicting explicit --device=2 and PYPTO_VPTO_DEVICE_ID=3 fails fast with UsageError.
+    monkeypatch.setenv("PYPTO_VPTO_DEVICE_ID", "3")
+    cfg_conflict = _make_config(cli_args=("--device", "2"), device="2")
+    with pytest.raises(pytest.UsageError, match="Conflicting VPTO device selection"):
+        vpto_conftest._reconcile_vpto_onboard_device(cfg_conflict)
+
+    # 5. --device-workers worker preserves its assigned slice even if PYPTO_VPTO_DEVICE_ID differs.
+    cfg_worker = _make_config(device="7", device_workers=4)
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_worker) == 7
 
 
 if __name__ == "__main__":

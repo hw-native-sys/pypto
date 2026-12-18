@@ -203,7 +203,6 @@ class ScatterOnlyTestCase(PTOTestCase):
             cache[b * CACHE] = kv[b]
 
 
-@pytest.mark.platforms("a2a3", reason="issue #1564 CORE_GROUP repro targets Ascend910 GM scatter lowering")
 class TestFusedMatmulScatterCoreGroup:
     """matmul -> per-row scatter to distinct GM rows fused in one CORE_GROUP scope."""
 
@@ -213,7 +212,6 @@ class TestFusedMatmulScatterCoreGroup:
         assert result.passed, f"Test failed: {result.error}"
 
 
-@pytest.mark.platforms("a2a3", reason="issue #1564 CORE_GROUP repro targets Ascend910 GM scatter lowering")
 class TestFusedMatmulScatterNoSplit:
     """Issue #1564 exact repro: matmul -> per-row scatter under SplitMode.NONE."""
 
@@ -223,7 +221,6 @@ class TestFusedMatmulScatterNoSplit:
         assert result.passed, f"Test failed: {result.error}"
 
 
-@pytest.mark.platforms("a2a3", reason="issue #1564 CORE_GROUP repro targets Ascend910 GM scatter lowering")
 class TestScatterOnlyDiagnostic:
     """Cube-free isolation: per-row scatter of a direct input (no matmul)."""
 
@@ -391,14 +388,14 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
     ),
     pytest.param(
         _padded_c2v_case(0, 7, (32, 1), (32, 1)),
-        marks=pytest.mark.skip(
-            reason="unaligned col_offset=7 single-col C2V tail stalls on A5 silicon (507018)"
+        marks=pytest.mark.platforms(
+            "a5sim", reason="unaligned col_offset=7 single-col C2V tail stalls on A5 silicon (507018)"
         ),
     ),
     pytest.param(
         _padded_c2v_case(24, 7, (16, 1), (8, 1)),
-        marks=pytest.mark.skip(
-            reason="unaligned col_offset=7 single-col C2V tail stalls on A5 silicon (507018)"
+        marks=pytest.mark.platforms(
+            "a5sim", reason="unaligned col_offset=7 single-col C2V tail stalls on A5 silicon (507018)"
         ),
     ),
 )

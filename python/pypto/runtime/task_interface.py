@@ -52,6 +52,8 @@ def device_tensor_to_chip_tensor(dt: DeviceTensor) -> ChipTensor:
     retained for low-level compatibility only; high-level public dispatch uses
     address-free ``TaskArgs`` and does not call this helper.
     """
+    if dt.is_mpi:
+        raise TypeError("ChipTensor requires a device pointer. Use the owning L3 Worker for Direct MPI.")
     try:
         dt_enum = torch_dtype_to_datatype(dt.dtype)
     except KeyError as e:

@@ -133,7 +133,7 @@ scalar packing are unchanged.
 
 ### Explicit Buffer input
 
-`GenerateBufferFunction` validates explicitly constructed Buffer IR before
+`BufferIREmitter::GenerateFunction` validates explicitly constructed Buffer IR before
 emission. Its GM path supports static, packed ND rank-2 FP16/BF16/FP32/INT32/INT8 Tensor parameters
 and normalized Tensor parameter returns. Tile and Buffer entry preparation maps declared
 parameters to native argument slots in stable tensors-first order and selects
@@ -628,9 +628,9 @@ Two properties matter:
   accesses can share a slot, and that earns the rotation per-slot (dynamic) event ids —
   iteration *i*'s load overlapping iteration *i-1*'s compute.
 
-Under the PTOAS planner, `PlanMultiBufferRegions` decides eligibility before the body walk; a shape ptoas
-cannot describe (slots holding differently shaped tiles, slots declaring
-different valid shapes, a loop-carried slot prefetch, a space other than
+Under the PTOAS planner, `MultiBufferEmitter::PlanRegions` checks eligibility before walking the function body.
+A shape ptoas cannot describe (slots holding differently shaped tiles, slots declaring different valid shapes,
+a loop-carried slot prefetch, a space other than
 Vec / Mat / Acc, a runtime valid shape, a slot carried out of an `if` or loop as
 a phi, a count outside ptoas's `[2, 16]`) is a `ValueError` naming the shape,
 because falling back to per-slot `alloc_tile` would let ptoas plan the slots on

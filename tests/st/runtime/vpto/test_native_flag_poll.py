@@ -9,20 +9,26 @@
 
 """Cross-core release/acquire handshake through the persistent A5 task ABI."""
 
-import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto.backend import BackendType
-from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="Native scalar GM accesses require A5")
 
+PAYLOADS = (42, -1234567, 7654321)
 
-def _compile_poll(core, directory):
+
+def _make_poll_kernel(core: Any):
     @pl.jit.incore(level=core)
     def poll(
         flags: pl.InOut[pl.Tensor[[3], pl.INT32]],
@@ -67,40 +73,26 @@ def _compile_poll(core, directory):
             flags, result = poll(flags, result, payload)
         return flags, result
 
-    return main.compile(
-        config=RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            save_kernels_dir=str(directory),
-        )
-    )
+    return main
 
 
-@pytest.mark.parametrize("core", [pl.Level.AIC, pl.Level.AIV])
-def test_persistent_scalar_flag_poll(core, tmp_path):
-    if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
-        pytest.skip("Set PYPTO_RUN_VPTO_ONBOARD=1 and PYPTO_VPTO_DEVICE_ID to run on A5")
-    directory = Path(tmp_path) / core.name
-    compiled = _compile_poll(core, directory)
-    compiled.load()
-    _run_handshake(compiled, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
-
-
-def _run_handshake(compiled, device_id):
-    config = RunConfig(
-        backend_type=BackendType.Ascend950,
-        execution_mode=ExecutionMode.ONBOARD,
-        device_id=device_id,
-    )
-    with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-        handle = worker.register(compiled)
-        for payload in (42, -1234567, 7654321):
-            flags = torch.zeros(3, dtype=torch.int32)
-            result = torch.full((2,), -99, dtype=torch.int32)
-            handle(flags, result, payload)
-            assert result.tolist() == [0, payload]
-            assert flags.tolist() == [1, payload, 1]
+@pytest.mark.stages("compile")
+@st.cases(
+    *[
+        st.case(_make_poll_kernel(core), name=f"scalar_flag_poll_{core.name.lower()}")
+        for core in (pl.Level.AIC, pl.Level.AIV)
+    ]
+)
+def test_persistent_scalar_flag_poll(case_handle) -> None:
+    if case_handle is None:
+        return
+    for payload in PAYLOADS:
+        flags = torch.zeros(3, dtype=torch.int32)
+        result = torch.full((2,), -99, dtype=torch.int32)
+        case_handle(flags, result, payload)
+        assert result.tolist() == [0, payload]
+        assert flags.tolist() == [1, payload, 1]
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

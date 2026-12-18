@@ -61,8 +61,10 @@ from pypto._target import (
 )
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassDumpLevel
+from pypto.ir.utils import caller_warning_stacklevel
 from pypto.pypto_core.passes import AutoSyncStrategy, DiagnosticCheckSet, DiagnosticPhase, MemoryPlanner
 
+from . import _ring_config
 from .device_tensor import DeviceTensor
 
 if TYPE_CHECKING:
@@ -89,11 +91,6 @@ def _load_golden_from_data_dir(out_dir: Path, output_names: set[str]) -> dict[st
         result[name] = torch.load(pt_file, weights_only=True)
     return result
 
-
-# Number of scope-depth rings the runtime sizes independently. Mirrors
-# RUNTIME_ENV_RING_COUNT in the runtime's task_interface/call_config.h. A
-# per-ring RunConfig override (list/tuple) must supply exactly this many entries.
-_RING_DEPTH = 4
 
 # Artifact name from Simpler's Worker/Chip/Core naming migration (formerly
 # ``l2_swimlane_records.json``).
@@ -145,6 +142,20 @@ _DUMP_ARGS_CLI_HELP = (
     "1/partial dumps tagged arguments (bare flag), 2/hybrid adds metadata for every task argument, "
     "and 3/full dumps all task inputs and outputs."
 )
+
+
+def _normalize_calendar_pgo_mode(value: object) -> int:
+    """Match Simpler's CallConfig without importing the optional runtime at construction."""
+    modes = {"default": 0, "graph_only": 1, "disabled": 2}
+    if isinstance(value, str):
+        if value in modes:
+            return modes[value]
+    elif isinstance(value, int) and not isinstance(value, bool):
+        if value in modes.values():
+            return int(value)
+    else:
+        raise TypeError(f"calendar_pgo_mode must be a mode name or integer, got {value!r}")
+    raise ValueError(f"calendar_pgo_mode must be default/0, graph_only/1 or disabled/2, got {value!r}")
 
 
 def _normalize_dump_args_level(value: int | bool | str, *, source: str = "enable_dump_args") -> int:
@@ -347,30 +358,23 @@ class RunConfig:
             there.  Use a path from a previous run
             (e.g. ``build_output/<name>_<ts>_<random>/data``) to reuse existing golden
             data, or specify a new path to persist data to a fixed location.
-        aicpu_thread_num: Optional per-invocation override of the AICPU
-            thread count. ``None`` (default) defers to the value baked
-            into ``kernel_config.py``'s ``RUNTIME_CONFIG`` at compile
-            time (which itself may be unset, in which case the simpler
-            runtime default applies).
-        ring_task_window: Optional per-invocation override of the runtime
-            ring's task-slot window (number of in-flight tasks). Forwarded to
-            ``CallConfig.runtime_env.ring_task_window``. A scalar (broadcast to
-            all scope-depth rings) or a list/tuple of exactly 4 ints sizing
-            rings 0..3 independently; each entry must be a power of two ``>= 4`` (a
-            ``0`` list-entry leaves that ring at its default). ``None`` (default)
-            leaves the field unset so the runtime falls back to its
-            compile-time default.
-        ring_heap: Optional per-invocation override of the per-ring output-heap
-            size in **bytes**. Forwarded to ``CallConfig.runtime_env.ring_heap``.
-            A scalar or a list/tuple of 4 ints (per ring 0..3); each entry must
-            be a power of two ``>= 1024`` (a ``0`` list-entry leaves that ring at its
-            default). ``None`` defers to the runtime's compile-time default.
-        ring_dep_pool: Optional per-invocation override of the per-ring
-            dependency-edge pool capacity. Forwarded to
-            ``CallConfig.runtime_env.ring_dep_pool``. A scalar or a list/tuple
-            of 4 ints (per ring 0..3); each entry must be in ``[4, INT32_MAX]`` (a
-            ``0`` list-entry leaves that ring at its default). ``None`` defers
-            to the runtime's compile-time default.
+        aicpu_thread_num: Deprecated. Simpler selects the AICPU thread count
+            automatically. Nonzero values are ignored with a deprecation warning.
+        calendar_pgo_mode: Per-dispatch A5 HBG Calendar caching and PGO.
+            ``"default"`` (0) covers all phases, ``"graph_only"`` (1) covers
+            Graph phases only, and ``"disabled"`` (2) skips caching, sampling
+            and training. Other runtimes ignore the mode.
+        ring_task_window: Worker capacity in in-flight task slots. A scalar
+            broadcasts to all four scope-depth rings. A list or tuple sets each
+            ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
+            A zero entry selects the runtime default for that ring.
+        ring_heap: Worker output heap in bytes per ring. Each size must be
+            a power of two of at least 1024. Accepts the same scalar or
+            four-entry form as ``ring_task_window``.
+        ring_dep_pool: Worker dependency-edge capacity per ring in
+            ``[4, INT32_MAX]``. Accepts the same forms as ``ring_task_window``.
+            Set ring sizes when creating a worker or on a one-shot call.
+            Later calls can omit them or repeat the same sizes.
         distributed_config: Optional L3 distributed-execution config, consumed
             only on the ``@pl.jit`` path. When set, it is forwarded to
             ``ir.compile()`` (via :meth:`RunConfig.compile_kwargs`)
@@ -429,9 +433,10 @@ class RunConfig:
     disabled_diagnostics: DiagnosticCheckSet | None = None
     golden_data_dir: str | None = None
     aicpu_thread_num: int | None = None
+    calendar_pgo_mode: int | str = 0
     # Each accepts a scalar (broadcast to all scope-depth rings) or a list/tuple
-    # of exactly ``_RING_DEPTH`` ints sizing rings 0..3 independently; a 0 entry
-    # leaves that ring at its env/compile-time default. A tuple is normalized to
+    # of exactly ``_ring_config.RING_DEPTH`` ints sizing rings 0..3 independently; a 0 entry
+    # leaves that ring at its runtime default. A tuple is normalized to
     # a list during validation.
     ring_task_window: int | list[int] | tuple[int, ...] | None = None
     ring_heap: int | list[int] | tuple[int, ...] | None = None
@@ -483,6 +488,7 @@ class RunConfig:
             disabled_diagnostics: DiagnosticCheckSet | None = ...,
             golden_data_dir: str | None = ...,
             aicpu_thread_num: int | None = ...,
+            calendar_pgo_mode: int | str = ...,
             ring_task_window: int | list[int] | tuple[int, ...] | None = ...,
             ring_heap: int | list[int] | tuple[int, ...] | None = ...,
             ring_dep_pool: int | list[int] | tuple[int, ...] | None = ...,
@@ -525,6 +531,7 @@ class RunConfig:
         )
 
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
+        self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.
@@ -532,19 +539,19 @@ class RunConfig:
             self.save_kernels = True
 
         # Validate ring-sizing overrides early so callers get a clear error here
-        # rather than a deep failure inside the runtime's CallConfig::validate().
+        # rather than a deep failure inside the runtime's RuntimeEnv::validate().
         self._validate_ring_overrides()
 
     def _validate_ring_overrides(self) -> None:
-        """Validate the per-task ring-sizing overrides (scalar or per-ring list).
+        """Validate worker ring capacities (scalar or per-ring list).
 
         Mirrors the constraints enforced by the runtime's
         ``RuntimeEnv::validate()``. ``None`` means "unset" and is always allowed
-        (the runtime falls back to env var / compile-time default).
+        (the runtime falls back to its own default).
 
         A scalar is broadcast to every ring. A list sizes each scope-depth ring
-        independently and must have exactly ``_RING_DEPTH`` entries; a ``0``
-        list-entry leaves that ring at its env/compile-time default — the same
+        independently and must have exactly ``_ring_config.RING_DEPTH`` entries; a ``0``
+        list-entry leaves that ring at its runtime default — the same
         fall-through the runtime allows. Scalars do not accept ``0`` (use
         ``None`` to leave the whole field unset).
         """
@@ -559,11 +566,15 @@ class RunConfig:
             return v > 0 and (v & (v - 1)) == 0
 
         # (field, human-readable constraint, scalar predicate). A scalar is
-        # validated directly; a list/tuple must have exactly ``_RING_DEPTH``
+        # validated directly; a list/tuple must have exactly ``_ring_config.RING_DEPTH``
         # entries and every entry obeys the predicate (a ``0`` entry is the
         # runtime's "leave this ring at its default" sentinel).
         specs: tuple[tuple[str, str, Callable[[Any], bool]], ...] = (
-            ("ring_task_window", "be a power of 2 >= 4", lambda v: _is_int(v) and _is_pow2(v) and v >= 4),
+            (
+                "ring_task_window",
+                "be a power of 2 >= 4 and <= INT32_MAX",
+                lambda v: _is_int(v) and _is_pow2(v) and 4 <= v <= 2**31 - 1,
+            ),
             (
                 "ring_heap",
                 "be a power of 2 >= 1024 (bytes per ring)",
@@ -577,9 +588,9 @@ class RunConfig:
                 continue
             if isinstance(value, (list, tuple)):
                 value = cast("list[Any]", list(value))  # normalize tuple -> list for downstream use
-                if len(value) != _RING_DEPTH:
+                if len(value) != _ring_config.RING_DEPTH:
                     raise ValueError(
-                        f"{name} must have exactly {_RING_DEPTH} entries "
+                        f"{name} must have exactly {_ring_config.RING_DEPTH} entries "
                         f"(one per scope-depth ring), got {len(value)}"
                     )
                 for v in value:
@@ -665,6 +676,7 @@ class RunConfig:
             platform=self.platform,
             device_id=self.device_id,
             aicpu_thread_num=self.aicpu_thread_num,
+            calendar_pgo_mode=self.calendar_pgo_mode,
             ring_task_window=self.ring_task_window,
             ring_heap=self.ring_heap,
             ring_dep_pool=self.ring_dep_pool,
@@ -909,7 +921,8 @@ class DfxOptions:
 class RunOptions:
     """What a dispatch reads: where it runs, how big its rings are, what it collects.
 
-    Everything here is per-launch. Nothing here reaches compilation.
+    Ring sizes are fixed at worker initialization. Diagnostics and Calendar
+    mode apply per launch. None of these options reach compilation.
 
     ``platform`` appears in both halves because it is genuinely two decisions
     that must agree: the target codegen builds for, and the device the worker
@@ -927,12 +940,13 @@ class RunOptions:
     platform: str = "a2a3sim"
     device_id: int = 0
     aicpu_thread_num: int | None = None
-    # Scalar (broadcast to every scope-depth ring) or a list of ``_RING_DEPTH``
+    # Scalar (broadcast to every scope-depth ring) or a list of ``_ring_config.RING_DEPTH``
     # ints sizing rings 0..3; a 0 entry leaves that ring at its default.
     ring_task_window: int | list[int] | tuple[int, ...] | None = None
     ring_heap: int | list[int] | tuple[int, ...] | None = None
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
     dfx: DfxOptions = DfxOptions()
+    calendar_pgo_mode: int | str = 0
 
 
 @dataclass(frozen=True)
@@ -1307,27 +1321,20 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     return orch_args
 
 
-def _apply_ring_overrides(call_config: Any, run_config: "RunConfig | RunOptions") -> None:
-    """Overlay per-task ring sizing onto a ``CallConfig``.
-
-    Each ``runtime_env`` field is left at its ``0`` default when the matching
-    override is ``None``, so the runtime applies its own compile-time default.
-    Shared by the L2 (:func:`_build_call_config`) and L3
-    (:func:`pypto.runtime.distributed_runner._make_call_config`) dispatch paths
-    so both transcribe ring sizing identically.
-
-    Args:
-        call_config: A simpler ``CallConfig`` (mutated in place).
-        run_config: A :class:`RunOptions`, or a :class:`RunConfig` to read one
-            from. The three ``ring_*`` fields are spelled the same on both.
-    """
+def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions") -> None:
+    """Apply the per-dispatch Calendar mode for both L2 and L3."""
     options = run_config.run_options() if isinstance(run_config, RunConfig) else run_config
-    if options.ring_task_window is not None:
-        call_config.runtime_env.ring_task_window = options.ring_task_window
-    if options.ring_heap is not None:
-        call_config.runtime_env.ring_heap = options.ring_heap
-    if options.ring_dep_pool is not None:
-        call_config.runtime_env.ring_dep_pool = options.ring_dep_pool
+    call_config.calendar_pgo_mode = options.calendar_pgo_mode
+
+
+def _warn_ignored_aicpu_thread_num(value: int | None) -> None:
+    """Keep older configurations readable without writing the removed native field."""
+    if value not in (None, 0):
+        warnings.warn(
+            "aicpu_thread_num is deprecated and ignored. Simpler chooses the AICPU thread count.",
+            DeprecationWarning,
+            stacklevel=caller_warning_stacklevel(),
+        )
 
 
 # Reached only through function-scope lazy imports (pyright's unused analysis
@@ -1341,10 +1348,8 @@ def _build_call_config(  # pyright: ignore[reportUnusedFunction]
 ) -> Any:
     """Translate a pypto :class:`RunConfig` into a simpler ``CallConfig``.
 
-    Precedence for ``aicpu_thread_num``: explicit *override* >
-    ``run_config`` field > ``runtime_config`` baked into
-    ``kernel_config.py``. When all three are unset the field is left
-    untouched on ``CallConfig`` so the simpler runtime's own default applies.
+    Legacy AICPU thread counts may still appear in callers and saved artifacts.
+    Simpler selects its own thread count for each run.
 
     DFX flags are copied straight from *run_config*; *dfx_dir* — when given —
     becomes ``output_prefix``. Callers that enable DFX flags are responsible
@@ -1358,10 +1363,12 @@ def _build_call_config(  # pyright: ignore[reportUnusedFunction]
     cfg = CallConfig()
     options = run_config.run_options()
 
-    at = aicpu_thread_num_override if aicpu_thread_num_override is not None else options.aicpu_thread_num
-    at = at if at is not None else runtime_config.get("aicpu_thread_num")
-    if at is not None:
-        cfg.aicpu_thread_num = at
+    legacy_threads = aicpu_thread_num_override
+    if legacy_threads is None:
+        legacy_threads = options.aicpu_thread_num
+    if legacy_threads is None:
+        legacy_threads = runtime_config.get("aicpu_thread_num")
+    _warn_ignored_aicpu_thread_num(legacy_threads)
 
     # Already a normalized collection level (0-4), so it lands on the runtime's
     # ``int32_t`` field verbatim rather than through the setter's bool shortcut.
@@ -1372,9 +1379,7 @@ def _build_call_config(  # pyright: ignore[reportUnusedFunction]
     cfg.enable_dep_gen = dfx.enable_dep_gen
     cfg.enable_scope_stats = dfx.enable_scope_stats
 
-    # Per-task ring sizing: leave the runtime_env field at its 0 default when
-    # unset so the runtime applies its own compile-time default.
-    _apply_ring_overrides(cfg, options)
+    _apply_dispatch_overrides(cfg, options)
 
     if dfx_dir is not None:
         cfg.output_prefix = str(dfx_dir)
@@ -1483,6 +1488,9 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
                 "platform": platform,
                 "device_id": device_id,
                 "dfx_dir": str(dfx_dir),
+                "ring_overrides": _ring_config.capture_overrides(
+                    platform=platform, device_id=device_id, runtime=runtime_name, require_sdma=enable_sdma
+                ),
                 "level": 2,
             },
             dfx_dir,
@@ -1838,20 +1846,14 @@ def _execute_compiled(  # noqa: PLR0913
             post-run converter is invoked.
         level: Hierarchy level. Forwarded to :func:`_execute_on_device`,
             which currently only supports ``2``.
-        aicpu_thread_num: Optional override of the AICPU thread count.
-            When ``None`` (default), the value baked into
-            ``kernel_config.py``'s ``RUNTIME_CONFIG`` is used; if that is
-            also unset, simpler's runtime default applies. A
-            caller-supplied value takes precedence over ``RUNTIME_CONFIG``.
+        aicpu_thread_num: Deprecated and ignored. Simpler selects the thread count.
         analyze_auto_scopes_for_deps: Compile-side compatibility option.
             Accepted here so callers that reuse one config dictionary for
             compile and execute can pass it through safely. It has no effect
             after the program has already been compiled.
-        config: Optional per-dispatch :class:`RunConfig`. Its ring-sizing
-            fields are forwarded to ``CallConfig.runtime_env``. The existing
-            explicit ``platform``, ``device_id``, ``dfx``, and
-            ``aicpu_thread_num`` arguments keep their current behavior and
-            precedence.
+        config: Optional :class:`RunConfig`. Ring sizes apply at worker initialization
+            and Calendar PGO applies at dispatch. Explicit ``platform``,
+            ``device_id`` and ``dfx`` arguments take precedence.
 
     Device results are written back into the host tensors in *args* in
     place; per-run timing is no longer returned — read it from the runtime's
@@ -1885,10 +1887,9 @@ def _execute_compiled(  # noqa: PLR0913
         work_dir = Path(artifact_runtime.run_directory)
     enable_sdma = bool(runtime_config.get("enable_sdma", False))
 
-    # Caller-supplied values take precedence over the RUNTIME_CONFIG baked
-    # into kernel_config.py. When neither is provided, the simpler runtime's
-    # own default applies (and is validated against device capacity).
-    effective_aicpu_thread_num = (
+    if aicpu_thread_num is None and config is not None:
+        aicpu_thread_num = config.aicpu_thread_num
+    _warn_ignored_aicpu_thread_num(
         aicpu_thread_num if aicpu_thread_num is not None else runtime_config.get("aicpu_thread_num")
     )
 
@@ -1906,7 +1907,6 @@ def _execute_compiled(  # noqa: PLR0913
             runtime_name,
             device_id,
             level=level,
-            aicpu_thread_num=effective_aicpu_thread_num,
             enable_sdma=enable_sdma,
             host_tensor_indices=runtime_config.get("host_tensor_indices", ()),
             output_prefix=str(dfx_dir) if dfx_dir is not None else None,
@@ -1923,6 +1923,15 @@ def _execute_compiled(  # noqa: PLR0913
         # cross the process boundary, so the child rebuilds zero tensors of the
         # recorded shapes plus the exact scalars (graph is structural).
         assert dfx_dir is not None  # swimlane-on implies dfx.any() -> dfx_dir set
+        # Reject worker conflicts before _build_args_spec writes any host tensors.
+        ring_overrides = _ring_config.capture_overrides(
+            level=level,
+            platform=platform,
+            device_id=device_id,
+            runtime=runtime_name,
+            require_sdma=enable_sdma,
+            config=config,
+        )
         run_id = uuid.uuid4().hex
         _capture_deps_subprocess(
             {
@@ -1934,12 +1943,8 @@ def _execute_compiled(  # noqa: PLR0913
                 "device_id": device_id,
                 "dfx_dir": str(dfx_dir),
                 "level": level,
-                "aicpu_thread_num": effective_aicpu_thread_num,
-                "ring_overrides": {
-                    "ring_task_window": config.ring_task_window if config is not None else None,
-                    "ring_heap": config.ring_heap if config is not None else None,
-                    "ring_dep_pool": config.ring_dep_pool if config is not None else None,
-                },
+                "calendar_pgo_mode": config.calendar_pgo_mode if config is not None else 0,
+                "ring_overrides": ring_overrides,
             },
             dfx_dir,
             run_id,
@@ -1965,8 +1970,7 @@ def _execute_compiled(  # noqa: PLR0913
 _EXECUTE_COMPILED_DEPRECATION = (
     "pypto.runtime.execute_compiled is deprecated; reconstruct the artifact and "
     "call it: ir.CompiledProgram.from_dir(work_dir)(*args, config=cfg). Fold this "
-    "call's explicit platform / device_id / dfx / aicpu_thread_num into cfg first "
-    "-- on the artifact path a supplied config is the sole source of all four. "
+    "call's explicit platform / device_id / dfx into cfg first. "
     "The directory-driven function will be removed in a future release."
 )
 
@@ -1988,14 +1992,14 @@ def execute_compiled(  # noqa: PLR0913
     :meth:`pypto.ir.CompiledProgram.from_dir` rebuilds the same handle from the
     same directory and dispatches it through the same code path. **The two
     disagree on precedence, so the migration is not a plain rename.** Here, an
-    explicit ``platform`` / ``device_id`` / ``dfx`` / ``aicpu_thread_num`` wins
-    and ``config`` supplies only the ring overrides. On the artifact path a
-    supplied ``config`` is the sole source of all four — including ``platform``,
+    explicit ``platform`` / ``device_id`` / ``dfx`` wins and ``config`` supplies
+    ring sizes and Calendar PGO. On the artifact path a supplied ``config`` is
+    the sole source of all three, including ``platform``,
     which then shadows ``from_dir(platform=...)``. Since ``RunConfig.platform``
     defaults to ``"a2a3sim"``, dropping the explicit arguments would silently
     move the run to the simulator. Fold them into the config instead::
 
-        # before -- explicit args win; ``cfg`` was read for ring sizing only
+        # before -- explicit args win; ``cfg`` supplies ring sizes and Calendar PGO
         execute_compiled(work_dir, args, platform="a2a3", device_id=0, config=cfg)
 
         # after -- ``cfg`` carries every execution setting
@@ -2007,9 +2011,9 @@ def execute_compiled(  # noqa: PLR0913
         )
         ir.CompiledProgram.from_dir(work_dir)(*args, config=cfg)
 
-    ``dfx`` and ``aicpu_thread_num`` have no separate spelling on that path:
-    the DFX toggles and ``aicpu_thread_num`` are already ``RunConfig`` fields,
-    read fresh on every dispatch. The target passed to
+    The runtime reads the DFX toggles from ``RunConfig`` on every dispatch.
+    Omit the deprecated ``aicpu_thread_num`` argument. Simpler selects the
+    thread count automatically. The target passed to
     ``from_dir(backend_type=..., execution_mode=...)`` applies to a call made
     *without* a config.
 

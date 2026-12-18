@@ -141,6 +141,22 @@ int64_t BlockStrideExtent(DataType dtype, int64_t lanes, int stride, const Span&
   return (last / block) * stride * block + tail;
 }
 
+// BRC_BLK replicates one 32-byte block of FP32 or UINT32, regardless of the
+// number of output lanes. Bounds and memory effects use the same read width.
+constexpr int64_t kRepeatBlockElements = 8;
+
+void CheckBlockLoadAlignment(const TileType& tile, const ExprPtr& offset, const char* mode) {
+  // Only MemRef offsets are in bytes. Reduce before converting the element
+  // offsets to bytes so even large offsets cannot overflow the alignment check.
+  const auto origin = tile.tile_view_ ? tile.tile_view_->start_offset : nullptr;
+  const auto base = tile.memref_ ? (*tile.memref_)->byte_offset_ : nullptr;
+  const auto elements = Constant(offset, "Block load offset") % 32 +
+                        (origin ? Constant(origin, "Block load View offset") % 32 : 0);
+  const auto bytes = elements * static_cast<int64_t>(tile.dtype_.GetByte()) +
+                     (base ? Constant(base, "Block load MemRef offset") % 32 : 0);
+  CHECK_SPAN(bytes % 32 == 0, offset->span_) << mode << " reg.load requires a 32-byte aligned address";
+}
+
 TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_destination = false,
                    bool native_decode = false, int block_stride = 0) {
   auto t = As<TileType>(args[0]->GetType());
@@ -442,14 +458,20 @@ TypePtr Unary(const Args& args, const Kwargs& kwargs, const std::string& name) {
   return x;
 }
 
-TypePtr IntegerBinary(const Args& args, const Kwargs& kwargs) {
+TypePtr IntegerBinary(const Args& args, const Kwargs& kwargs, bool allow_merge) {
   CHECK(args.size() == 2 || args.size() == 3) << "Binary VF expects two vectors and optional mask";
   auto x = Vec(args[0]);
   auto y = Vec(args[1]);
   CHECK(Integer(x->GetDType())) << "Bitwise and shift operations require integer dtype";
   Match(x, y);
   if (args.size() == 3) Mask(args[2], x);
-  Pmode(kwargs);
+  if (allow_merge) {
+    auto mode = GetStringKwarg(kwargs, "pmode", "zero");
+    CHECK(mode == "zero" || mode == "merge") << "reg.bitwise_xor pmode must be zero or merge";
+    CHECK(mode != "merge" || args.size() == 3) << "reg.bitwise_xor pmode=merge requires a mask";
+  } else {
+    Pmode(kwargs);
+  }
   return x;
 }
 
@@ -599,12 +621,13 @@ REGISTER_OP("reg.mem_bar")
 
 REGISTER_OP("reg.load")
     .set_op_category("RegOp")
-    .set_description("Read initialized consecutive or block-strided elements from Vec UB")
+    .set_description("Read contiguous or block-strided elements, or repeat one initialized Vec UB block")
     .set_reg_op("pto.vmi.vload")
     .add_argument("tile", "Source Vec Tile")
     .add_argument("offset", "Element offset")
     .set_attr<int>("lanes")
     .set_attr<int>("block_stride")
+    .set_attr<bool>("repeat_block")
     .set_input_memory(0, MemorySpace::Vec)
     .set_arg_effect(0, ArgEffect::Read)
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
@@ -616,8 +639,23 @@ REGISTER_OP("reg.load")
       int64_t extent = lanes;
       const bool has_stride =
           std::any_of(k.begin(), k.end(), [](const auto& kwarg) { return kwarg.first == "block_stride"; });
-      if (has_stride) {
-        CHECK_SPAN(Supported(tile->dtype_), a[0]->span_) << "Unsupported block-strided load dtype";
+      if (GetKwargOr<bool>(k, "repeat_block", false)) {
+        CHECK_SPAN(!has_stride, a[0]->span_) << "repeat_block cannot be combined with block_stride";
+        CHECK_SPAN(lanes == 64 && (tile->dtype_ == DataType::FP32 || tile->dtype_ == DataType::UINT32),
+                   a[0]->span_)
+            << "repeat_block requires 64 FP32 or UINT32 lanes, got " << lanes << " "
+            << tile->dtype_.ToString();
+        CheckBlockLoadAlignment(*tile, a[1], "repeat_block");
+        extent = kRepeatBlockElements;
+      } else if (has_stride) {
+        if (tile->dtype_ == DataType::FP8E4M3FN) {
+          // A typed E4M3 VSLDB reads eight complete blocks into one physical register.
+          CHECK_SPAN(lanes == 256, a[1]->span_)
+              << "FP8E4M3FN block-strided reg.load requires 256 lanes, got " << lanes;
+          CheckBlockLoadAlignment(*tile, a[1], "FP8E4M3FN block-strided");
+        } else {
+          CHECK_SPAN(Supported(tile->dtype_), a[0]->span_) << "Unsupported block-strided load dtype";
+        }
         const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
         // VSLDB operates in whole 32-byte blocks. Bound all bytes of every
         // active block instead of assuming an element mask protects a tail.
@@ -804,10 +842,12 @@ static bool RegisterGenerators() {
     } else {
       e.add_argument("value", "Scalar input");
     }
+    if (op == "broadcast") e.add_argument("mask", "Optional destination MaskReg");
     if (op == "broadcast" || op == "index_gen") e.set_attr<DataType>("dtype");
     if (op == "index_gen") e.set_attr<std::string>("order");
     e.f_deduce_type([op](const Args& a, const Kwargs& k) -> TypePtr {
-      CHECK(a.size() == (op == "full_mask" ? 0 : 1)) << "Invalid generator operand count";
+      CHECK(a.size() == (op == "full_mask" ? 0 : 1) || (op == "broadcast" && a.size() == 2))
+          << "Invalid generator operand count";
       int n = Lanes(k);
       bool mask = op == "full_mask" || op == "active_mask";
       auto dtype = mask ? DataType::BOOL : GetRequiredKwarg<DataType>(k, "dtype", "reg");
@@ -839,7 +879,9 @@ static bool RegisterGenerators() {
         CHECK(order == "ascending" || order == "descending")
             << "reg.index_gen order must be ascending or descending";
       }
-      return std::make_shared<RegType>(n, dtype, mask ? RegKind::MaskReg : RegKind::VecReg);
+      auto result = std::make_shared<RegType>(n, dtype, mask ? RegKind::MaskReg : RegKind::VecReg);
+      if (op == "broadcast" && a.size() == 2) Mask(a[1], result);
+      return result;
     });
   }
   return true;
@@ -948,10 +990,14 @@ static bool RegisterMaskLogic() {
         .add_argument("lhs", "MaskReg")
         .no_arg_writes();
     if (op != "not") e.add_argument("rhs", "MaskReg");
-    e.f_deduce_type([op](const Args& a, const Kwargs&) -> TypePtr {
-      CHECK(a.size() == (op == "not" ? 1 : 2)) << "Invalid mask operand count";
+    const bool accepts_control = op == "not" || op == "or";
+    if (accepts_control) e.add_argument("control_mask", "Optional governing MaskReg");
+    e.f_deduce_type([op, accepts_control](const Args& a, const Kwargs&) -> TypePtr {
+      const size_t inputs = op == "not" ? 1 : 2;
+      CHECK(a.size() == inputs || (accepts_control && a.size() == inputs + 1))
+          << "Invalid mask operand count";
       auto m = Register(a[0], RegKind::MaskReg);
-      if (a.size() == 2) Match(m, Register(a[1], RegKind::MaskReg));
+      for (size_t i = 1; i < a.size(); ++i) Match(m, Register(a[i], RegKind::MaskReg));
       return m;
     });
   }
@@ -997,7 +1043,9 @@ static bool RegisterComputeFamilies() {
         .add_argument("mask", "Optional MaskReg")
         .set_attr<std::string>("pmode")
         .no_arg_writes()
-        .f_deduce_type(IntegerBinary);
+        .f_deduce_type([allow_merge = name == "bitwise_xor"](const Args& args, const Kwargs& kwargs) {
+          return IntegerBinary(args, kwargs, allow_merge);
+        });
   }
   for (const auto& [name, opcode] :
        std::vector<std::pair<std::string, std::string>>{{"adds", "vadds"},
@@ -1163,9 +1211,10 @@ REGISTER_OP("reg.squeeze")
     .f_deduce_type([](const Args& a, const Kwargs&) -> TypePtr {
       CHECK(a.size() == 2) << "reg.squeeze expects value and mask";
       auto value = Register(a[0], RegKind::VecReg);
-      CHECK(value->GetDType() == DataType::UINT16 || value->GetDType() == DataType::UINT32)
-          << "reg.squeeze requires UINT16/UINT32";
-      CHECK(value->GetShape() == 256 / value->GetDType().GetByte())
+      const auto dtype = value->GetDType();
+      CHECK(dtype == DataType::UINT16 || dtype == DataType::UINT32) << "reg.squeeze requires UINT16/UINT32";
+      const auto bytes = dtype.GetByte();
+      CHECK(bytes > 0 && value->GetShape() == 256 / bytes)
           << "reg.squeeze requires one full 256-byte register";
       CHECK(Register(a[1], RegKind::MaskReg)->GetShape() == value->GetShape())
           << "Squeeze mask lane mismatch";
@@ -1297,7 +1346,7 @@ RegMemoryEffect GetRegMemoryEffect(const CallPtr& call) {
   if (!status) {
     auto reg = As<RegType>(load ? validated->GetType() : call->args_[2]->GetType());
     INTERNAL_CHECK_SPAN(reg, call->span_) << "Register memory effect requires a vector value";
-    extent = reg->GetShape();
+    extent = GetKwargOr<bool>(call->kwargs_, "repeat_block", false) ? kRepeatBlockElements : reg->GetShape();
   }
   const auto stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
   if (stride != 1) {

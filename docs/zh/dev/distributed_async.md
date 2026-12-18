@@ -28,12 +28,25 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 `pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
-原生提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
+原生 GET 和 Gather PUT 提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
-`pld.tile.put_async(dst, peer, src, session)` 通过 Simpler Gather PUT 提交，使用 `defer_wait_event` 登记完成。它根据 PTO-ISA 分配给当前 AIV 的队列组，将源描述符写入 task 的 GM 临时缓冲中对应的缓存行。两个适配器均通过引用使用该 AIV 的原生 session。session 从 `dst` 所属通信域获取 URMA workspace，远端偏移量也取自 `dst`。`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。对于这两种源类型，编译器在提交前对可能与源别名的写入进行排序。尚未同步的 MTE3 Tile 写入需要 GM 栅栏。无法确定写入效果时，编译器保留整缓存维护和 GM 栅栏。描述符发布使用独立的同步。
+`pld.tile.put_async(dst, peer, src, session)` 提交一次 Gather PUT，并在原生等待路径上接受与 GET 相同的按次
+`cqe_policy`、`submit_mode` 和 `batch_size` 控制参数。原生 Gather PUT 适配器用条件映射处理这些控制项，
+不生成运行时枚举查表，因此不会继承 issue #3808 记录的 A5 `.rodata` 查表缺陷。
+每个事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
+`pld.system.wait_event(event, session)` 时，发起传输的 AIV 在核内等待原生
+`TPUT_ASYNC` 事件。等待成功后，当前核即可复用 `src`。接收方在读取数据前仍需跨 rank 同步。
+调用 `pld.system.defer_wait_event(event)` 时，Simpler 将完成条件登记到所属任务，
+调用方须在该任务退役前保持 `src` 不变。
+
+对于原生 PUT 和 GET，PyPTO 在调用处用 EmitC 局部变量分别保存事件和等待结果，
+以规避 0.80 版本的 [PTOAS #1817](https://github.com/hw-native-sys/PTOAS/issues/1817)。
+即使核内只在循环中读取成功标志，生成的代码也会保留原有的提交和等待顺序，循环次数为零时也不会漏发。
+
+两种 PUT 路径都根据 PTO-ISA 分配给当前 AIV 的队列组，将源描述符写入 task 的 GM 临时缓冲中对应的缓存行。两个适配器均通过引用使用该 AIV 的原生 session。session 从 `dst` 所属通信域获取 URMA workspace，远端偏移量也取自 `dst`。`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。对于这两种源类型，编译器在提交前对可能与源别名的写入进行排序。尚未同步的 MTE3 Tile 写入需要 GM 栅栏。无法确定写入效果时，编译器保留整缓存维护和 GM 栅栏。描述符发布使用独立的同步。
 
 每个 Gather PUT 请求最多传输 256 MiB。超过此上限的固定 extent 会在编译期报错。提交前，适配器检查计算所得的字节数是否在 1 字节至 256 MiB 的范围内，以及整个目标区间是否落在通信窗口内。无效请求会向所属任务报告错误。调用方须确保源区间位于本地分配范围内，目标区间位于该窗口内对应的张量视图范围内。
 
@@ -92,7 +105,7 @@ workspace。所有失败都是显式的；不存在静默的 SDMA/RDMA 回退。
 
 **兼容性。** 返回类型（`dst`）与完成保证保持稳定。容量校验不改变生成 kernel 的
 ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态窗口声明现在会在编译期
-校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。显式 session GET 的支持范围见上文。tensor 层的显式完成和多 SGE 传输属于后续工作。
+校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。显式 session PUT 和 GET 的支持范围见上文。tensor 层的显式完成和多 SGE 传输属于后续工作。
 
 ## Session 复用
 

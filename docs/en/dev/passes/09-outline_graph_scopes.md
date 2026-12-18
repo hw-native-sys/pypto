@@ -20,11 +20,16 @@ is ergonomic, not semantic: the decorator suits a layer that is already its own
 function; the scope suits a slice of a larger orchestration body the user would
 rather not split up.
 
-The one thing that does **not** carry over is parameter *order*: the outliner
-appends parameters in capture order, whereas the decorator form uses the
-signature the user declared. The two boundaries are permutations of each other,
-which nothing downstream depends on — every consumer reads the parameters through
-`param_directions_`, not by position.
+Graph scopes use the shared [capture and writeback rules](10-outline_incore_scopes.md).
+The outliner groups tensors by direction (`In`, `InOut`, `Out`) and preserves
+capture order within each group. Scalar slots stay fixed. A forward `tensor.dim` reference resolves to the source parameter's extent.
+An explicit Graph function keeps its declared signature.
+
+A non-void Graph returns all writable tensors in parameter order. For example,
+a Graph returning `(state, scratch, out)` can bind just slots 0 and 2. A Submit
+then places the completion ID in slot 3. A fresh result gets an explicit
+destination, with the write inside the producing kernel. A writable external
+TaskId array cannot carry recorded IDs across graph replays.
 
 Boundary direction inference follows local buffer aliases, including reshape
 and slice chains and in-place writeback results. Builtin writes and the declared
@@ -113,8 +118,8 @@ program_outlined = outline_pass(program)
    enabled, that false property would otherwise reach codegen unnoticed.
 4. **Outline**: run the shared `outline_utils::ScopeOutliner` with
    `ScopeKind::Graph` / `FunctionType::Graph` / suffix `_graph_`. Captured values
-   become parameters, values used after the region become returns, and the scope
-   is replaced by a Call or a Submit when dispatch metadata is present.
+   become parameters. Replace the scope with a Call or Submit and bind the
+   corresponding result slots in the caller.
 
 The outlined function needs no level/role fixup: `Function`'s constructor
 derives `Level::CHIP` + `Role::Orchestrator` for any orchestration-like type, so

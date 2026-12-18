@@ -167,8 +167,24 @@ in-core code preserves their declared element types.
 | ----- | ------ |
 | `platform` / `device_id` | Which device, and which artifact the worker will accept |
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
-| `ring_task_window` / `ring_heap` / `ring_dep_pool` | Runtime ring sizing ([Memory](../performance/05-memory.md)) |
-| `aicpu_thread_num` | AICPU thread count override |
+| `ring_task_window` / `ring_heap` / `ring_dep_pool` | [Ring capacities](../performance/05-memory.md) fixed at worker startup |
+| `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar caching and profile-guided optimization (PGO) for this dispatch |
+
+For one-shot execution, pass ring sizes in `config`. For reuse, set them on
+`ChipWorker(config=...)` or `compiled.prepare(config=...)`. Later calls can
+omit the sizes or repeat them. A conflicting size raises `ValueError`.
+
+The platform selects the AICPU thread count automatically. Omit
+`RunConfig.aicpu_thread_num` in new code. PyPTO accepts this field for
+compatibility and ignores its value. Values other than `None` or `0` trigger
+a `DeprecationWarning`.
+
+Use `RunConfig(calendar_pgo_mode="graph_only")` when Graph phases repeat but
+the surrounding tasks change. The default (`"default"` or `0`) caches and trains
+all phases. `"graph_only"` (`1`) restricts caching and training to Graph phases.
+`"disabled"` (`2`) skips caching, sampling and training while retaining Graph
+configuration checks. This setting leaves compilation and other runtimes
+unchanged. For eager kernels, set the same option once in `pypto.torch.init()`.
 
 **Some `RunConfig` fields belong to the harness, not to dispatch.** `rtol` / `atol`,
 `golden_data_dir`, `save_kernels` and `codegen_only` are read by the system-test harness,

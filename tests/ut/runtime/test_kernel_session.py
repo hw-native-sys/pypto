@@ -25,10 +25,11 @@ def public_runtime(monkeypatch):
     events = []
     handles = []
 
-    class CallConfig:
-        def __init__(self):
-            self.runtime_env = SimpleNamespace()
+    class RuntimeEnv:
+        def validate(self):
+            events.append(("validate_env", threading.get_ident()))
 
+    class CallConfig:
         def validate(self):
             events.append(("validate", threading.get_ident()))
 
@@ -37,11 +38,11 @@ def public_runtime(monkeypatch):
 
         def __init__(self, **kwargs):
             self.options = kwargs
-            self.config = None
+            self.runtime_env = None
             events.append(("construct", threading.get_ident(), kwargs))
 
-        def init(self, prewarm_config=None, *, borrowed_context_generation=None):
-            self.config = prewarm_config
+        def init(self, runtime_env=None, *, borrowed_context_generation=None):
+            self.runtime_env = runtime_env
             events.append(("init", threading.get_ident(), borrowed_context_generation))
 
         def register(self, target):
@@ -67,6 +68,9 @@ def public_runtime(monkeypatch):
 
         def close(self):
             events.append(("close", threading.get_ident()))
+
+        def _close_framework(self):
+            self.close()
 
     class RunHandle:
         done = property(lambda self: True)
@@ -99,6 +103,7 @@ def public_runtime(monkeypatch):
     api = SimpleNamespace(
         Worker=Worker,
         CallConfig=CallConfig,
+        RuntimeEnv=RuntimeEnv,
         Buffer=Buffer,
         TaskArgs=TaskArgs,
         Tensor=object,
@@ -140,6 +145,7 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     state = _ProcessKernelState()
     adapter = session._BorrowedWorkerSession(cfg, state)
     caller = threading.get_ident()
+    assert cfg.aicpu_thread_num == 0
     adapter.init(cfg)
     target = object()
     handle = adapter.prepare(target)
@@ -153,8 +159,17 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
         collect_across_runs=True,
         workspace_budget_bytes=4096,
     )
-    call_config = adapter.worker.config
-    assert call_config.aicpu_thread_num == 4 and call_config.enable_chip_swimlane == 4
+    # The Worker snapshots capacities at startup. Each submission owns its own DFX config.
+    runtime_env = adapter.worker.runtime_env
+    assert isinstance(runtime_env, api.RuntimeEnv)
+    assert runtime_env.ring_heap == [1024, 2048, 4096, 8192]
+    assert runtime_env.ring_task_window == [8] * 4
+    assert runtime_env.ring_dep_pool == [16] * 4
+    assert not hasattr(runtime_env, "enable_chip_swimlane")
+    call_config = session.make_call_config(cfg, api.CallConfig)
+    assert not hasattr(call_config, "runtime_env")
+    assert not hasattr(call_config, "aicpu_thread_num")
+    assert call_config.enable_chip_swimlane == 4
     assert call_config.enable_dep_gen and call_config.output_prefix == str(tmp_path)
     assert (
         call_config.enable_dump_args == 3 and call_config.enable_pmu == 2 and call_config.enable_scope_stats
@@ -170,9 +185,6 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     assert session.make_call_config(cfg, api.CallConfig, output_prefix=override).output_prefix == str(
         override
     )
-    assert call_config.runtime_env.ring_heap == [1024, 2048, 4096, 8192]
-    assert call_config.runtime_env.ring_task_window == [8] * 4
-    assert call_config.runtime_env.ring_dep_pool == [16] * 4
     assert adapter.device_location is api.Worker.device_location
     adapter.close()
     operations = [e for e in api.events if e[0] in ("init", "register", "close")]
@@ -231,12 +243,28 @@ def test_context_mismatch_and_register_error_keep_original_semantics(public_runt
 
 @pytest.mark.parametrize(
     "missing",
-    ["init_keyword", "submit_keyword", "register", "done", "buffer", "scalar", "release", "storage", "dfx"],
+    [
+        "init_keyword",
+        "env_keyword",
+        "env_validate",
+        "submit_keyword",
+        "register",
+        "done",
+        "buffer",
+        "scalar",
+        "release",
+        "storage",
+        "dfx",
+    ],
 )
 def test_capability_guard_rejects_missing_public_contract(public_runtime, monkeypatch, missing):
     api, _ = public_runtime
     if missing == "init_keyword":
         monkeypatch.setattr(api.Worker, "init", lambda self: None)
+    elif missing == "env_keyword":
+        monkeypatch.setattr(api.Worker, "init", lambda self, *, borrowed_context_generation=None: None)
+    elif missing == "env_validate":
+        monkeypatch.delattr(api.RuntimeEnv, "validate")
     elif missing == "submit_keyword":
         monkeypatch.setattr(api.Worker, "prepare_submission", lambda self: None)
     elif missing == "register":
@@ -255,6 +283,15 @@ def test_capability_guard_rejects_missing_public_contract(public_runtime, monkey
         monkeypatch.delattr(api.Worker, "flush_diagnostics")
     with pytest.raises(NotImplementedError):
         session.require_runtime()
+
+
+def test_missing_close_receipt_rejected_before_worker_creation(public_runtime, monkeypatch):
+    api, _ = public_runtime
+    monkeypatch.delattr(api.Worker, "_close_framework")
+    config = KernelConfig("a2a3", "tensormap_and_ringbuffer", 0)
+    with pytest.raises(NotImplementedError, match=r"Worker\._close_framework"):
+        session._BorrowedWorkerSession(config, _ProcessKernelState())
+    assert api.events == [("pin",)]
 
 
 def test_pin_error_is_not_reclassified_and_old_supported_bit_is_ignored(public_runtime, monkeypatch):

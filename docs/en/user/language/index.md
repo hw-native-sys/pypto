@@ -30,6 +30,7 @@ through that alias.
 | [Compile-Time Directives](05-directives.md) | `static_print` / `static_assert`, `const` |
 | [Language Syntax](06-syntax.md) | Subscript sugar, Python operators, closure capture |
 | [RegScope User Manual](07-reg-scope.md) | A5 register programming, synchronization, and the register operation reference |
+| [SIMT User Manual](08-simt-scope.md) | A5 scalar threads, synchronization, and API reference |
 
 ## Reading order
 

@@ -71,7 +71,7 @@ class CallParser:
         # object (not id()) keeps a strong reference, so there is no id-reuse
         # hazard from a collected-and-reallocated Function.
         self.derived_return_types_cache: dict[ir.Function, list[ir.Type]] = {}
-        self.external_return_indices: dict[ir.Function, tuple[int, ...]] = {}
+        self.kernel_writeback_indices: dict[ir.Function, tuple[int, ...]] = {}
         self.inline_return_provenance_cache: dict[
             ir.Function, tuple[tuple[ir.Expr, ...], frozenset[int], dict[int, ir.Expr]]
         ] = {}
@@ -476,7 +476,7 @@ class CallParser:
                 worker_dispatch=worker_expr is not None,
             )
             return_types = self.argument_bound_return_types(func_obj, args, return_types)
-            return_types = self.external_argument_return_types(func_obj, args, return_types)
+            return_types = self.kernel_writeback_types(func_obj, args, return_types)
         return self.make_call_with_return_type(
             gvar,
             args,
@@ -551,25 +551,29 @@ class CallParser:
             self.derived_return_types_cache[func] = cached
         return list(cached)
 
-    def external_argument_return_types(
+    def kernel_writeback_types(
         self, func: ir.Function, args: list[ir.Expr], return_types: list[ir.Type]
     ) -> list[ir.Type]:
-        """Keep explicit external aliases in the actual argument's descriptor type.
+        """Recover kernel writebacks in the descriptor types of their actual arguments.
 
-        Native deduction above still validates the call. Its symbol substitution
-        can choose a local dimension alias shared by multiple arguments; a
-        writeback must retain its own argument's type to remain assignable.
+        External kernels and shared collective templates return writable parameters
+        in ABI order. A local Tensor formal may alias a DistributedTensor window,
+        and each call can have different shapes or window metadata.
         """
-        if not func.return_types or EXTERNAL_SOURCE_ATTR not in func.attrs:
+        if not func.return_types or len(args) != len(func.params):
             return return_types
-        if func not in self.external_return_indices:
-            self.external_return_indices[func] = tuple(
+        if EXTERNAL_SOURCE_ATTR not in func.attrs and not (
+            func.attrs.get(BUILTIN_TEMPLATE_DIR_ATTR) and func.attrs.get(REQUIRE_CONTIGUOUS_OPERANDS_ATTR)
+        ):
+            return return_types
+        if func not in self.kernel_writeback_indices:
+            self.kernel_writeback_indices[func] = tuple(
                 index
                 for direction in (ir.ParamDirection.InOut, ir.ParamDirection.Out)
                 for index, (param, param_dir) in enumerate(zip(func.params, func.param_directions))
                 if param_dir == direction and isinstance(param.type, ir.TensorType)
             )
-        indices = self.external_return_indices[func]
+        indices = self.kernel_writeback_indices[func]
         if len(indices) != len(return_types):
             return return_types
         return [args[index].type for index in indices]
@@ -588,11 +592,7 @@ class CallParser:
         """
         if len(args) != len(func.params):
             return return_types
-        # A shared collective template returns its target operand. Its declared
-        # type can reflect an earlier call with different shape or window metadata.
-        if func.func_type not in (ir.FunctionType.Inline, ir.FunctionType.Group) and not (
-            func.attrs.get(BUILTIN_TEMPLATE_DIR_ATTR) and func.attrs.get(REQUIRE_CONTIGUOUS_OPERANDS_ATTR)
-        ):
+        if func.func_type not in (ir.FunctionType.Inline, ir.FunctionType.Group):
             return return_types
         cached = self.inline_return_provenance_cache.get(func)
         if cached is None:
@@ -1061,7 +1061,7 @@ class CallParser:
             callee=ext_func,
         )
         return_types = self.argument_bound_return_types(ext_func, args, return_types)
-        return_types = self.external_argument_return_types(ext_func, args, return_types)
+        return_types = self.kernel_writeback_types(ext_func, args, return_types)
         return self.make_call_with_return_type(gvar, args, return_types, span, extra_attrs=extra_attrs)
 
     @staticmethod

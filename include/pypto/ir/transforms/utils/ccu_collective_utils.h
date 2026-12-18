@@ -12,7 +12,6 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_CCU_COLLECTIVE_UTILS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_CCU_COLLECTIVE_UTILS_H_
 
-#include <cstddef>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -114,11 +113,6 @@ inline CallPtr CcuWrapperCall(const FunctionPtr& func, const ProgramPtr& program
 ProgramPtr MaterializeCcuBindings(const ProgramPtr& program);
 void VerifyCcuBindings(const ProgramPtr& program);
 
-// CCU signal/order are reference handles with conservative task effects, not
-// returned SSA data values. The payload target still obeys ordinary rebind rules.
-inline bool IsCcuControlParameter(const FunctionPtr& func, size_t index) {
-  return IsCcuAllGatherBuiltin(func) && func->func_type_ == FunctionType::AIV && (index == 2 || index == 3);
-}
 }  // namespace pypto::ir
 
 #endif  // PYPTO_IR_TRANSFORMS_UTILS_CCU_COLLECTIVE_UTILS_H_

@@ -88,12 +88,12 @@ with pl.reg_scope(auto_sync=False):
 | 参数 | 含义 |
 | ---- | ---- |
 | `value`、`lhs`、`rhs` | 输入 VecReg。二元向量输入的 dtype、signedness 和 lane 数必须相同。 |
-| `mask` | 控制操作生效 lane 的 BOOL MaskReg，lane 数与输入向量一致。只有签名带 `mask=None` 时才可省略。 |
+| `mask` | 控制操作生效 lane 的 BOOL MaskReg，lane 数与向量一致。`broadcast` 的掩码与目标向量的 lane 数一致。 |
 | `seed` | 比较操作必需的控制掩码；seed 为 false 的 lane，其比较结果为 false。 |
 | `scalar` | Scalar SSA 值或数值字面量。已有 SSA 必须匹配要求的 scalar dtype，不做隐式转换。 |
 | `dtype` | 如 `pl.FP32` 的 dtype 常量，指定生成器输出或转换目标类型。 |
 | `lanes` | 静态正整数逻辑元素数；load 和生成器通过关键字传入。 |
-| `pmode` | 非激活结果 lane 的处理策略。仅接受 `"zero"`，即非激活向量 lane 清零。 |
+| `pmode` | 默认值 `"zero"` 将非激活 lane 清零。仅 `bitwise_xor` 还支持 `"merge"`，此时必须显式传入掩码，非激活 lane 保留 `lhs` 的原值。 |
 
 签名中的 `*` 表示之后的参数只能按关键字传入。省略可选 mask 时所有 lane 参与。
 除转换、位重解释、直方图、归约、`expdif` 和字节 `gather` 外，
@@ -119,15 +119,30 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T`。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2。 |
+| `load(tile, offset=0, *, lanes, block_stride=None, repeat_block=False)` | 从 Vec UB Tile 连续读取、按 32 字节整块跨步读取或重复一个块。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP8E4M3FN。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`；value 与 Tile dtype 必须一致 |
 
+`repeat_block=True` 要求 FP32 或 UINT32 源数据、`lanes=64` 和静态元素偏移，
+并且不能同时指定 `block_stride`。计入视图和分配偏移后的地址须按 32 字节对齐。
+只读取一个完整且已初始化的块，结果满足 `out[i] = tile[offset + i % 8]`。
+内存效果记录的读取范围为 `[offset, offset + 8)`，A5 使用一条
+`pto.vlds`（`BRC_BLK`）将这八个元素按原顺序重复八次。
+相邻块的元素偏移相差 8。
+
+A5 会把含块重复读取的整个 `reg_scope()` 降为物理寄存器指令。
+该作用域中的向量须占满 256 字节。请把需要 VMI 的操作（包括指定了
+`block_stride` 的读写）放在单独的寄存器作用域中。
+
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
-`offset` 的单位为元素。省略 stride 时连续访存。令元素字节数为 `E`、
+`offset` 的单位为元素。默认连续访存。令元素字节数为 `E`、
 块宽为 `B = 32 / E`，lane `i` 访问元素
 `offset + (i // B) * block_stride * B + i % B`。
 跨步 load 要求 `lanes` 为 `B` 的倍数，且实际读取的每个块均已初始化。
 PTOAS 将其降为 `vsldb`。
+FP8E4M3FN 显式指定跨步时要求 256 个 lane，起始地址须静态可知且按 32 字节对齐，
+包括 `MemRef.byte_offset_` 和 `TileView.start_offset`。对于末尾 32 字节为缩放因子的
+288 字节记录，`block_stride=9` 每个寄存器读取八个缩放因子块。偏移 256 和 2560
+对应的包围区间为 `[256, 2304)` 和 `[2560, 4608)`，只要求缩放因子字节已初始化。
 单次访存的稀疏初始化证明最多检查 256 个块或已初始化区间。
 如果整个包围区间已初始化，也能证明读取安全。
 非活动 lane 和块间空隙保留原值。静态边界检查包含最后一个跨步块，初始化检查
@@ -182,11 +197,15 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `broadcast(scalar, *, lanes, dtype)` | 将标量或单 lane VecReg 广播到所有 lane。输入 dtype 必须等于 `dtype`。 | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。含 squeeze-store 流的作用域仅支持标量输入。 | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 在 `"ascending"` 时为 `base + i`，在 `"descending"` 时为 `base - i`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | 使用静态或运行时 INDEX 数量激活前缀 `[0, active_lanes)`。常量检查范围 `[0, lanes]`；运行时数量由调用者保证在该范围内。零产生全 false 掩码，输入数量保持不变。 | BOOL MaskReg | BOOL |
+
+A5 VF 仅能捕获整数、FP32 和 INDEX 类型的运行时标量。
+使用 FP16 或 BF16 的 `broadcast` 时，可传入数值字面量并指定 `dtype`，
+也可在 VMI 中传入同类型的单 lane VecReg。
 
 ## 向量算术
 
@@ -264,10 +283,18 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `copy(dst, src, mask)` | 活动 lane 取 `src`，其余取 `dst`。两个向量的 dtype 和 lane 数相同，mask 与向量 lane 数匹配。 | VecReg | `T` |
 | `copy_mask(src_mask, control_mask)` | 复制同 lane 数的控制 mask 选中的源谓词，并清零其他位。 | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
-| `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
+| `mask_or(lhs, rhs, control_mask=None)` | 对 lane 数相同的掩码做布尔 OR。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |
-| `mask_not(value)` | 掩码布尔取反 | BOOL MaskReg | BOOL |
+| `mask_not(value, control_mask=None)` | 掩码布尔取反。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | 对 64 lane MaskReg，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
+
+PTOAS 0.80 的 VMI XOR 仅支持将非激活 lane 清零。`pmode="merge"` 先生成
+`vxor`，再用 `vsel` 从 `lhs` 恢复非激活 lane。带掩码的 `broadcast` 先用
+`vbrc` 广播，再将结果同时作为带掩码的 `vor` 的两个操作数，使非激活 lane 清零。
+浮点值通过等位宽整数寄存器传递，保留零的符号位和 NaN 的载荷。
+受控的 `mask_not` 和 `mask_or` 用 `vand` 将结果与控制掩码相与。
+这些组合可能生成多条指令。在含 squeeze-store 流的作用域中，物理指令
+`vdup`、`pnot` 和 `por` 直接接收控制掩码，合并模式的 XOR 仍使用 `vsel`。
 
 `mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位为
 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
@@ -294,9 +321,10 @@ with pl.reg_scope():
 `predicate` 必需。整数和浮点输入均接受 `"eq"`、`"ne"`、`"lt"`、`"le"`、`"gt"` 和 `"ge"`。
 整数比较遵循向量 dtype 的有符号性。浮点输入还接受有序谓词 `"oeq"`、`"one"`、`"olt"`、
 `"ole"`、`"ogt"` 和 `"oge"`。
-seed 与比较输入、输出具有相同 lane 数。掩码逻辑没有额外的
-predication mask 或 `pmode`；`select` 使用两个值操作数，mask 表示选择条件，
-不是非激活 lane 处理策略。
+seed 与比较输入、输出具有相同 lane 数。
+
+`mask_not` 和 `mask_or` 接受可选的 `control_mask`，未选中的 lane 返回 false。
+掩码逻辑操作不接受 `pmode`。`select` 根据掩码逐 lane 从两个值操作数中选择结果。
 
 `gather_lanes` 对应 PTOAS `vselr`，在寄存器内重排元素，不访问内存。
 支持的源向量与索引 lane 数取决于元素存储位宽：
@@ -455,15 +483,15 @@ PyPTO 直接生成带 mask 的 interleave。`intlv`/`dintlv` 两个输出的非�
 均为零，活动 BF16 值保持原始位模式。省略 mask 时，所有 lane 均活动，并保留融合机会。
 
 `tests/st/runtime/vpto/test_reg_interleave_onboard.py` 检查显式和省略 mask 时的两个输出，
-包括原始位模式和保护区域。默认运行覆盖不短于单个物理寄存器的向量。
+包括原始位模式和保护区域。`@st.cases` 用例矩阵（`test_reg_interleave_onboard`）覆盖不短于单个物理寄存器的向量。
 短向量已用 PTOAS v0.77 通过编译检查，A5 数值验证仍待完成。
-可用 `--lanes 8` 执行定向硬件回归。先在不占卡时构建，再在 A5 上执行产物：
+先在不占卡时准备产物，再在 A5 上执行保存的产物：
 
 ```bash
-task-submit --no-device --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --build build/interleave'
+python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py \
+  --platform=a5 --collect-only -q --prepared-cases=build/interleave --precompile-workers=16
 task-submit --device auto --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --worker build/interleave "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py --platform=a5 --prepared-cases=build/interleave --device="$TASK_DEVICE" -v'
 ```
 
 ```python
@@ -596,10 +624,13 @@ nbytes = pl.tile.read(status, [0])
 使用 `pl.reg.squeeze_store_status` 读取硬件追加计数。第一个参数取最近一次
 flush 的返回值，第二个参数取连续的 UINT32 Vec Tile。计数单位为**本次追加的字节数**，
 不包含初始偏移，空流写入零。该操作仅更新状态视图起点的一个字。请在与 flush 相同的
-顺序代码块中调用 `squeeze_store_status`，再初始化下一条流。标量读取可以稍后执行。
+顺序代码块中调用 `squeeze_store_status`，再初始化下一条流。
 
-默认 `auto_sync=True` 时，由 PTOAS 决定插入哪些屏障。手动同步时，可用以下写法
-显式表达原生内核中 flush、状态写入和标量读取之间的顺序。
+可以在同一个 VF 内读取返回的状态 Tile 的第一个字，也可以像上例一样在作用域外读取。
+在 VF 内，编译器将 `pl.tile.read(status, [0])` 降低为 `pto.load`，从
+`pto.sprsts "AR"` 写入的同一 `!pto.ptr<ui32, ub>` 地址读取，确保状态视图的起始偏移
+只计算一次。默认 `auto_sync=True` 时，PTOAS 在状态写入和标量读取之间插入
+`VST_LD` 屏障。使用 `auto_sync=False` 时，需要显式插入该屏障。
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -609,7 +640,7 @@ with pl.reg_scope(auto_sync=False):
     pl.reg.mem_bar("VST_VLD")
     status = pl.reg.squeeze_store_status(written, status)
     pl.reg.mem_bar("VST_LD")
-nbytes = pl.tile.read(status, [0])
+    nbytes = pl.tile.read(status, [0])
 ```
 
 目标参数是 Tile，不是指针。只有 `init` 接收 `offset`，它在初始化时求值一次，

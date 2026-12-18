@@ -160,6 +160,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         platform="a2a3",
         targets=("tests/st/distributed",),
         exclude_targets=("tests/st/distributed/test_l2_multi_orch.py",),
+        precompile_workers=16,
         device_workers=2,
         cards_per_worker=2,
         queue_timeout_sec=5400,
@@ -244,16 +245,13 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
             "tests/st/runtime/ops/test_tri.py::TestTri::test_a5_only_dtypes",
             "tests/st/runtime/scheduling/test_hbg_scalar_gm_visibility.py",
             "tests/st/runtime/test_auto_sync_strategy.py",
-            "tests/st/runtime/test_fused_matmul_scatter.py",
+            "tests/st/runtime/test_fused_matmul_scatter.py::test_partitioned_matmul_gm_sync",
+            "tests/st/runtime/test_fused_matmul_scatter.py::test_padded_c2v_tail",
             "tests/st/runtime/vpto",
         ),
-        keyword_expr=(
-            "not vpto or persistent or test_reg_extended_onboard or test_reg_interleave_onboard "
-            "or test_fifo_vf_ring_wrap_onboard or (test_simt_ and not build)"
-        ),
+        keyword_expr="not vpto or ((onboard or persistent) and not build and not compilation)",
         precompile_workers=16,
         device_workers=4,
-        prebuild_hooks=("vpto_reg_extended", "vpto_reg_interleave"),
         extra_env=(
             ("OMP_NUM_THREADS", "1"),
             ("TORCH_DEVICE_BACKEND_AUTOLOAD", "0"),
@@ -322,6 +320,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
             "tests/st/distributed/test_l3_urma_async.py",
             "tests/st/distributed/test_shared_domain.py",
         ),
+        precompile_workers=16,
         device_workers=1,
         cards_per_worker=2,
         extra_env=(("TORCH_DEVICE_BACKEND_AUTOLOAD", "0"),),

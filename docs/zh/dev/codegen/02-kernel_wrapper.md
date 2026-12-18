@@ -39,11 +39,8 @@ output_dir/
 
 ## 运行时配置 (`kernel_config.py`)
 
-`kernel_config.py` 提供 `RUNTIME_CONFIG` 字典，派发路径据此启动程序。
-
-- `runtime` 记录目标平台实际使用的 Simpler 实现名。
-- `aicpu_thread_num` 默认为 `0`，表示使用运行时的架构默认值
-  （a2a3 为 4，a5 为 5）。调用方可以覆盖。
+生成的 `kernel_config.py` 在 `RUNTIME_CONFIG["runtime"]` 中记录目标平台使用的
+Simpler 实现名。平台自动选择 AICPU 线程数，因此生成器不再写入 `aicpu_thread_num`。
 
 通过 `ir.compile(runtime=...)` 或 `PassContext([], runtime=...)` 选择
 `RuntimeKind`。需要按运行时做 IR 合法化的 pass 通过

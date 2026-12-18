@@ -103,6 +103,86 @@ for ks in pl.parallel(SPLITS):
 
 第二行才是要掂量的。如果下游测试按位比较，或者你正在追一个数值差异，split-K 会让答案变成移动靶。当并行度比可复现性更值钱时再用它。
 
+## Matrix precision and block scaling (A5)
+
+普通 FP8 矩阵乘使用 `pl.matmul(a, b)`，两侧可分别选用 E4M3FN 或 E5M2。
+对于二维 FP32 输入，`tf32_mode="round_even"` 或 `"round_away"` 让输入按 HF32
+舍入，中点分别取偶数或远离零，累加保持 FP32。
+
+当每 32 个 K 方向的元素共用一个缩放系数时，使用 `pl.mx.matmul_mx(a, sa, b, sb)`。
+每个数据参数后紧跟自己的 FP8E8M0 系数。以逻辑尺寸 M=64、K=128、N=256 为例：
+
+| 参数 | 逻辑形状 | 含义 |
+| ---- | -------- | ---- |
+| `a`、`sa` | `[64, 128]`、`[64, 4]` | 每行有 4 组 |
+| `b`、`sb` | `[128, 256]`、`[4, 256]` | 每列有 4 组 |
+| 返回值 | `[64, 256]` | FP32 累加结果 |
+
+`pl.mx.quant_mx(src, group_axis=1)` 返回左操作数及系数，右操作数使用
+`group_axis=0`。右侧量化的源矩阵形状为 `[N, K]`，本例为 `[256, 128]`，
+对应矩阵乘中逻辑形状为 `[128, 256]` 的 B。Tensor 版本把结果放在 GM，Tile 版本可在片上交给矩阵核。
+上表给出矩阵乘的逻辑维度。打包 FP4 的字节数及系数布局见[数据类型](../language/00-types.md)。
+
+若要把 FP32 结果按行量化为整数，使用 `pl.quant(src, scale)` 得到 INT8，
+或用 `pl.quant(src, scale, offset)` 得到 UINT8。每行先乘缩放系数，再加可选偏移，
+按最近偶数舍入并饱和到目标范围。
+
+### MX Quantization (A5)
+
+`pl.mx.quant_mx` 返回可供 MX 计算使用的数据和系数。若需自行管理指数布局，
+`pl.tile.quant_mx_raw(src, max_workspace, scaling_workspace, group_axis=...)`
+返回数据载体和 UINT8 指数。两个工作区都使用源类型，分别用于分组最大值和
+缩放计算。按分组数、物理行距和展开方式预留空间，具体容量见 [Tile API](../../api/tile.md)。
+
+将连续的左侧指数转换成 ZZ 排布时，可用
+`pl.mx.tmov_x2zz(src, tmp, group_axis=1, dst_rows=M, dst_cols=G)`，
+其中 `G=K/32`。源缓冲区须容纳 M 向上补齐到 16 行后的全部指数，转换会原地清零
+行填充。另为 `tmp` 预留至少 `64 + ceil(M/16) * G` 字节。
+[系数布局](../language/00-types.md#mx-scale-layouts-a5)
+
+### MX Matmul (A5)
+
+将上例的两块数据和两块系数从 GM 加载到 Mat 后，可把四块布局正确的 Tile 直接传给
+`pl.tile.matmul_mx`，由编译器插入搬运。若需控制搬运位置，可参考以下片段。
+
+```python
+lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
+rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
+sa = pl.move(sa_mat, target_memory=pl.Mem.LeftScale)
+sb = pl.move(sb_mat, target_memory=pl.Mem.RightScale)
+acc = pl.tile.matmul_mx(lhs, sa, rhs, sb)
+```
+
+编译器将 LeftScale 的地址与 Left 配对，RightScale 与 Right 配对。从较大的 Mat
+面板用 `pl.tile.extract` 取系数子块时，编译器可先绑定目标地址，再把系数写入该地址。
+即使循环中系数值不变，复用前仍须确保当前数据地址对应的系数槽位保留了正确的内容。
+[地址绑定规则](../../dev/passes/23-insert_mx_scale_addr.md)
+
+| 计算阶段 | 调用方式 | 额外准备 |
+| -------- | -------- | -------- |
+| 首块带偏置 | `pl.tile.matmul_mx_bias(lhs, sa, rhs, sb, bias)` | 将 FP32 `[1,N]` 偏置从 Mat 搬入 `pl.Mem.Bias` |
+| 后续 K 块 | `pl.tile.matmul_mx_acc(acc, lhs, sa, rhs, sb)` | 传入上一步的 Acc 和本块数据、系数，偏置只加一次 |
+
+例如 K=128 分成两个 64 元素的块，每块取连续两组系数。显式标记累加阶段时，
+首块传 `acc_phase=pl.AccPhase.Partial`，末块传 `acc_phase=pl.AccPhase.Final`。
+在同一直线代码段中，将末块返回的 Acc 原样交给
+`pl.store(acc, [0, 0], out, st_phase=pl.STPhase.Final)`，以检查并清除累加标志。
+普通 `matmul_bias` 和 `matmul_acc` 省去两份 MX 系数，偏置类型与累加器一致。
+单行输入可使用对应的 `pl.mx.gemv_mx`、`gemv_mx_bias` 和 `gemv_mx_acc`。
+
+## FixPipe (A5)
+
+以 FP32 Acc 搬出到 INT8 GM 为例。所有列共用系数时，给 `pl.tile.store` 的
+`pre_quant` 传标量。逐列配置时，为 N 个源列准备 `[1,N]` 的 INT64 或 UINT64
+控制表。N 必须是 16 到 512 之间的 16 的倍数。每个字的低 32 位保存 FP32 系数的位模式，INT8 输出将第 46 位置 1。
+从 GM 加载到 Mat 后，调用 `pl.tile.move(words_mat, pl.Mem.Scaling)`，
+把返回的 Tile 传给 `pre_quant`。若启用 `pre_relu=True`，先执行 ReLU 再缩放。
+
+例如，第 0 列的系数为 `0.5` 时，FP32 位模式为 `0x3F000000`。
+在主机上为 INT8 输出构造控制字 `(1 << 46) | 0x3F000000`，写入表的第 0 项。
+其余列按各自的系数填表。若第 0 列的累加结果为 64，搬出后得到 32。
+FixPipe 在写回时读取 Scaling，MX 矩阵乘在计算时读取 LeftScale 和 RightScale。
+
 ## 边界情况
 
 | 症状 | 可能原因 | 修复 |

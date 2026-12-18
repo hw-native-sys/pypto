@@ -20,7 +20,11 @@
  * the collective sits between two compute steps, the sequence costs three
  * separate L3 -> L2 round trips.
  *
- * This pass is the CHIP/L2 rail. It rewrites
+ * AllReduce launches exactly core_num blocks. Its in-place target and
+ * signal occupy args[0..1], followed by their CommContext pointers. The
+ * operation and element type select the same kernel variant as on HOST.
+ *
+ * For variable-size exchange, this pass rewrites
  *
  *     target = pld.tensor.all_to_all_v(input, target, signal,
  *                                      send_counts, recv_counts, core_num=L)
@@ -28,13 +32,11 @@
  * into a call to a synthesized AIV kernel function backed by the *same*
  * hand-written builtin kernel source the HOST rail uses:
  *
- *     target = __builtin_all_to_all_v__fp32(input, target, signal,
- *                                           send_counts, recv_counts)
+ *     results = __builtin_all_to_all_v__fp32(input, send_counts, target, signal, recv_counts)
+ *     target = results[0]
  *
- * ``L`` must be a compile-time constant. The pass folds the admitted block count
- * ``B = CalAllToAllVBlocks(P, L)`` (``P`` is the signal's static ``NR``) and, for
- * ``B > 1``, attaches it to the call as the ``core_num`` / ``sync_start`` launch
- * spec — call attrs, not kernel parameters, so the ABI below is unchanged.
+ * The launch spec carries B = CalAllToAllVBlocks(signal.shape[0], L).
+ * Literal limits fold during lowering. Dynamic limits are evaluated before submit.
  *
  * The result is one ``rt_submit_aiv_task`` inside the caller's own pipeline —
  * no nested L2 -> L2 dispatch — and the collective participates in the normal
@@ -46,17 +48,16 @@
  * renders the template into the chip sub-build and lists it in the generated
  * ``kernel_config.py``, the same way it handles an ``external_source`` kernel.
  *
- * ABI of the synthesized kernel — identical to the HOST builtin ABI up to the
+ * ABI of the all-to-all-v kernel — identical to the HOST builtin ABI up to the
  * arguments the kernel reads, which is what lets both rails share one source:
  *
- *     args[0..4]  input, target, signal, send_counts, recv_counts (Tensor*)
- *     args[5]     CommContext*
- *     args[6..7]  signal and send-count CommContext pointers, respectively.
+ *     args[0..4]  input, send_counts, target, signal, recv_counts (Tensor*)
+ *     args[5]     send-count CommContext*
+ *     args[6..7]  target and signal CommContext pointers, respectively.
  *                 Each remote operand keeps its own communication domain.
  *
  * The rank count comes from ``CommContext::rankNum``, not from a scalar
- * argument: the CHIP orchestration cannot compute it (``pld.system.nranks``
- * has no orchestration codegen), and the context is derived per comm domain,
+ * argument: the context is derived per comm domain,
  * so its ``rankNum`` is exactly the ``domain_size`` the HOST dispatch used to
  * pass. The HOST rail therefore drops that scalar too, and the two argument
  * layouts coincide.
@@ -80,6 +81,7 @@
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -88,17 +90,20 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/comm_op_utils.h"
 #include "src/ir/transforms/lower_l2/ccu_collectives.h"
+#include "src/ir/transforms/lower_l2/collective_lowerer.h"
+#include "src/ir/transforms/utils/collective_launch.h"
 
 namespace pypto {
 namespace ir {
@@ -107,7 +112,7 @@ namespace {
 
 using op_predicates::IsManagedTensorCollective;
 
-/// Continuous and indexed all-to-all-v share the managed task lowering.
+constexpr const char* kAllReduce = "pld.tensor.allreduce";
 constexpr const char* kAllToAllV = "pld.tensor.all_to_all_v";
 
 /// A CHIP/L2 orchestration body. HOST orchestrators are excluded by level —
@@ -122,16 +127,6 @@ constexpr const char* kAllToAllV = "pld.tensor.all_to_all_v";
   return func && IsOrchestrationLike(func->func_type_) && func->level_.has_value() &&
          *func->level_ == Level::CHIP;
 }
-
-/// The admitted block count ``B`` for a requested limit ``L`` over ``P`` ranks
-/// (RFC #2521 frozen item #3): ``L`` while ``L < P``, otherwise the largest
-/// multiple of ``P`` not exceeding ``L``. Payload size never enters.
-///
-/// This is the compiler-side copy of the formula. The HOST rail evaluates it in
-/// its generated entry (``entry.cpp.in``), which is compiled standalone and cannot
-/// link against this file, so the two sites are kept in step by tests that run
-/// the RFC's worked-example table through both.
-[[nodiscard]] int64_t CalAllToAllVBlocks(int64_t p, int64_t l) { return l < p ? l : (l / p) * p; }
 
 /// Variant suffix and C++ element type the builtin kernel template is
 /// instantiated with.
@@ -163,53 +158,43 @@ struct BuiltinDType {
   return encoded;
 }
 
-/// Per-collective description of the synthesized AIV kernel.
+// Construct parameters and call operands together in the template's physical order.
+// The local operands stay plain tensors even when a caller passes a window view.
+struct KernelOperand {
+  const char* name;
+  ExprPtr value;
+  ParamDirection direction;
+  bool distributed;
+};
+
 struct BuiltinKernelSpec {
   std::string function_name;
   std::string template_dir;
   std::string template_vars;
-  std::vector<ParamDirection> param_directions;
-  std::vector<const char*> param_names;
-  /// Whether each parameter is declared `DistributedTensor` in the synthesized
-  /// signature, independent of what the call site happens to pass.
-  std::vector<bool> param_distributed;
+  std::vector<KernelOperand> operands;
 };
 
-[[nodiscard]] BuiltinKernelSpec MakeAllToAllVKernelSpec(const DataType& dtype, const Span& span) {
+[[nodiscard]] BuiltinKernelSpec MakeAllToAllVKernelSpec(const CallPtr& call, const DataType& dtype,
+                                                        bool indexed) {
+  const auto& span = call->span_;
   const auto element = ResolveBuiltinDType(dtype, span);
   // The only substitution either rail makes: both reach the same argument
   // layout, so the rendered kernel source is byte-identical between them.
   auto template_vars = EncodeTemplateVars({{"dtype_cpp", element.cpp}});
   // Read the template package off the builtin op rather than repeating the
   // string, so both rails render the same source by construction.
-  const auto& template_dir =
-      OpRegistry::GetInstance().GetEntry("builtin.tensor.all_to_all_v").GetTemplateDir();
-  INTERNAL_CHECK_SPAN(template_dir.has_value(), span)
-      << "LowerL2TensorCollectives: builtin.tensor.all_to_all_v declares no template_dir";
-  return BuiltinKernelSpec{
-      std::string("__builtin_all_to_all_v__") + element.suffix,
-      *template_dir,
-      std::move(template_vars),
-      {ParamDirection::In, ParamDirection::InOut, ParamDirection::InOut, ParamDirection::In,
-       ParamDirection::InOut},
-      {"input", "target", "signal", "send_counts", "recv_counts"},
-      // Only remotely addressed operands are distributed in the canonical
-      // signature. This fixes the context suffix to target, signal, send_counts
-      // independently of the kinds passed for local input/recv_counts.
-      //
-      // The public op's trailing `core_num` arg is deliberately NOT a kernel
-      // parameter. This rail's kernel args come from the managed pipeline's own
-      // dispatch (see LowerCollective), where every parameter becomes an
-      // `add_scalar` slot *ahead* of the CommCtx suffix that
-      // MaterializeDistTensorCtx appends, and the shared `kernel.cpp.in` reads
-      // its CommContext from `args[5]` — the first ctx. Making `core_num` part
-      // of the kernel ABI pushed every ctx one slot to the right, so the kernel
-      // reinterpreted the integer `1` as a `CommContext*` and derived a garbage
-      // rankNum/rankId on every rank (one AIV block then spins in
-      // `ExchangeBarrier` until the scheduler's watchdog fires). Kernel ABI
-      // parity with the HOST rail is five operands plus the ctx, nothing more.
-      {false, true, true, true, false},
-  };
+  const auto op = indexed ? "pld.tensor.indexed_all_to_all_v" : "builtin.tensor.all_to_all_v";
+  const auto& template_dir = OpRegistry::GetInstance().GetEntry(op).GetTemplateDir();
+  INTERNAL_CHECK_SPAN(template_dir, span) << op << " declares no template_dir";
+  const auto& args = call->args_;
+  std::vector<KernelOperand> operands{{"input", args[0], ParamDirection::In, false},
+                                      {"send_counts", args[3], ParamDirection::In, true}};
+  if (indexed) operands.push_back({"index", args[5], ParamDirection::In, false});
+  operands.push_back({"target", args[1], ParamDirection::InOut, true});
+  operands.push_back({"signal", args[2], ParamDirection::InOut, true});
+  operands.push_back({"recv_counts", args[4], ParamDirection::InOut, false});
+  auto prefix = indexed ? "__builtin_indexed_all_to_all_v__" : "__builtin_all_to_all_v__";
+  return {prefix + element.suffix, *template_dir, std::move(template_vars), std::move(operands)};
 }
 
 /// The parameter type the synthesized signature declares, which is deliberately
@@ -232,18 +217,21 @@ struct BuiltinKernelSpec {
 
 /// Build the header-only AIV function that stands in for the builtin kernel.
 ///
-/// The signature covers the five kernel operands only. `core_num` is the public
-/// op's 6th argument, but it stops at this rail's gate (LowerCollective): every
-/// parameter here becomes a dispatch slot ahead of the CommCtx suffix
-/// MaterializeDistTensorCtx appends, and the shared `kernel.cpp.in` reads its
-/// CommContext from the fixed index `args[5]`.
+/// Only tensor operands precede the CommCtx suffix. Launch width is a call
+/// attribute, never a kernel argument.
 [[nodiscard]] FunctionPtr MakeBuiltinKernelFunction(const BuiltinKernelSpec& spec, const CallPtr& call) {
   std::vector<VarPtr> params;
-  params.reserve(spec.param_names.size());
-  for (size_t i = 0; i < spec.param_names.size(); ++i) {
-    params.push_back(std::make_shared<Var>(
-        spec.param_names[i], CanonicalParamType(spec.param_distributed[i], call->args_[i], call->span_),
-        call->span_));
+  std::vector<ParamDirection> directions;
+  std::vector<ExprPtr> writebacks;
+  std::vector<TypePtr> return_types;
+  for (const auto& operand : spec.operands) {
+    auto type = CanonicalParamType(operand.distributed, operand.value, call->span_);
+    params.push_back(std::make_shared<Var>(operand.name, type, call->span_));
+    directions.push_back(operand.direction);
+    if (operand.direction != ParamDirection::In) {
+      writebacks.push_back(params.back());
+      return_types.push_back(type);
+    }
   }
   // The builtin kernel addresses every operand as dense row-major from its view
   // origin. LowerCollective proves that at compile time; this attr asks
@@ -253,17 +241,10 @@ struct BuiltinKernelSpec {
       {kAttrBuiltinTemplateVars, spec.template_vars},
       {kAttrRequireContiguousOperands, true},
   };
-  // Window-as-result: the kernel returns `target`, matching the public op's
-  // result so the call site stays a plain rebind.
-  //
-  // The body is that one ReturnStmt rather than an empty header. It is never
-  // compiled — the backend renders the builtin template instead — but it keeps
-  // the function honest for the passes that still read it: ReturnParamsExplicit
-  // holds, and MaterializeDistTensorCtx can resolve the returned
-  // DistributedTensor back to the parameter it writes.
-  std::vector<TypePtr> return_types = {params[1]->GetType()};
-  StmtPtr body = std::make_shared<ReturnStmt>(std::vector<ExprPtr>{params[1]}, call->span_);
-  return std::make_shared<Function>(spec.function_name, std::move(params), spec.param_directions,
+  // The template writes in place. The IR body records each returned parameter
+  // so context propagation and alias analysis can trace every tuple slot.
+  StmtPtr body = std::make_shared<ReturnStmt>(std::move(writebacks), call->span_);
+  return std::make_shared<Function>(spec.function_name, std::move(params), std::move(directions),
                                     std::move(return_types), body, call->span_, FunctionType::AIV,
                                     std::nullopt, std::nullopt, std::move(attrs));
 }
@@ -361,127 +342,125 @@ class ValueSourceIndex : public IRVisitor {
   return is_packed ? "" : "a non-packed-stride ";
 }
 
-class LowerL2TensorCollectivesMutator : public IRMutator {
+class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
  public:
-  LowerL2TensorCollectivesMutator(std::map<std::string, FunctionPtr>* kernels, StmtPtr body,
+  LowerL2TensorCollectivesMutator(lower_l2::CollectiveContext& context,
+                                  std::map<std::string, FunctionPtr>* kernels, StmtPtr body,
                                   ProgramPtr program)
-      : kernels_(kernels), body_(std::move(body)), program_(std::move(program)) {}
-
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    auto call = As<Call>(op->value_);
-    if (!IsManagedCollective(call)) return IRMutator::VisitStmt_(op);
-    auto visited = As<Call>(VisitExpr(op->value_));
-    INTERNAL_CHECK_SPAN(IsManagedCollective(visited), op->span_)
-        << "LowerL2TensorCollectives: collective AssignStmt rewrote to a non-collective expression";
-    auto kernel_call = LowerCollective(visited, call);
-    auto result_var = std::make_shared<Var>(op->var_->name_hint_, kernel_call->GetType(), op->var_->span_);
-    var_remap_[op->var_.get()] = result_var;
-    return std::make_shared<AssignStmt>(result_var, kernel_call, op->span_);
-  }
-
-  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
-    auto call = As<Call>(op->expr_);
-    if (!IsManagedCollective(call)) return IRMutator::VisitStmt_(op);
-    auto visited = As<Call>(VisitExpr(op->expr_));
-    INTERNAL_CHECK_SPAN(IsManagedCollective(visited), op->span_)
-        << "LowerL2TensorCollectives: collective EvalStmt rewrote to a non-collective expression";
-    return std::make_shared<EvalStmt>(LowerCollective(visited, call), op->span_);
-  }
-
-  /// ``return pld.tensor.all_to_all_v(...)`` — the collective is embedded in
-  /// the ReturnStmt rather than bound to a Var first. Substituting the lowered
-  /// call in place is enough: it is another Call of the same type, so no
-  /// prelude statement is needed.
-  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
-    std::vector<ExprPtr> values;
-    values.reserve(op->value_.size());
-    bool changed = false;
-    for (const auto& value : op->value_) {
-      if (auto call = As<Call>(value); IsManagedCollective(call)) {
-        auto visited = As<Call>(VisitExpr(value));
-        INTERNAL_CHECK_SPAN(IsManagedCollective(visited), op->span_)
-            << "LowerL2TensorCollectives: collective ReturnStmt value rewrote to a non-collective "
-               "expression";
-        values.push_back(LowerCollective(visited, call));
-        changed = true;
-        continue;
-      }
-      values.push_back(VisitExpr(value));
-    }
-    if (!changed) return IRMutator::VisitStmt_(op);
-    return std::make_shared<ReturnStmt>(std::move(values), op->span_, op->leading_comments_);
-  }
+      : CollectiveLowerer(context), kernels_(kernels), body_(std::move(body)), program_(std::move(program)) {}
 
  private:
   [[nodiscard]] static bool IsManagedCollective(const CallPtr& call) {
-    return call && call->op_ && (IsOp(call, kAllToAllV) || IsOp(call, "pld.tensor.indexed_all_to_all_v"));
+    return IsOp(call, kAllReduce) || IsOp(call, kAllToAllV) || IsOp(call, "pld.tensor.indexed_all_to_all_v");
   }
 
-  /// @p original is the call as written: its operands name Vars of the body the
-  /// ValueSourceIndex was built from, whereas @p call's may be rewritten ones.
-  [[nodiscard]] CallPtr LowerCollective(const CallPtr& call, const CallPtr& original) {
+  CallPtr LowerKernel(const CallPtr& call) override {
+    if (!IsManagedCollective(call)) return nullptr;
+    if (IsOp(call, kAllReduce)) return LowerAllReduce(call);
+    return LowerExchange(call);
+  }
+
+  [[nodiscard]] CallPtr LowerAllReduce(const CallPtr& call) {
+    const bool ring = ShouldLowerAllReduceAsRing(call);
+    CHECK_SPAN(call->args_.size() >= 2, call->span_)
+        << "CHIP pld.tensor.allreduce requires an explicit signal window";
+    // A runtime width participates in SSA until this point. Preserve it as
+    // the launch expression, never as a scalar ahead of the two contexts.
+    const ExprPtr width =
+        call->args_.size() == 3
+            ? call->args_[2]
+            : std::make_shared<ConstInt>(call->GetKwarg<int>("core_num"), DataType::INDEX, call->span_);
+    const auto constant = As<ConstInt>(width);
+    const int64_t required = constant ? constant->value_ : 1;
+    CHECK_SPAN(required > 0, call->span_) << "CHIP allreduce core_num must be positive, got " << required;
+    if (constant) CheckCollectiveCoreCapacity(call, required, kAllReduce);
+    for (size_t i = 0; i < 2; ++i) {
+      auto type = As<DistributedTensorType>(call->args_[i]->GetType());
+      INTERNAL_CHECK_SPAN(type, call->span_) << "AllReduce requires distributed operands";
+      CHECK_SPAN(!type->tensor_view_ || type->tensor_view_->valid_shape.empty(), call->span_)
+          << "CHIP pld.tensor.allreduce requires full views. A partial valid_shape is unsupported";
+    }
+
+    const auto reduce_op = call->GetKwarg<int>("op");
+    const auto element = As<DistributedTensorType>(call->args_[0]->GetType())->dtype_;
+    if (ring) {
+      CHECK_SPAN(element == DataType::FP32 && reduce_op == static_cast<int>(ReduceOp::kSum), call->span_)
+          << "CHIP ring allreduce supports only FP32 ReduceOp.Sum";
+      auto signal = As<DistributedTensorType>(call->args_[1]->GetType());
+      comm_op::CheckRingAllReduceSignal(signal, required, call->span_);
+      CHECK_SPAN(IsA<ConstInt>(signal->shape_[0]) && IsA<ConstInt>(signal->shape_[1]), call->span_)
+          << "CHIP ring allreduce requires a static signal shape";
+    } else {
+      // The AIV kernel checks the row count against the bound data context.
+      CheckStaticSignalCapacity(call, call->args_[1], /*required_slots=*/1, required,
+                                /*allow_wider_lanes=*/true);
+    }
+    const auto op = GetAllReduceOpVariant(reduce_op);
+    const auto builtin = ring ? "builtin.tensor.allreduce_ring" : "builtin.tensor.allreduce";
+    const auto& package = OpRegistry::GetInstance().GetEntry(builtin).GetTemplateDir();
+    INTERNAL_CHECK_SPAN(package.has_value(), call->span_) << builtin << " declares no template_dir";
+    std::vector<std::pair<std::string, std::string>> vars{{"dtype_cpp", element.ToCTypeString()}};
+    if (!ring) vars.emplace_back("reduce_inst", op.instruction);
+    BuiltinKernelSpec spec{
+        std::string(ring ? "__builtin_allreduce_ring__" : "__builtin_allreduce__") + op.suffix + "__" +
+            element.ToString(),
+        *package,
+        EncodeTemplateVars(vars),
+        {{"target", call->args_[0], ParamDirection::InOut, true},
+         {"signal", call->args_[1], ParamDirection::InOut, true}},
+    };
+    return EmitKernelCall(call, spec, width);
+  }
+
+  [[nodiscard]] CallPtr LowerExchange(const CallPtr& call) {
     const bool indexed = IsOp(call, "pld.tensor.indexed_all_to_all_v");
     INTERNAL_CHECK_SPAN(call->args_.size() == (indexed ? 7 : 6), call->span_)
         << "LowerL2TensorCollectives: " << call->op_->name_
         << " has an unexpected operand count: " << call->args_.size();
 
-    // core_num (args_[5]) is the requested block limit L, carried as a
-    // Scalar[INDEX] argument. It is consumed here and then dropped from the
-    // kernel call — it never reaches the kernel, whose argument layout must stay
-    // identical to the HOST rail's. What it becomes instead is the launch spec on
-    // the call (see the end of this function).
-    //
-    // Only a compile-time L is accepted. A runtime L would need the block count
-    // computed in the emitted orchestration, plus a runtime `signal stride >= B`
-    // check, and orchestration has no surface for raising that fatal today; the
-    // HOST rail takes a runtime L because its entry runs on the host.
-    auto core_num_const = As<ConstInt>(call->args_.back());
-    CHECK_SPAN(core_num_const != nullptr, call->span_)
-        << "CHIP pld.tensor.all_to_all_v: a runtime core_num is not supported on this rail yet; pass a "
-           "compile-time core_num (the HOST rail accepts a runtime value)";
-    const int64_t requested_blocks = core_num_const->value_;
+    // The trailing argument (``args_[5]``, or ``args_[6]`` for the indexed
+    // variant) is the requested block limit ``L`` as Scalar[INDEX]. It becomes
+    // the launch spec and is dropped from the kernel call, so the kernel ABI
+    // stays identical to the HOST rail's.
+    const ExprPtr& core_num_expr = call->args_.back();
+    auto core_num_scalar = As<ScalarType>(core_num_expr->GetType());
+    INTERNAL_CHECK_SPAN(core_num_scalar != nullptr, call->span_)
+        << "Internal error: pld.tensor.all_to_all_v core_num must have a ScalarType, got "
+        << core_num_expr->GetType()->TypeName();
+    const DataType core_num_dtype = core_num_scalar->dtype_;
+    auto core_num_const = As<ConstInt>(core_num_expr);
+    // Only meaningful on the literal path; the runtime path never reads it.
+    const int64_t requested_blocks = core_num_const ? core_num_const->value_ : 0;
     // The launch width is a 32-bit count, and the HOST entry bounds `core_num` to
     // the same [1, INT32_MAX] at runtime; a static request outside it can never
     // be honoured, so say so here instead of folding it into an overflowing B.
-    CHECK_SPAN(requested_blocks >= 1 && requested_blocks <= std::numeric_limits<int32_t>::max(), call->span_)
-        << "CHIP pld.tensor.all_to_all_v: core_num must be in [1, " << std::numeric_limits<int32_t>::max()
-        << "], got " << requested_blocks;
+    // A runtime request is not diagnosed here; its validity is the caller's.
+    if (core_num_const) {
+      CHECK_SPAN(requested_blocks >= 1 && requested_blocks <= std::numeric_limits<int32_t>::max(),
+                 call->span_)
+          << "CHIP pld.tensor.all_to_all_v: core_num must be in [1, " << std::numeric_limits<int32_t>::max()
+          << "], got " << requested_blocks;
+    }
 
     auto target_type = As<DistributedTensorType>(call->args_[1]->GetType());
     INTERNAL_CHECK_SPAN(target_type, call->span_)
         << "LowerL2TensorCollectives: pld.tensor.all_to_all_v target must be DistributedTensorType";
 
-    // The rank count P is a compile-time constant on this rail: the deducer
-    // requires `signal` to be [NR, S] with static NR and S, and the program is
-    // built once per rank count. That is what lets the compiler fold
-    // B = CalAllToAllVBlocks(P, L) here instead of in a generated entry. The
-    // kernel itself still reads the rank count from the CommContext, so NR must
-    // equal the runtime domain size — an invariant this rail already relies on
-    // for correctness (every counts address derives from NR), now also for width.
-    auto signal_type = As<DistributedTensorType>(call->args_[2]->GetType());
-    INTERNAL_CHECK_SPAN(signal_type && signal_type->shape_.size() == 2, call->span_)
-        << "LowerL2TensorCollectives: pld.tensor.all_to_all_v signal must be a 2D DistributedTensor";
-    auto nranks_const = As<ConstInt>(signal_type->shape_[0]);
-    auto stride_const = As<ConstInt>(signal_type->shape_[1]);
-    INTERNAL_CHECK_SPAN(nranks_const && stride_const, call->span_)
-        << "LowerL2TensorCollectives: pld.tensor.all_to_all_v signal must have a static [NR, S] shape "
-           "(deducer-enforced)";
-    const int64_t nranks = nranks_const->value_;
-    const int64_t signal_stride = stride_const->value_;
-    // Deducer-enforced positive; stated here because CalAllToAllVBlocks divides by P.
-    INTERNAL_CHECK_SPAN(nranks >= 1 && signal_stride >= 1, call->span_)
-        << "LowerL2TensorCollectives: pld.tensor.all_to_all_v signal [NR, S] must be positive, got ["
-        << nranks << ", " << signal_stride << "]";
-    const int64_t launched_blocks = indexed ? requested_blocks : CalAllToAllVBlocks(nranks, requested_blocks);
-
-    // A stride narrower than the launched gang is a defect, not something the
-    // kernel should clamp its way past (RFC #2521 §13.3). Compare against the
-    // folded B, never the raw L: L=10, P=8 launches 8 blocks, so S=8 is enough.
-    // Same condition and wording as the HOST rail's entry.
-    CHECK_SPAN(signal_stride >= launched_blocks, call->span_)
-        << "CHIP pld.tensor.all_to_all_v: signal stride (" << signal_stride
-        << ") is smaller than the admitted block count (" << launched_blocks
-        << ") for core_num=" << requested_blocks << ", nranks=" << nranks;
+    // The signal view has one row per rank in the target communicator.
+    const auto signal = As<DistributedTensorType>(call->args_[2]->GetType());
+    INTERNAL_CHECK_SPAN(signal && signal->shape_.size() == 2, call->span_) << "Expected a 2D signal";
+    const auto ranks = As<ConstInt>(signal->shape_[0]);
+    const auto stride = As<ConstInt>(signal->shape_[1]);
+    INTERNAL_CHECK_SPAN(ranks && ranks->value_ > 0 && stride, call->span_) << "Expected static signal [P, S]";
+    const int64_t nranks = ranks->value_;
+    const int64_t launched_blocks =
+        indexed || requested_blocks < nranks ? requested_blocks : (requested_blocks / nranks) * nranks;
+    if (core_num_const) {
+      CHECK_SPAN(stride->value_ >= launched_blocks, call->span_)
+          << "CHIP pld.tensor.all_to_all_v: signal stride (" << stride->value_
+          << ") is smaller than the admitted block count (" << launched_blocks
+          << ") for core_num=" << requested_blocks << ", nranks=" << nranks;
+    }
 
     // send_counts is read REMOTELY by every peer (the hand-written kernel
     // resolves each peer's copy through CommRemotePtr for the counts pull), so
@@ -495,83 +474,65 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
            "rank's send vector through CommRemotePtr, so a plain Tensor (accepted only on the InCore "
            "composite path) is not supported on this rail";
 
-    auto spec = MakeAllToAllVKernelSpec(target_type->dtype_, call->span_);
-    if (indexed) {
-      spec.function_name =
-          "__builtin_indexed_all_to_all_v__" + ResolveBuiltinDType(target_type->dtype_, call->span_).suffix;
-      auto template_dir =
-          OpRegistry::GetInstance().GetEntry("pld.tensor.indexed_all_to_all_v").GetTemplateDir();
-      if (!template_dir.has_value()) {
-        INTERNAL_CHECK_SPAN(false, call->span_) << "indexed_all_to_all_v declares no template_dir";
-      } else {
-        spec.template_dir = *template_dir;
+    auto spec = MakeAllToAllVKernelSpec(call, target_type->dtype_, indexed);
+    const ExprPtr width = core_num_const
+                              ? std::make_shared<ConstInt>(launched_blocks, core_num_dtype, call->span_)
+                              : EmitRuntimeLaunchWidth(call, indexed, core_num_expr, nranks);
+    return EmitKernelCall(call, spec, width);
+  }
+
+  [[nodiscard]] CallPtr EmitKernelCall(const CallPtr& call, const BuiltinKernelSpec& spec,
+                                       const ExprPtr& width) {
+    // Writebacks alias the caller's descriptors. A receive-count window keeps
+    // its distributed identity even though the kernel only needs its local data.
+    std::vector<ExprPtr> kernel_args;
+    std::vector<TypePtr> result_types;
+    for (const auto& operand : spec.operands) {
+      CheckOperandIsRowMajor(operand.value, call->op_->name_, operand.name, call->span_);
+      kernel_args.push_back(operand.value);
+      if (operand.direction != ParamDirection::In) {
+        result_types.push_back(operand.value->GetType());
       }
-      spec.param_names.push_back("index");
-      spec.param_directions.push_back(ParamDirection::In);
-      spec.param_distributed.push_back(false);
     }
-    // Every kernel operand, named as the kernel names it, so a variant's extra
-    // operand (the indexed op's `index`) is covered without a second list.
-    for (size_t i = 0; i < spec.param_names.size(); ++i) {
-      CheckOperandIsRowMajor(original->args_[i], call->op_->name_, spec.param_names[i], call->span_);
-    }
-    // One kernel per dtype, shared by every call site in the Program. The
-    // kernel reads each extent from the runtime `Tensor` descriptor
-    // (`target_tensor->shapes[]`, `ndims`), so shape is deliberately *not* part
-    // of the variant key: two exchanges of different sizes reusing one kernel
-    // is the intent, not an oversight.
-    //
-    // The cost is that the signature below carries whichever shape the first
-    // call site happened to have. The descriptor-driven template validates
-    // operands at the public op rather than specializing its ABI by shape. That is safe only
-    // because everything the signature actually feeds downstream is pinned
-    // elsewhere:
-    //
-    //   dtype  - the variant name IS the target dtype, and the deducer forces
-    //            input == target plus INT32 on the three control operands, so
-    //            two call sites cannot reach one variant with different dtypes.
-    //   kind   - `spec.param_distributed` is a constant, so the Tensor /
-    //            DistributedTensor split never follows the call site. The
-    //            CommCtx suffix MaterializeDistTensorCtx appends is driven by
-    //            the callee's params, so args and params cannot disagree on it.
-    //   rank   - the deducer pins every operand but send_counts to 2D, and
-    //            send_counts is addressed flatly (`send_counts_base[dest]`
-    //            locally; the remote pull word is `send_counts_base[my_rank]`).
-    //
-    // Relaxing any of those - a second dtype variant, a rank-3 payload - breaks
-    // the sharing itself, not just this comment.
-    auto inserted = kernels_->find(spec.function_name);
-    if (inserted == kernels_->end()) {
+    auto result_type = MakeCallResultType(result_types);
+    if (kernels_->find(spec.function_name) == kernels_->end()) {
       kernels_->emplace(spec.function_name, MakeBuiltinKernelFunction(spec, call));
     }
-    // Drop the public op's trailing `core_num` from the kernel call: the kernel
-    // sees the five operands (plus the CommCtx suffix MaterializeDistTensorCtx
-    // appends from the callee's params), exactly as the HOST rail's entry-built
-    // dispatch passes them.
-    INTERNAL_CHECK_SPAN(call->args_.size() == spec.param_names.size() + 1, call->span_)
-        << "LowerL2TensorCollectives: kernel signature must cover every call argument except the "
-           "trailing core_num scalar";
-    std::vector<ExprPtr> kernel_args(
-        call->args_.begin(), call->args_.begin() + static_cast<std::ptrdiff_t>(spec.param_names.size()));
     auto kernel_callee = std::make_shared<GlobalVar>(spec.function_name);
-    if (launched_blocks == 1) {
+    auto count = As<ConstInt>(width);
+    if (count && count->value_ == 1) {
       // One block needs no gang launch; leave the call exactly as it was.
-      return std::make_shared<Call>(kernel_callee, std::move(kernel_args), call->args_[1]->GetType(),
-                                    call->span_);
+      return std::make_shared<Call>(kernel_callee, std::move(kernel_args), result_type, call->span_);
     }
     // The launch spec rides the call's attrs, which are not kernel parameters, so
-    // the five-operand ABI above is untouched. `require_sync_start` is not
+    // the context suffix is untouched. `require_sync_start` is not
     // optional: the block-aware barrier needs every admitted block resident
     // together, and the runtime rejects an over-capacity sync-start launch
     // rather than part-starting it.
-    auto core_num_dtype = As<ScalarType>(core_num_const->GetType())->dtype_;
     std::vector<std::pair<std::string, std::any>> launch_attrs;
-    launch_attrs.emplace_back(
-        kAttrCoreNum, ExprPtr(std::make_shared<ConstInt>(launched_blocks, core_num_dtype, call->span_)));
+    launch_attrs.emplace_back(kAttrCoreNum, width);
     launch_attrs.emplace_back(kAttrSyncStart, true);
     return std::make_shared<Call>(kernel_callee, std::move(kernel_args),
                                   std::vector<std::pair<std::string, std::any>>{}, std::move(launch_attrs),
-                                  call->args_[1]->GetType(), call->span_);
+                                  result_type, call->span_);
+  }
+
+  /// Round max(L, P) down to a whole group of P. Below P this gives P,
+  /// so taking the minimum with L preserves small and non-positive limits.
+  /// These integer operations can also be evaluated for a recorded Graph.
+  [[nodiscard]] ExprPtr EmitRuntimeLaunchWidth(const CallPtr& call, bool indexed, ExprPtr width,
+                                               int64_t nranks) {
+    const auto& span = call->span_;
+    if (!AsVarLike(width) && !As<ConstInt>(width)) width = BindPrefix("a2av_width_", width, span);
+    if (indexed) return width;
+
+    // Keep the rank count representable even for a narrow integer request.
+    if (As<ScalarType>(width->GetType())->dtype_ != DataType::INDEX) {
+      width = BindPrefix("a2av_width_", MakeCast(width, DataType::INDEX, span), span);
+    }
+    auto p = std::make_shared<ConstInt>(nranks, DataType::INDEX, span);
+    auto groups = BindPrefix("a2av_groups_", MakeFloorDiv(MakeMax(width, p, span), p, span), span);
+    return BindPrefix("a2av_blocks_", MakeMin(width, MakeMul(groups, p, span), span), span);
   }
 
   /// Require an operand to be row-major by construction, decided at compile time.
@@ -669,8 +630,11 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     if (IsOp(call->op_, "tensor.slice")) {
       return SliceKeepsRowMajor(call) ? std::optional<ExprPtr>(call->args_[0]) : std::nullopt;
     }
-    if (IsCcuAllGather(call)) return call->args_[1];
-    if (IsManagedCollective(call)) return call->args_[1];  // returns its target
+    if (IsCcuAllGather(call) || IsManagedCollective(call)) {
+      auto target = ResultAliasedArgIndex(call);
+      INTERNAL_CHECK_SPAN(target, call->span_) << "Managed collective must alias its target";
+      return call->args_[*target];
+    }
     return ReturnedArgument(call->op_, call->args_, result_index);
   }
 
@@ -737,9 +701,8 @@ class ResidualCollectiveChecker : public IRVisitor {
     if (op && IsManagedTensorCollective(op->op_)) {
       CHECK_SPAN(false, op->span_)
           << op->op_->name_ << " in function '" << func_name_
-          << "' was not lowered. The managed CHIP/L2 rail currently supports only " << kAllToAllV
-          << " with a compile-time core_num; write any other collective in a HOST orchestrator (builtin "
-             "dispatch rail) or an InCore function (composite rail)";
+          << "' was not lowered. CHIP/L2 supports allreduce, all_to_all_v, indexed_all_to_all_v "
+             "and CCU allgather. Write other collectives in a HOST orchestrator or InCore function";
     }
     IRVisitor::VisitExpr_(op);
   }
@@ -770,12 +733,14 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
   std::map<std::string, FunctionPtr> kernels;
   std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
   bool modified = false;
+  lower_l2::CollectiveContext context;
+  context.VisitProgram(program);
   for (const auto& [gvar, func] : program->functions_) {
     if (!IsChipOrch(func)) {
       new_functions[gvar] = func;
       continue;
     }
-    LowerL2TensorCollectivesMutator mutator(&kernels, func->body_, program);
+    LowerL2TensorCollectivesMutator mutator(context, &kernels, func->body_, program);
     auto new_func = mutator.VisitFunction(func);
     new_functions[gvar] = new_func;
     if (new_func.get() != func.get()) modified = true;

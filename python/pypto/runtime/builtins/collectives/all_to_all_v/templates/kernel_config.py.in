@@ -7,7 +7,6 @@ _ROOT_DIR = Path(__file__).parent
 
 RUNTIME_CONFIG = {
     "runtime": "{{runtime}}",
-    "aicpu_thread_num": 0,
 }
 
 ORCHESTRATION = {
@@ -22,6 +21,6 @@ KERNELS = [
         "name": "{{kernel_name}}",
         "source": str(_ROOT_DIR / "kernels" / "aiv" / "{{kernel_name}}.cpp"),
         "core_type": "aiv",
-        "signature": [_D.IN, _D.OUT, _D.OUT, _D.IN, _D.OUT],
+        "signature": [_D.IN, _D.IN, _D.INOUT, _D.INOUT, _D.INOUT],
     },
 ]

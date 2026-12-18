@@ -15,8 +15,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 SIZE = 64
 NR = pl.dynamic("NR")
@@ -104,7 +103,7 @@ def _build_host_barrier_signal_reuse_program():
     call; without it the second call's Ge(1) wait passes on the stale
     satisfied cell.
     """
-    ROUNDS = 2
+    ROUNDS = 2  # noqa: N806 - closed over by IR shape annotations
 
     @pl.jit.incore
     def publish_step(
@@ -180,78 +179,54 @@ def _build_host_barrier_signal_reuse_program():
     return host_orch
 
 
+@pytest.mark.multi_card(2)
 class TestL3HostTensorBarrier:
-    @pytest.mark.parametrize("n_ranks", [2])
-    def test_host_tensor_barrier(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host barrier P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.barrier__fp32"
+    @st.cases(
+        st.case(
+            host_orch,
+            inputs={
+                "inputs": st.tensor((2, 1, SIZE), pl.FP32, init=lambda: _make_rank_inputs(2)),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: _expected_peer_swap(t["inputs"]),
+            atol=1e-8,
+            name="host_tensor_barrier_p2",
+        ),
+    )
+    def test_host_tensor_barrier(self, case_run):
+        case_run.assert_passed()
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.barrier__fp32"
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_peer_swap(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"host barrier P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("n_ranks", [2])
-    def test_host_tensor_barrier_signal_reuse(self, test_config, device_ids, n_ranks):
+    @st.cases(
+        st.case(
+            _build_host_barrier_signal_reuse_program,
+            inputs={
+                "inputs": st.tensor(
+                    (2, 2, 1, SIZE),
+                    pl.FP32,
+                    init=lambda: torch.stack(
+                        [_make_rank_inputs(2, round_offset=rd * 10000.0) for rd in range(2)]
+                    ),
+                ),
+                "outputs": st.zeros((2, 2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack([_expected_peer_swap(t["inputs"][rd]) for rd in range(2)]),
+            atol=1e-8,
+            name="host_tensor_barrier_signal_reuse_p2",
+        ),
+    )
+    def test_host_tensor_barrier_signal_reuse(self, case_run):
         """Reuse ONE signal buffer across 2 back-to-back barrier calls.
 
         The self-clearing epilogue restores the signal to all-zero after each
         call; without it the second call's Ge(1) wait passes on the stale
         satisfied cell (NPU-visible; sim is sequentially consistent).
         """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host barrier P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        rounds = 2
-        # Each round carries a distinct offset so a stale earlier-round result
-        # (a missed epilogue reset) cannot match the round's golden.
-        inputs = torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros_like(inputs)
-
-        reuse_host_orch = _build_host_barrier_signal_reuse_program()
-        compiled = reuse_host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.barrier__fp32"
+        case_run.assert_passed()
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.barrier__fp32"
         assert variant_dir.is_dir()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        for rd in range(rounds):
-            expected = _expected_peer_swap(inputs[rd])
-            assert torch.allclose(outputs[rd], expected), (
-                f"host barrier signal-reuse round {rd} P={n_ranks} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
 
 
 if __name__ == "__main__":

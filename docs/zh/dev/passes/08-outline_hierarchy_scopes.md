@@ -61,10 +61,13 @@ program_outlined = outline_pass(program)
    - 确定输入（在作用域外定义、在作用域内使用的变量）。
    - 确定输出（在作用域内定义、在作用域之后仍被使用的变量）。
    - 递归处理嵌套的 Hierarchy 作用域（先提取内层并替换为调用，再处理外层）。
-4. **创建提取函数**：构造新的 `Function(FunctionType::Opaque)`，携带作用域的
-   `level` 与 `role`，参数 = 输入，返回值 = 输出。
-5. **替换为 Call**：用对提取函数的 Call 加上对应的 `AssignStmt` 替换原始的
-   `ScopeStmt(Hierarchy)`。
+4. **创建提取函数**：新建的 `Opaque` 函数保留作用域的 `level` 与 `role`。
+   根据作用域主体和 Call 或 Submit 的被调函数签名推断捕获参数方向。
+   由于内层函数尚在构造中，嵌套作用域的结果沿原始作用域主体追踪。
+5. **绑定结果**：遵循共享的[捕获与写回规则](10-outline_incore_scopes.md)。
+   按方向对张量分组。非空返回按形参顺序包含所有可写张量。嵌套作用域共用
+   外层调用方分配的目标缓冲区。Call 或 Submit 只绑定需要的槽位。
+   Submit 的完成号位于完整返回元组之后。无返回值的作用域仍无返回值。
 6. **组装程序**：将所有提取出的函数前置在原始函数之前，返回新的 `Program`。
    父函数的类型保持不变。
 
@@ -108,10 +111,12 @@ program_outlined = outline_pass(program)
 @pl.program
 class Before:
     @pl.function  # Opaque function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
             y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+        return pl.assemble(dst, y, [0])
 ```
 
 **之后**：
@@ -120,14 +125,20 @@ class Before:
 @pl.program
 class After:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-    def main_host_orch_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        return y
+    def main_host_orch_0(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        y = pl.add(x, x)
+        _stored = pl.assemble(dst, y, [0])
+        return dst
 
     @pl.function  # Opaque（保持不变 —— 父函数类型不被提升）
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        y: pl.Tensor[[64], pl.FP32] = self.main_host_orch_0(x)
-        return y
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        buf = pl.create_tensor([64], dtype=pl.FP32)
+        y = self.main_host_orch_0(x, buf)
+        return pl.assemble(dst, y, [0])
 ```
 
 > **注意**：SubWorker 作用域（``role=pl.Role.SubWorker``）不再支持以内联
@@ -147,12 +158,14 @@ class After:
 @pl.program
 class Before:
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator):
             y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
             with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-        return z
+        return pl.assemble(dst, z, [0])
 ```
 
 **之后**：
@@ -162,21 +175,26 @@ class Before:
 class After:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main_global_orch_0_host_orch_0(
-        self, y: pl.Tensor[[64], pl.FP32]
-    ) -> pl.Tensor[[64], pl.FP32]:
+        self, y: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ):
         z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-        return z
+        _stored = pl.assemble(dst, z, [0])
 
     @pl.function(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator)
-    def main_global_orch_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+    def main_global_orch_0(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
         y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-        z: pl.Tensor[[64], pl.FP32] = self.main_global_orch_0_host_orch_0(y)
-        return z
+        self.main_global_orch_0_host_orch_0(y, dst)
+        return dst
 
     @pl.function
-    def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        z: pl.Tensor[[64], pl.FP32] = self.main_global_orch_0(x)
-        return z
+    def main(
+        self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        buf = pl.create_tensor([64], dtype=pl.FP32)
+        z = self.main_global_orch_0(x, buf)
+        return pl.assemble(dst, z, [0])
 ```
 
 嵌套在 Hierarchy 作用域内的 `InCore` 作用域会被保留 —— 该 Pass 不会触碰它们；

@@ -177,8 +177,8 @@ def replay(
     compiled = None
     if is_l3:
         # L3: reconstruct the distributed program from the build dir and dispatch
-        # via simpler Worker(level=3); per-dispatch ring and DFX settings are
-        # forwarded through its CallConfig.
+        # via Simpler Worker(level=3). Replay sets ring capacities at worker
+        # initialization and supplies diagnostics on the dispatch CallConfig.
         from pypto.ir.distributed_compiled_program import (  # noqa: PLC0415
             DistributedCompiledProgram,
         )

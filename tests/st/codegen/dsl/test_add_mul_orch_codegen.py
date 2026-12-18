@@ -23,40 +23,41 @@ The JIT entry is imported from examples/models/vector_dag.py to keep a single
 source of truth and ensure examples are guarded by tests.
 """
 
+import pypto.language as pl
 import pytest
-import torch
 from examples.orchestration.vector_dag import example_orch
-from pypto.ir import FunctionType
+from harness import st
 
 
-class TestOrchestrationLowering:
-    """Test suite for orchestration lowering."""
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        example_orch,
+        inputs={
+            "a": st.full((16, 16), 2.0, pl.FP32),
+            "b": st.full((16, 16), 3.0, pl.FP32),
+            "f_result": st.zeros((16, 16), pl.FP32),
+        },
+        name="add_mul_orch",
+    ),
+)
+def test_add_mul_orch_lowering(case_run: st.CaseRun) -> None:
+    """Test orchestration lowering and codegen through the pass pipeline.
 
-    def test_add_mul_orch_lowering(self):
-        """Test orchestration lowering through the pass pipeline.
+    Verifies that:
+    - JIT entry compiles successfully through Stage 1 passes and codegen
+    - Emitted artifacts contain 1 Orchestration C++ file and 3 outlined AIV kernels
+    """
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
 
-        Verifies that:
-        - JIT entry lowers successfully through the full pass pipeline
-        - Post-pass IR has 3 outlined InCore (AIV) functions + 1 Orchestration
-        - No exceptions are raised during lowering
-        """
-        a = torch.full((16, 16), 2.0, dtype=torch.float32)
-        b = torch.full((16, 16), 3.0, dtype=torch.float32)
-        output = torch.zeros((16, 16), dtype=torch.float32)
-
-        program = example_orch.lower(a, b, output)
-
-        # Verify post-pass IR shape: the example_orch entry composes three
-        # @pl.jit.incore helpers (kernel_add_16, kernel_add_scalar_16,
-        # kernel_mul_16); after OutlineIncoreScopes / pass pipeline the program
-        # should hold exactly one Orchestration function plus three on-chip
-        # (AIV) functions outlined from the incore scopes.
-        assert program is not None, "lower returned None"
-        types = [fn.func_type for fn in program.functions.values()]
-        orch_count = sum(1 for t in types if t == FunctionType.Orchestration)
-        aiv_count = sum(1 for t in types if t == FunctionType.AIV)
-        assert orch_count == 1, f"expected 1 Orchestration function, got {orch_count} (types={types})"
-        assert aiv_count == 3, f"expected 3 AIV functions, got {aiv_count} (types={types})"
+    orch_files = sorted((case_run.work_dir / "orchestration").glob("*.cpp"))
+    aiv_files = sorted((case_run.work_dir / "kernels" / "aiv").glob("*"))
+    pto_files = sorted(case_run.work_dir.rglob("*.pto"))
+    assert len(orch_files) == 1, f"expected 1 Orchestration .cpp, got {orch_files}"
+    assert len(aiv_files) == 3, f"expected 3 AIV kernel files, got {aiv_files}"
+    assert len(pto_files) == 3, f"expected 3 emitted .pto files, got {pto_files}"
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ class KernelConfig:
     enable_dump_args: int | bool | str = 0
     enable_pmu: int = 0
     enable_scope_stats: bool = False
+    calendar_pgo_mode: int | str = 0
 
     def enabled_dfx_families(self) -> tuple[str, ...]:
         return tuple(
@@ -89,6 +90,8 @@ class KernelConfig:
             raise TypeError(f"enable_dep_gen must be bool, got {self.enable_dep_gen!r}")
 
     def __post_init__(self) -> None:
+        from pypto.runtime.runner import _normalize_calendar_pgo_mode  # noqa: PLC0415
+
         if (self.platform, self.runtime) not in (
             ("a2a3", "tensormap_and_ringbuffer"),
             ("a2a3", "host_build_graph"),
@@ -97,6 +100,7 @@ class KernelConfig:
             raise ValueError(
                 f"Kernel initialization supports a2a3 TMR/HBG and a5 HBG, got {self.platform}/{self.runtime}"
             )
+        object.__setattr__(self, "calendar_pgo_mode", _normalize_calendar_pgo_mode(self.calendar_pgo_mode))
         self._normalize_dfx()
         if self.output_dir is not None:
             object.__setattr__(self, "output_dir", Path(self.output_dir).expanduser().resolve())
@@ -106,6 +110,8 @@ class KernelConfig:
             raise ValueError(f"Expected a nonnegative kernel device id, got {self.device_id!r}")
         if type(self.aicpu_thread_num) is not int or self.aicpu_thread_num not in (0, 2, 3, 4, 5):
             raise ValueError(f"Expected auto (0) or 2..5 AICPU threads, got {self.aicpu_thread_num!r}")
+        # Legacy thread counts do not affect process Worker identity.
+        object.__setattr__(self, "aicpu_thread_num", 0)
         if self.workspace_budget_bytes is not None and (
             type(self.workspace_budget_bytes) is not int or self.workspace_budget_bytes < 1024
         ):
@@ -133,7 +139,7 @@ def _require_method(owner: Any, name: str, label: str) -> None:
 
 
 def require_runtime() -> Any:
-    """Preserve the shared pin guard, then check the installed public interface.
+    """Preserve the shared pin guard, then check the installed framework interface.
 
     This checks interface availability, not device execution. Native identity is
     checked by check_runtime_pin under its existing missing/skip rules.
@@ -151,11 +157,13 @@ def require_runtime() -> Any:
         "register_device_storage",
         "release_buffer",
         "close",
+        "_close_framework",
         "flush_diagnostics",
     ):
         _require_method(worker, name, "Worker")
     for method, keyword in (
         ("init", "borrowed_context_generation"),
+        ("init", "runtime_env"),
         ("prepare_submission", "caller_stream"),
         ("prepare_submission", "keepalive"),
     ):
@@ -171,27 +179,35 @@ def require_runtime() -> Any:
         (getattr(interface, "Buffer", None), "Buffer", ("wrap", "close")),
         (getattr(interface, "TaskArgs", None), "TaskArgs", ("add_tensor", "add_scalar")),
         (getattr(interface, "CallConfig", None), "CallConfig", ("validate",)),
+        (getattr(interface, "RuntimeEnv", None), "RuntimeEnv", ("validate",)),
     ):
         for method in methods:
             _require_method(owner, method, label)
     if not callable(getattr(interface, "Tensor", None)):
         raise NotImplementedError("Torch kernel runtime requires Tensor views")
-    return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig)
+    return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig, RuntimeEnv=interface.RuntimeEnv)
+
+
+def make_runtime_env(config: KernelConfig, factory: Any) -> Any:
+    """Validate fixed ring capacities before claiming the process execution mode."""
+    env = factory()
+    for field in ("ring_task_window", "ring_heap", "ring_dep_pool"):
+        value = getattr(config, field)
+        if value is not None:
+            setattr(env, field, list(value))
+    env.validate()
+    return env
 
 
 def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str | Path | None = None) -> Any:
-    """Validate the shared runtime config before native initialization claims a mode."""
+    """Build the per-submission diagnostics and Calendar settings."""
     cfg = factory()
-    cfg.aicpu_thread_num = config.aicpu_thread_num
+    cfg.calendar_pgo_mode = config.calendar_pgo_mode
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu
     cfg.enable_dep_gen = config.enable_dep_gen
     cfg.enable_scope_stats = config.enable_scope_stats
-    for field in ("ring_task_window", "ring_heap", "ring_dep_pool"):
-        value = getattr(config, field)
-        if value is not None:
-            setattr(cfg.runtime_env, field, list(value))
     if output_prefix is None:
         output_prefix = config.output_dir
     if output_prefix is not None:
@@ -220,10 +236,55 @@ class _BorrowedWorkerSession:
         self._context = self._native.borrow_context(config.device_id)
         self._device_id = config.device_id
         self._generation = state.generation
+        # Only A2/A3 registers native storage owners for early retirement.
+        # DFX needs per-call finalization, and older adapters cannot retain the original stream.
+        self.defer_observation = (
+            config.platform == "a2a3"
+            and not config.any_dfx_enabled()
+            and hasattr(self._native, "retain_stream")
+        )
+        self._streams: dict[int, tuple[Any, Any]] = {}
         self.capture_anchors: dict[int, CaptureResources] = {}
         self.worker: Any = None
         self._dfx_run_seq = itertools.count(1)
         self._owner = _OwnerThread()
+
+    def claim_observation(self, submission: Any, stream: Any, caller_stream: int) -> bool:
+        # Torch may return a fresh Python wrapper for the same stream on each call.
+        # Keep one original owner per binding until explicit observation succeeds.
+        stream_id = stream.stream_id
+        if stream_id not in self._streams:
+            if len(self._streams) >= 16:
+                return False  # Extra streams keep per-call observation until the next drain.
+            self._streams[stream_id] = (stream, self._native.retain_stream(stream_id, self._device_id))
+        owner, resolve = self._streams[stream_id]
+        identity = (self._generation, self._device_id, stream_id, caller_stream)
+        submission._claim_framework_observation(owner, identity, resolve)
+        return True
+
+    @property
+    def has_pending_streams(self) -> bool:
+        return bool(self._streams)
+
+    def observe_streams(self) -> None:
+        if not self._streams:
+            return
+
+        def observe() -> None:
+            self._native.bind_context(self._context)
+            self.worker._observe_framework_submissions()
+
+        try:
+            self._owner.call(observe)
+        except BaseException as error:
+            # Simpler replays the first observation error even after a retry
+            # proves all bindings safe. Only that receipt permits teardown.
+            if error is getattr(self.worker, "_framework_observation_error", None) and not (
+                self.worker._framework_observation_roots
+            ):
+                self._streams.clear()
+            raise
+        self._streams.clear()
 
     def _register_storage(self, lease: Any, base: int, size: int) -> Any:
         # Only A2/A3 supports adoption. A refusal must not downgrade to an address-only source.
@@ -261,7 +322,7 @@ class _BorrowedWorkerSession:
 
     def _init(self, config: KernelConfig) -> None:
         self._native.bind_context(self._context)
-        cfg = make_call_config(config, self._api.CallConfig)
+        runtime_env = make_runtime_env(config, self._api.RuntimeEnv)
         options = {}
         if config.workspace_budget_bytes is not None:
             options["workspace_budget_bytes"] = config.workspace_budget_bytes
@@ -274,7 +335,7 @@ class _BorrowedWorkerSession:
             collect_across_runs=config.any_dfx_enabled(),
             **options,
         )
-        self.worker.init(prewarm_config=cfg, borrowed_context_generation=self._generation)
+        self.worker.init(runtime_env=runtime_env, borrowed_context_generation=self._generation)
 
     def prepare(self, callable_: Any) -> Any:
         def register() -> Any:
@@ -299,15 +360,19 @@ class _BorrowedWorkerSession:
 
         self._owner.call(retire)
 
-    def close(self) -> None:
-        def finalize() -> None:
+    def close(self) -> BaseException | None:
+        def finalize() -> BaseException | None:
             self._native.bind_context(self._context)
             self.sources.close()
             if self.worker is not None:
-                self.worker.close()
+                # The framework-facing close receipt distinguishes a sticky
+                # observation error from cleanup that is still unsafe to retire.
+                return self.worker._close_framework()
+            return None
 
-        self._owner.call(finalize)
+        close_error = self._owner.call(finalize)
         self._owner.stop()
+        return close_error
 
 
 __all__ = ["_BorrowedWorkerSession"]

@@ -10,13 +10,13 @@
 """L3 distributed ST: host-orchestrator ``pld.tensor.broadcast`` builtin dispatch."""
 
 import sys
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 SIZE = 64
 ROOT_RANK = 0
@@ -163,74 +163,65 @@ def _build_host_broadcast_signal_reuse_program():
     return host_orch
 
 
-class TestL3HostTensorBroadcast:
-    @pytest.mark.parametrize("n_ranks", [2])
-    def test_host_tensor_broadcast(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host broadcast P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+_HOST_BROADCAST_REUSE = _build_host_broadcast_signal_reuse_program()
 
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
 
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
+def _make_broadcast_reuse_param(n_ranks: int) -> Any:
+    rounds = 2
+    return pytest.param(
+        st.case(
+            _HOST_BROADCAST_REUSE,
+            name=f"l3_host_broadcast_signal_reuse_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor(
+                    (rounds, n_ranks, 1, SIZE),
+                    pl.FP32,
+                    init=lambda: torch.stack(
+                        [_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)]
+                    ),
                 ),
+                "outputs": st.zeros((rounds, n_ranks, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [_expected_broadcast(t["inputs"][rd]) for rd in range(t["inputs"].shape[0])]
             ),
-        )
+            atol=1e-8,
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
 
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.broadcast__root0__fp32"
+
+class TestL3HostTensorBroadcast:
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            host_orch,
+            name="l3_host_broadcast_p2",
+            inputs={
+                "inputs": st.tensor((2, 1, SIZE), pl.FP32, init=lambda: _make_rank_inputs(2)),
+                "outputs": st.zeros((2, 1, SIZE), pl.FP32),
+            },
+            golden=lambda t: _expected_broadcast(t["inputs"]),
+            atol=1e-8,
+        ),
+    )
+    def test_host_tensor_broadcast(self, case_run):
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.broadcast__root0__fp32"
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_broadcast(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"host broadcast P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-        assert not torch.allclose(outputs[0], inputs[1]), "non-root input leaked into output"
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_broadcast_signal_reuse(self, test_config, device_ids, n_ranks):
+    @st.cases(_make_broadcast_reuse_param(2), _make_broadcast_reuse_param(4))
+    def test_host_tensor_broadcast_signal_reuse(self, case_run):
         """Reuse ONE signal buffer across 2 back-to-back broadcast calls."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host broadcast P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        rounds = 2
-        # Each round carries a distinct offset so a stale earlier-round result
-        # (a missed epilogue reset) cannot match the round's golden.
-        inputs = torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros_like(inputs)
-
-        reuse_host_orch = _build_host_broadcast_signal_reuse_program()
-        compiled = reuse_host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.broadcast__root0__fp32"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.broadcast__root0__fp32"
         assert variant_dir.is_dir()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        for rd in range(rounds):
-            expected = _expected_broadcast(inputs[rd])
-            assert torch.allclose(outputs[rd], expected), (
-                f"host broadcast signal-reuse round {rd} P={n_ranks} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
 
 
 if __name__ == "__main__":

@@ -793,6 +793,24 @@ def _callable_cache_tag(fn: Any) -> str:
     return f"fn_{clean_qual}_{h.hexdigest()}"
 
 
+def _format_input_value_tag(name: str, value: Any) -> str:
+    if isinstance(value, torch.Tensor):
+        desc = make_zeros_descriptor(tuple(value.shape), value.dtype)
+        shape = "x".join(str(d) for d in desc.shape)
+        th = hashlib.blake2s(digest_size=4)
+        _feed_tensor_fingerprint(th, value)
+        return f"{name}_{shape}_{desc.dtype_tag}_{th.hexdigest()}"
+    if isinstance(value, TensorDescriptor):
+        shape = "x".join(str(d) for d in value.shape)
+        tag = f"{name}_{shape}_{value.dtype_tag}"
+        if value.init_tag:
+            tag = f"{tag}_{value.init_tag}"
+        return tag
+    if callable(value) and not isinstance(value, type):
+        return f"{name}_{_callable_cache_tag(value)}"
+    return f"{name}_{type(value).__name__}_{_sanitize_id_fragment(value)}"
+
+
 class JitKernel:
     """A ``@pl.jit`` entry specialized from named lazy ``inputs`` or signature annotations."""
 
@@ -1068,23 +1086,7 @@ class JitKernel:
         for name in self.entry.param_names:
             if name not in bound:
                 continue
-            value = bound[name]
-            if isinstance(value, torch.Tensor):
-                desc = make_zeros_descriptor(tuple(value.shape), value.dtype)
-                shape = "x".join(str(d) for d in desc.shape)
-                th = hashlib.blake2s(digest_size=4)
-                _feed_tensor_fingerprint(th, value)
-                parts.append(f"{name}_{shape}_{desc.dtype_tag}_{th.hexdigest()}")
-            elif isinstance(value, TensorDescriptor):
-                shape = "x".join(str(d) for d in value.shape)
-                tag = f"{name}_{shape}_{value.dtype_tag}"
-                if value.init_tag:
-                    tag = f"{tag}_{value.init_tag}"
-                parts.append(tag)
-            elif callable(value) and not isinstance(value, type):
-                parts.append(f"{name}_{_callable_cache_tag(value)}")
-            else:
-                parts.append(f"{name}_{type(value).__name__}_{_sanitize_id_fragment(value)}")
+            parts.append(_format_input_value_tag(name, bound[name]))
         if isinstance(self.inputs, dict):
             for key in sorted(
                 (k for k in self.inputs if isinstance(k, tuple)),
@@ -1112,12 +1114,14 @@ def _bound_cache_id(raw: str, *, max_bytes: int = _MAX_CACHE_ID_BYTES) -> str:
 
 
 class ProgramKernel:
-    """A ``@pl.program`` class (or a zero-argument factory returning one)."""
+    """A ``@pl.program`` class (or a zero-argument factory returning a program or ``@pl.jit`` entry)."""
 
-    def __init__(self, program: Any, *, name: str | None = None):
+    def __init__(self, program: Any, *, name: str | None = None, inputs: Any = None):
         if program is None:
             raise ValueError("ProgramKernel requires a @pl.program class or a factory returning one")
         self.program = program
+        self.inputs = inputs
+        self._explicit_name = name
         self._name = (
             name
             or getattr(program, "__name__", None)
@@ -1125,19 +1129,42 @@ class ProgramKernel:
             or type(program).__name__
         )
         self._cached_program: Any | None = None
+        self._resolved_jit: JitKernel | None = None
+
+    @property
+    def resolved_jit(self) -> JitKernel | None:
+        """Return the inner :class:`JitKernel` when a factory produced a ``JITFunction``."""
+        return self._resolved_jit
 
     def build_program(self) -> Any:
-        is_factory = callable(self.program) and not isinstance(self.program, type)
+        is_factory = callable(self.program) and not isinstance(self.program, (type, JITFunction))
         with program_build_lock:
             if self._cached_program is None:
                 built = self.program() if is_factory else self.program
                 if built is None:
                     raise ValueError(f"ProgramKernel({self._name}) factory returned None")
+                if isinstance(built, JITFunction):
+                    self._resolved_jit = JitKernel(built, inputs=self.inputs)
+                    built = self._resolved_jit.build_program()
                 self._cached_program = built
             return self._cached_program
 
     def cache_id(self) -> str:
-        return self._name
+        if self._explicit_name is not None or self.inputs is None:
+            return self._name
+        parts = [self._name]
+        if callable(self.inputs):
+            parts.append(_callable_cache_tag(self.inputs))
+            return "__".join(parts)
+        if isinstance(self.inputs, dict):
+            for key in sorted(k for k in self.inputs if isinstance(k, str)):
+                parts.append(_format_input_value_tag(key, self.inputs[key]))
+            for key in sorted(
+                (k for k in self.inputs if isinstance(k, tuple) and all(isinstance(s, str) for s in k)),
+                key=lambda tk: ",".join(tk),
+            ):
+                parts.append(f"{'_'.join(key)}_{_callable_cache_tag(self.inputs[key])}")
+        return "__".join(parts)
 
     def __repr__(self) -> str:
         return f"ProgramKernel({self._name})"

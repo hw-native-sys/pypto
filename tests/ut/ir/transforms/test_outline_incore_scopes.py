@@ -87,6 +87,7 @@ class TestOutlineIncoreScopes:
         props.insert(passes.IRProperty.SSAForm)
         props.insert(passes.IRProperty.UseAfterDef)
         props.insert(passes.IRProperty.AssignTypeSymmetry)
+        props.insert(passes.IRProperty.SignatureContractValid)
         assert not passes.PropertyVerifierRegistry.verify(props, before)
         diagnostics = passes.PropertyVerifierRegistry.verify(props, after)
         assert not diagnostics, [d.message for d in diagnostics]
@@ -131,15 +132,19 @@ class TestOutlineIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         # Convert to SSA first (required by outline pass)
@@ -170,21 +175,29 @@ class TestOutlineIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_1(self, y: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_1(
+                self, y: pl.Tensor[[64], pl.FP32], z_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                _z_stored = pl.assemble(z_out, z, [0])
+                return z_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
-                z: pl.Tensor[[64], pl.FP32] = self.main_incore_1(y)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, y_out)
+                z_out = pl.create_tensor([64], dtype=pl.FP32)
+                z: pl.Tensor[[64], pl.FP32] = self.main_incore_1(y, z_out)
                 return pl.assemble(destination, z, [0])
 
         # Convert to SSA first
@@ -227,15 +240,19 @@ class TestOutlineIncoreScopes:
                 return pl.assemble(destination, result, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         # Convert to SSA first
@@ -270,10 +287,14 @@ class TestOutlineIncoreScopes:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]
+                self,
+                a: pl.Tensor[[64], pl.FP32],
+                b: pl.Tensor[[64], pl.FP32],
+                result_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return result
+                _result_stored = pl.assemble(result_out, result, [0])
+                return result_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -284,7 +305,8 @@ class TestOutlineIncoreScopes:
             ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, y)
-                result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(a, b)
+                result_out = pl.create_tensor([64], dtype=pl.FP32)
+                result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(a, b, result_out)
                 return pl.assemble(destination, result, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -315,17 +337,24 @@ class TestOutlineIncoreScopes:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, x: pl.Tensor[[64], pl.FP32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                y_out: pl.Out[pl.Tensor[[64], pl.FP32]],
+                z_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                _y_stored = pl.assemble(y_out, y, [0])
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
-                return (y, z)
+                _z_stored = pl.assemble(z_out, z, [0])
+                return y_out, z_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                ret = self.main_incore_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                z_out = pl.create_tensor([64], dtype=pl.FP32)
+                ret = self.main_incore_0(x, y_out, z_out)
                 y = ret[0]
                 z = ret[1]
                 result: pl.Tensor[[64], pl.FP32] = pl.add(y, z)
@@ -375,16 +404,20 @@ class TestOutlineIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, a: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(a)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(a, y_out)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
                 return pl.assemble(destination, result, [0])
 
@@ -417,27 +450,35 @@ class TestOutlineIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def func1_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func1_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def func1(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.func1_incore_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.func1_incore_0(x, y_out)
                 return pl.assemble(destination, y, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def func2_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func2_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def func2(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.func2_incore_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.func2_incore_0(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -467,9 +508,12 @@ class TestOutlineIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -479,7 +523,8 @@ class TestOutlineIncoreScopes:
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 if cond:
-                    y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)  # type: ignore[no-redef]
+                    y_out = pl.create_tensor([64], dtype=pl.FP32)
+                    y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, y_out)  # type: ignore[no-redef]
                 else:
                     y: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)  # type: ignore[no-redef,unreachable]
                 return pl.assemble(destination, y, [0])
@@ -514,7 +559,10 @@ class TestOutlineIncoreScopes:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, cond: pl.Scalar[pl.BOOL], x: pl.Tensor[[64], pl.FP32]
+                self,
+                cond: pl.Scalar[pl.BOOL],
+                x: pl.Tensor[[64], pl.FP32],
+                z_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 if cond:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
@@ -522,7 +570,8 @@ class TestOutlineIncoreScopes:
                 else:
                     y2: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
                     z = pl.yield_(y2)  # type: ignore[no-redef]
-                return z
+                _z_stored = pl.assemble(z_out, z, [0])
+                return z_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -531,7 +580,8 @@ class TestOutlineIncoreScopes:
                 cond: pl.Scalar[pl.BOOL],
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                z: pl.Tensor[[64], pl.FP32] = self.main_incore_0(cond, x)
+                z_out = pl.create_tensor([64], dtype=pl.FP32)
+                z: pl.Tensor[[64], pl.FP32] = self.main_incore_0(cond, x, z_out)
                 return pl.assemble(destination, z, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -607,7 +657,7 @@ class TestOutlineIncoreScopes:
             ("a", 1),
         ]
 
-    def test_outline_if_phi_with_conflicting_roots_keeps_original_order(self):
+    def test_outline_if_phi_with_conflicting_roots_uses_separate_outputs(self):
         """A branch-dependent buffer identity must not be guessed."""
 
         @pl.program
@@ -642,23 +692,22 @@ class TestOutlineIncoreScopes:
         outlined_stmts = ir.flatten_to_stmts(outlined.body)
         if_stmt = next(stmt for stmt in outlined_stmts if isinstance(stmt, ir.IfStmt))
         return_stmt = next(stmt for stmt in outlined_stmts if isinstance(stmt, ir.ReturnStmt))
-        assert list(return_stmt.value) == list(if_stmt.return_vars)
-        first_return, second_return = return_stmt.value
-        assert isinstance(first_return, ir.Var)
-        assert isinstance(second_return, ir.Var)
-        assert first_return.name_hint.startswith("first")
-        assert second_return.name_hint.startswith("second")
-        assert not any(value.same_as(param) for value in return_stmt.value for param in output_params)
+        assert len(output_params) == 4
+        assert list(return_stmt.value) == output_params
+        writes = [stmt.value for stmt in outlined_stmts if isinstance(stmt, ir.AssignStmt)]
+        assert len(writes) == 2
+        for write, result, destination in zip(writes, if_stmt.return_vars, output_params[2:], strict=True):
+            assert isinstance(write, ir.Call)
+            assert write.op.name == ir.get_op("tensor.assemble").name
+            assert write.args[0].same_as(destination)
+            assert write.args[1].same_as(result)
 
         call_assign = self._outlined_call(funcs["main"], outlined)
         projections = self._tuple_projections(funcs["main"], call_assign.var)
-        assert projections == [
-            ("first", 0),
-            ("second", 1),
-        ]
+        assert projections == [("first", 2), ("second", 3)]
 
-    def test_outline_mixed_fresh_and_writeback_outputs_keep_original_order(self):
-        """One fresh result makes output-contract ordering all-or-nothing."""
+    def test_outline_mixed_fresh_and_writeback_outputs_follow_parameters(self):
+        """A fresh output follows the existing InOut and Out parameters."""
 
         @pl.program
         class Before:
@@ -692,20 +741,13 @@ class TestOutlineIncoreScopes:
         return_stmt = next(
             stmt for stmt in ir.flatten_to_stmts(outlined.body) if isinstance(stmt, ir.ReturnStmt)
         )
-        assert return_stmt.value[0].same_as(output_params[1])
-        fresh_return = return_stmt.value[1]
-        assert isinstance(fresh_return, ir.Var)
-        assert fresh_return.name_hint.startswith("fresh")
-        assert not any(return_stmt.value[1].same_as(param) for param in output_params)
-        assert return_stmt.value[2].same_as(output_params[0])
+        assert len(output_params) == 3
+        assert output_params[2].name_hint.startswith("fresh")
+        assert list(return_stmt.value) == output_params
 
         call_assign = self._outlined_call(funcs["main"], outlined)
         projections = self._tuple_projections(funcs["main"], call_assign.var)
-        assert projections == [
-            ("a", 0),
-            ("fresh", 1),
-            ("b", 2),
-        ]
+        assert projections == [("b", 0), ("a", 1), ("fresh", 2)]
 
     def test_outline_scope_with_intermediate_computation(self):
         """Test outlining scope with computation before, inside, and after."""
@@ -727,10 +769,13 @@ class TestOutlineIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, b: pl.Tensor[[64], pl.FP32], d_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
                 d: pl.Tensor[[64], pl.FP32] = pl.mul(c, c)
-                return d
+                _d_stored = pl.assemble(d_out, d, [0])
+                return d_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -738,7 +783,8 @@ class TestOutlineIncoreScopes:
             ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                d: pl.Tensor[[64], pl.FP32] = self.main_incore_0(b)
+                d_out = pl.create_tensor([64], dtype=pl.FP32)
+                d: pl.Tensor[[64], pl.FP32] = self.main_incore_0(b, d_out)
                 e: pl.Tensor[[64], pl.FP32] = pl.add(d, d)
                 return pl.assemble(destination, e, [0])
 
@@ -1044,12 +1090,16 @@ class Expected:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, acc: pl.Tensor[[64], pl.FP32], y: pl.Tensor[[64], pl.FP32]
+                self,
+                acc: pl.Tensor[[64], pl.FP32],
+                y: pl.Tensor[[64], pl.FP32],
+                inner_rv_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for j, (inner,) in pl.range(2, init_values=(acc,)):
                     updated: pl.Tensor[[64], pl.FP32] = pl.add(inner, y)
                     inner_rv = pl.yield_(updated)
-                return inner_rv
+                _inner_rv_stored = pl.assemble(inner_rv_out, inner_rv, [0])
+                return inner_rv_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -1059,7 +1109,8 @@ class Expected:
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i, (acc,) in pl.range(3, init_values=(x,)):
-                    inner_rv: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, y)
+                    inner_rv_out = pl.create_tensor([64], dtype=pl.FP32)
+                    inner_rv: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, y, inner_rv_out)
                     acc_rv = pl.yield_(inner_rv)
                 return pl.assemble(destination, acc_rv, [0])
 
@@ -1105,10 +1156,14 @@ class Expected:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, acc: pl.Tensor[[64], pl.FP32], y: pl.Tensor[[64], pl.FP32]
+                self,
+                acc: pl.Tensor[[64], pl.FP32],
+                y: pl.Tensor[[64], pl.FP32],
+                result_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(acc, y)
-                return result
+                _result_stored = pl.assemble(result_out, result, [0])
+                return result_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -1118,7 +1173,8 @@ class Expected:
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for sb, (acc,) in pl.range(4, init_values=(init,)):
-                    result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, y)
+                    result_out = pl.create_tensor([64], dtype=pl.FP32)
+                    result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, y, result_out)
                     acc_rv = pl.yield_(result)
                 return pl.assemble(destination, acc_rv, [0])
 
@@ -1306,6 +1362,153 @@ class Expected:
         Expected = passes.convert_to_ssa()(Expected)
         After = passes.outline_incore_scopes()(Before)
         ir.assert_structural_equal(After, Expected)
+
+    def test_nested_loop_writeback_direction(self):
+        """Forwarding storage through loop yields is not a read; consuming the result is."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                dst: pl.Tensor[[64], pl.FP32],
+                state: pl.Tensor[[64], pl.FP32],
+            ):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    for i in pl.range(2):
+                        for j in pl.range(2):
+                            dst = pl.assemble(dst, src, [i * 32 + j * 16])
+                            state = pl.assemble(state, src, [i * 32 + j * 16])
+                    dst = pl.assemble(dst, pl.slice(state, [16], [0]), [16])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                state: pl.InOut[pl.Tensor[[64], pl.FP32]],
+                dst: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ):
+                for i in pl.range(2):
+                    for j in pl.range(2):
+                        dst = pl.assemble(dst, src, [i * 32 + j * 16])
+                        state = pl.assemble(state, src, [i * 32 + j * 16])
+                dst = pl.assemble(dst, pl.slice(state, [16], [0]), [16])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                src: pl.Tensor[[16], pl.FP32],
+                dst: pl.Tensor[[64], pl.FP32],
+                state: pl.Tensor[[64], pl.FP32],
+            ):
+                self.main_incore_0(src, state, dst)
+
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+        callee = after.get_function("main_incore_0")
+        assert callee is not None
+        directions = {
+            param.name_hint.split("__ssa_v")[0]: direction
+            for param, direction in zip(callee.params, callee.param_directions, strict=True)
+        }
+        assert directions["dst"] == ir.ParamDirection.Out
+        assert directions["state"] == ir.ParamDirection.InOut
+
+    def test_loop_result_does_not_follow_another_changing_carry(self):
+        """After two iterations the first result names replacement, not the shared seed."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    for i, (a, b) in pl.range(2, init_values=(seed, seed)):
+                        first, second = pl.yield_(b, replacement)
+                    updated = pl.assemble(first, src, [0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                for i, (a, b) in pl.range(2, init_values=(seed, seed)):
+                    first, second = pl.yield_(b, replacement)
+                updated = pl.assemble(first, src, [0])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                seed: pl.Tensor[[32], pl.FP32],
+                replacement: pl.Tensor[[32], pl.FP32],
+                src: pl.Tensor[[16], pl.FP32],
+            ):
+                self.main_incore_0(seed, replacement, src)
+
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+        callee = after.get_function("main_incore_0")
+        assert callee is not None
+        directions = {
+            param.name_hint.split("__ssa_v")[0]: direction
+            for param, direction in zip(callee.params, callee.param_directions, strict=True)
+        }
+        assert directions["seed"] == ir.ParamDirection.In
+
+    def test_loop_with_different_yield_keeps_seed_read(self):
+        """A zero-trip loop can still expose the seed when the back edge changes storage."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, state: pl.Tensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32], n: pl.Scalar[pl.INDEX]
+            ):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    for i, (carry,) in pl.range(n, init_values=(state,)):
+                        result = pl.yield_(src)
+                    state = pl.assemble(state, result, [0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[[32], pl.FP32],
+                n: pl.Scalar[pl.INDEX],
+                state: pl.InOut[pl.Tensor[[32], pl.FP32]],
+            ):
+                for i, (carry,) in pl.range(n, init_values=(state,)):
+                    result = pl.yield_(src)
+                state = pl.assemble(state, result, [0])
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, state: pl.Tensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32], n: pl.Scalar[pl.INDEX]
+            ):
+                self.main_incore_0(src, n, state)
+
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+        callee = after.get_function("main_incore_0")
+        assert callee is not None
+        directions = {
+            param.name_hint.split("__ssa_v")[0]: direction
+            for param, direction in zip(callee.params, callee.param_directions, strict=True)
+        }
+        assert directions["state"] == ir.ParamDirection.InOut
+        assert directions["src"] == ir.ParamDirection.In
 
     def test_outline_read_assemble_dest_stays_inout(self):
         """The same scope that also *reads* the destination keeps ``InOut``.
@@ -1648,10 +1851,14 @@ class Expected:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, acc: pl.Tensor[[64], pl.FP32], y: pl.Tensor[[64], pl.FP32]
+                self,
+                acc: pl.Tensor[[64], pl.FP32],
+                y: pl.Tensor[[64], pl.FP32],
+                updated_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 updated: pl.Tensor[[64], pl.FP32] = pl.add(acc, y)
-                return updated
+                _updated_stored = pl.assemble(updated_out, updated, [0])
+                return updated_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -1663,7 +1870,8 @@ class Expected:
             ) -> pl.Tensor[[64], pl.FP32]:
                 for acc, c in pl.while_(init_values=(x, 0)):
                     pl.cond(c < n)
-                    updated: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, y)
+                    updated_out = pl.create_tensor([64], dtype=pl.FP32)
+                    updated: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, y, updated_out)
                     c_new: pl.Scalar[pl.INDEX] = c + 1
                     acc_rv, c_rv = pl.yield_(updated, c_new)
                 return pl.assemble(destination, acc_rv, [0])
@@ -1703,9 +1911,12 @@ class TestOutlineSubmitTaskId:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -1714,7 +1925,8 @@ class TestOutlineSubmitTaskId:
                 # ``y, tid = pl.submit(...)`` desugars to AssignStmt(_submit_tmp,
                 # Submit) + TupleGetItem unpack — exactly the outliner's Submit
                 # emission. ``tid`` is the trailing TaskId tuple element.
-                y, tid = pl.submit(self.main_incore_0, x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y, tid = pl.submit(self.main_incore_0, x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -1730,7 +1942,7 @@ class TestOutlineSubmitTaskId:
         carries ``tid0`` in its first-class ``deps_`` field (folded from the
         scope's ``manual_dep_edges`` attr because ``task_id_var`` is set;
         scope_outline_utils.h:896-901). The Expected expresses this as
-        ``pl.submit(self.main_incore_1, y, deps=[tid0])``.
+        ``pl.submit(self.main_incore_1, y, z_out, deps=[tid0])``.
         """
 
         @pl.program
@@ -1748,21 +1960,29 @@ class TestOutlineSubmitTaskId:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_1(self, y: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_1(
+                self, y: pl.Tensor[[64], pl.FP32], z_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                _z_stored = pl.assemble(z_out, z, [0])
+                return z_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y, tid0 = pl.submit(self.main_incore_0, x)
-                z, tid1 = pl.submit(self.main_incore_1, y, deps=[tid0])
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y, tid0 = pl.submit(self.main_incore_0, x, y_out)
+                z_out = pl.create_tensor([64], dtype=pl.FP32)
+                z, tid1 = pl.submit(self.main_incore_1, y, z_out, deps=[tid0])
                 return pl.assemble(destination, z, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -2591,16 +2811,20 @@ class TestSplitIncoreOrchVerifier:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, a: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(a)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(a, y_out)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
                 return pl.assemble(destination, result, [0])
 
@@ -2630,15 +2854,19 @@ class TestOutlineNamedIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def fused_add(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def fused_add(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.fused_add(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.fused_add(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -2667,18 +2895,23 @@ class TestOutlineNamedIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def first_kernel(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def first_kernel(
+                self, x: pl.Tensor[[64], pl.FP32], a_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return a
+                _a_stored = pl.assemble(a_out, a, [0])
+                return a_out
 
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_1(
                 self,
                 y: pl.Tensor[[64], pl.FP32],
                 a: pl.Tensor[[64], pl.FP32],
+                b_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 b: pl.Tensor[[64], pl.FP32] = pl.add(y, a)
-                return b
+                _b_stored = pl.assemble(b_out, b, [0])
+                return b_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -2687,8 +2920,10 @@ class TestOutlineNamedIncoreScopes:
                 y: pl.Tensor[[64], pl.FP32],
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                a: pl.Tensor[[64], pl.FP32] = self.first_kernel(x)
-                b: pl.Tensor[[64], pl.FP32] = self.main_incore_1(y, a)
+                a_out = pl.create_tensor([64], dtype=pl.FP32)
+                a: pl.Tensor[[64], pl.FP32] = self.first_kernel(x, a_out)
+                b_out = pl.create_tensor([64], dtype=pl.FP32)
+                b: pl.Tensor[[64], pl.FP32] = self.main_incore_1(y, a, b_out)
                 return pl.assemble(destination, b, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -2717,18 +2952,23 @@ class TestOutlineNamedIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def my_kernel(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def my_kernel(
+                self, x: pl.Tensor[[64], pl.FP32], a_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return a
+                _a_stored = pl.assemble(a_out, a, [0])
+                return a_out
 
             @pl.function(type=pl.FunctionType.InCore)
             def my_kernel_0(
                 self,
                 y: pl.Tensor[[64], pl.FP32],
                 a: pl.Tensor[[64], pl.FP32],
+                b_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 b: pl.Tensor[[64], pl.FP32] = pl.add(y, a)
-                return b
+                _b_stored = pl.assemble(b_out, b, [0])
+                return b_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -2737,8 +2977,10 @@ class TestOutlineNamedIncoreScopes:
                 y: pl.Tensor[[64], pl.FP32],
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                a: pl.Tensor[[64], pl.FP32] = self.my_kernel(x)
-                b: pl.Tensor[[64], pl.FP32] = self.my_kernel_0(y, a)
+                a_out = pl.create_tensor([64], dtype=pl.FP32)
+                a: pl.Tensor[[64], pl.FP32] = self.my_kernel(x, a_out)
+                b_out = pl.create_tensor([64], dtype=pl.FP32)
+                b: pl.Tensor[[64], pl.FP32] = self.my_kernel_0(y, a, b_out)
                 return pl.assemble(destination, b, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -2782,27 +3024,35 @@ class TestOutlineNamedIncoreScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def dup(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def dup(
+                self, x: pl.Tensor[[64], pl.FP32], a_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return a
+                _a_stored = pl.assemble(a_out, a, [0])
+                return a_out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def fn_b_dup(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def fn_b_dup(
+                self, x: pl.Tensor[[64], pl.FP32], b_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 b: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return b
+                _b_stored = pl.assemble(b_out, b, [0])
+                return b_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def fn_a(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                a: pl.Tensor[[64], pl.FP32] = self.dup(x)
+                a_out = pl.create_tensor([64], dtype=pl.FP32)
+                a: pl.Tensor[[64], pl.FP32] = self.dup(x, a_out)
                 return pl.assemble(destination, a, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def fn_b(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                b: pl.Tensor[[64], pl.FP32] = self.fn_b_dup(x)
+                b_out = pl.create_tensor([64], dtype=pl.FP32)
+                b: pl.Tensor[[64], pl.FP32] = self.fn_b_dup(x, b_out)
                 return pl.assemble(destination, b, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -4372,8 +4622,8 @@ class Expected:
         ir.assert_structural_equal(After, Expected)
         assert not self._structural_errors(After)
 
-    def test_writable_shape_dependency_precedes_its_input_view(self):
-        """Moving view ahead of state would leave tensor.dim unbound in the signature."""
+    def test_writable_shape_dependency_folds_before_capture_ordering(self):
+        """Resolve the extent so the input view can precede its writable shape source."""
 
         @pl.program
         class Before:
@@ -4393,8 +4643,8 @@ class Expected:
     @pl.function(type=pl.FunctionType.InCore)
     def main_incore_0(
         self,
+        view: pl.Tensor[[8, 32], pl.FP32],
         state: pl.InOut[pl.Tensor[[8, 32], pl.FP32]],
-        view: pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32],
     ) -> pl.Tensor[[8, 32], pl.FP32]:
         value = pl.load(view, [0, 0], [8, 32])
         written = pl.store(value, [0, 0], state)
@@ -4406,7 +4656,7 @@ class Expected:
         self, x: pl.Tensor[[8, 32], pl.FP32], state: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
     ) -> pl.Tensor[[8, 32], pl.FP32]:
         view = pl.tensor.slice(x, [pl.tensor.dim(state, 0), 32], [0, 0])
-        result = self.main_incore_0(state, view)
+        result = self.main_incore_0(view, state)
         return result
 """)
         after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))

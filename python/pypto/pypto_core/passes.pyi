@@ -870,7 +870,7 @@ def materialize_async_sessions() -> Pass:
     """
 
 def lower_host_tensor_collectives() -> Pass:
-    """Lower host-level ``pld.tensor.allreduce`` calls to builtin collective dispatches."""
+    """Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths."""
 
 def legalize_spmd_launches() -> Pass:
     """Guard potentially empty SPMD launches, requiring preallocated outputs."""
@@ -886,6 +886,12 @@ def lower_l2_tensor_collectives() -> Pass:
     joins the caller's own task DAG, so ``compute -> collective -> consume`` is
     ordered by ordinary TensorMap dependencies.
 
+    Mesh and ring ``pld.tensor.allreduce`` require an explicit INT32 signal and
+    take a positive constant or runtime ``Scalar[INT16]`` width per rank. The
+    kernel checks the signal layout against the bound communication domain.
+    Ring supports FP32 Sum with one group of P signal columns per block in
+    each of ``2*(P-1)+1`` rows for P ranks.
+
     Allgather with ``pld.CommEngine.CCU_SCHED`` or ``pld.CommEngine.CCU_MS`` lowers to a BF16 AIV wrapper
     and native CCU module on Ascend950 (2..64 ranks, straight-line CHIP only), with a local
     order token per CCU function. Host signatures stay unchanged.
@@ -893,12 +899,12 @@ def lower_l2_tensor_collectives() -> Pass:
     Runs before :func:`derive_call_directions` so the emitted call
     gets its argument directions and task edges derived like any kernel call.
     ``pld.tensor.indexed_all_to_all_v`` also lowers on this rail (A5 URMA only),
-    with six tensor operands and a positive compile-time core_num. All AIVs
+    with six tensor operands and a positive core_num. All AIVs
     share local copies between remote submission and CQ waits without sharing
     remote queues.
-    ``pld.tensor.all_to_all_v`` accepts a compile-time ``core_num``: the admitted
-    block count ``B = CalAllToAllVBlocks(P, L)`` is folded and ``B`` blocks are
-    launched; a runtime ``core_num`` is rejected.
+    ``pld.tensor.all_to_all_v`` accepts either a compile-time or a runtime
+    ``core_num``. The first signal dimension must equal the destination
+    communicator's rank count. Literal limits fold during lowering.
     """
 
 def materialize_dist_tensor_ctx() -> Pass:

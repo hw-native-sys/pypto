@@ -673,6 +673,9 @@ class TestSpmdScopeTaskIdCodegen:
         # The DistributedTensor ``signal`` threads its explicit CommContext scalar last.
         assert code.count("params_t0.add_scalar(signal_ctx);") == 1, code
         assert "ext_signal_ctx" not in code, code
+        with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+            hbg = self._codegen(transformed)
+        assert hbg.count("params_t0.launch_spec.set_phase_anchor(true);") == 1
 
     def test_mixed_spmd_dist_tensor_threads_comm_ctx_through_group_bridge(self):
         """A MIXED (cube+vector) ``pl.spmd`` dispatch carrying a ``DistributedTensor``
@@ -729,6 +732,10 @@ class TestSpmdScopeTaskIdCodegen:
         # ... still threads the DistributedTensor CommContext scalar.
         assert code.count("params_t0.add_scalar(signal_ctx);") == 1, code
         assert "ext_signal_ctx" not in code, code
+        # One notifying lane anchors the entire mixed task exactly once.
+        with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+            hbg = self._codegen(transformed)
+        assert hbg.count("params_t0.launch_spec.set_phase_anchor(true);") == 1
 
 
 if __name__ == "__main__":

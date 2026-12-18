@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/tensor_to_tile/internal.h"
+#include "src/ir/transforms/utils/direction_abi.h"
 
 namespace pypto {
 namespace ir {
@@ -573,6 +574,8 @@ Pass DeriveCallDirections() {
     // every downstream consumer — reads ``callee->param_directions_`` directly.
     ProgramPtr program =
         MaterializeWrapperDirections(tensor_to_tile::PropagateSimtKernelDirections(input_program));
+
+    program = RebuildDirectionABI(input_program, program);
 
     // We need a non-const handle to rewrite functions with new bodies.
     auto new_functions = program->functions_;

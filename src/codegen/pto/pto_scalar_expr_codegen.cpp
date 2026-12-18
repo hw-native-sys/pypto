@@ -22,6 +22,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_function_state.h"
+#include "src/codegen/pto/simt_emitter.h"
 
 namespace pypto {
 namespace codegen {
@@ -164,7 +165,9 @@ void PTOCodegen::VisitCmpExpr(const BinaryExprPtr& op, const std::string& predic
     std::string float_pred = it->second;
     // SIMT scalar comparison follows the IR's IEEE/Python inequality contract:
     // a NaN is unequal, so the ordered predicate would silently lose a lane.
-    if (inside_simt_function_ && predicate == "ne") float_pred = "une";
+    if (simt_emitter_->InsideSimtFunction() && predicate == "ne") {
+      float_pred = "une";
+    }
 
     std::string result = NewTemp();
     Emit(result + " = arith.cmpf " + float_pred + ", " + lhs + ", " + rhs + " : " + operand_type);
@@ -310,7 +313,7 @@ void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
   if (src_dtype == dst_dtype) {
     fs_->core.current_expr_value = src;
     return;
-  } else if (inside_simt_function_ && dst_dtype == DataType::BOOL) {
+  } else if (simt_emitter_->InsideSimtFunction() && dst_dtype == DataType::BOOL) {
     // Numeric truth is nonzero (including NaN), not the low bit of an integer
     // or an fptosi conversion into i1. Keep Python scalar semantics in SIMT.
     std::string zero;
@@ -373,7 +376,7 @@ void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
     }
     mlir_op = "arith.index_cast";
   } else if (src_is_float && dst_is_float) {
-    if (inside_simt_function_ && src_dtype.GetBit() == dst_dtype.GetBit()) {
+    if (simt_emitter_->InsideSimtFunction() && src_dtype.GetBit() == dst_dtype.GetBit()) {
       // FP16 and BF16 have equal width but different exponent/significand
       // layouts. arith.truncf cannot express this conversion directly.
       const auto wide = NewTemp();

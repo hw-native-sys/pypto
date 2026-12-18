@@ -115,7 +115,7 @@ PTO codegen 和 wrapper 共享 `collect_tensor_shape_dyn_vars`，确定最后一
 
 ### 显式 Buffer 输入
 
-`GenerateBufferFunction` 在发射前验证显式构造的 Buffer IR。GM 路径支持
+`BufferIREmitter::GenerateFunction` 在发射前验证显式构造的 Buffer IR。GM 路径支持
 物理形状静态、紧密 ND 布局的二维 FP16/BF16/FP32/INT32/INT8 Tensor 参数，以及规范化的 Tensor
 参数返回值。Tile 和 Buffer 共用入口准备逻辑，按 Tensor 在前、其余参数在后的顺序将声明参数映射到原生参数槽，
 保留组内声明顺序，并选择函数体需要的 GM 视图。未使用的 Tensor 仍占用参数槽。Tensor 返回值保留在 IR 中供编排处理别名，不产生原生返回值。
@@ -585,8 +585,8 @@ scf.for %i = %c0_index to %c4_index step %c1_index {
   不会乘以槽位的字节数。ptoas 识别下标（`i % 2`）以判断哪些访问可能落在同一槽位，这才是轮转能拿到按槽位的（动态）event id 的原因
   ——第 *i* 轮的 load 由此与第 *i-1* 轮的计算重叠。
 
-PTOAS planner 下，`PlanMultiBufferRegions` 在遍历函数体之前判定适用性；ptoas 无法描述的形态（各槽位 tile 形状
-不一致、各槽位声明的 valid shape 不一致、槽位跨迭代预取、内存空间不属于
+PTOAS planner 下，`MultiBufferEmitter::PlanRegions` 在遍历函数体之前判定适用性。ptoas 无法描述的形态（各槽位 tile 形状不一致、
+各槽位声明的 valid shape 不一致、槽位跨迭代预取、内存空间不属于
 Vec / Mat / Acc、valid shape 是运行期值、某个槽位作为 phi 被带出 `if` 或循环、槽位数不在
 ptoas 的 `[2, 16]` 内）会报 `ValueError` 并指明具体形态，因为回退成逐槽位
 `alloc_tile` 会让 ptoas 有机会把这些槽位规划到同一块内存上。

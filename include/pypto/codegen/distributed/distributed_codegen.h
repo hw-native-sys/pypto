@@ -104,6 +104,10 @@ class DistributedCodegen : public CodegenBase {
   /// Resolve a dispatch call's ``device=`` attr to a Python rank expression.
   [[nodiscard]] std::string ResolveRankExpr(const ir::CallPtr& call) const;
 
+  /// Return the live domain handle and the CCU ID in the consuming CHIP callable's table.
+  [[nodiscard]] std::pair<std::string, int> ResolveCcuRegistration(const ir::CallPtr& call,
+                                                                   const std::string& chip_callee) const;
+
   /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
   /// the runtime device_ctx expression for the current dispatch rank.
   /// External HOST contexts contribute their domain to the ordering-token list.
@@ -232,7 +236,7 @@ class DistributedCodegen : public CodegenBase {
   /// Collect AssignStmt defs from a HOST orchestrator body so comm-slot size
   /// lowering can unwrap CSE/SSA temps (e.g. ``t = pld.system.world_size()``)
   /// before the body walk reaches ``VisitStmt_(CommDomainScopeStmtPtr)``, which
-  /// emits the ``with orch.allocate_domain(...)`` line ahead of any inner
+  /// emits the domain specification ahead of any inner
   /// AssignStmt — so referenced temps are not yet bound in the emitted Python
   /// when the scope's ``window_size`` / ``CommBufferSpec`` lines are written.
   void CollectHostOrchVarDefs(const ir::FunctionPtr& func);
@@ -330,6 +334,10 @@ class DistributedCodegen : public CodegenBase {
   std::string current_expr_value_;
   std::set<std::string> window_source_keys_;
   bool requires_host_domain_ = false;
+  bool requires_sdma_ = false;
+  bool has_internal_domains_ = false;
+  std::string domain_prefix_var_;
+  std::string persistent_var_;
   bool is_worker_context_{false};
   int task_args_counter_{0};  // Counter for generating unique TaskArgs variable names
 

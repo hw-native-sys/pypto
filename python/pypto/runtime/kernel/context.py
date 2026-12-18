@@ -37,6 +37,7 @@ class KernelState(Enum):
 
 
 _generations = itertools.count(1)
+_MAX_PENDING_EAGER = 16
 _NOT_INITIALIZED = (
     "Kernel execution is not initialized; call pypto.torch.init(...) once in this process "
     "before the first kernel call, outside graph capture"
@@ -283,6 +284,13 @@ class _ProcessKernelState:
                     self._warmup_submissions = [
                         ticket for ticket in self._submissions if getattr(ticket, "capture", None) is None
                     ]
+                    # Bound retained frames even if Torch stops dispatching callbacks.
+                    # Only pressure takes the checked blocking path, never graph tickets.
+                    if len(self._warmup_submissions) >= _MAX_PENDING_EAGER and self._worker.defer_observation:
+                        oldest = self._warmup_submissions[0]
+                        self._worker.wait(oldest)
+                        self._submissions.remove(oldest)
+                        self._warmup_submissions.pop(0)
             except BaseException as exc:
                 self._submissions = [
                     ticket for ticket in self._submissions if not getattr(ticket, "retired", False)
@@ -318,6 +326,13 @@ class _ProcessKernelState:
                     error = exc
         self._submissions = pending
         self._warmup_submissions = [ticket for ticket in pending if getattr(ticket, "capture", None) is None]
+        if self._worker is not None and not self._warmup_submissions:
+            try:
+                self._worker.observe_streams()
+            except BaseException as observation_error:
+                if error is not None:
+                    raise error from observation_error
+                raise
         if error is not None:
             raise error
 
@@ -360,14 +375,15 @@ class _ProcessKernelState:
         try:
             with self._submission_lock:
                 retirement_error = None
+                worker_close_error = None
                 try:
                     self._wait_submissions()
                 except BaseException as exc:
-                    if self._submissions:
+                    if self._submissions or (self._worker is not None and self._worker.has_pending_streams):
                         raise
                     retirement_error = exc
                 if self._worker is not None:
-                    self._worker.close()
+                    worker_close_error = self._worker.close()
                 self._submissions.clear()
         except BaseException as exc:
             with self._condition:
@@ -387,6 +403,8 @@ class _ProcessKernelState:
 
         if retirement_error is not None:
             raise retirement_error
+        if worker_close_error is not None:
+            raise worker_close_error
 
     def retain_shutdown_failure(self, error: BaseException) -> None:
         """Stop admission without touching device resources after unsafe teardown."""

@@ -353,6 +353,12 @@ def kernel_env(monkeypatch, tmp_path):
         def wait(self, ticket):
             ticket.wait()
 
+        def observe_streams(self):
+            pass
+
+        defer_observation = False
+        has_pending_streams = False
+
         def close(self):
             calls.closes.append(self)
 
@@ -470,10 +476,11 @@ def eager_env(monkeypatch):
         _C=SimpleNamespace(_npu_shutdown=lambda: None, _npu_shutdown_synchronize=lambda: None),
     )
 
-    class CallConfig:
-        def __init__(self):
-            self.runtime_env = SimpleNamespace()
+    class RuntimeEnv:
+        def validate(self):
+            pass
 
+    class CallConfig:
         def validate(self):
             pass
 
@@ -610,7 +617,8 @@ def eager_env(monkeypatch):
             self.options = options
             env.workers.append(self)
 
-        def init(self, prewarm_config=None, *, borrowed_context_generation=None):
+        def init(self, runtime_env=None, *, borrowed_context_generation=None):
+            self.runtime_env = runtime_env
             self.generation = borrowed_context_generation
             self.storage_owners = {}
             env.events.append("init")
@@ -658,6 +666,9 @@ def eager_env(monkeypatch):
         def close(self):
             env.events.append("close")
 
+        def _close_framework(self):
+            env.events.append("close")
+
     class Buffer:
         def __init__(self, address, nbytes, location):
             self.address, self.nbytes, self.location = address, nbytes, location
@@ -694,6 +705,7 @@ def eager_env(monkeypatch):
     api = SimpleNamespace(
         Worker=Worker,
         CallConfig=CallConfig,
+        RuntimeEnv=RuntimeEnv,
         RunHandle=RunHandle,
         PreparedSubmission=PreparedSubmission,
         RunPreparationRefused=RunPreparationRefused,

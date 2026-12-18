@@ -34,8 +34,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir.distributed_compiled_program import DistributedConfig
+from harness import st
 
 D = 16
 P = 2
@@ -186,39 +185,45 @@ def _build_split_send_wait_program():
     return SplitSendWait
 
 
-def test_split_send_wait_dispatch_order(test_config, device_ids):
+def _expected_split_send_wait(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    doubled = tensors["inputs"] * 2.0
+    forward = torch.zeros_like(doubled)
+    forward[1] = doubled[0]
+    reverse = torch.zeros_like(doubled)
+    reverse[0] = doubled[1]
+    return {
+        "echoes": doubled,
+        "forward": forward,
+        "reverse": reverse,
+    }
+
+
+@pytest.mark.multi_card(P)
+@st.cases(
+    st.case(
+        _build_split_send_wait_program,
+        name="l3_split_send_wait_dispatch_order",
+        inputs={
+            "inputs": st.arange(P * D * D, dtype=pl.FP32, shape=(P, D, D)),
+            "echoes": st.zeros((P, D, D), pl.FP32),
+            "forward": st.zeros((P, D, D), pl.FP32),
+            "reverse": st.zeros((P, D, D), pl.FP32),
+        },
+        golden=_expected_split_send_wait,
+        rtol=0.0,
+        atol=0.0,
+    ),
+)
+def test_split_send_wait_dispatch_order(case_run):
     """Separate WAIT dispatches must not enter a rank FIFO before its SEND."""
-    if len(device_ids) < P:
-        pytest.skip(f"split SEND/WAIT regression needs {P} devices, got {device_ids}")
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
 
-    compiled = ir.compile(
-        _build_split_send_wait_program(),
-        platform=test_config.platform,
-        distributed_config=DistributedConfig(
-            device_ids=device_ids[:P],
-            num_sub_workers=0,
-        ),
-    )
-
-    orch_src = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
+    orch_src = (case_run.work_dir / "orchestration" / "host_orch.py").read_text()
     dep_waits = [line for line in orch_src.splitlines() if ".add_dep_wait(" in line]
     assert len(dep_waits) == P, orch_src
     assert all("send_task" in line for line in dep_waits), dep_waits
     assert "_last_task" not in orch_src
-
-    inputs = torch.arange(P * D * D, dtype=torch.float32).reshape(P, D, D)
-    echoes = torch.zeros_like(inputs)
-    forward = torch.zeros_like(inputs)
-    reverse = torch.zeros_like(inputs)
-
-    compiled(inputs, echoes, forward, reverse)
-
-    doubled = inputs * 2.0
-    assert torch.equal(echoes, doubled)
-    assert torch.equal(forward[1], doubled[0])
-    assert torch.count_nonzero(forward[0]) == 0
-    assert torch.equal(reverse[0], doubled[1])
-    assert torch.count_nonzero(reverse[1]) == 0
 
 
 if __name__ == "__main__":

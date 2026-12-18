@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import os
 import threading
-from contextlib import ExitStack, suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 from pypto._target import _parse_platform
+from pypto.ir.compiled_program import CompiledProgram
 from pypto.runtime import ChipWorker, RunConfig, execute_artifact
 from pypto.runtime.runner import DfxOptions, _execute_golden_case
 from pypto.runtime.worker import _ACTIVE_WORKERS
@@ -68,6 +70,19 @@ class WorkerLeaseManager:
 
     def _in_owner_context(self) -> bool:
         return os.getpid() == self._owner_pid and threading.get_ident() == self._owner_tid
+
+    def _can_reuse(self, platform: str, dfx: DfxOptions) -> bool:
+        if not self._in_owner_context():
+            return False
+        if (
+            self._suppressed_for_item
+            or platform.endswith("sim")
+            or dfx.any()
+            or any(w is not self._worker for w in _ACTIVE_WORKERS.get())
+        ):
+            self.evict()
+            return False
+        return True
 
     def _ensure_worker(
         self,
@@ -118,6 +133,15 @@ class WorkerLeaseManager:
         self._dispatch_count = 0
         return fresh
 
+    @contextmanager
+    def _dispatch(self) -> Iterator[None]:
+        try:
+            yield
+        except BaseException:
+            self.evict()
+            raise
+        self._dispatch_count += 1
+
     def execute_artifact_dir(
         self,
         work_dir: Path,
@@ -128,20 +152,7 @@ class WorkerLeaseManager:
         validate: bool = False,
     ) -> None:
         """Execute *work_dir* reusing the leased ``ChipWorker`` when eligible."""
-        if not self._in_owner_context() or self._suppressed_for_item or platform.endswith("sim") or dfx.any():
-            if self._in_owner_context():
-                self.evict()
-            execute_artifact.execute_artifact_dir(
-                work_dir,
-                platform,
-                device_id,
-                dfx=dfx,
-                validate=validate,
-            )
-            return
-
-        if any(w is not self._worker for w in _ACTIVE_WORKERS.get()):
-            self.evict()
+        if not self._can_reuse(platform, dfx):
             execute_artifact.execute_artifact_dir(
                 work_dir,
                 platform,
@@ -160,7 +171,7 @@ class WorkerLeaseManager:
             chip_callable=chip_callable,
         )
         self._live_callables.append(chip_callable)
-        try:
+        with self._dispatch():
             execute_artifact._run_on_device(
                 work_dir,
                 platform,
@@ -171,10 +182,6 @@ class WorkerLeaseManager:
                 dfx=dfx,
                 validate=validate,
             )
-        except BaseException:
-            self.evict()
-            raise
-        self._dispatch_count += 1
 
     def execute_golden_case(  # noqa: PLR0913
         self,
@@ -191,16 +198,7 @@ class WorkerLeaseManager:
         actual_out_dir: Path | None = None,
     ) -> None:
         """Execute an inline golden case reusing the leased ``ChipWorker`` when eligible."""
-        ineligible = (
-            not self._in_owner_context()
-            or self._suppressed_for_item
-            or platform.endswith("sim")
-            or dfx.any()
-            or any(w is not self._worker for w in _ACTIVE_WORKERS.get())
-        )
-        if ineligible:
-            if self._in_owner_context():
-                self.evict()
+        if not self._can_reuse(platform, dfx):
             _execute_golden_case(
                 work_dir,
                 golden_path,
@@ -223,7 +221,7 @@ class WorkerLeaseManager:
             chip_callable=chip_callable,
         )
         self._live_callables.append(chip_callable)
-        try:
+        with self._dispatch():
             _execute_golden_case(
                 work_dir,
                 golden_path,
@@ -236,10 +234,6 @@ class WorkerLeaseManager:
                 validate=validate,
                 actual_out_dir=actual_out_dir,
             )
-        except BaseException:
-            self.evict()
-            raise
-        self._dispatch_count += 1
 
     def prepare_for_item(self, *, suppress_lease: bool) -> None:
         """Yield before incompatible items or rotate cleanly at item boundaries."""
@@ -325,6 +319,47 @@ def install_worker_lease(*, max_dispatches: int = DEFAULT_LEASE_MAX_DISPATCHES) 
 def get_worker_lease() -> WorkerLeaseManager | None:
     """Return the active ``WorkerLeaseManager``, if installed."""
     return _active_manager
+
+
+@contextmanager
+def register_case_with_lease(compiled: CompiledProgram, config: RunConfig) -> Iterator[Callable[..., Any]]:
+    """Register once for a sequence of calls, rotating only between cases."""
+    mgr = _active_manager
+    runtime = compiled.runtime_name
+    enable_sdma = bool(compiled.runtime_config.get("enable_sdma", False))
+    # Session workers use default capacities. A case that sizes the rings needs
+    # its own worker for all its dispatches, even when its device matches.
+    if mgr is not None and any(
+        value is not None for value in (config.ring_task_window, config.ring_heap, config.ring_dep_pool)
+    ):
+        mgr.evict()
+        mgr = None
+    if mgr is None or not mgr._can_reuse(config.platform, config.dfx_options()):
+        with ChipWorker(config=config, runtime=runtime, enable_sdma=enable_sdma) as worker:
+            with worker.register(compiled) as handle:
+                yield handle
+        return
+
+    worker = mgr._ensure_worker(
+        platform=config.platform,
+        device_id=config.device_id,
+        runtime=runtime,
+        enable_sdma=enable_sdma,
+        chip_callable=compiled.chip_callable,
+    )
+    mgr._live_callables.append(compiled.chip_callable)
+    try:
+        handle = worker.register(compiled)
+    except BaseException:
+        mgr.evict()
+        raise
+
+    def dispatch(*args: Any, **kwargs: Any) -> Any:
+        with mgr._dispatch():
+            return handle(*args, **kwargs)
+
+    with handle:
+        yield dispatch
 
 
 def execute_artifact_with_lease(

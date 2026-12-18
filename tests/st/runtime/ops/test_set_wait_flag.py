@@ -15,11 +15,9 @@ operation, and store; the saved PTO checks that both authored pairs reached
 the backend in the intended order.
 """
 
-from dataclasses import replace
-
 import pypto.language as pl
 import pytest
-import torch
+from harness import st
 
 ROWS = 1
 COLS = 256
@@ -42,17 +40,31 @@ def explicit_flags_double(
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
-def test_flags_order_load_compute_store_on_device(test_config, tmp_path):
+@st.cases(
+    st.case(
+        explicit_flags_double,
+        inputs={
+            "x": st.randn((ROWS, COLS), pl.FP32, seed=0),
+            "out": st.zeros((ROWS, COLS), pl.FP32),
+        },
+        name="explicit_flags_double",
+        golden=lambda t: t["x"] + t["x"],
+        rtol=0,
+        atol=0,
+    ),
+)
+def test_flags_order_load_compute_store_on_device(case_run: st.CaseRun) -> None:
     """Manual flags preserve data through two asynchronous pipe handoffs."""
-    config = replace(test_config, save_kernels=True, save_kernels_dir=str(tmp_path))
-    x = torch.randn(ROWS, COLS, dtype=torch.float32)
-    out = torch.zeros_like(x)
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
 
-    compiled = explicit_flags_double.compile(x, out, config=config)
-    compiled(x, out, config=config)
-
-    assert torch.equal(out, x + x)
-    pto_sources = [path.read_text() for path in tmp_path.rglob("*.pto")]
+    roots = [
+        (case_run.work_dir / sub).resolve()
+        for sub in ("kernels", "ptoas")
+        if (case_run.work_dir / sub).exists()
+    ] or [case_run.work_dir.resolve()]
+    pto_paths = sorted({path.resolve() for root in roots for path in root.rglob("*.pto")})
+    pto_sources = [path.read_text() for path in pto_paths]
     assert pto_sources, "compilation did not save the PTO kernel"
     pto = "\n".join(pto_sources)
     handoffs = (
@@ -64,3 +76,7 @@ def test_flags_order_load_compute_store_on_device(test_config, tmp_path):
     positions = [pto.find(op) for op in handoffs]
     assert all(position >= 0 for position in positions), "manual flag pair is missing from PTO output"
     assert positions == sorted(positions), "manual flag pairs crossed their authored order"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

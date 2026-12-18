@@ -49,8 +49,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 SIZE = 64
 STAGE_CHUNK = 4096
@@ -232,295 +231,311 @@ def _build_all_to_all_v_reuse_program(n_ranks: int, max_recv: int, size: int, it
     return host_orch
 
 
-class TestL3TensorAllToAllVIntrinsic:
-    """L3 distributed runtime: variable-size all-to-all via ``pld.tensor.all_to_all_v``."""
+def _effective_rows(count: int, max_recv: int) -> int:
+    """Rows the kernel actually transfers and publishes: ``clamp(count, 0, MAX_RECV)``."""
+    return max(0, min(count, max_recv))
 
-    @pytest.mark.parametrize("size", [17, 4097, 65537])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_all_to_all_v_intrinsic(self, test_config, device_ids, n_ranks, size):
-        """Compile and run variable-size all-to-all for P=2 or P=4.
 
-        Each rank sends ``n_ranks - dest`` rows to each peer (variable counts).
-        MAX_RECV=4 is the compile-time capacity, actual sends ≤ MAX_RECV.
-        SIZE covers the alignment-floor path (17), one element beyond the
-        16-KiB FP32 chunk (4097), and the original UB-overflow scale (65537).
-        The count set retains 1-row and MAX_RECV boundaries.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+def _make_basic_payload(nr: int, mr: int, size: int) -> torch.Tensor:
+    inputs = torch.zeros((nr, nr * mr, size), dtype=torch.float32)
+    columns = torch.arange(size, dtype=torch.float32) % 10
+    for r in range(nr):
+        for d in range(nr):
+            n_rows = nr - d
+            base = d * mr
+            for k in range(n_rows):
+                inputs[r, base + k, :] = float(r * 1000 + d * 100 + k * 10) + columns
+    return inputs
 
-        nr = n_ranks
-        mr = MAX_RECV
-        total = nr * mr
 
-        # Build inputs: 3D host view [nr, total, size] = per-rank flat 2D
-        # Rank r sends to dest d: rows dest*mr+k for k=0..n_rows-1
-        # Value = r*1000 + d*100 + k*10 + j%10
-        # The TPUT transfers only [n_rows, SIZE] — rows beyond n_rows are not
-        # pushed at all.  The receiver uses recv_counts to identify the valid
-        # rows; the rest of its capacity slot is simply never written.
-        inputs = torch.zeros((nr, total, size), dtype=torch.float32)
-        send_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        columns = torch.arange(size, dtype=torch.float32) % 10
-        for r in range(nr):
-            for d in range(nr):
-                n_rows = nr - d  # variable send count
-                send_counts[r, d, 0] = n_rows
-                base = d * mr
-                for k in range(n_rows):
-                    inputs[r, base + k, :] = float(r * 1000 + d * 100 + k * 10) + columns
+def _make_basic_send_counts(nr: int) -> torch.Tensor:
+    send_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
+    for r in range(nr):
+        for d in range(nr):
+            send_counts[r, d, 0] = nr - d
+    return send_counts
 
-        outputs = torch.zeros((nr, total, size), dtype=torch.float32)
-        recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
 
-        program = _build_all_to_all_v_program(nr, mr, size)
-        compiled = program.compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:nr],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        compiled(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(platform=test_config.platform),
-        )
+def _golden_basic(tensors: dict[str, torch.Tensor], nr: int, mr: int) -> dict[str, torch.Tensor]:
+    inputs = tensors["inputs"]
+    send_counts = tensors["send_counts"]
+    expected_out = torch.zeros_like(tensors["outputs"])
+    expected_recv = torch.zeros_like(tensors["recv_outputs"])
+    for rank in range(nr):
+        for src in range(nr):
+            n_rows = _effective_rows(int(send_counts[src, rank, 0].item()), mr)
+            expected_recv[rank, src, 0] = n_rows
+            base = src * mr
+            for k in range(n_rows):
+                expected_out[rank, base + k, :] = inputs[src, rank * mr + k, :]
+    return {"outputs": expected_out, "recv_outputs": expected_recv}
 
-        # Golden validation:
-        # Rank rank receives from src the chunk that src sent to dest=rank.
-        # Flat 2D layout: rows src*mr+k hold what src pushed for peer dest=rank.
-        # recv_outputs[rank, src] must equal what src put in send_counts[src, rank].
+
+def _compare_basic(
+    actual: dict[str, torch.Tensor],
+    expected: dict[str, torch.Tensor],
+    nr: int,
+    mr: int,
+    *,
+    check_zero_tail: bool = False,
+) -> None:
+    recv_outputs = actual["recv_outputs"]
+    expected_recv = expected["recv_outputs"]
+    outputs = actual["outputs"]
+    expected_out = expected["outputs"]
+    for rank in range(nr):
+        for src in range(nr):
+            n_rows = int(expected_recv[rank, src, 0].item())
+            got_count = int(recv_outputs[rank, src, 0].item())
+            assert got_count == n_rows, (
+                f"P={nr} rank={rank} src={src}: recv_counts={got_count} != expected={n_rows}"
+            )
+            base = src * mr
+            for k in range(n_rows):
+                expected_row = expected_out[rank, base + k, :]
+                got_row = outputs[rank, base + k, :]
+                assert torch.allclose(got_row, expected_row, atol=1e-5), (
+                    f"P={nr} rank={rank} src={src} row={k}: "
+                    f"max diff = {(got_row - expected_row).abs().max().item()}"
+                )
+            if check_zero_tail:
+                for k in range(n_rows, mr):
+                    got_row = outputs[rank, base + k, :]
+                    assert torch.all(got_row == 0.0), (
+                        f"P={nr} rank={rank} src={src} row={k}: an untransferred row is "
+                        f"not zero (got {got_row[:4].tolist()}...)"
+                    )
+
+
+def _make_reuse_payload(nr: int, mr: int, size: int) -> torch.Tensor:
+    inputs = torch.zeros((nr, nr * mr, size), dtype=torch.float32)
+    columns = torch.arange(size, dtype=torch.float32) % 10
+    for src in range(nr):
+        for dest in range(nr):
+            for row in range(mr):
+                inputs[src, dest * mr + row] = src * 1000 + dest * 100 + row * 10 + columns
+    return inputs
+
+
+def _make_reuse_send_counts(nr: int, mr: int, iterations: int) -> torch.Tensor:
+    send_counts = torch.zeros((nr, iterations * nr, 1), dtype=torch.int32)
+    count_cycle = [-2, 0, 1, mr, mr + 3, 2]
+    for src in range(nr):
+        for dest in range(nr):
+            for step in range(iterations):
+                send_counts[src, step * nr + dest, 0] = count_cycle[
+                    (step + src + 2 * dest) % len(count_cycle)
+                ]
+    return send_counts
+
+
+def _golden_reuse(
+    tensors: dict[str, torch.Tensor], nr: int, mr: int, size: int, iterations: int
+) -> dict[str, torch.Tensor]:
+    total = nr * mr
+    inputs = tensors["inputs"]
+    send_counts = tensors["send_counts"]
+    expected_current = send_counts[:, (iterations - 1) * nr : iterations * nr, :].clone()
+    expected_out = torch.zeros_like(tensors["outputs"])
+    expected_recv = torch.zeros_like(tensors["recv_outputs"])
+    expected_samples = torch.zeros_like(tensors["samples"])
+    for step in range(iterations):
         for rank in range(nr):
             for src in range(nr):
-                n_rows = int(send_counts[src, rank, 0].item())
-                assert int(recv_outputs[rank, src, 0].item()) == n_rows, (
-                    f"P={nr} rank={rank} src={src}: recv_counts={int(recv_outputs[rank, src, 0].item())} "
-                    f"!= expected send_counts={n_rows}"
+                n_rows = _effective_rows(int(send_counts[src, step * nr + rank, 0]), mr)
+                expected_recv[rank, step * nr + src, 0] = n_rows
+                for row in range(n_rows):
+                    src_row = inputs[src, rank * mr + row]
+                    expected_samples[rank, step * total + src * mr + row] = src_row[[0, size - 1]]
+                    expected_out[rank, src * mr + row] = src_row
+    return {
+        "current_counts": expected_current,
+        "outputs": expected_out,
+        "recv_outputs": expected_recv,
+        "samples": expected_samples,
+    }
+
+
+def _compare_reuse(
+    actual: dict[str, torch.Tensor],
+    expected: dict[str, torch.Tensor],
+    nr: int,
+    mr: int,
+    iterations: int,
+) -> None:
+    total = nr * mr
+    recv_outputs = actual["recv_outputs"]
+    expected_recv = expected["recv_outputs"]
+    samples = actual["samples"]
+    expected_samples = expected["samples"]
+    outputs = actual["outputs"]
+    expected_out = expected["outputs"]
+    for step in range(iterations):
+        for rank in range(nr):
+            for src in range(nr):
+                n_rows = int(expected_recv[rank, step * nr + src, 0])
+                got_count = int(recv_outputs[rank, step * nr + src, 0])
+                assert got_count == n_rows, (
+                    f"step={step} P={nr} rank={rank} src={src}: recv_counts={got_count} != expected={n_rows}"
                 )
-                base = src * mr
-                for k in range(n_rows):
-                    expected_row = inputs[src, rank * mr + k, :]
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
-                        f"P={nr} rank={rank} src={src} row={k}: "
-                        f"max diff = {(got_row - expected_row).abs().max().item()}"
+                for row in range(n_rows):
+                    exp_sample = expected_samples[rank, step * total + src * mr + row]
+                    got_sample = samples[rank, step * total + src * mr + row]
+                    assert torch.allclose(got_sample, exp_sample, atol=1e-5), (
+                        f"step={step} P={nr} rank={rank} src={src} row={row}: "
+                        f"head/tail={got_sample.tolist()} != {exp_sample.tolist()}"
                     )
-
-    @pytest.mark.parametrize(
-        ("n_ranks", "size"),
-        [(2, 65537), (4, 17)],
-        ids=["p2-wide", "p4-shared-cache-line"],
-    )
-    def test_all_to_all_v_reuses_windows(self, test_config, device_ids, n_ranks, size):
-        """Publish changing counts before each exchange reuses the same windows."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        nr = n_ranks
-        mr = MAX_RECV
-        iterations = 64
-        total = nr * mr
-        inputs = torch.zeros((nr, total, size), dtype=torch.float32)
-        send_counts = torch.zeros((nr, iterations * nr, 1), dtype=torch.int32)
-        columns = torch.arange(size, dtype=torch.float32) % 10
-        count_cycle = [-2, 0, 1, mr, mr + 3, 2]
-        for src in range(nr):
-            for dest in range(nr):
-                for row in range(mr):
-                    inputs[src, dest * mr + row] = src * 1000 + dest * 100 + row * 10 + columns
-                for step in range(iterations):
-                    send_counts[src, step * nr + dest, 0] = count_cycle[
-                        (step + src + 2 * dest) % len(count_cycle)
-                    ]
-
-        outputs = torch.zeros_like(inputs)
-        recv_outputs = torch.zeros_like(send_counts)
-        samples = torch.zeros((nr, iterations * total, 2), dtype=torch.float32)
-        current_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        args = (inputs, send_counts, current_counts, outputs, recv_outputs, samples)
-        program = _build_all_to_all_v_reuse_program(nr, mr, size, iterations)
-        compiled = program.compile(
-            *args,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0),
-            ),
-        )
-        compiled(*args, config=RunConfig(platform=test_config.platform))
-
-        for step in range(iterations):
-            for rank in range(nr):
-                for src in range(nr):
-                    n_rows = _effective_rows(int(send_counts[src, step * nr + rank, 0]), mr)
-                    got_count = int(recv_outputs[rank, step * nr + src, 0])
-                    assert got_count == n_rows, (
-                        f"step={step} P={nr} rank={rank} src={src}: "
-                        f"recv_counts={got_count} != expected={n_rows}"
-                    )
-                    for row in range(n_rows):
-                        expected = inputs[src, rank * mr + row]
-                        got_sample = samples[rank, step * total + src * mr + row]
-                        assert torch.allclose(got_sample, expected[[0, size - 1]], atol=1e-5), (
+                    if step == iterations - 1:
+                        exp_row = expected_out[rank, src * mr + row]
+                        got_row = outputs[rank, src * mr + row]
+                        assert torch.allclose(got_row, exp_row, atol=1e-5), (
                             f"step={step} P={nr} rank={rank} src={src} row={row}: "
-                            f"head/tail={got_sample.tolist()} != {expected[[0, size - 1]].tolist()}"
+                            f"max diff={(got_row - exp_row).abs().max().item()}"
                         )
-                        if step == iterations - 1:
-                            got_row = outputs[rank, src * mr + row]
-                            assert torch.allclose(got_row, expected, atol=1e-5), (
-                                f"step={step} P={nr} rank={rank} src={src} row={row}: "
-                                f"max diff={(got_row - expected).abs().max().item()}"
-                            )
-
-
-def _effective_rows(count: int, max_recv: int) -> int:
-    """Rows the kernel actually transfers and publishes: ``clamp(count, 0, MAX_RECV)``.
-
-    Both rails apply the identical two-sided clamp, so this is the single golden
-    for either lowering path.
-    """
-    return max(0, min(count, max_recv))
 
 
 # Count matrices exercising the boundaries of the clamp. Each entry maps
 # (n_ranks, max_recv) -> an [nr][nr] matrix of raw (unclamped) send counts.
 _SKEW_CASES = {
-    # Nothing to one peer, everything to another: the case the padded transfer
-    # was worst at, and the one that exercises the rows == 0 push guard.
     "zero_and_full": lambda nr, mr: [[0 if d % 2 == 0 else mr for d in range(nr)] for _ in range(nr)],
-    # Single row against full capacity — maximum skew with a non-empty push.
     "one_and_full": lambda nr, mr: [[1 if d % 2 == 0 else mr for d in range(nr)] for _ in range(nr)],
-    # Above capacity: must clamp down to MAX_RECV, never push into the next
-    # destination's slice of the peer window.
     "over_capacity": lambda nr, mr: [[mr + 3 for _ in range(nr)] for _ in range(nr)],
-    # Negative counts: must floor at 0. Before the transfer extent depended on
-    # this value a negative count was merely a strange TNOTIFY payload; it is now
-    # a would-be negative transfer extent.
     "negative": lambda nr, mr: [[-2 if d % 2 == 0 else mr for d in range(nr)] for _ in range(nr)],
 }
 
 
-class TestL3TensorAllToAllVSkew:
-    """Boundary coverage for the runtime-sized transfer: 0, 1, capacity, over, negative.
+def _make_skew_payload(nr: int, mr: int, case_name: str) -> torch.Tensor:
+    salt = (sorted(_SKEW_CASES).index(case_name) + 1) * 100000 + nr * 10000
+    inputs = torch.zeros((nr, nr * mr, SIZE), dtype=torch.float32)
+    columns = torch.arange(SIZE, dtype=torch.float32) % 10
+    for r in range(nr):
+        for d in range(nr):
+            base = d * mr
+            for k in range(mr):
+                inputs[r, base + k, :] = float(salt + r * 1000 + d * 100 + k * 10) + columns
+    return inputs
 
-    Together with the identical cases in the HOST rail's
-    ``test_l3_host_tensor_all_to_all_v.py`` and the managed CHIP rail's
-    ``test_l2_tensor_all_to_all_v.py``, this is the wire-parity gate: all three
-    lowering paths are driven with the same counts and checked against the same
-    golden, so a divergence in any of them shows up as a golden mismatch.
 
-    All three files are coverage-identical, and every ``(rank, src)`` pair is
-    checked on ``recv_counts``, the payload rows and the surplus-row tail —
-    including the self slot. The HOST file excluded its self slot once (#2546)
-    because the rank's own staged input surfaced there even when nothing was
-    transferred, but that was the undefined tail of the write-only ``out``
-    buffer, not the window; every rail's consume loop now mirrors the whole
-    window into ``out``.
-    """
+def _make_skew_send_counts(nr: int, mr: int, case_name: str) -> torch.Tensor:
+    raw = _SKEW_CASES[case_name](nr, mr)
+    send_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
+    for r in range(nr):
+        for d in range(nr):
+            send_counts[r, d, 0] = raw[r][d]
+    return send_counts
 
-    @pytest.mark.parametrize("case", sorted(_SKEW_CASES))
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_all_to_all_v_skewed_counts(self, test_config, device_ids, n_ranks, case):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"all_to_all_v P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
-        nr = n_ranks
-        mr = MAX_RECV
-        total = nr * mr
-        raw = _SKEW_CASES[case](nr, mr)
-
-        # Fill the FULL capacity slot of every destination, not just the rows
-        # being sent, so an over-send would deposit recognisable data in the
-        # padding rows and the assertion below would catch it.
-        #
-        # ``salt`` makes every (case, n_ranks) combination's payload unique.
-        # Window memory is not zero-initialised AND persists across tests in the
-        # same process, so without a salt an unwritten row can still hold the
-        # identical pattern written by an earlier test — indistinguishable from
-        # a real over-send, and a false failure.
-        salt = (sorted(_SKEW_CASES).index(case) + 1) * 100000 + nr * 10000
-        inputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        send_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        for r in range(nr):
-            for d in range(nr):
-                send_counts[r, d, 0] = raw[r][d]
-                base = d * mr
-                for k in range(mr):
-                    for j in range(SIZE):
-                        inputs[r, base + k, j] = float(salt + r * 1000 + d * 100 + k * 10 + j % 10)
-
-        outputs = torch.zeros((nr, total, SIZE), dtype=torch.float32)
-        recv_outputs = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        program = _build_all_to_all_v_program(nr, mr)
-        compiled = program.compile(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0),
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_all_to_all_v_program(n_ranks, MAX_RECV, size),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, n_ranks * MAX_RECV, size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_basic_payload(r, MAX_RECV, s),
+                    ),
+                    "send_counts": st.tensor(
+                        (n_ranks, n_ranks, 1),
+                        pl.INT32,
+                        init=lambda r=n_ranks: _make_basic_send_counts(r),
+                    ),
+                    "outputs": st.zeros((n_ranks, n_ranks * MAX_RECV, size), pl.FP32),
+                    "recv_outputs": st.zeros((n_ranks, n_ranks, 1), pl.INT32),
+                },
+                name=f"l3_tensor_all_to_all_v_intrinsic_p{n_ranks}_n{size}",
+                golden=lambda t, r=n_ranks: _golden_basic(t, r, MAX_RECV),
+                compare=lambda actual, expected, r=n_ranks: _compare_basic(actual, expected, r, MAX_RECV),
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-        compiled(
-            inputs,
-            send_counts,
-            outputs,
-            recv_outputs,
-            config=RunConfig(platform=test_config.platform),
+        for size in (17, 4097, 65537)
+        for n_ranks in (2, 4)
+    ]
+)
+def test_all_to_all_v_intrinsic(case_run):
+    """Compile and run variable-size all-to-all for P=2 or P=4."""
+    case_run.assert_passed()
+
+
+_REUSE_ITERATIONS = 64
+
+
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_all_to_all_v_reuse_program(n_ranks, MAX_RECV, size, _REUSE_ITERATIONS),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, n_ranks * MAX_RECV, size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_reuse_payload(r, MAX_RECV, s),
+                    ),
+                    "send_counts": st.tensor(
+                        (n_ranks, _REUSE_ITERATIONS * n_ranks, 1),
+                        pl.INT32,
+                        init=lambda r=n_ranks: _make_reuse_send_counts(r, MAX_RECV, _REUSE_ITERATIONS),
+                    ),
+                    "current_counts": st.zeros((n_ranks, n_ranks, 1), pl.INT32),
+                    "outputs": st.zeros((n_ranks, n_ranks * MAX_RECV, size), pl.FP32),
+                    "recv_outputs": st.zeros((n_ranks, _REUSE_ITERATIONS * n_ranks, 1), pl.INT32),
+                    "samples": st.zeros((n_ranks, _REUSE_ITERATIONS * n_ranks * MAX_RECV, 2), pl.FP32),
+                },
+                name=f"l3_tensor_all_to_all_v_reuse_{tag}",
+                golden=lambda t, r=n_ranks, s=size: _golden_reuse(t, r, MAX_RECV, s, _REUSE_ITERATIONS),
+                compare=lambda actual, expected, r=n_ranks: _compare_reuse(
+                    actual, expected, r, MAX_RECV, _REUSE_ITERATIONS
+                ),
+            ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
+        for n_ranks, size, tag in (
+            (2, 65537, "p2_wide"),
+            (4, 17, "p4_shared_cache_line"),
+        )
+    ]
+)
+def test_all_to_all_v_reuses_windows(case_run):
+    """Publish changing counts before each exchange reuses the same windows."""
+    case_run.assert_passed()
 
-        for rank in range(nr):
-            for src in range(nr):
-                n_rows = _effective_rows(raw[src][rank], mr)
 
-                # recv_counts publishes the clamped count, never the raw one.
-                got_count = int(recv_outputs[rank, src, 0].item())
-                assert got_count == n_rows, (
-                    f"P={nr} case={case} rank={rank} src={src}: recv_counts={got_count} "
-                    f"!= clamped({raw[src][rank]}) = {n_rows}"
-                )
-
-                base = src * mr
-                for k in range(n_rows):
-                    expected_row = inputs[src, rank * mr + k, :]
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.allclose(got_row, expected_row, atol=1e-5), (
-                        f"P={nr} case={case} rank={rank} src={src} row={k}: "
-                        f"max diff = {(got_row - expected_row).abs().max().item()}"
-                    )
-
-                # Rows past the transfer extent must not carry the sender's
-                # surplus data — that is the observable signature of a bounded
-                # transfer, since the padded version pushed exactly those rows.
-                #
-                # ``outputs`` mirrors the whole window: the consume loop copies
-                # the valid rows and the tail rows into it, partitioned, so a
-                # padded full-capacity transfer would deposit the sender's
-                # surplus right here and be visible.
-                #
-                # Asserted as exactly zero, which is stronger than "not equal
-                # to the surplus": the runtime zeroes a comm-domain window at
-                # allocation, before the handle is published to peers
-                # (``aclrtMemset`` in ``comm_hccl.cpp``'s ``alloc_domain``), so
-                # a row no TPUT ever wrote must still read 0. Every payload here
-                # is ``salt + ...`` with ``salt > 0``, so a transferred row can
-                # never be mistaken for an untouched one.
-                for k in range(n_rows, mr):
-                    got_row = outputs[rank, base + k, :]
-                    assert torch.all(got_row == 0.0), (
-                        f"P={nr} case={case} rank={rank} src={src} row={k}: an untransferred row is "
-                        f"not zero — the transfer is not bounded by the runtime count "
-                        f"(got {got_row[:4].tolist()}...)"
-                    )
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_all_to_all_v_program(n_ranks, MAX_RECV),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, n_ranks * MAX_RECV, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks, c=skew_case: _make_skew_payload(r, MAX_RECV, c),
+                    ),
+                    "send_counts": st.tensor(
+                        (n_ranks, n_ranks, 1),
+                        pl.INT32,
+                        init=lambda r=n_ranks, c=skew_case: _make_skew_send_counts(r, MAX_RECV, c),
+                    ),
+                    "outputs": st.zeros((n_ranks, n_ranks * MAX_RECV, SIZE), pl.FP32),
+                    "recv_outputs": st.zeros((n_ranks, n_ranks, 1), pl.INT32),
+                },
+                name=f"l3_tensor_all_to_all_v_skew_{skew_case}_p{n_ranks}",
+                golden=lambda t, r=n_ranks: _golden_basic(t, r, MAX_RECV),
+                compare=lambda actual, expected, r=n_ranks: _compare_basic(
+                    actual, expected, r, MAX_RECV, check_zero_tail=True
+                ),
+            ),
+            marks=pytest.mark.multi_card(n_ranks),
+        )
+        for skew_case in sorted(_SKEW_CASES)
+        for n_ranks in (2, 4)
+    ]
+)
+def test_all_to_all_v_skewed_counts(case_run):
+    """Boundary coverage for the runtime-sized transfer: 0, 1, capacity, over, negative."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

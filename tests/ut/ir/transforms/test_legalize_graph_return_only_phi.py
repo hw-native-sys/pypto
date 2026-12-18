@@ -254,9 +254,9 @@ def test_moving_boundary_if_merge_hoists_slice_to_call_site():
         def layer(
             self,
             profile: pl.Tensor[[N, 16], pl.FP32],
+            offset: pl.Scalar[pl.INDEX],
             target: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
             dest: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-            offset: pl.Scalar[pl.INDEX],
             view: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[32, 16], pl.FP32]:
             if N > 8:
@@ -277,7 +277,7 @@ def test_moving_boundary_if_merge_hoists_slice_to_call_site():
             offset: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[32, 16], pl.FP32]:
             view = pl.tensor.slice(target, [16, 16], [offset, 0])
-            return self.layer(profile, target, dest, offset, view)
+            return self.layer(profile, offset, target, dest, view)
 
     ir.assert_structural_equal(_legalize(MovingBoundary), Expected)
 

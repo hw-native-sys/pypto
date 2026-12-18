@@ -9,14 +9,21 @@ On Ascend910, cross-core `tpush`/`tpop` rides through a shared GM buffer instead
 1. Finds every function whose body issues `aic_initialize_pipe` or `aiv_initialize_pipe`.
 2. Adds a fresh `__gm_pipe_buffer` Out-tensor parameter to each such function.
 3. Propagates the parameter upward through the call graph: any caller of a function that took the new parameter also gets it added (so the workspace flows from Orchestration down to AIC/AIV).
-4. Stops at Orchestration functions — they do **not** receive the parameter. Instead, the pass injects a per-call-site placeholder `tensor.create` that codegen later sizes and materializes on the host side.
+4. Stop at Orchestration or Graph boundaries. Each launch gets a private placeholder `tensor.create` that codegen sizes for the target.
 
 For cross-core pipes the pass wires the `__gm_pipe_buffer` argument through IR. GM buffer footprint and slot allocation
 are codegen responsibilities: codegen sizes bidirectional `dir_mask=3` pipes as one shared bidirectional
 workspace, and otherwise allocates disjoint GM regions per `(pipe id, direction)` so PTO codegen can map
 each explicit frontend pipe independently.
 
-On Ascend950, `pld.tile.get_async` and `pld.tile.put_async` use the same parameter and call-site allocation mechanism for `__urma_scatter_scratch`. Each task receives one cache line per physical AIV, shared by both directions: a Scatter descriptor pair and a Gather descriptor pair are both 64 bytes, so a kernel using both still takes one `Out` parameter. Simpler consumes the descriptors during submission.
+On Ascend950, `pld.tile.get_async` and `pld.tile.put_async` share one `__urma_scatter_scratch` parameter.
+Each task reserves 64 bytes per physical AIV. Gather PUT writes its source descriptor there.
+Contiguous GET uses the same calling convention.
+
+Both workspaces become the last `Out` parameter, before trailing communication contexts.
+Non-void functions append the workspace parameter itself to their returns. Callers project
+only the results they used before. For example, a `Submit` returning `(out, tid)` now returns
+`(out, scratch, tid)`, and the caller reads slots 0 and 2. Void functions stay void.
 
 **Requirements**:
 
@@ -45,23 +52,12 @@ program = inject_pass(program)
 ## Algorithm
 
 ```text
-Phase 1 — Discover seed functions:
-  Walk every function. A function is a "seed" if its (recursively flattened)
-  body contains an aic_initialize_pipe or aiv_initialize_pipe op.
-
-Phase 2 — Append the parameter to each seed (and propagate upward):
-  Use a worklist seeded with seed functions. For each function F popped:
-    - Append __gm_pipe_buffer (Out-tensor) to F's parameter list.
-    - For every caller C of F that also lives in the program:
-        - If C is Orchestration: record C in orch_needs_tensor_create.
-        - Otherwise: rewrite C's call site to forward C's own __gm_pipe_buffer
-          argument, and enqueue C onto the worklist if it has not been
-          rewritten yet.
-
-Phase 3 — Inject tensor.create at Orchestration call sites:
-  For each Orchestration function recorded in orch_needs_tensor_create,
-  prepend a placeholder tensor.create and rewrite each affected call to pass it.
-  Codegen computes the final allocation shape from initialize_pipe metadata.
+1. Find functions initializing a pipe or submitting a URMA transfer.
+2. Propagate the requirement to callers and all members of a shared Group.
+   Stop at Orchestration or Graph and record those callers for allocation.
+3. Plan argument positions and return slots before rewriting bodies. Update
+   Call and Submit operands, result types and projections. Forward the same
+   workspace within a task and allocate one per launch at the boundary.
 ```
 
 ## Example
@@ -72,48 +68,86 @@ Phase 3 — Inject tensor.create at Orchestration call sites:
 @pl.program
 class Before:
     @pl.function(type=pl.FunctionType.AIC)
-    def compute_aic(self, x, y, out_0):
-        # ... aic_initialize_pipe(...) and Cube ops ...
+    def compute_aic(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ):
+        peer = pl.import_peer_buffer(name="c2v", peer_func="compute_aiv")
+        pl.aic_initialize_pipe(peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
 
     @pl.function(type=pl.FunctionType.AIV)
-    def compute_aiv(self, x, y, out_0):
-        # ... aiv_initialize_pipe(...) and Vector ops ...
+    def compute_aiv(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+        pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+        return out_0
 
     @pl.function(type=pl.FunctionType.Group)
-    def compute(self, x, y, out_0):
+    def compute(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
         self.compute_aic(x, y, out_0)
-        return self.compute_aiv(x, y, out_0)
+        updated = self.compute_aiv(x, y, out_0)
+        return updated
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, x, y):
-        out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-        return self.compute(x, y, out_0)
+    def main(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        updated = self.compute(x, y, out_0)
+        return updated
 ```
 
 **After**:
+
+The example uses `scratch` for the compiler-generated `__gm_pipe_buffer` and omits the compute operations.
 
 ```python
 @pl.program
 class After:
     @pl.function(type=pl.FunctionType.AIC)
-    def compute_aic(self, x, y, out_0, __gm_pipe_buffer):
-        # ... aic_initialize_pipe(...) referencing __gm_pipe_buffer ...
+    def compute_aic(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ):
+        peer = pl.import_peer_buffer(name="c2v", peer_func="compute_aiv")
+        pl.aic_initialize_pipe(peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
 
     @pl.function(type=pl.FunctionType.AIV)
-    def compute_aiv(self, x, y, out_0, __gm_pipe_buffer):
-        # ... aiv_initialize_pipe(...) referencing __gm_pipe_buffer ...
+    def compute_aiv(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ) -> tuple[pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+        pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+        return out_0, scratch
 
     @pl.function(type=pl.FunctionType.Group)
-    def compute(self, x, y, out_0, __gm_pipe_buffer):
-        self.compute_aic(x, y, out_0, __gm_pipe_buffer)
-        return self.compute_aiv(x, y, out_0, __gm_pipe_buffer)
+    def compute(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ) -> tuple[pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        self.compute_aic(x, y, out_0, scratch)
+        results = self.compute_aiv(x, y, out_0, scratch)
+        updated = results[0]
+        return updated, scratch
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, x, y):
-        out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-        # Injected placeholder; codegen emits the final allocation shape.
-        __gm_pipe_buffer = pl.create_tensor([1], dtype=pl.FP32)
-        return self.compute(x, y, out_0, __gm_pipe_buffer)
+    def main(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        scratch = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+        results = self.compute(x, y, out_0, scratch)
+        updated = results[0]
+        return updated
 ```
 
 ## Implementation
@@ -126,11 +160,9 @@ Pass InjectGMPipeBuffer();
 
 **Implementation**: `src/ir/transforms/inject_gm_pipe_buffer_pass.cpp`
 
-- `ScratchUseFinder` — recursive scan for `aic_initialize_pipe` / `aiv_initialize_pipe` (uses `op_predicates::IsInitializePipe`)
-- `AddScratchParam` — append the Out-tensor parameter
-- `RewriteCallsForGMBuffer` — rewrite a caller's call sites
-- `CreateScratchTensor` — synthesize the Orchestration-side placeholder `tensor.create`
-- `RewriteCallsWithPerCallGMBuffer` — drive the Orchestration-side rewrite, hoisting the placeholder and forwarding the workspace per call site
+- `ScratchUseFinder` finds operations requiring workspace.
+- `AddScratchParam` inserts the parameter and extends non-void result types.
+- `ScratchRewriter` updates returns, launches and projections, using `CreateScratchTensor` for allocation.
 
 **Python binding**: `python/bindings/modules/passes.cpp`
 
@@ -139,7 +171,7 @@ passes.def("inject_gm_pipe_buffer", &pass::InjectGMPipeBuffer,
            "Inject __gm_pipe_buffer workspace parameter for GM-routed cross-core pipes");
 ```
 
-**Tests**: covered transitively via `tests/ut/ir/transforms/test_expand_mixed_kernel_a2a3.py` (Ascend910 pipelines).
+**Tests**: `tests/ut/ir/transforms/test_inject_gm_pipe_buffer.py` and `tests/ut/codegen/distributed/test_distributed_pto_codegen.py`.
 
 ## Pass Properties
 
@@ -158,5 +190,5 @@ The pass preserves all properties it requires.
 | Separate from `ExpandMixedKernel` | Keeps the kernel split focused on AIC/AIV body construction and confines the GM-workspace concern to a single, easily disabled pass |
 | Backend-gated via `AscendCrossCoreSpec::requires_gm_pipe_buffer` | Lets each backend opt in without scattering `if (backend == "910")` checks in pass code (see `pass-context-config.md`) |
 | Detect via `initialize_pipe` ops, not function-name patterns | Robust to renaming and to functions that legitimately do not need cross-core setup |
-| Stop propagation at Orchestration | Orchestration is the host-side scheduler; it is the right layer to materialize the workspace and hand it to device-side callees |
+| Stop at Orchestration and Graph | Each launch gets its own workspace |
 | Keep IR allocation as a placeholder | Keeps the IR pass focused on argument wiring while codegen handles backend footprint and per-pipe GM offsets |

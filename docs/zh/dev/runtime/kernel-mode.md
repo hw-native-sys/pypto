@@ -104,10 +104,11 @@ session 是生命周期适配层，不是独立执行引擎。Simpler 负责 cal
 A5 上调用 `pypto.torch.init(platform="a5", runtime="host_build_graph")`。
 A5 内核执行会拒绝默认 runtime 和模拟器目标。显式 `device` 必须匹配当前设备，
 初始化不会切换设备。在录图期间调用 `init()` 会在占用进程模式前抛出 `NotImplementedError`。
-共享 `CallConfig.validate()` 在 preflight 中检查 native ring-size 约束。
+预检时，`RuntimeEnv.validate()` 检查启动时固定的环形缓冲区容量，
+`CallConfig.validate()` 检查每次提交的诊断和 Calendar 设置。
 配置错误、能力缺失和 runtime 身份不匹配也在 preflight 阶段拒绝；内部异常保持原类型。
 
-配置包含 AICPU 线程数、ring task-window/heap/dep-pool 以及可选的 `workspace_budget_bytes`。
+平台自动选择 AICPU 线程数。可配置 ring 的任务窗口、堆、依赖池和可选的 `workspace_budget_bytes`。
 ring 标量广播到四个 scope-depth ring。workspace budget 遵循公开 Worker 的最小 1024 字节要求，
 不包含借用的 Tensor 存储。
 
@@ -139,7 +140,7 @@ INITIALIZING、READY、FAILED、CLOSING、CLOSED。同配置初始化幂等，�
 初始化前抛出异常。继承的 KERNEL 声明不会被重置。
 
 生命周期 owner thread 在调用公开
-`Worker(level=2).init(prewarm_config=..., borrowed_context_generation=...)`、
+`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`、
 `Worker.register(callable)` 和 `Worker.close()` 前绑定借用的 RTS context。
 Simpler 管理 runtime binaries、slot 和 native 清理。注册复用 `CompiledArtifact`
 的公共加载器，校验 KERNEL 能力及 platform/runtime，保存 opaque `CallableHandle`。

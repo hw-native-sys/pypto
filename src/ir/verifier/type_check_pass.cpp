@@ -480,8 +480,8 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
           "requires a preceding, unconsumed tile async transfer event in the same branch and loop iteration");
     }
     if (IsOp(op, "pld.system.defer_wait_event")) {
-      if (IsOp(submit, "pld.tile.get_async") && !submit->kwargs_.empty()) {
-        mismatch("requires wait_event when GET submission controls are specified");
+      if (!submit->kwargs_.empty()) {
+        mismatch("requires wait_event when submission controls are specified");
       }
       deferred_transfers.insert(AsVarLike(producer.identity).get());
     }

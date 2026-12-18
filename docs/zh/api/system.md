@@ -12,6 +12,31 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 交接仍使用独立的 `set_flag` / `wait_flag` 配对，参见
 [流水线定序](../user/language/04-scopes.md#跨-lane-的定序同样由你负责)。
 
+## AIC and AIV communication (A5)
+
+在混合内核中，Cube 核（AIC）和 Vector 核（AIV）通过片上 FIFO 交接 Tile。
+下表的接口均使用 `pl.system.` 前缀。由消费者在最后一次使用后释放槽位，生产者才能复用。
+
+| 通路 | 生产者发送 | 消费者接收 | 消费者释放 |
+| ---- | ---------- | ---------- | ---------- |
+| UB → L1，Vec → Mat | `tpush_to_aic` | `tpop_from_aiv` | `tfree_to_aiv` |
+| L0C → UB，Acc → Vec | `tpush_to_aiv` | `tpop_from_aic` | `tfree_to_aic` |
+
+### 单个 AIV 与 AIC 的事件配对
+
+`set_intra_block(event_id, pipe=..., core_type=...)` 在生产流水完成后发出事件，
+`wait_intra_block` 在消费流水等待。事件传递就绪信号，数据地址由两端另行约定。
+例如，
+AIC 用 MTE1 发出请求，选中的 AIV 在 MTE2 等待，完成 MTE3 写回后应答。
+
+| 选中的 AIV | 请求 ID（AIC 发 → AIV 等） | 应答 ID（AIV 发 → AIC 等） |
+| ---------- | -------------------------- | -------------------------- |
+| AIV0 | 4 → 4 | 5 → 5 |
+| AIV1 | 20 → 4 | 5 → 21 |
+
+示例在 AIC 侧为 AIV1 的本地编号加 16。若与 FIFO 共用同一执行块，手动事件须避开
+FIFO 已占用的编号。核内多条流水复用同一个存储槽位时，参见下节的缓冲区令牌。
+
 ## A5 manual buffer tokens
 
 A5 手动缓冲区令牌为同一核内不同流水的操作建立执行顺序。访问可复用槽位前调用

@@ -45,6 +45,12 @@ struct ScalarOffsetFacts;
 
 namespace codegen {
 
+class RegScopeEmitter;
+class VFEmitter;
+class SimtEmitter;
+class BufferIREmitter;
+class TileShapeVerifier;
+class MultiBufferEmitter;
 struct TensorParameterView;
 struct TileAllocSpec;
 
@@ -53,7 +59,7 @@ struct TileAllocSpec;
  *
  * Used by:
  *   - PTOCodegen, to emit trailing `%argN: index` params on `func.func` signatures
- *     (see `CollectTensorShapeDynVars` in pto_codegen.cpp).
+ *     (see `CollectTensorShapeDynVars`).
  *   - The Python kernel-wrapper codegen, to recover dynamic dims from
  *     `tensor->shapes[]` and forward them to the inner call in matching positional
  *     order. This is the single source of truth shared by both paths: the wrapper
@@ -942,58 +948,10 @@ class PTOCodegen : public CodegenBase {
   void VisitStmt_(const ir::SimtScopeStmtPtr& op) override;
   void VisitStmt_(const ir::SimtLaunchStmtPtr& op) override;
 
-  /// Emit a registered RegOp as typed VMI SSA; return false for ordinary calls
-  /// so assignment emission can fall back to the normal Tile/scalar path.
-  /// RegOps require a named result inside their owning RegScope.
-  bool TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
-  /// Validate backend support and spell a vector or predicate-mask VMI type.
-  std::string GetRegTypeString(const ir::RegTypePtr& type) const;
-  /// Accessed Tile variable -> UB pointer SSA hoisted before pto.vecscope.
-  /// Store-result aliases may share one pointer; cleared after each RegScope.
-  std::map<const ir::Var*, std::string> reg_addresses_;
-  /// Tuple SSA values have no aggregate MLIR representation. Keep each result
-  /// independently addressable, including when only one projection is consumed.
-  std::map<const ir::Var*, std::vector<std::string>> reg_tuple_values_;
-  /// Lexical emission guard for RegOps and nested scopes, not memory ownership.
-  bool inside_reg_scope_ = false;
-  // VMI cannot consume/produce physical VPTO values. A streaming scope uses
-  // one physical register lowering path for its entire producer chain.
-  bool micro_reg_scope_ = false;
-  bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
-  ir::ExprPtr squeeze_destination_;
-  std::string squeeze_cursor_;
-  std::string squeeze_pointer_type_;
   std::map<std::string, std::string> scalar_access_declarations_;
-  bool bundle_output_ = false;
-  bool separate_vf_ = false;
-  bool supported_vf_entries_ = false;
-  std::vector<VFHelper> vf_helpers_;
-  /// Caller-local release marker definitions, deduplicated by Tile descriptor type.
-  std::map<std::string, std::string> c2v_release_symbols_;
-  std::map<std::string, std::vector<std::string>> entry_helpers_;
-  /// Separate membership index preserves first-use order without linear scans.
-  std::set<std::pair<std::string, std::string>> entry_helper_uses_;
-  void RecordEntryHelperUse(const std::string& symbol);
   std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
-  // Retained for the generation call: owns original Vars used as alias keys.
-  ir::ProgramPtr vf_program_;
   ir::ProgramPtr scalar_offset_program_;
   std::shared_ptr<ir::scalar_offset_facts::ScalarOffsetFactStore> scalar_offset_facts_;
-  // Bound regions own cloned Vars referenced by emission state until the next GenerateImpl.
-  std::vector<ir::RegScopeStmtPtr> bound_vf_regions_;
-  bool TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result = nullptr);
-  void EmitVFHelperCall(const ir::RegScopeStmtPtr& scope);
-  void EmitVFAdapter(const VFHelper& helper);
-  /// SIMT functions borrow storage through a pointer ABI, never Tile values.
-  bool inside_simt_function_ = false;
-  std::map<std::string, ir::FunctionPtr> simt_functions_;
-  std::map<std::string, std::vector<std::string>> simt_effects_;
-  std::map<std::pair<std::string, std::vector<std::string>>, size_t> simt_artifacts_;
-  std::set<std::string> used_simt_functions_;
-  std::string GenerateSimtFunction(const ir::FunctionPtr& function);
-  std::string SimtParameterType(const ir::TypePtr& type);
-  bool TryEmitSimtCall(const ir::CallPtr& call);
-  std::string SimtElementOffset(const ir::ExprPtr& storage, const ir::MakeTuplePtr& indices);
 
   // Override visitor methods for code generation - Expressions
   void VisitExpr_(const ir::CallPtr& op) override;
@@ -1037,6 +995,13 @@ class PTOCodegen : public CodegenBase {
   void VisitExpr_(const ir::BitNotPtr& op) override;
 
  private:
+  friend class RegScopeEmitter;
+  friend class VFEmitter;
+  friend class SimtEmitter;
+  friend class BufferIREmitter;
+  friend class TileShapeVerifier;
+  friend class MultiBufferEmitter;
+
   /// Shared implementation for `EmitCastToI32` / `EmitCastToI64`.
   std::string EmitCastToInt(const ir::ExprPtr& expr, const std::string& mlir_name, unsigned target_bits,
                             const char* api_name);
@@ -1045,23 +1010,12 @@ class PTOCodegen : public CodegenBase {
    * @brief Generate PTO-ISA MLIR for a single function
    */
   void GenerateFunction(const ir::FunctionPtr& func);
-  void RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape);
-  [[nodiscard]] std::vector<size_t> GetReachingTileShapeDefinitions(const std::string& descriptor,
-                                                                    size_t position,
-                                                                    bool* has_undefined_path = nullptr) const;
-  void ValidateFixpipeWritebackShapes() const;
-  void ValidateFixpipeInsertShapes() const;
 
-  // Experimental direct emission for explicitly constructed Buffer IR. This
-  // path never enters Tile/MemRef allocation or handle discovery.
-  static bool UsesBufferIR(const ir::FunctionPtr& func);
-  void GenerateBufferFunction(const ir::FunctionPtr& func);
-  bool TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& result = nullptr);
-  std::string BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs, const ir::ExprPtr& destination,
-                                  const std::string& attributes = "");
-  std::string BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
-                                  const std::vector<ir::ExprPtr>& destinations,
-                                  const std::string& attributes = "");
+  // Reserve ABI names before allocating tile names, then open the function body.
+  std::vector<TensorParameterView> EmitFunctionSignature(const ir::FunctionPtr& func,
+                                                         const std::vector<ir::VarPtr>& dyn_vars);
+  void BindTensorParameters(const ir::FunctionPtr& func, const std::vector<TensorParameterView>& views);
+  void EmitCallerOwnedTileParams(const ir::FunctionPtr& func);
 
   /**
    * @brief Collect deterministic GM slot buffer byte offsets for frontend pipe ids in a module.
@@ -1091,7 +1045,6 @@ class PTOCodegen : public CodegenBase {
   void EmitMakeTensorViews(const std::vector<TensorParameterView>& views);
 
   struct AllocTileOperands;
-  struct MultiBufferRegion;
 
   AllocTileOperands EmitAllocTileOperands(const TileAllocSpec& spec, const ir::Span* span);
   AllocTileOperands EmitTileValidShapeOperands(const TileAllocSpec& spec);
@@ -1134,62 +1087,6 @@ class PTOCodegen : public CodegenBase {
   void EmitExtraAllocTiles();
 
   /**
-   * @brief Decide which author-declared multi-slot allocations become ptoas
-   *        multi-buffer regions, and reserve their `%mb` handles.
-   *
-   * `pl.MemRef(slots=N)` says "one allocation, N uniform slots, this use takes
-   * slot k" — exactly what ptoas `pto.alloc_multi_tile` + `pto.multi_tile_get`
-   * describe, and describing it that way is what lets ptoas plan the slots as one
-   * region and derive per-slot (dynamic event id) synchronization from the slot
-   * expression. Emitting N unrelated `alloc_tile`s instead throws that away.
-   *
-   * Runs under the PTOAS planner or, when software pipelining is enabled, with
-   * a constant region base assigned by the PyPTO planner.
-   *
-   * A region is eligible when every tile bound to that allocation selects a slot,
-   * the slots share one tile_buf type and one static valid extent, at most one of
-   * them is live per loop iteration, the memory space is a local one ptoas supports
-   * for multi_tile_buf (vec / mat / acc), and each backend region has 2..16 slots.
-   *
-   * The opt-in fixed-address path additionally supports canonical co-live slots
-   * through addressed parent buffers and subviews, avoiding multi-tile startup
-   * and drain synchronization regressions in the assembler.
-   *
-   * Unsupported declarations keep their addressed alloc_tile form under PyPTO.
-   * Under PTOAS they raise a ValueError: separate unaddressed alloc_tile ops
-   * would not preserve the declared separation between slots.
-   *
-   * @param func The function being generated (scanned for tile phis, which take a
-   *             head-declared handle a per-use slot cannot provide)
-   */
-  void PlanMultiBufferRegions(const ir::FunctionPtr& func);
-
-  /**
-   * @brief The multi-buffer region `memref` takes a slot of, or null.
-   */
-  [[nodiscard]] const MultiBufferRegion* GetMultiBufferRegion(const ir::MemRefPtr& memref) const;
-
-  /**
-   * @brief Emit `%slot = pto.multi_tile_get %mb[%k]` for a slot of a region.
-   *
-   * Emitted where the ordinary `alloc_tile` would be — at the tile's definition —
-   * so a runtime slot index (`l0c[i % 2]`) is read inside the loop that names it.
-   *
-   * @return false when no region was planned, including addressed declarations
-   *         that keep ordinary alloc_tile lowering. Unsupported declarations
-   *         under the PTOAS planner have already raised in PlanMultiBufferRegions.
-   */
-  bool TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf, const ir::Span& span);
-
-  /// Existing operand whose region slot is also the in-place compute result.
-  [[nodiscard]] ir::VarPtr FindMultiTileInputAlias(const ir::AssignStmtPtr& stmt) const;
-
-  /**
-   * @brief Emit the `pto.alloc_multi_tile` declarations in the function head.
-   */
-  void EmitMultiBufferRegionAllocs();
-
-  /**
    * @brief Get indent string for current level
    */
   std::string GetIndent() const;
@@ -1203,6 +1100,12 @@ class PTOCodegen : public CodegenBase {
 
   /// Function-level state shared by the Tile and Buffer emitters.
   std::unique_ptr<FunctionState> fs_;
+  std::unique_ptr<RegScopeEmitter> reg_emitter_;
+  std::unique_ptr<VFEmitter> vf_emitter_;
+  std::unique_ptr<SimtEmitter> simt_emitter_;
+  std::unique_ptr<BufferIREmitter> buffer_emitter_;
+  std::unique_ptr<TileShapeVerifier> tile_shape_verifier_;
+  std::unique_ptr<MultiBufferEmitter> multi_buffer_emitter_;
 
   // Module-level output stream (persists across functions)
   std::ostringstream stream_;

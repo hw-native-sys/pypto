@@ -26,35 +26,59 @@ The generated PTO is asserted in
 ``tests/ut/codegen/test_dynamic_valid_shape_if_else.py``.
 """
 
+import pypto.language as pl
 import pytest
 import torch
 from examples.kernels.dyn_valid_shape import BLOCK_COL, Q_TILE, dyn_valid_shape_if_else
+from harness import st
 
 
-class TestDynValidShapeIfElse:
-    """Lowering smoke for both branches of the in-DSL if/else."""
+def _last_block_cfg() -> torch.Tensor:
+    return torch.tensor([1, 48, BLOCK_COL], dtype=torch.int64)
 
-    def test_last_block(self):
-        """is_last=1 path: partial valid_len (48) -- vlen < physical."""
-        data = torch.zeros((Q_TILE, BLOCK_COL), dtype=torch.float32)
-        out = torch.zeros((Q_TILE, BLOCK_COL), dtype=torch.float32)
-        cfg = torch.tensor([1, 48, BLOCK_COL], dtype=torch.int64)
-        program = dyn_valid_shape_if_else.lower(data, cfg, out)
-        assert program is not None
-        assert len(program.functions) >= 1, (
-            f"expected >= 1 function in post-pass IR, got {len(program.functions)}"
-        )
 
-    def test_full_block(self):
-        """is_last=0 path: full valid_len (= BLOCK_COL) -- fillpad no-op."""
-        data = torch.zeros((Q_TILE, BLOCK_COL), dtype=torch.float32)
-        out = torch.zeros((Q_TILE, BLOCK_COL), dtype=torch.float32)
-        cfg = torch.tensor([0, 48, BLOCK_COL], dtype=torch.int64)
-        program = dyn_valid_shape_if_else.lower(data, cfg, out)
-        assert program is not None
-        assert len(program.functions) >= 1, (
-            f"expected >= 1 function in post-pass IR, got {len(program.functions)}"
-        )
+def _full_block_cfg() -> torch.Tensor:
+    return torch.tensor([0, 48, BLOCK_COL], dtype=torch.int64)
+
+
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        dyn_valid_shape_if_else,
+        inputs={
+            "data": st.zeros((Q_TILE, BLOCK_COL), pl.FP32),
+            "cfg": st.tensor((3,), pl.INT64, init=_last_block_cfg),
+            "output": st.zeros((Q_TILE, BLOCK_COL), pl.FP32),
+        },
+        name="dyn_valid_shape_if_else_last_block",
+    ),
+)
+def test_last_block(case_run: st.CaseRun) -> None:
+    """is_last=1 path: partial valid_len (48) -- vlen < physical."""
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    assert sorted(case_run.work_dir.rglob("*.pto")), f"expected emitted .pto under {case_run.work_dir}"
+
+
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        dyn_valid_shape_if_else,
+        inputs={
+            "data": st.zeros((Q_TILE, BLOCK_COL), pl.FP32),
+            "cfg": st.tensor((3,), pl.INT64, init=_full_block_cfg),
+            "output": st.zeros((Q_TILE, BLOCK_COL), pl.FP32),
+        },
+        name="dyn_valid_shape_if_else_full_block",
+    ),
+)
+def test_full_block(case_run: st.CaseRun) -> None:
+    """is_last=0 path: full valid_len (= BLOCK_COL) -- fillpad no-op."""
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    assert sorted(case_run.work_dir.rglob("*.pto")), f"expected emitted .pto under {case_run.work_dir}"
 
 
 if __name__ == "__main__":

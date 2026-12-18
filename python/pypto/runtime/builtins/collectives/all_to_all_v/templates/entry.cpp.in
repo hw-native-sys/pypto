@@ -84,13 +84,13 @@ void submit_all_to_all_v_kernel(const ChipTaskArgs &orch_args) {
 
   CoreTaskArgs params;
   params.add_input(input);
+  params.add_input(send_counts);
   params.add_inout(target);
   params.add_inout(signal);
-  params.add_input(send_counts);
   params.add_inout(recv_counts);
+  params.add_scalar(orch_args.scalar(3));  // Send-count context
   params.add_scalar(orch_args.scalar(1));  // Target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
-  params.add_scalar(orch_args.scalar(3));  // Send-count context
   params.launch_spec.{{launch_core_count_method}}(admitted_blocks);
   params.launch_spec.set_require_sync_start(true);
 
@@ -129,6 +129,7 @@ void submit_all_to_all_v_kernel(const ChipTaskArgs &orch_args) {
     );
   }
 
+  {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }
 

@@ -31,6 +31,8 @@
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/codegen/pto/reg_emitter.h"
+#include "src/codegen/pto/tile_shape_verifier.h"
 
 namespace pypto {
 namespace codegen {
@@ -76,7 +78,7 @@ void PTOCodegen::VisitStmt_(const EvalStmtPtr& op) {
   INTERNAL_CHECK(op != nullptr) << "Internal error: null EvalStmt";
   INTERNAL_CHECK_SPAN(op->expr_ != nullptr, op->span_) << "Internal error: EvalStmt has null expression";
   if (auto call = As<ir::Call>(op->expr_); call && ir::IsOp(call, "reg.mem_bar")) {
-    INTERNAL_CHECK_SPAN(inside_reg_scope_, op->span_) << "reg.mem_bar requires RegScope";
+    INTERNAL_CHECK_SPAN(reg_emitter_->InsideRegScope(), op->span_) << "reg.mem_bar requires RegScope";
     // Validate raw/deserialized calls too; barriers have no SSA result.
     const auto validated =
         ir::OpRegistry::GetInstance().Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
@@ -231,7 +233,9 @@ bool IsDefinedInBranch(const ir::Var* var, const StmtPtr& body) {
 }  // namespace
 
 std::string PTOCodegen::GetValueCarryTypeString(const ir::TypePtr& type) const {
-  if (auto reg = As<ir::RegType>(type)) return GetRegTypeString(reg);
+  if (auto reg = As<ir::RegType>(type)) {
+    return reg_emitter_->GetRegTypeString(reg);
+  }
   return GetScalarIterArgTypeString(As<ScalarType>(type));
 }
 
@@ -241,13 +245,10 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
   INTERNAL_CHECK_SPAN(op->then_body_ != nullptr, op->span_) << "Internal error: IfStmt has null then_body";
 
   auto emit_else = [&](size_t entry, const auto& emit_body) {
-    const size_t then_exit = fs_->shape.shape_position;
-    fs_->shape.shape_position = entry;
+    // With no else body, the entry is also the exit of the untaken path.
+    const size_t then_exit = tile_shape_verifier_->SwitchToElse(entry);
     emit_body();
-    if (fs_->shape.shape_position != then_exit) {
-      fs_->shape.shape_nodes.push_back({{}, {}, {then_exit, fs_->shape.shape_position}});
-      fs_->shape.shape_position = fs_->shape.shape_nodes.size() - 1;
-    }
+    tile_shape_verifier_->JoinBranch(then_exit);
   };
 
   // Evaluate condition
@@ -259,7 +260,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     // Simple scf.if (no return values)
     EmitStructural("scf.if " + condition + " {");
     IncreaseIndent();
-    const size_t shape_entry = fs_->shape.shape_position;
+    const size_t shape_entry = tile_shape_verifier_->EnterBranch();
     VisitControlFlowBody(op->then_body_);
     DecreaseIndent();
 
@@ -295,7 +296,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         scf_return_types.push_back(GetValueCarryTypeString(return_var->GetType()));
         returns_via_scf[i] = true;
       } else if (auto tile_type = As<TileType>(return_var->GetType())) {
-        if (inside_reg_scope_) {
+        if (reg_emitter_->InsideRegScope()) {
           // The RegScope pre-scan proved both arms alias one external view and
           // bound this result to its dominating handle. Keep that alias rather
           // than creating a phi buffer and copying Tiles inside vecscope.
@@ -673,7 +674,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       fs_->core.yield_buffer.clear();
     };
 
-    const size_t shape_entry = fs_->shape.shape_position;
+    const size_t shape_entry = tile_shape_verifier_->EnterBranch();
     emit_branch(op->then_body_, "then");
     DecreaseIndent();
 

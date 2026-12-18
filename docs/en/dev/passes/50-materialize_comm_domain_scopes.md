@@ -41,10 +41,11 @@ MTE is an internal classification, not a runtime workspace-engine name.
 
 Domains are grouped by **device coverage, memory source and engine**. MTE, URMA,
 CCU_SCHED and CCU_MS each use a separate domain. MTE uses an empty workspace
-list, URMA requests `urma`, and each CCU mode requests `ccu` with its own mode.
+list except for [A2/A3 Host peer mappings](#host-ddr-windows). URMA requests
+`urma`, and each CCU mode requests `ccu` with its own mode.
 If one allocation requires two engines, compilation rejects it. A local-only slot
 joins the sole engine used by its coverage and memory source. With multiple engines
-or no engine, it joins the default domain with an empty workspace list.
+or no engine, it joins the default domain.
 Allocation order determines domain and slot order.
 
 Collectives contribute requirements per operand: ordinary collective remote
@@ -276,6 +277,17 @@ use the same per-allocation engine analysis and grouping rules described above.
 Host backing alone does not request URMA. The per-rank `device_context(rank)` accessor
 uses the engines already provisioned on the domain and tracks context lifetime.
 
+On A2/A3, when an operation such as `pld.tile.remote_load` reads a peer's
+compiler-owned Host window, the pass requests `workspace_engines=("sdma",)`
+for that domain to map peer windows. The access still uses MTE.
+Local reads with `pl.load` and peer reads from Device
+windows do not request SDMA. When a Host domain requests SDMA, codegen marks
+the entry in `host_orch.py` with `_requires_sdma = True`. Both one-shot and
+prepared L3 workers combine this flag with L2 prefetch requirements before
+selecting the transport and starting Simpler.
+[Externally created domains](../../user/distributed/03-execution.md#sharing-an-external-table-between-programs)
+bind their memory source after startup and still use explicit settings.
+
 Runtime API capabilities are checked once when loading the generated entry during
 worker setup, including `initializer` support when needed; dispatch does not repeat
 signature inspection. Simpler validates the platform and runtime combination. The
@@ -307,7 +319,7 @@ from pypto.runtime import DistributedWorker
 compiled = program.compile(...)  # no shard files needed here
 with ExitStack() as stack:
     shard_files = [stack.enter_context(open(path, "rb")) for path in shard_paths]
-    with DistributedWorker(compiled, persistent=True, reset_persistent_windows=False,
+    with DistributedWorker(compiled, persistent=True,
                            window_sources={"engram_l1": shard_files}) as worker:
         worker(...)  # creates the domain and loads the files before submitting chip tasks
         worker(...)  # reuses the loaded Host domain
@@ -350,13 +362,10 @@ first successful dispatch. A newly created domain reads its files again. Without
 files open. Source bindings are snapshotted at worker creation; changing the original
 mapping/list does not reload a retained table. Create a new worker to load new data.
 
-Persistent execution validates memory source, workspace engines and initializer
-bindings when reusing domains. Host and Device windows use the same policy:
-`persistent=True` retains allocations, and `reset_persistent_windows` controls
-zeroing before reuse (enabled by default). Initialization is not repeated after
-zeroing. Set `reset_persistent_windows=False` to retain the loaded Engram table;
-this also disables reset for Device scratch/signal buffers, whose state the caller
-must then manage. Domain release remains owned by Simpler.
+Simpler checks the memory source and workspace engines on reuse. With
+`persistent=True`, the Host table and Device scratch and signal buffers all
+retain their contents. The initializer runs only on allocation. The program
+manages signal reuse and data validity. Simpler owns domain release.
 
 ### CCU engine requirements
 

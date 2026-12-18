@@ -331,6 +331,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/cross_core_pipe.cpp
     src/ir/transforms/utils/deep_clone_utils.cpp
     src/ir/transforms/utils/dead_code_elimination.cpp
+    src/ir/transforms/utils/direction_abi.cpp
     src/ir/transforms/utils/graph_replay_invariant.cpp
     src/ir/transforms/utils/l0_tile_chooser.cpp
     src/ir/transforms/utils/loop_state_repair.cpp
@@ -431,10 +432,13 @@ set(PYPTO_SOURCES
     src/codegen/pto/simt_codegen.cpp
     src/codegen/pto/pto_buffer_codegen.cpp
     src/codegen/pto/pto_control_flow_codegen.cpp
+    src/codegen/pto/pto_function_prep.cpp
     src/codegen/pto/pto_scalar_expr_codegen.cpp
     src/codegen/pto/pto_scalar_floor_div_mod_plan.cpp
     src/codegen/pto/pto_tensor_view_plan.cpp
     src/codegen/pto/pto_tile_storage_plan.cpp
+    src/codegen/pto/tile_shape_verifier.cpp
+    src/codegen/pto/multi_buffer_emitter.cpp
     src/codegen/pto/pto_type_utils.cpp
     src/codegen/distributed/distributed_codegen.cpp
     src/codegen/distributed/distributed_op_registry.cpp

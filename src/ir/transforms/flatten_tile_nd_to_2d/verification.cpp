@@ -52,26 +52,52 @@ class TileOps2DVerifier : public IRVisitor {
   }
 
  private:
+  void CheckStore(const CallPtr& call, const Span& stmt_span) {
+    if (!call->args_.empty()) {
+      auto tile = As<TileType>(call->args_[0]->GetType());
+      if (tile && tile->shape_.size() > 2) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "TileOps2D", 0,
+                                  "tile.store in InCore function '" + func_name_ +
+                                      "' has a >2D tile argument after FlattenTileNdTo2D",
+                                  stmt_span);
+      }
+    }
+
+    // Convolution stores can take their window from the destination layout.
+    // Other ND stores need one explicit size for each tensor axis.
+    if (call->args_.size() < 3) return;
+    auto dst = AsTensorTypeLike(call->args_[2]->GetType());
+    if (!dst || dst->shape_.size() <= 2 ||
+        (dst->tensor_view_ && IsConvTensorLayout(dst->tensor_view_->layout))) {
+      return;
+    }
+    auto shape = call->args_.size() >= 4 ? As<MakeTuple>(call->args_[3]) : nullptr;
+    if (!shape || shape->elements_.size() != dst->shape_.size()) {
+      diagnostics_.emplace_back(DiagnosticSeverity::Error, "TileOps2D", 0,
+                                "tile.store in InCore function '" + func_name_ +
+                                    "' requires a partition shape tuple with " +
+                                    std::to_string(dst->shape_.size()) + " elements after FlattenTileNdTo2D",
+                                stmt_span);
+    }
+  }
+
   void CheckCall(const CallPtr& call, const Span& stmt_span) {
     if (!call || !call->op_ || As<GlobalVar>(call->op_)) return;
 
     const auto& name = call->op_->name_;
     if (name.substr(0, 5) != "tile.") return;
 
-    // `tile.load` / `tile.store` bridge the tensor and tile worlds: the rewrite
-    // gives them a 2D tile while their tensor-side window operands legitimately
-    // keep the source's ND rank, so neither the result nor the argument scan
-    // below applies to them.
-    //
+    if (IsOp(call, "tile.load")) return;
+    if (IsOp(call, "tile.store")) {
+      CheckStore(call, stmt_span);
+      return;
+    }
+
     // `tile.reshape` / `tile.reinterpret_view` are NOT exempt. Their rank comes
     // from a literal shape operand rather than from an operand's type, so they
     // are the one place the rewrite has to rewrite the shape itself -- and the
     // one place a >2D tile used to survive the pass unnoticed, only to be typed
     // from its first two dimensions by `ExtractTileTypeInfo` in PTO codegen.
-    if (IsOp(call, "tile.load") || IsOp(call, "tile.store")) {
-      return;
-    }
-
     auto result_tile = As<TileType>(call->GetType());
     if (result_tile && result_tile->shape_.size() > 2) {
       diagnostics_.emplace_back(DiagnosticSeverity::Error, "TileOps2D", 0,
