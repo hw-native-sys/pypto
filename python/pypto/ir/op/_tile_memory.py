@@ -407,6 +407,41 @@ def assemble(
     return _ir_core.create_op_call("tile.assemble", args, kwargs, actual_span)
 
 
+def bind_cluster_buffer(
+    address: Expr,
+    shape: Sequence[int | Expr],
+    dtype: DataType,
+    target_memory: MemorySpace,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Bind a Mat or Vec tile descriptor to a fixed on-chip cluster reservation.
+
+    Each participating Cube (``Mat``) or Vector (``Vec``) leaf declares a named
+    ``system.reserve_buffer`` with an explicit aligned ``base`` and binds a full
+    static rank-2 tile fitting within the reservation. ``AllocateMemoryAddr``
+    verifies matching address, extent, and tile layout across leaves sharing the
+    same reservation name.
+
+    Args:
+        address: INT32 address expression returned by a local fixed ``reserve_buffer``.
+        shape: Full static rank-2 physical tile shape fitting within the reservation.
+        dtype: Element type of the bound tile.
+        target_memory: Local memory space — ``MemorySpace.Mat`` (L1) or ``MemorySpace.Vec`` (UB).
+        span: Optional source span (auto-captured if not provided).
+
+    Returns:
+        ``Call`` expression with a ``TileType`` in ``target_memory``.
+    """
+    actual_span = _get_span_or_capture(span)
+    return _ir_core.create_op_call(
+        "tile.bind_cluster_buffer",
+        [address, _to_make_tuple(shape, actual_span)],
+        {"dtype": dtype, "target_memory": target_memory},
+        actual_span,
+    )
+
+
 def mark_remote_written(tile: Expr, *, span: Span | None = None) -> Call:
     """Credit a completed peer write to a Vec view without emitting an instruction."""
     return _ir_core.create_op_call("tile.mark_remote_written", [tile], {}, _get_span_or_capture(span))

@@ -386,6 +386,34 @@ def assemble(
     return Tile(expr=call_expr)
 
 
+def bind_cluster_buffer(
+    address: Scalar,
+    shape: Sequence[IntLike],
+    dtype: DataType,
+    *,
+    target_memory: MemorySpace,
+) -> Tile:
+    """Bind a tile to a fixed on-chip ``reserve_buffer`` declared in this leaf.
+
+    Use the same reservation name, aligned base/size range, and static rank-2
+    tile layout in every participating Cube (``pl.Mem.Mat``) or Vector
+    (``pl.Mem.Vec``) leaf. The orchestration dependency and cluster residency
+    lease establish when the retained local bytes may be read or reused.
+
+    Args:
+        address: INT32 scalar returned by a local fixed ``pl.reserve_buffer``.
+        shape: Full static rank-2 physical tile shape fitting within the reservation.
+        dtype: Element type of the bound tile.
+        target_memory: Local storage space — ``pl.Mem.Mat`` (L1) or ``pl.Mem.Vec`` (UB).
+
+    Returns:
+        Tile descriptor backed by the fixed on-chip cluster reservation.
+    """
+    return Tile(
+        expr=_ir_ops.bind_cluster_buffer(address.unwrap(), _normalize_intlike(shape), dtype, target_memory)
+    )
+
+
 def mark_remote_written(tile: Tile) -> Call:
     """Declare the valid region of a Vec tile initialized by a completed peer write.
 

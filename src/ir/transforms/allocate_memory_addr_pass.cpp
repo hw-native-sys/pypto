@@ -19,6 +19,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -40,6 +41,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
@@ -596,6 +598,91 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   return dsa_adapter::BuildMemRefReplacements(prepared, *result.solution, memrefs, policy, relative_offsets);
 }
 
+using ClusterBufferLayout = std::tuple<MemorySpace, int, int, int64_t, int64_t, DataType, TileLayout,
+                                       TileLayout, uint64_t, PadValue, CompactMode>;
+using ClusterBufferLayouts = std::unordered_map<std::string, ClusterBufferLayout>;
+
+class ClusterBufferVerifier : public IRVisitor {
+ public:
+  ClusterBufferVerifier(const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
+                        ClusterBufferLayouts& layouts)
+      : func_(func), policy_(policy), layouts_(layouts) {}
+
+ private:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (auto call = As<Call>(op->value_); IsOp(call, "system.reserve_buffer")) {
+      reserves_.emplace(op->var_.get(), call);
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const CallPtr& op) override {
+    if (!IsOp(op, "tile.bind_cluster_buffer")) {
+      IRVisitor::VisitExpr_(op);
+      return;
+    }
+    INTERNAL_CHECK_SPAN(!op->args_.empty(), op->span_)
+        << "Internal error: tile.bind_cluster_buffer missing address operand";
+    auto address = AsVarLike(op->args_[0]);
+    auto found = reserves_.find(address.get());
+    CHECK_SPAN(found != reserves_.end(), op->span_)
+        << "Cluster buffer must bind a fixed reserve_buffer declared in its own leaf";
+    const auto& reserve = found->second;
+    const int base = reserve->GetKwarg<int>("base", -1);
+    const int size = reserve->GetKwarg<int>("size", -1);
+    const auto name = reserve->GetKwarg<std::string>("name", "");
+    const auto space = op->GetKwarg<MemorySpace>("target_memory");
+    CHECK_SPAN((space == MemorySpace::Mat && func_->func_type_ == FunctionType::AIC) ||
+                   (space == MemorySpace::Vec && func_->func_type_ == FunctionType::AIV),
+               op->span_)
+        << "Cluster buffer Mat belongs to a Cube leaf and Vec belongs to a Vector leaf";
+    CHECK_SPAN(base >= 0 && size > 0 && !name.empty(), op->span_)
+        << "Cluster buffer requires a named, nonempty reservation with an explicit base";
+    const auto begin = static_cast<uint64_t>(base);
+    const auto end = begin + static_cast<uint64_t>(size);
+    CHECK_SPAN(policy_.AlignAddress(begin, space) == begin && policy_.AlignAddress(end, space) == end,
+               op->span_)
+        << "Cluster reservation is not aligned to its local memory space";
+    CHECK_SPAN(backend::BackendConfig::IsConfigured(), op->span_)
+        << "Cluster buffer requires a configured backend";
+    const auto limit = backend::GetBackend()->GetMemSize(space);
+    CHECK_SPAN(limit > 0 && end <= limit, op->span_) << "Cluster reservation exceeds local memory capacity";
+
+    const auto tile = As<TileType>(op->GetType());
+    INTERNAL_CHECK_SPAN(tile && tile->shape_.size() == 2, op->span_)
+        << "Internal error: tile.bind_cluster_buffer result must be a rank-2 TileType";
+    const auto rows = As<ConstInt>(tile->shape_[0]);
+    const auto cols = As<ConstInt>(tile->shape_[1]);
+    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    const auto box = tile_view_semantics::GetBoxedTileAlignment(view, tile->dtype_);
+    const auto offset = As<ConstInt>(view.start_offset);
+    CHECK_SPAN(rows && cols && rows->value_ > 0 && cols->value_ > 0 &&
+                   (!view.start_offset || (offset && offset->value_ == 0)) && view.stride.empty() &&
+                   AreExprVectorsEqual(view.valid_shape, tile->shape_) &&
+                   (view.slayout == TileLayout::none_box ||
+                    (box && rows->value_ % box->rows == 0 && cols->value_ % box->cols == 0)),
+               op->span_)
+        << "Cluster buffer requires a full static tile without implicit box padding";
+    const auto bytes = cross_core_pipe::TryGetTileSlotSizeBytes(tile);
+    CHECK_SPAN(bytes && *bytes <= static_cast<int64_t>(size), op->span_)
+        << "Cluster tile exceeds its fixed reservation";
+
+    // Matching names identify the same allocation across independent leaves. Check the full
+    // view, not just its base, so a producer cannot reinterpret the reserved bytes unnoticed.
+    const ClusterBufferLayout layout{space,        base,         size,         rows->value_,
+                                     cols->value_, tile->dtype_, view.blayout, view.slayout,
+                                     view.fractal, view.pad,     view.compact};
+    const auto [existing, inserted] = layouts_.try_emplace(name, layout);
+    CHECK_SPAN(inserted || existing->second == layout, op->span_)
+        << "Cluster buffer '" << name << "' differs in address, extent, or layout across leaves";
+  }
+
+  const FunctionPtr& func_;
+  const MemoryAllocatorPolicy& policy_;
+  ClusterBufferLayouts& layouts_;
+  std::unordered_map<const Var*, CallPtr> reserves_;
+};
+
 /**
  * @brief Allocate real memory addresses for existing alloc operations
  *
@@ -603,7 +690,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
  * This pass assigns real addresses and updates both variable MemRef references
  * and the alloc statement arguments in place.
  */
-FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
+FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func, ClusterBufferLayouts& layouts) {
   BufferIRFunctionScope buffer_scope(func);
   // Only InCore-variant functions use reserve_buffer / tile memory allocation.
   // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
@@ -618,6 +705,8 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
   auto policy = backend::BackendConfig::IsConfigured() ? backend::GetBackend()->CreateMemoryAllocatorPolicy()
                                                        : std::make_unique<DefaultMemoryAllocatorPolicy>();
   INTERNAL_CHECK_SPAN(policy, func->span_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+
+  if (func->body_) ClusterBufferVerifier(func, *policy, layouts).VisitStmt(func->body_);
 
   // Step 1: Resolve reserve_buffer bases before assigning tile addresses.
   auto reserve_resolution = ResolveReserveBufferBases(func, *policy);
@@ -687,7 +776,20 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 // Factory function
 namespace pass {
 Pass AllocateMemoryAddr() {
-  return CreateFunctionPass(TransformAllocateMemoryAddr, "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
+  return CreateProgramPass(
+      [](const ProgramPtr& program) {
+        ClusterBufferLayouts layouts;
+        std::vector<FunctionPtr> functions;
+        functions.reserve(program->functions_.size());
+        bool changed = false;
+        for (const auto& [global, func] : program->functions_) {
+          auto new_func = TransformAllocateMemoryAddr(func, layouts);
+          changed = changed || new_func.get() != func.get();
+          functions.push_back(std::move(new_func));
+        }
+        return changed ? std::make_shared<const Program>(functions, program->name_, program->span_) : program;
+      },
+      "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
 }
 }  // namespace pass
 

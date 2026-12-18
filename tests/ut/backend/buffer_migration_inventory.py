@@ -305,6 +305,7 @@ MIGRATION_FAMILIES = (
             "tile.gemv_mx_acc",
             "tile.gemv_mx_bias",
             "tile.bind_scale_addr",
+            "tile.bind_cluster_buffer",
             "tile.bind_reserved_mat",
             "tile.extract_into",
             "tile.quant",

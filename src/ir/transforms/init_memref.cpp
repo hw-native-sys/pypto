@@ -97,7 +97,10 @@ class BorrowedTileRoots {
 
   [[nodiscard]] const Var* Definition(const VarPtr& result, const ExprPtr& value) const {
     const auto call = As<Call>(value);
-    if (op_predicates::IsTPop(call) || IsOp(call, "tile.bind_reserved_mat")) return result.get();
+    if (op_predicates::IsTPop(call) || IsOp(call, "tile.bind_reserved_mat") ||
+        IsOp(call, "tile.bind_cluster_buffer")) {
+      return result.get();
+    }
     return Find(op_predicates::GetBufferAliasSource(value));
   }
 

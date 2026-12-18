@@ -712,6 +712,7 @@ ID, the reference restores identity transport for that ID.
 | --------- | ---- | ----------- | ------ |
 | `system.reserve_buffer` | 0 | Reserve named cross-core buffer (consumer side) | `name`, `size`, `base`* |
 | `system.import_peer_buffer` | 0 | Import buffer from peer function (producer side) | `name`, `peer_func` |
+| `tile.bind_cluster_buffer` | 2 | Bind a fixed A5 `Mat` (L1) or `Vec` (UB) tile descriptor to a local `reserve_buffer` across leased tasks | `dtype`, `target_memory` (`Mat` \| `Vec`) |
 
 \* `base` defaults to `AUTO (-1)` for compiler-assigned address.
 

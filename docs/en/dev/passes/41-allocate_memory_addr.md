@@ -283,6 +283,15 @@ class MyBackend : public Backend {
 
 When no backend is configured (e.g., in unit tests), the pass falls back to `DefaultMemoryAllocatorPolicy` automatically.
 
+## Cross-leaf cluster buffer verification
+
+`AllocateMemoryAddr` runs as a program pass so it can verify `tile.bind_cluster_buffer`
+bindings across independent leaves before assigning tile addresses. Each binding must
+reference a named `system.reserve_buffer` declared in the same leaf with an explicit,
+space-aligned `base` and `size` fitting within local `Mat` (Cube) or `Vec` (Vector)
+memory, and a full static rank-2 tile fitting within the reservation. Leaves sharing
+a reservation name must agree on memory space, address, extent, and tile layout.
+
 ## Capacity verification
 
 Capacity is checked in two places: `AllocateMemoryAddresses`' own in-pass `CHECK`, which owns the only exact footprint (it counts a declared allocation's unbound slots and does not need every tile address to be constant), and the `AllocatedMemoryAddr` property verifier, which tracks the high-water mark (`addr + size`) per memory space. Both compare against `Backend::GetMemSize(space)`, and both emit the note below — which of them a compile hits depends on configuration, so the wording is shared (`ReservedBytesNote`) rather than living in one of them.

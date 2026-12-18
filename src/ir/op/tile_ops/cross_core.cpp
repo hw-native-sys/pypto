@@ -721,6 +721,33 @@ REGISTER_OP("tile.bind_reserved_mat")
                                         MemorySpace::Mat);
     });
 
+REGISTER_OP("tile.bind_cluster_buffer")
+    .set_description("Bind fixed Mat or Vec bytes reserved by each stage of a cluster lease")
+    .set_op_category("CrossCoreOp")
+    .add_argument("address", "Address returned by a local fixed reserve_buffer")
+    .add_argument("shape", "Full static physical tile shape in the lease")
+    .set_attr<DataType>("dtype")
+    .set_attr<MemorySpace>("target_memory")
+    .no_memory_spec()
+    .no_execution_memory_access()
+    .f_deduce_type([](const auto& args, const auto& kwargs) -> TypePtr {
+      CHECK(args.size() == 2) << "tile.bind_cluster_buffer requires an address and shape";
+      const auto addr = As<ScalarType>(args[0]->GetType());
+      const auto shape = As<MakeTuple>(args[1]);
+      CHECK_SPAN(addr && addr->dtype_ == DataType::INT32 && shape && shape->elements_.size() == 2,
+                 args[0]->span_)
+          << "tile.bind_cluster_buffer requires an i32 address and a rank-2 shape";
+      const auto rows = As<ConstInt>(shape->elements_[0]);
+      const auto cols = As<ConstInt>(shape->elements_[1]);
+      CHECK_SPAN(rows && cols && rows->value_ > 0 && cols->value_ > 0, args[0]->span_)
+          << "tile.bind_cluster_buffer requires a positive static physical shape";
+      const auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", "tile.bind_cluster_buffer");
+      const auto space = GetRequiredKwarg<MemorySpace>(kwargs, "target_memory", "tile.bind_cluster_buffer");
+      CHECK_SPAN(space == MemorySpace::Mat || space == MemorySpace::Vec, args[0]->span_)
+          << "Cluster buffer storage must be Mat (L1) or Vec (UB)";
+      return std::make_shared<TileType>(shape->elements_, dtype, std::nullopt, std::nullopt, space);
+    });
+
 REGISTER_OP("tile.tpush_to_aiv_direct")
     .set_description("Drain an Acc tile directly to peer AIV UB with FIXPIPE")
     .set_op_category("CrossCoreOp")

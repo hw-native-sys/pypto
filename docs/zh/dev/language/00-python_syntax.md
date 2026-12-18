@@ -430,6 +430,12 @@ kernel 时，把屏障钉到单个 lane —— 两个 lane 拥有不同的流水
 算子名及原生屏障下沉保持不变。独立的 `set_flag` / `wait_flag` 调用仍保留具有
 源、目标方向的流水线事件语义。
 
+在 Ascend 950 (A5) 上，`pl.tile.bind_cluster_buffer(address, shape, dtype, target_memory=...)`
+将完整的静态二维 `pl.Mem.Mat`（Cube L1）或 `pl.Mem.Vec`（Vector UB）Tile 描述符绑定到
+同一叶子函数中声明的命名固定地址 `pl.reserve_buffer(name=..., size=..., base=...)`。
+多个描述符可以借用同一预留，`AllocateMemoryAddr` 会跨共享该预留名称的叶子函数校验
+地址、大小与布局一致。
+
 #### 统一算子的跨路径参数 (Cross-path arguments)
 
 统一算子 `pl.<op>` 接受两个层级参数的并集，因此只有*另一条*分发路径才能处理的

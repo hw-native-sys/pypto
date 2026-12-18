@@ -712,6 +712,7 @@ Torch 参考实现也按 `id` 隔离各管道的队列。
 | ---- | ---- | ---- | ------ |
 | `system.reserve_buffer` | 0 | 预留跨核通信命名缓冲区（消费者侧） | `name`, `size`, `base`* |
 | `system.import_peer_buffer` | 0 | 从同组对等函数导入缓冲区（生产者侧） | `name`, `peer_func` |
+| `tile.bind_cluster_buffer` | 2 | 在租约任务之间将固定 A5 `Mat`（L1）或 `Vec`（UB）Tile 描述符绑定到本地 `reserve_buffer` | `dtype`, `target_memory`（`Mat` \| `Vec`） |
 
 \* `base` 默认为 `AUTO (-1)`，由编译器自动分配地址。
 

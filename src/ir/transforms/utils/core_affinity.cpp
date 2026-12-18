@@ -121,7 +121,8 @@ bool HasStatedLane(const CallPtr& call) {
   if (IsBufferToken(call)) return call->GetKwarg<int>("pipe") != static_cast<int>(PipeType::MTE2);
   return IsOp(call, "system.syncall") || IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
          IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
-         IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block");
+         IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block") ||
+         IsOp(call, "tile.bind_cluster_buffer");
 }
 
 CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
@@ -146,6 +147,10 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
     return CoreAffinity::CUBE;
   }
   if (IsOp(op, "tile.assemble") && call->HasAttr(resident_mat::kReservation)) return CoreAffinity::MIXED;
+  if (IsOp(op, "tile.bind_cluster_buffer")) {
+    return call->GetKwarg<MemorySpace>("target_memory") == MemorySpace::Mat ? CoreAffinity::CUBE
+                                                                            : CoreAffinity::VECTOR;
+  }
 
   // 1. Explicit override — cross-core ops, SPMD shared ops, tile.create/alloc.
   if (auto fixed = entry.GetCoreAffinity()) return *fixed;

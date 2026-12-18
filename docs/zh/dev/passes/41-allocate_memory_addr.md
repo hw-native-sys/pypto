@@ -255,6 +255,13 @@ class MyBackend : public Backend {
 
 当未配置后端时（例如在单元测试中），Pass 会自动回退到 `DefaultMemoryAllocatorPolicy`。
 
+## 跨叶子函数的 Cluster Buffer 校验
+
+`AllocateMemoryAddr` 作为 Program Pass 运行，从而在分配 tile 地址之前跨独立叶子函数校验
+`tile.bind_cluster_buffer` 绑定。每个绑定必须引用同一叶子函数中声明的命名 `system.reserve_buffer`，
+具备显式且按空间对齐的 `base` 与 `size`，在本地 `Mat`（Cube）或 `Vec`（Vector）容量范围内，
+且绑定完整静态二维 Tile 不超出预留字节。共享同一预留名称的叶子函数必须在内存空间、地址、范围与 Tile 布局上保持一致。
+
 ## 容量校验
 
 容量检查存在于两处：`AllocateMemoryAddresses` 自身的 in-pass `CHECK`（它掌握唯一精确的 footprint——会计入已声明分配中未绑定的 slot，且不依赖每个 tile 地址都是常量），以及 `AllocatedMemoryAddr` 属性校验器（按内存空间跟踪高水位 `addr + size`）。两者都与 `Backend::GetMemSize(space)` 比较，且都会输出下面这段说明——具体命中哪一个取决于配置，因此该措辞是共享的（`ReservedBytesNote`），而非只写在其中一处。

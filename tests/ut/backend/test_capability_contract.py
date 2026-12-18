@@ -135,6 +135,11 @@ def test_matrix_and_filters_follow_native_backend():
     assert caps.supported_backends(pl.rem, param="high_precision") == tuple(_TARGETS)
     assert caps.get_contract(pl.reg.add).name == "pl.reg.add"
     assert caps.get_contract(pl.simt.load).name == "pl.simt.load"
+    assert caps.get_contract(pl.tile.bind_cluster_buffer) is caps.get_contract("pl.tile.bind_cluster_buffer")
+    assert caps.is_supported(pl.tile.bind_cluster_buffer, backend.BackendType.Ascend950)
+    assert caps.is_supported("pl.tile.bind_cluster_buffer", backend.BackendType.Ascend950)
+    assert not caps.is_supported(pl.tile.bind_cluster_buffer, backend.BackendType.Ascend910)
+    assert not caps.is_supported("pl.tile.bind_cluster_buffer", backend.BackendType.Ascend910)
     assert caps.get_contract(pld.tensor.indexed_all_to_all_v) == caps.get_contract(
         "pld.tensor.indexed_all_to_all_v"
     )

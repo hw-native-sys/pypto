@@ -467,6 +467,13 @@ printer always emits the corresponding `barrier(pipe=...)` spelling. Internal
 IR operator names and native barrier lowering remain unchanged. The separate
 `set_flag` / `wait_flag` calls retain their directional pipeline-event semantics.
 
+On Ascend 950 (A5), `pl.tile.bind_cluster_buffer(address, shape, dtype, target_memory=...)`
+binds a full static rank-2 `pl.Mem.Mat` (Cube L1) or `pl.Mem.Vec` (Vector UB)
+tile descriptor to a named fixed `pl.reserve_buffer(name=..., size=..., base=...)`
+declared in the same leaf. Multiple descriptors may borrow one reservation, and
+`AllocateMemoryAddr` verifies matching address, extent, and layout across leaves
+sharing the same reservation name.
+
 #### Cross-path arguments on unified ops
 
 A unified `pl.<op>` accepts the union of both levels' arguments, so an argument

@@ -965,10 +965,13 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     return MakeSetFFTSCodegenPTO(op, codegen);
   });
 
-  reg("tile.bind_reserved_mat", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto emit_reserved_tile = [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
-        << "A resident L1 update requires the PyPTO or DSA_RP memory planner to bind its shared address";
+        << (IsOp(op, "tile.bind_cluster_buffer")
+                ? "A cluster buffer requires the PyPTO or DSA_RP memory planner"
+                : "A resident L1 update requires the PyPTO or DSA_RP memory planner to bind its shared "
+                  "address");
     const auto addr = codegen.NewTemp();
     codegen.Emit(addr + " = arith.extui " + codegen.GetExprAsCode(op->args_[0]) + " : i32 to i64");
     const auto type = codegen.GetCurrentResultTileBufTypeString();
@@ -977,7 +980,18 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     if (!rows.empty()) line += " valid_row = " + rows + " valid_col = " + cols;
     codegen.Emit(line + " : " + type);
     return std::string{};
-  });
+  };
+  reg("tile.bind_reserved_mat", emit_reserved_tile);
+  reg("tile.bind_cluster_buffer",
+      [pto_target, emit_reserved_tile](const ir::CallPtr& op, codegen::CodegenBase& base) {
+        auto& codegen = AsPto(base);
+        const bool mat = op->GetKwarg<ir::MemorySpace>("target_memory") == ir::MemorySpace::Mat;
+        CHECK_SPAN(
+            pto_target == AscendPtoTarget::kA5 && (mat ? codegen.IsAICFunction() : codegen.IsAIVFunction()),
+            op->span_)
+            << "Cluster buffers require A5 Cube Mat or Vector UB";
+        return emit_reserved_tile(op, base);
+      });
 
   reg("system.reserve_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     pto_ops_detail::EmitPeerReserve(op, AsPto(codegen));
