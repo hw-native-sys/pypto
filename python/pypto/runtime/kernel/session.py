@@ -203,6 +203,8 @@ def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str |
     """Build the per-submission diagnostics and Calendar settings."""
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
+    # Each registered eager kernel has its own fixed outer schedule.
+    cfg.outer_calendar_hash = 0
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu

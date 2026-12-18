@@ -426,7 +426,8 @@ class P:
         _assert_orchestration_compiles(path, runtime_name="tensormap_and_ringbuffer", arch="a5")
 
 
-def test_graph_checks_rebound_native_arguments_in_device_order(tmp_path):
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_graph_checks_rebound_native_arguments_in_device_order(tmp_path, ascend_backend):
     checker = """inline void verify_binding(const CoreTaskArgs& args) {
     uint64_t bits[1]; args.pack_scalars(bits);
     if (args.tensor(0).ref().buffer.addr != bits[0] ||
@@ -492,7 +493,8 @@ int main() {
     )
 
 
-def test_graph_forwards_float_and_literal_scalars_and_rejects_uncheckable_bindings(tmp_path):
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_graph_forwards_float_and_literal_scalars_and_rejects_uncheckable_bindings(tmp_path, ascend_backend):
     checker = """inline void verify_scalars(const CoreTaskArgs& args) {
     uint64_t bits[3]; args.pack_scalars(bits);
     if (args.scalar_count() != 3 || bits[0] != 0x3FC00000ULL || bits[1] != 7ULL || bits[2] != 1ULL) throw 1;

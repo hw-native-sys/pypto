@@ -150,6 +150,7 @@ handle 受 CANN 自身约束。
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Worker 启动时固定的[环形缓冲区容量](../performance/05-memory.md) |
 | `calendar_pgo_mode` | 本次调度的 A5 Host Build Graph（HBG）Calendar 缓存与性能反馈优化（PGO）策略 |
+| `outer_calendar_hash` | A5 HBG 顶层调度使用的无符号 64 位桶号，每个已注册的可调用对象默认使用 `0` |
 
 一次性执行时，通过 `config` 传入容量。复用 Worker 时，在 `ChipWorker(config=...)`
 或 `compiled.prepare(config=...)` 中设置容量。后续调用可省略容量或重复传入相同值，
@@ -158,6 +159,10 @@ handle 受 CANN 自身约束。
 平台自动选择 AICPU 线程数。新代码请省略 `RunConfig.aicpu_thread_num`。
 为兼容旧代码，PyPTO 仍接受该字段，但忽略其值。传入 `None` 或 `0` 以外的值
 会触发 `DeprecationWarning`。
+
+在 A5 HBG 上，使用同一顶层桶的调用必须具有兼容的任务、启动核数、Graph 位置和依赖关系。
+如果这些条件发生变化，请用 `RunConfig(outer_calendar_hash=...)` 为不同布局指定不同桶号。
+每个 Graph 的 [`calendar_hash`](../language/01-functions.md) 独立于顶层桶号。
 
 当 Graph 阶段重复执行、外围任务经常变化时，可使用 `RunConfig(calendar_pgo_mode="graph_only")`。
 默认值（`"default"` 或 `0`）对所有阶段启用缓存和训练。`"graph_only"`（`1`）只对 Graph 阶段启用缓存和训练。

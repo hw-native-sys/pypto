@@ -235,7 +235,9 @@ class TestQuantMxCodegen:
         mlir = _generate_mlir(Program)
         assert "pto.tquant.mx" not in mlir
         assert "pto.trowmax" in mlir
-        assert any("pto.tcvt" in line and "f8E5M2" in line for line in mlir.splitlines())
+        # The payload is clamped in FP32. Keep group NaNs through the final narrowing.
+        payload_cast = next(line for line in mlir.splitlines() if "pto.tcvt" in line and "f8E5M2" in line)
+        assert "satmode = #pto<saturation_mode OFF>" in payload_cast, payload_cast
 
         assert "float8_e5m2_t" in _assemble_a5(mlir, tmp_path)
 
