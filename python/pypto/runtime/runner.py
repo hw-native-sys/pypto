@@ -365,9 +365,9 @@ class RunConfig:
             (1) trains Graph plans only, and ``"disabled"`` (2) trains neither.
             All modes reuse cached plans and cache static plans for untrained
             scopes. Other runtimes ignore the mode.
-        outer_calendar_hash: Unsigned 64-bit A5 HBG Calendar bucket for
-            the outer schedule. Defaults to zero per registered callable.
-            Use distinct buckets for incompatible task or dependency layouts.
+        outer_calendar_hash: Unsigned 64-bit seed for the A5 HBG Calendar,
+            defaulting to zero. Reusable workers additionally distinguish chip
+            argument layouts and scalar values on each submission.
         ring_task_window: Worker capacity in in-flight task slots. A scalar
             broadcasts to all four scope-depth rings. A list or tuple sets each
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.

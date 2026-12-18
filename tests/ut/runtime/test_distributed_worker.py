@@ -2709,10 +2709,12 @@ class TestAssembleChipCallables:
         assert enable_sdma is True
 
     @pytest.mark.parametrize("artifact_cached", [False, True])
+    @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
     def test_host_transfer_contract_survives_registration(
-        self, tmp_path, stub_device_runner, monkeypatch, artifact_cached
+        self, tmp_path, stub_device_runner, monkeypatch, artifact_cached, platform
     ):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])
+        compiled.platform = platform
         chips = {
             "chip_a": (object(), "host_build_graph", {"host_tensor_indices": [1]}),
             "chip_b": (object(), "host_build_graph", {}),
@@ -2724,6 +2726,9 @@ class TestAssembleChipCallables:
         callables, _, _ = _assemble_chip_callables(compiled)
         worker = MagicMock()
         _, registered = _register_callables(worker, {}, callables)
+        options = {"disable_pgo": True} if platform == "a5sim" else {}
+        worker.register.assert_any_call(chips["chip_a"][0], **options)
+        worker.register.assert_any_call(chips["chip_b"][0])
         buffer_module = ModuleType("simpler.buffer")
         none_transfer = object()
         setattr(buffer_module, "TensorTransfer", SimpleNamespace(NONE=none_transfer))
