@@ -322,7 +322,11 @@ Pass ConvertTensorToTileOps() {
           // Entry arguments and result aliases are bound by the host using
           // the original positional signature. Only reflect a promotion when
           // it can be represented without changing those bindings.
-          if (func->func_type_ == FunctionType::Orchestration && !called.count(func->name_)) {
+          // @pl.jit.host entries carry their orchestration role on an Opaque
+          // function. Match the L3+ entry used by DistributedCompiledProgram.
+          const bool host_orch = func->role_ == Role::Orchestrator && func->level_.has_value() &&
+                                 LevelToLinquLevel(*func->level_) >= 3;
+          if ((func->func_type_ == FunctionType::Orchestration || host_orch) && !called.count(func->name_)) {
             fixed_entries.insert(func->name_);
             bool seen_write = false;
             bool seen_out = false;

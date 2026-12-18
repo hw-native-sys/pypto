@@ -57,13 +57,6 @@
     ]
   },
   {
-    "name": "models-deepseek_v4_1_flash-o_proj",
-    "entry": "models/deepseek_v4_1_flash/o_proj.py",
-    "platforms": [
-      "a5"
-    ]
-  },
-  {
     "name": "models-deepseek_v4_1_flash-flashmla",
     "entry": "models/deepseek_v4_1_flash/flashmla.py",
     "platforms": [
