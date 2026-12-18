@@ -189,7 +189,7 @@ def _generate_ccu_variant(program, remaining_passes, output_dir):
     return generate(program, str(output_dir), skip_ptoas=True)
 
 
-def _assert_local_bindings(source):
+def _assert_local_bindings(source, *, group_enabled=False):
     """Evaluate only rank/handle routing in generated HOST code, without runtime."""
     submitted = []
 
@@ -200,6 +200,8 @@ def _assert_local_bindings(source):
             return env.get(expr.id, ast.dump(expr))
         if isinstance(expr, ast.List):
             return [value(item, env) for item in expr.elts]
+        if isinstance(expr, ast.Tuple):
+            return tuple(value(item, env) for item in expr.elts)
         if isinstance(expr, ast.Dict):
             return {value(k, env): value(v, env) for k, v in zip(expr.keys, expr.values, strict=True)}
         if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name):
@@ -207,45 +209,64 @@ def _assert_local_bindings(source):
                 return value(expr.slice, env)
             if expr.value.id in env:
                 return env[expr.value.id][value(expr.slice, env)]
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            if expr.func.id == "range":
+                return range(*(value(arg, env) for arg in expr.args))
+            if expr.func.id == "list":
+                return list(value(expr.args[0], env))
+        if isinstance(expr, ast.IfExp):
+            assert isinstance(expr.test, ast.Call) and isinstance(expr.test.func, ast.Name)
+            assert expr.test.func.id == "_can_group_chip_dispatch"
+            return value(expr.body if group_enabled else expr.orelse, env)
         return ast.dump(expr)
 
-    def check_call(call, env):
-        if not (
-            isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "_submit_chip"
-        ):
-            return
-        bindings = next(kw.value for kw in call.keywords if kw.arg == "ccu_bindings")
-        registrations = value(bindings, env)
+    def record(worker, callee, registrations):
         assert isinstance(registrations, list) and registrations
-        worker, callee = value(call.args[4], env), value(call.args[1], env)
         for rank, chip, _domain in registrations:
             assert (rank, chip) == (worker, callee)
         submitted.append((worker, callee, [domain for _, _, domain in registrations]))
+
+    def check_call(call, env):
+        if not isinstance(call, ast.Call):
+            return
+        if isinstance(call.func, ast.Name) and call.func.id == "_submit_chip":
+            bindings = next(kw.value for kw in call.keywords if kw.arg == "ccu_bindings")
+            record(value(call.args[4], env), value(call.args[1], env), value(bindings, env))
+        elif isinstance(call.func, ast.Name) and call.func.id == "_submit_chip_group":
+            workers = value(next(kw.value for kw in call.keywords if kw.arg == "workers"), env)
+            members = value(call.args[2], env)
+            assert isinstance(workers, list) and isinstance(members, list)
+            callee = value(call.args[1], env)
+            for worker, (_, registrations) in zip(workers, members, strict=True):
+                record(worker, callee, registrations)
+        elif isinstance(call.func, ast.Attribute) and call.func.attr == "append":
+            target = value(call.func.value, env)
+            assert isinstance(target, list)
+            target.append(value(call.args[0], env))
 
     def execute(stmts, env):
         for stmt in stmts:
             if isinstance(stmt, ast.FunctionDef):
                 execute(stmt.body, env)
             elif isinstance(stmt, ast.For):
-                assert isinstance(stmt.iter, ast.Call) and isinstance(stmt.iter.func, ast.Name)
-                assert stmt.iter.func.id == "range" and isinstance(stmt.target, ast.Name)
-                bounds = [value(arg, env) for arg in stmt.iter.args]
-                integer_bounds = []
-                for bound in bounds:
-                    assert isinstance(bound, int)
-                    integer_bounds.append(bound)
-                for rank in range(*integer_bounds):
+                ranks = value(stmt.iter, env)
+                assert isinstance(ranks, range) and isinstance(stmt.target, ast.Name)
+                for rank in ranks:
                     env[stmt.target.id] = rank
                     execute(stmt.body, env)
             elif isinstance(stmt, ast.If):
                 condition = stmt.test
-                assert isinstance(condition, ast.Compare) and isinstance(condition.ops[0], ast.Eq)
-                branch = (
-                    stmt.body
-                    if value(condition.left, env) == value(condition.comparators[0], env)
-                    else stmt.orelse
-                )
-                execute(branch, env)
+                assert isinstance(condition, ast.Compare)
+                left, right = value(condition.left, env), value(condition.comparators[0], env)
+                op = condition.ops[0]
+                if isinstance(op, ast.Is):
+                    take_branch = left is right
+                elif isinstance(op, ast.IsNot):
+                    take_branch = left is not right
+                else:
+                    assert isinstance(op, ast.Eq)
+                    take_branch = left == right
+                execute(stmt.body if take_branch else stmt.orelse, env)
             elif isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Tuple):
                 if isinstance(stmt.value, ast.Tuple):
                     # Control-flow results are assigned together. Read each
@@ -271,13 +292,15 @@ def _assert_local_bindings(source):
                         value(expr.args[0], env),
                         expr.func.value.id,
                     )
-                elif isinstance(expr, (ast.Name, ast.Constant, ast.Dict)):
+                elif isinstance(expr, (ast.Name, ast.Constant, ast.Dict, ast.IfExp)) or (
+                    isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "range"
+                ):
                     env[stmt.targets[0].id] = value(expr, env)
                 check_call(expr, env)
             elif isinstance(stmt, ast.Expr):
                 check_call(stmt.value, env)
 
-    execute(ast.parse(source).body, {})
+    execute(ast.parse(source).body, {"_keep": []})
     assert submitted
     return submitted
 
@@ -313,8 +336,14 @@ def test_overlapping_domains_codegen(tmp_path, submit):
             assert "PeerRank" not in source
 
 
-def _overlapping_rank_loops():
-    return pl.parse_program("""
+def _overlapping_rank_loops(*, include_second=True):
+    other_allocations = ""
+    if include_second:
+        other_allocations = """        b_src_buf = pld.alloc_window_buffer(128)
+        b_dst_buf = pld.alloc_window_buffer(256)
+        b_sig_buf = pld.alloc_window_buffer(8)
+"""
+    program = f"""
 @pl.program
 class Shared:
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -329,20 +358,21 @@ class Shared:
         a_src_buf = pld.alloc_window_buffer(128)
         a_dst_buf = pld.alloc_window_buffer(256)
         a_sig_buf = pld.alloc_window_buffer(8)
-        b_src_buf = pld.alloc_window_buffer(128)
-        b_dst_buf = pld.alloc_window_buffer(256)
-        b_sig_buf = pld.alloc_window_buffer(8)
-        for r in pl.range(2):
+{other_allocations}        for r in pl.range(2):
             a_src = pld.window(a_src_buf, [1, 64], dtype=pl.BF16)
             a_dst = pld.window(a_dst_buf, [2, 64], dtype=pl.BF16)
             a_sig = pld.window(a_sig_buf, [2, 1], dtype=pl.INT32)
             self.chip(a_src, a_dst, a_sig, device=r)
+"""
+    if include_second:
+        program += """
         for r in pl.range(1, 3):
             b_src = pld.window(b_src_buf, [1, 64], dtype=pl.BF16)
             b_dst = pld.window(b_dst_buf, [2, 64], dtype=pl.BF16)
             b_sig = pld.window(b_sig_buf, [2, 1], dtype=pl.INT32)
             self.chip(b_src, b_dst, b_sig, device=r)
-""")
+"""
+    return pl.parse_program(program)
 
 
 def test_same_callable_binds_different_domains(tmp_path):
@@ -350,6 +380,7 @@ def test_same_callable_binds_different_domains(tmp_path):
     host = (tmp_path / "orchestration/host_orch.py").read_text()
     assert host.count('.get_or_register_ccu(callables["chip"], ccu_id=0, worker=') == 4
     submissions = _assert_local_bindings(host)
+    assert "_submit_chip_group(" not in host
     # Rank 1 occurs in both domains. Its second dispatch needs the registration
     # from the second domain even though its logical worker and callable match.
     assert [rank for rank, _, _ in submissions] == [0, 1, 1, 2]
@@ -357,6 +388,15 @@ def test_same_callable_binds_different_domains(tmp_path):
     assert domains[0] == domains[1] != domains[2] == domains[3]
     assert host.rindex(".get_or_register_ccu(") < host.index("_submit_chip(")
     assert len(list((tmp_path / "next_levels/chip/ccu").glob("module_*.cpp"))) == 1
+
+
+def test_isolated_ccu_group_keeps_rank_bindings(tmp_path):
+    _compile(_overlapping_rank_loops(include_second=False), tmp_path)
+    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    assert host.count("_submit_chip_group(") == 1
+    submissions = _assert_local_bindings(host)
+    assert [rank for rank, _, _ in submissions] == [0, 1]
+    assert _assert_local_bindings(host, group_enabled=True) == submissions
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

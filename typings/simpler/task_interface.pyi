@@ -27,6 +27,7 @@ from _task_interface import (
     RuntimeEnv,
     TaskArgs,
     TensorArgType,
+    get_element_size,
     scalar_to_uint64,
 )
 
@@ -49,6 +50,7 @@ __all__ = [
     "Tensor",
     "TensorArgType",
     "TensorTransfer",
+    "get_element_size",
     "scalar_to_uint64",
 ]
 

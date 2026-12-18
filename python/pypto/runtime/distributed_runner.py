@@ -52,8 +52,9 @@ from .window_sources import normalize_window_sources
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from _task_interface import CanonicalIdentity, TaskHandle
     from simpler.buffer import Tensor as WireTensor
-    from simpler.task_interface import TaskArgs
+    from simpler.task_interface import TaskArgs, TensorArgType
 
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
 
@@ -793,7 +794,7 @@ def _close_local_worker_after_error(w: Any, operation: str) -> None:
 
 def _register_callables(
     w: Any, sub_worker_fns: dict[str, Any], chip_callables: dict[str, Any]
-) -> tuple[dict[str, int], dict[str, int]]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Register SubWorker + Chip callables before ``w.init()``.
 
     Both must happen before ``w.init()`` so the L3 fork inherits the registry
@@ -986,9 +987,8 @@ def _run_l3_swimlane_two_pass(
     The two passes are two runs, and the ChipWorker child numbers its capture
     directories per process — so the graph pass's ``deps.json`` and the timing
     pass's records land in *different* ``rank{r}/d{k}`` directories. The DFX
-    marker counter mirrors that process-scoped numbering
-    (:func:`_reset_dfx_dispatch_state`), so each pass is marked where it lands.
-    :func:`_collect_l3_swimlane` still pairs the two captures from the child's
+    program catalog lets both passes use the executing CHIP callable as their
+    label source. :func:`_collect_l3_swimlane` pairs the captures from the child's
     identity sidecars; without that pairing the converter sees no task graph and
     renders a swimlane with no dependency edges.
 
@@ -1041,12 +1041,10 @@ def _run_l3_swimlane_two_pass(
 _RANK_DIR_GLOB = "rank*"
 _DISPATCH_DIR_GLOB = "d[0-9]*"
 
-# Written by ``_submit_chip`` into each dispatch dir and read back by
-# ``_collect_l3_swimlane``. ``rank{w}/d{k}`` records *where* a dispatch ran but not
-# *what* it ran, and a kernel's ``func_id`` only means something within one
-# ``next_levels/<program>`` — so naming a dispatch's tasks needs this marker
-# (issue #2169).
+# The legacy marker lives beside a capture. New captures join the prefix's
+# catalog to the child's callable identity, since d{k} follows execution order.
 _DISPATCH_PROGRAM_FILE = "dispatch_program.json"
+_DISPATCH_PROGRAMS_FILE = "dispatch_programs.json"
 _CLOSED_SWIMLANE_SESSION = ".pypto-swimlane-closed"
 
 # Written by the ChipWorker child into every capture directory it creates. The
@@ -1104,11 +1102,11 @@ def _reset_dfx_dispatch_state(
     *,
     dispatch_idx: dict[str, int] | None = None,
 ) -> None:
-    """Install the dispatch state :func:`_submit_chip` reads off ``orch``.
+    """Install per-run DFX state on ``orch``.
 
-    ``_dfx_dispatch_idx`` numbers each card's dispatches ``d0, d1, ...`` and must
-    mirror the ChipWorker child's ``local_capture_index``, which spans the
-    *process*. Callers on a long-lived child (prepared and persistent workers)
+    ``_dfx_dispatch_idx`` tracks the submit-order markers for legacy handles.
+    The ChipWorker child's ``local_capture_index`` spans the *process*.
+    Callers on a long-lived child (prepared and persistent workers)
     therefore pass the worker-owned dict here so the numbering continues across
     runs; the one-shot path, which forks a fresh child per pass, passes nothing
     and gets a fresh counter. Reset when the child resets.
@@ -1121,6 +1119,20 @@ def _reset_dfx_dispatch_state(
     """
     orch._dfx_dispatch_idx = {} if dispatch_idx is None else dispatch_idx
     orch._dfx_chip_names = {id(cid): name for name, cid in chip_cids.items()}
+    orch._dfx_chip_callables = chip_cids
+    orch._dfx_chip_digests = None
+    orch._dfx_program_prefixes = set()
+
+
+def _dispatch_program_catalog(chip_cids: dict[str, Any]) -> dict[str, str | None]:
+    names: dict[str, str | None] = {}
+    for name, cid in chip_cids.items():
+        digest = getattr(cid, "digest", None)
+        if isinstance(digest, bytes):
+            key = digest.hex()
+            # Different source names can register the same executable.
+            names[key] = None if key in names else name
+    return names
 
 
 def _record_dispatch_program(orch: Any, callable_id: Any, disp_dir: Path) -> None:
@@ -1154,6 +1166,44 @@ def _record_dispatch_program(orch: Any, callable_id: Any, disp_dir: Path) -> Non
         )
 
 
+def _prepare_chip_dfx(orch: Any, callable_id: Any, base: str, workers: Sequence[int]) -> dict[str, int]:
+    """Publish the name catalog, or prepare ordinal markers for legacy handles."""
+    digest = getattr(callable_id, "digest", None)
+    chip_cids = getattr(orch, "_dfx_chip_callables", None)
+    names = None
+    if isinstance(digest, bytes) and chip_cids is not None:
+        if orch._dfx_chip_digests is None:
+            orch._dfx_chip_digests = _dispatch_program_catalog(chip_cids)
+        names = orch._dfx_chip_digests
+    if names:
+        if base not in orch._dfx_program_prefixes:
+            prefix = Path(base)
+            staging = prefix / f".{_DISPATCH_PROGRAMS_FILE}.{uuid.uuid4().hex}"
+            try:
+                prefix.mkdir(parents=True, exist_ok=True)
+                staging.write_text(json.dumps(names, sort_keys=True), encoding="utf-8")
+                staging.replace(prefix / _DISPATCH_PROGRAMS_FILE)
+                orch._dfx_program_prefixes.add(base)
+            except OSError as exc:
+                logger.warning("Could not record CHIP program digests for %s: %s", prefix, exc)
+                with suppress(OSError):
+                    staging.unlink(missing_ok=True)
+        return {}
+
+    idx_map: dict[str, int] | None = getattr(orch, "_dfx_dispatch_idx", None)
+    if idx_map is None:
+        # A caller that bypassed orch_fn still needs per-card isolation.
+        idx_map = {}
+        orch._dfx_dispatch_idx = idx_map
+    updates: dict[str, int] = {}
+    for worker in workers:
+        rank_label = _dfx_rank_label(worker)
+        k = idx_map.get(rank_label, 0)
+        _record_dispatch_program(orch, callable_id, Path(base) / rank_label / f"d{k}")
+        updates[rank_label] = k + 1
+    return updates
+
+
 # Called from generated host_orch.py code (pyright cannot see those references).
 def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     orch: Any,
@@ -1164,7 +1214,7 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     *,
     ccu_bindings: list[Any] | tuple[Any, ...] | None = None,
 ) -> Any:
-    """``orch.submit_next_level`` that stamps each dispatch's DFX directory.
+    """Submit a single CHIP task and record DFX and ordering metadata.
 
     The runtime path helpers root every diagnostic artifact at a fixed filename
     under ``output_prefix`` (``<prefix>/pmu.csv`` etc.), so any two dispatches
@@ -1174,20 +1224,10 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     pinned to the same ``device``), and each re-init+finalize of the runtime's
     per-run collector rewrites the fixed-name file.
 
-    The ChipWorker child applies that ``rank{worker}/d{k}`` split itself, so
-    this wrapper only derives the same directory — for the marker below and the
-    offline post-pass — and forwards ``config`` untouched.
-
-    ``k`` comes from a per-card counter on ``orch`` that mirrors the child's own
-    ``local_capture_index``. Both are process-scoped: a prepared or persistent
-    worker carries the counter across runs, while a one-shot worker — which
-    forks a fresh child for each pass — starts it over. The marker
-    :func:`_record_dispatch_program` stamps therefore lands in the same
-    ``rank{w}/d{k}`` the child files that capture under, on the graph pass of a
-    swimlane two-pass; :func:`_collect_l3_swimlane` still resolves it through the
-    capture pairing.
-
-    When DFX is off (``output_prefix`` unset) the call is forwarded unchanged.
+    The ChipWorker child applies that split in execution order. The catalog
+    lets the post-pass name each capture from the child's actual callable
+    digest, even when the scheduler executes a group before an earlier single.
+    Older handles without digests use submit-order markers.
 
     The codegen routes every chip dispatch through this wrapper — a rank-pinned
     dispatch passes its rank, a comm-less one passes ``None`` and is resolved by
@@ -1197,23 +1237,159 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     bindings = {"ccu_bindings": ccu_bindings} if ccu_bindings is not None else {}
     worker = _resolve_chip_worker(orch, worker)
     base = config.output_prefix
-    if not base:
-        return orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
-    idx_map = getattr(orch, "_dfx_dispatch_idx", None)
-    if idx_map is None:
-        # Defensive: a caller that bypassed ``orch_fn`` (no reset) still gets
-        # per-card isolation, just without a guaranteed two-pass match.
-        idx_map = orch._dfx_dispatch_idx = cast("dict[str, int]", {})
-    rank_label = _dfx_rank_label(worker)
-    k = idx_map.get(rank_label, 0)
-    _record_dispatch_program(orch, callable_id, Path(f"{base}/{rank_label}/d{k}"))
+    updates = _prepare_chip_dfx(orch, callable_id, base, (worker,)) if base else None
+    history = getattr(orch, "_pypto_chip_writes", None)
+    if history is not None:
+        _wait_for_overlapping_chip_writes(task_args, history.get(worker, ()), grouped=False)
     handle = orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
-    # Advance only once the submit is accepted. A synchronous rejection creates
-    # no capture, so counting it would leave every later marker one directory
-    # ahead of the child's own numbering -- self-correcting when the counter was
-    # reset per run, permanent now that a prepared worker carries it across
-    # runs. The marker already at ``d{k}`` is overwritten by the next submit.
-    idx_map[rank_label] = k + 1
+    if updates:
+        # Advance legacy ordinals only after an accepted submission.
+        orch._dfx_dispatch_idx.update(updates)
+    if history is not None:
+        history.setdefault(worker, []).append((task_args, handle, False))
+    return handle
+
+
+def _chip_write_intervals(
+    args: TaskArgs, tags: tuple[TensorArgType, ...]
+) -> list[tuple[CanonicalIdentity, int, int]]:
+    """Return each tracked wire view's byte extent within its canonical backing."""
+    from simpler.task_interface import DataType, get_element_size  # noqa: PLC0415
+
+    intervals: list[tuple[CanonicalIdentity, int, int]] = []
+    for index in range(args.tensor_count()):
+        if args.tag(index) not in tags:
+            continue
+        tensor = args.tensor(index)
+        if not tensor.buffer.nbytes or 0 in tensor.shapes:
+            continue
+        start = tensor.byte_offset
+        elements = 1 + sum(
+            (dim - 1) * stride for dim, stride in zip(tensor.shapes, tensor.strides, strict=True)
+        )
+        element_bytes = get_element_size(DataType(tensor.dtype))
+        intervals.append((tensor.buffer.identity, start, start + elements * element_bytes))
+    return intervals
+
+
+def _wait_for_overlapping_chip_writes(
+    args: TaskArgs, history: Sequence[tuple[TaskArgs, TaskHandle, bool]], *, grouped: bool
+) -> None:
+    earlier_writes = [
+        (earlier, handle) for earlier, handle, earlier_grouped in history if grouped or earlier_grouped
+    ]
+    if not earlier_writes:
+        return
+    from simpler.task_interface import TensorArgType  # noqa: PLC0415
+
+    # INOUT already finds earlier writers through the native TensorMap. Pure
+    # outputs only register a producer. Group readiness can reorder same-worker
+    # dispatches on either side of the group, so add an ordering-only edge for
+    # overlapping pure outputs without forcing a read or a host-to-device copy.
+    outputs = (TensorArgType.OUTPUT, TensorArgType.OUTPUT_EXISTING)
+    targets = _chip_write_intervals(args, outputs)
+    if not targets:
+        return
+    writers = (*outputs, TensorArgType.INOUT)
+    for earlier, handle in earlier_writes:
+        if any(
+            ident == target and start < target_end and target_start < end
+            for ident, start, end in _chip_write_intervals(earlier, writers)
+            for target, target_start, target_end in targets
+        ):
+            args.add_dep_wait(handle)
+
+
+def _can_group_chip_dispatch(  # pyright: ignore[reportUnusedFunction]
+    orch: Any, workers: range, tensors: dict[str, Any], sources: tuple[tuple[str, bool, bool], ...]
+) -> bool:
+    """Check the runtime requirements for a leading-axis rank loop.
+
+    Each source names a HOST argument and records whether the chip uses a
+    leading-axis rank slice and whether it writes. A group loses tensor
+    dependencies between its members, so reject overlapping host ranges
+    involving a write unless all overlapping views partition bytes identically.
+    """
+    if len(workers) < 2 or not callable(getattr(orch, "submit_next_level_group", None)):
+        return False
+    is_remote_chip = getattr(orch._worker, "_is_remote_chip", None)
+    if is_remote_chip is not None and any(is_remote_chip(rank) for rank in workers):
+        # The MPI group transport has additional participation constraints.
+        return False
+
+    ranks = tuple(workers)
+    host_ranges: dict[tuple[int, int, int], bool] = {}
+    for name, sliced, writes in sources:
+        tensor = tensors[name]
+        if sliced and type(tensor) is StackedDeviceTensor:
+            # The submit-time provenance check enforces residency. Shards on
+            # different workers use distinct device dependency namespaces, and
+            # a shorter rank loop may use just the leading shards of the stack.
+            if tensor.worker_ids[: len(ranks)] != ranks:
+                return False
+            continue
+        # A single DeviceTensor names one child's allocation. Simpler requires
+        # that child to be the target worker even for an INPUT arg. A shared
+        # read-only tensor across ranks must therefore use host storage here.
+        if type(tensor) is not torch.Tensor or tensor.device.type != "cpu" or not tensor.is_contiguous():
+            return False
+        size = tensor.numel() * tensor.element_size()
+        row_bytes = 0
+        if sliced:
+            if tensor.ndim == 0 or tensor.shape[0] < len(ranks):
+                return False
+            row_bytes = size // tensor.shape[0]
+            size = len(ranks) * row_bytes
+        if size:
+            start = tensor.data_ptr()
+            interval = (start, start + size, row_bytes)
+            host_ranges[interval] = writes or host_ranges.get(interval, False)
+
+    # Equal partitions were merged above. Every slice stays within its rank's
+    # row, so two views of that row can overlap only inside the same dispatch.
+    # Keep the furthest ends to catch aliases across distinct partitions.
+    end_of_access = end_of_write = 0
+    for (start, end, _), writes in sorted(host_ranges.items()):
+        if start < end_of_write or (writes and start < end_of_access):
+            return False
+        end_of_access = max(end_of_access, end)
+        if writes:
+            end_of_write = max(end_of_write, end)
+    return True
+
+
+def _submit_chip_group(  # pyright: ignore[reportUnusedFunction]
+    orch: Any,
+    callable_id: Any,
+    members: list[tuple[TaskArgs, Sequence[Any] | None]],
+    config: Any,
+    *,
+    workers: list[int],
+) -> Any:
+    """Submit a guarded group in rank-loop order and publish its DFX metadata."""
+    args_list = [args for args, _ in members]
+    bindings = (
+        {
+            worker: bindings if bindings is not None else ()
+            for worker, (_, bindings) in zip(workers, members, strict=True)
+        }
+        if any(bindings is not None for _, bindings in members)
+        else {}
+    )
+    kwargs = {"ccu_bindings": bindings} if bindings else {}
+    history = getattr(orch, "_pypto_chip_writes", None)
+    if history is not None:
+        for worker, args in zip(workers, args_list, strict=True):
+            _wait_for_overlapping_chip_writes(args, history.get(worker, ()), grouped=True)
+    base = config.output_prefix
+    updates = _prepare_chip_dfx(orch, callable_id, base, workers) if base else None
+    handle = orch.submit_next_level_group(callable_id, args_list, config, workers=workers, **kwargs)
+    if history is not None:
+        for worker, args in zip(workers, args_list, strict=True):
+            history.setdefault(worker, []).append((args, handle, True))
+    if updates:
+        # A synchronous rejection must leave the next capture indices intact.
+        orch._dfx_dispatch_idx.update(updates)
     return handle
 
 
@@ -1221,6 +1397,8 @@ def _clear_dfx_dispatch_dirs(dfx_base: Path) -> None:
     """Remove stale dispatch directories for DFX calls that reuse a flat output prefix."""
     if not dfx_base.is_dir():
         return
+    with suppress(OSError):
+        (dfx_base / _DISPATCH_PROGRAMS_FILE).unlink(missing_ok=True)
     for rank_dir in dfx_base.glob(_RANK_DIR_GLOB):
         if not rank_dir.is_dir():
             continue
@@ -1232,10 +1410,24 @@ def _clear_dfx_dispatch_dirs(dfx_base: Path) -> None:
 def _read_dispatch_program(disp_dir: Path) -> str | None:
     """Name of the L2 program that ran this dispatch, or ``None`` if unrecorded.
 
-    Reads back the marker :func:`_record_dispatch_program` wrote. A missing or
-    malformed marker is not an error — it only means the labels for this dispatch
-    cannot be resolved (see :func:`_collect_l3_swimlane`).
+    Resolve the executing child's identity through the submitter's catalog.
+    Older artifacts without a catalog use the legacy per-directory marker.
     """
+    catalog = disp_dir.parent.parent / _DISPATCH_PROGRAMS_FILE
+    try:
+        names = json.loads(catalog.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        return None
+    else:
+        identity = _read_dispatch_identity(disp_dir)
+        digest = identity.get("callable_digest") if identity else None
+        if not isinstance(names, dict) or not isinstance(digest, str):
+            return None
+        program = cast("dict[str, object]", names).get(digest)
+        return program if isinstance(program, str) else None
+
     marker = disp_dir / _DISPATCH_PROGRAM_FILE
     if not marker.exists():
         return None
@@ -1526,8 +1718,8 @@ def _collect_l3_swimlane(
     per dispatch instead of overwriting down to the last.
 
     Kernel names are resolved **per dispatch**, from the ``kernel_config.py`` of
-    the ``next_levels/<program>`` that :func:`_record_dispatch_program` stamped on
-    that dispatch. ``func_id`` numbering restarts in every program, so a table
+    the ``next_levels/<program>`` matched to the child's callable digest.
+    ``func_id`` numbering restarts in every program, so a table
     merged across programs would relabel one program's tasks with another's names
     — silently and plausibly (issue #2169). A dispatch whose program cannot be
     resolved is therefore converted with anonymous labels rather than guessed
@@ -1684,8 +1876,7 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
         # worker-owned dict and its numbering continues (the child's
         # ``local_capture_index`` does the same); a one-shot call passes nothing
         # and gets a fresh counter, because its child is forked per pass. The
-        # same call publishes the callable -> L2 program names ``_submit_chip``
-        # stamps into each dispatch dir.
+        # same call exposes program names for attribution by callable digest.
         _reset_dfx_dispatch_state(orch, chip_cids, dispatch_idx=dfx_dispatch_idx)
         # Comm-less dispatches carry no rank, so ``_resolve_chip_worker`` hands
         # them out round-robin over the program's chips; both the count and the
