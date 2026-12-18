@@ -211,8 +211,8 @@ using auto_tile_matmul_l0::AlignStaticExtent;
 using auto_tile_matmul_l0::AnalyzeDelayedInputHazards;
 using auto_tile_matmul_l0::AnalyzeMatmul;
 using auto_tile_matmul_l0::BuildPipelineDbCPlan;
-using auto_tile_matmul_l0::DirectDefMap;
 using auto_tile_matmul_l0::DirectGmStoreInfo;
+using auto_tile_matmul_l0::DirectLoadDefs;
 using auto_tile_matmul_l0::DTypeBytes;
 using auto_tile_matmul_l0::IsStatic2DInSpaces;
 using auto_tile_matmul_l0::IsStatic2DTuple;
@@ -2312,10 +2312,12 @@ class AutoTileMutator : public IRMutator {
 
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
     const bool should_double_buffer_c = pipeline_dbc_plan_.count(op.get()) != 0;
-    // Recurse first: nested pipelines make their own local dbC decision. An
-    // enclosing pipeline does not inherit the marker and therefore does not
-    // multiply the accumulator buffering depth.
+    // An enclosing pipeline can clone the tail of an automatically tiled
+    // matmul. Remember it across nested loops and restore the sibling scope.
+    const bool saved = inside_pipeline_;
+    inside_pipeline_ = saved || op->kind_ == ForKind::Pipeline;
     auto visited = IRMutator::VisitStmt_(op);
+    inside_pipeline_ = saved;
     auto loop = As<ForStmt>(visited);
     if (!should_double_buffer_c || !loop) return visited;
 
@@ -2364,8 +2366,9 @@ class AutoTileMutator : public IRMutator {
     // reconstructible. Any store, computation, or control-flow statement is a
     // barrier. This preserves the snapshot across intervening effects while
     // allowing the common "load all operands, then matmul" form.
-    DirectDefMap direct_defs;
-    DirectDefMap load_defs;
+    DirectLoadDefs direct_defs;
+    direct_defs.inside_pipeline = inside_pipeline_;
+    auto& load_defs = direct_defs.loads;
     std::unordered_map<const Var*, size_t> load_indices;
     size_t read_only_run_start = 0;
     for (size_t i = 0; i < op->stmts_.size(); ++i) {
@@ -2384,7 +2387,7 @@ class AutoTileMutator : public IRMutator {
         if (def != load_defs.end() && def_index != load_indices.end() &&
             def_index->second >= read_only_run_start && uses != sibling_index.use_counts.end() &&
             uses->second == 1) {
-          direct_defs.emplace(bias.get(), def->second);
+          direct_defs.windowable_bias.emplace(bias.get(), def->second);
         }
       }
       read_only_run_start = i + 1;
@@ -2447,9 +2450,9 @@ class AutoTileMutator : public IRMutator {
       // the current SSA statement. The assignment Var remains the stable key
       // used to remove the original full load after a successful rewrite.
       if (auto current_assign = As<AssignStmt>(current)) {
-        auto def = direct_defs.find(current_assign->var_.get());
+        auto def = direct_defs.windowable_bias.find(current_assign->var_.get());
         auto current_call = As<Call>(current_assign->value_);
-        if (def != direct_defs.end() && current_call && IsOp(current_call, "tile.load")) {
+        if (def != direct_defs.windowable_bias.end() && current_call && IsOp(current_call, "tile.load")) {
           def->second = current_assign;
         }
       }
@@ -2721,6 +2724,7 @@ class AutoTileMutator : public IRMutator {
 
  private:
   std::unordered_set<const ForStmt*> pipeline_dbc_plan_;
+  bool inside_pipeline_ = false;
   const SiblingUseCounter& uses_;
   std::unordered_map<const Var*, std::string> delayed_input_hazards_;
 };

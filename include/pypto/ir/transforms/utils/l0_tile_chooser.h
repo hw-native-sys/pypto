@@ -190,6 +190,12 @@ struct L0TileConfig {
   bool allow_k_boundary = false;
 
   bool price_direct_store_edges = false;  ///< Use valid M/N edge sizes for exposed direct GM stores.
+  // When dbC is allowed, require a strict win over all single-C schedules.
+  // For nested output pipelines, include both copies of an odd inner tail's
+  // moving operand in the L0A or L0B capacity check.
+  // With calibrated edge costs, charge peeled stores outside the pipeline.
+  // With uniform pricing, require compute savings to cover extra store issues.
+  bool model_direct_store_buffering = false;
 };
 
 /**
@@ -262,10 +268,10 @@ struct L0TileResult {
 };
 
 /**
- * @brief Pick the minimum-wall L0 GEMM design point under the roofline model.
+ * @brief Pick an L0 GEMM schedule using the roofline model and buffering policy.
  *
  * Scores the roofline cost model (see DESIGN_SPACE.md in the pto-isa cost-model
- * study) over the design space and returns the minimum-wall design point
+ * study) over the design space and returns the selected design point
  *   P = (m, n, k, stationarity, dbC),
  * where dbA / dbB are derived from `stationarity` (moving operand -> depth 2,
  * stationary -> depth 1). Inner prefetch depth is at most 2; an enclosing
@@ -312,11 +318,17 @@ struct L0TileResult {
  *                = max(compute, C_drain)
  *                  + min(compute, C_drain)/T                 (dbC == 2)
  *          where T = ceil(M/m)*ceil(N/n); the second term is the one-tile
- *          pipeline fill/drain bubble.
+ *          pipeline fill/drain bubble. With model_direct_store_buffering
+ *          and price_direct_store_edges, only
+ *          adjacent full windows overlap. Each peeled window pays its own
+ *          store and one average tile of compute outside the pipeline.
  *      with kt = mad_k_fractal_bytes/bytes_a, cpr = bytes_a/2. Ties break by lex
  *      (padded_compute, ceil(K/k), C_load, -m*n, -k) -- the C_load key picks the
  *      lower-hidden-load aspect among MAD-bound (m,n)<->(n,m) ties.
- *   4. Pick the global minimum-wall point across all enumerated combinations.
+ *   4. Pick the minimum-wall point. With model_direct_store_buffering, compare
+ *      the best single and buffered schedules separately. Under uniform pricing,
+ *      require exposed compute savings across complete tiles to exceed the
+ *      issue overhead of any extra stores before adopting the buffered winner.
  *      A-stationary / B-stationary require k == K (operand residency). dbC = 2
  *      additionally requires at least two full tiles on the moving inner axis
  *      and k == K. Richer regimes are searched when the output-stationary

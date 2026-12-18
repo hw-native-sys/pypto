@@ -471,9 +471,8 @@ def compile(  # noqa: PLR0913
             buffer. MX Cube operators require PYPTO or DSA_RP.
         enable_pypto_l0c_double_buffer: Legacy compatibility flag. ``None``
             inherits the stored setting from an outer ``PassContext`` (else
-            ``False``). Automatic dbC is disabled for PYPTO and DSA_RP;
-            PTOAS retains its existing selection independently of this flag.
-            Explicit buffering is preserved.
+            ``False``). The planner selects L0C buffering independently of
+            this flag and preserves explicit buffering.
         enable_software_pipeline: Lower eligible pipeline loops with explicit
             prefetch and rotating slots instead of unrolling. ``None`` inherits
             the active ``PassContext`` setting, or defaults to ``False``. Requires

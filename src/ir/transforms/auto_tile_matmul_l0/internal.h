@@ -42,10 +42,14 @@ namespace auto_tile_matmul_l0 {
 // Private contracts shared by selection, IR emission, and pipeline planning.
 inline constexpr const char* kPassName = "AutoTileMatmulL0";
 
-/// Direct sibling definitions visible to one SeqStmts-level matmul rewrite.
-/// Bias N-tiling uses this to prove that a Mat bias came from a natural
-/// ``tile.load`` and can therefore be reloaded as an independent legal window.
-using DirectDefMap = std::unordered_map<const Var*, AssignStmtPtr>;
+/// Sibling loads distinguish GM inputs from a forwarded Mat scratch buffer.
+/// Reconstructing a bias window additionally requires proof that the load
+/// is single-use and moving it preserves its input snapshot.
+struct DirectLoadDefs {
+  std::unordered_map<const Var*, AssignStmtPtr> loads;
+  std::unordered_map<const Var*, AssignStmtPtr> windowable_bias;
+  bool inside_pipeline = false;  ///< An enclosing source pipeline can replicate this sequence.
+};
 
 enum class MatmulKind {
   kFresh,
@@ -177,7 +181,7 @@ uint32_t DTypeBytes(const DataType& dt);
 std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary = false,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment = std::nullopt,
-    const DirectDefMap* direct_defs = nullptr, bool restrict_output_grid = false,
+    const DirectLoadDefs* direct_defs = nullptr, bool restrict_output_grid = false,
     bool keep_output_shape = false, const ForStmtPtr& source_reduction = nullptr,
     const std::optional<DirectGmStoreInfo>& direct_store = std::nullopt,
     const char* full_output_reason = nullptr);

@@ -691,12 +691,13 @@ Pass LegalizeTileCast();
  * ``tile.matmul_acc`` calls with caller-owned accumulators remain deferred with
  * ``PH-AT-006``.
  *
- * Full-K M/N grids may use output-, A-, or B-stationary loop orders.  Automatic
- * L0C double-buffering is excluded before candidate enumeration under PYPTO and
- * DSA_RP. PTOAS retains its existing dbC selection for native allocator
- * compatibility, independently of the stored legacy flag. Under PYPTO, chained
- * Mat-scratch producers remain output-stationary to avoid the allocator offset-packing
- * limitation tracked by issue #1908.
+ * Full-K M/N grids may use output-, A-, or B-stationary loop orders.  PYPTO
+ * considers L0C double buffering for eligible BF16 matmuls that store a full
+ * FP32 result directly to ND global memory.  DSA_RP uses a single accumulator
+ * and PTOAS retains its native allocator policy.  The legacy flag does not
+ * affect automatic selection.  Under PYPTO, chained Mat-scratch producers
+ * remain output-stationary to avoid the allocator offset-packing limitation
+ * tracked by issue #1908.
  * DSA_RP and PTOAS retain operand-stationary choices; this does not guarantee
  * that the native PTOAS allocator can repack every sequential buffer sequence.
  *

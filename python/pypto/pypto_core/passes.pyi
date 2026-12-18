@@ -324,9 +324,8 @@ class PassContext:
         """Create a PassContext with instruments and pass configuration (incl. memory planner).
 
         ``enable_pypto_l0c_double_buffer`` remains a stored compatibility
-        flag. Automatic dbC is disabled for PYPTO and DSA_RP; PTOAS retains
-        its existing selection independently of this flag. Explicit buffering
-        declarations are preserved.
+        flag. Automatic L0C selection is independent of this flag. Explicit
+        buffering declarations are preserved.
 
         ``runtime`` selects the target Simpler runtime ABI; its wire name is
         what lands in ``RUNTIME_CONFIG["runtime"]`` in the generated
@@ -658,8 +657,8 @@ def auto_tile_matmul_l0() -> Pass:
     f32-to-bf16/f16 ``rint`` casts fold into the FIXPIPE writeback.
 
     Full-K grids support output-, A-, and B-stationary schedules. Automatic
-    dbC is excluded before selection for PYPTO and DSA_RP; PTOAS retains its
-    existing selection independently of the legacy flag. Eligible calls
+    dbC is considered for eligible PYPTO BF16 direct stores to FP32.
+    DSA_RP uses single C and PTOAS retains its existing selection. Eligible calls
     require static 2D operands with B in Mat and A in Mat or Vec. When the
     chooser returns the full ``(M, N, K)`` shape, no tiling rewrite is needed,
     although a chained result may still be remapped to Mat by the compatible
@@ -1120,6 +1119,11 @@ class l0_tile_chooser:
         replication, independently of that arithmetic count.
         ``independent_output_tiles`` reloads both operands per output reduction
         and excludes held-panel and dbC schedules not implemented by that route.
+        ``model_direct_store_buffering`` compares the best single and double
+        buffer schedules and keeps one buffer on ties. Nested output pipelines
+        must fit the replicated odd inner tail in L0A or L0B. With uniform store
+        pricing, compute savings must cover the cost of extra store issues.
+        ``price_direct_store_edges`` uses actual boundary costs instead.
         """
 
         M: int
@@ -1154,6 +1158,7 @@ class l0_tile_chooser:
         bw_a: float
         bw_b: float
         price_direct_store_edges: bool
+        model_direct_store_buffering: bool
         bw_drain: float
         drain_fixed_cycles: float
         drain_row_cycles: float
@@ -1182,7 +1187,7 @@ class l0_tile_chooser:
 
     @staticmethod
     def choose_l0_tile(config: L0TileConfig) -> L0TileResult:
-        """Pick the minimum-wall L0 GEMM design point under the roofline cost model."""
+        """Pick an L0 GEMM schedule using the roofline model and buffering policy."""
 
 __all__ = [
     "IRProperty",

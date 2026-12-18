@@ -99,7 +99,7 @@ void CheckExplicitL0OperandCapacity(const VarPtr& operand, const TileTypePtr& ti
 std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment,
-    const DirectDefMap* direct_defs, bool restrict_output_grid, bool keep_output_shape,
+    const DirectLoadDefs* direct_defs, bool restrict_output_grid, bool keep_output_shape,
     const ForStmtPtr& source_reduction, const std::optional<DirectGmStoreInfo>& direct_store,
     const char* full_output_reason) {
   auto call = As<Call>(assign->value_);
@@ -183,8 +183,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
       return std::nullopt;
     }
     if (bias_tile->GetMemorySpace() == MemorySpace::Mat && direct_defs) {
-      auto def = direct_defs->find(bias_var.get());
-      if (def != direct_defs->end()) {
+      auto def = direct_defs->windowable_bias.find(bias_var.get());
+      if (def != direct_defs->windowable_bias.end()) {
         auto candidate = As<Call>(def->second->value_);
         if (candidate && IsOp(candidate, "tile.load") && candidate->args_.size() == 4) {
           auto offsets = As<MakeTuple>(candidate->args_[1]);
@@ -404,13 +404,10 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // PTOAS retain the operand-stationary candidates.
   cfg.allow_a_stationary = !force_output_stationary;
   cfg.allow_b_stationary = !force_output_stationary;
-  // PyPTO and DSA-RP select their genuine single-C optimum at full capacity,
-  // rather than strip buffering from geometry chosen at half capacity. Preserve
-  // PTOAS's existing dbC enumeration: forcing its chained Mat-scratch kernels
-  // to single-C exposes an unhandled native operand-allocation limitation.
-  // This is planner compatibility, not a claim that PTOAS dbC is faster. The
-  // legacy PyPTO opt-in does not alter either planner policy.
-  cfg.allow_double_buffer_c = ctx && ctx->GetMemoryPlanner() == MemoryPlanner::PtoAS;
+  // Keep PTOAS's native allocator policy, including chained Mat scratch.
+  // PyPTO can additionally opt in once the direct store is proven below.
+  const MemoryPlanner planner = ctx ? ctx->GetMemoryPlanner() : MemoryPlanner::PyPTO;
+  cfg.allow_double_buffer_c = planner == MemoryPlanner::PtoAS;
   // tile.matmul_acc threads the caller's accumulator into the K-loop's
   // iter-arg, so each invocation reads C from L1 at start and writes back at
   // end (gamma_c = 2 in the chooser's traffic model).  Plain tile.matmul
@@ -496,15 +493,30 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   const bool has_fp32_drain =
       out_tile->dtype_ == DataType::FP32 && rhs_tile->dtype_ == input_dtype &&
       (input_dtype == DataType::BF16 || input_dtype == DataType::FP16 || input_dtype == DataType::FP32);
-  if (cost_model.price_direct_store_edges && direct_store && has_fp32_drain) {
+  if (direct_store && has_fp32_drain) {
     const auto dst = AsTensorTypeLike(direct_store->call->args_[2]->GetType());
     const auto rows = As<ConstInt>(output_valid_shape[0]);
     const auto cols = As<ConstInt>(output_valid_shape[1]);
     // A partial or symbolic valid rectangle may clip the physical chooser grid further.
-    cfg.price_direct_store_edges =
+    const bool full_store =
         dst && dst->dtype_ == DataType::FP32 &&
         (!dst->tensor_view_ || dst->tensor_view_->layout == TensorLayout::ND || direct_store->is_nz()) &&
         rows && cols && rows->value_ == M && cols->value_ == N;
+    cfg.price_direct_store_edges = cost_model.price_direct_store_edges && full_store;
+    // Only a fresh, unbound result with a sole ND store can use the measured
+    // BF16 schedule. Keep caller-owned accumulators, reductions and Mat scratch
+    // on their existing allocation paths, regardless of the legacy flag.
+    // A source pipeline can clone a peeled inner matmul and keep another
+    // accumulator live alongside the two slots budgeted by the chooser.
+    const bool direct_bf16_inputs = input_dtype == DataType::BF16 &&
+                                    lhs_tile->GetMemorySpace() == MemorySpace::Mat && direct_defs &&
+                                    !direct_defs->inside_pipeline && direct_defs->loads.count(lhs.get()) &&
+                                    direct_defs->loads.count(rhs.get());
+    if (planner == MemoryPlanner::PyPTO && kind == MatmulKind::kFresh && direct_bf16_inputs && full_store &&
+        !direct_store->is_nz() && !source_reduction && !keep_output_shape && !full_output_reason) {
+      cfg.allow_double_buffer_c = true;
+      cfg.model_direct_store_buffering = true;
+    }
   }
 
   if (direct_store && direct_store->is_nz()) {

@@ -2168,15 +2168,11 @@ class TestAutoTileMatmulL0MNTiling:
             f"reversed def/store-chain mismatch: max abs diff {(out - expected).abs().max().item():.3e}"
         )
 
-    def test_mn_tiling_full_k_row_outer_pipelined(self):
-        """Full-K (k == K) M/N tiling emits **nested pipelined loops** — outer rows,
-        inner cols, both ``ForKind::Pipeline`` stage=2 — so ``LowerPipelineLoops``
-        double-buffers both operand extracts (the pto-isa cost model's ~15% win).
-
-        384×640 @ 64 BF16 on Ascend910: the roofline chooser picks (m=192, n=160,
-        k=64), a divisible 2×4 grid (output [384,640] FP32 overflows L0c). The left
-        panel (192×64) is not smaller than the right (64×160), so A is stationary
-        and the M-row loop is the outer one."""
+    @pytest.mark.parametrize(
+        "planner,held", [(passes.MemoryPlanner.DSA_RP, "A"), (passes.MemoryPlanner.PYPTO, "B")]
+    )
+    def test_mn_tiling_full_k_outer_pipelined(self, planner, held):
+        """The preferred traversal changes with the accumulator budget. Both extracts pipeline."""
 
         _backend.reset_for_testing()
         _backend.set_backend_type(BackendType.Ascend910)
@@ -2200,12 +2196,11 @@ class TestAutoTileMatmulL0MNTiling:
                 out = pl.store(c, [0, 0], out)
                 return out
 
-        After = passes.auto_tile_matmul_l0()(Before)
-        _assert_ssa_valid(After, "test_full_k_row_outer")
+        with passes.PassContext([], memory_planner=planner):
+            After = passes.auto_tile_matmul_l0()(Before)
+        _assert_ssa_valid(After, "test_full_k_outer")
         _assert_pipelined_full_k(After, n_pipeline_levels=2)
-        # The traversal-cost rule keeps A stationary (rows outer) here: the chosen
-        # tile makes row traversal no more expensive than column.
-        assert _full_k_stationary_operand(After) == "A", "expected A-stationary (row-outer) traversal"
+        assert _full_k_stationary_operand(After) == held
 
         torch = pytest.importorskip("torch")
         from pypto.debug import torch_codegen  # noqa: PLC0415
@@ -2466,11 +2461,11 @@ class TestAutoTileMatmulL0MNTiling:
                 out_peel: pl.Tensor[[256, 544], pl.FP32] = pl.store(c_peel, [0, 512], out_oy)
                 return out_peel
 
-        After = passes.auto_tile_matmul_l0()(Before)
-        ir.assert_structural_equal(After, Expected)
-        # The chooser's single-buffered A tile must also allocate without an L0A
-        # overflow through the full pipeline (A = 64 KB single-buffered; double-
-        # buffering it, 128 KB, would exceed the 64 KB L0A).
+        # Single C permits a held 64 KiB A. Check allocation for both schedules.
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+            After = passes.auto_tile_matmul_l0()(Before)
+            ir.assert_structural_equal(After, Expected)
+            assert PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before) is not None
         assert PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before) is not None
 
         torch = pytest.importorskip("torch")
@@ -2555,8 +2550,11 @@ class TestAutoTileMatmulL0MNTiling:
                     out_oy = pl.yield_(out_iy)
                 return out_oy
 
-        After = passes.auto_tile_matmul_l0()(Before)
-        ir.assert_structural_equal(After, Expected)
+        # Single C permits a held 64 KiB B. Check allocation for both schedules.
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+            After = passes.auto_tile_matmul_l0()(Before)
+            ir.assert_structural_equal(After, Expected)
+            assert PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before) is not None
         assert PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before) is not None
 
         torch = pytest.importorskip("torch")
@@ -2677,7 +2675,7 @@ class TestAutoTileMatmulL0MNTiling:
         ("planner", "M", "K", "N", "held_m", "outer_loop", "inner_loop", "double_buffer_c"),
         [
             (
-                passes.MemoryPlanner.PYPTO,
+                passes.MemoryPlanner.DSA_RP,
                 256,
                 128,
                 544,
@@ -2685,6 +2683,16 @@ class TestAutoTileMatmulL0MNTiling:
                 "pl.range(0, 256, 256,",
                 "pl.pipeline(0, 512, 128,",
                 False,
+            ),
+            (
+                passes.MemoryPlanner.PYPTO,
+                48,
+                352,
+                96,
+                48,
+                "pl.range(0, 48, 48,",
+                "pl.pipeline(0, 96, 32,",
+                True,
             ),
             (
                 passes.MemoryPlanner.PTOAS,
@@ -2746,7 +2754,7 @@ class TestAutoTileMatmulL0MNTiling:
         ("planner", "M", "K", "N", "held_n", "outer_loop", "inner_loop", "double_buffer_c"),
         [
             (
-                passes.MemoryPlanner.PYPTO,
+                passes.MemoryPlanner.DSA_RP,
                 192,
                 64,
                 512,
@@ -2754,6 +2762,16 @@ class TestAutoTileMatmulL0MNTiling:
                 "pl.range(0, 512, 512,",
                 "pl.pipeline(0, 192, 64,",
                 False,
+            ),
+            (
+                passes.MemoryPlanner.PYPTO,
+                64,
+                80,
+                256,
+                256,
+                "pl.range(0, 256, 256,",
+                "pl.pipeline(0, 64, 32,",
+                True,
             ),
             (
                 passes.MemoryPlanner.PTOAS,
@@ -2830,7 +2848,7 @@ class TestAutoTileMatmulL0MNTiling:
         ],
     )
     def test_system_shapes_emit_planner_selected_tile(self, planner, pypto_dbc, M, N):
-        """PTOAS retains dbC; the in-tree planners search the full single-C budget."""
+        """For FP32, both in-tree planners retain the full single-C budget."""
         K = 64
         _backend.reset_for_testing()
         _backend.set_backend_type(BackendType.Ascend910)
@@ -2888,20 +2906,9 @@ class TestAutoTileMatmulL0MNTiling:
             ),
         ],
     )
-    def test_full_k_direct_gm_keeps_one_l0c_accumulator(self, source_path):
-        """Full-K direct-GM tiling keeps **one** L0C accumulator through the whole
-        pipeline.  The stage-2 inner loop sets ``overlap_stores=false`` so
-        ``CanonicalizeIOOrder`` schedules each store adjacent to its matmul
-        (``matmul_i, store_i, matmul_{i+1}, …``) instead of floating both stores
-        below both matmuls — the latter co-lives two ``[m,n]`` results
-        (``2·m·n·bytes_c``) while the chooser budgets a single L0C buffer
-        (``double_buffer_c=false``), overflowing allocation.
-
-        320×320 @ 64 BF16: chooser picks m=n=160 → C tile = 160·160·4 = 100 KB.
-        One accumulator (100 KB) fits L0C (128 KB); two (200 KB) would not.  The
-        full Default pipeline raised an Acc-overflow before the one-accumulator
-        schedule; here it must allocate cleanly, and the moving-operand extract
-        stays double-buffered (hoisted Load tier)."""
+    @pytest.mark.parametrize("dtype", [pl.FP16, pl.BF16])
+    def test_full_k_direct_gm_accumulator_schedule(self, source_path, dtype):
+        """PyPTO interleaves FP16 stores and pairs BF16 stores when the two smaller tiles fit."""
 
         _backend.reset_for_testing()
         _backend.set_backend_type(BackendType.Ascend910)
@@ -2911,14 +2918,14 @@ class TestAutoTileMatmulL0MNTiling:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                lhs: pl.Tensor[[320, 64], pl.BF16],
-                rhs: pl.Tensor[[64, 320], pl.BF16],
+                lhs: pl.Tensor[[320, 64], dtype],
+                rhs: pl.Tensor[[64, 320], dtype],
                 out: pl.Out[pl.Tensor[[320, 320], pl.FP32]],
             ) -> pl.Tensor[[320, 320], pl.FP32]:
-                lhs_mat: pl.Tile[[320, 64], pl.BF16, pl.Mem.Mat] = pl.tile.load(
+                lhs_mat: pl.Tile[[320, 64], dtype, pl.Mem.Mat] = pl.tile.load(
                     lhs, [0, 0], [320, 64], target_memory=pl.Mem.Mat
                 )
-                rhs_mat: pl.Tile[[64, 320], pl.BF16, pl.Mem.Mat] = pl.tile.load(
+                rhs_mat: pl.Tile[[64, 320], dtype, pl.Mem.Mat] = pl.tile.load(
                     rhs, [0, 0], [64, 320], target_memory=pl.Mem.Mat
                 )
                 c: pl.Tile[[320, 320], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lhs_mat, rhs_mat)
@@ -2930,19 +2937,13 @@ class TestAutoTileMatmulL0MNTiling:
         before = pl.parse_program(ir.python_print(Before), filename=source_path)
         ir.assert_structural_equal(before, Before)
 
-        # The full Default pipeline must allocate without an L0C (Acc) overflow.
-        # (Pre-fix this raised "Acc buffer usage (204800 bytes) exceeds platform
-        # limit (131072 bytes)" — 2× the 100 KB C tile.)
-        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
-        assert result is not None
-
-        # Structural check on the one-accumulator schedule: after pipeline lowering
-        # + IO canonicalization the operand extracts hoist (double-buffered) and
-        # each store interleaves with its matmul (one C), not floating to the end.
-        prog = passes.auto_tile_matmul_l0()(before)
-        prog = passes.infer_tile_memory_space()(prog)
-        prog = passes.lower_pipeline_loops()(prog)
-        prog = passes.canonicalize_io_order()(prog)
+        # The Default pipeline must fit the selected accumulators into the physical L0C budget.
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            assert PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before) is not None
+            prog = passes.auto_tile_matmul_l0()(before)
+            prog = passes.infer_tile_memory_space()(prog)
+            prog = passes.lower_pipeline_loops()(prog)
+            prog = passes.canonicalize_io_order()(prog)
         assert source_path in ir.python_print(prog)
         seq: list[str] = []
 
@@ -2965,10 +2966,14 @@ class TestAutoTileMatmulL0MNTiling:
                 super().visit_assign_stmt(op)
 
         ScheduleOps().visit_program(prog)
-        # Every matmul is immediately followed by its store (interleaved one-C),
-        # and no two matmuls are adjacent (which would mean two live accumulators).
         matmul_idxs = [i for i, op in enumerate(seq) if op == "matmul"]
         assert matmul_idxs, "expected matmuls in the lowered full-K schedule"
+        assert seq.count("store") == len(matmul_idxs)
+        if dtype == pl.BF16:
+            # Two paired drains in the full rectangle, then four independent peeled stores.
+            schedule = [op for op in seq if op != "extract"]
+            assert schedule == ["matmul", "matmul", "store", "store"] * 2 + ["matmul", "store"] * 4
+            return
         for i in matmul_idxs:
             assert i + 1 < len(seq) and seq[i + 1] == "store", (
                 f"matmul at {i} not immediately followed by its store (two-accumulator schedule): {seq}"
@@ -4141,46 +4146,169 @@ class TestAutoTileMatmulL0OperandKAlignment:
         ir.assert_structural_equal(after, Before)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
-@pytest.mark.parametrize("legacy_opt_in", [False, True])
-@pytest.mark.parametrize("shape", [(128, 512, 384), (64, 288, 384), (64, 256, 80)])
-def test_automatic_dbc_disabled_for_in_tree_planners(planner, legacy_opt_in, shape):
-    """The legacy opt-in must not shrink a single-C tile to the dbC capacity."""
-    _backend.reset_for_testing()
-    _backend.set_backend_type(BackendType.Ascend910)
-    M, N, K = shape
+def _direct_store_program(dtype, m, k, n):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            lhs: pl.Tensor[[m, k], dtype],
+            rhs: pl.Tensor[[k, n], dtype],
+            out: pl.Out[pl.Tensor[[m, n], pl.FP32]],
+        ) -> pl.Tensor[[m, n], pl.FP32]:
+            a = pl.tile.load(lhs, [0, 0], [m, k], target_memory=pl.Mem.Mat)
+            b = pl.tile.load(rhs, [0, 0], [k, n], target_memory=pl.Mem.Mat)
+            c = pl.tile.matmul(a, b)
+            out = pl.tile.store(c, [0, 0], out)
+            return out
+
+    return Before
+
+
+class TestDirectStoreWithoutContext:
+    @pytest.fixture(autouse=True)
+    def pass_verification_context(self):
+        """Override the shared fixture so the standalone pass sees no PassContext."""
+        yield
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+    def test_defaults_to_pypto(self, ascend_backend):
+        before = _direct_store_program(pl.BF16, 512, 192, 512)
+        assert passes.PassContext.current() is None
+        standalone = passes.auto_tile_matmul_l0()(before)
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            explicit = passes.auto_tile_matmul_l0()(before)
+
+        assert '"pipeline_double_buffer_c": True' in ir.python_print(standalone)
+        ir.assert_structural_equal(standalone, explicit)
+
+
+@pytest.mark.parametrize("m,n", [(384, 384), (256, 640)])
+@pytest.mark.parametrize("enable_buffer_ir", [False, True])
+def test_direct_store_odd_inner_tail_fits_moving_operand(ascend_backend, m, n, enable_buffer_ir):
+    """A pipelined outer loop would keep four 32 KiB Left or Right panels live on Ascend910."""
+    before = _direct_store_program(pl.BF16, m, 128, n)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=enable_buffer_ir):
+        tiled = passes.auto_tile_matmul_l0()(before)
+        _assert_pipelined_full_k(tiled, n_pipeline_levels=1)
+        assert '"pipeline_double_buffer_c": True' in ir.python_print(tiled)
+        # Exercise the actual tail splicing, IO scheduling and address allocation.
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
+
+
+@pytest.mark.parametrize("enable_buffer_ir", [False, True])
+def test_direct_store_inside_source_pipeline_keeps_single_c(ascend_backend, enable_buffer_ir):
+    """A source pipeline can replicate the third 64 KiB Acc alongside the inner pair."""
 
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            lhs: pl.Tensor[[M, K], pl.BF16],
-            rhs: pl.Tensor[[K, N], pl.BF16],
-            out: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-        ) -> pl.Tensor[[M, N], pl.FP32]:
-            a = pl.tile.load(lhs, [0, 0], [M, K], target_memory=pl.Mem.Mat)
-            b = pl.tile.load(rhs, [0, 0], [K, N], target_memory=pl.Mem.Mat)
-            c = pl.tile.matmul(a, b)
-            out = pl.tile.store(c, [0, 0], out)
+            lhs: pl.Tensor[[384, 64], pl.BF16],
+            rhs: pl.Tensor[[64, 256], pl.BF16],
+            out: pl.Out[pl.Tensor[[384, 256], pl.FP32]],
+        ) -> pl.Tensor[[384, 256], pl.FP32]:
+            for i in pl.pipeline(0, 384, 192, stage=2):
+                a = pl.tile.load(lhs, [i, 0], [192, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(rhs, [0, 0], [64, 256], target_memory=pl.Mem.Mat)
+                c = pl.tile.matmul(a, b)
+                out = pl.tile.store(c, [i, 0], out)
             return out
 
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=enable_buffer_ir):
+        tiled = passes.auto_tile_matmul_l0()(Before)
+        assert "pipeline_double_buffer_c" not in ir.python_print(tiled)
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+
+
+@pytest.mark.parametrize(
+    "target,dtype,m,k,n,buffered_tile",
+    [
+        (BackendType.Ascend910, pl.BF16, 512, 192, 512, (64, 128)),
+        (BackendType.Ascend950, pl.BF16, 512, 192, 512, (128, 64)),
+        (BackendType.Ascend910, pl.BF16, 512, 64, 512, (64, 256)),
+        (BackendType.Ascend950, pl.BF16, 512, 64, 512, (256, 128)),
+        (BackendType.Ascend910, pl.BF16, 256, 128, 544, (128, 128)),
+        (BackendType.Ascend950, pl.BF16, 256, 128, 544, (128, 192)),
+        (BackendType.Ascend910, pl.BF16, 192, 64, 512, (64, 256)),
+        (BackendType.Ascend950, pl.BF16, 192, 64, 512, (64, 512)),
+        # Three inner trips without an enclosing source pipeline still fit.
+        (BackendType.Ascend910, pl.BF16, 192, 64, 256, (64, 256)),
+        # The 48x256 candidate peels seven stores outside its five-tile pipeline.
+        (BackendType.Ascend910, pl.BF16, 272, 32, 416, None),
+        # Five A5 stores replace two. Only the first four run in the pipeline.
+        (BackendType.Ascend950, pl.BF16, 272, 64, 304, None),
+        (BackendType.Ascend950, pl.BF16, 272, 48, 304, None),
+        # More work per tile or a full fifth tile pays for the same three extra stores.
+        (BackendType.Ascend950, pl.BF16, 272, 96, 304, (272, 64)),
+        (BackendType.Ascend950, pl.BF16, 272, 64, 320, (272, 64)),
+        (BackendType.Ascend910, pl.FP16, 512, 192, 512, None),
+        # A5 FP32 would replace one write with 32 or 16 small writes.
+        (BackendType.Ascend950, pl.FP32, 64, 384, 256, None),
+        (BackendType.Ascend950, pl.FP32, 128, 384, 64, None),
+    ],
+)
+def test_pypto_direct_store_buffering(target, dtype, m, k, n, buffered_tile):
+    """Check both tile geometry and the direct-store policy for issue #3833."""
+    _backend.reset_for_testing()
+    _backend.set_backend_type(target)
+
+    before = _direct_store_program(dtype, m, k, n)
+
+    # Inspect Tile IR allocations before supported kernels lower to Buffer IR.
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False):
+        after = passes.auto_tile_matmul_l0()(before)
+        allocated = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP):
+        single = passes.auto_tile_matmul_l0()(before)
+    assert "pipeline_double_buffer_c" not in ir.python_print(single)
+    sizes = [
+        int(size)
+        for size in re.findall(r"pl\.tile\.alloc\(pl\.Mem\.Acc, (\d+)\)", ir.python_print(allocated))
+    ]
+    text = ir.python_print(after)
+    if buffered_tile is None:
+        ir.assert_structural_equal(after, single)
+        assert len(sizes) == 1
+    else:
+        assert '"pipeline_double_buffer_c": True' in text
+        assert f"pl.Tile[{list(buffered_tile)}, pl.FP32, pl.Mem.Acc]" in text
+        assert "pl.tile.matmul_acc(" not in text
+        assert sizes == [buffered_tile[0] * buffered_tile[1] * 4] * 2
+    _assert_ssa_valid(after, "pypto_direct_store_buffering")
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("legacy_opt_in", [False, True])
+@pytest.mark.parametrize(
+    "shape,pypto_buffered", [((128, 512, 384), False), ((64, 288, 384), True), ((64, 256, 80), True)]
+)
+def test_automatic_dbc_policy_ignores_legacy_opt_in(planner, legacy_opt_in, shape, pypto_buffered):
+    """The planner and direct store determine the schedule independently of the legacy flag."""
+    _backend.reset_for_testing()
+    _backend.set_backend_type(BackendType.Ascend910)
+    m, n, k = shape
+    before = _direct_store_program(pl.BF16, m, k, n)
+
     with passes.PassContext([], memory_planner=planner, enable_pypto_l0c_double_buffer=legacy_opt_in):
-        after = passes.auto_tile_matmul_l0()(Before)
-    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
-        expected = passes.auto_tile_matmul_l0()(Before)
+        after = passes.auto_tile_matmul_l0()(before)
+    with passes.PassContext([], memory_planner=planner):
+        expected = passes.auto_tile_matmul_l0()(before)
     ir.assert_structural_equal(after, expected)
     text = ir.python_print(after)
-    assert "pipeline_double_buffer_c" not in text
+    assert ('"pipeline_double_buffer_c": True' in text) == (
+        planner == passes.MemoryPlanner.PYPTO and pypto_buffered
+    )
     assert "pipeline_membership" not in text
     assert "slots=2" not in text
     assert "pl.tile.matmul" in text
-    _assert_ssa_valid(after, "automatic_dbc_disabled")
+    _assert_ssa_valid(after, "automatic_dbc_policy")
 
 
 @pytest.mark.parametrize("legacy_opt_in", [False, True])
 def test_ptoas_retains_automatic_dbc_independently_of_legacy_flag(legacy_opt_in):
-    """Keep the historical full-K dbC choice only for the native planner."""
+    """Keep the native planner's historical FP32 full-K dbC choice."""
     _backend.reset_for_testing()
     _backend.set_backend_type(BackendType.Ascend910)
 
