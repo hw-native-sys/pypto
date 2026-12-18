@@ -263,6 +263,26 @@ to close the source and evict its cached imports. Failed release retains the lea
 arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed
 ctypes scalars use public `TaskArgs.add_scalar`; no implicit H2D occurs.
 
+Internal Torch adapters with a fixed A5 `host_build_graph` call can opt into
+`pypto.torch.launch.bind_eager(artifact, frame, config)`. The binding retains the
+validated frame, its input leases, typed scalars and TaskArgs. At bind time,
+each generated communication scalar must point to the reserved context slot of
+the SHMEM window named by the artifact's `comm_context_bindings`. Update only
+tensor contents between calls. Each `submit()` checks the original device, stream,
+views, exact Torch dtype (including the FP4 carrier) and SHMEM owners, obtains a
+new native submission and returns the original output aliases. A second submission
+is rejected while the previous ticket remains live. Capture and diagnostic runs
+use the regular launch path.
+
+Call `close()` before discarding the binding. It stops admission and drains pending
+worker work if its submission is outstanding. If recording would conflict with
+registration or draining, retry the bind or close after recording ends. A failed
+close keeps the binding closed to new calls. Retry close before reusing storage.
+After ticket retirement and successful lease release, both close and Worker
+shutdown drop tensor and window references even if the adapter keeps the handle.
+The adapter does not coordinate ranks. Distributed callers must agree on valid
+inputs across ranks before entering a collective kernel.
+
 A Python pending ticket owns BorrowedArguments, the Torch stream, configuration,
 Worker and callable before preparation or `RunOpApiV2` enqueue. The caller obtains
 the raw stream through `stream(false)` without draining the host queue, then calls

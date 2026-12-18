@@ -317,6 +317,18 @@ class _BorrowedWorkerSession:
             if self._native.recording_on_stream(stream):
                 raise ValueError("Record PyPTO calls for one graph on a single NPU stream")
 
+    def check_drain_stream(self, bound_stream: int) -> None:
+        """A binding can close on a different stream, even before a graph has any PyPTO nodes."""
+        from pypto.torch.interop import _load_torch_npu  # noqa: PLC0415
+
+        current = _load_torch_npu().npu.current_stream(self._device_id)
+        if self._native.check_call(current.stream_id, self._device_id) or self._native.recording_on_stream(
+            bound_stream
+        ):
+            raise RuntimeError(
+                "Cannot drain bound eager work during graph capture; retry close after capture"
+            )
+
     def init(self, config: KernelConfig) -> None:
         self._owner.call(lambda: self._init(config))
 
