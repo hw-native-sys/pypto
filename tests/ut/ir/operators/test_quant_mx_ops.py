@@ -299,6 +299,49 @@ class TestQuantMxTypes:
         call = ir.op.tile.tquant_mx_raw(src, amax, _tile("scaling", (1, scales), source_dtype), group_axis=1)
         assert isinstance(call.type, ir.TupleType)
 
+    @pytest.mark.parametrize(
+        "dtype,algorithm,canonical,rows,pitch,cols,maxima,scales",
+        [
+            # Flat NV reads half a vector of maxima and a full vector of scales.
+            (pl.FP16, "nv", False, 16, 64, 64, 64, 128),
+            (pl.BF16, "nv", False, 65, 64, 64, 192, 256),
+            # A single physical exponent row selects the same flat path.
+            (pl.BF16, "nv", True, 1, 64, 64, 64, 128),
+            # Canonical max padding follows the valid width, independent of pitch.
+            (pl.FP16, "nv", True, 3, 320, 256, 32, 24),
+            (pl.BF16, "ocp", True, 2, 320, 288, 18, 18),
+        ],
+    )
+    def test_axis1_b16_workspace_boundaries(
+        self, dtype, algorithm, canonical, rows, pitch, cols, maxima, scales
+    ):
+        src = _tile("src", (rows, pitch), dtype, valid_shape=[rows, cols])
+
+        def raw(max_count, scale_count):
+            return ir.op.tile.tquant_mx_raw(
+                src,
+                _tile("max", (1, max_count), dtype),
+                _tile("scaling", (1, scale_count), dtype),
+                group_axis=1,
+                quant_scale_alg=algorithm,
+                canonical_axis1=canonical,
+            )
+
+        assert isinstance(raw(maxima, scales).type, ir.TupleType)
+        with pytest.raises(ValueError, match=f"max scratch capacity for {maxima} elements"):
+            raw(maxima - 1, scales)
+        with pytest.raises(ValueError, match=f"scaling scratch capacity for {scales} elements"):
+            raw(maxima, scales - 1)
+
+    def test_canonical_axis1_rejects_one_valid_row_in_a_multirow_tile(self):
+        with pytest.raises(ValueError, match="at least two valid rows"):
+            ir.op.tile.tquant_mx_raw(
+                _tile("src", (2, 64), pl.BF16, valid_shape=[1, 64]),
+                _tile("max", (1, 128), pl.BF16),
+                _tile("scaling", (1, 128), pl.BF16),
+                canonical_axis1=True,
+            )
+
     def test_raw_requires_doubled_scaling_for_unrolled_fp32(self):
         """A large FP32 source takes the unrolled path, which doubles the scaling buffer."""
         # 64x256 FP32: 16,384 physical elements (> 1024 and a multiple of 256),

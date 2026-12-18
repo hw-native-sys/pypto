@@ -71,7 +71,7 @@ def tquant_mx_raw(
 
     Returns ``TupleType{INT8 dst, UINT8 exp}``. ``max_scratch`` / ``scaling_scratch``
     are write-only per-group workspaces (same role as ``gather_compare``'s tmp).
-    With ``canonical_axis1=True``, a FP32 axis1 input produces one exponent
+    With ``canonical_axis1=True``, an axis1 input produces one exponent
     row per source row, with ``valid_cols/32`` valid exponents in each row.
     """
     actual_span = _get_span_or_capture(span)

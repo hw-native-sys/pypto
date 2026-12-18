@@ -384,8 +384,8 @@ With the default FP8 dtype, tensor quantization returns `[M,K]` data and
 scales for axis0 input `[N,K]`. Selecting `dtype=pl.fp4e2m1x2` halves the
 payload's final extent; scales are unchanged. FP4 requires FP16/BF16 input,
 full validity, `K%64==0`, axis1 `M%16==0`, and axis0 `N%64==0`.
-OCP is the default; NV FP16/BF16 is limited to axis0. E1M2 quantization is
-unsupported. PYPTO/DSA_RP static allocation is required for packed output.
+OCP is the default. For FP4E2M1X2 output, NV works on both axes.
+E1M2 quantization is unsupported. PYPTO/DSA_RP static allocation is required for packed output.
 `pl.tile.quant_mx_raw` exposes raw UINT8 exponents and explicit workspaces.
 Tensor `pl.matmul_mx` accepts all four FP8E4M3FN/FP8E5M2 pairs or two packed FP4 operands
 with FP8E8M0 scales and returns a 2-D FP32 tensor. Valid K must be a positive

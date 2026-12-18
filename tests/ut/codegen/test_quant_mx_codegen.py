@@ -126,18 +126,21 @@ class TestQuantMxCodegen:
 
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(
-        ("dtype", "rows", "axis", "scratch_rows", "scratch_cols", "scale_cols"),
+        ("dtype", "rows", "axis", "scratch_rows", "scratch_cols", "scale_cols", "algorithm"),
         [
-            (pl.BF16, 16, 1, 1, 128, 32),
-            (pl.FP32, 32, 1, 1, 64, 128),
-            (pl.BF16, 64, 0, 3, 64, 64),
-            (pl.BF16, 64, 0, 1, 192, 224),
-            (pl.BF16, 64, 0, 1, 224, 224),
-            (pl.BF16, 16, 1, 2, 64, 32),
+            (pl.BF16, 3, 1, 1, 128, 16, "ocp"),
+            (pl.BF16, 16, 1, 1, 128, 32, "ocp"),
+            (pl.BF16, 16, 1, 1, 64, 128, "nv"),
+            (pl.FP16, 16, 1, 1, 64, 128, "nv"),
+            (pl.FP32, 32, 1, 1, 64, 128, "ocp"),
+            (pl.BF16, 64, 0, 3, 64, 64, "ocp"),
+            (pl.BF16, 64, 0, 1, 192, 224, "ocp"),
+            (pl.BF16, 64, 0, 1, 224, 224, "ocp"),
+            (pl.BF16, 16, 1, 2, 64, 32, "ocp"),
         ],
     )
     def test_raw_workspace_geometry_assembles(
-        self, dtype, rows, axis, scratch_rows, scratch_cols, scale_cols, tmp_path
+        self, dtype, rows, axis, scratch_rows, scratch_cols, scale_cols, algorithm, tmp_path
     ):
         @pl.program
         class Program:
@@ -148,11 +151,69 @@ class TestQuantMxCodegen:
                 values = pl.tile.load(src, [0, 0], [rows, 64])
                 amax = pl.tile.create([scratch_rows, scratch_cols], dtype)
                 scaling = pl.tile.set_validshape(pl.tile.create([scratch_rows, scale_cols], dtype), 1, 8)
-                quant, _exp = pl.tile.quant_mx_raw(values, amax, scaling, group_axis=axis)
+                quant, _exp = pl.tile.quant_mx_raw(
+                    values, amax, scaling, group_axis=axis, quant_scale_alg=algorithm
+                )
                 pl.tile.store(quant, [0, 0], out)
 
         cpp = _assemble_a5(_generate_mlir(Program), tmp_path)
-        assert f"TQUANT<{axis}, pto::MxQuantAlg::OcpMxFp8E4M3>" in cpp
+        enum = {"ocp": "OcpMxFp8E4M3", "nv": "NvMxFp8E4M3"}[algorithm]
+        assert f"TQUANT<{axis}, pto::MxQuantAlg::{enum}>" in cpp
+
+    @pytest.mark.parametrize(
+        "rows,cols,message",
+        [(1, 8, "32-byte aligned physical row width"), (2, 8, "32-byte aligned contiguous extent")],
+    )
+    def test_raw_workspace_rejects_unaligned_rows(self, rows, cols, message):
+        # Six groups fit even in [1, 8], but each BF16 row still needs a full 32-byte block.
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self, src: pl.Tensor[[3, 64], pl.BF16], out: pl.Tensor[[3, 64], pl.INT8]):
+                values = pl.tile.load(src, [0, 0], [3, 64])
+                amax = pl.tile.create([1, 128], pl.BF16)
+                scaling = pl.tile.create([rows, cols], pl.BF16)
+                quant, _ = pl.tile.quant_mx_raw(values, amax, scaling, group_axis=1)
+                pl.tile.store(quant, [0, 0], out)
+
+        with pytest.raises(ValueError, match=message):
+            _generate_mlir(Program)
+
+    @pytest.mark.parametrize("offset", [2048, 2050])
+    def test_raw_workspace_checks_local_base_address(self, offset):
+        # Exercise explicit addresses directly, before any planner can realign them.
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+        builder = IRBuilder()
+        span = ir.Span.unknown()
+
+        def local(name, expr, address, size, view=None):
+            ty = expr.type
+            assert isinstance(ty, ir.TileType)
+            tile = ir.TileType(
+                ty.shape, ty.dtype, ir.MemRef(name, address, size), view or ty.tile_view, ir.MemorySpace.Vec
+            )
+            return builder.let(name, expr, type=tile)
+
+        with builder.function("workspace_address", span=span, type=ir.FunctionType.AIV) as function:
+            values = local("values", ir.op.tile.full([3, 64], pl.BF16, 1), 0, 384)
+            amax = local("amax", ir.op.tile.create([1, 128], pl.BF16), offset, 256)
+            # A logical [1, 8] vector is legal when its physical pitch spans 32 bytes.
+            scaling = local(
+                "scaling", ir.op.tile.create([1, 8], pl.BF16), 2336, 32, ir.TileView([1, 8], [16, 1])
+            )
+            pair = builder.let("pair", ir.op.tile.tquant_mx_raw(values, amax, scaling, group_axis=1))
+            local("quant", ir.TupleGetItemExpr(pair, 0, span), 2400, 192)
+            local("exp", ir.TupleGetItemExpr(pair, 1, span), 2592, 32)
+
+        program = ir.Program([function.get_result()], "WorkspaceAlignment", span)
+        if offset % 32:
+            with pytest.raises(ValueError, match="32-byte aligned local base address"):
+                codegen.PTOCodegen().generate(program)
+        else:
+            mlir = codegen.PTOCodegen().generate(program)
+            operation = next(line for line in mlir.splitlines() if "pto.tquant.mx" in line)
+            assert "dtype=bf16, rows=1, cols=16, v_row=1, v_col=6" in operation
 
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(
@@ -204,19 +265,20 @@ class TestQuantMxCodegen:
 
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("algorithm", ["ocp", "nv"])
-    def test_canonical_axis1_compiles_with_padded_source(self, algorithm, tmp_path):
+    @pytest.mark.parametrize("source,element,rows", [(pl.FP32, "f32", 16), (pl.BF16, "bf16", 2)])
+    def test_canonical_axis1_compiles_with_padded_source(self, algorithm, source, element, rows, tmp_path):
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
-                src: pl.Tensor[[16, 128], pl.FP32],
-                out_quant: pl.Tensor[[16, 128], pl.INT8],
-                out_exp: pl.Tensor[[16, 32], pl.UINT8],
+                src: pl.Tensor[[rows, 128], source],
+                out_quant: pl.Tensor[[rows, 128], pl.INT8],
+                out_exp: pl.Tensor[[rows, 32], pl.UINT8],
             ):
-                values = pl.tile.set_validshape(pl.load(src, [0, 0], [16, 128]), 16, 64)
-                amax = pl.tile.create([1, 32], pl.FP32)
-                scaling = pl.tile.create([1, 32], pl.FP32)
+                values = pl.tile.set_validshape(pl.load(src, [0, 0], [rows, 128]), rows, 64)
+                amax = pl.tile.create([1, 32], source)
+                scaling = pl.tile.create([1, 32], source)
                 quant, exp = pl.tile.quant_mx_raw(
                     values, amax, scaling, group_axis=1, quant_scale_alg=algorithm, canonical_axis1=True
                 )
@@ -225,9 +287,10 @@ class TestQuantMxCodegen:
 
         mlir = _generate_mlir(Program)
         operation = next(line for line in mlir.splitlines() if "pto.tquant.mx" in line)
-        assert "dtype=f32, rows=16, cols=128, v_row=16, v_col=64" in operation
-        assert "dtype=i8, rows=16, cols=128, v_row=16, v_col=64" in operation
-        assert "dtype=ui8, rows=16, cols=32, v_row=16, v_col=2" in operation
+        assert f"dtype={element}, rows={rows}, cols=128, v_row={rows}, v_col=64" in operation
+        assert f"dtype=i8, rows={rows}, cols=128, v_row={rows}, v_col=64" in operation
+        # With four BF16 groups, the exponent row also holds 16 bytes of scale staging.
+        assert f"dtype=ui8, rows={rows}, cols=32, v_row={rows}, v_col=2" in operation
 
         cpp = _assemble_a5(mlir, tmp_path)
         enum = {"ocp": "OcpMxFp8E4M3", "nv": "NvMxFp8E4M3"}[algorithm]
@@ -454,7 +517,6 @@ class TestQuantMxCodegen:
     @pytest.mark.parametrize("source", [pl.FP32, pl.FP16, pl.BF16])
     @pytest.mark.parametrize(
         ("group_axis", "algorithm"),
-        # Every combination PTOAS v0.72 accepts for MXFP8: axis0 takes both
         [(1, "ocp"), (0, "ocp"), (0, "nv"), (1, "nv")],
     )
     def test_mxfp8_source_and_algorithm_matrix(self, source, group_axis, algorithm):
@@ -484,16 +546,18 @@ class TestQuantMxCodegen:
         assert "quant_type MXFP8" in tquant
         assert f"grpAxis = #pto<mx_group_axis axis{group_axis}>" in tquant
         assert ("quant_scale_alg nv" in tquant) == (algorithm == "nv")
-        # A full vector of maxima is read even for a partial last group.
-        # Flat B16 scales are read eight at a time.
         dtype_str = {pl.FP32: "f32", pl.FP16: "f16", pl.BF16: "bf16"}[source]
         maxima = next(line for line in mlir.splitlines() if "tq_max" in line and "alloc_tile" in line)
         scaling = next(line for line in mlir.splitlines() if "tq_scaling" in line and "alloc_tile" in line)
         assert f"dtype={dtype_str}" in maxima
         assert f"dtype={dtype_str}" in scaling
         if group_axis == 1:
-            assert f"rows=1, cols={64 if source == pl.FP32 else 128}," in maxima
-            assert f"rows=1, cols={64 if source == pl.FP32 else 32}," in scaling
+            # The 32 groups fit in one load. B16 NV halves the max load and
+            # reserves a full vector for scaling, while OCP reads eight scales at a time.
+            b16_sizes = (64, 128) if algorithm == "nv" else (128, 32)
+            max_cols, scale_cols = (64, 64) if source == pl.FP32 else b16_sizes
+            assert f"rows=1, cols={max_cols}," in maxima
+            assert f"rows=1, cols={scale_cols}," in scaling
 
     def test_tensor_source_larger_than_ub_is_rejected(self):
         """A whole-tensor quantization is not tiled — it has to fail loudly.

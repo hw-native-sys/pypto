@@ -299,6 +299,11 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
         << " requires physical columns divisible by 64 for MXFP4 carrier row alignment";
   }
   if (group_axis == 1) {
+    // PTOAS selects the flat workspace by physical exponent row count. A single
+    // physical row is always flat, even when the requested valid shapes coincide.
+    canonical_axis1 = canonical_axis1 && dim0_const->value_ > 1;
+    CHECK_SPAN(!canonical_axis1 || valid_rows->value_ > 1, span)
+        << "The operator " << kOpName << " requires at least two valid rows for 2D axis1 exponents";
     CHECK_SPAN(canonical_axis1 || valid_cols->value_ == dim1_const->value_, span)
         << "The operator " << kOpName
         << " axis1 flat exponents require physical columns equal valid columns; "
