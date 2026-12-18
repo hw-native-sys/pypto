@@ -1449,7 +1449,9 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
     valid_rows = 1;
   }
   constexpr int64_t kBlockBytes = 32;
-  const int64_t block = kBlockBytes / tile->dtype_.GetByte();
+  // TQUANT workspaces have the source element type (FP32, FP16 or BF16).
+  const int64_t element_bytes = tile->dtype_ == DataType::FP32 ? 4 : 2;
+  const int64_t block = kBlockBytes / element_bytes;
   CHECK_SPAN(pitch % block == 0, operand->span_)
       << "TQUANT scratch requires a 32-byte aligned physical row width; pad the workspace to a multiple of "
       << block << " elements";
