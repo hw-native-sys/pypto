@@ -72,8 +72,8 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
   冲突。`unregister_program(compiled)` 会先排空在途派发（并发 `close()` 或存在
   `abandoned` frame 时立即拒绝），在底层运行时暴露 `self._w.live_domains` 时按
   非空 `domain_prefix` 精准释放该程序保留的内部通信域（不影响外部 `CommDomain`；
-  未提供 `live_domains` 的旧版 worker 或 mock 会跳过此步并由 `close()` 统一回
-  收），随后注销全部 callable 句柄。若清理过程发生部分失败，未完成释放的域与句柄
+  未提供 `live_domains` 时回退到 `self._w._live_domains`，两者均未提供时跳过此步
+  并由 `close()` 统一回收），随后注销全部 callable 句柄。若清理过程发生部分失败，未完成释放的域与句柄
   会保留在状态中以便重试。
 - `replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)`
   在 worker 派发锁内原子地完成注册与可选注销，并始终同步维护 `_multi_program`

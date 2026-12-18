@@ -82,8 +82,8 @@ resident `DeviceTensor` buffers or external `CommDomain` windows:
   earlier or external domains. `unregister_program(compiled)` drains pending
   dispatches (rejecting concurrent `close()` and abandoned native frames),
   releases retained internal domains matching `domain_prefix` via
-  `self._w.live_domains` when exposed by the runtime (leaving external
-  `CommDomain`s intact; older mocks/workers without `live_domains` skip this
+  `self._w.live_domains` (falling back to `self._w._live_domains` when
+  `live_domains` is absent; older mocks/workers exposing neither skip this
   step and rely on `close()`), and unregisters callable handles. Partial
   cleanup failures retain unresolved handles/domains in state for retry.
 - `replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)`
