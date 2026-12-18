@@ -74,6 +74,9 @@ with compiled.prepare() as rt:
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
+| `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | 在 worker 初始化之后动态注册兼容程序。 |
+| `rt.unregister_program(compiled)` | 排空派发、释放该程序作用域内的持久域并注销 callable；未注册时返回 `False`。 |
+| `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | 原子地注册 `new_compiled` 并复用 `old_compiled` 的 fork 前中间张量帧，可选注销 `old_compiled`。 |
 | `rt.alloc_tensor(shape, dtype, *, init=None)` | 分配自有的设备驻留张量。`init` 从 Host 拷贝一次。 |
 | `rt.free_tensor(tensor)` | 释放自有的设备驻留张量。 |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | 显式 staged H2D 拷贝。`dst_offset` 和 `src_offset` 用于子区间传输：从 `src_host_ptr + src_offset` 拷贝到 `dst_dev_ptr + dst_offset`。`dst_offset + nbytes` 必须落在 device 分配内。host `torch.Tensor` 源只需为 CPU 连续张量，可在 `prepare()` 后创建。 |
@@ -299,11 +302,27 @@ with compiled_a.prepare(extra_compiled=[compiled_b]) as rt:
     rt.run(compiled_b, host_x, host_out)  # 分发 ProgramB
 ```
 
-worker 复用其芯片进程和通信设置——没有 fork 开销。`compiled_b` 必须通过
-`extra_compiled=` 传入，`rt.run(compiled_b, ...)` 才能找到它；传入未注册的
-程序会抛出 `ValueError`。准备多个程序也会让 worker 进入多程序模式，此时
-`rt(*args)` 快捷方式含义不明确会抛出 `TypeError`——包括主程序在内的每个
-程序都必须显式通过 `rt.run(...)` 派发。
+worker 复用其芯片进程和通信设置——没有 fork 开销。除在构造时通过
+`extra_compiled=` 传入外，还可以在初始化完成后通过
+`rt.register_program(compiled_b, ...)`、`rt.replace_program(compiled_a, compiled_b, ...)`
+和 `rt.unregister_program(compiled_a)` 动态注册与注销兼容程序：
+
+- **兼容性校验**：动态注册的程序必须与当前 worker 的 `platform`、`device_ids`
+  和 `runtime` 一致，所需 `num_sub_workers` 不超过 worker 已初始化的容量，满足
+  `enable_sdma` 要求（包括 HOST 域 SDMA），并提供合法的 `callbacks` 和
+  `window_sources`。Direct MPI 模式初始化的 worker 会拒绝需要内部通信域或
+  window sources 的程序。
+- **`reuse_base_tensors_from` 限制**：`DistributedWorker` 在 `prepare()` /
+  `__init__()` 阶段完成子进程 fork，因此初始化之后无法新建 fork 前
+  `FORK_SHM` host 中间张量（包括按 rank 分配的通信排序 token）。不含 host
+  中间张量的程序可直接注册；含 host 中间张量的程序必须通过
+  `reuse_base_tensors_from=donor`（或使用 `replace_program`）指定一个当前仍在
+  注册表中且中间张量键名、形状、dtype 完全匹配的基准程序，否则会抛出
+  `RuntimeError`。
+- **单程序与多程序模式切换**：当同时存在两个及以上已注册程序时，worker 进入多程序
+  模式，此时 `rt(*args)` 快捷调用含义不明确会抛出 `TypeError`，必须显式调用
+  `rt.run(...)`。注销到仅剩一个程序后，`rt(*args)` 会恢复可用并指向剩余程序；
+  向 `rt.run(...)` 传入未注册程序会抛出 `ValueError`。
 
 ## CLI 启动
 
