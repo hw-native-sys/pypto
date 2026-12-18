@@ -3932,18 +3932,21 @@ class DistributedWorker(Worker):
         """Collect retained internal domains scoped to *state* without touching external ones."""
         pending: list[Any] = list(state.get("pending_domain_releases", ()))
         seen_ids = {id(handle) for handle in pending}
-        live_domains = getattr(self._w, "live_domains", None)
-        if not domain_prefix or not isinstance(live_domains, Mapping):
+        domains = getattr(self._w, "live_domains", None)
+        if not isinstance(domains, Mapping):
+            domains = getattr(self._w, "_live_domains", None)
+        if not domain_prefix or not isinstance(domains, Mapping):
             return pending
         external_natives = {
             id(domain._native)
             for domain in (*self._external_domains.values(), *self._external_cleanup)
             if domain._native is not None
         }
-        for domain_name, handle in list(cast("Mapping[object, Any]", live_domains).items()):
+        for domain_name, handle in list(cast("Mapping[object, Any]", domains).items()):
             if (
                 isinstance(domain_name, str)
                 and domain_name.startswith(domain_prefix)
+                and getattr(handle, "released", False) is not True
                 and id(handle) not in external_natives
                 and id(handle) not in seen_ids
             ):
@@ -4002,10 +4005,10 @@ class DistributedWorker(Worker):
 
         Drains pending dispatches (rejecting concurrent ``close()`` and abandoned
         native frames), releases retained persistent internal ``CommDomain`` handles
-        scoped to this program's non-empty ``domain_prefix`` when ``self._w`` exposes
-        ``live_domains`` (workers or mocks without ``live_domains`` skip prefix lookup
-        here and rely on ``close()``), and unregisters all chip/sub-worker handles from
-        ``self._w``.
+        scoped to this program's non-empty ``domain_prefix`` via ``self._w.live_domains``
+        (falling back to ``self._w._live_domains`` when ``live_domains`` is absent;
+        workers or mocks exposing neither skip prefix lookup here and rely on ``close()``),
+        and unregisters all chip/sub-worker handles from ``self._w``.
 
         On partial failure, unresolved domains and callable handles stay tracked in
         ``self._states[compiled]`` so retrying ``unregister_program(compiled)`` completes
