@@ -222,6 +222,13 @@ void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
     assert(view.slayout == (space == MemorySpace::Vec ? original.slayout : TileLayout::row_major));
     assert(view.fractal == original.fractal);
   }
+  // The L0 pitch is local to the operand, even for a partial V2C transfer.
+  original.compact = pypto::ir::CompactMode::normal;
+  for (const auto space : {MemorySpace::Left, MemorySpace::Right}) {
+    const auto carrier = pypto::backend::BuildAscendCrossCoreTransferView(cc, space, original);
+    assert(carrier.compact == pypto::ir::CompactMode::null);
+    assert(original.compact == pypto::ir::CompactMode::normal);
+  }
 }
 
 void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910) {
@@ -314,6 +321,15 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   ExpectSupport(backend, store(DataType::INT32, MemorySpace::Acc, DataType::FP16, scaled), true);
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP16, scaled), !is_910);
   const auto& fixpipe = backend.RequireExtension<b::AscendFixpipeSpec>();
+  assert(fixpipe.SupportsNdStoreShape(1, 1, 1));
+  assert(fixpipe.SupportsNdStoreShape(16, 64, 65));
+  assert(fixpipe.SupportsNdStoreShape(8192, 4095, INT32_MAX));
+  assert(!fixpipe.SupportsNdStoreShape(8193, 16, 16));
+  assert(!fixpipe.SupportsNdStoreShape(16, 4096, 4096));
+  assert(!fixpipe.SupportsNdStoreShape(16, 16, int64_t{1} << 31));
+  assert(!fixpipe.SupportsNdStoreShape(0, 16, 16));
+  assert(!fixpipe.SupportsNdStoreShape(16, 0, 16));
+  assert(!fixpipe.SupportsNdStoreShape(16, 16, 0));
   using Dest = b::FixpipeDest;
   assert(fixpipe.SupportsFixpipePreQuant(DataType::FP32, DataType::FP16, Dest::kGm, false) == !is_910);
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, scaled), !is_910);

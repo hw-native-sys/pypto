@@ -235,6 +235,7 @@ Ascend950 始终读取完整的 64 元素源向量。最后一次读取需落在
 | `blayout` / `slayout` | 凡目标 space 自带 layout（`Mat`、`Acc`、`Left`、`Right`、`LeftScale`、`RightScale`），取**目标**的 implicit layout；扁平 space（`Vec`、`Bias` 等）则沿用源 tile 的 effective layout。两者都可由 `blayout` / `slayout` kwarg 覆盖 |
 | `fractal` | **目标** space 的分块（boxing）粒度：`Acc`（L0C，NZ 分形）为 1024，MX scale tile 为 32，其余为 512。窄化例外是承载字节型 MX scale 的 Vec→Vec 重排或 Vec→Mat 跨核暂存 move，此时保留源的 32-byte scale box |
 | `valid_shape` / `pad` | 从源带过来 |
+| `compact` | 向 `Left` 或 `Right` 传输部分有效数据时，与 `tile.extract` 一样使用 `normal`，使操作数的块间距与矩阵有效范围一致。完整操作数以及传输途中的 Vec 和 Mat 分块保持默认间距。 |
 | `stride` / `start_offset` | 丢弃 —— 目标是稠密缓冲区 |
 
 layout 来自目标，因为它描述的是目标缓冲区如何分块，由

@@ -82,6 +82,15 @@ inline std::optional<int> GetSaturationMode(const CallPtr& call) {
   return static_cast<int>(*fallback);
 }
 
+/// Both unscaled FIXPIPE routes have fixed rounding and no saturation
+/// control. This checks only cast intent. The caller must independently
+/// establish target, producer and destination support for its route.
+inline bool IsImplicitSaturationRintCast(const CallPtr& cast) {
+  constexpr int kRint = 1;
+  constexpr int kRound = 2;  // Frontend default rounds ties away from zero.
+  return cast->GetKwarg<int>("mode", kRound) == kRint && !GetSaturationMode(cast).has_value();
+}
+
 /// The concrete mode codegen stamps on `pto.tcvt`, resolving "whatever the target
 /// does" to OFF.
 ///

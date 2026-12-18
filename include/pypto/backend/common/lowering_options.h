@@ -20,6 +20,7 @@ struct BackendLoweringOptions {
   ir::MemoryPlanner memory_planner = ir::MemoryPlanner::PyPTO;
   bool enable_buffer_ir = true;
   bool analyze_auto_scopes_for_deps = false;
+  bool enable_fixpipe_store_cast = false;
 };
 
 }  // namespace pypto::backend

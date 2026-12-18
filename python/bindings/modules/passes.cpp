@@ -413,7 +413,7 @@ void BindPass(nb::module_& m) {
                           "verification and the diagnostic channel (warnings + performance\n"
                           "hints) for PassPipeline.")
       .def(nb::init<std::vector<PassInstrumentPtr>, VerificationLevel, DiagnosticPhase, DiagnosticCheckSet,
-                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy>(),
+                    MemoryPlanner, bool, RuntimeKind, bool, bool, bool, AutoSyncStrategy, bool>(),
            nb::arg("instruments"), nb::arg("verification_level") = VerificationLevel::Basic,
            nb::arg("diagnostic_phase") = DiagnosticPhase::PrePipeline,
            nb::arg("disabled_diagnostics") = DiagnosticCheckSet{DiagnosticCheck::UnusedControlFlowResult},
@@ -421,6 +421,7 @@ void BindPass(nb::module_& m) {
            nb::arg("enable_pypto_l0c_double_buffer") = false, nb::arg("runtime") = kDefaultRuntimeKind,
            nb::arg("enable_buffer_ir") = true, nb::arg("enable_software_pipeline") = false,
            nb::arg("report_hardware_loops") = false, nb::arg("sync_strategy") = AutoSyncStrategy::Event,
+           nb::kw_only(), nb::arg("enable_fixpipe_store_cast") = false,
            "Create a PassContext with instruments, verification level, diagnostic phase gate, "
            "optional disabled diagnostic checks, memory planner selection, the stored legacy "
            "L0C double-buffer compatibility flag, the target Simpler runtime ABI, and default-on "
@@ -463,6 +464,8 @@ void BindPass(nb::module_& m) {
            "Latest transient codegen qualification reports; never final hardware evidence")
       .def("get_enable_buffer_ir", &PassContext::GetEnableBufferIR,
            "Whether supported whole kernels use Buffer IR")
+      .def("get_enable_fixpipe_store_cast", &PassContext::GetEnableFixpipeStoreCast,
+           "Whether to fold terminal BF16 or FP16 casts into A5 Acc stores")
       .def("get_enable_software_pipeline", &PassContext::GetEnableSoftwarePipeline,
            "Get whether eligible pipeline loops use explicit software pipelining")
       .def_static("current_backend", &PassContext::CurrentBackend, nb::rv_policy::reference,
@@ -694,6 +697,8 @@ void BindPass(nb::module_& m) {
              "reduction, and bias-capacity-bounded N-window reloads followed by Mat-to-Bias moves. Other\n"
              "already-L0-sized and unsupported regimes are left untouched;\n"
              "useful deferred cases emit PerfHint diagnostics.");
+  passes.def("fold_fixpipe_store_cast", &pass::FoldFixpipeStoreCast,
+             "Fold terminal BF16 or FP16 rint casts into compatible Ascend950 Acc stores.");
   passes.def("canonicalize_tile_slice", &pass::CanonicalizeTileSlice,
              "Create a pass that lowers Mat-resident tile.slice into tile.extract\n\n"
              "A tile.slice whose result tile is Mem.Mat (e.g. a batch-page slice emitted by\n"

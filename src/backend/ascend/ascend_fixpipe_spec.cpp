@@ -11,12 +11,22 @@
 
 #include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/core/dtype.h"
 
 namespace pypto::backend {
+
+bool AscendFixpipeSpec::SupportsNdStoreShape(int64_t rows, int64_t cols, int64_t row_stride) const {
+  // PTO-ISA CheckStaticAcc constrains the physical tile. TStoreAccND takes
+  // the GM row stride as an int. CheckStaticVec's 32-byte alignment is
+  // specific to vector stores.
+  return rows >= 1 && rows <= 8192 && cols >= 1 && cols <= 4095 && row_stride > 0 &&
+         row_stride <= std::numeric_limits<int32_t>::max();
+}
 
 bool AscendFixpipeSpec::SupportsUnscaledMatWriteback(DataType src, DataType dst, bool explicit_mode) const {
   if (!explicit_mode && !plain_tmov_cast) return false;
