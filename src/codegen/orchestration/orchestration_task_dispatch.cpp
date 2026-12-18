@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
@@ -702,10 +703,47 @@ bool OrchestrationStmtCodegen::EmitTaskClusterPlacement(const CallPtr& call) {
   CHECK_SPAN(!graph_tensor_slots_.has_value(), call->span_)
       << "Cluster placement takes outer HBG TaskIds, not recorded Graph subtask IDs";
 
-  // Use the original TaskId SSA values, including remapped branch bindings.
-  // The lease annotates an existing dependency; it does not create a new task or edge.
+  // Resolve each TaskId against live manual-scope bindings so parallel loop-carried
+  // TaskId arrays and closed-scope TaskIds are rejected instead of falling back to
+  // GetSSABaseName or an out-of-scope C++ local.
+  const auto is_live_scalar_emit_name = [&](const std::string& emit_name) {
+    if (live_manual_task_id_emit_names_.count(emit_name) > 0) return true;
+    for (const auto& entry : manual_task_id_map_) {
+      if (const auto* name = std::get_if<std::string>(&entry.second); name && *name == emit_name) return true;
+    }
+    for (const auto& entry : manual_task_id_map_by_key_) {
+      if (const auto* name = std::get_if<std::string>(&entry.second); name && *name == emit_name) return true;
+    }
+    return false;
+  };
   const auto wire_task_id = [&](const ExprPtr& expr) {
-    return "static_cast<int64_t>(TaskId::to_uint64(" + GenerateExprString(expr) + "))";
+    std::string task_expr;
+    if (auto var = AsVarLike(expr)) {
+      if (auto stale = FindClosedScopeTaskId(expr)) {
+        CHECK_SPAN(false, call->span_) << "Cluster placement cannot reference TaskId '" << stale->name_hint_
+                                       << "' after the scope that produced it has closed";
+      }
+      if (const auto* binding = ResolveManualTaskIdBinding(var.get())) {
+        if (const auto* name = std::get_if<std::string>(binding)) {
+          task_expr = *name;
+        } else {
+          CHECK_SPAN(std::get_if<std::vector<std::string>>(binding) == nullptr, call->span_)
+              << "Cluster placement requires a single scalar TaskId, not a parallel loop-carried "
+                 "multi-task binding '"
+              << var->name_hint_ << "'";
+          INTERNAL_CHECK_SPAN(false, call->span_) << "Internal error: cluster placement TaskId '"
+                                                  << var->name_hint_ << "' resolved to a non-scalar binding";
+        }
+      } else {
+        auto emit_it = emit_name_map_.find(var.get());
+        CHECK_SPAN(emit_it != emit_name_map_.end() && is_live_scalar_emit_name(emit_it->second), call->span_)
+            << "Cluster placement requires a live scalar TaskId binding in the current scope";
+        task_expr = emit_it->second;
+      }
+    } else {
+      task_expr = GenerateExprString(expr);
+    }
+    return "static_cast<int64_t>(TaskId::to_uint64(" + task_expr + "))";
   };
   const std::string task = wire_task_id(call->args_[0]);
   if (pin) {

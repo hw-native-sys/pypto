@@ -215,6 +215,89 @@ def test_cluster_placement_rejects_assignment(tmp_path, assign_lease):
         _compile(AssignedPlacement, tmp_path)
 
 
+@pytest.mark.parametrize("use_lease", [False, True])
+def test_cluster_placement_rejects_parallel_task_id_carry(tmp_path, use_lease):
+    @pl.program
+    class ParallelCarryPlacement:
+        @pl.function(type=pl.FunctionType.AIV)
+        def leaf(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            tile = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+            return pl.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            with pl.manual_scope():
+                out, tid = pl.submit(self.leaf, x, out)
+                for _i in pl.parallel(2):
+                    out, tid = pl.submit(self.leaf, x, out)
+                if use_lease:
+                    out, consumer = pl.submit(self.leaf, x, out, deps=[tid])
+                    pl.system.set_task_cluster_lease(consumer, tid, 2)
+                else:
+                    pl.system.set_task_cluster_pin(tid, 0)
+            return out
+
+    with pytest.raises(PartialCodegenError, match="parallel loop-carried multi-task binding"):
+        _compile(ParallelCarryPlacement, tmp_path)
+
+
+def test_cluster_placement_rejects_closed_scope_task_id(tmp_path):
+    @pl.program
+    class ClosedScopePlacement:
+        @pl.function(type=pl.FunctionType.AIV)
+        def leaf(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            tile = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+            return pl.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            with pl.manual_scope():
+                out, tid = pl.submit(self.leaf, x, out)
+            pl.system.set_task_cluster_pin(tid, 0)
+            return out
+
+    with pytest.raises(PartialCodegenError, match="after the scope that produced it has closed"):
+        _compile(ClosedScopePlacement, tmp_path)
+
+
+def test_cluster_placement_accepts_sequential_loop_carry(tmp_path):
+    @pl.program
+    class SequentialCarryPlacement:
+        @pl.function(type=pl.FunctionType.AIV)
+        def leaf(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            tile = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+            return pl.store(tile, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16, 32], pl.FP16], out: pl.InOut[pl.Tensor[[16, 32], pl.FP16]]
+        ) -> pl.Tensor[[16, 32], pl.FP16]:
+            with pl.manual_scope():
+                out, prev = pl.submit(self.leaf, x, out)
+                pl.system.set_task_cluster_pin(prev, 2)
+                for _i in pl.range(2):
+                    out, cur = pl.submit(self.leaf, x, out, deps=[prev])
+                    pl.system.set_task_cluster_pin(cur, 2)
+                    pl.system.set_task_cluster_lease(cur, prev, 2)
+                    prev = cur
+            return out
+
+    _compile(SequentialCarryPlacement, tmp_path)
+    orch = (tmp_path / "orchestration/main.cpp").read_text()
+    assert "rt_set_task_cluster_pin(" in orch
+    assert "rt_set_task_cluster_lease(" in orch
+
+
 def test_cluster_placement_ir_validation():
     tid0 = ir.Var("tid0", ir.ScalarType(DataType.TASK_ID), ir.Span.unknown())
     tid1 = ir.Var("tid1", ir.ScalarType(DataType.TASK_ID), ir.Span.unknown())
