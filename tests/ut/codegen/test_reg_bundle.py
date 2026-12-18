@@ -756,6 +756,35 @@ def test_vf_uniform_branch_guards_store(preceding_loop, yield_tile, tmp_path):
     compile_vf_bundle(bundle, tmp_path)
 
 
+@pytest.mark.ptoas_compile
+def test_vf_folded_tile_store_yields_capture(tmp_path):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, n: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[2, 128], pl.INT16]]):
+            src = pl.tile.full([128], dtype=pl.INT16, value=1)
+            dst = pl.tile.full([128], dtype=pl.INT16, value=0)
+            # Folding the inner store leaves the captured dst only in the
+            # branch yields. The following load targets the merged Tile.
+            for u in pl.unroll(0, 1):
+                with pl.reg_scope():
+                    v = pl.reg.load(src, lanes=128)
+                    if n > 0:
+                        if u > 0:
+                            dst = pl.reg.store(dst, 0, v)
+                    r = pl.reg.load(dst, lanes=128)
+                    dst = pl.reg.store(dst, 0, r)
+            out = pl.store(pl.reshape(dst, [1, 128]), [0, 0], out)
+            return out
+
+    program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(Before)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert "pto.vmi.vload" in helper.source.split("scf.if", 1)[1]
+    assert helper.source.count("pto.vmi.vstore") == 1
+    compile_vf_bundle(bundle, tmp_path)
+
+
 @pytest.mark.parametrize("control_flow", ["for", "while"])
 def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     builder = IRBuilder()

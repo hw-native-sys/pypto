@@ -466,6 +466,15 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     helper.reg_emitter_->BindAddress(target.get(), address);
     helper.BindVarToMlir(target, address);
   }
+  // A folded store can leave a borrowed Tile only in a branch yield.
+  // Both arms were proven to resolve to the same captured view above.
+  for (const auto& [then_value, else_value] : operands.branch_sources) {
+    const auto capture = captures.find(resolve(then_value).get());
+    if (capture == captures.end()) continue;
+    const auto& address = addresses[capture->second];
+    helper.BindVarToMlir(then_value, address);
+    helper.BindVarToMlir(else_value, address);
+  }
   for (const auto& result : operands.tile_branch_results) {
     const auto capture = captures.find(resolve(result).get());
     CHECK_SPAN(capture != captures.end(), result->span_)
