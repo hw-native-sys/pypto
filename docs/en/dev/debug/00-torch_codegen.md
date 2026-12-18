@@ -88,6 +88,19 @@ Mappings are registered by category:
 - cross-core pipe operations
 - `system.*` operations (no-op in debug codegen)
 
+### Format-2 merge sort
+
+`tile.mrgsort_format2` and `tensor.mrgsort_format2` merge 2–4 sorted single-row
+inputs. Each 8-byte proposal contains an FP32 key or a padded FP16 key followed
+by a 32-bit index. Only the key is compared, in descending order. Ties favor
+the lower source number and preserve order within each source. The entire
+proposal is copied bit for bit.
+
+The tile result takes the shape of `tmp`, truncating the merge if needed.
+The tensor result spans the sum of the input widths. Only complete proposals
+in valid columns participate. With `exhausted=True`, the merge stops as soon
+as any source runs out. Unwritten columns remain zero.
+
 ### Accumulating matmuls and `init_cond`
 
 `tile.matmul_acc` / `tensor.matmul_acc` take an optional trailing `init_cond`

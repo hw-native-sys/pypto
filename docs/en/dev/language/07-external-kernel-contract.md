@@ -754,16 +754,17 @@ intrinsics verify sequencing. Visibility requires device execution.
 
 On A2/A3 and A5, AIC and AIV execute the `.text` bytes of the linked ELF.
 `kernel_entry` must be at offset zero of a nonempty executable `.text` section.
-The linker option `-e kernel_entry` selects ELF entry metadata; it does not move
-the function. A source wrapper that retains an earlier out-of-line function can
-therefore link successfully but violate the loader ABI.
+PyPTO compiles hardware callers with `-ffunction-sections` so the entry
+function has its own input section. It passes the Simpler SDK's linker script
+to `ld.lld` with `-T`. The script places `.text.kernel_entry` before all other
+code in the output `.text`. The `-e kernel_entry` flag sets the ELF entry
+address. Symbol ordering alone can leave earlier code in large images.
 
 PyPTO validates the linked AI Core ELF before returning it from `compile_incore`
 and validates source-adjacent cached ELFs again before extraction or cache
 publication. Nonzero entry offsets fail with the entry address, `.text` address
-and offset. Link the entry first or remove preceding out-of-line functions;
-verify the resulting ELF rather than relying on source order. CPU simulator
-shared libraries resolve `kernel_entry` by symbol and do not use this check.
+and offset. CPU simulator shared libraries resolve `kernel_entry` by symbol
+and skip this check.
 
 Ordinary extern validation does not impose the VPTO helper prohibition on other
 allocated sections, such as AscendC block-local storage. VPTO's additional

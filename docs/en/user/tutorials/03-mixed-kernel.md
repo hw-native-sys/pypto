@@ -150,6 +150,44 @@ communication. This change removes implicit halving, not that transport path.
 See [TPUSH/TPOP](../../reference/pto-isa/01-tpush_tpop.md) and
 [ExpandMixedKernel](../../dev/passes/26-expand_mixed_kernel.md).
 
+## Cross-core FIFO (A5)
+
+For the mixed computation above, the compiler splits AIC and AIV work and
+derives pipe setup and slot management from cross-core dependencies. For
+separate hand-written kernels, consider a two-slot FIFO from AIC to AIV.
+
+1. On AIV, call `pl.reserve_buffer(name="c2v", size=2 * slot_size)` to reserve
+   two UB slots. Size each slot in bytes for the received tile's physical
+   layout and output dtype, including padding.
+2. On AIC, call `pl.import_peer_buffer(name="c2v", peer_func="consumer")`
+   where `consumer` names the AIV function. Call `pl.aic_initialize_pipe`
+   and `pl.aiv_initialize_pipe` on the respective peers with matching
+   `dir_mask=1`, `slot_num=2`, slot size and pipe ID.
+3. AIC calls `pl.tpush_to_aiv` and AIV calls `pl.tpop_from_aic`. Match
+   `split` and `id`. After its last use, AIV calls `pl.tfree_to_aic` so
+   the producer can reuse that slot.
+
+For the reverse direction, use `dir_mask=2` and reserve the receiving slots
+in L1 on AIC. For a direct write to one AIV's UB, the caller manages the
+destination and readiness events. See [peer APIs](../../api/system.md#aic-and-aiv-communication-a5).
+
+### FixPipe
+
+For an AIV consuming a matrix product by column, pass the same
+`acc_push_epilogue={"layout": "nz2dn", "quant": "no_convert", "relu": "no_relu"}`
+to both `pl.aic_initialize_pipe` and `pl.aiv_initialize_pipe`. This converts
+the NZ accumulator to a column-major Vec tile. Declare the corresponding
+layout on the consumer. Use `nz2nd` for row-major output. Match slot size,
+slot count and pipe ID on both ends. For a direct write to a specific UB
+buffer, supply `dst` to `tpush_to_aiv` and order the write and read explicitly.
+
+For a quantized FIFO, call `pl.set_quant_scalar` or `pl.set_quant_vector`
+immediately before the push in the same basic block with the matching pipe ID
+and quantization mode. The latter uses [per-column controls](02-matmul.md#fixpipe-a5).
+Repeat the setter after a direct write or transfer with `pre_quant`, a
+reinitialization of that pipe or a change of quantization state. Producing a
+new Scaling tile also invalidates vector state.
+
 ## Edge Cases
 
 > **Fatal pitfall:** the ring is sized in whole tiles at the cube/vector boundary. A tile

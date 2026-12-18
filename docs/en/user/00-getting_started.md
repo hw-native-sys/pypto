@@ -593,6 +593,6 @@ with DistributedWorker([prefill_c, decode_c]) as rt:    # one worker, one fork
 - [Quickstart](02-quickstart.md) — writing and compiling the kernels dispatched here.
 - [Programming Model](03-programming-model.md) — why the runtime, not statement order, decides execution order.
 - [Runtime DFX](../dev/03-runtime-dfx.md) — the diagnostic flags behind the timing and profiling shown here.
-- [Per-Task Ring Sizing](../dev/05-runtime-ring-sizing.md) — tuning the runtime's per-task rings.
+- [Worker Ring Sizing](../dev/05-runtime-ring-sizing.md) — choosing ring capacities at worker initialization.
 - [Persistent L3 execution](../dev/06-persistent-l3.md) — reusing one worker across prepared distributed programs.
 - [Runtime documentation](https://hw-native-sys.github.io/simpler/) — the runtime's own internals.

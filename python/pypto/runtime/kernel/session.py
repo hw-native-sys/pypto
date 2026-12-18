@@ -163,6 +163,7 @@ def require_runtime() -> Any:
         _require_method(worker, name, "Worker")
     for method, keyword in (
         ("init", "borrowed_context_generation"),
+        ("init", "runtime_env"),
         ("prepare_submission", "caller_stream"),
         ("prepare_submission", "keepalive"),
     ):
@@ -178,16 +179,28 @@ def require_runtime() -> Any:
         (getattr(interface, "Buffer", None), "Buffer", ("wrap", "close")),
         (getattr(interface, "TaskArgs", None), "TaskArgs", ("add_tensor", "add_scalar")),
         (getattr(interface, "CallConfig", None), "CallConfig", ("validate",)),
+        (getattr(interface, "RuntimeEnv", None), "RuntimeEnv", ("validate",)),
     ):
         for method in methods:
             _require_method(owner, method, label)
     if not callable(getattr(interface, "Tensor", None)):
         raise NotImplementedError("Torch kernel runtime requires Tensor views")
-    return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig)
+    return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig, RuntimeEnv=interface.RuntimeEnv)
+
+
+def make_runtime_env(config: KernelConfig, factory: Any) -> Any:
+    """Validate fixed ring capacities before claiming the process execution mode."""
+    env = factory()
+    for field in ("ring_task_window", "ring_heap", "ring_dep_pool"):
+        value = getattr(config, field)
+        if value is not None:
+            setattr(env, field, list(value))
+    env.validate()
+    return env
 
 
 def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str | Path | None = None) -> Any:
-    """Validate the shared runtime config before native initialization claims a mode."""
+    """Build the per-submission diagnostics and Calendar settings."""
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
@@ -195,10 +208,6 @@ def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str |
     cfg.enable_pmu = config.enable_pmu
     cfg.enable_dep_gen = config.enable_dep_gen
     cfg.enable_scope_stats = config.enable_scope_stats
-    for field in ("ring_task_window", "ring_heap", "ring_dep_pool"):
-        value = getattr(config, field)
-        if value is not None:
-            setattr(cfg.runtime_env, field, list(value))
     if output_prefix is None:
         output_prefix = config.output_dir
     if output_prefix is not None:
@@ -325,7 +334,7 @@ class _BorrowedWorkerSession:
 
     def _init(self, config: KernelConfig) -> None:
         self._native.bind_context(self._context)
-        cfg = make_call_config(config, self._api.CallConfig)
+        runtime_env = make_runtime_env(config, self._api.RuntimeEnv)
         options = {}
         if config.workspace_budget_bytes is not None:
             options["workspace_budget_bytes"] = config.workspace_budget_bytes
@@ -338,7 +347,7 @@ class _BorrowedWorkerSession:
             collect_across_runs=config.any_dfx_enabled(),
             **options,
         )
-        self.worker.init(prewarm_config=cfg, borrowed_context_generation=self._generation)
+        self.worker.init(runtime_env=runtime_env, borrowed_context_generation=self._generation)
 
     def prepare(self, callable_: Any) -> Any:
         def register() -> Any:

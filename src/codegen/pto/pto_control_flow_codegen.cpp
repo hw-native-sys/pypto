@@ -32,6 +32,7 @@
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
 #include "src/codegen/pto/reg_emitter.h"
+#include "src/codegen/pto/tile_shape_verifier.h"
 
 namespace pypto {
 namespace codegen {
@@ -244,13 +245,10 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
   INTERNAL_CHECK_SPAN(op->then_body_ != nullptr, op->span_) << "Internal error: IfStmt has null then_body";
 
   auto emit_else = [&](size_t entry, const auto& emit_body) {
-    const size_t then_exit = fs_->shape.shape_position;
-    fs_->shape.shape_position = entry;
+    // With no else body, the entry is also the exit of the untaken path.
+    const size_t then_exit = tile_shape_verifier_->SwitchToElse(entry);
     emit_body();
-    if (fs_->shape.shape_position != then_exit) {
-      fs_->shape.shape_nodes.push_back({{}, {}, {then_exit, fs_->shape.shape_position}});
-      fs_->shape.shape_position = fs_->shape.shape_nodes.size() - 1;
-    }
+    tile_shape_verifier_->JoinBranch(then_exit);
   };
 
   // Evaluate condition
@@ -262,7 +260,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     // Simple scf.if (no return values)
     EmitStructural("scf.if " + condition + " {");
     IncreaseIndent();
-    const size_t shape_entry = fs_->shape.shape_position;
+    const size_t shape_entry = tile_shape_verifier_->EnterBranch();
     VisitControlFlowBody(op->then_body_);
     DecreaseIndent();
 
@@ -676,7 +674,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       fs_->core.yield_buffer.clear();
     };
 
-    const size_t shape_entry = fs_->shape.shape_position;
+    const size_t shape_entry = tile_shape_verifier_->EnterBranch();
     emit_branch(op->then_body_, "then");
     DecreaseIndent();
 

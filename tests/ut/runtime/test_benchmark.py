@@ -1220,7 +1220,8 @@ class _FakeDistributedCompiled:
         return self._rt
 
 
-def test_benchmark_l3_dispatches_via_distributed_worker():
+@pytest.mark.parametrize("config", [None, RunConfig(ring_heap=4096)])
+def test_benchmark_l3_dispatches_via_distributed_worker(config):
     """An L3 program routes through ``prepare()`` / ``DistributedWorker``, not ``ChipWorker``."""
     rt = _FakeDistributedWorker()
     sentinel = BenchmarkStats(device_wall_us=[1.0], host_wall_us=[2.0], rounds=2, warmup=1)
@@ -1237,14 +1238,14 @@ def test_benchmark_l3_dispatches_via_distributed_worker():
             [MagicMock(name="arg")],
             rounds=2,
             warmup=1,
+            config=config,
         )
 
     assert rt.register_calls == 1  # registered exactly once
     assert rt.handle.call_count == 3  # warmup + rounds launches
     assert chip_ctor.call_count == 0  # L3 must NOT touch ChipWorker
-    # prepare() gets the dispatch config, so it prewarms the runtime arena with
-    # the ring sizing the loop dispatches with (here: None -> baseline sizing).
-    assert compiled.prepare_config is None
+    # Ring capacities must reach prepare() before the first warmup dispatch.
+    assert compiled.prepare_config is config
     assert compiled.prepare_kwargs == {
         "persistent": False,
     }

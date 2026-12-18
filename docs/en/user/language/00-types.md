@@ -316,6 +316,19 @@ view = pl.TensorView(stride=[1024, 1], layout=pl.TensorLayout.ND, valid_shape=[1
 `pl.TensorLayout` is the enum those layout constants come from — `pl.ND` is
 `pl.TensorLayout.ND`.
 
+### MX scale layouts (A5)
+
+Count logical values before choosing the GM layout. A left matrix of
+`[64,128]` FP4 values packed along contiguous K occupies `[64,64]` byte
+carriers, two values per byte. Each group of 32 logical values shares one
+FP8E8M0 scale, giving `[64,4]` scales. Dividing the carrier width by 32
+would halve the count. Both sides group along K, so a right matrix of
+`[128,256]` uses `[4,256]` scales.
+
+GM layout tags describe existing bytes. Since `pl.tensor.view` creates an
+alias, prepare the bytes in the declared layout first. See the
+[matmul tutorial](../tutorials/02-matmul.md#mx-matmul-a5) for pairing after load.
+
 `pl.MX_A_ZZ`, `pl.MX_B_NN`, and `pl.MX_A_ND` tag the **GM scale tensor**
 of an MX (microscaling) operand on Ascend950. `MX_A_ZZ` describes the left/A
 scale pack and `MX_B_NN` the right/B pack; `MX_A_ND` describes row-major

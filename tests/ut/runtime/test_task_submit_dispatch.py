@@ -961,14 +961,10 @@ class TestSessionWorkerLease:
         finally:
             mod.shutdown_worker_lease()
 
-    def test_registered_cases_share_worker_and_rotate_between_cases(self, lease_mod):
-        from pypto.backend import BackendType  # noqa: PLC0415
-        from pypto.runtime import ExecutionMode  # noqa: PLC0415
-
-        mgr = lease_mod.install_worker_lease(max_dispatches=2)
-        config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
-        compiled = SimpleNamespace(
-            platform="a5",
+    @staticmethod
+    def _compiled_case(platform: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            platform=platform,
             runtime_name="tensormap_and_ringbuffer",
             runtime_config={},
             chip_callable=_BoxedCallable(),
@@ -976,10 +972,15 @@ class TestSessionWorkerLease:
             _build_call_config=Mock(),
             output_indices=(),
         )
-        with (
-            patch("pypto.runtime.worker._SimplerWorker") as worker,
-            patch("pypto.runtime.worker._SimplerCallConfig"),
-        ):
+
+    def test_registered_cases_share_worker_and_rotate_between_cases(self, lease_mod):
+        from pypto.backend import BackendType  # noqa: PLC0415
+        from pypto.runtime import ExecutionMode  # noqa: PLC0415
+
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+        config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
+        compiled = self._compiled_case(config.platform)
+        with patch("pypto.runtime.worker._SimplerWorker") as worker:
             with lease_mod.register_case_with_lease(compiled, config) as handle:
                 handle(1)
             compiled.chip_callable = _BoxedCallable()
@@ -991,6 +992,24 @@ class TestSessionWorkerLease:
             assert worker.return_value.run.call_count == mgr.dispatch_count == 3
             lease_mod.prepare_item_worker_lease(suppress_lease=False)
             assert mgr.active_worker is None and mgr.rotation_count == 1
+
+    def test_custom_ring_case_yields_default_worker_lease(self, lease_mod, fake_runtime_env):
+        from pypto.runtime import ExecutionMode  # noqa: PLC0415
+
+        mgr = lease_mod.install_worker_lease()
+        config = RunConfig(execution_mode=ExecutionMode.ONBOARD)
+        compiled = self._compiled_case(config.platform)
+        with patch("pypto.runtime.worker._SimplerWorker") as worker:
+            with lease_mod.register_case_with_lease(compiled, config) as handle:
+                handle(1)
+            assert mgr.active_worker is not None
+            custom = dataclasses.replace(config, ring_task_window=64)
+            with lease_mod.register_case_with_lease(compiled, custom) as handle:
+                handle(2, config=custom)
+            runtime_env = worker.return_value.init.call_args.kwargs["runtime_env"]
+            assert runtime_env.ring_task_window == 64
+            assert mgr.active_worker is None
+            assert worker.call_count == 2
 
     def test_exitstack_reuse_rotation_callable_retention_and_eviction(self, lease_mod, tmp_path):
         from pypto.runtime import ChipWorker  # noqa: PLC0415
@@ -1041,7 +1060,6 @@ class TestSessionWorkerLease:
         mgr = lease_mod.install_worker_lease(max_dispatches=2)
         with (
             patch("pypto.runtime.worker._SimplerWorker", side_effect=make_impl),
-            patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
             patch.object(
                 execute_artifact, "_reconstruct_artifact", side_effect=fake_reconstruct
             ) as recon_mock,

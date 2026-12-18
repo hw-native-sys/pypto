@@ -526,6 +526,6 @@ with DistributedWorker([prefill_c, decode_c]) as rt:    # 一个 worker,一次 f
 - [快速上手](02-quickstart.md) —— 编写并编译在这里派发的那些 kernel。
 - [编程模型](03-programming-model.md) —— 为什么决定执行顺序的是运行时而不是语句顺序。
 - [运行时 DFX](../dev/03-runtime-dfx.md) —— 本页计时与性能分析背后的诊断开关。
-- [逐任务 Ring Sizing](../dev/05-runtime-ring-sizing.md) —— 调整运行时的逐任务环形缓冲区。
+- [Worker 的环形缓冲区定容](../dev/05-runtime-ring-sizing.md) —— 在 Worker 初始化时设置容量。
 - [持久化 L3 执行](../dev/06-persistent-l3.md) —— 在多个已 prepare 的分布式程序间复用同一个 worker。
 - [运行时文档](https://hw-native-sys.github.io/simpler/) —— 运行时自身的内部机制。

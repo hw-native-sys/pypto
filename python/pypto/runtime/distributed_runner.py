@@ -36,11 +36,16 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 import numpy as np
 import torch
 
-from . import tensor_arg
+from . import _ring_config, tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
-from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file, _warn_ignored_aicpu_thread_num
+from .runner import (
+    _CHIP_SWIMLANE_RECORDS_NAME,
+    _dfx_executions,
+    _dfx_file,
+    _warn_ignored_aicpu_thread_num,
+)
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 from .window_sources import normalize_window_sources
 
@@ -742,10 +747,10 @@ def _construct_worker(
     return worker
 
 
-def _init_local_worker(worker: Any, prewarm_config: Any) -> None:
+def _init_local_worker(worker: Any, runtime_env: Any) -> None:
     """Start the worker and surface an explicit local alternative for MPI failures."""
     try:
-        worker.init(prewarm_config=prewarm_config)
+        worker.init(runtime_env=runtime_env)
     except Exception as exc:
         if getattr(worker, "_pypto_uses_direct_mpi", False) is not True:
             raise
@@ -893,12 +898,11 @@ def _make_call_config(
 ) -> Any:
     """Build a simpler ``CallConfig`` from the distributed config.
 
-    Simpler chooses the AICPU thread count. Per-dispatch ring sizing
-    (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) comes from *run_config*
-    and leaves the prepared program's shared configuration untouched.
+    Simpler chooses the AICPU thread count. The worker receives ring
+    capacities separately at initialization.
 
     DFX diagnostics (``enable_dump_args`` / ``enable_pmu`` / ``enable_dep_gen``
-    / ``enable_scope_stats`` / ``enable_chip_swimlane``) are likewise read from
+    / ``enable_scope_stats`` / ``enable_chip_swimlane``) are read from
     *run_config* and written to the shared ``config`` the host_orch chip dispatch
     forwards to every ``orch.submit_next_level``; their artifacts land under
     *dfx_base* (``<output_dir>/dfx_outputs``). By default,
@@ -909,8 +913,8 @@ def _make_call_config(
 
     Args:
         dc: The program's distributed configuration (baseline).
-        run_config: Optional per-dispatch :class:`RunConfig` whose Calendar PGO mode,
-            ring sizing and DFX overrides are applied. ``None`` means no override.
+        run_config: Optional per-dispatch :class:`RunConfig` with Calendar PGO mode
+            and DFX overrides. ``None`` means no override.
         dfx_base: Directory under which DFX artifacts are written
             (``<output_dir>/dfx_outputs``). Required whenever *run_config*
             enables a DFX flag; created if missing.
@@ -1784,10 +1788,9 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
             :class:`~pypto.runtime.DeviceTensor` or
             :class:`~pypto.runtime.StackedDeviceTensor` is rejected on this
             one-shot path.
-        config: Optional per-dispatch :class:`RunConfig`. Its per-task
-            ring-sizing overrides (``ring_task_window`` / ``ring_heap`` /
-            ``ring_dep_pool``, each a scalar or a per-ring list of 4 ints) size
-            this dispatch's runtime ring buffers, and its
+        config: Optional :class:`RunConfig`. Its ring capacities
+            (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) apply at
+            initialization of each one-shot worker. Its
             runtime-diagnostic DFX flags (``enable_dump_args`` / ``enable_pmu``
             / ``enable_dep_gen`` / ``enable_scope_stats`` / ``enable_chip_swimlane``)
             are written per dispatch under
@@ -1822,6 +1825,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     # remove diagnostics from an earlier run.
     claim_program_mode()
 
+    runtime_env = _ring_config.build_runtime_env(config)
     dc = compiled._distributed_config
     output_dir = compiled.output_dir
 
@@ -1876,10 +1880,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 use_direct_mpi=False if _uses_internal_domains(entry_fn) else None,
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
-            # Prewarm with this dispatch's own config so the single run below hits
-            # the prebuilt runtime-arena cache instead of paying the ~800ms cold
-            # build inside the timed dispatch. No-op without a prebuilt arena.
-            _init_local_worker(w, call_config)
+            _init_local_worker(w, runtime_env)
             _dispatch(w, entry_fn, tensors, chip_cids, sub_ids, call_config, len(dc.device_ids))
         except BaseException:  # noqa: BLE001 - cleanup must also run for interruption
             if w is not None:
@@ -1962,8 +1963,7 @@ def execute_distributed_compiled(
             program). Resident tensors require a prepared
             :class:`DistributedWorker` and are rejected here.
         config: Optional per-dispatch :class:`RunConfig`, forwarded to
-            ``__call__``. Its per-task ring-sizing overrides size this dispatch's
-            runtime ring buffers, and its runtime-diagnostic DFX flags
+            ``__call__``. Ring capacities apply when each worker starts. DFX flags
             (``enable_dump_args`` / ``enable_pmu`` / ``enable_dep_gen`` /
             ``enable_scope_stats`` / ``enable_chip_swimlane``) are written per
             dispatch under ``<output_dir>/dfx_outputs/rank{r}/d{k}/``. Other
@@ -2019,6 +2019,10 @@ class DistributedWorker(Worker):
     (chip callables, host_orch entry, sub-worker fns, comm bootstrap) so the
     expensive setup — ``_compile_and_assemble``, generated-module loading, Worker
     construction + registration + ``init()`` (fork) — happens exactly once.
+
+    The optional ``config`` fixes ring capacities at worker initialization
+    for all programs. Omit ring settings on later dispatches to inherit them.
+    Changing capacities requires preparing a new worker.
 
     Mirrors the L2 ``with ChipWorker(...)`` reuse block: it exposes device-memory
     helpers (:meth:`malloc`, :meth:`copy_to`, :meth:`copy_from`, :meth:`free`,
@@ -2252,7 +2256,6 @@ class DistributedWorker(Worker):
                     "entry_fn": entry_fn,
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
-                    "call_config": _make_call_config(prog._distributed_config),
                     "param_infos": tuple(infos),
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
@@ -2326,16 +2329,10 @@ class DistributedWorker(Worker):
             self._states[prog]["sub_ids"] = sub_ids
             self._states[prog]["chip_cids"] = chip_cids
 
-        # One ring sizing fits in the prebuilt arena cache. Match the caller's
-        # sizing when supplied; otherwise prewarm the primary program's baseline.
-        primary = self._compiled
-        prewarm_cc = self._states[primary]["call_config"]
-        if config is not None:
-            prewarm_cc = _make_call_config(
-                primary._distributed_config, config, dfx_base=_run_directory(primary) / "dfx_outputs"
-            )
+        self._ring_config = _ring_config.snapshot(config)
+        runtime_env = _ring_config.build_runtime_env(self._ring_config)
         claim_program_mode()
-        _init_local_worker(self._w, prewarm_cc)
+        _init_local_worker(self._w, runtime_env)
 
     @staticmethod
     def _check_compatible(prog: DistributedCompiledProgram, primary: DistributedCompiledProgram) -> None:
@@ -3248,12 +3245,8 @@ class DistributedWorker(Worker):
         prepared together (multi-program), the target is ambiguous, so this
         raises ``TypeError`` — dispatch explicitly via ``rt.run(compiled, ...)``.
 
-        ``config`` is an optional per-dispatch :class:`RunConfig`: its per-task
-        ring-sizing overrides (``ring_task_window`` / ``ring_heap`` /
-        ``ring_dep_pool``, each a scalar or a per-ring list of 4 ints) size this
-        dispatch's runtime ring buffers without
-        touching the prepared program's shared config, so consecutive dispatches
-        can use different ring sizes. Its runtime DFX fields are also applied per
+        ``config`` may omit the ring capacities set at preparation or repeat
+        matching values. Different capacities raise ``ValueError``. DFX applies per
         dispatch. On onboard L3, ``enable_chip_swimlane`` executes the workload
         twice on the same prepared worker: first with dep-gen only, then with
         swimlane enabled and dep-gen disabled. Mutable host/resident arguments
@@ -3311,8 +3304,8 @@ class DistributedWorker(Worker):
     ) -> DistributedRunHandle:
         """Submit *compiled* on the shared Worker via one bounded frame.
 
-        ``config`` is an optional per-dispatch :class:`RunConfig` whose per-task
-        ring sizing and runtime DFX fields apply to this dispatch. Each dispatch
+        ``config`` may change diagnostics and Calendar PGO mode while
+        keeping the worker's ring capacities fixed. Each dispatch
         builds a fresh ``CallConfig`` so an in-flight dispatch never shares
         mutable configuration with its successor. Onboard L3 swimlane capture
         runs a dep-gen graph pass followed by a dep-gen-disabled timing pass on
@@ -3335,6 +3328,7 @@ class DistributedWorker(Worker):
                 f"got {len(args)}. Parameters: {[p.name for p in param_infos]}"
             )
 
+        _ring_config.check_compatible(self._ring_config, config)
         frame, dispatch_id = self._next_dispatch_frame()
         call_config, capture_directory, two_pass_swimlane = self._prepare_dispatch_config(
             compiled, config, dispatch_id
@@ -3599,7 +3593,8 @@ class DistributedWorker(Worker):
             *args: In-place program arguments. External domain windows may be
                 reused across submissions. Other mutable arguments must remain
                 exclusive to the dispatch until its handle completes.
-            config: Optional per-dispatch runtime configuration.
+            config: Optional per-dispatch runtime configuration. Explicit
+                ring capacities must match those set at worker initialization.
 
         Returns:
             A handle that owns the dispatch lifetime and cached outcome.
@@ -3702,10 +3697,9 @@ class DistributedWorker(Worker):
         this worker was constructed from; passing an unregistered one raises
         ``ValueError``.
 
-        ``config`` is an optional per-dispatch :class:`RunConfig`; its per-task
-        ring sizing and runtime DFX fields apply without touching the prepared
-        program's shared config. In a multi-program worker each program can
-        therefore use its own ring sizes and diagnostics. On onboard L3,
+        All programs share the ring capacities set at initialization. Omit
+        those fields in ``config`` or repeat the same values. Each dispatch
+        can select its own diagnostics and Calendar PGO mode. On onboard L3,
         ``enable_chip_swimlane`` executes a dep-gen graph pass followed by a
         dep-gen-disabled timing pass; mutable arguments are not restored between
         them. ``None`` snapshots the program's baseline for this dispatch.

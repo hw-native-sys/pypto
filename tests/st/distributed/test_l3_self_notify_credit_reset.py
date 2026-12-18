@@ -35,8 +35,7 @@ Golden: ``outputs[r] == 0`` for every rank — the peer's ``REPS`` credits and
 the rank's own ``-REPS`` self-notify must land on the identical memory cell
 and cancel exactly.
 
-Runs on 2 devices via ``DistributedConfig(device_ids=device_ids[:2], ...)``.
-Pytest skips only when fewer than 2 devices are available.
+Runs on 2 devices via ``@pytest.mark.multi_card(2)``.
 """
 
 import sys
@@ -45,8 +44,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 _REPS = 4
 
@@ -135,23 +133,19 @@ def _build_self_notify_credit_reset_program():
     return SelfNotifyCreditReset
 
 
+_SELF_NOTIFY_CREDIT_RESET_CASE = st.case(
+    _build_self_notify_credit_reset_program,
+    inputs={"outputs": st.zeros((2, 1, 1), pl.INT32)},
+    golden=lambda _t: torch.zeros((2, 1, 1), dtype=torch.int32),
+    rtol=0,
+    atol=0,
+    name="l3_self_notify_credit_reset",
+)
+
+
+@pytest.mark.multi_card(2)
 class TestL3SelfNotifyCreditReset:
     """L3 distributed runtime: self-clearing credit-barrier ISA primitives."""
-
-    @staticmethod
-    def _compile(test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"self-notify credit-reset needs 2 devices, got {device_ids}")
-
-        program = _build_self_notify_credit_reset_program()
-        return ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
 
     @staticmethod
     def _assert_zeroed(outputs):
@@ -162,18 +156,19 @@ class TestL3SelfNotifyCreditReset:
             f"(peer's {_REPS} credits must cancel this rank's own -{_REPS} self-notify)"
         )
 
-    def test_self_notify_credit_reset(self, test_config, device_ids):
-        compiled = self._compile(test_config, device_ids)
-        outputs = torch.zeros((2, 1, 1), dtype=torch.int32)
-        compiled(outputs)
-        self._assert_zeroed(outputs)
+    @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
+    def test_self_notify_credit_reset(self, case_run):
+        case_run.assert_passed()
 
     @pytest.mark.platforms("a2a3sim")
-    def test_exported_host_reuses_worker_domain(self, test_config, device_ids):
+    @pytest.mark.stages("compile")
+    @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
+    def test_exported_host_reuses_worker_domain(self, case_run, test_config):
         """A caller-owned Worker retains the self-clearing window until release or close."""
         from simpler.worker import Worker  # noqa: PLC0415
 
-        exported = self._compile(test_config, device_ids).get_simpler_callable()
+        compiled = case_run.compiled
+        exported = compiled.get_simpler_callable()
         outputs = torch.empty((2, 1, 1), dtype=torch.int32).share_memory_()
         tensors = {exported.parameter_names[0]: outputs}
         if exported.alloc_intermediates is not None:
@@ -183,7 +178,7 @@ class TestL3SelfNotifyCreditReset:
             level=3,
             platform=test_config.platform,
             runtime=exported.runtime_name,
-            device_ids=device_ids[:2],
+            device_ids=compiled._distributed_config.device_ids,
             l2_transport="mailbox",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
@@ -215,9 +210,11 @@ class TestL3SelfNotifyCreditReset:
             assert replacement is not None and replacement is not first
         assert replacement.freed and other.freed
 
-    def test_persistent_self_notify_credit_reset_without_window_reset(self, test_config, device_ids):
+    @pytest.mark.stages("compile")
+    @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
+    def test_persistent_self_notify_credit_reset_without_window_reset(self, case_run):
         """The device credit protocol clears each signal before the next dispatch."""
-        compiled = self._compile(test_config, device_ids)
+        compiled = case_run.compiled
         outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
 
         with compiled.prepare(persistent=True) as worker:

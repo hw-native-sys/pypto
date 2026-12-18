@@ -29,16 +29,21 @@ def framework(kernel_env, monkeypatch):
     )
     monkeypatch.setattr(interop, "_load_torch_npu", lambda: fake)
 
-    class CallConfig:
-        def __init__(self):
-            self.runtime_env = SimpleNamespace()
+    class RuntimeEnv:
+        def validate(self):
+            if fake.env_error is not None:
+                raise fake.env_error
 
+    class CallConfig:
         def validate(self):
             if fake.config_error is not None:
                 raise fake.config_error
 
     fake.config_error = None
-    monkeypatch.setattr(session, "require_runtime", lambda: SimpleNamespace(CallConfig=CallConfig))
+    fake.env_error = None
+    monkeypatch.setattr(
+        session, "require_runtime", lambda: SimpleNamespace(CallConfig=CallConfig, RuntimeEnv=RuntimeEnv)
+    )
     monkeypatch.setattr(
         launch,
         "_load_native",
@@ -149,7 +154,9 @@ def test_dfx_configuration_identity(kernel_env, framework, tmp_path, value, leve
     kernel_env.state.close()
 
 
-@pytest.mark.parametrize("failure", ["capture", "framework", "runtime", "context", "shutdown", "call_config"])
+@pytest.mark.parametrize(
+    "failure", ["capture", "framework", "runtime", "context", "shutdown", "call_config", "runtime_env"]
+)
 def test_preflight_failure_is_retryable(kernel_env, framework, monkeypatch, failure):
     with monkeypatch.context() as patch:
         if failure == "capture":
@@ -157,7 +164,9 @@ def test_preflight_failure_is_retryable(kernel_env, framework, monkeypatch, fail
         elif failure == "framework":
             patch.setattr(framework, "__version__", "0.0.0")
         elif failure == "call_config":
-            patch.setattr(framework, "config_error", ValueError("invalid native ring sizing"))
+            patch.setattr(framework, "config_error", ValueError("invalid native DFX configuration"))
+        elif failure == "runtime_env":
+            patch.setattr(framework, "env_error", ValueError("invalid native ring sizing"))
         elif failure == "shutdown":
             patch.delattr(framework._C, "_npu_shutdown")
         elif failure == "runtime":

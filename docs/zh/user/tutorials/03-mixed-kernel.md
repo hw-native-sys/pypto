@@ -132,6 +132,37 @@ tile that crosses the cube/vector boundary
 参见 [TPUSH/TPOP](../../reference/pto-isa/01-tpush_tpop.md) 和
 [ExpandMixedKernel](../../dev/passes/26-expand_mixed_kernel.md)。
 
+## Cross-core FIFO (A5)
+
+在上面的混合计算中，编译器拆分 AIC 和 AIV，按跨核数据依赖生成管道和槽位管理。
+手写两个核函数时，以 AIC 发送、AIV 接收的双槽 FIFO 为例，按以下顺序准备资源。
+
+1. AIV 用 `pl.reserve_buffer(name="c2v", size=2 * slot_size)` 在 UB 预留两个槽位。
+   `slot_size` 以字节计，按接收 Tile 的物理布局和输出类型计算，包含填充。
+2. AIC 用 `pl.import_peer_buffer(name="c2v", peer_func="consumer")` 引用它，
+   其中 `consumer` 是 AIV 函数名。两端分别调用 `pl.aic_initialize_pipe` 和
+   `pl.aiv_initialize_pipe`，匹配 `dir_mask=1`、`slot_num=2`、槽位大小和管道 ID。
+3. AIC 调用 `pl.tpush_to_aiv`，AIV 调用 `pl.tpop_from_aic`。保持 `split` 和
+   `id` 一致。AIV 在最后一次使用后调用 `pl.tfree_to_aic`，生产者才能复用该槽。
+
+反向传输使用 `dir_mask=2`，由 AIC 在 L1 预留接收槽。若直接写入指定 AIV 的 UB，
+则由调用方管理目标地址和就绪事件。参见[核间接口](../../api/system.md#aic-and-aiv-communication-a5)。
+
+### FixPipe
+
+例如，AIV 希望按列读取矩阵乘结果时，可在 `pl.aic_initialize_pipe` 和
+`pl.aiv_initialize_pipe` 两端传入相同的
+`acc_push_epilogue={"layout": "nz2dn", "quant": "no_convert", "relu": "no_relu"}`。
+此配置将 NZ 累加结果搬为列主序 Vec Tile，接收方按列主序声明布局。行主序使用
+`nz2nd`。两端还要约定相同的槽位大小、个数和管道 ID。
+若已指定目标 UB 缓冲区，使用带 `dst` 的 `tpush_to_aiv`，由调用方安排写入与读取的先后。
+
+使用量化 FIFO 时，在同一个基本块内紧邻 push 之前调用 `pl.set_quant_scalar`
+或 `pl.set_quant_vector`，管道 ID 和量化模式须匹配。后者使用
+[逐列控制表](02-matmul.md#fixpipe-a5)。若中途执行带 `pre_quant` 的直接写入或
+搬运、重新初始化同一管道或切换量化设置，需重新设置。逐列模式下写入新的
+Scaling Tile 也会使原设置失效。
+
 ## 边界情况
 
 > **致命陷阱：** 环是按 cube/vector 边界上的整 tile 计量的。一个变大的 tile 会把本来能跑的 kernel 变成分配不出来的；而报错给的是字节数而非 tile —— 请把它读作「跨越的 tile 太大，或者环太深」。

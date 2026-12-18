@@ -550,7 +550,7 @@ class _RegionAllocs:
         return c
 
 
-def _compile_orch(program, *, platform: str = "a2a3") -> str:
+def _compile_orch(program, *, platform: str = "a2a3", auto_deps: bool = False) -> str:
     """Compile one program for host_build_graph and return orchestration/main.cpp."""
     out_dir = tempfile.mkdtemp()
     with (
@@ -560,7 +560,14 @@ def _compile_orch(program, *, platform: str = "a2a3") -> str:
         ),
         passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
     ):
-        ir_compile(program, skip_ptoas=False, platform=platform, output_dir=out_dir, dump_passes=False)
+        ir_compile(
+            program,
+            skip_ptoas=False,
+            platform=platform,
+            output_dir=out_dir,
+            dump_passes=False,
+            analyze_auto_scopes_for_deps=auto_deps,
+        )
     return (Path(out_dir) / "orchestration" / "main.cpp").read_text()
 
 
@@ -911,6 +918,43 @@ def test_multi_param_graph_returns_bind_to_the_right_call_site_tensors():
     # The consumer is where the mapping shows. `consume(qq, pp, out)` must read
     # qq -> q and pp -> p; `["p", "q"]` here is exactly the swap this fixes.
     assert _task_args(entry, "CoreTaskArgs params_t1")[:2] == ["q", "p"], entry
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["single", "tuple"])
+def test_hoisted_graph_result_preserves_compiler_dependency(pair):
+    """The downstream manual dependency must capture the widened launch's task ID."""
+    tensor = "pl.Tensor[[128, 128], pl.FP32]"
+    extra = f", other: pl.InOut[{tensor}]" if pair else ""
+    results = f"tuple[{tensor}, {tensor}]" if pair else tensor
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def copy(self, x: {tensor}, dst: pl.InOut[{tensor}]) -> {tensor}:
+        t = pl.load(x, [0, 0], [128, 128])
+        dst = pl.store(t, [0, 0], dst)
+        return dst
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: {tensor}, out: pl.InOut[{tensor}]{extra}) -> {results}:
+        scratch = pl.create_tensor([128, 128], pl.FP32)
+        scratch = self.copy(a, scratch)
+        out = self.copy(scratch, out)
+        {"other = self.copy(scratch, other)" if pair else ""}
+        return {"out, other" if pair else "out"}
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: {tensor}, out: pl.InOut[{tensor}]{extra}, dst: pl.InOut[{tensor}]):
+        produced = self.layer(a, out{", other" if pair else ""})
+        self.copy({"produced[0]" if pair else "produced"}, dst)
+""")
+    entry = _entry_body(_compile_orch(program, auto_deps=True))
+    launch = re.search(r"(task_\d+_outs)\.set_task_id\(rt_submit_graph\(", entry)
+    assert launch, entry
+    assert "ScopeMode::MANUAL" in entry and ".add_no_dep(ext_out)" in entry, entry
+    dep = re.search(r"params_t\d+_deps\[params_t\d+_deps_count\+\+\] = (\w+);", entry)
+    assert dep, entry
+    assert f"{dep[1]} = {launch[1]}.task_id();" in entry[launch.end() : dep.start()], entry
 
 
 def test_a_region_allocation_is_hoisted_to_the_call_site():

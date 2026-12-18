@@ -100,11 +100,9 @@ with compiled.prepare() as rt:
 如果 Direct MPI 启动失败，PyPTO 会报告底层错误，并提示可显式选择 mailbox 进行本机执行。
 mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量或 Host 指针，并显式指定字节数。
 
-- **`config`**——可选的 `RunConfig`，仅用于按给定的 ring sizing 预热
-  runtime arena 缓存，使首次派发跳过约 800ms 的冷构建。它**不会被保留**：
-  每次派发仍需自己传入 `config=`。预热只有在*首次*派发的 sizing 与预热
-  时使用的一致时才有收益——见 `docs/en/dev/05-runtime-ring-sizing.md` 中
-  arena 预热一节。
+- **`config`** 为同一 Worker 上的所有程序设置[环形缓冲区容量](../../dev/05-runtime-ring-sizing.md)。
+  将 `RunConfig` 传给 `compiled.prepare`。后续派发可省略容量字段或重复传入相同值。
+  修改容量需重新准备 Worker。诊断和 Calendar 模式在派发时指定。
 - **`persistent=True`** 在多次 Run 之间保留通信域及窗口内容。程序负责信号复用和数据有效性。
   默认情况下 Simpler 在每轮结束后释放通信域。详见 `docs/zh/dev/06-persistent-l3.md`。
 - **`extra_compiled`**——见下方"在同一个 worker 上运行多个程序"。

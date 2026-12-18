@@ -26,8 +26,7 @@ import sys
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 128 * 128
 
@@ -101,70 +100,57 @@ class L3DependencyInlineProgram:
                 pl.assemble(sub_buf, out, [0, 0])
 
 
+_L3_DEP_CASE = st.case(
+    L3DependencyProgram,
+    inputs={
+        "a": st.full((128, 128), 2.0, pl.FP32),
+        "b": st.full((128, 128), 3.0, pl.FP32),
+        "f": st.zeros((128, 128), pl.FP32),
+    },
+    golden=lambda t: t["a"] + t["b"],
+    rtol=1e-5,
+    atol=1e-5,
+    name="l3_dependency_program",
+)
+
+_L3_DEP_INLINE_CASE = st.case(
+    L3DependencyInlineProgram,
+    inputs={
+        "a": st.full((128, 128), 2.0, pl.FP32),
+        "b": st.full((128, 128), 3.0, pl.FP32),
+        "sum_buf": st.zeros((128, 128), pl.FP32),
+        "sub_buf": st.zeros((128, 128), pl.FP32),
+    },
+    golden=lambda t: {"sum_buf": t["a"] + t["b"], "sub_buf": t["a"] - t["b"]},
+    rtol=1e-5,
+    atol=1e-5,
+    name="l3_dependency_inline_program",
+)
+
+
+@pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
 class TestL3Dependency:
     """L3 distributed runtime: compile and execute via Worker(level=3)."""
 
-    def test_execute(self, test_config, device_ids):
+    @st.cases(_L3_DEP_CASE)
+    def test_execute(self, case_run):
         """End-to-end: compile + execute via Worker(level=3), verify f = a + b."""
-        compiled = ir.compile(
-            L3DependencyProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=1,
-                aicpu_thread_num=4,
-            ),
-        )
+        case_run.assert_passed()
 
-        a = torch.full((128, 128), 2.0, dtype=torch.float32)
-        b = torch.full((128, 128), 3.0, dtype=torch.float32)
-        f = torch.zeros((128, 128), dtype=torch.float32)
-
-        compiled(a, b, f)
-
-        expected = torch.full((128, 128), 5.0, dtype=torch.float32)
-        assert torch.allclose(f, expected, rtol=1e-5, atol=1e-5), (
-            f"L3 dependency test failed: expected f = a + b = 5.0, "
-            f"got max diff = {(f - expected).abs().max().item()}"
-        )
-
-    def test_execute_inline(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @st.cases(_L3_DEP_INLINE_CASE)
+    def test_execute_inline(self, case_run):
         """End-to-end: all levels inlined via pl.at(), verify sum = a + b."""
-        if len(device_ids) < 2:
-            pytest.skip(f"test_execute_inline needs 2 devices, got {device_ids}")
-        compiled = ir.compile(
-            L3DependencyInlineProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=1,
-                aicpu_thread_num=4,
-            ),
-        )
-
-        a = torch.full((128, 128), 2.0, dtype=torch.float32)
-        b = torch.full((128, 128), 3.0, dtype=torch.float32)
-        sum_buf = torch.zeros((128, 128), dtype=torch.float32)
-        sub_buf = torch.zeros((128, 128), dtype=torch.float32)
-
-        compiled(a, b, sum_buf, sub_buf)
-
-        expected_sum = torch.full((128, 128), 5.0, dtype=torch.float32)
-        expected_sub = torch.full((128, 128), -1.0, dtype=torch.float32)
-        assert torch.allclose(sum_buf, expected_sum, rtol=1e-5, atol=1e-5), (
-            f"L3 inline dependency test failed: expected sum = a + b = 5.0, "
-            f"got max diff = {(sum_buf - expected_sum).abs().max().item()}"
-        )
-        assert torch.allclose(sub_buf, expected_sub, rtol=1e-5, atol=1e-5), (
-            f"L3 inline dependency test failed: expected sub = a - b = -1.0, "
-            f"got max diff = {(sub_buf - expected_sub).abs().max().item()}"
-        )
+        case_run.assert_passed()
 
 
+@pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
+@pytest.mark.stages("compile")
 class TestL3SubWorkerOverride:
     """``prepare(sub_worker_overrides=...)`` swaps a generated sub-worker for a closure."""
 
-    def test_prepare_overrides_verify_sub_worker(self, test_config, device_ids):
+    @st.cases(_L3_DEP_CASE)
+    def test_prepare_overrides_verify_sub_worker(self, case_run):
         """The override closure runs in place of the generated ``verify`` placeholder.
 
         Reuses ``L3DependencyProgram`` (host_orch → chip add → ``verify`` sub-worker).
@@ -172,17 +158,8 @@ class TestL3SubWorkerOverride:
         shared-memory marker that the generated ``verify`` never touches, so a
         non-zero marker after dispatch means our closure ran — not the stub.
         """
+        compiled = case_run.compiled
         from pypto.runtime.distributed_runner import _tensor_from_continuous  # noqa: PLC0415
-
-        compiled = ir.compile(
-            L3DependencyProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=1,
-                aicpu_thread_num=4,
-            ),
-        )
 
         # Shared-memory IO + marker, allocated BEFORE prepare() so the forked
         # chip / sub workers inherit the host mappings.
@@ -212,17 +189,10 @@ class TestL3SubWorkerOverride:
             f"override observed wrong f value: {marker[1].item()} (expected 5.0)"
         )
 
-    def test_prepare_rejects_unknown_override_name(self, test_config, device_ids):
+    @st.cases(_L3_DEP_CASE)
+    def test_prepare_rejects_unknown_override_name(self, case_run):
         """An override naming a non-existent sub-worker fails fast with a clear error."""
-        compiled = ir.compile(
-            L3DependencyProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=1,
-                aicpu_thread_num=4,
-            ),
-        )
+        compiled = case_run.compiled
         with pytest.raises(ValueError, match="not sub-workers"):
             compiled.prepare(sub_worker_overrides={"nonexistent": lambda args: None})
 

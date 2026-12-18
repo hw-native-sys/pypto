@@ -53,6 +53,7 @@ def test_distributed_job_routes_and_propagates_failure(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "commands.log"
+    prepare_args_file = tmp_path / "prepare_args.txt"
     pytest_args_file = tmp_path / "pytest_args.txt"
     python_wrapper = bin_dir / "python"
     python_wrapper.write_text(
@@ -69,6 +70,9 @@ def test_distributed_job_routes_and_propagates_failure(
     pytest_stub.write_text(
         "import os, pathlib, subprocess, sys\n"
         "args = sys.argv[1:]\n"
+        "if '--collect-only' in args:\n"
+        "    pathlib.Path(os.environ['PREPARE_ARGS_FILE']).write_text('\\n'.join(args) + '\\n')\n"
+        "    raise SystemExit(0)\n"
         "pathlib.Path(os.environ['PYTEST_ARGS_FILE']).write_text('\\n'.join(args) + '\\n')\n"
         "opts = {k: v for a in args if '=' in a and a.startswith('--') for k, v in [a.split('=', 1)]}\n"
         "if '--device-workers' in opts:\n"
@@ -99,6 +103,7 @@ def test_distributed_job_routes_and_propagates_failure(
             "PYTHONPATH": f"{pytest_stub.parent}:{ROOT}",
             "GITHUB_WORKSPACE": str(tmp_path),
             "COMMAND_LOG": str(log),
+            "PREPARE_ARGS_FILE": str(prepare_args_file),
             "PYTEST_ARGS_FILE": str(pytest_args_file),
             "SUITE_NAME": inputs["suite"],
             "OUTPUT_DIR": f"build/ci/{inputs['suite']}",
@@ -112,7 +117,12 @@ def test_distributed_job_routes_and_propagates_failure(
     assert result.returncode == exit_code, result.stdout + result.stderr
     executed = log.read_text()
     if has_suite:
+        prepare_argv = prepare_args_file.read_text().splitlines()
         pytest_argv = pytest_args_file.read_text().splitlines()
+        assert "--collect-only" in prepare_argv
+        assert "--precompile-workers=16" in prepare_argv
+        assert any(a.startswith("--prepared-cases=") for a in prepare_argv)
+        assert any(a.startswith("--prepared-cases=") for a in pytest_argv)
         assert "--device-workers=1" in pytest_argv
         assert "--cards-per-worker=2" in pytest_argv
         assert "--task-submit-device=auto" in pytest_argv

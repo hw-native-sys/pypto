@@ -3212,7 +3212,7 @@ def test_bounded_nz_batch_offset(in_bounds):
             out: pl.Tensor[[3, 64, 64], pl.FP32, pl.NZ],
         ):
             bounded = pl.min(pl.max(count, 0), limit)
-            stored = pl.tile.store(tile, [bounded, 0, 0], out)
+            stored = pl.tile.store(tile, [bounded, 0, 0], out, [1, 64, 16])
             return stored
 
     if not in_bounds:
@@ -3252,7 +3252,7 @@ def test_bounded_nz_folded_inner_batch_offset(in_bounds):
             out: pl.Tensor[[2, 3, 64, 64], pl.FP32, pl.NZ],
         ):
             bounded = pl.min(pl.max(count, 0), limit)
-            stored = pl.tile.store(tile, [1, bounded, 0, 0], out)
+            stored = pl.tile.store(tile, [1, bounded, 0, 0], out, [1, 1, 64, 16])
             return stored
 
     if not in_bounds:
@@ -3416,7 +3416,7 @@ def test_dynamic_batch_nz_store_uses_runtime_extent(in_bounds):
             out: pl.Tensor[[batch, 16, 16], pl.FP32, pl.NZ],
         ):
             for panel in pl.range(batch + extra):
-                out = pl.tile.store(tile, [panel, 0, 0], out)
+                out = pl.tile.store(tile, [panel, 0, 0], out, [1, 16, 16])
             return out
 
     if not in_bounds:

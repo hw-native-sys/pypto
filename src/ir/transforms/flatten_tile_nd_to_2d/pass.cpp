@@ -30,6 +30,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/narrow_loop_carry.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -188,6 +189,22 @@ class FlattenVFResults : public IRMutator {
       vf = true;
       auto type = FlattenVFTiles::FlattenType(call->GetType(), call->span_);
       value = std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
+    } else if (value != op->value_ && IsOp(call, "tile.reshape")) {
+      // A store can insert a flattening reshape while its VF source still has
+      // the ND signature. Once the source is 2D the reshape is an identity
+      // and must inherit the borrowed tile's stride and layout.
+      auto original = As<Call>(op->value_);
+      auto source = original && !original->args_.empty() ? AsVarLike(original->args_[0]) : nullptr;
+      if (source && results_.count(source.get()) &&
+          flatten_tile_nd_to_2d::rewrite_internal::IsNdTile(As<TileType>(source->GetType()))) {
+        auto reshape =
+            OpRegistry::GetInstance().Create("tile.reshape", call->args_, call->kwargs_, call->span_);
+        value = transform_utils::PreserveCallAttrs(call, reshape);
+        auto type = GetAuthoritativeAssignmentType(op->var_->GetType(), value);
+        auto var = std::make_shared<Var>(op->var_->name_hint_, type, op->var_->span_);
+        var_remap_[op->var_.get()] = var;
+        return std::make_shared<AssignStmt>(var, value, op->span_, op->leading_comments_);
+      }
     }
     // Only VF-derived aliases inherit the borrowed result type. Ordinary
     // assignments may carry an explicit allocation solely on their LHS.

@@ -432,10 +432,13 @@ set(PYPTO_SOURCES
     src/codegen/pto/simt_codegen.cpp
     src/codegen/pto/pto_buffer_codegen.cpp
     src/codegen/pto/pto_control_flow_codegen.cpp
+    src/codegen/pto/pto_function_prep.cpp
     src/codegen/pto/pto_scalar_expr_codegen.cpp
     src/codegen/pto/pto_scalar_floor_div_mod_plan.cpp
     src/codegen/pto/pto_tensor_view_plan.cpp
     src/codegen/pto/pto_tile_storage_plan.cpp
+    src/codegen/pto/tile_shape_verifier.cpp
+    src/codegen/pto/multi_buffer_emitter.cpp
     src/codegen/pto/pto_type_utils.cpp
     src/codegen/distributed/distributed_codegen.cpp
     src/codegen/distributed/distributed_op_registry.cpp

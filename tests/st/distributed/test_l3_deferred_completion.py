@@ -45,16 +45,17 @@ dependency, and persistent-reset contract without making an A5 core-saturation
 claim.
 """
 
+import functools
 import re
 import sys
-from dataclasses import replace
+from pathlib import Path
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir, passes
-from pypto.ir import DistributedConfig
+from harness import st
+from pypto import passes
 
 _N_RANKS = 2
 _A2A3_SIM_AIVS = 16
@@ -147,21 +148,6 @@ def _a2a3_saturation_waiters(platform: str) -> int:
     return _A2A3_SIM_AIVS if str(platform).endswith("sim") else _A2A3_ONBOARD_AIVS
 
 
-def _compile_two_rank(program, test_config, device_ids, output_dir):
-    """Compile one deferred-completion variant for exactly two ranks."""
-    if len(device_ids) < _N_RANKS:
-        pytest.skip(f"deferred completion needs {_N_RANKS} devices, got {device_ids}")
-    return ir.compile(
-        program,
-        output_dir=str(output_dir),
-        platform=test_config.platform,
-        distributed_config=DistributedConfig(
-            device_ids=device_ids[:_N_RANKS],
-            num_sub_workers=0,
-        ),
-    )
-
-
 def _expected(waiter_count: int, epoch: int) -> torch.Tensor:
     """Return the current epoch followed by the peer's rank tag."""
     expected = torch.empty((_N_RANKS, waiter_count, _PAYLOAD_WIDTH), dtype=torch.int32)
@@ -188,18 +174,35 @@ def _assert_peer_tags(outputs: torch.Tensor, waiter_count: int, epoch: int = 1) 
     )
 
 
-@pytest.mark.platforms("a2a3", "a2a3sim")
-def test_deferred_completion_releases_cores_and_reuses_wait_table(test_config, device_ids, tmp_path):
+@pytest.mark.platforms("a2a3", "a2a3sim", reason="Tests A2/A3 AIV saturation counts (48 onboard / 16 sim)")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(
+    pytest.param(
+        st.case(
+            functools.partial(_build_deferred_completion_program, _A2A3_ONBOARD_AIVS),
+            name="deferred_completion_saturation_a2a3",
+        ),
+        marks=pytest.mark.platforms("a2a3", reason="Full A2/A3 hardware exposes 48 AIVs"),
+    ),
+    pytest.param(
+        st.case(
+            functools.partial(_build_deferred_completion_program, _A2A3_SIM_AIVS),
+            name="deferred_completion_saturation_a2a3sim",
+        ),
+        marks=pytest.mark.platforms("a2a3sim", reason="A2/A3 simulator exposes 16 AIVs"),
+    ),
+)
+def test_deferred_completion_releases_cores_and_reuses_wait_table(case_run, test_config):
     """An AIV-saturating wait set releases cores across monotonic epochs."""
+    compiled = case_run.compiled
     waiter_count = _a2a3_saturation_waiters(test_config.platform)
-    program = _build_deferred_completion_program(waiter_count)
-    compiled = _compile_two_rank(program, test_config, device_ids, tmp_path / "liveness")
     outputs = torch.full(
         (_N_RANKS, waiter_count, _PAYLOAD_WIDTH),
         -1,
         dtype=torch.int32,
     ).share_memory_()
-    # Prepared chip workers are forked by ``prepare``.  Create every shared
+    # Prepared chip workers are forked by ``prepare``. Create every shared
     # host tensor first, then update the retained mapping in place per epoch.
     inputs = _inputs()
 
@@ -216,11 +219,18 @@ def test_deferred_completion_releases_cores_and_reuses_wait_table(test_config, d
             _assert_peer_tags(outputs, waiter_count, epoch)
 
 
-@pytest.mark.platforms("a2a3", "a2a3sim")
-def test_deferred_completion_reuses_already_ready_registration(test_config, device_ids, tmp_path):
+@pytest.mark.platforms("a2a3", "a2a3sim", reason="Tests A2/A3 already-ready wait-table slot reuse")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(
+    st.case(
+        functools.partial(_build_deferred_completion_program, 1),
+        name="deferred_completion_already_ready_1",
+    ),
+)
+def test_deferred_completion_reuses_already_ready_registration(case_run, test_config):
     """A primed counter completes later registrations and reuses wait slots."""
-    program = _build_deferred_completion_program(1)
-    compiled = _compile_two_rank(program, test_config, device_ids, tmp_path / "already_ready")
+    compiled = case_run.compiled
     inputs = _inputs(epoch=1)
     outputs = torch.full((_N_RANKS, 1, _PAYLOAD_WIDTH), -1, dtype=torch.int32).share_memory_()
 
@@ -239,11 +249,18 @@ def test_deferred_completion_reuses_already_ready_registration(test_config, devi
             _assert_peer_tags(outputs, 1, epoch=1)
 
 
-@pytest.mark.platforms("a5", "a5sim")
-def test_deferred_completion_a5_cross_rank_correctness(test_config, device_ids, tmp_path):
+@pytest.mark.platforms("a5", "a5sim", reason="Tests A5 cross-rank deferred completion")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(
+    st.case(
+        functools.partial(_build_deferred_completion_program, _A5_SMOKE_WAITS),
+        name="deferred_completion_a5_smoke_4",
+    ),
+)
+def test_deferred_completion_a5_cross_rank_correctness(case_run, test_config):
     """A small A5 case preserves correctness over two monotonic epochs without a window reset."""
-    program = _build_deferred_completion_program(_A5_SMOKE_WAITS)
-    compiled = _compile_two_rank(program, test_config, device_ids, tmp_path / "a5_correctness")
+    compiled = case_run.compiled
     outputs = torch.full(
         (_N_RANKS, _A5_SMOKE_WAITS, _PAYLOAD_WIDTH),
         -1,
@@ -343,24 +360,8 @@ def _build_hbg_deferred_program(in_graph: bool):
     return host_orch
 
 
-@pytest.mark.platforms("a5", "a5sim")
-@pytest.mark.parametrize("in_graph", [False, True], ids=["ordinary", "graph"])
-def test_hbg_deferred_completion(test_config, device_ids, tmp_path, in_graph, _st_platform):
-    if len(device_ids) < _N_RANKS:
-        pytest.skip("HBG deferred completion requires two devices")
-    rounds = 2 if in_graph else 1
-    inputs = _inputs().repeat(1, rounds, 1).share_memory_()
-    outputs = torch.full_like(inputs, -1).share_memory_()
-    config = replace(
-        test_config,
-        platform=_st_platform,
-        save_kernels=True,
-        save_kernels_dir=str(tmp_path),
-        distributed_config=DistributedConfig(device_ids=device_ids[:_N_RANKS], num_sub_workers=0),
-    )
-    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-        compiled = _build_hbg_deferred_program(in_graph).compile(inputs, outputs, config=config)
-    (cpp,) = compiled.output_dir.glob("next_levels/*/orchestration/*.cpp")
+def _assert_hbg_deferred_codegen(work_dir: Path, *, in_graph: bool) -> None:
+    (cpp,) = work_dir.glob("next_levels/*/orchestration/*.cpp")
     source = cpp.read_text()
     before_entry, entry = source.split("aicpu_orchestration_entry", 1)
     if in_graph:
@@ -387,17 +388,43 @@ def test_hbg_deferred_completion(test_config, device_ids, tmp_path, in_graph, _s
         if name == "waiter":
             assert f"{task[1]}.launch_spec.set_may_defer(true);" in task[2]
     assert ".launch_spec.set_require_sync_start(true);" in body
-    if test_config.codegen_only:
-        return
 
-    with compiled.prepare(config=config, persistent=True) as worker:
+
+_HBG_CASES = [
+    pytest.param(
+        st.case(
+            functools.partial(_build_hbg_deferred_program, in_graph),
+            name=f"hbg_deferred_completion_{tag}",
+        ),
+        id=tag,
+    )
+    for in_graph, tag in ((False, "ordinary"), (True, "graph"))
+]
+
+
+@pytest.mark.platforms("a5", "a5sim", reason="Host-build-graph deferred completion targets A5")
+@pytest.mark.multi_card(2)
+@pytest.mark.compile(runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+@pytest.mark.stages("compile")
+@st.cases(*_HBG_CASES)
+def test_hbg_deferred_completion(case_run, test_config):
+    case_run.assert_passed()
+    in_graph = case_run.case.name.endswith("_graph")
+    _assert_hbg_deferred_codegen(case_run.work_dir, in_graph=in_graph)
+
+    compiled = case_run.compiled
+    rounds = 2 if in_graph else 1
+    inputs = _inputs().repeat(1, rounds, 1).share_memory_()
+    outputs = torch.full_like(inputs, -1).share_memory_()
+
+    with compiled.prepare(config=test_config, persistent=True) as worker:
         for invocation in range(2):
             # A Graph definition lives for one chip run. Two submissions within
             # that run exercise recording and replay with distinct scalar rows.
             for row in range(rounds):
                 inputs[:, row, 0] = invocation * rounds + row + 1
             outputs.fill_(-1)
-            worker(inputs, outputs, config=config)
+            worker(inputs, outputs, config=test_config)
             assert torch.equal(outputs, inputs.flip(0))
 
 

@@ -2,6 +2,8 @@
 
 What is supported where, and the types you will meet in dumps but rarely write.
 
+For interfaces by use case, see [A5 features](02-a5-features.md).
+
 ## Backends
 
 PyPTO targets two Ascend generations. `backend_type` selects which at compile time, and it

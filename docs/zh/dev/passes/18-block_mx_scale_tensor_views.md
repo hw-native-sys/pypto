@@ -99,8 +99,8 @@ left_scale = pl.move(scale_mat, pl.Mem.LeftScale)
 - 参数、返回值、tuple、变量、迭代参数、Call 与 Submit 中递归出现的
   `TensorType` 槽位；
 - `tile.load` 的 offset 和 shape，使其使用 rank-5 坐标；
-- `tile.store` 的 MX-scale 目标和可选 partition shape，使其使用对应的 rank-5
-  坐标；store 必须写完整的 FP8E8M0 16x2 box；
+- `tile.store` 的 MX-scale 目标、偏移和分区形状，使其使用对应的 rank-5 坐标。
+  若输入 IR 省略分区形状，Pass 会根据 tile 的有效形状推导。store 必须写完整的 FP8E8M0 16x2 box。
 - 物理 `valid_shape` 参数，使其保持完整对齐 load box，同时把缩窄的逻辑
   `TileType.valid_shape` 保留为 tile 元数据；
 - 两个方向的 FP8E8M0 有 shape `tensor.view` 别名：ND-to-MX 与 MX-to-ND；

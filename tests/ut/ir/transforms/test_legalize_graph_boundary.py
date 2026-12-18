@@ -1346,7 +1346,7 @@ class TestDerivedSliceHoisting:
         # Dead parent `w` and intermediate hoisted view `wl` are pruned from the
         # Graph boundary so replay only sees the live leaf slice `wr`, while the
         # caller still computes both hoisted slices.
-        assert names == ["c", "wr"], names
+        assert names == ["wr", "c"], names
         assert "pl.tensor.slice" not in python_print(layer), python_print(layer)
         caller = python_print(_graph_func(After, "main"))
         assert caller.count("pl.tensor.slice") == 2, caller
@@ -1436,7 +1436,7 @@ class TestDerivedSliceHoisting:
         After = _legalize_outlined(Before)
         layer = _graph_func(After, "layer")
         names = _tensor_param_names(layer)
-        assert names == ["c", "inner"], names
+        assert names == ["inner", "c"], names
         assert "pl.tensor.slice" not in python_print(layer), python_print(layer)
         caller = python_print(_graph_func(After, "main"))
         assert "__FREE_VAR" not in caller, caller
@@ -1521,8 +1521,8 @@ class Expected:
         return c
 
     @pl.function(type=pl.FunctionType.Graph)
-    def layer(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-              rows: pl.Scalar[pl.INDEX], view: pl.Tensor[[rows, 128], pl.FP32]
+    def layer(self, rows: pl.Scalar[pl.INDEX], view: pl.Tensor[[rows, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         updated = self.layer_incore_0(view, c)
         return c
@@ -1531,7 +1531,7 @@ class Expected:
     def main(self, w: pl.Tensor[[512, 128], pl.FP32],
              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         view = pl.tensor.slice(w, [128, 128], [0, 0])
-        updated = self.layer(c, 128, view)
+        updated = self.layer(128, view, c)
         return updated
 """)
         ir.assert_structural_equal(_legalize_outlined(Before), expected)
@@ -1585,9 +1585,9 @@ class Expected:
         return c
 
     @pl.function(type=pl.FunctionType.Graph)
-    def layer(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-              layer_idx: pl.Scalar[pl.INDEX],
-              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+    def layer(self, layer_idx: pl.Scalar[pl.INDEX],
+              wl: pl.Tensor[[128, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         updated = self.layer_incore_0(wl, c)
         return c
 
@@ -1596,14 +1596,14 @@ class Expected:
              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         for i, (c_iter,) in pl.range(4, init_values=(c,)):
             wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
-            updated = self.layer(c_iter, i, wl)
+            updated = self.layer(i, wl, c_iter)
             c_out = pl.yield_(updated)
         return c_out
 """)
         ir.assert_structural_equal(_legalize_outlined(DeadParent), expected_dead)
 
         # Also verify call-site `arg_directions` drops the pruned parent slot and
-        # appends the hoisted slice's direction in sync with the rewritten args.
+        # orders the hoisted slice's direction in sync with the rewritten args.
         with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
             directed = passes.legalize_graph_boundary()(
                 passes.derive_call_directions()(
@@ -1621,9 +1621,9 @@ class Expected:
         return c
 
     @pl.function(type=pl.FunctionType.Graph)
-    def layer(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-              layer_idx: pl.Scalar[pl.INDEX],
-              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+    def layer(self, layer_idx: pl.Scalar[pl.INDEX],
+              wl: pl.Tensor[[128, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         updated = self.layer_incore_0(
             wl, c, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]}
         )
@@ -1635,7 +1635,7 @@ class Expected:
         for i, (c_iter,) in pl.range(4, init_values=(c,)):
             wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
             updated = self.layer(
-                c_iter, i, wl, attrs={"arg_directions": [pl.adir.inout, pl.adir.scalar, pl.adir.input]}
+                i, wl, c_iter, attrs={"arg_directions": [pl.adir.scalar, pl.adir.input, pl.adir.inout]}
             )
             c_out = pl.yield_(updated)
         return c_out
@@ -1682,9 +1682,9 @@ class Expected:
 
     @pl.function(type=pl.FunctionType.Graph)
     def layer(self, w: pl.Tensor[[512, 128], pl.FP32],
-              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
               layer_idx: pl.Scalar[pl.INDEX],
-              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+              wl: pl.Tensor[[128, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         updated = self.layer_incore_0(w, wl, c)
         return c
 
@@ -1693,7 +1693,7 @@ class Expected:
              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         for i, (c_iter,) in pl.range(4, init_values=(c,)):
             wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
-            updated = self.layer(w, c_iter, i, wl)
+            updated = self.layer(w, i, wl, c_iter)
             c_out = pl.yield_(updated)
         return c_out
 """)
@@ -1744,9 +1744,9 @@ class Expected:
 
     @pl.function(type=pl.FunctionType.Graph)
     def layer(self, w: pl.Tensor[[dyn_rows, 128], pl.FP32],
-              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
               layer_idx: pl.Scalar[pl.INDEX],
-              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+              wl: pl.Tensor[[128, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         updated = self.layer_incore_0(wl, dyn_rows, c)
         return c
 
@@ -1755,7 +1755,7 @@ class Expected:
              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
         for i, (c_iter,) in pl.range(2, init_values=(c,)):
             wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
-            updated = self.layer(w, c_iter, i, wl)
+            updated = self.layer(w, i, wl, c_iter)
             c_out = pl.yield_(updated)
         return c_out
 """)
@@ -1862,22 +1862,23 @@ class Expected:
         return out
 
     @pl.function(type=pl.FunctionType.Graph)
-    def layer(self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-              choose: pl.Scalar[pl.BOOL], scratch: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]
-    ) -> pl.Tensor[[128, 128], pl.FP32]:
+    def layer(self, a: pl.Tensor[[128, 128], pl.FP32], choose: pl.Scalar[pl.BOOL],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], scratch: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]
+    ) -> tuple[pl.Tensor[[128, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
         for _ in pl.range(1023):
             self.work(a, c)
         if choose:
             self.work(a, scratch)
         else:
             self.work(a, c)
-        return c
+        return c, scratch
 
     @pl.function
     def main(self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
              choose: pl.Scalar[pl.BOOL]) -> pl.Tensor[[128, 128], pl.FP32]:
         scratch = pl.tensor.create([128, 128], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-        updated = self.layer(a, c, choose, scratch)
+        results = self.layer(a, choose, c, scratch)
+        updated = results[0]
         return updated
 """)
         ir.assert_structural_equal(_legalize_outlined(Before), expected)
@@ -2288,8 +2289,9 @@ class Expected:
         return c
 
     @pl.function(type=pl.FunctionType.Graph)
-    def layer(self, a: pl.Tensor[[256, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-              condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX], view: pl.Tensor[[128, 128], pl.FP32]
+    def layer(self, a: pl.Tensor[[256, 128], pl.FP32], condition: pl.Scalar[pl.BOOL],
+              offset: pl.Scalar[pl.INDEX], view: pl.Tensor[[128, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]
     ) -> pl.Tensor[[256, 128], pl.FP32]:
         if condition:
             then_a = a
@@ -2304,7 +2306,7 @@ class Expected:
     def main(self, a: pl.Tensor[[256, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
              condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]) -> pl.Tensor[[256, 128], pl.FP32]:
         view = pl.tensor.slice(a, [128, 128], [offset, 0])
-        return self.layer(a, c, condition, offset, view)
+        return self.layer(a, condition, offset, view, c)
 """)
         ir.assert_structural_equal(_legalize_outlined(Before), expected)
 
@@ -3426,6 +3428,200 @@ class TestReplayInvariantScalars:
             _legalize_outlined(Before)
 
 
+@pytest.mark.parametrize("case", ["call", "submit", "task", "submit_yield"])
+def test_inline_graph_tuple_after_hoisting(case):
+    """Build inline Submit directly because the DSL requires a named assignment."""
+
+    @pl.program
+    class Layers:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            return dst
+
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(
+            self,
+            x: pl.Tensor[[8], pl.FP32],
+            a: pl.Out[pl.Tensor[[8], pl.FP32]],
+            b: pl.Out[pl.Tensor[[8], pl.FP32]],
+        ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+            scratch = pl.create_tensor([8], pl.FP32)
+            first = self.copy(x, scratch)
+            self.copy(first, a)
+            self.copy(first, b)
+            return a, b
+
+    span = ir.Span.unknown()
+    tensor = ir.TensorType([8], ir.DataType.FP32)
+    x, a, b = (ir.Var(name, tensor, span) for name in ("x", "a", "b"))
+    flag = ir.Var("flag", ir.ScalarType(ir.DataType.BOOL), span)
+    pair = ir.TupleType([tensor, tensor])
+    triple = ir.TupleType([tensor, tensor, ir.ScalarType(ir.DataType.TASK_ID)])
+    layer = ir.GlobalVar("layer")
+
+    def build(inline):
+        launch = (
+            ir.Call(layer, [x, a, b], pair, span)
+            if case == "call"
+            else ir.Submit(layer, [x, a, b], [], triple, span)
+        )
+        named = ir.Var("launched", launch.type, span)
+        value = launch if inline else named
+        stmts: list[ir.Stmt] = [] if inline else [ir.AssignStmt(named, launch, span)]
+        if case == "submit_yield":
+            selected = ir.Var("selected", triple, span)
+            alternate = ir.Var("alternate", triple, span)
+            branch = ir.IfStmt(
+                flag,
+                ir.ControlFlowBody(stmts, [value], span),
+                ir.ControlFlowBody([ir.AssignStmt(alternate, launch, span)], [alternate], span),
+                [selected],
+                span,
+            )
+            stmts = [branch]
+            value = selected
+        index = {"call": 0, "submit": 1, "task": 2, "submit_yield": 2}[case]
+        item = ir.TupleGetItemExpr(value, index, span)
+        stmts.append(ir.ReturnStmt([item], span))
+        main = ir.Function("main", [x, a, b, flag], [item.type], ir.SeqStmts(stmts, span), span)
+        return ir.Program([*Layers.functions.values(), main], "Program", span)
+
+    after = _legalize(build(True))
+    ir.assert_structural_equal(after, _legalize(build(False)))
+    body = _graph_func(after, "main").body
+    assert isinstance(body, ir.SeqStmts)
+    if case == "submit_yield":
+        branch = body.stmts[0]
+        assert isinstance(branch, ir.IfStmt)
+        (payload,) = branch.then_body.yield_values
+        assert isinstance(payload, ir.MakeTuple)
+        assert [field.index for field in payload.elements if isinstance(field, ir.TupleGetItemExpr)] == [
+            1,
+            2,
+            3,
+        ]
+    else:
+        ret = body.stmts[-1]
+        assert isinstance(ret, ir.ReturnStmt)
+        item = ret.value[0]
+        assert isinstance(item, ir.TupleGetItemExpr)
+        assert item.index == {"call": 1, "submit": 2, "task": 3}[case]
+
+
+@pytest.mark.parametrize("loop", [False, True], ids=["branch", "loop"])
+def test_inline_graph_call_yield_after_hoisting(loop):
+    """The scratch allocation and single launch stay inside the control-flow body."""
+
+    def build(inline):
+        launch = "self.layer(acc, out)" if loop else "self.layer(x, out)"
+        bind = "" if inline else f"launched = {launch}"
+        value = launch if inline else "launched"
+        control = "for _i, (acc,) in pl.range(2, init_values=(x,)):" if loop else "if flag:"
+        otherwise = "" if loop else "else:\n            result = pl.yield_(out)"
+        return pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def copy(self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        return dst
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        scratch = pl.create_tensor([8], pl.FP32)
+        first = self.copy(x, scratch)
+        second = self.copy(first, out)
+        return out
+
+    @pl.function
+    def main(self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]],
+             flag: pl.Scalar[pl.BOOL]) -> pl.Tensor[[8], pl.FP32]:
+        {control}
+            {bind}
+            result = pl.yield_({value})
+        {otherwise}
+        return result
+""")
+
+    ir.assert_structural_equal(_legalize(build(True)), _legalize(build(False)))
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_hoisted_scratch_precedes_same_type_out(submit):
+    """Prune the input bank, keep NoDep on out, and consume out after scratch."""
+    kernel = """
+    @pl.function(type=pl.FunctionType.InCore)
+    def copy(self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        return dst
+"""
+    main = """
+    @pl.function
+    def main(self, bank: pl.Tensor[[32], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]],
+             dst: pl.Out[pl.Tensor[[8], pl.FP32]]) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+"""
+
+    def consume(producer):
+        if submit:
+            return "pl.submit(self.copy, result, dst, deps=[done])"
+        return f'self.copy(result, dst, attrs={{"compiler_manual_dep_edges": [{producer}]}})'
+
+    original = (
+        "values = pl.submit(self.layer, bank, out)"
+        if submit
+        else "result = self.layer(pl.no_dep(bank), pl.no_dep(out))"
+    )
+    before = pl.parse_program(f"""@pl.program
+class Before:
+{kernel}
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, bank: pl.Tensor[[32], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        view = pl.slice(bank, [8], [0])
+        scratch = pl.create_tensor([8], dtype=pl.FP32)
+        first = self.copy(view, scratch)
+        second = self.copy(first, out)
+        return out
+{main}
+        {original}
+        {"result = values[0]" if submit else ""}
+        {"done = values[1]" if submit else ""}
+        used = {consume("result")}
+        return out, dst
+""")
+    launch = (
+        "pl.submit(self.layer, view, scratch, out)" if submit else "self.layer(view, scratch, pl.no_dep(out))"
+    )
+    expected = pl.parse_program(f"""@pl.program
+class Expected:
+{kernel}
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, view: pl.Tensor[[8], pl.FP32], scratch: pl.InOut[pl.Tensor[[8], pl.FP32]],
+              out: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        first = self.copy(view, scratch)
+        second = self.copy(first, out)
+        return scratch, out
+{main}
+        view = pl.slice(bank, [8], [0])
+        scratch = pl.create_tensor([8], dtype=pl.FP32)
+        values = {launch}
+        result = values[1]
+        {"done = values[2]" if submit else ""}
+        used = {consume("values")}
+        return out, dst
+""")
+    after = _legalize(before)
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    props.insert(passes.IRProperty.ReturnParamsExplicit)
+    passes.verify_properties(props, after, "LegalizeGraphBoundary")
+
+
 @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
 @pytest.mark.parametrize("use", ["unused", "projected", "whole"])
 def test_hoisted_view_replaces_only_unobserved_parent_writeback(submit, use):
@@ -3445,22 +3641,27 @@ def test_hoisted_view_replaces_only_unobserved_parent_writeback(submit, use):
     ) -> tuple[pl.Tensor[[32], pl.FP32], pl.Tensor[[8], pl.FP32]]:
 """
 
-    def caller(parent, extra):
-        args = f"x, {parent}, out, i{extra}"
+    def caller(parent, *, legalized=False):
+        extra = legalized and use != "unused"
+        args = f"x, i, {parent}, out" if legalized else "x, bank, out, i"
+        if extra:
+            args += ", view"
         launch = f"pl.submit(self.layer, {args})" if submit else f"self.layer({args})"
-        second = f"self.layer(x, other, result, i{extra})"
+        second = "self.layer(x, i, other, result, view)" if extra else "self.layer(x, other, result, i)"
         prefix = "other = pl.create_tensor([32], dtype=pl.FP32)\n        " if use != "unused" else ""
         if extra:
             prefix += "view = pl.slice(other, [8], [i])\n        "
+        task = f"done = values[{3 if extra else 2}]" if submit else ""
+        whole = "more[0], more[1]" if extra else "more"
         tail = {
             "unused": "return bank, result",
             "projected": f"more = {second}\n        live = more[0]\n        return live, more[1]",
-            "whole": f"more = {second}\n        return more",
+            "whole": f"more = {second}\n        return {whole}",
         }[use]
         return f"""
         values = {launch}
         result = values[1]
-        {"done = values[2]" if submit else ""}
+        {task}
         {prefix}{tail}
 """
 
@@ -3477,26 +3678,28 @@ class Before:
         updated = self.copy(x, out)
         return bank, out
 {main}
-{caller("bank", "")}
+{caller("bank")}
 """)
     replace = use == "unused"
     parent = "view" if replace else "bank"
     size = 8 if replace else 32
     extra = "" if replace else "view: pl.Out[pl.Tensor[[8], pl.FP32]],"
+    extra_type = "" if replace else ", pl.Tensor[[8], pl.FP32]"
     expected = pl.parse_program(f"""@pl.program
 class Expected:
 {kernel}
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
-        self, x: pl.Tensor[[8], pl.FP32], {parent}: pl.Out[pl.Tensor[[{size}], pl.FP32]],
-        out: pl.Out[pl.Tensor[[8], pl.FP32]], i: pl.Scalar[pl.INDEX], {extra}
-    ) -> tuple[pl.Tensor[[{size}], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        self, x: pl.Tensor[[8], pl.FP32], i: pl.Scalar[pl.INDEX],
+        {parent}: pl.Out[pl.Tensor[[{size}], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8], pl.FP32]], {extra}
+    ) -> tuple[pl.Tensor[[{size}], pl.FP32], pl.Tensor[[8], pl.FP32]{extra_type}]:
         written = self.copy(x, view)
         updated = self.copy(x, out)
-        return {parent}, out
+        return {parent}, out{"" if replace else ", view"}
 {main}
         view = pl.slice(bank, [8], [i])
-{caller(parent, "" if replace else ", view")}
+{caller(parent, legalized=True)}
 """)
     ir.assert_structural_equal(_legalize(before), passes.convert_to_ssa()(expected))
 

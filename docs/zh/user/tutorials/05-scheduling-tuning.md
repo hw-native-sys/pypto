@@ -77,11 +77,11 @@ python runtime/tools/scope_stats_plot.py <work_dir>/dfx_outputs/scope_stats/scop
 
 ## 第 4 步：改一处
 
-每个环都有对应的覆盖项。它们是逐次调用生效的，所以你可以不重新编译就扫参：
+Worker 在启动时固定各环的容量。扫参时，每组配置使用新的 Worker 或执行一次性调用，无需重新编译。
 
 | 旋钮 | 单位 | 约束 |
 | ---- | ---- | ---- |
-| `ring_task_window` | 在飞任务槽数 | 2 的幂，`>= 4` |
+| `ring_task_window` | 在飞任务槽数 | `[4, INT32_MAX]` 范围内的 2 的幂 |
 | `ring_heap` | **字节** | 2 的幂，`>= 1024` |
 | `ring_dep_pool` | 依赖边容量 | `[4, INT32_MAX]` |
 
