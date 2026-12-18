@@ -1037,6 +1037,42 @@ class TestFlattenTileNdTo2DCallRemapping:
         self._assert_consumers_use_definition(self._definitions(initialized), "result")
         return declared
 
+    @pytest.mark.parametrize("assigned", [False, True], ids=["eval", "assign"])
+    @pytest.mark.parametrize("dynamic_dst", [False, True], ids=["tensor", "dynamic_view"])
+    def test_store_partition_remaps_valid_shape(self, assigned: bool, dynamic_dst: bool):
+        """The injected window must use the rebuilt metadata scalar in both store forms."""
+        span = ir.Span.unknown()
+        ib = IRBuilder()
+        with ib.function("kernel", type=ir.FunctionType.InCore) as f:
+            metadata = f.param("metadata", ir.TensorType([1], DataType.INT32))
+            source = f.param("source", ir.TensorType([2, 16], DataType.FP32))
+            out = f.param("out", ir.TensorType([2, 2, 16], DataType.FP32), direction=ir.ParamDirection.Out)
+            loaded = ib.let("loaded", tile_ops.load(metadata, [0], [1]))
+            value = ib.let("value", tile_ops.read(loaded, [0]))
+            n = ib.let("n", ir.cast(value, DataType.INDEX, span))
+            data = ib.let("data", tile_ops.load(source, [0, 0], [2, 16], valid_shape=[n, 16]))
+            dst = ib.let("dst", tensor_ops.view(out, [2, n, 16])) if dynamic_dst else out
+            store = tile_ops.store(data, [0, 0, 0], dst)
+            if assigned:
+                ib.let("stored", store)
+            else:
+                ib.eval_stmt(store)
+        before = ir.Program([f.get_result()], "dynamic_store_partition", span)
+        after = passes.flatten_tile_nd_to_2d()(before)
+
+        properties = passes.IRPropertySet()
+        properties.insert(passes.IRProperty.SSAForm)
+        properties.insert(passes.IRProperty.TileOps2D)
+        passes.verify_properties(properties, after, "after_flatten")
+
+        definitions = self._definitions(after)
+        new_n = definitions["n"].var
+        assert new_n is not n
+        leading, rows, cols = _store_partition_window(after, "kernel")
+        assert leading == 1 and rows is new_n and cols == 16
+        if dynamic_dst:
+            assert cast(ir.TensorType, definitions["dst"].var.type).shape[1] is new_n
+
     def test_gm_view_remaps_dynamic_shape(self):
         """A scalar load/read/cast changes identity before a root GM tensor.view."""
 
@@ -2338,6 +2374,86 @@ class TestFlattenTileNdTo2DReshapedStore:
     `tile.store`, while preserving the N-rank shape as the `shapes`
     partition operand for codegen.
     """
+
+    def test_bare_store_preserves_middle_singleton(self):
+        """A bare store needs the original reshape dimensions even after the tile becomes 2D."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def write(self, x: pl.Tensor[[2, 16], pl.FP32], out: pl.Out[pl.Tensor[[2, 2, 16], pl.FP32]]):
+                data = pl.tile.load(x, [0, 0], [2, 16])
+                line = pl.tile.reshape(data, [2, 1, 16])
+                pl.tile.store(line, [0, 1, 0], out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def write(self, x: pl.Tensor[[2, 16], pl.FP32], out: pl.Out[pl.Tensor[[2, 2, 16], pl.FP32]]):
+                data = pl.tile.load(x, [0, 0], [2, 16])
+                line = pl.tile.reshape(data, [2, 16])
+                pl.tile.store(line, [0, 1, 0], out, [2, 1, 16])
+
+        ir.assert_structural_equal(passes.flatten_tile_nd_to_2d()(Before), Expected)
+
+    def test_bare_store_of_unchanged_2d_tile(self):
+        """Without a reshape, the two contiguous rows fill the second destination axis."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def write(self, x: pl.Tensor[[2, 16], pl.FP32], out: pl.Out[pl.Tensor[[2, 2, 16], pl.FP32]]):
+                data = pl.tile.load(x, [0, 0], [2, 16])
+                pl.tile.store(data, [0, 0, 0], out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def write(self, x: pl.Tensor[[2, 16], pl.FP32], out: pl.Out[pl.Tensor[[2, 2, 16], pl.FP32]]):
+                data = pl.tile.load(x, [0, 0], [2, 16])
+                pl.tile.store(data, [0, 0, 0], out, [1, 2, 16])
+
+        ir.assert_structural_equal(passes.flatten_tile_nd_to_2d()(Before), Expected)
+
+    @pytest.mark.parametrize("assigned", [False, True], ids=["eval", "assign"])
+    @pytest.mark.parametrize("dst_type", [ir.TensorType, ir.DistributedTensorType])
+    def test_tile_ops_2d_rejects_missing_store_partition(self, assigned, dst_type):
+        """A 2D tile alone cannot describe a rank-3 partition for either statement form."""
+        ib = IRBuilder()
+        with ib.function("write", type=ir.FunctionType.InCore) as f:
+            data = f.param("data", ir.TileType([2, 16], DataType.FP32, memory_space=ir.MemorySpace.Vec))
+            out = f.param("out", dst_type([2, 2, 16], DataType.FP32), direction=ir.ParamDirection.Out)
+            store = tile_ops.store(data, [0, 0, 0], out)
+            if assigned:
+                ib.let("stored", store)
+            else:
+                ib.eval_stmt(store)
+        before = ir.Program([f.get_result()], "missing_partition", ir.Span.unknown())
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.TileOps2D)
+        with pytest.raises(pypto.Error, match=r"tile\.store.*partition"):
+            passes.verify_properties(props, before, "before_flatten")
+        passes.verify_properties(props, passes.flatten_tile_nd_to_2d()(before), "after_flatten")
+
+    @pytest.mark.parametrize(
+        "tile_shape, partition, message",
+        [([2, 1, 16], [2, 1, 16], ">2D tile"), ([2, 16], [2, 16], "partition shape")],
+    )
+    def test_tile_ops_2d_rejects_wrong_store_ranks(self, tile_shape, partition, message):
+        """Check the transfer tile and partition independently on hand-built IR."""
+        span = ir.Span.unknown()
+        ib = IRBuilder()
+        with ib.function("write", type=ir.FunctionType.InCore) as f:
+            data = f.param("data", ir.TileType(tile_shape, DataType.FP32, memory_space=ir.MemorySpace.Vec))
+            out = f.param("out", ir.TensorType([2, 2, 16], DataType.FP32), direction=ir.ParamDirection.Out)
+            store = tile_ops.store(data, [0, 0, 0], out)
+            args = [*store.args, ir.MakeTuple(_shape_exprs(partition), span)]
+            ib.eval_stmt(ir.Call(store.op, args, store.kwargs, store.type, span))
+        program = ir.Program([f.get_result()], "wrong_store_ranks", span)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.TileOps2D)
+        with pytest.raises(pypto.Error, match=message):
+            passes.verify_properties(props, program, "wrong_store_ranks")
 
     def test_2d_tile_reshape_to_3d_then_store(self):
         """`tile.load(2D) -> tile.reshape([B, 1, D]) -> tile.store(3D tensor)`."""
