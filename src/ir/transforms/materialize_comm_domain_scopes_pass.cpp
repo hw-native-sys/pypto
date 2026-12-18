@@ -57,6 +57,7 @@
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/var_value_collector.h"
 
 namespace pypto {
@@ -421,9 +422,9 @@ class BufferEngineCollector : public IRVisitor {
       return;
     }
     size_t target = 0;
-    const bool urma_get = IsOp(op, "pld.tensor.get_async") || IsOp(op, "pld.tile.get_async");
+    const bool urma_get = IsOp(op, "pld.tensor.get_async") || IsUrmaScatterGet(op);
     // Each transfer uses the remote window's URMA domain. Gather reads its local source as device GM.
-    const bool urma = urma_get || IsOp(op, "pld.tensor.put_async") || IsOp(op, "pld.tile.put_async");
+    const bool urma = urma_get || IsOp(op, "pld.tensor.put_async") || IsUrmaGatherPut(op);
     if (urma_get || IsOp(op, "pld.tensor.get") || IsOp(op, "pld.tile.get")) {
       target = 2;
     } else if (IsOp(op, "pld.tensor.remote_store") || IsOp(op, "pld.tile.remote_store")) {

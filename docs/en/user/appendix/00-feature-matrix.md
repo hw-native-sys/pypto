@@ -37,6 +37,7 @@ diagnostics = ir.check_backend_support(program, target)
 ```
 
 `pld.tensor.indexed_all_to_all_v` requires URMA.
+On A5 TMR, `pld.tensor.put_async_event` and `pld.tensor.get_async_event` require URMA and an explicit session.
 
 | Capability ID | Ascend910 | Ascend950 |
 | ------------- | --------- | --------- |

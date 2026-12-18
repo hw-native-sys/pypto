@@ -216,6 +216,26 @@ Python future、host callback 或等待信号的 host thread。需要在同一�
 
 ### A5 异步 GET 和 PUT
 
+用**远端窗口**创建 session。对于 GET，将原来的 `engine=` 参数移到
+`make_session`，即使使用默认的 URMA 引擎，也要显式传入 `session=s`。
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(window), engine=pld.CommEngine.URMA)
+dst, fetched = pld.tensor.get_async_event(dst, peer, window, session=s)
+ok = pld.system.wait_event(fetched)
+```
+
+PUT 使用 `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`，由发起传输的 AIV 处理 `sent`。
+每次调用返回目标的别名和一个待完成的事件。两端视图必须连续，形状和数据类型相同。
+显式指定步长时，必须使用行优先 ND 紧密排列的静态步长，即使某一维的长度为 1 也不例外。
+例如，形状为 `[1, 32]` 的视图要求步长为 `[32, 1]`。
+本地端可以是普通 GM。在同一 AIV 上，可以为该窗口的不同 peer 和视图复用 session。
+
+每个事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
+检查 `pld.system.wait_event(event)` 返回的布尔值。也可以通过
+`pld.system.defer_wait_event(event)` 将完成责任移交给任务，此时缓冲区必须保持有效直至任务退役。
+接收方读取 PUT 结果前仍需跨 rank 同步。若需控制提交策略，请使用下面的 Tile 接口。
+
 使用远端源窗口的上下文调用 `pld.system.make_session` 创建 ISA session。`pld.tile.get_async` 的本地目的可以是普通 GM 或任意域的窗口。每次调用可通过 `pld.UrmaCqePolicy` 和 `pld.AsyncSubmitMode` 设置 CQE 和提交策略。
 
 ```python

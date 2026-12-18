@@ -756,7 +756,8 @@ class CrossCoreExample:
 | 算子 | 返回值 |
 | ---- | ------ |
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | 当前 AIV 的 session，可跨 peer 和传输方向复用 |
-| `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | 本地目标张量的别名与完成事件组成的二元组 |
+| `pld.tensor.put_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是远端目标窗口的别名 |
+| `pld.tensor.get_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是本地目标张量的别名 |
 | `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
 | `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
 | `pld.system.wait_event(event[, session])` | 发起传输的核等待完成后获得的 BOOL 成功标志 |

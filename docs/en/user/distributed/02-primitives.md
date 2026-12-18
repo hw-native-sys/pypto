@@ -257,6 +257,29 @@ dispatches between the two on the operand you pass.
 
 ### Asynchronous GET and PUT on A5
 
+Use a session from the **remote window**. For GET, move the old `engine=` argument to
+`make_session` and pass `session=s` explicitly, even for the default URMA engine.
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(window), engine=pld.CommEngine.URMA)
+dst, fetched = pld.tensor.get_async_event(dst, peer, window, session=s)
+ok = pld.system.wait_event(fetched)
+```
+
+For PUT, use `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`
+and complete `sent` on the issuing AIV.
+Each call returns an alias of the destination and a pending event. Both views must be dense
+with the same shape and dtype. If you specify strides, use static, dense row-major ND
+strides even for dimensions of size one. For example, a `[1, 32]` view requires `[32, 1]`.
+The local endpoint can be ordinary GM. Reuse the session
+on the same AIV for other peers and views of this window.
+
+Complete each event once in the same branch and loop iteration. Check the boolean from
+`pld.system.wait_event(event)` before using the GET result or reusing the PUT source.
+Alternatively, `pld.system.defer_wait_event(event)` assigns completion to the task.
+In that case, keep the buffers live until task retirement. Synchronize ranks before
+the receiver reads a PUT. Use the Tile operations below for submission controls.
+
 Create an ISA session with `pld.system.make_session` on the remote source window. `pld.tile.get_async` accepts an ordinary GM destination or a window from any domain. Select the per-call CQE and submission policies with `pld.UrmaCqePolicy` and `pld.AsyncSubmitMode`.
 
 ```python

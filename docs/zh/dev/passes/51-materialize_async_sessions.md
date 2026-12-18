@@ -45,13 +45,13 @@ Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandlePro
 Pass 产生的 `AsyncSessionsMaterialized` 属性检查四件事：
 
 1. 每个显式 session 参数都在同一函数中引用更早的 `make_session` 结果；
-2. 每个 tile 提交都带有完成模式，且与其 event 的消费者一致；`NoCqe` 提交没有消费者，被归类为 `"wait"`；
-3. tile 传输上的 wait 指明了提交该传输的 session；
+2. 每个 Tensor 或 Tile 事件提交都带有完成模式，且与其 event 的消费者一致；`NoCqe` 提交没有消费者，被归类为 `"wait"`；
+3. 事件的 wait 指明了提交该传输的 session；
 4. 传输的远端端点——GET 的源、PUT 的目的，包括 view——与其 session 所基于的 window 解析到同一个 distributed tensor。
 
 其中 (2) 与 (3) 只有在本 Pass 运行之后才成立。因此该属性**不**在 `GetDefaultVerifyProperties()` 中：显式的降低前 `run_verifier()` 必须继续接受用户书写的单参数 `pld.system.wait_event(e)`，而补全该形式的正是本 Pass。它仍保留在 `GetVerifiedProperties()` 中，因此流水线只在 Pass 声明产生该属性的位置检查它，而不会更早。
 
-(2) 的判定复用 Pass 标记时的同一次遍历，但走的是不抛异常的入口 `ClassifyTileTransfers` 而非 `CollectDeferredTileTransfers`——这样 `AsyncHandleProvenance` 缺陷会与其他属性一起作为诊断报出，而不会中断校验器；因此 Pass 与校验器不会对"哪个消费者拥有该 event"产生分歧。在 (3) 中，只有"缺少绑定"是新增的：`AsyncHandleProvenance` 已经会拒绝用户书写的、指向其他提交 session 的双参数 wait，并且必须在去重**之前**继续这样做。因此这里重复该比较，防的是 Pass 自身绑定出错，而不是用户书写的 IR。
+(2) 的判定复用 Pass 标记时的同一次遍历，但走的是不抛异常的入口 `ClassifyEventTransfers` 而非 `CollectDeferredEventTransfers`——这样 `AsyncHandleProvenance` 缺陷会与其他属性一起作为诊断报出，而不会中断校验器；因此 Pass 与校验器不会对"哪个消费者拥有该 event"产生分歧。在 (3) 中，只有"缺少绑定"是新增的：`AsyncHandleProvenance` 已经会拒绝用户书写的、指向其他提交 session 的双参数 wait，并且必须在去重**之前**继续这样做。因此这里重复该比较，防的是 Pass 自身绑定出错，而不是用户书写的 IR。
 
 (4) 是复用 key 的守卫。Pass 仅在两个 session 解析到同一 window 时才合并，因此合并本身不会制造不匹配；万一出现，也会在拥有 session 身份的这个 Pass 的边界上、以 window 的语汇直接报出，而不是在两个 Pass 之后以 `MaterializeDistTensorCtx` 中的 context 身份失败的形式浮现。它有意弱于后面那个检查：无法确定的来源会被跳过而不是被拒绝，遵循 key 本身"拒绝而非断言"的同一规则。
 

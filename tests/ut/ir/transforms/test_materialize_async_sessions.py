@@ -630,24 +630,43 @@ def test_a_wait_on_the_wrong_same_key_session_is_reported_before_the_merge():
         _lower(Before)
 
 
-def test_tensor_wait_keeps_its_implicit_session():
-    """A tensor-level GET owns its session internally, so its wait stays single-operand.
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_tensor_wait_checks_ownership_before_deduplication(direction):
+    # Distinct handles on the same window would otherwise collapse and hide the error.
+    dst, src = ("window", "local") if direction == "put" else ("local", "window")
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, local: pl.Tensor[[32], pl.FP32], window: pld.DistributedTensor[[32], pl.FP32]):
+        ctx = pld.get_comm_ctx(window)
+        first = pld.system.make_session(ctx)
+        second = pld.system.make_session(ctx)
+        _, event = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=first)
+        pld.system.wait_event(event, second)
+""")
+    with pytest.raises(pypto.Error, match="same session that submitted the transfer"):
+        _lower(program)
 
-    Only a tile transfer takes an explicit session, so only its wait can be given one. The
-    binding keys on the event's producer rather than on the wait's arity for this reason.
-    """
 
+def test_tensor_wait_infers_submitting_session():
     @pl.program
-    class P:
+    class Before:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            _, event = pld.tensor.get_async_event(dst, 1, src)
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            _, event = pld.tensor.get_async_event(dst, 1, src, session=session)
             pld.system.wait_event(event)
 
-    # The pass must leave this body alone: comparing the whole program against its own
-    # input is the oracle, since any binding it wrongly added would show up here.
-    ssa = passes.materialize_comm_domain_scopes()(passes.convert_to_ssa()(P))
-    ir.assert_structural_equal(_unstamped(passes.materialize_async_sessions()(ssa)), _unstamped(ssa))
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            _, event = pld.tensor.get_async_event(dst, 1, src, session=session)
+            pld.system.wait_event(event, session)
+
+    ir.assert_structural_equal(_unstamped(_lower(Before)), _unstamped(_lower_prefix(Expected)))
 
 
 if __name__ == "__main__":

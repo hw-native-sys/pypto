@@ -3248,16 +3248,18 @@ def test_async_transfer_engine_rejection_names_sdma_rdma(op_name):
         ir.create_op_call(f"pld.tensor.{op_name}", [dst, peer, src], {"engine": 0}, span)
 
 
-@pytest.mark.parametrize("name", ["pld.tensor.get_async_event", "pld.tile.get_async", "pld.tile.put_async"])
+@pytest.mark.parametrize(
+    "name",
+    ["pld.tensor.get_async_event", "pld.tensor.put_async_event", "pld.tile.get_async", "pld.tile.put_async"],
+)
 def test_async_transfer_result_alias_and_effects(name):
     assert _ir.get_op_output_arity(name) == 2
     assert _ir.get_op_tuple_result_aliases(name) == {0: 0}
     assert ir.get_op_arg_effect(name, 0) == ir.ArgEffect.ReadWrite
     assert ir.get_op_arg_effect(name, 1) == ir.ArgEffect.Read
     assert ir.get_op_arg_effect(name, 2) == ir.ArgEffect.Read
-    if name.startswith("pld.tile."):
-        assert _ir.get_op_mutable_session_arg(name) == 3
-        assert ir.get_op_arg_effect(name, 3) == ir.ArgEffect.ReadWrite
+    assert _ir.get_op_mutable_session_arg(name) == 3
+    assert ir.get_op_arg_effect(name, 3) == ir.ArgEffect.ReadWrite
 
 
 def test_explicit_get_ir_operand_contracts():
@@ -3272,7 +3274,7 @@ def test_explicit_get_ir_operand_contracts():
     with pytest.raises(TypeError, match="engine must be CommEngine"):
         dist_system_ops.make_session(ctx, engine=cast(Any, 1))
     for submit in (
-        lambda dst, peer, src: dist_tensor_ops.get_async_event(dst, peer, src),
+        lambda dst, peer, src: dist_tensor_ops.get_async_event(dst, peer, src, session=session),
         lambda dst, peer, src: dist_tile_ops.get_async(dst, peer, src, session),
     ):
         with pytest.raises(ValueError, match="non-negative"):
@@ -3446,25 +3448,39 @@ def test_tile_put_async_returns_dst_alias_and_event():
     assert isinstance(call.type.types[1], ir.AsyncEventType)
 
 
-def test_tile_put_async_requires_session_handle():
+@pytest.mark.parametrize(
+    "operation",
+    ["pld.tile.put_async", "pld.tile.get_async", "pld.tensor.put_async_event", "pld.tensor.get_async_event"],
+)
+def test_event_transfer_requires_session_handle(operation):
     """The session operand must be a handle even when the peer is a valid rank."""
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
     peer = ir.ConstInt(1, DataType.INT32, span)
     with pytest.raises(ValueError, match="AsyncSession"):
-        ir.create_op_call("pld.tile.put_async", [dst, peer, src, peer], {}, span)
+        ir.create_op_call(operation, [dst, peer, src, peer], {}, span)
 
 
-@pytest.mark.parametrize("operation", ["pld.tile.put_async", "pld.tile.get_async"])
-def test_tile_async_rejects_engine_kwarg(operation):
+@pytest.mark.parametrize(
+    "operation",
+    ["pld.tile.put_async", "pld.tile.get_async", "pld.tensor.put_async_event", "pld.tensor.get_async_event"],
+)
+def test_event_transfer_rejects_engine_kwarg(operation):
     """Engine selection belongs to make_session on both transfer paths."""
     span = ir.Span.unknown()
     session = _make_session(span)
     remote = _make_distributed_tensor_var("remote", [16, 64], DataType.FP16, span)
     local = _make_tensor_var("local", [16, 64], DataType.FP16, span)
-    dst, src = (remote, local) if operation == "pld.tile.put_async" else (local, remote)
-    with pytest.raises(ValueError, match="Unknown kwarg 'engine'"):
+    dst, src = (
+        (remote, local)
+        if operation in ("pld.tile.put_async", "pld.tensor.put_async_event")
+        else (local, remote)
+    )
+    # Tile ops declare submit controls, so their registry rejects unknown keywords.
+    # Tensor events reject all per-call controls in the type deducer.
+    error = "Unknown kwarg 'engine'" if operation.startswith("pld.tile.") else "per-transfer controls"
+    with pytest.raises(ValueError, match=error):
         ir.create_op_call(
             operation,
             [dst, ir.ConstInt(1, DataType.INT32, span), src, session],

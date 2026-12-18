@@ -38,6 +38,7 @@
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/session_origin.h"
 
@@ -287,8 +288,8 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
       return ctx;
     }
 
-    const bool is_put = IsOp(call, "pld.tile.put_async");
-    if (IsInCoreType(current_func_->func_type_) && (is_put || IsOp(call, "pld.tile.get_async"))) {
+    const bool is_put = IsUrmaGatherPut(call);
+    if (IsInCoreType(current_func_->func_type_) && (is_put || IsUrmaScatterGet(call))) {
       const auto& window = call->args_[is_put ? 0 : 2];
       auto remote_ctx = LookupExistingCtx(window);
       auto session_ctx = LookupSessionCtx(op->args_[3]);

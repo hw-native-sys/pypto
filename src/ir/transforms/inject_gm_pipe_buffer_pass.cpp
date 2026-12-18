@@ -65,6 +65,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
@@ -402,8 +403,7 @@ Pass InjectGMPipeBuffer() {
                                                     // One shared scratch serves both directions: the slot is
                                                     // per physical AIV and a Gather pair fits the same
                                                     // 64-byte line.
-                                                    return IsOp(op, "pld.tile.get_async") ||
-                                                           IsOp(op, "pld.tile.put_async");
+                                                    return IsUrmaEventTransfer(op);
                                                   }});
     }
     if (!changed) return program;

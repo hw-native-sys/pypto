@@ -66,7 +66,7 @@ def wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> Scalar
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
 
     Returns:
         A BOOL scalar indicating success. After success the kernel can read the GET destination or
@@ -80,7 +80,7 @@ def defer_wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> 
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
 
     Returns:
         A statement call that registers the event. Dependent tasks can use the data after task

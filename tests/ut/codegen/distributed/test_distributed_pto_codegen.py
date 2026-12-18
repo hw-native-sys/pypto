@@ -2867,6 +2867,48 @@ def test_scatter_no_cqe_without_final_still_submits():
     assert "func.call @pypto_urma_wait_event" not in mlir
 
 
+@pytest.mark.parametrize(("direction", "deferred"), [("put", "gather_put"), ("get", "scatter_get")])
+def test_tensor_and_tile_events_share_urma_wrappers(direction, deferred):
+    """Mix both APIs in one kernel so duplicate definitions and lost completion owners are visible."""
+    from pypto.backend.pto_backend import _generate_urma_transfer_adapter  # noqa: PLC0415
+
+    name = f"pld.tensor.{direction}_async_event"
+    assert pl.capabilities.is_supported(name, backend.get_backend_instance(BackendType.Ascend950))
+    assert not pl.capabilities.is_supported(name, backend.get_backend_instance(BackendType.Ascend910))
+    dst, src = ("remote", "local") if direction == "put" else ("local", "remote")
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[128], pl.FP32], local: pl.Tensor[[32], pl.FP32]):
+        ctx = pld.get_comm_ctx(window)
+        session = pld.system.make_session(ctx)
+        peer = 1 - pld.rank(ctx)
+        remote = pl.tensor.view(window, [32], offsets=[32])
+        _, a = pld.tensor.{direction}_async_event({dst}, peer, {src}, session=session)
+        pld.system.wait_event(a)
+        _, b = pld.tile.{direction}_async({dst}, peer, {src}, session)
+        pld.system.wait_event(b, session)
+        _, c = pld.tensor.{direction}_async_event({dst}, peer, {src}, session=session)
+        pld.system.defer_wait_event(c)
+        _, d = pld.tile.{direction}_async({dst}, peer, {src}, session)
+        pld.system.defer_wait_event(d, session)
+""")
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+    mlir = codegen.PTOCodegen().generate(optimized)
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    submits, waits = _urma_native_event_pairs(mlir, direction)
+    assert len(submits) == 2 and submits == waits
+    assert mlir.count(f"func.call @pypto_urma_{deferred}_f32") == 2
+    func = optimized.get_function("kernel")
+    assert func is not None
+    adapter = _generate_urma_transfer_adapter(func)
+    for symbol in (f"native_{direction}", deferred):
+        assert adapter.count(f"pypto_urma_{symbol}_f32(") == 1
+
+
 def _mixed_gather_put_program():
     @pl.program
     class P:
