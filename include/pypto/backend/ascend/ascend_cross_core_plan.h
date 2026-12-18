@@ -40,6 +40,10 @@ struct AscendCrossCoreSpec {
   bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
   /// FP32 NZ TINSERT accepts an AIV writer and a group-local L1 destination.
   bool supports_fp32_nz_vec_to_mat_insert = false;
+  /// A V2C GM FIFO entry needs a row split for the AIV lanes to address their bands.
+  bool requires_row_split_v2c_gm_entry = false;
+  /// A popped L1 tile cannot be assembled into a different L1 allocation.
+  bool rejects_l1_fifo_tile_assemble = false;
   /// Placement queries the dtype before the source has its final tile layout.
   [[nodiscard]] bool SupportsAIVNZMatInsert(DataType dtype) const;
   [[nodiscard]] bool RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const;

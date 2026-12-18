@@ -49,6 +49,7 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/dead_code_elimination.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/tpop_tfree_finalizer.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
@@ -81,6 +82,9 @@ bool IsAutoPlaceholderBufferOperand(const ExprPtr& e) {
 
 void VerifySingleInitializePipeCall(const CallPtr& call, const std::string& func_name,
                                     const std::string& op_name, std::vector<Diagnostic>& diagnostics) {
+  // GM rings bind a single Tensor. Their capacity and transport attributes
+  // are checked by the initializer's type deducer.
+  if (call->args_.size() == 1 && AsTensorTypeLike(call->args_.front()->GetType())) return;
   if (call->args_.size() != 2) {
     diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
                              "Function '" + func_name + "': '" + op_name +
@@ -220,15 +224,12 @@ void TryCountReserveImportFromStmt(const StmtPtr& stmt, int& reserve_count, int&
 void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type, int& required_reserve_count,
                                      int& required_import_count) {
   if (!call || !call->op_) return;
-  auto op = std::dynamic_pointer_cast<const Op>(call->op_);
-  if (IsOp(op, "tile.bind_reserved_mat")) {
+  if (IsOp(call, "tile.bind_reserved_mat")) {
     if (func_type == FunctionType::AIC) ++required_reserve_count;
     if (func_type == FunctionType::AIV) ++required_import_count;
     return;
   }
-  if (!op || (!IsOp(op, "system.aic_initialize_pipe") && !IsOp(op, "system.aiv_initialize_pipe"))) {
-    return;
-  }
+  if (!op_predicates::IsTilePipeInitializer(call)) return;
   const int dir_mask = call->GetKwarg<int>("dir_mask", 0);
   const bool c2v_active = (dir_mask & kDirMaskC2V) != 0;
   const bool v2c_active = (dir_mask & kDirMaskV2C) != 0;
@@ -360,7 +361,7 @@ class TpopMemoryVerifier : public IRVisitor {
       expected_memory = MemorySpace::Vec;
     }
 
-    if (expected_memory.has_value()) {
+    if (expected_memory.has_value() && !AsTensorTypeLike(op->var_->GetType())) {
       auto tile_type = std::dynamic_pointer_cast<const TileType>(op->var_->GetType());
       bool valid =
           tile_type && tile_type->memory_space_.has_value() && tile_type->memory_space_ == expected_memory;

@@ -854,7 +854,7 @@ bool BufferIREmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     const auto tensor_view = cg_.GetOrCreateTensorView(tensor);
     const bool guarded = backend::pto_ops_detail::BeginNonEmptyRegion(extents->elements_, cg_, extent_values);
     const std::string partition = backend::pto_ops_detail::EmitPartitionViewPTO(
-        tensor->name_hint_, tensor_view, cg_.GetTensorViewTypeString(type.get()), partition_type,
+        tensor->name_hint_, tensor_view, cg_.GetTensorViewTypeString(type.get(), tensor_view), partition_type,
         offset_values, extent_values, cg_);
     const std::string buffer_operand = cg_.GetExprAsCode(buffer) + " : " + cg_.GetExprTypeAnnotation(buffer);
     const std::string tensor_operand = partition + " : " + partition_type;

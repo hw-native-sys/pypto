@@ -255,6 +255,13 @@ struct PTOCodegen::FunctionState {
     std::string gm_slot_buffer_ssa;
     DataType gm_slot_buffer_dtype = DataType::FP32;
     std::map<std::pair<int, int>, std::string> gm_slot_buffer_region_by_pipe;
+    struct FifoEntry {
+      int pipe_id;
+      int split;
+      bool producer;
+    };
+    std::map<std::string, FifoEntry> fifo_entries;
+    std::map<int, ir::CallPtr> global_entry_pipes;
     std::map<int, DataType> c2v_payload_dtypes;
     std::set<int> c2v_byte_quant_pipes;
 
@@ -266,6 +273,8 @@ struct PTOCodegen::FunctionState {
       gm_slot_buffer_ssa.clear();
       gm_slot_buffer_dtype = DataType::FP32;
       gm_slot_buffer_region_by_pipe.clear();
+      fifo_entries.clear();
+      global_entry_pipes.clear();
       c2v_payload_dtypes.clear();
       c2v_byte_quant_pipes.clear();
     }

@@ -77,9 +77,14 @@ bool IsTPush(const CallPtr& call);
 /// True if the Call targets a tfree op (system.tfree_to_aic / system.tfree_to_aiv).
 bool IsTFree(const CallPtr& call);
 
+/// A Tensor-entry TALLOC, TPOP, TPUSH or TFREE on a caller-owned GM ring.
+bool IsGmFifoEntryOp(const CallPtr& call);
+
 /// True if the Call targets an initialize_pipe op
 /// (system.aic_initialize_pipe / system.aiv_initialize_pipe).
 bool IsInitializePipe(const CallPtr& call);
+/// Tile pipes need compiler-managed scratch. A global-entry initializer binds its own GM storage.
+bool IsTilePipeInitializer(const CallPtr& call);
 
 /// True if `op_name` is an inherit-input view op whose output ALIASES its input's
 /// buffer in place — a zero-copy reinterpretation (slice / reshape / extract /

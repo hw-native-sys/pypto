@@ -53,6 +53,7 @@
 #include "pypto/ir/simt.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/python_printer.h"
@@ -101,6 +102,21 @@ const char* CoreTypeToKernelMember(const std::string& value, bool is_syncall) {
   if (value == "aic") return "AIC";
   if (value == "aiv") return "AIV";
   return nullptr;
+}
+
+// The IR shares transfer ops between tiles and GM descriptors. Recover the
+// explicit GM API when printing so a reparse preserves who moves the data.
+const char* GmEntryDslName(const CallPtr& op) {
+  if (op_predicates::IsTPush(op)) {
+    return IsOp(op, "tile.tpush_to_aic") ? "system.tpush_gm_entry_to_aic" : "system.tpush_gm_entry_to_aiv";
+  }
+  if (op_predicates::IsTPop(op)) {
+    return IsOp(op, "tile.tpop_from_aic") ? "system.tpop_gm_entry_from_aic" : "system.tpop_gm_entry_from_aiv";
+  }
+  if (op_predicates::IsTFree(op)) {
+    return IsOp(op, "system.tfree_to_aic") ? "system.tfree_gm_entry_to_aic" : "system.tfree_gm_entry_to_aiv";
+  }
+  return IsOp(op, "system.talloc_to_aic") ? "system.talloc_gm_entry_to_aic" : "system.talloc_gm_entry_to_aiv";
 }
 
 /// Whether an op's printed DSL spelling needs a trailing underscore.
@@ -650,6 +666,10 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // Operations are stored with internal names like "tensor.adds" or "tile.matmul"
   // and are printed in parseable format like "pl.tensor.adds"
   std::string op_name = op->op_->name_;
+  const bool gm_entry = op_predicates::IsGmFifoEntryOp(op);
+  if (gm_entry) op_name = GmEntryDslName(op);
+  const bool gm_init = op->args_.size() == 1 && AsTensorTypeLike(op->args_.front()->GetType()) &&
+                       (IsOp(op, "system.aic_initialize_pipe") || IsOp(op, "system.aiv_initialize_pipe"));
   // Keep the direct mailbox transfer behind the same public tpush entry
   // point as the FIFO form. The extra operands are public keyword arguments;
   // printing the internal spelling would not round-trip through the DSL.
@@ -987,6 +1007,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (gather_kw_index && i == 1) continue;
     if (i > 0) stream_ << ", ";
 
+    if (gm_init) stream_ << "gm_slot_tensor=";
+
     // Runtime and per-column scales are SSA operands; pre_quant is keyword-only in the DSL.
     // The same store slot can instead hold the positional ND partition shape.
     if (has_fixpipe_operand && i + 1 == op->args_.size()) {
@@ -1020,6 +1042,14 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
 
   // Print kwargs as keyword arguments
   bool need_comma = op->args_.size() > (aiv_lane ? 1U : 0U);
+  // Only allocate and pop return a descriptor with an explicit shape and dtype.
+  if (const auto entry_type = gm_entry ? AsTensorTypeLike(op->GetType()) : nullptr) {
+    std::ostringstream shape;
+    PrintShapeDims(shape, entry_type->shape_);
+    stream_ << "shape=[" << shape.str() << "], dtype=" << prefix_ << "."
+            << DataTypeToString(entry_type->dtype_);
+    need_comma = true;
+  }
   if (aiv_lane) {
     stream_ << (need_comma ? ", " : "") << "aiv_subblockid=";
     VisitExpr(op->args_.back());

@@ -197,9 +197,13 @@ The mixed-kernel surface — AIC and AIV cooperating inside one InCore function.
 
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
-| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Push a tile to the peer core |
+| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Send a tile to the peer |
 | [`tpop_from_aic`][pypto.language.system.tpop_from_aic] [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] | `pl.` | Pop a tile pushed by the peer |
-| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | Release a popped slot back to the producer |
+| [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | Release a popped tile slot back to the producer |
+| [`talloc_gm_entry_to_aiv`][pypto.language.system.talloc_gm_entry_to_aiv] [`talloc_gm_entry_to_aic`][pypto.language.system.talloc_gm_entry_to_aic] | `pl.` | Acquire a writable view of a GM FIFO slot |
+| [`tpush_gm_entry_to_aiv`][pypto.language.system.tpush_gm_entry_to_aiv] [`tpush_gm_entry_to_aic`][pypto.language.system.tpush_gm_entry_to_aic] | `pl.` | Notify the peer that the GM slot is ready |
+| [`tpop_gm_entry_from_aic`][pypto.language.system.tpop_gm_entry_from_aic] [`tpop_gm_entry_from_aiv`][pypto.language.system.tpop_gm_entry_from_aiv] | `pl.` | Wait for a readable view of the peer's GM slot |
+| [`tfree_gm_entry_to_aic`][pypto.language.system.tfree_gm_entry_to_aic] [`tfree_gm_entry_to_aiv`][pypto.language.system.tfree_gm_entry_to_aiv] | `pl.` | Release the GM slot after the last read |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | Set up the cross-core pipe |
 | `set_quant_scalar` `set_quant_vector` | `pl.` / `pl.system.` | Set FP32 scalar / packed 64-bit vector Fixpipe controls |
 | [`aiv_shard`][pypto.language.tile.aiv_shard] [`aic_gather`][pypto.language.tile.aic_gather] | `pl.` | Shard across AIV lanes / gather back on AIC |

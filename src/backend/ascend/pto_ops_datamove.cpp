@@ -765,7 +765,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // correct on either arch; tests/st/runtime/ops/test_gather_row_dynamic_valid_shape.py
   // is the on-device sentinel guarding it.
   std::string dtype_str = codegen.GetTypeString(src_tensor_type->dtype_);
-  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get());
+  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get(), src_view);
   std::string partition_type = MakePartitionTensorViewType(GetDimStrings(xfer_elems), dtype_str);
   const auto& soff_elems = src_off->elements_;
 
@@ -779,6 +779,8 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
     // a column, mirroring the matmul b_trans load (which loads a DN view into an
     // NZ tile). Without this the straight ND2NZ tload scrambles in the fractal
     // layout (wrong results / AICore 507018 at scale).
+    CHECK_SPAN(!codegen.IsFifoEntry(src), op->span_)
+        << "tile.gather_row with transpose=True cannot read a GM FIFO entry; use transpose=False";
     INTERNAL_CHECK_SPAN(src_tensor_type->shape_.size() == 2, op->span_)
         << "tile.gather_row transpose requires a 2D src";
     const auto& view = src_tensor_type->tensor_view_;
