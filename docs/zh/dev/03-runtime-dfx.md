@@ -318,6 +318,10 @@ pypto 不使用 SceneTest，因此当开启 `enable_chip_swimlane` 或
 消费：`swimlane_converter` 通过 `--func-names <name_map>` 调用，
 `deps_viewer` 则自动发现同目录下的 `name_map_*.json`。无需手动操作。
 
+对于分布式 CHIP 采集，runner 用子进程 `dispatch_identity.json` 中的 callable 摘要
+查询本轮的 `dispatch_programs.json`，找到实际执行的程序。组发与单发的调度顺序
+和提交顺序不同时，名称仍与实际执行的程序一致。
+
 ## 将 `scope_stats.jsonl` 渲染为 HTML
 
 `enable_scope_stats` 产出原始的 `scope_stats/scope_stats.jsonl`（第 1

@@ -40,15 +40,26 @@ import sys
 from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
+from textwrap import indent
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
+import torch
 from pypto import codegen, ir
 from pypto.backend import BackendType, pto_backend
-from pypto.language.parser.diagnostics import ParserTypeError
+from pypto.language.parser.diagnostics import InvalidOperationError, ParserTypeError
 from pypto.pypto_core import passes  # match the import path used by ut/conftest.py
 from pypto.runtime import ExecutionMode
+from pypto.runtime.distributed_runner import (
+    _can_group_chip_dispatch,
+    _make_dispatch_orchestration,
+    _submit_chip,
+    _submit_chip_group,
+    prepare_rank_column,
+)
 from pypto.runtime.tensor_arg import check_window_capacity
 
 SIZE = 64
@@ -92,6 +103,486 @@ def _lower_host_collectives(program):
     cg = codegen.DistributedCodegen()
     code = cg.generate(program)
     return code, cg
+
+
+@pytest.mark.parametrize(
+    "rank_count,group_api,overlap",
+    [
+        (2, True, False),
+        (4, True, False),
+        (8, True, False),
+        (4, False, False),
+        (4, True, True),
+        (1, True, False),
+        (0, True, False),
+    ],
+)
+def test_host_rank_loop_group_dispatch(rank_count, group_api, overlap):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self, x: pl.Tensor[[4], pl.FP32], y: pl.InOut[pl.Tensor[[4], pl.FP32]], seed: pl.Scalar[pl.INT64]
+        ):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[8, 4], pl.FP32], y: pl.InOut[pl.Tensor[[8, 4], pl.FP32]]):
+            for rank in pl.range(pld.world_size()):
+                x_rank = x[rank]
+                y_rank = y[rank]
+                self.chip(x_rank, y_rank, rank + 7, worker=rank)
+
+    generated = _lower(Program, convert_to_ssa=True)
+    assert generated.count("_submit_chip_group(") == 1, generated
+    assert generated.count("_submit_chip(") == 1, generated
+
+    class Args:
+        def __init__(self):
+            self.tensors = []
+            self.scalars = []
+
+        def add_scalar(self, scalar):
+            self.scalars.append(scalar)
+
+    events = []
+
+    def add_tensor(args, worker, tensor, tag, callables, name, index):
+        assert name == "chip"
+        assert index == len(args.tensors)
+        args.tensors.append((tensor.data_ptr(), tag))
+        events.append("pack")
+
+    def submit(single_cid, args, config, *, worker):
+        assert single_cid is cid and config is cfg
+        events.append(("single", worker, args))
+
+    def submit_group(group_cid, args_list, config, *, workers):
+        assert group_cid is cid and config is cfg
+        events.append(("group", workers, args_list))
+
+    # Execute the C++-generated HOST entry with CPU tensors and a recording
+    # transport. Only the simpler types/tensor conversion are substituted.
+    namespace = dict(
+        TaskArgs=Args,
+        TensorArgType=SimpleNamespace(INPUT="in", INOUT="inout"),
+        prepare_rank_column=prepare_rank_column,
+        add_chip_tensor_arg=add_tensor,
+        _can_group_chip_dispatch=_can_group_chip_dispatch,
+        _submit_chip=_submit_chip,
+        _submit_chip_group=_submit_chip_group,
+    )
+    module = ast.parse(generated)
+    module.body = [stmt for stmt in module.body if not isinstance(stmt, (ast.Import, ast.ImportFrom))]
+    exec(compile(module, "<generated HOST>", "exec"), namespace)
+    cfg = SimpleNamespace(output_prefix="")
+    cid = object()
+    orch = SimpleNamespace(_worker=None, submit_next_level=submit)
+    if group_api:
+        orch.submit_next_level_group = submit_group
+    storage = torch.zeros(9, 4)
+    x = storage[:8]
+    # y[0] aliases x[1], so grouping would drop a cross-rank RaW edge.
+    y = storage[1:] if overlap else torch.empty_like(x)
+    keep = []
+    namespace["host"](
+        orch,
+        None,
+        cfg,
+        tensors={"x__ssa_v0": x, "y__ssa_v0": y},
+        callables={"chip": cid},
+        sub_ids={},
+        _keep=keep,
+        world_size=rank_count,
+    )
+    if group_api and not overlap and rank_count > 1:
+        assert events == ["pack"] * (2 * rank_count) + [("group", list(range(rank_count)), keep)]
+    else:
+        assert events == [
+            event for rank, args in enumerate(keep) for event in ("pack", "pack", ("single", rank, args))
+        ]
+    assert len(keep) == rank_count
+    for rank, args in enumerate(keep):
+        assert args.tensors == [(x[rank].data_ptr(), "in"), (y[rank].data_ptr(), "inout")]
+        assert args.scalars == [rank + 7]
+
+
+def _record_host_submits(generated, callables, tensors=None, *, world_size=2):
+    """Run the emitted callback with real submit guards and a recording transport."""
+
+    def get_or_allocate_domain(*, members, buffers, **_kwargs):
+        return {
+            rank: SimpleNamespace(buffers={spec.name: MagicMock() for spec in buffers}, device_ctx=rank + 1)
+            for rank in members
+        }
+
+    dtype = SimpleNamespace(INT32="int32")
+    tags = SimpleNamespace(INPUT="input", INOUT="inout", OUTPUT="out", OUTPUT_EXISTING="out_existing")
+    task_interface = ModuleType("simpler.task_interface")
+    task_interface.__dict__.update(DataType=dtype, TensorArgType=tags, get_element_size=lambda _: 4)
+    namespace = dict(
+        torch=torch,
+        CommBufferSpec=SimpleNamespace,
+        DataType=dtype,
+        TaskArgs=MagicMock,
+        TensorArgType=tags,
+        add_chip_tensor_arg=lambda args, worker, tensor, tag, *rest: args.add_tensor(tensor, tag),
+        make_tensor_arg=lambda worker, tensor: tensor,
+        prepare_rank_column=prepare_rank_column,
+        _can_group_chip_dispatch=_can_group_chip_dispatch,
+        _submit_chip=_submit_chip,
+        _submit_chip_group=_submit_chip_group,
+    )
+    module = ast.parse(generated)
+    module.body = [stmt for stmt in module.body if not isinstance(stmt, (ast.Import, ast.ImportFrom))]
+    exec(compile(module, "<generated HOST>", "exec"), namespace)
+    tensors = {} if tensors is None else tensors
+    namespace["_alloc_intermediates"](tensors, world_size=world_size)
+    orch = SimpleNamespace(
+        _worker=None,
+        get_or_allocate_domain=get_or_allocate_domain,
+        submit_next_level=MagicMock(),
+        submit_next_level_group=MagicMock(),
+    )
+    callback = _make_dispatch_orchestration(
+        namespace["host"], tensors, callables, {}, SimpleNamespace(output_prefix=""), world_size, []
+    )
+    # The lean codegen lane omits Simpler. The recording transport uses
+    # substitute tensor tags while keeping the real grouping guards active.
+    with pytest.MonkeyPatch.context() as mock_runtime:
+        mock_runtime.setitem(sys.modules, task_interface.__name__, task_interface)
+        callback(orch, None, None)
+    return orch
+
+
+@pytest.mark.parametrize(
+    "wait_statement,enabled",
+    [
+        pytest.param("self.wait_chip(signal, worker=0)", True, id="standalone"),
+        pytest.param("if enabled:\n            self.wait_chip(signal, worker=0)", True, id="branch"),
+        pytest.param("if enabled:\n            self.wait_chip(signal, worker=0)", False, id="untaken_branch"),
+        pytest.param(
+            "for r in pl.range(1):\n            self.wait_chip(signal, worker=r)", True, id="partial_loop"
+        ),
+    ],
+)
+def test_prior_rank_wait_keeps_peer_notify_independently_dispatchable(wait_statement, enabled):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def wait_signal(self, signal: pld.DistributedTensor[[1], pl.INT32]):
+        pld.system.wait(signal, offsets=[0], expected=1, cmp=pld.WaitCmp.Ge)
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def notify_signal(self, signal: pl.InOut[pld.DistributedTensor[[1], pl.INT32]]):
+        pld.system.notify(signal, peer=0, offsets=[0], value=1, op=pld.NotifyOp.Set)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def wait_chip(self, signal: pld.DistributedTensor[[1], pl.INT32]):
+        self.wait_signal(signal)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def notify_chip(self, signal: pl.InOut[pld.DistributedTensor[[1], pl.INT32]]):
+        self.notify_signal(signal)
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, enabled: pl.Scalar[pl.BOOL]):
+        buf = pld.alloc_window_buffer(64)
+        signal = pld.window(buf, [1], dtype=pl.INT32)
+        {wait_statement}
+        for rank in pl.range(2):
+            target = pld.window(buf, [1], dtype=pl.INT32)
+            self.notify_chip(target, worker=rank)
+""")
+    generated = _lower(program, convert_to_ssa=True)
+    assert "_submit_chip_group(" not in generated
+    orch = _record_host_submits(
+        generated, {"wait_chip": "wait", "notify_chip": "notify"}, {"enabled__ssa_v0": enabled}
+    )
+    orch.submit_next_level_group.assert_not_called()
+    calls = orch.submit_next_level.call_args_list
+    expected = [("wait", 0)] if enabled else []
+    assert [(call.args[0], call.kwargs["worker"]) for call in calls] == [
+        *expected,
+        ("notify", 0),
+        ("notify", 1),
+    ]
+    # Rank 0's notifier waits on the same ordering token as the waiter. Rank
+    # 1 must remain launchable because it signals the waiting rank.
+    if enabled:
+        tokens = [call.args[1].add_tensor.call_args.args[0] for call in calls]
+        assert tokens[0] is tokens[1]
+        assert tokens[0] is not tokens[2]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "mode", ["post_single", "post_loop", "mixed_compute", "outer_for", "outer_while", "isolated"]
+)
+def test_communicating_rank_loop_requires_isolation(tmp_path, mode):
+    stage = """for rank in pl.range(2):
+    signal = pld.window(buf, [1], dtype=pl.INT32)
+    self.wait_or_done(signal, rank, worker=rank)"""
+    host_body = stage
+    wake_inside_stage = mode in ("outer_for", "outer_while", "isolated")
+    if mode == "post_single":
+        host_body += "\nsignal = pld.window(buf, [1], dtype=pl.INT32)\nself.notify_chip(signal, worker=1)"
+    elif mode == "post_loop":
+        host_body += """
+for rank in pl.range(2):
+    signal = pld.window(buf, [1], dtype=pl.INT32)
+    self.notify_chip(signal, worker=rank)"""
+    elif mode == "mixed_compute":
+        # The ready compute group would reserve the idle notifier's lane
+        # while waiting for the lane occupied by the standalone waiter.
+        host_body = """signal = pld.window(buf, [1], dtype=pl.INT32)
+self.wait_or_done(signal, 0, worker=0)
+for rank in pl.range(2):
+    self.compute_chip(rank, worker=rank)
+target = pld.window(buf, [1], dtype=pl.INT32)
+self.notify_chip(target, worker=1)"""
+    elif mode == "outer_for":
+        host_body = "for step in pl.range(2):\n" + indent(stage, "    ")
+    elif mode == "outer_while":
+        host_body = "step = 0\nwhile step < 2:\n" + indent(stage, "    ") + "\n    step = step + 1"
+
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def wait_signal(self, signal: pld.DistributedTensor[[1], pl.INT32]):
+        pld.system.wait(signal, offsets=[0], expected=1, cmp=pld.WaitCmp.Ge)
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def notify_signal(self, signal: pl.InOut[pld.DistributedTensor[[1], pl.INT32]]):
+        pld.system.notify(signal, peer=0, offsets=[0], value=1, op=pld.NotifyOp.Set)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def wait_or_done(self, signal: pl.InOut[pld.DistributedTensor[[1], pl.INT32]], rank: pl.Scalar[pl.INT64]):
+        if rank == 0:
+            self.wait_signal(signal)
+        elif {wake_inside_stage}:
+            self.notify_signal(signal)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def notify_chip(self, signal: pl.InOut[pld.DistributedTensor[[1], pl.INT32]]):
+        self.notify_signal(signal)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def compute_chip(self, rank: pl.Scalar[pl.INT64]):
+        pass
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self):
+        buf = pld.alloc_window_buffer(64)
+{indent(host_body, "        ")}
+""")
+    if mode == "post_single":
+        # Use the actual compiler path for the wait/notify regression.
+        compiled = ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=False,
+            distributed_config=ir.DistributedConfig(device_ids=[0, 1]),
+        )
+        generated = (compiled.output_dir / "orchestration/host_orch.py").read_text()
+    else:
+        generated = _lower(program, convert_to_ssa=True)
+    assert generated.count("_submit_chip_group(") == (1 if mode == "isolated" else 0)
+    orch = _record_host_submits(
+        generated, {"wait_or_done": "wait_or_done", "notify_chip": "notify", "compute_chip": "compute"}
+    )
+    if mode == "isolated":
+        orch.submit_next_level.assert_not_called()
+        orch.submit_next_level_group.assert_called_once()
+        assert orch.submit_next_level_group.call_args.kwargs["workers"] == [0, 1]
+        return
+
+    orch.submit_next_level_group.assert_not_called()
+    calls = orch.submit_next_level.call_args_list
+    first_stage = [("wait_or_done", 0), ("wait_or_done", 1)]
+    if mode == "post_single":
+        expected = [*first_stage, ("notify", 1)]
+        # The notifier inherits rank 1's completion, which must remain
+        # independent of the rank-0 wait it releases.
+        tokens = [call.args[1].add_tensor.call_args.args[0] for call in calls]
+        assert tokens[1] is tokens[2] and tokens[0] is not tokens[2]
+    elif mode == "post_loop":
+        expected = [*first_stage, ("notify", 0), ("notify", 1)]
+    elif mode == "mixed_compute":
+        expected = [("wait_or_done", 0), ("compute", 0), ("compute", 1), ("notify", 1)]
+    else:
+        expected = first_stage * 2
+    assert [(call.args[0], call.kwargs["worker"]) for call in calls] == expected
+
+
+@pytest.mark.parametrize("first_count,alias", [(2, False), (2, True), (3, False)])
+def test_compute_rank_stages_group_independently(first_count, alias):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, x: pl.Tensor[[4], pl.FP32], y: pl.InOut[pl.Tensor[[4], pl.FP32]]):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Tensor[[3, 4], pl.FP32],
+            y: pl.InOut[pl.Tensor[[3, 4], pl.FP32]],
+            z: pl.InOut[pl.Tensor[[3, 4], pl.FP32]],
+        ):
+            for rank in pl.range(first_count):
+                src = x[rank]
+                dst = y[rank]
+                self.chip(src, dst, worker=rank)
+            for rank in pl.range(2):
+                src = y[rank]
+                dst = z[rank]
+                self.chip(src, dst, worker=rank)
+
+    generated = _lower(Program, convert_to_ssa=True)
+    assert generated.count("_submit_chip_group(") == 2
+    storage = torch.zeros(4, 4)
+    x = storage[:3]
+    y = storage[1:] if alias else torch.zeros_like(x)
+    orch = _record_host_submits(
+        generated,
+        {"chip": "chip"},
+        {"x__ssa_v0": x, "y__ssa_v0": y, "z__ssa_v0": torch.zeros_like(x)},
+        world_size=first_count,
+    )
+    groups = [call.kwargs["workers"] for call in orch.submit_next_level_group.call_args_list]
+    singles = [call.kwargs["worker"] for call in orch.submit_next_level.call_args_list]
+    if alias:
+        # Only the first stage's views alias. Its finite compute tasks can
+        # complete while the second stage is waiting for their worker lanes.
+        assert groups == [[0, 1]] and singles == [0, 1]
+    elif first_count == 3:
+        assert groups == [[0, 1, 2], [0, 1]] and singles == []
+    else:
+        assert groups == [[0, 1], [0, 1]] and singles == []
+
+
+@pytest.mark.parametrize(
+    "read_slice,write_slice,chip_shape,eligible",
+    [
+        pytest.param(
+            "pl.slice(x, [1, 4], [rank, 0], drop_dims=[0])",
+            "pl.slice(x, [1, 4], [rank, 2], drop_dims=[0])",
+            "[4]",
+            True,
+            id="overlap_within_same_rank_row",
+        ),
+        pytest.param("x[rank + 1]", "x[rank]", "[8]", False, id="overlap_across_rank_rows"),
+        pytest.param(
+            "pl.slice(x, [2, 8], [rank, 0])",
+            "pl.slice(x, [2, 8], [rank, 0])",
+            "[2, 8]",
+            False,
+            id="overlapping_two_row_slices",
+        ),
+        pytest.param(
+            "pl.slice(x, [1, 4], [rank, trailing], drop_dims=[0])",
+            "pl.slice(x, [1, 4], [rank, 0], drop_dims=[0])",
+            "[4]",
+            False,
+            id="rank_dependent_trailing_offset",
+        ),
+        pytest.param(
+            "pl.slice(x, [1, trailing], [rank, 0], drop_dims=[0])",
+            "pl.slice(x, [1, trailing], [rank, 2], drop_dims=[0])",
+            "[M]",
+            False,
+            id="rank_dependent_trailing_extent",
+        ),
+    ],
+)
+def test_host_group_slice_geometry(read_slice, write_slice, chip_shape, eligible):
+    program = pl.parse_program(f"""
+M = pl.dynamic("M")
+
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, read: pl.Tensor[{chip_shape}, pl.FP32], write: pl.InOut[pl.Tensor[{chip_shape}, pl.FP32]]):
+        pass
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, x: pl.InOut[pl.Tensor[[4, 8], pl.FP32]]):
+        for rank in pl.range(3):
+            trailing = rank + 1
+            read = {read_slice}
+            write = {write_slice}
+            self.chip(read, write, worker=rank)
+""")
+    generated = _lower(program, convert_to_ssa=True)
+    assert ("_submit_chip_group(" in generated) is eligible, generated
+    assert '_submit_chip(orch, callables["chip"]' in generated, generated
+    if eligible:
+        # Both views can touch the same bytes within a member. The common
+        # leading-axis partition keeps those bytes private to that member.
+        sources = (("x__ssa_v0", True, False), ("x__ssa_v0", True, True))
+        for name, sliced, writes in sources:
+            assert f'("{name}", {sliced}, {writes}),' in generated
+        orch = SimpleNamespace(_worker=None, submit_next_level_group=lambda: None)
+        assert _can_group_chip_dispatch(orch, range(3), {"x__ssa_v0": torch.zeros(4, 8)}, sources)
+
+
+def test_host_rank_slice_cannot_drop_a_two_row_extent():
+    with pytest.raises(InvalidOperationError, match="static unit dimension"):
+        pl.parse_program("""
+@pl.program
+class Program:
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, x: pl.Tensor[[4, 8], pl.FP32]):
+        for rank in pl.range(3):
+            sliced = pl.slice(x, [2, 8], [rank, 0], drop_dims=[0])
+""")
+
+
+@pytest.mark.parametrize("variant", ["carry", "same_worker", "different_callable"])
+def test_host_rank_loop_keeps_separate_submits(variant):
+    carry = variant == "carry"
+    same_worker = variant == "same_worker"
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, x: pl.Tensor[[4], pl.FP32], seed: pl.Scalar[pl.INT64]):
+            pass
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def other_chip(self, x: pl.Tensor[[4], pl.FP32], seed: pl.Scalar[pl.INT64]):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[8, 4], pl.FP32], initial: pl.Scalar[pl.INT64]):
+            if carry:
+                seed = initial
+                for rank in pl.range(8):
+                    x_rank = x[rank]
+                    self.chip(x_rank, seed, worker=rank)
+                    seed = seed + 1
+            elif same_worker:
+                for rank in pl.range(8):
+                    x_rank = x[rank]
+                    self.chip(x_rank, initial, worker=0)
+            else:
+                for rank in pl.range(8):
+                    x_rank = x[rank]
+                    if rank < 4:
+                        self.chip(x_rank, initial, worker=rank)
+                    else:
+                        self.other_chip(x_rank, initial, worker=rank)
+
+    generated = _lower(passes.simplify()(passes.convert_to_ssa()(Program)))
+    assert "_submit_chip_group(" not in generated, generated
+    assert '_submit_chip(orch, callables["chip"]' in generated, generated
+    if variant == "different_callable":
+        assert '_submit_chip(orch, callables["other_chip"]' in generated, generated
 
 
 # ---------------------------------------------------------------------------
@@ -255,8 +746,9 @@ def test_dist_tensor_formal_emits_continuous_tensor_make():
 
     code = _lower(Prog)
 
-    # for r in range(..., world_size, ...):  ← world_size lowering in loop bound.
-    assert re.search(r"for \w+ in range\(.*\bworld_size\b.*\):", code), code
+    # The group workers are also the loop's rank range.
+    assert "__group_workers_r = range(world_size)" in code, code
+    assert "for r in __group_workers_r:" in code, code
     # Buffer.tensor for the DistributedTensor formal — keyed on
     # the alloc op's LHS name_hint (``data_buf``).
     assert re.search(
@@ -787,7 +1279,8 @@ def test_world_size_lowers_to_kwarg_in_expression_context():
     # emitted python.
     assert "pld.system.world_size" not in code, code
     # Loop bound: bare `world_size` reference.
-    assert re.search(r"for \w+ in range\(.*\bworld_size\b.*\):", code), code
+    assert "__group_workers_r = range(world_size)" in code, code
+    assert "for r in __group_workers_r:" in code, code
     # Alloc-size: the CommBufferSpec / window_size args carry a dynamic
     # `world_size * 4` expression in place of a constant nbytes literal.
     assert re.search(r"window_size=\(.*\bworld_size\b.*\),", code), code
