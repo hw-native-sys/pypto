@@ -146,7 +146,7 @@ _DUMP_ARGS_CLI_HELP = (
 
 def _normalize_calendar_pgo_mode(value: object) -> int:
     """Match Simpler's CallConfig without importing the optional runtime at construction."""
-    modes = {"default": 0, "graph_only": 1, "disabled": 2}
+    modes = {"default": 0, "graph_only": 1, "disabled": 2, "static": 3}
     if isinstance(value, str):
         if value in modes:
             return modes[value]
@@ -155,7 +155,7 @@ def _normalize_calendar_pgo_mode(value: object) -> int:
             return int(value)
     else:
         raise TypeError(f"calendar_pgo_mode must be a mode name or integer, got {value!r}")
-    raise ValueError(f"calendar_pgo_mode must be default/0, graph_only/1 or disabled/2, got {value!r}")
+    raise ValueError(f"calendar_pgo_mode must be default/0, graph_only/1, disabled/2 or static/3, got {value!r}")
 
 
 def _normalize_dump_args_level(value: int | bool | str, *, source: str = "enable_dump_args") -> int:
@@ -434,6 +434,7 @@ class RunConfig:
     golden_data_dir: str | None = None
     aicpu_thread_num: int | None = None
     calendar_pgo_mode: int | str = 0
+    outer_calendar_hash: int | None = None
     # Each accepts a scalar (broadcast to all scope-depth rings) or a list/tuple
     # of exactly ``_ring_config.RING_DEPTH`` ints sizing rings 0..3 independently; a 0 entry
     # leaves that ring at its runtime default. A tuple is normalized to
@@ -489,6 +490,7 @@ class RunConfig:
             golden_data_dir: str | None = ...,
             aicpu_thread_num: int | None = ...,
             calendar_pgo_mode: int | str = ...,
+            outer_calendar_hash: int | None = ...,
             ring_task_window: int | list[int] | tuple[int, ...] | None = ...,
             ring_heap: int | list[int] | tuple[int, ...] | None = ...,
             ring_dep_pool: int | list[int] | tuple[int, ...] | None = ...,
@@ -532,6 +534,15 @@ class RunConfig:
 
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
         self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
+        if self.outer_calendar_hash is not None:
+            if isinstance(self.outer_calendar_hash, bool) or not isinstance(self.outer_calendar_hash, int):
+                raise TypeError(
+                    f"outer_calendar_hash must be an int or None, got {type(self.outer_calendar_hash).__name__}"
+                )
+            if not (0 <= self.outer_calendar_hash <= 0xFFFFFFFFFFFFFFFF):
+                raise ValueError(
+                    f"outer_calendar_hash must be in [0, 2**64 - 1], got {self.outer_calendar_hash!r}"
+                )
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.
@@ -677,6 +688,7 @@ class RunConfig:
             device_id=self.device_id,
             aicpu_thread_num=self.aicpu_thread_num,
             calendar_pgo_mode=self.calendar_pgo_mode,
+            outer_calendar_hash=self.outer_calendar_hash,
             ring_task_window=self.ring_task_window,
             ring_heap=self.ring_heap,
             ring_dep_pool=self.ring_dep_pool,
@@ -947,6 +959,7 @@ class RunOptions:
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
     dfx: DfxOptions = DfxOptions()
     calendar_pgo_mode: int | str = 0
+    outer_calendar_hash: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1322,9 +1335,11 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
 
 
 def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions") -> None:
-    """Apply the per-dispatch Calendar mode for both L2 and L3."""
+    """Apply the per-dispatch Calendar mode and outer calendar hash for both L2 and L3."""
     options = run_config.run_options() if isinstance(run_config, RunConfig) else run_config
     call_config.calendar_pgo_mode = options.calendar_pgo_mode
+    if options.outer_calendar_hash is not None:
+        call_config.outer_calendar_hash = options.outer_calendar_hash
 
 
 def _warn_ignored_aicpu_thread_num(value: int | None) -> None:

@@ -359,6 +359,11 @@ fields already in `kernel_config.py`. It is consumed automatically:
 `deps_viewer` auto-discovers the sibling `name_map_*.json`. No manual
 step is required.
 
+For distributed CHIP captures, the runner looks up the program using the
+callable digest in the child's `dispatch_identity.json` and the run's
+`dispatch_programs.json` catalog. This keeps names tied to the executed program
+when grouped and single dispatches are scheduled out of submission order.
+
 ## Rendering `scope_stats.jsonl` to HTML
 
 `enable_scope_stats` emits the raw `scope_stats/scope_stats.jsonl`
