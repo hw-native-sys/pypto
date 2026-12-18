@@ -30,11 +30,16 @@ program_outlined = outline_pass(program)
 
 ## Algorithm
 
-Before outlining, caller-computable scalar assignments (including argument
-casts) move ahead of the dispatch scope using the shared scalar-hoist analysis.
-Nested dispatch scopes are processed inside-out. This leaves Group/Spmd wrappers
-with scalar parameters that the runtime can forward directly. Device-dependent
-operations stay in their original scopes.
+Group and Spmd wrappers forward launch arguments. Before outlining, the pass
+moves top-level scalar assignments (including argument casts) and `tensor.slice`
+descriptors ahead of the dispatch scope when the caller can compute them.
+It processes nested dispatch scopes inside-out and preserves definition order.
+Slices that depend on a local device read or block index stay in their scope.
+
+For example, when a kernel call inside `with pl.spmd(1)` uses `w[layer]` and
+`layer` comes from an enclosing loop, the caller constructs the view on each
+iteration. The wrapper receives the selected layer with its offset, shape and
+strides. The slice shares storage with `w` and requires no data copy.
 
 1. **Scan for Cluster Scopes**: Find all `ClusterScopeStmt` nodes in Opaque/Orchestration functions
 2. **Outline Cluster Scopes**: Extract each Cluster body into `Function(func_type=Group)`

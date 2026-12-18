@@ -45,10 +45,10 @@ namespace pass {
 
 namespace {
 
-/// Dispatch wrappers have no scalar execution body. Lift caller-computable
-/// assignments before outlining, visiting nested wrappers inside-out so a
-/// conversion under Cluster -> Spmd reaches the enclosing orchestration.
-class DispatchScalarHoister : public IRMutator {
+/// Dispatch wrappers forward arguments without executing their definitions.
+/// Visit nested wrappers inside-out so scalar conversions and input slices
+/// under Cluster -> Spmd reach the enclosing orchestration.
+class DispatchArgumentHoister : public IRMutator {
  protected:
   StmtPtr VisitStmt_(const ClusterScopeStmtPtr& op) override { return Hoist(op); }
   StmtPtr VisitStmt_(const SpmdScopeStmtPtr& op) override { return Hoist(op); }
@@ -64,7 +64,7 @@ class DispatchScalarHoister : public IRMutator {
     for (const Var* var : refs.var_uses_ordered) {
       if (!refs.var_defs.count(var)) live_in.push_back(var);
     }
-    auto plan = outline_utils::PlanScalarOutputHoist(body, live_in, {}, true);
+    auto plan = outline_utils::PlanScalarOutputHoist(body, live_in, {}, /*hoist_dispatch_args=*/true);
     if (plan.hoisted.empty() && body == op->body_) return op;
     auto scope = MutableCopy(op);
     scope->body_ = plan.new_body;
@@ -382,7 +382,7 @@ Pass OutlineClusterScopes() {
         continue;
       }
 
-      DispatchScalarHoister hoister;
+      DispatchArgumentHoister hoister;
       auto dispatch_body = hoister.VisitStmt(func->body_);
 
       // First pass: outline Cluster scopes
