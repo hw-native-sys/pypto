@@ -17,6 +17,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import shutil
 import sys
 import threading
@@ -1915,6 +1916,130 @@ def _is_simpler_tensor(arg: Any) -> bool:
     return isinstance(arg, Tensor)
 
 
+_GROUP_DISPATCH_CACHE_MAX_ENTRIES = 32
+_GROUP_DISPATCH_DISALLOWED_NAMES = frozenset(
+    {
+        "read_host_scalar",
+        "submit_sub",
+        "submit_sub_group",
+        "allocate_domain",
+        "allocate_global_domain",
+        "release_domain",
+        "item",
+        "tolist",
+        "numpy",
+        "nonzero",
+        "any",
+        "all",
+        "torch",
+    }
+)
+
+
+@dataclass(slots=True)
+class _CachedGroupDispatch:
+    callable_id: Any
+    args_list: list[Any]
+    workers: list[int]
+    domains: tuple[Any, ...]
+
+
+class _RecordingOrchestratorProxy:
+    """Pass-through wrapper around Simpler's Orchestrator that captures single-group dispatches."""
+
+    __slots__ = ("_orch", "cacheable", "domains", "group_submits")
+
+    def __init__(self, orch: Any) -> None:
+        object.__setattr__(self, "_orch", orch)
+        object.__setattr__(self, "cacheable", True)
+        object.__setattr__(self, "domains", [])
+        object.__setattr__(self, "group_submits", [])
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_orch"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _RecordingOrchestratorProxy.__slots__:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_orch"), name, value)
+
+    def get_domain(self, name: Any) -> Any:
+        handle = object.__getattribute__(self, "_orch").get_domain(name)
+        if getattr(handle, "borrowed", False) or not getattr(handle, "retain_after_run", False):
+            object.__setattr__(self, "cacheable", False)
+        else:
+            object.__getattribute__(self, "domains").append(handle)
+        return handle
+
+    def get_or_allocate_domain(self, *args: Any, **kwargs: Any) -> Any:
+        handle = object.__getattribute__(self, "_orch").get_or_allocate_domain(*args, **kwargs)
+        if getattr(handle, "borrowed", False) or not getattr(handle, "retain_after_run", False):
+            object.__setattr__(self, "cacheable", False)
+        else:
+            object.__getattribute__(self, "domains").append(handle)
+        return handle
+
+    def submit_next_level_group(
+        self,
+        callable_handle: Any,
+        args_list: list[Any],
+        config: Any = None,
+        *,
+        workers: list[Any],
+        ccu_bindings: Any = None,
+    ) -> Any:
+        orch = object.__getattribute__(self, "_orch")
+        result = orch.submit_next_level_group(
+            callable_handle, args_list, config, workers=workers, ccu_bindings=ccu_bindings
+        )
+        if (
+            ccu_bindings is not None
+            or (config is not None and getattr(config, "output_prefix", ""))
+            or getattr(orch, "_pypto_chip_writes", None) is not None
+        ):
+            object.__setattr__(self, "cacheable", False)
+        else:
+            submits = object.__getattribute__(self, "group_submits")
+            submits.append((callable_handle, list(args_list), list(workers)))
+            if len(submits) > 1:
+                object.__setattr__(self, "cacheable", False)
+        return result
+
+    def submit_next_level(self, *args: Any, **kwargs: Any) -> Any:
+        object.__setattr__(self, "cacheable", False)
+        return object.__getattribute__(self, "_orch").submit_next_level(*args, **kwargs)
+
+    def submit_sub(self, *args: Any, **kwargs: Any) -> Any:
+        object.__setattr__(self, "cacheable", False)
+        return object.__getattribute__(self, "_orch").submit_sub(*args, **kwargs)
+
+    def submit_sub_group(self, *args: Any, **kwargs: Any) -> Any:
+        object.__setattr__(self, "cacheable", False)
+        return object.__getattribute__(self, "_orch").submit_sub_group(*args, **kwargs)
+
+    def allocate_domain(self, *args: Any, **kwargs: Any) -> Any:
+        object.__setattr__(self, "cacheable", False)
+        return object.__getattribute__(self, "_orch").allocate_domain(*args, **kwargs)
+
+    def allocate_global_domain(self, *args: Any, **kwargs: Any) -> Any:
+        object.__setattr__(self, "cacheable", False)
+        return object.__getattribute__(self, "_orch").allocate_global_domain(*args, **kwargs)
+
+    def release_domain(self, *args: Any, **kwargs: Any) -> Any:
+        object.__setattr__(self, "cacheable", False)
+        return object.__getattribute__(self, "_orch").release_domain(*args, **kwargs)
+
+
+def _entry_supports_group_args_cache(entry_fn: Any) -> bool:
+    """Return True if *entry_fn* is statically eligible for single-group TaskArgs caching."""
+    code = getattr(entry_fn, "__code__", None)
+    if code is None:
+        return False
+    names = code.co_names
+    return "_submit_chip_group" in names and _GROUP_DISPATCH_DISALLOWED_NAMES.isdisjoint(names)
+
+
 def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and execution options
     entry_fn: Any,
     tensors: dict[str, Any],
@@ -1928,6 +2053,8 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     domain_prefix: str = "",
     dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    group_cache: dict[tuple[Any, ...], _CachedGroupDispatch] | None = None,
+    group_cache_key: tuple[Any, ...] | None = None,
 ) -> Callable[..., None]:
     """Build one orchestration closure over a handle-owned metadata frame."""
     # ``world_size`` is the only worker-level scalar the entry needs; codegen
@@ -1941,6 +2068,41 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
         raise ValueError("domain_prefix requires a HOST entry with internal domains")
 
     def orch_fn(orch: Any, args: Any, cfg: Any) -> None:
+        eff_cfg = cfg if call_config is None else call_config
+        can_use_cache = (
+            group_cache is not None
+            and group_cache_key is not None
+            and not getattr(eff_cfg, "output_prefix", "")
+        )
+        if can_use_cache:
+            assert group_cache is not None and group_cache_key is not None
+            cached = group_cache.get(group_cache_key)
+            if cached is not None:
+                worker = orch._worker
+                live_domains = worker.live_domains
+                if all(not d.released and live_domains.get(d.name) is d for d in cached.domains):
+                    for d in cached.domains:
+                        worker._use_domain(d)
+                    keepalive.append(cached)
+                    uses_calendar = isinstance(chip_cids, _ChipCallables) and chip_cids.uses_calendar
+                    if not uses_calendar:
+                        orch.submit_next_level_group(
+                            cached.callable_id, cached.args_list, eff_cfg, workers=cached.workers
+                        )
+                    else:
+                        seed = eff_cfg.outer_calendar_hash
+                        eff_cfg.outer_calendar_hash = _calendar.task_calendar_hash(
+                            seed or 0, cached.args_list[0]
+                        )
+                        try:
+                            orch.submit_next_level_group(
+                                cached.callable_id, cached.args_list, eff_cfg, workers=cached.workers
+                            )
+                        finally:
+                            eff_cfg.outer_calendar_hash = seed
+                    return
+                group_cache.pop(group_cache_key, None)
+
         # Install the per-card DFX dispatch counter. On a prepared or persistent
         # worker the child survives across runs, so ``dfx_dispatch_idx`` is the
         # worker-owned dict and its numbering continues (the child's
@@ -1956,10 +2118,15 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
         orch._pypto_uses_calendar = isinstance(chip_cids, _ChipCallables) and chip_cids.uses_calendar
         orch._pypto_chip_count = device_nums
         orch._pypto_commless_seq = 0
+        target_orch: Any = orch
+        recorder: _RecordingOrchestratorProxy | None = None
+        if can_use_cache:
+            recorder = _RecordingOrchestratorProxy(orch)
+            target_orch = recorder
         entry_fn(
-            orch,
+            target_orch,
             args,
-            cfg if call_config is None else call_config,
+            eff_cfg,
             tensors=tensors,
             callables=chip_cids,
             sub_ids=sub_ids,
@@ -1968,6 +2135,17 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
             **domain_args,
             **({"_window_sources": window_sources} if window_sources else {}),
         )
+        if recorder is not None and recorder.cacheable and len(recorder.group_submits) == 1:
+            assert group_cache is not None and group_cache_key is not None
+            callable_id, args_list, workers = recorder.group_submits[0]
+            group_cache[group_cache_key] = _CachedGroupDispatch(
+                callable_id=callable_id,
+                args_list=args_list,
+                workers=workers,
+                domains=tuple(dict.fromkeys(recorder.domains)),
+            )
+            if len(group_cache) > _GROUP_DISPATCH_CACHE_MAX_ENTRIES:
+                group_cache.pop(next(iter(group_cache)))
 
     return orch_fn
 
@@ -1987,6 +2165,8 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
     domain_prefix: str = "",
     dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    group_cache: dict[tuple[Any, ...], _CachedGroupDispatch] | None = None,
+    group_cache_key: tuple[Any, ...] | None = None,
 ) -> Any:
     """Submit one orchestration closure and return Simpler's run handle."""
     orch_fn = _make_dispatch_orchestration(
@@ -2001,6 +2181,8 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
         domain_prefix=domain_prefix,
         dfx_dispatch_idx=dfx_dispatch_idx,
         window_sources=window_sources,
+        group_cache=group_cache,
+        group_cache_key=group_cache_key,
     )
     return w.submit(orch_fn, entry_args) if entry_args is not None else w.submit(orch_fn)
 
@@ -2449,6 +2631,7 @@ class DistributedWorker(Worker):
         self._dispatch_frames = [_DispatchFrame(slot_id) for slot_id in range(2)]
         self._active_dispatch_handles: set[DistributedRunHandle] = set()
         self._next_dispatch_id = 1
+        self._resident_alloc_epoch = 0
         self._accepting_dispatches = False
         self._closing = False
 
@@ -2526,6 +2709,14 @@ class DistributedWorker(Worker):
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "param_infos": tuple(infos),
+                    "group_args_cache_eligible": (
+                        self._persistent
+                        and not source_keys
+                        and not sub_worker_fns
+                        and _entry_supports_group_args_cache(entry_fn)
+                    ),
+                    "group_args_cache": {},
+                    "group_args_cache_epoch": -1,
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
                 }
@@ -2764,6 +2955,8 @@ class DistributedWorker(Worker):
             domain_prefix=state["domain_prefix"],
             dfx_dispatch_idx=self._dfx_dispatch_idx,
             window_sources=state["window_sources"],
+            group_cache=state.get("_active_group_cache"),
+            group_cache_key=state.get("_active_group_cache_key"),
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
 
@@ -3448,6 +3641,7 @@ class DistributedWorker(Worker):
         # No later copy may name these ranges: the parent has dropped its references, so a
         # copy after this point stages rather than wrapping memory nobody vouches for.
         self._inherited_host_spans = ()
+        self._resident_alloc_epoch += 1
         with self._named_host_buffer_mu:
             self._named_host_buffers.clear()
 
@@ -3673,17 +3867,53 @@ class DistributedWorker(Worker):
                     # Simpler scopes dependencies on these shared per-rank tokens to each run.
                     tensors[".domain_tokens"] = {domain.ref: domain._tokens for domain in domains}
                     pass_state = {**state, "entry_args": entry_args}
+                alloc_epoch = self._resident_alloc_epoch
+                use_group_cache = (
+                    state.get("group_args_cache_eligible", False)
+                    and not self._uses_direct_mpi
+                    and not getattr(pass_config, "output_prefix", "")
+                    and os.environ.get("PYPTO_GROUP_ARGS_CACHE", "1") != "0"
+                )
+                group_key_parts: list[Any] | None = [frame.slot_id, alloc_epoch] if use_group_cache else None
                 for info, arg in zip(param_infos, args, strict=True):
                     if isinstance(arg, DomainTensor):
                         if not state["window_requirements"]:
                             raise TypeError(f"Parameter {info.name!r} does not accept a DomainTensor")
+                        if group_key_parts is not None:
+                            group_key_parts.append((0, id(arg), arg.domain_ref, arg.buffer_index))
                         continue
                     if info.shape is None:
                         # Scalar parameter (e.g. seq_len): forwarded as-is to the entry.
                         tensors[info.name] = arg
+                        if group_key_parts is not None:
+                            group_key_parts.append((1, type(arg), arg))
                         continue
                     self._validate_prepared_dispatch_arg(info, arg, frame.slot_id)
                     tensors[info.name] = arg
+                    if group_key_parts is not None:
+                        arg_type = type(arg)
+                        if arg_type is StackedDeviceTensor or arg_type is DeviceTensor:
+                            if arg_type is StackedDeviceTensor and arg.shards[0].is_mpi:
+                                group_key_parts = None
+                            elif arg_type is DeviceTensor and arg.is_mpi:
+                                group_key_parts = None
+                            else:
+                                group_key_parts.append((2, id(arg)))
+                        elif isinstance(arg, torch.Tensor):
+                            group_key_parts.append((3, arg.data_ptr(), arg.shape, arg.stride(), arg.dtype))
+                        else:
+                            group_key_parts = None
+
+                if group_key_parts is not None:
+                    group_cache = state["group_args_cache"]
+                    if state["group_args_cache_epoch"] != alloc_epoch:
+                        group_cache.clear()
+                        state["group_args_cache_epoch"] = alloc_epoch
+                    pass_state = {
+                        **pass_state,
+                        "_active_group_cache": group_cache,
+                        "_active_group_cache_key": tuple(group_key_parts),
+                    }
 
                 handle = DistributedRunHandle(
                     self, None, frame, dispatch_id, postprocess, capture_directory=capture_directory
@@ -3804,6 +4034,11 @@ class DistributedWorker(Worker):
             self._w.check_exports_retired()
             with self._mpi_tensor_cv:
                 self._closing = True
+            self._resident_alloc_epoch += 1
+            for state in self._states.values():
+                group_cache = state.get("group_args_cache")
+                if group_cache is not None:
+                    group_cache.clear()
             first_attempt = not self._closed
             if first_attempt:
                 with self._dispatch_cv:
@@ -3877,6 +4112,7 @@ class DistributedWorker(Worker):
             self._close_swimlane_session()
         self._inherited_host_tensors = ()
         self._inherited_host_spans = ()
+        self._resident_alloc_epoch += 1
         with self._named_host_buffer_mu:
             self._named_host_buffers.clear()
         if self._close_complete:
@@ -3996,6 +4232,7 @@ class DistributedWorker(Worker):
             # A concurrent release or close may already have reclaimed the tokens.
             # A frame with unconfirmed native completion still owns them.
             if self._external_domains.get(domain.ref) is domain and not self._domain_handles(domain):
+                self._resident_alloc_epoch += 1
                 domain._free()
                 self._external_domains.pop(domain.ref)
         if first_error is not None:
