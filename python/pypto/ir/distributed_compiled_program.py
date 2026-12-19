@@ -734,6 +734,8 @@ class DistributedCompiledProgram:
         persistent: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         enable_sdma: bool = False,
+        disable_pgo: bool = False,
+        disable_pgo_for: Sequence[str] = (),
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: "Sequence[torch.Tensor | ReadOnlyHostTensor] | None" = None,
@@ -782,6 +784,12 @@ class DistributedCompiledProgram:
             enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
                 created later with ``workspace_engines=("sdma",)``. Any prepared
                 program that requires SDMA also enables it automatically.
+            disable_pgo: Disable online Calendar PGO for every chip function on
+                an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
+            disable_pgo_for: Disable Calendar PGO for selected chip functions
+                on the same targets. Each name matches a ``next_levels/<name>``
+                directory in one or more prepared programs, including
+                ``extra_compiled``. Unknown names raise ``ValueError``.
             callbacks: Bind a callable to a SubWorker by name — e.g. a real
                 sampling closure. Abstract SubWorkers (declared with a ``...``
                 body) are runtime-bound callback points and MUST be supplied
@@ -822,6 +830,8 @@ class DistributedCompiledProgram:
             persistent=persistent,
             window_sources=window_sources,
             enable_sdma=enable_sdma,
+            disable_pgo=disable_pgo,
+            disable_pgo_for=disable_pgo_for,
             callbacks=callbacks,
             sub_worker_overrides=sub_worker_overrides,
             inherited_host_tensors=inherited_host_tensors,
