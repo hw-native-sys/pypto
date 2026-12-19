@@ -289,14 +289,37 @@ class StackedDeviceTensor:
         if isinstance(idx, tuple):
             if not idx:
                 raise IndexError("StackedDeviceTensor requires a leading-dim index")
-            rank, rest = idx[0], idx[1:]
+            rank = idx[0]
+            if type(rank) is not int:
+                raise TypeError(f"StackedDeviceTensor leading index must be int, got {type(rank).__name__}")
+            shards = self.shards
+            if not 0 <= rank < len(shards):
+                raise IndexError(f"shard index {rank} out of range [0, {len(shards)})")
+            rest = idx[1:]
+            tail = self.full_shape[1:]
+            # Hot path for generated host_orch whole-shard slices x[r, 0:N, 0:M].
+            if len(rest) == len(tail):
+                all_whole = True
+                for s, dim in zip(rest, tail):
+                    if (
+                        type(s) is not slice
+                        or (s.start is not None and s.start != 0)
+                        or (s.stop is not None and s.stop != dim)
+                        or s.step is not None
+                    ):
+                        all_whole = False
+                        break
+                if all_whole:
+                    return shards[rank]
         else:
             rank, rest = idx, ()
-        if type(rank) is not int:
-            raise TypeError(f"StackedDeviceTensor leading index must be int, got {type(rank).__name__}")
-        if not 0 <= rank < len(self.shards):
-            raise IndexError(f"shard index {rank} out of range [0, {len(self.shards)})")
-        tail = self.full_shape[1:]
+            if type(rank) is not int:
+                raise TypeError(f"StackedDeviceTensor leading index must be int, got {type(rank).__name__}")
+            if not 0 <= rank < len(self.shards):
+                raise IndexError(f"shard index {rank} out of range [0, {len(self.shards)})")
+            if not rest:
+                return self.shards[rank]
+            tail = self.full_shape[1:]
         # Expand a single Ellipsis into full slices so each trailing index maps
         # to a concrete shard axis; ``x[i, ...]`` is the documented whole-shard
         # form and must behave like ``x[i]``.

@@ -509,7 +509,10 @@ def add_chip_tensor_arg(
     index: int,
 ) -> None:
     """Pack a chip argument using the callee's emitted host-control contract."""
-    if isinstance(callables, _ChipCallables) and index in callables.host_tensor_indices.get(name, ()):
+    host_indices = (
+        callables.host_tensor_indices.get(name) if type(callables) is _ChipCallables else None
+    )
+    if host_indices and index in host_indices:
         buffer = callables.buffer_module
 
         is_host = isinstance(tensor, torch.Tensor) and tensor.device.type == "cpu"
