@@ -13,9 +13,9 @@ to combine them with callbacks that accept one Simpler `MappedArgs` argument.
 Missing callbacks, unknown names, and incompatible signatures are rejected
 before Worker initialization. See `examples/runtime/distributed_callback.py`.
 
-Create a Simpler Worker with `runtime=exported.runtime_name` and
-`enable_sdma=exported.enable_sdma`. The flag covers both CHIP prefetch and
-compiler-owned HOST domains that need SDMA for peer access. Register the CHIP
+Create a Simpler Worker with `runtime=exported.runtime_name`. The
+`exported.enable_sdma` field describes CHIP prefetch and HOST peer-access
+requirements. Simpler manages the SDMA workspace per device. Register the CHIP
 and SubWorker callables, then initialize the Worker. Bind the caller's tensors and
 registration handles with `exported.bind(...)` and pass the returned
 orchestration to `worker.run(...)`. Run the optional intermediate allocator
@@ -457,14 +457,14 @@ domain's `with` block waits for accepted work and releases its allocations.
 
 On A2/A3 with `tensormap_and_ringbuffer`, a peer read such as `pld.tile.remote_load`
 from a window declared with `pld.alloc_window_buffer(..., memory_source="host")`
-automatically requests SDMA for the domain and the worker, even without prefetch.
+automatically requests SDMA for the domain, even without prefetch.
 
-For an external Host window created after worker startup, a peer read needs two settings.
-Pass `enable_sdma=True` to `DistributedWorker` or `compiled.prepare()` to
-reserve SDMA resources at worker startup. Then pass `workspace_engines=("sdma",)`
-to `create_comm_domain()` to map the peer windows. Ordinary local reads with
-`pl.load` need neither setting. With the default `enable_sdma=False`, the worker still
-enables SDMA if any prepared program requires it.
+For an external Host window created after worker startup, pass `enable_sdma=True`
+to `DistributedWorker` or `compiled.prepare()` to select mailbox transport for
+peer access. Programs with compiled SDMA requirements already select mailbox.
+Pass `workspace_engines=("sdma",)` to `create_comm_domain()` to map peer windows.
+The domain shares the device workspace initialized by Simpler. Local reads
+with `pl.load` need neither setting.
 
 On A5, asynchronous peer GET from a Host window requires
 `workspace_engines=("urma",)` and the native runtime's dense member order

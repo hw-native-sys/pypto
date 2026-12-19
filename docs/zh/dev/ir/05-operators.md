@@ -816,22 +816,12 @@ class PrefetchExample:
 声明了 `CoreAffinity::VECTOR`，因此在混合 kernel 中 `ExpandMixedKernel` 会把它们留在
 向量侧——既不会放到 cube 侧，也不会被复制到 cube 侧。
 
-**Runtime 所有权与支持范围**：普通的单次执行 (one-shot execution) 会读取
-生成 artifact 中的 SDMA 需求，并自动创建已启用 SDMA 的 worker。user、
-orchestration 和 runtime tensor signature 中都不会出现 workspace。显式复用
-L2 worker 时，需在构造时启用该能力：
+**Runtime 所有权与支持范围**
 
-```python
-with ChipWorker(
-    config=RunConfig(platform="a2a3", device_id=0), enable_sdma=True
-):
-    compiled(a, out, config=cfg)
-```
-
-当前由 runtime 提供 workspace 的执行路径仅在 onboard a2a3 上覆盖。在模拟器、
-a5 或不提供 SDMA provider 的 runtime 上，启用该能力的 worker 会在 runtime
-初始化时失败。PyPTO 不会分配后备 workspace，也不会把请求的 prefetch
-静默降级为 no-op。onboard a2a3 ST 参见 `tests/st/runtime/ops/test_prefetch_async.py`。
+Simpler 在 A2/A3 和 A5 上为自行初始化设备的程序 worker 按设备提供一个 SDMA
+工作区。预取程序和普通程序可以按任意顺序复用同一个 `ChipWorker`。
+工作区不出现在程序的张量签名中。模拟器仅提供用于地址注入的临时空间。
+A2/A3 上板测试见 `tests/st/runtime/ops/test_prefetch_async.py`。
 
 ## 文件组织
 

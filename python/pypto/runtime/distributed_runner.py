@@ -751,7 +751,6 @@ def _construct_worker(
         "num_sub_workers": num_sub,
         "platform": platform,
         "runtime": runtime_name,
-        "enable_sdma": enable_sdma,
         "disable_pgo": disable_pgo,
     }
     if startup_timeout_s is not None:
@@ -2101,10 +2100,10 @@ class DistributedWorker(Worker):
     retain their contents across dispatches. The program manages signal reuse.
     The caller owns the files and must keep them open until initialization completes.
 
-    Set ``enable_sdma=True`` to reserve SDMA resources before creating an
-    external A2/A3 Host domain with ``workspace_engines=("sdma",)`` for
-    peer access. The default ``False`` still enables SDMA when any prepared
-    program requires it.
+    Simpler initializes the device SDMA workspace on owned program workers.
+    For external A2/A3 Host domains that need peer access, pass ``enable_sdma=True``
+    to select mailbox transport and ``workspace_engines=("sdma",)`` when creating
+    the domain. Compiled SDMA requirements also select mailbox transport.
 
     On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
     disables online Calendar PGO across the worker. Use ``disable_pgo_for``

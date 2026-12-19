@@ -1987,20 +1987,25 @@ class TestWorkerConstruction:
         assert worker.options.get("l2_transport") == (None if use_mpi else "mailbox")
         assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
-    def test_forwards_enable_sdma_to_simpler_worker(self, monkeypatch):
+    @pytest.mark.parametrize("enable_sdma", [False, True])
+    @pytest.mark.parametrize(
+        ("platform", "runtime"), [("a2a3", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")]
+    )
+    def test_sdma_requirement_stays_local_to_transport_selection(
+        self, monkeypatch, platform, runtime, enable_sdma
+    ):
         worker_cls = MagicMock(name="simpler.Worker")
         monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
         dc = DistributedConfig(device_ids=[0, 1])
 
-        _construct_worker(dc, "a2a3", "tensormap_and_ringbuffer", 3, enable_sdma=True)
+        _construct_worker(dc, platform, runtime, 0, enable_sdma=enable_sdma)
 
         worker_cls.assert_called_once_with(
             level=3,
             device_ids=[0, 1],
-            num_sub_workers=3,
-            platform="a2a3",
-            runtime="tensormap_and_ringbuffer",
-            enable_sdma=True,
+            num_sub_workers=0,
+            platform=platform,
+            runtime=runtime,
             disable_pgo=False,
         )
 

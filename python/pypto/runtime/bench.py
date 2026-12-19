@@ -1472,13 +1472,12 @@ def benchmark(
                         if device_id is not None:
                             rc_kwargs["device_id"] = device_id
                         rc = RunConfig(**rc_kwargs)
-                    enable_sdma = bool(compiled.runtime_config.get("enable_sdma", False))
                     # Worker teardown drains the asynchronous host logger. Keep fd 2
                     # redirected until that drain finishes, or trailing launches lose
                     # timing markers when the writer catches up after restoration.
                     with (
                         _capture_fd_stderr(log_path),
-                        ChipWorker(rc, runtime=compiled.runtime_name, enable_sdma=enable_sdma) as worker,
+                        ChipWorker(rc, runtime=compiled.runtime_name) as worker,
                     ):
                         handle = worker.register(compiled)  # register once; cid cached
                         _dispatch_loop(handle, args, rounds=rounds, warmup=warmup, dispatch_config=rc)

@@ -90,7 +90,6 @@ class WorkerLeaseManager:
         platform: str,
         device_id: int,
         runtime: str,
-        enable_sdma: bool,
         chip_callable: Any,
     ) -> ChipWorker:
         target = (2, platform, device_id, runtime)
@@ -100,10 +99,7 @@ class WorkerLeaseManager:
             over_budget = self._dispatch_count >= self._max_dispatches or (
                 needs_new_reg and len(worker._cid_cache) >= self._max_dispatches
             )
-            capability_ok = (
-                worker.initialized and worker._binding == target and (worker._enable_sdma or not enable_sdma)
-            )
-            if capability_ok and not over_budget:
+            if worker.initialized and worker._binding == target and not over_budget:
                 return worker
             self._rotation_count += 1
             self.evict()
@@ -116,14 +112,7 @@ class WorkerLeaseManager:
         )
         stack = ExitStack()
         try:
-            fresh = stack.enter_context(
-                ChipWorker(
-                    config=cfg,
-                    level=2,
-                    runtime=runtime,
-                    enable_sdma=enable_sdma,
-                )
-            )
+            fresh = stack.enter_context(ChipWorker(config=cfg, level=2, runtime=runtime))
         except BaseException:
             with suppress(Exception):
                 stack.close()
@@ -167,7 +156,6 @@ class WorkerLeaseManager:
             platform=platform,
             device_id=device_id,
             runtime=runtime_name,
-            enable_sdma=enable_sdma,
             chip_callable=chip_callable,
         )
         self._live_callables.append(chip_callable)
@@ -217,7 +205,6 @@ class WorkerLeaseManager:
             platform=platform,
             device_id=device_id,
             runtime=runtime_name,
-            enable_sdma=enable_sdma,
             chip_callable=chip_callable,
         )
         self._live_callables.append(chip_callable)
@@ -326,7 +313,6 @@ def register_case_with_lease(compiled: CompiledProgram, config: RunConfig) -> It
     """Register once for a sequence of calls, rotating only between cases."""
     mgr = _active_manager
     runtime = compiled.runtime_name
-    enable_sdma = bool(compiled.runtime_config.get("enable_sdma", False))
     # Session workers use default capacities. A case that sizes the rings needs
     # its own worker for all its dispatches, even when its device matches.
     if mgr is not None and any(
@@ -335,7 +321,7 @@ def register_case_with_lease(compiled: CompiledProgram, config: RunConfig) -> It
         mgr.evict()
         mgr = None
     if mgr is None or not mgr._can_reuse(config.platform, config.dfx_options()):
-        with ChipWorker(config=config, runtime=runtime, enable_sdma=enable_sdma) as worker:
+        with ChipWorker(config=config, runtime=runtime) as worker:
             with worker.register(compiled) as handle:
                 yield handle
         return
@@ -344,7 +330,6 @@ def register_case_with_lease(compiled: CompiledProgram, config: RunConfig) -> It
         platform=config.platform,
         device_id=config.device_id,
         runtime=runtime,
-        enable_sdma=enable_sdma,
         chip_callable=compiled.chip_callable,
     )
     mgr._live_callables.append(compiled.chip_callable)

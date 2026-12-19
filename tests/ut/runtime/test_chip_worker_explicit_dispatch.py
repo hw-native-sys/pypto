@@ -222,18 +222,12 @@ def test_register_rejects_binding_mismatch(fake_simpler_worker):
     w.close()
 
 
-def test_register_rejects_sdma_artifact_on_ordinary_worker(fake_simpler_worker):
-    w = ChipWorker(config=RunConfig(platform="a2a3sim"))
-    compiled = _fake_compiled(enable_sdma=True)
-
-    with pytest.raises(
-        RuntimeError,
-        match="ChipWorker was created without enable_sdma=True",
-    ):
-        w.register(compiled)
-
-    fake_simpler_worker.register.assert_not_called()
-    w.close()
+def test_register_accepts_sdma_artifact_on_default_worker(fake_simpler_worker):
+    with ChipWorker(config=RunConfig(platform="a2a3sim")) as worker:
+        compiled = _fake_compiled(enable_sdma=True)
+        handle = worker.register(compiled)
+        assert isinstance(handle, RegistrationHandle)
+        fake_simpler_worker.register.assert_called_once()
 
 
 def test_register_accepts_ordinary_artifact_on_sdma_worker(fake_simpler_worker):

@@ -1431,7 +1431,7 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
         runtime_name: Runtime name from ``_compile_and_assemble``.
         platform: Target execution platform.
         device_id: Hardware device index.
-        enable_sdma: Whether execution requires an SDMA-capable worker.
+        enable_sdma: Whether the artifact uses the device SDMA workspace.
             Defaults to ``False`` for legacy and hand-built callables.
         dfx: Runtime DFX toggles. When any flag is enabled the artefacts
             land under ``<work_dir>/dfx_outputs/`` and the matching

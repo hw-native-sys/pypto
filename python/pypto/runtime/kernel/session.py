@@ -362,7 +362,6 @@ class _BorrowedWorkerSession:
             platform=config.platform,
             runtime=config.runtime,
             device_id=config.device_id,
-            enable_sdma=False,
             collect_across_runs=config.any_dfx_enabled(),
             **options,
         )

@@ -790,9 +790,9 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
-            enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
-                created later with ``workspace_engines=("sdma",)``. Any prepared
-                program that requires SDMA also enables it automatically.
+            enable_sdma: Select mailbox transport for A2/A3 Host domains created
+                later with ``workspace_engines=("sdma",)``. Simpler owns the device
+                workspace. Compiled SDMA requirements also select mailbox transport.
             disable_pgo: Disable online Calendar PGO for every chip function on
                 an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
             disable_pgo_for: Disable Calendar PGO for selected chip functions

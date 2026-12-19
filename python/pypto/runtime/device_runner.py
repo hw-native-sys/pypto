@@ -833,9 +833,8 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             supported; passing any other value raises ``ValueError``. The
             parameter exists so callers can plumb level through ahead of L3
             user-API support.
-        enable_sdma: Whether the worker must provision the SDMA workspace
-            required by prefetch artifacts. Defaults to ``False`` for legacy,
-            hand-built, and non-prefetch callables.
+        enable_sdma: SDMA usage recorded by the compiled artifact. Simpler
+            provisions the workspace when it initializes the device.
         output_prefix: Directory under which the runtime writes diagnostic
             artifacts (``chip_swimlane_records.json`` / ``args_dump/`` /
             ``pmu.csv`` / ``deps.json`` / ``scope_stats/``). Required
@@ -959,7 +958,6 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
                 device_id=device_id,
                 platform=platform,
                 runtime=runtime_name,
-                enable_sdma=enable_sdma,
             )
             worker.init(runtime_env=runtime_capacities)
         try:

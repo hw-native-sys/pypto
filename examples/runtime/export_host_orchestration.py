@@ -72,7 +72,6 @@ def main() -> None:
         runtime=exported.runtime_name,
         device_ids=device_ids,
         num_sub_workers=len(sub_workers),
-        enable_sdma=exported.enable_sdma,
         l2_transport="mailbox",
     )
     try:
