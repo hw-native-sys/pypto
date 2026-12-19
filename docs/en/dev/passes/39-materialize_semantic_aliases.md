@@ -311,7 +311,11 @@ physical address for ptoas `PlanMemory`. See
   checks the final windows after repairing nested conditionals. If the
   program reads the original tile after the join, the result needs separate
   storage. The original tile keeps its binding, including any explicit
-  allocation. The check also covers slices and values forwarded through loops.
+  allocation. When the input occupies a declared slot, the pass gives the
+  protected result a fresh single-slot destination. A view created inside
+  an arm still refers to the incoming tile. A producer bound to a slot
+  inside that arm fixes the destination, so conflicting sibling slices
+  remain invalid. The check also covers values forwarded through loops.
 - Sibling results may share overlapping windows only when their source bytes
   agree on the overlap. For example, if the arms yield `(a, a)` and `(a, b)`,
   the first result keeps `a` and the second gets separate storage. This holds
@@ -323,9 +327,10 @@ physical address for ptoas `PlanMemory`. See
 - The pass copies protected results before sibling transfers can overwrite
   their sources. Each read extends the lifetime of the shared destination.
   Before a loop updates overlapping results independently, the pass isolates
-  the affected carries. An empty loop that yields each carry unchanged can
-  keep shared storage. If a loop input remains live after the loop, the pass
-  isolates its carry. Conditional results inside the loop that inherited the
+  the affected carries. An empty loop can keep shared storage when each
+  position yields its own iteration argument, its initializer or an immutable
+  full-window alias of that initializer. The pass isolates an updated carry
+  if its input remains live after the loop. Conditional results that inherited the
   carry's storage follow it before the pass checks for later reads.
   Under automatic synchronization, a compatible
   private gather allocation yielded once can hold the result, with a copy in

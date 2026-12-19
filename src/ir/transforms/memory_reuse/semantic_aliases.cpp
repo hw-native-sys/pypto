@@ -1610,22 +1610,9 @@ class LoopInputIsolation : public IRVisitor {
     // A loop that cannot enter returns its initializer without modifying it.
     // Even independently observed inputs need no private copy on that path.
     if (!LoopMayExecute(loop, false)) return;
-    const auto& yield = loop->body_;
-    if (yield->stmts_->stmts_.empty()) {
-      bool unchanged = true;
-      for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
-        const auto source = AsVarLike(yield->yield_values_[i]);
-        const auto& argument = loop->iter_args_[i];
-        const auto initial = AsVarLike(argument->initValue_);
-        unchanged = unchanged && source &&
-                    (source == argument || (initial && IdentityRoot(source) == IdentityRoot(initial)));
-      }
-      // Forwarding a carry, its initializer, or an immutable alias of that
-      // initializer cannot overwrite input payloads,
-      // even when another handle observes that input after this loop. Such a
-      // binding needs no private buffer (and no unsupported Acc-to-Acc copy).
-      if (unchanged) return;
-    }
+    // Forwarding needs no private buffer (and no unsupported Acc-to-Acc copy).
+    const auto identity_root = [this](const VarPtr& value) { return IdentityRoot(value); };
+    if (IsEmptyForwardingLoop(loop, identity_root)) return;
     const auto position = positions_.at(loop.get());
     std::set<size_t> isolate;
     std::map<const Var*, std::vector<std::pair<int64_t, size_t>>> windows;
@@ -1853,11 +1840,18 @@ class TopDownRetargeter {
       // InitMemRef shares the actual then MemRef with the result, including
       // when the incoming tile is pinned. Leave its producer bound, and
       // preserve any independently supplied explicit result descriptor.
-      if (!SamePhysicalWindow(result_ref, then_ref) ||
-          ((result_ref->is_pinned_ || index.explicit_bases.count(result_base)) && result_ref != then_ref) ||
-          result_ref->slot_count_ != 1 || result_ref->slot_index_ || index.use_counts.count(result_base) ||
-          result_allocation == index.alloc_sizes.end()) {
-        continue;
+      if (!SamePhysicalWindow(result_ref, then_ref)) continue;
+      const bool declared = result_ref->is_pinned_ || index.explicit_bases.count(result_base);
+      if (declared && result_ref != then_ref) continue;
+      const bool slotted = result_ref->slot_count_ != 1 || result_ref->slot_index_;
+      if (slotted) {
+        // A slot supplied by a producer inside the arm is a fixed branch
+        // destination. Leave conflicting sibling slices to yield validation.
+        // Follow views first: an arm-local slice may still name an incoming tile.
+        const auto root = defs_.find(ResolveAliasRoot(then_value));
+        if (root != defs_.end() && IsInside(root->second.definition_stmt, branch->then_body_->stmts_)) {
+          continue;
+        }
       }
       const bool preserve = HasIndependentExternalUseAfterIf(branch, result, then_value);
       if (!preserve && branch->return_vars_.size() == 1) continue;
@@ -1867,7 +1861,10 @@ class TopDownRetargeter {
       const auto* base = other_ref->base_.get();
       const auto alloc = index.alloc_sizes.find(base);
       const auto producer = defs_.find(other);
+      // A declared slot can still need protection. Only the optimization
+      // that borrows a gather destination requires a private whole allocation.
       const bool reuse =
+          !slotted && !index.use_counts.count(result_base) && result_allocation != index.alloc_sizes.end() &&
           result_allocation->second == result_ref->size_ && producer != defs_.end() &&
           producer->second.kind == VarDef::kAssign &&
           IsOp(transform_utils::GetCallFromStmt(producer->second.assign_stmt), "tile.mgather") &&

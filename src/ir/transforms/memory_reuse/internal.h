@@ -22,6 +22,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
@@ -34,6 +35,23 @@ namespace memory_reuse {
 // Shared by alias analysis and yield repair: unknown bounds conservatively
 // may execute; after_first asks whether another iteration may run.
 bool LoopMayExecute(const StmtPtr& statement, bool after_first);
+
+// Isolation and writeback must agree on when shared carries are harmless.
+// Compare each position with its own initializer through immutable full-window
+// aliases only. Equal addresses alone do not imply equal payloads.
+template <typename IdentityRoot>
+bool IsEmptyForwardingLoop(const LoopStmtPtr& loop, const IdentityRoot& identity_root) {
+  const auto& body = loop->body_;
+  if (!body->stmts_->stmts_.empty() || body->yield_values_.size() != loop->iter_args_.size()) return false;
+  for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+    const auto& argument = loop->iter_args_[i];
+    const auto source = AsVarLike(body->yield_values_[i]);
+    if (source == argument) continue;
+    const auto initial = AsVarLike(argument->initValue_);
+    if (!source || !initial || identity_root(source) != identity_root(initial)) return false;
+  }
+  return true;
+}
 
 // Private stage boundaries. The pass entry orders packing and writeback repair;
 // semantic_aliases.cpp also uses writeback repair for planners that skip reuse.

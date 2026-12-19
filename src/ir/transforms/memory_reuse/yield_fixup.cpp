@@ -330,11 +330,11 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
     const auto& body = loop->body_;
 
-    // Equivalent Vec results can seed multiple carries. An empty loop
-    // forwarding every argument in place never writes the shared storage.
-    if (fixup_if_stmts_ && body->stmts_->stmts_.empty() &&
-        std::equal(body->yield_values_.begin(), body->yield_values_.end(), loop->iter_args_.begin(),
-                   loop->iter_args_.end())) {
+    // Equivalent Vec results can seed multiple carries. Forwarding their
+    // initializers is as write-free as forwarding the iter_args themselves.
+    if (fixup_if_stmts_ && IsEmptyForwardingLoop(loop, [this](const VarPtr& value) {
+          return BranchCover(BranchValue(value));
+        })) {
       return PatchIterArgsAndReturnVars(loop, body);
     }
 
@@ -568,8 +568,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       std::map<size_t, BranchTransfer> transfers;
       for (auto& copy : else_copies) {
         const auto root = BranchViewRoot(copy.source);
-        const auto view = branch_views_.find(copy.source.get());
-        const auto cover = view == branch_views_.end() ? copy.source : view->second.cover;
+        const auto cover = BranchCover(copy.source);
         for (size_t other : overlaps[copy.index]) {
           const auto sibling = BranchValue(else_yield->yield_values_.at(other));
           const auto source = GetTypeMemRef(else_yield->yield_values_[other]->GetType());
@@ -869,6 +868,11 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     if (!parent) return nullptr;
     return MakeAliasingMemRef(parent, view.offset,
                               GetDefinedMemRef(GetTileTypeWithMemRef(value->GetType()))->size_, value->span_);
+  }
+
+  VarPtr BranchCover(const VarPtr& value) const {
+    const auto it = branch_views_.find(value.get());
+    return it == branch_views_.end() ? value : it->second.cover;
   }
 
   VarPtr BranchViewRoot(const VarPtr& value) const {

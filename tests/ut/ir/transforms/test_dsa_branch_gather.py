@@ -444,6 +444,54 @@ def test_vec_join_keeps_live_input_before_packing(planner, pass_verification_ins
     ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("observer", ["direct", "sibling", "view"])
+@pytest.mark.parametrize("slot", [0, 1])
+def test_vec_join_preserves_declared_slot(ascend_backend, planner, observer, slot):
+    # The first store observes the selected tile. The second must still see
+    # row zero, either directly or through a sibling forwarded on both arms.
+    # A view defined inside the then arm still names the pre-branch slot.
+    sibling = observer == "sibling"
+    view = observer == "view"
+    results = "kept,r" if sibling else "r"
+    left = {"direct": "a", "sibling": "a,a", "view": "alias"}[observer]
+    before = pl.parse_program(f"""@pl.program
+class Observed:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, x: pl.Tensor[[2,8],pl.INT32], p: pl.Scalar[pl.BOOL],
+             out: pl.Out[pl.Tensor[[2,8],pl.INT32]]) -> pl.Tensor[[2,8],pl.INT32]:
+        a: pl.Tile[[1,8],pl.INT32,pl.MemRef("slots",slots=2)[{slot}],pl.Mem.Vec] = pl.load(
+            x,[0,0],[1,8],target_memory=pl.Mem.Vec)
+        if p:
+            {"alias = pl.tile.slice(a,[1,8],[0,0])" if view else ""}
+            {results} = pl.yield_({left})
+        else:
+            b = pl.load(x,[1,0],[1,8],target_memory=pl.Mem.Vec)
+            {results} = pl.yield_({"a,b" if sibling else "b"})
+        selected = pl.store(r,[0,0],out)
+        return pl.store({"kept" if sibling else "a"},[1,0],selected)
+""")
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+    body = ir.flatten_to_stmts(next(iter(program.functions.values())).body)
+    branch = next(stmt for stmt in body if isinstance(stmt, ir.IfStmt))
+    selected, original = [
+        _memref(stmt.value.args[0])
+        for stmt in body
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    ]
+    assert original.slot_count_ == 2
+    assert isinstance(original.slot_index_, ir.ConstInt) and original.slot_index_.value == slot
+    assert selected.slot_count_ == 1 and selected.slot_index_ is None
+    assert isinstance(selected.byte_offset_, ir.ConstInt) and isinstance(original.byte_offset_, ir.ConstInt)
+    assert abs(selected.byte_offset_.value - original.byte_offset_.value) >= 32
+    assert branch.else_body is not None
+    for arm in (branch.then_body, branch.else_body):
+        assert ir.MemRef.same_allocation(_memref(arm.yield_values[-1]), selected)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("sliced", [False, True])
 def test_gather_preserves_observed_vec_windows(nested, sliced, ascend_backend):
@@ -634,7 +682,7 @@ class Observed:
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("order", ["rst", "str", "srt"])
 @pytest.mark.parametrize("rows", [16, 40])
-@pytest.mark.parametrize("carry", ["none", "identity", "update"])
+@pytest.mark.parametrize("carry", ["none", "identity", "initial", "mixed", "view", "update"])
 def test_repeated_vec_mapping_fits_in_any_order(ascend_backend, planner, order, rows, carry):
     # Five 40 KiB allocations exceed the A2/A3 Vec limit. Four fit.
     names = ",".join(order)
@@ -644,9 +692,12 @@ def test_repeated_vec_mapping_fits_in_any_order(ascend_backend, planner, order, 
     doubled = pl.tile.add(one, one)
     cleared = pl.tile.sub(two, two)
     u,v = pl.yield_(doubled,cleared)"""
-    if carry == "identity":
-        loop = """for j, (one,two) in pl.range(2, init_values=(s,t)):
-    u,v = pl.yield_(one,two)"""
+    forwarded = {"identity": "one,two", "initial": "s,t", "mixed": "one,t", "view": "alias,t"}
+    if carry in forwarded:
+        loop = f"""for j, (one,two) in pl.range(2, init_values=(s,t)):
+    u,v = pl.yield_({forwarded[carry]})"""
+        if carry == "view":
+            loop = f"alias = pl.tile.slice(s,[{rows},256],[0,0])\n" + loop
     has_loop = carry != "none"
     before = pl.parse_program(f"""@pl.program
 class Repeated:
@@ -676,7 +727,7 @@ class Repeated:
         nested = next(stmt for stmt in _main_loop(program).body.stmts.stmts if isinstance(stmt, ir.ForStmt))
         first, second = (_memref(arg) for arg in nested.iter_args)
         assert isinstance(first.byte_offset_, ir.ConstInt) and isinstance(second.byte_offset_, ir.ConstInt)
-        if carry == "identity":
+        if carry in forwarded:
             assert first.byte_offset_.value == second.byte_offset_.value
             assert not nested.body.stmts.stmts
             return
