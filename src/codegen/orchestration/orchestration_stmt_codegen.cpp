@@ -31,6 +31,7 @@
 #include "pypto/codegen/orchestration/orchestration_analysis.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/assert_code.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -47,6 +48,48 @@ namespace pypto {
 namespace codegen {
 
 using namespace pypto::ir;  // NOLINT(build/namespaces)
+
+namespace {
+
+// Quote ``value`` as a C++ string literal. Escape ``"``, ``\`` and the control
+// bytes; everything printable passes through. Shared by the ``system.assert``
+// codegen path and anything else that interpolates a user string into emitted
+// C++ (e.g. in an ``rt_report_fatal`` argument).
+//
+// A ``\xNN`` escape must be *terminated* before any following ASCII hex digit,
+// because C++ consumes every subsequent hex digit into the escape (``\x0af``
+// reads as the single byte ``0xaf``, not ``\n`` + ``'f'``). We split the
+// literal after each such escape with ``""``, which preserves the sequence
+// through C++'s adjacent-string-literal concatenation while terminating the
+// hex escape at exactly two digits.
+std::string QuoteCppString(const std::string& value) {
+  constexpr char kHex[] = "0123456789abcdef";
+  auto is_hex_ascii = [](unsigned char b) {
+    return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+  };
+  std::string out = "\"";
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    const char c = value[i];
+    const auto byte = static_cast<unsigned char>(c);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (byte < 0x20 || byte == 0x7f) {
+      out += "\\x";
+      out += kHex[byte >> 4];
+      out += kHex[byte & 0xf];
+      if (i + 1 < value.size() && is_hex_ascii(static_cast<unsigned char>(value[i + 1]))) {
+        out += "\"\"";  // terminate the hex escape so the next hex digit is a separate char
+      }
+    } else {
+      out += c;
+    }
+  }
+  out += '"';
+  return out;
+}
+
+}  // namespace
 
 OrchestrationStmtCodegen::OrchestrationStmtCodegen(
     const ProgramPtr& prog, KernelRegistrations* registrations, const std::vector<VarPtr>& params,
@@ -512,6 +555,27 @@ void OrchestrationStmtCodegen::VisitStmt_(const EvalStmtPtr& eval) {
   // Submit; view it as a Call so the dispatch is still emitted.
   if (auto call = AsCallOrSubmitView(eval->expr_)) {
     const std::string& op_name = call->op_->name_;
+    // system.assert: when the predicate is false at runtime, call rt_report_fatal
+    // with the attached error code and message. ``rt_report_fatal`` is printf-
+    // style, so use ``"%s"`` and pass the escaped message as a C++ string
+    // literal — otherwise a ``%`` inside the message would be consumed as a
+    // format directive and ``"`` / ``\`` / newlines would break compilation.
+    // The runtime latches the fatal. No return is needed, even inside a
+    // scope with a non-void return type.
+    if (IsOp(call, "system.assert")) {
+      INTERNAL_CHECK_SPAN(call->args_.size() == 1, eval->span_)
+          << "Internal error: system.assert expects exactly 1 predicate argument, got " << call->args_.size();
+      INTERNAL_CHECK_SPAN(call->HasKwarg("code") && call->HasKwarg("message"), eval->span_)
+          << "Internal error: system.assert reached codegen without the required 'code' and 'message' kwargs";
+      const std::string pred_expr = GenerateExprString(call->args_[0]);
+      const std::string code = AssertCodeName(call->GetKwarg<int>("code"));
+      const std::string message = call->GetKwarg<std::string>("message");
+      EmitIndentedLine("if (!(" + pred_expr + ")) {");
+      EmitIndentedLine("    rt_report_fatal(SIMPLER_ERROR_" + code + ", \"%s\", " + QuoteCppString(message) +
+                       ");");
+      EmitIndentedLine("}");
+      return;
+    }
     if (IsTensorOp(op_name) || IsArrayOp(op_name)) {
       GenerateTensorOpCode(call, "", nullptr);
     } else if (!IsBuiltinOp(op_name)) {

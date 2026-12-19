@@ -117,8 +117,7 @@ class LifetimeChecker : public IRVisitor {
       } else if (auto aliased = ResultAliasedArgIndex(call)) {
         frame = OwnerOf(call->args_[*aliased]).frame;
       } else if (call && IsOp(call, "tensor.create") && frame && frame->manual_) {
-        // Direct, locally independent creates are batched outside the MANUAL
-        // block. The sequence visitor identifies exactly those batch candidates.
+        // Only creates in the entry batch escape the MANUAL block.
         if (hoisted_.count(op.get())) frame = frames_.size() > 1 ? frames_[frames_.size() - 2] : nullptr;
       }
     } else if (As<TupleType>(op->var_->GetType())) {
@@ -135,7 +134,8 @@ class LifetimeChecker : public IRVisitor {
   void VisitStmt_(const SeqStmtsPtr& op) override {
     if (!frames_.empty() && frames_.back()->manual_ && frames_.back()->body_.get() == op.get()) {
       std::unordered_set<const Var*> locals;
-      for (size_t i = 0; i < op->stmts_.size(); ++i) {
+      const size_t batch_limit = allocation_barriers_.BatchLimit(op->stmts_);
+      for (size_t i = 0; i < batch_limit; ++i) {
         const auto& stmt = op->stmts_[i];
         auto assign = As<AssignStmt>(stmt);
         auto call = assign ? As<Call>(assign->value_) : nullptr;
@@ -215,6 +215,7 @@ class LifetimeChecker : public IRVisitor {
   std::unordered_map<const Var*, Ownership> owners_;
   std::unordered_set<const AssignStmt*> hoisted_;
   alloc_batching::GMPipeConsumerIndex pipe_consumers_;
+  alloc_batching::AllocationBarriers allocation_barriers_;
 };
 
 class RuntimeScopeLifetimeVerifier : public PropertyVerifier {

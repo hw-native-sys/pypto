@@ -13,6 +13,7 @@
 | **TensorOp** | TensorType | 支持广播的 N 维张量 (Tensor) 操作 | `src/ir/op/tensor_ops/` |
 | **TileOp** | TileType | 硬件优化的 Tile 操作 | `src/ir/op/tile_ops/` |
 | **BufferOp** | BufferType, VoidType | 内部显式存储与目标写入 | `src/ir/op/buffer_ops/` |
+| **SystemOp** | VoidType | CHIP 编排中的运行时断言（runtime assertion） | `src/ir/op/sync_ops/assert.cpp` |
 | **SyncOp** | UnknownType（屏障）；ScalarType（task / 启动形状查询） | 流水线屏障、同步、TaskId 与 SPMD 启动形状查询 | `src/ir/op/sync_ops/` |
 | **CrossCoreOp** | UnknownType/TileType | AIC↔AIV 跨核通信 | `src/ir/op/sync_ops/cross_core.cpp` |
 | **PrefetchOp** | 不透明句柄 (opaque handle) | GM→L2 异步预取 | `src/ir/op/prefetch/prefetch_async.cpp` |
@@ -627,6 +628,9 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 | `system.task_is_valid` | 测试某个 `TASK_ID` 值是否为有效（非哨兵）handle | 无；唯一位置参数是 TaskId Var |
 | `system.available_cluster_count` | 本次运行的 MIX cluster（= AIC）数，由设备读回。结果为 `Scalar[INT32]` | 无 |
 | `system.available_aiv_count` | 本次运行的独立 AIV 核数，由设备读回。结果为 `Scalar[INT32]` | 无 |
+| `system.assert` | 在 CHIP 编排中检查一个 `Scalar[BOOL]` 谓词。若为假，则在后续张量分配之前通过 `rt_report_fatal` 报告所选编排错误。该调用无返回值（`VoidType`），只能作为语句使用。 | `message`（原样输出的文本）、`code`（`pl.AssertCode`，默认为 `INVALID_ARGS`） |
+
+`pl.system.assert_(ok, message="invalid")` 和 IR 构造函数 `system.assert_` 均提供默认错误码。底层 IR 要求两个关键字参数都存在，并将枚举存为经过校验的整数。例如，`code=pl.AssertCode.EXPLICIT_ORCH_FATAL` 生成 `SIMPLER_ERROR_EXPLICIT_ORCH_FATAL`。构造函数拒绝字符串和裸整数。
 
 显式 flag 调用的结果为 `UnknownType`，并作为 `EvalStmt(Call)` 保留。
 `src_pipe` 与 `dst_pipe` 必须是不同的具体 `PipeType` 值（不能是 `ALL`）。

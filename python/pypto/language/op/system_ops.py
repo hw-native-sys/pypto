@@ -35,7 +35,7 @@ from pypto.ir.op.system_ops import (
 )
 from pypto.ir.utils import _get_span_or_capture
 from pypto.pypto_core import DataType
-from pypto.pypto_core.ir import Call, ConstFloat, ConstInt, Expr, PipeType, Span, STPhase
+from pypto.pypto_core.ir import AssertCode, Call, ConstFloat, ConstInt, Expr, PipeType, Span, STPhase
 
 from ..typing import Array, IntLike, Scalar, Tensor, Tile
 
@@ -82,6 +82,7 @@ __all__ = [
     "task_dummy",
     "available_cluster_count",
     "available_aiv_count",
+    "assert_",
 ]
 
 
@@ -836,3 +837,21 @@ def available_aiv_count(*, span: Span | None = None) -> Scalar:
     """
     call = _ir_ops.available_aiv_count(span=span)
     return Scalar(DataType.INT32, call)
+
+
+def assert_(
+    predicate: Scalar | Expr,
+    *,
+    message: str,
+    code: AssertCode = AssertCode.INVALID_ARGS,
+    span: Span | None = None,
+) -> Call:
+    """Report a fatal orchestration error if the boolean predicate is false.
+
+    Use as a statement in CHIP orchestration or Graph functions only.
+    The call has no SSA result. The runtime latches
+    ``code`` (default ``pl.AssertCode.INVALID_ARGS``) and reports ``message``
+    as literal text.
+    """
+    pred = predicate.unwrap() if isinstance(predicate, Scalar) else predicate
+    return _ir_ops.assert_(pred, message=message, code=code, span=span)

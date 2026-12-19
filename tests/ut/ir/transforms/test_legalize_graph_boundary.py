@@ -1810,6 +1810,33 @@ class TestRegionAllocationHoisting:
         # The region no longer allocates at all.
         assert "pl.tensor.create" not in python_print(layer), python_print(layer)
 
+    def test_assert_keeps_later_allocation_in_region(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(
+                self, ok: pl.Scalar[pl.BOOL], c: pl.InOut[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
+                pl.system.assert_(ok, message="invalid")
+                tmp = pl.create_tensor([16], pl.FP32)
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    tile = pl.load(c, [0], [16])
+                    pl.store(tile, [0], tmp)
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    tile = pl.load(tmp, [0], [16])
+                    pl.store(tile, [0], c)
+                return c
+
+            @pl.function
+            def main(
+                self, ok: pl.Scalar[pl.BOOL], c: pl.InOut[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
+                return self.layer(ok, c)
+
+        layer = _graph_func(_legalize_outlined(Before), "layer")
+        printed = python_print(layer)
+        assert printed.index("pl.system.assert_") < printed.index("pl.tensor.create")
+
     def test_literal_conditional_allocation_does_not_consume_graph_node(self):
         """Each path launches 1024 tasks, so the true arm's scratch must hoist."""
 

@@ -47,6 +47,43 @@ namespace alloc_batching {
 /// rejects legal Graphs or waves through uncacheable ones.
 inline constexpr size_t kAllocTensorsArgs = 16;
 
+/// Only creates before the first possible fatal assertion can move to scope
+/// entry. A nested branch, loop or scope may also report a fatal before the
+/// next sibling executes. Cache subtree results across nested statement lists
+/// so each analysis or codegen traversal examines each statement only once.
+class AllocationBarriers final : private IRVisitor {
+ public:
+  [[nodiscard]] size_t BatchLimit(const std::vector<StmtPtr>& stmts) {
+    found_ = false;
+    for (size_t i = 0; i < stmts.size(); ++i) {
+      VisitStmt(stmts[i]);
+      if (found_) return i;
+    }
+    return stmts.size();
+  }
+
+ private:
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (found_ || As<AssignStmt>(stmt)) return;
+    if (auto eval = As<EvalStmt>(stmt)) {
+      found_ = IsOp(As<Call>(eval->expr_), "system.assert");
+      return;
+    }
+    if (auto it = contains_assert_.find(stmt.get()); it != contains_assert_.end()) {
+      found_ = it->second;
+      return;
+    }
+    IRVisitor::VisitStmt(stmt);
+    contains_assert_.emplace(stmt.get(), found_);
+  }
+
+  // A void assertion can appear only as an EvalStmt.
+  void VisitExpr(const ExprPtr&) override {}
+
+  bool found_{false};
+  std::unordered_map<const Stmt*, bool> contains_assert_;
+};
+
 /// True for a `tensor.create` that `InjectGmPipeBuffer` synthesised.
 [[nodiscard]] inline bool IsInjectedGMPipeCreateVar(const VarPtr& var) {
   return var != nullptr && var->name_hint_.rfind("gm_pipe_buffer_", 0) == 0;

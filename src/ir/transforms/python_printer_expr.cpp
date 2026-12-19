@@ -39,6 +39,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/core/python_string.h"
 #include "pypto/ir/acc_push_epilogue.h"
+#include "pypto/ir/assert_code.h"
 #include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
@@ -1178,6 +1179,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         stream_ << "pld.AsyncSubmitMode." << names[int_val];
       } else if (key == "engine") {
         stream_ << "pld.CommEngine." << CommEngineToString(static_cast<CommEngine>(int_val));
+      } else if (key == "code" && IsOp(op, "system.assert")) {
+        stream_ << prefix_ << ".AssertCode." << AssertCodeName(int_val);
       } else if (key == "acc_phase") {
         stream_ << prefix_ << ".AccPhase." << AccPhaseToString(static_cast<AccPhase>(int_val));
       } else if (key == "cache" && (int_val > 1 || IsOp(op, "tile.store") || IsOp(op, "tensor.read") ||
@@ -1206,10 +1209,13 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         stream_ << prefix_ << ".KernelType." << kernel;
       } else if (is_syncall && key == "mode") {
         stream_ << prefix_ << ".SyncAllMode." << AttrValueToEnumMember(str_val);
-      } else if (key == "init" && IsOp(op, "pld.tensor.alloc_window_buffer")) {
-        stream_ << QuotePythonString(str_val);
       } else {
-        stream_ << "'" << str_val << "'";
+        // Default: quote as a proper Python string literal. The previous
+        // ``"'" << str_val << "'"`` form could not represent a value containing
+        // ``'``, ``\`` or a newline — ``message='can't launch'`` printed
+        // unparseable text. ``QuotePythonString`` uses double quotes and
+        // escapes control bytes, so every accepted kwarg value round-trips.
+        stream_ << QuotePythonString(str_val);
       }
     } else if (value.type() == typeid(AccPushEpilogue)) {
       PrintAttrValue(value, op->span_);
