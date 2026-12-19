@@ -89,7 +89,6 @@ class SimplerHostCallable:
     required_callbacks: frozenset[str]
     runtime_name: str
     enable_sdma: bool
-    _host_tensor_indices: Mapping[str, frozenset[int]] = field(repr=False)
 
     def bind_sub_workers(
         self, callbacks: Mapping[str, Callable[..., None]] | None = None
@@ -117,16 +116,18 @@ class SimplerHostCallable:
     ) -> Callable[..., None]:
         """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
 
-        Supply the handles returned by the caller's Worker registration. The
-        binding preserves the generated tensor transfer contracts and logical
-        dispatch order. Keep tensors and temporary arguments live through completion.
+        Supply Simpler descriptors and the handles returned by the caller's Worker
+        registration. For CPU tensors and generated scratch, call
+        ``pypto.runtime.distributed_runner.bind_host_tensors(worker, tensors)``
+        after Worker initialization and pass its result here. The binding preserves
+        the generated tensor transfer contracts and logical dispatch order.
+        Keep tensors and temporary arguments live through completion.
         When programs share a Worker, give each program with internal domains
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
         to release domains at Run completion.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
-            _ChipCallables,
             _make_dispatch_orchestration,
         )
 
@@ -137,13 +138,10 @@ class SimplerHostCallable:
                 f"Missing registered CHIP handles {sorted(missing_chips)} or "
                 f"SubWorker handles {sorted(missing_subs)}"
             )
-        chip_cids = _ChipCallables()
-        chip_cids.update(callables)
-        chip_cids.host_tensor_indices.update(self._host_tensor_indices)
         return _make_dispatch_orchestration(
             self.entry,
             tensors,
-            chip_cids,
+            dict(callables),
             dict(sub_ids),
             None,
             world_size,
@@ -564,7 +562,6 @@ class DistributedCompiledProgram:
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
                 enable_sdma=_requires_sdma(host_entry, chip_sdma),
-                _host_tensor_indices=chips.host_tensor_indices,
             )
 
         from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime
@@ -781,9 +778,9 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
-            enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
-                created later with ``workspace_engines=("sdma",)``. Any prepared
-                program that requires SDMA also enables it automatically.
+            enable_sdma: Select mailbox transport for A2/A3 Host domains
+                created later with ``workspace_engines=("sdma",)``. PyPTO
+                infers this requirement for programs that declare SDMA use.
             disable_pgo: Disable online Calendar PGO for every chip function on
                 an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
             disable_pgo_for: Disable Calendar PGO for selected chip functions

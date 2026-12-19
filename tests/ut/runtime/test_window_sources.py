@@ -15,7 +15,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from pypto.runtime.window_sources import make_window_initializer, normalize_window_sources
+from pypto.runtime.window_sources import (
+    bind_window_initializers,
+    make_window_initializer,
+    normalize_window_sources,
+)
 
 
 class _Mapping:
@@ -168,6 +172,24 @@ def test_short_tensor_releases_exports():
         initializer(domain)
     assert error.value.__traceback__ is not None
     domain.close()
+
+
+def test_generated_bindings_use_logical_size_at_domain_creation():
+    class _InitializedDomain(_Domain):
+        workers = (2, 0)
+        buffers = (SimpleNamespace(name="first", count=3, nbytes=64),)
+
+    entry = SimpleNamespace(_window_bindings={"comm_d0": (("first", "table"),)})
+    sources = {"table": [io.BytesIO(b"abcx"), io.BytesIO(b"defx")]}
+    initializers = bind_window_initializers(entry, sources)
+    assert initializers is not None
+    domain = _InitializedDomain(2)
+    try:
+        initializers["comm_d0"](domain)
+        assert domain.mappings[0].data[:4] == b"abc!"
+        assert domain.mappings[1].data[:4] == b"def!"
+    finally:
+        domain.close()
 
 
 if __name__ == "__main__":

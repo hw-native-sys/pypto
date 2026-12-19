@@ -1102,7 +1102,7 @@ class TestSessionWorkerLease:
             next_sdma = True
             lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
             assert len(impls) == 3 and impls[1].state["closes"] == 1
-            assert impls[2].kwargs["enable_sdma"] is True
+            assert "enable_sdma" not in impls[2].kwargs
 
             # 4) Runtime switch rotates cleanly on the same card.
             next_runtime = "host_build_graph"

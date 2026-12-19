@@ -2,6 +2,13 @@
 
 ## Export HOST orchestration to Simpler
 
+For a newly generated entry, pass Simpler descriptors to `exported.bind`.
+After `worker.init()`, bind shared CPU parameters and scratch with
+`bind_host_tensors(worker, tensors)` from
+`pypto.runtime.distributed_runner`. Keep the result through completion.
+A custom binding must support the generated indexing expressions and expose
+`.shapes` whenever the entry reads a dynamic extent.
+
 Call `compiled.get_simpler_callable()` on a distributed program to get the
 generated HOST entry, its optional `alloc_intermediates` function, and its
 named CHIP and SubWorker callables. `parameter_names` lists the binding keys
@@ -13,9 +20,8 @@ to combine them with callbacks that accept one Simpler `MappedArgs` argument.
 Missing callbacks, unknown names, and incompatible signatures are rejected
 before Worker initialization. See `examples/runtime/distributed_callback.py`.
 
-Create a Simpler Worker with `runtime=exported.runtime_name` and
-`enable_sdma=exported.enable_sdma`. The flag covers both CHIP prefetch and
-compiler-owned HOST domains that need SDMA for peer access. Register the CHIP
+Create a Simpler Worker with `runtime=exported.runtime_name`. Simpler manages
+SDMA workspace allocation during initialization. Register the CHIP
 and SubWorker callables, then initialize the Worker. Bind the caller's tensors and
 registration handles with `exported.bind(...)` and pass the returned
 orchestration to `worker.run(...)`. Run the optional intermediate allocator
@@ -204,6 +210,12 @@ with compiled.prepare() as rt:
 ```
 
 ## StackedDeviceTensor
+
+The prepared worker binds one Simpler descriptor per shard. `x[i]` selects
+the whole logical shard `i`. For example, with `worker_ids=[1, 0]` submit
+`x[0]` to worker 1 and `x[1]` to worker 0. The worker retains the full
+logical shape for dynamic extents. Partial trailing slices of a stack are
+unsupported.
 
 Sharded across devices — obtained via `rt.alloc_stacked_tensor()`:
 
@@ -457,14 +469,12 @@ domain's `with` block waits for accepted work and releases its allocations.
 
 On A2/A3 with `tensormap_and_ringbuffer`, a peer read such as `pld.tile.remote_load`
 from a window declared with `pld.alloc_window_buffer(..., memory_source="host")`
-automatically requests SDMA for the domain and the worker, even without prefetch.
+automatically requests SDMA for the domain, even without prefetch.
 
-For an external Host window created after worker startup, a peer read needs two settings.
-Pass `enable_sdma=True` to `DistributedWorker` or `compiled.prepare()` to
-reserve SDMA resources at worker startup. Then pass `workspace_engines=("sdma",)`
-to `create_comm_domain()` to map the peer windows. Ordinary local reads with
-`pl.load` need neither setting. With the default `enable_sdma=False`, the worker still
-enables SDMA if any prepared program requires it.
+For an external Host window, pass `enable_sdma=True` to `DistributedWorker` or
+`compiled.prepare()` so PyPTO selects mailbox transport for peer access.
+Pass `workspace_engines=("sdma",)` to `create_comm_domain()` to map peer
+windows. Ordinary local reads with `pl.load` need neither setting.
 
 On A5, asynchronous peer GET from a Host window requires
 `workspace_engines=("urma",)` and the native runtime's dense member order

@@ -44,27 +44,16 @@ def fake_worker_cls():
 
 
 class TestSdmaCapability:
-    def test_constructor_forwards_enabled_sdma(self, fake_worker_cls):
-        ChipWorker(config=RunConfig(platform="a2a3"), enable_sdma=True)
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_sdma_reuse_policy_stays_in_pypto(self, fake_worker_cls, enabled):
+        worker = ChipWorker(config=RunConfig(platform="a2a3"), enable_sdma=enabled)
 
+        assert worker._enable_sdma is enabled
         fake_worker_cls.assert_called_once_with(
             level=2,
             device_id=0,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
-            enable_sdma=True,
-            disable_pgo=False,
-        )
-
-    def test_constructor_defaults_sdma_off(self, fake_worker_cls):
-        ChipWorker(config=RunConfig(platform="a2a3"))
-
-        fake_worker_cls.assert_called_once_with(
-            level=2,
-            device_id=0,
-            platform="a2a3",
-            runtime="tensormap_and_ringbuffer",
-            enable_sdma=False,
             disable_pgo=False,
         )
 
@@ -417,7 +406,6 @@ class TestExecuteOnDeviceReuse:
             device_id=0,
             platform="a2a3sim",
             runtime="host_build_graph",
-            enable_sdma=False,
         )
         assert one_shot.init.call_count == 1
         assert one_shot.run.call_count == 1
@@ -425,7 +413,7 @@ class TestExecuteOnDeviceReuse:
         assert one_shot.run.call_args.args[1] is wire_args
         assert one_shot.close.call_count == 1
 
-    def test_no_active_worker_forwards_enabled_sdma(self, fake_simpler_worker):
+    def test_one_shot_leaves_sdma_setup_to_simpler(self, fake_simpler_worker):
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
 
         with (
@@ -446,7 +434,6 @@ class TestExecuteOnDeviceReuse:
             device_id=0,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
-            enable_sdma=True,
         )
 
     def test_sdma_required_dispatch_rejects_ordinary_active_worker(self, fake_simpler_worker):

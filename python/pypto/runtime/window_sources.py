@@ -13,6 +13,7 @@ import ctypes
 import io
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, BinaryIO, cast
 
 import torch
@@ -137,3 +138,26 @@ def make_window_initializer(
                 f"got {len(sources[key])}"
             )
     return _WindowInitializer(tuple(bindings), sources, rank_count)
+
+
+def _initialize_window(
+    sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None,
+    bindings: tuple[tuple[str, str], ...],
+    domain: Any,
+) -> None:
+    # CommBufferSpec.count is the logical byte extent. nbytes includes alignment padding.
+    sizes = {spec.name: spec.count for spec in domain.buffers}
+    slots = [(name, key, sizes[name]) for name, key in bindings]
+    make_window_initializer(sources, slots, len(domain.workers))(domain)
+
+
+def bind_window_initializers(
+    entry: Any,
+    sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None,
+) -> Mapping[str, Any] | None:
+    """Bind source IO to Simpler domain callbacks outside the generated entry."""
+    bindings = getattr(entry, "_window_bindings", None)
+    if not isinstance(bindings, dict):
+        return sources
+    slots_by_domain = cast(dict[str, tuple[tuple[str, str], ...]], bindings)
+    return {name: partial(_initialize_window, sources, slots) for name, slots in slots_by_domain.items()}

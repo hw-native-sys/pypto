@@ -968,7 +968,7 @@ def test_shared_dispatch_keeps_unrelated_domains_without_urma(tmp_path):
     # The dispatch really is shared: one TaskArgs carries the sibling domain's
     # ``plain`` window alongside the indexed domain's operands, plus one
     # ordering token per domain. Only the indexed buffers receive the URMA requirement.
-    mixed = host_orch.split('_submit_chip(orch, callables["chip_mixed"]', 1)[0]
+    mixed = host_orch.split('orch.submit_next_level(callables["chip_mixed"]', 1)[0]
     mixed = mixed[mixed.rindex("= TaskArgs()") :]
     domains = _buffer_domains(host_orch)
     for name in ("plain_buf", "input_buf", "data_buf"):
@@ -1327,7 +1327,7 @@ def test_host_collective_uses_each_remote_operands_context(tmp_path, kind):
     data, signal = domains["data_buf"][0], domains["signal_buf"][0]
     assert data != signal
     assert not any(urma for _, urma in domains.values())
-    dispatch = source.split(f'_submit_chip(orch, callables["builtin.tensor.{kind}', 1)[0]
+    dispatch = source.split(f'orch.submit_next_level(callables["builtin.tensor.{kind}', 1)[0]
     dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
     assert f".add_scalar({signal}.device_context(" in dispatch
     if kind != "barrier":
@@ -1354,7 +1354,7 @@ def test_host_allgather_accepts_urma_local_input(tmp_path):
     domains = _buffer_domains(source)
     assert domains["input_buf"][1]
     assert not domains["data_buf"][1] and not domains["signal_buf"][1]
-    dispatch = source.split('_submit_chip(orch, callables["builtin.tensor.allgather', 1)[0]
+    dispatch = source.split('orch.submit_next_level(callables["builtin.tensor.allgather', 1)[0]
     dispatch = dispatch[dispatch.rindex("= TaskArgs()") :]
     for handle, _ in domains.values():
         if handle in {domains[name][0] for name in ("input_buf", "data_buf", "signal_buf")}:
@@ -1556,7 +1556,7 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
         assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
         assert host_source.count(".add_scalar(") == 3, host_source
         assert host_source.count(".get_or_register_ccu(") == ranks
-        assert host_source.rindex(".get_or_register_ccu(") < host_source.index("_submit_chip(")
+        assert host_source.rindex(".get_or_register_ccu(") < host_source.index("orch.submit_next_level(")
         for rank in range(ranks):
             assert f"ccu_id=0, worker={rank})" in host_source
         assert host_source.count("ccu_bindings=") == 1

@@ -29,7 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
@@ -41,7 +41,7 @@ from pypto.ir.param_info import ParamInfo
 from . import _ring_config, tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
-from .distributed_args import entry_window_requirements, pack_window_args
+from .distributed_args import bind_domain_tokens, entry_window_requirements, pack_window_args
 from .runner import (
     _CHIP_SWIMLANE_RECORDS_NAME,
     _apply_dispatch_overrides,
@@ -50,12 +50,11 @@ from .runner import (
     _warn_ignored_aicpu_thread_num,
 )
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer, validate_disable_pgo
-from .window_sources import normalize_window_sources
+from .window_sources import bind_window_initializers, normalize_window_sources
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from simpler.buffer import Tensor as WireTensor
     from simpler.task_interface import TaskArgs
 
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
@@ -103,11 +102,12 @@ def validate_host_domain_runtime(orch: Any, *, initialized: bool = False) -> Non
 
 @dataclass(frozen=True, slots=True)
 class _ValidatedShards:
-    """Immutable placement of a validated stack. Only the dispatch owns its lifetime."""
+    """Placement and non-owning descriptors for a validated stack. The dispatch retains the source."""
 
     param: ParamInfo
     source: weakref.ReferenceType[StackedDeviceTensor]
     allocation_keys: tuple[tuple[int, int], ...]
+    bound: _BoundShards
 
     def owners_match(self, arg: StackedDeviceTensor, buffers: dict[tuple[int, int], Any]) -> bool:
         # A freed allocation can be replaced at the same address. Never compare
@@ -435,102 +435,68 @@ def _collect_program_swimlane(compiled: Any, dfx_base: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-class _ChipCallables(dict[str, Any]):
-    """Chip callables (or registered handles) with their tensor transfer contracts."""
+@dataclass(frozen=True, slots=True)
+class _BoundShards:
+    """Wire descriptors in logical index order, independent of worker placement."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.host_tensor_indices: dict[str, frozenset[int]] = {}
-        self.rank_columns: dict[str, tuple[Any, ...]] = {}
+    shapes: tuple[int, ...]
+    shards: tuple[Any, ...]
 
-    @cached_property
-    def buffer_module(self) -> Any:
-        return importlib.import_module("simpler.buffer")
-
-    def add(self, name: str, value: Any, config: dict[str, Any]) -> None:
-        self[name] = value
-        self.host_tensor_indices[name] = frozenset(config.get("host_tensor_indices", ()))
+    def __getitem__(self, index: int) -> Any:
+        if type(index) is not int:
+            raise TypeError("Resident shards require a whole-shard integer index on the leading dimension")
+        if not 0 <= index < len(self.shards):
+            raise IndexError(f"shard index {index} out of range [0, {len(self.shards)})")
+        return self.shards[index]
 
 
-def prepare_rank_column(
-    callables: dict[str, Any], worker: Any, key: str, source: Any, shape: tuple[int, ...]
-) -> tuple[Sequence[Any], Sequence[Any]] | None:
-    """Return (rank views, chip arguments), or None to use ordinary slicing.
+def _bind_host_tensor(worker: Any, tensor: torch.Tensor) -> Any:
+    """Bind the complete CPU view, including padding between dense rows."""
+    # The descriptor carries strides and an offset, but no lazy sign bit.
+    if tensor.is_neg():
+        raise ValueError(
+            "HOST binding cannot represent a lazy negative view. Call resolve_neg() before sharing."
+        )
+    if tensor.is_contiguous():
+        return tensor_arg.make_tensor_arg(worker, tensor)
 
-    The views remain visible to the HOST program. Dispatch can use the same
-    objects or prepacked descriptors for registered CPU storage. Each cache
-    entry retains the worker, source (keeping its storage alive), registration
-    handle, layout, and descriptors. Reuse requires the same worker, source,
-    handle object, and layout: a new registration can have the same byte size
-    but its descriptors must refer to the new handle.
+    from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
+
+    if tensor.device.type != "cpu" or tensor.layout != torch.strided:
+        raise ValueError("HOST binding requires strided CPU storage")
+    return worker.make_tensor_arg(
+        tensor,
+        shapes=tuple(tensor.shape),
+        strides=tensor.stride(),
+        dtype=torch_dtype_to_datatype(tensor.dtype).value,
+    )
+
+
+def bind_host_tensors(worker: Any, allocations: Mapping[str, Any]) -> dict[str, Any]:
+    """Bind pre-fork inputs and scratch for a generated HOST entry.
+
+    Call after initializing the owning Simpler Worker. Each ordering token
+    has its own storage identity. Scalars and pre-bound descriptors pass through.
     """
-    if type(source) is StackedDeviceTensor and source.full_shape == shape:
-        return source.shards, source.shards
-    if (
-        type(source) is not torch.Tensor
-        or source.device.type != "cpu"
-        or source.layout != torch.strided
-        or source.requires_grad
-        or source.is_quantized
-        or source.is_nested
-        or source.shape != shape
-        or not source.is_contiguous()
-        or source.numel() == 0
-    ):
-        return None
-
-    views = source.unbind(0)
-    registry = getattr(worker, "_fork_tensor_handles", None)
-    if not isinstance(callables, _ChipCallables) or registry is None:
-        return views, views
-    storage = source.untyped_storage()
-    base = storage.data_ptr()
-    handle = registry.get(base)
-    if handle is None or handle.nbytes != storage.nbytes():
-        # The ordinary first dispatch registers the backing storage.
-        return views, views
-    layout = (shape, source.stride(), source.storage_offset(), source.dtype)
-    old = callables.rank_columns.get(key)
-    if old and old[0] is worker and old[1] is source and old[2] is handle and old[3] == layout:
-        return views, old[4]
-    wires = tuple(tensor_arg.make_tensor_arg(worker, view) for view in views)
-    callables.rank_columns[key] = worker, source, handle, layout, wires
-    return views, wires
-
-
-def add_chip_tensor_arg(
-    args: Any,
-    worker: Any,
-    tensor: Any,
-    tag: Any,
-    callables: dict[str, Any],
-    name: str,
-    index: int,
-) -> None:
-    """Pack a chip argument using the callee's emitted host-control contract."""
-    if isinstance(callables, _ChipCallables) and index in callables.host_tensor_indices.get(name, ()):
-        buffer = callables.buffer_module
-
-        is_host = isinstance(tensor, torch.Tensor) and tensor.device.type == "cpu"
-        if not is_host and _is_simpler_tensor(tensor):
-            wire_type: type[WireTensor] = buffer.Tensor
-            is_host = (
-                isinstance(tensor, wire_type) and tensor.buffer.address_space == buffer.AddressSpace.HOST
-            )
-        if not is_host:
-            raise ValueError(
-                f"Chip {name!r} host control tensor slot {index} requires a CPU tensor or a HOST Tensor"
-            )
-        args.add_tensor(tensor_arg.make_tensor_arg(worker, tensor), tag, transfer=buffer.TensorTransfer.NONE)
-    else:
-        args.add_tensor(tensor_arg.make_tensor_arg(worker, tensor), tag)
+    # A descriptor does not own its pre-fork storage. Retain the original
+    # allocations even when the caller passes a temporary mapping.
+    bound: dict[str, Any] = {".keepalive": tuple(allocations.values())} if allocations else {}
+    for name, value in allocations.items():
+        if isinstance(value, torch.Tensor):
+            bound[name] = _bind_host_tensor(worker, value)
+        elif isinstance(value, list):
+            tokens = cast(list[torch.Tensor], value)
+            bound[name] = tuple(_bind_host_tensor(worker, token) for token in tokens)
+        else:
+            bound[name] = value
+    return bound
 
 
 def _assemble_chip_callables(
     compiled: DistributedCompiledProgram,
     *,
     prefer_prebuilt: bool = False,
-) -> tuple[_ChipCallables, str, bool]:
+) -> tuple[dict[str, Any], str, bool]:
     """Build a ChipCallable for each chip-level task under ``next_levels/{name}/``.
 
     Driven entirely by the on-disk layout — each ``next_levels/{name}/`` that
@@ -551,15 +517,12 @@ def _assemble_chip_callables(
             if artifact_runtime is not None
             else load_prebuilt(compiled.output_dir, compiled.platform, BuildKind.DISTRIBUTED)
         )
-        callables = _ChipCallables()
-        for name, (chip_callable, _, config) in chips.items():
-            callables.add(name, chip_callable, config)
         return (
-            callables,
+            {name: chip[0] for name, chip in chips.items()},
             next(iter(chips.values()))[1],
             any(bool(value[2].get("enable_sdma", False)) for value in chips.values()),
         )
-    chip_callables = _ChipCallables()
+    chip_callables: dict[str, Any] = {}
     runtime_name: str | None = None
     enable_sdma = False
     next_levels_dir = compiled.output_dir / "next_levels"
@@ -575,7 +538,7 @@ def _assemble_chip_callables(
             chip_callable, chip_runtime, chip_runtime_config = _compile_and_assemble(
                 chip_dir, compiled.platform
             )
-            chip_callables.add(chip_dir.name, chip_callable, chip_runtime_config)
+            chip_callables[chip_dir.name] = chip_callable
             enable_sdma = enable_sdma or bool(chip_runtime_config.get("enable_sdma", False))
             if runtime_name is None:
                 runtime_name = chip_runtime
@@ -611,8 +574,8 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
     ``_pypto_distributed_entry`` marker emitted by codegen — resolution never
     depends on the function's Python name (issue #1678).
 
-    ``alloc_fn`` is the optional ``_alloc_intermediates(tensors)`` that
-    pre-allocates HOST-level scratch tensors (``None`` when absent).
+    The optional allocator materializes the entry's scratch specifications
+    before Worker initialization.
     """
     orch_path = output_dir / "orchestration" / "host_orch.py"
     if not orch_path.exists():
@@ -643,40 +606,32 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
             Orchestrator, initialized=bool(getattr(entry_fn, "_window_source_keys", ()))
         )
 
-    alloc_fn = getattr(orch_module, "_alloc_intermediates", None)
-    return entry_fn, alloc_fn
+    specs = getattr(orch_module, "_intermediate_specs", None)
+    return entry_fn, partial(_allocate_host_scratch, specs) if specs else None
 
 
 def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
     """Combine L2 prefetch and L3 domain requirements before worker startup."""
-    # Older HOST entries have no domain flag. External windows are bound later
-    # and may still need an explicit request from the caller.
+    # External windows are bound later and may need an explicit request from the caller.
     return chip_sdma or getattr(entry_fn, "_requires_sdma", False) is True
 
 
-def _call_alloc_intermediates(alloc_fn: Any, tensors: dict[str, Any], world_size: int) -> None:
-    """Invoke the generated ``_alloc_intermediates``, passing ``world_size`` only if it
-    accepts it.
+def _allocate_host_scratch(specs: Any, tensors: dict[str, Any], world_size: int = 1) -> None:
+    """Materialize generated scratch specs before the Worker forks its children."""
 
-    Codegen emits ``_alloc_intermediates(tensors, world_size=1)`` so it can size the
-    per-rank comm ordering tokens, but the one-argument form must keep working: a
-    ``build_output/`` directory produced by an older pypto is replayable via
-    :meth:`DistributedCompiledProgram.from_dir`, and callers may inject their own
-    allocator. Probing the signature (rather than catching :class:`TypeError` around the
-    call) keeps a ``TypeError`` raised *inside* the allocator from being mistaken for a
-    signature mismatch and silently retried.
-    """
-    try:
-        params = dict(inspect.signature(alloc_fn).parameters)
-    except (TypeError, ValueError):  # builtin / C callable with no introspectable signature
-        params = {}
-    takes_world_size = "world_size" in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
-    if takes_world_size:
-        alloc_fn(tensors, world_size=world_size)
-    else:
-        alloc_fn(tensors)
+    def allocate(shape: tuple[int, ...], dtype_name: str) -> torch.Tensor:
+        dtype = getattr(torch, dtype_name)
+        if dtype_name == "float4_e2m1fn_x2":
+            return torch.zeros(shape, dtype=torch.uint8).view(dtype).share_memory_()
+        return torch.zeros(shape, dtype=dtype).share_memory_()
+
+    for name, shape, dtype_name, count in specs(world_size):
+        # An independent storage identity per rank keeps ordering local to each rank.
+        tensors[name] = (
+            allocate(shape, dtype_name)
+            if count is None
+            else [allocate(shape, dtype_name) for _ in range(count)]
+        )
 
 
 def _load_sub_worker_fns(output_dir: Path) -> dict[str, Any]:
@@ -747,7 +702,6 @@ def _construct_worker(
         "num_sub_workers": num_sub,
         "platform": platform,
         "runtime": runtime_name,
-        "enable_sdma": enable_sdma,
         "disable_pgo": disable_pgo,
     }
     if startup_timeout_s is not None:
@@ -841,11 +795,10 @@ def _register_callables(
     # ``Any`` here and threaded straight back into ``submit_sub`` /
     # ``submit_next_level``, which accept the handle.
     sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
-    chip_cids = _ChipCallables()
-    for name, cc in chip_callables.items():
-        chip_cids[name] = w.register(cc, disable_pgo=True) if name in disable_pgo_for else w.register(cc)
-    if isinstance(chip_callables, _ChipCallables):
-        chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
+    chip_cids = {
+        name: w.register(cc, disable_pgo=True) if name in disable_pgo_for else w.register(cc)
+        for name, cc in chip_callables.items()
+    }
     return sub_ids, chip_cids
 
 
@@ -1019,9 +972,8 @@ def _run_l3_swimlane_two_pass(
 
     The two passes are two runs, and the ChipWorker child numbers its capture
     directories per process — so the graph pass's ``deps.json`` and the timing
-    pass's records land in *different* ``rank{r}/d{k}`` directories. The DFX
-    marker counter mirrors that process-scoped numbering
-    (:func:`_reset_dfx_dispatch_state`), so each pass is marked where it lands.
+    pass's records land in *different* ``rank{r}/d{k}`` directories. The capture post-pass
+    matches each program by the callable digest in its identity sidecar.
     :func:`_collect_l3_swimlane` still pairs the two captures from the child's
     identity sidecars; without that pairing the converter sees no task graph and
     renders a swimlane with no dependency edges.
@@ -1070,12 +1022,11 @@ def _run_l3_swimlane_two_pass(
 # producer (the ChipWorker child) and the consumers (``_clear_dfx_dispatch_dirs``,
 # ``_collect_l3_swimlane``) must agree on that scheme, and drift between them is
 # *silent* — a glob that no longer matches simply clears/converts nothing rather
-# than raising. The globs below are what the two consumers share; the label
-# builder names this side's half of the contract in one place.
+# than raising. Both consumers use the same globs.
 _RANK_DIR_GLOB = "rank*"
 _DISPATCH_DIR_GLOB = "d[0-9]*"
 
-# Written by ``_submit_chip`` into each dispatch dir and read back by
+# Written by the capture post-pass and read back by
 # ``_collect_l3_swimlane``. ``rank{w}/d{k}`` records *where* a dispatch ran but not
 # *what* it ran, and a kernel's ``func_id`` only means something within one
 # ``next_levels/<program>`` — so naming a dispatch's tasks needs this marker
@@ -1096,87 +1047,27 @@ _DISPATCH_IDENTITY_FILE = "dispatch_identity.json"
 _DEPS_JSON_FILE = "deps.json"
 
 
-def _dfx_rank_label(worker: int) -> str:
-    """Directory name namespacing one card's DFX artifacts.
-
-    Every dispatch names a concrete chip by the time it reaches here (see
-    :func:`_resolve_chip_worker`), so the label is always the chip's own rank
-    and matches :data:`_RANK_DIR_GLOB`.
-    """
-    return f"rank{worker}"
-
-
-def _resolve_chip_worker(orch: Any, worker: int | None) -> int:
-    """Pick the chip a dispatch runs on.
-
-    A ``device=``-pinned dispatch arrives with its rank and is returned as is.
-    A comm-less dispatch arrives as ``None``: it expresses no affinity, but the
-    runtime requires an exact target — simpler #1436 made ``worker`` a required,
-    non-negative NEXT_LEVEL id and removed the "unconstrained" mode where the
-    scheduler picked an idle worker itself. Those dispatches are handed out
-    round-robin over the program's chips in submit order, so a host_orch with
-    one comm-less dispatch per chip still spreads across them (and does so
-    deterministically, unlike the old idle-pool pick).
-
-    The chip count is stamped on ``orch`` by ``_dispatch.orch_fn``; without it
-    (a caller that bypassed ``orch_fn``) every comm-less dispatch falls back to
-    chip 0, which always exists.
-    """
-    if worker is not None:
-        return worker
-    chip_count = max(1, int(getattr(orch, "_pypto_chip_count", 1)))
-    seq = getattr(orch, "_pypto_commless_seq", None)
-    if seq is None:
-        seq = 0
-    orch._pypto_commless_seq = seq + 1
-    return seq % chip_count
-
-
-def _reset_dfx_dispatch_state(
-    orch: Any,
-    chip_cids: dict[str, Any],
-    *,
-    dispatch_idx: dict[str, int] | None = None,
-) -> None:
-    """Install the dispatch state :func:`_submit_chip` reads off ``orch``.
-
-    ``_dfx_dispatch_idx`` numbers each card's dispatches ``d0, d1, ...`` and must
-    mirror the ChipWorker child's ``local_capture_index``, which spans the
-    *process*. Callers on a long-lived child (prepared and persistent workers)
-    therefore pass the worker-owned dict here so the numbering continues across
-    runs; the one-shot path, which forks a fresh child per pass, passes nothing
-    and gets a fresh counter. Reset when the child resets.
-
-    ``_dfx_chip_names`` reverses the registered ``callables`` mapping so
-    ``_submit_chip`` can name the L2 program behind an otherwise opaque
-    ``CallableHandle``. Keyed by ``id()``: the handle is not required to be
-    hashable, and ``chip_cids`` holds every one alive for the whole run, so the
-    ids are stable and unique.
-    """
-    orch._dfx_dispatch_idx = {} if dispatch_idx is None else dispatch_idx
-    orch._dfx_chip_names = {id(cid): name for name, cid in chip_cids.items()}
-
-
-def _record_dispatch_program(orch: Any, callable_id: Any, disp_dir: Path) -> None:
-    """Record which L2 program a dispatch runs, for the swimlane post-pass.
-
-    A kernel's ``func_id`` is a per-L2-program namespace — every
-    ``next_levels/<program>/kernel_config.py`` numbers its kernels from 0 — so
-    labelling a dispatch's records requires knowing the program that produced
-    them. This wrapper is the only place that sees both the dispatch directory
-    and the callable being dispatched, so it stamps the pairing on disk
-    (:data:`_DISPATCH_PROGRAM_FILE`) for :func:`_collect_l3_swimlane` to read
-    back. Going through the filesystem keeps the two halves independent of where
-    the runtime places the L3 orchestrator, and the marker is rewritten
-    identically by both swimlane passes.
-
-    Best-effort: a marker that cannot be written costs kernel labels, never the
-    run. Silent when the caller bypassed :func:`_reset_dfx_dispatch_state` and
-    left no name table on ``orch``.
-    """
-    name = getattr(orch, "_dfx_chip_names", {}).get(id(callable_id))
-    if name is None:
+def _label_dispatches(base: Path, chip_cids: Mapping[str, Any]) -> None:
+    """Match Simpler's completed captures to L2 programs without intercepting submissions."""
+    programs: dict[str, str | None] = {}
+    for name, handle in chip_cids.items():
+        hashid = getattr(handle, "hashid", None)
+        if isinstance(hashid, str):
+            digest = hashid.removeprefix("sha256:")
+            # Two aliases for the same executable cannot be distinguished by digest.
+            programs[digest] = name if digest not in programs else None
+    if not programs:
         return
+    for directory in base.glob(f"{_RANK_DIR_GLOB}/{_DISPATCH_DIR_GLOB}"):
+        identity = _read_dispatch_identity(directory)
+        if identity is None:
+            continue
+        name = programs.get(str(identity.get("callable_digest", "")))
+        if name is not None:
+            _write_dispatch_program(directory, name)
+
+
+def _write_dispatch_program(disp_dir: Path, name: str) -> None:
     try:
         disp_dir.mkdir(parents=True, exist_ok=True)
         (disp_dir / _DISPATCH_PROGRAM_FILE).write_text(json.dumps({"program": name}), encoding="utf-8")
@@ -1186,69 +1077,6 @@ def _record_dispatch_program(orch: Any, callable_id: Any, disp_dir: Path) -> Non
             "its swimlane falls back to anonymous task labels unless the build has a single "
             "L2 program"
         )
-
-
-# Called from generated host_orch.py code (pyright cannot see those references).
-def _submit_chip(  # pyright: ignore[reportUnusedFunction]
-    orch: Any,
-    callable_id: Any,
-    task_args: Any,
-    config: Any,
-    worker: int | None,
-    *,
-    ccu_bindings: list[Any] | tuple[Any, ...] | None = None,
-) -> Any:
-    """``orch.submit_next_level`` that stamps each dispatch's DFX directory.
-
-    The runtime path helpers root every diagnostic artifact at a fixed filename
-    under ``output_prefix`` (``<prefix>/pmu.csv`` etc.), so any two dispatches
-    sharing one prefix clobber each other. Namespacing by card alone is not
-    enough: one card may receive several dispatches in a single host_orch run
-    (pipeline stages, expert kernels, or genuinely different chip programs all
-    pinned to the same ``device``), and each re-init+finalize of the runtime's
-    per-run collector rewrites the fixed-name file.
-
-    The ChipWorker child applies that ``rank{worker}/d{k}`` split itself, so
-    this wrapper only derives the same directory — for the marker below and the
-    offline post-pass — and forwards ``config`` untouched.
-
-    ``k`` comes from a per-card counter on ``orch`` that mirrors the child's own
-    ``local_capture_index``. Both are process-scoped: a prepared or persistent
-    worker carries the counter across runs, while a one-shot worker — which
-    forks a fresh child for each pass — starts it over. The marker
-    :func:`_record_dispatch_program` stamps therefore lands in the same
-    ``rank{w}/d{k}`` the child files that capture under, on the graph pass of a
-    swimlane two-pass; :func:`_collect_l3_swimlane` still resolves it through the
-    capture pairing.
-
-    When DFX is off (``output_prefix`` unset) the call is forwarded unchanged.
-
-    The codegen routes every chip dispatch through this wrapper — a rank-pinned
-    dispatch passes its rank, a comm-less one passes ``None`` and is resolved by
-    :func:`_resolve_chip_worker`. Resolution happens before the DFX namespacing
-    so the artifacts land under the chip that actually ran the dispatch.
-    """
-    bindings = {"ccu_bindings": ccu_bindings} if ccu_bindings is not None else {}
-    worker = _resolve_chip_worker(orch, worker)
-    base = config.output_prefix
-    if not base:
-        return orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
-    idx_map = getattr(orch, "_dfx_dispatch_idx", None)
-    if idx_map is None:
-        # Defensive: a caller that bypassed ``orch_fn`` (no reset) still gets
-        # per-card isolation, just without a guaranteed two-pass match.
-        idx_map = orch._dfx_dispatch_idx = cast("dict[str, int]", {})
-    rank_label = _dfx_rank_label(worker)
-    k = idx_map.get(rank_label, 0)
-    _record_dispatch_program(orch, callable_id, Path(f"{base}/{rank_label}/d{k}"))
-    handle = orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
-    # Advance only once the submit is accepted. A synchronous rejection creates
-    # no capture, so counting it would leave every later marker one directory
-    # ahead of the child's own numbering -- self-correcting when the counter was
-    # reset per run, permanent now that a prepared worker carries it across
-    # runs. The marker already at ``d{k}`` is overwritten by the next submit.
-    idx_map[rank_label] = k + 1
-    return handle
 
 
 def _clear_dfx_dispatch_dirs(dfx_base: Path) -> None:
@@ -1266,7 +1094,7 @@ def _clear_dfx_dispatch_dirs(dfx_base: Path) -> None:
 def _read_dispatch_program(disp_dir: Path) -> str | None:
     """Name of the L2 program that ran this dispatch, or ``None`` if unrecorded.
 
-    Reads back the marker :func:`_record_dispatch_program` wrote. A missing or
+    Reads back the marker :func:`_label_dispatches` wrote. A missing or
     malformed marker is not an error — it only means the labels for this dispatch
     cannot be resolved (see :func:`_collect_l3_swimlane`).
     """
@@ -1474,7 +1302,7 @@ def _resolve_capture_graph(
     normally arranges — and when no capture could be paired, which is reported
     here because the resulting swimlane silently loses every dependency edge.
     The graph capture is returned alongside the path: it also carries the
-    dispatch's program marker (see :func:`_submit_chip`).
+    dispatch's program marker (see :func:`_label_dispatches`).
     """
     local = _dfx_file(disp_dir, _DEPS_JSON_FILE)
     if local is not None:
@@ -1560,7 +1388,7 @@ def _collect_l3_swimlane(
     per dispatch instead of overwriting down to the last.
 
     Kernel names are resolved **per dispatch**, from the ``kernel_config.py`` of
-    the ``next_levels/<program>`` that :func:`_record_dispatch_program` stamped on
+    the ``next_levels/<program>`` that :func:`_label_dispatches` stamped on
     that dispatch. ``func_id`` numbering restarts in every program, so a table
     merged across programs would relabel one program's tasks with another's names
     — silently and plausibly (issue #2169). A dispatch whose program cannot be
@@ -1698,7 +1526,6 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     *,
     persistent: bool = False,
     domain_prefix: str = "",
-    dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
 ) -> Callable[..., None]:
     """Build one orchestration closure over a handle-owned metadata frame."""
@@ -1712,22 +1539,9 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     elif domain_prefix:
         raise ValueError("domain_prefix requires a HOST entry with internal domains")
 
+    initializers = bind_window_initializers(entry_fn, window_sources)
+
     def orch_fn(orch: Any, args: Any, cfg: Any) -> None:
-        # Install the per-card DFX dispatch counter. On a prepared or persistent
-        # worker the child survives across runs, so ``dfx_dispatch_idx`` is the
-        # worker-owned dict and its numbering continues (the child's
-        # ``local_capture_index`` does the same); a one-shot call passes nothing
-        # and gets a fresh counter, because its child is forked per pass. The
-        # same call publishes the callable -> L2 program names ``_submit_chip``
-        # stamps into each dispatch dir.
-        _reset_dfx_dispatch_state(orch, chip_cids, dispatch_idx=dfx_dispatch_idx)
-        # Comm-less dispatches carry no rank, so ``_resolve_chip_worker`` hands
-        # them out round-robin over the program's chips; both the count and the
-        # sequence live on ``orch`` so the wrapper stays a pure function of the
-        # dispatch. Resetting the sequence per run keeps placement identical
-        # across the swimlane two-pass, exactly like the DFX counter above.
-        orch._pypto_chip_count = device_nums
-        orch._pypto_commless_seq = 0
         entry_fn(
             orch,
             args,
@@ -1738,13 +1552,13 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
             _keep=keepalive,
             world_size=device_nums,
             **domain_args,
-            **({"_window_sources": window_sources} if window_sources else {}),
+            **({"_window_sources": initializers} if initializers else {}),
         )
 
     return orch_fn
 
 
-def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and one-shot callers
+def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     w: Any,
     entry_fn: Any,
     tensors: dict[str, Any],
@@ -1757,7 +1571,6 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
     entry_args: TaskArgs | None = None,
     persistent: bool = False,
     domain_prefix: str = "",
-    dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
 ) -> Any:
     """Submit one orchestration closure and return Simpler's run handle."""
@@ -1771,7 +1584,6 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
         keepalive,
         persistent=persistent,
         domain_prefix=domain_prefix,
-        dfx_dispatch_idx=dfx_dispatch_idx,
         window_sources=window_sources,
     )
     return w.submit(orch_fn, entry_args) if entry_args is not None else w.submit(orch_fn)
@@ -1881,7 +1693,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     # ``world_size`` sizes the per-rank comm ordering tokens, which must exist
     # pre-fork like every other host-side intermediate.
     if alloc_fn is not None:
-        _call_alloc_intermediates(alloc_fn, tensors, len(dc.device_ids))
+        alloc_fn(tensors, world_size=len(dc.device_ids))
 
     sub_worker_fns = _load_sub_worker_fns(output_dir)
     # The one-shot path cannot supply callbacks; if the program declares any
@@ -1915,7 +1727,11 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
             _init_local_worker(w, runtime_env)
-            _dispatch(w, entry_fn, tensors, chip_cids, sub_ids, call_config, len(dc.device_ids))
+            # Each pass owns a different Worker and therefore different Buffer identities.
+            bound = bind_host_tensors(w, tensors)
+            _dispatch(w, entry_fn, bound, chip_cids, sub_ids, call_config, len(dc.device_ids))
+            if swimlane:
+                _label_dispatches(dfx_base, chip_cids)
         except BaseException:  # noqa: BLE001 - cleanup must also run for interruption
             if w is not None:
                 _close_local_worker_after_error(w, "one-shot distributed execution")
@@ -2080,10 +1896,9 @@ class DistributedWorker(Worker):
     retain their contents across dispatches. The program manages signal reuse.
     The caller owns the files and must keep them open until initialization completes.
 
-    Set ``enable_sdma=True`` to reserve SDMA resources before creating an
-    external A2/A3 Host domain with ``workspace_engines=("sdma",)`` for
-    peer access. The default ``False`` still enables SDMA when any prepared
-    program requires it.
+    Set ``enable_sdma=True`` to select mailbox transport for an external
+    A2/A3 Host domain with ``workspace_engines=("sdma",)``. PyPTO infers
+    this requirement for programs that declare SDMA use.
 
     On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
     disables online Calendar PGO across the worker. Use ``disable_pgo_for``
@@ -2207,11 +2022,6 @@ class DistributedWorker(Worker):
         # per chip through this path, so the cache, owner, and counter are guarded together.
         self._named_host_buffer_mu = threading.Lock()
         self._persistent = bool(persistent)
-        # DFX dispatch counter, scoped to this worker's child process. A prepared
-        # worker reuses one child across runs, so the counter must continue like
-        # the child's ``local_capture_index``; a new Worker (new child) starts
-        # fresh. See ``_reset_dfx_dispatch_state`` / ``_submit_chip``.
-        self._dfx_dispatch_idx: dict[str, int] = {}
         # Dispatch IDs restart on a new worker, even if it shares an output directory.
         self._swimlane_session = f"session-{uuid.uuid4().hex}"
         self._swimlane_session_dirs: set[Path] = set()
@@ -2287,9 +2097,7 @@ class DistributedWorker(Worker):
                 for _frame in self._dispatch_frames:
                     base_tensors: dict[str, Any] = {}
                     if alloc_fn is not None:
-                        _call_alloc_intermediates(
-                            alloc_fn, base_tensors, len(prog._distributed_config.device_ids)
-                        )
+                        alloc_fn(base_tensors, world_size=len(prog._distributed_config.device_ids))
                     base_tensor_frames.append(base_tensors)
                 infos = prog._get_metadata()[0]
                 self._states[prog] = {
@@ -2345,6 +2153,8 @@ class DistributedWorker(Worker):
             )
             self._uses_direct_mpi = getattr(self._w, "_pypto_uses_direct_mpi", False) is True
             self._register_and_start_worker(loaded, config, disabled_names)
+
+            self._bind_intermediates()
 
             # ``Worker.init()`` eagerly starts the chip/sub-worker hierarchy, so
             # the device-memory API is ready before the first dispatch without a
@@ -2520,9 +2330,6 @@ class DistributedWorker(Worker):
         """Delegate domain allocation and lifetime to the generated HOST entry and Simpler."""
         if self._persistent_error is not None:
             raise self._persistent_error
-        # The prepared worker reuses one child across submits, so the DFX
-        # dispatch counter must continue across runs like the child's own
-        # capture counter does.
         return _submit_dispatch(
             self._w,
             state["entry_fn"],
@@ -2534,7 +2341,6 @@ class DistributedWorker(Worker):
             keepalive,
             persistent=self._persistent,
             domain_prefix=state["domain_prefix"],
-            dfx_dispatch_idx=self._dfx_dispatch_idx,
             window_sources=state["window_sources"],
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
@@ -3101,10 +2907,9 @@ class DistributedWorker(Worker):
         returned :class:`~pypto.runtime.StackedDeviceTensor` in place of *host*
         for a leading-dim-sharded program parameter (a ``[B, *tail]`` tensor the
         orchestrator slices per rank: ``for r in range(world_size):
-        child(x[r], device=...)``). The generated ``host_orch`` indexes ``x[i]``
-        to shard ``i``'s :class:`~pypto.runtime.DeviceTensor`, so the runtime
-        skips the per-dispatch H2D upload through its retained Buffer — the stack is
-        uploaded once here and reused across every ``rt(...)`` dispatch.
+        child(x[r], device=...)``). The runtime binds the wire descriptor for each shard before
+        submission. The generated HOST entry indexes the descriptors in logical
+        order and reuses the resident data without an H2D upload.
 
         Args:
             host: A CPU, contiguous ``[B, *tail]`` tensor. Explicit upload
@@ -3311,6 +3116,13 @@ class DistributedWorker(Worker):
             )
         return self._run_compiled(self._compiled, *args, config=config)
 
+    def _bind_intermediates(self) -> None:
+        """Register scratch once per Worker and asynchronous frame."""
+        for state in self._states.values():
+            state["base_tensor_frames"] = tuple(
+                bind_host_tensors(self._w, frame) for frame in state["base_tensor_frames"]
+            )
+
     @cached_property
     def _validated_shards(self) -> dict[tuple[int, int], _ValidatedShards]:
         # Prepared programs have a fixed set of parameter objects. Keep at most one
@@ -3345,8 +3157,8 @@ class DistributedWorker(Worker):
                     shard, f"Parameter {name!r} shard {index}", worker_id=worker_id
                 )
 
-    def _validate_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> None:
-        """Validate one non-scalar argument at the public prepared boundary."""
+    def _bind_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> Any:
+        """Validate ownership before binding a non-scalar to this dispatch frame."""
         keys = None
         if type(arg) is StackedDeviceTensor and type(info) is ParamInfo:
             cached = self._validated_shards.get((slot_id, id(info)))
@@ -3355,40 +3167,48 @@ class DistributedWorker(Worker):
                 # validation path report the exact shard on a failed lookup.
                 self._require_ready("dispatch DeviceTensor")
                 if cached.owners_match(arg, self._device_buffers):
-                    return
+                    return cached.bound
             else:
                 keys = self._local_shard_keys(arg)
 
-        from pypto.ir.compiled_program import (  # noqa: PLC0415
-            _validate_device_tensor,
-            _validate_stacked_tensor,
-        )
-
         if isinstance(arg, StackedDeviceTensor):
+            from pypto.ir.compiled_program import _validate_stacked_tensor  # noqa: PLC0415
+
             if keys is None:
                 self._validate_shard_owners(info.name, arg)
             _validate_stacked_tensor(arg, info)
+            bound = _BoundShards(
+                arg.full_shape, tuple(tensor_arg.make_tensor_arg(self._w, shard) for shard in arg.shards)
+            )
             if keys is not None:
-                self._validated_shards[slot_id, id(info)] = _ValidatedShards(info, weakref.ref(arg), keys)
-        elif isinstance(arg, DeviceTensor):
+                self._validated_shards[slot_id, id(info)] = _ValidatedShards(
+                    info, weakref.ref(arg), keys, bound
+                )
+            return bound
+        if isinstance(arg, DeviceTensor):
+            from pypto.ir.compiled_program import _validate_device_tensor  # noqa: PLC0415
+
             if arg.is_mpi:
                 self._require_mpi_tensor(arg)
             else:
                 self._require_owned_resident_tensor(arg, f"Parameter {info.name!r}")
             _validate_device_tensor(arg, info)
-        elif isinstance(arg, torch.Tensor):
+            return tensor_arg.make_tensor_arg(self._w, arg)
+        if isinstance(arg, torch.Tensor):
             if not arg.is_shared():
                 raise TypeError(
                     f"Parameter {info.name!r}: a host torch.Tensor passed to a DistributedWorker "
                     "must be shared memory allocated BEFORE prepare() (call .share_memory_() and "
                     "reuse the same buffer across dispatches), so the forked chip worker can see it."
                 )
-        elif not _is_simpler_tensor(arg):
+            return _bind_host_tensor(self._w, arg)
+        if not _is_simpler_tensor(arg):
             raise TypeError(
                 f"DistributedWorker parameter {info.name!r} got {type(arg).__name__}; expected a "
                 f"shared-memory torch.Tensor, a DeviceTensor allocated by this worker, a "
                 f"StackedDeviceTensor, or a simpler Tensor."
             )
+        return arg
 
     def _submit_compiled(
         self, compiled: DistributedCompiledProgram, *args: Any, config: RunConfig | None = None
@@ -3425,6 +3245,11 @@ class DistributedWorker(Worker):
             compiled, config, dispatch_id
         )
 
+        def collect_swimlane() -> None:
+            assert capture_directory is not None
+            _label_dispatches(capture_directory, state["chip_cids"])
+            _collect_program_swimlane(compiled, capture_directory)
+
         def submit_pass(
             pass_config: Any, postprocess: Callable[[], None] | None = None
         ) -> DistributedRunHandle:
@@ -3443,7 +3268,7 @@ class DistributedWorker(Worker):
                     )
                     frame.external_domains = domains
                     # Simpler scopes dependencies on these shared per-rank tokens to each run.
-                    tensors[".domain_tokens"] = {domain.ref: domain._tokens for domain in domains}
+                    tensors[".domain_tokens"] = bind_domain_tokens(domains)
                     pass_state = {**state, "entry_args": entry_args}
                 for info, arg in zip(param_infos, args, strict=True):
                     if isinstance(arg, DomainTensor):
@@ -3454,8 +3279,7 @@ class DistributedWorker(Worker):
                         # Scalar parameter (e.g. seq_len): forwarded as-is to the entry.
                         tensors[info.name] = arg
                         continue
-                    self._validate_prepared_dispatch_arg(info, arg, frame.slot_id)
-                    tensors[info.name] = arg
+                    tensors[info.name] = self._bind_prepared_dispatch_arg(info, arg, frame.slot_id)
 
                 handle = DistributedRunHandle(
                     self, None, frame, dispatch_id, postprocess, capture_directory=capture_directory
@@ -3484,12 +3308,12 @@ class DistributedWorker(Worker):
                 capture_directory,
                 lambda pass_config: submit_pass(pass_config).result(),
             )
-            _collect_program_swimlane(compiled, capture_directory)
+            collect_swimlane()
             return DistributedRunHandle._completed(self, capture_directory=capture_directory)
 
         if capture_directory is None:
             return submit_pass(call_config)
-        return submit_pass(call_config, lambda: _collect_program_swimlane(compiled, capture_directory))
+        return submit_pass(call_config, collect_swimlane)
 
     def _swimlane_capture_directory(self, dfx_base: Path, dispatch_id: int) -> Path:
         """Start a session per output root and allocate one prefix for both passes."""
