@@ -60,7 +60,29 @@ INTEGER_DTYPES = frozenset(
 PREDICATE_CMP_TYPES = (ir.Eq, ir.Ne, ir.Gt, ir.Lt, ir.Ge, ir.Le)
 
 
-def validate_placement_callee(caller: ir.Level | None, callee: ir.Function, span: ir.Span) -> None:
+def is_host_to_chip_dispatch(caller: ir.Level | None, target: ir.Level | None, role: ir.Role | None) -> bool:
+    """Compare level values since the NODE, PROCESSOR and UMA aliases are distinct enum members."""
+    return (
+        caller is not None
+        and caller.value == ir.Level.HOST.value
+        and target is not None
+        and target.value == ir.Level.CHIP.value
+        and role == ir.Role.Orchestrator
+    )
+
+
+def validate_placement_callee(
+    caller: ir.Level | None, callee: ir.Function, span: ir.Span, *, has_worker: bool
+) -> None:
+    """Require explicit HOST-to-CHIP placement for ordinary calls and submits."""
+    if not has_worker:
+        if is_host_to_chip_dispatch(caller, callee.level, callee.role):
+            raise ParserTypeError(
+                f"HOST dispatch to '{callee.name}' requires an explicit worker= argument",
+                span=span,
+                hint="Pass worker=0 for a single chip or worker=r for logical rank r.",
+            )
+        return
     if callee.role != ir.Role.Orchestrator:
         raise ParserTypeError("Placement requires an Orchestrator callee", span=span)
     # Nanobind keeps enum aliases (POD and NODE) as distinct Python members.

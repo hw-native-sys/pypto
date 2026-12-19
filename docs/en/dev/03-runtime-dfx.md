@@ -84,10 +84,9 @@ namespaces the prefix per dispatch:
 worker's child process. A one-shot worker forks a fresh child per run, so its
 numbering restarts at `d0`; a prepared or persistent worker reuses one child
 across runs, so its numbering **continues** and a later run's directories
-start above zero. Every dispatch is filed under the chip that ran it: a `device=`
-pinned dispatch under its own rank, and a comm-less one (no `device=`)
-under the chip it was placed on — those are handed out round-robin over
-the program's chips in submit order. Each leaf holds the artefacts
+start above zero. Each HOST-to-CHIP dispatch is filed under the logical rank
+selected by `worker=`, including calls without communication windows.
+Each leaf holds the artefacts
 from the table above, so the L2 contract applies unchanged within one
 dispatch directory.
 

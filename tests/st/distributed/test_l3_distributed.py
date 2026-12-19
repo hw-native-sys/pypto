@@ -73,7 +73,7 @@ class L3DependencyProgram:
         b: pl.Tensor[[128, 128], pl.FP32],
         f: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
-        out_f: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch(a, b, f)
+        out_f: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch(a, b, f, worker=0)
         self.verify(out_f)
         return out_f
 
@@ -90,11 +90,11 @@ class L3DependencyInlineProgram:
         sum_buf: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
         sub_buf: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ):
-        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
+        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=0):
             with pl.at(level=pl.Level.CORE_GROUP):
                 out = pl.add(a, b)
                 pl.assemble(sum_buf, out, [0, 0])
-        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
+        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=1):
             with pl.at(level=pl.Level.CORE_GROUP):
                 out = pl.sub(a, b)
                 pl.assemble(sub_buf, out, [0, 0])

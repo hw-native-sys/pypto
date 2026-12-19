@@ -177,8 +177,9 @@ Worker 在调用 HOST 入口前将输入、输出、临时张量和保序 Token 
 `orch.submit_next_level`。编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
 `transfer=TensorTransfer.NONE`。编译器从 CHIP 编排推导哪些槽位要求 HOST 访问。
 入口在运行时检查这些参数实际的 Buffer 地址空间。普通参数沿用 Simpler 的默认传输规则，
-HOST 为 H2D，DEVICE 为 NONE。未指定 worker 的调用按本次运行的提交顺序轮转。
-指定 worker 的调用直接使用该编号，不推进轮转计数。
+HOST 为 H2D，DEVICE 为 NONE。HOST 向 CHIP 发起调用或提交任务时必须显式指定逻辑
+worker，生成的入口将该编号直接传给 Simpler。同层 SubWorker 调用使用
+`orch.submit_sub`，无需指定芯片编号。
 
 分布式（L3）程序——即 `@pl.jit.host` orchestrator 编译出的
 `DistributedCompiledProgram`——支持同样的「改 `.pto` 再重跑」循环，

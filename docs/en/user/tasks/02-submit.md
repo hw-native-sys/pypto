@@ -164,14 +164,15 @@ in an order you want pinned explicitly — e.g. a WAIT living in a different dis
 same rank's SEND:
 
 ```python
-_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, device=rank)
-_received, _ = pl.submit(self.recv_orch, out, dst, signal, device=rank,
+_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, worker=rank)
+_received, _ = pl.submit(self.recv_orch, out, dst, signal, worker=rank,
                          deps=[send_task])
 ```
 
-HOST submissions also require every argument, including writable tensors.
+HOST-to-CHIP submissions require an explicit logical worker, even on a
+single chip (`worker=0`). Pass every argument, including writable tensors.
 
-- **Only `deps=` is available.** `core_num`, `sync_start`, `allow_early_resolve` and
+- **`deps=` is optional.** `core_num`, `sync_start`, `allow_early_resolve` and
   `predicate=` have no L3 counterpart and are rejected; `pl.spmd_submit` is likewise not
   available at HOST level.
 

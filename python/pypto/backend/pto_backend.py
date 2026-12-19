@@ -2778,9 +2778,7 @@ def _generate_with_distributed(
                 result_files[f"next_levels/{func.name}/{path}"] = content
 
     cg = _codegen_core.DistributedCodegen()
-    result_files["orchestration/host_orch.py"] = cg.generate(
-        transformed_program, chip_results, {name: slots for name, slots in host_slots.items() if slots}
-    )
+    result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results, host_slots)
     result_files.update(_materialize_builtin_next_levels(cg.get_builtin_next_level_specs(), runtime))
 
     # 3. HOST SubWorker functions → sub_workers/{name}.py
@@ -3108,6 +3106,23 @@ def _validate_external_bridge_runtime(program: _ir_core.Program, runtime: _passe
                 raise ValueError(f"External runtime bridge for {function.name} requires {required}")
 
 
+def _chip_host_tensor_indices(
+    orch_func: _ir_core.Function,
+    runtime: _passes.RuntimeKind,
+    emit_config: bool,
+    host_slots: dict[str, list[int]] | None,
+) -> list[int]:
+    """Share HBG control slots between a CHIP manifest and the L3 dispatcher."""
+    # Standalone L2 skips transfer validation when emitting raw PTO. L3 still
+    # generates the HOST dispatcher in that case and needs the same slot indices.
+    if (not emit_config and host_slots is None) or not _passes.is_host_build_graph(runtime):
+        return []
+    indices = _host_tensor_indices(orch_func)
+    if host_slots is not None and indices:
+        host_slots[orch_func.name] = indices
+    return indices
+
+
 def _generate_single_chip(
     transformed_program: _ir_core.Program,
     output_dir: str,
@@ -3131,7 +3146,6 @@ def _generate_single_chip(
     # Distributed builds retain the results for HOST codegen; single-chip
     # callers need only the rendered files and use a local result sink.
     orchestration_results = orchestration_results if orchestration_results is not None else {}
-    host_slots = host_slots if host_slots is not None else {}
     result_files: dict[str, str] = {}
     errors: list[tuple[str, Exception]] = []
     prof = CompileProfiler.current()
@@ -3338,11 +3352,9 @@ def _generate_single_chip(
             all_kernels_external = all(
                 r.code_name in codegen_free_kernels for r in orch_result.kernel_registrations
             )
-            # The HOST driver and CHIP manifest must agree even when scalar and tensor
-            # parameters are interleaved. Both consume the same tensor-pool indices.
-            host_indices = _host_tensor_indices(orch_func) if _passes.is_host_build_graph(runtime) else []
-            host_slots[orch_func.name] = host_indices
-            if not skip_ptoas or all_kernels_external:
+            emit_config = not skip_ptoas or all_kernels_external
+            host_indices = _chip_host_tensor_indices(orch_func, runtime, emit_config, host_slots)
+            if emit_config:
                 result_files["kernel_config.py"] = _generate_config_file(
                     orch_func.name,
                     orch_result.kernel_registrations,

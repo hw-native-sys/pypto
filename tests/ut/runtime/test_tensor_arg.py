@@ -486,6 +486,10 @@ def test_host_binding_rejects_lazy_negative_views(size):
     "dim_name",
     [
         "rows",
+        "sum",
+        "zip",
+        "__host_view",
+        "builtins",
         "closing",
         "torch",
         "AddressSpace",
