@@ -2169,6 +2169,37 @@ class TestMultiOutputElements:
         assert len(memrefs) == 2, f"a dropped output lost its binding: {sorted(memrefs)}"
         assert all(m is not None for m in memrefs.values())
 
+    def test_remaps_parameter_dependent_return_types(self):
+        """InitMemRef must remap parameter Vars embedded in function return_types."""
+        span = ir.Span("test_init_memref.py", 1, 1)
+        n = ir.Var("n", ir.ScalarType(pypto.DataType.INDEX), span)
+        x = ir.Var("x", ir.TensorType([n, 16], pypto.DataType.FP32), span)
+        out_ty = ir.TensorType([ir.op.tensor.dim(x, 0), 16], pypto.DataType.FP32)
+        out = ir.Var("out", out_ty, span)
+        func = ir.Function(
+            "kernel",
+            [(n, ir.ParamDirection.In), (x, ir.ParamDirection.In), (out, ir.ParamDirection.Out)],
+            [out_ty],
+            ir.ReturnStmt([out], span),
+            span,
+            type=ir.FunctionType.InCore,
+        )
+        prog = ir.Program([func], "prog", span)
+
+        after = passes.init_mem_ref()(prog)
+        after_fn = next(iter(after.functions.values()))
+        after_x = after_fn.params[1]
+        after_rt = cast(ir.TensorType, after_fn.return_types[0])
+        dim_call = cast(ir.Call, after_rt.shape[0])
+        ref_var = cast(ir.Var, dim_call.args[0])
+        assert after_x.type.memref is not None
+        assert ref_var.type.memref is not None
+        assert ir.MemRef.may_alias(ref_var.type.memref, after_x.type.memref)
+
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        assert passes.PropertyVerifierRegistry.verify(props, after) == []
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
