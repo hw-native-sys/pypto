@@ -56,6 +56,17 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
+def validate_disable_pgo(
+    disable_pgo: object, platform: str, runtime: str, *, disable_pgo_for: frozenset[str] = frozenset()
+) -> None:
+    """Check Calendar options before looking up cached registrations or starting workers."""
+    if not isinstance(disable_pgo, bool):
+        raise TypeError("disable_pgo must be a bool")
+    if disable_pgo or disable_pgo_for:
+        if platform not in ("a5", "a5sim") or runtime != "host_build_graph":
+            raise ValueError("disable_pgo and disable_pgo_for require an A5 host_build_graph worker")
+
+
 def _has_simpler_device_memory(worker: object) -> bool:
     return hasattr(type(worker), "device_memory")
 

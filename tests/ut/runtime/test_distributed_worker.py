@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -2001,7 +2001,14 @@ class TestWorkerConstruction:
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
             enable_sdma=True,
+            disable_pgo=False,
         )
+
+    def test_forwards_disable_pgo_to_simpler_worker(self, monkeypatch):
+        worker_cls = MagicMock(name="simpler.Worker")
+        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
+        _construct_worker(DistributedConfig(device_ids=[0]), "a5", "host_build_graph", 0, disable_pgo=True)
+        assert worker_cls.call_args.kwargs["disable_pgo"] is True
 
     def test_forwards_startup_timeout_to_simpler_worker(self, monkeypatch):
         worker_cls = MagicMock(name="simpler.Worker")
@@ -2065,6 +2072,61 @@ class TestWorkerConstruction:
             options = patched_setup["construct"].call_args.kwargs
             assert options["enable_sdma"] is True
             assert options["use_direct_mpi"] is False
+
+    def test_prepare_disables_calendar_pgo_for_worker(self, patched_setup):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a5sim"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "host_build_graph", False)
+        with DistributedCompiledProgram.prepare(compiled, disable_pgo=True):
+            assert patched_setup["construct"].call_args.kwargs["disable_pgo"] is True
+
+    def test_prepare_disables_calendar_pgo_by_chip_name(self, patched_setup):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        primary, extra = _fake_compiled([], []), _fake_compiled([], [])
+        primary.platform = extra.platform = "a5sim"
+        first, second, third, fourth = object(), object(), object(), object()
+        patched_setup["assemble"].side_effect = [
+            ({"shared": first, "other": second}, "host_build_graph", False),
+            ({"shared": third, "decode": fourth}, "host_build_graph", False),
+        ]
+        patched_setup["register"].side_effect = _register_callables
+        worker = patched_setup["worker"]
+        with DistributedCompiledProgram.prepare(
+            primary, extra_compiled=[extra], disable_pgo_for=["shared", "decode"]
+        ):
+            assert patched_setup["construct"].call_args.kwargs["disable_pgo"] is False
+            assert worker.register.call_args_list == [
+                call(first, disable_pgo=True),
+                call(second),
+                call(third, disable_pgo=True),
+                call(fourth, disable_pgo=True),
+            ]
+
+    def test_disable_pgo_only_applies_to_chips(self):
+        worker = MagicMock()
+        callback, chip = object(), object()
+        _register_callables(worker, {"f": callback}, {"f": chip}, disable_pgo_for=frozenset({"f"}))
+        assert worker.register.call_args_list == [call(callback), call(chip, disable_pgo=True)]
+
+    @pytest.mark.parametrize(
+        ("names", "error"), [("chip", TypeError), ([42], TypeError), (["unknown"], ValueError)]
+    )
+    def test_prepare_rejects_invalid_chip_names_before_startup(self, patched_setup, names, error):
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a5sim"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "host_build_graph", False)
+        with pytest.raises(error, match="disable_pgo_for"):
+            DistributedWorker(compiled, disable_pgo_for=names)
+        patched_setup["construct"].assert_not_called()
+
+    @pytest.mark.parametrize("options", [{"disable_pgo": True}, {"disable_pgo_for": ["chip_orch"]}])
+    def test_disable_pgo_requires_a5_hbg(self, patched_setup, options):
+        with pytest.raises(ValueError, match="A5 host_build_graph"):
+            DistributedWorker(_fake_compiled([], []), **options)
+        patched_setup["construct"].assert_not_called()
 
     @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
     @pytest.mark.parametrize("peer", [False, True], ids=["local", "mapped-peer"])

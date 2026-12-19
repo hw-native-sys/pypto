@@ -16,7 +16,7 @@ helpers (``chip_callable / _build_orch_args / _build_call_config``) are stubbed
 to return mocks the tests can inspect.
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from pypto.runtime import ChipWorker, RegistrationHandle, RunConfig
@@ -151,6 +151,58 @@ def test_register_eager_invokes_simpler_register(fake_simpler_worker):
     w.close()
 
 
+def test_calendar_pgo_registrations_are_independent(fake_simpler_worker):
+    compiled = _fake_compiled("a5sim", "host_build_graph")
+    cc = compiled.chip_callable
+    fake_simpler_worker.register.side_effect = [101, 102]
+    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
+        disabled = worker.register(compiled, disable_pgo=True)
+        default = worker.register(compiled)
+        alias = worker.register(compiled, disable_pgo=True)
+        assert disabled.cid == alias.cid == 101
+        assert default.cid == 102
+        disabled(1, 2, 3)
+        worker.run(compiled, 1, 2, 3)
+        alias(1, 2, 3)
+        default(1, 2, 3)
+        worker._run_chip(cc, "orch_args", "cfg")
+        assert fake_simpler_worker.register.call_args_list == [call(cc, disable_pgo=True), call(cc)]
+        assert [entry.args[0] for entry in fake_simpler_worker.run.call_args_list] == [
+            101,
+            102,
+            101,
+            102,
+            102,
+        ]
+    assert fake_simpler_worker.unregister.call_args_list == [call(101), call(102)]
+
+
+@pytest.mark.parametrize(
+    ("platform", "runtime"), [("a2a3sim", "host_build_graph"), ("a5sim", "tensormap_and_ringbuffer")]
+)
+def test_disable_pgo_requires_a5_hbg(fake_simpler_worker, platform, runtime):
+    config = RunConfig(platform=platform)
+    with pytest.raises(ValueError, match="A5 host_build_graph"):
+        ChipWorker(config=config, runtime=runtime, disable_pgo=True)
+    with ChipWorker(config=config, runtime=runtime) as worker:
+        with pytest.raises(ValueError, match="A5 host_build_graph"):
+            worker.register(_fake_compiled(platform, runtime), disable_pgo=True)
+        fake_simpler_worker.register.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [0, 1, None, "false"])
+def test_disable_pgo_requires_bool_even_on_cache_hit(fake_simpler_worker, invalid):
+    config = RunConfig(platform="a5sim")
+    with pytest.raises(TypeError, match="disable_pgo must be a bool"):
+        ChipWorker(config=config, runtime="host_build_graph", disable_pgo=invalid)
+    with ChipWorker(config=config, runtime="host_build_graph") as worker:
+        compiled = _fake_compiled("a5sim", "host_build_graph")
+        worker.register(compiled)
+        with pytest.raises(TypeError, match="disable_pgo must be a bool"):
+            worker.register(compiled, disable_pgo=invalid)
+        fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable)
+
+
 def test_register_rejects_binding_mismatch(fake_simpler_worker):
     w = ChipWorker(config=RunConfig(platform="a2a3sim"))
     compiled = _fake_compiled(platform="a5sim")
@@ -185,7 +237,7 @@ def test_register_accepts_ordinary_artifact_on_sdma_worker(fake_simpler_worker):
 
 
 def test_handle_call_dispatches(fake_simpler_worker):
-    """RegistrationHandle.__call__ delegates to Worker.run (same path)."""
+    """RegistrationHandle.__call__ dispatches the registered callable."""
     w = ChipWorker(config=RunConfig(platform="a2a3sim"))
     compiled = _fake_compiled()
     h = w.register(compiled)

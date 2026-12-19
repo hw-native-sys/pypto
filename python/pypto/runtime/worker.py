@@ -55,7 +55,7 @@ from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
 from . import _ring_config
 from .runner import RunConfig, _dfx_executions
-from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
+from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer, validate_disable_pgo
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -169,6 +169,8 @@ class ChipWorker(Worker):
             ``"tensormap_and_ringbuffer"``.
         enable_sdma: Whether the underlying runtime worker provisions the SDMA
             workspace required by prefetch artifacts. Defaults to ``False``.
+        disable_pgo: Disable online Calendar PGO for every registration on
+            this A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
         auto_init: If ``True``, call :meth:`init` from ``__init__``. Default
             is ``True``.
     """
@@ -180,6 +182,7 @@ class ChipWorker(Worker):
         level: int = 2,
         runtime: str = _DEFAULT_RUNTIME,
         enable_sdma: bool = False,
+        disable_pgo: bool = False,
         auto_init: bool | None = None,
     ) -> None:
         if level != 2:
@@ -196,6 +199,8 @@ class ChipWorker(Worker):
         self._level = level
         self._runtime = runtime
         self._enable_sdma = bool(enable_sdma)
+        validate_disable_pgo(disable_pgo, self._config.platform, runtime)
+        self._disable_pgo = disable_pgo
         self._token: contextvars.Token[tuple[ChipWorker, ...]] | None = None
         # Simpler's owner-side memory API now returns Buffer objects, while
         # PyPTO intentionally keeps its public raw-pointer surface stable.
@@ -210,14 +215,9 @@ class ChipWorker(Worker):
         self._impl_close_pending = False
         self._impl_needs_rebuild = False
         self._initialized = False
-        # Maps id(chip_callable) -> handle returned by simpler Worker.register()
-        # (an opaque ``CallableHandle`` since runtime #891; typed ``Any`` to
-        # avoid a hard import of the simpler type). Simpler's L2 ABI requires
-        # every ChipCallable to be registered before dispatch (see runtime PR
-        # #710); we cache per-callable handles so repeated runs of the same
-        # compiled program inside one `with ChipWorker:` block re-use the same
-        # registration.
-        self._cid_cache: dict[int, Any] = {}
+        # Simpler registers a copy when PGO is disabled. Keep the original
+        # ChipCallable alive and cache each registration policy separately.
+        self._cid_cache: dict[tuple[Any, bool], Any] = {}
         # Live RegistrationHandles, so close() can mark them closed
         # synchronously. Weak refs so handles GC'd before close() don't
         # keep the dict alive forever.
@@ -246,6 +246,7 @@ class ChipWorker(Worker):
             platform=self._config.platform,
             runtime=self._runtime,
             enable_sdma=self._enable_sdma,
+            disable_pgo=self._disable_pgo,
         )
         from .tensor_arg import bind_tensor_arg_owner  # noqa: PLC0415
 
@@ -595,8 +596,7 @@ class ChipWorker(Worker):
             RuntimeError: ChipWorker not initialized, or the compiled program
                 requires SDMA but this worker was created without it.
         """
-        outputs = self._dispatch(compiled, args, config, op="run")
-        return outputs
+        return self._dispatch(compiled, args, config)
 
     def _dispatch(
         self,
@@ -604,16 +604,15 @@ class ChipWorker(Worker):
         args: tuple[CallArg, ...],
         config: RunConfig | None,
         *,
-        op: str,
+        cid: Any = None,
     ) -> Any:
         """Dispatch core for :meth:`run`.
 
         Returns *outputs* following :meth:`run`'s contract (``None`` for
         in-place calls, a single tensor for one-output return-style calls, or
-        a tuple otherwise). *op* is the calling method name, used so the
-        not-initialized error names the public entry point the caller used.
+        a tuple otherwise). A registration handle supplies its bound *cid*.
         """
-        self._require_initialized(op)
+        self._require_initialized("run")
         self._check_binding(compiled)
         _ring_config.check_compatible(self._config, config)
 
@@ -633,7 +632,10 @@ class ChipWorker(Worker):
         orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
         cfg = compiled._build_call_config(rc, dfx_dir=dfx_dir)
         previous = _dfx_executions(dfx_dir)
-        self._run_chip(compiled.chip_callable, orch_args, cfg)
+        if cid is None:
+            self._run_chip(compiled.chip_callable, orch_args, cfg)
+        else:
+            self._impl.run(cid, orch_args, cfg)
 
         if dfx_dir is not None:
             from .runner import _collect_dfx_artifacts  # noqa: PLC0415
@@ -648,14 +650,18 @@ class ChipWorker(Worker):
 
         return collect_output_values(coerced, compiled.output_indices, return_style=return_style)
 
-    def register(self, compiled: CompiledProgram) -> RegistrationHandle:
+    def register(self, compiled: CompiledProgram, *, disable_pgo: bool = False) -> RegistrationHandle:
         """Pre-register *compiled* on this ChipWorker. Returns a callable handle.
 
         Eager registration: triggers ``_compile_and_assemble`` on *compiled*
         and ``simpler.Worker.register`` immediately, so configuration errors
         surface here rather than at first dispatch. The handle reuses the
         ChipWorker's existing cid cache (multiple ``register`` calls for the
-        same *compiled* return aliases of the same cid).
+        same *compiled* and *disable_pgo* return aliases of the same cid).
+
+        On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
+        disables online Calendar PGO for this handle. Ordinary calls still use
+        the worker default. A worker-wide opt-out applies to all handles.
 
         Raises:
             ValueError: Binding mismatch (see :meth:`run`).
@@ -664,12 +670,8 @@ class ChipWorker(Worker):
         """
         self._require_initialized("register")
         self._check_binding(compiled)
-        cc = compiled.chip_callable  # triggers _compile_and_assemble lazily
-        key = id(cc)
-        cid = self._cid_cache.get(key)
-        if cid is None:
-            cid = self._impl.register(cc)
-            self._cid_cache[key] = cid
+        validate_disable_pgo(disable_pgo, self.platform, self._runtime)
+        cid = self._register_chip(compiled.chip_callable, disable_pgo=disable_pgo)
         handle = RegistrationHandle(self, compiled, cid)
         self._handles.add(handle)
         return handle
@@ -677,6 +679,16 @@ class ChipWorker(Worker):
     # ------------------------------------------------------------------
     # Internal hook for the runner reuse path
     # ------------------------------------------------------------------
+
+    def _register_chip(self, chip_callable: Any, *, disable_pgo: bool = False) -> Any:
+        key = (chip_callable, disable_pgo)
+        if key not in self._cid_cache:
+            self._cid_cache[key] = (
+                self._impl.register(chip_callable, disable_pgo=True)
+                if disable_pgo
+                else self._impl.register(chip_callable)
+            )
+        return self._cid_cache[key]
 
     def _run_chip(self, chip_callable: Any, orch_args: Any, cfg: Any) -> None:
         """Dispatch *chip_callable* on the underlying simpler ``Worker``.
@@ -688,12 +700,7 @@ class ChipWorker(Worker):
         """
         if not self._initialized:
             raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
-        key = id(chip_callable)
-        cid = self._cid_cache.get(key)
-        if cid is None:
-            cid = self._impl.register(chip_callable)
-            self._cid_cache[key] = cid
-        self._impl.run(cid, orch_args, cfg)
+        self._impl.run(self._register_chip(chip_callable), orch_args, cfg)
 
     # ------------------------------------------------------------------
     # Context manager — publishes ``self`` on the active stack
@@ -752,7 +759,7 @@ class RegistrationHandle:
     ``Worker.close()`` raises ``RuntimeError``.
 
     **cid reuse semantics (L2):** Multiple :meth:`ChipWorker.register` calls
-    for the same ``compiled.chip_callable`` return aliases of the same
+    for the same ``compiled.chip_callable`` and ``disable_pgo`` return aliases of the same
     underlying cid. :meth:`unregister` only marks the handle closed; it does
     NOT call ``simpler.Worker.unregister``. Real cid release happens once,
     in :meth:`Worker.close`. ``cid`` is informational only.
@@ -794,13 +801,15 @@ class RegistrationHandle:
     def __call__(self, *args: Any, config: RunConfig | None = None) -> Any:
         """Dispatch the bound compiled program on the bound worker.
 
-        Delegates to :meth:`Worker.run`. Same return contract.
+        Uses the bound L2 registration or the prepared L3 worker's orchestrator.
         """
         if self._closed:
             raise RuntimeError(
                 "RegistrationHandle has been unregistered (or its parent Worker was closed). "
                 "Re-register via worker.register(compiled) to get a fresh handle."
             )
+        if isinstance(self._worker, ChipWorker):
+            return self._worker._dispatch(self._compiled, args, config, cid=self._cid)
         return self._worker.run(self._compiled, *args, config=config)
 
     def unregister(self) -> None:

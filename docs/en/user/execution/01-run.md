@@ -192,6 +192,16 @@ all phases. `"graph_only"` (`1`) restricts caching and training to Graph phases.
 configuration checks. This setting leaves compilation and other runtimes
 unchanged. For eager kernels, set the same option once in `pypto.torch.init()`.
 
+For temporary diagnostics on A5 or A5 simulation with `runtime="host_build_graph"`,
+use `ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` to
+disable online Calendar PGO for the entire worker. To compare the same program
+with and without PGO on a default worker, call `worker.register(compiled)` and
+`worker.register(compiled, disable_pgo=True)`. The two handles keep separate
+registrations. `worker.run(compiled, ...)` and direct calls to `compiled(...)`
+inside the worker context use the default registration. A dispatch mode cannot
+re-enable PGO disabled by the worker or registration. See also
+[distributed execution](../distributed/03-execution.md) for L3 workers.
+
 **Some `RunConfig` fields belong to the harness, not to dispatch.** `rtol` / `atol`,
 `golden_data_dir`, `save_kernels` and `codegen_only` are read by the system-test harness,
 which compiles, generates a golden and compares. Going through `compiled(...)`,

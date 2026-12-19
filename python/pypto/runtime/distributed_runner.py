@@ -49,7 +49,7 @@ from .runner import (
     _dfx_file,
     _warn_ignored_aicpu_thread_num,
 )
-from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
+from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer, validate_disable_pgo
 from .window_sources import normalize_window_sources
 
 logger = logging.getLogger(__name__)
@@ -727,6 +727,7 @@ def _construct_worker(
     enable_sdma: bool = False,
     startup_timeout_s: float | None = None,
     *,
+    disable_pgo: bool = False,
     use_direct_mpi: bool | None = None,
 ) -> Any:
     """Construct a simpler ``Worker(level=3)`` from the distributed config."""
@@ -747,6 +748,7 @@ def _construct_worker(
         "platform": platform,
         "runtime": runtime_name,
         "enable_sdma": enable_sdma,
+        "disable_pgo": disable_pgo,
     }
     if startup_timeout_s is not None:
         worker_config["startup_timeout_s"] = startup_timeout_s
@@ -811,8 +813,23 @@ def _close_local_worker_after_error(w: Any, operation: str) -> None:
         )
 
 
+def _pgo_chip_names(names: object) -> frozenset[str]:
+    if isinstance(names, (str, bytes)) or not isinstance(names, Sequence):
+        raise TypeError("disable_pgo_for must be a sequence of chip function names")
+    result: set[str] = set()
+    for name in cast(Sequence[object], names):
+        if not isinstance(name, str):
+            raise TypeError("disable_pgo_for entries must be strings")
+        result.add(name)
+    return frozenset(result)
+
+
 def _register_callables(
-    w: Any, sub_worker_fns: dict[str, Any], chip_callables: dict[str, Any]
+    w: Any,
+    sub_worker_fns: dict[str, Any],
+    chip_callables: dict[str, Any],
+    *,
+    disable_pgo_for: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Register SubWorker + Chip callables before ``w.init()``.
 
@@ -826,7 +843,7 @@ def _register_callables(
     sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
     chip_cids = _ChipCallables()
     for name, cc in chip_callables.items():
-        chip_cids[name] = w.register(cc)
+        chip_cids[name] = w.register(cc, disable_pgo=True) if name in disable_pgo_for else w.register(cc)
     if isinstance(chip_callables, _ChipCallables):
         chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
     return sub_ids, chip_cids
@@ -2068,6 +2085,10 @@ class DistributedWorker(Worker):
     peer access. The default ``False`` still enables SDMA when any prepared
     program requires it.
 
+    On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
+    disables online Calendar PGO across the worker. Use ``disable_pgo_for``
+    to select chip functions by name across all prepared programs.
+
     ``inherited_host_tensors`` keeps such a host range alive for the worker's
     lifetime *and* is a caller guarantee about it: listing a tensor asserts that
     its backing is visible across processes — a ``MAP_SHARED`` mapping, whether
@@ -2135,6 +2156,8 @@ class DistributedWorker(Worker):
         persistent: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         enable_sdma: bool = False,
+        disable_pgo: bool = False,
+        disable_pgo_for: Sequence[str] = (),
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
@@ -2156,6 +2179,7 @@ class DistributedWorker(Worker):
                 f"l2_transport must be None (use the L3 default) or 'mailbox', got {l2_transport!r}"
             )
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
+        disabled_names = _pgo_chip_names(disable_pgo_for)
         window_sources = normalize_window_sources(window_sources)
         inherited, self._inherited_host_spans = self._resolve_inherited_host_tensors(inherited_host_tensors)
         self._inherited_host_tensors = inherited
@@ -2290,6 +2314,11 @@ class DistributedWorker(Worker):
 
             if runtime_name is None:  # unreachable: programs is non-empty
                 raise RuntimeError("failed to resolve distributed runtime")
+            validate_disable_pgo(disable_pgo, primary.platform, runtime_name, disable_pgo_for=disabled_names)
+            if disabled_names:
+                unknown = disabled_names.difference(*(chips for _, chips, _ in loaded))
+                if unknown:
+                    raise ValueError(f"disable_pgo_for contains unknown chip functions: {sorted(unknown)}")
 
             # Phase 2: one worker for all programs. Register every program's
             # callables before ``init()`` so the L3 fork inherits the whole
@@ -2310,11 +2339,12 @@ class DistributedWorker(Worker):
                 runtime_name,
                 num_sub,
                 enable_sdma=enable_sdma,
+                disable_pgo=disable_pgo,
                 startup_timeout_s=startup_timeout_s,
                 use_direct_mpi=self._uses_direct_mpi,
             )
             self._uses_direct_mpi = getattr(self._w, "_pypto_uses_direct_mpi", False) is True
-            self._register_and_start_worker(loaded, config)
+            self._register_and_start_worker(loaded, config, disabled_names)
 
             # ``Worker.init()`` eagerly starts the chip/sub-worker hierarchy, so
             # the device-memory API is ready before the first dispatch without a
@@ -2335,6 +2365,7 @@ class DistributedWorker(Worker):
         self,
         loaded: Sequence[tuple[DistributedCompiledProgram, dict[str, Any], dict[str, Any]]],
         config: RunConfig | None,
+        disable_pgo_for: frozenset[str],
     ) -> None:
         """Publish all callables before the shared worker starts its children."""
         from ._execution_mode import claim_program_mode  # noqa: PLC0415
@@ -2342,7 +2373,9 @@ class DistributedWorker(Worker):
 
         bind_tensor_arg_owner(self._w, self)
         for prog, chip_callables, sub_worker_fns in loaded:
-            sub_ids, chip_cids = _register_callables(self._w, sub_worker_fns, chip_callables)
+            sub_ids, chip_cids = _register_callables(
+                self._w, sub_worker_fns, chip_callables, disable_pgo_for=disable_pgo_for
+            )
             self._states[prog]["sub_ids"] = sub_ids
             self._states[prog]["chip_cids"] = chip_cids
 

@@ -53,6 +53,7 @@ class TestSdmaCapability:
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
             enable_sdma=True,
+            disable_pgo=False,
         )
 
     def test_constructor_defaults_sdma_off(self, fake_worker_cls):
@@ -64,7 +65,16 @@ class TestSdmaCapability:
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
             enable_sdma=False,
+            disable_pgo=False,
         )
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_disable_pgo_survives_worker_reinitialization(fake_worker_cls, platform):
+    worker = ChipWorker(config=RunConfig(platform=platform), runtime="host_build_graph", disable_pgo=True)
+    worker.close()
+    with worker:
+        assert [call.kwargs["disable_pgo"] for call in fake_worker_cls.call_args_list] == [True, True]
 
 
 class TestLevelGuard:

@@ -92,7 +92,7 @@ directly via `DistributedWorker(compiled)`, importable from
 
 | Method | Description |
 | ------ | ----------- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, disable_pgo=False, disable_pgo_for=(), callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
@@ -130,6 +130,12 @@ or a host pointer and pass the byte count explicitly.
   for every program on this worker. Pass a `RunConfig` to `compiled.prepare`.
   Later dispatches can omit the ring fields or repeat the same sizes. Prepare
   a new worker to change them. Pass diagnostics and Calendar mode at dispatch.
+- **`disable_pgo=True`** disables online Calendar PGO across the worker for
+  diagnostics on A5 `host_build_graph`, including simulation. To select chip
+  functions, use `compiled.prepare(disable_pgo_for=["decode"])`. Names match
+  `next_levels/<name>/` across the primary program and `extra_compiled`.
+  Every match is affected. Unknown names raise `ValueError` before worker
+  startup. SubWorkers are unaffected. These choices are fixed at preparation.
 - **`persistent=True`** retains CommDomains and their contents across Runs.
   The program manages signal reuse and data validity. By default, Simpler
   releases domains at Run completion. See `docs/en/dev/06-persistent-l3.md`.

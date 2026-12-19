@@ -169,6 +169,13 @@ handle 受 CANN 自身约束。
 `"disabled"`（`2`）跳过缓存、采样和训练，仍校验 Graph 配置。
 该选项不影响编译和其他运行时。使用即时执行模式时，在 `pypto.torch.init()` 中设置一次即可。
 
+在 A5 真机或仿真的 `host_build_graph` 运行时上排查问题时，可用
+`ChipWorker(config=cfg, runtime="host_build_graph", disable_pgo=True)` 为整个 Worker 关闭在线 Calendar PGO。
+若要对比同一程序开启和关闭 PGO 的效果，可在默认开启 PGO 的 Worker 上分别调用
+`worker.register(compiled)` 和 `worker.register(compiled, disable_pgo=True)`，两个句柄使用独立的注册记录。
+`worker.run(compiled, ...)` 和 Worker 上下文内的 `compiled(...)` 使用默认注册。
+Worker 或注册时关闭了 PGO，单次派发无法重新开启。L3 用法见[分布式执行](../distributed/03-execution.md)。
+
 **`RunConfig` 里有些字段属于 harness，不属于派发。** `rtol` / `atol`、`golden_data_dir`、`save_kernels` 与 `codegen_only` 是由系统测试 harness 读取的 —— 那条路径会编译、生成 golden 并比对。走 `compiled(...)`、`worker.run(...)` 或注册句柄时，它们不起作用；**尤其是 `codegen_only=True` 在这条路径上并不会阻止派发**，别指望用它来避免一次 launch。（`save_kernels_dir` 是例外：`RunConfig.compile_kwargs()` 会把它作为 `ir.compile` 的 `output_dir` 转发。）
 
 ## 边界情况

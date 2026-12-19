@@ -70,7 +70,7 @@ with compiled.prepare() as rt:
 
 | 方法 | 描述 |
 | ---- | ---- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, disable_pgo=False, disable_pgo_for=(), callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
@@ -103,6 +103,11 @@ mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量�
 - **`config`** 为同一 Worker 上的所有程序设置[环形缓冲区容量](../../dev/05-runtime-ring-sizing.md)。
   将 `RunConfig` 传给 `compiled.prepare`。后续派发可省略容量字段或重复传入相同值。
   修改容量需重新准备 Worker。诊断和 Calendar 模式在派发时指定。
+- **`disable_pgo=True`** 为整个 Worker 关闭在线 Calendar PGO，供 A5 真机或仿真的
+  `host_build_graph` 运行时排查问题。若只关闭指定芯片函数的 PGO，可用
+  `compiled.prepare(disable_pgo_for=["decode"])`。名称对应 `next_levels/<name>/`，
+  主程序和 `extra_compiled` 中的同名函数都会生效。找不到名称时，Worker 启动前会抛出
+  `ValueError`。这些设置在准备阶段确定，不影响 SubWorker。
 - **`persistent=True`** 在多次 Run 之间保留通信域及窗口内容。程序负责信号复用和数据有效性。
   默认情况下 Simpler 在每轮结束后释放通信域。详见 `docs/zh/dev/06-persistent-l3.md`。
 - **`extra_compiled`**——见下方"在同一个 worker 上运行多个程序"。
