@@ -706,7 +706,7 @@ REGISTER_OP("tile.bind_reserved_mat")
     .set_description("Bind a Mat descriptor to the base of a group L1 reservation")
     .set_op_category("CrossCoreOp")
     .add_argument("address", "Base returned by reserve_buffer or import_peer_buffer")
-    .add_argument("shape", "Physical Mat shape")
+    .add_argument("shape", "Static physical Mat shape")
     .set_attr<DataType>("dtype")
     .set_output_memory(MemorySpace::Mat)
     .no_execution_memory_access()
@@ -716,6 +716,8 @@ REGISTER_OP("tile.bind_reserved_mat")
       const auto shape = As<MakeTuple>(args[1]);
       CHECK(addr && addr->dtype_ == DataType::INT32 && shape && shape->elements_.size() == 2)
           << "tile.bind_reserved_mat requires an i32 address and a rank-2 shape";
+      CHECK(As<ConstInt>(shape->elements_[0]) && As<ConstInt>(shape->elements_[1]))
+          << "tile.bind_reserved_mat requires a static physical shape";
       const auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", "tile.bind_reserved_mat");
       return std::make_shared<TileType>(shape->elements_, dtype, std::nullopt, std::nullopt,
                                         MemorySpace::Mat);

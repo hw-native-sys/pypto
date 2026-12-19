@@ -161,6 +161,7 @@ from ._tile_memory import _validate_offsets_shapes as _validate_offsets_shapes
 from ._tile_memory import alloc as alloc
 from ._tile_memory import arange as arange
 from ._tile_memory import assemble as assemble
+from ._tile_memory import bind_reserved_mat as bind_reserved_mat
 from ._tile_memory import bind_scale_addr as bind_scale_addr
 from ._tile_memory import ci as ci
 from ._tile_memory import concat as concat

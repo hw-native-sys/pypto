@@ -442,6 +442,11 @@ kernel 时，把屏障钉到单个 lane —— 两个 lane 拥有不同的流水
 算子名及原生屏障下沉保持不变。独立的 `set_flag` / `wait_flag` 调用仍保留具有
 源、目标方向的流水线事件语义。
 
+`pl.tile.bind_reserved_mat(address, shape, dtype)` 在 A5 上为现有 L1 预留空间创建
+Mat Tile 描述符。传入 `pl.reserve_buffer` 或 `pl.import_peer_buffer` 返回的 INT32
+地址，并指定预留字节范围内的静态二维物理形状。多个描述符可以通过相同的地址借用同一份
+存储，调用方负责同步核组内的读写。
+
 #### 统一算子的跨路径参数 (Cross-path arguments)
 
 统一算子 `pl.<op>` 接受两个层级参数的并集，因此只有*另一条*分发路径才能处理的

@@ -173,6 +173,7 @@ def _register_contracts() -> None:
         _register(f"pld.{name}", f"pld.{name}", requires="ascend.urma_async")
 
     _register("pl.tile.quant_mx_raw", "tile.tquant_mx_raw", requires="ir.mx_quant")
+    _register("pl.tile.bind_reserved_mat", "tile.bind_reserved_mat", gated=True)
     _register("pl.tile.extract_into", "tile.extract_into", gated=True)
     _register(
         "pl.rem",
