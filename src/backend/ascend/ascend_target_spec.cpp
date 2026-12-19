@@ -71,6 +71,7 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
       /*supports_scalar_dcache_bypass=*/false,
       /*supports_atomic_add_bf16=*/true,
       /*supports_intra_block_pipe_s=*/false,
+      /*supports_task_cluster_placement=*/false,
       /*max_intra_block_static_event_id=*/15,
   };
   return spec;
@@ -104,6 +105,7 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
       /*supports_scalar_dcache_bypass=*/true,
       /*supports_atomic_add_bf16=*/false,
       /*supports_intra_block_pipe_s=*/true,
+      /*supports_task_cluster_placement=*/true,
       /*max_intra_block_static_event_id=*/31,
   };
   return spec;

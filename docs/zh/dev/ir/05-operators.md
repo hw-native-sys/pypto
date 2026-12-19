@@ -625,6 +625,8 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 | `system.get_buf` / `system.rls_buf` | A5 核内硬件缓冲区令牌（mode 0） | 一个值在 [0, 31] 内的静态或动态 INDEX 操作数。AIC 支持 M、FIX、MTE1、MTE2，AIV 支持 V、MTE2、MTE3。 |
 | `system.task_invalid` | `TaskId::invalid()` 哨兵——TaskId carry 的 "暂无 producer" 种子 | 无 |
 | `system.task_is_valid` | 测试某个 `TASK_ID` 值是否为有效（非哨兵）handle | 无；唯一位置参数是 TaskId Var |
+| `system.set_task_cluster_pin` | 将 A5 HBG 任务的首个逻辑块固定到指定物理 cluster 基准（`rt_set_task_cluster_pin`） | `cluster_base`（`[0, 65535]` 内 `int`）；唯一位置参数为 `Scalar[TASK_ID]` |
+| `system.set_task_cluster_lease` | 在有序的 A5 HBG 任务对之间保留片上 L1（`1`）和/或 UB（`2`）（`rt_set_task_cluster_lease`） | `space_mask`（`(mask & 3) != 0 && (mask & ~7) == 0`，位 `4` 表示块内局部依赖）；参数为 `(consumer_task_id, producer_task_id)` |
 | `system.available_cluster_count` | 本次运行的 MIX cluster（= AIC）数，由设备读回。结果为 `Scalar[INT32]` | 无 |
 | `system.available_aiv_count` | 本次运行的独立 AIV 核数，由设备读回。结果为 `Scalar[INT32]` | 无 |
 

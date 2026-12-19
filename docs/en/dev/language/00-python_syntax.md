@@ -485,6 +485,16 @@ printer always emits the corresponding `barrier(pipe=...)` spelling. Internal
 IR operator names and native barrier lowering remain unchanged. The separate
 `set_flag` / `wait_flag` calls retain their directional pipeline-event semantics.
 
+On Ascend 950 (A5) under `HOST_BUILD_GRAPH`, `pl.system.set_task_cluster_pin(task_id, cluster_base)`
+pins a submitted outer task to a zero-based physical cluster base, and
+`pl.system.set_task_cluster_lease(consumer_task_id, producer_task_id, space_mask)`
+retains L1 (`1`) and/or lane-local UB (`2`) across an existing dependency edge
+(with optional bit `4` for a proven block-local dependency).
+These operations require matching Simpler headers and a runtime that implements
+`rt_set_task_cluster_pin` and `rt_set_task_cluster_lease`
+([Simpler #3724](https://github.com/hw-native-sys/simpler/pull/3724)).
+With older headers, the generated orchestration fails to compile.
+
 #### Cross-path arguments on unified ops
 
 A unified `pl.<op>` accepts the union of both levels' arguments, so an argument

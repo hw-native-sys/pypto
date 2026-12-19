@@ -446,6 +446,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void EmitBatchedAllocTensors(const std::vector<ir::StmtPtr>& stmts);
 
+  bool EmitTaskClusterPlacement(const ir::CallPtr& call);
+
   void GenerateFunctionCallCode(const ir::CallPtr& call, const std::string& result_var,
                                 bool capture_plain_task_id = false);
 

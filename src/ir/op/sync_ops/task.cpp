@@ -10,6 +10,8 @@
  */
 
 #include <any>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -53,6 +55,14 @@ TypePtr DeduceBoolScalarType(const std::vector<ExprPtr>& args,
   return std::make_shared<ScalarType>(DataType::BOOL);
 }
 
+void CheckPlacementTaskId(const ExprPtr& arg) {
+  const auto scalar = As<ScalarType>(arg->GetType());
+  CHECK_SPAN(scalar && scalar->dtype_ == DataType::TASK_ID, arg->span_)
+      << "Cluster placement requires an original Scalar[TASK_ID] from a dispatch";
+  CHECK_SPAN(!IsOp(As<Call>(arg), "system.task_invalid"), arg->span_)
+      << "Cluster placement requires a valid dispatched TaskId, not None";
+}
+
 }  // namespace
 
 // system.task_invalid — produces an invalid TaskId sentinel.
@@ -94,6 +104,39 @@ REGISTER_OP("system.task_is_valid")
     .set_op_category("TaskOp")
     .add_argument("task_id", "Scalar[TASK_ID] to test")
     .f_deduce_type(DeduceBoolScalarType);
+
+REGISTER_OP("system.set_task_cluster_pin")
+    .set_description("Pin an original HBG task's first logical block to a physical cluster")
+    .set_op_category("TaskOp")
+    .add_argument("task_id", "Original producer or consumer dispatch TaskId")
+    .set_attr<int>("cluster_base")
+    .no_memory_spec()
+    .f_deduce_type([](const auto& args, const auto& kwargs) -> TypePtr {
+      CHECK(args.size() == 1) << "set_task_cluster_pin requires one TaskId";
+      CheckPlacementTaskId(args[0]);
+      const int base = GetRequiredKwarg<int>(kwargs, "cluster_base", "system.set_task_cluster_pin");
+      CHECK_SPAN(base >= 0 && base <= std::numeric_limits<uint16_t>::max(), args[0]->span_)
+          << "cluster_base must fit a uint16_t physical cluster ordinal";
+      return GetUnknownType();
+    });
+
+REGISTER_OP("system.set_task_cluster_lease")
+    .set_description("Attach a local-memory placement lease between two existing HBG tasks")
+    .set_op_category("TaskOp")
+    .add_argument("consumer_task_id", "Original consumer dispatch TaskId")
+    .add_argument("producer_task_id", "Original producer dispatch TaskId")
+    .set_attr<int>("space_mask")
+    .no_memory_spec()
+    .f_deduce_type([](const auto& args, const auto& kwargs) -> TypePtr {
+      CHECK(args.size() == 2) << "set_task_cluster_lease requires consumer and producer TaskIds";
+      CheckPlacementTaskId(args[0]);
+      CheckPlacementTaskId(args[1]);
+      CHECK_SPAN(args[0] != args[1], args[0]->span_) << "A cluster lease must join distinct tasks";
+      const int mask = GetRequiredKwarg<int>(kwargs, "space_mask", "system.set_task_cluster_lease");
+      CHECK_SPAN((mask & 3) != 0 && (mask & ~7) == 0, args[0]->span_)
+          << "space_mask must select L1 (1) or UB (2), with optional block-local dependency (4)";
+      return GetUnknownType();
+    });
 
 }  // namespace ir
 }  // namespace pypto
