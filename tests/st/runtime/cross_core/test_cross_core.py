@@ -16,10 +16,11 @@ Tests:
   V2CNoSplitTest : Vector→Cube, no split.          output = (a + b) @ (a - b)
   C2VLRTest      : Cube→Vector, left-right split.  c += a @ b (parallel over N in blocks)
   C2VUDTest      : Cube→Vector, updown split.      c += a @ b (parallel over N in blocks)
-  C2VNoSplitTest : Cube→Vector, no split.          c += a @ b (parallel over N in blocks)
+  c2v_nosplit    : Cube→Vector, no split.          c += a @ b (parallel over N in blocks)
   BiDirectUDTest : V↔C, updown split.              c += (a+1) @ b (parallel over N in blocks)
   BiDirectLRTest : V↔C, left-right split.          c += (a+1) @ b (parallel over N in blocks)
-  BiDirectNoSplitTest : V↔C, no split.             c += (a+1) @ b (parallel over N in blocks)
+  bidirect_nosplit : V↔C, no split.                c += (a+1) @ b (parallel over N in blocks)
+  bidirect_spmd_nosplit : V↔C, no split.           out = ((a+1) @ b + 1).T per row tile
   MultiPipeNoSplitTest : two explicit V→C pipes with ids 0 and 1.
 """
 
@@ -484,29 +485,13 @@ def test_c2v_receive_wrap(test_runner, _cache_case_run, variant, planner, enable
         assert result.value[-1].same_as(vector.params[-1])
 
 
-class C2VNoSplitTest(PTOTestCase):
-    """Cross-core C2V no-split: c += a @ b (parallel over N in blocks)."""
-
-    __test__ = False
-
-    def get_name(self) -> str:
-        return "cross_core_c2v_nosplit"
-
-    def define_tensors(self) -> list[TensorSpec]:
-        return [
-            TensorSpec("a", [M, K], DataType.FP32, init_value=torch.randn),
-            TensorSpec("b", [K, N], DataType.FP32, init_value=torch.randn),
-            TensorSpec("c", [M, N], DataType.FP32, is_output=True, init_value=torch.randn),
-        ]
-
-    def get_program(self) -> Any:
-        return c2v_nosplit.specialize()
-
-    def compute_expected(self, tensors: dict[str, torch.Tensor], params=None) -> None:
-        a = tensors["a"]
-        b = tensors["b"]
-        c_prev = tensors["c"].clone()
-        tensors["c"][:] = c_prev + torch.matmul(a, b)
+def _nosplit_accumulation_inputs():
+    # Both kernels accumulate into the caller's c. A nonzero input catches lost updates.
+    return {
+        "a": st.randn((M, K), pl.FP32, seed=0),
+        "b": st.randn((K, N), pl.FP32, seed=1),
+        "c": st.randn((M, N), pl.FP32, seed=2),
+    }
 
 
 @pl.jit
@@ -637,33 +622,12 @@ def bidirect_nosplit(
     return c
 
 
-class BiDirectNoSplitTest(PTOTestCase):
-    """Cross-core V->C->V no-split: c += (a+1) @ b (parallel over N in blocks)."""
-
-    __test__ = False
-
-    def get_name(self) -> str:
-        return "cross_core_bidirect_nosplit"
-
-    def define_tensors(self) -> list[TensorSpec]:
-        return [
-            TensorSpec("a", [M, K], DataType.FP32, init_value=torch.randn),
-            TensorSpec("b", [K, N], DataType.FP32, init_value=torch.randn),
-            TensorSpec("c", [M, N], DataType.FP32, is_output=True, init_value=torch.randn),
-        ]
-
-    def get_program(self) -> Any:
-        return bidirect_nosplit.specialize()
-
-    def compute_expected(self, tensors: dict[str, torch.Tensor], params=None) -> None:
-        a = tensors["a"]
-        b = tensors["b"]
-        c_prev = tensors["c"].clone()
-        tensors["c"][:] = c_prev + torch.matmul(a + 1, b)
-
-
-@pl.program
-class BidirectSpmdNoSplitProgram:
+@pl.jit
+def bidirect_spmd_nosplit(
+    a: pl.Tensor[[M, K], pl.FP32],
+    b: pl.Tensor[[K, SPMD_N], pl.FP32],
+    out: pl.Out[pl.Tensor[[M, SPMD_N], pl.FP32]],
+) -> pl.Tensor[[M, SPMD_N], pl.FP32]:
     """Bidirectional cube<->vec + ``tile.transpose`` fused in one no-split scope.
 
     ``out = ((a + 1) @ b + 1).T`` per row-tile. A vector op produces the matmul
@@ -674,49 +638,20 @@ class BidirectSpmdNoSplitProgram:
     that 507018-hangs the AICore unless SplitVectorKernel rewrites it to an empty
     ``tile.create`` (#1761).
     """
-
-    @pl.function(type=pl.FunctionType.Opaque)
-    def main(
-        self,
-        a: pl.Tensor[[M, K], pl.FP32],
-        b: pl.Tensor[[K, SPMD_N], pl.FP32],
-        out: pl.Out[pl.Tensor[[M, SPMD_N], pl.FP32]],
-    ) -> pl.Tensor[[M, SPMD_N], pl.FP32]:
-        for ob in pl.spmd(M // SPMD_ROW_TILE, name_hint="bidirect_spmd"):
-            m0 = ob * SPMD_ROW_TILE
-            a_slice = pl.slice(a, [SPMD_ROW_TILE, K], [m0, 0])
-            a_add = pl.add(a_slice, 1.0)  # vector produces the matmul operand (V->C)
-            c_tile = pl.matmul(a_add, b)  # cube
-            c_vec = pl.add(c_tile, 1.0)  # vector consumes the matmul result (C->V)
-            c_t = pl.transpose(c_vec, axis1=0, axis2=1)  # replayed zero-valid on subblock 1
-            out = pl.assemble(out, c_t, [m0, 0])
-        return out
+    for ob in pl.spmd(M // SPMD_ROW_TILE, name_hint="bidirect_spmd"):
+        m0 = ob * SPMD_ROW_TILE
+        a_slice = pl.slice(a, [SPMD_ROW_TILE, K], [m0, 0])
+        a_add = pl.add(a_slice, 1.0)  # vector produces the matmul operand (V->C)
+        c_tile = pl.matmul(a_add, b)  # cube
+        c_vec = pl.add(c_tile, 1.0)  # vector consumes the matmul result (C->V)
+        c_t = pl.transpose(c_vec, axis1=0, axis2=1)  # replayed zero-valid on subblock 1
+        out = pl.assemble(out, c_t, [m0, 0])
+    return out
 
 
-class BidirectSpmdNoSplitTest(PTOTestCase):
-    """Cross-core V<->C bidirectional + transpose, no split, in one pl.spmd scope."""
-
-    __test__ = False
-
-    def get_name(self) -> str:
-        return "cross_core_bidirect_spmd_nosplit"
-
-    def define_tensors(self) -> list[TensorSpec]:
-        return [
-            TensorSpec("a", [M, K], DataType.FP32, init_value=torch.randn),
-            TensorSpec("b", [K, SPMD_N], DataType.FP32, init_value=torch.randn),
-            TensorSpec("out", [M, SPMD_N], DataType.FP32, is_output=True, init_value=torch.randn),
-        ]
-
-    def get_program(self) -> Any:
-        return BidirectSpmdNoSplitProgram
-
-    def compute_expected(self, tensors: dict[str, torch.Tensor], params=None) -> None:
-        a = tensors["a"]
-        b = tensors["b"]
-        for m0 in range(0, M, SPMD_ROW_TILE):
-            c = torch.matmul(a[m0 : m0 + SPMD_ROW_TILE] + 1.0, b) + 1.0
-            tensors["out"][m0 : m0 + SPMD_ROW_TILE] = c.t()
+def _bidirect_spmd_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    # Each SPMD block transposes its own square tile before the rows are concatenated.
+    return torch.cat([((rows + 1.0) @ tensors["b"] + 1.0).T for rows in tensors["a"].split(SPMD_ROW_TILE)])
 
 
 @pl.program
@@ -1003,12 +938,18 @@ class TestCrossCore:
         result = test_runner.run(C2VUDTest())
         assert result.passed, f"Cross-core C2V updown compilation failed: {result.error}"
 
-    # Re-enable on A5 hardware once the pinned PTO-ISA fixes no-split error 507018.
-    @pytest.mark.platforms("a2a3", "a2a3sim", "a5sim")
-    def test_tpop_c2v_nosplit(self, test_runner):
+    @pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+    @st.cases(
+        st.case(
+            c2v_nosplit,
+            inputs=_nosplit_accumulation_inputs(),
+            name="cross_core_c2v_nosplit",
+            golden=lambda t: t["c"] + t["a"] @ t["b"],
+        )
+    )
+    def test_tpop_c2v_nosplit(self, case_run):
         """C2V no-split pipe: compile through full pipeline and verify correctness."""
-        result = test_runner.run(C2VNoSplitTest())
-        assert result.passed, f"Cross-core C2V no-split compilation failed: {result.error}"
+        case_run.assert_passed()
 
     def test_tpop_bidirect_updown(self, test_runner):
         """Bidirect updown pipe: compile through full pipeline and verify correctness."""
@@ -1020,23 +961,39 @@ class TestCrossCore:
         result = test_runner.run(BiDirectLRTest())
         assert result.passed, f"Cross-core bidirect left-right compilation failed: {result.error}"
 
-    # Re-enable on A5 hardware once the pinned PTO-ISA fixes no-split error 507018.
-    @pytest.mark.platforms("a2a3", "a2a3sim", "a5sim")
-    def test_tpop_bidirect_nosplit(self, test_runner):
+    @pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+    @st.cases(
+        st.case(
+            bidirect_nosplit,
+            inputs=_nosplit_accumulation_inputs(),
+            name="cross_core_bidirect_nosplit",
+            golden=lambda t: t["c"] + (t["a"] + 1) @ t["b"],
+        )
+    )
+    def test_tpop_bidirect_nosplit(self, case_run):
         """Bidirect no-split pipe: compile through full pipeline and verify correctness."""
-        result = test_runner.run(BiDirectNoSplitTest())
-        assert result.passed, f"Cross-core bidirect no-split compilation failed: {result.error}"
+        case_run.assert_passed()
 
-    # Re-enable on A5 hardware once the pinned PTO-ISA fixes no-split error 507018.
-    @pytest.mark.platforms("a2a3", "a2a3sim", "a5sim")
-    def test_tpop_bidirect_spmd_nosplit(self, test_runner):
+    @pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+    @st.cases(
+        st.case(
+            bidirect_spmd_nosplit,
+            inputs={
+                "a": st.randn((M, K), pl.FP32, seed=0),
+                "b": st.randn((K, SPMD_N), pl.FP32, seed=1),
+                "out": st.randn((M, SPMD_N), pl.FP32, seed=2),
+            },
+            name="cross_core_bidirect_spmd_nosplit",
+            golden=_bidirect_spmd_golden,
+        )
+    )
+    def test_tpop_bidirect_spmd_nosplit(self, case_run):
         """Bidirect cube<->vec + transpose fused in one no-split pl.spmd scope.
 
         On-board guard for #1761: the secondary-subblock replay of the scope's
         ``tile.transpose`` must not 507018-hang the AICore.
         """
-        result = test_runner.run(BidirectSpmdNoSplitTest())
-        assert result.passed, f"Cross-core bidirect spmd no-split failed: {result.error}"
+        case_run.assert_passed()
 
     def test_multiple_pipes_nosplit(self, test_runner):
         """Explicit multiple pipe ids: compile through full pipeline and verify correctness."""
