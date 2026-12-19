@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_DSA_MEMREF_DSA_ADAPTER_H_
 
 #include <cstdint>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,7 +39,7 @@ namespace dsa_adapter {
 using MemRefWithSpace = std::pair<MemRefPtr, MemorySpace>;
 
 /**
- * @brief In-memory DSA-RP problem and transient writeback information.
+ * @brief One memory space and its transient IR correspondence.
  *
  * No schema or filesystem representation is involved. ``pipeline_pairs`` are
  * exactly the hard separations that become legal if pipeline intent must be
@@ -50,13 +51,13 @@ struct PreparedProblem {
   std::vector<dsa::Separation> pipeline_pairs;
 };
 
-/**
- * @brief Translate PyPTO allocation facts into the narrow in-tree DSA-RP model.
- */
-[[nodiscard]] PreparedProblem BuildProblem(
+using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
+using SolutionsBySpace = std::map<MemorySpace, dsa::DsaSolution>;
+
+/// Analyze the function once and partition its allocation facts by physical memory space.
+[[nodiscard]] PreparedProblems BuildProblems(
     const FunctionPtr& func, const AllocationPlan& allocation_plan, const MemoryAllocatorPolicy& policy,
-    const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space,
-    const std::unordered_map<MemorySpace, uint64_t>& pool_caps, const backend::Backend* backend);
+    const std::unordered_map<MemorySpace, uint64_t>& reserved_end_by_space, const backend::Backend* backend);
 
 /**
  * @brief Remove only pipeline-only hard relations and price the newly legal reuse.
@@ -70,7 +71,7 @@ struct PreparedProblem {
  * ``relative_offsets``, which must cover every MemRef in ``memrefs``.
  */
 [[nodiscard]] std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(
-    const PreparedProblem& prepared, const dsa::DsaSolution& solution,
+    const PreparedProblems& problems, const SolutionsBySpace& solutions,
     const std::vector<MemRefWithSpace>& memrefs, const MemoryAllocatorPolicy& policy,
     const RelativeMemRefOffsets& relative_offsets);
 

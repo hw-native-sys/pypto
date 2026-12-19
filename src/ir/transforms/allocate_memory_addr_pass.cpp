@@ -50,7 +50,6 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
-#include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memory_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -507,6 +506,56 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
   return memref_pairs;
 }
 
+// Keep strict search and any pipeline relaxation local to this memory space.
+// A tight Right allocation must never relax affordable Left stage pairs.
+dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
+                               const dsa_adapter::PreparedProblem& prepared) {
+  const dsa::CanonicalGreedySolver solver;
+  std::optional<dsa::DsaProblem> relaxed;
+  dsa::DsaResult result = solver.Solve(prepared.strict_problem);
+  if ((result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted) &&
+      !prepared.pipeline_pairs.empty()) {
+    relaxed = dsa_adapter::RelaxPipelineIntent(prepared);
+    result = solver.Solve(*relaxed);
+  }
+
+  INTERNAL_CHECK_SPAN(result.status != dsa::SolveStatus::kInvalidSolution, func->span_)
+      << "DSA-RP produced an invalid solution for '" << func->name_ << "' in " << MemorySpaceToString(space)
+      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
+  CHECK_SPAN(result.status == dsa::SolveStatus::kFeasible, func->span_)
+      << "DSA-RP could not find a placement for '" << func->name_ << "' within the "
+      << MemorySpaceToString(space) << " capacity"
+      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
+  INTERNAL_CHECK_SPAN(result.solution.has_value(), func->span_)
+      << "DSA-RP reported a feasible result without a placement";
+
+  // Revalidate at the compiler boundary even though the in-tree solver
+  // validates its own incumbent. This keeps writeback independent of solver
+  // bookkeeping and catches future solver implementations that violate the
+  // shared solution contract.
+  const auto& solved_problem = relaxed ? *relaxed : prepared.strict_problem;
+  const std::vector<std::string> validation = dsa::ValidateSolution(solved_problem, *result.solution);
+  INTERNAL_CHECK_SPAN(validation.empty(), func->span_)
+      << "Independent validation rejected DSA-RP placement for '" << func->name_
+      << "': " << validation.front();
+
+  const size_t active_pipeline_pairs =
+      dsa::CountOverlappingPairs(prepared.strict_problem, *result.solution, prepared.pipeline_pairs);
+  if (active_pipeline_pairs != 0) {
+    std::ostringstream message;
+    message << "DSA-RP's bounded strict search did not retain all software-pipeline buffer "
+               "separations for '"
+            << func->name_ << "' in " << MemorySpaceToString(space) << ". " << active_pipeline_pairs << " of "
+            << prepared.pipeline_pairs.size()
+            << " relaxed pair(s) reuse physical storage. Pipeline overlap may be reduced.";
+    EmitDiagnostics({Diagnostic(DiagnosticSeverity::PerfHint, "AllocateMemoryAddr", 0, "PH-DSA-001",
+                                message.str(), func->span_)},
+                    "AllocateMemoryAddr");
+  }
+
+  return std::move(*result.solution);
+}
+
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
     const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
@@ -520,62 +569,18 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
-  std::unordered_map<MemorySpace, uint64_t> pool_caps;
   const backend::Backend* active_backend =
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
-  if (active_backend != nullptr) {
-    for (const LifetimeInterval& lifetime : allocation_plan.intervals) {
-      if (pool_caps.count(lifetime.memory_space) != 0) continue;
-      const uint64_t capacity = active_backend->GetMemSize(lifetime.memory_space);
-      if (capacity > 0) pool_caps[lifetime.memory_space] = capacity;
-    }
+  const auto problems =
+      dsa_adapter::BuildProblems(func, allocation_plan, policy, reserved_end_by_space, active_backend);
+  if (problems.empty()) return {};
+
+  dsa_adapter::SolutionsBySpace solutions;
+  for (const auto& [space, prepared] : problems) {
+    solutions.emplace(space, SolveDsaSpace(func, space, prepared));
   }
 
-  const dsa_adapter::PreparedProblem prepared = dsa_adapter::BuildProblem(
-      func, allocation_plan, policy, reserved_end_by_space, pool_caps, active_backend);
-  if (prepared.strict_problem.buffers.empty()) return {};
-
-  const dsa::CanonicalGreedySolver solver;
-  dsa::DsaProblem solved_problem = prepared.strict_problem;
-  dsa::DsaResult result = solver.Solve(solved_problem);
-  if ((result.status == dsa::SolveStatus::kNoFit || result.status == dsa::SolveStatus::kSearchExhausted) &&
-      !prepared.pipeline_pairs.empty()) {
-    solved_problem = dsa_adapter::RelaxPipelineIntent(prepared);
-    result = solver.Solve(solved_problem);
-  }
-
-  INTERNAL_CHECK_SPAN(result.status != dsa::SolveStatus::kInvalidProblem, func->span_)
-      << "DSA-RP constructed or produced invalid state for '" << func->name_ << "'"
-      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
-  CHECK_SPAN(result.status == dsa::SolveStatus::kFeasible, func->span_)
-      << "DSA-RP could not find a placement for '" << func->name_ << "' within the on-chip memory capacities"
-      << (result.diagnostics.empty() ? std::string() : ": " + result.diagnostics.front());
-  INTERNAL_CHECK_SPAN(result.solution.has_value(), func->span_)
-      << "DSA-RP reported a feasible result without a placement";
-
-  // Revalidate at the compiler boundary even though the in-tree solver
-  // validates its own incumbent. This keeps writeback independent of solver
-  // bookkeeping and catches future solver implementations that violate the
-  // shared solution contract.
-  const std::vector<std::string> validation = dsa::ValidateSolution(solved_problem, *result.solution);
-  INTERNAL_CHECK_SPAN(validation.empty(), func->span_)
-      << "Independent validation rejected DSA-RP placement for '" << func->name_
-      << "': " << validation.front();
-
-  const size_t active_pipeline_pairs =
-      dsa::CountOverlappingPairs(prepared.strict_problem, *result.solution, prepared.pipeline_pairs);
-  if (active_pipeline_pairs != 0) {
-    std::ostringstream message;
-    message << "DSA-RP's bounded strict search did not retain all software-pipeline buffer "
-               "separations for '"
-            << func->name_ << "'; " << active_pipeline_pairs << " of " << prepared.pipeline_pairs.size()
-            << " relaxed pair(s) reuse physical storage. Pipeline overlap may be reduced.";
-    EmitDiagnostics({Diagnostic(DiagnosticSeverity::PerfHint, "AllocateMemoryAddr", 0, "PH-DSA-001",
-                                message.str(), func->span_)},
-                    "AllocateMemoryAddr");
-  }
-
-  return dsa_adapter::BuildMemRefReplacements(prepared, *result.solution, memrefs, policy, relative_offsets);
+  return dsa_adapter::BuildMemRefReplacements(problems, solutions, memrefs, policy, relative_offsets);
 }
 
 /**

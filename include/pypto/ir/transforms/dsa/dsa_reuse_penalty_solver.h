@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,21 +30,20 @@ namespace dsa {
  * @brief IR-independent capacity-constrained DSA with weighted reuse penalties.
  *
  * The model is deliberately limited to the structure produced by PyPTO after
- * semantic aliases have been materialized: each buffer belongs to one fixed
- * memory pool and has one conservative half-open lifetime. Correctness
+ * semantic aliases have been materialized. Each problem covers a single
+ * address space. Buffers have conservative half-open lifetimes. Correctness
  * constraints are hard. A reuse penalty is activated when two lifetime-
  * compatible buffers occupy overlapping byte ranges.
  *
  * For n buffers, R configured orders, W paired windows and a bounded
- * number of reserved ranges per pool, constructive search takes
+ * number of reserved ranges, constructive search takes
  * O(R * (n^2 + W) log(n + W)). Each order sweeps sorted hard and soft
  * boundaries. The explicit conflict graph can itself have O(n^2) edges.
  * If every constructive order fails, a feasibility-only fallback tests at
- * most the configured number of aligned candidates across all pools.
+ * most the configured number of aligned candidates per solve.
  */
 
 using BufferId = uint32_t;
-using PoolId = int32_t;
 
 struct Interval {
   int64_t begin = 0;
@@ -59,17 +59,10 @@ struct AddressRange {
   uint64_t end = 0;
 };
 
-struct Pool {
-  PoolId id = 0;
-  uint64_t capacity = 0;
-  std::vector<AddressRange> reserved_ranges;
-};
-
 struct Buffer {
   BufferId id = 0;
   uint64_t size = 0;
   uint64_t alignment = 1;
-  PoolId pool = 0;
   Interval lifetime;
 };
 
@@ -105,12 +98,42 @@ struct ReusePenalty {
   std::vector<PairedReuseWindow> windows{};
 };
 
-struct DsaProblem {
-  std::vector<Pool> pools;
-  std::vector<Buffer> buffers;
-  std::vector<Separation> separations;
-  std::vector<ReusePenalty> reuse_penalties;
-  std::vector<SameBaseOrDisjoint> same_base_or_disjoint{};
+/// One address space. A failed insertion leaves the instance unchanged.
+/// Buffers precede their edges and their geometry cannot change afterwards.
+/// Capacity constrains solutions, so an oversized buffer is a valid input.
+class DsaProblem {
+ public:
+  [[nodiscard]] static std::optional<DsaProblem> Create(uint64_t capacity);
+  [[nodiscard]] bool Reserve(AddressRange range);
+  [[nodiscard]] bool AddBuffer(Buffer buffer);
+  [[nodiscard]] bool AddSeparation(Separation pair);
+  [[nodiscard]] bool AddSameBaseOrDisjoint(SameBaseOrDisjoint pair);
+  [[nodiscard]] bool AddReusePenalty(const ReusePenalty& penalty);
+
+  [[nodiscard]] uint64_t Capacity() const { return capacity_; }
+  [[nodiscard]] const auto& ReservedRanges() const { return reserved_ranges_; }
+  [[nodiscard]] const auto& Buffers() const { return buffers_; }
+  [[nodiscard]] const auto& Separations() const { return separations_; }
+  [[nodiscard]] const auto& SameBaseOrDisjointPairs() const { return same_base_or_disjoint_; }
+  [[nodiscard]] const auto& ReusePenalties() const { return reuse_penalties_; }
+  [[nodiscard]] const Buffer* Find(BufferId id) const;
+  /// For endpoints of edges already admitted to this problem.
+  [[nodiscard]] size_t IndexOf(BufferId id) const { return index_.at(id); }
+
+  /// Only the caller knows which hard constraints are policy-relaxable.
+  [[nodiscard]] std::optional<DsaProblem> RelaxSeparationsToPenalties(
+      const std::vector<Separation>& relaxable, uint64_t weight) const;
+
+ private:
+  explicit DsaProblem(uint64_t capacity) : capacity_(capacity) {}
+  uint64_t capacity_;
+  uint64_t total_weight_ = 0;
+  std::unordered_map<BufferId, size_t> index_;
+  std::vector<AddressRange> reserved_ranges_;
+  std::vector<Buffer> buffers_;
+  std::vector<Separation> separations_;
+  std::vector<ReusePenalty> reuse_penalties_;
+  std::vector<SameBaseOrDisjoint> same_base_or_disjoint_;
 };
 
 struct DsaSolution {
@@ -122,18 +145,11 @@ struct DsaSolution {
   }
 };
 
-struct ObjectiveValue {
-  uint64_t reuse_cost = 0;
-  uint64_t total_peak = 0;
-  uint64_t max_peak = 0;
-  std::map<PoolId, uint64_t> peak_by_pool;
-};
-
 enum class SolveStatus {
   kFeasible,
   // Complete exact fallback proved that no capacity-fitting placement exists.
   kNoFit,
-  kInvalidProblem,
+  kInvalidSolution,
   // The constructive search failed and the exact fallback reached its fixed
   // work budget before proving feasibility or infeasibility.
   kSearchExhausted,
@@ -151,9 +167,9 @@ struct SolverStatistics {
 };
 
 struct DsaResult {
-  SolveStatus status = SolveStatus::kInvalidProblem;
+  SolveStatus status = SolveStatus::kInvalidSolution;
   std::optional<DsaSolution> solution;
-  ObjectiveValue objective;
+  uint64_t reuse_cost = 0;
   SolverStatistics statistics;
   std::vector<std::string> diagnostics;
 };
@@ -173,12 +189,12 @@ struct CanonicalGreedyOptions {
  * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
  * incident-weight orders plus deterministic seeded restarts.
  *
- * A capacity-fitting penalty-blind first-fit result is retained as an
- * incumbent. Consequently, canonical greedy never discards a placement known
- * to fit merely because one of its locally greedy orders gets stuck.
- * If first fit and all priced orders fail, the solver retries without soft
- * costs, including orders generated independently of those costs. It compares
- * all recovered placements using the original objective. If no incumbent exists, backtracking
+ * Size-ordered first fit is another heuristic attempt. It ignores penalties
+ * when choosing addresses, then competes under the same objective as every
+ * other attempt. Only a strictly lower reuse cost replaces the incumbent.
+ * If first fit and all priced orders fail, the solver retries
+ * without soft costs, including orders generated independently of those costs.
+ * If no feasible placement has been found, backtracking
  * explores every aligned address up to a fixed candidate budget. It either
  * returns a witness, proves no fit, or reports search exhaustion explicitly.
  */
@@ -193,13 +209,6 @@ class CanonicalGreedySolver {
 };
 
 /**
- * @brief Validate the model independently of the placement algorithm.
- *
- * An empty result means the problem is well formed.
- */
-[[nodiscard]] std::vector<std::string> ValidateProblem(const DsaProblem& problem);
-
-/**
  * @brief Recompute every structural and capacity invariant for a solution.
  *
  * An empty result means the solution is valid.
@@ -207,24 +216,15 @@ class CanonicalGreedySolver {
 [[nodiscard]] std::vector<std::string> ValidateSolution(const DsaProblem& problem,
                                                         const DsaSolution& solution);
 
-/**
- * @brief Recompute activated reuse cost and per-pool peaks from geometry.
- */
-[[nodiscard]] ObjectiveValue EvaluateObjective(const DsaProblem& problem, const DsaSolution& solution);
+/// Sum the weights of active reuse edges, charging each record once.
+[[nodiscard]] uint64_t EvaluateReuseCost(const DsaProblem& problem, const DsaSolution& solution);
+
+/// High-water mark in bytes for diagnostics only.
+[[nodiscard]] uint64_t PeakUsage(const DsaProblem& problem, const DsaSolution& solution);
 
 /// Return the weight charged by each reuse penalty, in problem order.
 [[nodiscard]] std::vector<uint64_t> EvaluateReusePenaltyContributions(const DsaProblem& problem,
                                                                       const DsaSolution& solution);
-
-/**
- * @brief Replace selected hard separations with weighted soft penalties.
- *
- * The caller is responsible for selecting only policy-relaxable relations.
- * All other hard separations remain unchanged.
- */
-[[nodiscard]] DsaProblem RelaxSeparationsToPenalties(const DsaProblem& problem,
-                                                     const std::vector<Separation>& relaxable,
-                                                     uint64_t weight);
 
 /**
  * @brief Count selected pairs whose placed byte ranges overlap.

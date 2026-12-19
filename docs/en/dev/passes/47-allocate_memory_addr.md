@@ -77,9 +77,11 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 ### DSA-RP policy
 
-Each on-chip memory space is an independent fixed-capacity arena. One
-post-alias allocation identity becomes one buffer with byte size, alignment,
-and a conservative half-open lifetime. The problem has:
+The adapter builds one `DsaProblem` per allocated on-chip memory space. Each
+instance owns its capacity, reserved ranges and local buffer IDs. The solver
+orders and places only buffers from that space. Each post-alias allocation
+identity becomes one buffer with byte size, alignment and a conservative
+half-open lifetime. The problem has:
 
 - **hard constraints** for lifetime interference, reserved ranges, semantic
   no-alias rules, target hazards, and requested pipeline-stage separation.
@@ -116,26 +118,34 @@ windows relative to the two buffer bases. If any pair overlaps after
 placement, the record contributes its weight once. Separate records add.
 An empty window list selects whole-buffer overlap.
 
-Canonical greedy tries aligned boundaries of legal base ranges and penalty
-windows. Within each order it minimizes incremental penalty, then address.
-Across orders it minimizes reuse cost, then total peak and maximum pool peak.
-A feasible first-fit placement remains a candidate throughout. If first fit
-and all priced orders fail, the solver retries with penalties disabled,
-including orders generated independently of the weights. It compares every
-feasible retry using the original penalties and the same peak tie-breakers.
+Construction enforces the model invariants. Each space starts with a positive
+capacity. Insert buffers before their relations. An insertion rejects invalid
+geometry, unknown endpoints, invalid byte windows or total weight overflow
+without changing the problem. A well-formed problem may still be infeasible.
+The solver consumes the completed instance directly.
+
+The only objective is the sum of active reuse penalties. The solver tries
+size-ordered first fit first. Canonical greedy then considers aligned boundaries
+of legal base ranges and penalty windows. Within each order it minimizes
+incremental penalty and chooses the lowest address on a tie. Across complete
+placements, only a strictly lower cost replaces the incumbent. Peak usage is
+diagnostic only. If all attempts fail, the solver retries without penalties,
+including orders generated independently of the weights. Every feasible
+retry competes under the original penalties and the same tie rule.
 
 If no constructive order fits, a backtracking search tries aligned addresses
 until it finds a feasible placement, rules out every placement in a pool
 (`kNoFit`), or reaches the candidate budget (`kSearchExhausted`). The default
-limit is 100,000 candidates across all pools per solve. This fallback seeks
+limit is 100,000 candidates per space per solve. This fallback seeks
 feasibility only. The allocator validates every selected placement before
 writeback.
 
-Pipeline intent uses a strict-then-soft policy.
+Pipeline intent uses a strict-then-soft policy independently in each space.
 
 1. Run the solver with all requested pipeline separations hard.
 2. On either `kNoFit` or `kSearchExhausted`, relax only separations whose
-   sole reason is pipeline intent, add unit reuse penalties and solve again.
+   sole reason is pipeline intent, add unit reuse penalties and solve again
+   in that space. Other spaces keep their own strict constraints and results.
 3. Emit the `PH-DSA-001` performance diagnostic if the selected placement
    overlaps a relaxed pair. Semantic and target-hazard separations stay hard.
    If the relaxed search also fails, the diagnostic distinguishes proven
@@ -223,7 +233,7 @@ Pass AllocateMemoryAddr();
 - `AllocateMemoryAddresses` assigns sequential aligned addresses per memory space using a `MemoryAllocatorPolicy`
 - `dsa_adapter::BuildDsaAllocationPlan` derives conservative lifetimes and
   mandatory separations in `src/ir/transforms/dsa/allocation_plan.cpp`
-- `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model
+- `dsa_adapter::BuildProblems` partitions the allocation facts and reuse penalties by memory space
 - `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result
 - `MemRefUpdateMutator` updates MemRefs in variable and expression types and
