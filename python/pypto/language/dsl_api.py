@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union, cast, overload
+from dataclasses import KW_ONLY, dataclass
+from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, Union, cast, overload
 
 if TYPE_CHECKING:
+    from typing_extensions import Unpack
+
     from pypto.language.typing import Array, Tensor, Tile
     from pypto.pypto_core import ir
 
@@ -1398,6 +1401,15 @@ def split_aiv(n: int, *, mode: ir.SplitMode) -> SplitAivContext:
     return SplitAivContext(n=n, mode=mode)
 
 
+class _AtTaskArgs(TypedDict, total=False):
+    """Optional lists attached to the dispatch produced by pl.at."""
+
+    deps: list[Any] | None
+    no_dep_args: list[Any] | None
+    dumps: list[Any] | None
+
+
+@dataclass(eq=False, repr=False)
 class AtContext:
     """Context manager for hierarchy-level scope.
 
@@ -1408,30 +1420,18 @@ class AtContext:
     - ScopeStmt(Hierarchy) for all other levels
     """
 
-    def __init__(
-        self,
-        level: ir.Level,
-        role: ir.Role | None = None,
-        *,
-        optimizations: list[Optimization] | None = None,
-        deps: list[Any] | None = None,
-        no_dep_args: list[Any] | None = None,
-        dumps: list[Any] | None = None,
-        allow_early_resolve: bool = False,
-        predicate: Any = None,
-        name_hint: str = "",
-        windowize: bool = False,
-    ) -> None:
-        self.level = level
-        self.role = role
-        self.optimizations = optimizations
-        self.deps = deps
-        self.no_dep_args = no_dep_args
-        self.dumps = dumps
-        self.allow_early_resolve = allow_early_resolve
-        self.predicate = predicate
-        self.name_hint = name_hint
-        self.windowize = windowize
+    level: ir.Level
+    role: ir.Role | None = None
+    _: KW_ONLY
+    worker: int | Scalar | _ir.Expr | None = None
+    optimizations: list[Optimization] | None = None
+    deps: list[Any] | None = None
+    no_dep_args: list[Any] | None = None
+    dumps: list[Any] | None = None
+    allow_early_resolve: bool = False
+    predicate: Any = None
+    name_hint: str = ""
+    windowize: bool = False
 
     def __enter__(self) -> Any:
         # The parser intercepts the ``with pl.at(...) [as tid]:`` pattern and
@@ -1450,14 +1450,13 @@ def at(
     level: ir.Level,
     role: ir.Role | None = None,
     *,
+    worker: int | Scalar | _ir.Expr | None = None,
     optimizations: list[Optimization] | None = None,
-    deps: list[Any] | None = None,
-    no_dep_args: list[Any] | None = None,
-    dumps: list[Any] | None = None,
     allow_early_resolve: bool = False,
     predicate: Any = None,
     name_hint: str = "",
     windowize: bool = False,
+    **task_args: Unpack[_AtTaskArgs],
 ) -> AtContext:
     """Mark a region of code for execution at a specific hierarchy level.
 
@@ -1472,6 +1471,8 @@ def at(
     Args:
         level: Target hierarchy level (e.g. pl.Level.HOST, pl.Level.CORE_GROUP).
         role: Function role (Orchestrator or Worker). Default: None.
+        worker: Logical chip worker index. Required for a CHIP Orchestrator
+            scope inside HOST orchestration. Omit for other scope kinds.
         optimizations: Optional list literal of optimization entries. Each
             entry must be ``pl.split(mode)`` — written inline at the call
             site, since the DSL parser inspects the AST and does not accept
@@ -1558,9 +1559,10 @@ def at(
         ...            optimizations=[pl.split(pl.SplitMode.UP_DOWN)]):
         ...     y = pl.ops.add(x, x)
 
-        >>> # Hierarchy scope (unchanged behavior):
-        >>> with pl.at(level=pl.Level.HOST, role=pl.Role.SubWorker):
-        ...     y = pl.add(x, x)
+        >>> # Inline CHIP dispatch from the HOST orchestrator:
+        >>> with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=0):
+        ...     with pl.at(level=pl.Level.CORE_GROUP):
+        ...         y = pl.add(x, x)
 
         >>> # Conditionally dispatched InCore scope — the scheduler reads
         >>> # rc[0, 0] at the dispatch point and skips the task when it is 0:
@@ -1573,14 +1575,13 @@ def at(
     return AtContext(
         level,
         role,
+        worker=worker,
         optimizations=optimizations,
-        deps=deps,
-        no_dep_args=no_dep_args,
-        dumps=dumps,
         allow_early_resolve=allow_early_resolve,
         predicate=predicate,
         name_hint=name_hint,
         windowize=windowize,
+        **task_args,
     )
 
 

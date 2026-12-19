@@ -87,7 +87,7 @@ class InspectProgram:
         b: pl.Tensor[[128, 128], pl.FP32],
         f: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
-        out_f: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch(a, b, f)
+        out_f: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch(a, b, f, worker=0)
         self.inspect_result(out_f)
         return out_f
 
@@ -136,14 +136,16 @@ def run_with_callback(*, direct: bool = False) -> None:
             runtime=exported.runtime_name,
             device_ids=[0],
             num_sub_workers=len(sub_workers),
-            enable_sdma=exported.enable_sdma,
             l2_transport="mailbox",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             subs = {name: worker.register(fn) for name, fn in sub_workers.items()}
             worker.init()
+            from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
+
+            bound = bind_host_tensors(worker, tensors)
             worker.run(
-                exported.bind(tensors=tensors, callables=chips, sub_ids=subs, keepalive=[], world_size=1)
+                exported.bind(tensors=bound, callables=chips, sub_ids=subs, keepalive=[], world_size=1)
             )
     else:
         with compiled.prepare(callbacks=callbacks) as rt:

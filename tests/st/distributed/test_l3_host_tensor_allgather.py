@@ -282,31 +282,16 @@ class TestL3HostTensorAllGather:
         orch_src = (case_run.work_dir / "orchestration" / "host_orch.py").read_text()
         # The runtime tracks dependencies by storage base. Rows of one tensor would
         # serialize all ranks, so each rank needs its own allocation to make progress.
-        assert re.search(r'_ord"\] = \[torch\.zeros\(.*for _ in range\(', orch_src), (
-            "comm ordering token is not a per-rank list of separate allocations"
-        )
-        # The builtin submits separately from publish_orch and consume_orch. All three
-        # must carry the same per-rank token or a wait can run before its producer and deadlock.
-        submits = [
-            line
-            for line in orch_src.splitlines()
-            if "_submit_chip(" in line or "orch.submit_next_level(" in line
-        ]
+        token = re.search(r'yield "([^"]+_ord)", .*, max\(world_size, 1\)', orch_src)
+        assert token is not None, "expected a separate ordering token per rank"
+        submits = [line for line in orch_src.splitlines() if "orch.submit_next_level(" in line]
         assert any("builtin.tensor.allgather" in line for line in submits), submits
         for submit in submits:
-            match = re.search(r"(_ta_\d+)", submit)
-            assert match is not None, submit
-            ta_var = match.group(1)
-            token_lines = [
-                line.strip()
-                for line in orch_src.splitlines()
-                if line.strip().startswith(f"{ta_var}.add_tensor(") and '_ord"][' in line
-            ]
-            assert token_lines, f"dispatch without an ordering token: {submit.strip()}"
-            for token in token_lines:
-                assert "make_tensor_arg(orch._worker, " in token, (
-                    f"ordering token is not a well-formed make_tensor_arg call: {token}"
-                )
+            dispatch = re.search(r"(_ta_\d+), config, worker=(\w+)", submit)
+            assert dispatch is not None, submit
+            args, rank = dispatch.groups()
+            expected_token = f'{args}.add_tensor(tensors["{token.group(1)}"][{rank}], TensorArgType.INOUT)'
+            assert expected_token in orch_src, f"dispatch without its per-rank token: {submit.strip()}"
 
     @st.cases(_make_allgather_reuse_param(2), _make_allgather_reuse_param(4))
     def test_host_tensor_allgather_signal_reuse(self, case_run):

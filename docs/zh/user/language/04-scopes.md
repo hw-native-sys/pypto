@@ -69,6 +69,10 @@ torch.testing.assert_close(out, X * 2.0, rtol=1e-4, atol=1e-4)
 
 ### `pl.at`
 
+在 HOST 编排中，内联 CHIP 编排必须指定逻辑 worker。
+例如，`with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=0):`
+将代码块下发到配置中的第一张卡。详见[分布式执行](../distributed/03-execution.md)。
+
 `level=` 选择层级。`pl.Level.CORE_GROUP` 是产生 InCore 作用域的那个，该区域在编译时会变成一个独立的 kernel 函数。
 
 两个可选关键字塑造这个被 outline 的 kernel：

@@ -417,12 +417,14 @@ class CallParser:
         # Placement is the logical immediate-child selector, including legacy
         # device spellings recovered from dispatch attrs.
         worker_expr = self.dispatch.parse_dispatch_worker_kwarg(keywords, extra_attrs, func_obj, span)
-        if worker_expr is not None:
-            caller_level = self.dispatch.regions.effective_level
+        caller_level = self.dispatch.regions.effective_level
+        if worker_expr is not None or (
+            caller_level is not None and caller_level.value == ir.Level.HOST.value
+        ):
             if func_obj is None:
-                self.bindings.pending_placements.append((caller_level, gvar, span))
+                self.bindings.pending_placements.append((caller_level, gvar, span, worker_expr is not None))
             else:
-                validate_placement_callee(caller_level, func_obj, span)
+                validate_placement_callee(caller_level, func_obj, span, has_worker=worker_expr is not None)
         # ``pl.spmd_submit`` parses the SPMD launch spec (``core_num=`` /
         # ``sync_start=``) into a (positive int Expr, bool) pair recorded on
         # the resulting Submit.

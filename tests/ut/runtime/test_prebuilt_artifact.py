@@ -252,7 +252,7 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _write(
         tmp_path / "orchestration/host_orch.py",
-        "def _alloc_intermediates(tensors, world_size=1): tensors['scratch'] = [0] * world_size\n"
+        "def _intermediate_specs(world_size): yield 'scratch', (1,), 'int32', world_size\n"
         "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
         "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
         "entry._pypto_distributed_entry = True\n",
@@ -260,10 +260,6 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _write(tmp_path / "sub_workers/inspect.py", "def inspect(args): raise RuntimeError('unbound')\n")
     _write(tmp_path / "sub_workers/record.py", "def record(args): return args\n")
     _write(tmp_path / "sub_workers/__required__.json", '["inspect"]')
-    kernel_config = tmp_path / "next_levels/right/kernel_config.py"
-    kernel_config.write_text(
-        kernel_config.read_text().replace("enable_sdma=True", "host_tensor_indices=[0], enable_sdma=True")
-    )
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
     monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", None)
     monkeypatch.setitem(sys.modules, "simpler.worker", None)
@@ -287,7 +283,7 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     assert exported.alloc_intermediates is not None
     tensors: dict[str, Any] = {}
     exported.alloc_intermediates(tensors, world_size=2)
-    assert tensors == {"scratch": [0, 0]}
+    assert [value.item() for value in tensors["scratch"]] == [0, 0]
 
     chips: dict[str, Any] = {"left": object(), "right": object()}
     subs: dict[str, Any] = {name: object() for name in bound}
@@ -305,8 +301,6 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     args, config = object(), object()
     run(orch, args, config)
     orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
-    assert orch.record.call_args.args[3].host_tensor_indices["right"] == {0}
-    assert (orch._pypto_chip_count, orch._pypto_commless_seq) == (2, 0)
 
 
 def test_export_single_chip_reuses_loaded_callable(tmp_path, fake_runtime, monkeypatch):

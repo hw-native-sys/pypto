@@ -67,10 +67,12 @@ class DistributedCodegen : public CodegenBase {
    *
    * @param program IR Program (after OutlineHierarchyScopes)
    * @param chip_results Actual CHIP codegen results, required for CCU registrations
+   * @param host_tensor_indices Tensor-pool slots consumed on the host, keyed by CHIP callable
    * @return Complete Python source code as a string
    */
-  [[nodiscard]] std::string Generate(const ir::ProgramPtr& program,
-                                     const std::map<std::string, OrchestrationResult>& chip_results = {});
+  [[nodiscard]] std::string Generate(
+      const ir::ProgramPtr& program, const std::map<std::string, OrchestrationResult>& chip_results = {},
+      const std::map<std::string, std::vector<size_t>>& host_tensor_indices = {});
 
   // CodegenBase interface
   [[nodiscard]] std::string GetCurrentResultTarget() const override { return current_target_var_; }
@@ -101,7 +103,11 @@ class DistributedCodegen : public CodegenBase {
   /// codegen functions that emit their own submit path.
   [[nodiscard]] std::string NextTaskArgsVar();
 
-  /// Resolve a dispatch call's ``device=`` attr to a Python rank expression.
+  /// Build a zero-copy CPU view expression for a HOST read or assemble operand.
+  [[nodiscard]] std::string HostTensorView(const std::string& name, const DataType& dtype,
+                                           bool write = false);
+
+  /// Resolve a dispatch call's ``worker=`` attr to a Python rank expression.
   [[nodiscard]] std::string ResolveRankExpr(const ir::CallPtr& call) const;
 
   /// Return the live domain handle and the CCU ID in the consuming CHIP callable's table.
@@ -201,6 +207,9 @@ class DistributedCodegen : public CodegenBase {
 
   // Code structure emission
   void EmitImports();
+  void EmitBody(const ir::FunctionPtr& func);
+  void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
+                         const std::string& capacity);
   void EmitExternalWindowArgs(const ir::FunctionPtr& func);
   void EmitExternalWindowCapacityCheck(size_t index, const ir::DistributedTensorTypePtr& type);
   void EmitFunction(const ir::FunctionPtr& func);
@@ -222,16 +231,16 @@ class DistributedCodegen : public CodegenBase {
   bool TryEmitHierarchyCall(const ir::ExprPtr& expr);
   void EmitDistIntrinsic(const ir::CallPtr& call);
   void EmitTreeReduce(const ir::CallPtr& call);
-  void EmitTensorCreate(const ir::CallPtr& call);
+  void EmitTensorCreateSpec(const ir::AssignStmtPtr& assign);
 
   // Pre-init allocation hoisting for HOST orchestrator. tensor.create
   // statements at the top level of the HOST orchestrator body are emitted
-  // into a separate `_alloc_intermediates(tensors)` Python function so the
+  // into a separate `_intermediate_specs()` Python function so the
   // simpler runtime can populate shared-memory tensors *before* w.init()
   // forks subworker / chip-worker child processes. Allocations made after
   // fork are not visible to inherited children.
   void CollectHostOrchHoistableAllocs(const ir::FunctionPtr& host_orch);
-  void EmitAllocIntermediatesFunction(const ir::FunctionPtr& host_orch);
+  void EmitIntermediateSpecs(const ir::FunctionPtr& host_orch);
 
   /// Collect AssignStmt defs from a HOST orchestrator body so comm-slot size
   /// lowering can unwrap CSE/SSA temps (e.g. ``t = pld.system.world_size()``)
@@ -242,7 +251,7 @@ class DistributedCodegen : public CodegenBase {
   void CollectHostOrchVarDefs(const ir::FunctionPtr& func);
   [[nodiscard]] std::string FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const;
 
-  /// Emit ``<dim> = tensors["<param>"].shape[<i>]`` (or an inverted affine
+  /// Emit ``<dim> = tensors["<param>"].shapes[<i>]`` (or an inverted affine
   /// form) at the top of a HOST-orchestrator body for every ``pl.dynamic()``
   /// shape dim carried by a tensor parameter. Without this, a per-rank host
   /// slice that references a dynamic dim (e.g. ``tensors["x"][r, 0:M, 0:N]``)
@@ -253,7 +262,7 @@ class DistributedCodegen : public CodegenBase {
   void EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& func);
 
   /// Return a Python expression that recovers ``target_var`` from
-  /// ``shape_access`` (e.g. ``tensors["x"].shape[1]``), or an empty string if
+  /// ``shape_access`` (e.g. ``tensors["x"].shapes[1]``), or an empty string if
   /// the shape dim is not invertible for that var. Supports ``var`` and the
   /// single-var affine forms ``var +/- c``, ``c - var``, ``var * c`` / ``c *
   /// var`` (-> ``shape // c``) and ``var // c`` (-> ``shape * c``). Python
@@ -276,6 +285,7 @@ class DistributedCodegen : public CodegenBase {
 
   // Helpers
   void ReserveLocalNames(const ir::FunctionPtr& func);
+  [[nodiscard]] std::string LocalImportName(std::string name) const;
   void EmitScalarBindings(const ir::FunctionPtr& func);
   [[nodiscard]] std::string ParamDirectionToTensorArgType(ir::ParamDirection dir) const;
   [[nodiscard]] std::vector<ir::FunctionPtr> SortFunctionsByRoleAndLevel() const;
@@ -283,12 +293,6 @@ class DistributedCodegen : public CodegenBase {
   std::string FormatArgs(const std::vector<ir::ExprPtr>& args);
   [[nodiscard]] bool IsSubWorker(const ir::FunctionPtr& func) const;
   [[nodiscard]] static std::string DataTypeToPythonDType(const DataType& dtype);
-
-  /// Build the ``torch.zeros(...)`` expression for a host-side allocation of
-  /// ``shape`` (already formatted as a Python tuple literal) and ``dtype``.
-  /// Not every torch dtype can be filled on CPU, so this is the single place
-  /// that knows how to produce a zeroed host buffer for each of them.
-  [[nodiscard]] static std::string HostZerosExpr(const std::string& shape, const DataType& dtype);
 
   /// Look up the innermost open CommDomainScopeStmt whose ``slots_`` contain
   /// ``wb`` (by shared_ptr identity — ``MaterializeCommDomainScopes`` shares
@@ -327,15 +331,17 @@ class DistributedCodegen : public CodegenBase {
 
   // Per-function state
   ir::FunctionPtr current_func_;
-  // Packed alternatives for the single chip dispatch in a whole-rank slice loop.
-  std::unordered_map<std::string, std::string> rank_wire_args_;
+  std::map<std::string, std::vector<size_t>> host_tensor_indices_;
+  std::string host_view_var_;
   std::unordered_set<std::string> local_names_;
   std::string current_target_var_;
   std::string current_expr_value_;
   std::set<std::string> window_source_keys_;
+  std::vector<std::string> window_bindings_;
   bool requires_host_domain_ = false;
   bool requires_sdma_ = false;
   bool has_internal_domains_ = false;
+  std::string world_size_var_;
   std::string domain_prefix_var_;
   std::string persistent_var_;
   bool is_worker_context_{false};
@@ -344,9 +350,8 @@ class DistributedCodegen : public CodegenBase {
   // HOST orchestrator alloc-hoisting state. Populated by
   // CollectHostOrchHoistableAllocs() before EmitFunction() runs on the HOST
   // orchestrator; consulted by VisitStmt_(AssignStmt) to skip tensor.create
-  // assignments that have already been emitted in _alloc_intermediates.
+  // assignments that have already been declared in _intermediate_specs.
   std::unordered_set<const ir::AssignStmt*> hoisted_allocs_;
-  bool host_orch_body_after_hoist_{false};
 
   // Tuple-return support: maps (tuple_tmp_var_name, element_index) to the
   // actual Out/InOut parameter tensor name in tensors[...].  Populated by

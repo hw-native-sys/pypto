@@ -8,12 +8,21 @@
 fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 上的多次
 派发中。
 
-分发时使用 `worker=` 选择下一层的逻辑编号。在 HOST 编排函数中，
-它索引配置的设备。在 POD 编排函数中，它索引 HOST worker。
-`pld.num_workers()` 返回直属 worker 数量。HOST 代码仍可使用
-`device=` 和 `pld.world_size()`。
+HOST 向 CHIP 发起普通调用或 `pl.submit` 时必须显式选择逻辑 worker，即使只使用一张卡。
+用 `chip(x, worker=0)` 选择配置中的第一张卡，或用 `pl.submit(chip, x, worker=r)`
+选择逻辑编号 `r`。这两种调用仍兼容已弃用的 `device=` 写法。
+内联 CHIP 编排使用 `pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r)`。
+直接调用同层 SubWorker 时无需指定 `worker=`。
+
+在 POD 编排函数中，`worker=` 索引 HOST worker。`pld.num_workers()` 返回直属
+worker 数量。HOST 代码仍可使用 `pld.world_size()`。
 
 ## 向 Simpler 导出 HOST 编排
+
+新生成的入口接收 Simpler 描述符。调用 `worker.init()` 后，可使用
+`pypto.runtime.distributed_runner` 的 `bind_host_tensors(worker, tensors)`
+绑定共享 CPU 参数和临时张量。将结果传给 `exported.bind` 并持有到任务结束。
+自行绑定时，参数需支持生成的索引表达式。入口读取动态维度时，参数还需提供 `.shapes`。
 
 对分布式程序调用 `compiled.get_simpler_callable()`，可以取得编译生成的 HOST 入口、可选的
 `alloc_intermediates` 函数，以及具名的 CHIP 和 SubWorker callable。`parameter_names`
@@ -24,9 +33,8 @@ fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 
 缺少必需回调、名称未知或签名不兼容时，绑定会在 Worker 初始化前报错。
 完整示例见 `examples/runtime/distributed_callback.py`。
 
-创建 Simpler Worker 时传入 `runtime=exported.runtime_name` 和
-`enable_sdma=exported.enable_sdma`。该标记同时涵盖 CHIP 预取需求和编译器创建的
-HOST 通信域访问远端窗口时的 SDMA 需求。注册 CHIP 和 SubWorker 后再初始化 Worker。
+创建 Simpler Worker 时传入 `runtime=exported.runtime_name`。Simpler 在初始化时管理
+SDMA 工作区。注册 CHIP 和 SubWorker 后再初始化 Worker。
 用 `exported.bind(...)` 绑定张量和注册句柄，将返回的编排回调交给 `worker.run(...)`。
 使用由 fork 继承的共享 HOST 张量时，在初始化前调用可选的中间张量分配函数。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
@@ -163,6 +171,10 @@ with compiled.prepare() as rt:
 ```
 
 ## StackedDeviceTensor
+
+预先创建的 Worker 为每个分片绑定一个 Simpler 描述符。`x[i]` 选取逻辑分片 `i` 的全部数据。
+例如，指定 `worker_ids=[1, 0]` 时，将 `x[0]` 提交给 Worker 1，将 `x[1]` 提交给 Worker 0。
+Worker 保留完整的逻辑形状以恢复动态维度。堆叠张量不支持对尾部维度取局部切片。
 
 跨设备分片——通过 `rt.alloc_stacked_tensor()` 获得：
 
@@ -394,13 +406,12 @@ with DistributedWorker([prefill, decode]) as worker:
 
 在 A2/A3 的 `tensormap_and_ringbuffer` 运行时上，如果程序通过
 `pld.alloc_window_buffer(..., memory_source="host")` 声明窗口，并用 `pld.tile.remote_load`
-等操作读取其他 rank 的窗口，即使未使用预取，通信域和 worker 也会自动启用 SDMA。
+等操作读取其他 rank 的窗口，即使未使用预取，通信域也会自动启用 SDMA。
 
-读取 worker 启动后创建的外部 Host 域中的远端窗口需要两项设置。先给 `DistributedWorker` 或
-`compiled.prepare()` 传入 `enable_sdma=True`，让 worker 在启动时准备好 SDMA 资源。
-再给 `create_comm_domain()` 传入 `workspace_engines=("sdma",)`，映射其他 rank 的窗口。
-仅用 `pl.load` 读取本地 Host 窗口无需这两项设置。使用默认值 `enable_sdma=False` 时，
-只要任一已准备的程序需要 SDMA，worker 仍会自动启用它。
+读取外部 Host 域中的远端窗口时，给 `DistributedWorker` 或 `compiled.prepare()` 传入
+`enable_sdma=True`，让 PyPTO 选择 mailbox 传输。给 `create_comm_domain()` 传入
+`workspace_engines=("sdma",)`，映射其他 rank 的窗口。
+仅用 `pl.load` 读取本地 Host 窗口无需这两项设置。
 
 A5 Host 域的异步远端 GET 需要指定 `workspace_engines=("urma",)`，底层运行时要求
 成员从 worker 0 开始连续排列。

@@ -167,8 +167,8 @@ class ChipWorker(Worker):
             program is compiled against; otherwise reuse silently falls
             through to the one-shot path. Defaults to
             ``"tensormap_and_ringbuffer"``.
-        enable_sdma: Whether the underlying runtime worker provisions the SDMA
-            workspace required by prefetch artifacts. Defaults to ``False``.
+        enable_sdma: Allow reuse for prefetch artifacts that require SDMA.
+            Simpler manages workspace allocation during initialization.
         disable_pgo: Disable online Calendar PGO for every registration on
             this A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
         auto_init: If ``True``, call :meth:`init` from ``__init__``. Default
@@ -245,7 +245,6 @@ class ChipWorker(Worker):
             device_id=self._config.device_id,
             platform=self._config.platform,
             runtime=self._runtime,
-            enable_sdma=self._enable_sdma,
             disable_pgo=self._disable_pgo,
         )
         from .tensor_arg import bind_tensor_arg_owner  # noqa: PLC0415

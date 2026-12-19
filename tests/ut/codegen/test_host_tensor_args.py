@@ -16,7 +16,10 @@ import pypto.language as pl
 import pytest
 from pypto.backend._host_tensor_args import host_tensor_indices
 from pypto.backend.pto_backend import _generate_config_file
+from pypto.ir import DistributedConfig
+from pypto.ir.compile import compile as ir_compile
 from pypto.pypto_core import ir, passes
+from pypto.runtime import ExecutionMode
 
 
 @pl.program
@@ -119,8 +122,47 @@ def test_device_use_of_reassigned_host_write_is_rejected():
         host_tensor_indices(_main(passes.convert_to_ssa()(Program)))
 
 
+def test_l2_raw_pto_skips_manifest_transfer_validation(tmp_path):
+    # The diagnostic path emits no manifest. The mixed-storage check belongs
+    # to transfer selection and must not prevent inspecting the generated PTO.
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        ir_compile(MixedControl, output_dir=str(tmp_path), execution_mode=ExecutionMode.SIM, skip_ptoas=True)
+    assert list((tmp_path / "kernels").rglob("*.pto"))
+    assert not (tmp_path / "kernel_config.py").exists()
+
+
+def test_l3_raw_pto_preserves_chip_control_slots(tmp_path):
+    # Even without a CHIP manifest, the HOST code must keep the CPU flag on HOST.
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, data: pl.Tensor[[8], pl.INT32]):
+            pass
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, data: pl.Tensor[[8], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+            if pl.read(flag, [0]) != 0:
+                self.kernel(data)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, data: pl.Tensor[[8], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+            self.chip(data, flag, worker=0)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        ir_compile(
+            Program,
+            output_dir=str(tmp_path),
+            execution_mode=ExecutionMode.SIM,
+            skip_ptoas=True,
+            distributed_config=DistributedConfig(device_ids=[0]),
+        )
+    assert not (tmp_path / "next_levels/chip/kernel_config.py").exists()
+    source = (tmp_path / "orchestration/host_orch.py").read_text()
+    assert "host control tensor slot 1" in source
+    assert source.count("transfer=TensorTransfer.NONE") == 1
+
+
 def test_compile_emits_host_control_metadata(tmp_path, monkeypatch):
-    from pypto.ir.compile import compile as ir_compile  # noqa: PLC0415
     from pypto.ir.compiled_program import CompiledProgram  # noqa: PLC0415
     from pypto.runtime._artifact_sources import read_kernel_config  # noqa: PLC0415
 
