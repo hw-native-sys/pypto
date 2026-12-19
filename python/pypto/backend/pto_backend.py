@@ -521,10 +521,17 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
   if constexpr (Native) {
     using Policy = pto::comm::urma::UrmaCqePolicy;
     using Mode = pto::comm::AsyncSubmitMode;
-    constexpr Policy policies[] = {Policy::OneCqe, Policy::NoCqe, Policy::Final};
-    constexpr Mode modes[] = {Mode::IMMEDIATE, Mode::DEFER, Mode::DEFER_AND_SUBMIT};
-    session.cfg.urma.cqePolicy = policies[policy];
-    session.submitMode = modes[mode];
+    // Select with comparisons, never a runtime-indexed table: a `constexpr`
+    // array is a static object that lands in `.rodata`, and A5 packaging ships
+    // only `.text` (`_device_image.extract_device_text`), so the load survives
+    // the strip while the table it reads does not, and these two fields are
+    // then read from whatever occupies that address (`507018`; see #3808).
+    session.cfg.urma.cqePolicy = policy == 0U   ? Policy::OneCqe
+                                 : policy == 1U ? Policy::NoCqe
+                                                : Policy::Final;
+    session.submitMode = mode == 0U   ? Mode::IMMEDIATE
+                         : mode == 1U ? Mode::DEFER
+                                      : Mode::DEFER_AND_SUBMIT;
     session.batchSize = batch_size;
     auto event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, source, session, static_cast<uint32_t>(peer));
