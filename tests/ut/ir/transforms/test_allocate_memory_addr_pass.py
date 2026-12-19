@@ -21,6 +21,10 @@ from pypto.backend import (
     reset_for_testing,
     set_backend_type,
 )
+from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.pto_backend import _run_ptoas
+from pypto.ir.compile import _run_pass_pipeline
+from pypto.pypto_core import codegen
 
 from .storage_test_utils import without_call_memrefs
 
@@ -841,6 +845,65 @@ def _tile_memrefs_by_name(program: ir.Program) -> dict[str, ir.MemRef]:
 
     _Collector().visit_stmt(next(iter(program.functions.values())).body)
     return result
+
+
+@pytest.fixture(params=[passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def allocated_mx_matmul(request):
+    @pl.program
+    class Matmul:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            a: pl.Tensor[[32, 128], pl.FP8E4M3FN],
+            b: pl.Tensor[[128, 32], pl.FP8E4M3FN],
+            sa: pl.Tensor[[32, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            sb: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        ) -> pl.Tensor[[32, 32], pl.FP32]:
+            am = pl.tile.load(a, [0, 0], [32, 128], target_memory=pl.Mem.Mat)
+            bm = pl.tile.load(b, [0, 0], [128, 32], target_memory=pl.Mem.Mat)
+            sam = pl.tile.load(sa, [0, 0], [32, 4], target_memory=pl.Mem.Mat)
+            sbm = pl.tile.load(sb, [0, 0], [4, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.tile.move(am, target_memory=pl.Mem.Left)
+            rhs = pl.tile.move(bm, target_memory=pl.Mem.Right)
+            left_scale = pl.tile.move(sam, target_memory=pl.Mem.LeftScale)
+            right_scale = pl.tile.move(sbm, target_memory=pl.Mem.RightScale)
+            result = pl.tile.matmul_mx(lhs, left_scale, rhs, right_scale)
+            return pl.tile.store(result, [0, 0], out)
+
+    with passes.PassContext([], memory_planner=request.param, enable_buffer_ir=False):
+        pipeline = _run_pass_pipeline(Matmul, operation="compile", backend_type=BackendType.Ascend950)
+    return pipeline.transformed_program
+
+
+def test_allocate_memory_addr_places_mx_left_payload_above_right(allocated_mx_matmul):
+    """Both payloads meet the MX alignment and their derived scale ranges are disjoint."""
+    memrefs = {
+        name.split("__ssa_", 1)[0]: ref for name, ref in _tile_memrefs_by_name(allocated_mx_matmul).items()
+    }
+    lhs, rhs = memrefs["lhs"], memrefs["rhs"]
+    assert isinstance(lhs.byte_offset_, ir.ConstInt)
+    assert isinstance(rhs.byte_offset_, ir.ConstInt)
+    left, right = lhs.byte_offset_.value, rhs.byte_offset_.value
+    assert left % 1024 == right % 1024 == 0
+    assert left + lhs.size_ == 64 * 1024
+    assert (right + rhs.size_) >> 4 <= left >> 4
+
+
+@pytest.mark.ptoas_compile
+def test_allocate_memory_addr_removes_mx_scale_mte1_barrier(allocated_mx_matmul, tmp_path):
+    """PTOAS schedules independent scale writes without an MTE1 barrier."""
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    mlir = codegen.PTOCodegen().generate(allocated_mx_matmul)
+    assert isinstance(mlir, str)
+    source = tmp_path / "matmul.pto"
+    output = tmp_path / "matmul.cpp"
+    source.write_text(mlir)
+    _run_ptoas(str(source), str(output), ["--pto-arch=a5", "--pto-level=level3", "--enable-insert-sync"])
+    cpp = output.read_text()
+    assert "TMATMUL_MX" in cpp
+    assert "pipe_barrier(PIPE_MTE1)" not in cpp
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])

@@ -296,6 +296,16 @@ class MyBackend : public Backend {
 
 When no backend is configured (e.g., in unit tests), the pass falls back to `DefaultMemoryAllocatorPolicy` automatically.
 
+## MX scale address separation
+
+For an A5 function using both MX scale spaces, the in-tree planners can shift
+the left payload allocations toward the top of L0A while preserving MX and
+backend alignment. When the shift separates the derived scale ranges in
+PTOAS's shared scaling address space, PTOAS can schedule their writes without
+an MTE1 barrier between them. PTOAS retains barriers for overlapping ranges.
+The planner keeps the original layout when L0A has a reserved prefix or lacks
+room for an aligned shift.
+
 ## Capacity verification
 
 Capacity is checked in two places: `AllocateMemoryAddresses`' own in-pass `CHECK`, which owns the only exact footprint (it counts a declared allocation's unbound slots and does not need every tile address to be constant), and the `AllocatedMemoryAddr` property verifier, which tracks the high-water mark (`addr + size`) per memory space. Both compare against `Backend::GetMemSize(space)`, and both emit the note below — which of them a compile hits depends on configuration, so the wording is shared (`ReservedBytesNote`) rather than living in one of them.

@@ -56,8 +56,7 @@ def _emit_incore_mlir(program, backend_type=BackendType.Ascend950, planner=passe
     return "\n".join(parts)
 
 
-def _assert_fixed_mx_scale_addresses(mlir):
-    """Check each Matrix instruction reads the scale allocated for its payload."""
+def _fixed_mx_addresses(mlir: str) -> dict[str, int]:
     addresses = {
         name: int(address)
         for name, address in re.findall(r"(%\S+) = pto\.alloc_tile addr = %c(\d+)_i64", mlir)
@@ -65,6 +64,12 @@ def _assert_fixed_mx_scale_addresses(mlir):
     for view, base in re.findall(r"(%\S+) = pto\.treshape (%\S+) :", mlir):
         if base in addresses:
             addresses[view] = addresses[base]
+    return addresses
+
+
+def _assert_fixed_mx_scale_addresses(mlir):
+    """Check each Matrix instruction reads the scale allocated for its payload."""
+    addresses = _fixed_mx_addresses(mlir)
     assert "pto.tget_scale_addr" not in mlir
     instructions = re.findall(r"pto\.t(?:matmul|gemv)\.mx(\.acc|\.bias)? ins\((.*?) :", mlir)
     assert instructions
@@ -311,7 +316,9 @@ class Program:
     assert "pto.tget_scale_addr" not in mlir
     if slot == "1":
         _assert_fixed_mx_scale_addresses(mlir)
-        assert "%c512_i64" in mlir  # 64 * 128 bytes in the second payload slot, shifted by four.
+        # The second slot is one payload above the first, regardless of the pool base.
+        addresses = _fixed_mx_addresses(mlir)
+        assert addresses["%lhs__ssa_v0"] - addresses["%lhs1__ssa_v0"] == 64 * 128
     else:
         assert re.search(r"arith\.shrui %\S+, %c4_i64 : i64", mlir)
     cpp = _assemble_mx(mlir, tmp_path)
@@ -656,8 +663,8 @@ class Program:
             _assert_fixed_mx_scale_addresses(mlir)
             writes = re.findall(r"pto\.tmov .*?outs\((%\S+) : !pto.tile_buf<loc=scaling", mlir)
             assert len(writes) == 2
-            for write in writes:
-                assert f"{write} = pto.alloc_tile addr = %c512_i64" in mlir
+            addresses = _fixed_mx_addresses(mlir)
+            assert all(addresses[write] == addresses["%a0__ssa_v0"] >> 4 for write in writes)
 
 
 @pytest.mark.ptoas_compile
@@ -2782,7 +2789,9 @@ def test_mx_fp8_alignment_depends_on_the_consumer():
                 offsets[stmt.var.name_hint] = ref.byte_offset_.value
     # Place the over-aligned MX buffer first, then the ordinary FP8 buffers
     # back-to-back without forcing 1024-byte alignment on them.
-    assert [offsets[name] for name in ("first", "scaled", "plain")] == [512, 0, 1024]
+    left_base = offsets["scaled"]
+    assert left_base % 1024 == 0
+    assert [offsets[name] - left_base for name in ("first", "scaled", "plain")] == [512, 0, 1024]
 
 
 def test_mixed_mx_alignment_fits_full_left_capacity_after_reuse():
