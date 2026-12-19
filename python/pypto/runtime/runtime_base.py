@@ -339,7 +339,7 @@ class Worker(ABC):
             dtype: Element type of the allocation.
             init: Optional CPU data uploaded after allocation.
             worker_id: Chip owner; use the same ID for export and free.
-            exportable: Allocate onboard VMM storage that a same-host consumer can import.
+            exportable: Allocate onboard VMM storage for Fabric or local IPC sharing.
                 Keep this Worker alive until every external access, mapping and lease retires.
 
         Returns:
@@ -364,7 +364,10 @@ class Worker(ABC):
         return t
 
     def export_buffer(self, tensor: DeviceTensor, *, worker_id: int = 0) -> BufferExport:
-        """Export a live tensor's backing for one same-host external consumer.
+        """Export a live tensor's backing to one trusted consumer.
+
+        Fabric requires a device in the same SuperPoD. IPC requires the same host
+        and device. Check the returned lease's handle_type before sharing it.
 
         Args:
             tensor: A resident tensor allocated by this Worker with exportable=True.

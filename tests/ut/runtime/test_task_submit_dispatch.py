@@ -871,8 +871,8 @@ def test_batch_submitter_never_mixes_runtimes_within_a_batch(tmp_path):
     assert sorted(len(b) for b in submitted) == [2, 2]
 
 
-def test_batch_submitter_never_mixes_sdma_capabilities_within_a_batch(tmp_path):
-    """An ordinary worker cannot safely host a later SDMA-required artifact."""
+def test_batch_submitter_groups_ordinary_and_prefetch_artifacts(tmp_path):
+    """Prefetch uses the same device workspace throughout a batch."""
     from concurrent.futures import Future  # noqa: PLC0415
 
     compile_futures: dict[str, Future] = {}
@@ -908,8 +908,8 @@ def test_batch_submitter_never_mixes_sdma_capabilities_within_a_batch(tmp_path):
         test_runner._batch_submitter(batch_size=10, cache_dir=tmp_path)
 
     assert test_runner._batches_ready.is_set()
-    assert len(submitted) == 2
-    assert all(len(batch) == 1 for batch in submitted)
+    assert len(submitted) == 1
+    assert {path.name for path, _ in submitted[0]} == {"plain@a2a3", "prefetch@a2a3"}
 
 
 def test_marker_value():
@@ -1098,25 +1098,25 @@ class TestSessionWorkerLease:
             lease_mod.finish_item_worker_lease()
             assert len(impls) == 2 and impls[1].state["inits"] == 1
 
-            # 3) SDMA upgrade (False -> True) rotates cleanly without raising RuntimeError.
+            # 3) A prefetch artifact uses the existing device workspace.
             next_sdma = True
             lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
-            assert len(impls) == 3 and impls[1].state["closes"] == 1
-            assert impls[2].kwargs["enable_sdma"] is True
+            assert len(impls) == 2 and impls[1].state == {"inits": 1, "closes": 0, "runs": 2}
+            assert "enable_sdma" not in impls[1].kwargs
 
             # 4) Runtime switch rotates cleanly on the same card.
             next_runtime = "host_build_graph"
             next_sdma = False
             lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
-            assert len(impls) == 4 and impls[2].state["closes"] == 1
-            assert impls[3].kwargs["runtime"] == "host_build_graph"
+            assert len(impls) == 3 and impls[1].state["closes"] == 1
+            assert impls[2].kwargs["runtime"] == "host_build_graph"
 
             # 5) Execution failure immediately evicts the poisoned worker and pops _ACTIVE_WORKERS.
             should_fail = True
             with pytest.raises(RuntimeError, match="507901"):
                 lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
             should_fail = False
-            assert mgr.active_worker is None and impls[3].state["closes"] == 1
+            assert mgr.active_worker is None and impls[2].state["closes"] == 1
             assert (
                 ChipWorker.current(
                     level=2,
@@ -1129,9 +1129,9 @@ class TestSessionWorkerLease:
 
             # 6) Suppressed items (non-runner / multi_card / DFX) evict before item setup.
             lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
-            assert len(impls) == 5 and mgr.active_worker is not None
+            assert len(impls) == 4 and mgr.active_worker is not None
             lease_mod.prepare_item_worker_lease(suppress_lease=True)
-            assert mgr.active_worker is None and impls[4].state["closes"] == 1
+            assert mgr.active_worker is None and impls[3].state["closes"] == 1
             assert (
                 ChipWorker.current(
                     level=2,
@@ -1189,7 +1189,7 @@ class TestSessionWorkerLease:
                 )
                 lease_mod.finish_item_worker_lease()
                 assert len(inline_active) == 2 and inline_active[0] is inline_active[1]
-                assert len(impls) == 6 and impls[5].state == {"inits": 1, "closes": 0, "runs": 2}
+                assert len(impls) == 5 and impls[4].state == {"inits": 1, "closes": 0, "runs": 2}
 
 
 def test_vpto_onboard_device_reconciliation(monkeypatch: pytest.MonkeyPatch) -> None:

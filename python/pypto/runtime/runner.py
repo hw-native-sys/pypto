@@ -360,13 +360,14 @@ class RunConfig:
             data, or specify a new path to persist data to a fixed location.
         aicpu_thread_num: Deprecated. Simpler selects the AICPU thread count
             automatically. Nonzero values are ignored with a deprecation warning.
-        calendar_pgo_mode: Per-dispatch A5 HBG Calendar caching and PGO.
-            ``"default"`` (0) covers all phases, ``"graph_only"`` (1) covers
-            Graph phases only, and ``"disabled"`` (2) skips caching, sampling
-            and training. Other runtimes ignore the mode.
-        outer_calendar_hash: Unsigned 64-bit A5 HBG Calendar bucket for
-            the outer schedule. Defaults to zero per registered callable.
-            Use distinct buckets for incompatible task or dependency layouts.
+        calendar_pgo_mode: A5 HBG Calendar training on a cache miss.
+            ``"default"`` (0) trains both outer and Graph plans, ``"graph_only"``
+            (1) trains Graph plans only, and ``"disabled"`` (2) trains neither.
+            All modes reuse cached plans and cache static plans for untrained
+            scopes. Other runtimes ignore the mode.
+        outer_calendar_hash: Unsigned 64-bit seed for the A5 HBG Calendar,
+            defaulting to zero. Reusable workers additionally distinguish chip
+            argument layouts and scalar values on each submission.
         ring_task_window: Worker capacity in in-flight task slots. A scalar
             broadcasts to all four scope-depth rings. A list or tuple sets each
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
@@ -1335,7 +1336,7 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
 def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions | None") -> None:
     """Set the Calendar bucket even for L2 and L3 calls without a RunConfig."""
     # A5 HBG distinguishes an explicit zero from an unset bucket and rejects
-    # the latter in default mode. Other targets ignore the field.
+    # the latter in every PGO mode. Other targets ignore the field.
     options = run_config.run_options() if isinstance(run_config, RunConfig) else run_config
     call_config.outer_calendar_hash = options.outer_calendar_hash if options is not None else 0
     if options is not None:
@@ -1430,7 +1431,7 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
         runtime_name: Runtime name from ``_compile_and_assemble``.
         platform: Target execution platform.
         device_id: Hardware device index.
-        enable_sdma: Whether execution requires an SDMA-capable worker.
+        enable_sdma: Whether the artifact uses the device SDMA workspace.
             Defaults to ``False`` for legacy and hand-built callables.
         dfx: Runtime DFX toggles. When any flag is enabled the artefacts
             land under ``<work_dir>/dfx_outputs/`` and the matching

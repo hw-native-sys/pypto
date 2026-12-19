@@ -27,6 +27,8 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
+from pypto.pypto_core import passes
+from pypto.runtime import RunConfig
 
 SIZE = 128 * 128
 
@@ -195,6 +197,44 @@ class TestL3SubWorkerOverride:
         compiled = case_run.compiled
         with pytest.raises(ValueError, match="not sub-workers"):
             compiled.prepare(sub_worker_overrides={"nonexistent": lambda args: None})
+
+
+@pl.jit.incore
+def increment(value: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
+    tile = pl.load(value, [0, 0], [16, 32])
+    return pl.store(pl.add(tile, 1.0), [0, 0], value)
+
+
+@pl.jit
+def repeat_increment(
+    value: pl.InOut[pl.Tensor[[16, 32], pl.FP32]], count: pl.Scalar[pl.INDEX]
+) -> pl.Tensor[[16, 32], pl.FP32]:
+    for _ in pl.range(count):
+        value = increment(value)
+    return value
+
+
+@pl.jit.host
+def variable_chip_schedule(value: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
+    # The middle call changes the number of tasks on the same chip. The last
+    # call can reuse the first plan, even though the tensor contents changed.
+    value = repeat_increment(value, 1, device=0)
+    value = repeat_increment(value, 2, device=0)
+    value = repeat_increment(value, 1, device=0)
+    return value
+
+
+@pytest.mark.platforms("a5", "a5sim", reason="A5 HBG outer Calendar plan reuse")
+@pytest.mark.compile(runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+@pytest.mark.stages("compile")
+@st.cases(st.case(variable_chip_schedule, name="l3_variable_chip_schedule"))
+def test_l3_variable_chip_schedule(case_run, test_config):
+    """One HOST dispatch must use separate plans even when training is disabled."""
+    compiled = case_run.compiled
+    value = torch.zeros((16, 32)).share_memory_()
+    config = RunConfig(platform=test_config.platform, calendar_pgo_mode="disabled", outer_calendar_hash=15)
+    compiled(value, config=config)
+    torch.testing.assert_close(value, torch.full_like(value, 4.0))
 
 
 if __name__ == "__main__":

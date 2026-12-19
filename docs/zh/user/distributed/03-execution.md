@@ -24,9 +24,9 @@ fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 
 缺少必需回调、名称未知或签名不兼容时，绑定会在 Worker 初始化前报错。
 完整示例见 `examples/runtime/distributed_callback.py`。
 
-创建 Simpler Worker 时传入 `runtime=exported.runtime_name` 和
-`enable_sdma=exported.enable_sdma`。该标记同时涵盖 CHIP 预取需求和编译器创建的
-HOST 通信域访问远端窗口时的 SDMA 需求。注册 CHIP 和 SubWorker 后再初始化 Worker。
+创建 Simpler Worker 时传入 `runtime=exported.runtime_name`。
+`exported.enable_sdma` 记录 CHIP 预取和 HOST 通信域的远端访问需求。
+Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始化 Worker。
 用 `exported.bind(...)` 绑定张量和注册句柄，将返回的编排回调交给 `worker.run(...)`。
 使用由 fork 继承的共享 HOST 张量时，在初始化前调用可选的中间张量分配函数。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
@@ -394,13 +394,13 @@ with DistributedWorker([prefill, decode]) as worker:
 
 在 A2/A3 的 `tensormap_and_ringbuffer` 运行时上，如果程序通过
 `pld.alloc_window_buffer(..., memory_source="host")` 声明窗口，并用 `pld.tile.remote_load`
-等操作读取其他 rank 的窗口，即使未使用预取，通信域和 worker 也会自动启用 SDMA。
+等操作读取其他 rank 的窗口，即使未使用预取，编译器也会自动为通信域请求 SDMA。
 
-读取 worker 启动后创建的外部 Host 域中的远端窗口需要两项设置。先给 `DistributedWorker` 或
-`compiled.prepare()` 传入 `enable_sdma=True`，让 worker 在启动时准备好 SDMA 资源。
-再给 `create_comm_domain()` 传入 `workspace_engines=("sdma",)`，映射其他 rank 的窗口。
-仅用 `pl.load` 读取本地 Host 窗口无需这两项设置。使用默认值 `enable_sdma=False` 时，
-只要任一已准备的程序需要 SDMA，worker 仍会自动启用它。
+需要访问 worker 启动后创建的外部 Host 域中的远端窗口时，给 `DistributedWorker`
+或 `compiled.prepare()` 传入 `enable_sdma=True` 以选择 mailbox 传输。
+编译时已声明 SDMA 需求的程序会自动选择 mailbox。给 `create_comm_domain()`
+传入 `workspace_engines=("sdma",)` 以映射远端窗口。通信域共享 Simpler
+初始化的设备工作区。仅用 `pl.load` 读取本地 Host 窗口无需这两项设置。
 
 A5 Host 域的异步远端 GET 需要指定 `workspace_engines=("urma",)`，底层运行时要求
 成员从 worker 0 开始连续排列。

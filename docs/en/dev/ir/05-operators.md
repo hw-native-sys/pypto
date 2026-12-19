@@ -819,23 +819,13 @@ the vector core. The ops declare `CoreAffinity::VECTOR`, so in a mixed kernel
 `ExpandMixedKernel` keeps them on the vector lane — they are neither placed on
 nor duplicated onto the cube lane.
 
-**Runtime ownership and support**: normal one-shot execution reads the generated
-artifact's SDMA requirement and automatically constructs an enabled worker. No
-workspace appears in the user, orchestration, or runtime tensor signature. For
-an explicitly reused L2 worker, opt in when constructing it:
+### Runtime ownership and support
 
-```python
-with ChipWorker(
-    config=RunConfig(platform="a2a3", device_id=0), enable_sdma=True
-):
-    compiled(a, out, config=cfg)
-```
-
-The current runtime-provisioned execution path is covered only on onboard a2a3.
-An enabled worker on simulator, a5, or another runtime without an SDMA provider
-fails during runtime initialization. PyPTO does not allocate a fallback
-workspace or silently turn a requested prefetch into a no-op. See
-`tests/st/runtime/ops/test_prefetch_async.py` for the a2a3 system test.
+Simpler provisions one SDMA workspace per device for owned A2/A3 and A5
+program workers. Prefetch and ordinary artifacts can share a `ChipWorker`
+in either order. The workspace is absent from the program's tensor signature.
+The simulator provides scratch for address injection only. See
+`tests/st/runtime/ops/test_prefetch_async.py` for the onboard A2/A3 test.
 
 ## File Organization
 

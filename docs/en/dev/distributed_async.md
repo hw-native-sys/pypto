@@ -40,8 +40,15 @@ The local `dst` may be ordinary device GM or a window in another domain.
 
 `pld.tile.put_async(dst, peer, src, session)` submits one Gather PUT and accepts the same per-call
 `cqe_policy`, `submit_mode`, and `batch_size` controls as GET on the native wait path.
-The native Gather PUT adapter maps those controls without a runtime-indexed enum table, so it does
-not inherit the A5 `.rodata` lookup defect tracked by issue #3808.
+Both adapters map the controls with conditional expressions because A5 ships only the
+`.text` section (see #3808).
+
+For native GET and PUT, Simpler configures the completion queues with `ExternalPoller`.
+The generated wait adapter obtains the issuing task's `AsyncCtx` from its raw dispatch arguments
+and calls `simpler::urma::wait_native_event` with the original session and event. This lets
+the AIV advance the queues before the ISA checks their published tails. Check the Boolean
+result before using the data. A failed post or an unpublished completion target returns false.
+
 Choose one completion operation per event. With `pld.system.wait_event(event)` or
 `pld.system.wait_event(event, session)`, the issuing AIV waits on the native
 `TPUT_ASYNC` event. A successful wait lets the kernel reuse `src`. The receiver

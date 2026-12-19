@@ -136,7 +136,6 @@ def run_with_callback(*, direct: bool = False) -> None:
             runtime=exported.runtime_name,
             device_ids=[0],
             num_sub_workers=len(sub_workers),
-            enable_sdma=exported.enable_sdma,
             l2_transport="mailbox",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}

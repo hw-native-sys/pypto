@@ -1987,20 +1987,25 @@ class TestWorkerConstruction:
         assert worker.options.get("l2_transport") == (None if use_mpi else "mailbox")
         assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
-    def test_forwards_enable_sdma_to_simpler_worker(self, monkeypatch):
+    @pytest.mark.parametrize("enable_sdma", [False, True])
+    @pytest.mark.parametrize(
+        ("platform", "runtime"), [("a2a3", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")]
+    )
+    def test_sdma_requirement_stays_local_to_transport_selection(
+        self, monkeypatch, platform, runtime, enable_sdma
+    ):
         worker_cls = MagicMock(name="simpler.Worker")
         monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
         dc = DistributedConfig(device_ids=[0, 1])
 
-        _construct_worker(dc, "a2a3", "tensormap_and_ringbuffer", 3, enable_sdma=True)
+        _construct_worker(dc, platform, runtime, 0, enable_sdma=enable_sdma)
 
         worker_cls.assert_called_once_with(
             level=3,
             device_ids=[0, 1],
-            num_sub_workers=3,
-            platform="a2a3",
-            runtime="tensormap_and_ringbuffer",
-            enable_sdma=True,
+            num_sub_workers=0,
+            platform=platform,
+            runtime=runtime,
             disable_pgo=False,
         )
 
@@ -2709,10 +2714,12 @@ class TestAssembleChipCallables:
         assert enable_sdma is True
 
     @pytest.mark.parametrize("artifact_cached", [False, True])
+    @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
     def test_host_transfer_contract_survives_registration(
-        self, tmp_path, stub_device_runner, monkeypatch, artifact_cached
+        self, tmp_path, stub_device_runner, monkeypatch, artifact_cached, platform
     ):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])
+        compiled.platform = platform
         chips = {
             "chip_a": (object(), "host_build_graph", {"host_tensor_indices": [1]}),
             "chip_b": (object(), "host_build_graph", {}),
@@ -2724,6 +2731,9 @@ class TestAssembleChipCallables:
         callables, _, _ = _assemble_chip_callables(compiled)
         worker = MagicMock()
         _, registered = _register_callables(worker, {}, callables)
+        options = {"disable_pgo": True} if platform == "a5sim" else {}
+        worker.register.assert_any_call(chips["chip_a"][0], **options)
+        worker.register.assert_any_call(chips["chip_b"][0])
         buffer_module = ModuleType("simpler.buffer")
         none_transfer = object()
         setattr(buffer_module, "TensorTransfer", SimpleNamespace(NONE=none_transfer))

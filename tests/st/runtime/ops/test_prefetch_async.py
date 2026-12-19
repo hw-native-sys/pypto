@@ -16,11 +16,8 @@ prefetch is a pure cache hint that changes no tensor value, so the property
 under test is **non-interference** — plus the fact that the event/session wait
 actually completes rather than hanging.
 
-The generated artifact records that it requires SDMA. Normal compiled-program
-execution uses that metadata to create an SDMA-enabled worker; the runtime owns
-and injects the workspace consumed by the generated kernel wrapper. Runtime
-provisioning is currently covered only on onboard a2a3, so this test deliberately
-excludes simulator and a5 targets instead of treating either as a no-op path.
+The runtime owns and injects the device SDMA workspace used by the
+generated kernel wrapper. This test covers A2/A3 hardware.
 """
 
 import pypto.language as pl

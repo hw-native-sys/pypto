@@ -131,7 +131,13 @@ def invoke(artifact: Any, frame: Any, config: Any) -> Any:
             if anchor is not None and anchor.stream != caller_stream and not anchor.native._model_destroyed():
                 raise ValueError("Record PyPTO calls for one graph on a single NPU stream")
         output_prefix = session.next_dfx_output_dir(config)
-        call_config = make_call_config(config, session._api.CallConfig, output_prefix=output_prefix)
+        call_config = make_call_config(
+            config,
+            session._api.CallConfig,
+            output_prefix=output_prefix,
+            frame=frame,
+            metadata=artifact.metadata,
+        )
         tensors = [arg.tensor for arg in frame.tensors]
         arguments = BorrowedArguments(frame, session.sources, session.device_location)
 
@@ -204,7 +210,7 @@ class BoundEager:
         self._state = get_process_kernel_state()
         self._registration = self._state.ensure_callable(artifact, config)
         session = self._state.bound_worker(config)
-        self._cfg = make_call_config(config, session._api.CallConfig)
+        self._cfg = make_call_config(config, session._api.CallConfig, frame=frame, metadata=artifact.metadata)
         self._tensors = [arg.tensor for arg in frame.tensors]
         self._ticket: PendingTicket | None = None
         self._lock = threading.Lock()

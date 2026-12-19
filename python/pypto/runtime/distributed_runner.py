@@ -38,7 +38,7 @@ import torch
 
 from pypto.ir.param_info import ParamInfo
 
-from . import _ring_config, tensor_arg
+from . import _calendar, _ring_config, tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
@@ -440,6 +440,7 @@ class _ChipCallables(dict[str, Any]):
 
     def __init__(self) -> None:
         super().__init__()
+        self.uses_calendar = False
         self.host_tensor_indices: dict[str, frozenset[int]] = {}
         self.rank_columns: dict[str, tuple[Any, ...]] = {}
 
@@ -552,11 +553,13 @@ def _assemble_chip_callables(
             else load_prebuilt(compiled.output_dir, compiled.platform, BuildKind.DISTRIBUTED)
         )
         callables = _ChipCallables()
+        runtime_name = next(iter(chips.values()))[1]
+        callables.uses_calendar = _calendar.uses_calendar(compiled.platform, runtime_name)
         for name, (chip_callable, _, config) in chips.items():
             callables.add(name, chip_callable, config)
         return (
             callables,
-            next(iter(chips.values()))[1],
+            runtime_name,
             any(bool(value[2].get("enable_sdma", False)) for value in chips.values()),
         )
     chip_callables = _ChipCallables()
@@ -593,6 +596,7 @@ def _assemble_chip_callables(
         )
     # Non-empty chip_callables guarantees the loop set runtime_name at least once.
     assert runtime_name is not None
+    chip_callables.uses_calendar = _calendar.uses_calendar(compiled.platform, runtime_name)
     return chip_callables, runtime_name, enable_sdma
 
 
@@ -747,7 +751,6 @@ def _construct_worker(
         "num_sub_workers": num_sub,
         "platform": platform,
         "runtime": runtime_name,
-        "enable_sdma": enable_sdma,
         "disable_pgo": disable_pgo,
     }
     if startup_timeout_s is not None:
@@ -842,10 +845,15 @@ def _register_callables(
     # ``submit_next_level``, which accept the handle.
     sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
     chip_cids = _ChipCallables()
-    for name, cc in chip_callables.items():
-        chip_cids[name] = w.register(cc, disable_pgo=True) if name in disable_pgo_for else w.register(cc)
     if isinstance(chip_callables, _ChipCallables):
+        chip_cids.uses_calendar = chip_callables.uses_calendar
         chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
+    for name, cc in chip_callables.items():
+        # HBG host branches may depend on tensor contents, invisible to the argument key.
+        if name in disable_pgo_for or (chip_cids.uses_calendar and chip_cids.host_tensor_indices.get(name)):
+            chip_cids[name] = w.register(cc, disable_pgo=True)
+        else:
+            chip_cids[name] = w.register(cc)
     return sub_ids, chip_cids
 
 
@@ -1210,7 +1218,7 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
 
     The ChipWorker child applies that ``rank{worker}/d{k}`` split itself, so
     this wrapper only derives the same directory — for the marker below and the
-    offline post-pass — and forwards ``config`` untouched.
+    offline post-pass. A5 HBG also selects a Calendar plan for each chip submission.
 
     ``k`` comes from a per-card counter on ``orch`` that mirrors the child's own
     ``local_capture_index``. Both are process-scoped: a prepared or persistent
@@ -1221,8 +1229,6 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     swimlane two-pass; :func:`_collect_l3_swimlane` still resolves it through the
     capture pairing.
 
-    When DFX is off (``output_prefix`` unset) the call is forwarded unchanged.
-
     The codegen routes every chip dispatch through this wrapper — a rank-pinned
     dispatch passes its rank, a comm-less one passes ``None`` and is resolved by
     :func:`_resolve_chip_worker`. Resolution happens before the DFX namespacing
@@ -1230,9 +1236,22 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     """
     bindings = {"ccu_bindings": ccu_bindings} if ccu_bindings is not None else {}
     worker = _resolve_chip_worker(orch, worker)
+
+    def submit() -> Any:
+        if not getattr(orch, "_pypto_uses_calendar", False):
+            return orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
+        # Simpler snapshots CallConfig on submit. Restore the HOST seed even on
+        # synchronous rejection so the next chip key is independent of dispatch order.
+        seed = config.outer_calendar_hash
+        config.outer_calendar_hash = _calendar.task_calendar_hash(seed or 0, task_args)
+        try:
+            return orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
+        finally:
+            config.outer_calendar_hash = seed
+
     base = config.output_prefix
     if not base:
-        return orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
+        return submit()
     idx_map = getattr(orch, "_dfx_dispatch_idx", None)
     if idx_map is None:
         # Defensive: a caller that bypassed ``orch_fn`` (no reset) still gets
@@ -1241,7 +1260,7 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     rank_label = _dfx_rank_label(worker)
     k = idx_map.get(rank_label, 0)
     _record_dispatch_program(orch, callable_id, Path(f"{base}/{rank_label}/d{k}"))
-    handle = orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
+    handle = submit()
     # Advance only once the submit is accepted. A synchronous rejection creates
     # no capture, so counting it would leave every later marker one directory
     # ahead of the child's own numbering -- self-correcting when the counter was
@@ -1726,6 +1745,7 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
         # sequence live on ``orch`` so the wrapper stays a pure function of the
         # dispatch. Resetting the sequence per run keeps placement identical
         # across the swimlane two-pass, exactly like the DFX counter above.
+        orch._pypto_uses_calendar = isinstance(chip_cids, _ChipCallables) and chip_cids.uses_calendar
         orch._pypto_chip_count = device_nums
         orch._pypto_commless_seq = 0
         entry_fn(
@@ -2080,10 +2100,10 @@ class DistributedWorker(Worker):
     retain their contents across dispatches. The program manages signal reuse.
     The caller owns the files and must keep them open until initialization completes.
 
-    Set ``enable_sdma=True`` to reserve SDMA resources before creating an
-    external A2/A3 Host domain with ``workspace_engines=("sdma",)`` for
-    peer access. The default ``False`` still enables SDMA when any prepared
-    program requires it.
+    Simpler initializes the device SDMA workspace on owned program workers.
+    For external A2/A3 Host domains that need peer access, pass ``enable_sdma=True``
+    to select mailbox transport and ``workspace_engines=("sdma",)`` when creating
+    the domain. Compiled SDMA requirements also select mailbox transport.
 
     On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
     disables online Calendar PGO across the worker. Use ``disable_pgo_for``
@@ -2572,7 +2592,7 @@ class DistributedWorker(Worker):
     def malloc(self, nbytes: int, *, worker_id: int = 0, exportable: bool = False) -> int:
         """Allocate ``nbytes`` on chip *worker_id*; return its owner-local device pointer.
 
-        exportable=True requests onboard VMM storage for a same-host external consumer.
+        exportable=True requests onboard VMM storage for Fabric or local IPC sharing.
         The returned pointer belongs to the chip owner; consumers import their own VA.
         """
         self._require_open("malloc")

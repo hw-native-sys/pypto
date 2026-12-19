@@ -1874,10 +1874,8 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
 
         key_by_fut = {cfut: key for key, cfut in _compile_futures.items()}
         batch_idx = 0
-        # A batch child opens ONE ChipWorker from its first entry, so a batch must
-        # never mix the (platform, runtime, enable_sdma, dfx) that determines whether
-        # that worker and DFX invocation can run every artifact.
-        pending: dict[tuple[str, str | None, bool, DfxOptions], list[tuple[str, Path, str]]] = {}
+        # One ChipWorker can serve ordinary and prefetch artifacts on the same binding.
+        pending: dict[tuple[str, str | None, DfxOptions], list[tuple[str, Path, str]]] = {}
 
         # Consume in completion order: fill a batch as cases finish compiling and
         # submit it immediately, so execution and compilation overlap.
@@ -1905,7 +1903,6 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
                 bucket_key = (
                     artifact.resolved_platform,
                     artifact.runtime_name,
-                    artifact.enable_sdma,
                     eff_dfx,
                 )
                 bucket = pending.setdefault(bucket_key, [])
@@ -1915,7 +1912,7 @@ def _batch_submitter(batch_size: int, cache_dir: Path) -> None:
                     batch_idx += 1
                     pending[bucket_key] = bucket[batch_size:]
 
-        for (_, _, _, batch_dfx), leftover in pending.items():  # final short batch per worker capability
+        for (_, _, batch_dfx), leftover in pending.items():  # final short batch per binding
             if leftover:
                 _submit(leftover, batch_dfx, batch_idx)
                 batch_idx += 1

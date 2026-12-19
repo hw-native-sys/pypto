@@ -16,6 +16,9 @@ helpers (``chip_callable / _build_orch_args / _build_call_config``) are stubbed
 to return mocks the tests can inspect.
 """
 
+import gc
+import weakref
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -154,6 +157,12 @@ def test_register_eager_invokes_simpler_register(fake_simpler_worker):
 def test_calendar_pgo_registrations_are_independent(fake_simpler_worker):
     compiled = _fake_compiled("a5sim", "host_build_graph")
     cc = compiled.chip_callable
+    args = MagicMock()
+    args.tensor_count.return_value = 0
+    args.scalar_count.return_value = 1
+    args.scalar.side_effect = [1, 1, 1, 2, 1]
+    compiled._build_orch_args.return_value = (args, [1, 2, 3], False)
+    compiled._build_call_config.side_effect = lambda *a, **kw: SimpleNamespace(outer_calendar_hash=0)
     fake_simpler_worker.register.side_effect = [101, 102]
     with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
         disabled = worker.register(compiled, disable_pgo=True)
@@ -165,7 +174,9 @@ def test_calendar_pgo_registrations_are_independent(fake_simpler_worker):
         worker.run(compiled, 1, 2, 3)
         alias(1, 2, 3)
         default(1, 2, 3)
-        worker._run_chip(cc, "orch_args", "cfg")
+        worker._run_chip(cc, args, SimpleNamespace(outer_calendar_hash=0))
+        keys = [entry.args[2].outer_calendar_hash for entry in fake_simpler_worker.run.call_args_list]
+        assert keys[1] == keys[4] != keys[3]
         assert fake_simpler_worker.register.call_args_list == [call(cc, disable_pgo=True), call(cc)]
         assert [entry.args[0] for entry in fake_simpler_worker.run.call_args_list] == [
             101,
@@ -211,18 +222,12 @@ def test_register_rejects_binding_mismatch(fake_simpler_worker):
     w.close()
 
 
-def test_register_rejects_sdma_artifact_on_ordinary_worker(fake_simpler_worker):
-    w = ChipWorker(config=RunConfig(platform="a2a3sim"))
-    compiled = _fake_compiled(enable_sdma=True)
-
-    with pytest.raises(
-        RuntimeError,
-        match="ChipWorker was created without enable_sdma=True",
-    ):
-        w.register(compiled)
-
-    fake_simpler_worker.register.assert_not_called()
-    w.close()
+def test_register_accepts_sdma_artifact_on_default_worker(fake_simpler_worker):
+    with ChipWorker(config=RunConfig(platform="a2a3sim")) as worker:
+        compiled = _fake_compiled(enable_sdma=True)
+        handle = worker.register(compiled)
+        assert isinstance(handle, RegistrationHandle)
+        fake_simpler_worker.register.assert_called_once()
 
 
 def test_register_accepts_ordinary_artifact_on_sdma_worker(fake_simpler_worker):
@@ -328,6 +333,50 @@ def test_host_dlopen_count_passthrough(fake_simpler_worker):
     fake_simpler_worker.host_dlopen_count = 3
     assert w.host_dlopen_count == 3
     w.close()
+
+
+def test_hbg_plan_follows_chip_scalar_and_seed(fake_simpler_worker):
+    """The same registered L2 callable can launch different numbers of tasks."""
+    compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
+    args = MagicMock()
+    args.tensor_count.return_value = 0
+    args.scalar_count.return_value = 1
+    args.scalar.side_effect = [1, 2, 1, 1]
+    compiled._build_orch_args.return_value = (args, [1, 2, 3], False)
+    compiled._build_call_config.side_effect = [SimpleNamespace(outer_calendar_hash=s) for s in (0, 0, 0, 17)]
+    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
+        for _ in range(4):
+            worker.run(compiled, 1, 2, 3)
+    keys = [call.args[2].outer_calendar_hash for call in fake_simpler_worker.run.call_args_list]
+    assert keys[0] == keys[2]
+    assert len(set(keys)) == 3
+    fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable)
+
+
+def test_hbg_host_tensor_branch_bypasses_plan_cache(fake_simpler_worker):
+    """The chip can read different loop bounds from the same HOST tensor."""
+    compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
+    compiled.runtime_config["host_tensor_indices"] = (0,)
+    fake_simpler_worker.register.side_effect = None
+    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
+        handle = worker.register(compiled)
+        handle(1, 2, 3)
+    fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable, disable_pgo=True)
+
+
+def test_hbg_registration_keeps_the_original_callable_alive(fake_simpler_worker):
+    """A registration using a private copy must not leave its identity cache key dangling."""
+    compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
+    compiled.runtime_config["host_tensor_indices"] = (0,)
+    fake_simpler_worker.register = lambda target, *, disable_pgo: 77
+    original = weakref.ref(compiled.chip_callable)
+    with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
+        worker.run(compiled, 1, 2, 3)
+        del compiled.chip_callable
+        gc.collect()
+        assert original() is not None
+    gc.collect()
+    assert original() is None
 
 
 if __name__ == "__main__":

@@ -293,6 +293,37 @@ def _a5_frame(env, tmp_path, **options):
     return artifact, signature.describe_call((env.tensor(), -2, env.tensor())), config
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_a5_calendar_tracks_eager_invocations(eager_env, tmp_path, bound):
+    # A scalar-controlled loop around pl.graph changes the phase count without
+    # changing the artifact. Disabling training still reuses the cached plan.
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path, calendar_pgo_mode="disabled")
+    meta = artifact.metadata
+    assert meta is not None
+    params = tuple(replace(p, shape=(-1, 16)) if p.shape is not None else p for p in meta.parameters)
+    artifact.metadata = replace(meta, parameters=params, lowered_parameters=params)
+    signature = interop.CallSignature(params, return_aliases=(2,), platform="a5")
+    for rows, step, shared in [(16, 1, False), (16, 2, False), (32, 1, False), (16, 1, True), (16, 1, False)]:
+        x = env.tensor((rows, 16))
+        out = x if shared else env.tensor((rows, 16))
+        frame = signature.describe_call((x, step, out))
+        if bound:
+            binding = launch.bind_eager(artifact, frame, config)
+            assert binding.submit() is out
+            binding.close()
+        else:
+            assert launch.invoke(artifact, frame, config) is out
+    env.run_queue()
+    assert env.events.count("register") == 1
+    configs = [e[3] for e in env.events if isinstance(e, tuple) and e[0] == "submit"]
+    assert all(cfg.calendar_pgo_mode == 2 for cfg in configs)
+    first, scalar, shape, alias, repeat = (cfg.outer_calendar_hash for cfg in configs)
+    assert len({first, scalar, shape, alias}) == 4
+    assert first == repeat  # Fresh allocations with the same inputs reuse the original plan.
+    env.state.close()
+
+
 def test_bound_eager_reuses_inputs_and_retires_each_submission(eager_env, tmp_path):
     env = eager_env
     artifact, frame, config = _a5_frame(env, tmp_path)
@@ -506,6 +537,41 @@ def _a5_window(env):
         device_ctx_ptr=base.data_ptr(),
     )
     return window, window.as_torch_tensor("data", (16, 16), torch.float32)
+
+
+def test_a5_calendar_excludes_generated_shmem_pointers(eager_env, tmp_path):
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path)
+    meta = artifact.metadata
+    assert meta is not None
+    params = (
+        meta.parameters[0],
+        replace(meta.parameters[1], dtype=DataType.UINT64),
+        meta.parameters[2],
+        ParamInfo("x_ctx", ParamDirection.In, None, DataType.UINT64),
+    )
+    artifact.metadata = replace(
+        meta, parameters=params, lowered_parameters=params, comm_context_bindings=((3, 0),)
+    )
+    for step in (1, 2, 1):
+        _, x = _a5_window(env)
+        frame = interop.describe_kernel_call(
+            params,
+            (2,),
+            (x, step, env.tensor()),
+            platform="a5",
+            device_index=0,
+            distributed_indices=(0,),
+            append_contexts=True,
+        )
+        launch.invoke(artifact, frame, config)
+    env.run_queue()
+    calls = [e for e in env.events if isinstance(e, tuple) and e[0] == "submit"]
+    assert calls[0][2].scalars[-1].value != calls[2][2].scalars[-1].value
+    # The ordinary UINT64 is part of the schedule despite sharing the context's dtype.
+    first, changed, repeat = (call[3].outer_calendar_hash for call in calls)
+    assert first == repeat != changed
+    env.state.close()
 
 
 @pytest.mark.parametrize("change", ["handle", "pointer", "owner", "context", "bounds"])
