@@ -163,6 +163,23 @@ L3 构建按 L2 重放；旧 L3 的 sidecar 会让 `DistributedCompiledProgram.f
 
 ## 重放 L3 / 分布式构建
 
+Worker 在调用 HOST 入口前将输入、输出、临时张量和保序 Token 绑定为 Simpler 描述符。
+动态维度从 `x.shapes` 恢复。沿首维选取完整分片时生成 `x[r]`，循环中包含通信窗口操作时也适用。
+通用切片沿用源 Buffer 标识，根据起始字节偏移和元素步长计算视图。
+只有读写 CPU 数据的入口才导入 PyTorch 并创建 `ImportRegistry`。每次回调在首次访问操作数时建立映射，
+按操作检查读写权限，后续访问复用映射，退出回调时释放。生成代码通过 `MappedArg` 应用字节偏移，
+再根据操作数类型和元素步长建立零拷贝 PyTorch 视图。每次提交持有底层存储直到任务完成。
+
+如果旧版 HOST 入口接收 PyTorch 张量，请先重新生成产物再重放。
+
+生成的 `host_orch.py` 直接调用 Simpler。`_intermediate_specs` 描述共享临时张量，
+由调用方在 Worker 启动前分配。入口直接调用 `TaskArgs.add_tensor` 和
+`orch.submit_next_level`。编译器按 CHIP 清单中的张量槽位为 HOST 控制参数生成
+`transfer=TensorTransfer.NONE`。编译器从 CHIP 编排推导哪些槽位要求 HOST 访问。
+入口在运行时检查这些参数实际的 Buffer 地址空间。普通参数沿用 Simpler 的默认传输规则，
+HOST 为 H2D，DEVICE 为 NONE。未指定 worker 的调用按本次运行的提交顺序轮转。
+指定 worker 的调用直接使用该编号，不推进轮转计数。
+
 分布式（L3）程序——即 `@pl.jit.host` orchestrator 编译出的
 `DistributedCompiledProgram`——支持同样的「改 `.pto` 再重跑」循环，
 但它的 build 目录形态不同：**没有顶层 `kernel_config.py`**（每个 rank

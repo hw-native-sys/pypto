@@ -104,14 +104,11 @@ call of a new worker in the same output directory clears sessions marked closed.
 Concurrent workers keep separate sessions. An interrupted process can leave an
 unmarked session directory that can be removed once its worker has exited.
 
-The path records *where* a dispatch ran, not *what* it ran, so
-`_submit_chip` also drops a `dispatch_program.json` naming the
-`next_levels/<program>` behind it. Kernel names must be resolved through
-it: `func_id` is a per-L2-program namespace — every program numbers its
-kernels from 0 — so a name map merged across programs relabels one
-program's tasks with another's names, silently and plausibly. A dispatch
-whose program cannot be resolved is converted with anonymous labels
-instead of guessed ones.
+After the run completes, PyPTO matches `callable_digest` in Simpler's
+`dispatch_identity.json` against the registered handles. A unique match
+identifies the `next_levels/<program>` recorded in `dispatch_program.json`.
+Each L2 program numbers its kernels from zero, so the converter resolves
+`func_id` within that program. Unresolved dispatches keep anonymous labels.
 
 ## Swimlane runs the workload twice (onboard)
 
@@ -384,7 +381,7 @@ this hint at the end of every scope-stats-enabled run.
 | Pipeline bundle | [runner.py](../../../python/pypto/runtime/runner.py) | `DfxOptions` dataclass + `RunConfig.dfx_options()` |
 | Per-flag post-run dispatch | [runner.py](../../../python/pypto/runtime/runner.py) | `_collect_dfx_artifacts` |
 | Kernel-name map synthesis | [runner.py](../../../python/pypto/runtime/runner.py) | `_write_name_map` |
-| L3 per-dispatch program marker | [distributed_runner.py](../../../python/pypto/runtime/distributed_runner.py) | `_record_dispatch_program` / `_read_dispatch_program` |
+| L3 per-dispatch program marker | [distributed_runner.py](../../../python/pypto/runtime/distributed_runner.py) | `_label_dispatches` / `_read_dispatch_program` |
 | L3 per-dispatch swimlane conversion | [distributed_runner.py](../../../python/pypto/runtime/distributed_runner.py) | `_collect_l3_swimlane` / `_write_dispatch_name_map` |
 | pytest entry | [tests/st/conftest.py](../../../tests/st/conftest.py) | `pytest_addoption` |
 | Harness pipeline ctx | [tests/st/harness/core/test_runner.py](../../../tests/st/harness/core/test_runner.py) | `start_pipeline(..., enable_*)` |

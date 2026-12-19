@@ -2,6 +2,13 @@
 
 ## Export HOST orchestration to Simpler
 
+For a newly generated entry, pass Simpler descriptors to `exported.bind`.
+After `worker.init()`, bind shared CPU parameters and scratch with
+`bind_host_tensors(worker, tensors)` from
+`pypto.runtime.distributed_runner`. Keep the result through completion.
+A custom binding must support the generated indexing expressions and expose
+`.shapes` whenever the entry reads a dynamic extent.
+
 Call `compiled.get_simpler_callable()` on a distributed program to get the
 generated HOST entry, its optional `alloc_intermediates` function, and its
 named CHIP and SubWorker callables. `parameter_names` lists the binding keys
@@ -204,6 +211,12 @@ with compiled.prepare() as rt:
 ```
 
 ## StackedDeviceTensor
+
+The prepared worker binds one Simpler descriptor per shard. `x[i]` selects
+the whole logical shard `i`. For example, with `worker_ids=[1, 0]` submit
+`x[0]` to worker 1 and `x[1]` to worker 0. The worker retains the full
+logical shape for dynamic extents. Partial trailing slices of a stack are
+unsupported.
 
 Sharded across devices — obtained via `rt.alloc_stacked_tensor()`:
 

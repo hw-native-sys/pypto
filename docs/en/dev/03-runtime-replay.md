@@ -182,6 +182,31 @@ loudly. Artifact trees are never deleted — only these markers.
 
 ## Replaying an L3 / distributed build
 
+The worker binds inputs, outputs, scratch and ordering tokens to Simpler
+descriptors before calling the entry. Dynamic extents come from `x.shapes`.
+A whole leading-axis selection uses `x[r]`, including when the loop also
+acquires communication windows. General slices preserve the source Buffer
+identity, byte offset and element strides. Only entries that read or write
+CPU data import PyTorch and create an `ImportRegistry`. Each callback maps
+an operand on first access, checks permissions and reuses its mapping until
+the callback exits.
+The generated code applies the descriptor offset with `MappedArg` and builds
+a zero-copy PyTorch view with the operand dtype and element strides. The
+dispatch frame keeps the backing storage alive through completion.
+
+Regenerate builds whose HOST entry expects PyTorch tensors before replaying them.
+
+The generated `host_orch.py` uses Simpler directly. It describes shared scratch
+in `_intermediate_specs` so the caller can allocate it before Worker startup.
+The entry passes descriptors to `TaskArgs.add_tensor` and calls
+`orch.submit_next_level` directly. The compiler emits `transfer=TensorTransfer.NONE`
+for HOST control slots using the same tensor indices as the CHIP manifest.
+The compiler infers which slots need HOST access from the CHIP orchestration.
+The entry checks their actual Buffer address space at runtime. Ordinary slots
+use Simpler's default transfer for the supplied Buffer, H2D for HOST and NONE
+for DEVICE. Unpinned calls advance a per-run round-robin counter. Pinned calls use their
+explicit worker and leave that counter unchanged.
+
 Distributed (L3) programs — a `@pl.jit.host` orchestrator compiled to a
 `DistributedCompiledProgram` — support the same edit-`.pto`-and-rerun loop,
 but their build directory has a different shape: there is **no top-level

@@ -89,8 +89,6 @@ class SimplerHostCallable:
     required_callbacks: frozenset[str]
     runtime_name: str
     enable_sdma: bool
-    _host_tensor_indices: Mapping[str, frozenset[int]] = field(repr=False)
-    _uses_calendar: bool = field(default=False, repr=False, kw_only=True)
 
     def bind_sub_workers(
         self, callbacks: Mapping[str, Callable[..., None]] | None = None
@@ -118,16 +116,18 @@ class SimplerHostCallable:
     ) -> Callable[..., None]:
         """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
 
-        Supply the handles returned by the caller's Worker registration. The
-        binding preserves the generated tensor transfer contracts and logical
-        dispatch order. Keep tensors and temporary arguments live through completion.
+        Supply Simpler descriptors and the handles returned by the caller's Worker
+        registration. For CPU tensors and generated scratch, call
+        ``pypto.runtime.distributed_runner.bind_host_tensors(worker, tensors)``
+        after Worker initialization and pass its result here. The binding preserves
+        the generated tensor transfer contracts and logical dispatch order.
+        Keep tensors and temporary arguments live through completion.
         When programs share a Worker, give each program with internal domains
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
         to release domains at Run completion.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
-            _ChipCallables,
             _make_dispatch_orchestration,
         )
 
@@ -138,14 +138,10 @@ class SimplerHostCallable:
                 f"Missing registered CHIP handles {sorted(missing_chips)} or "
                 f"SubWorker handles {sorted(missing_subs)}"
             )
-        chip_cids = _ChipCallables()
-        chip_cids.uses_calendar = self._uses_calendar
-        chip_cids.update(callables)
-        chip_cids.host_tensor_indices.update(self._host_tensor_indices)
         return _make_dispatch_orchestration(
             self.entry,
             tensors,
-            chip_cids,
+            dict(callables),
             dict(sub_ids),
             None,
             world_size,
@@ -573,8 +569,6 @@ class DistributedCompiledProgram:
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
                 enable_sdma=_requires_sdma(host_entry, chip_sdma),
-                _host_tensor_indices=chips.host_tensor_indices,
-                _uses_calendar=chips.uses_calendar,
             )
 
         from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime

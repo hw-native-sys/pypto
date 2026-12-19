@@ -79,8 +79,7 @@ def _build_per_rank_program():
             x: pl.Tensor[[pl.dynamic("NR"), ROWS, COLS], pl.FP32],
             y: pl.Out[pl.Tensor[[pl.dynamic("NR"), ROWS, COLS], pl.FP32]],
         ):
-            # One rank-pinned child dispatch per rank — the ``device=r`` path the
-            # codegen routes through ``_submit_chip`` for per-dispatch DFX dirs.
+            # Simpler assigns one DFX directory per rank-pinned dispatch.
             for r in pl.range(pld.world_size()):
                 self.child(x[r], y[r], device=r)
 
@@ -177,6 +176,7 @@ class TestL3DfxPerRank:
         dfx_base = case_run.work_dir / "dfx_outputs"
         for r in range(n_ranks):
             disp_dir = dfx_base / f"rank{r}" / "d0"
+            assert (disp_dir / "dispatch_program.json").read_text() == '{"program": "child"}'
             records = _dfx_file(disp_dir, "chip_swimlane_records.json")
             assert records is not None and records.stat().st_size > 0, (
                 f"empty/missing chip_swimlane_records.json for rank {r}: {records}"

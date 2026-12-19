@@ -217,12 +217,20 @@ class DistributedCodegen:
     def __init__(self) -> None:
         """Create a distributed code generator."""
 
-    def generate(self, program: Program, chip_results: dict[str, OrchestrationResult] = {}) -> str:
+    def generate(
+        self,
+        program: Program,
+        chip_results: dict[str, OrchestrationResult] = {},
+        host_tensor_indices: dict[str, list[int]] = {},
+        use_calendar: bool = False,
+    ) -> str:
         """Generate distributed Python code from IR Program.
 
         Args:
             program: The IR Program (after OutlineHierarchyScopes)
             chip_results: Generated CHIP artifacts; required for CCU registrations
+            host_tensor_indices: HOST tensor slots for each CHIP callable
+            use_calendar: Derive a scheduling key per CHIP submission for A5 host_build_graph
 
         Returns:
             Complete Python source code as a string

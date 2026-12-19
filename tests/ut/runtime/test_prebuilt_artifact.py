@@ -26,7 +26,7 @@ from unittest.mock import Mock, patch
 
 import pypto.language as pl
 import pytest
-from pypto import CacheConfig, cache_stats, ir, passes
+from pypto import CacheConfig, cache_stats, codegen, ir, passes
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._identity import ToolchainIdentity, digest_record
 from pypto.backend import BackendType
@@ -48,6 +48,7 @@ from pypto.runtime._artifact_sources import (
     resolve_sdk_include_dir,
     validate_generated_sources,
 )
+from pypto.runtime._calendar import task_calendar_hash
 from pypto.runtime.distributed_runner import (
     _assemble_chip_callables,
     _load_generated_module,
@@ -252,7 +253,7 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _write(
         tmp_path / "orchestration/host_orch.py",
-        "def _alloc_intermediates(tensors, world_size=1): tensors['scratch'] = [0] * world_size\n"
+        "def _intermediate_specs(world_size): yield 'scratch', (1,), 'int32', world_size\n"
         "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
         "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
         "entry._pypto_distributed_entry = True\n",
@@ -260,10 +261,6 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     _write(tmp_path / "sub_workers/inspect.py", "def inspect(args): raise RuntimeError('unbound')\n")
     _write(tmp_path / "sub_workers/record.py", "def record(args): return args\n")
     _write(tmp_path / "sub_workers/__required__.json", '["inspect"]')
-    kernel_config = tmp_path / "next_levels/right/kernel_config.py"
-    kernel_config.write_text(
-        kernel_config.read_text().replace("enable_sdma=True", "host_tensor_indices=[0], enable_sdma=True")
-    )
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
     monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", None)
     monkeypatch.setitem(sys.modules, "simpler.worker", None)
@@ -287,7 +284,7 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     assert exported.alloc_intermediates is not None
     tensors: dict[str, Any] = {}
     exported.alloc_intermediates(tensors, world_size=2)
-    assert tensors == {"scratch": [0, 0]}
+    assert [value.item() for value in tensors["scratch"]] == [0, 0]
 
     chips: dict[str, Any] = {"left": object(), "right": object()}
     subs: dict[str, Any] = {name: object() for name in bound}
@@ -305,8 +302,6 @@ def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runti
     args, config = object(), object()
     run(orch, args, config)
     orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
-    assert orch.record.call_args.args[3].host_tensor_indices["right"] == {0}
-    assert (orch._pypto_chip_count, orch._pypto_commless_seq) == (2, 0)
 
 
 def test_export_single_chip_reuses_loaded_callable(tmp_path, fake_runtime, monkeypatch):
@@ -2674,13 +2669,31 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
         platform=platform,
         distributed_config=DistributedConfig(device_ids=[0, 1], runtime="host_build_graph"),
     )
-    _write(
-        tmp_path / "orchestration/host_orch.py",
-        "from pypto.runtime.distributed_runner import _submit_chip\n"
-        "def entry(orch, args, config, *, callables, **kwargs):\n"
-        "    _submit_chip(orch, callables['right'], args, config, 0)\n"
-        "entry._pypto_distributed_entry = True\n",
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def right(self, x: pl.Tensor[[4], pl.FP32], count: pl.Scalar[pl.INDEX]):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def entry(self, x: pl.Tensor[[4], pl.FP32], count: pl.Scalar[pl.INDEX]):
+            self.right(x, count, worker=0)
+
+    source = codegen.DistributedCodegen().generate(Program, use_calendar=platform == "a5sim")
+    assert "pypto.runtime" not in source
+    fake_runtime.interface.CommBufferSpec = Mock()
+    fake_runtime.interface.DataType = Mock()
+    fake_runtime.interface.TensorArgType = Mock()
+    args = Mock()
+    args.tensor_count.return_value = 1
+    args.tensor.return_value = SimpleNamespace(
+        buffer=SimpleNamespace(identity=1), byte_offset=8, shapes=(4,), strides=(2,)
     )
+    args.scalar_count.return_value = 1
+    args.scalar.side_effect = lambda i: args.add_scalar.call_args.args[i]
+    fake_runtime.interface.TaskArgs = Mock(return_value=args)
+    _write(tmp_path / "orchestration/host_orch.py", source)
     dynamic = Mock()
     fixed = Mock()
     chips = {
@@ -2697,25 +2710,30 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
     assert compiled.get_simpler_callable("right").callable is fixed
     fixed._with_calendar_pgo_disabled.assert_not_called()
 
+    tensors = {"x": args.tensor.return_value, "count": 1}
     run = exported.bind(
-        tensors={}, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
+        tensors=tensors, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
     )
     keys = []
     orch = SimpleNamespace(
         submit_next_level=lambda handle, args, cfg, **kwargs: keys.append(cfg.outer_calendar_hash)
     )
     config = SimpleNamespace(output_prefix="", outer_calendar_hash=15)
-    args = Mock()
-    args.tensor_count.return_value = 0
-    args.scalar_count.return_value = 1
     for count in (1, 2, 1):
-        args.scalar.return_value = count
-        run(orch, args, config)
+        tensors["count"] = count
+        run(orch, None, config)
         assert config.outer_calendar_hash == 15
+        assert keys[-1] == (task_calendar_hash(15, args) if platform == "a5sim" else 15)
     if platform == "a5sim":
         assert keys[0] == keys[2] != keys[1]
     else:
         assert keys == [15, 15, 15]
+
+    # A synchronous rejection must also leave the caller's seed intact.
+    orch.submit_next_level = Mock(side_effect=RuntimeError("rejected"))
+    with pytest.raises(RuntimeError, match="rejected"):
+        run(orch, None, config)
+    assert config.outer_calendar_hash == 15
 
 
 if __name__ == "__main__":

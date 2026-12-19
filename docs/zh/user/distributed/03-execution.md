@@ -15,6 +15,11 @@ fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 
 
 ## 向 Simpler 导出 HOST 编排
 
+新生成的入口接收 Simpler 描述符。调用 `worker.init()` 后，可使用
+`pypto.runtime.distributed_runner` 的 `bind_host_tensors(worker, tensors)`
+绑定共享 CPU 参数和临时张量。将结果传给 `exported.bind` 并持有到任务结束。
+自行绑定时，参数需支持生成的索引表达式。入口读取动态维度时，参数还需提供 `.shapes`。
+
 对分布式程序调用 `compiled.get_simpler_callable()`，可以取得编译生成的 HOST 入口、可选的
 `alloc_intermediates` 函数，以及具名的 CHIP 和 SubWorker callable。`parameter_names`
 按签名顺序列出参数绑定键，`required_callbacks` 列出由调用方提供实现的 SubWorker。
@@ -163,6 +168,10 @@ with compiled.prepare() as rt:
 ```
 
 ## StackedDeviceTensor
+
+预先创建的 Worker 为每个分片绑定一个 Simpler 描述符。`x[i]` 选取逻辑分片 `i` 的全部数据。
+例如，指定 `worker_ids=[1, 0]` 时，将 `x[0]` 提交给 Worker 1，将 `x[1]` 提交给 Worker 0。
+Worker 保留完整的逻辑形状以恢复动态维度。堆叠张量不支持对尾部维度取局部切片。
 
 跨设备分片——通过 `rt.alloc_stacked_tensor()` 获得：
 
