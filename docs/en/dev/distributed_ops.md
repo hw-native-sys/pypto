@@ -788,18 +788,39 @@ target_sched = pld.tensor.allgather(x_sched, target_sched, signal_sched, engine=
 target_ms = pld.tensor.allgather(x_ms, target_ms, signal_ms, engine=pld.CommEngine.CCU_MS)
 ```
 
+The HOST path also accepts a `core_num` keyword (default `1`); see the
+**HOST multi-core** notes below for the per-destination-slice partition it
+activates.
+
+```text
+pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default,
+                     core_num: int = 1) -> DistributedTensorType(target)
+```
+
 Each rank contributes one row `[1, SIZE]`. The call returns the window-bound `DistributedTensor` target containing all `NR` rows in rank order. Use distinct input and target buffers to avoid a cross-rank data race.
 
 | Engine and execution scope | Input | Required INT32 signal | Transfer |
 | -------------------------- | ----- | --------------------- | -------- |
-| `Default`, HOST | DistributedTensor staging window | `[NR]` or `[NR, 1]` | Builtin pushes the local row to each peer |
+| `Default`, HOST | DistributedTensor staging window | `[NR]` when `core_num == 1`, else `[NR, signal_stride]` with `signal_stride >= core_num` | Builtin pushes the local row to each peer; with `core_num > 1`, blocks partition the destination peer range |
 | `Default`, InCore | Local Tensor | `[NR, 1]` | `pld.tile.put` writes row `my_rank` on each peer, followed by a barrier and self-clearing epilogue |
 | `CCU_SCHED`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU writes directly to peer HBM |
 | `CCU_MS`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU stages data in MS before writing to peer HBM |
 
 **CCU domains.** Ascend950 (`a5`) supports straight-line CHIP calls on 2–64 ranks with Simpler's domain-binding ABI v2. Input, target and signal must be full, packed ND windows with positive static shapes in the same domain. The signal supplies a task dependency. CCU channels handle the peer handshake. Give each mode its own three windows when both modes run on the same workers. See [CCU lowering and execution](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
 
+**HOST multi-core (`core_num > 1`).** Allgather's blocks partition the **destination peer range**, not the data-row tile range broadcast and reduce_scatter split. `core_num` must be a positive compile-time int no larger than the backend's AIV core count; InCore calls must keep `core_num == 1`. Slice arithmetic, the barrier aggregate and the InCore signal-shape restriction are in [the pass reference](passes/52-lower_host_tensor_collectives.md#host-multi-core-allgather-partition).
+
 **Default shape contract.** The target shape is `[NR, SIZE]`. Its trailing extent must structurally equal the input's trailing extent, including a shared runtime width. For an input row of width `width * D`, use `[TP, width * D]`. IR construction rejects `[TP * width, D]` with *“target SIZE must equal input SIZE”*.
+
+**Type contract.** The deducer is shared by both execution paths, so it accepts
+what either needs: `local_data` may be a plain `Tensor` **or** a
+`DistributedTensor` (the HOST builtin stages through a `[1, SIZE]
+DistributedTensor` window, while InCore passes the plain chunk); `target` must be
+a window-bound `DistributedTensor` of `[NR, SIZE]`; `signal` must be INT32 and
+one of **`[NR]`** or **`[NR, signal_stride]`** with `signal_stride` a positive
+constant — the path-specific restrictions above still apply (HOST rank-2 needs
+`signal_stride >= core_num`, InCore requires `[NR, 1]`); and `local_data` and
+`target` must be different buffers — aliasing them is a cross-process data race.
 
 **Default InCore lowering.** `pld.tile.put` handles chunking for static and runtime widths with a bounce buffer of at most 16 KiB. Bind symbolic extents to a kernel scalar, loop variable or physical tensor-shape parameter for PTO codegen. The barrier indexes one cell per rank. Give ring allreduce's `[2*(NR-1), NR]` signal a separate window. See [allreduce chunking](#pldtensorallreduce).
 
