@@ -136,7 +136,9 @@ with compiled.prepare() as rt:
     second.result()
 ```
 
-同一 worker 上的分发可以共用外部 `DomainTensor` 窗口，包括连续写入同一个窗口。Simpler 按提交顺序执行这些任务。
+同一 worker 上的分发可以共用外部 `DomainTensor` 窗口，包括连续写入同一个窗口。
+当两次分发共享外部通信域或复用持久内部通信域时，PyPTO 会保证所有 rank 上的设备任务按提交顺序执行。
+独立的任务可以使用不同的通信域。所有读取方结束前，请保持共享输入不变，包括 HOST 构图期间。
 其他可变输入和输出 buffer 必须在重叠分发之间保持独立。对应的 `result()` 返回前不得修改或
 释放这些 buffer。只读常驻权重可以共享。关闭 worker 时会按 FIFO 顺序排空所有已接受
 的 handle。诊断用双遍 swimlane 采集仍保持同步，并返回一个已经完成的 handle。

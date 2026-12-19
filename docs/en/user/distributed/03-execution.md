@@ -172,7 +172,10 @@ with compiled.prepare() as rt:
 ```
 
 External `DomainTensor` windows can be shared across submissions on the same worker,
-including consecutive writes. Simpler executes these runs in submission order.
+including consecutive writes. When two runs share an external domain or reuse
+a persistent internal domain, PyPTO orders their device work across all ranks.
+Use separate domains for independent work. Keep shared input data stable until
+all readers finish, including during HOST graph construction.
 Other mutable input and output buffers must be distinct across overlapping dispatches. Do
 not modify or release those buffers before the corresponding `result()`
 returns. Read-only resident weights may be shared. Closing the worker drains

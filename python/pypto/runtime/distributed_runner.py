@@ -124,6 +124,7 @@ class _DispatchFrame:
 
     slot_id: int
     external_domains: tuple[CommDomain, ...] = ()
+    retained_domain_prefix: str = ""
     in_use: bool = False
     tensors: dict[str, Any] = field(default_factory=dict[str, Any])
     keepalive: list[Any] = field(default_factory=list[Any])
@@ -132,6 +133,7 @@ class _DispatchFrame:
 
     def clear(self) -> None:
         self.external_domains = ()
+        self.retained_domain_prefix = ""
         self.tensors.clear()
         self.keepalive.clear()
         self.handle = None
@@ -1775,6 +1777,7 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
     keepalive: list[Any],
     *,
     entry_args: TaskArgs | None = None,
+    success_predecessor: Any | None = None,
     persistent: bool = False,
     domain_prefix: str = "",
     dfx_dispatch_idx: dict[str, int] | None = None,
@@ -1794,7 +1797,10 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
         dfx_dispatch_idx=dfx_dispatch_idx,
         window_sources=window_sources,
     )
-    return w.submit(orch_fn, entry_args) if entry_args is not None else w.submit(orch_fn)
+    options = {"success_predecessor": success_predecessor} if success_predecessor is not None else {}
+    if entry_args is not None:
+        return w.submit(orch_fn, entry_args, **options)
+    return w.submit(orch_fn, **options)
 
 
 def _dispatch(
@@ -2530,6 +2536,34 @@ class DistributedWorker(Worker):
             first_error.__context__ = error
         return first_error
 
+    def _domain_predecessor(self, frame: _DispatchFrame, domain_prefix: str) -> Any | None:
+        """Order shared windows across ranks while independent runs can still overlap."""
+        frame.retained_domain_prefix = domain_prefix if self._persistent else ""
+        if not frame.retained_domain_prefix and not frame.external_domains:
+            return None
+        # Submissions are serialized and there are two frames. Only the other
+        # frame can still own a previous run. Snapshot it before retirement.
+        with self._dispatch_cv:
+            for domain in frame.external_domains:
+                domain._require_live()
+            for prior in self._dispatch_frames:
+                if prior is frame or prior.handle is None:
+                    continue
+                if domain_prefix and domain_prefix == prior.retained_domain_prefix:
+                    return prior.handle._native_handle
+                if not any(domain in prior.external_domains for domain in frame.external_domains):
+                    continue
+                if not domain_prefix:
+                    return prior.handle._native_handle
+                # A different HOST entry may need to allocate new internal
+                # domains. Simpler forbids device control in a held callback.
+                previous = prior.handle
+                break
+            else:
+                return None
+        previous.result()
+        return None
+
     def _submit_prepared_native(
         self,
         state: dict[str, Any],
@@ -2556,6 +2590,7 @@ class DistributedWorker(Worker):
             domain_prefix=state["domain_prefix"],
             dfx_dispatch_idx=self._dfx_dispatch_idx,
             window_sources=state["window_sources"],
+            success_predecessor=state.get("success_predecessor"),
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
 
@@ -2574,6 +2609,18 @@ class DistributedWorker(Worker):
         except BaseException as exc:
             if handle._native_handle is None:
                 handle._native_handle = self._recover_accepted_native_handle(accepted_before)
+                native = handle._native_handle
+                predecessor = state.get("success_predecessor")
+                # Simpler marks FIFO publication only after it links both sides
+                # of the dependency. An interrupt can leave a held run with a
+                # predecessor but no registration to release it on success.
+                if (
+                    native is not None
+                    and predecessor is not None
+                    and not native.finalized
+                    and not native._in_hierarchical_fifo
+                ):
+                    self._w._attach_success_predecessor(native, predecessor)
             if handle._native_handle is None:
                 if self._persistent and self._persistent_error is None:
                     self._persistent_error = exc
@@ -3477,6 +3524,9 @@ class DistributedWorker(Worker):
                     self._validate_prepared_dispatch_arg(info, arg, frame.slot_id)
                     tensors[info.name] = arg
 
+                predecessor = self._domain_predecessor(frame, state["domain_prefix"])
+                if predecessor is not None:
+                    pass_state = {**pass_state, "success_predecessor": predecessor}
                 handle = DistributedRunHandle(
                     self, None, frame, dispatch_id, postprocess, capture_directory=capture_directory
                 )
@@ -3711,8 +3761,8 @@ class DistributedWorker(Worker):
         Returns:
             A handle that owns the dispatch lifetime and cached outcome.
         """
-        # Serialize publication of PyPTO's frames. Simpler orders device execution
-        # across runs, including reads and writes to the same external window.
+        # Serialize publication so a shared-domain successor can find the
+        # previous native handle before Simpler starts building its graph.
         with self._dispatch_submit_mu:
             return self._submit_compiled(compiled, *args, config=config)
 
