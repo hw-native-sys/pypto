@@ -106,6 +106,24 @@ inline RegScopeStmtPtr BindVFRegion(const FunctionPtr& function, const CallPtr& 
       }
       return IRMutator::VisitStmt_(op);
     }
+
+    StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+      auto branch = As<IfStmt>(IRMutator::VisitStmt_(op));
+      auto results = branch->return_vars_;
+      for (size_t i = 0; i < results.size(); ++i) {
+        if (!As<TileType>(results[i]->GetType())) continue;
+        // Both arms must alias the same view. Propagate the bound caller
+        // type through the merge so later memory accesses retain its origin.
+        const auto& value = branch->then_body_->yield_values_.at(i);
+        auto var = std::make_shared<Var>(results[i]->name_hint_, value->GetType(), results[i]->span_);
+        var_remap_[op->return_vars_[i].get()] = var;
+        results[i] = var;
+      }
+      if (results == branch->return_vars_) return branch;
+      auto updated = MutableCopy(branch);
+      updated->return_vars_ = std::move(results);
+      return updated;
+    }
   } retype;
   return As<RegScopeStmt>(retype.VisitStmt(bound));
 }

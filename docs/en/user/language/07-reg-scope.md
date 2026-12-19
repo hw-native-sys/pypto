@@ -99,8 +99,9 @@ that must write one masked chunk, pass `chunks=1` and `valid_len=0`.
 
 A scalar BOOL condition such as `if fp8 and t == 0` can select a first-chunk
 check in the same VF. Branches can return scalars, VecReg and MaskReg values.
-Use masks for per-lane choices. Neither branches nor loops can carry Tile or
-Tensor results. Runtime branches are unavailable in squeeze-store scopes.
+Use masks for per-lane choices. Both arms may return the same captured Tile
+view. A skipped store preserves its contents. Branches cannot return Tensors,
+and loops cannot carry Tiles or Tensors. Runtime branches are unavailable in squeeze-store scopes.
 
 ### `pl.hardware_loop(stop, *, init_values=None)`
 
