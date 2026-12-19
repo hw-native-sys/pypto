@@ -86,6 +86,7 @@ struct TileVarAllocEntry {
 
 struct IfReturnTileAllocPlan {
   bool has_dynamic_valid_shape = false;
+  std::optional<size_t> owned_storage_group;
   TileAllocSpec logical_spec;
   TileAllocSpec head_alloc_spec;
 };
