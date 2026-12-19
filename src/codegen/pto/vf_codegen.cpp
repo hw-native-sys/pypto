@@ -35,9 +35,11 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/buffer_emitter.h"
+#include "src/codegen/pto/cross_core_emitter.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/reg_emitter.h"
+#include "src/codegen/pto/tile_storage_emitter.h"
 #include "src/codegen/pto/vf_emitter.h"
 
 namespace pypto::codegen {
@@ -204,7 +206,7 @@ bool VFEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& result) {
   bound_vf_regions_.push_back(scope);
   for (const auto& [borrowed, actual] : borrowed_args) {
     cg_.BindVarToMlir(borrowed, cg_.GetExprAsCode(actual));
-    if (auto var = ir::AsVarLike(actual)) cg_.fs_->tile.tile_aliases[borrowed.get()] = var;
+    if (auto var = ir::AsVarLike(actual)) cg_.tile_storage_emitter_->RecordTileAlias(borrowed.get(), var);
   }
   // Logical capture discovery belongs to OutlineRegScopes. The existing VMI
   // emitter now sees declaration arguments bound to the final caller storage.
@@ -212,15 +214,17 @@ bool VFEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& result) {
   // Unused Tile captures may have no owner in the retained region. Erase their
   // raw-pointer keys before borrowed_args dies and an allocator can reuse them.
   for (const auto& [borrowed, actual] : borrowed_args) {
-    cg_.fs_->tile.tile_aliases.erase(borrowed.get());
+    cg_.tile_storage_emitter_->EraseTileAlias(borrowed.get());
     cg_.fs_->core.var_to_mlir.erase(borrowed.get());
   }
   auto aliases = ir::VFReturnedArguments(function, call);
   if (result && aliases.size() == 1) {
     cg_.BindVarToMlir(result, cg_.GetExprAsCode(aliases[0]));
-    if (auto source = ir::AsVarLike(aliases[0])) cg_.fs_->tile.tile_aliases[result.get()] = source;
+    if (auto source = ir::AsVarLike(aliases[0])) {
+      cg_.tile_storage_emitter_->RecordTileAlias(result.get(), source);
+    }
   } else if (result) {
-    cg_.fs_->tile.tuple_result_aliases[result.get()] = std::move(aliases);
+    cg_.tile_storage_emitter_->RecordTupleResultAliases(result.get(), std::move(aliases));
   }
   return true;
 }
@@ -247,18 +251,18 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   // Collapse SSA store versions to their existing caller view. Memoization
   // bounds chained stores to O(N log N); identity, never names, identifies views.
   std::map<const ir::Var*, ir::VarPtr> roots;
+  const auto& tile_aliases = cg_.tile_storage_emitter_->TileAliases();
   auto resolve = [&](ir::VarPtr var) {
     std::vector<ir::VarPtr> path;
     std::set<const ir::Var*> seen;
-    while (operands.aliases.count(var.get()) || cg_.fs_->tile.tile_aliases.count(var.get())) {
+    while (operands.aliases.count(var.get()) || tile_aliases.count(var.get())) {
       if (auto it = roots.find(var.get()); it != roots.end()) {
         var = it->second;
         break;
       }
       CHECK_SPAN(seen.insert(var.get()).second, scope->span_) << "Cyclic register Tile alias";
       path.push_back(var);
-      var = operands.aliases.count(var.get()) ? operands.aliases.at(var.get())
-                                              : cg_.fs_->tile.tile_aliases.at(var.get());
+      var = operands.aliases.count(var.get()) ? operands.aliases.at(var.get()) : tile_aliases.at(var.get());
     }
     for (const auto& item : path) roots[item.get()] = var;
     return var;
@@ -305,8 +309,8 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     CHECK_SPAN(!operands.var_defs.count(root.get()), call->span_)
         << "VF Tile storage must be defined outside RegScope";
     const auto handle = cg_.GetExprAsCode(root);
-    const auto fifo = cg_.fs_->cross_core.c2v_views.find(handle);
-    const bool borrowed = fifo != cg_.fs_->cross_core.c2v_views.end();
+    const auto* fifo = cg_.cross_core_emitter_->FindC2VView(handle);
+    const bool borrowed = fifo != nullptr;
     const auto allocation = tile->memref_.value_or(nullptr);
     CHECK_SPAN(borrowed || allocation, call->span_)
         << "VF capture requires planned local UB or a contiguous view of a known AIV C2V receive";
@@ -317,13 +321,13 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
                     IsOp(call, "reg.squeeze_store_flush") || IsOp(call, "reg.squeeze_store_status")),
                call->span_)
         << "Cannot prove register offset bounds or static VF capture address";
+    const auto* pipe = fifo ? cg_.cross_core_emitter_->FindC2VBuffer(fifo->pipe) : nullptr;
+    const auto received_type = fifo ? cg_.tile_storage_emitter_->FindSSATileType(fifo->received) : nullptr;
     if (borrowed) {
-      const auto& view = fifo->second;
-      const auto pipe = cg_.fs_->cross_core.c2v_buffers.find(view.pipe);
-      CHECK_SPAN(pipe != cg_.fs_->cross_core.c2v_buffers.end(), call->span_)
+      const auto& view = *fifo;
+      CHECK_SPAN(pipe, call->span_)
           << "VF C2V capture requires an initialized pipe with a reserved local Vec buffer covering its ring";
-      const auto storage_bytes =
-          ir::cross_core_pipe::TryGetTileSlotSizeBytes(cg_.fs_->tile.ssa_to_tile_type.at(view.received));
+      const auto storage_bytes = ir::cross_core_pipe::TryGetTileSlotSizeBytes(received_type);
       const auto access = ir::As<ir::TileType>(target->GetType());
       const auto view_bytes = ir::cross_core_pipe::TryGetTileSlotSizeBytes(access);
       const auto element_bytes = static_cast<int64_t>(access->dtype_.GetByte());
@@ -332,13 +336,12 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       const auto start_const = ir::As<ir::ConstInt>(start);
       // The pointer is runtime, but its maximum physical window is fixed by
       // this receive. Include any additional element origin used by VMI.
-      CHECK_SPAN(
-          storage_bytes && *storage_bytes <= pipe->second.slot_size && view_bytes && element_bytes > 0 &&
-              *storage_bytes >= view.byte_offset && *view_bytes <= *storage_bytes - view.byte_offset &&
-              (!start ||
-               (start_const && start_const->value_ >= 0 &&
-                start_const->value_ <= (*storage_bytes - view.byte_offset - *view_bytes) / element_bytes)),
-          call->span_)
+      CHECK_SPAN(storage_bytes && *storage_bytes <= pipe->slot_size && view_bytes && element_bytes > 0 &&
+                     *storage_bytes >= view.byte_offset && *view_bytes <= *storage_bytes - view.byte_offset &&
+                     (!start || (start_const && start_const->value_ >= 0 &&
+                                 start_const->value_ <=
+                                     (*storage_bytes - view.byte_offset - *view_bytes) / element_bytes)),
+                 call->span_)
           << "VF C2V view must fit within the received tile";
       const bool fp8_strided =
           access->dtype_ == DataType::FP8E4M3FN && IsOp(call, "reg.load") && call->HasKwarg("block_stride");
@@ -347,11 +350,11 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
         // outside the TileView and MemRef seen by register type deduction.
         // Check the first address and every subsequent slot in the ring.
         const auto offset = ir::As<ir::ConstInt>(call->args_[1]);
-        const auto origin = pipe->second.reservation.first % 32 + view.byte_offset % 32 +
+        const auto origin = pipe->reservation.first % 32 + view.byte_offset % 32 +
                             (start_const ? (start_const->value_ % 32) * element_bytes : 0);
-        CHECK_SPAN(offset && (origin + (offset->value_ % 32) * element_bytes) % 32 == 0 &&
-                       pipe->second.slot_size % 32 == 0,
-                   call->span_)
+        CHECK_SPAN(
+            offset && (origin + (offset->value_ % 32) * element_bytes) % 32 == 0 && pipe->slot_size % 32 == 0,
+            call->span_)
             << "Block reg.load requires a 32-byte aligned C2V address in every slot";
       }
     }
@@ -359,12 +362,12 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     if (inserted) {
       Capture capture{tile, tile->dtype_, {}, 0};
       if (borrowed) {
-        const auto& view = fifo->second;
-        reservations.emplace(view.pipe, cg_.fs_->cross_core.c2v_buffers.at(view.pipe).reservation);
+        const auto& view = *fifo;
+        reservations.emplace(view.pipe, pipe->reservation);
         capture.received = view.received;
-        cg_.fs_->cross_core.vf_received_tiles.insert(view.received);
+        cg_.cross_core_emitter_->MarkVFReceivedTile(view.received);
         capture.offset = view.byte_offset;
-        capture.base_dtype = cg_.fs_->tile.ssa_to_tile_type.at(view.received)->dtype_;
+        capture.base_dtype = received_type->dtype_;
         arguments.push_back(view.received);
         artifact.caller_parameter_types.push_back(cg_.GetSSATileBufType(view.received));
       } else {
@@ -523,13 +526,10 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
 }
 
 void VFEmitter::EmitC2VRelease(const ir::ExprPtr& tile) {
-  if (cg_.fs_->cross_core.vf_received_tiles.empty()) return;
-  const auto view = cg_.fs_->cross_core.c2v_views.find(cg_.GetExprAsCode(tile));
-  if (view == cg_.fs_->cross_core.c2v_views.end() ||
-      !cg_.fs_->cross_core.vf_received_tiles.count(view->second.received)) {
-    return;
-  }
-  const auto& received = view->second.received;
+  if (!cg_.cross_core_emitter_->HasVFReceivedTiles()) return;
+  const auto* view = cg_.cross_core_emitter_->FindC2VView(cg_.GetExprAsCode(tile));
+  if (!view || !cg_.cross_core_emitter_->IsVFReceivedTile(view->received)) return;
+  const auto& received = view->received;
   const auto type = cg_.GetSSATileBufType(received);
   auto [symbol, inserted] = c2v_release_symbols_.try_emplace(type);
   if (inserted) symbol->second = "__pypto_c2v_release_" + std::to_string(c2v_release_symbols_.size() - 1);
