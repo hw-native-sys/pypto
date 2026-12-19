@@ -640,10 +640,10 @@ def all_to_all(
 ) -> Call:
     """Build a ``pld.tensor.all_to_all(...)`` Call.
 
-    3-arg push-based InCore composite: Tensor [NR, SIZE] input, DistributedTensor
-    [NR, SIZE] target (window-as-result), INT32 barrier signal.  Lowered by
-    LowerCompositeOps into a 2-phase push decomposition (push via
-    ``pld.tensor.put`` / TPUT → barrier → return target).
+    The input supplies one row per destination. The result aliases the
+    target window. InCore expands the push and barrier inline. CHIP
+    orchestration submits one local AIV task, while HOST orchestration
+    dispatches the same FP32 kernel once per participant.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     _args: list[Expr] = [input, target, signal]

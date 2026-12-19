@@ -39,16 +39,35 @@ AICORE inline __gm__ T *CommRemotePtr(__gm__ CommContext *ctx, __gm__ T *local_p
   return reinterpret_cast<__gm__ T *>(ctx->windowsIn[pe] + offset);
 }
 
+// Both barriers use the same per-peer counter. A fast peer can post its
+// second credit before we observe its first, so wait for a lower bound.
+AICORE inline void ExchangeBarrier(__gm__ CommContext *signal_ctx, __gm__ int32_t *signal_base,
+                                   int my_rank, int nranks, int32_t threshold) {
+  pipe_barrier(PIPE_ALL);
+  dsb(DSB_DDR);
+  for (int peer = 0; peer < nranks; ++peer) {
+    if (peer == my_rank) continue;
+    __gm__ int32_t *remote_signal = CommRemotePtr(signal_ctx, signal_base + my_rank, peer);
+    pto::comm::Signal sig(remote_signal);
+    pto::comm::TNOTIFY(sig, static_cast<int32_t>(1), pto::comm::NotifyOp::AtomicAdd);
+  }
+  for (int peer = 0; peer < nranks; ++peer) {
+    if (peer == my_rank) continue;
+    pto::comm::Signal sig(signal_base + peer);
+    pto::comm::TWAIT(sig, threshold, pto::comm::WaitCmp::GE);
+  }
+}
+
 }  // namespace
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
   __gm__ Tensor *input_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
   __gm__ Tensor *target_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
   __gm__ Tensor *signal_tensor = reinterpret_cast<__gm__ Tensor *>(args[2]);
-  int nranks = static_cast<int>(args[3]);
-  __gm__ CommContext *comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[4]);
-  __gm__ CommContext *signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[5]);
+  __gm__ CommContext *comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[3]);
+  __gm__ CommContext *signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[4]);
 
+  const int nranks = static_cast<int>(comm_ctx->rankNum);
   if (nranks <= 0 || nranks > kMaxSupportedRanks) {
     pipe_barrier(PIPE_ALL);
     return;
@@ -65,7 +84,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     return;
   }
 
-  // `input` and `target` are two DISTINCT windows. `input` is read-only here
+  // Input may be a local tensor or a window distinct from target. It is read-only here
   // (this rank's own outgoing staging, populated by an earlier stage_step)
   // and is NEVER the destination of any incoming TPUT. `target` is
   // write-only here (every incoming push lands in it) plus the final result
@@ -93,10 +112,12 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
   int64_t self_row_offset = static_cast<int64_t>(my_rank) * row_numel;
 
-  // ==================================================================
-  // Phase 1: push — input[dest,:] → peer dest's target[my_rank,:].
+  // Local task dependencies order this rank's previous consumer only.
+  // Wait for every rank to release its target before any peer overwrites it.
+  ExchangeBarrier(signal_ctx, signal_base, my_rank, nranks, 1);
+
+  // Push input[dest,:] to peer dest's target[my_rank,:].
   // Include self (HCCL identity). Barriers match MakePutCodegenPTO / PTOAS#872.
-  // ==================================================================
   for (int dest = 0; dest < nranks; ++dest) {
     int64_t src_row_offset = static_cast<int64_t>(dest) * row_numel;
     __gm__ {{dtype_cpp}} *remote_row = CommRemotePtr(comm_ctx, target + self_row_offset, dest);
@@ -118,31 +139,14 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     }
   }
 
-  // ==================================================================
-  // Phase 2: barrier — notify peers and wait for all (NotifyOp::AtomicAdd).
-  // ==================================================================
-  pipe_barrier(PIPE_ALL);
-  dsb(DSB_DDR);
-  for (int peer = 0; peer < nranks; ++peer) {
-    if (peer == my_rank) continue;
-    __gm__ int32_t *remote_signal = CommRemotePtr(signal_ctx, signal_base + my_rank, peer);
-    pto::comm::Signal sig(remote_signal);
-    pto::comm::TNOTIFY(sig, static_cast<int32_t>(1), pto::comm::NotifyOp::AtomicAdd);
-  }
-  for (int peer = 0; peer < nranks; ++peer) {
-    if (peer == my_rank) continue;
-    pto::comm::Signal sig(signal_base + peer);
-    pto::comm::TWAIT(sig, static_cast<int32_t>(1), pto::comm::WaitCmp::GE);
-  }
+  // The second credit confirms that all incoming rows are ready to read.
+  ExchangeBarrier(signal_ctx, signal_base, my_rank, nranks, 2);
 
-  // Self-clearing epilogue: each peer's AtomicAdd(+1) left its cell satisfied;
-  // a local self-notify (TNOTIFY on a local address is the same st_atomic the
-  // remote path uses) restores every cell to 0 so the signal is reusable
-  // across calls.
+  // Retire only this call's two credits, preserving early arrivals for the next call.
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == my_rank) continue;
     pto::comm::Signal self_sig(signal_base + peer);
-    pto::comm::TNOTIFY(self_sig, static_cast<int32_t>(-1), pto::comm::NotifyOp::AtomicAdd);
+    pto::comm::TNOTIFY(self_sig, static_cast<int32_t>(-2), pto::comm::NotifyOp::AtomicAdd);
   }
   pipe_barrier(PIPE_ALL);
 }

@@ -314,6 +314,7 @@ Pass LowerHostTensorCollectives();
  * Ring supports FP32 Sum with one group of P signal columns per block in
  * each of ``2*(P-1)+1`` rows for P ranks.
  *
+ * ``pld.tensor.all_to_all`` uses one AIV block for FP32 payloads.
  * ``pld.tensor.all_to_all_v`` is supported with either a compile-time or a
  * runtime ``core_num``. The first signal dimension must equal the destination
  * communicator's rank count. Literal limits fold during lowering.

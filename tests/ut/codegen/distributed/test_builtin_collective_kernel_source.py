@@ -764,6 +764,58 @@ def _assert_operand_guards(source: str, kernel: str, operands: tuple[str, ...]) 
     assert source.rindex(".is_contiguous") < source.index("rt_submit_aiv_task"), source
 
 
+def test_fixed_all_to_all_kernel_abi(tmp_path):
+    """A local source with dynamic NR needs only the target and signal contexts."""
+    nr = pl.dynamic("world_size")
+
+    @pl.program
+    class Chip:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            inp: pl.Tensor[[nr, SIZE], pl.FP32],
+            data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[nr], pl.INT32]],
+        ):
+            pld.tensor.all_to_all(inp, data, signal)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, inputs: pl.Tensor[[nr, nr, SIZE], pl.FP32]):
+            data_buf = pld.alloc_window_buffer(pld.world_size() * SIZE * pl.FP32.get_byte())
+            sig_buf = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
+            for r in pl.range(pld.world_size()):
+                data = pld.window(data_buf, [pld.world_size(), SIZE], dtype=pl.FP32)
+                sig = pld.window(sig_buf, [pld.world_size()], dtype=pl.INT32)
+                self.chip_pipeline(inputs[r], data, sig, worker=r)
+
+    chip = _compile(Chip, tmp_path, "fixed_chip")
+    host = _compile(_host_collective_operands("all_to_all"), tmp_path, "fixed_host")
+    kernel = "__builtin_all_to_all__fp32"
+    chip_levels = chip.output_dir / "next_levels"
+    assert not list(chip_levels.glob("builtin.tensor.*"))
+    orch = _chip_orchestration_sources(chip.output_dir)
+    _assert_operand_guards(orch, kernel, ("input", "target", "signal"))
+    assert orch.count("rt_submit_aiv_task") == 1
+    assert orch.count(".add_scalar(") == 2
+
+    # A stray rank-count scalar would shift both context pointers by one slot.
+    host_level = host.output_dir / "next_levels/builtin.tensor.all_to_all__fp32"
+    host_entry = _sole_file(host_level / "orchestration", "*.cpp").read_text()
+    assert host_entry.count(".add_scalar(") == 2
+    assert ".expected_arg_count = 5" in host_entry
+    source = (chip_levels / f"chip_pipeline/kernels/aiv/{kernel}.cpp").read_text()
+    assert source == _sole_file(host_level / "kernels/aiv", "*.cpp").read_text()
+    assert "comm_ctx->rankNum" in source
+    assert "comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[3])" in source
+    assert "signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[4])" in source
+    # Readiness must precede the first remote write even when all ranks happen
+    # to finish their consumers together in the numerical test.
+    ready = source.index("ExchangeBarrier(signal_ctx, signal_base, my_rank, nranks, 1)")
+    complete = source.index("ExchangeBarrier(signal_ctx, signal_base, my_rank, nranks, 2)")
+    retire = source.index("TNOTIFY(self_sig, static_cast<int32_t>(-2), pto::comm::NotifyOp::AtomicAdd)")
+    assert ready < source.index("pto::comm::TPUT(") < complete < retire
+
+
 def test_chip_rail_checks_operand_contiguity_before_the_submit(tmp_path):
     """RFC #2521 O1 criterion 7: the runtime backstop. The orchestration checks each
     operand's ``is_contiguous`` flag ahead of the collective's submit, latching

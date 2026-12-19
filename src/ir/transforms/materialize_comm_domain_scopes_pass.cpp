@@ -373,8 +373,9 @@ class BufferEngineCollector : public IRVisitor {
   static OpPtr CollectiveBuiltin(const FunctionPtr& callee) {
     if (!callee || !callee->HasAttr(kAttrBuiltinTemplateDir)) return nullptr;
     const auto dir = callee->GetAttr<std::string>(kAttrBuiltinTemplateDir);
-    for (const char* name : {"builtin.tensor.allreduce", "builtin.tensor.allreduce_ring",
-                             "builtin.tensor.all_to_all_v", "pld.tensor.indexed_all_to_all_v"}) {
+    for (const char* name :
+         {"builtin.tensor.allreduce", "builtin.tensor.allreduce_ring", "builtin.tensor.all_to_all",
+          "builtin.tensor.all_to_all_v", "pld.tensor.indexed_all_to_all_v"}) {
       const auto& entry = OpRegistry::GetInstance().GetEntry(name);
       if (entry.GetTemplateDir() == dir) return entry.GetOp();
     }

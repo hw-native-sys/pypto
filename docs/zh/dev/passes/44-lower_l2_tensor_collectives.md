@@ -6,7 +6,7 @@
 它把写在 **CHIP orchestration 函数体**里的 `pld.tensor.*` 集合通信改写成对编译器
 合成的 AIV kernel 的调用，使该集合通信成为调用方自身 pipeline 里的一个普通 task。
 
-目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
+目前支持 mesh 和 ring AllReduce、AllToAll、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
 
 普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制 Graph 时，运行期上限须在 Graph 边界可用。调用方计算实际启动块数，并将其纳入 Graph 配置。
 
@@ -105,6 +105,21 @@ AIV 内核的 ABI 保持不变。
 静态核数超出 `S` 或已配置的 AIV 核数时，编译器会拒绝该调用。
 动态启动沿用 SPMD 同步启动的准入检查。若准入的 block 数超出 `S`，
 只有前 `S` 个 block 参与通信，并以 `S` 为步长覆盖所有 tile。
+
+## AllToAll
+
+在 CHIP 编排中，`target = pld.tensor.all_to_all(input, target, signal)` 启动
+`__builtin_all_to_all__fp32` 的一个 AIV block。参数方向依次为 `In, InOut, InOut`。
+kernel 返回 `(target, signal)`。公开接口返回目标窗口，后续复用 signal 的调用使用其回写值。
+即使调用方传入窗口，kernel 也通过普通 `Tensor` 形参在本地读取 input。
+
+HOST 和 CHIP 均通过 `args[0..2]` 传入 `input, target, signal`，通过 `args[3..4]`
+依次传入 target 和 signal 的通信上下文。kernel 从 target 的上下文读取 rank 数。
+
+input 和 target 的形状均为 `[NR, SIZE]`，其中 `SIZE` 为正数。INT32 信号窗口支持
+`[NR]` 和 `[NR, 1]`。三个缓冲区必须相互独立，且都是完整、连续的 ND 视图。
+该 pass 检查静态已知的 rank 数是否一致，且在 kernel 支持的 1–16 范围内。
+调用方须确保 `NR` 等于目标通信域的大小，动态形状也遵循这一要求。
 
 ## AllToAllV
 
@@ -285,6 +300,8 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 - `tests/ut/ir/transforms/test_lower_host_tensor_collectives.py` —— 把窗口别名
   的拒绝固定为 **HOST 通路**的保证（`CheckPairwiseDistinctWindows`），这正是上文
   *当前限制* 一节所对照的另一面。
+- `tests/st/distributed/collectives/test_l2_tensor_all_to_all.py` 在 2 和 4 个 rank 上
+  验证同一编排内的暂存、定长交换与结果读取。
 - `tests/st/distributed/collectives/test_l2_tensor_all_to_all_v.py` —— P=2/4 的
   硬件正确性；InCore 与 HOST 通路同样会跑的 0 / 1 / 容量 / 超容量 / 负数计数矩阵，
   它把三条通路约束到同一份链路 golden；外加三条结构断言：不产生 builtin chip
