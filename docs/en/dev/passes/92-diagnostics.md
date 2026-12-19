@@ -26,7 +26,7 @@ The release default for `PYPTO_LOG_LEVEL` is `INFO`, so the `[perf_hint] N hints
 
 ## Function contract errors
 
-At `pipeline_input`, `IRProperty::SignatureContractValid` reports
+At pipeline input and when a pass breaks a valid contract, `IRProperty::SignatureContractValid` reports
 `ParamDirectionOrder` (1005), `ReturnWritableContract` (1006), and `SubmitOmittedOut` (1007) as errors.
 They stop compilation even when all advisory diagnostics are disabled.
 See the [verifier reference](99-verifier.md#signature-contract-errors).

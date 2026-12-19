@@ -399,7 +399,7 @@ ir.compile(program, disabled_diagnostics=disabled)
 #### 函数签名、返回值与任务提交约定
 
 这些规则适用于普通函数和分布式函数，包括 HOST/CHIP 函数和仅有声明的外部 kernel。
-`Inline`、`SIMT`、`VF` 的签名豁免。编译器在 `pipeline_input` 阶段验证 `IRProperty::SignatureContractValid`。即使用 `disabled_diagnostics` 关闭全部告警，违反约定仍会在首个 Pass 前导致编译失败。
+`Inline`、`SIMT`、`VF` 的签名豁免。编译器在 `pipeline_input` 阶段验证 `IRProperty::SignatureContractValid`。即使用 `disabled_diagnostics` 关闭全部告警，违反约定仍会在首个 Pass 前导致编译失败。后续每个 Pass 都必须保持该约定。
 
 1. **参数顺序（`ParamDirectionOrder`）。** 普通张量和分布式张量按 `In -> InOut -> Out` 排列。
    标量可以出现在任意位置。`CommCtx` 等其他类型不参与排序。

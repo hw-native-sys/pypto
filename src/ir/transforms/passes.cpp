@@ -30,6 +30,30 @@
 namespace pypto {
 namespace ir {
 
+namespace {
+
+bool HasVerificationErrors(const std::vector<Diagnostic>& diagnostics) {
+  return std::any_of(diagnostics.begin(), diagnostics.end(),
+                     [](const Diagnostic& d) { return d.severity == DiagnosticSeverity::Error; });
+}
+
+void VerifyPassOutput(const IRPropertySet& properties, const ProgramPtr& program,
+                      const std::string& pass_name, const ProgramPtr& baseline = nullptr) {
+  auto& registry = PropertyVerifierRegistry::GetInstance();
+  auto diagnostics = registry.VerifyProperties(properties, program);
+  if (!HasVerificationErrors(diagnostics)) return;
+
+  // Standalone passes can start from partial IR. Only inspect the input on
+  // failure. Pipelines have already established the contract at pipeline_input.
+  if (baseline && HasVerificationErrors(registry.VerifyProperties(properties, baseline))) return;
+
+  std::string report = "Verification failed after '" + pass_name + "' for properties " +
+                       properties.ToString() + ":\n" + PropertyVerifierRegistry::GenerateReport(diagnostics);
+  throw VerificationError(report, std::move(diagnostics));
+}
+
+}  // namespace
+
 // Pass class implementation using pimpl pattern
 
 Pass::Pass() : impl_(nullptr) {}
@@ -54,6 +78,13 @@ ProgramPtr Pass::operator()(const ProgramPtr& program) const {
 
   ProgramPtr result = (*impl_)(program);
   INTERNAL_CHECK_SPAN(result, program->span_) << "Pass '" << GetName() << "' returned null program";
+
+  // A pass can change the ABI without declaring a produced property. Check
+  // each new immutable program here, including standalone and nested passes.
+  const auto level = ctx ? ctx->GetVerificationLevel() : GetDefaultVerificationLevel();
+  if (level != VerificationLevel::None && result != program) {
+    VerifyPassOutput({IRProperty::SignatureContractValid}, result, GetName(), program);
+  }
 
   if (ctx) {
     ctx->RunAfterPass(*this, result);
@@ -194,17 +225,7 @@ Pass VerifyTileStorage(bool allocated) {
 
 void VerifyProperties(const IRPropertySet& properties, const ProgramPtr& program,
                       const std::string& pass_name) {
-  auto& registry = PropertyVerifierRegistry::GetInstance();
-  auto diagnostics = registry.VerifyProperties(properties, program);
-
-  bool has_errors = std::any_of(diagnostics.begin(), diagnostics.end(),
-                                [](const Diagnostic& d) { return d.severity == DiagnosticSeverity::Error; });
-  if (has_errors) {
-    std::string report = "Verification failed after '" + pass_name + "' for properties " +
-                         properties.ToString() + ":\n" +
-                         PropertyVerifierRegistry::GenerateReport(diagnostics);
-    throw VerificationError(report, std::move(diagnostics));
-  }
+  VerifyPassOutput(properties, program, pass_name);
 }
 
 }  // namespace pass
@@ -220,7 +241,7 @@ ProgramPtr PassPipeline::Run(const ProgramPtr& program) const {
 
   ProgramPtr current = program;
 
-  // Automatic verification: verify lightweight properties exactly once each.
+  // Cache produced properties. Pass::operator() separately checks ABI preservation.
   // Level comes from active PassContext, or env-var default if no context.
   auto* ctx = PassContext::Current();
   VerificationLevel level = ctx ? ctx->GetVerificationLevel() : GetDefaultVerificationLevel();
@@ -260,8 +281,7 @@ ProgramPtr PassPipeline::Run(const ProgramPtr& program) const {
   if (should_verify) {
     const auto& automatic = GetVerifiedProperties();
     auto input_properties = GetStructuralProperties().Intersection(automatic);
-    // Lowering may synthesize parameters and returns outside the source signature contract.
-    // Check the authored signatures before the first pass can rewrite them.
+    // Establish the signature contract even for an empty pipeline.
     if (automatic.Contains(IRProperty::SignatureContractValid)) {
       input_properties.Insert(IRProperty::SignatureContractValid);
     }

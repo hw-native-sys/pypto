@@ -481,7 +481,8 @@ ir.compile(program, disabled_diagnostics=disabled)
 These rules apply to ordinary and distributed functions, including HOST/CHIP functions and
 declaration-only external kernels. `Inline`, `SIMT`, and `VF` signatures are exempt.
 The compiler verifies `IRProperty::SignatureContractValid` at `pipeline_input`. A violation stops compilation
-before the first pass, even when `disabled_diagnostics` disables all warnings.
+before the first pass, even when `disabled_diagnostics` disables all warnings. Each subsequent pass must
+preserve the contract.
 
 1. **Parameter order (`ParamDirectionOrder`).** Group ordinary and distributed tensors in
    `In -> InOut -> Out` order. Scalars may appear anywhere. Other types, including `CommCtx`, do not participate.

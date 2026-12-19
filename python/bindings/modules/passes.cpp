@@ -227,9 +227,11 @@ void BindPass(nb::module_& m) {
       .value("BEFORE_AND_AFTER", VerificationMode::BeforeAndAfter, "Verify both before and after each pass");
 
   // Bind VerificationLevel enum
-  nb::enum_<VerificationLevel>(passes, "VerificationLevel", "Controls automatic verification in PassPipeline")
+  nb::enum_<VerificationLevel>(passes, "VerificationLevel",
+                               "Controls automatic pass and pipeline verification")
       .value("NONE", VerificationLevel::None, "No automatic verification (fastest)")
-      .value("BASIC", VerificationLevel::Basic, "Verify lightweight properties once per pipeline (default)")
+      .value("BASIC", VerificationLevel::Basic,
+             "Verify lightweight properties and preserve signatures across passes (default)")
       .value("ROUNDTRIP", VerificationLevel::Roundtrip,
              "BASIC + print→parse structural-equality check after every pass");
 

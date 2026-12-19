@@ -19,6 +19,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "pypto/core/error.h"
@@ -139,6 +140,13 @@ class SubmitVisitor : public IRVisitor {
   SubmitVisitor(const ProgramPtr& program, const FunctionPtr& caller, std::vector<Diagnostic>& diagnostics)
       : program_(program), caller_(caller), diagnostics_(diagnostics) {}
 
+  // A shared expression has the same submit operands at every use in
+  // this caller. Traverse its DAG once, even after lowering expands it.
+  void VisitExpr(const ExprPtr& expr) override {
+    if (!expr || !seen_.insert(expr.get()).second) return;
+    IRVisitor::VisitExpr(expr);
+  }
+
   void VisitExpr_(const SubmitPtr& submit) override {
     // The base visitor requires every operand to exist. Still diagnose the
     // argument count when a malformed submit contains a null argument.
@@ -190,6 +198,7 @@ class SubmitVisitor : public IRVisitor {
   }
 
  private:
+  std::unordered_set<const Expr*> seen_;
   const ProgramPtr& program_;
   const FunctionPtr& caller_;
   std::vector<Diagnostic>& diagnostics_;
