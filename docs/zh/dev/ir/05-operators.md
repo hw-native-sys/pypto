@@ -816,7 +816,7 @@ class PrefetchExample:
 声明了 `CoreAffinity::VECTOR`，因此在混合 kernel 中 `ExpandMixedKernel` 会把它们留在
 向量侧——既不会放到 cube 侧，也不会被复制到 cube 侧。
 
-**Runtime 所有权与支持范围**
+### Runtime 所有权与支持范围
 
 Simpler 在 A2/A3 和 A5 上为自行初始化设备的程序 worker 按设备提供一个 SDMA
 工作区。预取程序和普通程序可以按任意顺序复用同一个 `ChipWorker`。

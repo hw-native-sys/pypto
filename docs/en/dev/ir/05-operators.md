@@ -819,7 +819,7 @@ the vector core. The ops declare `CoreAffinity::VECTOR`, so in a mixed kernel
 `ExpandMixedKernel` keeps them on the vector lane — they are neither placed on
 nor duplicated onto the cube lane.
 
-**Runtime ownership and support**
+### Runtime ownership and support
 
 Simpler provisions one SDMA workspace per device for owned A2/A3 and A5
 program workers. Prefetch and ordinary artifacts can share a `ChipWorker`
