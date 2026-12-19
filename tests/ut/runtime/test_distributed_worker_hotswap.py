@@ -1,0 +1,690 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Unit tests for dynamic post-init program registration on ``DistributedWorker``."""
+
+import io
+import logging
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+from pypto.ir import DistributedConfig
+from pypto.runtime import distributed_runner
+from pypto.runtime.distributed_runner import DistributedWorker, _ChipCallables
+
+
+class _DummyDomainHandle:
+    def __init__(self, name: str, *, fail_once: bool = False) -> None:
+        self.name = name
+        self.released = False
+        self.release_calls = 0
+        self.fail_once = fail_once
+
+    def release(self) -> None:
+        self.release_calls += 1
+        if self.fail_once:
+            self.fail_once = False
+            raise RuntimeError(f"simulated domain release failure for {self.name}")
+        self.released = True
+
+
+class _DummySimplerWorker:
+    def __init__(
+        self,
+        *,
+        fail_on_register_index: int | None = None,
+        fail_on_unregister_ids: set[int] | None = None,
+    ) -> None:
+        self.fail_on_register_index = fail_on_register_index
+        self.fail_on_unregister_ids: set[int] = set(fail_on_unregister_ids or ())
+        self.registered: list[SimpleNamespace] = []
+        self.unregistered: list[SimpleNamespace] = []
+        self.unregister_attempts: list[int] = []
+        self._counter = 0
+        self._domains: dict[str, _DummyDomainHandle] = {}
+        self.submitted_entries: list[str] = []
+
+    @property
+    def live_domains(self) -> dict[str, _DummyDomainHandle]:
+        return {name: handle for name, handle in self._domains.items() if not handle.released}
+
+    def init(self, prewarm_config: Any = None, **kwargs: Any) -> None:
+        del prewarm_config, kwargs
+
+    def register(self, target: Any) -> SimpleNamespace:
+        self._counter += 1
+        if self.fail_on_register_index is not None and self._counter == self.fail_on_register_index:
+            raise RuntimeError("simulated chip register failure")
+        handle = SimpleNamespace(id=self._counter, target=target)
+        self.registered.append(handle)
+        return handle
+
+    def unregister(self, handle: SimpleNamespace) -> None:
+        self.unregister_attempts.append(handle.id)
+        if handle.id in self.fail_on_unregister_ids:
+            raise RuntimeError(f"simulated unregister failure for handle {handle.id}")
+        self.unregistered.append(handle)
+
+    def check_exports_retired(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class _LegacySimplerWorker(_DummySimplerWorker):
+    """Test worker simulating an older Simpler release without ``live_domains``."""
+
+    @property
+    def live_domains(self) -> dict[str, _DummyDomainHandle]:  # type: ignore[override]
+        raise AttributeError("live_domains is not supported on legacy worker")
+
+
+class _PinnedSimplerWorker(_LegacySimplerWorker):
+    """Test worker modeling pinned Simpler with ``_live_domains`` dict only."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._live_domains: dict[str, _DummyDomainHandle] = {}
+
+
+def _make_compiled(name: str, *, num_sub_workers: int = 1) -> MagicMock:
+    prog = MagicMock(name=f"Compiled_{name}")
+    prog.platform = "a2a3sim"
+    prog.output_dir = Path(f"/tmp/fake_{name}")
+    prog._distributed_config = DistributedConfig(device_ids=[0, 1], num_sub_workers=num_sub_workers)
+    prog._get_metadata.return_value = ([], [], [])
+    return prog
+
+
+def _wire_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    simpler_worker: Any,
+    alloc_map: dict[Path, Callable[..., Any]],
+    sub_map: dict[Path, dict[str, Callable[..., Any]]],
+    *,
+    required_map: dict[Path, set[str]] | None = None,
+    entry_attrs_map: dict[Path, dict[str, Any]] | None = None,
+    chip_sdma_map: dict[Path, bool] | None = None,
+) -> None:
+    monkeypatch.setattr(distributed_runner, "_construct_worker", lambda *a, **kw: simpler_worker)
+    monkeypatch.setattr(distributed_runner, "_make_call_config", lambda *a, **kw: object())
+    monkeypatch.setattr("pypto.runtime._execution_mode.claim_program_mode", lambda: None)
+    monkeypatch.setattr(
+        distributed_runner,
+        "_load_required_callbacks",
+        lambda d: set((required_map or {}).get(d, set())),
+    )
+    monkeypatch.setattr(distributed_runner, "_load_sub_worker_fns", lambda d: dict(sub_map.get(d, {})))
+
+    def fake_assemble(prog: Any) -> tuple[_ChipCallables, str, bool]:
+        c = _ChipCallables()
+        c[f"chip_{prog.output_dir.name}"] = object()
+        chip_sdma = bool((chip_sdma_map or {}).get(prog.output_dir, False))
+        return c, "tensormap_and_ringbuffer", chip_sdma
+
+    def fake_load_orch(output_dir: Path) -> tuple[Callable[..., Any], Callable[..., Any] | None]:
+        def entry_fn(*a: Any, **kw: Any) -> None:
+            del a, kw
+            simpler_worker.submitted_entries.append(output_dir.name)
+
+        for attr, val in (entry_attrs_map or {}).get(output_dir, {}).items():
+            setattr(entry_fn, attr, val)
+        alloc_fn = alloc_map.get(output_dir)
+        return entry_fn, alloc_fn
+
+    def fake_submit_dispatch(
+        w: Any,
+        entry_fn: Callable[..., Any],
+        tensors: dict[str, Any],
+        chip_cids: dict[str, Any],
+        sub_ids: dict[str, Any],
+        call_config: Any,
+        device_nums: int,
+        keepalive: list[Any],
+        **kwargs: Any,
+    ) -> SimpleNamespace:
+        del w, tensors, chip_cids, sub_ids, call_config, device_nums, keepalive, kwargs
+        entry_fn()
+        return SimpleNamespace(done=True, result=lambda timeout=None: None)
+
+    monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
+    monkeypatch.setattr(distributed_runner, "_load_orch_entry", fake_load_orch)
+    monkeypatch.setattr(distributed_runner, "_submit_dispatch", fake_submit_dispatch)
+
+
+def test_match_base_tensors_validation() -> None:
+    t1 = torch.zeros((1,), dtype=torch.int32)
+    t2 = torch.zeros((1,), dtype=torch.int32)
+    t_bad_shape = torch.zeros((2,), dtype=torch.int32)
+    t_bad_dtype = torch.zeros((1,), dtype=torch.float32)
+    assert DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t2]})
+    assert DistributedWorker._match_base_tensors({"s": t1}, {"s": t2})
+    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t_bad_shape]})
+    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t_bad_dtype]})
+    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"other": [t2]})
+    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": [t2, t2]})
+    assert not DistributedWorker._match_base_tensors({"ord": [t1]}, {"ord": t2})
+
+
+def test_register_unregister_and_reuse_base_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    p2_bad = _make_compiled("p2_bad")
+
+    def alloc_common(tensors: dict[str, Any], world_size: int = 1) -> None:
+        tensors["comm_ord"] = [torch.zeros((1,), dtype=torch.int32) for _ in range(world_size)]
+
+    def alloc_mismatch(tensors: dict[str, Any], world_size: int = 1) -> None:
+        del world_size
+        tensors["new_shm"] = torch.zeros((4,), dtype=torch.int32)
+
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {p0.output_dir: alloc_common, p1.output_dir: alloc_common, p2_bad.output_dir: alloc_mismatch},
+        {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
+    )
+
+    dw = DistributedWorker([p0])
+    try:
+        # Without reuse_base_tensors_from, non-empty alloc_fn fails closed.
+        with pytest.raises(RuntimeError, match="reuse_base_tensors_from"):
+            dw.register_program(p1)
+
+        # Incompatible intermediate layout fails closed even when reuse_base_tensors_from is supplied.
+        with pytest.raises(RuntimeError, match="reuse_base_tensors_from"):
+            dw.register_program(p2_bad, reuse_base_tensors_from=p0)
+
+        # Compatible replacement succeeds and reuses pre-fork base_tensor_frames.
+        dw.replace_program(p0, p1, unregister_old=False)
+        assert p1 in dw._states
+        assert dw._states[p1]["base_tensor_frames"] is dw._states[p0]["base_tensor_frames"]
+
+        # Idempotent second registration is a no-op.
+        before_count = len(dummy_w.registered)
+        dw.register_program(p1, reuse_base_tensors_from=p0)
+        assert len(dummy_w.registered) == before_count
+
+        assert dw.unregister_program(p0) is True
+        assert dw.unregister_program(p0) is False
+        assert len(dummy_w.unregistered) == 2
+        assert p0 not in dw._states
+    finally:
+        dw.close()
+
+
+def test_single_program_dispatch_sync_across_replace_and_re_register(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    p2 = _make_compiled("p2")
+    p3 = _make_compiled("p3")
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(monkeypatch, dummy_w, {}, {})
+
+    dw = DistributedWorker([p0])
+    try:
+        dw()
+        assert dummy_w.submitted_entries == ["fake_p0"]
+
+        # replace_program(..., unregister_old=True) restores single-program dispatch for p1.
+        dw.replace_program(p0, p1, unregister_old=True)
+        assert dw._multi_program is False
+        assert dw._compiled is p1
+        dw()
+        assert dummy_w.submitted_entries[-1] == "fake_p1"
+        with pytest.raises(ValueError, match="DistributedCompiledProgram"):
+            dw.run(p0)
+
+        # Unregistering the sole program leaves registry empty; registering p2 rebinds _compiled.
+        assert dw.unregister_program(p1) is True
+        assert dw._multi_program is False
+        with pytest.raises(ValueError, match="DistributedCompiledProgram"):
+            dw()
+
+        dw.register_program(p2)
+        assert dw._multi_program is False
+        assert dw._compiled is p2
+        dw()
+        assert dummy_w.submitted_entries[-1] == "fake_p2"
+
+        # Keeping two programs enters multi-program mode; removing one restores single-program mode.
+        dw.replace_program(p2, p3, unregister_old=False)
+        assert dw._multi_program is True
+        with pytest.raises(TypeError, match="ambiguous"):
+            dw()
+        assert dw.unregister_program(p2) is True
+        assert dw._multi_program is False
+        assert dw._compiled is p3
+        dw()
+        assert dummy_w.submitted_entries[-1] == "fake_p3"
+    finally:
+        dw.close()
+
+
+def test_internal_domains_monotonic_prefix_and_live_domains_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    p2 = _make_compiled("p2")
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {},
+        entry_attrs_map={
+            p0.output_dir: {"_has_internal_domains": True},
+            p1.output_dir: {"_has_internal_domains": True},
+            p2.output_dir: {"_has_internal_domains": True},
+        },
+    )
+
+    dw = DistributedWorker([p0], persistent=True)
+    try:
+        prefix0 = dw._states[p0]["domain_prefix"]
+        ext_handle = _DummyDomainHandle("external:0")
+        other_handle = _DummyDomainHandle("p10:comm_d0")
+        p0_dom0 = _DummyDomainHandle(f"{prefix0}comm_d0")
+        p0_dom1 = _DummyDomainHandle(f"{prefix0}comm_d1")
+        dummy_w._domains = {
+            ext_handle.name: ext_handle,
+            other_handle.name: other_handle,
+            p0_dom0.name: p0_dom0,
+            p0_dom1.name: p0_dom1,
+        }
+        # Register an external CommDomain wrapper pointing at ext_handle as well.
+        dw._external_domains["ext_ref"] = SimpleNamespace(_native=ext_handle)  # type: ignore[assignment]
+
+        # Replace p0 -> p1 with unregister_old=True: releases p0's domains only.
+        dw.replace_program(p0, p1, unregister_old=True)
+        prefix1 = dw._states[p1]["domain_prefix"]
+        assert p0_dom0.released is True
+        assert p0_dom1.released is True
+        assert ext_handle.released is False
+        assert other_handle.released is False
+
+        # Empty the registry and register p2; verify all three prefixes are non-empty and distinct.
+        assert dw.unregister_program(p1) is True
+        dw.register_program(p2)
+        prefix2 = dw._states[p2]["domain_prefix"]
+
+        prefixes = (prefix0, prefix1, prefix2)
+        assert all(p for p in prefixes)
+        assert len(set(prefixes)) == 3
+        indices = [int(p.removeprefix("p").removesuffix(":")) for p in prefixes]
+        assert indices == sorted(indices) and indices[0] < indices[1] < indices[2]
+    finally:
+        dw._external_domains.clear()
+        dw.close()
+
+
+def test_unregister_tolerates_worker_without_live_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    legacy_w = _LegacySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        legacy_w,
+        {},
+        {},
+        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
+    )
+
+    dw = DistributedWorker([p0], persistent=True)
+    try:
+        assert not hasattr(legacy_w, "live_domains")
+        assert not hasattr(legacy_w, "_live_domains")
+        assert dw.unregister_program(p0) is True
+        assert p0 not in dw._states
+    finally:
+        dw.close()
+
+
+def test_unregister_falls_back_to_private_live_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    pinned_w = _PinnedSimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        pinned_w,
+        {},
+        {},
+        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
+    )
+
+    dw = DistributedWorker([p0], persistent=True)
+    try:
+        prefix0 = dw._states[p0]["domain_prefix"]
+        dom = _DummyDomainHandle(f"{prefix0}comm_d0")
+        ext_dom = _DummyDomainHandle("external:0")
+        pinned_w._live_domains = {dom.name: dom, ext_dom.name: ext_dom}
+        assert not hasattr(pinned_w, "live_domains")
+        assert dw.unregister_program(p0) is True
+        assert dom.released is True
+        assert ext_dom.released is False
+        assert p0 not in dw._states
+    finally:
+        dw.close()
+
+
+def test_register_program_host_sdma_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    p0 = _make_compiled("p0")
+    p_host_sdma = _make_compiled("p_host_sdma")
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {},
+        entry_attrs_map={p_host_sdma.output_dir: {"_requires_sdma": True}},
+        chip_sdma_map={p_host_sdma.output_dir: False},
+    )
+
+    dw_no_sdma = DistributedWorker([p0], enable_sdma=False)
+    try:
+        with pytest.raises(ValueError, match="enable_sdma=True"):
+            dw_no_sdma.register_program(p_host_sdma)
+        assert p_host_sdma not in dw_no_sdma._states
+    finally:
+        dw_no_sdma.close()
+
+    dw_sdma = DistributedWorker([p0], enable_sdma=True)
+    try:
+        dw_sdma.register_program(p_host_sdma)
+        assert p_host_sdma in dw_sdma._states
+    finally:
+        dw_sdma.close()
+
+
+def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    p0 = _make_compiled("p0", num_sub_workers=2)
+    p_concrete = _make_compiled("p_concrete", num_sub_workers=1)
+    p_abstract = _make_compiled("p_abstract", num_sub_workers=1)
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {
+            p0.output_dir: {"sub0": lambda args: None},
+            p_concrete.output_dir: {"sub0": lambda args: None},
+            p_abstract.output_dir: {},
+        },
+        required_map={p_abstract.output_dir: {"sampler_cb"}},
+    )
+
+    dw = DistributedWorker([p0])
+    try:
+        # Unknown/misspelled callback must raise instead of silently falling back to generated sub0.
+        with pytest.raises(ValueError, match="subO"):
+            dw.register_program(p_concrete, callbacks={"subO": lambda args: None})
+
+        # Missing required abstract callback must raise.
+        with pytest.raises(ValueError, match="sampler_cb"):
+            dw.register_program(p_abstract)
+
+        # Supplying required abstract callback (with no file in loaded_subs) succeeds and registers it.
+        dw.register_program(p_abstract, callbacks={"sampler_cb": lambda args: None})
+        assert "sampler_cb" in dw._states[p_abstract]["sub_ids"]
+    finally:
+        dw.close()
+
+
+def test_register_program_window_sources_snapshot_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    p_win = _make_compiled("p_win")
+    p_win_bad = _make_compiled("p_win_bad")
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {},
+        entry_attrs_map={
+            p_win.output_dir: {"_window_source_keys": ("weights",)},
+            p_win_bad.output_dir: {"_window_source_keys": ("weights",)},
+        },
+    )
+
+    dw = DistributedWorker([p0])
+    try:
+        t0 = torch.arange(4, dtype=torch.float32)
+        t1 = torch.arange(4, dtype=torch.float32)
+        caller_list = [t0, t1]
+        dw.register_program(p_win, window_sources={"weights": caller_list})
+        caller_list.clear()
+        saved = dw._states[p_win]["window_sources"]["weights"]
+        assert isinstance(saved, tuple)
+        assert saved == (t0, t1)
+
+        # Unused window_sources key must be rejected.
+        with pytest.raises(ValueError, match="not used"):
+            dw.register_program(
+                p_win_bad,
+                window_sources={"weights": [t0, t1], "extra_key": [t0, t1]},
+            )
+
+        # Non-contiguous tensor source must fail validation at registration time.
+        non_contig = torch.arange(8, dtype=torch.float32).view(2, 4).t()
+        with pytest.raises(ValueError, match="contiguous CPU tensor"):
+            dw.register_program(p_win_bad, window_sources={"weights": [non_contig, t1]})
+
+        # Closed binary stream must fail validation at registration time.
+        closed_buf = io.BytesIO(b"1234")
+        closed_buf.close()
+        with pytest.raises(ValueError, match="open, readable and seekable"):
+            dw.register_program(p_win_bad, window_sources={"weights": [closed_buf, t1]})
+    finally:
+        dw.close()
+
+
+def test_unregister_program_rejects_closing_and_abandoned_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(monkeypatch, dummy_w, {}, {p0.output_dir: {"sub0": lambda args: None}})
+
+    dw = DistributedWorker([p0])
+    try:
+        dw._closing = True
+        with pytest.raises(RuntimeError, match="closing"):
+            dw.unregister_program(p0)
+        assert dummy_w.unregister_attempts == []
+        dw._closing = False
+
+        dw._dispatch_frames[0].abandoned = True
+        with pytest.raises(RuntimeError, match="abandoned"):
+            dw.unregister_program(p0)
+        assert dummy_w.unregister_attempts == []
+    finally:
+        dw._dispatch_frames[0].abandoned = False
+        dw.close()
+
+
+def test_partial_unregister_failure_retains_state_for_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    # p0 registers sub0 (id=1) and chip_fake_p0 (id=2); fail unregister on id=1 once.
+    dummy_w = _DummySimplerWorker(fail_on_unregister_ids={1})
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
+    )
+
+    dw = DistributedWorker([p0, p1])
+    try:
+        with pytest.raises(RuntimeError, match="simulated unregister failure"):
+            dw.unregister_program(p0)
+
+        # Partial state stays retained: chip handle (id=2) removed, sub handle (id=1) retained.
+        assert p0 in dw._states
+        assert dw._states[p0]["chip_cids"] == {}
+        assert list(dw._states[p0]["sub_ids"].keys()) == ["sub0"]
+        assert dummy_w.unregister_attempts == [2, 1]
+
+        with pytest.raises(RuntimeError, match="unregister failed"):
+            dw.run(p0)
+        with pytest.raises(RuntimeError, match="incomplete unregister"):
+            dw.register_program(p0)
+
+        # Retry only unregisters remaining id=1, pops p0, and restores single-program dispatch for p1.
+        dummy_w.fail_on_unregister_ids.clear()
+        assert dw.unregister_program(p0) is True
+        assert dummy_w.unregister_attempts == [2, 1, 1]
+        assert p0 not in dw._states
+        assert dw._multi_program is False
+        assert dw._compiled is p1
+        assert dw.unregister_program(p0) is False
+    finally:
+        dw.close()
+
+
+def test_partial_domain_release_failure_retains_state_for_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {},
+        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
+    )
+
+    dw = DistributedWorker([p0], persistent=True)
+    try:
+        prefix0 = dw._states[p0]["domain_prefix"]
+        dom = _DummyDomainHandle(f"{prefix0}comm_d0", fail_once=True)
+        dummy_w._domains[dom.name] = dom
+
+        with pytest.raises(RuntimeError, match="simulated domain release failure"):
+            dw.unregister_program(p0)
+
+        # Callable handles were cleaned, while the failed domain keeps p0 retained for retry.
+        assert p0 in dw._states
+        assert dw._states[p0]["pending_domain_releases"] == [dom]
+        assert dw._states[p0]["chip_cids"] == {}
+        assert len(dummy_w.unregistered) == 1
+
+        # Retry releases the domain without re-unregistering callables.
+        assert dw.unregister_program(p0) is True
+        assert dom.release_calls == 2
+        assert dom.released is True
+        assert p0 not in dw._states
+        assert len(dummy_w.unregistered) == 1
+    finally:
+        dw.close()
+
+
+def test_register_program_atomic_rollback_on_worker_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    # p0 registers sub + chip (2 calls); p1 succeeds on sub (3rd) and fails on chip (4th).
+    # Also simulate rollback unregister failing on handle id=3 to verify error preservation.
+    dummy_w = _DummySimplerWorker(fail_on_register_index=4, fail_on_unregister_ids={3})
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
+    )
+
+    dw = DistributedWorker([p0])
+    try:
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(RuntimeError, match="simulated chip register failure") as exc_info:
+                dw.register_program(p1)
+        assert p1 not in dw._states
+        assert dummy_w.unregister_attempts == [3]
+        notes = getattr(exc_info.value, "__notes__", ())
+        assert notes or exc_info.value.__context__ is not None
+        assert "Rollback unregister failed" in caplog.text
+    finally:
+        dw.close()
+
+
+def test_register_program_atomic_rollback_succeeds_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    dummy_w = _DummySimplerWorker(fail_on_register_index=4)
+    _wire_mocks(
+        monkeypatch,
+        dummy_w,
+        {},
+        {p0.output_dir: {"sub0": lambda args: None}, p1.output_dir: {"sub0": lambda args: None}},
+    )
+
+    dw = DistributedWorker([p0])
+    try:
+        with pytest.raises(RuntimeError, match="simulated chip register failure"):
+            dw.register_program(p1)
+        assert p1 not in dw._states
+        assert [h.id for h in dummy_w.unregistered] == [3]
+    finally:
+        dw.close()
+
+
+def test_replace_program_holds_submit_lock_across_register_and_unregister(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(monkeypatch, dummy_w, {}, {})
+
+    dw = DistributedWorker([p0])
+    lock_states: list[tuple[str, bool]] = []
+    orig_register = dummy_w.register
+    orig_unregister = dummy_w.unregister
+
+    def tracked_register(target: Any) -> SimpleNamespace:
+        lock_states.append(("register", dw._dispatch_submit_mu.locked()))
+        return orig_register(target)
+
+    def tracked_unregister(handle: SimpleNamespace) -> None:
+        lock_states.append(("unregister", dw._dispatch_submit_mu.locked()))
+        orig_unregister(handle)
+
+    monkeypatch.setattr(dummy_w, "register", tracked_register)
+    monkeypatch.setattr(dummy_w, "unregister", tracked_unregister)
+    try:
+        dw.replace_program(p0, p1, unregister_old=True)
+        assert lock_states == [("register", True), ("unregister", True)]
+    finally:
+        dw.close()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))
