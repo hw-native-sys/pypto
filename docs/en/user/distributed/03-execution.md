@@ -74,10 +74,16 @@ A one-off compile-and-dispatch call is enough for a quick test. Production
 code instead amortizes setup — forking chip processes, assembling kernels —
 across many dispatches on a reusable `DistributedWorker`.
 
-Use `worker=` to select the logical child for a dispatch. In a HOST
-orchestrator it indexes the configured devices, and in a POD orchestrator
-it indexes HOST workers. `pld.num_workers()` returns the number of immediate
-children. HOST code can still use `device=` and `pld.world_size()`.
+Every HOST-to-CHIP call or `pl.submit` must select a logical worker, even
+when the program uses only one device. Use `chip(x, worker=0)` for the first
+configured device or `pl.submit(chip, x, worker=r)` for logical rank `r`.
+The deprecated `device=` spelling still works for these calls.
+Inline CHIP orchestration uses
+`pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r)`.
+Call a same-level SubWorker directly without `worker=`.
+
+In a POD orchestrator, `worker=` indexes HOST workers. `pld.num_workers()`
+returns the number of immediate children. HOST code can still use `pld.world_size()`.
 
 ## DistributedWorker
 

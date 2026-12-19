@@ -87,7 +87,7 @@ class InspectProgram:
         b: pl.Tensor[[128, 128], pl.FP32],
         f: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
-        out_f: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch(a, b, f)
+        out_f: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch(a, b, f, worker=0)
         self.inspect_result(out_f)
         return out_f
 

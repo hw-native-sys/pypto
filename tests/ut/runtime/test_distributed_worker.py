@@ -2913,9 +2913,8 @@ class TestCollectL3Swimlane:
             assert (timing / "dispatch_identity.json").is_file()
 
     def test_collects_every_cards_dispatch_dirs(self, tmp_path, monkeypatch):
-        # Globbing ``rank*`` (rather than iterating a rank count) is what lets a
-        # run whose cards are not known up front — e.g. a comm-less program
-        # whose dispatches were placed round-robin — get converted at all.
+        # Discover ranks from completed dispatches because a run may use only
+        # a subset of the configured workers.
         seen = self._spy_generate_swimlane(monkeypatch)
         dfx = tmp_path / "dfx_outputs"
         # ``rank0/keepme`` carries a records file like a real dispatch dir, so

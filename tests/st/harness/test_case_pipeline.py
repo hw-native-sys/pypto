@@ -892,7 +892,7 @@ def _build_l3_tuple_program():
             out_sum: pl.Out[pl.Tensor[[M, N], pl.FP32]],
             out_diff: pl.Out[pl.Tensor[[M, N], pl.FP32]],
         ) -> tuple[pl.Tensor[[M, N], pl.FP32], pl.Tensor[[M, N], pl.FP32]]:
-            return self.chip_orch(a, b, out_sum, out_diff)
+            return self.chip_orch(a, b, out_sum, out_diff, worker=0)
 
     return _L3TupleProg
 

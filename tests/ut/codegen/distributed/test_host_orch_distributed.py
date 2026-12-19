@@ -17,8 +17,7 @@ Covers four orthogonal pieces of the host_orch emit:
 3. Explicit CommCtx scalar:
    ``add_scalar(__comm_d0[<r>].device_ctx)`` placed AFTER all tensor adds,
    in IR-arg order (matching the materialized incore function signature).
-4. A pinned dispatch supplies worker=r to orch.submit_next_level.
-   Unpinned submissions use round-robin placement over world_size.
+4. Each CHIP dispatch forwards its explicit logical worker to orch.submit_next_level.
 """
 
 import ast
@@ -739,8 +738,8 @@ def test_comm_signal_and_counts_do_not_share_cache_lines(nr, stride):
 # ---------------------------------------------------------------------------
 
 
-def test_comm_less_dispatch_uses_round_robin():
-    """Unpinned submissions advance a per-run counter over available workers."""
+def test_comm_less_dispatch_forwards_worker():
+    """A CHIP call without communication windows still selects its worker explicitly."""
 
     @pl.program
     class Prog:
@@ -762,13 +761,12 @@ def test_comm_less_dispatch_uses_round_robin():
         def host_orch(
             self, x: pl.Tensor[[SIZE], pl.FP32], out: pl.Out[pl.Tensor[[SIZE], pl.FP32]]
         ) -> pl.Tensor[[SIZE], pl.FP32]:
-            y: pl.Tensor[[SIZE], pl.FP32] = self.chip_orch(x, out)
+            y: pl.Tensor[[SIZE], pl.FP32] = self.chip_orch(x, out, worker=1)
             return y
 
     code = _lower(Prog)
-    assert "worker=__next_worker" in code
-    assert "__next_worker = 0" in code
-    assert "__next_worker = (__next_worker + 1) % world_size" in code
+    assert 'orch.submit_next_level(callables["chip_orch"], _ta_0, config, worker=1)' in code
+    assert "__next_worker" not in code
     assert ".buffers[" not in code, code
     assert "__comm_d0[" not in code, code
     assert "allocate_domain" not in code, code
@@ -2402,8 +2400,8 @@ def test_if_cross_branch_phi_yields_tensors() -> None:
                 if r == 0:
                     boundary = zero
                 else:
-                    boundary = self.chip_run(x)
-                self.chip_run(boundary)
+                    boundary = self.chip_run(x, worker=r)
+                self.chip_run(boundary, worker=r)
 
     code = _lower(Prog, convert_to_ssa=True)
 

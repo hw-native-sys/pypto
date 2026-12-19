@@ -78,6 +78,10 @@ inside InCore block` — see [Functions and Programs](01-functions.md).
 
 ### `pl.at`
 
+In a HOST orchestrator, an inline CHIP orchestrator must select a logical worker.
+For example, `with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=0):`
+sends the block to the first configured device. See [Distributed execution](../distributed/03-execution.md).
+
 `level=` picks the hierarchy level. `pl.Level.CORE_GROUP` is the one that produces an
 InCore scope, and the region becomes its own kernel function during compilation.
 

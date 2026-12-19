@@ -112,7 +112,7 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] std::string HostTensorView(const std::string& name, const DataType& dtype,
                                            bool write = false);
 
-  /// Resolve a dispatch call's ``device=`` attr to a Python rank expression.
+  /// Resolve a dispatch call's ``worker=`` attr to a Python rank expression.
   [[nodiscard]] std::string ResolveRankExpr(const ir::CallPtr& call) const;
 
   /// Return the live domain handle and the CCU ID in the consuming CHIP callable's table.
@@ -338,7 +338,6 @@ class DistributedCodegen : public CodegenBase {
   // Per-function state
   ir::FunctionPtr current_func_;
   std::map<std::string, std::vector<size_t>> host_tensor_indices_;
-  std::string next_worker_var_;
   std::string host_view_var_;
   std::string calendar_submit_var_;
   std::unordered_set<std::string> local_names_;
@@ -349,6 +348,7 @@ class DistributedCodegen : public CodegenBase {
   bool requires_host_domain_ = false;
   bool requires_sdma_ = false;
   bool has_internal_domains_ = false;
+  std::string world_size_var_;
   std::string domain_prefix_var_;
   std::string persistent_var_;
   bool is_worker_context_{false};

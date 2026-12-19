@@ -38,8 +38,8 @@ def add_on_chip(x: pl.Tensor, y: pl.Tensor, out: pl.Out[pl.Tensor]):
 @pl.jit.host
 def add_twice(x: pl.Tensor, y: pl.Tensor, out: pl.Out[pl.Tensor]):
     intermediate = pl.create_tensor([128, 128], dtype=pl.FP32)
-    intermediate = add_on_chip(x, y, intermediate)
-    return add_on_chip(intermediate, y, out)
+    intermediate = add_on_chip(x, y, intermediate, worker=0)
+    return add_on_chip(intermediate, y, out, worker=0)
 
 
 def main() -> None:

@@ -500,6 +500,10 @@ void IRPythonPrinter::VisitStmt_(const HierarchyScopeStmtPtr& op) {
   if (op->role_.has_value()) {
     stream_ << ", role=" << prefix_ << ".Role." << RoleToString(*op->role_);
   }
+  if (auto worker = op->GetAttr<ExprPtr>(kAttrWorker, nullptr)) {
+    stream_ << ", worker=";
+    VisitExpr(worker);
+  }
   if (!op->name_hint_.empty()) {
     stream_ << ", name_hint=\"" << op->name_hint_ << "\"";
   }

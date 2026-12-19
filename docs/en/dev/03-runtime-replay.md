@@ -204,8 +204,17 @@ for HOST control slots using the same tensor indices as the CHIP manifest.
 The compiler infers which slots need HOST access from the CHIP orchestration.
 The entry checks their actual Buffer address space at runtime. Ordinary slots
 use Simpler's default transfer for the supplied Buffer, H2D for HOST and NONE
-for DEVICE. Unpinned calls advance a per-run round-robin counter. Pinned calls use their
-explicit worker and leave that counter unchanged.
+for DEVICE. HOST-to-CHIP calls and submits require an explicit logical worker.
+The generated entry forwards that worker directly to Simpler. Same-level
+SubWorker calls use `orch.submit_sub` without a chip selector.
+
+On A5 `host_build_graph`, including simulation, the generated HOST module
+derives a Calendar key for each CHIP submission from the caller's seed,
+the actual tensor layouts and aliases, and the scalar arguments. It restores
+the seed even if submission fails. The helper uses only the Python standard
+library and Simpler. Tensor contents are absent from the key, so PyPTO
+disables PGO for CHIP callables that read HOST control tensors when registering
+or exporting them.
 
 Distributed (L3) programs — a `@pl.jit.host` orchestrator compiled to a
 `DistributedCompiledProgram` — support the same edit-`.pto`-and-rerun loop,

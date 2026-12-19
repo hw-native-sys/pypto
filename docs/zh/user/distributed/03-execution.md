@@ -8,10 +8,14 @@
 fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 上的多次
 派发中。
 
-分发时使用 `worker=` 选择下一层的逻辑编号。在 HOST 编排函数中，
-它索引配置的设备。在 POD 编排函数中，它索引 HOST worker。
-`pld.num_workers()` 返回直属 worker 数量。HOST 代码仍可使用
-`device=` 和 `pld.world_size()`。
+HOST 向 CHIP 发起普通调用或 `pl.submit` 时必须显式选择逻辑 worker，即使只使用一张卡。
+用 `chip(x, worker=0)` 选择配置中的第一张卡，或用 `pl.submit(chip, x, worker=r)`
+选择逻辑编号 `r`。这两种调用仍兼容已弃用的 `device=` 写法。
+内联 CHIP 编排使用 `pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r)`。
+直接调用同层 SubWorker 时无需指定 `worker=`。
+
+在 POD 编排函数中，`worker=` 索引 HOST worker。`pld.num_workers()` 返回直属
+worker 数量。HOST 代码仍可使用 `pld.world_size()`。
 
 ## 向 Simpler 导出 HOST 编排
 

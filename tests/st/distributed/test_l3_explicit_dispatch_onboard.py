@@ -85,7 +85,7 @@ class L3AddProgram:
         b: pl.Tensor[[M, M], pl.FP32],
         f: pl.Out[pl.Tensor[[M, M], pl.FP32]],
     ) -> pl.Tensor[[M, M], pl.FP32]:
-        return self.chip_orch(a, b, f)
+        return self.chip_orch(a, b, f, worker=0)
 
 
 @pl.program
@@ -100,10 +100,10 @@ class L3MultiChipProgram:
         sum_buf: pl.Out[pl.Tensor[[M, M], pl.FP32]],
         sub_buf: pl.Out[pl.Tensor[[M, M], pl.FP32]],
     ):
-        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
+        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=0):
             with pl.at(level=pl.Level.CORE_GROUP):
                 pl.assemble(sum_buf, pl.add(a, b), [0, 0])
-        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
+        with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=1):
             with pl.at(level=pl.Level.CORE_GROUP):
                 pl.assemble(sub_buf, pl.sub(a, b), [0, 0])
 

@@ -75,9 +75,8 @@ dispatch——若共用同一 prefix，各次 dispatch 会互相覆盖同名产�
 one-shot worker 每次 run 都会 fork 新的子进程，因此计数从 `d0` 重新开始；
 prepared / persistent worker 跨 run 复用同一个子进程，因此计数会**延续**，
 后续 run 的目录编号不从 0 开始。
-每次 dispatch 都归档在实际运行它的芯片下：带 `device=` 的按自身 rank，
-comm-less 的（没有 `device=`）则按被分配到的芯片——这类 dispatch 按提交
-顺序在程序的各芯片间轮询分配。每个叶子目录内是上表所述的产物，
+HOST 到 CHIP 的每次 dispatch 都归档在 `worker=` 指定的逻辑 rank 下，
+包括不使用通信窗口的调用。每个叶子目录内是上表所述的产物，
 因此在单个 dispatch 目录内 L2 契约完全适用。
 
 prepared worker 开启芯片泳道后，每次调用都写入

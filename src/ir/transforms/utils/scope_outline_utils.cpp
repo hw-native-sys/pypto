@@ -2744,57 +2744,38 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // Submit appends TaskId without changing the outlined callee's signature.
   auto call_return_type = MakeCallResultType(effective_return_types, scope_task_id_var != nullptr);
 
-  // Build the synthesised call expression. When ``scope_task_id_var`` is
-  // set (user-written ``as tid`` OR synthesized above for a deps-only
-  // scope) we emit an ``ir.Submit`` matching the explicit ``pl.submit(...)``
-  // surface: deps_ comes from the scope's ``kAttrManualDepEdges`` attr, and
-  // only the non-deps attrs (dump_vars / arg_direction_overrides) land in
-  // ``attrs_``. The dep-free path keeps the plain Call shape.
+  // Both dispatch forms share the same metadata. The worker selector belongs
+  // to the caller, so remap its SSA references without capturing it in the CHIP body.
+  std::vector<std::pair<std::string, std::any>> call_attrs;
+  if (!dump_call_args.empty()) {
+    call_attrs.emplace_back(kAttrDumpVars, std::move(dump_call_args));
+  }
+  if (!arg_dir_override_indices.empty()) {
+    call_attrs.emplace_back(kAttrArgDirectionOverrides, std::move(arg_dir_override_indices));
+  }
+  if (auto worker = op->GetAttr<ExprPtr>(kAttrWorker, nullptr)) {
+    call_attrs.emplace_back(kAttrWorker, VisitExpr(worker));
+  }
+  if (scope_calendar_hash) {
+    call_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
+  }
+  if (scope_prestage_roots) call_attrs.emplace_back(kAttrPrestageRoots, true);
+
+  // Explicit task IDs and dependencies require Submit. Otherwise emit a plain Call.
   ExprPtr synthesised_call_expr;
   if (scope_task_id_var) {
-    std::vector<ExprPtr> submit_deps;
-    submit_deps.reserve(scope_dep_edges.size());
-    for (const auto& v : scope_dep_edges) {
-      submit_deps.push_back(v);
-    }
-    std::vector<std::pair<std::string, std::any>> submit_attrs;
-    // ``dump_vars`` first to mirror the parser's canonical Call attr order
-    // (_make_call_with_return_type writes dump_vars before arg_directions),
-    // so a print -> reparse of the synthesised dispatch round-trips.
-    if (!dump_call_args.empty()) {
-      submit_attrs.emplace_back(kAttrDumpVars, std::move(dump_call_args));
-    }
-    if (!arg_dir_override_indices.empty()) {
-      submit_attrs.emplace_back(kAttrArgDirectionOverrides, std::move(arg_dir_override_indices));
-    }
-    if (scope_calendar_hash) {
-      submit_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
-    }
-    if (scope_prestage_roots) submit_attrs.emplace_back(kAttrPrestageRoots, true);
+    std::vector<ExprPtr> submit_deps(scope_dep_edges.begin(), scope_dep_edges.end());
     // Launch spec in the first-class Submit fields — the same shape
     // ``pl.spmd_submit(..., core_num=N)`` produces, so printing / codegen /
     // verification take one path.
     synthesised_call_expr = std::make_shared<Submit>(
         global_var, call_args, std::move(submit_deps), std::vector<std::pair<std::string, std::any>>{},
-        std::move(submit_attrs), call_return_type, op->span_,
+        std::move(call_attrs), call_return_type, op->span_,
         /*core_num=*/spmd_scope ? std::optional<ExprPtr>(spmd_scope->core_num_) : std::nullopt,
         /*sync_start=*/spmd_scope && spmd_scope->sync_start_,
         /*allow_early_resolve=*/scope_allow_early_resolve,
         /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt);
   } else {
-    std::vector<std::pair<std::string, std::any>> call_attrs;
-    // ``dump_vars`` first — see the Submit branch above for the ordering
-    // rationale (matches _parse_kernel_call's reparse order).
-    if (!dump_call_args.empty()) {
-      call_attrs.emplace_back(kAttrDumpVars, std::move(dump_call_args));
-    }
-    if (!arg_dir_override_indices.empty()) {
-      call_attrs.emplace_back(kAttrArgDirectionOverrides, std::move(arg_dir_override_indices));
-    }
-    if (scope_calendar_hash) {
-      call_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
-    }
-    if (scope_prestage_roots) call_attrs.emplace_back(kAttrPrestageRoots, true);
     // Launch spec last: the printer emits bespoke keys first and the rest in
     // ``attrs_`` order, and a reparse rebuilds them in printed order — so
     // appending keeps the dispatch structurally equal across print -> parse.

@@ -32,6 +32,33 @@ from pypto import ir, passes
 class TestOutlineHierarchyScopes:
     """Test OutlineHierarchyScopes pass."""
 
+    @pytest.mark.parametrize("capture", ["", " as tid"])
+    def test_inline_chip_dispatch_preserves_worker(self, capture):
+        # The selector is an SSA use in the parent, including for the Submit form.
+        before = pl.parse_program(f"""
+@pl.program
+class Input:
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, x: pl.Tensor[[32], pl.FP32], y: pl.Tensor[[32], pl.FP32]):
+        for r in pl.range(2):
+            with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r){capture}:
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    local = pl.add(x, y)
+""")
+        ir.assert_structural_equal(before, pl.parse_program(before.as_python()))
+        after = passes.outline_hierarchy_scopes()(passes.convert_to_ssa()(before))
+        host = after.get_function("host")
+        assert host is not None
+        loop = host.body.stmts[0] if isinstance(host.body, ir.SeqStmts) else host.body
+        assert isinstance(loop, ir.ForStmt)
+        body = loop.body.stmts
+        first = body.stmts[0] if isinstance(body, ir.SeqStmts) else body
+        assert isinstance(first, (ir.EvalStmt, ir.AssignStmt))
+        dispatch = first.value if isinstance(first, ir.AssignStmt) else first.expr
+        assert isinstance(dispatch, ir.Submit if capture else ir.Call)
+        assert dispatch.attrs["worker"].same_as(loop.loop_var)
+        assert len(dispatch.args) == 2
+
     def test_outline_single_orchestrator_scope(self):
         """A single Hierarchy(Orchestrator) scope is lifted into an Opaque
         function carrying level/role; the scope is replaced by a Call. Parent

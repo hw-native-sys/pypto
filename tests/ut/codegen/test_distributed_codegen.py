@@ -36,10 +36,7 @@ class TestDistributedCodegen:
             def host(self, x: pl.Tensor[[2, 4], pl.FP32]):
                 for __rank_column_row in pl.range(2):
                     row = pl.tensor.slice(x, [1, 4], [__rank_column_row, 0], drop_dims=[0])
-                    self.chip(row)
-                    self.chip(row, worker=1)
-                first = x[0]
-                self.chip(first)
+                    self.chip(row, worker=__rank_column_row)
 
         code = codegen.DistributedCodegen().generate(Input)
         interface = Mock()
@@ -68,8 +65,43 @@ class TestDistributedCodegen:
             _keep=[],
             world_size=2,
         )
-        # Pinned calls leave the round-robin cursor untouched.
-        assert dispatches == [(0, wires[0]), (1, wires[0]), (1, wires[1]), (1, wires[1]), (0, wires[0])]
+        assert dispatches == [(0, wires[0]), (1, wires[1])]
+
+    def test_worker_count_is_independent_of_tensor_extent(self, monkeypatch):
+        # SSA preserves symbolic dimension names. A two-row tensor must not
+        # make num_workers() target a second worker on a one-chip deployment.
+        rows = pl.dynamic("world_size")
+
+        @pl.program
+        class Input:
+            @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+            def chip(self, x: pl.Tensor[[rows, 4], pl.FP32]):
+                pass
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(self, x: pl.Tensor[[rows, 4], pl.FP32]):
+                for r in pl.range(pld.num_workers()):
+                    self.chip(x, worker=r)
+
+        program = passes.convert_to_ssa()(Input)
+        host = program.get_function("host")
+        assert host is not None
+        monkeypatch.setitem(sys.modules, "simpler.task_interface", Mock())
+        namespace = {}
+        exec(codegen.DistributedCodegen().generate(program), namespace)
+        orch = Mock()
+        namespace["host"](
+            orch,
+            None,
+            None,
+            tensors={host.params[0].name_hint: SimpleNamespace(shapes=(2, 4))},
+            callables={"chip": 1},
+            sub_ids={},
+            _keep=[],
+            world_size=1,
+        )
+        orch.submit_next_level.assert_called_once()
+        assert orch.submit_next_level.call_args.kwargs["worker"] == 0
 
     def test_external_window_preserves_rank_column_loop_variable(self):
         @pl.program
@@ -82,7 +114,7 @@ class TestDistributedCodegen:
             def host(self, x: pl.Tensor[[2, 4], pl.FP32], window: pld.DistributedTensor[[4], pl.FP32]):
                 for __rank_column_row in pl.range(2):
                     row = pl.tensor.slice(x, [1, 4], [__rank_column_row, 0], drop_dims=[0])
-                    self.chip(row)
+                    self.chip(row, worker=__rank_column_row)
 
         program = passes.materialize_comm_domain_scopes()(Input)
         program = passes.materialize_dist_tensor_ctx()(program)
@@ -113,7 +145,7 @@ class TestDistributedCodegen:
             def host_orch(
                 self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.chip_orch(x, out)
+                y: pl.Tensor[[64], pl.FP32] = self.chip_orch(x, out, worker=0)
                 return y
 
         program = passes.convert_to_ssa()(Input)
@@ -130,9 +162,32 @@ class TestDistributedCodegen:
         assert "orch, _args, config" in code
 
         assert "orch.submit_next_level(" in code
-        assert "worker=__next_worker" in code
+        assert "worker=0" in code
+        assert "__next_worker" not in code
         assert 'callables["chip_orch"]' in code
         assert "TaskArgs()" in code
+
+    def test_codegen_rejects_missing_chip_worker(self):
+        # A program built or transformed directly in IR can bypass the DSL check.
+        @pl.program
+        class Program:
+            @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+            def chip(self, x: pl.Tensor[[4], pl.FP32]):
+                pass
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(self, x: pl.Tensor[[4], pl.FP32]):
+                self.chip(x, worker=0)
+
+        class DropPlacement(ir.IRMutator):
+            def visit_call(self, op: ir.Call) -> ir.Expr:
+                if op.op.name == "chip":
+                    return ir.Call(op.op, op.args, op.kwargs, {}, op.type, op.span)
+                return super().visit_call(op)
+
+        program = DropPlacement().visit_program(Program)
+        with pytest.raises(ValueError, match="requires an explicit worker="):
+            codegen.DistributedCodegen().generate(program)
 
     def test_renamed_host_orch_marks_entry(self):
         """Host orchestrator under any name gets the runtime entry marker.
@@ -155,7 +210,7 @@ class TestDistributedCodegen:
             def moe_ep_l3(
                 self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.chip_orch(x, out)
+                y: pl.Tensor[[64], pl.FP32] = self.chip_orch(x, out, worker=0)
                 return y
 
         program = passes.convert_to_ssa()(Input)
@@ -226,7 +281,7 @@ class TestDistributedCodegen:
                 b: pl.Tensor[[64], pl.FP32],
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                f: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, b, out)
+                f: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, b, out, worker=0)
                 self.verify(f)
                 return f
 
@@ -312,7 +367,7 @@ class TestDistributedCodegen:
                 b: pl.Tensor[[64], pl.FP32],
                 f: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                out: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, b, f)
+                out: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, b, f, worker=0)
                 return out
 
         program = passes.convert_to_ssa()(Input)
@@ -512,7 +567,7 @@ class TestDistributedCodegen:
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 buf: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                result: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, buf)
+                result: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, buf, worker=0)
                 return pl.assemble(destination, result, [0])
 
         program = passes.convert_to_ssa()(Input)
@@ -570,7 +625,7 @@ class TestDistributedCodegen:
                 self, a: pl.Tensor[[size], dtype], destination: pl.Out[pl.Tensor[[size], dtype]]
             ) -> pl.Tensor[[size], dtype]:
                 buf: pl.Tensor[[size], dtype] = pl.create_tensor([size], dtype=dtype)
-                result: pl.Tensor[[size], dtype] = self.chip_orch(a, buf)
+                result: pl.Tensor[[size], dtype] = self.chip_orch(a, buf, worker=0)
                 return pl.assemble(destination, result, [0])
 
         code = codegen.DistributedCodegen().generate(passes.convert_to_ssa()(Input))
@@ -652,8 +707,8 @@ class TestDistributedCodegen:
             ) -> pl.Tensor[[64], pl.FP32]:
                 sum_ab: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 diff_ab: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                out_sum: pl.Tensor[[64], pl.FP32] = self.chip_orch_add(a, b, sum_ab)
-                out_diff: pl.Tensor[[64], pl.FP32] = self.chip_orch_sub(a, b, diff_ab)
+                out_sum: pl.Tensor[[64], pl.FP32] = self.chip_orch_add(a, b, sum_ab, worker=0)
+                out_diff: pl.Tensor[[64], pl.FP32] = self.chip_orch_sub(a, b, diff_ab, worker=0)
                 out_f: pl.Tensor[[64], pl.FP32] = self.reduce_sum(out_sum, out_diff, f)
                 return out_f
 
@@ -703,7 +758,7 @@ class TestDistributedCodegen:
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 buf: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                result: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, buf)
+                result: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, buf, worker=0)
                 return pl.assemble(destination, result, [0])
 
         program = passes.convert_to_ssa()(Input)
@@ -757,7 +812,7 @@ class TestDistributedCodegen:
             def host_orch(
                 self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.chip_orch(x, out)
+                y: pl.Tensor[[64], pl.FP32] = self.chip_orch(x, out, worker=0)
                 return y
 
         program = passes.convert_to_ssa()(Input)
@@ -794,7 +849,7 @@ class TestDistributedCodegen:
                 out_s: pl.Out[pl.Tensor[[64], pl.FP32]],
                 out_d: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
-                s, d = self.chip_orch(a, b, out_s, out_d)
+                s, d = self.chip_orch(a, b, out_s, out_d, worker=0)
                 return s, d
 
         program = passes.convert_to_ssa()(Input)
@@ -831,7 +886,7 @@ class TestDistributedCodegen:
                 out_s: pl.Out[pl.Tensor[[64], pl.FP32]],
                 out_d: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
-                s, d = self.chip_orch(a, b, out_s, out_d)
+                s, d = self.chip_orch(a, b, out_s, out_d, worker=0)
                 return s, d
 
         program = passes.convert_to_ssa()(Input)
@@ -967,7 +1022,7 @@ def test_chip_tensor_transfer_slots_ignore_scalar_parameters(tmp_path):
             n: pl.Scalar[pl.INT32],
             gate: pl.InOut[pl.Tensor[[2], pl.INT32]],
         ):
-            self.chip(data, n, gate)
+            self.chip(data, n, gate, worker=0)
 
     with passes.PassContext([], runtime=core_passes.RuntimeKind.HOST_BUILD_GRAPH):
         ir_compile(
@@ -1009,9 +1064,9 @@ def test_worker_return_aliases_follow_declared_results_not_mutated_parameters(
     values = [f"value{i}" for i in range(len(returned))]
     targets = "(" + ", ".join(values) + "), done" if submit else ", ".join(values)
     call = (
-        "pl.submit(self.chip, state, data, first, second)"
+        "pl.submit(self.chip, state, data, first, second, worker=0)"
         if submit
-        else "self.chip(state, data, first, second)"
+        else "self.chip(state, data, first, second, worker=0)"
     )
     graph = ""
     chip_body = "return " + ", ".join(returned)
@@ -1075,14 +1130,14 @@ class Program:
         self, state: pl.InOut[pl.Tensor[[64], pl.FP32]],
         out: pl.Out[pl.Tensor[[64], pl.FP32]]{extra_param},
     ) -> pl.Tensor[[64], pl.FP32]:
-        result = self.chip(state, out{extra_arg})
+        result = self.chip(state, out{extra_arg}, worker=0)
         return result
 """)
 
     class OmitReturnedArgument(ir.IRMutator):
         def visit_call(self, op: ir.Call) -> ir.Expr:
             if op.op.name == "chip":
-                return ir.Call(op.op, [op.args[0], *op.args[2:]], op.type, op.span)
+                return ir.Call(op.op, [op.args[0], *op.args[2:]], op.kwargs, op.attrs, op.type, op.span)
             return super().visit_call(op)
 
     malformed = OmitReturnedArgument().visit_program(program)
@@ -1107,7 +1162,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
     ) -> pl.Tensor[[64], pl.FP32]:
-        first, second = self.chip(x, out)
+        first, second = self.chip(x, out, worker=0)
         return first
 """)
     with pytest.raises(ValueError, match="mixed known and unresolved tensor returns"):
@@ -1123,7 +1178,7 @@ def test_host_returned_readonly_input_does_not_allocate_output_carrier():
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result = self.chip(x)
+            result = self.chip(x, worker=0)
             return result
 
     source = codegen.DistributedCodegen().generate(Program)
@@ -1147,7 +1202,7 @@ def test_raw_typed_callee_does_not_trust_rebound_formal_identity(normalized):
         def main(
             self, first: pl.Out[pl.Tensor[[64], pl.FP32]], second: pl.Out[pl.Tensor[[64], pl.FP32]]
         ) -> pl.Tensor[[64], pl.FP32]:
-            result, _chip_second = self.chip(first, second)
+            result, _chip_second = self.chip(first, second, worker=0)
             return result
 
     if not normalized:
@@ -1181,7 +1236,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, first: pl.Out[pl.Tensor[[64], pl.FP32]],
              second: pl.Out[pl.Tensor[[64], pl.FP32]], flag: pl.Scalar[pl.BOOL]) -> pl.Tensor[[64], pl.FP32]:
-        result = self.chip(first, second, flag)
+        result = self.chip(first, second, flag, worker=0)
         return result
 """)
     with pytest.raises(ValueError, match="single terminal return"):
@@ -1216,7 +1271,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, first: pl.Out[pl.Tensor[[64], pl.FP32]],
              second: pl.Out[pl.Tensor[[64], pl.FP32]], flag: pl.Scalar[pl.BOOL]) -> pl.Tensor[[64], pl.FP32]:
-        result = self.chip(first, second, flag)
+        result = self.chip(first, second, flag, worker=0)
         return result
 """)
     if normalized:
@@ -1239,7 +1294,7 @@ class Program:
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, out: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-        result = self.chip(out)
+        result = self.chip(out, worker=0)
         return result
 """)
     if normalized:
@@ -1269,7 +1324,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, first: pl.Out[pl.Tensor[[64], pl.FP32]],
              second: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-        result = self.chip(first, second)
+        result = self.chip(first, second, worker=0)
         return result
 """)
     generator = codegen.DistributedCodegen()
@@ -1297,7 +1352,7 @@ def test_host_callees_reuse_shared_helper_lineage_within_generate():
 """
             for i in range(size)
         )
-        calls = "\n".join(f"        result{i} = self.chip{i}(x)" for i in range(size))
+        calls = "\n".join(f"        result{i} = self.chip{i}(x, worker=0)" for i in range(size))
         program = pl.parse_program(f"""@pl.program
 class SharedHelper:
     @pl.function(type=pl.FunctionType.Graph)
@@ -1346,7 +1401,7 @@ class Program:
     def main(self, state: pl.InOut[pl.Tensor[[64], pl.FP32]],
              first: pl.Out[pl.Tensor[[64], pl.FP32]], second: pl.Out[pl.Tensor[[64], pl.FP32]],
              flag: pl.Scalar[pl.BOOL]) -> pl.Tensor[[64], pl.FP32]:
-        result = self.chip(state, first, second, flag)
+        result = self.chip(state, first, second, flag, worker=0)
         return result
 """
     program = pl.parse_program(source)
@@ -1372,7 +1427,7 @@ class Program:
              first: pl.Out[pl.Tensor[[64], pl.FP32]], second: pl.Out[pl.Tensor[[64], pl.FP32]],
              flag: pl.Scalar[pl.BOOL]
     ) -> pl.Tensor[[64], pl.FP32]:
-        left, right = self.chip(state, first, second, flag)
+        left, right = self.chip(state, first, second, flag, worker=0)
         return left
 """
     if branch_source is not None:
@@ -1412,7 +1467,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, state: pl.InOut[pl.Tensor[[64], pl.FP32]],
              out: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-        result = self.chip(state, out)
+        result = self.chip(state, out, worker=0)
         return result
 """)
     source = codegen.DistributedCodegen().generate(program)
@@ -1435,7 +1490,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32],
              flag: pl.Scalar[pl.BOOL]) -> pl.Tensor[[64], pl.FP32]:
-        result = self.pick(a, b, flag)
+        result = self.pick(a, b, flag, worker=0)
         return result
 """)
     with pytest.raises(ValueError, match="cannot bind unresolved explicit tensor returns"):
@@ -1459,8 +1514,8 @@ class Program:
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        {targets} = self.pick(a, b)
-        final = self.consume(result)
+        {targets} = self.pick(a, b, worker=0)
+        final = self.consume(result, worker=0)
         return final
 """)
     source = codegen.DistributedCodegen().generate(program)
@@ -1500,7 +1555,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, first: pl.Out[pl.Tensor[[64], pl.FP32]],
              second: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-        left, right = self.chip(first, second)
+        left, right = self.chip(first, second, worker=0)
         return left
 """)
     source = codegen.DistributedCodegen().generate(program)
@@ -1528,7 +1583,7 @@ class Program:
     def main(self, first: pl.Out[pl.Tensor[[64], pl.FP32]],
              second: pl.Out[pl.Tensor[[64], pl.FP32]], flag: pl.Scalar[pl.BOOL]
     ) -> pl.Tensor[[64], pl.FP32]:
-        left, right = self.chip(first, second, flag)
+        left, right = self.chip(first, second, flag, worker=0)
         return left
 """)
     program = passes.convert_to_ssa()(program)
@@ -1562,10 +1617,10 @@ class Program:
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, state: pl.InOut[{tensor}], out: pl.Out[{tensor}], flag: {scalar}) -> {tensor}:
-        pair = self.chip(state, out, flag)
+        pair = self.chip(state, out, flag, worker=0)
         result = pair[{tensor_position}]
         {scalar_use}
-        final = self.consume(result, selected_flag)
+        final = self.consume(result, selected_flag, worker=0)
         return final
 """)
     if consume_scalar:
@@ -1596,7 +1651,7 @@ class Program:
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def main(self, first: pl.Out[pl.Tensor[[64], pl.FP32]],
              second: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-        left, right = self.chip(first, second)
+        left, right = self.chip(first, second, worker=0)
         return left
 """)
     program = passes.convert_to_ssa()(program)

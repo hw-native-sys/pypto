@@ -7,7 +7,13 @@ Outlines Hierarchy scopes into separate functions that carry `level` and `role` 
 This pass transforms `ScopeStmt(Hierarchy)` nodes — produced by
 `with pl.at(level=..., role=...)` — into separate
 `Function(Opaque, level, role)` definitions and replaces each scope with a
-Call to the outlined function.
+call to the outlined function.
+
+A HOST orchestrator must select a logical worker when it outlines an inline
+CHIP orchestrator, for example
+`with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r):`.
+The pass preserves the selector as the `worker` attribute of the generated
+`Call` or `Submit`. The selector stays in the caller and adds no CHIP parameter.
 
 > **DSL note**: `pl.at(level=pl.Level.CORE_GROUP, ...)` is a special case at
 > the parser level — it produces an `InCore` scope rather
