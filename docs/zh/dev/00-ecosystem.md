@@ -112,10 +112,10 @@ Python DSL → IR（不可变树）→ Pass Pipeline（20+ passes）→ CodeGen
 [`tests/ci/pypto_lib_compile.json`](../../../tests/ci/pypto_lib_compile.json)
 中列出的命名用例，按平台看护精选的独立算子：
 
-- **A5** 运行 `models/deepseek_v4_1_flash/` 下的 8 个用例，覆盖 `compressor`、
+- **A5** 运行 `models/deepseek_v4_1_flash/` 下的 31 个用例。其中 8 个覆盖 `compressor`、
   `engram`、`mega_moe`（`bounds` 和 `shared` 两个用例）、`gate`、`hc`、`lm_head`
-  和 `flashmla`。等 [pypto-lib 的编译复用修复](https://github.com/hw-native-sys/pypto-lib/pull/2275)
-  使 `o_proj` 能在 1800 秒内完成编译后，将其加回清单。
+  和 `flashmla`。其余 23 个覆盖 `o_proj` 的 15 组 Decode 和 8 组 Prefill 参数。
+  每组参数使用独立的构建目录，超时时间均为 1800 秒。
 - **A2/A3：** `models/deepseek_v4_flash_lowlat/` 下的 10 个入口：
   `decode_compressor_ratio128`、`decode_compressor_ratio4`、`decode_sparse_attn_swa`、
   `expert_routed`、`gate`、`hc_post`、`hc_pre`、`o_proj_tp`、`qkv_proj_rope` 和
