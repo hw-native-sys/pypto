@@ -1712,6 +1712,11 @@ def test_graph_scope_captures_outer_completion_and_keeps_dependencies(tmp_path, 
     entry = _entry_body(source.read_text())
     launch = re.search(r"GraphTaskArgs (\w+);(.*?)rt_submit_graph\(&pypto_graph_layer", entry, re.S)
     assert launch is not None, entry
+    # A5 requires a bucket even without a DSL hint. A2/A3 has no options type.
+    if arch == "a5":
+        assert "simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(0)}" in entry
+    else:
+        assert "GraphSubmitOptions" not in entry
     assert f"{launch.group(1)}.set_dependencies(" in launch.group(2), entry
     assert re.search(r"TaskId done\w* = task_\d+_outs\.task_id\(\);", entry), entry
 
@@ -1828,7 +1833,7 @@ def test_tmr_graph_expansion_preserves_control_flow(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("arch", ["a2a3", "a5"])
 def test_graph_calendar_hash_all_surfaces_emit_and_compile(tmp_path, monkeypatch, arch):
-    """Direct Graph call, Graph submit, and pl.graph scope all pass GraphSubmitOptions."""
+    """All Graph surfaces honor the target's Calendar submission ABI."""
 
     @pl.program
     class BucketedGraphs:
@@ -1879,7 +1884,10 @@ def test_graph_calendar_hash_all_surfaces_emit_and_compile(tmp_path, monkeypatch
     source = tmp_path / "orchestration" / "main.cpp"
     _assert_orchestration_compiles(source, arch=arch)
     entry = _entry_body(source.read_text())
-    assert entry.count("simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(") == 4, entry
+    if arch == "a5":
+        assert entry.count("simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(") == 4, entry
+    else:
+        assert "GraphSubmitOptions" not in entry
     assert "rt_submit_graph(&pypto_graph_layer, " in entry
     assert "rt_submit_graph(&pypto_graph_scope_bucket, " in entry
     assert "rt_submit_graph(&pypto_graph_scope_submit_bucket, " in entry
@@ -2168,7 +2176,7 @@ def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_
     # Pure kernel-forwarded `num_tokens` (scalar slot 0) must stay out of Config.
     assert "scalar_0" not in orch, orch
     assert (".set_prestage_roots(true);" in main_body) is prestage
-    _assert_orchestration_compiles(source, runtime_name="host_build_graph")
+    _assert_orchestration_compiles(source, runtime_name="host_build_graph", arch="a5")
 
 
 @pytest.mark.parametrize(

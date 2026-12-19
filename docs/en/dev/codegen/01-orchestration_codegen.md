@@ -100,8 +100,10 @@ Each chip sub-build records the selected implementation in
 `kernel_config.py`, including built-in collectives. Loading a previously compiled
 artifact uses the implementation recorded in that artifact.
 
-HBG's orchestration API lives under `src/common/host_build_graph/host/orchestration/`;
-Graph code also includes `host_build_graph/host/graph_boundary_match.h`.
+HBG selects `src/<arch>/runtime/host_build_graph/common/orchestration_api.h`.
+On A5 every `rt_submit_graph` takes `simpler::hbg::GraphSubmitOptions` with
+the requested `calendar_hash` or bucket zero for that Graph configuration.
+A2/A3 omits this argument. Graph code also includes `host_build_graph/host/graph_boundary_match.h`.
 Builtin entry templates access the HBG context through `current_orch_context()`
 and the TensorMap/RingBuffer context through `current_runtime()`.
 

@@ -147,7 +147,9 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis,
     std::vector<std::pair<std::string, std::any>> kwargs = {{"target_type", dtype},
                                                             {"mode", kRoundNearestEven}};
     if (dtype == DataType::FP8E5M2) {
-      kwargs.emplace_back("saturation_mode", static_cast<int>(SaturationMode::kOn));
+      // The payload is already clamped. A saturating A5 FP8 conversion
+      // can discard NaNs propagated from the shared exponent.
+      kwargs.emplace_back("saturation_mode", static_cast<int>(SaturationMode::kOff));
     }
     auto call = reg.Create("tile.cast", {input}, kwargs, span);
     if (destination.has_value()) call = reg.BindResultStorage(call, {destination});
@@ -208,9 +210,8 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis,
   const auto reciprocal = bind("tq_recip", "tile.reshape", {recip_f32, MxShape(groups, 1, span)});
   const auto scaled = bind("tq_scaled", "tile.row_expand_mul", {grouped, reciprocal});
 
-  // The A5 E5M2 TCVT can round a finite overflow to infinity even with
-  // satmode=ON. Clamp the normalized values explicitly to the finite E5M2
-  // range. Ordered comparisons leave NaNs from the group scale intact.
+  // Clamp before the non-saturating cast to prevent finite overflow.
+  // Ordered comparisons leave NaNs from the group scale intact.
   constexpr int kCompareLess = 2;
   constexpr double kE5M2Max = 57344.0;
   const auto min_value = std::make_shared<ConstFloat>(-kE5M2Max, DataType::FP32, span);
