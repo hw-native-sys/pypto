@@ -167,6 +167,15 @@ def make_tensor_arg(worker: Any, arg: Any) -> Any:
     Returns:
         A simpler ``Tensor`` ready to add to ``TaskArgs``.
     """
+    # Hot path: L3 dispatch of a resident DeviceTensor whose wire descriptor is already memoized.
+    arg_dict = getattr(arg, "__dict__", None)
+    if arg_dict is not None:
+        cached = arg_dict.get(_WIRE_TENSOR_ATTR)
+        if cached is not None and not getattr(arg, "is_mpi", False):
+            level = getattr(worker, "level", None)
+            if type(level) is int and level > 2:
+                return cached
+
     task_interface, device_tensor, torch_interop = _modules()
 
     if isinstance(arg, task_interface.Tensor):
