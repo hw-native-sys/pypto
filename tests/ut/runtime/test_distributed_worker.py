@@ -35,7 +35,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from pypto.ir import DistributedConfig
-from pypto.ir.compiled_program import _ParamInfo
+from pypto.ir.compiled_program import _ParamInfo, _validate_stacked_tensor
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime import DeviceTensor, StackedDeviceTensor, tensor_arg
@@ -1111,6 +1111,106 @@ class TestPerCallValidation:
         with pytest.raises(TypeError, match="shape"):
             rt(wrong, valid)
         rt.close()
+
+
+class TestPreparedStackValidation:
+    def test_reuses_stack_per_frame_while_rebinding_scalars(self, patched_setup):
+        length = _ParamInfo("length", ParamDirection.In, None, DataType.INT32)
+        compiled = _fake_compiled([_param("x", [1, 4]), length], [])
+        natives = [_ControlledNativeHandle() for _ in range(4)]
+        submit = patched_setup["submit_dispatch"]
+        submit.side_effect = natives
+        with DistributedWorker(compiled) as rt:
+            stacks = [StackedDeviceTensor([_resident(rt, (4,))], (1, 4), [0]) for _ in range(2)]
+            with patch(
+                "pypto.ir.compiled_program._validate_stacked_tensor", wraps=_validate_stacked_tensor
+            ) as check:
+                # Keep the other slot occupied to force A, B, A, B reuse.
+                handles = []
+                lengths = []
+                for i, native in enumerate(natives):
+                    if i >= 2:
+                        handles[i - 2].result()
+                    handles.append(rt.submit(compiled, stacks[i % 2], i))
+                    native.complete()
+                    lengths.append(submit.call_args.args[2]["length"])
+                assert lengths == [0, 1, 2, 3]
+                assert check.call_count == 2
+
+    def test_borrowed_shard_checks_live_base_even_after_address_reuse(self, patched_setup):
+        compiled = _compiled_2cards()
+        with DistributedWorker(compiled) as rt:
+            first = _resident(rt, (4, 4))
+            owner = _resident(rt, (8, 4), worker_id=1)
+            view = rt.view_tensor(owner, (4, 4), byte_offset=64, worker_id=1)
+            stack = StackedDeviceTensor([first, view], (2, 4, 4), [0, 1])
+            rt(stack)
+            with patch(
+                "pypto.ir.compiled_program._validate_stacked_tensor", wraps=_validate_stacked_tensor
+            ) as check:
+                rt(stack)
+                check.assert_not_called()
+
+            swapped = StackedDeviceTensor([first, view], (2, 4, 4), [1, 0])
+            with pytest.raises(ValueError, match=r"Parameter 'b' shard 0.*worker_id=1"):
+                rt(swapped)
+
+            rt.free_tensor(owner, worker_id=1)
+            with pytest.raises(ValueError, match=r"Parameter 'b' shard 1.*worker_id=1") as freed:
+                rt(stack)
+            # _resident reuses the most recently released base, with a distinct Buffer.
+            replacement = _resident(rt, (8, 4), worker_id=1)
+            assert replacement.data_ptr == owner.data_ptr and replacement.buffer is not owner.buffer
+            with pytest.raises(ValueError) as stale:
+                rt(stack)
+            assert str(stale.value) == str(freed.value)
+            assert patched_setup["submit_dispatch"].call_count == 2
+            new_view = rt.view_tensor(replacement, (4, 4), byte_offset=64, worker_id=1)
+            rt(StackedDeviceTensor([first, new_view], (2, 4, 4), [0, 1]))
+
+    def test_exact_parameter_and_stack_identity_without_retaining_inputs(self, patched_setup):
+        info = _param("x", [1, -1])
+        with DistributedWorker(_fake_compiled([info], [])) as rt:
+            shard = _resident(rt, (4,))
+            stack = StackedDeviceTensor([shard], (1, 4), [0])
+            rt._validate_prepared_dispatch_arg(info, stack)
+            _resident(rt, (4,))  # Unrelated allocations do not invalidate a live stack.
+            with patch(
+                "pypto.ir.compiled_program._validate_stacked_tensor", wraps=_validate_stacked_tensor
+            ) as check:
+                rt._validate_prepared_dispatch_arg(info, stack)
+                check.assert_not_called()
+                equal_stack = StackedDeviceTensor([shard], (1, 4), [0])
+                rt._validate_prepared_dispatch_arg(info, equal_stack)
+                assert check.call_count == 1
+                wrong = _param("x", [1, 5])
+                for _ in range(2):  # A failed metadata check must never populate the cache.
+                    with pytest.raises(TypeError, match="expects shape"):
+                        rt._validate_prepared_dispatch_arg(wrong, equal_stack)
+            ref = weakref.ref(equal_stack)
+            del equal_stack, check
+            gc.collect()
+            assert ref() is None
+
+    def test_cached_stack_still_requires_ready_worker(self, patched_setup):
+        info = _param("x", [1, 4])
+        with DistributedWorker(_fake_compiled([info], [])) as rt:
+            stack = StackedDeviceTensor([_resident(rt, (4,))], (1, 4), [0])
+            rt(stack)
+            with patch.object(rt, "_closed", True), pytest.raises(RuntimeError, match="after close"):
+                rt._validate_prepared_dispatch_arg(info, stack)
+
+    def test_mpi_shards_always_check_ownership(self, patched_setup):
+        info = _param("x", [1, 4])
+        with DistributedWorker(_fake_compiled([info], [])) as rt:
+            buf = object()
+            shard = DeviceTensor._from_mpi((4,), torch.float32, buf, 0, rt._mpi_tensor_owner)
+            rt._mpi_tensors[id(buf)] = shard
+            stack = StackedDeviceTensor([shard], (1, 4), [0])
+            rt(stack)
+            del rt._mpi_tensors[id(buf)]
+            with pytest.raises(ValueError, match="MPI device tensor is not a live allocation"):
+                rt(stack)
 
 
 class TestDeviceMemoryApi:

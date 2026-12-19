@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 import numpy as np
 import torch
 
+from pypto.ir.param_info import ParamInfo
+
 from . import _ring_config, tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
@@ -96,6 +98,23 @@ def validate_host_domain_runtime(orch: Any, *, initialized: bool = False) -> Non
                 f"memory_source='host' requires Simpler Host-source communication domains "
                 f"(simpler PR {version} or later); {method} must accept {sorted(required)}"
             )
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedShards:
+    """Immutable placement of a validated stack. Only the dispatch owns its lifetime."""
+
+    param: ParamInfo
+    source: weakref.ReferenceType[StackedDeviceTensor]
+    allocation_keys: tuple[tuple[int, int], ...]
+
+    def owners_match(self, arg: StackedDeviceTensor, buffers: dict[tuple[int, int], Any]) -> bool:
+        # A freed allocation can be replaced at the same address. Never compare
+        # handles by value or use a previous lookup as proof of liveness.
+        for key, shard in zip(self.allocation_keys, arg.shards, strict=True):
+            if buffers.get(key) is not shard.buffer:
+                return False
+        return True
 
 
 @dataclass
@@ -3261,24 +3280,65 @@ class DistributedWorker(Worker):
             )
         return self._run_compiled(self._compiled, *args, config=config)
 
-    def _validate_prepared_dispatch_arg(self, info: Any, arg: Any) -> None:
+    @cached_property
+    def _validated_shards(self) -> dict[tuple[int, int], _ValidatedShards]:
+        # Prepared programs have a fixed set of parameter objects. Keep at most one
+        # stack per parameter and frame, even if the caller rotates inputs every run.
+        return {}
+
+    def _local_shard_keys(self, arg: StackedDeviceTensor) -> tuple[tuple[int, int], ...] | None:
+        """Batch the explicit-placement owner checks, falling back for diagnostics or MPI."""
+        if arg.shards[0].is_mpi:
+            return None
+        self._require_ready("dispatch DeviceTensor")
+        buffers = self._device_buffers
+        keys: list[tuple[int, int]] = []
+        for worker_id, shard in zip(arg.worker_ids, arg.shards, strict=True):
+            if shard.is_mpi or shard.buffer is None or type(worker_id) is not int:
+                return None
+            # Mirror _require_owned_resident_tensor: borrowed views are registered
+            # at the allocation base. Build each lookup key once, even on a miss.
+            key = (worker_id, shard.data_ptr - shard.byte_offset)
+            if buffers.get(key) is not shard.buffer:
+                return None
+            keys.append(key)
+        return tuple(keys)
+
+    def _validate_shard_owners(self, name: str, arg: StackedDeviceTensor) -> None:
+        """Check MPI and nonstandard placements and diagnose local ownership failures."""
+        for index, (shard, worker_id) in enumerate(zip(arg.shards, arg.worker_ids, strict=True)):
+            if shard.is_mpi:
+                self._require_mpi_tensor(shard, worker_id)
+            else:
+                self._require_owned_resident_tensor(
+                    shard, f"Parameter {name!r} shard {index}", worker_id=worker_id
+                )
+
+    def _validate_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> None:
         """Validate one non-scalar argument at the public prepared boundary."""
+        keys = None
+        if type(arg) is StackedDeviceTensor and type(info) is ParamInfo:
+            cached = self._validated_shards.get((slot_id, id(info)))
+            if cached is not None and cached.param is info and cached.source() is arg:
+                # Only shape, dtype and placement are immutable. Let the normal
+                # validation path report the exact shard on a failed lookup.
+                self._require_ready("dispatch DeviceTensor")
+                if cached.owners_match(arg, self._device_buffers):
+                    return
+            else:
+                keys = self._local_shard_keys(arg)
+
         from pypto.ir.compiled_program import (  # noqa: PLC0415
             _validate_device_tensor,
             _validate_stacked_tensor,
         )
 
         if isinstance(arg, StackedDeviceTensor):
-            for shard_index, (shard, worker_id) in enumerate(zip(arg.shards, arg.worker_ids, strict=True)):
-                if shard.is_mpi:
-                    self._require_mpi_tensor(shard, worker_id)
-                else:
-                    self._require_owned_resident_tensor(
-                        shard,
-                        f"Parameter {info.name!r} shard {shard_index}",
-                        worker_id=worker_id,
-                    )
+            if keys is None:
+                self._validate_shard_owners(info.name, arg)
             _validate_stacked_tensor(arg, info)
+            if keys is not None:
+                self._validated_shards[slot_id, id(info)] = _ValidatedShards(info, weakref.ref(arg), keys)
         elif isinstance(arg, DeviceTensor):
             if arg.is_mpi:
                 self._require_mpi_tensor(arg)
@@ -3363,7 +3423,7 @@ class DistributedWorker(Worker):
                         # Scalar parameter (e.g. seq_len): forwarded as-is to the entry.
                         tensors[info.name] = arg
                         continue
-                    self._validate_prepared_dispatch_arg(info, arg)
+                    self._validate_prepared_dispatch_arg(info, arg, frame.slot_id)
                     tensors[info.name] = arg
 
                 handle = DistributedRunHandle(
@@ -3562,6 +3622,7 @@ class DistributedWorker(Worker):
             self._named_host_buffers.clear()
         if self._close_complete:
             self._device_buffers.clear()
+            self._validated_shards.clear()
         return first_error
 
     def __enter__(self) -> DistributedWorker:
