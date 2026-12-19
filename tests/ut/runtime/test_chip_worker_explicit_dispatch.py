@@ -335,10 +335,6 @@ def test_host_dlopen_count_passthrough(fake_simpler_worker):
     w.close()
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def test_hbg_plan_follows_chip_scalar_and_seed(fake_simpler_worker):
     """The same registered L2 callable can launch different numbers of tasks."""
     compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
@@ -381,3 +377,7 @@ def test_hbg_registration_keeps_the_original_callable_alive(fake_simpler_worker)
         assert original() is not None
     gc.collect()
     assert original() is None
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

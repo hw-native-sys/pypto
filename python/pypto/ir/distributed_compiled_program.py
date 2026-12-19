@@ -90,6 +90,7 @@ class SimplerHostCallable:
     runtime_name: str
     enable_sdma: bool
     _host_tensor_indices: Mapping[str, frozenset[int]] = field(repr=False)
+    _uses_calendar: bool = field(default=False, repr=False, kw_only=True)
 
     def bind_sub_workers(
         self, callbacks: Mapping[str, Callable[..., None]] | None = None
@@ -138,7 +139,7 @@ class SimplerHostCallable:
                 f"SubWorker handles {sorted(missing_subs)}"
             )
         chip_cids = _ChipCallables()
-        chip_cids.uses_calendar = self.runtime_name == "host_build_graph"
+        chip_cids.uses_calendar = self._uses_calendar
         chip_cids.update(callables)
         chip_cids.host_tensor_indices.update(self._host_tensor_indices)
         return _make_dispatch_orchestration(
@@ -573,6 +574,7 @@ class DistributedCompiledProgram:
                 runtime_name=runtime_name,
                 enable_sdma=_requires_sdma(host_entry, chip_sdma),
                 _host_tensor_indices=chips.host_tensor_indices,
+                _uses_calendar=chips.uses_calendar,
             )
 
         from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime

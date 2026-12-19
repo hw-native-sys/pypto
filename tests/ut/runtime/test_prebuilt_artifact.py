@@ -114,7 +114,7 @@ def _generated(
         return_aliases=[],
         num_return_types=0,
         platform=platform,
-        backend_type="Ascend910",
+        backend_type="Ascend950" if platform in ("a5", "a5sim") else "Ascend910",
     )
     if kind is BuildKind.SINGLE_CHIP:
         _chip(root)
@@ -2665,16 +2665,21 @@ def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime, d
         _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
-def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runtime):
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runtime, platform):
     """External callers can register either a HOST dependency or a named CHIP directly."""
-    _generated(tmp_path, BuildKind.DISTRIBUTED, platform="a5sim")
-    meta = tmp_path / "distributed_meta.json"
-    meta.write_text(
-        meta.read_text().replace("Ascend910", "Ascend950").replace("test_runtime", "host_build_graph")
+    _generated(
+        tmp_path,
+        BuildKind.DISTRIBUTED,
+        platform=platform,
+        distributed_config=DistributedConfig(device_ids=[0, 1], runtime="host_build_graph"),
+    )
+    _write(
+        tmp_path / "orchestration/host_orch.py",
+        "from pypto.runtime.distributed_runner import _submit_chip\n"
+        "def entry(orch, args, config, *, callables, **kwargs):\n"
+        "    _submit_chip(orch, callables['right'], args, config, 0)\n"
+        "entry._pypto_distributed_entry = True\n",
     )
     dynamic = Mock()
     fixed = Mock()
@@ -2685,8 +2690,33 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
     fake_runtime.runner._compile_and_assemble.side_effect = lambda root, platform: chips[root.name]
     compiled = DistributedCompiledProgram.from_dir(tmp_path)
     exported = compiled.get_simpler_callable()
-    assert exported.chip_callables["left"] is dynamic._with_calendar_pgo_disabled.return_value
+    expected = dynamic._with_calendar_pgo_disabled.return_value if platform == "a5sim" else dynamic
+    assert exported.chip_callables["left"] is expected
     assert exported.chip_callables["right"] is fixed
-    assert compiled.get_simpler_callable("left").callable is dynamic._with_calendar_pgo_disabled.return_value
+    assert compiled.get_simpler_callable("left").callable is expected
     assert compiled.get_simpler_callable("right").callable is fixed
     fixed._with_calendar_pgo_disabled.assert_not_called()
+
+    run = exported.bind(
+        tensors={}, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
+    )
+    keys = []
+    orch = SimpleNamespace(
+        submit_next_level=lambda handle, args, cfg, **kwargs: keys.append(cfg.outer_calendar_hash)
+    )
+    config = SimpleNamespace(output_prefix="", outer_calendar_hash=15)
+    args = Mock()
+    args.tensor_count.return_value = 0
+    args.scalar_count.return_value = 1
+    for count in (1, 2, 1):
+        args.scalar.return_value = count
+        run(orch, args, config)
+        assert config.outer_calendar_hash == 15
+    if platform == "a5sim":
+        assert keys[0] == keys[2] != keys[1]
+    else:
+        assert keys == [15, 15, 15]
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
