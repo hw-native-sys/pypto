@@ -306,16 +306,35 @@ physical address for ptoas `PlanMemory`. See
   must agree on the full static tile descriptor. The destination must be
   disjoint from the gather inputs, with its other handles defined in the then
   arm. Explicit storage bindings and manual pipe synchronization keep the copy.
-  A compiler-owned result initially inherits the then arm's window. If the
-  then value is read independently after the join, the result uses separate
-  storage, including when the incoming tile has a declared allocation. The
-  incoming tile retains its binding. This check follows the inherited storage
-  through nested conditionals and forwarding loops. When a loop updates the
-  join result and an older handle is still read afterward, the pass isolates
-  the loop input before assigning a destination to the loop body producer.
-  With automatic synchronization, a compatible private gather allocation can
-  serve as the result, with a copy in the then arm. With manual synchronization,
-  both arms copy into a fresh result.
+- On the functional Tile path, both `PYPTO` and `DSA_RP` initially give each
+  compiler-owned Vec result the window yielded by the then arm. The pass
+  checks the final windows after repairing nested conditionals. If the
+  program reads the original tile after the join, the result needs separate
+  storage. The original tile keeps its binding, including any explicit
+  allocation. When the input occupies a declared slot, the pass gives the
+  protected result a fresh single-slot destination. A view created inside
+  an arm still refers to the incoming tile. A producer bound to a slot
+  inside that arm fixes the destination, so conflicting sibling slices
+  remain invalid. The check also covers values forwarded through loops.
+- Sibling results may share overlapping windows only when their source bytes
+  agree on the overlap. For example, if the arms yield `(a, a)` and `(a, b)`,
+  the first result keeps `a` and the second gets separate storage. This holds
+  even when the program never reads `a` directly after the join.
+  Results with matching descriptors that select the same value in each arm
+  can share one destination and one transfer per arm. The pass first preserves
+  forwarded values in place, then favors the largest group of equivalent
+  results. Sharing an address alone does not establish equal values.
+- The pass copies protected results before sibling transfers can overwrite
+  their sources. Each read extends the lifetime of the shared destination.
+  Before a loop updates overlapping results independently, the pass isolates
+  the affected carries. An empty loop can keep shared storage when each
+  position yields its own iteration argument, its initializer or an immutable
+  full-window alias of that initializer. The pass isolates an updated carry
+  if its input remains live after the loop. Conditional results that inherited the
+  carry's storage follow it before the pass checks for later reads.
+  Under automatic synchronization, a compatible
+  private gather allocation yielded once can hold the result, with a copy in
+  the then arm. With manual synchronization, both arms copy into fresh storage.
 - On the legacy `PTOAS` path, if both branches yield the same tile byte window
   (allocation, offset, size, slot count, and slot index), and both yields and the
   result have the same known memory space, the merged result retains that window
