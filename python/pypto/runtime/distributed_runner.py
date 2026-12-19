@@ -753,6 +753,9 @@ def _construct_worker(
         "runtime": runtime_name,
         "disable_pgo": disable_pgo,
     }
+    # Simpler now derives A5 transfer scheduling from the submitted run. Keep
+    # enable_sdma here only for PyPTO's transport selection above; it is no
+    # longer a Worker construction option.
     if startup_timeout_s is not None:
         worker_config["startup_timeout_s"] = startup_timeout_s
     if use_direct_mpi is None:
