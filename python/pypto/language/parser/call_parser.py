@@ -1035,6 +1035,7 @@ class CallParser:
         self.bindings.external_funcs[func_name] = ext_func
 
         extra_attrs: dict[str, Any] = {}
+        worker_expr = None
         if ext_func.func_type == ir.FunctionType.Graph:
             for kw in call.keywords:
                 if kw.arg != "calendar_hash":
@@ -1044,6 +1045,15 @@ class CallParser:
                         hint="Pass arguments positionally except for calendar_hash",
                     )
             self.dispatch.record_calendar_hash_attr(func_name, call.keywords, extra_attrs, span)
+        elif ext_func.role == ir.Role.Orchestrator:
+            # Standalone orchestrators have the same placement contract as self.method calls.
+            self.reject_keyword_args(func_name, call, span, allowed={"worker", "device"})
+            worker_expr = self.dispatch.parse_dispatch_worker_kwarg(
+                call.keywords, extra_attrs, ext_func, span
+            )
+            validate_placement_callee(
+                self.dispatch.regions.effective_level, ext_func, span, has_worker=worker_expr is not None
+            )
         else:
             self.reject_keyword_args(func_name, call, span)
         self.validate_kernel_call_arity(func_name, ext_func, len(call.args), span)
@@ -1061,10 +1071,13 @@ class CallParser:
             # after expansion supplies their final arguments. Format checks remain active.
             is_inline=bool(return_types) and ext_func.func_type == ir.FunctionType.Inline,
             callee=ext_func,
+            worker_dispatch=worker_expr is not None,
         )
         return_types = self.argument_bound_return_types(ext_func, args, return_types)
         return_types = self.kernel_writeback_types(ext_func, args, return_types)
-        return self.make_call_with_return_type(gvar, args, return_types, span, extra_attrs=extra_attrs)
+        return self.make_call_with_return_type(
+            gvar, args, return_types, span, worker_expr=worker_expr, extra_attrs=extra_attrs
+        )
 
     @staticmethod
     def is_docstring(stmt: ast.stmt) -> bool:

@@ -77,7 +77,8 @@ across many dispatches on a reusable `DistributedWorker`.
 Every HOST-to-CHIP call or `pl.submit` must select a logical worker, even
 when the program uses only one device. Use `chip(x, worker=0)` for the first
 configured device or `pl.submit(chip, x, worker=r)` for logical rank `r`.
-The deprecated `device=` spelling still works for these calls.
+The same placement rule applies to CHIP orchestrators defined outside
+`@pl.program` and called by name. The deprecated `device=` spelling still works.
 Inline CHIP orchestration uses
 `pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r)`.
 Call a same-level SubWorker directly without `worker=`.

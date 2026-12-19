@@ -10,7 +10,8 @@ fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 
 
 HOST 向 CHIP 发起普通调用或 `pl.submit` 时必须显式选择逻辑 worker，即使只使用一张卡。
 用 `chip(x, worker=0)` 选择配置中的第一张卡，或用 `pl.submit(chip, x, worker=r)`
-选择逻辑编号 `r`。这两种调用仍兼容已弃用的 `device=` 写法。
+选择逻辑编号 `r`。按函数名调用定义在 `@pl.program` 外的 CHIP 编排函数时，也要指定逻辑 worker。
+这些调用仍兼容已弃用的 `device=` 写法。
 内联 CHIP 编排使用 `pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r)`。
 直接调用同层 SubWorker 时无需指定 `worker=`。
 

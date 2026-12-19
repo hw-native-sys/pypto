@@ -88,6 +88,51 @@ class Program:
 """)
 
 
+def test_external_chip_placement_matches_method_calls():
+    # Standalone functions use a separate parser path from self.chip(...).
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(x: pl.Tensor[[4], pl.FP32]):
+        pass
+
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def other(x: pl.Tensor[[4], pl.FP32]):
+        pass
+
+    with pytest.warns(DeprecationWarning, match="device= is deprecated"):
+
+        @pl.program
+        class Program:
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(self, x: pl.Tensor[[4], pl.FP32]):
+                for r in pl.range(2):
+                    chip(x, worker=r)
+                other(x, device=0)
+
+    host = _get_func(Program, "host")
+    worker = _find_callee_call(host, "chip").attrs["worker"]
+    assert isinstance(worker, ir.Var) and worker.name_hint == "r"
+    legacy = _find_callee_call(host, "other").attrs["worker"]
+    assert isinstance(legacy, ir.ConstInt) and legacy.value == 0
+
+
+def test_external_chip_requires_one_explicit_worker():
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(x: pl.Tensor[[4], pl.FP32]):
+        pass
+
+    with pytest.raises(ParserTypeError, match="requires an explicit worker="):
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def missing(x: pl.Tensor[[4], pl.FP32]):
+            chip(x)
+
+    with pytest.raises(ParserTypeError, match="only one worker or device"):
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def duplicate(x: pl.Tensor[[4], pl.FP32]):
+            chip(x, worker=0, device=0)
+
+
 def test_worker_rejected_on_incore_scope():
     with pytest.raises(ParserTypeError, match="requires a HOST-to-CHIP Orchestrator scope"):
 

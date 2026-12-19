@@ -381,11 +381,21 @@ std::string DistributedCodegen::HostTensorView(const std::string& name, const Da
 void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   if (!func->body_) return;
   host_view_var_.clear();
+  has_capacity_guard_ = false;
   CodeEmitter prefix;
   std::swap(prefix, emitter_);
   emitter_.SetIndentLevel(prefix.GetIndentLevel());
   VisitStmt(func->body_);
   std::swap(prefix, emitter_);
+  // Dynamic dimensions retain their source names after SSA and can shadow
+  // builtins used by window guards (min) and CPU views (sum, zip).
+  auto import_as = [this](const std::string& name) {
+    const auto local = LocalImportName(name);
+    return name == local ? name : name + " as " + local;
+  };
+  if (has_capacity_guard_ || !host_view_var_.empty()) {
+    emitter_.EmitLine("import " + import_as("builtins"));
+  }
   if (host_view_var_.empty()) {
     emitter_.AppendRaw(prefix.GetCode());
     return;
@@ -394,15 +404,7 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
   // The registry caches the backing by identity. Apply the current descriptor's
   // offset and strides on every access, including aliases in nested loops.
   const auto registry = host_view_var_ + "_imports";
-  // HOST parameters and dynamic dimensions are already bound in this scope.
-  auto import_as = [this](const std::string& name) {
-    const auto local = LocalImportName(name);
-    return name == local ? name : name + " as " + local;
-  };
-  // Dynamic dimensions retain their source names after SSA. Qualify builtins
-  // so a dimension named sum or zip cannot shadow a function used by the view.
   const auto builtins = LocalImportName("builtins");
-  emitter_.EmitLine("import " + import_as("builtins"));
   emitter_.EmitLine("from contextlib import " + import_as("closing"));
   emitter_.EmitLine("import " + import_as("torch"));
   emitter_.EmitLine("from simpler.buffer import " + import_as("AddressSpace") + ", " +
@@ -488,14 +490,17 @@ void DistributedCodegen::EmitExternalWindowCapacityCheck(size_t i, const ir::Dis
 void DistributedCodegen::EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                                            const std::string& capacity) {
   // Logical slot bytes exclude alignment padding. Validate before the first consumer.
+  has_capacity_guard_ = true;
+  const auto builtins = LocalImportName("builtins");
   emitter_.EmitLine("__view_shape = " + FormatShapeTuple(type->shape_));
   emitter_.EmitLine("__slot_bytes = " + capacity);
-  emitter_.EmitLine("if min(__view_shape) <= 0:");
-  emitter_.EmitLine("    raise ValueError(f\"window view {" + name + "} has a non-positive dimension\")");
+  emitter_.EmitLine("if " + builtins + ".min(__view_shape) <= 0:");
+  emitter_.EmitLine("    raise " + builtins + ".ValueError(f\"window view {" + name +
+                    "} has a non-positive dimension\")");
   std::string bytes = std::to_string(type->dtype_.GetByte());
   for (size_t i = 0; i < type->shape_.size(); ++i) bytes += " * __view_shape[" + std::to_string(i) + "]";
   emitter_.EmitLine("if " + bytes + " > __slot_bytes:");
-  emitter_.EmitLine("    raise ValueError(f\"window view {" + name +
+  emitter_.EmitLine("    raise " + builtins + ".ValueError(f\"window view {" + name +
                     "} exceeds its backing window slot of {__slot_bytes} bytes\")");
 }
 

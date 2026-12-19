@@ -328,8 +328,12 @@ def test_host_slice_rejects_distributed_window():
         codegen.DistributedCodegen().generate(program)
 
 
-def test_symbolic_window_slot_emits_capacity_guard():
+@pytest.mark.parametrize("dim_name", ["rows", "min", "builtins", "ValueError"])
+def test_symbolic_window_slot_emits_capacity_guard(dim_name):
     """A symbolic slot size is checked at the window declaration, before the loop."""
+
+    # Symbolic dimensions keep their source names through SSA.
+    rows = pl.dynamic(dim_name)
 
     @pl.program
     class Prog:
@@ -344,8 +348,8 @@ def test_symbolic_window_slot_emits_capacity_guard():
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
             self,
-            outputs: pl.Out[pl.Tensor[[2, SIZE], pl.FP32]],
-        ) -> pl.Tensor[[2, SIZE], pl.FP32]:
+            outputs: pl.Out[pl.Tensor[[rows, SIZE], pl.FP32]],
+        ) -> pl.Tensor[[rows, SIZE], pl.FP32]:
             data_buf = pld.alloc_window_buffer(pld.world_size() * SIZE * pl.FP32.get_byte())
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
             for r in pl.range(pld.world_size()):
@@ -353,7 +357,7 @@ def test_symbolic_window_slot_emits_capacity_guard():
                 self.chip_orch(data, out_r, device=r)
             return outputs
 
-    code = _lower(Prog)
+    code = _lower(Prog, convert_to_ssa=True)
     assert code.count("__view_shape = ") == 1
     tree = ast.parse(code)
     host = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name != "_intermediate_specs")
@@ -362,11 +366,14 @@ def test_symbolic_window_slot_emits_capacity_guard():
         for i, n in enumerate(host.body)
         if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__view_shape"
     )
-    guard = host.body[start : start + 4]
+    imports = [stmt for stmt in host.body[:start] if isinstance(stmt, ast.Import)]
+    guard = imports + host.body[start : start + 4]
     loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For))
     assert guard[-1].lineno < loop.lineno
+    check = compile(ast.Module(guard, []), "<window-check>", "exec")
+    exec(check, {"world_size": 1, dim_name: 2})
     with pytest.raises(ValueError, match="exceeds its backing window slot"):
-        exec(compile(ast.Module(guard, []), "<window-check>", "exec"), {"world_size": 0})
+        exec(check, {"world_size": 0, dim_name: 2})
     assert re.search(r"__slot_bytes = .*world_size", code), code
     compile(code, "<host_orch>", "exec")
 

@@ -339,6 +339,7 @@ class DistributedCodegen : public CodegenBase {
   ir::FunctionPtr current_func_;
   std::map<std::string, std::vector<size_t>> host_tensor_indices_;
   std::string host_view_var_;
+  bool has_capacity_guard_ = false;
   std::string calendar_submit_var_;
   std::unordered_set<std::string> local_names_;
   std::string current_target_var_;
