@@ -151,6 +151,9 @@ TypePtr DeduceRemoteLoadType(const std::vector<ExprPtr>& args,
   // domain reserves one extra 32-byte block, so exposing at most 15 additional
   // FP16 elements to this internal load remains within mapped window memory.
   // The public DSL never sets this attribute.
+  const int cache = GetKwargOr<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
+  CHECK(IsTileCachePolicy(cache)) << "pld.tile.remote_load has invalid tile cache policy " << cache;
+
   const bool allow_physical_tail_padding = GetKwargOr<bool>(kwargs, "allow_physical_tail_padding", false);
   std::vector<ExprPtr> source_physical = dist_type->shape_;
   std::vector<ExprPtr> source_valid = GetEffectiveTensorValidShape(*dist_type);
@@ -269,6 +272,7 @@ REGISTER_OP("pld.tile.remote_load")
     .add_argument("shape", "Tile shape per dimension (MakeTuple of scalars)")
     .add_argument("valid_shape", "Optional valid tile extent for ragged tails (MakeTuple of scalars)")
     .set_attr<bool>("allow_physical_tail_padding")
+    .set_attr<int>("cache")
     .no_memory_spec()
     // Pulls a peer's window into a fresh SSA tile: every operand is a read.
     .no_arg_writes()

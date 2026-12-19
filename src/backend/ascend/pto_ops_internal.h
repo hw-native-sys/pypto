@@ -76,6 +76,9 @@ void RegisterPrefetchOps(Backend& backend, AscendPtoTarget target,
 // declarations.
 namespace pto_ops_detail {
 
+// Resolve semantic cache policies uniformly for local and remote transfers.
+std::optional<std::string> GetPtoL2Hint(const ir::CallPtr& op, const Backend& backend, bool store);
+
 extern const std::vector<std::string> cmp_modes;
 extern const std::vector<std::string> round_modes;
 extern const std::vector<std::string> mask_patterns;

@@ -20,7 +20,7 @@ from pypto.ir.op.distributed import tile_ops as _ir_tile
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Tile
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, UrmaCqePolicy
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, CachePolicy, Call, Expr, UrmaCqePolicy
 
 from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
@@ -132,6 +132,8 @@ def remote_load(
     offsets: Sequence[IntLike],
     shape: Sequence[IntLike],
     valid_shape: Sequence[IntLike] | None = None,
+    *,
+    cache: CachePolicy | None = None,
 ) -> Tile:
     """Load a region of ``peer`` rank's slice of a DistributedTensor into a local tile.
 
@@ -166,6 +168,8 @@ def remote_load(
             inference must be runtime-bound by a kernel scalar, loop variable,
             or physical tensor-shape parameter; a type-metadata-only symbol is
             rejected during PTO codegen.
+        cache: Optional load cache policy. A5 supports `CachePolicy.NOT_ALLOC_KEEP`
+            for streaming from a peer window without allocating L2 lines.
     Returns:
         A local :class:`pl.Tile` of the requested shape, dtype equal to
         ``target.dtype``.
@@ -186,6 +190,7 @@ def remote_load(
         _normalize_intlike(offsets),
         _normalize_intlike(shape),
         normalized_valid_shape,
+        cache=cache,
     )
     return Tile(expr=call)
 

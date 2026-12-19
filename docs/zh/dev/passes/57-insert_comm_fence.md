@@ -31,7 +31,9 @@ pass 保守地把经过标量缓存的数据访问视为可能与 GET 目的区�
 A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
 当入口只有标量类型转换、读取核索引或 `tile.arange` 初始化等纯计算时，pass 复用紧随其后、
 无条件执行的全 GM 缓存失效，并移除其中的 `comm_acquire=True`。遇到控制流、GM 访存、同步或
-不透明调用即停止查找。纯 tile DMA 拷贝无需入口维护。
+不透明调用即停止查找。A5 `HOST_BUILD_GRAPH` kernel 若仅通过 DMA 搬运数据，可省略入口和信号
+等待后的全 GM 缓存失效，并继续缓存不变的对端窗口和信号上下文。遇到经过标量缓存的数据访问、
+异步 acquire、不透明访问或硬 AIV-only `syncall` 以外的屏障，pass 保留保守的标记。
 
 两处缓存标记都是**同一个** `system.cacheinvalid` op，按参数个数分两种形态：
 
@@ -40,7 +42,7 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 | 区域 | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | 全 GM | `system.cacheinvalid()`（无参） | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-带入口维护或 GET 等待的 kernel 在信号等待后也使用无标记的全 GM 缓存失效指令。其他信号等待使用
+带入口维护或 GET 等待的 kernel 在信号等待后也使用无标记的全 GM 缓存失效指令。其他需要维护缓存的信号等待使用
 `system.cacheinvalid(comm_acquire=True)`，允许 PTOAS 在不需要缓存维护时省略 CMO。
 
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
@@ -59,11 +61,12 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 
 ## 在 `system.syncall` 处跨核发布数据
 
-硬屏障和软屏障均可用于核间 GM 数据交接。仅 AIV、仅 AIC 以及 AIC/AIV 混合参与时均采用相同规则。
+硬屏障和软屏障均可用于核间 GM 数据交接。待发布写入和屏障模式决定所需的标记。
 
 | 到达屏障时的写入状态 | 紧邻 `syncall` 之前的标记 |
 | -------------------- | ------------------------- |
 | 没有写入，或所有写入均已发布 | 无 |
+| 硬 AIV-only 屏障之前仅有 A5 本地 Vec 到 GM 的 MTE3 写入 | 无，屏障会等待 MTE3 写入完成 |
 | DMA 或 FIXPIPE 写入，包括向 GM 支持的管道推送数据 | `system.fence()` |
 | 标量 GM 写入，或不透明操作可能写入了 GM | `system.cacheinvalid()` 后接 `system.fence()` |
 
@@ -89,7 +92,7 @@ A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）
 - **每个远端发布写之后** —— `remote_store` / `put`：只插一条 `system.fence`；
 - **每个不透明发布写之后** —— 一个 `Submit`，或对未注册用户函数（其函数体不在本 pass 内分析,
   没有单一可寻址区域）的调用：保守地插一条**全 GM** `system.cacheinvalid()` + `system.fence`；
-- **每个信号等待之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
+- **需要缓存维护的信号等待之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
   的失效）。**会做批量合并**：连续的一段 wait，或一个**纯 wait 循环**（`for`/`while` 的循环体
   经 `if`/`seq` 嵌套后只含 wait **且至少含一条**，例如 mesh composite 的
   `for src: if src != me: wait(...)`），在 wait 之间不会有任何内存访问，因此只在循环/序列

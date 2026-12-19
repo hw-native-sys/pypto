@@ -41,7 +41,11 @@ issues a whole-GM invalidate at entry. The pass reuses an unconditional whole-GM
 invalidate after a pure preamble such as a scalar cast, block-index lookup or
 `tile.arange` initialization. It removes `comm_acquire=True` from a reused marker.
 Control flow, GM accesses, synchronization and opaque calls end the preamble.
-An ordinary tile DMA copy needs no entry invalidate.
+An A5 `HOST_BUILD_GRAPH` kernel that moves payload entirely through DMA
+can omit whole-GM invalidation at entry and after signal waits. This path
+keeps immutable peer window and signal contexts cached. The pass keeps the
+conservative markers for cached scalar payload accesses, asynchronous
+acquires, opaque accesses, and barriers other than hard AIV-only `syncall`.
 
 Both cache markers are the **same** `system.cacheinvalid` op, in two forms
 distinguished by arity:
@@ -52,7 +56,8 @@ distinguished by arity:
 | Whole-GM | `system.cacheinvalid()` (no args) | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
 Signal waits in kernels with an entry acquire or GET wait also use an untagged
-whole-GM invalidate. Other signal waits use `system.cacheinvalid(comm_acquire=True)`. Codegen
+whole-GM invalidate. Remaining signal waits that require a marker use
+`system.cacheinvalid(comm_acquire=True)`. Codegen
 adds `{pto.comm_acquire}`, which lets PTOAS omit the CMO when it proves scalar
 GM cache maintenance is unnecessary. Explicit and release markers remain untagged.
 
@@ -75,11 +80,12 @@ for access and invalidation choices.
 ## Cross-core publication at `system.syncall`
 
 Both hard and soft barriers can hand GM data from one core to another.
-The same rules apply to AIV-only, AIC-only and mixed participants.
+The pending writes and barrier mode determine the required markers.
 
 | Writes reaching the barrier | Markers immediately before `syncall` |
 | --------------------------- | ------------------------------------ |
 | None, or all writes already published | None |
+| Only local A5 Vec-to-GM MTE3 stores before a hard AIV-only barrier | None. The barrier drains MTE3 |
 | DMA or FIXPIPE stores, including pushes to a GM-backed pipe | `system.fence()` |
 | Scalar GM writes or possible opaque GM writes | `system.cacheinvalid()` followed by `system.fence()` |
 
@@ -114,7 +120,7 @@ The structural part of the pass places the following publication and signal mark
   unregistered user function whose body is not analysed here (no single
   addressable region): a conservative **whole-GM** `system.cacheinvalid()` +
   `system.fence`;
-- **after each signal wait** — a **whole-GM** `system.cacheinvalid` (the consume-side
+- **after a signal wait that requires cache maintenance** — a **whole-GM** `system.cacheinvalid` (the consume-side
   invalidate before the next cacheable read). **Batched**: a run of consecutive
   waits, or a *pure wait-loop* (a `for`/`while` whose body — through `if`/`seq`
   nesting — contains only waits **and at least one**, e.g. the mesh composite's
