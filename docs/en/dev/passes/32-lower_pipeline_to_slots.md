@@ -68,6 +68,8 @@ The pass records transformed slot allocations with the existing
 `software_pipeline_slots` call attribute. Memory reuse preserves this marker,
 and codegen reads it from the lowered IR rather than requiring a second option.
 This also applies to short pipelines containing only preload and drain phases.
+A custom pipeline can explicitly lower those short schedules after PYPTO
+placement on A2/A3, as described in [LowerTileToBuffer](59-lower_tile_to_buffer.md#placement-and-api).
 
 The PTOAS contracts in `tests/ut/codegen/test_software_pipeline_codegen.py` use
 the existing CPU compilation-regression step:

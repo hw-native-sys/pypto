@@ -312,6 +312,25 @@ SSA, return normalization, and device/orchestration separation invariants hold.
 `NoNestedCalls` is also required: run `FlattenCallExpr` before this boundary.
 The pass produces `BufferIR` and invalidates properties describing Tile storage.
 
+On A2/A3, a custom pipeline can lower a straight-line software schedule with
+only preload and drain phases. Run the Tile pipeline with
+`enable_buffer_ir=False`, `enable_software_pipeline=True` and the PYPTO planner
+through memory reuse and address placement. Leave that context and enter a
+PYPTO context with `enable_buffer_ir=True` and `enable_software_pipeline=False`.
+On the placed program, run
+`passes.verify_tile_storage()`, `passes.verify_tile_storage(allocated=True)` and
+`passes.lower_tile_to_buffer()` in order. Each software-pipeline allocation must have ordered
+`tile.load` and `tile.create` bindings to the same constant slots, with one slot
+reserved. Buffer lowering preserves the placed base and emits one
+`buffer.alloc_multi` per allocation. Each selected handle is reused by the
+preload, its in-place operations and drain.
+
+Explicit lowering rejects marked steady loops and slots that are live together
+in a loop. It checks the entire function, including code outside the scheduled
+region. Any `if` or `while` prevents lowering, even with a constant condition.
+Every `for` must have a constant start, stop and step. The public software-pipeline
+option still selects Tile, and `PassContext` still rejects enabling both options together.
+
 ## Representation example
 
 The following notation abbreviates descriptors and scalar tuples:

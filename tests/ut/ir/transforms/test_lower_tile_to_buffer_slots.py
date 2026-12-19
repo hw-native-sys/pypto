@@ -9,6 +9,11 @@
 
 """Uniform slots retain one allocation and original use-site coordinates."""
 
+import re
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
 import pypto.language as pl
 import pytest
 import torch
@@ -23,6 +28,8 @@ from pypto.pypto_core import ir as core_ir
 # Direct execution delegates to pytest, which imports this file in its test package.
 if __name__ != "__main__":
     from buffer_pipeline_utils import buffer_recipe_pipeline
+
+    from tests.software_pipeline_cases import lower_placed_software_to_buffer, lower_vec_add_to_software_tile
 
     from .buffer_test_utils import statements
 
@@ -52,6 +59,221 @@ def integer(value):
 
 def internal(name, args, result):
     return core_ir._create_internal_op_call(name, args, {}, result, SPAN)
+
+
+def _software_kernel(program: ir.Program) -> ir.Function:
+    (kernel,) = (f for f in program.functions.values() if f.func_type == ir.FunctionType.AIV)
+    return kernel
+
+
+def _device_statements(program: ir.Program) -> Iterator[ir.Stmt]:
+    kernel = _software_kernel(program)
+    return statements(ir.Program([kernel], program.name, program.span))
+
+
+def _call_assignments(program: ir.Program, op_name: str) -> list[ir.AssignStmt]:
+    name = ir.get_op(op_name).name
+    return [
+        stmt
+        for stmt in _device_statements(program)
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call) and stmt.value.op.name == name
+    ]
+
+
+def _assigned_call(stmt: ir.AssignStmt) -> ir.Call:
+    assert isinstance(stmt.value, ir.Call)
+    return stmt.value
+
+
+def _placed_ref(stmt: ir.AssignStmt) -> ir.MemRef:
+    tile = stmt.var.type
+    assert isinstance(tile, ir.TileType) and tile.memref is not None
+    return tile.memref
+
+
+def _constant(expr: ir.Expr | None) -> int:
+    assert isinstance(expr, ir.ConstInt)
+    return expr.value
+
+
+@pytest.fixture
+def placed_software_preload() -> ir.Program:
+    return lower_vec_add_to_software_tile(2)
+
+
+def test_static_software_preload_retains_placed_slot_identity(placed_software_preload):
+    placed = placed_software_preload
+    assert _software_kernel(placed).ir_stage == ir.FunctionIRStage.Functional
+    assert not any(isinstance(stmt, ir.ForStmt) for stmt in _device_statements(placed))
+    loads = _call_assignments(placed, "tile.load")
+    creates = _call_assignments(placed, "tile.create")
+    adds = _call_assignments(placed, "tile.adds")
+    assert len(loads) == len(creates) == len(adds) == 2
+    (root,) = _call_assignments(placed, "tile.alloc")
+    base_address = _constant(_placed_ref(loads[0]).byte_offset_)
+    stride = 1024 * 4
+    assert _constant(_assigned_call(root).args[1]) == 3 * stride
+    for index, (load, create, add) in enumerate(zip(loads, creates, adds, strict=True)):
+        assert _assigned_call(load).attrs["software_pipeline_slots"] is True
+        assert _assigned_call(create).attrs["software_pipeline_slots"] is True
+        for assignment in (load, create, add):
+            ref = _placed_ref(assignment)
+            assert ref.base_.same_as(root.var)
+            assert ref.slot_count_ == 3 and _constant(ref.slot_index_) == index
+            assert _constant(ref.byte_offset_) == base_address + index * stride
+
+    lowered = lower_placed_software_to_buffer(placed)
+    assert _software_kernel(lowered).ir_stage == ir.FunctionIRStage.Buffer
+    (alloc,) = _call_assignments(lowered, "buffer.alloc_multi")
+    assert isinstance(alloc.var.type, ir.MultiBufferType) and alloc.var.type.slot_count == 3
+    assert _constant(_assigned_call(alloc).args[1]) == base_address
+    assert not _call_assignments(lowered, "buffer.alloc")
+    first, second = _call_assignments(lowered, "buffer.slot")
+    for index, select in enumerate((first, second)):
+        call = _assigned_call(select)
+        assert call.args[0].same_as(alloc.var)
+        assert _constant(call.args[1]) == index
+
+    operations = [
+        stmt.expr
+        for stmt in _device_statements(lowered)
+        if isinstance(stmt, ir.EvalStmt) and isinstance(stmt.expr, ir.Call)
+    ]
+    assert [op.op.name for op in operations] == [
+        ir.get_op(f"buffer.{name}").name for name in ("load", "load", "adds", "store", "adds", "store")
+    ]
+    load_first, load_second, add_first, store_first, add_second, store_second = operations
+    for slot, load, add, store in (
+        (first.var, load_first, add_first, store_first),
+        (second.var, load_second, add_second, store_second),
+    ):
+        assert load.args[-1].same_as(slot)
+        assert add.args[0].same_as(slot) and add.args[-1].same_as(slot)
+        assert store.args[0].same_as(slot)
+
+    namespace = {}
+    exec(torch_codegen(lowered), namespace)  # noqa: S102
+    source = torch.arange(2048, dtype=torch.float32).reshape(2, 1024)
+    output = torch.full_like(source, -1)
+    namespace[_software_kernel(lowered).name](source, output)
+    torch.testing.assert_close(output, source + 1.0)
+
+
+def test_software_preload_preserves_nonzero_base():
+    # Keep the first 4096-byte tile live across both preloads so the ring cannot start at zero.
+    program = pl.parse_program("""
+@pl.program
+class LiveTileBeforePreload:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[3, 1024], pl.FP32],
+               y: pl.Out[pl.Tensor[[3, 1024], pl.FP32]]) -> pl.Tensor[[3, 1024], pl.FP32]:
+        live = pl.load(x, [2, 0], [1, 1024])
+        for i in pl.pipeline(2, stage=3):
+            value = pl.load(x, [i, 0], [1, 1024])
+            y = pl.store(pl.add(value, 1.0), [i, 0], y)
+        y = pl.store(live, [2, 0], y)
+        return y
+""")
+    with passes.PassContext(
+        [], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=False, enable_software_pipeline=True
+    ):
+        placed = PassManager(OptimizationStrategy.Default).run_passes(program)
+    _, first, second = _call_assignments(placed, "tile.load")
+    assert [_constant(_placed_ref(load).byte_offset_) for load in (first, second)] == [4096, 8192]
+
+    lowered = lower_placed_software_to_buffer(placed)
+    (alloc,) = _call_assignments(lowered, "buffer.alloc_multi")
+    assert _constant(_assigned_call(alloc).args[1]) == 4096
+    native = codegen.PTOCodegen().generate(lowered, emit_tile_addr=True, emit_source_loc=False)
+    (address,) = re.findall(r"pto\.alloc_multi_tile addr = (\S+)", native)
+    assert f"{address} = arith.constant 4096 : i64" in native
+
+
+def test_software_preload_keeps_public_tile_selection_and_short_fallback(placed_software_preload):
+    short = lower_vec_add_to_software_tile(1)
+    assert _software_kernel(short).ir_stage == ir.FunctionIRStage.Functional
+    (load,) = _call_assignments(short, "tile.load")
+    assert not _assigned_call(load).attrs.get("software_pipeline_slots")
+    with passes.PassContext([], enable_buffer_ir=True):
+        selected = passes.select_buffer_ir_functions()(placed_software_preload)
+    assert _software_kernel(selected).attrs["buffer_ir_selected"] is False
+
+
+def test_explicit_software_slot_lowering_refuses_a_steady_loop():
+    with pytest.raises(ValueError, match="without a steady loop"):
+        lower_placed_software_to_buffer(lower_vec_add_to_software_tile(3))
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS])
+def test_explicit_software_preload_requires_pypto_placement(placed_software_preload, planner):
+    # A custom pass pipeline must not reinterpret software slots under another planner.
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=True):
+        with pytest.raises(ValueError, match="software pipeline slots require PYPTO placement"):
+            passes.lower_tile_to_buffer()(placed_software_preload)
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("missing_load_marker", "forwarded from its drained binding"),
+        ("missing_create_marker", "forwarded from its drained binding"),
+        ("early_create", "must name a slot preloaded by the same allocation"),
+        ("wrong_allocation", "template must match the assigned allocation and slot"),
+        ("wrong_slot", "template must match the assigned allocation and slot"),
+        ("shifted_slot", "template must match the assigned allocation and slot"),
+        ("wrong_operator", "markers must bind a slot through tile.load or tile.create"),
+    ],
+)
+def test_explicit_software_slot_lowering_requires_matching_markers(placed_software_preload, defect, message):
+    placed = placed_software_preload
+    kernel = _software_kernel(placed)
+    op = {
+        "missing_load_marker": "tile.load",
+        "wrong_operator": "tile.adds",
+    }.get(defect, "tile.create")
+    target = _call_assignments(placed, op)[0]
+    call = _assigned_call(target)
+    attrs, result_type = dict(call.attrs), call.type
+    if defect.startswith("missing"):
+        del attrs["software_pipeline_slots"]
+    elif defect == "wrong_operator":
+        attrs["software_pipeline_slots"] = True
+    elif defect in {"wrong_allocation", "wrong_slot", "shifted_slot"}:
+        assert isinstance(result_type, ir.TileType) and result_type.memref is not None
+        memref = result_type.memref
+        base = ir.Var("other_family", ir.PtrType(), SPAN) if defect == "wrong_allocation" else memref.base_
+        index = integer(1) if defect == "wrong_slot" else memref.slot_index_
+        offset = 32 if defect == "shifted_slot" else 0
+        template = ir.MemRef(base, offset, 0, SPAN, is_pinned=True, slots=3, slot=index)
+        result_type = ir.TileType(
+            result_type.shape, result_type.dtype, template, result_type.tile_view, result_type.memory_space
+        )
+    replacement = ir.AssignStmt(
+        target.var, ir.Call(call.op, call.args, call.kwargs, attrs, result_type, call.span), target.span
+    )
+    assert isinstance(kernel.body, ir.SeqStmts)
+    body_statements: list[ir.Stmt] = [
+        replacement if stmt.same_as(target) else stmt for stmt in kernel.body.stmts
+    ]
+    if defect == "early_create":
+        second_load = _call_assignments(placed, "tile.load")[1]
+        body_statements = [stmt for stmt in body_statements if not stmt.same_as(replacement)]
+        position = next(i for i, stmt in enumerate(body_statements) if stmt.same_as(second_load))
+        body_statements.insert(position, replacement)
+    body = ir.SeqStmts(body_statements, kernel.body.span)
+    altered = ir.Function(
+        kernel.name,
+        list(zip(kernel.params, kernel.param_directions, strict=True)),
+        kernel.return_types,
+        body,
+        kernel.span,
+        type=kernel.func_type,
+        level=kernel.level,
+        role=kernel.role,
+        attrs=kernel.attrs,
+    )
+    with pytest.raises(ValueError, match=message):
+        lower_placed_software_to_buffer(ir.Program([altered], placed.name, placed.span))
 
 
 def test_rotating_tile_pipeline_preserves_one_allocation_and_lexical_selection():
@@ -529,4 +751,5 @@ def test_resolved_singleton_selection_needs_the_same_index_proof_as_emission(
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
     raise SystemExit(pytest.main([__file__, "-v"]))

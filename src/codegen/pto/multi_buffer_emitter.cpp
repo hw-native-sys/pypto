@@ -45,9 +45,8 @@
 #include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/tile_slot_schedule.h"
 #include "pypto/ir/type.h"
-#include "pypto/ir/type_inference.h"
 #include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
 
@@ -142,111 +141,6 @@ class TilePhiBaseCollector : public ir::IRVisitor {
   }
 };
 
-// Allocations with two or more slots selected inside one loop body.
-//
-// ptoas synchronizes such a body from the slot expressions, and has gotten two
-// forms of it wrong:
-//
-// - Two slots filled and read in the same iteration. ptoas <= 0.55 guarded only
-//   the FIRST `multi_tile_get` of an iteration, leaving the other load unguarded
-//   against the next iteration's write — measured silently wrong on device with
-//   ptoas 0.54 (hw-native-sys/PTOAS#1118). Fixed in 0.56, which guards the body
-//   with one static event for the whole region: correct, but with none of the
-//   per-slot overlap the region form exists for.
-// - The prefetch: slot 0 filled before the loop, then each iteration fills slot
-//   (i+1)%2 while reading slot i%2. ptoas <= 0.62 primes and drains both slots'
-//   events as for a one-slot rotation, which is off by one here — wrong data for
-//   an even trip count, a device hang for an odd one (hw-native-sys/PTOAS#1519).
-//   0.63 fixed it; 0.64 and 0.65 prime both slots again and fail on device the
-//   same two ways.
-//
-// Two unconditional full writes to complementary slots have no loop-carried
-// payload when each loop fills its own slots before use and neither escapes
-// through a phi. Keep read-only bindings, preloads and predication guarded.
-class CoLiveSlotCollector : public ir::IRVisitor {
- public:
-  std::set<const ir::Var*> bases;  ///< Allocations with >= 2 slots live in one loop body
-  std::set<const ir::Var*> may_read_previous_iteration;
-
-  void VisitStmt_(const ir::ForStmtPtr& op) override { VisitLoop(op, op.get()); }
-  void VisitStmt_(const ir::WhileStmtPtr& op) override { VisitLoop(op, nullptr); }
-
-  void VisitStmt_(const ir::IfStmtPtr& op) override {
-    ++branch_depth_;
-    ir::IRVisitor::VisitStmt_(op);
-    --branch_depth_;
-  }
-
-  void VisitStmt_(const ir::AssignStmtPtr& op) override {
-    if (auto tile_type = ir::GetTileTypeWithMemRef(op->var_->GetType())) {
-      const auto memref = ir::GetDefinedMemRef(tile_type);
-      if (memref->slot_count_ > 1 && memref->slot_index_.value_or(nullptr)) {
-        const auto* base = memref->base_.get();
-        if (loop_depth_ > 0 && !per_loop_seen_.insert(base).second) {
-          bases.insert(base);
-        }
-        const auto call = As<ir::Call>(op->value_);
-        const auto phase = FreshWritePhase(tile_type, *memref, call);
-        if (!phase || !per_loop_writes_.emplace(base, *phase).second) {
-          may_read_previous_iteration.insert(base);
-        }
-      }
-    }
-    ir::IRVisitor::VisitStmt_(op);
-  }
-
- private:
-  [[nodiscard]] std::optional<unsigned> FreshWritePhase(const ir::TileTypePtr& tile, const ir::MemRef& memref,
-                                                        const ir::CallPtr& call) const {
-    if (!loop_ || loop_depth_ != 1 || branch_depth_ || memref.slot_count_ != 2 || !call ||
-        !(ir::IsOp(call, "tile.load") || ir::IsOp(call, "tile.matmul")) ||
-        !ir::PhysicalShapesEqual(tile->shape_, ir::GetValidShape(tile))) {
-      return std::nullopt;
-    }
-    const auto index = memref.slot_index_.value_or(nullptr);
-    // The simplifier drops i % 2 when the loop bounds already imply it.
-    // CanonicalSlotCollector checks those bounds before the region is emitted.
-    if (index.get() == loop_->loop_var_.get()) {
-      return 0;
-    }
-    const auto mod = As<ir::FloorMod>(index);
-    if (!mod || ir::transform_utils::EvalConstInt(mod->right_) != 2) {
-      return std::nullopt;
-    }
-    if (mod->left_.get() == loop_->loop_var_.get()) {
-      return 0;
-    }
-    const auto add = As<ir::Add>(mod->left_);
-    if (add && add->left_.get() == loop_->loop_var_.get() &&
-        ir::transform_utils::EvalConstInt(add->right_) == 1) {
-      return 1;
-    }
-    return std::nullopt;
-  }
-
-  template <typename LoopPtr>
-  void VisitLoop(const LoopPtr& op, const ir::ForStmt* loop) {
-    // Each loop body counts on its own: two slots in *sibling* loops are never
-    // live together, and a nested loop's own body is the iteration that matters.
-    auto saved = std::exchange(per_loop_seen_, {});
-    auto saved_writes = std::exchange(per_loop_writes_, {});
-    const auto* previous = loop_;
-    loop_ = loop;
-    ++loop_depth_;
-    ir::IRVisitor::VisitStmt_(op);
-    --loop_depth_;
-    loop_ = previous;
-    per_loop_seen_ = std::move(saved);
-    per_loop_writes_ = std::move(saved_writes);
-  }
-
-  int loop_depth_ = 0;
-  int branch_depth_ = 0;
-  const ir::ForStmt* loop_ = nullptr;
-  std::set<std::pair<const ir::Var*, unsigned>> per_loop_writes_;
-  std::set<const ir::Var*> per_loop_seen_;
-};
-
 // Compare what the backend can represent without rendering PTO types. The
 // payload of a dynamic valid dimension is supplied by a constructor operand.
 auto SlotLayoutKey(const TileTypeComponents& c) {
@@ -284,45 +178,18 @@ struct MultiBufferPlan {
 MultiBufferPlan BuildMultiBufferPlan(const FunctionPtr& func, const TileStoragePlan& storage,
                                      const backend::Backend& backend, bool addressed) {
   MultiBufferPlan plan;
-  bool use_addressed_slots = false;
-  if (addressed) {
-    // Runtime/predicated schedules use the ordinary shared-parent/subview
-    // API; co-live static slots select the same safe representation below.
-    // Do not encode a stronger event contract using private backend attributes.
-    class SlotSyncScope : public ir::IRVisitor {
-     public:
-      bool addressed = false;
-      void VisitStmt_(const ir::IfStmtPtr&) override { addressed = true; }
-      void VisitStmt_(const ir::WhileStmtPtr&) override { addressed = true; }
-      void VisitStmt_(const ir::ForStmtPtr& loop) override {
-        if (!ir::transform_utils::EvalConstInt(loop->start_) ||
-            !ir::transform_utils::EvalConstInt(loop->stop_) ||
-            !ir::transform_utils::EvalConstInt(loop->step_)) {
-          addressed = true;
-        }
-        ir::IRVisitor::VisitStmt_(loop);
-      }
-    } scope;
-    scope.VisitStmt(func->body_);
-    use_addressed_slots = scope.addressed;
-  }
-
   TilePhiBaseCollector phi_collector;
-  CoLiveSlotCollector colive_collector;
+  ir::TileSlotSchedule schedule;
   ir::CanonicalSlotCollector canonical_collector;
   if (func->body_) {
     phi_collector.VisitStmt(func->body_);
-    colive_collector.VisitStmt(func->body_);
-    if (addressed || !colive_collector.bases.empty()) {
+    schedule.VisitStmt(func->body_);
+    if (addressed || !schedule.bases.empty()) {
       canonical_collector.VisitStmt(func->body_);
     }
   }
-  // PTOAS 0.64/0.65 mis-synchronize co-live prefetch slots even with static
-  // trip counts (#1519). Parent subviews keep alias identity without relying
-  // on the affected multi-tile startup/drain event calculation.
-  if (addressed && !colive_collector.bases.empty()) {
-    use_addressed_slots = true;
-  }
+  // PTOAS #1519 requires a shared parent for co-live or predicated slots.
+  const bool use_addressed_slots = addressed && schedule.RequiresAddressedSubviews();
   if (addressed) {
     plan.unsigned_remainders = std::move(canonical_collector.remainders);
   }
@@ -397,7 +264,8 @@ MultiBufferPlan BuildMultiBufferPlan(const FunctionPtr& func, const TileStorageP
         backend.RequireExtension<backend::AscendTargetSpec>(), tile_type->dtype_);
     CHECK(support.status == backend::OpSupportStatus::Supported) << support.reason;
     const auto components = SlotTileComponents(tile_type, DataTypeToMLIR(tile_type->dtype_), addressed);
-    const auto extents = ir::StaticSlotValidExtents(tile_type);
+    const auto geometry = ir::GetTileSlotGeometry(tile_type, memref);
+    const auto& extents = geometry.valid_extents;
     const bool static_extents = extents.has_value();
     const int64_t tile_valid_row = static_extents ? extents->first : 0;
     const int64_t tile_valid_col = static_extents ? extents->second : 0;
@@ -405,7 +273,7 @@ MultiBufferPlan BuildMultiBufferPlan(const FunctionPtr& func, const TileStorageP
     const auto space = tile_type->memory_space_;
     if (!memref->slot_index_.value_or(nullptr)) {
       candidate.blocker = "tile '" + tile_var->name_hint_ + "' binds it without selecting a slot";
-    } else if (memref->slot_count_ != candidate.count) {
+    } else if (geometry.count != candidate.count) {
       candidate.blocker = "its tiles disagree on how many slots it has";
     } else if (candidate.count > ir::kMaxRotatingSlots) {
       candidate.blocker = "ptoas supports " + std::to_string(ir::kMinRotatingSlots) + " to " +
@@ -438,9 +306,9 @@ MultiBufferPlan BuildMultiBufferPlan(const FunctionPtr& func, const TileStorageP
       candidate.blocker = "ptoas multi-buffer covers the Vec, Mat and Acc memory spaces only";
     } else if (phi_collector.bases.count(memref->base_.get()) != 0) {
       candidate.blocker = "one of its slots is carried out of an if or a loop as a phi";
-    } else if (colive_collector.bases.count(memref->base_.get()) != 0 &&
+    } else if (schedule.bases.count(memref->base_.get()) != 0 &&
                ((addressed ? !use_addressed_slots
-                           : colive_collector.may_read_previous_iteration.count(memref->base_.get()) != 0) ||
+                           : schedule.may_read_previous_iteration.count(memref->base_.get()) != 0) ||
                 canonical_collector.unsupported_bases.count(memref->base_.get()) != 0)) {
       candidate.blocker =
           "two of its slots are live at once inside a loop, and ptoas mis-synchronizes one form of "
@@ -450,14 +318,14 @@ MultiBufferPlan BuildMultiBufferPlan(const FunctionPtr& func, const TileStorageP
     } else if (addressed) {
       const auto size = ir::utils::StaticPhysicalAllocationBytes(tile_type, *space, backend);
       const auto alignment = backend.GetMemAlignment(*space);
-      const auto base = FixedMultiBufferBase(memref);
+      const auto& base = geometry.origin;
       // Start with the flat Vec representation used by the software-pipeline
       // lowering. Packed carriers and matrix padding need a separate stride proof.
       const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile_type);
       if (space != ir::MemorySpace::Vec || tile_type->dtype_.GetBit() < 8 ||
-          view.slayout != ir::TileLayout::none_box || !size || *size != memref->size_ || !base ||
+          view.slayout != ir::TileLayout::none_box || !size || *size != geometry.stride || !base ||
           (alignment > 0 &&
-           (static_cast<uint64_t>(*base) % alignment != 0 || memref->size_ % alignment != 0))) {
+           (static_cast<uint64_t>(*base) % alignment != 0 || geometry.stride % alignment != 0))) {
         candidate.blocker = "its addressed slot stride or region base cannot be represented exactly";
       } else if (candidate.base_address && *candidate.base_address != *base) {
         candidate.blocker = "its slots do not share one fixed region base";

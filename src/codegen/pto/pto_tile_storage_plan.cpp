@@ -40,10 +40,10 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
-#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
+#include "pypto/ir/transforms/utils/tile_slot_schedule.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::codegen {
@@ -279,9 +279,10 @@ class TileStoragePlanner : public ir::IRVisitor {
   void RecordAssignment(const ir::AssignStmtPtr& op, const ir::TileTypePtr& tile) {
     const auto memref = ir::GetDefinedMemRef(tile);
     const auto call = As<ir::Call>(op->value_);
-    if (memref->slot_count_ > 1 && call && call->GetAttr<bool>(ir::kSoftwarePipelineSlotsAttr, false) &&
-        (ir::IsOp(call, "tile.load") || ir::IsOp(call, "tile.create"))) {
-      plan_.has_software_pipeline_slots = true;
+    if (memref->slot_count_ > 1) {
+      const auto binding = ir::GetSoftwareSlotBinding(call);
+      plan_.has_software_pipeline_slots |=
+          binding == ir::SoftwareSlotBinding::Load || binding == ir::SoftwareSlotBinding::Create;
     }
 
     TileVarAllocEntry entry;

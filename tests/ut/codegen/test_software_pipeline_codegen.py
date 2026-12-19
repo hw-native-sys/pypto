@@ -19,7 +19,13 @@ from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.runtime import ExecutionMode, RunConfig
 
-from tests.software_pipeline_cases import make_epilogue, make_scratch_pressure
+from tests.software_pipeline_cases import (
+    lower_placed_software_to_buffer,
+    lower_vec_add_to_software_tile,
+    make_epilogue,
+    make_scratch_pressure,
+    make_vec_add,
+)
 
 pytestmark = [
     pytest.mark.ptoas_compile,
@@ -54,18 +60,6 @@ def _single(kernel, output: Path, software: bool = True) -> tuple[str, str]:
     return _read_single(output)
 
 
-def _vec_add(stage: int, trips: int):
-    @pl.jit
-    def kernel(x: pl.Tensor[[trips, 1024], pl.FP32], y: pl.Out[pl.Tensor[[trips, 1024], pl.FP32]]):
-        with pl.at(level=pl.Level.CORE_GROUP):
-            for i in pl.pipeline(trips, stage=stage):
-                a = x[i : i + 1, :]
-                y[i : i + 1, :] = pl.add(a, 1.0)
-        return y
-
-    return kernel
-
-
 @pytest.mark.parametrize(
     ("stage", "trips", "software"),
     [
@@ -81,7 +75,7 @@ def _vec_add(stage: int, trips: int):
 )
 def test_jit_pipeline_compiles_with_ptoas(tmp_path, stage, trips, software):
     """Default, fallback, exact preload, first steady iteration and wrapping."""
-    pto, cpp = _single(_vec_add(stage, trips), tmp_path, software)
+    pto, cpp = _single(make_vec_add(stage, trips), tmp_path, software)
     expect_region = software and trips == stage - 1
     expect_views = software and trips > stage - 1
     assert ("pto.alloc_multi_tile" in pto) == expect_region
@@ -102,7 +96,7 @@ def test_jit_pipeline_compiles_with_ptoas(tmp_path, stage, trips, software):
 @pytest.mark.parametrize("trips", [2, 65])
 def test_separate_lower_and_codegen_preserve_slot_storage(tmp_path, trips):
     """Lowered IR must carry its slot contract, including schedules without a steady loop."""
-    kernel = _vec_add(3, trips)
+    kernel = make_vec_add(3, trips)
     with passes.PassContext([], enable_buffer_ir=False, enable_software_pipeline=True):
         lowered = kernel.lower(
             config=RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.ONBOARD)
@@ -111,6 +105,19 @@ def test_separate_lower_and_codegen_preserve_slot_storage(tmp_path, trips):
     pto, _ = _read_single(tmp_path)
     assert ("pto.alloc_multi_tile" in pto) == (trips == 2)
     assert ("pto.subview" in pto) == (trips == 65)
+
+
+def test_explicit_buffer_preload_compiles_with_ptoas(tmp_path):
+    lowered = lower_placed_software_to_buffer(lower_vec_add_to_software_tile(2))
+    pto_backend.generate(lowered, str(tmp_path))
+    pto, _ = _read_single(tmp_path)
+    (allocation,) = (line for line in pto.splitlines() if " = pto.alloc_multi_tile" in line)
+    assert " addr = " in allocation and "count=3" in allocation
+    assert pto.count(" = pto.multi_tile_get") == 2
+    assert "pto.subview" not in pto and "scf.for" not in pto
+    assert re.findall(r"pto\.t(?:load|adds|store)\b", pto) == [
+        f"pto.t{op}" for op in ("load", "load", "adds", "store", "adds", "store")
+    ]
 
 
 @pytest.mark.parametrize("stage", [2, 3, 4])

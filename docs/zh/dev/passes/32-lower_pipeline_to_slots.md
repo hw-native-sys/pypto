@@ -65,6 +65,8 @@ compile/RunConfig 未指定时继承当前 context。已有 context 时显式传
 该 pass 使用已有的 `software_pipeline_slots` Call 属性标记变换后的槽位分配。
 内存复用保留该标记，codegen 直接读取 lower 后的 IR，无需再次传入开关。
 只有预取和尾部计算、没有稳态循环的短流水也使用同一机制。
+在 A2/A3 上，自定义流水线可在 PYPTO 地址分配完成后显式转换此类短流水。
+参见 [LowerTileToBuffer](59-lower_tile_to_buffer.md)。
 
 `tests/ut/codegen/test_software_pipeline_codegen.py` 中的 PTOAS 契约测试复用已有的
 CPU 编译回归步骤：`pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile`。
