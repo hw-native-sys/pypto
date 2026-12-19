@@ -446,6 +446,9 @@ kernel 时，把屏障钉到单个 lane —— 两个 lane 拥有不同的流水
 可将已提交的外层任务固定到从零开始的物理 cluster 基准位置；
 `pl.system.set_task_cluster_lease(consumer_task_id, producer_task_id, space_mask)`
 则在既有依赖边上保留片上 L1（`1`）和/或同 lane 的 UB（`2`）（可选位 `4` 表示已证明的块内局部依赖）。
+这两个操作要求 Simpler 头文件与运行时匹配，并提供 `rt_set_task_cluster_pin` 和
+`rt_set_task_cluster_lease`（见 [Simpler #3724](https://github.com/hw-native-sys/simpler/pull/3724)）。
+使用旧版头文件时，生成的编排代码将无法编译。
 
 #### 统一算子的跨路径参数 (Cross-path arguments)
 
