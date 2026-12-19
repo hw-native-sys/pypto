@@ -28,6 +28,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/pass_context.h"
@@ -111,6 +112,13 @@ inline std::optional<int64_t> Fp32ColumnCapacity(const std::vector<ExprPtr>& sha
 /// Build a MakeTuple from a shape vector.
 inline ExprPtr MakeShapeTuple(const std::vector<ExprPtr>& shape, const Span& span) {
   return std::make_shared<MakeTuple>(shape, span);
+}
+
+/// Both input operands of a 2D pto.ttrans use the source tile's shape and memory space.
+inline CallPtr CreateTransposeScratch(const TileType& src, const Span& span) {
+  return OpRegistry::GetInstance().Create(
+      "tile.create", {MakeShapeTuple(src.shape_, span)},
+      {{"dtype", src.dtype_}, {"target_memory", src.GetMemorySpace().value_or(MemorySpace::Vec)}}, span);
 }
 
 /// Build a signal-slot offset tuple [rank_expr, 0] for notify/wait ops.

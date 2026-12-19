@@ -81,7 +81,7 @@ using pto_ops_detail::RequireStaticValidShapeForPtoas;
 /// run of elements. A `col_major` operand reaching such an op is read with the
 /// wrong address arithmetic and silently computes garbage, so
 /// `ResolveBackendOpLayouts` must repair it first (an `[M, 1]` operand through a
-/// `[1, M] row_major` reshape, anything else through a `tile.move`).
+/// `[1, M] row_major` reshape, a flat DN matrix through a physical transpose).
 ///
 /// Membership is decided per operator family, not per operator: an operator and
 /// its scalar / carry variants address memory identically, so `tile.maximum`,

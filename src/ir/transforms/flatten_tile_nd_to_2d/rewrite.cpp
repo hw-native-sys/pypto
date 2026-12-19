@@ -1107,7 +1107,7 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       }
     }
 
-    // ---- standalone tile.transpose: this pass solely owns scratch materialization ----
+    // ---- materialize scratch for high-level tile.transpose ----
     // High-level transposes arrive in the 3-arg form (input, axis1, axis2); the
     // pto.ttrans scratch is emitted here as the codegen-ready 4-arg form.
     //   >2D  → LowerNdTranspose: per-page 2D transposes, each with sliced scratch.
@@ -1126,16 +1126,7 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         auto in_type = As<TileType>(in->GetType());
         INTERNAL_CHECK_SPAN(in_type, span)
             << "Internal error: tile.transpose input must be TileType in FlattenTileNdTo2D";
-        // pto.ttrans reuses the SOURCE type for both ins operands, so scratch shape ==
-        // input shape (NOT the transposed output shape), in the input's memory space.
-        MemorySpace scratch_mem =
-            in_type->memory_space_.has_value() ? *in_type->memory_space_ : MemorySpace::Vec;
-        auto scratch_shape = std::make_shared<MakeTuple>(in_type->shape_, span);
-        std::vector<std::pair<std::string, std::any>> scratch_kw = {
-            {"dtype", in_type->dtype_},
-            {"target_memory", scratch_mem},
-        };
-        auto scratch_create = op_registry.Create("tile.create", {scratch_shape}, scratch_kw, span);
+        auto scratch_create = tile_conversion_utils::CreateTransposeScratch(*in_type, span);
         auto scratch_var = std::make_shared<Var>("transpose_tmp", scratch_create->GetType(), span);
         result.push_back(std::make_shared<AssignStmt>(scratch_var, scratch_create, assign->span_));
 

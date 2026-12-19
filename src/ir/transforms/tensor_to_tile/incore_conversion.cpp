@@ -451,9 +451,9 @@ bool UsesDefaultTileInputs(const CallPtr& call) {
            IsOp(call, "tensor.gather_row"));
 }
 
-/// A dense BF16 DN -> packed FP4 cast needs a column-major Vec tile. Ordinary
-/// BF16 GM loads intentionally produce the default Vec layout, so this one
-/// consumer instead loads the identical ND storage and transposes its metadata.
+/// A dense BF16 DN -> packed FP4 cast needs a column-major Vec tile. The
+/// direct GM bridge loads the identical ND storage and transposes its metadata.
+/// An existing DN slice can supply its column-major Vec tile directly.
 bool NeedsPackedFp4DnCastLoad(const CallPtr& call, size_t index) {
   if (index != 0 || !IsOp(call, "tensor.cast") || call->args_.empty()) return false;
   auto source = AsTensorTypeLike(call->args_[0]->GetType());

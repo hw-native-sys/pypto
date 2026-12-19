@@ -893,9 +893,10 @@ def test_dense_dn_tensor_slice_cast_preserves_packing_axis(tmp_path, dtype, dire
         assert "dtype=bf16, rows=128, cols=64, v_row=128, v_col=64" in cast, cast
         assert "rows=64, cols=64, v_row=64, v_col=64" in cast, cast
         assert "v_row=?" not in cast and "v_col=?" not in cast, cast
-    # A BF16 slice is already materialized as row-major values. Encoding must
-    # transpose that snapshot before viewing it as the original DN matrix.
-    assert mlir.count("pto.ttrans ") == (1 if direction == "encode" else 0), mlir
+    # The Vec load already has the DN order required by the packed cast.
+    load = next(line for line in mlir.splitlines() if "pto.tload " in line)
+    assert "blayout=col_major" in load, load
+    assert "pto.ttrans " not in mlir, mlir
     assert "pto.tmov " not in mlir, mlir
     if find_ptoas_binary() is not None:
         pto = tmp_path / "slice_cast_dn.pto"
