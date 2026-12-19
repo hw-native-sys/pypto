@@ -416,7 +416,12 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
       const auto& use = analysis.uses.at(i);
       requirements << i << ":(" << (use.all_workers ? "True" : "False") << ",(";
       for (auto worker : use.workers) requirements << worker << ",";
-      requirements << ")," << (use.uses_urma ? "'urma'" : use.uses_mapped_peer ? "'mapped'" : "None") << "),";
+      requirements << "),"
+                   << (use.uses_rdma          ? "'rdma'"
+                       : use.uses_urma        ? "'urma'"
+                       : use.uses_mapped_peer ? "'mapped'"
+                                              : "None")
+                   << "),";
     }
     emitter_.EmitLine("_PYPTO_WINDOW_REQUIREMENTS = " + requirements.str() + "}");
   }
@@ -437,7 +442,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   sig << "def " << func->name_ << "(orch, _args, config, *, tensors, callables, sub_ids, _keep, world_size";
   const bool is_host = ir::LevelToLinquLevel(func->level_.value_or(ir::Level::AIV)) >= 3;
   if (is_host) {
-    sig << ", _window_sources=None, domain_prefix='', persistent=True";
+    sig << ", _window_sources=None, domain_prefix='', persistent=True, _rdma_config=None";
   }
   sig << "):";
   emitter_.EmitLine(sig.str());
@@ -460,6 +465,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     };
     domain_prefix_var_ = preserve_option("domain_prefix");
     persistent_var_ = preserve_option("persistent");
+    rdma_config_var_ = preserve_option("_rdma_config");
   }
   if (external) {
     EmitExternalWindowArgs(func);
@@ -871,6 +877,10 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   if (!op->engines_.empty()) {
     std::ostringstream engines;
     engines << "workspace_engines=";
+    // Keep Simpler's default tuple unless this RDMA-only domain has an explicit configuration.
+    if (op->engines_.size() == 1 && op->engines_.front() == "rdma") {
+      engines << "{'rdma': " << rdma_config_var_ << "} if " << rdma_config_var_ << " is not None else ";
+    }
     if (has_ccu) engines << "dict(normalize_workspace_configs(";
     engines << "(";
     for (const auto& engine : op->engines_) {
@@ -1058,8 +1068,8 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
     if (scalar_type && scalar_type->dtype_ == DataType::TASK_ID) {
       auto it = tuple_element_task_handles_.find(std::make_pair(tuple_var, tge->index_));
       INTERNAL_CHECK_SPAN(it != tuple_element_task_handles_.end(), op->span_)
-          << "Internal error: distributed Submit TaskId unpacking found no TaskHandle "
-          << "for tuple var '" << tuple_var << "' index " << tge->index_;
+          << "Internal error: distributed Submit TaskId unpacking found no TaskHandle " << "for tuple var '"
+          << tuple_var << "' index " << tge->index_;
       emitter_.EmitLine(var_name + " = " + it->second);
     } else {
       CHECK_SPAN(!scalar_type, op->span_)
@@ -1067,8 +1077,8 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
              "use an explicit output tensor";
       auto it = tuple_element_tensors_.find(std::make_pair(tuple_var, tge->index_));
       INTERNAL_CHECK_SPAN(it != tuple_element_tensors_.end(), op->span_)
-          << "Internal error: TupleGetItemExpr unpacking found no Out parameter "
-          << "for tuple var '" << tuple_var << "' index " << tge->index_;
+          << "Internal error: TupleGetItemExpr unpacking found no Out parameter " << "for tuple var '"
+          << tuple_var << "' index " << tge->index_;
       emitter_.EmitLine("tensors[\"" + var_name + "\"] = tensors[\"" + it->second + "\"]");
     }
     current_target_var_ = "";

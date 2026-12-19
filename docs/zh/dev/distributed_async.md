@@ -107,6 +107,84 @@ workspace。所有失败都是显式的；不存在静默的 SDMA/RDMA 回退。
 ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态窗口声明现在会在编译期
 校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。显式 session PUT 和 GET 的支持范围见上文。tensor 层的显式完成和多 SGE 传输属于后续工作。
 
-## Session 复用
+## URMA session 复用
 
 编译器可以在同一函数中，为 engine 和来源 window 相同的后续调用复用 `pld.system.make_session` 结果——来源 window 即 session 的 context 查询自哪个 distributed tensor，因此在同一个 window 上分别发起的两次 `pld.system.get_comm_ctx(w)` 查询会共用一个 session。Session 与 peer 无关，因此一个 session 可服务发往多个 peer 的提交。此优化只删除重复构造，不移动构造位置：在分支或循环内创建的 session 仍限制在该区域中，且不会跨 lane 变化的 scope 或函数复用。每次异步提交仍会产生一个完成 event；用户须按显式 session API 契约完成每个 event。
+
+## A3 RDMA 显式 Tile 与 defer
+
+本期只开放显式 `make_session`、Tile PUT/GET 与 `defer_wait_event`。
+Tensor RDMA、自动创建/复用 session 和 RDMA 核内 `wait_event` 留待后续。
+原有 URMA Tensor API 保留，默认 engine 仍为 URMA。
+
+```python
+scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+pair = pld.tile.get_async(dst, peer, src, s)
+pld.system.defer_wait_event(pair[1], s)
+```
+
+PUT 使用 `pld.tile.put_async(dst, peer, src, s)`；两方向都返回
+`(dst_alias, event)`。支持 tuple 解包、直接取 `pair[1]` 和 defer 时省略 session。
+每个 event 必须恰好 defer 一次；显式传入的 session 必须匹配生产者。
+提交 helper 复用调用方 session，检查容量并登记一次完成条件；defer 的 codegen
+只是已由 verifier 校验的标记，不重复登记。提交或登记失败传给 task，后继不能被放行。
+
+每次显式构造时，AIV 适配代码创建一个不绑定 peer 的原生 `pto::comm::AsyncSession`。
+Session 在 QP 0 上绑定 scratch、本地 rank 和同步 ID。每次提交先用
+`RdmaPeerTensor` 换算远端视图，再构造 `RdmaTput(dst, src, workspace, peer)`
+或 `RdmaTget(dst, src, workspace, peer)`，调用 `send_request_entry(ctx, request, session)`。
+同一 Session 可以切换 peer。PTOAS 调用保留 tile 操作数，让内存规划器知道这块 UB
+要保留到最后一次提交。只有构造时会绑定 scratch。遇到队列满时，生成的内核没有重试路径，
+因此调用 `fail_request`，避免把未提交的请求当成成功。
+AICPU 在对应 AIV FIN 后确认完成；FIN 不等于 RDMA 已成功。
+
+构造桥接函数取得任务的 deferred `AsyncCtx`，校验通信域、workspace 和 rank，
+适配显式 UB tile，再调用 ISA `BuildAsyncSession<RDMA>`。即使没有后续传输，
+构造失败也会立即标记任务失败；该函数不提交 WQE、不轮询或回收 CQ。
+PTOAS 0.80 的现有原生构造分别降低为 SDMA 和 URMA，URMA 构造尚不提供 RDMA
+所需的 rank、scratch 和成功状态合同。原生 lowering 补齐之前，保留小型桥接，
+将 SDK 任务状态处理集中在 Simpler，而不复制到业务生成代码中。完成条件仍只在
+提交时登记，CQ 的完成推进由 AICPU 负责。
+
+两端必须是同一 RDMA-only DEVICE 域中的注册窗口，dtype 相同且物理连续。
+默认 QP 0；请求正长度、64 字节对齐，且不大于 INT32_MAX。
+调用方显式创建静态形状 `[1, 512]`、UINT8、Vec 内存、行主序的 tile，
+在 `make_session` 时传入一次。缺少 scratch 或 dtype、形状、布局、内存空间不符，
+都在构造 session 处报错。后续 PUT/GET 复用该分配，编译器将其保留到最后一次提交；
+不自动创建 tile，也不自动创建/合并 session。
+`rdma_config` 仍由 prepare/create_comm_domain 传给 SDK，Host 只准备资源和调度。
+
+传输长度按完整 `shape` 计算。FP32 的 `[1,64]` 视图即使设置
+`valid_shape=[1,16]` 也会传输 256 B。支持物理连续的动态 `[1,n]` 单行视图，
+拒绝行间有空隙的视图。
+既有 URMA `pld.tensor.get_async_event`、`pld.tensor.put_async` 和
+`pld.system.wait_event` 的接口合同不在本期扩展。
+
+二进制缓存和生成源码旁的 `.o`/`.so` 按 SDK 实际编译选项区分。相同 commit、相同
+产物目录先开启再关闭 RDMA 时，仍会重新编译并拒绝不支持的内核，旧 `.o` 不能绕过。
+Simpler/PTO-ISA revision 的既有失效机制覆盖 helper 更新，不保存单独的 RDMA ABI 字段。
+旧产物需重新生成。
+A3 SDK 自带 IN_DIE 后端编译选项。`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` 仅用于
+显式启用专项实机测试，不控制 SDK 的编译能力。
+
+专项验收为 Tile PUT/GET × defer × 256 B、4 KiB、64 KiB 六组，检查同 session
+多次提交、GET 后继读取、PUT 远端数据、源不变和两侧 canary；失败不能放行后继。
+先在队列外运行 `tests/scripts/prepare_rdma_onboard.py` 构建设备产物，再将每个
+`test_registered_rdma_tile_events` 用例单独提交给 task-submit；专项 JUnit 必须零跳过。
+不据此宣称 CQ 绕回、跨 task 共享 CQ 或 A5 已验证。
+
+被拒绝的请求可能使原生 run lane 进入 poisoned 状态，此时域释放和 Worker 关闭可能
+报告回收尚未确认，原生句柄及排序令牌继续保留。失败资源恢复由
+[simpler #2823](https://github.com/hw-native-sys/simpler/issues/2823) 跟踪。
+隔离运行的负例验证错误传递、后继阻断及所有权保留，不据此宣称失败资源已回收。
+
+从空输出目录在设备队列外准备全部七个用例：
+
+```bash
+python tests/scripts/prepare_rdma_onboard.py build/rdma-onboard --operation=get
+python tests/scripts/prepare_rdma_onboard.py build/rdma-onboard --operation=put
+```
+
+GET 准备命令同时生成 `failure-get-defer-256/{fill_all,transfer_all,readback_all}`，
+供 `test_failed_rdma_blocks_successor` 使用，不需要额外的私有准备脚本。

@@ -2834,6 +2834,7 @@ class TestDfxCounterWiring:
         worker = dr.DistributedWorker.__new__(dr.DistributedWorker)
         worker._persistent = False
         worker._persistent_error = None
+        worker._rdma_config = None
         worker._w = object()
         worker._dfx_dispatch_idx = {}
         state = {
@@ -2847,6 +2848,16 @@ class TestDfxCounterWiring:
 
         assert worker._submit_prepared_native(state, {}, None, []) == "handle"
         assert seen["dfx_dispatch_idx"] is worker._dfx_dispatch_idx
+
+
+def test_rdma_config_does_not_change_external_entry_arguments():
+    import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
+
+    entry = MagicMock()
+    dispatch = dr._make_dispatch_orchestration(entry, {}, {}, {}, None, 2, [], rdma_config=object())
+    dispatch(SimpleNamespace(), None, None)
+    assert "_rdma_config" not in entry.call_args.kwargs
+    assert "_domain_provider" not in entry.call_args.kwargs
 
 
 def _write_dfx_dispatch_dirs(dfx: Path, *rels: str) -> None:
