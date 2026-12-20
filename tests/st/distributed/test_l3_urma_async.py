@@ -2434,7 +2434,8 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
     SIZE = tile_size  # noqa: N806 - closed over by IR shape annotations
     registered_dst = case == "scatter_get_registered_dst"
     tensor_put = case == "tensor_put_event"
-    tensor_get = case == "tensor_get_event"
+    tensor_get = case in ("tensor_get_event", "tensor_get_wait")
+    native_get = case == "tensor_get_wait"
     scatter_into_scratch = case == "scatter_get_plain_dst"
     gather_from_scratch = case == "gather_put_plain_src"
     gather = gather_from_scratch or case == "gather_put_registered_src"
@@ -2492,7 +2493,13 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         if tensor_get:
             session = pld.system.make_session(ctx)
             after, event = pld.tensor.get_async_event(scratch, peer, data, session=session)
-            pld.system.defer_wait_event(event, session)
+            if native_get:
+                ok = pld.system.wait_event(event)
+                if not ok:
+                    # Peer inputs are positive. Poison the checked payload on a failed wait.
+                    after = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], after)
+            else:
+                pld.system.defer_wait_event(event, session)
             return after
         elif scatter_into_scratch:
             session = pld.system.make_session(ctx)
@@ -2618,6 +2625,7 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         "put_plain_src": chip_put,
         "tensor_put_event": chip_put,
         "tensor_get_event": chip_get,
+        "tensor_get_wait": chip_get,
         "get_plain_dst": chip_get,
         "scatter_get_registered_dst": chip_scatter_get,
         "scatter_get_plain_dst": chip_get,
@@ -2698,6 +2706,7 @@ def test_gather_put_payload_control(case_run, test_config):
 
 _SCRATCH_DST_CASES = (
     "tensor_get_event",
+    "tensor_get_wait",
     "get_plain_dst",
     "scatter_get_plain_dst",
     "scatter_get_nocqe_final",
