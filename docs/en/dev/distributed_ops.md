@@ -254,7 +254,7 @@ sequential calls.
 
 | Constraint | Why |
 | ---------- | --- |
-| One signal must not be shared between mesh (`[NR, 1]`) and ring (`[2*(NR-1), NR]`) allreduce | Mesh addresses `[rank, 0]`; ring addresses `[row, rank]` — a shape mismatch, checked at lowering time |
+| One signal must not be shared between mesh (`[NR, 1]`) and ring (`[2*NR-1, NR*S]`) allreduce | Mesh addresses `[rank, 0]`; ring addresses `[row, rank]` — a shape mismatch, checked at lowering time |
 | A call aborted mid-flight (error / timeout) leaves the signal non-zero | After outstanding work has stopped, recreate the domain before reusing the signal |
 
 Because the protocol is call-local, InCore collectives support rank-uniform
@@ -815,17 +815,9 @@ Each rank contributes one row `[1, SIZE]`. The call returns the window-bound `Di
 
 **Default shape contract.** The target shape is `[NR, SIZE]`. Its trailing extent must structurally equal the input's trailing extent, including a shared runtime width. For an input row of width `width * D`, use `[TP, width * D]`. IR construction rejects `[TP * width, D]` with *“target SIZE must equal input SIZE”*.
 
-**Type contract.** The deducer is shared by both execution paths, so it accepts
-what either needs: `local_data` may be a plain `Tensor` **or** a
-`DistributedTensor` (the HOST builtin stages through a `[1, SIZE]
-DistributedTensor` window, while InCore passes the plain chunk); `target` must be
-a window-bound `DistributedTensor` of `[NR, SIZE]`; `signal` must be INT32 and
-one of **`[NR]`** or **`[NR, signal_stride]`** with `signal_stride` a positive
-constant — the path-specific restrictions above still apply (HOST rank-2 needs
-`signal_stride >= core_num`, InCore requires `[NR, 1]`); and `local_data` and
-`target` must be different buffers — aliasing them is a cross-process data race.
+**Type contract.** `local_data` can be a `Tensor` or `DistributedTensor`. HOST stages it through a `[1, SIZE]` window. InCore passes the plain chunk. Use a separate window-bound `DistributedTensor` for `target` to avoid a cross-process data race. The shared deducer accepts INT32 signals shaped `[NR]` or `[NR, signal_stride]` with a positive constant stride. The table above gives the additional restrictions for each path.
 
-**Default InCore lowering.** `pld.tile.put` handles chunking for static and runtime widths with a bounce buffer of at most 16 KiB. Bind symbolic extents to a kernel scalar, loop variable or physical tensor-shape parameter for PTO codegen. The barrier indexes one cell per rank. Give ring allreduce's `[2*(NR-1), NR]` signal a separate window. See [allreduce chunking](#pldtensorallreduce).
+**Default InCore lowering.** `pld.tile.put` handles chunking for static and runtime widths with a bounce buffer of at most 16 KiB. Bind symbolic extents to a kernel scalar, loop variable or physical tensor-shape parameter for PTO codegen. The barrier indexes one cell per rank. Give ring allreduce's `[2*NR-1, NR*S]` signal a separate window. See [allreduce chunking](#pldtensorallreduce).
 
 ### `pld.tensor.reduce_scatter`
 

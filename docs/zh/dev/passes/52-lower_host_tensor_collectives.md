@@ -223,6 +223,6 @@ signal 可复用（对自清理的 host builtin 而言）：这些 kernel 会在
 
 InCore 下降在一点上比推导器更严格：其屏障按 rank 索引一格，因此要求 `signal`
 为二维 `[NR, 1]`（`ValidateMeshSignalShape`）。所以 `[NR, 1]` 同时满足两条路径，
-而一维 `[NR]` 仅适用于 HOST。为 ring `allreduce` 设计的信号（`[2*(NR-1), NR]`）
-在 InCore 路径上不能与本集合通信算子共用；在 HOST 路径上也不能共用当 `NR != 2`；
-在 `NR = 2` 时该形状等于 `[NR, 2]`，HOST 仅在 `core_num <= 2` 时接受。
+而一维 `[NR]` 仅适用于 HOST。Ring `allreduce` 要求信号形状为 `[2*NR-1, NR*S]`，其中包含最后的返回屏障行。
+对于所有支持的 `NR >= 2`，该行数都超过 HOST 和 InCore 两条路径上 allgather 要求的 `NR` 行。
+即使只有两个 rank，单 block 的 ring 也需要 `[3, 2]`，因此必须使用独立的信号。

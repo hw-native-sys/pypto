@@ -276,8 +276,7 @@ collective inside a multi-block `pl.spmd` launch is rejected by
 The InCore lowering is stricter than the deducer on one point: its barrier
 indexes one cell per rank, so it requires `signal` to be 2D `[NR, 1]`
 (`ValidateMeshSignalShape`). A `[NR, 1]` signal therefore satisfies both paths,
-while a rank-one `[NR]` signal is HOST-only. A signal shaped for ring
-`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on the
-InCore path. On the HOST path it also cannot be shared when `NR != 2`; at
-`NR = 2` that shape equals `[NR, 2]`, which HOST admits only when
-`core_num <= 2`.
+while a rank-one `[NR]` signal is HOST-only. Ring `allreduce` requires
+`[2*NR-1, NR*S]`, including the final return-barrier row. For every supported
+`NR >= 2`, this exceeds the `NR` rows required by allgather on both paths.
+Use separate signals even for two ranks, where the one-block ring needs `[3, 2]`.
