@@ -15,16 +15,13 @@
 #include <cstdint>
 #include <map>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
-#include "pypto/ir/memref.h"
 #include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/dsa/dsa_reuse_penalty_solver.h"
-#include "pypto/ir/transforms/utils/memref_utils.h"
 
 namespace pypto {
 namespace backend {
@@ -35,8 +32,6 @@ namespace ir {
 class MemoryAllocatorPolicy;
 
 namespace dsa_adapter {
-
-using MemRefWithSpace = std::pair<MemRefPtr, MemorySpace>;
 
 /**
  * @brief One memory space and its transient IR correspondence.
@@ -52,7 +47,6 @@ struct PreparedProblem {
 };
 
 using PreparedProblems = std::map<MemorySpace, PreparedProblem>;
-using SolutionsBySpace = std::map<MemorySpace, dsa::DsaSolution>;
 
 /// Analyze the function once and partition its allocation facts by physical memory space.
 [[nodiscard]] PreparedProblems BuildProblems(
@@ -63,17 +57,6 @@ using SolutionsBySpace = std::map<MemorySpace, dsa::DsaSolution>;
  * @brief Remove only pipeline-only hard relations and price the newly legal reuse.
  */
 [[nodiscard]] dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared);
-
-/**
- * @brief Convert validated offsets to fresh MemRefs, preserving view offsets.
- *
- * Each MemRef's address is its buffer's placement plus its entry in
- * ``relative_offsets``, which must cover every MemRef in ``memrefs``.
- */
-[[nodiscard]] std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(
-    const PreparedProblems& problems, const SolutionsBySpace& solutions,
-    const std::vector<MemRefWithSpace>& memrefs, const MemoryAllocatorPolicy& policy,
-    const RelativeMemRefOffsets& relative_offsets);
 
 }  // namespace dsa_adapter
 }  // namespace ir

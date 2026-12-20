@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <limits>
 #include <map>
-#include <memory>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -187,40 +186,6 @@ dsa::DsaProblem RelaxPipelineIntent(const PreparedProblem& prepared) {
   auto relaxed = prepared.strict_problem.RelaxSeparationsToPenalties(prepared.pipeline_pairs, 1);
   INTERNAL_CHECK(relaxed) << "Invalid DSA-RP pipeline relaxation";
   return std::move(*relaxed);
-}
-
-std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(
-    const PreparedProblems& problems, const SolutionsBySpace& solutions,
-    const std::vector<MemRefWithSpace>& memrefs, const MemoryAllocatorPolicy& policy,
-    const RelativeMemRefOffsets& relative_offsets) {
-  std::vector<std::pair<const MemRef*, MemRefPtr>> replacements;
-  replacements.reserve(memrefs.size());
-  for (const auto& [old_memref, memory_space] : memrefs) {
-    if (memory_space == MemorySpace::DDR || !policy.ShouldAllocate(memory_space)) {
-      continue;
-    }
-    const auto problem = problems.find(memory_space);
-    const auto solution = solutions.find(memory_space);
-    INTERNAL_CHECK_SPAN(problem != problems.end() && solution != solutions.end(), old_memref->span_)
-        << "DSA-RP missing placement for " << MemorySpaceToString(memory_space);
-    const auto& prepared = problem->second;
-    const auto buffer = prepared.buffer_id_by_base.find(old_memref->base_.get());
-    INTERNAL_CHECK_SPAN(buffer != prepared.buffer_id_by_base.end(), old_memref->span_)
-        << "DSA-RP writeback could not find allocation base '" << old_memref->base_->name_hint_ << "'";
-    const uint64_t* offset = solution->second.Find(buffer->second);
-    INTERNAL_CHECK_SPAN(offset != nullptr, old_memref->span_)
-        << "DSA-RP writeback has no placement for buffer " << buffer->second;
-
-    // A symbolic offset is kept for every base, not only declared allocations:
-    // see MakeAbsoluteMemRefAddress.
-    auto new_memref = std::make_shared<MemRef>(
-        old_memref->name_hint_, old_memref->base_,
-        MakeAbsoluteMemRefAddress(*offset, old_memref, relative_offsets), old_memref->size_,
-        old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_);
-    replacements.emplace_back(old_memref.get(), std::move(new_memref));
-  }
-
-  return replacements;
 }
 
 }  // namespace dsa_adapter

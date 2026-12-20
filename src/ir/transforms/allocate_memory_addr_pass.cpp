@@ -67,6 +67,11 @@ namespace ir {
 namespace {
 
 using MemRefWithSpace = std::pair<MemRefPtr, MemorySpace>;
+// Each physical allocation has one byte address, shared by all MemRefs with its base Var.
+using AllocationAddresses = std::unordered_map<const Var*, uint64_t>;
+// Match IRMutator's substitution map so it can take ownership of the replacements.
+using MemRefReplacements = std::unordered_map<const Expr*, ExprPtr>;
+
 // ReserveBufferBaseMap / ReservedEndBySpace / ResolveReserveBufferBases now live in the shared
 // reserve_buffer_utils.h so AllocateMemoryAddr and MemoryReuse resolve the reserved region identically.
 
@@ -181,69 +186,28 @@ StmtPtr RemoveUnusedAllocStatements(const StmtPtr& body) {
                                                     : SeqStmts::Flatten(std::move(retained), body->span_);
 }
 
-// Mutator to update MemRef addresses in IR (both variable types and alloc statements)
+// Rewrite IR references to addressed MemRefs and resolve reserve_buffer bases.
 class MemRefUpdateMutator : public IRMutator {
  public:
-  explicit MemRefUpdateMutator(const std::vector<std::pair<const MemRef*, MemRefPtr>>& memref_pairs,
-                               ReserveBufferBaseMap reserve_buffer_bases)
+  explicit MemRefUpdateMutator(MemRefReplacements replacements, ReserveBufferBaseMap reserve_buffer_bases)
       : reserve_buffer_bases_(std::move(reserve_buffer_bases)) {
-    for (const auto& [old_ptr, new_memref] : memref_pairs) {
-      memref_map_[old_ptr] = new_memref;
-    }
-  }
-
-  ExprPtr VisitExpr_(const VarPtr& op) override {
-    // Check if already remapped (same old pointer seen again).
-    auto it = var_remap_.find(op.get());
-    if (it != var_remap_.end()) {
-      return it->second;
-    }
-    TypePtr new_type = UpdateTypeMemRef(op->GetType());
-    if (new_type != op->GetType()) {
-      auto new_var = std::make_shared<Var>(op->name_hint_, new_type, op->span_);
-      var_remap_[op.get()] = new_var;
-      return new_var;
-    }
-    return op;
-  }
-
-  ExprPtr VisitExpr_(const IterArgPtr& op) override {
-    // Check if already remapped.
-    auto it = var_remap_.find(op.get());
-    if (it != var_remap_.end()) {
-      return it->second;
-    }
-    auto new_init = VisitExpr(op->initValue_);
-    TypePtr new_type = UpdateTypeMemRef(op->GetType());
-
-    if (new_init != op->initValue_ || new_type != op->GetType()) {
-      auto new_iter_arg = std::make_shared<IterArg>(op->name_hint_, new_type, new_init, op->span_);
-      var_remap_[op.get()] = new_iter_arg;
-      return new_iter_arg;
-    }
-    return op;
-  }
-
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    // tile.alloc statements now have Ptr LHS (not MemRef), so no special handling needed.
-    // Just fall through to the default mutator which updates types via UpdateTypeMemRef.
-    return IRMutator::VisitStmt_(op);
+    var_remap_ = std::move(replacements);
   }
 
  private:
-  std::unordered_map<const MemRef*, MemRefPtr> memref_map_;
-  std::unordered_map<const Expr*, ExprPtr> var_remap_;
   ReserveBufferBaseMap reserve_buffer_bases_;
 
   ExprPtr VisitExpr_(const CallPtr& op) override {
-    // The shared rewriter preserves completion_mode when scratch addresses
-    // change, remaps Var-valued attributes and updates register writebacks.
-    auto call = As<Call>(IRMutator::VisitExpr_(op));
-    auto base_it = reserve_buffer_bases_.find(op.get());
-    if (base_it == reserve_buffer_bases_.end()) return call;
+    auto visited = IRMutator::VisitExpr_(op);
+    // Resolution is keyed by the original Call. Patch the visited Call so any
+    // changes to arguments, result type, or SSA references in attrs survive.
+    const auto base = reserve_buffer_bases_.find(op.get());
+    if (base == reserve_buffer_bases_.end()) return visited;
+    const auto call = As<Call>(visited);
+    INTERNAL_CHECK_SPAN(call, op->span_) << "reserve_buffer mutation must preserve the Call";
+    const int resolved_base = static_cast<int>(base->second);
+    if (call->GetKwarg<int>("base", -1) == resolved_base) return visited;
 
-    const int resolved_base = static_cast<int>(base_it->second);
-    if (call->GetKwarg<int>("base", -1) == resolved_base) return call;
     auto updated = MutableCopy(call);
     for (auto& [key, value] : updated->kwargs_) {
       if (key == "base") {
@@ -253,19 +217,6 @@ class MemRefUpdateMutator : public IRMutator {
     }
     updated->kwargs_.emplace_back("base", resolved_base);
     return updated;
-  }
-
-  TypePtr UpdateTypeMemRef(const TypePtr& type) {
-    auto memref = GetTypeMemRef(type);
-    auto new_memref = memref;
-    if (memref.has_value()) {
-      auto it = memref_map_.find(memref.value().get());
-      if (it != memref_map_.end()) {
-        new_memref = it->second;
-      }
-    }
-    return CloneTypeWithMemRefAndRemapExprs(type, new_memref,
-                                            [this](const ExprPtr& expr) { return VisitExpr(expr); });
   }
 };
 
@@ -353,7 +304,7 @@ RelativeMemRefOffsets FoldRelativeMemRefOffsets(const std::vector<MemRefWithSpac
 }
 
 /**
- * @brief Allocate memory addresses using the given allocation policy
+ * @brief Plan PyPTO buffer addresses using the given allocation policy
  *
  * MemRefs sharing the same ``base_`` Ptr are co-located in a single bumped
  * slot sized by the largest member.size_ in the group.  This handles view
@@ -361,18 +312,25 @@ RelativeMemRefOffsets FoldRelativeMemRefOffsets(const std::vector<MemRefWithSpac
  * its parent allocation, so they should share one address slot rather than
  * each consuming size_ bytes of fresh L1.
  *
- * ``reserved_alloc_sizes`` retains the full capacity of author-declared and
- * compiler-created multi-slot allocations. Individual member MemRefs only name
- * one window; retaining capacity does not pin a compiler-created allocation.
- *
- * ``relative_offsets`` holds each MemRef's offset within its buffer; see
- * FoldRelativeMemRefOffsets.
+ * The alloc statement retains the full capacity of author-declared and
+ * compiler-created multi-slot allocations. Individual member MemRefs only
+ * name one window. Retaining capacity does not pin a compiler-created allocation.
  */
-std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
-    const std::vector<MemRefWithSpace>& memrefs, const ReserveBufferResolution& reserve_resolution,
-    const MemoryAllocatorPolicy& policy, const std::map<const Var*, uint64_t>& reserved_alloc_sizes,
-    const RelativeMemRefOffsets& relative_offsets, const std::set<const Var*>& mx_bases,
-    const FunctionPtr& func) {
+AllocationAddresses PlanWithPyPTO(const FunctionPtr& func, const std::vector<MemRefWithSpace>& memrefs,
+                                  const ReserveBufferResolution& reserve_resolution,
+                                  const MemoryAllocatorPolicy& policy) {
+  PinnedAllocCollector pinned_collector;
+  pinned_collector.VisitStmt(func->body_);
+  auto reserved_alloc_sizes = std::move(pinned_collector.alloc_sizes);
+  const auto allocation_sizes = memref_collectors::CollectAllocSizes(func->body_);
+  for (const auto& entry : memrefs) {
+    const auto& ref = entry.first;
+    if (ref->slot_count_ <= 1) continue;
+    const auto* base = ref->base_.get();
+    const auto capacity = allocation_sizes.find(base);
+    if (capacity != allocation_sizes.end()) reserved_alloc_sizes[base] = capacity->second;
+  }
+  const auto mx_bases = memref_collectors::CollectMxFp8Bases(func->body_);
   const ReservedEndBySpace& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
   // A reservation contributes to the footprint even when no private MemRef
   // follows it. In that case the initial cursor is already the high-water mark.
@@ -384,25 +342,26 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     space_to_memrefs[memory_space].push_back(memref);
   }
 
-  // Create new MemRefs with allocated addresses for each memory space
-  std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
-
+  AllocationAddresses addresses;
   for (auto& [space, refs] : space_to_memrefs) {
-    if (!policy.ShouldAllocate(space)) {
-      continue;
-    }
-
     policy.OrderMemRefs(refs);
 
-    // Group MemRefs by base_ Ptr identity.  base_order preserves the policy's
-    // sort order via the first MemRef that introduces each base.
-    std::map<const Var*, std::vector<MemRefPtr>> base_groups;
+    // Keep the largest member of each base. The first MemRef that introduces
+    // a base fixes its position in the policy's order.
+    std::unordered_map<const Var*, uint64_t> buffer_sizes;
     std::vector<const Var*> base_order;
     for (const auto& ref : refs) {
-      const Var* base_key = ref->base_.get();
-      auto inserted = base_groups.try_emplace(base_key);
-      if (inserted.second) base_order.push_back(base_key);
-      inserted.first->second.push_back(ref);
+      INTERNAL_CHECK_SPAN(ref->size_ > 0, ref->span_)
+          << "AllocateMemoryAddr encountered zero-sized MemRef '" << ref->name_hint_
+          << "'. InitMemRef should reject dynamic or invalid allocation shapes before address assignment.";
+      const auto* base = ref->base_.get();
+      const auto size = static_cast<uint64_t>(ref->size_);
+      auto [entry, inserted] = buffer_sizes.try_emplace(base, size);
+      if (inserted) {
+        base_order.push_back(base);
+      } else {
+        entry->second = std::max(entry->second, size);
+      }
     }
 
     // The ordering + alignment bump walk lives in SpaceFootprint, shared with MemoryReuse's
@@ -413,63 +372,25 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       reserved_start = reserved_it->second;
     }
     SpaceFootprint footprint(space, policy, reserved_start);
-    auto buffer_capacity = [&](const Var* base_key) {
-      const auto& group = base_groups.at(base_key);
-      // Slot size = max member.size_. The root MemRef (byte_offset == 0) is
-      // sized to the full alloc; views are sub-regions and never exceed it.
-      uint64_t slot_size = 0;
-      for (const auto& ref : group) {
-        INTERNAL_CHECK_SPAN(ref->size_ > 0, ref->span_)
-            << "AllocateMemoryAddr encountered zero-sized MemRef '" << ref->name_hint_
-            << "'. InitMemRef should reject dynamic or invalid allocation shapes before address assignment.";
-        slot_size = std::max(slot_size, static_cast<uint64_t>(ref->size_));
-      }
+    auto allocation_key = [&](const Var* base) {
+      uint64_t buffer_size = buffer_sizes.at(base);
       // Preserve the full multi-slot capacity even for reusable compiler pools.
-      // Ordinary single-slot allocations retain their existing sizing behavior.
-      uint64_t buffer_size = slot_size;
-      auto declared_size = reserved_alloc_sizes.find(base_key);
+      const auto declared_size = reserved_alloc_sizes.find(base);
       if (declared_size != reserved_alloc_sizes.end()) {
         buffer_size = std::max(buffer_size, declared_size->second);
       }
-      return buffer_size;
-    };
-    auto allocation_key = [&](const Var* key) {
-      return std::make_pair(mx_bases.count(key) ? kMxFp8OperandAlignment : uint64_t{1}, buffer_capacity(key));
+      return std::make_pair(mx_bases.count(base) ? kMxFp8OperandAlignment : uint64_t{1}, buffer_size);
     };
     for (const auto& placement : SpaceFootprint::OrderBuffers(base_order, allocation_key)) {
-      const auto& group = base_groups.at(base_order[placement.index]);
-      // Reserve this base-group's physical buffer; base_addr is where its members land.
+      const auto* base = base_order[placement.index];
       const uint64_t base_addr = footprint.OpenBuffer(placement.size, placement.alignment);
-
-      // Bump the whole group to `current_addr`, then preserve each member's
-      // own offset within the slot: new byte_offset = base_addr + old offset.
-      //
-      // InitMemRef already records each view's relative offset (parent offset +
-      // the view op's byte offset, see ShareMemRefFrom).  The root MemRef has
-      // offset 0, so it lands on base_addr; a ``tile.slice`` view at row k lands
-      // on base_addr + k*row_stride.  Codegen reads ``pto.alloc_tile`` addr 1:1
-      // from this address, so a reshape-of-slice chain — whose result inherits
-      // the slice's offset but does NOT go through ``pto.subview`` — gets the
-      // correct per-view address instead of collapsing onto the parent base
-      // (issue #1510).  Pure ``tile.slice`` codegen is unaffected: it still
-      // derives the offset from the slice op's own operands off the root base.
-      //
-      // The offset is kept even when it is symbolic, for every base — see
-      // MakeAbsoluteMemRefAddress.
-      for (const auto& old_memref : group) {
-        // NOTE: MemRef is identity-bearing — each result must get a fresh
-        // unique_id_, so build it via the explicit constructor (MutableCopy is
-        // static_assert-forbidden for Var/MemRef).
-        auto new_memref = std::make_shared<MemRef>(
-            old_memref->name_hint_, old_memref->base_,
-            MakeAbsoluteMemRefAddress(base_addr, old_memref, relative_offsets), old_memref->size_,
-            old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_);
-        memref_pairs.emplace_back(old_memref.get(), new_memref);
-      }
+      const auto inserted = addresses.emplace(base, base_addr);
+      INTERNAL_CHECK_SPAN(inserted.second, base->span_)
+          << "PyPTO produced duplicate placement for allocation base '" << base->name_hint_ << "'";
     }
 
     // Capacity is checked HERE because this is the only place the number is exact.
-    // The footprint is built from each buffer'strue reserved size, so it counts a
+    // The footprint is built from each buffer's full reserved size, so it counts a
     // declared allocation's unbound slots and does not depend on any tile's address
     // being constant. Reconstructing it downstream from the addressed tiles cannot
     // do either: a slot nobody binds leaves no MemRef to see, and a runtime slot
@@ -477,33 +398,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     CheckSpaceCapacity(func, reserve_resolution, space, footprint.HighWater());
   }
 
-  // Sort by byte_offset (ascending order) so alloc statements are in address order.
-  //
-  // Comparing by offset only when *both* sides are constant, and by name
-  // otherwise, is not a strict weak ordering once dynamic offsets are reachable:
-  // with A=(name "z", offset 0), B=(name "a", offset 1) and C=(name "m", dynamic),
-  // A < B by offset and B < C by name, yet A < C is false — and a non-transitive
-  // comparator makes std::sort undefined behaviour. A declared allocation's
-  // runtime slot index, or a view's symbolic slice offset, makes that case reachable.
-  //
-  // Ordering on one total key instead: constants first in address order, then
-  // dynamic addresses by name. `name_hint_` breaks ties among equal offsets so
-  // the result is deterministic (two MemRefs of one base group can share an
-  // offset, e.g. a view over its parent).
-  std::sort(memref_pairs.begin(), memref_pairs.end(),
-            [](const std::pair<const MemRef*, MemRefPtr>& a, const std::pair<const MemRef*, MemRefPtr>& b) {
-              auto off_a = std::dynamic_pointer_cast<const ConstInt>(a.second->byte_offset_);
-              auto off_b = std::dynamic_pointer_cast<const ConstInt>(b.second->byte_offset_);
-              if (static_cast<bool>(off_a) != static_cast<bool>(off_b)) {
-                return static_cast<bool>(off_a);  // constants before dynamic
-              }
-              if (off_a && off_b && off_a->value_ != off_b->value_) {
-                return off_a->value_ < off_b->value_;
-              }
-              return a.second->name_hint_ < b.second->name_hint_;
-            });
-
-  return memref_pairs;
+  return addresses;
 }
 
 // Keep strict search and any pipeline relaxation local to this memory space.
@@ -556,10 +451,8 @@ dsa::DsaSolution SolveDsaSpace(const FunctionPtr& func, MemorySpace space,
   return std::move(*result.solution);
 }
 
-std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
-    const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
-    const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
-    const RelativeMemRefOffsets& relative_offsets) {
+AllocationAddresses PlanWithDsaRP(const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
+                                  const ReserveBufferResolution& reserve_resolution) {
   // DSA-RP requires valid reserved ranges as input and only builds pools for
   // live intervals. Validate every reservation before the empty-plan return.
   const auto& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
@@ -573,22 +466,51 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
       backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
   const auto problems =
       dsa_adapter::BuildProblems(func, allocation_plan, policy, reserved_end_by_space, active_backend);
-  if (problems.empty()) return {};
-
-  dsa_adapter::SolutionsBySpace solutions;
+  AllocationAddresses addresses;
   for (const auto& [space, prepared] : problems) {
-    solutions.emplace(space, SolveDsaSpace(func, space, prepared));
+    const auto solution = SolveDsaSpace(func, space, prepared);
+    // Buffer IDs are local to the space. Translate each validated solution
+    // before proceeding to the next space so writeback uses only IR identities.
+    for (const auto& [base, id] : prepared.buffer_id_by_base) {
+      const auto* address = solution.Find(id);
+      INTERNAL_CHECK_SPAN(address != nullptr, base->span_)
+          << "DSA-RP has no placement for buffer " << id << " in " << MemorySpaceToString(space);
+      const auto inserted = addresses.emplace(base, *address);
+      INTERNAL_CHECK_SPAN(inserted.second, base->span_)
+          << "DSA-RP produced duplicate placement for allocation base '" << base->name_hint_ << "'";
+    }
   }
 
-  return dsa_adapter::BuildMemRefReplacements(problems, solutions, memrefs, policy, relative_offsets);
+  return addresses;
+}
+
+MemRefReplacements BuildMemRefReplacements(const AllocationAddresses& addresses,
+                                           const std::vector<MemRefWithSpace>& memrefs,
+                                           const RelativeMemRefOffsets& relative_offsets) {
+  MemRefReplacements replacements;
+  replacements.reserve(memrefs.size());
+  for (const auto& [old_memref, memory_space] : memrefs) {
+    const auto address = addresses.find(old_memref->base_.get());
+    INTERNAL_CHECK_SPAN(address != addresses.end(), old_memref->span_)
+        << "Missing placement for allocation base '" << old_memref->base_->name_hint_ << "' in "
+        << MemorySpaceToString(memory_space);
+
+    // Keep each view or slot's relative offset (including symbolic offsets)
+    // and metadata while giving the replacement MemRef a fresh identity.
+    auto new_memref = std::make_shared<MemRef>(
+        old_memref->name_hint_, old_memref->base_,
+        MakeAbsoluteMemRefAddress(address->second, old_memref, relative_offsets), old_memref->size_,
+        old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_);
+    replacements.emplace(old_memref.get(), std::move(new_memref));
+  }
+  return replacements;
 }
 
 /**
  * @brief Allocate real memory addresses for existing alloc operations
  *
- * Alloc statements already exist (created by InitMemRef with addr=-1).
- * This pass assigns real addresses and updates both variable MemRef references
- * and the alloc statement arguments in place.
+ * InitMemRef creates the allocation declarations. This pass places their
+ * buffers and returns IR with addressed MemRefs and resolved reserve_buffer bases.
  */
 FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
   BufferIRFunctionScope buffer_scope(func);
@@ -609,67 +531,41 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
   // Step 1: Resolve reserve_buffer bases before assigning tile addresses.
   auto reserve_resolution = ResolveReserveBufferBases(func, *policy);
 
-  // Step 2: Collect all unique MemRef objects from TileType variables
+  // Step 2: Collect the unique TileType MemRefs that the selected planner places.
+  // DSA-RP only builds problems for on-chip spaces, even if a policy allocates DDR.
   auto memrefs = memref_collectors::CollectMemRefsWithSpace(func->body_);
   const auto reserved = cross_core_pipe::CollectReservedMatBases(func->body_);
-  memrefs.erase(std::remove_if(memrefs.begin(), memrefs.end(),
-                               [&](const auto& entry) { return reserved.count(entry.first->base_.get()); }),
-                memrefs.end());
+  const auto skipped = std::remove_if(memrefs.begin(), memrefs.end(), [&](const MemRefWithSpace& entry) {
+    const auto space = entry.second;
+    return reserved.count(entry.first->base_.get()) ||
+           (planner == MemoryPlanner::DsaRP && space == MemorySpace::DDR) || !policy->ShouldAllocate(space);
+  });
+  memrefs.erase(skipped, memrefs.end());
   const RelativeMemRefOffsets relative_offsets = FoldRelativeMemRefOffsets(memrefs, func->body_);
 
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
-  std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
-  if (planner == MemoryPlanner::DsaRP) {
-    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets);
-  } else {
-    // Multi-slot compiler pools also reserve more than a single member window;
-    // their full capacity survives reuse without acquiring pinned ownership.
-    PinnedAllocCollector pinned_collector;
-    pinned_collector.VisitStmt(func->body_);
-    auto reserved_sizes = std::move(pinned_collector.alloc_sizes);
-    const auto allocation_sizes = memref_collectors::CollectAllocSizes(func->body_);
-    for (const auto& entry : memrefs) {
-      const auto& memory = entry.first;
-      if (memory->slot_count_ <= 1) continue;
-      const auto capacity = allocation_sizes.find(memory->base_.get());
-      if (capacity != allocation_sizes.end()) reserved_sizes[memory->base_.get()] = capacity->second;
-    }
-    memref_pairs =
-        AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
-                                memref_collectors::CollectMxFp8Bases(func->body_), func);
-  }
-
-  if (memref_pairs.empty() && reserve_resolution.resolved_bases.empty()) {
+  const auto addresses = planner == MemoryPlanner::DsaRP
+                             ? PlanWithDsaRP(func, *policy, reserve_resolution)
+                             : PlanWithPyPTO(func, memrefs, reserve_resolution, *policy);
+  auto replacements = BuildMemRefReplacements(addresses, memrefs, relative_offsets);
+  if (replacements.empty() && reserve_resolution.resolved_bases.empty()) {
     return func;
   }
 
-  // Step 4: Update all MemRef references, alloc statements, and reserve_buffer bases in the IR.
-  MemRefUpdateMutator mutator(memref_pairs, std::move(reserve_resolution.resolved_bases));
+  // Step 4: Rewrite MemRef references and reserve_buffer bases in the IR.
+  MemRefUpdateMutator mutator(std::move(replacements), std::move(reserve_resolution.resolved_bases));
+  auto updated = mutator.VisitFunction(func);
+  if (planner != MemoryPlanner::DsaRP) return updated;
 
-  std::vector<VarPtr> new_params;
-  for (const auto& param : func->params_) {
-    auto new_param_expr = mutator.VisitExpr(param);
-    auto new_param = std::dynamic_pointer_cast<const Var>(new_param_expr);
-    INTERNAL_CHECK_SPAN(new_param, param->span_) << "Failed to cast mutated param to Var";
-    new_params.push_back(new_param);
-  }
-
-  auto new_body = mutator.VisitStmt(func->body_);
-  if (planner == MemoryPlanner::DsaRP) {
-    // DSA-RP consumed the transient stage provenance while constructing its
-    // strict pipeline separations. The legacy planner strips the same
-    // attribute at the end of MemoryReuse.
-    new_body = StripPipelineMembershipMutator().VisitStmt(new_body);
-    // MaterializeSemanticAliases can make the producer's original allocation
-    // unreachable. MemoryReuse normally removes those declarations, but
-    // DSA-RP deliberately skips that pass.
-    new_body = RemoveUnusedAllocStatements(new_body);
-  }
-
-  auto new_func = MutableCopy(func);
-  new_func->params_ = new_params;
-  new_func->body_ = new_body;
-  return new_func;
+  // DSA-RP consumed this provenance while constructing strict pipeline
+  // separations. It also skips MemoryReuse, which normally removes original
+  // allocations that MaterializeSemanticAliases made unreachable.
+  auto new_body = StripPipelineMembershipMutator().VisitStmt(updated->body_);
+  new_body = RemoveUnusedAllocStatements(new_body);
+  if (new_body == updated->body_) return updated;
+  auto result = MutableCopy(updated);
+  result->body_ = std::move(new_body);
+  return result;
 }
 
 }  // namespace

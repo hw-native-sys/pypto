@@ -67,6 +67,43 @@ def test_allocate_memory_addr_simple():
     ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_writeback_remaps_call_attributes(planner):
+    """A debug reference must follow the same rewritten tile as both operands."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, x: pl.Tensor[[8, 16], pl.FP32], out: pl.Out[pl.Tensor[[8, 16], pl.FP32]]
+        ) -> pl.Tensor[[8, 16], pl.FP32]:
+            _prefix = pl.system.reserve_buffer(name="prefix", size=4096, attrs={"marker": 3})
+            a = pl.load(x, [0, 0], [8, 16], target_memory=pl.Mem.Vec)
+            b = pl.tile.add(a, a, attrs={"dump_vars": [a], "marker": 7})
+            y = pl.store(b, [0, 0], out)
+            return y
+
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+        after = passes.allocate_memory_addr()(prepared)
+
+    body = next(iter(after.functions.values())).body
+    assert isinstance(body, ir.SeqStmts)
+    definitions = {s.var.name_hint: s for s in body.stmts if isinstance(s, ir.AssignStmt)}
+    reservation = definitions["_prefix"].value
+    assert isinstance(reservation, ir.Call)
+    assert reservation.kwargs["base"] == 0
+    assert reservation.attrs["marker"] == 3
+    tile = definitions["a"].var.type
+    assert isinstance(tile, ir.TileType) and tile.memref is not None
+    address = tile.memref.byte_offset_
+    assert isinstance(address, ir.ConstInt) and address.value == 4096
+    call = definitions["b"].value
+    assert isinstance(call, ir.Call)
+    assert call.attrs["marker"] == 7
+    assert call.attrs["dump_vars"][0] is call.args[0] is call.args[1] is definitions["a"].var
+
+
 def test_allocate_memory_addr_multiple_tiles():
     """Three tiles each get their own MemRef at 32-byte aligned offsets 0, 16384, 32768."""
 
@@ -598,7 +635,7 @@ def _overflowing_mat_program(buffer_name, size=524288):
 def _overflow_message(program):
     """Run init_mem_ref + allocate_memory_addr and return the capacity diagnostic.
 
-    A reserve-buffer overflow is caught by AllocateMemoryAddresses' own in-pass
+    A reserve-buffer overflow is caught by the PyPTO planner's in-pass
     ``CHECK`` (it owns the only exact footprint), which raises ``pypto::ValueError``
     -> a builtin ``ValueError``. That is a different exception type from the
     ``AllocatedMemoryAddr`` verifier's ``pypto.Error`` used by the tile-only

@@ -58,15 +58,15 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 ## 算法
 
-1. **收集 MemRef**：遍历函数，收集唯一分配身份及其 view。
-2. **解析 reserve_buffer**：为 AUTO 预留区分配显式 base，并把这些范围从普通
-   放置中排除。
-3. **选择放置**：
-   - `PYPTO`：按名称排序 MemRef，并顺序分配对齐地址。
-   - `DSA_RP`：构建下述进程内问题并运行 canonical greedy。
-4. **原地更新**：使用 `MemRefUpdateMutator` 完成以下操作：
-   - 将变量类型（TileType/TensorType）中的旧 MemRef 引用替换为包含实际地址的新 MemRef
-   - 把 `system.reserve_buffer` 的 kwargs 改写为显式 `base`
+1. 解析 AUTO 预留区的基址，并将预留范围从普通放置中排除。
+2. 收集唯一的 MemRef 及其相对于分配基址的偏移量。
+3. 两种规划器都以基址变量 `Var` 的对象身份为键，为每个分配记录一个字节地址。
+   `PYPTO` 按分配策略确定的顺序和对齐要求放置缓冲区。`DSA_RP` 验证各内存空间的解，
+   并将该空间的局部缓冲区 ID 映射回分配基址变量。
+4. 所有内存空间均放置成功后，共用的写回逻辑为每个 MemRef 创建新对象，
+   地址为 `基址 + 相对偏移量`。视图保留符号偏移量和槽位元数据。
+   IR 改写器同步更新类型、操作数和调用属性中的引用，并将解析后的
+   `base` 写入 `system.reserve_buffer`。
 
 ### DSA-RP 策略
 
@@ -131,8 +131,8 @@ transform 中重复维护架构 route 表，也不调用或模拟 ptoas 的同�
 ### 顺序 `PYPTO` 策略
 
 - 每个内存空间有独立的地址空间；如果该空间前面已有 `system.reserve_buffer` 保留窗口，则 tile 会从该窗口之后开始分配
-- 地址 32 字节对齐：`next_addr = align32(current_addr + size)`
-- MemRef 按名称排序以确保确定性的分配顺序
+- 默认策略按名称对 MemRef 排序。每个基址首次出现的位置决定其初始顺序，
+  随后 `SpaceFootprint` 根据 MX FP8 操作数等更严格的对齐要求调整顺序。
 - DDR MemRef 被跳过（地址由外部管理）
 
 **视图 MemRef（切片）共享同一个 slot**：
@@ -195,7 +195,7 @@ Pass AllocateMemoryAddr();
 
 - `memref_collectors::CollectMemRefsWithSpace` 收集用于地址分配的唯一 MemRef 及其内存空间。
   在 PTO 代码生成阶段，`PrepareTileStorage` 将地址分配后的 Tile 存储信息记录到 `TileStoragePlan` 中。
-- `AllocateMemoryAddresses` 使用 `MemoryAllocatorPolicy` 在每个内存空间内分配顺序对齐的地址
+- `PlanWithPyPTO` 使用 `MemoryAllocatorPolicy` 在每个内存空间内分配顺序对齐的地址
 - `dsa_adapter::BuildDsaAllocationPlan` 在
   `src/ir/transforms/dsa/allocation_plan.cpp` 中推导保守生命周期和强制 separation
 - `dsa_adapter::BuildProblems` 按内存空间划分分配信息和复用惩罚
@@ -247,12 +247,12 @@ class MemoryAllocatorPolicy {
 | 方法 | 用途 | 默认行为 |
 | ---- | ---- | -------- |
 | `ShouldAllocate` | 过滤哪些内存空间需要分配地址 | 跳过 DDR；分配所有片上空间 |
-| `AlignAddress` | 对给定空间的原始地址进行对齐 | 32 字节对齐 |
+| `AlignAddress` | 对给定空间的原始地址进行对齐 | Cube 按各空间的要求对齐，其他空间按 32 字节对齐 |
 | `OrderMemRefs` | 在分配前对空间内的 MemRef 排序 | 按 `MemRef::name_hint_` 升序 |
 
 ### 默认策略
 
-`DefaultMemoryAllocatorPolicy` 保留了原始硬编码行为（跳过 DDR、32 字节对齐、按名称排序）。
+未配置后端时，由 `DefaultMemoryAllocatorPolicy` 提供上述默认行为。
 
 ### 后端覆盖
 
@@ -267,11 +267,12 @@ class MyBackend : public Backend {
 };
 ```
 
-当未配置后端时（例如在单元测试中），Pass 会自动回退到 `DefaultMemoryAllocatorPolicy`。
-
 ## 容量校验
 
-容量检查存在于两处：`AllocateMemoryAddresses` 自身的 in-pass `CHECK`（它掌握唯一精确的 footprint——会计入已声明分配中未绑定的 slot，且不依赖每个 tile 地址都是常量），以及 `AllocatedMemoryAddr` 属性校验器（按内存空间跟踪高水位 `addr + size`）。两者都与 `Backend::GetMemSize(space)` 比较，且都会输出下面这段说明——具体命中哪一个取决于配置，因此该措辞是共享的（`ReservedBytesNote`），而非只写在其中一处。
+写回前，`PlanWithPyPTO` 将完整占用量与后端容量上限比较，计入未绑定的槽位
+和含符号偏移量的缓冲区。`DSA_RP` 在各空间的问题中施加容量约束并验证求解结果。
+写回后，`AllocatedMemoryAddr` 属性校验器检查静态地址 Tile 的高水位
+（`addr + size`）。校验器和 `PlanWithPyPTO` 通过 `ReservedBytesNote` 共用下述预留区诊断。
 
 由于 `system.reserve_buffer` 预留的是一段前导窗口、其后所有 tile 才依次分配，这些字节会计入高水位，但它们**不是** MemRef——在作者能查看的逐 tile 账目中完全不可见。因此当溢出的空间正是为某个 reserve buffer 付费的那个空间时，诊断会显式指出这段窗口。它表述为分配**下界**（`reserved_end_by_space`，即 tile 被放置于其上的对齐后最大末地址），而非“这些 buffer 占用的字节数”：显式指定 base 的 buffer 或对齐空隙都会让下界超过各 buffer 大小之和，而计入本次溢出的正是这个下界。
 
