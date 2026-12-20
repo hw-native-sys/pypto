@@ -986,6 +986,29 @@ def test_host_submit_deps_lower_to_l3_add_dep_wait():
     compile(generated, "<host_orch>", "exec")
 
 
+def test_host_submit_rejects_local_resource_edges():
+    """L3 TaskHandles do not describe a shared local execution calendar."""
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_orch(
+            self, data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]]
+        ) -> pld.DistributedTensor[[SIZE], pl.FP32]:
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
+            _out, tid = pl.submit(self.chip_orch, data, device=0)
+            _out2, _tid2 = pl.submit(self.chip_orch, data, device=1, resource_deps=[tid])
+            return 0
+
+    with pytest.raises(ValueError, match="resource_deps"):
+        _lower(Prog)
+
+
 def test_dist_tensor_result_never_aliases_through_tensors_dict():
     """A window-typed dispatch result must not emit a tensors[...] alias."""
 

@@ -1520,6 +1520,8 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   CHECK_SPAN(!submit || !is_sub, call->span_)
       << "pl.submit(...) in distributed HOST orchestration only supports next-level CHIP dispatches; "
          "submit same-level SubWorker calls directly instead";
+  CHECK_SPAN(!submit || !submit->HasAttr(ir::kAttrResourceDeps), call->span_)
+      << "resource_deps requires a local Host Build Graph task, outside L3 TaskHandle submissions";
   CHECK_SPAN(!submit || (!submit->core_num_.has_value() && !submit->sync_start_ &&
                          !submit->allow_early_resolve_ && !submit->predicate_.has_value()),
              call->span_)

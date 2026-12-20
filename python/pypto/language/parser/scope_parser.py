@@ -112,6 +112,7 @@ SPMD_KWARGS = frozenset(
         "name_hint",
         "optimizations",
         "deps",
+        "resource_deps",
         "dumps",
         "allow_early_resolve",
         "predicate",
@@ -971,6 +972,7 @@ class ScopeParser:
         "ir.SplitMode | None",
         "CrossCoreSlot | None",
         "list[ir.Var]",
+        "dict[str, list[ir.Var]]",
         bool,
         "ir.Expr | None",
         "list[ir.Var]",
@@ -981,7 +983,7 @@ class ScopeParser:
         hint), ``predicate=`` (the dispatch predicate) and ``dumps=`` (selective
         tensor dump). The first positional argument is ``core_num`` (range-like).
         Returns ``(core_num, sync_start, name_hint, split_mode, cross_core_slots,
-        dep_vars, allow_early_resolve, predicate, dump_vars)`` with
+        dep_vars, resource_attrs, allow_early_resolve, predicate, dump_vars)`` with
         ``sync_start`` / ``allow_early_resolve`` defaulting to ``False``,
         ``split_mode`` / ``cross_core_slots`` / ``predicate`` to ``None``, and
         ``dep_vars`` / ``dump_vars`` to ``[]``.
@@ -1092,6 +1094,9 @@ class ScopeParser:
             split_mode,
             cross_core_slots,
             dep_vars,
+            self.dispatch.parse_resource_attrs(
+                "pl.spmd()", call.keywords, self.services.span_tracker.get_span(anchor)
+            ),
             allow_early_resolve,
             predicate,
             dump_vars,
@@ -1100,6 +1105,7 @@ class ScopeParser:
     @staticmethod
     def build_spmd_scope_attrs(
         dep_vars: "list[ir.Var]",
+        resource_attrs: "dict[str, list[ir.Var]]",
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
         task_id_var: "ir.Var | None" = None,
@@ -1108,7 +1114,7 @@ class ScopeParser:
         """Build a ``SpmdScopeStmt``'s attr list in canonical order.
 
         The single source of the ordering shared by all three ``pl.spmd`` forms:
-        ``manual_dep_edges``, ``dump_vars``, ``task_id_var`` (``as tid`` only),
+        ``manual_dep_edges``, ``resource_deps``, ``dump_vars``, ``task_id_var`` (``as tid`` only),
         then ``allow_early_resolve``, then ``predicate`` — mirroring
         :meth:`ScopeParser.parse_at_meta` for ``pl.at`` scopes and the printer's emission
         order in ``python_printer.cpp``. ``structural_equal`` matches attrs by
@@ -1123,6 +1129,7 @@ class ScopeParser:
         attrs: list[tuple[str, Any]] = []
         if dep_vars:
             attrs.append(("manual_dep_edges", dep_vars))
+        attrs.extend(resource_attrs.items())
         if dump_vars:
             attrs.append(("dump_vars", dump_vars))
         if task_id_var is not None:
@@ -1427,6 +1434,7 @@ class ScopeParser:
             split_mode,
             cross_core_slots,
             dep_vars,
+            resource_attrs,
             allow_early_resolve,
             predicate,
             dump_vars,
@@ -1445,6 +1453,7 @@ class ScopeParser:
                 split_mode,
                 cross_core_slots,
                 dep_vars,
+                resource_attrs,
                 allow_early_resolve,
                 predicate,
                 dump_vars,
@@ -1465,7 +1474,7 @@ class ScopeParser:
         # No task_id_var — this form captures none; the rest of the canonical
         # order is shared with the other two forms.
         spmd_attrs = self.build_spmd_scope_attrs(
-            dep_vars, allow_early_resolve, predicate, dump_vars=dump_vars
+            dep_vars, resource_attrs, allow_early_resolve, predicate, dump_vars=dump_vars
         )
 
         # No ``as tid``: the plain with-form. Any ``deps=`` rides on the scope as
@@ -1496,6 +1505,7 @@ class ScopeParser:
         split_mode: "ir.SplitMode | None",
         cross_core_slots: "CrossCoreSlot | None",
         dep_vars: "list[ir.Var]",
+        resource_attrs: "dict[str, list[ir.Var]]",
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
         dump_vars: "list[ir.Var]",
@@ -1546,7 +1556,7 @@ class ScopeParser:
         tid_var = self.services.builder.var(optional_vars.id, ir.ScalarType(DataType.TASK_ID), span=span)
         self.bind_dispatch_capture(optional_vars.id, tid_var, span)
         scope_attrs = self.build_spmd_scope_attrs(
-            dep_vars, allow_early_resolve, predicate, tid_var, dump_vars=dump_vars
+            dep_vars, resource_attrs, allow_early_resolve, predicate, tid_var, dump_vars=dump_vars
         )
 
         # Emit the transient ``AssignStmt(tid, system.task_invalid())`` placeholder
@@ -1619,6 +1629,7 @@ class ScopeParser:
             split_mode,
             cross_core_slots,
             dep_vars,
+            resource_attrs,
             allow_early_resolve,
             predicate,
             dump_vars,
@@ -1635,7 +1646,7 @@ class ScopeParser:
         )
         # No task_id_var — the for-form captures none (see the with-form).
         spmd_attrs = self.build_spmd_scope_attrs(
-            dep_vars, allow_early_resolve, predicate, dump_vars=dump_vars
+            dep_vars, resource_attrs, allow_early_resolve, predicate, dump_vars=dump_vars
         )
         # Merge forward-sticky pl.dump_tag tensors onto the auto-outlined InCore
         # scope — the kernel the loop body lowers to. The with-form (pl.at /

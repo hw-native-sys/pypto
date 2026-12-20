@@ -103,7 +103,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
     void RecordCompilerDepRefs(const std::vector<std::pair<std::string, std::any>>& attrs) {
       for (const auto& [key, value] : attrs) {
-        if (key != kAttrCompilerManualDepEdges) continue;
+        if (key != kAttrCompilerManualDepEdges && key != kAttrResourceDeps) continue;
         const auto* edges = std::any_cast<std::vector<VarPtr>>(&value);
         if (!edges) continue;
         for (const auto& edge : *edges) {
@@ -568,11 +568,19 @@ void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const
 // is no codegen-time cap on per-task explicit dependencies.
 
 void OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::string& task_var) {
-  const auto edges = GetDependencyEdges(call);
-  const size_t dep_capacity = CountManualDeps(edges, call);
-  if (dep_capacity == 0) return;
   const std::string deps_arr = task_var + "_deps";
-  const std::string deps_cnt = task_var + "_deps_count";
+  if (EmitDependencyArray(call, GetDependencyEdges(call), deps_arr)) {
+    EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_arr + "_count);");
+  }
+}
+
+// Both edge kinds support scalar ids, array carries and invalid optional slots.
+// Keep the emitted-name set local to one array: an id may occur in both.
+bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, const std::vector<DepEdge>& edges,
+                                                   const std::string& deps_arr) {
+  const size_t dep_capacity = CountManualDeps(edges, call);
+  if (dep_capacity == 0) return false;
+  const std::string deps_cnt = deps_arr + "_count";
   EmitIndentedLine("TaskId " + deps_arr + "[" + std::to_string(dep_capacity) + "];");
   EmitIndentedLine("uint32_t " + deps_cnt + " = 0;");
   std::unordered_set<std::string> emitted_names;
@@ -604,7 +612,7 @@ void OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::st
       emit_one_dep(name);
     }
   }
-  EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_cnt + ");");
+  return true;
 }
 
 void OrchestrationStmtCodegen::EmitDummyTask(const CallPtr& call, const std::string& tid_name) {

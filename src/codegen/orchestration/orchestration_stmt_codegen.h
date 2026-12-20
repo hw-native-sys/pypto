@@ -386,8 +386,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
     std::vector<std::string> pre_lines;
   };
 
-  SubmitEmission BuildSingleKernelSubmit(ir::CoreType core_type, const ir::FunctionPtr& kernel_func,
-                                         int func_id, const std::string& task_var);
+  SubmitEmission BuildSingleKernelSubmit(const ir::CallPtr& call, ir::CoreType core_type,
+                                         const ir::FunctionPtr& kernel_func, int func_id,
+                                         const std::string& task_var);
 
   TaskDispatchPlan BuildDirectCallDispatchPlan(const ir::CallPtr& call, const ir::FunctionPtr& callee_func,
                                                const std::string& callee_name, ir::CoreType core_type,
@@ -417,6 +418,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
   void CheckWrapperNeedsNoContiguityGuard(const ir::FunctionPtr& kernel_func, const ir::CallPtr& call);
 
   void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt);
+  bool EmitDependencyArray(const ir::CallPtr& call, const std::vector<DepEdge>& edges,
+                           const std::string& name);
   void EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
 
   void EmitDummyTask(const ir::CallPtr& call, const std::string& tid_name);

@@ -487,10 +487,19 @@ class DispatchSemantics:
             buf_var = self.services.builder.let("_submit_deps_buf", upd_call, span=span)
         return buf_var
 
-    def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
+    def parse_resource_attrs(
         self, method_name: str, keywords: list[ast.keyword], span: ir.Span
+    ) -> dict[str, list[ir.Var]]:
+        """Keep placement references independent from readiness and predicate validation."""
+        resources = self.parse_submit_deps_kwarg(method_name, keywords, span, key="resource_deps")
+        if resources and self.regions.is_inside_scope(ir.ScopeKind.Cluster):
+            raise ParserSyntaxError("resource_deps requires a dispatch outside pl.cluster()", span=span)
+        return {"resource_deps": resources} if resources else {}
+
+    def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
+        self, method_name: str, keywords: list[ast.keyword], span: ir.Span, *, key: str = "deps"
     ) -> list[ir.Var]:
-        """Extract the optional ``deps=[tid1, tid2]`` kwarg on a ``pl.submit(...)`` call.
+        """Extract ``deps`` or ``resource_deps`` using the same TaskId syntax.
 
         Accepted entry shapes:
 
@@ -512,9 +521,9 @@ class DispatchSemantics:
         When every entry is a bare TaskId / Array Var, the direct path is
         kept verbatim so existing codegen golden output is byte-identical.
 
-        Returns an empty list when ``deps=`` is absent.
+        Returns an empty list when the selected keyword is absent.
         """
-        deps_kw = next((kw for kw in keywords if kw.arg == "deps"), None)
+        deps_kw = next((kw for kw in keywords if kw.arg == key), None)
         if deps_kw is None:
             return []
 
@@ -535,9 +544,9 @@ class DispatchSemantics:
                     ast_entries.append(elt)
         else:
             raise ParserTypeError(
-                f"'{method_name}' deps= must be a list / tuple / comprehension of TaskId values",
+                f"'{method_name}' {key}= must be a list / tuple / comprehension of TaskId values",
                 span=self.services.span_tracker.get_span(deps_kw.value),
-                hint="Use deps=[tid] where tid is a TaskId from a prior "
+                hint=f"Use {key}=[tid] where tid is a TaskId from a prior "
                 "`_, tid = pl.submit(...)`, a loop iter_arg, `arr[i]` on a TASK_ID array, "
                 "or `None`.",
             )
@@ -562,12 +571,12 @@ class DispatchSemantics:
                 # form rather than silently re-shaping the user's intent.
                 if is_array_var and needs_desugar:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got array entry "
                         f"'{ast.unparse(elt)}' after a per-element / comprehension entry)",
                         span=elt_span,
-                        hint="Pass the array alone (`deps=[arr]`) for a whole-array "
-                        "fence, or index it slot-by-slot (`deps=[arr[i], arr[j], ...]`).",
+                        hint=f"Pass the array alone (`{key}=[arr]`) for a whole-array "
+                        f"fence, or index it slot-by-slot (`{key}=[arr[i], arr[j], ...]`).",
                     )
                 if is_array_var:
                     saw_whole_array = True
@@ -576,18 +585,18 @@ class DispatchSemantics:
             if is_per_element_task_id_read(expr):
                 if saw_whole_array:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got per-element entry "
                         f"'{ast.unparse(elt)}' after a whole-array entry)",
                         span=elt_span,
-                        hint="Pass the array alone (`deps=[arr]`) for a whole-array "
-                        "fence, or index it slot-by-slot (`deps=[arr[i], arr[j], ...]`).",
+                        hint=f"Pass the array alone (`{key}=[arr]`) for a whole-array "
+                        f"fence, or index it slot-by-slot (`{key}=[arr[i], arr[j], ...]`).",
                     )
                 direct_entries.append(expr)
                 needs_desugar = True
                 continue
             raise ParserTypeError(
-                f"'{method_name}' deps= entries must be a TaskId variable, "
+                f"'{method_name}' {key}= entries must be a TaskId variable, "
                 f"a TASK_ID array element (e.g. `arr[i]`), or None — "
                 f"got '{ast.unparse(elt)}'",
                 span=elt_span,

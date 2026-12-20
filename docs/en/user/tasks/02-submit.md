@@ -91,6 +91,27 @@ All three forms take `deps=`. Binding with `as` is what gives you *this* dispatc
 so you only need it when a later task must wait on this one — `with pl.spmd(4, deps=[...]):`
 and `for i in pl.spmd(4, deps=[...]):` declare edges just as well without naming themselves.
 
+### Calendar placement on A5
+
+For a blocking cross-rank gather, protect the preceding Mesh with a placement
+edge. Keep local publication in the completion list.
+
+```python
+with pl.spmd(n, deps=[published], resource_deps=[previous_mesh_done]):
+    ...
+```
+
+`resource_deps` also works on `pl.submit` and `pl.spmd_submit`. It names earlier
+tasks in the same local Calendar phase. The scheduler reserves capacity for
+their progress. It leaves tensor lifetimes, automatic dependencies and device
+waits unchanged. Use `deps` whenever completion is required, including for a
+predicate producer. One TaskId can appear in both lists. Empty lists, `None`
+entries and invalid loop seeds contribute no resource edges.
+
+Use `resource_deps` on ordinary A5 `host_build_graph` tasks. Keep all edges
+within the same dispatch phase. The application remains responsible for matching
+sends and receives and ordering cross-rank notifications.
+
 ### `pl.submit`
 
 For programs written as a `@pl.program` class with pre-declared kernels:

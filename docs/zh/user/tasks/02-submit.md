@@ -75,6 +75,23 @@ with pl.spmd(4, name_hint="stage2", deps=[first]) as second:
 
 **三种形式都接受 `deps=`。** 用 `as` 绑定拿到的是*本次*派发的 TaskId，只有当后续任务需要等待它时才需要；裸 `with pl.spmd(4, deps=[...]):` 与 `for i in pl.spmd(4, deps=[...]):` 同样可以声明依赖边，只是不给自己命名。
 
+### A5 Calendar 核位保护
+
+当跨卡 Gather 可能持核等待时，用资源边保护前一轮 Mesh。保留本卡发布任务的完成依赖。
+
+```python
+with pl.spmd(n, deps=[published], resource_deps=[previous_mesh_done]):
+    ...
+```
+
+`pl.submit` 和 `pl.spmd_submit` 也支持 `resource_deps`。资源前驱须为同一本地
+Calendar 相位中较早提交的任务。调度器为其保留推进所需的核位，不改变张量寿命、
+自动推导的依赖和设备等待。需要等待完成时仍要使用 `deps`，包括谓词数据的生产者。
+同一个 TaskId 可以同时出现在两个列表里。空列表、`None` 和循环初始的无效句柄不会产生资源边。
+
+请在 A5 `host_build_graph` 普通任务的同一调度阶段内使用资源边。
+应用层仍需保证跨卡收发匹配和通知顺序正确。
+
 ### `pl.submit`
 
 用于写成 `@pl.program` 类、kernel 预先声明的程序：
