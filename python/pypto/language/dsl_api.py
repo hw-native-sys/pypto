@@ -1477,36 +1477,6 @@ def at(
             entry must be ``pl.split(mode)`` — written inline at the call
             site, since the DSL parser inspects the AST and does not accept
             dynamically built variables here.
-        deps: Optional explicit producer-edge list (TaskId Vars and/or
-            ``None`` sentinels). Lowered to the resulting Call's
-            ``manual_dep_edges`` attr, which codegen packs into a
-            ``set_dependencies(...)`` invocation. Operates at the *TaskId*
-            level — orthogonal to ``no_dep_args=``, which operates at the
-            *arg-slot* level on captured tensors.
-        no_dep_args: Optional list literal of outer-scope tensor names
-            captured by the scope body. Each entry must be a bare tensor
-            name; the parser resolves it to a Var, the outliner translates
-            the Var list into positional indices into the synthesised
-            Call's args, and ``DeriveCallDirections`` overwrites those
-            slots to ``ArgDirection.NoDep``. Equivalent to wrapping the
-            same tensor with ``pl.no_dep(t)`` at an explicit kernel call
-            site — use this form when the kernel call is synthesised by
-            the ``pl.at`` outliner and there is no syntactic call-arg slot
-            to wrap. Legal for both read-only captures and captures that
-            the scope body mutates via ``pl.assemble`` / ``pl.store`` (the
-            outliner classifies the latter as ``InOut`` on the synthesised
-            kernel, and ``NoDep`` overrides ``InOut`` just as it overrides
-            ``Input``); the user is asserting that sibling fan-outs touch
-            disjoint regions of the tensor and therefore do not need
-            OverlapMap dep tracking. Note: ``deps=`` takes TaskIds, while
-            ``no_dep_args=`` takes tensors — they describe different things.
-        dumps: Optional list literal of outer-scope tensor names to mark for
-            selective tensor dump on the synthesised kernel dispatch. The
-            scope-level selective-dump surface, symmetric with ``deps=``: the
-            outliner translates the captured-tensor entries into the dispatch's
-            ``dump_vars`` by Var identity. Equivalent to declaring the same
-            tensors with ``pl.dump_tag(t)`` before the scope; use ``dumps=``
-            when you want the dump targets listed explicitly at the scope.
         allow_early_resolve: Opt the outlined dispatch in as a speculative
             early-dispatch producer (simpler#1065). Same hint as
             ``pl.submit(..., allow_early_resolve=True)``: the scheduler may
@@ -1545,6 +1515,38 @@ def at(
             valid identifier).
         windowize: Explicitly allow local windowization for the outlined InCore
             kernel. The default is False.
+
+    Keyword Args:
+        deps (list[Any] | None): Optional explicit producer-edge list (TaskId Vars and/or
+            ``None`` sentinels). Lowered to the resulting Call's
+            ``manual_dep_edges`` attr, which codegen packs into a
+            ``set_dependencies(...)`` invocation. Operates at the *TaskId*
+            level — orthogonal to ``no_dep_args=``, which operates at the
+            *arg-slot* level on captured tensors.
+        no_dep_args (list[Any] | None): Optional list literal of outer-scope tensor names
+            captured by the scope body. Each entry must be a bare tensor
+            name; the parser resolves it to a Var, the outliner translates
+            the Var list into positional indices into the synthesised
+            Call's args, and ``DeriveCallDirections`` overwrites those
+            slots to ``ArgDirection.NoDep``. Equivalent to wrapping the
+            same tensor with ``pl.no_dep(t)`` at an explicit kernel call
+            site — use this form when the kernel call is synthesised by
+            the ``pl.at`` outliner and there is no syntactic call-arg slot
+            to wrap. Legal for both read-only captures and captures that
+            the scope body mutates via ``pl.assemble`` / ``pl.store`` (the
+            outliner classifies the latter as ``InOut`` on the synthesised
+            kernel, and ``NoDep`` overrides ``InOut`` just as it overrides
+            ``Input``); the user is asserting that sibling fan-outs touch
+            disjoint regions of the tensor and therefore do not need
+            OverlapMap dep tracking. Note: ``deps=`` takes TaskIds, while
+            ``no_dep_args=`` takes tensors — they describe different things.
+        dumps (list[Any] | None): Optional list literal of outer-scope tensor names to mark for
+            selective tensor dump on the synthesised kernel dispatch. The
+            scope-level selective-dump surface, symmetric with ``deps=``: the
+            outliner translates the captured-tensor entries into the dispatch's
+            ``dump_vars`` by Var identity. Equivalent to declaring the same
+            tensors with ``pl.dump_tag(t)`` before the scope; use ``dumps=``
+            when you want the dump targets listed explicitly at the scope.
 
     Returns:
         Context manager for the appropriate scope.
