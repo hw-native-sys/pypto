@@ -214,11 +214,11 @@ rejected up front by
 runs immediately before this pass — a compiler limitation (dynamic
 re-invocation would need loop-carried window lifetime management), not a
 property of the signal, and the same restriction `LowerCompositeOps` enforces
-on the InCore path. On an explicit static device subset, `all_to_all_v`'s
-signal follows the generic capacity bound — `shape[0] >=` the participating
-device count — and `MAX_RECV` is derived at kernel entry from
-`target.shape[0] / nranks` (the runtime rank count), never from the signal
-shape.
+on the InCore path. For an explicit static device subset, HOST lowering checks
+that `signal.shape[0] >= device_count` for `all_to_all_v`. At runtime the kernel
+requires `signal.shape[0] == nranks` and matching signal and data domain sizes.
+Even extra rows cause `INVALID_ARGS`. The kernel derives `MAX_RECV` from
+`target.shape[0] / nranks` using the runtime rank count.
 
 ## Pass properties
 

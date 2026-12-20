@@ -551,9 +551,9 @@ composite 的 `AsTensorTypeLike` 更严格，这是 HOST 派发代码生成强�
 都是跨进程竞争：data 与 data 之间是 TPUT 覆盖，data 与 control 之间是
 notify/count 写入与内核读取竞争，control 与 control 之间是 notify 与 count
 发布竞争）。内核在入口把 `MAX_RECV` 推导为 `target.shape[0] / nranks`（运行时
-通信域大小），因此块布局始终与实际运行的设备数一致——不再需要
-`signal.shape[0]` 与设备数**精确相等**的要求，也不再需要按 `MAX_RECV` 进行
-variant 混入。暂不支持在 `host_orch` 的 `for`/`while` 循环内调用——这是编译器的
+通信域大小），无需按 `MAX_RECV` 生成不同的变体。HOST 和 CHIP 共用的内核要求
+`signal.shape[0] == nranks`，且信号域与数据域的 rank 数相同。任一条件不满足（包括信号行数过多）
+都会报告 `INVALID_ARGS`。暂不支持在 `host_orch` 的 `for`/`while` 循环内调用——这是编译器的
 限制（动态重复调用需要循环携带的窗口生命周期管理，本编译器尚未建模），而不是
 信号本身的性质：信用屏障可跨顺序调用复用，InCore 调用支持 rank 间一致执行的循环。
 

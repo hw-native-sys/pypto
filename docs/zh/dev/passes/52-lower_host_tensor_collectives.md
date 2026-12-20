@@ -182,9 +182,9 @@ signal 可复用（对自清理的 host builtin 而言）：这些 kernel 会在
 紧邻运行的 [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)
 提前拒绝——这是编译器的限制（动态重复调用需要循环携带的窗口生命周期管理），
 而不是信号本身的性质，也与 `LowerCompositeOps` 在 InCore 路径上强制的限制相同。
-在显式静态 device 子集上，`all_to_all_v` 的 signal 遵循通用容量约束——
-`shape[0] >=` 参与设备数——而 `MAX_RECV` 由内核入口根据
-`target.shape[0] / nranks`（运行时 rank 数）推导，从不取自 signal 形状。
+对于显式静态设备子集，HOST 降级时检查 `all_to_all_v` 的 `signal.shape[0] >= device_count`。
+运行时内核要求 `signal.shape[0] == nranks`，且信号域与数据域的 rank 数相同。即使信号行数过多也会报告 `INVALID_ARGS`。
+内核根据运行时 rank 数按 `target.shape[0] / nranks` 推导 `MAX_RECV`。
 
 ## Pass 属性
 
