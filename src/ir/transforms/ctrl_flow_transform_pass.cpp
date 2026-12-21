@@ -127,14 +127,10 @@ class BreakContinueScanner : public IRVisitor {
 // Backward Resolution: compute yield values at escape point
 // ============================================================================
 
-/// Given the original yield values and the statements that precede the escape
-/// point, compute what values to yield. For each yield value, if the variable
-/// is defined before the escape point, use it; otherwise use the iter_arg.
-static std::vector<ExprPtr> ResolveYieldAtEscape(const std::vector<ExprPtr>& original_yield_values,
-                                                 const std::vector<StmtPtr>& pre_escape_stmts,
-                                                 const std::vector<IterArgPtr>& iter_args) {
-  std::unordered_set<uint64_t> available_vars;
-  for (const auto& stmt : pre_escape_stmts) {
+/// Collect variables assigned by statements in a scope.
+static void CollectAssignedVars(const std::vector<StmtPtr>& stmts,
+                                std::unordered_set<uint64_t>& available_vars) {
+  for (const auto& stmt : stmts) {
     auto flat = FlattenToVec(stmt);
     for (const auto& s : flat) {
       if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(s)) {
@@ -142,6 +138,16 @@ static std::vector<ExprPtr> ResolveYieldAtEscape(const std::vector<ExprPtr>& ori
       }
     }
   }
+}
+
+/// Given the original yield values and the statements that precede the escape
+/// point, compute what values to yield. For each yield value, if the variable
+/// is defined before the escape point, use it; otherwise use the iter_arg.
+static std::vector<ExprPtr> ResolveYieldAtEscape(const std::vector<ExprPtr>& original_yield_values,
+                                                 const std::vector<StmtPtr>& pre_escape_stmts,
+                                                 const std::vector<IterArgPtr>& iter_args) {
+  std::unordered_set<uint64_t> available_vars;
+  CollectAssignedVars(pre_escape_stmts, available_vars);
 
   for (const auto& ia : iter_args) {
     available_vars.insert(ia->UniqueId());
@@ -249,18 +255,15 @@ static std::vector<StmtPtr> CollectNormalPath(const std::shared_ptr<const IfStmt
   return normal_stmts;
 }
 
-/// Build an IfStmt that routes the escape branch to yield escape_values,
+/// Build an IfStmt that routes the escape branch to its pre-lowered result,
 /// and the normal branch to yield normal_result values.
-/// escape_prefix_stmts are prepended to the escape branch (e.g., AssignStmt for break flag).
 static BodyResult BuildEscapeIfStmt(const std::shared_ptr<const IfStmt>& if_stmt, bool escape_in_then,
-                                    const std::vector<StmtPtr>& pre,
-                                    const std::vector<StmtPtr>& escape_prefix_stmts,
-                                    const std::vector<ExprPtr>& escape_values, BodyResult normal_result,
-                                    int& name_counter, const Span& span) {
-  auto phi_vars = CreatePhiVars(escape_values, name_counter, span);
+                                    const std::vector<StmtPtr>& pre, BodyResult escape_result,
+                                    BodyResult normal_result, int& name_counter, const Span& span) {
+  auto phi_vars = CreatePhiVars(escape_result.yield_values, name_counter, span);
   auto phi_exprs = VarsToExprs(phi_vars);
 
-  auto escape_body = std::make_shared<ControlFlowBody>(escape_prefix_stmts, escape_values, if_stmt->span_);
+  auto escape_body = std::move(escape_result).ToBody(if_stmt->span_);
   auto normal_body = std::move(normal_result).ToBody(if_stmt->span_);
   auto then_body = escape_in_then ? escape_body : normal_body;
   auto else_body = escape_in_then ? normal_body : escape_body;
@@ -317,6 +320,9 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
       std::vector<StmtPtr> escape_scope(split.pre.begin(), split.pre.end());
       escape_scope.insert(escape_scope.end(), escape_prefix_stmts.begin(), escape_prefix_stmts.end());
       auto continue_values = ResolveYieldAtEscape(original_yield_values, escape_scope, iter_args);
+      // Lower nested continues inside the escape prefix before emitting it.
+      auto escape_result =
+          ProcessBodyForContinue(escape_prefix_stmts, iter_args, continue_values, name_counter, span);
       auto normal_stmts = CollectNormalPath(if_stmt, escape_in_then, split.post);
       // Resolve yield values considering the full normal-path scope (split.pre +
       // normal_stmts). Variables defined in split.post (now part of normal_stmts)
@@ -330,8 +336,7 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
           ProcessBodyForContinue(normal_stmts, iter_args, normal_yield_values, name_counter, span);
 
       if (original_yield_values.empty()) {
-        auto escape_body = std::make_shared<ControlFlowBody>(escape_prefix_stmts, std::vector<ExprPtr>{},
-                                                              if_stmt->span_);
+        auto escape_body = std::move(escape_result).ToBody(if_stmt->span_);
         auto filled_body = std::move(normal_result).ToBody(if_stmt->span_);
         ControlFlowBodyPtr then_body = escape_in_then ? escape_body : filled_body;
         ControlFlowBodyPtr else_body = escape_in_then ? filled_body : escape_body;
@@ -341,7 +346,7 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
         return BodyResult{std::move(split.pre), {}};
       }
 
-      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, escape_prefix_stmts, continue_values,
+      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, std::move(escape_result),
                                std::move(normal_result), name_counter, span);
     }
 
@@ -475,6 +480,9 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
       std::vector<StmtPtr> escape_scope(split.pre.begin(), split.pre.end());
       escape_scope.insert(escape_scope.end(), escape_prefix_stmts.begin(), escape_prefix_stmts.end());
       auto break_values = build_break_values(escape_scope);
+      // Lower nested breaks inside the escape prefix before emitting it.
+      auto escape_result =
+          ProcessBodyForBreak(escape_prefix_stmts, break_var, iter_args, break_values, name_counter, span);
       auto normal_stmts = CollectNormalPath(if_stmt, escape_in_then, split.post);
       // Resolve yield values considering the full normal-path scope so that
       // variables defined in split.post (now part of normal_stmts) are kept.
@@ -484,10 +492,9 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
       auto normal_result =
           ProcessBodyForBreak(normal_stmts, break_var, iter_args, normal_yield_values, name_counter, span);
 
-      auto escape_stmts = escape_prefix_stmts;
       auto prefix = break_prefix();
-      escape_stmts.insert(escape_stmts.end(), prefix.begin(), prefix.end());
-      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, escape_stmts, break_values,
+      escape_result.stmts.insert(escape_result.stmts.end(), prefix.begin(), prefix.end());
+      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, std::move(escape_result),
                                std::move(normal_result), name_counter, span);
     }
 
