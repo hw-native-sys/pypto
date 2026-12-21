@@ -5205,6 +5205,47 @@ def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, externa
     patched_setup["worker"].release_buffer.assert_called_once()
 
 
+def test_cold_persistent_domain_failure_blocks_held_submission(patched_setup):
+    compiled = _fake_compiled([_param("a", [16, 16])], [])
+    patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
+    failed = _ControlledNativeHandle()
+    submit = patched_setup["submit_dispatch"]
+    submit.side_effect = [failed, _ImmediateNativeHandle()]
+    with DistributedWorker(compiled, persistent=True) as worker:
+        arg = _resident(worker, (16, 16))
+        first = worker.submit(compiled, arg)
+        failed.complete(RuntimeError("domain creation failed"))
+        with pytest.raises(RuntimeError, match="domain creation failed"):
+            worker.submit(compiled, arg)
+        assert submit.call_count == 1
+        assert first.done
+
+
+def test_releasing_second_domain_preserves_shared_predecessor_error(patched_setup):
+    params = [
+        _ParamInfo(name, ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)
+        for name in ("x", "y")
+    ]
+    compiled = _fake_compiled(params, [])
+    compiled.platform = "a2a3"
+    entry, _ = patched_setup["load_entry"].return_value
+    entry._window_requirements = {i: (True, (), None) for i in range(2)}
+    failed, cancelled = _ControlledNativeHandle(), _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [failed, cancelled]
+    with DistributedWorker(compiled) as worker:
+        x = _external_window_domain(worker, 10)
+        y = _external_window_domain(worker, 11)
+        with pytest.raises(RuntimeError, match="device error"):
+            with y:
+                worker.submit(compiled, x.tensor("table"), x.tensor("table"))
+                worker.submit(compiled, x.tensor("table"), y.tensor("table"))
+                failed.complete(RuntimeError("device error"))
+                cancelled.complete(RuntimeError("predecessor failed"))
+        assert not worker._active_dispatch_handles
+        assert y._native.freed
+        assert not x._native.freed
+
+
 def test_shared_window_with_new_internal_domain_waits_before_allocation(patched_setup):
     """A held callback cannot allocate its own device domain."""
     param = _ParamInfo("a", ParamDirection.InOut, (4,), DataType.FP32, "ND", is_distributed=True)

@@ -132,6 +132,7 @@ class _DispatchFrame:
     slot_id: int
     external_domains: tuple[CommDomain, ...] = ()
     retained_domain_prefix: str = ""
+    predecessor: DistributedRunHandle | None = None
     in_use: bool = False
     tensors: dict[str, Any] = field(default_factory=dict[str, Any])
     keepalive: list[Any] = field(default_factory=list[Any])
@@ -141,6 +142,7 @@ class _DispatchFrame:
     def clear(self) -> None:
         self.external_domains = ()
         self.retained_domain_prefix = ""
+        self.predecessor = None
         self.tensors.clear()
         self.keepalive.clear()
         self.handle = None
@@ -2253,6 +2255,7 @@ class DistributedWorker(Worker):
         self._swimlane_session = f"session-{uuid.uuid4().hex}"
         self._swimlane_session_dirs: set[Path] = set()
         self._persistent_error: BaseException | None = None
+        self._ready_domain_prefixes: set[str] = set()
         self._init_external_domains()
         self._dispatch_cv = threading.Condition()
         self._dispatch_frames = [_DispatchFrame(slot_id) for slot_id in range(2)]
@@ -2525,6 +2528,8 @@ class DistributedWorker(Worker):
         with self._dispatch_cv:
             self._active_dispatch_handles.discard(handle)
             if frame.handle is handle:
+                if frame.retained_domain_prefix and error is None and not abandoned:
+                    self._ready_domain_prefixes.add(frame.retained_domain_prefix)
                 if error is not None:
                     for domain in frame.external_domains:
                         if domain._state is DomainState.LIVE:
@@ -2560,14 +2565,14 @@ class DistributedWorker(Worker):
             for prior in self._dispatch_frames:
                 if prior is frame or prior.handle is None:
                     continue
-                if domain_prefix and domain_prefix == prior.retained_domain_prefix:
-                    return prior.handle._native_handle
-                if not any(domain in prior.external_domains for domain in frame.external_domains):
+                same_internal = bool(domain_prefix) and domain_prefix == prior.retained_domain_prefix
+                if not same_internal and not any(d in prior.external_domains for d in frame.external_domains):
                     continue
-                if not domain_prefix:
+                if not domain_prefix or (same_internal and domain_prefix in self._ready_domain_prefixes):
+                    frame.predecessor = prior.handle
                     return prior.handle._native_handle
-                # A different HOST entry may need to allocate new internal
-                # domains. Simpler forbids device control in a held callback.
+                # The first run can lose its newly allocated domains on failure.
+                # Confirm creation before reuse. A held callback cannot allocate.
                 previous = prior.handle
                 break
             else:
@@ -3779,12 +3784,16 @@ class DistributedWorker(Worker):
 
     def _domain_handles(self, domain: CommDomain) -> list[DistributedRunHandle]:
         with self._dispatch_cv:
-            handles = [
-                frame.handle
-                for frame in self._dispatch_frames
-                if frame.handle is not None and domain in frame.external_domains
-            ]
-        # A newer run can reuse an earlier slot. Drain its predecessor first to retain the original error.
+            handles: set[DistributedRunHandle] = set()
+            for frame in self._dispatch_frames:
+                if frame.handle is None or domain not in frame.external_domains:
+                    continue
+                handles.add(frame.handle)
+                # A run using X and Y can depend on an older run using only X.
+                # Draining Y must report that failure before the resulting cancellation.
+                if frame.predecessor is not None and frame.predecessor in self._active_dispatch_handles:
+                    handles.add(frame.predecessor)
+        # A newer run can reuse an earlier slot.
         return sorted(handles, key=lambda handle: handle._dispatch_id)
 
     def create_comm_domain(

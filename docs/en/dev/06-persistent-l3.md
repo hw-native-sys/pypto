@@ -84,10 +84,13 @@ can start the next run while a peer still reads the previous run's window.
 For a shared external domain or a repeated persistent internal domain, PyPTO
 passes the earlier native handle as `success_predecessor`. The next graph
 can be prepared early, but its device work waits for success on every rank.
-When the next entry also needs a fresh internal allocation, PyPTO first waits
-outside the callback because a held callback cannot allocate device resources.
-Domain release rejects new uses and drains its accepted dispatches before freeing the ordering
-buffers. Worker close drains all accepted dispatches. Cold reload requires callers to
+PyPTO waits for the first successful dispatch before treating its persistent
+domains as reusable. It also waits outside the callback when the next entry
+needs a fresh internal allocation, because a held callback cannot allocate
+device resources.
+Domain release rejects new uses and drains accepted dispatches and their
+active predecessors in submission order before freeing the ordering buffers.
+This preserves the original failure even when another domain is released first. Worker close drains all accepted dispatches. Cold reload requires callers to
 create the runtime resources and supply the windows again.
 
 An interrupted wait keeps the dispatch arguments and its domain alive. If native cancellation cannot confirm completion, the worker retains them until native teardown succeeds.
