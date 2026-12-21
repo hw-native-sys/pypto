@@ -140,7 +140,7 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   // MaterializeRuntimeScopes so the classified IR is exactly the IR
   // orchestration codegen lowers.
   pipeline.AddPass(ir::pass::ClassifyIterArgCarry());
-  // Insert a whole-tensor system.cacheinvalid + GM system.fence between
+  // Insert the required system.cacheinvalid + GM system.fence between
   // each publishing write and the pld.system.notify that releases it
   // (data-before-signal, required by the latest PTOAS). Runs dead last,
   // after every statement-reordering pass, so the inserted ops stay

@@ -104,12 +104,19 @@ Before an A5 `pld.tile.put_async` reads a local GM source, including a window-ba
 
 The structural part of the pass places the following publication and signal markers.
 
-- **after each local publishing write** — a `tile.store` or `tensor.write` into a
-  window-bound destination, or a `get` into a window-bound local destination: a
-  **region** `system.cacheinvalid` at the target's base address,
-  **immediately followed by a `system.fence`**;
-- **after each remote publishing write** — `remote_store` / `put`: only a
-  `system.fence`;
+- **after each local publishing write** — a `tile.store`, cached scalar
+  `tensor.write`, or `get` into a window-bound local destination: a **region**
+  `system.cacheinvalid` **immediately followed by a `system.fence`**. For a
+  cached scalar `tensor.write`, the marker uses a unit `[1, ...]` shape at the
+  write's own coordinates so the single-line DCCI cleans the cache line actually
+  dirtied by the store (falling back to untagged whole-GM `system.cacheinvalid()`
+  if coordinates cannot be reused purely). DMA `tile.store` and `get` markers
+  keep the base-address form; any local publishing write targeting an MX-layout
+  window (notably `tile.store` into `MX_A_ZZ` / `MX_B_NN`) falls back to untagged
+  whole-GM `system.cacheinvalid()` because region `system.cacheinvalid` rejects
+  MX layouts;
+- **after each bypass / remote publishing write** — `remote_store`, `put`, or a
+  `DCACHE_BYPASS` scalar `tensor.write` to a window: only a `system.fence`;
 - **after each opaque publishing write** — a `Submit`, or a call to an
   unregistered user function whose body is not analysed here (no single
   addressable region): a conservative **whole-GM** `system.cacheinvalid()` +
@@ -179,8 +186,18 @@ failure mode is silent. While the pin was on ptoas 0.50 the publish-side region
 `cacheinvalid` emitted no call at all (`hw-native-sys/PTOAS#995`), so it never
 reached the device, and the distributed suite stayed green throughout.
 
-The inserted region `cacheinvalid` uses the target's full shape and zero offsets.
-Only the line containing the base address is invalidated, regardless of shape.
+A region `cacheinvalid` invalidates only the single 64-byte cache line
+containing its partition's starting address, regardless of shape. For cached scalar
+`tensor.write` into a window-bound destination, the pass therefore uses a
+unit `[1, ...]` shape at the write's own coordinates (falling back to untagged
+whole-GM `system.cacheinvalid()` when the coordinates contain impure expressions).
+A `DCACHE_BYPASS` scalar `tensor.write` to a window bypasses the producer's scalar
+D-cache directly to GM and emits `system.fence()` only, matching `remote_store` /
+`put` and preserving `VerifyScalarStaleReads` parity with plain tensors. For DMA
+`tile.store` and `get`, the pass keeps the target's full shape at all-zero offsets.
+Because region `system.cacheinvalid` rejects MX layouts, any local publishing
+write targeting an MX-layout window (notably `tile.store` into `MX_A_ZZ` /
+`MX_B_NN`) falls back to untagged whole-GM `system.cacheinvalid()`.
 
 ### Markers land where the write / wait / notify is (always in scope)
 
@@ -212,8 +229,8 @@ this pass sees is exactly what codegen lowers.
 
 | Case | cacheinvalid | fence |
 | ---- | ------------ | ----- |
-| `tile.store` into a window-bound `DistributedTensorType` (a peer can `remote_load` it) | pass (local region, dst arg 2) | pass |
-| `tensor.write` into a window-bound `DistributedTensorType` (scalar write, kept unconverted by `ConvertTensorToTileOps`) | pass (local region, dst arg 0) | pass |
+| `tile.store` into a window-bound `DistributedTensorType` (a peer can `remote_load` it) | pass (local region, dst arg 2; whole-GM if MX layout) | pass |
+| `tensor.write` into a window-bound `DistributedTensorType` (scalar write, kept unconverted by `ConvertTensorToTileOps`) | cached: pass (unit region at write indices; whole-GM if impure); `DCACHE_BYPASS`: none | pass |
 | `pld.tile.get` / `pld.tensor.get` into a window-bound `DistributedTensorType` destination | pass (local region, dst arg 0) | pass |
 | `pld.tile.remote_store` (direct UB-to-GM peer `TSTORE`) | none (bypasses scalar D-cache) | **pass** |
 | `pld.tile.put` / `pld.tensor.put` (peer-offset DMA write) | none (DMA bypasses scalar D-cache) | **pass** |
@@ -230,9 +247,9 @@ whose body contains only `pld.system.wait` through seq/if nesting — **at least
 one** — with memory-inert control expressions; a wait-free loop is not a pure
 wait-loop):
 
-- at each **local publishing write**, append `region cacheinvalid; fence`;
-- at each **remote publishing write** (`remote_store` / `put`), append `fence`
-  only;
+- at each **local publishing write**, append `region cacheinvalid; fence` (falling back to untagged whole-GM `cacheinvalid(); fence` for MX-layout targets or impure scalar coordinates);
+- at each **bypass / remote publishing write** (`remote_store` / `put` /
+  `DCACHE_BYPASS` scalar `tensor.write` to a window), append `fence` only;
 - at each **wait**, append `cacheinvalid()` — **batched**: a pure wait-loop shares
   ONE whole-GM `cacheinvalid()` after the loop, and a run of consecutive waits
   shares ONE after the run. No memory access occurs between the waits, so an
@@ -256,9 +273,14 @@ store(win); for: notify               -> store(win); cacheinvalid(win); fence; f
 for: { notify; store(win) }           -> for: { notify; store(win); cacheinvalid(win); fence }
 ```
 
-An existing region `cacheinvalid` **immediately followed by a fence** after a
-write, and an existing whole-GM cacheinvalid immediately after a wait, are
-recognized and **not duplicated**, so the pass is idempotent.
+An existing `cacheinvalid` immediately after a write is recognized and **not
+duplicated** only when it covers the required address — either an untagged
+whole-GM `system.cacheinvalid()` or a region `cacheinvalid` on the target (or
+its direct write-result alias) whose offsets match the release address (a
+mismatched offset or an elidable `comm_acquire=True` marker does not suppress
+publication; if the matching marker is missing a trailing `system.fence`, only
+the fence is appended). An existing whole-GM `cacheinvalid` immediately after a
+wait is likewise reused, so the pass stays idempotent.
 
 ## Codegen interaction
 
