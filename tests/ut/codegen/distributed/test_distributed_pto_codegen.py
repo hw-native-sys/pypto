@@ -1162,6 +1162,159 @@ def test_remote_store_rank3_implicit_column_vector_matches_local_view_strides():
     assert all("{layout = #pto.layout<dn>}" in line for line in rank3_views), rank3_views
 
 
+def test_window_scalar_write_publishes_written_line_before_notify():
+    """Window scalar writes at nonzero/dynamic/strided offsets emit a unit-shaped
+    partition_view at the written coordinates feeding pto.cmo.cacheinvalid before
+    the GM fence and tnotify (distinct from the signal partition_view)."""
+
+    @pl.program
+    class ConstOffset:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            payload: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(payload, [0, 16], val)
+            pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    mlir = _generate_mlir(ConstOffset)
+    lines = [line.strip() for line in mlir.splitlines()]
+    store_idx = next(i for i, line in enumerate(lines) if "pto.store " in line)
+    cmo_idx = next(i for i, line in enumerate(lines) if "pto.cmo.cacheinvalid " in line)
+    fence_idx = next(
+        i for i, line in enumerate(lines) if "pto.fence.barrier_all #pto.fence_scope<gm>" in line
+    )
+    notify_idx = next(i for i, line in enumerate(lines) if "pto.comm.tnotify(" in line)
+    assert store_idx < cmo_idx < fence_idx < notify_idx, mlir
+    assert "single_cache_line" in lines[cmo_idx]
+    assert "!pto.partition_tensor_view<1x1xi32>" in lines[cmo_idx], lines[cmo_idx]
+    cmo_ssa = re.search(r"pto\.cmo\.cacheinvalid\s+(%\S+)\s+single_cache_line", lines[cmo_idx])
+    assert cmo_ssa is not None, lines[cmo_idx]
+    pv_line = next(line for line in lines if line.startswith(f"{cmo_ssa.group(1)} = pto.partition_view "))
+    assert "payload" in pv_line and "signal" not in pv_line, f"expected payload view, got: {pv_line}"
+    off_match = re.search(r"offsets = \[([^,]+),\s*([^\]]+)\]", pv_line)
+    assert off_match is not None, pv_line
+    row_ssa, col_ssa = off_match.group(1).strip(), off_match.group(2).strip()
+    assert row_ssa == "%c0_index" or any(
+        line.startswith(f"{row_ssa} = arith.constant 0 : index") for line in lines
+    ), f"expected row offset 0 for {row_ssa}, pv_line={pv_line}\n{mlir}"
+    assert any(line.startswith(f"{col_ssa} = arith.constant 16 : index") for line in lines), (
+        f"expected col offset 16 for {col_ssa}, pv_line={pv_line}\n{mlir}"
+    )
+
+    @pl.program
+    class DynamicAndStrided:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            payload: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            idx: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            sub = pl.tensor.view(payload, [1, 16], offsets=[0, 1], steps=[1, 2])
+            pl.write(sub, [0, idx], val)
+            pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    dyn_mlir = _generate_mlir(DynamicAndStrided)
+    dyn_lines = [line.strip() for line in dyn_mlir.splitlines()]
+    d_store = next(i for i, line in enumerate(dyn_lines) if "pto.store " in line)
+    d_cmo = next(i for i, line in enumerate(dyn_lines) if "pto.cmo.cacheinvalid " in line)
+    d_fence = next(
+        i for i, line in enumerate(dyn_lines) if "pto.fence.barrier_all #pto.fence_scope<gm>" in line
+    )
+    d_notify = next(i for i, line in enumerate(dyn_lines) if "pto.comm.tnotify(" in line)
+    assert d_store < d_cmo < d_fence < d_notify, dyn_mlir
+    assert (
+        "single_cache_line" in dyn_lines[d_cmo] and "!pto.partition_tensor_view<1x1xi32>" in dyn_lines[d_cmo]
+    )
+    dyn_ssa = re.search(r"pto\.cmo\.cacheinvalid\s+(%\S+)\s+single_cache_line", dyn_lines[d_cmo])
+    assert dyn_ssa is not None, dyn_lines[d_cmo]
+    dyn_pv = next(line for line in dyn_lines if line.startswith(f"{dyn_ssa.group(1)} = pto.partition_view "))
+    pv_src = re.search(r"pto\.partition_view\s+(%\S+),\s*offsets = \[([^,]+),\s*([^\]]+)\]", dyn_pv)
+    assert pv_src is not None, dyn_pv
+    view_def = next(
+        line for line in dyn_lines if line.startswith(f"{pv_src.group(1)} = pto.make_tensor_view ")
+    )
+    assert "strides = [" in view_def and "%c2_index" in view_def, (
+        f"expected strided sub tensor_view, got: {view_def}\n{dyn_mlir}"
+    )
+    view_ptr = re.search(r"pto\.make_tensor_view\s+(%\S+),", view_def)
+    assert view_ptr is not None, view_def
+    assert any(line.startswith(f"{view_ptr.group(1)} = pto.addptr ") for line in dyn_lines), (
+        f"expected offset subview base pointer via pto.addptr, got: {view_def}\n{dyn_mlir}"
+    )
+    dyn_row = pv_src.group(2).strip()
+    assert dyn_row == "%c0_index" or any(
+        line.startswith(f"{dyn_row} = arith.constant 0 : index") for line in dyn_lines
+    ), f"expected row offset 0 for {dyn_row}, got: {dyn_pv}\n{dyn_mlir}"
+    dyn_col = pv_src.group(3).strip()
+    assert dyn_col != "%c0_index" and not any(
+        line.startswith(f"{dyn_col} = arith.constant ") for line in dyn_lines
+    ), f"expected dynamic col offset, got: {dyn_pv}\n{dyn_mlir}"
+
+    @pl.program
+    class Rank1Window:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            payload: pld.DistributedTensor[[64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(payload, [16], val)
+            pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    r1_mlir = _generate_mlir(Rank1Window)
+    r1_lines = [line.strip() for line in r1_mlir.splitlines()]
+    r1_cmo = next(line for line in r1_lines if "pto.cmo.cacheinvalid " in line)
+    assert "single_cache_line" in r1_cmo and "!pto.partition_tensor_view<1xi32>" in r1_cmo, r1_cmo
+    r1_ssa = re.search(r"pto\.cmo\.cacheinvalid\s+(%\S+)\s+single_cache_line", r1_cmo)
+    assert r1_ssa is not None, r1_cmo
+    r1_pv = next(line for line in r1_lines if line.startswith(f"{r1_ssa.group(1)} = pto.partition_view "))
+    r1_off = re.search(r"offsets = \[([^\]]+)\]", r1_pv)
+    assert r1_off is not None, r1_pv
+    assert any(
+        line.startswith(f"{r1_off.group(1).strip()} = arith.constant 16 : index") for line in r1_lines
+    ), f"expected 1D offset 16, pv={r1_pv}\n{r1_mlir}"
+
+
+def test_window_scalar_bypass_write_bundle_emits_fence_only_without_cmo():
+    """On A5, DCACHE_BYPASS scalar window write lowers via st_dev + GM fence + tnotify with no CMO."""
+
+    @pl.program
+    class BypassWindowWrite:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            payload: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.tensor.write(payload, [0, 16], val, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    pm = PassManager.get_strategy(OptimizationStrategy.Default)
+    opt = pm.run_passes(BypassWindowWrite)
+    bundle = codegen.PTOCodegen().generate_bundle(opt)
+    lines = [line.strip() for line in bundle.caller_source.splitlines()]
+    st_idx = next(i for i, line in enumerate(lines) if "func.call @__pypto_st_dev_" in line)
+    fence_idx = next(
+        i for i, line in enumerate(lines) if "pto.fence.barrier_all #pto.fence_scope<gm>" in line
+    )
+    notify_idx = next(i for i, line in enumerate(lines) if "pto.comm.tnotify(" in line)
+    assert st_idx < fence_idx < notify_idx, bundle.caller_source
+    assert not any("pto.cmo.cacheinvalid" in line for line in lines), bundle.caller_source
+
+
 def test_notify_emits_comm_tnotify_with_attr():
     """notify codegen emits pto.comm.tnotify with #pto<notify_op …> attr."""
 

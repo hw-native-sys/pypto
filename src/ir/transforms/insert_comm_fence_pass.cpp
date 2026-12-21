@@ -30,11 +30,18 @@
  *
  * The pass inserts these communication markers:
  *
- *   - after each **local publishing write** (window-bound `tile.store`, or `get`
- *     into a local destination): a region `system.cacheinvalid` at
- *     the destination base followed **immediately** by a GM `system.fence`.
- *   - after each **remote publishing write** (`remote_store` / `put`): only a GM
- *     `system.fence`. Both transfers bypass the producer scalar data cache.
+ *   - after each **local publishing write** (window-bound `tile.store`, cached
+ *     scalar `tensor.write`, or `get` into a local destination): a region
+ *     `system.cacheinvalid` followed **immediately** by a GM `system.fence`
+ *     (unit shape `[1, ..., 1]` at the write indices for cached `tensor.write`
+ *     with whole-GM fallback for impure indices; full-shape zero-offset base
+ *     region for DMA `tile.store` / `get`; and untagged whole-GM fallback for
+ *     any local publishing write whose target uses an MX layout, notably
+ *     `tile.store` into `MX_A_ZZ` / `MX_B_NN` windows, since region
+ *     `system.cacheinvalid` rejects MX layouts).
+ *   - after each **bypass / remote publishing write** (`remote_store` / `put` /
+ *     `DCACHE_BYPASS` scalar `tensor.write` to a window): only a GM
+ *     `system.fence`. These transfers bypass the producer scalar data cache.
  *   - after a **signal wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
  *     communication acquire. In kernels with GET waits or A5 HBG cached GM accesses,
  *     emit a non-elidable invalidate. The latter kernels also invalidate
@@ -60,11 +67,13 @@
  *   store(win); notify           -> store(win); cacheinvalid(win); fence; notify
  *   wait; read                   -> wait; cacheinvalid(comm_acquire=True); read
  *
- * The region cacheinvalid uses the target's full shape and zero offsets.
- * Only the cache line containing the starting address is invalidated.
+ * PTOAS lowers a region `system.cacheinvalid` to a single-line DCCI at the
+ * partition view's starting address, so cached scalar `tensor.write` must pass
+ * its actual coordinates (with unit shape `[1, ..., 1]`).
  *
- * Idempotent: a write already followed by its region cacheinvalid + fence, and a
- * wait already followed by a whole-GM cacheinvalid, are left alone. Runs last in
+ * Idempotent: a write already followed by a matching untagged cacheinvalid +
+ * fence (reusing matching offsets or untagged whole-GM, never `comm_acquire`),
+ * and a wait already followed by a whole-GM cacheinvalid, are left alone. Runs last in
  * the Default pipeline (after all statement-reordering passes) so the inserted ops
  * stay adjacent through codegen.
  */
@@ -101,6 +110,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
@@ -432,13 +442,12 @@ bool IsPublishingStmt(const StmtPtr& stmt) {
   return As<Submit>(value) || op_predicates::IsPublishingWrite(As<Call>(value));
 }
 
-// The local destination tensor of a publishing write, whose cache lines this pass
-// invalidates after it (a region `system.cacheinvalid(target)` addresses `target`'s
-// local base). Correct for a local-window store (`tile.store`), a scalar write
-// (`tensor.write`), or a peer-read into a local destination (`get`).
-// The **remote** writes `remote_store` / `put` land at
-// a peer-offset address (`local_ptr + delems(peer)`) that a local-target
-// cacheinvalid cannot address, so they return null here — see `IsRemoteWrite`.
+// The local destination tensor of a publishing write that requires cache
+// maintenance before `system.fence`: a local-window `tile.store`, a cached
+// scalar `tensor.write`, or a peer-read into a local destination (`get`).
+// Remote writes (`remote_store` / `put`) and `DCACHE_BYPASS` scalar window
+// writes bypass the issuing core's scalar D-cache directly to GM, so they
+// return null here and take the fence-only path (`IsFenceOnlyPublishWrite`).
 ExprPtr PublishingWriteTarget(const CallPtr& call) {
   if (!call || !call->op_) return nullptr;
   if (IsOp(call, "pld.tile.get") || IsOp(call, "pld.tensor.get")) {
@@ -447,16 +456,18 @@ ExprPtr PublishingWriteTarget(const CallPtr& call) {
   if (IsOp(call, "tile.store")) {
     return call->args_.size() > 2 ? call->args_[2] : nullptr;  // (tile, indices, dst)
   }
-  if (IsOp(call, "tensor.write")) {
+  if (IsOp(call, "tensor.write") && !op_predicates::IsDCacheBypassWrite(call)) {
     return call->args_.empty() ? nullptr : call->args_[0];  // (dst, indices, value)
   }
-  return nullptr;  // remote_store / put -> remote write, see IsRemoteWrite
+  return nullptr;  // remote_store / put / DCACHE_BYPASS tensor.write -> see IsFenceOnlyPublishWrite
 }
 
-// Remote writes use a peer-offset GM address. The pass inserts their release fence.
-bool IsRemoteWrite(const CallPtr& call) {
+// Publishing writes that bypass the issuing core's scalar D-cache directly to GM
+// (remote transfers and `DCACHE_BYPASS` scalar window writes) need only a GM fence.
+bool IsFenceOnlyPublishWrite(const CallPtr& call) {
   if (!call || !call->op_) return false;
-  return IsOp(call, "pld.tile.remote_store") || IsOp(call, "pld.tile.put") || IsOp(call, "pld.tensor.put");
+  return IsOp(call, "pld.tile.remote_store") || IsOp(call, "pld.tile.put") || IsOp(call, "pld.tensor.put") ||
+         (op_predicates::IsPublishingWrite(call) && op_predicates::IsDCacheBypassWrite(call));
 }
 
 // A target tensor usable for cacheinvalid: a `Var`-like with a `TensorType`.
@@ -467,27 +478,121 @@ VarPtr AsInvalidatableTarget(const ExprPtr& target) {
   return var;
 }
 
-// The invalidatable target of `stmt` if it is a publishing write, else null.
-ExprPtr WriteTargetToInvalidate(const StmtPtr& stmt) {
-  if (!IsPublishingStmt(stmt)) return nullptr;
-  auto target = PublishingWriteTarget(GetCallFromStmt(stmt));
-  return AsInvalidatableTarget(target) ? target : nullptr;
+// Pure scalar coordinate check: ensures an index expression can be safely
+// reused in an emitted `system.cacheinvalid` and compared structurally for
+// idempotency without re-evaluating GM loads or side-effecting calls.
+class PureCoordinateChecker : public IRVisitor {
+ public:
+  static bool IsPure(const ExprPtr& expr) {
+    if (!expr) return false;
+    PureCoordinateChecker checker;
+    checker.VisitExpr(expr);
+    return checker.pure_;
+  }
+
+  static bool AllPure(const std::vector<ExprPtr>& exprs) {
+    PureCoordinateChecker checker;
+    for (const auto& expr : exprs) {
+      if (!expr) return false;
+      checker.VisitExpr(expr);
+      if (!checker.pure_) return false;
+    }
+    return true;
+  }
+
+  void VisitExpr(const ExprPtr& expr) override {
+    if (!pure_ || !expr || !visited_.insert(expr.get()).second) return;
+    IRVisitor::VisitExpr(expr);
+  }
+
+ protected:
+  // SSA Vars and IterArgs are already bound; reusing them never re-evaluates
+  // defining expressions or loop initializers (preventing O(2^D) walks).
+  void VisitExpr_(const VarPtr&) override {}
+  void VisitExpr_(const IterArgPtr&) override {}
+  void VisitExpr_(const SubmitPtr&) override { pure_ = false; }
+
+  void VisitExpr_(const CallPtr& op) override {
+    if (!op || !op->op_ || As<GlobalVar>(op->op_) || !op->kwargs_.empty() || !op->attrs_.empty() ||
+        !IsA<ScalarType>(op->GetType())) {
+      pure_ = false;
+      return;
+    }
+    // Only allowlist referentially transparent, side-effect-free scalar queries.
+    // Do NOT admit ExecutionMemoryAccessEvidence::NoAccess broadly: SIMT warp
+    // collectives (vote/shuffle/redux) are NoAccess yet cannot be safely duplicated.
+    const bool pure_call = IsOp(op, "tensor.get_block_idx") || IsOp(op, "tensor.get_block_num") ||
+                           IsOp(op, "tensor.get_subblock_idx") || IsOp(op, "tile.get_block_idx") ||
+                           IsOp(op, "tile.get_block_num") || IsOp(op, "tile.get_subblock_idx") ||
+                           IsOp(op, "tensor.dim") || IsOp(op, "pld.system.rank") ||
+                           IsOp(op, "pld.system.nranks");
+    if (!pure_call) {
+      pure_ = false;
+      return;
+    }
+    IRVisitor::VisitExpr_(op);
+  }
+
+ private:
+  bool pure_ = true;
+  std::unordered_set<const Expr*> visited_;
+};
+
+struct LocalRelease {
+  ExprPtr target;
+  ExprPtr target_alias;         // Direct write-result alias when `stmt` is an AssignStmt.
+  MakeTuplePtr scalar_indices;  // Exact written coordinates for `tensor.write` (unit region).
+  bool whole_gm_fallback = false;
+};
+
+bool SupportsRegionCacheInvalid(const TensorTypePtr& tensor_type) {
+  return tensor_type && (!tensor_type->tensor_view_ || !IsMxTensorLayout(tensor_type->tensor_view_->layout));
+}
+
+// Describe the local cache maintenance required after a publishing write, or
+// nullopt if `stmt` is not a local publishing write with an invalidatable target.
+std::optional<LocalRelease> GetLocalRelease(const StmtPtr& stmt) {
+  if (!IsPublishingStmt(stmt)) return std::nullopt;
+  auto call = GetCallFromStmt(stmt);
+  auto target = PublishingWriteTarget(call);
+  auto var = AsInvalidatableTarget(target);
+  if (!var) return std::nullopt;
+
+  LocalRelease release;
+  release.target = target;
+  if (auto assign = As<AssignStmt>(stmt); assign && assign->var_) {
+    if (auto aliased = ResultAliasedArgIndex(call);
+        aliased && *aliased < call->args_.size() && call->args_[*aliased].get() == target.get()) {
+      release.target_alias = assign->var_;
+    }
+  }
+
+  auto tensor_type = AsTensorTypeLike(var->GetType());
+  if (!SupportsRegionCacheInvalid(tensor_type)) {
+    release.whole_gm_fallback = true;
+    return release;
+  }
+
+  if (IsOp(call, "tensor.write")) {
+    // PTOAS lowers region `system.cacheinvalid` to a single-line DCCI at the
+    // partition's starting address, regardless of shape. Scalar stores write an
+    // element at `indices`, so we must address that element's cache line rather
+    // than the tensor's all-zero base. Fall back to whole-GM maintenance if the
+    // coordinates cannot be safely reused without duplicating side effects.
+    auto indices = call->args_.size() > 1 ? As<MakeTuple>(call->args_[1]) : nullptr;
+    if (indices && indices->elements_.size() == tensor_type->shape_.size() &&
+        PureCoordinateChecker::AllPure(indices->elements_)) {
+      release.scalar_indices = indices;
+    } else {
+      release.whole_gm_fallback = true;
+    }
+  }
+  return release;
 }
 
 bool IsLeafOp(const StmtPtr& stmt, const char* op_name) {
   auto call = GetCallFromStmt(stmt);
   return call && !As<GlobalVar>(call->op_) && IsOp(call, op_name);
-}
-
-// True if `stmt` is a region `system.cacheinvalid` whose target Var is `target`.
-bool IsCacheInvalidFor(const StmtPtr& stmt, const ExprPtr& target) {
-  auto call = GetCallFromStmt(stmt);
-  if (!call || As<GlobalVar>(call->op_) || !IsOp(call, "system.cacheinvalid") || call->args_.empty()) {
-    return false;
-  }
-  auto have = AsVarLike(call->args_[0]);
-  auto want = AsVarLike(target);
-  return have && want && have.get() == want.get();
 }
 
 // True if `stmt` is a whole-GM `system.cacheinvalid` (the no-argument form).
@@ -496,25 +601,52 @@ bool IsCacheInvalidAll(const StmtPtr& stmt) {
   return call && !As<GlobalVar>(call->op_) && IsOp(call, "system.cacheinvalid") && call->args_.empty();
 }
 
-// Base-address cacheinvalid for `target` using the target's full shape at
-// all-zero offsets. Reuses the tensor type's dim exprs (in scope — the target
-// was just written), so no per-write offset SSA is needed.
-StmtPtr MakeCacheInvalid(const ExprPtr& target, const Span& span) {
-  auto var = AsInvalidatableTarget(target);
-  INTERNAL_CHECK_SPAN(var, span)
-      << "Internal error: cacheinvalid target must be a tensor Var (checked before insert)";
-  auto tensor_type = AsTensorTypeLike(var->GetType());
-  std::vector<ExprPtr> shape_elems = tensor_type->shape_;
-  std::vector<ExprPtr> zero_offsets;
-  zero_offsets.reserve(shape_elems.size());
-  for (size_t i = 0; i < shape_elems.size(); ++i) {
-    zero_offsets.push_back(std::make_shared<ConstInt>(0, DataType::INDEX, span));
+// True if `stmt` is a non-elidable whole-GM `system.cacheinvalid()` (no `comm_acquire=True`).
+bool IsUntaggedCacheInvalidAll(const StmtPtr& stmt) {
+  auto call = GetCallFromStmt(stmt);
+  return IsCacheInvalidAll(stmt) && call && !call->GetKwarg<bool>("comm_acquire", false);
+}
+
+bool MatchesReleaseTarget(const ExprPtr& candidate, const LocalRelease& release) {
+  auto have = AsVarLike(candidate);
+  if (!have) return false;
+  if (auto want = AsVarLike(release.target); want && have.get() == want.get()) return true;
+  if (auto alias = AsVarLike(release.target_alias); alias && have.get() == alias.get()) return true;
+  return false;
+}
+
+bool IsAllZeroOffsets(const std::vector<ExprPtr>& offsets, size_t rank) {
+  if (offsets.size() != rank) return false;
+  return std::all_of(offsets.begin(), offsets.end(), [](const ExprPtr& expr) {
+    auto c = As<ConstInt>(expr);
+    return c && c->value_ == 0;
+  });
+}
+
+// True if `stmt` already supplies the cache maintenance required by `release`.
+// Any untagged whole-GM `system.cacheinvalid()` satisfies every local release;
+// a tagged `comm_acquire=True` marker is elidable by PTOAS and cannot. For a
+// region `system.cacheinvalid(target, shapes, offsets)`, PTOAS lowers it to a
+// single-line DCCI at `offsets`, so `offsets` must match the release address
+// (regardless of `shapes`).
+bool MatchesLocalReleaseMarker(const StmtPtr& stmt, const LocalRelease& release) {
+  if (IsUntaggedCacheInvalidAll(stmt)) return true;
+  if (release.whole_gm_fallback) return false;
+  auto call = GetCallFromStmt(stmt);
+  if (!call || As<GlobalVar>(call->op_) || !IsOp(call, "system.cacheinvalid") || call->args_.size() != 3 ||
+      call->GetKwarg<bool>("comm_acquire", false)) {
+    return false;
   }
-  auto shapes_tuple = std::make_shared<MakeTuple>(std::move(shape_elems), span);
-  auto offsets_tuple = std::make_shared<MakeTuple>(std::move(zero_offsets), span);
-  auto call =
-      OpRegistry::GetInstance().Create("system.cacheinvalid", {target, shapes_tuple, offsets_tuple}, span);
-  return std::make_shared<EvalStmt>(call, span);
+  if (!MatchesReleaseTarget(call->args_[0], release)) return false;
+  auto have_offsets = As<MakeTuple>(call->args_[2]);
+  if (!have_offsets) return false;
+  if (release.scalar_indices) {
+    return PureCoordinateChecker::AllPure(have_offsets->elements_) &&
+           AreExprVectorsEqual(have_offsets->elements_, release.scalar_indices->elements_);
+  }
+  auto var = AsInvalidatableTarget(release.target);
+  auto tensor_type = var ? AsTensorTypeLike(var->GetType()) : nullptr;
+  return tensor_type && IsAllZeroOffsets(have_offsets->elements_, tensor_type->shape_.size());
 }
 
 StmtPtr MakeNoArgOp(const char* op_name, const Span& span) {
@@ -523,6 +655,43 @@ StmtPtr MakeNoArgOp(const char* op_name, const Span& span) {
 
 // Whole-GM cacheinvalid: the no-argument form of `system.cacheinvalid`.
 StmtPtr MakeCacheInvalidAll(const Span& span) { return MakeNoArgOp("system.cacheinvalid", span); }
+
+// Emit the `system.cacheinvalid` marker required by `release`:
+// - Cached/window scalar writes emit a unit-shaped `[1, ..., 1]` region at the
+//   written element's exact coordinates (so `single_cache_line` cleans the line
+//   actually dirtied by the store without exceeding tensor bounds).
+// - DMA/GET window writes keep the base-address region (full shape, zero offsets).
+// - Unaddressable/impure-index writes fall back to untagged whole-GM maintenance.
+StmtPtr MakeCacheInvalid(const LocalRelease& release, const Span& span) {
+  if (release.whole_gm_fallback) return MakeCacheInvalidAll(span);
+  auto var = AsInvalidatableTarget(release.target);
+  INTERNAL_CHECK_SPAN(var, span)
+      << "Internal error: cacheinvalid target must be a tensor Var (checked before insert)";
+  auto tensor_type = AsTensorTypeLike(var->GetType());
+  const size_t rank = tensor_type->shape_.size();
+  MakeTuplePtr shapes_tuple;
+  MakeTuplePtr offsets_tuple;
+  if (release.scalar_indices) {
+    std::vector<ExprPtr> unit_shape;
+    unit_shape.reserve(rank);
+    for (size_t i = 0; i < rank; ++i) {
+      unit_shape.push_back(std::make_shared<ConstInt>(1, DataType::INDEX, span));
+    }
+    shapes_tuple = std::make_shared<MakeTuple>(std::move(unit_shape), span);
+    offsets_tuple = std::make_shared<MakeTuple>(release.scalar_indices->elements_, span);
+  } else {
+    std::vector<ExprPtr> zero_offsets;
+    zero_offsets.reserve(rank);
+    for (size_t i = 0; i < rank; ++i) {
+      zero_offsets.push_back(std::make_shared<ConstInt>(0, DataType::INDEX, span));
+    }
+    shapes_tuple = std::make_shared<MakeTuple>(tensor_type->shape_, span);
+    offsets_tuple = std::make_shared<MakeTuple>(std::move(zero_offsets), span);
+  }
+  auto call = OpRegistry::GetInstance().Create("system.cacheinvalid",
+                                               {release.target, shapes_tuple, offsets_tuple}, span);
+  return std::make_shared<EvalStmt>(call, span);
+}
 
 StmtPtr MakeCommAcquire(const Span& span) {
   auto call = OpRegistry::GetInstance().Create("system.cacheinvalid", {}, {{"comm_acquire", true}}, span);
@@ -1291,16 +1460,13 @@ class InsertCommMarkers : public StmtOnlyMutator {
       in_pure_wait_loop_ = saved_pwl;
       if (new_child.get() != child.get()) changed = true;
       out.push_back(std::move(new_child));
-      // Publish side, local write: a region cacheinvalid + fence after it.
-      if (auto target = WriteTargetToInvalidate(child)) {
-        const bool already = i + 2 < stmts.size() && IsCacheInvalidFor(stmts[i + 1], target) &&
-                             IsLeafOp(stmts[i + 2], "system.fence");
-        if (!already) {
-          out.push_back(MakeCacheInvalid(target, child->span_));
-          out.push_back(MakeNoArgOp("system.fence", child->span_));
-          changed = true;
-        }
-      } else if (IsRemoteWrite(GetCallFromStmt(child))) {
+      // Publish side, local write: matching cacheinvalid + fence after it.
+      if (auto release = GetLocalRelease(child)) {
+        changed |= AppendReleasePair(
+            out, stmts, i, child->span_,
+            [&](const StmtPtr& cand) { return MatchesLocalReleaseMarker(cand, *release); },
+            [&]() { return MakeCacheInvalid(*release, child->span_); });
+      } else if (IsFenceOnlyPublishWrite(GetCallFromStmt(child))) {
         if (!(i + 1 < stmts.size() && IsLeafOp(stmts[i + 1], "system.fence"))) {
           out.push_back(MakeNoArgOp("system.fence", child->span_));
           changed = true;
@@ -1308,14 +1474,9 @@ class InsertCommMarkers : public StmtOnlyMutator {
       } else if (eff == Effect::kWrite) {
         // Opaque publishing write with no single addressable region — a `Submit`
         // (async task launch) or a call to an unregistered/un-analysed op. Be
-        // conservative: a whole-GM cacheinvalid + GM fence covers whatever it wrote.
-        const bool already =
-            i + 2 < stmts.size() && IsCacheInvalidAll(stmts[i + 1]) && IsLeafOp(stmts[i + 2], "system.fence");
-        if (!already) {
-          out.push_back(MakeCacheInvalidAll(child->span_));
-          out.push_back(MakeNoArgOp("system.fence", child->span_));
-          changed = true;
-        }
+        // conservative: an untagged whole-GM cacheinvalid + GM fence covers whatever it wrote.
+        changed |= AppendReleasePair(out, stmts, i, child->span_, IsUntaggedCacheInvalidAll,
+                                     [&]() { return MakeCacheInvalidAll(child->span_); });
       }
       // Consume side: a whole-GM cacheinvalid after waits, batched. A pure
       // wait-loop gets one after the loop; a run of consecutive waits shares
@@ -1352,6 +1513,30 @@ class InsertCommMarkers : public StmtOnlyMutator {
   }
 
  private:
+  // Complete a `<cacheinvalid>; <fence>` release pair immediately after `stmts[i]`.
+  // Returns true if statements were inserted; advances `i` past a reused marker
+  // when appending only its missing trailing fence.
+  template <typename Matcher, typename Maker>
+  static bool AppendReleasePair(std::vector<StmtPtr>& out, const std::vector<StmtPtr>& stmts, size_t& i,
+                                const Span& span, Matcher&& matches_marker, Maker&& make_marker) {
+    const bool has_marker = i + 1 < stmts.size() && matches_marker(stmts[i + 1]);
+    const bool has_fence = has_marker && i + 2 < stmts.size() && IsLeafOp(stmts[i + 2], "system.fence");
+    if (has_marker && !has_fence) {
+      out.push_back(stmts[i + 1]);
+      out.push_back(MakeNoArgOp("system.fence", span));
+      ++i;
+      return true;
+    }
+    if (!has_marker) {
+      out.push_back(make_marker());
+      if (!(i + 1 < stmts.size() && IsLeafOp(stmts[i + 1], "system.fence"))) {
+        out.push_back(MakeNoArgOp("system.fence", span));
+      }
+      return true;
+    }
+    return false;
+  }
+
   // Visit a body that may be a bare single statement (an `if`/`for` body without
   // an enclosing SeqStmts, e.g. `if p != me: remote_store(...)`). A SeqStmts body
   // is handled by its own visitor; a bare leaf gets its markers wrapped here.
@@ -1376,10 +1561,10 @@ class InsertCommMarkers : public StmtOnlyMutator {
     auto visited = VisitStmt(body);
     in_pure_wait_loop_ = saved_pwl;
     std::vector<StmtPtr> out{visited};
-    if (auto target = WriteTargetToInvalidate(body)) {
-      out.push_back(MakeCacheInvalid(target, body->span_));
+    if (auto release = GetLocalRelease(body)) {
+      out.push_back(MakeCacheInvalid(*release, body->span_));
       out.push_back(MakeNoArgOp("system.fence", body->span_));
-    } else if (IsRemoteWrite(GetCallFromStmt(body))) {
+    } else if (IsFenceOnlyPublishWrite(GetCallFromStmt(body))) {
       out.push_back(MakeNoArgOp("system.fence", body->span_));
     } else if (eff == Effect::kWrite) {
       // Opaque write (Submit / unregistered op): conservative whole-GM ci + fence.

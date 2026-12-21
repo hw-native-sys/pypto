@@ -13,11 +13,15 @@
 The pass enforces the ptoas data-before-signal contract with purely-local rules
 (verified on ptoas 0.50); the ``notify`` itself needs no marker:
 
-* **After every local publishing write** — a ``pl.store`` or scalar write into a
-  window-bound destination, or a ``get`` into a window-bound local destination: a
-  whole-tensor region ``pl.system.cacheinvalid(target, shape, [0, ...])``
-  immediately followed by ``pl.system.fence()``.
-* **After every remote publishing write** — ``remote_store`` / ``put``: only
+* **After every local publishing write** — a ``pl.store`` or cached scalar write
+  into a window-bound destination, or a ``get`` into a window-bound local
+  destination: a region ``pl.system.cacheinvalid(...)`` immediately followed by
+  ``pl.system.fence()`` (unit ``[1, ...]`` region at the written coordinates for
+  cached scalar ``tensor.write`` with whole-GM fallback for impure coordinates;
+  full-shape zero-offset region for DMA ``tile.store`` / ``get``; and untagged
+  whole-GM fallback for MX-layout targets).
+* **After every bypass / remote publishing write** — ``remote_store``, ``put``,
+  or ``DCACHE_BYPASS`` scalar ``tensor.write`` to a window: only
   ``pl.system.fence()``.
 * **After every opaque publishing write** — a ``Submit``, or a call to an
   unregistered user function: a whole-GM ``pl.system.cacheinvalid()`` followed by
@@ -32,6 +36,7 @@ mirroring ``test_stamp_tfree_split.py``.
 
 from textwrap import indent
 
+import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
@@ -156,7 +161,7 @@ def test_scalar_write_to_window_then_notify():
             val: pl.Scalar[pl.FP32],
         ):
             pl.write(win, [0, 0], val)
-            pl.system.cacheinvalid(win, [1, N], [0, 0])
+            pl.system.cacheinvalid(win, [1, 1], [0, 0])
             pl.system.fence()
             pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
 
@@ -2914,6 +2919,825 @@ def test_syncall_preserves_comm_acquire_tag_without_reachable_cached_consumer(as
                 _next = pl.yield_(value - 1)
 
     _assert_comm_equal(Before, Expected)
+
+
+@pytest.mark.parametrize("col", [0, 15, 16, 17, 31, 32])
+def test_window_scalar_release_cache_line_boundary(col):
+    # INT32 elements cross 64B cache lines at indices 16 and 32.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, col], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, col], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, col])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+@pytest.mark.parametrize(
+    "dtype, col",
+    [
+        pytest.param(pl.FP16, 32, id="fp16-64B"),
+        pytest.param(pl.FP32, 16, id="fp32-64B"),
+        pytest.param(pl.INT64, 8, id="int64-64B"),
+    ],
+)
+def test_window_scalar_release_dtype_boundary(dtype, col):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], dtype],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[dtype],
+        ):
+            pl.write(win, [0, col], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], dtype],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[dtype],
+        ):
+            pl.write(win, [0, col], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, col])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    ir.assert_structural_equal(_apply(Before), Expected)
+
+
+def test_window_scalar_release_dynamic_index():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            idx: pl.Scalar[pl.INDEX],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, idx], val)
+            for i in pl.range(4):
+                pl.write(win, [0, i * 2 + 1], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            idx: pl.Scalar[pl.INDEX],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, idx], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, idx])
+            pl.system.fence()
+            for i in pl.range(4):
+                pl.write(win, [0, i * 2 + 1], val)
+                pl.system.cacheinvalid(win, [1, 1], [0, i * 2 + 1])
+                pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_release_multidimensional_and_1d():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f2d(
+            self,
+            win: pld.DistributedTensor[[4, 32], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [1, 3], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def f1d(
+            self,
+            win: pld.DistributedTensor[[64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [16], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f2d(
+            self,
+            win: pld.DistributedTensor[[4, 32], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [1, 3], val)
+            pl.system.cacheinvalid(win, [1, 1], [1, 3])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def f1d(
+            self,
+            win: pld.DistributedTensor[[64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [16], val)
+            pl.system.cacheinvalid(win, [1], [16])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    ir.assert_structural_equal(_apply(Before), Expected)
+
+
+def test_window_scalar_release_strided_view(default_pass_manager):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            sub = pl.tensor.view(win, [1, 16], offsets=[0, 1], steps=[1, 2])
+            pl.write(sub, [0, 8], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            sub = pl.tensor.view(win, [1, 16], offsets=[0, 1], steps=[1, 2])
+            pl.write(sub, [0, 8], val)
+            pl.system.cacheinvalid(sub, [1, 1], [0, 8])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    _assert_pipeline_ir(Before, Expected, default_pass_manager)
+
+
+def test_window_scalar_release_rebound_alias_and_repeated_writes():
+    before = pl.parse_program(
+        """
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def f(
+        self,
+        win: pld.DistributedTensor[[1, 64], pl.INT32],
+        signal: pld.DistributedTensor[[1, 1], pl.INT32],
+        peer: pl.Scalar[pl.INT32],
+        val: pl.Scalar[pl.INT32],
+    ):
+        win2 = pl.write(win, [0, 16], val)
+        pl.system.cacheinvalid(win2, [1, 1], [0, 16])
+        pl.system.fence()
+        _win3 = pl.write(win2, [0, 32], val)
+        pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+"""
+    )
+    expected = pl.parse_program(
+        """
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def f(
+        self,
+        win: pld.DistributedTensor[[1, 64], pl.INT32],
+        signal: pld.DistributedTensor[[1, 1], pl.INT32],
+        peer: pl.Scalar[pl.INT32],
+        val: pl.Scalar[pl.INT32],
+    ):
+        win2 = pl.write(win, [0, 16], val)
+        pl.system.cacheinvalid(win2, [1, 1], [0, 16])
+        pl.system.fence()
+        _win3 = pl.write(win2, [0, 32], val)
+        pl.system.cacheinvalid(win2, [1, 1], [0, 32])
+        pl.system.fence()
+        pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+"""
+    )
+
+    after = _apply(before)
+    ir.assert_structural_equal(after, expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_release_control_flow():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            cond: pl.Scalar[pl.BOOL],
+            val: pl.Scalar[pl.INT32],
+        ):
+            if cond:
+                pl.write(win, [0, 16], val)
+            for i in pl.range(2):
+                for j in pl.range(2):
+                    win = pl.write(win, [0, 16 + i * 16 + j], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            cond: pl.Scalar[pl.BOOL],
+            val: pl.Scalar[pl.INT32],
+        ):
+            if cond:
+                pl.write(win, [0, 16], val)
+                pl.system.cacheinvalid(win, [1, 1], [0, 16])
+                pl.system.fence()
+            for i in pl.range(2):
+                for j in pl.range(2):
+                    win = pl.write(win, [0, 16 + i * 16 + j], val)
+                    pl.system.cacheinvalid(win, [1, 1], [0, 16 + i * 16 + j])
+                    pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_release_wrong_existing_offset_is_not_reused():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid(win, [1, 64], [0, 0])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, 16])
+            pl.system.fence()
+            pl.system.cacheinvalid(win, [1, 64], [0, 0])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_release_partial_existing_markers_completed():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_fence(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid(win, [1, 4], [0, 16])
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_cmo(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def existing_whole_gm(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def tagged_acquire_not_reused(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_fence(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid(win, [1, 4], [0, 16])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_cmo(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, 16])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def existing_whole_gm(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def tagged_acquire_not_reused(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, 16])
+            pl.system.fence()
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_release_impure_coordinate_uses_whole_gm_fallback():
+    # Standalone IR before FlattenCallExpr: an inline tensor.read in the index
+    # must not be duplicated into system.cacheinvalid; fall back to whole-GM.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            idx_buf: pl.Tensor[[1], pl.INDEX],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, pl.read(idx_buf, [0])], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            idx_buf: pl.Tensor[[1], pl.INDEX],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, pl.read(idx_buf, [0])], val)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_bypass_write_gets_fence_only_and_preserves_stale_read_check(default_pass_manager):
+    # DCACHE_BYPASS window write bypasses D-cache directly to GM (like remote_store):
+    # emit only system.fence() so we avoid a spurious DCCI and keep VerifyScalarStaleReads parity.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, 16], val, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+    # Mixed cached read -> DCACHE_BYPASS write -> cached read on a window must still be diagnosed.
+    @pl.program
+    class StaleWindowRead:
+        @pl.function(type=pl.FunctionType.AIV)
+        def f(
+            self,
+            win: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            old = pl.read(win, [0, 16])
+            pl.write(win, [0, 16], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], pl.read(win, [0, 16]))
+
+    with pytest.raises(pypto.Error, match="may read a stale value"):
+        default_pass_manager.run_passes(StaleWindowRead)
+
+    # Bare single-statement branch body with DCACHE_BYPASS window write gets fence-only too.
+    @pl.program
+    class BareBypass:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            cond: pl.Scalar[pl.BOOL],
+            val: pl.Scalar[pl.INT32],
+        ):
+            if cond:
+                pl.write(win, [0, 16], val, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    @pl.program
+    class BareBypassExpected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pl.InOut[pld.DistributedTensor[[1, 64], pl.INT32]],
+            cond: pl.Scalar[pl.BOOL],
+            val: pl.Scalar[pl.INT32],
+        ):
+            if cond:
+                pl.write(win, [0, 16], val, cache=pl.CachePolicy.DCACHE_BYPASS)
+                pl.system.fence()
+
+    after_bare = _apply(BareBypass)
+    ir.assert_structural_equal(after_bare, BareBypassExpected)
+    ir.assert_structural_equal(_apply(after_bare), after_bare)
+
+
+def test_mx_layout_window_tile_store_falls_back_to_whole_gm():
+    # Region system.cacheinvalid rejects MX-layout tensors, so a local publishing
+    # tile.store into an MX-layout window must fall back to untagged whole-GM + fence.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            src: pl.Tensor[[32, 128], pl.BF16],
+            win: pl.InOut[pld.DistributedTensor[[32, 4], pl.FP8E8M0, pl.MX_A_ZZ]],
+            signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            _data, scale = pl.quant_mx(pl.load(src, [0, 0], [32, 128]), group_axis=1)
+            pl.store(scale, [0, 0], win)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            src: pl.Tensor[[32, 128], pl.BF16],
+            win: pl.InOut[pld.DistributedTensor[[32, 4], pl.FP8E8M0, pl.MX_A_ZZ]],
+            signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            _data, scale = pl.quant_mx(pl.load(src, [0, 0], [32, 128]), group_axis=1)
+            pl.store(scale, [0, 0], win)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_release_iter_arg_coordinate_and_target_not_walked():
+    # An IterArg initialized from an impure pl.read(...) is already bound at loop
+    # entry; reusing it must emit a unit-shaped region without walking initValue_.
+    before = pl.parse_program(
+        """
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def f(
+        self,
+        win: pld.DistributedTensor[[1, 64], pl.INT32],
+        idx_buf: pl.Tensor[[1], pl.INDEX],
+        signal: pld.DistributedTensor[[1, 1], pl.INT32],
+        peer: pl.Scalar[pl.INT32],
+        val: pl.Scalar[pl.INT32],
+    ):
+        for _i, (cur_win, cur_idx) in pl.range(2, init_values=(win, pl.read(idx_buf, [0]))):
+            next_win = pl.write(cur_win, [0, cur_idx], val)
+            _w_out, _idx_out = pl.yield_(next_win, cur_idx)
+        pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+"""
+    )
+    expected = pl.parse_program(
+        """
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def f(
+        self,
+        win: pld.DistributedTensor[[1, 64], pl.INT32],
+        idx_buf: pl.Tensor[[1], pl.INDEX],
+        signal: pld.DistributedTensor[[1, 1], pl.INT32],
+        peer: pl.Scalar[pl.INT32],
+        val: pl.Scalar[pl.INT32],
+    ):
+        for _i, (cur_win, cur_idx) in pl.range(2, init_values=(win, pl.read(idx_buf, [0]))):
+            next_win = pl.write(cur_win, [0, cur_idx], val)
+            pl.system.cacheinvalid(cur_win, [1, 1], [0, cur_idx])
+            pl.system.fence()
+            _w_out, _idx_out = pl.yield_(next_win, cur_idx)
+        pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+"""
+    )
+
+    after = _apply(before)
+    ir.assert_structural_equal(after, expected)
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_window_scalar_release_pure_query_calls_and_bare_impure_fallback():
+    # Pure allowlisted query calls (get_block_idx, rank) stay unit-region.
+    @pl.program
+    class PureCalls:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, pl.cast(pl.get_block_idx(), pl.INDEX)], val)
+            ctx = pld.system.get_comm_ctx(win)
+            pl.write(win, [0, pl.cast(pld.system.rank(ctx), pl.INDEX)], val)
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    @pl.program
+    class PureCallsExpected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+            val: pl.Scalar[pl.INT32],
+        ):
+            pl.write(win, [0, pl.cast(pl.get_block_idx(), pl.INDEX)], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, pl.cast(pl.get_block_idx(), pl.INDEX)])
+            pl.system.fence()
+            ctx = pld.system.get_comm_ctx(win)
+            pl.write(win, [0, pl.cast(pld.system.rank(ctx), pl.INDEX)], val)
+            pl.system.cacheinvalid(win, [1, 1], [0, pl.cast(pld.system.rank(ctx), pl.INDEX)])
+            pl.system.fence()
+            pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+    after = _apply(PureCalls)
+    ir.assert_structural_equal(after, PureCallsExpected)
+    ir.assert_structural_equal(_apply(after), after)
+
+    # Bare body with impure coordinate falls back to whole-GM + fence and stays idempotent.
+    @pl.program
+    class BareImpure:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            idx_buf: pl.Tensor[[1], pl.INDEX],
+            cond: pl.Scalar[pl.BOOL],
+            val: pl.Scalar[pl.INT32],
+        ):
+            if cond:
+                pl.write(win, [0, pl.read(idx_buf, [0])], val)
+
+    @pl.program
+    class BareImpureExpected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def f(
+            self,
+            win: pld.DistributedTensor[[1, 64], pl.INT32],
+            idx_buf: pl.Tensor[[1], pl.INDEX],
+            cond: pl.Scalar[pl.BOOL],
+            val: pl.Scalar[pl.INT32],
+        ):
+            if cond:
+                pl.write(win, [0, pl.read(idx_buf, [0])], val)
+                pl.system.cacheinvalid()
+                pl.system.fence()
+
+    after_bare = _apply(BareImpure)
+    ir.assert_structural_equal(after_bare, BareImpureExpected)
+    ir.assert_structural_equal(_apply(after_bare), after_bare)
+
+
+def test_window_scalar_release_noaccess_warp_collective_falls_back_to_whole_gm():
+    # SIMT warp collectives carry ExecutionMemoryAccessEvidence::NoAccess yet must
+    # NOT be duplicated into system.cacheinvalid; fall back to whole-GM instead.
+    span = ir.Span.unknown()
+    dist_ty = ir.DistributedTensorType([1, 64], ir.DataType.INT32)
+    ib = ir.IRBuilder()
+    with ib.function("f", type=ir.FunctionType.InCore) as f:
+        win = f.param("win", dist_ty)
+        pred = f.param("pred", ir.ScalarType(ir.DataType.BOOL))
+        val = f.param("val", ir.ScalarType(ir.DataType.INT32))
+        ballot = ir.create_op_call("simt.vote_ballot", [pred], span)
+        idx = ir.Cast(ballot, ir.DataType.INDEX, span)
+        zero = ir.ConstInt(0, ir.DataType.INDEX, span)
+        ib.eval_stmt(ir.create_op_call("tensor.write", [win, ir.MakeTuple([zero, idx], span), val], span))
+    prog = ir.Program([f.get_result()], "WarpCollectiveFallback", span)
+    after = _apply(prog)
+    func = after["f"]
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    stmts = list(func.body.stmts)
+    assert len(stmts) == 3
+    assert isinstance(stmts[1], ir.EvalStmt) and isinstance(stmts[1].expr, ir.Call)
+    assert isinstance(stmts[2], ir.EvalStmt) and isinstance(stmts[2].expr, ir.Call)
+    ci = stmts[1].expr
+    assert ci.op.name == ir.get_op("system.cacheinvalid").name
+    assert len(ci.args) == 0, f"expected whole-GM fallback for simt.vote_ballot, got {ci}"
+    assert stmts[2].expr.op.name == ir.get_op("system.fence").name
+    ir.assert_structural_equal(_apply(after), after)
+
+
+def test_opaque_write_partial_marker_completion():
+    # Opaque cross-function call uses the same 3-way release completion:
+    # missing fence appends only fence, bare fence inserts only whole-GM CMO,
+    # and tagged comm_acquire=True is never reused.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def helper(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            pass
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_fence(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            self.helper(win)
+            pl.system.cacheinvalid()
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_cmo(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            self.helper(win)
+            pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def tagged_acquire(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            self.helper(win)
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.fence()
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def helper(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            pass
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_fence(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            self.helper(win)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def missing_cmo(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            self.helper(win)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def tagged_acquire(self, win: pld.DistributedTensor[[1, 64], pl.INT32]):
+            self.helper(win)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.fence()
+
+    after = _apply(Before)
+    ir.assert_structural_equal(after, Expected)
+    ir.assert_structural_equal(_apply(after), after)
 
 
 if __name__ == "__main__":

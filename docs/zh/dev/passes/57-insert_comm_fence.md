@@ -83,10 +83,15 @@ A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）
 
 发布和信号等待的结构遍历插入以下标记。
 
-- **每个本地发布写之后** —— 写入 window-bound 目标的 `tile.store` 或 `tensor.write`，
-  或写入 window-bound 本地目标的 `get`，插入一条以目标基址为起点的**区域** `system.cacheinvalid`，
-  **紧跟一条 `system.fence`**；
-- **每个远端发布写之后** —— `remote_store` / `put`：只插一条 `system.fence`；
+- **每个本地发布写之后** —— 写入 window-bound 本地目标的 `tile.store`、缓存标量 `tensor.write`
+  或 `get`，插入一条**区域** `system.cacheinvalid`，**紧跟一条 `system.fence`**。
+  其中缓存标量 `tensor.write` 使用写入自身坐标和单位形状 `[1, ...]`，确保单行 DCCI 精确冲刷
+  实际被写脏的缓存行（若坐标含不纯表达式则回退为无标签全 GM `system.cacheinvalid()`）；
+  DMA `tile.store` 与 `get` 沿用基址形式；由于区域 `system.cacheinvalid` 不支持 MX 布局，
+  任何写入 MX 布局窗口的本地发布写（尤其是写入 `MX_A_ZZ` / `MX_B_NN` 的 `tile.store`）
+  都会回退为无标签全 GM `system.cacheinvalid()`；
+- **每个旁路 / 远端发布写之后** —— `remote_store`、`put` 或写入窗口的 `DCACHE_BYPASS`
+  标量 `tensor.write`：只插一条 `system.fence`；
 - **每个不透明发布写之后** —— 一个 `Submit`，或对未注册用户函数（其函数体不在本 pass 内分析,
   没有单一可寻址区域）的调用：保守地插一条**全 GM** `system.cacheinvalid()` + `system.fence`；
 - **每个信号等待之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
@@ -144,8 +149,14 @@ notify 为何无需标记、fence 为何落在写：ptoas 把所需的释放 fen
 0.50 期间，发布侧的区域 `cacheinvalid` 压根没有生成任何调用（`hw-native-sys/PTOAS#995`），
 从未到达设备，而分布式测试套件全程保持绿色。
 
-插入的区域 `cacheinvalid` 使用目标张量的完整形状和全零偏移。无论形状多大，
-该指令只使基址所在的缓存行失效。
+区域 `cacheinvalid` 无论形状多大，只使分区起始地址所在的单条 64 字节缓存行失效。
+因此对 window-bound 目标的缓存标量 `tensor.write`，本 pass 以写入自身坐标搭配单位形状 `[1, ...]`
+生成区域标记（当坐标含不纯表达式时，回退为无标签全 GM `system.cacheinvalid()`）。
+对窗口执行的 `DCACHE_BYPASS` 标量 `tensor.write` 会绕过发射核标量 D-cache 直写 GM，
+因此仅插入 `system.fence()`，与 `remote_store` / `put` 一致并保留 `VerifyScalarStaleReads`
+与普通张量的等价性。对 DMA `tile.store` 与 `get`，则保留目标完整形状与全零偏移。
+由于区域 `system.cacheinvalid` 不支持 MX 布局，任何写入 MX 布局窗口的本地发布写
+（尤其是写入 `MX_A_ZZ` / `MX_B_NN` 的 `tile.store`）均回退为无标签全 GM `system.cacheinvalid()`。
 
 ### 标记落在写 / wait / notify 所在处（必在作用域内）
 
@@ -171,8 +182,8 @@ codegen 最终降级的 IR。
 
 | 情形 | cacheinvalid | fence |
 | ---- | ------------ | ----- |
-| 写入 window-bound `DistributedTensorType` 的 `tile.store`（peer 可 `remote_load`） | pass（本地区域,dst arg 2） | pass |
-| 写入 window-bound `DistributedTensorType` 的 `tensor.write`（标量写,`ConvertTensorToTileOps` 有意不转换它） | pass（本地区域,dst arg 0） | pass |
+| 写入 window-bound `DistributedTensorType` 的 `tile.store`（peer 可 `remote_load`） | pass（本地区域,dst arg 2；MX 布局回退全 GM） | pass |
+| 写入 window-bound `DistributedTensorType` 的 `tensor.write`（标量写,`ConvertTensorToTileOps` 有意不转换它） | 缓存写：pass（写入坐标处的单位区域，不纯坐标回退全 GM）；`DCACHE_BYPASS`：无 | pass |
 | 目标为 window-bound `DistributedTensorType` 的 `pld.tile.get` / `pld.tensor.get` | pass（本地区域,dst arg 0） | pass |
 | `pld.tile.remote_store`（UB 到 GM 的直接 peer `TSTORE`） | 无（绕过标量 D-cache） | **pass** |
 | `pld.tile.put` / `pld.tensor.put`（peer 偏移 DMA 写） | 无（DMA 绕过标量 D-cache） | **pass** |
@@ -187,8 +198,8 @@ codegen 最终降级的 IR。
 经 seq/if 嵌套后只含 `pld.system.wait` —— **至少一条** —— 且控制表达式不触达内存；无 wait
 的循环不算纯 wait 循环）的 body 时抑制逐 wait 的 invalidate：
 
-- 每个**本地发布写**处追加 `region cacheinvalid; fence`；
-- 每个**远端发布写**（`remote_store` / `put`）处只追加 `fence`；
+- 每个**本地发布写**处追加 `region cacheinvalid; fence`（MX 布局目标或不纯标量坐标回退为无标签全 GM `cacheinvalid(); fence`）；
+- 每个**旁路 / 远端发布写**（`remote_store` / `put` / 写入窗口的 `DCACHE_BYPASS` 标量 `tensor.write`）处只追加 `fence`；
 - 每个 **wait** 处追加 `cacheinvalid()` —— **批量**：纯 wait 循环在循环后共享一条全 GM
   `cacheinvalid()`，连续 wait 序列在序列后共享一条。wait 之间没有内存访问，因此最后一次 wait
   之后 invalidate 等价于每次 wait 之后都 invalidate —— 在 mesh composite 中每个屏障代际的
@@ -207,8 +218,11 @@ store(win); for: notify               -> store(win); cacheinvalid(win); fence; f
 for: { notify; store(win) }           -> for: { notify; store(win); cacheinvalid(win); fence }
 ```
 
-写之后**紧跟一条 fence** 的已存在区域 `cacheinvalid`、以及紧接 wait 之后已存在的全 GM
-cacheinvalid，都会被识别且**不重复插入**，故本 pass 幂等。
+写之后紧跟的已存在 `cacheinvalid` 只有在真正覆盖目标地址时才会被复用且**不重复插入**
+——即无标签全 GM `system.cacheinvalid()`，或目标（含写结果直接别名）与偏移均匹配的区域
+`cacheinvalid`（偏移不匹配或可省略的 `comm_acquire=True` 标记不会抑制发布；若匹配标记后
+缺少 `system.fence`，则仅补齐该 fence）。紧接 wait 之后已存在的全 GM `cacheinvalid` 同样
+复用，故本 pass 幂等。
 
 ## 与 Codegen 的关系
 
