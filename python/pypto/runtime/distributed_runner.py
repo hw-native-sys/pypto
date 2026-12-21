@@ -131,7 +131,7 @@ class _DispatchFrame:
 
     slot_id: int
     external_domains: tuple[CommDomain, ...] = ()
-    retained_domain_prefix: str = ""
+    internal_domain_prefix: str = ""
     predecessor: DistributedRunHandle | None = None
     in_use: bool = False
     tensors: dict[str, Any] = field(default_factory=dict[str, Any])
@@ -141,7 +141,7 @@ class _DispatchFrame:
 
     def clear(self) -> None:
         self.external_domains = ()
-        self.retained_domain_prefix = ""
+        self.internal_domain_prefix = ""
         self.predecessor = None
         self.tensors.clear()
         self.keepalive.clear()
@@ -264,7 +264,20 @@ class DistributedRunHandle:
 
         error: BaseException | None = None
         native_handle = self._native_handle
+        predecessor = self._frame.predecessor if self._frame is not None else None
+        waiting_on_predecessor = predecessor is not None
         try:
+            if predecessor is not None:
+                # Simpler consumes the original failure when cancelling a held successor.
+                # Cache it on the public handle, then fence the successor's own cleanup.
+                try:
+                    predecessor.result(
+                        timeout=None if deadline is None else max(0.0, deadline - time.monotonic())
+                    )
+                except BaseException as exc:  # noqa: BLE001 - only a published outcome permits draining
+                    if not predecessor._terminal or predecessor._error is not exc:
+                        raise
+                waiting_on_predecessor = False
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             if native_handle is None:
                 raise RuntimeError("DistributedRunHandle lost its native handle before completion")
@@ -274,7 +287,8 @@ class DistributedRunHandle:
             # interrupted waiter may still owe finalization even when that flag is true.
             native_terminal = getattr(native_handle, "_terminal", None)
             if (
-                isinstance(exc, TimeoutError)
+                waiting_on_predecessor
+                or isinstance(exc, TimeoutError)
                 or native_terminal is False
                 or (
                     isinstance(exc, (KeyboardInterrupt, SystemExit))
@@ -290,6 +304,9 @@ class DistributedRunHandle:
                     self._cv.notify_all()
                 raise
             error = exc
+            if isinstance(exc, RuntimeError) and predecessor is not None and predecessor._error is not None:
+                logger.warning("Dependent dispatch failed after its predecessor: %s", exc)
+                error = predecessor._error
 
         worker = self._worker
         frame = self._frame
@@ -2528,8 +2545,8 @@ class DistributedWorker(Worker):
         with self._dispatch_cv:
             self._active_dispatch_handles.discard(handle)
             if frame.handle is handle:
-                if frame.retained_domain_prefix and error is None and not abandoned:
-                    self._ready_domain_prefixes.add(frame.retained_domain_prefix)
+                if self._persistent and frame.internal_domain_prefix and error is None and not abandoned:
+                    self._ready_domain_prefixes.add(frame.internal_domain_prefix)
                 if error is not None:
                     for domain in frame.external_domains:
                         if domain._state is DomainState.LIVE:
@@ -2548,14 +2565,14 @@ class DistributedWorker(Worker):
         """Retain the first close failure and chain one teardown failure."""
         if first_error is None:
             return error
-        if first_error.__context__ is None:
+        if first_error is not error and first_error.__context__ is None:
             first_error.__context__ = error
         return first_error
 
     def _domain_predecessor(self, frame: _DispatchFrame, domain_prefix: str) -> Any | None:
         """Order shared windows across ranks while independent runs can still overlap."""
-        frame.retained_domain_prefix = domain_prefix if self._persistent else ""
-        if not frame.retained_domain_prefix and not frame.external_domains:
+        frame.internal_domain_prefix = domain_prefix
+        if not (self._persistent and domain_prefix) and not frame.external_domains:
             return None
         # Submissions are serialized and there are two frames. Only the other
         # frame can still own a previous run. Snapshot it before retirement.
@@ -2565,10 +2582,12 @@ class DistributedWorker(Worker):
             for prior in self._dispatch_frames:
                 if prior is frame or prior.handle is None:
                     continue
-                same_internal = bool(domain_prefix) and domain_prefix == prior.retained_domain_prefix
+                prior_prefix = prior.internal_domain_prefix
+                same_internal = self._persistent and bool(domain_prefix) and domain_prefix == prior_prefix
                 if not same_internal and not any(d in prior.external_domains for d in frame.external_domains):
                     continue
-                if not domain_prefix or (same_internal and domain_prefix in self._ready_domain_prefixes):
+                prior_ready = not prior_prefix or prior_prefix in self._ready_domain_prefixes
+                if prior_ready and (not domain_prefix or same_internal):
                     frame.predecessor = prior.handle
                     return prior.handle._native_handle
                 # The first run can lose its newly allocated domains on failure.
@@ -3784,15 +3803,11 @@ class DistributedWorker(Worker):
 
     def _domain_handles(self, domain: CommDomain) -> list[DistributedRunHandle]:
         with self._dispatch_cv:
-            handles: set[DistributedRunHandle] = set()
-            for frame in self._dispatch_frames:
-                if frame.handle is None or domain not in frame.external_domains:
-                    continue
-                handles.add(frame.handle)
-                # A run using X and Y can depend on an older run using only X.
-                # Draining Y must report that failure before the resulting cancellation.
-                if frame.predecessor is not None and frame.predecessor in self._active_dispatch_handles:
-                    handles.add(frame.predecessor)
+            handles = [
+                frame.handle
+                for frame in self._dispatch_frames
+                if frame.handle is not None and domain in frame.external_domains
+            ]
         # A newer run can reuse an earlier slot.
         return sorted(handles, key=lambda handle: handle._dispatch_id)
 

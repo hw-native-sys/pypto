@@ -90,7 +90,9 @@ needs a fresh internal allocation, because a held callback cannot allocate
 device resources.
 Domain release rejects new uses and drains accepted dispatches and their
 active predecessors in submission order before freeing the ordering buffers.
-This preserves the original failure even when another domain is released first. Worker close drains all accepted dispatches. Cold reload requires callers to
+Waiting for a dependent handle observes the predecessor first and shares
+one timeout budget across both waits. A cancellation retains the original
+failure even after its predecessor's slot has been reused. Worker close drains all accepted dispatches. Cold reload requires callers to
 create the runtime resources and supply the windows again.
 
 An interrupted wait keeps the dispatch arguments and its domain alive. If native cancellation cannot confirm completion, the worker retains them until native teardown succeeds.

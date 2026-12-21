@@ -5180,6 +5180,25 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
     assert first.done and second.done
 
 
+def test_reverse_wait_timeout_keeps_both_shared_runs_live(patched_setup, external_window_worker):
+    worker, compiled, domain = external_window_worker
+    native, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [native, successor]
+    table = domain.tensor("table")
+    first = worker.submit(compiled, table)
+    second = worker.submit(compiled, table)
+    try:
+        with pytest.raises(TimeoutError):
+            second.result(timeout=0)
+        assert worker._active_dispatch_handles == {first, second}
+        assert not successor.result_started.is_set()
+    finally:
+        native.complete()
+        successor.complete()
+    second.result(timeout=2)
+    assert first.done and second.done
+
+
 def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, external_window_worker):
     worker, compiled, domain = external_window_worker
     other = _external_window_domain(worker, 11)
@@ -5221,7 +5240,8 @@ def test_cold_persistent_domain_failure_blocks_held_submission(patched_setup):
         assert first.done
 
 
-def test_releasing_second_domain_preserves_shared_predecessor_error(patched_setup):
+@pytest.mark.parametrize("wait", ["release", "successor", "recycle"])
+def test_releasing_second_domain_preserves_shared_predecessor_error(patched_setup, wait):
     params = [
         _ParamInfo(name, ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)
         for name in ("x", "y")
@@ -5231,19 +5251,44 @@ def test_releasing_second_domain_preserves_shared_predecessor_error(patched_setu
     entry, _ = patched_setup["load_entry"].return_value
     entry._window_requirements = {i: (True, (), None) for i in range(2)}
     failed, cancelled = _ControlledNativeHandle(), _ControlledNativeHandle()
-    patched_setup["submit_dispatch"].side_effect = [failed, cancelled]
+    patched_setup["submit_dispatch"].side_effect = [failed, cancelled, _ImmediateNativeHandle()]
     with DistributedWorker(compiled) as worker:
         x = _external_window_domain(worker, 10)
         y = _external_window_domain(worker, 11)
+        z = _external_window_domain(worker, 12)
         with pytest.raises(RuntimeError, match="device error"):
             with y:
                 worker.submit(compiled, x.tensor("table"), x.tensor("table"))
-                worker.submit(compiled, x.tensor("table"), y.tensor("table"))
+                second = worker.submit(compiled, x.tensor("table"), y.tensor("table"))
                 failed.complete(RuntimeError("device error"))
                 cancelled.complete(RuntimeError("predecessor failed"))
+                if wait == "successor":
+                    second.result()
+                elif wait == "recycle":
+                    worker.submit(compiled, z.tensor("table"), z.tensor("table")).result()
         assert not worker._active_dispatch_handles
         assert y._native.freed
         assert not x._native.freed
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_external_only_run_waits_for_cold_internal_predecessor(patched_setup, persistent):
+    param = _ParamInfo("a", ParamDirection.InOut, (4,), DataType.FP32, "ND", is_distributed=True)
+    source, target = (_fake_compiled([param], []) for _ in range(2))
+    source.platform = target.platform = "a5"
+    mixed = MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=True)
+    external = MagicMock(_window_requirements={0: (True, (), None)})
+    patched_setup["load_entry"].side_effect = [(mixed, None), (external, None)]
+    failed = _ControlledNativeHandle()
+    submit = patched_setup["submit_dispatch"]
+    submit.side_effect = [failed, _ImmediateNativeHandle()]
+    with DistributedWorker([source, target], persistent=persistent) as worker:
+        table = _external_window_domain(worker, 10).tensor("table")
+        worker.submit(source, table)
+        failed.complete(RuntimeError("domain creation failed"))
+        with pytest.raises(RuntimeError, match="domain creation failed"):
+            worker.submit(target, table)
+        assert submit.call_count == 1
 
 
 def test_shared_window_with_new_internal_domain_waits_before_allocation(patched_setup):
