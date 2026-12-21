@@ -245,14 +245,25 @@ class KernelFacts : public VarValueCollector {
 // Each region summarizes its effect on a single element. A path with a null
 // source inherits that source from the incoming cache state. Keeping one
 // witness per transition bounds the summary independently of the kernel size.
-enum class Stage { Empty, Cached, Stale, InvalidatingCached, InvalidatingStale };
-enum class Exit { Next, Return, Hazard };
+enum class Stage {
+  Empty,
+  Cached,
+  Dirty,
+  Stale,
+  InvalidatingCached,
+  InvalidatingDirty,
+  InvalidatingStale,
+  Count,
+};
+constexpr int kNumStages = static_cast<int>(Stage::Count);
+enum class Exit { Next, Return, StaleRead, DirtyBypassRead, DirtyBypassWrite };
 struct Path {
   Stage from;
   Stage to;
   Exit exit = Exit::Next;
   const Call* read = nullptr;
   const Call* write = nullptr;
+  const Call* dirty = nullptr;
   const Call* hazard = nullptr;
 
   // Source locations witness a transition but do not change its behavior.
@@ -263,8 +274,10 @@ struct Path {
 using Effect = std::vector<Path>;
 const Effect kIdentity{{Stage::Empty, Stage::Empty},
                        {Stage::Cached, Stage::Cached},
+                       {Stage::Dirty, Stage::Dirty},
                        {Stage::Stale, Stage::Stale},
                        {Stage::InvalidatingCached, Stage::InvalidatingCached},
+                       {Stage::InvalidatingDirty, Stage::InvalidatingDirty},
                        {Stage::InvalidatingStale, Stage::InvalidatingStale}};
 
 void Add(Effect& effect, const Path& incoming) {
@@ -289,29 +302,47 @@ Effect Then(const Effect& left, const Effect& right) {
       q.from = p.from;
       if (!q.read) q.read = p.read;
       if (!q.write) q.write = p.write;
+      if (!q.dirty) q.dirty = p.dirty;
       Add(paths, q);
     }
   }
   return paths;
 }
 
-enum class Action { Read, Write, CachedStore, Reset, Invalidate, Fence };
+enum class Action { Read, BypassRead, BypassWrite, CachedStore, Reset, Invalidate, Fence };
 Effect Access(Action op, const Call* site = nullptr) {
   auto paths = kIdentity;
   for (auto& p : paths) {
     const bool stale = p.from == Stage::Stale || p.from == Stage::InvalidatingStale;
+    const bool dirty = p.from == Stage::Dirty || p.from == Stage::InvalidatingDirty;
     switch (op) {
       case Action::Read:
         if (stale) {
-          p.exit = Exit::Hazard;
+          p.to = Stage::Empty;
+          p.exit = Exit::StaleRead;
           p.hazard = site;
+        } else if (dirty) {
+          // Reading a dirty element hits the dirty DCache copy without cleaning it;
+          // touching it before a fence also discards pending-clean status.
+          p.to = Stage::Dirty;
         } else {
           p.to = Stage::Cached;
           p.read = site;
         }
         break;
-      case Action::Write:
-        if (p.from != Stage::Empty) {
+      case Action::BypassRead:
+        if (dirty) {
+          p.to = Stage::Empty;
+          p.exit = Exit::DirtyBypassRead;
+          p.hazard = site;
+        }
+        break;
+      case Action::BypassWrite:
+        if (dirty) {
+          p.to = Stage::Empty;
+          p.exit = Exit::DirtyBypassWrite;
+          p.hazard = site;
+        } else if (p.from != Stage::Empty) {
           p.to = p.from == Stage::InvalidatingCached || p.from == Stage::InvalidatingStale
                      ? Stage::InvalidatingStale
                      : Stage::Stale;
@@ -319,17 +350,27 @@ Effect Access(Action op, const Call* site = nullptr) {
         }
         break;
       case Action::CachedStore:
-        // It refreshes a previously cached element, including a stale one.
-        if (p.from != Stage::Empty) p.to = Stage::Cached;
+        // A cached store leaves the element dirty in DCache, refreshing any stale copy.
+        p.to = Stage::Dirty;
+        p.dirty = site;
         break;
       case Action::Reset:
         p.to = Stage::Empty;
         break;
       case Action::Invalidate:
-        if (p.from != Stage::Empty) p.to = stale ? Stage::InvalidatingStale : Stage::InvalidatingCached;
+        if (p.from == Stage::Cached || p.from == Stage::InvalidatingCached) {
+          p.to = Stage::InvalidatingCached;
+        } else if (dirty) {
+          p.to = Stage::InvalidatingDirty;
+        } else if (stale) {
+          p.to = Stage::InvalidatingStale;
+        }
         break;
       case Action::Fence:
-        if (p.from == Stage::InvalidatingCached || p.from == Stage::InvalidatingStale) p.to = Stage::Empty;
+        if (p.from == Stage::InvalidatingCached || p.from == Stage::InvalidatingDirty ||
+            p.from == Stage::InvalidatingStale) {
+          p.to = Stage::Empty;
+        }
         break;
     }
   }
@@ -345,10 +386,10 @@ Effect Loop(const Effect& body, std::optional<int64_t> trips) {
       if (remaining > 1) repeat = Then(repeat, repeat);
     }
   } else {
-    // Reflexive transitive closure over five cache states. Every reachable
-    // outcome has a simple path of at most five edges (including an exit).
+    // Reflexive transitive closure over all cache states. Every reachable
+    // outcome has a simple path of at most kNumStages edges (including an exit).
     repeat = Either(kIdentity, repeat);
-    for (int reach = 1; reach < 5; reach *= 2) repeat = Then(repeat, repeat);
+    for (int reach = 1; reach < kNumStages; reach *= 2) repeat = Then(repeat, repeat);
     result = Either(kIdentity, Then(result, repeat));
   }
   return result;
@@ -438,7 +479,7 @@ class Checker : public IRVisitor {
     VisitStmt(body);
     Report();
     // Groups share transitions, not source spans. Replay just one failing
-    // address to recover the three sites on a single path.
+    // address to recover the sites on a single path.
     if (failed_) Checker(facts_, lane_).Run(body, keys_[*failed_]);
   }
 
@@ -446,23 +487,61 @@ class Checker : public IRVisitor {
   void Report() {
     for (const auto& group : region_.groups) {
       for (const auto& p : group.effect) {
-        if (p.from != Stage::Empty || p.exit != Exit::Hazard) continue;
+        if (p.from != Stage::Empty || p.exit == Exit::Next || p.exit == Exit::Return) continue;
         if (keys_.size() > 1) {
           size_t id = *std::min_element(group.ids.begin(), group.ids.end());
           failed_ = std::min(failed_.value_or(id), id);
           break;
         }
-        const std::string message =
-            "Cached scalar read of '" + keys_.front()->root->name_hint_ +
-            "' may read a stale value. The cached read at " + p.read->span_.to_string() +
-            " may retain a DCache copy after the DCACHE_BYPASS write at " + p.write->span_.to_string() +
-            ". Remove bypass for private data, or use DCACHE_BYPASS consistently for a shared flag and "
-            "fence dependent accesses. If mixing policies, invalidate at the same address and fence before "
-            "the next cached read. "
-            "A fence alone cannot invalidate it.";
+        INTERNAL_CHECK(p.hazard != nullptr) << "Hazard transition missing triggering access";
+        const std::string& name = keys_.front()->root->name_hint_;
+        std::string message;
+        std::string rule = "ScalarStaleRead";
+        int code = 1;
+        switch (p.exit) {
+          case Exit::StaleRead:
+            INTERNAL_CHECK(p.read != nullptr && p.write != nullptr) << "StaleRead missing witnesses";
+            message =
+                "Cached scalar read of '" + name + "' may read a stale value. The cached read at " +
+                p.read->span_.to_string() + " may retain a DCache copy after the DCACHE_BYPASS write at " +
+                p.write->span_.to_string() +
+                ". Remove bypass for private data, or use DCACHE_BYPASS consistently for a shared flag and "
+                "fence dependent accesses. If mixing policies, invalidate at the same address and fence "
+                "before "
+                "the next cached read. "
+                "A fence alone cannot invalidate it.";
+            break;
+          case Exit::DirtyBypassRead:
+            INTERNAL_CHECK(p.dirty != nullptr) << "DirtyBypassRead missing dirty write witness";
+            code = 2;
+            message =
+                "DCACHE_BYPASS scalar read of '" + name +
+                "' may read a stale GM value. The cached write at " + p.dirty->span_.to_string() +
+                " may still be dirty in DCache. Remove bypass for private data, or use DCACHE_BYPASS "
+                "consistently for a shared flag and fence dependent accesses. If mixing policies, clean "
+                "and invalidate at the same address and fence before the DCACHE_BYPASS read. "
+                "A fence alone cannot clean DCache.";
+            break;
+          case Exit::DirtyBypassWrite:
+            INTERNAL_CHECK(p.dirty != nullptr) << "DirtyBypassWrite missing dirty write witness";
+            rule = "ScalarDirtyBypassWrite";
+            message =
+                "DCACHE_BYPASS scalar write to '" + name +
+                "' may be overwritten by a dirty DCache writeback. The cached write at " +
+                p.dirty->span_.to_string() +
+                " may remain dirty in DCache and flush to GM later. Remove bypass for private data, or "
+                "use DCACHE_BYPASS consistently for a shared flag and fence dependent accesses. If mixing "
+                "policies, clean and invalidate at the same address and fence before the DCACHE_BYPASS "
+                "write. A fence alone cannot clean DCache.";
+            break;
+          case Exit::Next:
+          case Exit::Return:
+            INTERNAL_CHECK(false) << "Unreachable non-hazard exit in Report()";
+            break;
+        }
         throw VerificationError(
             p.hazard->span_.to_string() + ": " + message,
-            {{DiagnosticSeverity::Error, "ScalarStaleRead", 1, message, p.hazard->span_}});
+            {{DiagnosticSeverity::Error, std::move(rule), code, message, p.hazard->span_}});
       }
     }
   }
@@ -489,8 +568,7 @@ class Checker : public IRVisitor {
       region_.Append(Access(Action::Invalidate));
       return;
     }
-    if (!invalidate && ((!IsOp(call, "tensor.read") && !IsOp(call, "tensor.write")) ||
-                        op_predicates::IsDCacheBypassRead(call))) {
+    if (!invalidate && !IsOp(call, "tensor.read") && !IsOp(call, "tensor.write")) {
       return;
     }
     // Region maintenance covers only the line containing its base. GM
@@ -506,8 +584,9 @@ class Checker : public IRVisitor {
       if (depth) loops_.at(depth - 1).Apply(id, Access(Action::Reset));
     }
     const auto action = invalidate                                 ? Action::Invalidate
+                        : op_predicates::IsDCacheBypassRead(call)  ? Action::BypassRead
                         : IsOp(call, "tensor.read")                ? Action::Read
-                        : op_predicates::IsDCacheBypassWrite(call) ? Action::Write
+                        : op_predicates::IsDCacheBypassWrite(call) ? Action::BypassWrite
                                                                    : Action::CachedStore;
     region_.Apply(id, Access(action, call.get()));
   }
@@ -518,7 +597,10 @@ class Checker : public IRVisitor {
   void VisitStmt_(const ReturnStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
     auto effect = kIdentity;
-    for (auto& path : effect) path.exit = Exit::Return;
+    for (auto& path : effect) {
+      path.to = Stage::Empty;
+      path.exit = Exit::Return;
+    }
     region_.Append(effect);
   }
 

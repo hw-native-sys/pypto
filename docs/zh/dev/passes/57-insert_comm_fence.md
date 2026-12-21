@@ -49,9 +49,14 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 ## 标量读取旧值检查
 
 完成 kernel 拆分并插入缓存维护指令后，pass 检查每个函数式 InCore kernel 中保留的标量 GM 访问。
-若先通过缓存执行 `tensor.read`，再用 `DCACHE_BYPASS` 执行 `tensor.write` 写入同一地址，
-随后通过缓存再次读取时可能读到旧值，此时编译器会报错。在同一个 kernel 的多个 `pl.split_aiv`
-区域之间，每个 AIV 核各自保留缓存访问记录。
+对于同一核内的同一地址，编译器会拒绝以下未维护的混用模式：
+
+- 先通过缓存执行 `tensor.read`，再通过 `DCACHE_BYPASS` 执行 `tensor.write`，随后再次缓存读取（可能读到旧值）；
+- 先通过缓存执行 `tensor.write`，再通过 `DCACHE_BYPASS` 执行 `tensor.read`（可能漏读脏缓存行并读到 GM 旧值）；
+- 先通过缓存执行 `tensor.write`，再通过 `DCACHE_BYPASS` 执行 `tensor.write`（脏缓存行后续写回可能覆盖旁路写入）。
+
+上述冲突在发生前均需要覆盖该地址的无标签 `system.cacheinvalid` 加 `system.fence`（单独的栅栏无法清理或失效 DCache）。
+在同一个 kernel 的多个 `pl.split_aiv` 区域之间，每个 AIV 核各自保留缓存访问记录。
 
 检查器通过写操作返回的别名、循环携带的值和视图，匹配底层张量与字节偏移。不同分支分别创建的
 视图若指向同一张量的同一起始地址，也能匹配。遇到不透明调用时，检查器清除此前的访问记录。

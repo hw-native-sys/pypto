@@ -62,10 +62,18 @@ barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
 ## Stale scalar reads
 
 After kernel splitting and cache maintenance insertion, the pass checks the scalar GM
-accesses that remain in each functional InCore kernel. It rejects a cached `tensor.read`
-that may see an old value after an earlier cached read and a `DCACHE_BYPASS` `tensor.write`
-to the same address. Each AIV lane keeps its own cache history across `pl.split_aiv` regions
-in the same kernel.
+accesses that remain in each functional InCore kernel. At the same address within a core,
+it rejects:
+
+- a cached `tensor.read` that may see an old value after an earlier cached read and a
+  `DCACHE_BYPASS` `tensor.write`;
+- a `DCACHE_BYPASS` `tensor.read` that may miss an earlier dirty cached `tensor.write`;
+- a `DCACHE_BYPASS` `tensor.write` that may be overwritten later by a dirty cached
+  `tensor.write` writeback.
+
+Each hazard requires an untagged covering `system.cacheinvalid` followed by `system.fence`
+before the conflicting access (a fence alone cannot clean or invalidate DCache). Each AIV
+lane keeps its own cache history across `pl.split_aiv` regions in the same kernel.
 
 The check matches the underlying tensor and byte offset through write aliases, loop-carried
 values and views. Views created in separate branches can match when both resolve to the
