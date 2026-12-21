@@ -374,13 +374,19 @@ def test_rdma_generated_sidecar_cannot_bypass_sdk_flags(tmp_path, device_runner,
     compiler.sdk = SimpleNamespace(incore_compile_cache_token=lambda core_type: {"flags": flags})
     # A legacy sidecar carries no proof of the current SDK compile options.
     sidecar = source.with_name(f"{source.stem}_{device_runner._generated_cache_identity(kernel)}.o")
-    sidecar.write_bytes(device_elf(text=b"stale RDMA object"))
+    stale = device_elf(text=b"stale RDMA object")
+    sidecar.write_bytes(stale)
+    source.with_suffix(".o").write_bytes(stale)
     monkeypatch.setattr(device_runner._device_image, "validate_device_entry", lambda raw: None)
     monkeypatch.setattr(device_runner._device_image, "extract_device_text", lambda raw: raw)
     device_runner._compile_single_kernel(kernel, compiler, "a2a3", "isa", "runtime")
     assert len(compiler.calls) == 1
-    assert any(tmp_path.glob("entry_*_options_*.o"))
-    flags.clear()
+    keyed = list(tmp_path.glob("entry_*_options_*.o"))
+    assert len(keyed) == 1
+    # The matching options must hit the keyed object before we remove IN_DIE.
+    device_runner._compile_single_kernel(kernel, compiler, "a2a3", "isa", "runtime")
+    assert len(compiler.calls) == 1
+    flags.pop()
 
     def disabled_sdk(*args, **kwargs):
         raise RuntimeError("A3 RDMA kernels require the PTO IN_DIE backend")
@@ -388,6 +394,7 @@ def test_rdma_generated_sidecar_cannot_bypass_sdk_flags(tmp_path, device_runner,
     monkeypatch.setattr(compiler, "compile_incore", disabled_sdk)
     with pytest.raises(RuntimeError, match="IN_DIE backend"):
         device_runner._compile_single_kernel(kernel, compiler, "a2a3", "isa", "runtime")
+    assert keyed[0].is_file() and source.with_suffix(".o").read_bytes() == stale
 
 
 if __name__ == "__main__":

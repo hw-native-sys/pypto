@@ -33,7 +33,10 @@ _RETAINED_FAILED_RUNS: list[tuple[object, object]] = []
 
 def _programs(nbytes, completion="defer", operation="get", layer="tile", failure=False):
     count, guard = nbytes // 4, 16
-    columns = count + 2 * guard
+    # Each request retains its full size, with separate guards on both sides.
+    stride = count + 2 * guard
+    columns = 2 * stride
+    payload = 2 * count
 
     @pl.jit.incore
     def fill(
@@ -41,9 +44,10 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         src: pl.InOut[pld.DistributedTensor[[1, columns], pl.FP32]],
         dst: pl.InOut[pld.DistributedTensor[[1, columns], pl.FP32]],
     ):
-        tile = pl.load(data, [0, 0], [1, columns])
-        src = pl.store(tile, [0, 0], src)
-        dst = pl.store(tile, [0, 0], dst)
+        for part in pl.range(2):
+            tile = pl.load(data, [0, part * stride], [1, stride])
+            src = pl.store(tile, [0, part * stride], src)
+            dst = pl.store(tile, [0, part * stride], dst)
         return src, dst
 
     @pl.jit
@@ -76,7 +80,9 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         session = pld.system.make_session(context, scratch, engine=pld.CommEngine.RDMA)
         pair = pld.tile.get_async(target, peer, source, session)
         pld.system.defer_wait_event(pair[1], session)
-        target, event = pld.tile.get_async(target, peer, source, session)
+        second_src = pl.tensor.view(src, [1, count], offsets=[0, stride + guard])
+        second_dst = pl.tensor.view(dst, [1, count], offsets=[0, stride + guard])
+        second_dst, event = pld.tile.get_async(second_dst, peer, second_src, session)
         pld.system.defer_wait_event(event)
         return dst
 
@@ -93,28 +99,33 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         session = pld.system.make_session(context, scratch, engine=pld.CommEngine.RDMA)
         pair = pld.tile.put_async(target, peer, source, session)
         pld.system.defer_wait_event(pair[1], session)
-        target, event = pld.tile.put_async(target, peer, source, session)
+        second_src = pl.tensor.view(src, [1, count], offsets=[0, stride + guard])
+        second_dst = pl.tensor.view(dst, [1, count], offsets=[0, stride + guard])
+        second_dst, event = pld.tile.put_async(second_dst, peer, second_src, session)
         pld.system.defer_wait_event(event)
         return dst
 
     @pl.jit.incore
     def consume(
         dst: pld.DistributedTensor[[1, columns], pl.FP32],
-        output: pl.Out[pl.Tensor[[1, count], pl.FP32]],
+        output: pl.Out[pl.Tensor[[1, payload], pl.FP32]],
     ):
-        value = pl.load(dst, [0, guard], [1, count])
-        return pl.store(pl.add(value, 1.0), [0, 0], output)
+        for part in pl.range(2):
+            value = pl.load(dst, [0, part * stride + guard], [1, count])
+            output = pl.store(pl.add(value, 1.0), [0, part * count], output)
+        return output
 
     @pl.jit.incore
     def consume_after_put(
         src: pld.DistributedTensor[[1, columns], pl.FP32],
         dst: pl.InOut[pld.DistributedTensor[[1, columns], pl.FP32]],
-        output: pl.Out[pl.Tensor[[1, count], pl.FP32]],
+        output: pl.Out[pl.Tensor[[1, payload], pl.FP32]],
     ):
         # Depend on this rank's PUT task, but read only its unchanged source.
         # A local PUT completion does not prove that the peer has written dst.
-        value = pl.load(src, [0, guard], [1, count])
-        output = pl.store(pl.add(value, 1.0), [0, 0], output)
+        for part in pl.range(2):
+            value = pl.load(src, [0, part * stride + guard], [1, count])
+            output = pl.store(pl.add(value, 1.0), [0, part * count], output)
         return dst, output
 
     if failure:
@@ -137,7 +148,7 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         def transfer_chip(
             src: pld.DistributedTensor[[1, columns], pl.FP32],
             dst: pl.InOut[pld.DistributedTensor[[1, columns], pl.FP32]],
-            output: pl.Out[pl.Tensor[[1, count], pl.FP32]],
+            output: pl.Out[pl.Tensor[[1, payload], pl.FP32]],
         ):
             received = invalid_get(src, dst)
             return received, consume(received, output)
@@ -147,7 +158,7 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         def transfer_chip(
             src: pld.DistributedTensor[[1, columns], pl.FP32],
             dst: pl.InOut[pld.DistributedTensor[[1, columns], pl.FP32]],
-            output: pl.Out[pl.Tensor[[1, count], pl.FP32]],
+            output: pl.Out[pl.Tensor[[1, payload], pl.FP32]],
         ):
             updated = put_defer(src, dst)
             return consume_after_put(src, updated, output)
@@ -157,7 +168,7 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         def transfer_chip(
             src: pld.DistributedTensor[[1, columns], pl.FP32],
             dst: pl.InOut[pld.DistributedTensor[[1, columns], pl.FP32]],
-            output: pl.Out[pl.Tensor[[1, count], pl.FP32]],
+            output: pl.Out[pl.Tensor[[1, payload], pl.FP32]],
         ):
             received = get_defer(src, dst)
             result = consume(received, output)
@@ -167,7 +178,7 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
     def transfer_all(
         src: pld.DistributedTensor[[1, columns], pl.FP32],
         dst: pl.InOut[pld.DistributedTensor[[1, columns], pl.FP32]],
-        output: pl.Out[pl.Tensor[[2, 1, count], pl.FP32]],
+        output: pl.Out[pl.Tensor[[2, 1, payload], pl.FP32]],
     ):
         for rank in pl.range(2):
             dst, updated = transfer_chip(src, dst, output[rank], worker=rank)
@@ -179,8 +190,9 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         a: pl.Out[pl.Tensor[[1, columns], pl.FP32]],
         b: pl.Out[pl.Tensor[[1, columns], pl.FP32]],
     ):
-        a = pl.store(pl.load(src, [0, 0], [1, columns]), [0, 0], a)
-        b = pl.store(pl.load(dst, [0, 0], [1, columns]), [0, 0], b)
+        for part in pl.range(2):
+            a = pl.store(pl.load(src, [0, part * stride], [1, stride]), [0, part * stride], a)
+            b = pl.store(pl.load(dst, [0, part * stride], [1, stride]), [0, part * stride], b)
         return a, b
 
     @pl.jit
@@ -255,12 +267,14 @@ def _run_registered_rdma_events(
     compiled = [
         DistributedCompiledProgram.from_dir(artifact_root / name, distributed_config=config) for name in names
     ]
-    count, columns = nbytes // 4, nbytes // 4 + 32
+    count, guard = nbytes // 4, 16
+    stride = count + 2 * guard
+    columns = 2 * stride
     # The prepared worker forks chip children. Shared Host buffers must exist
     # before prepare() and retain their storage across every dispatch.
     pattern = torch.arange(2 * columns, dtype=torch.float32).reshape(2, 1, columns)
     data = torch.empty_like(pattern).share_memory_()
-    output = torch.zeros((2, 1, count), dtype=torch.float32).share_memory_()
+    output = torch.zeros((2, 1, 2 * count), dtype=torch.float32).share_memory_()
     a = torch.zeros_like(pattern).share_memory_()
     b = torch.zeros_like(pattern).share_memory_()
     if failure:
@@ -282,13 +296,19 @@ def _run_registered_rdma_events(
                 worker.submit(compiled[0], data, src, dst).result()
                 worker.submit(compiled[1], src, dst, output).result()
                 worker.submit(compiled[2], src, dst, a, b).result()
-                expected = data.flip(0)[:, :, 16:-16]
-                expected_output = expected if operation == "get" else data[:, :, 16:-16]
-                torch.testing.assert_close(output, expected_output + 1, rtol=0, atol=0)
                 torch.testing.assert_close(a, data, rtol=0, atol=0)
-                torch.testing.assert_close(b[:, :, 16:-16], expected, rtol=0, atol=0)
-                torch.testing.assert_close(b[:, :, :16], data[:, :, :16], rtol=0, atol=0)
-                torch.testing.assert_close(b[:, :, -16:], data[:, :, -16:], rtol=0, atol=0)
+                peer_data = data.flip(0)
+                for part in range(2):
+                    base = part * stride
+                    region = slice(base + guard, base + guard + count)
+                    expected = peer_data[..., region]
+                    torch.testing.assert_close(b[..., region], expected, rtol=0, atol=0)
+                    consumed = expected if operation == "get" else data[..., region]
+                    result = output[..., part * count : (part + 1) * count]
+                    torch.testing.assert_close(result, consumed + 1, rtol=0, atol=0)
+                    for start in (base, base + guard + count):
+                        edge = slice(start, start + guard)
+                        torch.testing.assert_close(b[..., edge], data[..., edge], rtol=0, atol=0)
 
 
 def _close_rejected_rdma(worker, domain):
