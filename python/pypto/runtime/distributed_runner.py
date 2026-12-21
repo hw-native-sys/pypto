@@ -719,7 +719,8 @@ def _uses_internal_domains(entry_fn: Any) -> bool:
 
 def _default_l3_direct_mpi(platform: str, runtime_name: str, num_sub: int, enable_sdma: bool) -> bool:
     return (
-        platform in ("a2a3", "a2a3sim")
+        sys.platform == "linux"
+        and platform in ("a2a3", "a2a3sim")
         and runtime_name == "tensormap_and_ringbuffer"
         and not (num_sub or enable_sdma)
     )

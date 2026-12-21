@@ -110,8 +110,9 @@ directly via `DistributedWorker(compiled)`, importable from
 
 ### `prepare()` Parameters Worth Knowing
 
-Standalone A3 tensor-map L3 uses Direct MPI by default when the installed
-Simpler runtime supports it and the optional `mpi4py` package is installed. Earlier versions, bindings built without MPI development libraries, and environments without `mpi4py` use mailbox.
+On Linux, standalone A3 tensor-map L3 uses Direct MPI by default when the
+installed Simpler runtime supports it and the optional `mpi4py` package is
+installed. Other hosts and installations without MPI support use mailbox.
 `rt.alloc_tensor()` returns a `DeviceTensor` on either transport. Direct MPI
 tensors carry a Buffer handle and logical `worker_id`. Use them with
 `rt.copy_to(device, host)`, `rt.copy_from(host, device)`, and

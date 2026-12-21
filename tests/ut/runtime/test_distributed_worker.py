@@ -1970,11 +1970,13 @@ class TestOneShotRegression:
 class TestWorkerConstruction:
     @pytest.mark.parametrize("native_mpi", [False, True])
     @pytest.mark.parametrize("has_mpi4py", [False, True])
-    def test_selects_transport_for_installed_binding(self, monkeypatch, native_mpi, has_mpi4py):
+    @pytest.mark.parametrize("host", ["linux", "darwin"])
+    def test_selects_transport_for_installed_binding(self, monkeypatch, native_mpi, has_mpi4py, host):
         class LocalWorker:
             def __init__(self, *, device_ips=None, **options):
                 self.options = options
 
+        monkeypatch.setattr(sys, "platform", host)
         binding = SimpleNamespace(_MpiDirectProgress=object()) if native_mpi else SimpleNamespace()
         monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=LocalWorker))
         monkeypatch.setitem(sys.modules, "_task_interface", binding)
@@ -1983,7 +1985,7 @@ class TestWorkerConstruction:
             lambda name: object() if has_mpi4py else None,
         )
         worker = _construct_worker(DistributedConfig(device_ids=[0]), "a2a3", "tensormap_and_ringbuffer", 0)
-        use_mpi = native_mpi and has_mpi4py
+        use_mpi = host == "linux" and native_mpi and has_mpi4py
         assert worker.options.get("l2_transport") == (None if use_mpi else "mailbox")
         assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
@@ -2155,7 +2157,8 @@ class TestWorkerConstruction:
             first.platform = compiled.platform
             patched_setup["load_entry"].side_effect = [(SimpleNamespace(), None), (entry, None)]
             with DistributedWorker([first, compiled]):
-                assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (not peer)
+                use_mpi = sys.platform == "linux" and not peer
+                assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is use_mpi
         assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is peer
 
     @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
