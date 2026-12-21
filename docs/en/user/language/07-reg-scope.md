@@ -163,7 +163,7 @@ insert synchronization.
 In the QuickStart, MTE2 loads the input before the RegScope call on V reads
 it. MTE3 waits for V to finish writing the result Tile before storing it.
 PTOAS can enforce these dependencies with paired `set_flag` and `wait_flag`
-events. On A5, v0.84 can also insert a `PIPE_ALL` barrier on each side of an
+events. On A5, v0.85 can also insert a `PIPE_ALL` barrier on each side of an
 adapter call when it cannot analyze the nested helper. These dependencies
 apply with either `auto_sync` setting.
 

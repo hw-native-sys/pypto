@@ -86,7 +86,7 @@ scalar captures have `none`. Effects cover the whole captured Tile. Masked
 stores use `readwrite` because they preserve inactive lanes, without implying
 that the hardware reads those lanes.
 
-PyPTO leaves caller synchronization to PTOAS. On A5, PTOAS v0.84 can treat
+PyPTO leaves caller synchronization to PTOAS. On A5, PTOAS v0.85 can treat
 the adapter's nested helper call as opaque and emit `pipe_barrier(PIPE_ALL)`
 immediately before and after the adapter. This can limit pipeline overlap.
 The normal kernel tail synchronization remains enabled. The boundary
@@ -249,7 +249,7 @@ synchronization and optimization.
 
 ## Run the complete examples
 
-Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.84
+Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.85
 or newer, and configure the matching CANN/Bisheng toolchain. Keep runtime pin
 checking enabled. Reserve an idle A5 device before running either command:
 

@@ -180,9 +180,9 @@ FBUF 用 PYPTO 或 DSA_RP 规划器分配。
 当编译器能证明列数满足对齐要求且源和目标窗口均在边界内时，Acc 的有效列数可以是运行时表达式。普通写回的列数为 0 时，GM 中的值保持不变。
 
 `pre_relu=True` 在缩放前执行 ReLU。`st_phase=pl.STPhase.Partial` 检查 final 生产者的
-unit flag，`pl.STPhase.Final` 将其清除。A2/A3 和 A5 的 PTO-ISA 也支持逐列控制与这两个
-阶段组合。PyPTO 会在逐列 `pto.tstore` 上保留指定阶段。PTOAS 0.80 在汇编时拒绝这个组合，
-默认阶段可以汇编。见 [PTOAS #1808](https://github.com/hw-native-sys/PTOAS/issues/1808)。
+unit flag，`pl.STPhase.Final` 将其清除。A2/A3 和 A5 在逐列缩放时也支持这两个阶段。
+使用 `pre_quant=scale` 传入 Scaling Tile，并在每次写回时设置 `st_phase`。PyPTO 将阶段写入
+`pto.tstore`，PTOAS v0.85 在生成的 `TSTORE_FP` 调用中保留该阶段。
 原子加按转换后的 GM 类型累加，目标类型支持 FP32、FP16、BF16、INT32、INT16、INT8，
 具体组合还须满足上表的搬运和转换要求。
 

@@ -119,7 +119,7 @@ PTO 汇编器（PTOAS）结合外层 Tile 操作识别依赖并插入同步指�
 
 以 QuickStart 为例，MTE2 将输入从 GM 搬入 `Vec` 后，V 流水上的 RegScope 才能读取输入。
 MTE3 在 V 写完结果 Tile 后才能将其搬出。PTOAS 可以通过配对的 `set_flag` 和 `wait_flag`
-事件保证上述顺序。在 A5 上，如果无法分析适配器内嵌套的 helper，PTOAS v0.84 也可能在
+事件保证上述顺序。在 A5 上，如果无法分析适配器内嵌套的 helper，PTOAS v0.85 也可能在
 适配器调用前后各插入一个 `PIPE_ALL` 屏障。两种 `auto_sync` 设置下都保留这些依赖。
 
 ### RegScope 内的访存

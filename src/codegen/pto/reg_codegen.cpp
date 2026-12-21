@@ -86,7 +86,7 @@ std::string RegisterElement(DataType dtype) {
   return "f32";
 }
 
-// PTOAS 0.84 has only unpredicated layouts for these conversion paths.
+// PTOAS 0.85 has only unpredicated layouts for these conversion paths.
 // They all map a zero input to zero. Preserve the active bits and apply the
 // source predicate once, before any change in lane width or FP4 packing.
 bool MaskBeforeConversion(DataType src, DataType dst, bool saturate) {
@@ -322,7 +322,7 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
 void PTOCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
   if (!reg_emitter_->InsideRegScope()) return ir::IRVisitor::VisitStmt_(op);
 
-  // PTOAS 0.84 treats a standalone compress as a writer of the same
+  // PTOAS 0.85 treats a standalone compress as a writer of the same
   // alignment state as compress_store. Keep it ahead of any pending appends.
   // The verifier guarantees that a register read cannot alias the live
   // destination and that only the next step or flush can consume the UReg.

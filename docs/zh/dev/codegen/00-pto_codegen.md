@@ -2,7 +2,7 @@
 
 PTO 代码生成 (CodeGen) (`PTOCodegen`) 从 PyPTO 中间表示 (IR) 生成 PTO-ISA 方言的 MLIR 代码。它将高层 PyPTO 程序转换为适合加速器执行的低层 PTO 指令。
 
-PyPTO 要求 PTOAS v0.84 或更新版本。Tile 与 Buffer 代码生成均为 `div(high_precision=True)` 发射 `#pto<div_precision diff_compensation>`；Python API 与 `log`/`recip` 的属性保持不变。Runtime `ec5dd4f` 通过 `runtime/pto_isa.pin` 固定 PTO-ISA `45435c06`，提供 PTOAS v0.74 为 A2/A3 行收集操作生成的 `pto::GatherSync::Async`。
+PyPTO 要求 PTOAS v0.85 或更新版本。Tile 与 Buffer 代码生成均为 `div(high_precision=True)` 发射 `#pto<div_precision diff_compensation>`；Python API 与 `log`/`recip` 的属性保持不变。Runtime `286ec0e` 通过 `runtime/pto_isa.pin` 固定 PTO-ISA `0beeffdd`，提供 PTOAS v0.74 为 A2/A3 行收集操作生成的 `pto::GatherSync::Async`。
 
 在 A5 上，有效行列数均为正静态值时，Vec 中带分形布局的 E8M0 缩放因子可通过一条保留 E8M0 类型的 `pto.treshape` 转置。两种布局共享同一份打包数据。
 
@@ -57,13 +57,13 @@ Buffer-ID 同步。生成的 PTO 会记录该选项，以便重编产物。若�
 设置 `ptoas_plan_memory=True`，则由 PTOAS 通过 `--pto-level=level2`
 负责片上内存规划。
 
-启用自动 Buffer-ID 同步后，PTOAS v0.84 会在内核退出前等待 AIC 的 `TPUSH`、
+启用自动 Buffer-ID 同步后，PTOAS v0.85 会在内核退出前等待 AIC 的 `TPUSH`、
 AIV 的 `TSTORE` 等异步操作完成。退出屏障由 PTOAS 插入，手写 `pto.barrier`
 会与自动 Buffer-ID 同步冲突。退出屏障无法保证内核内部各次访存的先后顺序。
 
 在 Buffer-ID 同步模式下，只要函数内出现显式 `get_buf` 或 `rls_buf`，该函数
 就对自己的 ID 负责，作者需补全所有必要的流水交接。如果组内所有内核都使用手动
-令牌，则编译时关闭自动同步插入。PTOAS v0.84 禁止在含手动令牌的模块中自动分配 ID。
+令牌，则编译时关闭自动同步插入。PTOAS v0.85 禁止在含手动令牌的模块中自动分配 ID。
 PyPTO 在编译及重编编辑后的 PTO 文件时都会检查静态和动态令牌。[手动令牌约定](../../api/system.md#a5-manual-buffer-tokens)
 
 ### 生成顺序

@@ -144,7 +144,7 @@ def _check_tile_sync(directory: Path, wrapper: str) -> None:
     prefix, suffix = wrapper[: call.start()], wrapper[call.end() :]
     before = prefix[prefix.rindex("  TLOAD(") :]
     after = suffix[: suffix.index("  TSTORE(")]
-    # PTOAS 0.84 fences opaque nested calls. Only barriers immediately
+    # PTOAS 0.85 fences opaque nested calls. Only barriers immediately
     # bracketing this adapter order both sides of the transfer.
     barrier = "pipe_barrier(PIPE_ALL);"
     fenced = before.rstrip().endswith(barrier) and after.lstrip().startswith(barrier)

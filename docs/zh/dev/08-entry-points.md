@@ -294,7 +294,7 @@ JIT 缓存身份包含最终策略，包括从上下文继承的选择。
 更改策略或分配级别需要重新编译。
 
 在 BUFID 策略下，含手动 `get_buf` 或 `rls_buf` 的函数由作者负责全部本地依赖。
-若编译单元内的函数都使用手动 ID，PyPTO 会关闭自动插入。PTOAS v0.84 要求每个模块
+若编译单元内的函数都使用手动 ID，PyPTO 会关闭自动插入。PTOAS v0.85 要求每个模块
 采用统一策略。无论手动 ID 是静态还是动态，PyPTO 都会在编译和回放时拒绝将它与
 自动分配 ID 的函数放在同一模块中。若要改用 EVENT，请以 `sync_strategy=passes.AutoSyncStrategy.EVENT` 重新编译，
 并在两端保留 `ptoas_buffer_id_sync=False`。复现用例见 [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804)。

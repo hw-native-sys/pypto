@@ -81,7 +81,7 @@ def resolve_buffer_id_flags(binary: str, path: str | Path, flags: list[str]) -> 
     if 'pto.target_arch = "a5"' not in module or 'pto.backend = "emitc"' not in module:
         raise ValueError("ptoas_buffer_id_sync requires A5 PTO code generation with the EmitC backend")
     if not all(owners):
-        # PTOAS 0.84 rejects the flag for the entire module if any function
+        # PTOAS 0.85 rejects the flag for the entire module if any function
         # uses manual tokens. Removing it would leave automatic peers unsynchronized.
         raise ValueError(
             "ptoas_buffer_id_sync cannot mix manual and automatic Buffer-IDs in one module. "

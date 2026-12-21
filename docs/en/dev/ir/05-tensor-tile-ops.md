@@ -198,10 +198,10 @@ The valid Acc column count may be a runtime expression when the compiler can pro
 and that the source and destination windows fit. A zero-width ordinary store leaves GM untouched.
 
 Use `pre_relu=True` for ReLU before scaling. `st_phase=pl.STPhase.Partial` checks a final
-producer's unit flag and `pl.STPhase.Final` clears it. On A2/A3 and A5, PTO-ISA also supports
-both phases with per-column controls. PyPTO emits the phase on the per-column `pto.tstore`;
-PTOAS 0.80 assembles the default phase and rejects the phased form.
-See [PTOAS #1808](https://github.com/hw-native-sys/PTOAS/issues/1808).
+producer's unit flag and `pl.STPhase.Final` clears it. On A2/A3 and A5, both phases
+work with per-column scaling. Pass the Scaling tile as `pre_quant=scale` and set
+`st_phase` on each store. PyPTO emits the phase on `pto.tstore` and PTOAS v0.85
+preserves it in the generated `TSTORE_FP` call.
 
 Atomic addition uses the converted GM dtype. Its supported destinations are
 FP32, FP16, BF16, INT32, INT16 and INT8, subject to the transfer's own dtype rules.
