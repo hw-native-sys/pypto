@@ -2769,6 +2769,16 @@ class TestAssembleChipCallables:
             _assemble_chip_callables(compiled)
 
 
+def test_rdma_config_does_not_change_external_entry_arguments():
+    import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
+
+    entry = MagicMock()
+    dispatch = dr._make_dispatch_orchestration(entry, {}, {}, {}, None, 2, [], rdma_config=object())
+    dispatch(SimpleNamespace(), None, None)
+    assert "_rdma_config" not in entry.call_args.kwargs
+    assert "_domain_provider" not in entry.call_args.kwargs
+
+
 def _write_dfx_dispatch_dirs(dfx: Path, *rels: str) -> None:
     """Lay down ``<dfx>/<rel>/chip_swimlane_records.json`` for each dispatch dir.
 

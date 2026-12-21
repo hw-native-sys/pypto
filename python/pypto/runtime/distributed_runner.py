@@ -49,6 +49,7 @@ from .comm_domain import (
 )
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import bind_domain_tokens, entry_window_requirements, pack_window_args
+from .rdma_config import normalize_rdma_config
 from .runner import (
     _CHIP_SWIMLANE_RECORDS_NAME,
     _apply_dispatch_overrides,
@@ -1605,6 +1606,7 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     persistent: bool = False,
     domain_prefix: str = "",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    rdma_config: Any = None,
 ) -> Callable[..., None]:
     """Build one orchestration closure over a handle-owned metadata frame."""
     # ``world_size`` is the only worker-level scalar the entry needs; codegen
@@ -1614,6 +1616,8 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     domain_args: dict[str, Any] = {}
     if _uses_internal_domains(entry_fn):
         domain_args.update(persistent=persistent, domain_prefix=domain_prefix)
+        if rdma_config is not None:
+            domain_args["_rdma_config"] = rdma_config
     elif domain_prefix:
         raise ValueError("domain_prefix requires a HOST entry with internal domains")
 
@@ -1651,6 +1655,7 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     persistent: bool = False,
     domain_prefix: str = "",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    rdma_config: Any = None,
 ) -> Any:
     """Submit one orchestration closure and return Simpler's run handle."""
     orch_fn = _make_dispatch_orchestration(
@@ -1664,6 +1669,7 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
         persistent=persistent,
         domain_prefix=domain_prefix,
         window_sources=window_sources,
+        rdma_config=rdma_config,
     )
     options = {"success_predecessor": success_predecessor} if success_predecessor is not None else {}
     if entry_args is not None:
@@ -2069,6 +2075,7 @@ class DistributedWorker(Worker):
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
         startup_timeout_s: float | None = None,
+        rdma_config: Any = None,
         l2_transport: str | None = None,
     ) -> None:
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
@@ -2087,6 +2094,7 @@ class DistributedWorker(Worker):
             )
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
         disabled_names = _pgo_chip_names(disable_pgo_for)
+        self._rdma_config = normalize_rdma_config(rdma_config)
         window_sources = normalize_window_sources(window_sources)
         inherited, self._inherited_host_spans = self._resolve_inherited_host_tensors(inherited_host_tensors)
         self._inherited_host_tensors = inherited
@@ -2468,6 +2476,7 @@ class DistributedWorker(Worker):
             domain_prefix=state["domain_prefix"],
             window_sources=state["window_sources"],
             success_predecessor=state.get("success_predecessor"),
+            rdma_config=self._rdma_config,
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
 
@@ -3697,8 +3706,13 @@ class DistributedWorker(Worker):
         memory_source: str = "device",
         workspace_engines: Sequence[str] = (),
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        rdma_config: Any = None,
     ) -> CommDomain:
-        """Create and synchronously initialize a retained, worker-owned communication domain."""
+        """Create and synchronously initialize a retained, worker-owned communication domain.
+
+        ``rdma_config`` overrides the prepared worker's RDMA resource settings
+        for this domain. RDMA requires DEVICE memory and its own engine slot.
+        """
         with self._dispatch_submit_mu:
             self._require_open("create_comm_domain")
             if self._closing:
@@ -3707,7 +3721,13 @@ class DistributedWorker(Worker):
             if error is not None:
                 raise error
             return allocate_external_domain(
-                self, members, buffers, memory_source, workspace_engines, window_sources
+                self,
+                members,
+                buffers,
+                memory_source,
+                workspace_engines,
+                window_sources,
+                self._rdma_config if rdma_config is None else rdma_config,
             )
 
     def _init_external_domains(self) -> None:

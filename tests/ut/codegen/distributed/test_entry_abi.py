@@ -103,6 +103,64 @@ def test_domain_prefix_survives_host_bindings(dim_name):
         assert options["retain_after_run"] is persistent
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_rdma_config_reaches_generated_domain_acquisition(persistent):
+    """A prepared worker passes resources without taking ownership of Simpler's domain lifetime."""
+    pytest.importorskip("simpler.task_interface")
+    from pypto.runtime.distributed_runner import _make_dispatch_orchestration  # noqa: PLC0415
+    from simpler.workspace_config import RdmaConfig  # noqa: PLC0415
+
+    @pl.program
+    class Transfer:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, dst: pld.DistributedTensor[[16], pl.FP32], src: pld.DistributedTensor[[16], pl.FP32]
+        ):
+            scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+            out, event = pld.tile.get_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, dst: pld.DistributedTensor[[16], pl.FP32], src: pld.DistributedTensor[[16], pl.FP32]):
+            self.kernel(dst, src)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            a = pld.alloc_window_buffer(64)
+            b = pld.alloc_window_buffer(64)
+            dst = pld.window(a, [16], dtype=pl.FP32)
+            src = pld.window(b, [16], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                self.chip(dst, src, device=r)
+
+    program = passes.materialize_comm_domain_scopes()(Transfer)
+    module = {}
+    exec(codegen.DistributedCodegen().generate(passes.materialize_dist_tensor_ctx()(program)), module)
+    for config in (None, RdmaConfig(qp_num=2)):
+        orch = MagicMock()
+        # A zero world size exercises domain acquisition without launching CHIP work.
+        dispatch = _make_dispatch_orchestration(
+            module["host"],
+            {},
+            {},
+            {},
+            None,
+            0,
+            [],
+            persistent=persistent,
+            domain_prefix="decode:",
+            rdma_config=config,
+        )
+        dispatch(orch, None, None)
+        orch.get_or_allocate_domain.assert_called_once()
+        options = orch.get_or_allocate_domain.call_args.kwargs
+        assert options["name"] == "decode:comm_d0"
+        assert options["retain_after_run"] is persistent
+        assert options["workspace_engines"] == (("rdma",) if config is None else {"rdma": config})
+        orch.allocate_domain.assert_not_called()
+
+
 def test_public_parameter_metadata_follows_source_order():
     program, params = plan()
     host = codegen.DistributedCodegen().generate(program)

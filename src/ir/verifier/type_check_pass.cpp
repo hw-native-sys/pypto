@@ -448,9 +448,13 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
       mismatch("requires a bound event for wait_event or defer_wait_event");
     }
   }
-  if (IsTileAsyncTransfer(op) && op->args_.size() == 4) {
-    if (!IsOp(As<Call>(definitions_.Resolve(op->args_[3]).value), "pld.system.make_session")) {
+  if (IsTileAsyncTransfer(op) && op->args_.size() >= 4) {
+    const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
+    if (!IsOp(builder, "pld.system.make_session")) {
       mismatch("requires a session from pld.system.make_session in this function");
+    } else if (builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA) &&
+               !op->kwargs_.empty()) {
+      mismatch("RDMA Tile transfers do not support URMA CQE or submission controls");
     }
     return;
   }
@@ -471,6 +475,11 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
   const auto producer = definitions_.EventProducer(op->args_[0]);
   auto submit = As<Call>(producer.value);
   if (IsTileAsyncTransfer(submit)) {
+    const auto builder = As<Call>(definitions_.Resolve(submit->args_[3]).value);
+    if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA) &&
+        IsOp(op, "pld.system.wait_event")) {
+      mismatch("RDMA wait_event is not supported in this phase; use defer_wait_event");
+    }
     if (submit->GetKwarg<int>("cqe_policy", 0) == static_cast<int>(UrmaCqePolicy::NoCqe)) {
       mismatch("cannot consume a NoCqe event");
       return;
@@ -496,7 +505,7 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
     const auto session = definitions_.Resolve(op->args_[1]);
     if (!IsOp(As<Call>(session.value), "pld.system.make_session")) {
       mismatch("requires an explicit session from pld.system.make_session");
-    } else if (explicit_session && submit->args_.size() == 4 &&
+    } else if (explicit_session && submit->args_.size() >= 4 &&
                definitions_.Resolve(submit->args_[3]).identity != session.identity) {
       mismatch("requires the same session that submitted the transfer");
     }
