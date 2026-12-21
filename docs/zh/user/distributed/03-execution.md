@@ -18,6 +18,13 @@ HOST 向 CHIP 发起普通调用或 `pl.submit` 时必须显式选择逻辑 work
 在 POD 编排函数中，`worker=` 索引 HOST worker。`pld.num_workers()` 返回直属
 worker 数量。HOST 代码仍可使用 `pld.world_size()`。
 
+在 A5 HBG 上，CHIP 调用默认继承 HOST 派发时指定的
+[`RunConfig.outer_calendar_hash`](../execution/01-run.md)。同一次 HOST 调用中，如果同一个
+CHIP 程序会生成不同的任务调度，请在各次调用或 `pl.submit` 中指定 `outer_calendar_hash=`。
+例如，当 `count` 决定任务数量时，可以写成
+`chip(x, count, worker=0, outer_calendar_hash=count)`。HOST 求出的整数桶号仅对本次派发生效。
+显式传入 `0` 可以覆盖非零的 HOST 桶号。下一次省略该参数时仍会继承 HOST 的值。
+
 ## 向 Simpler 导出 HOST 编排
 
 新生成的入口接收 Simpler 描述符。调用 `worker.init()` 后，可使用

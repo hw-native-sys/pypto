@@ -86,6 +86,15 @@ Call a same-level SubWorker directly without `worker=`.
 In a POD orchestrator, `worker=` indexes HOST workers. `pld.num_workers()`
 returns the number of immediate children. HOST code can still use `pld.world_size()`.
 
+On A5 HBG, CHIP calls inherit the HOST dispatch's
+[`RunConfig.outer_calendar_hash`](../execution/01-run.md). If the same CHIP
+program builds different task schedules within one HOST invocation, set
+`outer_calendar_hash=` on the individual call or `pl.submit`. For example,
+if `count` determines the number of tasks, use
+`chip(x, count, worker=0, outer_calendar_hash=count)`. The HOST evaluates the
+integer expression for that dispatch only. An explicit `0` overrides a nonzero
+HOST bucket. The next call without an override inherits the HOST value again.
+
 ## DistributedWorker
 
 Obtained via `compiled.prepare()`. Setup (fork, comm bootstrap, kernel assembly)

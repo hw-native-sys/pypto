@@ -154,7 +154,7 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Worker 启动时固定的[环形缓冲区容量](../performance/05-memory.md) |
 | `calendar_pgo_mode` | A5 Host Build Graph（HBG）Calendar 缓存未命中时的性能反馈优化（PGO）策略 |
-| `outer_calendar_hash` | A5 HBG 顶层调度使用的无符号 64 位哈希种子，每个已注册的可调用对象默认使用 `0` |
+| `outer_calendar_hash` | 用户指定的 A5 HBG 顶层调度桶号，取值为无符号 64 位整数，默认 `0` |
 
 一次性执行时，通过 `config` 传入容量。复用 Worker 时，在 `ChipWorker(config=...)`
 或 `compiled.prepare(config=...)` 中设置容量。后续调用可省略容量或重复传入相同值，
@@ -164,10 +164,14 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 为兼容旧代码，PyPTO 仍接受该字段，但忽略其值。传入 `None` 或 `0` 以外的值
 会触发 `DeprecationWarning`。
 
-在 A5 HBG 上，复用 L2 Worker、从 L3 提交芯片任务和即时执行时，PyPTO 根据每次提交的张量布局和标量参数区分顶层 Calendar 计划。
-即使在同一次 HOST 调用中，循环次数变化也可以选用不同计划。如果芯片程序在主机端读取张量数据来决定控制流，
-PyPTO 会在注册时为它关闭两级缓存。如果还有其他输入会改变任务、启动核数、Graph 位置和依赖关系，请用 `RunConfig(outer_calendar_hash=...)` 为不同布局指定不同桶号。
+在 A5 HBG 上，派发编译后的程序时传入 `config=RunConfig(outer_calendar_hash=7)`，
+即时执行时使用 `op(x, out, outer_calendar_hash=7)`。PyPTO 原样传递桶号，
+不会根据张量形状、步长、别名关系或标量参数自动修改。省略时使用 `0` 号桶。
+
+同一个已注册的可调用对象只有在顶层任务调度兼容时才能复用桶号。任务数量、启动核数、
+Graph 位置或依赖关系变化时，请换用其他桶号。HOST 可以[为每次 CHIP 派发单独指定桶号](../distributed/03-execution.md)。
 每个 Graph 的 [`calendar_hash`](../language/01-functions.md) 独立于顶层桶号。
+如果芯片程序在主机端读取张量数据来决定控制流，PyPTO 仍会在注册时关闭两级缓存。
 
 三种 `calendar_pgo_mode` 都复用已缓存的计划。缓存未命中时，`"default"`（`0`）训练顶层和 Graph 的计划，
 `"graph_only"`（`1`）只训练 Graph 的计划，`"disabled"`（`2`）两者都不训练。

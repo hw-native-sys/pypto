@@ -237,6 +237,13 @@ same runtime. The resolved platform and runtime also identify cached artifacts.
 and require no kernel initialization. Program and kernel execution remain
 mutually exclusive within one process.
 
+On A5 HBG, `op(x, out, outer_calendar_hash=7)` selects the outer Calendar
+bucket for this submission. The JIT consumes this keyword before argument
+binding and cache lookup. The launch adapter writes the supplied unsigned
+64-bit value directly to `CallConfig.outer_calendar_hash` and defaults to
+`0`. Changing the bucket alone reuses the artifact and registration. Choose
+distinct buckets for incompatible schedules, even when training is disabled.
+
 The first eager call specializes, validates the logical signature, runs shared
 passes/codegen, loads/assembles the artifact and registers its callable. Repeated
 calls reuse compatible artifacts and handles; runtime scalar changes do not
@@ -264,8 +271,8 @@ arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed
 ctypes scalars use public `TaskArgs.add_scalar`; no implicit H2D occurs.
 
 Internal Torch adapters with a fixed A5 `host_build_graph` call can opt into
-`pypto.torch.launch.bind_eager(artifact, frame, config)`. The binding retains the
-validated frame, its input leases, typed scalars and TaskArgs. At bind time,
+`pypto.torch.launch.bind_eager(artifact, frame, config, outer_calendar_hash=7)`. The binding retains the
+Calendar bucket, validated frame, input leases, typed scalars and TaskArgs. At bind time,
 each generated communication scalar must point to the reserved context slot of
 the SHMEM window named by the artifact's `comm_context_bindings`. Update only
 tensor contents between calls. Each `submit()` checks the original device, stream,

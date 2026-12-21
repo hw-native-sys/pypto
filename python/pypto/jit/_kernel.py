@@ -12,10 +12,11 @@
 from typing import Any
 
 from pypto._artifact_contract import ArtifactExecutionMode
+from pypto.runtime._calendar import validate_outer_calendar_hash
 from pypto.runtime.kernel.context import get_process_kernel_state
 
 
-def invoke_jit(jit: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+def invoke_jit(jit: Any, args: tuple[Any, ...], kwargs: dict[str, Any], *, outer_calendar_hash: int) -> Any:
     # This gate intentionally precedes binding, dependency discovery and imports
     # of optional Torch/native execution dependencies.
     state = get_process_kernel_state()
@@ -29,6 +30,8 @@ def invoke_jit(jit: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     from pypto.torch import launch  # noqa: PLC0415
     from pypto.torch.interop import describe_kernel_call  # noqa: PLC0415
 
+    # Reject invalid dispatch metadata before specialization or compilation.
+    validate_outer_calendar_hash(outer_calendar_hash)
     options = kwargs.get("config")
     if options is None:
         options = CompileOptions()
@@ -76,4 +79,4 @@ def invoke_jit(jit: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         append_contexts=True,
     )
     launch.check_frame(frame, bound)
-    return launch.invoke(artifact, frame, bound)
+    return launch.invoke(artifact, frame, bound, outer_calendar_hash=outer_calendar_hash)

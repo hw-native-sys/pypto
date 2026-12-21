@@ -115,6 +115,28 @@ def test_real_compiler_cache_callback_and_retirement(eager_env, copy_kernel, stu
     stub_device_runner._compile_and_assemble.assert_called_once()
 
 
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_outer_calendar_hash_is_eager_dispatch_metadata(
+    eager_env, copy_kernel, stub_device_runner, ascend_backend
+):
+    env = eager_env
+    env.init(platform="a5", runtime="host_build_graph")
+    chip, _, config = stub_device_runner._compile_and_assemble.return_value
+    stub_device_runner._compile_and_assemble.return_value = chip, "host_build_graph", config
+    x, out = env.tensor(), env.tensor()
+    for value, error in [(True, TypeError), (-1, ValueError), (2**64, ValueError)]:
+        with pytest.raises(error, match="outer_calendar_hash"):
+            copy_kernel(x, 1, out, outer_calendar_hash=value)
+    assert not copy_kernel._cache
+    copy_kernel(x, 1, out, outer_calendar_hash=2**64 - 1)
+    copy_kernel(x, 1, out)
+    env.run_queue()
+    calls = [e for e in env.events if isinstance(e, tuple) and e[0] == "submit"]
+    assert [call[3].outer_calendar_hash for call in calls] == [2**64 - 1, 0]
+    assert len(copy_kernel._cache) == env.events.count("register") == 1
+    env.state.close()
+
+
 def test_compile_keeps_program_contract_and_separate_cache(eager_env, copy_kernel, stub_device_runner):
     env = eager_env
     x, out = env.tensor(), env.tensor()

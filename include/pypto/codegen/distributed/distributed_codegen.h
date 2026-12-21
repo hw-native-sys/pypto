@@ -68,7 +68,7 @@ class DistributedCodegen : public CodegenBase {
    * @param program IR Program (after OutlineHierarchyScopes)
    * @param chip_results Actual CHIP codegen results, required for CCU registrations
    * @param host_tensor_indices Tensor-pool slots consumed on the host, keyed by CHIP callable
-   * @param use_calendar Derive a scheduling key per CHIP submission for A5 host_build_graph
+   * @param use_calendar Honor per-CHIP outer_calendar_hash overrides on A5 HBG
    * @return Complete Python source code as a string
    */
   [[nodiscard]] std::string Generate(

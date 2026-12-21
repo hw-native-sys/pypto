@@ -2796,8 +2796,8 @@ def _generate_with_distributed(
             for path, content in chip_files.items():
                 result_files[f"next_levels/{func.name}/{path}"] = content
 
-    # Calendar keys depend on each CHIP task, including scalars computed by HOST.
-    # Select the standalone helper at compile time so export needs no runtime hook.
+    # Only A5 HBG consumes per-CHIP Calendar overrides. Keep exported HOST
+    # modules self-contained by emitting the submission helper in host_orch.py.
     target = _backend_core.get_ascend_target_spec() if _backend_core.is_backend_configured() else None
     use_calendar = (
         _passes.is_host_build_graph(runtime) and target is not None and target.pto_target_arch == "a5"

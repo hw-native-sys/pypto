@@ -710,8 +710,6 @@ class ChipWorker(Worker):
             raise RuntimeError("ChipWorker is not initialized; call init() or use `with chipworker:`")
         if cid is None:
             cid = self._register_chip(chip_callable, host_tensor_indices)
-        if not host_tensor_indices and _calendar.uses_calendar(self.platform, self.runtime):
-            cfg.outer_calendar_hash = _calendar.task_calendar_hash(cfg.outer_calendar_hash, orch_args)
         self._impl.run(cid, orch_args, cfg)
 
     # ------------------------------------------------------------------

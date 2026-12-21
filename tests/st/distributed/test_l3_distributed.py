@@ -216,11 +216,11 @@ def repeat_increment(
 
 @pl.jit.host
 def variable_chip_schedule(value: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
-    # The middle call changes the number of tasks on the same chip. The last
-    # call can reuse the first plan, even though the tensor contents changed.
-    value = repeat_increment(value, 1, device=0)
-    value = repeat_increment(value, 2, device=0)
-    value = repeat_increment(value, 1, device=0)
+    # The two one-task calls inherit the HOST bucket. The two-task call
+    # needs its own bucket even when training is disabled.
+    value = repeat_increment(value, 1, worker=0)
+    value = repeat_increment(value, 2, worker=0, outer_calendar_hash=0)
+    value = repeat_increment(value, 1, worker=0)
     return value
 
 

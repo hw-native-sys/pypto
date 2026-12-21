@@ -24,7 +24,7 @@ from pypto.pypto_core import arith, ir
 from . import _specialize_values as values
 from ._call_syntax import (
     GRAPH_DISPATCH_KEYWORDS,
-    PLACEMENT_KEYWORDS,
+    ORCHESTRATOR_DISPATCH_KEYWORDS,
     SUBMIT_DISPATCH_KEYWORDS,
     dependency_call,
 )
@@ -701,7 +701,7 @@ class BodyTransformer(ast.NodeTransformer):
             elif callee is not None and callee.func_type == "graph":
                 dispatch_keys = GRAPH_DISPATCH_KEYWORDS
             elif callee is not None and callee.func_type in (None, "orchestration"):
-                dispatch_keys = PLACEMENT_KEYWORDS
+                dispatch_keys = ORCHESTRATOR_DISPATCH_KEYWORDS
             else:
                 dispatch_keys = frozenset[str]()
             callee_keywords = [kw for kw in original.keywords if kw.arg not in dispatch_keys]

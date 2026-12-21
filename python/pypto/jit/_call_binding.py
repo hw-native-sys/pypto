@@ -20,7 +20,12 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from . import _arguments, _ast_analysis
-from ._call_syntax import GRAPH_DISPATCH_KEYWORDS, PLACEMENT_KEYWORDS, dependency_call, unwrap_call_arg_marker
+from ._call_syntax import (
+    GRAPH_DISPATCH_KEYWORDS,
+    ORCHESTRATOR_DISPATCH_KEYWORDS,
+    dependency_call,
+    unwrap_call_arg_marker,
+)
 from .specializer import (
     DynDim,
     free_name_source,
@@ -496,7 +501,7 @@ def _call_arg_pairs(
             (kw.arg, transform(kw.value))
             for kw in node.keywords
             if kw.arg is not None
-            and not (orchestrator and kw.arg in PLACEMENT_KEYWORDS)
+            and not (orchestrator and kw.arg in ORCHESTRATOR_DISPATCH_KEYWORDS)
             and not (graph and kw.arg in GRAPH_DISPATCH_KEYWORDS)
         ),
     ]

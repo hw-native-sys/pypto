@@ -49,7 +49,6 @@ from pypto.runtime._artifact_sources import (
     resolve_sdk_include_dir,
     validate_generated_sources,
 )
-from pypto.runtime._calendar import task_calendar_hash
 from pypto.runtime.distributed_runner import (
     _assemble_chip_callables,
     _load_generated_module,
@@ -2764,6 +2763,7 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def entry(self, x: pl.Tensor[[4], pl.FP32], count: pl.Scalar[pl.INDEX]):
+            self.right(x, count, worker=0, outer_calendar_hash=count)
             self.right(x, count, worker=0)
 
     source = codegen.DistributedCodegen().generate(Program, use_calendar=platform == "a5sim")
@@ -2771,13 +2771,9 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
     fake_runtime.interface.CommBufferSpec = Mock()
     fake_runtime.interface.DataType = Mock()
     fake_runtime.interface.TensorArgType = Mock()
-    args = Mock()
-    args.tensor_count.return_value = 1
-    args.tensor.return_value = SimpleNamespace(
-        buffer=SimpleNamespace(identity=1), byte_offset=8, shapes=(4,), strides=(2,)
-    )
-    args.scalar_count.return_value = 1
-    args.scalar.side_effect = lambda i: args.add_scalar.call_args.args[i]
+    # Building the submission only requires writes to TaskArgs. Bucket selection
+    # must not inspect the tensor layout, aliases or packed scalar arguments.
+    args = Mock(spec=["add_tensor", "add_scalar"])
     fake_runtime.interface.TaskArgs = Mock(return_value=args)
     _write(tmp_path / "orchestration/host_orch.py", source)
     dynamic = Mock()
@@ -2796,7 +2792,7 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
     assert compiled.get_simpler_callable("right").callable is fixed
     fixed._with_calendar_pgo_disabled.assert_not_called()
 
-    tensors = {"x": args.tensor.return_value, "count": 1}
+    tensors = {"x": object(), "count": 1}
     run = exported.bind(
         tensors=tensors, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
     )
@@ -2805,17 +2801,19 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
         submit_next_level=lambda handle, args, cfg, **kwargs: keys.append(cfg.outer_calendar_hash)
     )
     config = SimpleNamespace(output_prefix="", outer_calendar_hash=15)
-    for count in (1, 2, 1):
+    for count in (1, 0, 2):
         tensors["count"] = count
         run(orch, None, config)
         assert config.outer_calendar_hash == 15
-        assert keys[-1] == (task_calendar_hash(15, args) if platform == "a5sim" else 15)
-    if platform == "a5sim":
-        assert keys[0] == keys[2] != keys[1]
-    else:
-        assert keys == [15, 15, 15]
+    assert keys == ([1, 15, 0, 15, 2, 15] if platform == "a5sim" else [15] * 6)
 
-    # A synchronous rejection must also leave the caller's seed intact.
+    # A raw Simpler CallConfig starts unset. Only A5 HBG needs an explicit default.
+    unset = SimpleNamespace(output_prefix="", outer_calendar_hash=None)
+    run(orch, None, unset)
+    assert keys[-2:] == ([2, 0] if platform == "a5sim" else [None, None])
+    assert unset.outer_calendar_hash is None
+
+    # A synchronous rejection must also leave the caller's default bucket intact.
     orch.submit_next_level = Mock(side_effect=RuntimeError("rejected"))
     with pytest.raises(RuntimeError, match="rejected"):
         run(orch, None, config)

@@ -21,18 +21,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from pypto.runtime._calendar import uses_calendar
+from pypto.runtime._calendar import validate_outer_calendar_hash
 from pypto.runtime.runtime_pin import check_runtime_pin
 
-from .arguments import SourcePool, frame_calendar_hash
+from .arguments import SourcePool
 from .capture import CaptureResources
 from .owner import _OwnerThread
-
-if TYPE_CHECKING:
-    from pypto.ir._artifact_metadata import ArtifactMetadata
-    from pypto.torch.interop import CallFrame
 
 
 @dataclass(frozen=True)
@@ -209,19 +205,13 @@ def make_call_config(
     factory: Any,
     *,
     output_prefix: str | Path | None = None,
-    frame: "CallFrame | None" = None,
-    metadata: "ArtifactMetadata | None" = None,
+    outer_calendar_hash: int = 0,
 ) -> Any:
     """Build the per-submission diagnostics and Calendar settings."""
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
-    # Initialization validates a config without a call frame. Every A5 HBG
-    # launch supplies one, even with training disabled, since plans are still cached.
-    cfg.outer_calendar_hash = (
-        frame_calendar_hash(frame, metadata)
-        if frame is not None and uses_calendar(config.platform, config.runtime)
-        else 0
-    )
+    # Simpler requires an explicit bucket even when Calendar training is disabled.
+    cfg.outer_calendar_hash = validate_outer_calendar_hash(outer_calendar_hash)
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu

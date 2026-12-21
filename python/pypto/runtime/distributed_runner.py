@@ -868,7 +868,7 @@ def _register_callables(
     # ``Any`` here and threaded straight back into ``submit_sub`` /
     # ``submit_next_level``, which accept the handle.
     sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
-    # A host control tensor can change the schedule without changing the argument key.
+    # A host control tensor can change the schedule within a caller-selected bucket.
     # Only the registration policy needs this metadata. HOST receives ordinary handles.
     if isinstance(chip_callables, _ChipCallables) and chip_callables.uses_calendar:
         disable_pgo_for = disable_pgo_for.union(

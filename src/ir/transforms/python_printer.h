@@ -390,6 +390,7 @@ class IRPythonPrinter : public IRVisitor {
   std::string GetWindowBufferName(const WindowBufferPtr& window);
   std::string PrintWindowBuffer(const WindowBufferPtr& window);
   void PrintCall(const CallPtr& op);
+  bool PrintCalendarHashKwarg(const std::vector<std::pair<std::string, std::any>>& attrs, bool need_comma);
   bool HasStorageType(const TypePtr& type);
   std::string PrintTileView(const TileView& tile_view, const std::vector<ExprPtr>& tile_shape,
                             const std::optional<MemorySpace>& memory_space = std::nullopt);

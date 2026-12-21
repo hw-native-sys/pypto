@@ -333,30 +333,21 @@ std::string DistributedCodegen::ChipSubmitExpr(const std::string& name, const st
          options + ")";
 }
 
-// Keep the scheduling key identical to runtime/_calendar.py::task_calendar_hash.
-// The exported HOST module must also run in a process without PyPTO installed.
+// A standalone exported HOST must work with Simpler alone. Simpler snapshots
+// the config on submit, so a per-call override can be restored immediately.
 void DistributedCodegen::EmitCalendarSubmit() {
   emitter_.EmitLine("");
-  emitter_.EmitLine("def " + calendar_submit_var_ + "(orch, chip, args, config, **kwargs):");
-  emitter_.AppendRaw(R"(    from builtins import int, len, range, repr, tuple
-    from hashlib import blake2b
-
-    # Track aliases and relative offsets without depending on allocation addresses.
-    first = {}
-    layouts = []
-    for i in range(args.tensor_count()):
-        t = args.tensor(i)
-        slot, origin = first.setdefault(t.buffer.identity, (i, t.byte_offset))
-        layouts.append((slot, t.byte_offset - origin, len(t.shapes), *t.shapes, *t.strides))
-    scalars = tuple(args.scalar(i) for i in range(args.scalar_count()))
-    seed = config.outer_calendar_hash
-    key = (seed or 0, tuple(layouts), scalars)
-    digest = blake2b(repr(key).encode("ascii"), digest_size=8).digest()
-    config.outer_calendar_hash = int.from_bytes(digest, "little")
+  emitter_.EmitLine("def " + calendar_submit_var_ +
+                    "(orch, chip, args, config, *, outer_calendar_hash=None, **kwargs):");
+  emitter_.AppendRaw(R"(    default_bucket = config.outer_calendar_hash
+    if outer_calendar_hash is None and default_bucket is not None:
+        return orch.submit_next_level(chip, args, config, **kwargs)
+    # Raw Simpler callers may supply an unset CallConfig. A5 requires a bucket.
+    config.outer_calendar_hash = 0 if outer_calendar_hash is None else outer_calendar_hash
     try:
         return orch.submit_next_level(chip, args, config, **kwargs)
     finally:
-        config.outer_calendar_hash = seed
+        config.outer_calendar_hash = default_bucket
 )");
 }
 
@@ -1527,7 +1518,9 @@ void DistributedCodegen::VisitExpr_(const ir::IterArgPtr& op) {
 
 void DistributedCodegen::VisitExpr_(const ir::ConstIntPtr& op) {
   INTERNAL_CHECK(op != nullptr) << "Internal error: null ConstInt";
-  current_expr_value_ = std::to_string(op->value_);
+  // Keep the high bit of uint64 literals such as outer Calendar buckets.
+  current_expr_value_ = op->dtype() == DataType::UINT64 ? std::to_string(static_cast<uint64_t>(op->value_))
+                                                        : std::to_string(op->value_);
 }
 
 void DistributedCodegen::VisitExpr_(const ir::ConstFloatPtr& op) {
@@ -1549,6 +1542,12 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   bool is_sub = IsSubWorker(callee);
   std::string ta_var = "_ta_" + std::to_string(task_args_counter_++);
 
+  const auto bucket = call->GetAttr<ir::ExprPtr>(ir::kAttrOuterCalendarHash, nullptr);
+  CHECK_SPAN(!call->HasAttr(ir::kAttrOuterCalendarHash) ||
+                 (callee->level_ == ir::Level::CHIP && callee->func_type_ != ir::FunctionType::Graph &&
+                  !is_sub && ir::IsValidCalendarHashExpr(bucket)),
+             call->span_)
+      << "outer_calendar_hash requires an integer scalar expression on a HOST-to-CHIP dispatch";
   CHECK_SPAN(!submit || !is_sub, call->span_)
       << "pl.submit(...) in distributed HOST orchestration only supports next-level CHIP dispatches; "
          "submit same-level SubWorker calls directly instead";
@@ -1811,15 +1810,18 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       }
     }
     emitter_.EmitLine("_keep.append(" + ta_var + ")");
-    std::string ccu_config;
+    std::string options;
     // SubmitToCallView carries both binding attrs through to this common dispatch path.
     if (call->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       const auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker);
-      ccu_config = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + rank_expr + "]";
+      options = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + rank_expr + "]";
     } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
-      ccu_config = ", ccu_bindings=" + FormatCcuBindings(regs);
+      options = ", ccu_bindings=" + FormatCcuBindings(regs);
     }
-    const auto submit_expr = ChipSubmitExpr(callee->name_, ta_var, rank_expr, ccu_config);
+    if (bucket && !calendar_submit_var_.empty()) {
+      options += ", outer_calendar_hash=" + GetExprAsCode(bucket);
+    }
+    const auto submit_expr = ChipSubmitExpr(callee->name_, ta_var, rank_expr, options);
     if (submit) {
       // The producer TaskId is the LAST element of the Submit's own return
       // tuple (the parser builds ``TupleType([*callee returns, Scalar[TASK_ID]])``).

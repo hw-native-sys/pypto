@@ -64,7 +64,7 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassDumpLevel
 from pypto.ir.utils import caller_warning_stacklevel
 from pypto.pypto_core.passes import AutoSyncStrategy, DiagnosticCheckSet, DiagnosticPhase, MemoryPlanner
 
-from . import _ring_config
+from . import _calendar, _ring_config
 from .device_tensor import DeviceTensor
 
 if TYPE_CHECKING:
@@ -365,9 +365,9 @@ class RunConfig:
             (1) trains Graph plans only, and ``"disabled"`` (2) trains neither.
             All modes reuse cached plans and cache static plans for untrained
             scopes. Other runtimes ignore the mode.
-        outer_calendar_hash: Unsigned 64-bit seed for the A5 HBG Calendar,
-            defaulting to zero. Reusable workers additionally distinguish chip
-            argument layouts and scalar values on each submission.
+        outer_calendar_hash: Caller-selected uint64 bucket for the A5 HBG outer
+            Calendar, defaulting to zero. Use different buckets for incompatible
+            task schedules. A HOST can override this value per CHIP dispatch.
         ring_task_window: Worker capacity in in-flight task slots. A scalar
             broadcasts to all four scope-depth rings. A list or tuple sets each
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
@@ -538,10 +538,7 @@ class RunConfig:
 
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
         self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
-        if type(self.outer_calendar_hash) is not int:
-            raise TypeError(f"outer_calendar_hash must be an integer, got {self.outer_calendar_hash!r}")
-        if not 0 <= self.outer_calendar_hash < 1 << 64:
-            raise ValueError(f"outer_calendar_hash must fit uint64, got {self.outer_calendar_hash!r}")
+        _calendar.validate_outer_calendar_hash(self.outer_calendar_hash)
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.

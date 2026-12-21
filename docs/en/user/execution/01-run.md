@@ -175,7 +175,7 @@ in-core code preserves their declared element types.
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | [Ring capacities](../performance/05-memory.md) fixed at worker startup |
 | `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar profile-guided optimization (PGO) on a cache miss |
-| `outer_calendar_hash` | Unsigned 64-bit seed for the outer A5 HBG schedule, defaulting to `0` per registered callable |
+| `outer_calendar_hash` | Caller-selected unsigned 64-bit bucket for the outer A5 HBG schedule, default `0` |
 
 For one-shot execution, pass ring sizes in `config`. For reuse, set them on
 `ChipWorker(config=...)` or `compiled.prepare(config=...)`. Later calls can
@@ -186,14 +186,17 @@ The platform selects the AICPU thread count automatically. Omit
 compatibility and ignores its value. Values other than `None` or `0` trigger
 a `DeprecationWarning`.
 
-On A5 HBG, reusable L2 workers, L3 chip submissions and eager calls distinguish
-tensor layouts and scalar arguments when selecting an outer Calendar plan.
-Changing a loop bound can therefore select a new plan even within one HOST call.
-For chip programs that read tensor data for host control flow, PyPTO registers
-the callable with both caches disabled. If other inputs affect tasks, launch
-widths, Graph positions or dependencies, select a different
-`RunConfig(outer_calendar_hash=...)` for each layout. Each Graph has its own
-[`calendar_hash`](../language/01-functions.md) independent of the outer bucket.
+On A5 HBG, pass `config=RunConfig(outer_calendar_hash=7)` when dispatching a
+compiled program, or call an eager kernel with `op(x, out, outer_calendar_hash=7)`.
+PyPTO forwards the bucket unchanged. Tensor shapes, strides, aliasing and scalar
+arguments do not change it automatically. Omitting it selects bucket `0`.
+
+For each registered callable, reuse a bucket only when the outer task schedule
+is compatible. Choose another bucket if the task count, launch widths, Graph
+positions or dependencies change. A HOST can [override the bucket per CHIP
+dispatch](../distributed/03-execution.md). Each Graph has its own independent
+[`calendar_hash`](../language/01-functions.md). For chip programs that read tensor
+data for host control flow, PyPTO still disables both caches at registration.
 
 All three `calendar_pgo_mode` settings reuse cached plans. On a cache miss,
 `"default"` (`0`) trains both outer and Graph plans, `"graph_only"` (`1`) trains
