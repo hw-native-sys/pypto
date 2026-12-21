@@ -23,8 +23,9 @@ from pypto.pypto_core.ir import (
     MemorySpace,
 )
 
-from ..typing import Scalar, Tensor, Tile
+from ..typing import IntLike, Scalar, Tensor, Tile
 from ._tile_common import _TensorT
+from ._utils import _normalize_intlike
 
 
 def scatter_update(input: Tile, *args: Any, **kwargs: Any) -> Tile:
@@ -54,25 +55,40 @@ def scatter_update(input: Tile, *args: Any, **kwargs: Any) -> Tile:
     return Tile(expr=_ir_ops.scatter_update(input.unwrap(), *fwd_args, **fwd_kwargs))
 
 
-def sort32(src: Tile, idx: Tile, *, tmp: Tile | None = None) -> Tile:
+def _unwrap_sort32_tmp(tmp: object) -> Expr:
+    if not isinstance(tmp, Tile):
+        raise TypeError("sort32() tmp must be a tile")
+    return tmp.unwrap()
+
+
+def sort32(src: Tile, idx: Tile, *, tmp: Tile | None = None, repeat_times: IntLike | None = None) -> Tile:
     """Sort fixed 32-element blocks with explicit index tile.
 
     Sorts 32-element blocks in src, permuting idx alongside.
     Returns an 8-byte value-index-pair tile. Its last dimension is 2x the input
     width for FP32 and 4x the input width for FP16.
 
-    For FP16 src: initialize idx with [0, 1, 2, ..., 31] per block.
-    For FP32 src: initialize idx with [0, 2, 4, ..., 62] per block.
+    Without repeat_times, initialize idx with [0, 1, 2, ..., 31] per FP16
+    block or [0, 2, 4, ..., 62] per FP32 block. With repeat_times, A5 sorts
+    a single row using matching UINT32 indices and writes only the first
+    ``32 * repeat_times`` pairs. Initialize all participating values, including padding.
 
     Args:
         src: Input value tile (FP16 or FP32)
-        idx: Input index tile with sequential offsets
+        idx: Input index tile to permute with the values.
         tmp: Optional A2/A3 PTOAS scratch tile. Normally compiler-generated.
+        repeat_times: A5 runtime or constant count of complete 32-element groups
+            (1–255). Cannot be combined with tmp.
 
     Returns:
         Tile wrapping the dtype-dependent expanded sort32 output
     """
-    call_expr = _ir_ops.sort32(src.unwrap(), idx.unwrap(), tmp=None if tmp is None else tmp.unwrap())
+    call_expr = _ir_ops.sort32(
+        src.unwrap(),
+        idx.unwrap(),
+        tmp=_unwrap_sort32_tmp(tmp) if tmp is not None else None,
+        repeat_times=repeat_times.unwrap() if isinstance(repeat_times, Scalar) else repeat_times,
+    )
     return Tile(expr=call_expr)
 
 
@@ -424,6 +440,21 @@ def mrgsort(
 @overload
 def mrgsort(
     src0: Tile,
+    src1: Tile,
+    src2: Tile,
+    src3: Tile,
+    *,
+    lengths: Sequence[IntLike],
+    offsets: Sequence[IntLike],
+    out_cols: int,
+    repeat_times: IntLike = ...,
+    exhausted: bool = ...,
+) -> Tile: ...
+
+
+@overload
+def mrgsort(
+    src0: Tile,
     src1: Tile | None = ...,
     src2: Tile | None = ...,
     src3: Tile | None = ...,
@@ -434,7 +465,7 @@ def mrgsort(
 ) -> Tile: ...
 
 
-def mrgsort(
+def mrgsort(  # noqa: PLR0913
     src0: Tile,
     src1: Tile | None = None,
     src2: Tile | None = None,
@@ -443,6 +474,10 @@ def mrgsort(
     exhausted: bool = False,
     *,
     block_len: int | Scalar | None = None,
+    lengths: Sequence[IntLike] | None = None,
+    offsets: Sequence[IntLike] | None = None,
+    out_cols: int | None = None,
+    repeat_times: IntLike | None = None,
 ) -> Tile:
     """Merge sort — format1 (single-list) or format2 (2-4 way merge).
 
@@ -463,6 +498,12 @@ def mrgsort(
         out = mrgsort(src0, src1, src2, src3, tmp)
         out = mrgsort(src0, src1, src2, src3, tmp, exhausted=True)
 
+    A5 format2 with explicit windows in single-row tiles of descending pairs:
+        out = mrgsort(p, p, p, p, lengths=(32, 32, 0, 0), offsets=(0, 64, 0, 0), out_cols=128)
+
+    Pass four sources, reusing an active tile for each disabled channel.
+    Supply lengths, offsets and out_cols together, without tmp or block_len.
+
     Args:
         src0: For format1: input tile with pre-sorted runs (FP16 or FP32).
               For format2: first sorted input tile.
@@ -471,38 +512,36 @@ def mrgsort(
         src3: (format2, optional) Fourth sorted input tile (4-way only).
         tmp: (format2) Temporary workspace tile (same shape as output).
               Pass as keyword arg for 2-way and 3-way.
-        exhausted: (format2) If True, marks inputs as exhausted (default: False).
+        exhausted: (format2) Stop when one run empties. For explicit windows
+            this requires a single merge group.
         block_len: (format1, keyword-only) Run length, must be multiple of 64.
+        lengths: Four pair counts (1–4095 per enabled channel). Only literal
+            trailing zeros disable channels. Runtime counts must be positive.
+        offsets: Four offsets in storage elements from the respective tile
+            bases. Each run must start at an 8-byte boundary and fit in the
+            source. Use zero for disabled channels.
+        out_cols: Static output capacity in storage elements. Reserve the full
+            merge even when stopping early. A pair uses two FP32 or four FP16 elements.
+        repeat_times: Number of independent merge groups (1–255, default 1).
+            Repeated merges require four equal, adjacent runs in the same tile.
+            Each group starts immediately after the preceding group.
 
     Returns:
-        Tile with merged sorted elements
+        Tile with merged sorted elements. Explicit windows produce ``sum(lengths)``
+        pairs per group. With early exhaustion, only the shortest active run's
+        length is guaranteed as a valid prefix.
     """
-    if block_len is not None:
-        # format1: single-list merge sort
-        if any(arg is not None for arg in (src1, src2, src3, tmp)):
-            raise ValueError(
-                "mrgsort() format1 (block_len=...) and format2 (src1, ..., tmp) "
-                "are mutually exclusive; do not pass format2 arguments with block_len"
-            )
-        block_len_expr = block_len.unwrap() if isinstance(block_len, Scalar) else block_len
-        call_expr = _ir_ops.mrgsort(src0.unwrap(), block_len=block_len_expr)
-        return Tile(expr=call_expr)
-    # format2: 2-4 way merge
-    if src1 is None:
-        raise ValueError(
-            "mrgsort() requires either block_len=<int> for format1, "
-            "or at least (src0, src1, tmp=<tile>) for format2"
-        )
-    if tmp is None:
-        raise ValueError(
-            "mrgsort() format2 requires tmp; use mrgsort(src0, src1[, src2[, src3]], tmp=<tile>)"
-        )
     call_expr = _ir_ops.mrgsort(
         src0.unwrap(),
-        src1.unwrap(),
+        src1.unwrap() if src1 is not None else None,
         src2.unwrap() if src2 is not None else None,
         src3.unwrap() if src3 is not None else None,
-        tmp=tmp.unwrap(),
+        tmp=tmp.unwrap() if tmp is not None else None,
         exhausted=exhausted,
+        block_len=block_len.unwrap() if isinstance(block_len, Scalar) else block_len,
+        lengths=_normalize_intlike(lengths) if lengths is not None else None,
+        offsets=_normalize_intlike(offsets) if offsets is not None else None,
+        out_cols=out_cols,
+        repeat_times=repeat_times.unwrap() if isinstance(repeat_times, Scalar) else repeat_times,
     )
     return Tile(expr=call_expr)

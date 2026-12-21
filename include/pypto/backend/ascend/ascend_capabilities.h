@@ -33,6 +33,7 @@ inline constexpr std::string_view kRdmaAsync = "ascend.rdma_async";
 inline constexpr std::string_view kCcuCollective = "ascend.ccu_collective";
 inline constexpr std::string_view kManualBufferToken = "ascend.manual_buffer_token";
 inline constexpr std::string_view kDirectPeerPush = "ascend.direct_peer_push";
+inline constexpr std::string_view kDirectTileSort = "ascend.direct_tile_sort";
 inline constexpr std::string_view kScalarDCacheBypass = "ascend.scalar_dcache_bypass";
 inline constexpr std::string_view kExtendedCachePolicy = "ascend.extended_cache_policy";
 inline constexpr std::string_view kAtomicAddBf16 = "ascend.atomic_add_bf16";

@@ -9,6 +9,7 @@
 
 import json
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
 import pypto.language as pl
@@ -17,12 +18,65 @@ from pypto import ir, passes
 from pypto.backend import BackendType, _ptoas_buffer_sync, pto_backend
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
 from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.driver import PartialCodegenError
 from pypto.runtime.debug import pto_rebuild
 
 
 def _member(**attrs) -> ir.Function:
     span = ir.Span.unknown()
     return ir.Function("peer", [], [], ir.SeqStmts([], span), span, attrs=attrs)
+
+
+@pytest.mark.parametrize("callee", ["copy_pairs", "merge_pairs"])
+def test_vpto_runtime_guard_follows_graph_registrations(tmp_path, monkeypatch, callee):
+    # Both kernels are emitted. The graph selects which one actually needs
+    # a runtime wrapper, including the indirect call to the VPTO kernel.
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def copy_pairs(self, x: pl.Tensor[[1, 128], pl.FP32],
+                   out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]) -> pl.Tensor[[1, 128], pl.FP32]:
+        a = pl.load(x, [0, 0], [1, 128])
+        return pl.store(a, [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def merge_pairs(self, x: pl.Tensor[[1, 128], pl.FP32],
+                    out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]) -> pl.Tensor[[1, 128], pl.FP32]:
+        a = pl.load(x, [0, 0], [1, 128])
+        b = pl.tile.mrgsort(a, a, a, a, lengths=(32, 32, 0, 0), offsets=(0, 64, 0, 0), out_cols=128)
+        return pl.store(b, [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def step(self, x: pl.Tensor[[1, 128], pl.FP32],
+             out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]) -> pl.Tensor[[1, 128], pl.FP32]:
+        out = self.{callee}(x, out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[1, 128], pl.FP32],
+             out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]) -> pl.Tensor[[1, 128], pl.FP32]:
+        out = self.step(x, out)
+        return out
+""")
+
+    def fake_run_ptoas(pto_path, output_path, ptoas_flags=None):
+        Path(output_path).write_bytes(b"\x7fELF" if Path(output_path).suffix == ".o" else b"// generated")
+
+    monkeypatch.setattr(pto_backend, "_run_ptoas", fake_run_ptoas)
+    rejected = callee == "merge_pairs"
+    expected = (
+        pytest.raises(PartialCodegenError, match="VPTO object compilation") if rejected else nullcontext()
+    )
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH), expected:
+        ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+    assert (tmp_path / "kernels/aiv/merge_pairs.o").read_bytes() == b"\x7fELF"
+    config = tmp_path / "kernel_config.py"
+    if rejected:
+        assert not config.exists()
+    else:
+        assert (tmp_path / "orchestration/main.cpp").is_file()
+        assert "copy_pairs.cpp" in config.read_text() and "merge_pairs" not in config.read_text()
 
 
 def test_mixed_group_can_delegate_memory_planning_to_ptoas():

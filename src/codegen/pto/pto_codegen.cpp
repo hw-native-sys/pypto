@@ -82,6 +82,7 @@
 #include "src/codegen/pto/simt_emitter.h"
 #include "src/codegen/pto/tile_shape_verifier.h"
 #include "src/codegen/pto/vf_emitter.h"
+#include "src/ir/op/sort_utils.h"
 #include "src/ir/transforms/utils/async_completion.h"
 
 namespace pypto {
@@ -424,8 +425,15 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
    public:
     bool found = false;
     bool manual_sync = false;
+    bool native_sort = false;
 
    protected:
+    void VisitExpr_(const ir::CallPtr& call) override {
+      // Unlike a VF, these instructions execute in the caller. Splitting
+      // helpers into separate objects cannot make the caller legal in EmitC.
+      native_sort |= ir::IsDirectTileSort(call);
+      ir::IRVisitor::VisitExpr_(call);
+    }
     void VisitStmt_(const ir::RegScopeStmtPtr& scope) override {
       found = true;
       manual_sync |= !scope->AutoSync();
@@ -433,13 +441,20 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     void VisitStmt_(const ir::SimtLaunchStmtPtr&) override { found = true; }
   } detector;
   detector.VisitProgram(program);
+  // Direct sort requires a VPTO caller. Keep auto-synced register scopes
+  // inline because VPTO does not accept top-level VF adapter declarations.
+  if (detector.native_sort) {
+    CHECK(!detector.manual_sync)
+        << "Direct tile sorting cannot share a VPTO module with reg_scope(auto_sync=False)";
+    if (vf_emitter_->IsBundleOutput()) vf_emitter_->ConfigureBundle(true, false);
+  }
   // A manual RegScope carries its own PTOAS synchronization option, so even
   // a diagnostic bundle needs the individual helper modules in this case.
   if (vf_emitter_->IsBundleOutput() && detector.manual_sync) {
     vf_emitter_->EnableSeparateVF();
   }
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
-  if (detector.found && !vf_emitter_->IsSeparateVF()) {
+  if (detector.native_sort || (detector.found && !vf_emitter_->IsSeparateVF())) {
     stream_ << ", pto.backend = \"vpto\"";
   }
   stream_ << "} {\n";
@@ -450,7 +465,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
         << "PTO backend only supports InCore-variant functions (InCore, AIC, AIV), but function '"
         << func->name_ << "' has type " << ir::FunctionTypeToString(func->func_type_);
     vf_emitter_->RegisterEntry(func->name_);
-    GenerateFunction(func);
+    GenerateFunction(func, detector.native_sort);
   }
   if (!vf_emitter_->IsSeparateVF()) {
     simt_emitter_->EmitInlineFunctions();
@@ -642,7 +657,7 @@ void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
   }
 }
 
-void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
+void PTOCodegen::GenerateFunction(const FunctionPtr& func, bool native_kernel) {
   if (simt_emitter_->HasFunctions() || func->func_type_ == ir::FunctionType::AIC) {
     CheckTileProvenance(func->body_);
   }
@@ -670,7 +685,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
                          [this](DataType dtype) { CheckIncoreDataTypeSupport(dtype); }));
   fs_->tile.var_to_memref = fs_->tile.tile_storage_plan->var_to_memref;
 
-  const auto views = EmitFunctionSignature(func, dyn_vars);
+  const auto views = EmitFunctionSignature(func, dyn_vars, native_kernel);
 
   // Decide which declared multi-slot allocations become ptoas multi-buffer
   // regions. Runs here, after the constants indent is set (the region's shared
@@ -723,7 +738,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 }
 
 std::vector<TensorParameterView> PTOCodegen::EmitFunctionSignature(const FunctionPtr& func,
-                                                                   const std::vector<VarPtr>& dyn_vars) {
+                                                                   const std::vector<VarPtr>& dyn_vars,
+                                                                   bool native_kernel) {
   // Reserve %argN names upfront so NewNamedTemp never collides with them
   for (size_t i = 0; i < func->params_.size(); i++) {
     fs_->core.used_ssa_names.insert("arg" + std::to_string(i));
@@ -888,10 +904,12 @@ std::vector<TensorParameterView> PTOCodegen::EmitFunctionSignature(const Functio
   stream_ << ")";
   switch (func->func_type_) {
     case ir::FunctionType::AIC:
-      stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
+      stream_ << " attributes {" << (native_kernel ? "pto.kernel, " : "")
+              << "pto.kernel_kind = #pto.kernel_kind<cube>}";
       break;
     case ir::FunctionType::AIV:
-      stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";
+      stream_ << " attributes {" << (native_kernel ? "pto.kernel, " : "")
+              << "pto.kernel_kind = #pto.kernel_kind<vector>}";
       break;
     default:
       // Other function types like InCore are not expected here and have no kernel_kind.
@@ -1808,6 +1826,13 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // VisitExpr_(CallPtr)). The statement span is what passes reliably preserve —
   // they frequently rebuild the Call underneath it with a coarser span.
   SpanScope stmt_loc(this, &stmt->span_);
+  // PTOAS 0.80 InsertSync cannot see RAW/WAR hazards through the raw UB
+  // pointers of VBITSORT and VMRGSORT4. Two adjacent sort assignments share
+  // one fence. Never carry it into or out of a nested control-flow region.
+  const auto assign = As<ir::AssignStmt>(stmt);
+  const bool direct_sort = assign && ir::IsDirectTileSort(As<ir::Call>(assign->value_));
+  if (direct_sort && !fs_->tile.previous_sort_fenced) Emit("pto.barrier <PIPE_ALL>");
+  fs_->tile.previous_sort_fenced = false;
   if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
     const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
     const auto loop = tile_shape_verifier_->EnterLoop(trip_count);
@@ -1816,6 +1841,8 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   } else {
     ir::IRVisitor::VisitStmt(stmt);
   }
+  if (direct_sort) Emit("pto.barrier <PIPE_ALL>");
+  fs_->tile.previous_sort_fenced = direct_sort;
   if (region_boundary) {
     multi_buffer_emitter_->ClearRegionSlotCache();
   }

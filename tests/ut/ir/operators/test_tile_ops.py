@@ -9152,6 +9152,194 @@ class TestTileSort32Ops:
         assert isinstance(tile.sort32(src, idx).type, ir.TileType)
 
 
+class TestA5TileSort:
+    @staticmethod
+    def _row(cols=512, dtype=DataType.FP32, valid_shape=None):
+        view = None if valid_shape is None else ir.TileView(valid_shape=valid_shape)
+        return ir.Var("row", ir.TileType([1, cols], dtype, tile_view=view), ir.Span.unknown())
+
+    @pytest.mark.parametrize(("dtype", "width"), [(DataType.FP32, 2), (DataType.FP16, 4)])
+    def test_sort32_only_writes_requested_blocks(self, dtype, width):
+        result = tile.sort32(self._row(320, dtype), self._row(320, DataType.UINT32), repeat_times=8).type
+        assert isinstance(result, ir.TileType)
+        assert result.shape == [1, 320 * width]
+        assert _valid_of(result) == [1, 256 * width]
+
+    @pytest.mark.parametrize("count", [0, -1, 256, 3])
+    def test_sort32_count(self, count):
+        with pytest.raises(ValueError, match="repeat"):
+            tile.sort32(self._row(64), self._row(64, DataType.UINT32), repeat_times=count)
+
+    def test_sort32_types_and_shapes(self):
+        with pytest.raises(ValueError, match="uint32"):
+            tile.sort32(self._row(), self._row(), repeat_times=1)
+        with pytest.raises(ValueError, match="same shape"):
+            tile.sort32(self._row(), self._row(64, DataType.UINT32), repeat_times=1)
+        with pytest.raises(ValueError, match="FP16 or FP32"):
+            tile.sort32(self._row(64, DataType.INT32), self._row(64, DataType.UINT32), repeat_times=1)
+        with pytest.raises(ValueError, match="single-row"):
+            tile.sort32(
+                ir.Var("x", ir.TileType([2, 32], DataType.FP32), ir.Span.unknown()),
+                self._row(),
+                repeat_times=1,
+            )
+        scalar = ir.Var("count", ir.ScalarType(DataType.FP32), ir.Span.unknown())
+        with pytest.raises(ValueError, match="integer scalar"):
+            tile.sort32(self._row(), self._row(512, DataType.UINT32), repeat_times=scalar)
+
+    @pytest.mark.parametrize("operand", ["src", "idx"])
+    @pytest.mark.parametrize(("valid", "count"), [([1, 63], 2), ([0, 64], 1), ([1, 31], None)])
+    def test_sort32_checks_valid_prefix(self, operand, valid, count):
+        src = self._row(64, valid_shape=valid if operand == "src" else None)
+        idx = self._row(64, DataType.UINT32, valid if operand == "idx" else None)
+        if count is None:
+            count = ir.Var("count", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+        with pytest.raises(ValueError, match="valid elements per repeat"):
+            tile.sort32(src, idx, repeat_times=count)
+
+    def test_sort32_control_or_workspace(self):
+        src = self._row(64, valid_shape=[1, 32])
+        idx = self._row(64, DataType.UINT32, [1, 48])
+        tmp = self._row(64)
+        legacy = tile.sort32(src, idx, tmp=tmp)
+        explicit = tile.sort32(src, idx, repeat_times=1)
+        assert legacy.op.name == explicit.op.name == ir.get_op("tile.sort32").name
+        assert legacy.args[2] is tmp
+        assert _const_int(explicit.args[2]) == 1
+        assert _valid_of(explicit.type) == _valid_of(legacy.type) == [1, 64]
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            tile.sort32(src, idx, tmp=tmp, repeat_times=1)
+        with pytest.raises(TypeError, match="must be a tile"):
+            tile.sort32(src, idx, tmp=explicit.args[2])
+        with pytest.raises(TypeError, match="integer scalar"):
+            tile.sort32(src, idx, repeat_times=tmp)
+        with pytest.raises(TypeError, match="bool"):
+            tile.sort32(src, idx, repeat_times=True)
+
+    @pytest.mark.parametrize(("exhausted", "prefix"), [(False, 13), (True, 2)])
+    def test_mrgsort_valid_prefix(self, exhausted, prefix):
+        a, b = self._row(40, DataType.FP16), self._row(24, DataType.FP16)
+        result = tile.mrgsort(
+            a, b, a, b, lengths=(5, 6, 2, 0), offsets=(0, 0, 32, 0), out_cols=64, exhausted=exhausted
+        ).type
+        assert isinstance(result, ir.TileType)
+        assert result.shape == [1, 64]
+        assert _valid_of(result) == [1, prefix * 4]
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"lengths": (32, 32)}, "four lengths"),
+            ({"lengths": (32, 0, 0, 0), "offsets": (0, 0, 0, 0)}, "at least two"),
+            ({"lengths": (32, 0, 32, 0), "offsets": (0, 0, 128, 0)}, "trailing"),
+            ({"lengths": (32, 32, 0, 0), "offsets": (0, 64, 128, 0)}, "disabled"),
+            ({"lengths": (4096, 1, 1, 1)}, "4095"),
+            ({"offsets": (0, 63, 128, 192)}, "8-byte aligned"),
+            ({"offsets": (-2, 64, 128, 192)}, "nonnegative"),
+            ({"offsets": (0, 64, 128, 450)}, "source capacity"),
+            ({"out_cols": 254, "exhausted": True}, "too small"),
+            ({"out_cols": 511}, "whole"),
+            ({"repeat_times": 2, "out_cols": 256}, "too small"),
+            ({"repeat_times": 3, "out_cols": 768}, "source capacity"),
+            ({"repeat_times": 2, "exhausted": True}, "exhausted=False"),
+            ({"repeat_times": 2, "lengths": (32, 32, 32, 16)}, "equal runs"),
+            ({"repeat_times": 2, "offsets": (0, 64, 128, 194)}, "adjacent"),
+        ],
+    )
+    def test_mrgsort_invalid_windows(self, overrides, message):
+        a = self._row()
+        controls = {"lengths": (32, 32, 32, 32), "offsets": (0, 64, 128, 192), "out_cols": 512}
+        with pytest.raises(ValueError, match=message):
+            tile.mrgsort(a, a, a, a, **(controls | overrides))
+
+    def test_mrgsort_repeated_layout(self):
+        a, b = self._row(), self._row()
+        controls: dict[str, Any] = {
+            "lengths": (32, 32, 32, 32),
+            "offsets": (0, 64, 128, 192),
+            "out_cols": 512,
+            "repeat_times": 2,
+        }
+        assert _valid_of(tile.mrgsort(a, a, a, a, **controls).type) == [1, 512]
+        with pytest.raises(ValueError, match="same tile"):
+            tile.mrgsort(a, a, b, b, **controls)
+        with pytest.raises(ValueError, match="fp32"):
+            tile.mrgsort(a, a, a, self._row(512, DataType.FP16), **controls)
+        # A physical allocation has room for two groups but sort32 wrote only one.
+        pairs = tile.sort32(self._row(256), self._row(256, DataType.UINT32), repeat_times=4)
+        with pytest.raises(ValueError, match="source capacity"):
+            tile.mrgsort(pairs, pairs, pairs, pairs, **controls)
+
+    def test_mrgsort_partial_lengths(self):
+        n = ir.Var("n", ir.ScalarType(DataType.INT32), ir.Span.unknown())
+        a = self._row()
+        controls: dict[str, Any] = {
+            "lengths": (n, 32, 32, 32),
+            "offsets": (0, 64, 128, 192),
+            "repeat_times": 2,
+        }
+        assert _tile_result_shape(tile.mrgsort(a, a, a, a, out_cols=512, **controls)) == [1, 512]
+        with pytest.raises(ValueError, match="too small"):
+            tile.mrgsort(a, a, a, a, out_cols=400, **controls)
+        short = self._row(448)
+        with pytest.raises(ValueError, match="source capacity"):
+            tile.mrgsort(short, short, short, short, out_cols=512, **controls)
+        with pytest.raises(ValueError, match="equal runs"):
+            tile.mrgsort(a, a, a, a, out_cols=512, **(controls | {"lengths": (n, 32, 32, 16)}))
+
+    def test_mrgsort_infers_run_from_offsets(self):
+        n = ir.Var("n", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+        x = ir.Var("x", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+        y = ir.Var("y", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+        a = self._row()
+        controls: dict[str, Any] = {"lengths": (n, n, n, n), "repeat_times": 2, "out_cols": 512}
+        # Nonconsecutive known starts pin 32 pairs per run even with a dynamic base.
+        assert _tile_result_shape(tile.mrgsort(a, a, a, a, offsets=(x, 64, y, 192), **controls)) == [1, 512]
+        with pytest.raises(ValueError, match="too small"):
+            tile.mrgsort(a, a, a, a, offsets=(x, 64, y, 192), **(controls | {"out_cols": 400}))
+        with pytest.raises(ValueError, match="source capacity"):
+            tile.mrgsort(a, a, a, a, offsets=(x, 66, y, 194), **controls)
+        with pytest.raises(ValueError, match="adjacent"):
+            tile.mrgsort(a, a, a, a, offsets=(x, 64, y, 194), **controls)
+        with pytest.raises(ValueError, match="adjacent"):
+            tile.mrgsort(a, a, a, a, offsets=(x, 64, 128, 194), **controls)
+        with pytest.raises(ValueError, match="adjacent"):
+            tile.mrgsort(a, a, a, a, offsets=(x, y, y, 192), **controls)
+        span = ir.Span.unknown()
+        offsets = [
+            ir.Add(x, ir.ConstInt(i, DataType.INDEX, span), DataType.INDEX, span) for i in (0, 64, 128, 192)
+        ]
+        with pytest.raises(ValueError, match="too small"):
+            tile.mrgsort(a, a, a, a, offsets=offsets, **(controls | {"out_cols": 400}))
+
+    @pytest.mark.parametrize("arity", [2, 3, 4])
+    def test_mrgsort_workspace_preserves_destination(self, arity):
+        a = self._row(64)
+        tmp = self._row(64 * arity)
+        call = tile.mrgsort(*([a] * arity), tmp=tmp)
+        assert call.op.name == ir.get_op("tile.mrgsort_format2").name
+        assert len(call.args) == arity + 1
+        assert _tile_result_shape(call) == _valid_of(call.type) == [1, 64 * arity]
+
+    def test_mrgsort_window_arguments(self):
+        a = self._row()
+        controls: dict[str, Any] = {"lengths": (32, 32, 0, 0), "offsets": (0, 64, 0, 0), "out_cols": 128}
+        call = tile.mrgsort(a, a, a, a, **controls)
+        assert call.op.name == ir.get_op("tile.mrgsort_format2").name
+        assert len(call.args) == 7
+        assert _const_int(call.args[6]) == 1
+        with pytest.raises(ValueError, match="provided together"):
+            tile.mrgsort(a, a, a, a, repeat_times=2)
+        with pytest.raises(ValueError, match="four source tiles"):
+            tile.mrgsort(a, a, **controls)
+        with pytest.raises(ValueError, match="cannot be combined"):
+            tile.mrgsort(a, a, a, a, tmp=a, **controls)
+        with pytest.raises(ValueError, match="cannot be combined"):
+            tile.mrgsort(a, block_len=64, **controls)
+        with pytest.raises(TypeError, match="bool"):
+            tile.mrgsort(a, a, a, a, repeat_times=True, **controls)
+
+
 class TestB03TriAndGatherOps:
     """IR contracts for TTRI, TGATHERB, and MGATHER."""
 

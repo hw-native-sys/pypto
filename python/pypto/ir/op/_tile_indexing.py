@@ -24,6 +24,7 @@ from pypto.pypto_core.ir import (
 
 from ..utils import (
     _get_span_or_capture,
+    _normalize_expr,
     _to_make_tuple,
 )
 
@@ -194,7 +195,14 @@ def mgather(
 # ============================================================================
 
 
-def sort32(src: Expr, idx: Expr, span: Span | None = None, *, tmp: Expr | None = None) -> Call:
+def sort32(
+    src: Expr,
+    idx: Expr,
+    span: Span | None = None,
+    *,
+    tmp: Expr | None = None,
+    repeat_times: int | Expr | None = None,
+) -> Call:
     """Sort fixed 32-element blocks with explicit index tile.
 
     Sorts 32-element blocks in src and permutes idx accordingly.
@@ -206,15 +214,34 @@ def sort32(src: Expr, idx: Expr, span: Span | None = None, *, tmp: Expr | None =
         idx: Input index tile (TileType, Vec memory) with sequential offsets
         span: Optional source span for debugging
         tmp: Optional A2/A3 PTOAS scratch tile. Normally compiler-generated.
+        repeat_times: A5 count of 32-element runs to sort. Exclusive with tmp.
 
     Returns:
         Call expression returning the dtype-dependent expanded sort output
     """
     actual_span = _get_span_or_capture(span)
     args = [src, idx]
+    # Both forms use operand 2. Check its kind before erasing the keyword.
     if tmp is not None:
+        if repeat_times is not None:
+            raise ValueError("sort32() tmp and repeat_times are mutually exclusive")
+        if not isinstance(getattr(tmp, "type", None), _ir_core.TileType):
+            raise TypeError("sort32() tmp must be a tile")
         args.append(tmp)
+    elif repeat_times is not None:
+        repeats = _sort_operand(repeat_times, actual_span)
+        if not isinstance(repeats.type, _ir_core.ScalarType):
+            raise TypeError("sort32() repeat_times must be an integer scalar")
+        args.append(repeats)
     return _ir_core.create_op_call("tile.sort32", args, {}, actual_span)
+
+
+def _sort_operand(value: int | Expr, span: Span) -> Expr:
+    # Python bool is an int subclass. Do not silently turn True into one
+    # repeat or False into a disabled merge channel during normalization.
+    if isinstance(value, bool):
+        raise TypeError("Sort counts and offsets must be integer scalars, got bool")
+    return _normalize_expr(value, span)
 
 
 # ============================================================================
@@ -447,7 +474,43 @@ def scatter_mask(
 # ============================================================================
 
 
-def mrgsort(
+def _mrgsort_windows(
+    src0: Expr,
+    src1: Expr,
+    src2: Expr,
+    src3: Expr,
+    *,
+    lengths: Sequence[int | Expr],
+    offsets: Sequence[int | Expr],
+    out_cols: int | ConstInt,
+    repeat_times: int | Expr,
+    exhausted: bool,
+    span: Span,
+) -> Call:
+    """Merge A5 sorted runs using pair counts and storage-element offsets."""
+    if isinstance(out_cols, ConstInt):
+        out_cols = out_cols.value
+    if type(out_cols) is not int:
+        raise TypeError(f"mrgsort out_cols must be a static integer, got {type(out_cols).__name__}")
+    if type(exhausted) is not bool:
+        raise TypeError(f"mrgsort exhausted must be a static bool, got {type(exhausted).__name__}")
+
+    # Preserve each runtime expression in the IR. The backend packs the
+    # hardware fields after scalar lowering and UB address assignment.
+    args = [
+        src0,
+        src1,
+        src2,
+        src3,
+        _ir_core.MakeTuple([_sort_operand(n, span) for n in lengths], span),
+        _ir_core.MakeTuple([_sort_operand(o, span) for o in offsets], span),
+        _sort_operand(repeat_times, span),
+    ]
+    kwargs = {"out_cols": out_cols, "exhausted": exhausted}
+    return _ir_core.create_op_call("tile.mrgsort_format2", args, kwargs, span)
+
+
+def mrgsort(  # noqa: PLR0913
     src0: Expr,
     src1: Expr | None = None,
     src2: Expr | None = None,
@@ -456,6 +519,10 @@ def mrgsort(
     exhausted: bool = False,
     *,
     block_len: int | Expr | None = None,
+    lengths: Sequence[int | Expr] | None = None,
+    offsets: Sequence[int | Expr] | None = None,
+    out_cols: int | ConstInt | None = None,
+    repeat_times: int | Expr | None = None,
     span: Span | None = None,
 ) -> Call:
     """Merge sort — format1 (single-list) or format2 (2-4 way merge).
@@ -472,12 +539,35 @@ def mrgsort(
         tmp: (format2) Temporary workspace tile, must be passed as keyword arg for 2/3-way.
         exhausted: (format2) If True, marks inputs as exhausted (default: False).
         block_len: (format1, keyword-only) Run length, must be multiple of 64.
+        lengths: A5 pair counts for four source windows, with zero for disabled channels.
+        offsets: A5 source offsets in storage elements, with zero for disabled channels.
+        out_cols: Static A5 output capacity in storage elements.
+        repeat_times: A5 merge group count, defaulting to one for explicit windows.
         span: Optional source span for debugging.
 
     Returns:
         Call expression returning merged sorted tile.
     """
     actual_span = _get_span_or_capture(span)
+    if any(arg is not None for arg in (lengths, offsets, out_cols, repeat_times)):
+        if tmp is not None or block_len is not None:
+            raise ValueError("mrgsort() explicit windows cannot be combined with tmp or block_len")
+        if lengths is None or offsets is None or out_cols is None:
+            raise ValueError("mrgsort() lengths, offsets and out_cols must be provided together")
+        if src1 is None or src2 is None or src3 is None:
+            raise ValueError("mrgsort() explicit windows require four source tiles")
+        return _mrgsort_windows(
+            src0,
+            src1,
+            src2,
+            src3,
+            lengths=lengths,
+            offsets=offsets,
+            out_cols=out_cols,
+            repeat_times=1 if repeat_times is None else repeat_times,
+            exhausted=exhausted,
+            span=actual_span,
+        )
     if block_len is not None:
         # format1: single-list merge sort (pto.tmrgsort format1)
         if any(arg is not None for arg in (src1, src2, src3, tmp)):

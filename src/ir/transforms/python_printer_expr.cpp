@@ -675,6 +675,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // printing the internal spelling would not round-trip through the DSL.
   const bool direct_tpush = IsOp(op, "tile.tpush_to_aiv_direct");
   if (direct_tpush) op_name = "tile.tpush_to_aiv";
+  const bool windowed_mrgsort = IsOp(op, "tile.mrgsort_format2") && op->args_.size() == 7;
+  if (windowed_mrgsort) op_name = "tile.mrgsort";
   // Keep the existing barrier IR while presenting its parameterized public
   // API. The native ops have no operands or kwargs; retain the legacy call
   // spelling for noncanonical calls rather than silently dropping metadata.
@@ -965,7 +967,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // tile.cast keeps (tile, target_type, mode) as the public signature; its
   // compiler-generated scratch operand likewise prints as keyword-only tmp.
   const bool cast_kw_tmp = IsOp(op, "tile.cast") && op->args_.size() == 2;
-  const bool sort32_kw_tmp = IsOp(op, "tile.sort32") && op->args_.size() == 3;
+  const bool sort32_kw_operand = IsOp(op, "tile.sort32") && op->args_.size() == 3;
   // Collective launch counts carried as the last SSA operand are still
   // keyword-only at the DSL boundary.
   const bool collective_kw_core_num = (IsOp(op, "pld.tensor.allreduce") && op->args_.size() == 3) ||
@@ -1001,7 +1003,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (acc_kw_init_cond && i == 3) continue;
     if (ci_kw_tmp && i == 2) continue;
     if (cast_kw_tmp && i == 1) continue;
-    if (sort32_kw_tmp && i == 2) continue;
+    if (sort32_kw_operand && i == 2) continue;
     if (collective_kw_core_num && i + 1 == op->args_.size()) continue;
     if (mgather && i >= 2) continue;
     if (gather_kw_index && i == 1) continue;
@@ -1017,6 +1019,12 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (window_view && i >= 2) {
       constexpr const char* kWindowKeywords[] = {"offsets", "steps", "valid_shape"};
       stream_ << kWindowKeywords[i - 2] << "=";
+    }
+    // The four sources may alias. Keep their independent windows and repeat
+    // count as SSA operands while restoring the keyword-only DSL signature.
+    if (windowed_mrgsort && i >= 4) {
+      constexpr const char* kMergeKeywords[] = {"lengths", "offsets", "repeat_times"};
+      stream_ << kMergeKeywords[i - 4] << "=";
     }
     if (direct_tpush && i >= 1 && !(has_fixpipe_operand && i + 1 == op->args_.size())) {
       constexpr const char* kDirectPushKeywords[] = {"dst", "offset", "src_offset"};
@@ -1075,8 +1083,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     VisitExpr(op->args_[1]);
     need_comma = true;
   }
-  if (sort32_kw_tmp) {
-    stream_ << ", tmp=";
+  if (sort32_kw_operand) {
+    stream_ << (As<ScalarType>(op->args_[2]->GetType()) ? ", repeat_times=" : ", tmp=");
     VisitExpr(op->args_[2]);
     need_comma = true;
   }

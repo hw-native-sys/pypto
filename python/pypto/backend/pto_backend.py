@@ -3351,17 +3351,24 @@ def _generate_single_chip(
     builtin_sources: list[_codegen_core.BuiltinSourceSpec] = []
     if orch_func is not None:
         try:
-            if not skip_ptoas and any(
-                'pto.backend = "vpto"' in unit.pto_code.partition("\n")[0] for unit in units
-            ):
+            with _profiling_stage(prof, "orchestration_codegen"):
+                orch_result = _codegen_core.generate_orchestration(
+                    transformed_program, orch_func, runtime=runtime
+                )
+            # The single-chip build also emits standalone kernels. Only the
+            # entries registered by this orchestration need a callable ABI,
+            # including graph callees and each member of a mixed group.
+            vpto_entries = {
+                func.name
+                for unit in units
+                if 'pto.backend = "vpto"' in unit.pto_code.partition("\n")[0]
+                for func in unit.funcs
+            }
+            if not skip_ptoas and any(r.code_name in vpto_entries for r in orch_result.kernel_registrations):
                 raise NotImplementedError(
                     "VPTO object compilation succeeded, but PTOAS does not yet expose the "
                     "device direct-call ABI required by PyPTO runtime wrappers. "
                     "The compiled .o files are retained; runtime execution is unsupported."
-                )
-            with _profiling_stage(prof, "orchestration_codegen"):
-                orch_result = _codegen_core.generate_orchestration(
-                    transformed_program, orch_func, runtime=runtime
                 )
             orchestration_results[orch_func.name] = orch_result
             builtin_sources = orch_result.builtin_sources

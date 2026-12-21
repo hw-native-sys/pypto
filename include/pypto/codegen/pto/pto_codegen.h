@@ -1027,11 +1027,12 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Generate PTO-ISA MLIR for a single function
    */
-  void GenerateFunction(const ir::FunctionPtr& func);
+  void GenerateFunction(const ir::FunctionPtr& func, bool native_kernel);
 
   // Reserve ABI names before allocating tile names, then open the function body.
   std::vector<TensorParameterView> EmitFunctionSignature(const ir::FunctionPtr& func,
-                                                         const std::vector<ir::VarPtr>& dyn_vars);
+                                                         const std::vector<ir::VarPtr>& dyn_vars,
+                                                         bool native_kernel);
   void BindTensorParameters(const ir::FunctionPtr& func, const std::vector<TensorParameterView>& views);
   void EmitCallerOwnedTileParams(const ir::FunctionPtr& func);
 

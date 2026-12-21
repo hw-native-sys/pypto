@@ -200,6 +200,10 @@ def _find_baseline(op_name, n_args, tile_idx):
     ``UNSEEDED_OPS``) crossed with a per-argument shape from ``_SHAPE_CANDIDATES``, which is what
     lets the row/col-expand families — whose second operand is a vector — reach a baseline.
     """
+    if op_name == ir.get_op("tile.mrgsort_format2").name:
+        # Exercise all five tile positions. The seven-operand form replaces
+        # the workspace with two tuples and a scalar, which cannot be widened.
+        n_args = 5
     if op_name == ir.get_op("tile.dequant").name:
         # This full-width source and its per-row FP32 coefficients work on both targets.
         args = [

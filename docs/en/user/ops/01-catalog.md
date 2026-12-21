@@ -182,6 +182,8 @@ other synchronization or imply a performance improvement.
 | [`scatter`][pypto.language.tensor.scatter] [`scatter_update`][pypto.language.tensor.scatter_update] | `pl.` | Scatter by index; update in place |
 | [`mscatter`][pypto.language.tile.mscatter] | `pl.` (t) | Masked scatter |
 | [`sort32`][pypto.language.tensor.sort32] [`mrgsort`][pypto.language.tensor.mrgsort] | `pl.` | Sort a 32-element group; merge sorted runs |
+| [`sort32`][pypto.language.tile.sort32] | `pl.tile.` | On A5, set `repeat_times` to sort a specific number of 32-element groups with UINT32 indices |
+| [`mrgsort`][pypto.language.tile.mrgsort] | `pl.tile.` | Set `lengths`, `offsets` and `out_cols` to merge two to four [A5 UB windows](../../dev/ir/05-tensor-tile-ops.md#a5-tile-sort) |
 
 ## Block identity
 

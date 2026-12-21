@@ -88,6 +88,17 @@ Mappings are registered by category:
 - cross-core pipe operations
 - `system.*` operations (no-op in debug codegen)
 
+### A5 block sort and merge
+
+The `pl.tile.sort32` reference requires explicit `repeat_times`. It checks
+the valid region of both inputs, stably sorts each group of 32 scores and
+carries the supplied indices as raw 32-bit words. The `pl.tile.mrgsort`
+form with `lengths`, `offsets` and `out_cols` applies the format-2 reference
+below to each group of two to four UB windows. It rejects reads past the
+valid prefix and reserves `out_cols` columns. With early exhaustion, only
+the shortest enabled run's length is guaranteed valid.
+See [A5 block sorting and merging](../ir/05-tensor-tile-ops.md#a5-tile-sort).
+
 ### Format-2 merge sort
 
 `tile.mrgsort_format2` and `tensor.mrgsort_format2` merge 2–4 sorted single-row
@@ -96,7 +107,7 @@ by a 32-bit index. Only the key is compared, in descending order. Ties favor
 the lower source number and preserve order within each source. The entire
 proposal is copied bit for bit.
 
-The tile result takes the shape of `tmp`, truncating the merge if needed.
+In the `tmp` form, the tile result takes the shape of `tmp`, truncating the merge if needed.
 The tensor result spans the sum of the input widths. Only complete proposals
 in valid columns participate. With `exhausted=True`, the merge stops as soon
 as any source runs out. Unwritten columns remain zero.

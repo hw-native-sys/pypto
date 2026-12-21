@@ -85,6 +85,11 @@ def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) 
         if view is not None and view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
             kw["_nz_c0"] = view.c0
+    elif op_name == _ir.get_op("tile.mrgsort_format2").name and len(args) == 7:
+        # Only literal trailing zeros disable channels. An enabled runtime length
+        # of zero is invalid and must not change the source mask.
+        lengths = cast(_ir.MakeTuple, args[4]).elements
+        kw["_ways"] = sum(not isinstance(n, _ir.ConstInt) or n.value != 0 for n in lengths)
     elif op_name == _ir.get_op("tile.store").name:
         src, dst = args[0].type, args[2].type
         if (
@@ -122,6 +127,10 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> 
     op_name = op.op.name
     args = op.args
     _validate_reference_type(op.type)
+    if op_name == _ir.get_op("tile.sort32").name and (
+        len(args) != 3 or not isinstance(args[2].type, _ir.ScalarType)
+    ):
+        raise ValueError("torch_codegen only supports tile.sort32 with explicit repeat_times")
     is_extract = op_name == _ir.get_op("tile.extract").name
     if len(args) == 5 and is_extract and isinstance(args[4].type, _ir.ScalarType):
         if args[4].type.dtype != DataType.FP32:
@@ -1092,6 +1101,55 @@ def _tile_mrgsort_format2(srcs, tmp, exhausted=False):
 def _tensor_mrgsort_format2(srcs, exhausted=False):
     return _mrgsort_format2(srcs, None, exhausted)
 
+def _tile_sort32(values, indices, repeat_times):
+    repeats = int(repeat_times)
+    if not 1 <= repeats <= 255:
+        raise ValueError(f"sort32 repeat_times must be in [1, 255], got {repeats}")
+    count = 32 * repeats
+    for name, src in (("src", values), ("idx", indices)):
+        rows, cols = getattr(src, "_pypto_valid_shape", src.shape)
+        if rows < 1 or count > min(cols, src.shape[1]):
+            raise ValueError(f"sort32 cannot read {count} elements from {name}, valid shape {(rows, cols)}")
+    keys, order = values[:, :count].reshape(-1, 32).sort(descending=True, stable=True)
+    # Torch represents PyPTO UINT32 as int64. Narrow before writing the raw
+    # index word so even NaN bit patterns survive, including for padded FP16.
+    tags = indices[:, :count].to(torch.int32).reshape(-1, 32).gather(1, order)
+    width = 8 // values.element_size()
+    out = values.new_zeros((1, values.numel() * width))
+    out[0, :count * width:width] = keys.flatten()
+    out.view(torch.int32)[0, 1:count * 2:2] = tags.flatten()
+    return _buffer_set_valid(out, (1, count * width))
+
+def _tile_mrgsort_windows(srcs, lengths, offsets, repeat_times, out_cols, exhausted):
+    lengths = _coerce_shape(lengths)[:len(srcs)]
+    offsets = _coerce_shape(offsets)
+    repeats = int(repeat_times)
+    width = 8 // srcs[0].element_size()
+    # Lengths count pairs. Offsets and the distance between successive
+    # groups count storage elements in the original tiles.
+    stride = sum(lengths) * width
+    if min(lengths) <= 0 or max(lengths) > 4095 or not 1 <= repeats <= 255 or repeats * stride > out_cols:
+        raise ValueError(f"mrgsort cannot merge {lengths} for {repeats} groups into {out_cols} columns")
+    if repeats > 1 and (len(srcs) != 4 or exhausted or len(set(lengths)) != 1 or any(
+        off != offsets[0] + i * lengths[0] * width for i, off in enumerate(offsets)
+    )):
+        raise ValueError("Repeated mrgsort requires four equal, adjacent runs and exhausted=False")
+    out = srcs[0].new_zeros((1, out_cols))
+    for start in range(0, repeats * stride, stride):
+        runs = []
+        for src, offset, length in zip(srcs, offsets, lengths):
+            begin = start + offset
+            end = begin + length * width
+            valid_rows, valid_cols = getattr(src, "_pypto_valid_shape", src.shape)
+            if begin < 0 or begin % width or valid_rows < 1 or end > min(valid_cols, src.shape[1]):
+                raise ValueError(f"Invalid mrgsort window [{begin}, {end}) for {valid_cols} valid columns")
+            runs.append(src[:, begin:end])
+        out[:, start:start + stride] = _mrgsort_format2(runs, None, exhausted)
+    # On early suspension the number emitted depends on the keys. A consumer
+    # can rely only on the prefix guaranteed by the shortest enabled run.
+    valid = min(lengths) * width if exhausted else repeats * stride
+    return _buffer_set_valid(out, (1, valid))
+
 def _fillpad(tensor, pad_mode="zero"):
     valid_shape = getattr(tensor, "_pypto_valid_shape", None)
     full_shape = getattr(tensor, "_pypto_full_shape", tuple(tensor.shape))
@@ -1318,11 +1376,15 @@ def _handle_slice(a: list[str], _kw: dict[str, Any]) -> str:
 
 
 def _handle_tile_mrgsort_format2(a: list[str], kw: dict[str, Any]) -> str:
+    exhausted = bool(kw.get("exhausted", False))
+    if len(a) == 7:
+        srcs = ", ".join(a[: kw["_ways"]])
+        controls = ", ".join(a[4:])
+        return f"_tile_mrgsort_windows([{srcs}], {controls}, {kw['out_cols']}, {exhausted})"
     if not 3 <= len(a) <= 5:
         raise ValueError(f"tile.mrgsort_format2 expects 2-4 sources and tmp, got {len(a)} arguments")
     srcs = ", ".join(a[:-1])
     tmp = a[-1]
-    exhausted = bool(kw.get("exhausted", False))
     return f"_tile_mrgsort_format2([{srcs}], {tmp}, exhausted={exhausted})"
 
 
@@ -1740,6 +1802,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.move"] = _handle_tile_move
     m["tile.slice"] = _handle_slice
     m["tile.mrgsort_format2"] = _handle_tile_mrgsort_format2
+    m["tile.sort32"] = lambda a, _kw: f"_tile_sort32({', '.join(a)})"
     m["tile.extract"] = _handle_tile_extract
     m["tile.extract_into"] = lambda a, _kw: (
         f"{a[0]}.copy_(_tensor_slice({a[1]}, [{a[2]}, {a[3]}], {a[0]}.shape))"

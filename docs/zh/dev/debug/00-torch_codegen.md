@@ -88,6 +88,15 @@ torch_codegen(node: _ir.Program | _ir.Function, check_shapes: bool = False) -> s
 - cross-core 管道操作
 - `system.*` 操作（调试场景下按 no-op 处理）
 
+### A5 分组排序与归并
+
+`pl.tile.sort32` 的参考实现要求显式指定 `repeat_times`。它检查两个输入的有效范围，
+对每组 32 个分数进行稳定排序，按位保留传入的 32 位索引。
+指定 `lengths`、`offsets` 和 `out_cols` 时，`pl.tile.mrgsort` 使用下文的格式 2
+参考实现，逐组归并两至四个 UB 窗口。它会拒绝超出有效前缀的读取，并为输出分配
+`out_cols` 列。提前耗尽时，仅保证与最短启用输入等长的前缀有效。
+详见 [A5 分组排序与归并](../ir/05-tensor-tile-ops.md#a5-tile-sort)。
+
 ### 格式 2 归并排序
 
 `tile.mrgsort_format2` 和 `tensor.mrgsort_format2` 归并 2–4 路已排序的单行输入。
@@ -95,7 +104,7 @@ torch_codegen(node: _ir.Program | _ir.Function, check_shapes: bool = False) -> s
 归并时仅按键降序比较，键相等时优先选择编号较小的输入，同一路内保持原有顺序。
 整条记录按位复制。
 
-Tile 结果的形状与 `tmp` 相同，空间不足时截断归并结果。Tensor 结果的宽度为各路输入宽度之和。
+传入 `tmp` 时，Tile 结果的形状与 `tmp` 相同，空间不足时截断归并结果。Tensor 结果的宽度为各路输入宽度之和。
 仅有效列内的完整记录参与归并。设置 `exhausted=True` 时，任一路输入耗尽即停止归并。
 未写入的列保持为零。
 
