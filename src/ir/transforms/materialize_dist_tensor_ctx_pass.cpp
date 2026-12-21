@@ -281,7 +281,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     if (IsOp(call, "pld.system.wait_event")) {
       const auto producer = As<Call>(GetHandleDefinitions().EventProducer(op->args_[0]).value);
       if (IsAsyncEventTransfer(producer) && producer->args_.size() >= 4) {
-        const auto builder = As<Call>(GetHandleDefinitions().Resolve(producer->args_[3]).value);
+        const auto builder = GetHandleDefinitions().SessionBuilder(producer->args_[3]);
         CHECK_SPAN(!builder || builder->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA),
                    call->span_)
             << "RDMA wait_event is not supported in this phase; use defer_wait_event";
@@ -311,7 +311,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
       const auto& window = call->args_[is_put ? 0 : 2];
       auto remote_ctx = LookupExistingCtx(window);
       auto session_ctx = LookupSessionCtx(op->args_[3]);
-      const auto builder = As<Call>(GetHandleDefinitions().Resolve(op->args_[3]).value);
+      const auto builder = GetHandleDefinitions().SessionBuilder(op->args_[3]);
       const bool rdma = builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA);
       if (rdma) {
         CHECK_SPAN(call->kwargs_.empty(), call->span_)

@@ -38,7 +38,7 @@ from collections.abc import Sequence
 
 from pypto.ir.op.distributed import system_ops as _ir_system
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Scalar, Tile
-from pypto.pypto_core.ir import Call, CommEngine, NotifyOp, WaitCmp
+from pypto.pypto_core.ir import AsyncSubmitMode, Call, CommEngine, NotifyOp, UrmaCqePolicy, WaitCmp
 
 from ..typing.comm_ctx import CommCtx
 from ..typing.distributed_tensor import DistributedTensor
@@ -60,6 +60,32 @@ def make_session(
         An async session shared by submissions from this AIV.
     """
     return AsyncSession(expr=_ir_system.make_session(_unwrap(comm_ctx), _unwrap(scratch), engine=engine))
+
+
+def set_session_config(
+    session: AsyncSession,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+) -> Call:
+    """Replace the URMA session policy in place without posting or flushing requests.
+
+    Omitted fields take their construction defaults. All aliases see the new policy.
+    A wait preserves the policy. Events keep the policy in effect at submission.
+
+    Args:
+        session: AIV-local URMA session.
+        cqe_policy: Completion policy. Defaults to OneCqe.
+        submit_mode: Publication policy. Defaults to Immediate.
+        batch_size: Threshold in [0, INT32_MAX], positive for deferred modes. Defaults to UINT32_MAX.
+
+    Returns:
+        A statement call that updates the existing session.
+    """
+    return _ir_system.set_session_config(
+        _unwrap(session), cqe_policy=cqe_policy, submit_mode=submit_mode, batch_size=batch_size
+    )
 
 
 def wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> Scalar:
@@ -280,6 +306,7 @@ __all__ = [
     "num_workers",
     "rank",
     "rank_idx",
+    "set_session_config",
     "wait",
     "wait_event",
     "world_size",

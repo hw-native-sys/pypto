@@ -273,8 +273,8 @@ Pass MaterializeCommDomainScopes();
  * It keys L3 reuse by URMA workspace group and epoch. Distinct windows in a proven group
  * can share the first visible ``pld.system.make_session`` result on the same AIV. A discarded
  * or unresolved L3 constructor starts a new epoch because it may take over the queue.
- * Without HOST bindings, reuse requires the same originating window and excludes sessions
- * with explicit submission controls. RDMA sessions stay separate.
+ * Without HOST bindings, reuse requires the same originating window. Configured URMA
+ * sessions share a queue with a warning and keep their own policies. RDMA sessions stay separate.
  *
  * The pass redirects dominated duplicates to the visible anchor without hoisting any call.
  * Branches and loops can reuse an outer anchor, but their own anchors cannot escape to a

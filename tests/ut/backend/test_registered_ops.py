@@ -60,6 +60,8 @@ def test_backend_inventory_preserves_architecture_exclusions():
             "system.rls_buf",
             "tile.tpush_to_aiv_direct",
             "tile.mark_remote_written",
+            "pld.system.session_view",
+            "pld.system.set_session_config",
             "pld.system.wait_event",
             "pld.tensor.put_async",
             "pld.tensor.get_async",

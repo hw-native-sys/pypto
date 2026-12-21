@@ -1570,10 +1570,53 @@ static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string
   return session_ref;
 }
 
+constexpr char kPolicyType[] = R"(!emitc.opaque<"PyptoUrmaPolicy">)";
+constexpr char kPolicyRef[] = R"(!emitc.opaque<"PyptoUrmaPolicy&">)";
+
+static std::string MakeUrmaSessionViewCodegenPTO(const CallPtr&, codegen::CodegenBase& codegen_base) {
+  auto& cg = AsPto(codegen_base);
+  const auto result = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
+  cg.Emit(result + R"( = "emitc.variable"() {value = #emitc.opaque<"{}">} : () -> )" + kPolicyType);
+  cg.SetCurrentExprValue(result);
+  return "";
+}
+
+static std::string EmitPolicyRef(codegen::PTOCodegen& cg, const std::string& policy) {
+  const auto ref = cg.NewTemp();
+  cg.Emit(ref + " = builtin.unrealized_conversion_cast " + policy + " : " + kPolicyType + " to " +
+          kPolicyRef);
+  return ref;
+}
+
+static std::string UrmaControlArgs(const CallPtr& op, codegen::PTOCodegen& cg) {
+  const auto policy =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
+  const auto mode_arg =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
+  const auto batch =
+      cg.GetOrEmitConstant(op->HasKwarg("batch_size") ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
+                                                      : static_cast<int64_t>(UINT32_MAX),
+                           DataType::UINT32);
+  return policy + ", " + mode_arg + ", " + batch;
+}
+
+static std::string MakeSetSessionConfigCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto& cg = AsPto(codegen_base);
+  const bool view = ir::IsOp(cg.ResolveAsyncSession(op->args_[0]), "pld.system.session_view");
+  const auto handle = cg.GetExprAsCode(op->args_[0]);
+  const auto ref = view ? EmitPolicyRef(cg, handle) : EmitUrmaSessionRef(cg, handle);
+  const auto signature = std::string("(") + (view ? kPolicyRef : kSessionRef) + ", ui32, ui32, ui32)";
+  const std::string name = view ? "pypto_urma_set_view_config" : "pypto_urma_set_session_config";
+  cg.RegisterUrmaAdapter(name, signature);
+  cg.Emit("func.call @" + name + "(" + ref + ", " + UrmaControlArgs(op, cg) + ") : " + signature + " -> ()");
+  return "";
+}
+
 static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
   const auto builder = cg.ResolveAsyncSession(op->args_[3]);
-  INTERNAL_CHECK_SPAN(ir::IsOp(builder, "pld.system.make_session"), op->span_)
+  const bool view = ir::IsOp(builder, "pld.system.session_view");
+  INTERNAL_CHECK_SPAN(view || ir::IsOp(builder, "pld.system.make_session"), op->span_)
       << "Internal error: Event transfer requires a uniquely defined make_session";
   if (builder->GetKwarg<int>("engine", 0) == static_cast<int>(ir::CommEngine::kRDMA)) {
     return MakeRdmaTransferCodegenPTO(op, cg);
@@ -1627,10 +1670,8 @@ static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   const auto* put_adapter = native ? "pypto_urma_native_put_" : "pypto_urma_gather_put_";
   const auto* get_adapter = native ? "pypto_urma_native_get_" : "pypto_urma_scatter_get_";
   const auto name = (is_put ? put_adapter : get_adapter) + suffix;
-  // Native PUT and GET submissions carry per-call CQE, submission and batch controls.
-  const bool has_controls = native;
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
-                         ptr + ", " + ptr + ", i64, i64" + (has_controls ? ", ui32, ui32, ui32)" : ")");
+                         ptr + ", " + ptr + ", i64, i64)";
 
   const auto scratch = cg.FindFunctionParam(kUrmaScatterScratchParam);
   INTERNAL_CHECK_SPAN(scratch, op->span_) << kind << " requires materialized GM descriptor scratch";
@@ -1640,32 +1681,28 @@ static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   INTERNAL_CHECK_SPAN(
       extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
       << "URMA descriptor scratch must cover every physical sender";
-  const auto session = cg.GetExprAsCode(op->args_[3]);
+  const auto session = cg.GetExprAsCode(view ? builder->args_[0] : op->args_[3]);
   const auto session_ref = EmitUrmaSessionRef(cg, session);
+  if (view) {
+    const auto policy = EmitPolicyRef(cg, cg.GetExprAsCode(op->args_[3]));
+    const auto select_signature = std::string("(") + kSessionRef + ", " + kPolicyRef + ")";
+    cg.RegisterUrmaAdapter("pypto_urma_select_policy", select_signature);
+    cg.Emit("func.call @pypto_urma_select_policy(" + session_ref + ", " + policy + ") : " + select_signature +
+            " -> ()");
+  }
   // The remote window supplies the peer mapping in both directions.
   const auto comm_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << kind << " has no CommContext bound to its window endpoint";
-  auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
-              cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
-              cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
+  const auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
+                    cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
+                    cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
   if (!native) {
     cg.RegisterUrmaAdapter(name, signature);
     cg.Emit("func.call @" + name + "(" + args + ") : " + signature + " -> ()");
     return "";
   }
 
-  if (has_controls) {
-    const auto policy =
-        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
-    const auto mode_arg =
-        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
-    const auto batch = cg.GetOrEmitConstant(op->HasKwarg("batch_size")
-                                                ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
-                                                : static_cast<int64_t>(UINT32_MAX),
-                                            DataType::UINT32);
-    args += ", " + policy + ", " + mode_arg + ", " + batch;
-  }
   const std::string native_signature = signature + " -> " + kUrmaEvent;
   cg.RegisterUrmaAdapter(name, native_signature);
   EmitUrmaCallResult(cg, "func.call @" + name + "(" + args + ") : " + native_signature, kUrmaEvent,
@@ -1678,7 +1715,9 @@ static std::string MakeWaitEventCodegenPTO(const CallPtr& op, codegen::CodegenBa
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
       << "Native wait_event requires an event and its submitting session after lowering";
   const auto event = cg.GetExprAsCode(op->args_[0]);
-  const auto session = cg.GetExprAsCode(op->args_[1]);
+  const auto builder = cg.ResolveAsyncSession(op->args_[1]);
+  const auto session =
+      cg.GetExprAsCode(ir::IsOp(builder, "pld.system.session_view") ? builder->args_[0] : op->args_[1]);
   const auto session_ref = EmitUrmaSessionRef(cg, session);
   const auto raw_args = cg.GetDeferredCompletionRawArgsSSA();
   INTERNAL_CHECK_SPAN(!raw_args.empty(), op->span_) << "Native URMA wait requires raw dispatch arguments";
@@ -1849,6 +1888,8 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
         })
         .f_codegen(MakeUrmaSessionCodegenPTO);
   }
+  reg("pld.system.session_view", MakeUrmaSessionViewCodegenPTO);
+  reg("pld.system.set_session_config", MakeSetSessionConfigCodegenPTO);
   reg("pld.tile.put_async", MakeEventTransferCodegenPTO);
   reg("pld.tile.get_async", MakeEventTransferCodegenPTO);
   reg("pld.system.wait_event", MakeWaitEventCodegenPTO);

@@ -165,9 +165,8 @@ def test_accepts_a_nocqe_submission_with_no_consumer():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            _a, _unconsumed = pld.tensor.get_async_event(
-                dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe
-            )
+            session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)
+            _a, _unconsumed = pld.tensor.get_async_event(dst, 1, src, session)
 
     assert _verify_lowered(Before) == []
 
@@ -351,7 +350,8 @@ def test_accepts_a_nocqe_submission_written_as_a_bare_statement():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            pld.tensor.get_async_event(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe)
+            session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)
+            pld.tensor.get_async_event(dst, 1, src, session)
 
     assert _verify_lowered(Before) == []
 
@@ -670,32 +670,98 @@ def test_workspace_nonadjacent_sessions(calls, reuse, submit):
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_workspace_preserves_per_post_controls(ascend_backend, default_pass_manager):
-    """Keep each PUT's controls when a single physical session serves both windows."""
-    transfers = """
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+@pytest.mark.parametrize("shared", [False, True], ids=["merged", "explicit"])
+def test_workspace_preserves_shared_session_config(
+    ascend_backend, default_pass_manager, submit, shared, capfd
+):
+    """Two windows share a deferred prefix and a covering Final. Only a merge warns."""
+    transfers = f"""
         s = pld.system.make_session(pld.get_comm_ctx(left))
-        t = pld.system.make_session(pld.get_comm_ctx(right))
-        pld.tensor.put_async_event(
-            left, 1, src, session=s, cqe_policy=pld.UrmaCqePolicy.NoCqe,
-            submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2,
+        {"" if shared else "t = pld.system.make_session(pld.get_comm_ctx(right))"}
+        s.set_config(
+            cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
         )
-        _b, done = pld.tensor.put_async_event(
-            right, 1, src, session=t, cqe_policy=pld.UrmaCqePolicy.Final,
-            submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+        pld.tensor.put_async_event(left, 1, src, session=s)
+        {"s" if shared else "t"}.set_config(
+            cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
         )
+        _b, done = pld.tensor.put_async_event(right, 1, src, session={"s" if shared else "t"})
         pld.system.wait_event(done)
     """
-    program = default_pass_manager.run_passes(_workspace_program(("ab",), False, transfers=transfers))
+    program = default_pass_manager.run_passes(_workspace_program(("ab",), submit, transfers=transfers))
+    assert capfd.readouterr().err.count("merging configured URMA sessions") == (0 if shared else 1)
     calls = _calls_in(program, "kernel")
     assert sum(c.op.name == ir.get_op("pld.system.make_session").name for c in calls) == 1
-    first, last = [c for c in calls if c.op.name == ir.get_op("pld.tile.put_async").name]
-    assert first.args[3].same_as(last.args[3])
+    setter = ir.get_op("pld.system.set_session_config").name
+    post = ir.get_op("pld.tile.put_async").name
+    wait = ir.get_op("pld.system.wait_event").name
+    ops = [c for c in calls if c.op.name in (setter, post, wait)]
+    assert [c.op.name for c in ops] == [setter, post, setter, post, wait]
+    first, prefix, last, final, done = ops
+    views = [c for c in calls if c.op.name == ir.get_op("pld.system.session_view").name]
+    assert len(views) == (0 if shared else 2)
+    if views:
+        assert views[0].args[0].same_as(views[1].args[0])
+    assert prefix.args[3].same_as(final.args[3]) == shared
+    assert first.args[0].same_as(prefix.args[3])
+    assert last.args[0].same_as(final.args[3]) and done.args[1].same_as(final.args[3])
     assert first.kwargs["cqe_policy"] == int(pld.UrmaCqePolicy.NoCqe)
     assert first.kwargs["submit_mode"] == int(pld.AsyncSubmitMode.Defer)
     assert first.kwargs["batch_size"] == 2
     assert last.kwargs["cqe_policy"] == int(pld.UrmaCqePolicy.Final)
     assert last.kwargs["submit_mode"] == int(pld.AsyncSubmitMode.DeferAndSubmit)
-    assert sum(c.op.name == ir.get_op("pld.system.wait_event").name for c in calls) == 1
+
+
+@pytest.mark.parametrize("calls", [("ac",), ("ef",)], ids=["different", "unknown"])
+def test_workspace_configured_sessions_still_need_proven_equivalence(calls, capfd):
+    """A configuration warning is specific to a merge that actually happened."""
+    transfers = """
+        s = pld.system.make_session(pld.get_comm_ctx(left))
+        t = pld.system.make_session(pld.get_comm_ctx(right))
+        s.set_config()
+        _, a = pld.tensor.put_async_event(left, 1, src, session=s)
+        _, b = pld.tensor.put_async_event(right, 1, src, session=t)
+        pld.system.wait_event(a)
+        pld.system.wait_event(b)
+    """
+    program = _lowered(_workspace_program(calls, False, transfers=transfers))
+    _check_workspace_transfers(program, one_session=False)
+    assert "merging configured URMA sessions" not in capfd.readouterr().err
+
+
+def test_workspace_configured_session_reuses_owner_across_iterations(capfd):
+    """A reset through a loop-local alias keeps the pre-loop queue owner."""
+    transfers = """
+        outer = pld.system.make_session(pld.get_comm_ctx(left))
+        _, a = pld.tensor.put_async_event(left, 1, src, session=outer)
+        pld.system.wait_event(a)
+        for i in pl.range(2):
+            current = pld.system.make_session(pld.get_comm_ctx(right))
+            _, b = pld.tensor.put_async_event(right, 1, src, session=current)
+            pld.system.wait_event(b)
+            configured = pld.system.make_session(pld.get_comm_ctx(left))
+            alias = configured
+            alias.set_config()
+            _, c = pld.tensor.put_async_event(left, 1, src, session=configured)
+            pld.system.wait_event(c)
+        after = pld.system.make_session(pld.get_comm_ctx(right))
+        _, d = pld.tensor.put_async_event(right, 1, src, session=after)
+        pld.system.wait_event(d)
+    """
+    program = _lowered(_workspace_program(("ab",), False, transfers=transfers))
+    calls = _calls_in(program, "kernel")
+    assert sum(c.op.name == ir.get_op("pld.system.make_session").name for c in calls) == 1
+    posts = [c for c in calls if c.op.name == ir.get_op("pld.tensor.put_async_event").name]
+    views = [c for c in calls if c.op.name == ir.get_op("pld.system.session_view").name]
+    assert len(views) == 2 and views[0].args[0].same_as(views[1].args[0])
+    first, before_reset, configured, after_loop = posts
+    assert first.args[3].same_as(before_reset.args[3]) and first.args[3].same_as(after_loop.args[3])
+    assert not first.args[3].same_as(configured.args[3])
+    assert capfd.readouterr().err.count("merging configured URMA sessions") == 1
+    assert not passes.PropertyVerifierRegistry.verify(_properties(), program)
+    ir.assert_structural_equal(program, passes.materialize_async_sessions()(program))
+    assert "merging configured URMA sessions" not in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("calls", [("ab",), ("ef",)], ids=["internal", "external"])

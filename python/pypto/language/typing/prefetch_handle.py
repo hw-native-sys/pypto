@@ -20,7 +20,7 @@ roles ``pld.CommCtx`` does:
   parser boundary.
 """
 
-from pypto.pypto_core.ir import Expr
+from pypto.pypto_core.ir import AsyncSubmitMode, Call, Expr, UrmaCqePolicy
 
 
 class _OpaqueHandle:
@@ -78,6 +78,18 @@ class AsyncSession(_OpaqueHandle):
     [`pl.prefetch.session`][pypto.language.prefetch.session] supplies the session to
     [`pl.prefetch.wait`][pypto.language.prefetch.wait].
     """
+
+    def set_config(
+        self,
+        *,
+        cqe_policy: UrmaCqePolicy | None = None,
+        submit_mode: AsyncSubmitMode | None = None,
+        batch_size: int | None = None,
+    ) -> Call:
+        """Apply pld.system.set_session_config to this URMA session."""
+        from pypto.language.distributed.op.system_ops import set_session_config  # noqa: PLC0415
+
+        return set_session_config(self, cqe_policy=cqe_policy, submit_mode=submit_mode, batch_size=batch_size)
 
 
 __all__ = ["AsyncEvent", "AsyncSession", "PrefetchAsyncContext"]

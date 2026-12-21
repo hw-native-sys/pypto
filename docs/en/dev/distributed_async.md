@@ -39,15 +39,40 @@ rejects the latter because it leaves a gap between rows.
 
 `pld.tensor.get_async_event(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
 
-For native GET and Gather PUT submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
-
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
 
-`pld.tensor.put_async_event(dst, peer, src, session)` submits one Gather PUT and accepts the same per-call
-`cqe_policy`, `submit_mode`, and `batch_size` controls as GET on the native wait path.
-Both adapters map the controls with conditional expressions because A5 ships only the
-`.text` section (see #3808).
+`pld.tensor.put_async_event(dst, peer, src, session)` submits one Gather PUT.
+
+### Session policy
+
+`s.set_config(...)` and `pld.system.set_session_config(s, ...)` lower to the same ordered, in-place write.
+Aliases observe the update. Each call replaces the full policy. Omitted fields use the construction
+defaults `OneCqe`, `Immediate` and `UINT32_MAX`. An explicit `batch_size` must be an integer in
+`[0, INT32_MAX]`, positive for deferred modes. The setter preserves the queue cursor, counts and
+staged requests.
+
+When a later setter replaces a policy before any PUT or GET can use it, the compiler keeps
+only the last write at its original position. This applies through aliases and includes
+`s.set_config()` resets. A post on another logical handle uses that handle's own policy.
+
+- `cqe_policy` controls completion. Wait for each `OneCqe` event. Leave `NoCqe` events unconsumed
+  and wait on a covering payload-bearing `Final` on the same session and queue. The policy at
+  submission determines whether the event can be consumed.
+- `submit_mode` controls publication. `Immediate` publishes immediately. Each `Defer` post checks the
+  accumulated count against the current threshold. `DeferAndSubmit` publishes the batch with that post.
+  Neither a setter nor a wait publishes pending requests.
+- Use `defer_wait_event` only if no path to the submission has configured the session. Even an
+  explicit reset requires `wait_event` for waitable events.
+
+After a branch or loop, paths may differ in `batch_size`, `submit_mode` or the choice between
+`OneCqe` and `Final`. Ensure every path publishes the batch before waiting. If some paths use
+`NoCqe` and others produce a waitable event, call `set_config` again before the next transfer.
+
+A5 ships only the `.text` section, so the setter maps enums with conditional expressions (#3808).
+PUT and GET use the session by reference and leave its policy intact.
+
+### Completion and visibility
 
 For native GET and PUT, Simpler configures the completion queues with `ExternalPoller`.
 The generated wait adapter obtains the issuing task's `AsyncCtx` from its raw dispatch arguments
@@ -55,7 +80,7 @@ and calls `simpler::urma::wait_native_event` with the original session and event
 the AIV advance the queues before the ISA checks their published tails. Check the Boolean
 result before using the data. A failed post or an unpublished completion target returns false.
 
-Choose one completion operation per event. With `pld.system.wait_event(event)` or
+Choose one completion operation per waitable event. With `pld.system.wait_event(event)` or
 `pld.system.wait_event(event, session)`, the issuing AIV waits on the native
 `TPUT_ASYNC` event. A successful wait lets the kernel reuse `src`. The receiver
 still needs cross-rank synchronization before reading the data. With
@@ -148,9 +173,13 @@ AIV can wait on or hand off to the task. Multi-SGE transfers remain future work.
 
 On one AIV in an InCore invocation, use one `pld.system.make_session` result across all peers and remote windows of each URMA domain. A new native session can claim the same queue group and cause a pending wait to return false. Check the status of each wait independently of the data.
 
-In L3, [MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) reuses a session for a proven shared workspace only if its constructor runs on every path to the later construction and the session still owns the queue on that AIV. A scope boundary or a change of queue ownership ends reuse. Each submission keeps its policy and event.
+In L3, [MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) reuses a session for a proven shared workspace only if its constructor runs on every path to the later construction and the session still owns the queue on that AIV. A scope boundary or a change of queue ownership ends reuse. Each submission keeps its own event.
 
-Sharing across known different domains fails compilation. If only `worker.submit` can establish whether two external parameters share a domain, the pass warns and preserves the session choices in the source. Check the actual bindings at each submission. In standalone InCore IR, reuse requires the same originating window and excludes sessions with explicit per-post controls.
+Sharing across known different domains fails compilation. If only `worker.submit` can establish whether two external parameters share a domain, the pass warns and preserves the session choices in the source. Check the actual bindings at each submission. Standalone InCore IR requires the same originating window for reuse.
+
+Configuration does not block reuse. When the compiler merges sessions and either has a `set_config` call, including a reset through an alias, it warns once for the shared session. The handles share one physical queue, including its cursor and pending batch. Each logical handle retains its own `cqe_policy`, `submit_mode` and `batch_size`. An alias sees updates to its original handle. A different handle keeps its own settings and eligibility for `defer_wait_event`.
+
+For example, configure two handles on the same queue with `Defer` thresholds of 8 and 2. The first PUT stages one request. A second PUT on the other handle sees the shared count reach 2 and publishes both requests. To change the policy for all aliases together, configure one handle and reuse it explicitly.
 
 ## A3 RDMA sessions and events
 

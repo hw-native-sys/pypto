@@ -857,8 +857,9 @@ def materialize_async_sessions() -> Pass:
 
     L3 reuse is keyed by workspace group and epoch. Distinct windows in a proven
     group can share a visible ``pld.system.make_session`` result on the same AIV.
-    Without HOST bindings, reuse requires the same originating window and excludes
-    sessions with explicit submission controls. RDMA sessions stay separate.
+    Without HOST bindings, reuse requires the same originating window. Configured
+    URMA sessions share a queue with a warning and keep their own policies. RDMA sessions
+    stay separate.
 
     Branches and loops may reuse outer sessions. Sessions created inside stay
     local. ``ScopeStmt`` and ``SimtScopeStmt`` boundaries block reuse in both

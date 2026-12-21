@@ -257,7 +257,7 @@ dispatches between the two on the operand you pass.
 
 ## Asynchronous GET and PUT on A5
 
-Migrate explicit Tile submissions to `pld.tensor.put_async_event` or `pld.tensor.get_async_event`. Keep the session, peer and any per-call controls. The task-owned `pld.tensor.put_async` and `pld.tensor.get_async` APIs are unchanged.
+Migrate explicit Tile submissions to `pld.tensor.put_async_event` or `pld.tensor.get_async_event`. Keep the session and peer. Move `cqe_policy`, `submit_mode` and `batch_size` from each Tensor transfer to `session.set_config(...)`. The task-owned `pld.tensor.put_async` and `pld.tensor.get_async` APIs are unchanged.
 
 Use a session from the **remote window**. For GET, move the old `engine=` argument to
 `make_session` and pass `session=s` explicitly, even for the default URMA engine.
@@ -277,46 +277,51 @@ The local endpoint can be ordinary GM. On one AIV, reuse one session across peer
 and views in the same URMA domain. In L3, the compiler can merge sessions for
 separate InCore parameters when it proves they share a domain and the first
 session is still in scope and owns the queue on every path to the second.
+If either session is configured, the compiler warns when merging them. The handles
+share the queue and pending batch. Each keeps its own policy, including after a reset.
 For [external domains](03-execution.md), check the bindings at each `worker.submit`
 and explicitly share one session across all remote windows of the same domain.
 
 Complete each waitable event once in the same branch and loop iteration. Check the boolean from
 `pld.system.wait_event(event)` before using the GET result or reusing the PUT source.
-Alternatively, `pld.system.defer_wait_event(event)` assigns completion to the task.
+For implicit default submissions, `pld.system.defer_wait_event(event)` assigns completion to the task.
 In that case, keep the buffers live until task retirement. Synchronize ranks before
 the receiver reads a PUT.
 
-Create an ISA session with `pld.system.make_session` on the remote source window. `pld.tensor.get_async_event` accepts an ordinary GM destination or a window from any domain. Select the per-call CQE and submission policies with `pld.UrmaCqePolicy` and `pld.AsyncSubmitMode`.
+Use `session.set_config(...)` or `pld.system.set_session_config(session, ...)` to update the policy in place.
+Each call replaces all three fields. Omitted fields default to `OneCqe`, `Immediate` and `UINT32_MAX`.
+Call `session.set_config()` to reset them explicitly. Neither a setter nor a wait publishes staged work.
+The second GET below publishes both requests from the same remote source window.
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tensor.get_async_event(
-    left, peer, window, session,
+session.set_config(
     cqe_policy=pld.UrmaCqePolicy.NoCqe,
     submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
 )
-right, final = pld.tensor.get_async_event(
-    right, peer, window, session,
+pld.tensor.get_async_event(left, peer, window, session)
+session.set_config(
     cqe_policy=pld.UrmaCqePolicy.Final,
     submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
 )
+_, final = pld.tensor.get_async_event(right, peer, window, session)
 ready = pld.system.wait_event(final)
 ```
 
-`pld.tensor.put_async_event` takes the same three controls on its native wait path. Build the session from the remote destination window:
+For PUT, create the session from the remote destination window. Here `left` and `right` are disjoint views of that window.
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tensor.put_async_event(
-    window, peer, local_src, session,
+session.set_config(
     cqe_policy=pld.UrmaCqePolicy.NoCqe,
     submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
 )
-_, final = pld.tensor.put_async_event(
-    window, peer, local_src, session,
+pld.tensor.put_async_event(left, peer, first_src, session)
+session.set_config(
     cqe_policy=pld.UrmaCqePolicy.Final,
     submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
 )
+_, final = pld.tensor.put_async_event(right, peer, last_src, session)
 ready = pld.system.wait_event(final)
 ```
 
@@ -360,7 +365,7 @@ accepts only in HOST and CLUSTER_0 orchestration. `tests/st/distributed/test_l3_
 carries both shapes: `rendezvous` for the two-rank form and `rendezvous_readback` for the
 all-ranks form.
 
-The caller is responsible for publishing and completing every NoCqe prefix. To hand a GET or PUT to the task instead, omit all three controls and consume its event with `pld.system.defer_wait_event` in the same branch and loop iteration.
+The caller is responsible for publishing and completing every NoCqe prefix. To hand a GET or PUT to the task instead, use a session with no prior setter and consume its event with `pld.system.defer_wait_event` in the same branch and loop iteration.
 
 ## Put and Get (`pld.tensor.*`)
 

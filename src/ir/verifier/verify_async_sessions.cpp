@@ -54,12 +54,16 @@ constexpr SessionConsumer kCompletionConsumers[] = {
     {"pld.system.defer_wait_event", 1},
 };
 
-/// Index of `op`'s session operand, whether it is a submission or a completion.
+/// Index of `op`'s session operand, for configuration, submission and completion.
 ///
 /// A submission is resolved through `set_mutable_session_arg`, the same registry declaration
 /// MaterializeAsyncSessions keys on, so the pass and this verifier cannot disagree about which
 /// operand is the session.
 [[nodiscard]] std::optional<size_t> SessionOperand(const CallPtr& op) {
+  if (!op->args_.empty() &&
+      (IsOp(op, "pld.system.set_session_config") || IsOp(op, "pld.system.session_view"))) {
+    return 0;
+  }
   if (auto index = SubmissionSessionIndex(op->op_, op->args_.size())) return index;
   for (const auto& consumer : kCompletionConsumers) {
     if (IsOp(op, consumer.op_name) && consumer.session_arg_index < op->args_.size()) {
@@ -225,7 +229,7 @@ class AsyncSessionsChecker : public IRVisitor {
     if (endpoint.get() != session.get()) {
       // RDMA may use distinct registered windows in one domain. The submission
       // helper checks the actual endpoint contexts against the session domain.
-      const auto builder = As<Call>(definitions_.Resolve(op->args_[*session_index]).value);
+      const auto builder = definitions_.SessionBuilder(op->args_[*session_index]);
       if (IsOp(builder, "pld.system.make_session") &&
           builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
         return;
@@ -305,7 +309,8 @@ class AsyncSessionsChecker : public IRVisitor {
   /// codegen) already follows such aliases. Without it this verifier would be the only layer
   /// rejecting a kernel the rest of the pipeline compiles.
   [[nodiscard]] bool DefinesKnownSession(const ExprPtr& value) const {
-    if (auto call = As<Call>(value); call && IsOp(call, "pld.system.make_session")) {
+    if (auto call = As<Call>(value);
+        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view")) {
       return true;
     }
     auto alias = AsVarLike(value);

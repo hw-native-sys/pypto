@@ -71,7 +71,7 @@ StmtDependencyGraph BuildStmtDependencyGraph(const StmtPtr& region, const Progra
   class StorageEffectPresence final : public IRVisitor {
    public:
     bool found = false;
-    bool has_wait = false;
+    bool has_ordering_effect = false;
     ProgramPtr program;
 
    protected:
@@ -84,7 +84,9 @@ StmtDependencyGraph BuildStmtDependencyGraph(const StmtPtr& region, const Progra
       IRVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const CallPtr& call) override {
-      if (IsOp(call, "pld.system.wait_event")) has_wait = true;
+      if (IsOp(call, "pld.system.wait_event") || IsOp(call, "pld.system.set_session_config")) {
+        has_ordering_effect = true;
+      }
       auto callee = program ? program->GetFunction(call->op_->name_) : nullptr;
       if (callee && callee->func_type_ == FunctionType::VF) found = true;
       auto& registry = OpRegistry::GetInstance();
@@ -96,19 +98,20 @@ StmtDependencyGraph BuildStmtDependencyGraph(const StmtPtr& region, const Progra
   } effects;
   effects.program = program;
   // A wait observes DMA completion even when its boolean result is unused.
-  // Bound each segment by its adjacent waits. Independent statements within
+  // A setter must stay between the same submissions, including through aliases.
+  // Bound each segment by its adjacent ordering effects. Independent statements within
   // a segment can still reorder, and each contributes at most two edges.
-  const Stmt* last_wait = nullptr;
+  const Stmt* last_ordering_effect = nullptr;
   size_t segment_begin = 0;
   for (size_t i = 0; i < graph.stmts.size(); ++i) {
     const auto& stmt = graph.stmts[i];
-    effects.has_wait = false;
+    effects.has_ordering_effect = false;
     effects.VisitStmt(stmt);
     auto& predecessors = graph.predecessors[stmt.get()];
-    if (last_wait) predecessors.insert(last_wait);
-    if (effects.has_wait) {
+    if (last_ordering_effect) predecessors.insert(last_ordering_effect);
+    if (effects.has_ordering_effect) {
       for (size_t j = segment_begin; j < i; ++j) predecessors.insert(graph.stmts[j].get());
-      last_wait = stmt.get();
+      last_ordering_effect = stmt.get();
       segment_begin = i + 1;
     }
   }

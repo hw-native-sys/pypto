@@ -146,7 +146,7 @@ class CollectCalls : public dist_tensor_alias::DistParamAliasCollector {
 
   void VisitExpr_(const CallPtr& op) override {
     if (IsAsyncEventTransfer(op) && op->args_.size() >= 4) {
-      const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
+      const auto builder = definitions_.SessionBuilder(op->args_[3]);
       if (IsOp(builder, "pld.system.make_session") &&
           builder->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA)) {
         if (auto endpoint = ResolveCtx(op->args_[IsAsyncTransferPut(op) ? 0 : 2])) {

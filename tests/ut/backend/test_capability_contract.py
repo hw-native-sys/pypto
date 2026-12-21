@@ -23,6 +23,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 _SPAN = ir.Span("capability_example.py", 12, 4)
 _INTERNAL_LOWERING = frozenset(
     {
+        ir.get_op("pld.system.session_view").name,
         ir.get_op("tile.bind_scale_addr").name,
         ir.get_op("tile.tget_scale_addr").name,
     }

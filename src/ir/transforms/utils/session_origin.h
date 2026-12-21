@@ -48,7 +48,8 @@ namespace pypto::ir {
 /// separate copies had already drifted over where the arity bound lives.
 [[nodiscard]] inline std::optional<size_t> SubmissionSessionIndex(const OpPtr& op, size_t arg_count) {
   const auto* entry = LookupOpEntry(op);
-  if (entry == nullptr) return std::nullopt;
+  // A setter mutates the same handle as a transfer but never produces an event.
+  if (entry == nullptr || IsOp(op, "pld.system.set_session_config")) return std::nullopt;
   const auto index = entry->GetMutableSessionArg();
   if (!index || *index >= arg_count) return std::nullopt;
   return index;
@@ -109,8 +110,10 @@ class SessionOrigins {
   [[nodiscard]] std::pair<const Var*, VarPtr> Source(const ExprPtr& expr) const {
     auto call = As<Call>(expr);
     // A session forwards to its context operand; anything else is already a context value.
-    const auto& ctx =
-        IsOp(call, "pld.system.make_session") && !call->args_.empty() ? call->args_.front() : expr;
+    const auto& ctx = (IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view")) &&
+                              !call->args_.empty()
+                          ? call->args_.front()
+                          : expr;
     auto query = As<Call>(ctx);
     if (IsOp(query, "pld.system.get_comm_ctx") && !query->args_.empty()) {
       return {nullptr, resolve_window_(query->args_.front())};

@@ -27,8 +27,7 @@ class _StripCompletionMode(ir.IRMutator):
     ``testing-and-examples.md`` requires, instead of comparing printed spelling -- which
     would make these tests hostage to the printer's line-wrapping.
 
-    Only the one attribute is dropped: ``kwargs`` carry the submission controls the
-    carve-out keys on, and the other attrs and the result type are rebuilt unchanged.
+    Preserve all setter arguments, other attributes and result types.
     """
 
     def visit_call(self, op: ir.Call) -> ir.Expr:
@@ -405,8 +404,8 @@ def test_does_not_merge_a_session_whose_window_origin_is_ambiguous():
     ir.assert_structural_equal(after, flattened)
 
 
-def test_merges_sessions_whose_consumers_carry_no_submission_controls():
-    """The ordinary case is unaffected by the controlled-session carve-out."""
+def test_merges_unconfigured_sessions_without_warning(capfd):
+    """Default sessions merge silently."""
 
     @pl.program
     class Before:
@@ -437,140 +436,132 @@ def test_merges_sessions_whose_consumers_carry_no_submission_controls():
     # restatement of it.
     expected = passes.materialize_async_sessions()(passes.convert_to_ssa()(Expected))
     ir.assert_structural_equal(after, expected)
+    assert "merging configured URMA sessions" not in capfd.readouterr().err
 
 
-def test_does_not_merge_a_session_read_by_a_controlled_transfer():
-    """A deferred-submission batch count accumulates in the mutable session object.
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_only_last_session_config_before_submission_survives(direction):
+    """A post reads its logical handle's policy. A wait only consumes the old event."""
+    dst, src = ("window", "local") if direction == "put" else ("local", "window")
 
-    PTO codegen binds the session to the adapter as ``pto::comm::AsyncSession&``, so
-    collapsing two sessions would join their accumulators and could move a publication
-    boundary. The controls are an attribute of the *consumer*, which this pass otherwise
-    never inspects, so it declines to merge any session a controlled transfer reads
-    rather than model their semantics. Declining is always correct.
-    """
+    def program(*, optimized):
+        return pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[32], pl.FP32], local: pl.Tensor[[32], pl.FP32]):
+        ctx = pld.system.get_comm_ctx(window)
+        session = pld.system.make_session(ctx)
+        alias = session
+        {"" if optimized else "alias.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)"}
+        {"" if optimized else "session.set_config(batch_size=8)"}
+        pld.system.set_session_config(alias, batch_size=2)
+        _, first = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=session)
+        {"" if optimized else "session.set_config(batch_size=16)"}
+        pld.system.wait_event(first, alias)
+        alias.set_config()
+        _, second = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=alias)
+        pld.system.wait_event(second, session)
+""")
 
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            ctx = pld.system.get_comm_ctx(src)
-            first = pld.system.make_session(ctx)
-            second = pld.system.make_session(ctx)
-            after, e1 = pld.tensor.get_async_event(
-                dst,
-                1,
-                src,
-                first,
-                submit_mode=pld.AsyncSubmitMode.Defer,
-                batch_size=4,
-            )
-            # Controls force the native path, so the event must take wait_event.
-            pld.system.wait_event(e1, first)
-            _later, e2 = pld.tensor.get_async_event(after, 1, src, second)
-            pld.system.wait_event(e2, second)
-
-    ssa = passes.convert_to_ssa()(Before)
-    after = passes.materialize_async_sessions()(ssa)
-    # `first` is excluded from keying, so it never becomes an anchor; `second` has no
-    # earlier anchor to merge into. Both constructions survive unmerged.
-    ir.assert_structural_equal(_unstamped(after), _unstamped(ssa))
+    after = _lower(program(optimized=False))
+    ir.assert_structural_equal(_unstamped(after), _lower_prefix(program(optimized=True)))
+    ir.assert_structural_equal(after, passes.materialize_async_sessions()(after))
 
 
-def test_does_not_merge_a_session_read_by_a_controlled_put_transfer():
-    """The controlled-session carve-out covers PUT and GET identically."""
+def test_conditional_session_config_preserves_reaching_writes():
+    """The branch can observe the initial policy, and a zero-trip loop can skip its setter."""
 
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32]):
-            ctx = pld.system.get_comm_ctx(dst)
-            first = pld.system.make_session(ctx)
-            second = pld.system.make_session(ctx)
-            after, e1 = pld.tensor.put_async_event(
-                dst,
-                1,
-                src,
-                first,
-                submit_mode=pld.AsyncSubmitMode.Defer,
-                batch_size=4,
-            )
-            pld.system.wait_event(e1, first)
-            _later, e2 = pld.tensor.put_async_event(after, 1, src, second)
-            pld.system.wait_event(e2, second)
+    def program(*, optimized):
+        return pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[32], pl.FP32], local: pl.Tensor[[32], pl.FP32],
+               n: pl.Scalar[pl.INT32]):
+        ctx = pld.system.get_comm_ctx(window)
+        s = pld.system.make_session(ctx)
+        s.set_config(batch_size=8)
+        if n > 1:
+            _, first = pld.tensor.put_async_event(window, 1, local, s)
+            pld.system.wait_event(first, s)
+        s.set_config(batch_size=4)
+        for i in pl.range(n):
+            {"" if optimized else "s.set_config(batch_size=3)"}
+            s.set_config(batch_size=2)
+        _, last = pld.tensor.put_async_event(window, 1, local, s)
+        pld.system.wait_event(last, s)
+""")
 
-    ssa = passes.convert_to_ssa()(Before)
-    after = passes.materialize_async_sessions()(ssa)
-    ir.assert_structural_equal(_unstamped(after), _unstamped(ssa))
-
-
-def test_does_not_merge_a_session_whose_transfer_sets_only_a_cqe_policy():
-    """``cqe_policy`` alone marks a session controlled, so it is excluded from merging.
-
-    This is a policy assertion on the IR, not a claim about run time. The exclusion is
-    conservative: ``pypto_urma_gather_put`` calls ``pypto_urma_set_deferred_defaults``
-    before every deferred submission, which resets ``cqePolicy``, ``submitMode`` and
-    ``batchSize``, so merging this pair would in fact still run correctly -- measured on
-    two cards. What that reset leaves alone is the pending-batch counter
-    ``rt.urma.batchWqeCount``, which ``can_submit`` also requires to be zero, and that is
-    the residue a merge could carry across.
-
-    What this pins is the predicate: "carries any explicit control", read from the
-    operator registry, which is the same test the async-handle verifier applies to force
-    ``wait_event``. A hand-picked subset would drift from it and would miss this case.
-    """
-
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            ctx = pld.system.get_comm_ctx(src)
-            first = pld.system.make_session(ctx)
-            second = pld.system.make_session(ctx)
-            # A NoCqe submission publishes no completion, so it is deliberately left
-            # unconsumed and the verifier does not expect a wait for it.
-            _a, _unconsumed = pld.tensor.get_async_event(
-                dst, 1, src, first, cqe_policy=pld.UrmaCqePolicy.NoCqe
-            )
-            _b, e = pld.tensor.get_async_event(dst, 1, src, second)
-            pld.system.wait_event(e, second)
-
-    ssa = passes.convert_to_ssa()(Before)
-    after = passes.materialize_async_sessions()(ssa)
-    ir.assert_structural_equal(_unstamped(after), _unstamped(ssa))
+    ir.assert_structural_equal(
+        _unstamped(_lower(program(optimized=False))), _lower_prefix(program(optimized=True))
+    )
 
 
-def test_does_not_merge_a_controlled_session_reached_through_an_alias():
-    """The exclusion must follow aliases, because the key it guards is the constructor.
+@pytest.mark.parametrize("direction", ["put", "get"])
+@pytest.mark.parametrize("configured", ["first", "second"])
+def test_merges_configured_session_through_alias(direction, configured, capfd):
+    """A setter on either constructor must not block a merge or change the wait's owner."""
+    dst, src = ("window", "local") if direction == "put" else ("local", "window")
 
-    A session operand is often not the construction's own result: inlining a helper that
-    returns `make_session` splices `s = s_inline`, and a plain `alias = s` survives
-    ConvertToSSA and Simplify. Excluding only the operand would leave the constructor
-    keyed, and the controlled session would be merged anyway.
-    """
+    def program(merged):
+        constructors = (
+            "queue = pld.system.make_session(ctx)\n        first = pld.system.session_view(queue)"
+            "\n        second = pld.system.session_view(queue)"
+            if merged
+            else "first = pld.system.make_session(ctx)\n        second = pld.system.make_session(ctx)"
+        )
+        return pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[32], pl.FP32], local: pl.Tensor[[32], pl.FP32]):
+        ctx = pld.system.get_comm_ctx(window)
+        {constructors}
+        writer = {configured}
+        writer.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
+        _, e1 = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=first)
+        _, e2 = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=second)
+        pld.system.wait_event(e1, first)
+        pld.system.wait_event(e2, second)
+""")
 
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            ctx = pld.system.get_comm_ctx(src)
-            first = pld.system.make_session(ctx)
-            second = pld.system.make_session(ctx)
-            alias = first
-            after, e1 = pld.tensor.get_async_event(
-                dst,
-                1,
-                src,
-                alias,
-                submit_mode=pld.AsyncSubmitMode.Defer,
-                batch_size=4,
-            )
-            pld.system.wait_event(e1, alias)
-            _later, e2 = pld.tensor.get_async_event(after, 1, src, second)
-            pld.system.wait_event(e2, second)
+    after = _lower(program(False))
+    ir.assert_structural_equal(_unstamped(after), _lower_prefix(program(True)))
+    warning = capfd.readouterr().err
+    assert warning.count("merging configured URMA sessions") == 1
+    assert "first" in warning and "second" in warning and "kernel" in warning
+    ir.assert_structural_equal(after, passes.materialize_async_sessions()(after))
+    assert "merging configured URMA sessions" not in capfd.readouterr().err
 
-    ssa = passes.convert_to_ssa()(Before)
-    after = passes.materialize_async_sessions()(ssa)
-    ir.assert_structural_equal(_unstamped(after), _unstamped(ssa))
+
+@pytest.mark.parametrize(
+    "config, completion",
+    [
+        ("cqe_policy=pld.UrmaCqePolicy.NoCqe", "wait_event"),
+        ("cqe_policy=pld.UrmaCqePolicy.Final", "defer_wait_event"),
+        ("", "defer_wait_event"),
+    ],
+)
+def test_merged_default_handle_keeps_its_wait_rights(config, completion, capfd):
+    """A setter on the queue owner must not change a second handle's wait rights."""
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[32], pl.FP32], local: pl.Tensor[[32], pl.FP32]):
+        ctx = pld.system.get_comm_ctx(window)
+        first = pld.system.make_session(ctx)
+        second = pld.system.make_session(ctx)
+        first.set_config({config})
+        _, event = pld.tensor.put_async_event(window, 1, local, session=second)
+        pld.system.{completion}(event, second)
+""")
+    merged = _lower(program)
+    assert "merging configured URMA sessions" in capfd.readouterr().err
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.AsyncHandleProvenance)
+    assert not passes.PropertyVerifierRegistry.verify(properties, merged)
 
 
 def _lower(program: ir.Program) -> ir.Program:

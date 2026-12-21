@@ -767,12 +767,13 @@ See [TPUSH/TPOP ISA Reference](../../reference/pto-isa/01-tpush_tpop.md) and [Bu
 | Operator | Result |
 | -------- | ------ |
 | `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | An AIV-local session reusable across peers and transfer directions |
-| `pld.tensor.get_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
-| `pld.tensor.put_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Equivalent to `s.set_config(...)`. Replaces URMA policy in place without publishing requests. |
+| `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
+| `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
 | `pld.system.wait_event(event[, session])` | A BOOL success flag after waiting in the issuing kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement registering the event for completion by the issuing task |
 
-A5 URMA accepts the local GM views and submission controls above. A3 RDMA requires two registered windows in one RDMA-only DEVICE domain and `defer_wait_event`. The compiler supplies a 512-byte UB tile per RDMA session unless the caller passes the direct result of `pl.tile.create` to `make_session`. Omit all three submission controls for RDMA.
+A5 URMA accepts the local GM views and submission controls above. A3 RDMA requires two registered windows in one RDMA-only DEVICE domain and `defer_wait_event`. The compiler supplies a 512-byte UB tile per RDMA session unless the caller passes the direct result of `pl.tile.create` to `make_session`. Only URMA sessions support `set_session_config`.
 
 ## PrefetchOp: Asynchronous GM→L2 Prefetch
 

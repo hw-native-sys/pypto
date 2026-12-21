@@ -33,21 +33,43 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 `pld.tensor.get_async_event(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
-原生 GET 和 Gather PUT 提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
-
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
-`pld.tensor.put_async_event(dst, peer, src, session)` 提交一次 Gather PUT，并在原生等待路径上接受与 GET 相同的按次
-`cqe_policy`、`submit_mode` 和 `batch_size` 控制参数。A5 仅打包 `.text` 段，因此两个适配器均使用条件表达式
-映射这些控制项（见 #3808）。
+`pld.tensor.put_async_event(dst, peer, src, session)` 提交一次 Gather PUT。
+
+### Session 策略
+
+`s.set_config(...)` 与 `pld.system.set_session_config(s, ...)` 是同一条有序的原地写入。
+别名共享更新。每次调用都替换完整策略，省略字段恢复为 `OneCqe`、`Immediate` 和 `UINT32_MAX`。
+显式 `batch_size` 范围为 `[0, INT32_MAX]`，延迟提交时必须为正数。
+设置策略保留队列游标、累计计数和已暂存的请求。
+
+若同一逻辑句柄的配置在任何 PUT 或 GET 使用前就被覆盖，编译器只保留最后一次写入，位置不变。
+通过别名配置或调用 `s.set_config()` 重置时也适用。其他逻辑句柄的提交使用各自的配置。
+
+- `cqe_policy` 控制完成事件。`OneCqe` 逐笔等待。`NoCqe` 不产生可等待的事件，
+  由同一 session、同一队列上携带数据的 `Final` 覆盖。等待资格由提交时的策略决定。
+- `submit_mode` 控制发布时机。`Immediate` 立即发布，`Defer` 在每次提交时按当前阈值检查累计数，
+  `DeferAndSubmit` 随本次提交发布整个批次。设置策略和等待都不会发布请求。
+- 只有在到达提交点的所有路径上都未配置过 session 时，才能使用 `defer_wait_event`。
+  即使显式重置为默认值，可等待事件也须使用 `wait_event`。
+
+分支或循环结束后，各路径的 `batch_size` 和 `submit_mode` 可以不同，也可以分别使用
+`OneCqe` 和 `Final`。调用方须确保每条路径都在等待前发布批次。若部分路径使用 `NoCqe`，
+其余路径产生可等待事件，则须在下一次传输前重新调用 `set_config`。
+
+A5 仅打包 `.text` 段，因此配置适配器用条件表达式映射枚举（见 #3808）。
+PUT 和 GET 以引用传递 session，不在每次提交时重复写入策略。
+
+### 完成与可见性
 
 对于原生 GET 和 PUT，Simpler 将完成队列设为 `ExternalPoller`。生成的等待适配器从原始调度参数中获取
 发起任务的 `AsyncCtx`，并使用提交时的 session 和 event 调用 `simpler::urma::wait_native_event`。
 这样，发起操作的 AIV 会先推进队列，再由 ISA 检查已发布的队尾。使用数据前请检查布尔返回值。
 提交失败或目标完成位置尚未发布时，等待返回 false。
 
-每个事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
+每个可等待事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
 `pld.system.wait_event(event, session)` 时，发起传输的 AIV 在核内等待原生
 `TPUT_ASYNC` 事件。等待成功后，当前核即可复用 `src`。接收方在读取数据前仍需跨 rank 同步。
 调用 `pld.system.defer_wait_event(event)` 时，Simpler 将完成条件登记到所属任务，
@@ -125,9 +147,13 @@ ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态�
 
 一次 InCore 调用中，每个 AIV 对同一 URMA 域的所有 peer 和远端窗口共用一个 `pld.system.make_session` 结果。新的原生 session 可能接管同一队列组，使尚未完成的等待返回 false。即使数据正确，也要单独检查每次等待的状态。
 
-在 L3 中，[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) 先判断两个窗口是否共享工作区。即使已证明共域，也只有在到达第二个构造点的每条路径上都已执行第一次构造，且第一个 session 仍持有当前 AIV 的队列时，才能复用它。跨越作用域边界或其他 session 接管队列后，编译器不再复用原 session。每笔提交保留自己的策略和事件。
+在 L3 中，[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) 先判断两个窗口是否共享工作区。即使已证明共域，也只有在到达第二个构造点的每条路径上都已执行第一次构造，且第一个 session 仍持有当前 AIV 的队列时，才能复用它。跨越作用域边界或其他 session 接管队列后，编译器不再复用原 session。每笔提交保留自己的事件。
 
-已知不同域的窗口共享 session 时编译报错。若两个外部形参是否共域取决于 `worker.submit`，Pass 会给出警告并保留代码中指定的 session 关系。请在每次提交时核对实际绑定。独立 InCore IR 仅允许同一来源窗口复用 session，且显式指定提交控制参数的 session 不参与合并。
+已知不同域的窗口共享 session 时编译报错。若两个外部形参是否共域取决于 `worker.submit`，Pass 会给出警告并保留代码中指定的 session 关系。请在每次提交时核对实际绑定。独立 InCore IR 仅允许同一来源窗口复用 session。
+
+配置不阻止复用。合并时只要任一 session 调用过 `set_config`，包括通过别名重置，编译器就对合并后的 session 告警一次。合并后的句柄共享一条物理队列、队列游标和待发布的批次。每个逻辑句柄独立保留 `cqe_policy`、`submit_mode` 和 `batch_size`。别名共享原句柄的配置更新，其他句柄的配置和 `defer_wait_event` 使用资格不受影响。
+
+例如，先在同一队列的两个句柄上分别设置 `Defer` 阈值 8 和 2。第一个句柄提交一笔 PUT，暂存一个请求。第二个句柄再提交一笔 PUT，共享计数达到 2，两笔请求一起发布。若希望所有别名同步切换配置，请显式复用同一个句柄。
 
 ## A3 RDMA 显式 Tensor 事件与 defer
 
