@@ -319,12 +319,16 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
         CHECK_SPAN(call->kwargs_.empty(), call->span_)
             << "RDMA Tile transfers do not support URMA CQE or submission controls";
       }
-      CHECK_SPAN(remote_ctx && session_ctx && (rdma || session_ctx == remote_ctx), call->span_)
+      // Equivalence authorizes the queue only. Keep the transfer's own
+      // remote window so codegen selects its context and offset.
+      CHECK_SPAN(remote_ctx && session_ctx &&
+                     (rdma || workspaces_->Compatible(current_func_->name_, session_ctx, remote_ctx)),
+                 call->span_)
           << call->op_->name_
           << " requires a session from the same DistributedTensor parameter as its remote "
           << (is_put ? "destination " : "source ") << DescribeDistValue(window) << ", got "
           << GetHandleDefinitions().DescribeSession(op->args_[3])
-          << workspaces_->DescribeMismatch(current_func_->name_, session_ctx, remote_ctx);
+          << (rdma ? "" : ". A shared URMA workspace is not proven across all callers");
       // The session itself -- merging duplicates, stamping the completion mode and giving an
       // event-only wait its submitting session -- is MaterializeAsyncSessions' responsibility
       // and is already done by the time this runs. Naming an inline construction is not: that

@@ -78,7 +78,7 @@ constexpr SessionConsumer kCompletionConsumers[] = {
 ///  2. every event-returning submission carries a completion mode, and it agrees with the consumer of
 ///     that submission's event;
 ///  3. a wait on an async transfer names the session that transfer was submitted on;
-///  4. a transfer's remote endpoint and its session resolve to the same distributed tensor.
+///  4. a URMA transfer's remote endpoint is compatible with its session workspace.
 ///
 /// (2) and (3) only become true once the pass has run, which is why
 /// `AsyncSessionsMaterialized` is **not** in `GetDefaultVerifyProperties()`: an explicit
@@ -203,18 +203,9 @@ class AsyncSessionsChecker : public IRVisitor {
     }
   }
 
-  /// A URMA transfer's remote endpoint and its session must come from the same window.
-  ///
-  /// GET reads its remote *source* (arg 2); PUT writes its remote *destination* (arg 0). Either
-  /// is addressed through the window's communication domain, so a session built from another
-  /// window would describe the wrong peers. Views, writebacks, tuple elements and callee
-  /// returns all resolve through the same alias walk, so `pl.tensor.view(w, ...)` agrees with
-  /// `w`.
-  ///
-  /// This is the guard on the reuse key `MaterializeAsyncSessions` now uses. The pass merges
-  /// exactly when two sessions resolve to one window, so a merge cannot create a mismatch --
-  /// and if it ever did, this reports it immediately, in window terms, instead of surfacing two
-  /// passes later as a context-identity failure inside `MaterializeDistTensorCtx`.
+  /// GET reads its remote source (arg 2), PUT writes its remote destination (arg 0).
+  /// Keep the actual window for addressing. Only session compatibility can use
+  /// the workspace equivalence established across all callers.
   ///
   /// Weaker than that later check by design: an origin this walk cannot determine is skipped
   /// rather than rejected, the same "decline, never assert" rule the key follows.
@@ -233,7 +224,7 @@ class AsyncSessionsChecker : public IRVisitor {
     if (!session_index || op->args_.size() <= *session_index) return;
     auto session = origins_.Of(op->args_[*session_index]);
     if (!session) return;
-    if (endpoint.get() != session.get()) {
+    if (endpoint != session) {
       // RDMA may use distinct registered windows in one domain. The submission
       // helper checks the actual endpoint contexts against the session domain.
       const auto builder = As<Call>(definitions_.Resolve(op->args_[*session_index]).value);
@@ -241,11 +232,12 @@ class AsyncSessionsChecker : public IRVisitor {
           builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
         return;
       }
+      if (workspaces_->Compatible(func_name_, session, endpoint)) return;
       Report(op, std::string(is_put ? "writes a remote destination " : "reads a remote source ") +
                      Describe(op->args_[is_put ? 0 : 2]) + ", which belongs to distributed tensor " +
                      Describe(endpoint) + ", but its session was built from " + Describe(session) + " (" +
-                     definitions_.DescribeSession(op->args_[*session_index]) + ")" +
-                     workspaces_->DescribeMismatch(func_name_, session, endpoint));
+                     definitions_.DescribeSession(op->args_[*session_index]) +
+                     "). A shared URMA workspace is not proven across all callers");
     }
   }
 

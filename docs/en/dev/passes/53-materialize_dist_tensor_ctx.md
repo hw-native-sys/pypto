@@ -91,7 +91,7 @@ The pass runs after `LowerHostTensorCollectives` and before the final
 there is still time for the final simplify pass to clean up any forwarding
 aliases.
 
-For InCore PUT and GET with explicit sessions, the pass resolves the session context and the remote window to the same distributed-tensor parameter. PUT uses the destination, GET uses the source, and views inherit their input parameter’s context. A session that may come from a different parameter is rejected.
+For an explicit InCore URMA session, PUT checks the remote destination and GET checks the remote source. Views inherit the context of their input. A different window parameter is legal only if [workspace analysis](51-materialize_async_sessions.md#urma-workspace-identity) proves a shared workspace at every call. The pass still materializes the context of the actual endpoint.
 
 ## Why CommCtx Is Different From Dynamic Dims
 

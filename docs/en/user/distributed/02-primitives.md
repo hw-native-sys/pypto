@@ -273,6 +273,13 @@ with the same shape and dtype. If you specify strides, use static, dense row-maj
 strides even for dimensions of size one. For example, a `[1, 32]` view requires `[32, 1]`.
 The local endpoint can be ordinary GM. Reuse the session
 on the same AIV for other peers and views of this window.
+For distinct windows on that AIV, a URMA session can also serve both if the compiler
+proves that they share a workspace at every call site. Otherwise, construct a session
+for each window. Reuse alone does not remove any waits.
+On A5, finish a session's pending work before building another URMA session on the
+same AIV and workspace. A fresh constructor takes ownership of the queue and can
+make an earlier event's wait return `False`. For overlapping transfers, explicitly
+reuse a compatible session instead of relying on the compiler to remove a constructor.
 
 Complete each waitable event once in the same branch and loop iteration. Check the boolean from
 `pld.system.wait_event(event)` before using the GET result or reusing the PUT source.

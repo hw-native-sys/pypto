@@ -28,6 +28,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/dist_tensor_alias_utils.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir {
 namespace {
@@ -52,6 +53,7 @@ struct Node {
   size_t pending = 0;
   Classes classes;
   std::vector<CallSite> calls;
+  std::vector<const Var*> unresolved_carries;
 };
 
 // Refine the callee partition by the caller partition, never by comparing
@@ -113,10 +115,8 @@ class CollectCalls : public dist_tensor_alias::DistParamAliasCollector {
     DistParamAliasCollector::VisitStmt_(op);
   }
 
-  // The ordinary alias walk optimistically retains a carry's initial value
-  // when the backedge is unknown. Walk the loop without seeding those aliases.
-  void VisitStmt_(const ForStmtPtr& op) override { VisitLoopStmt_(op); }
-  void VisitStmt_(const WhileStmtPtr& op) override { VisitLoopStmt_(op); }
+  void VisitStmt_(const ForStmtPtr& op) override { VisitLoop(op); }
+  void VisitStmt_(const WhileStmtPtr& op) override { VisitLoop(op); }
 
   void VisitExpr_(const CallPtr& op) override {
     Record(op->op_, op->args_);
@@ -128,6 +128,21 @@ class CollectCalls : public dist_tensor_alias::DistParamAliasCollector {
   }
 
  private:
+  template <typename Loop>
+  void VisitLoop(const Loop& op) {
+    // The alias collector seeds each carry from its initial value and rejects
+    // conflicting backedges. It also tolerates unknown yields. In that case
+    // withdraw the seed before propagating any calls, including earlier uses
+    // inside the loop that could observe an unknown value on a later iteration.
+    DistParamAliasCollector::VisitStmt_(op);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto& arg = op->iter_args_[i];
+      if (!arg || !IsA<DistributedTensorType>(arg->GetType())) continue;
+      auto seed = ResolveCtx(arg);
+      if (seed && !ResolveCtx(op->body_->yield_values_[i])) caller_.unresolved_carries.push_back(seed.get());
+    }
+  }
+
   void Record(const OpPtr& op, const std::vector<ExprPtr>& args) {
     auto global = As<GlobalVar>(op);
     if (!global) return;
@@ -178,8 +193,9 @@ ProgramClasses Analyze(const ProgramPtr& program, const UrmaWorkspaces::Plans& p
     if (!node.pending) ready.push_back(&node);
   }
   while (!ready.empty()) {
-    const auto* caller = ready.back();
+    auto* caller = ready.back();
     ready.pop_back();
+    for (const auto* seed : caller->unresolved_carries) caller->classes.erase(seed);
     for (const auto& call : caller->calls) {
       Intersect(caller->classes, call);
       if (--call.callee->pending == 0) ready.push_back(call.callee);
@@ -200,14 +216,18 @@ size_t UrmaWorkspaces::ClassOf(const std::string& function, const Var* window) {
   return it == classes_->end() ? 0 : Lookup(it->second, window);
 }
 
-std::string UrmaWorkspaces::DescribeMismatch(const std::string& function, const VarPtr& session,
-                                             const VarPtr& endpoint) {
-  if (!session || !endpoint) return {};
-  const size_t group = ClassOf(function, session.get());
-  if (group && group == ClassOf(function, endpoint.get())) {
-    return ". These windows share a proven URMA workspace, but cross-window session reuse is disabled";
+UrmaWorkspaces::Key UrmaWorkspaces::ReuseKey(const std::string& function, const Var* window) {
+  // A single distributed parameter has no cross-window candidate.
+  auto plan = plans_.find(function);
+  if (plan != plans_.end() && plan->second.dist_param_indices.size() > 1) {
+    if (const size_t group = ClassOf(function, window)) return group;
   }
-  return ". A shared URMA workspace is not proven across all callers";
+  return window;
+}
+
+bool UrmaWorkspaces::Compatible(const std::string& function, const VarPtr& session, const VarPtr& endpoint) {
+  if (!session || !endpoint) return false;
+  return session == endpoint || ReuseKey(function, session.get()) == ReuseKey(function, endpoint.get());
 }
 
 }  // namespace pypto::ir

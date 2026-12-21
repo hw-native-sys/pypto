@@ -76,7 +76,7 @@ property verifier 再独立校验一遍——这也覆盖了「程序里没有�
 host window buffer 已由 `MaterializeCommDomainScopes` 填好，host tensor
 collective 也已降低完成，同时后续仍有一次 simplify 可清理转发别名。
 
-对于 InCore 中显式指定 session 的 PUT 和 GET，本 pass 检查 session 的上下文与远端窗口是否源自同一个分布式张量形参。PUT 检查目标，GET 检查源，视图沿用其输入形参的上下文。若 session 可能来自另一个形参，编译时报错。
+对于 InCore 中显式指定的 URMA 会话，PUT 检查远端目标，GET 检查远端源。视图沿用输入的上下文。只有当[工作区分析](51-materialize_async_sessions.md#urma-工作区标识)证明所有调用都共享工作区时，才允许使用不同的窗口形参。该 Pass 仍会物化实际端点的上下文。
 
 ## 与 dynamic dim 的区别
 

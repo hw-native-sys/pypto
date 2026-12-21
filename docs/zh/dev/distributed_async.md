@@ -147,7 +147,9 @@ ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态�
 
 显式 Tile 控制或任何 session 配置都会禁止自动合并，即使已重置配置。
 
-编译器可以在同一函数中，为 engine 和来源 window 相同的后续调用复用 `pld.system.make_session` 结果——来源 window 即 session 的 context 查询自哪个 distributed tensor，因此在同一个 window 上分别发起的两次 `pld.system.get_comm_ctx(w)` 查询会共用一个 session。Session 与 peer 无关，因此一个 session 可服务发往多个 peer 的提交。此优化只删除重复构造，不移动构造位置：在分支或循环内创建的 session 仍限制在该区域中，且不会跨 lane 变化的 scope 或函数复用。每次异步提交仍会产生一个完成 event；用户须按显式 session API 契约完成每个 event。
+在同一函数和同一 AIV 内，编译器可为不同 peer、同一窗口的视图以及在每个调用点都[已证明共享工作区](passes/51-materialize_async_sessions.md#urma-工作区标识)的窗口复用默认 URMA 会话。每笔传输使用自己的端点上下文和地址，并保留原有事件和等待。编译器不会合并配置过的会话，不会将构造移出分支或循环，也不会跨可能改变 lane 的作用域复用会话。
+
+同一 AIV 在同一工作区构造另一个 URMA 会话会改变队列的 epoch。Simpler 在等待前检查所有权，即使远端数据已写入，等待也可能失败。[会话 Pass](passes/51-materialize_async_sessions.md) 遇到保留的构造就放弃此前的候选。若代码保留了旧句柄，应在新构造之前完成旧句柄上的工作。
 
 ## A3 RDMA 显式 Tile 与 defer
 

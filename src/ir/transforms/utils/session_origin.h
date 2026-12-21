@@ -81,9 +81,8 @@ namespace pypto::ir {
  *   interchangeable, and reporting one would reject a legal program. Under-merging is always
  *   correct, so silence is the safe answer for both.
  * - `MaterializeDistTensorCtx` **rejects** (`CHECK_SPAN` at the `pld.tile.{get,put}_async`
- *   context-identity boundary). It is about to replace the window operand with an explicit
- *   CommCtx SSA value, so it must *prove* the session and the remote endpoint share a
- *   parameter; an unproven pair there would be miscompiled rather than merely left alone.
+ *   context-identity boundary). The session and the remote endpoint must resolve to
+ *   compatible contexts before lowering can safely issue a transfer.
  *   `tests/ut/ir/parser/test_put_async_op.py::test_session_context_through_loop_and_branch`
  *   pins that a loop-carried ambiguous window is refused with a user-facing diagnostic.
  *

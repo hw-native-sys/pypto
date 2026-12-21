@@ -17,6 +17,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/program.h"
@@ -37,14 +38,17 @@ class UrmaWorkspaces {
 
   /// Zero means unproven. Two zeroes never establish equivalence.
   [[nodiscard]] size_t ClassOf(const std::string& function, const Var* window);
-  [[nodiscard]] std::string DescribeMismatch(const std::string& function, const VarPtr& session,
-                                             const VarPtr& endpoint);
+
+  /// Compare only within one function. Unproven windows keep their own
+  /// identity, so two unknown classes can never match by accident.
+  using Key = std::variant<const Var*, size_t>;
+  [[nodiscard]] Key ReuseKey(const std::string& function, const Var* window);
+  [[nodiscard]] bool Compatible(const std::string& function, const VarPtr& session, const VarPtr& endpoint);
 
  private:
   ProgramPtr program_;
   const Plans& plans_;
-  // Only diagnostics and optimizer traces need the proof while cross-window
-  // sharing is disabled. Don't walk the graph on the normal compilation path.
+  // Share one graph walk across all candidate windows of this program.
   std::optional<std::unordered_map<std::string, std::unordered_map<const Var*, size_t>>> classes_;
 };
 

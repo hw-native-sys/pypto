@@ -109,7 +109,7 @@ def test_does_not_merge_sessions_from_different_context_vars():
 
     ssa = passes.convert_to_ssa()(Before)
     after = passes.materialize_async_sessions()(ssa)
-    # Two windows are two communication domains, so each session keeps its own construction and
+    # Without HOST bindings these windows have no common workspace proof. Each keeps its construction and
     # the pass is the exact identity -- a stricter claim than a count, which would also pass if
     # the pass rewrote the IR some other way. This is the mirror of
     # test_merges_sessions_queried_separately_from_one_window: the key resolves each session to
@@ -250,12 +250,11 @@ def test_sessions_are_not_reused_across_reg_scope_boundaries():
             _outer = pld.system.make_session(ctx)
             with pl.reg_scope():
                 _inner_first = pld.system.make_session(ctx)
+            _after = pld.system.make_session(ctx)
 
     after = passes.materialize_async_sessions()(passes.convert_to_ssa()(Before))
-    # Two survive, and *which* two is the point. The scope-local pair collapses
-    # into `_inner_first`; `_after` merges back into `_outer`, because leaving
-    # the scope restores the anchors that were visible before it. A count of 2
-    # would also have accepted the wrong pair surviving.
+    # The inner pair shares one session. That construction may have replaced
+    # the outer session's epoch on this lane, so the next build must survive.
     ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
 
 

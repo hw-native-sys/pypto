@@ -351,14 +351,10 @@ def test_accepts_a_nocqe_submission_written_as_a_bare_statement():
 
 
 def test_reports_a_get_whose_remote_source_is_another_window():
-    """A session built from one window cannot address a transfer that reads another.
+    """Without host proof, two distinct window parameters cannot share a URMA session.
 
-    The remote endpoint is reached through the window's communication domain, so a session from
-    a different window names the wrong peers. This is the guard on the reuse key: the pass
-    merges exactly when two sessions resolve to one window, so it cannot create this state --
-    but if it ever did, the mismatch is reported here in window terms, at the boundary of the
-    pass that owns session identity, rather than two passes later as a context-identity failure
-    inside `MaterializeDistTensorCtx`.
+    Report the missing proof at the session pass boundary, before context materialization.
+    The window names alone cannot establish which peers the two endpoints address.
 
     Asserted on the *lowered* program on purpose. `AsyncHandleProvenance` does not inspect the
     endpoint-versus-session window at all, so unlike the session-parameter cases further down
@@ -455,7 +451,17 @@ def test_rejects_an_alias_of_a_session_parameter():
     assert "does not resolve to a pld.system.make_session result" in _messages(diagnostics)
 
 
-def _workspace_program(calls: tuple[str, ...], submit: bool, shared: bool) -> ir.Program:
+def _workspace_program(
+    calls: tuple[str, ...],
+    submit: bool,
+    shared: bool,
+    *,
+    configure: str = "",
+    wrong_wait: bool = False,
+    get_second: bool = False,
+    repeat: bool = False,
+    intervening: str = "",
+) -> ir.Program:
     """Two allocations per source. The external window has no local workspace binding."""
     host = []
     for name in sorted(set("".join(calls)) - {"e"}):
@@ -465,6 +471,15 @@ def _workspace_program(calls: tuple[str, ...], submit: bool, shared: bool) -> ir
     for first, second in calls:
         host.append(f"self.chip({first}, {second}, src, worker=0)")
     dispatches = "\n        ".join(host)
+
+    def configure_alias(name: str, position: str) -> str:
+        return f"alias = {name}\n        alias.set_config()" if configure == position else ""
+
+    second_post = (
+        "pld.tensor.get_async_event(src, 0, right, session=t)"
+        if get_second
+        else "pld.tensor.put_async_event(right, 1, src, session=t)"
+    )
     launch = (
         """with pl.manual_scope():
             returned, tid = pl.submit(self.forward, y)
@@ -473,6 +488,12 @@ def _workspace_program(calls: tuple[str, ...], submit: bool, shared: bool) -> ir
         else """returned = self.forward(y)
         self.kernel(x, returned, src)"""
     )
+    if repeat:
+        # The submitted writeback becomes the next iteration's window.
+        launch = """for step in pl.range(3):
+            with pl.manual_scope():
+                y, tid = pl.submit(self.forward, y)
+                _done = pl.submit(self.kernel, x, y, src, deps=[tid])"""
     return pl.parse_program(f"""
 @pl.program
 class Before:
@@ -487,11 +508,14 @@ class Before:
         left = pl.tensor.view(first, [16], offsets=[0])
         right = pl.tensor.view(second, [16], offsets=[16])
         s = pld.system.make_session(pld.get_comm_ctx(first))
+        {configure_alias("s", "first")}
         _a, event = pld.tensor.put_async_event(left, 1, src, session=s)
         pld.system.wait_event(event)
+        {intervening}
         t = {"s" if shared else "pld.system.make_session(pld.get_comm_ctx(second))"}
-        _b, event = pld.tensor.put_async_event(right, 1, src, session=t)
-        pld.system.wait_event(event)
+        {configure_alias("t", "second")}
+        _b, event = {second_post}
+        pld.system.wait_event(event{", s" if wrong_wait else ""})
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip(self, x: pld.DistributedTensor[[32], pl.FP32],
@@ -502,6 +526,22 @@ class Before:
     def host_orch(self, src: pl.Tensor[[16], pl.FP32], e: pld.DistributedTensor[[32], pl.FP32]):
         {dispatches}
 """)
+
+
+def _kernel_calls(program: ir.Program, op: str) -> list[ir.Call]:
+    calls = []
+    name = ir.get_op(op).name
+
+    class Collect(ir.IRVisitor):
+        def visit_call(self, op):
+            if op.op.name == name:
+                calls.append(op)
+            super().visit_call(op)
+
+    kernel = program.get_function("kernel")
+    assert kernel is not None
+    Collect().visit_function(kernel)
+    return calls
 
 
 @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
@@ -536,21 +576,89 @@ def test_workspace_proof_across_callers(calls, proven, submit, capfd):
     assert len(groups) == 2
     assert (groups[0] != 0 and groups[0] == groups[1]) == proven
 
-    # Even a positive proof does not yet authorize sharing. Both checks
-    # retain the construction site and the conflicting transfer's span.
-    reason = "share a proven URMA workspace" if proven else "not proven across all callers"
-    (diagnostic,) = passes.PropertyVerifierRegistry.verify(_properties(), program)
-    assert "writes a remote destination" in diagnostic.message
-    assert "created at" in diagnostic.message
-    assert diagnostic.span.begin_line > 0
-    assert reason in diagnostic.message
-    with pytest.raises(ValueError, match=reason):
+    diagnostics = passes.PropertyVerifierRegistry.verify(_properties(), program)
+    if proven:
+        assert not diagnostics
         passes.materialize_dist_tensor_ctx()(program)
+    else:
+        (diagnostic,) = diagnostics
+        assert "writes a remote destination" in diagnostic.message
+        assert "created at" in diagnostic.message
+        assert diagnostic.span.begin_line > 0
+        assert "not proven across all callers" in diagnostic.message
+        with pytest.raises(ValueError, match="not proven across all callers"):
+            passes.materialize_dist_tensor_ctx()(program)
 
-    # A legal pair of independent sessions must survive the optimizer.
+    # Deduplicate only the queue. Keep the original views and both completions.
     independent = _lowered(_workspace_program(calls, submit, shared=False))
     assert not passes.PropertyVerifierRegistry.verify(_properties(), independent)
+    assert len(_kernel_calls(independent, "pld.system.make_session")) == (1 if proven else 2)
+    first, second = _kernel_calls(independent, "pld.tensor.put_async_event")
+    assert not first.args[0].same_as(second.args[0])
+    assert first.args[3].same_as(second.args[3]) == proven
+    waits = _kernel_calls(independent, "pld.system.wait_event")
+    assert len(waits) == 2
+    assert all(wait.args[1].same_as(post.args[3]) for wait, post in zip(waits, (first, second), strict=True))
     passes.materialize_dist_tensor_ctx()(independent)
+
+
+@pytest.mark.parametrize("calls, constructors", [(("ab", "cd"), 1), (("ab", "ac"), 2)])
+def test_workspace_reuse_through_loop_carried_writeback(calls, constructors):
+    program = _lowered(_workspace_program(calls, True, False, repeat=True))
+    assert len(_kernel_calls(program, "pld.system.make_session")) == constructors
+    passes.materialize_dist_tensor_ctx()(program)
+
+
+@pytest.mark.parametrize("configure", ["first", "second"])
+def test_workspace_reuse_excludes_alias_setters(configure):
+    program = _lowered(_workspace_program(("ab",), True, False, configure=configure))
+    assert len(_kernel_calls(program, "pld.system.make_session")) == 2
+    passes.materialize_dist_tensor_ctx()(program)
+
+
+@pytest.mark.parametrize(
+    "intervening, expected",
+    [
+        ("other = pld.system.make_session(pld.get_comm_ctx(first))\n        other.set_config()", 3),
+        ("pld.system.make_session(pld.get_comm_ctx(first))", 3),
+        (
+            """if pld.rank(pld.get_comm_ctx(first)) == 0:
+            other = pld.system.make_session(pld.get_comm_ctx(first))
+            other.set_config()""",
+            3,
+        ),
+        (
+            """for step in pl.range(2):
+            early = pld.system.make_session(pld.get_comm_ctx(second))
+            other = pld.system.make_session(pld.get_comm_ctx(first))
+            other.set_config()""",
+            4,
+        ),
+    ],
+    ids=["configured", "discarded", "branch", "loop_backedge"],
+)
+def test_workspace_reuse_requires_a_live_queue_owner(intervening, expected):
+    # A fresh build claims the AIV's queue epoch. The first build inside the
+    # loop must also survive because the previous iteration replaces its owner.
+    program = _lowered(_workspace_program(("ab",), True, False, intervening=intervening))
+    assert len(_kernel_calls(program, "pld.system.make_session")) == expected
+    passes.materialize_dist_tensor_ctx()(program)
+
+
+def test_workspace_reuse_checks_authored_wait_before_substitution():
+    with passes.PassContext([], passes.VerificationLevel.NONE):
+        with pytest.raises(ValueError, match="same session that submitted the transfer"):
+            _lowered(_workspace_program(("ab",), True, False, wrong_wait=True))
+
+
+def test_workspace_reuse_across_peers_and_directions():
+    program = _lowered(_workspace_program(("ab",), False, False, get_second=True))
+    assert len(_kernel_calls(program, "pld.system.make_session")) == 1
+    (put,) = _kernel_calls(program, "pld.tensor.put_async_event")
+    (get,) = _kernel_calls(program, "pld.tensor.get_async_event")
+    assert put.args[3].same_as(get.args[3])
+    assert not put.args[0].same_as(get.args[2])
+    passes.materialize_dist_tensor_ctx()(program)
 
 
 if __name__ == "__main__":

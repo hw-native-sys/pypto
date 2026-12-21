@@ -14,7 +14,7 @@ The two rewriting stages then run in order.
 | 1. Deduplicate | Collapses constructions that share a key, redirecting uses of a later duplicate to the earliest dominating one | — |
 | 2. Bind | Stamps each submission's completion mode, and gives an event-only `wait_event` the session that submitted its transfer | Runs last so a binding names the session that survived stage 1, never one just removed. |
 
-Candidates are keyed by `(engine, originating window)` — the distributed tensor the session's context was queried from, not the context value itself. `FlattenCallExpr` mints a fresh temporary per extracted call and does no CSE, so `make_session(ctx)` and `make_session(get_comm_ctx(w))` with `ctx = get_comm_ctx(w)` arrive on two distinct context `Var`s although both name one domain; on Ascend950 that was the difference between one `pto.comm.build_urma_session` and two. A session is peer-independent and carries no per-query state, so two sessions on one window are interchangeable by construction.
+URMA candidates are keyed by engine and proven workspace within the function. If the workspace is unknown, the key falls back to the originating window parameter. Two independent `get_comm_ctx(w)` queries can therefore share a session even without a HOST binding. RDMA constructors keep their individual scratch buffers.
 
 The window behind a session is resolved by `SessionOrigins` (`src/ir/transforms/utils/session_origin.h`), shared with [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md) — only the identity differs: the window parameter here, the materialized `CommCtx` `Var` there. A null origin means *not determined* (the walk cannot see it, or two windows reach the value on different paths) and is always read as "decline to merge", never as a match.
 
@@ -26,16 +26,17 @@ Stage 2's completion mode (`"wait"` or `"defer"`) records whether a transfer's e
 
 - The session is peer-independent; peer, direction, endpoint, and transfer size are not part of the key.
 - The pass operates per function and never merges sessions across functions.
-- An existing session can be reused inside an `if` arm or loop body when it was constructed before that region. A session created only inside a branch or loop is not exported to sibling or following code.
+- A surviving URMA constructor claims a new queue epoch on the issuing AIV. A configured, discarded or unproven construction can therefore invalidate a previous candidate. Different keys alone cannot prove disjoint queues.
+- Both arms of an `if` can use a dominating session. It remains available after the join only if both arms preserve it. A loop can inherit a session only when no construction can replace the owner on the backedge. A branch or loop never exports a new session.
 - Construction sites are never moved. In particular, a loop-local construction is not hoisted.
 - Scope boundaries reset the available anchors. This includes `ScopeStmt` subclasses and SIMT scopes, preventing reuse across regions that may execute on distinct lanes.
 - Calls whose originating window cannot be determined are left untouched — the walk cannot see it, or two windows reach the context on different paths. This conservative under-merge avoids treating two unrelated windows as one.
 - Only a window taken as a `DistributedTensor` parameter is an identity. A window produced by an allocation, or a session built from a `CommCtx` *parameter* with no `get_comm_ctx` in the function, resolves to nothing and is never merged. The second case is a deliberate narrowing: the previous comm-ctx-value key did merge those, and keying on the window trades that for recognising two separate queries on one window, which is the case that occurs in practice.
 - A setter through any alias, including an empty `s.set_config()`, excludes the construction from reuse. An explicit Tile override also excludes it because the queue can retain pending requests. The pass marks submissions on configured handles with `uses_session_config`. Native submissions without Tile overrides then read the existing policy by reference.
 
-The pass removes calls only. It does not clone or create a session, preserving `make_session`'s `set_no_duplicate()` lane semantics. An unbound `EvalStmt` has no result that later operations can reference and is not a reuse candidate.
+The pass removes calls only. It never moves or duplicates a construction, preserving `make_session`'s `set_no_duplicate()` lane semantics.
 
-## URMA workspace diagnostics
+## URMA workspace identity
 
 The [workspace analysis](../../../../src/ir/transforms/utils/urma_workspaces.cpp) groups
 distributed parameters that share an URMA workspace at every call site. Each materialized
@@ -46,9 +47,14 @@ call stays within one domain. One split pair or unknown binding defeats that pro
 
 At debug level the pass logs each parameter's workspace class. Compare classes only
 within a function. Zero means unknown, even when both parameters have class zero.
-The verifier and context materializer report the proof in cross-window diagnostics.
-Each consumer analyzes its current program on demand. Cross-window URMA reuse remains
-disabled. Each transfer retains its own remote context, address and offset.
+A loop carry retains its initial window when the backedge resolves to that window.
+An unresolved backedge invalidates that seed before the analysis propagates any calls,
+including calls earlier in the loop body.
+
+The optimizer, verifier and context materializer each analyze their input on demand.
+Two distinct windows can use one session only with a common nonzero class. Each
+transfer still uses its own remote context, address and offset. Combining default
+constructors leaves the submission order, event count and wait count unchanged.
 
 ## Pipeline position
 
@@ -61,20 +67,20 @@ It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProv
 When a wait names the wrong session through an alias, the diagnostic identifies
 the wait and both constructors when source locations are available.
 
-`MaterializeDistTensorCtx`, which runs later, keeps the check that a submission's session and its remote window come from the same `DistributedTensor` parameter. That check needs that pass's communication-context plan; the session itself does not, which is why the two are separated.
+`MaterializeDistTensorCtx` checks the session against the remote endpoint again while materializing the context of each window. Reusing a queue never substitutes one endpoint's context for another.
 
 The produced `AsyncSessionsMaterialized` property checks four things:
 
 1. every explicit session operand refers to an earlier `make_session` result in the same function;
 2. every Tensor or Tile event submission carries a completion mode that agrees with the consumer of its event, with a `NoCqe` submission — which has no consumer — classified as `"wait"`;
 3. a wait on an event names the session that transfer was submitted on;
-4. an URMA transfer's remote endpoint — the source of a GET, the destination of a PUT, views included — resolves to the same distributed tensor as the window its session was built from. RDMA checks the registered windows against the session domain at submission.
+4. the remote endpoint of a URMA transfer (GET source or PUT destination, including views) comes from the session's window or a proven member of its workspace. RDMA checks the registered windows against the session domain at submission.
 
 (2) and (3) only become true once this pass has run. The property is therefore **not** in `GetDefaultVerifyProperties()`: an explicit pre-lowering `run_verifier()` has to keep accepting the authored one-operand `pld.system.wait_event(e)`, which is precisely the form this pass completes. It stays in `GetVerifiedProperties()`, so the pipeline checks it where the pass declares it produced, and nowhere earlier.
 
 The classification in (2) reuses the walk the pass stamps from, so pass and verifier cannot disagree about which consumer owns an event — through its non-throwing entry point `ClassifyEventTransfers`, not `CollectDeferredEventTransfers`, so an `AsyncHandleProvenance` defect is reported as a diagnostic alongside the other properties instead of aborting the verifier. In (3), only the *missing* binding is new: `AsyncHandleProvenance` already rejects an authored two-operand wait that names another submission's session, and it must keep doing so **before** deduplication. Repeating that comparison here therefore guards against a defect in the pass's own binding rather than against authored IR.
 
-(4) is the guard on the reuse key. The pass merges exactly when two sessions resolve to one window, so a merge cannot create a mismatch; if it ever did, this reports it in window terms at the boundary of the pass that owns session identity, instead of surfacing two passes later as a context-identity failure inside `MaterializeDistTensorCtx`. It is deliberately weaker than that later check: an origin the walk cannot determine is skipped rather than rejected, the same "decline, never assert" rule the key itself follows.
+For (4), two known, distinct windows without a common workspace produce a diagnostic at the transfer identifying the session constructor. If a window origin is unavailable, the optimizer declines to merge and the property leaves the final check to `MaterializeDistTensorCtx`.
 
 ## Source
 

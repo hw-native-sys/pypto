@@ -173,7 +173,9 @@ AIV can wait on or hand off to the task. Multi-SGE transfers remain future work.
 
 Explicit Tile controls or any session setter disable automatic reuse, including after a reset.
 
-The compiler may reuse a `pld.system.make_session` result for later calls with the same engine and the same originating window in one function — the distributed tensor the session's context was queried from, so two separate `pld.system.get_comm_ctx(w)` queries on one window share a session. A session is peer-independent, so one session can serve submissions to multiple peers. This optimization removes duplicate constructions without moving a construction site: a session created in a branch or loop remains local to that region, and sessions are not reused across lane-changing scopes or functions. The user still gets one completion event per async submission and must complete each event according to the explicit-session API contract.
+Within one function and AIV, the compiler can reuse a default URMA session for different peers, views of a window and windows [proven to share a workspace](passes/51-materialize_async_sessions.md#urma-workspace-identity) at every call. Each transfer uses its own endpoint context and address. The compiler preserves the original events and waits. It keeps configured sessions separate, never moves a constructor out of a branch or loop, and never reuses a session across lane-changing scopes.
+
+Building another URMA session on the same AIV and workspace changes the queue epoch. Simpler checks ownership before waiting, so a successful remote write can still be followed by a failed wait. The [session pass](passes/51-materialize_async_sessions.md) discards an earlier candidate at a surviving construction. A programmer retaining an old handle across such a build must finish its work before the build.
 
 ## A3 RDMA sessions and events
 

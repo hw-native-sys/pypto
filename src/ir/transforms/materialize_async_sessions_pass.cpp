@@ -13,9 +13,9 @@
  * @file materialize_async_sessions_pass.cpp
  * @brief Collapse redundant ``pld.system.make_session`` calls so one physical
  *        URMA session serves every submission that reuses the same engine and
- *        communication context.
+ *        proven workspace.
  *
- * A session is keyed by ``(engine, originating window)`` only — peer, direction,
+ * A session is keyed by engine and workspace (falling back to window identity). Peer, direction,
  * address and size are not part of it, since a session is peer-independent and reused
  * across every submission issued on it. Two ``make_session`` calls with
  * equal keys are reuse candidates: this pass keeps the first (the "anchor")
@@ -33,11 +33,9 @@
  * eliminated only when an
  * anchor is found in the *exact* same straight-line region, or in a strictly
  * enclosing straight-line/branch/loop position that executes unconditionally
- * before it. Declining to merge is always correct — a kept duplicate just
- * means "two sessions where one would do" (RFC: "two sessions is correct,
- * just less optimal"). The converse does not hold unconditionally: a session
- * carries mutable state, so merging is behaviour-preserving only where that
- * state is not observable. See the submission-control carve-out below.
+ * before it. A retained URMA construction can claim a new epoch for the
+ * issuing AIV, so dominance alone does not establish that an anchor is live.
+ * The pass never redirects a use across such a construction.
  *
  * ## Where an anchor's visibility ends: the ScopeStmt boundary
  *
@@ -95,15 +93,13 @@
  * here instead of this pass assuming it. A standalone caller that starts from nested DSL
  * text runs ``flatten_call_expr()`` first, exactly as the pipeline does.
  *
- * ``MaterializeDistTensorCtx`` keeps the check that a submission's session and its remote
- * window come from the same ``DistributedTensor`` parameter. That check needs the
- * *materialized* ctx plan — the ``CommCtx`` ``Var``s that pass synthesizes — which is why it
- * stays there. This pass builds its own plan, in which a window parameter is its own
- * identity, and the two share only the walk between them.
+ * ``MaterializeDistTensorCtx`` checks compatibility again using its synthesized
+ * ``CommCtx`` parameters. Each consumer derives the proof from its current program.
  *
  * ## What a candidate is keyed by
  *
- * ``(engine, originating window)``. Not the context *value*: ``FlattenCallExpr`` mints a fresh
+ * A shared URMA workspace must be proven at every call site. Otherwise the key
+ * retains the original window parameter. ``FlattenCallExpr`` mints a fresh
  * temporary per extracted call and does no CSE, so ``make_session(ctx)`` and
  * ``make_session(get_comm_ctx(w))`` with ``ctx = get_comm_ctx(w)`` arrive on two distinct ctx
  * ``Var``s even though both name one domain — and on Ascend950 that is the difference between
@@ -136,11 +132,9 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -171,39 +165,35 @@ namespace pass {
 
 namespace {
 
-// Identifies which (engine, originating window) pair a `pld.system.make_session`
+// Identifies which (engine, workspace or window) pair a `pld.system.make_session`
 // call constructs. Two calls with equal keys construct semantically interchangeable
 // sessions: the key omits peer, direction, address and size entirely, since a
 // session is peer-independent and reused across every submission on it.
 struct SessionKey {
   int engine;
-  const Var* window;  // identity of the originating distributed tensor; see SessionOrigins
+  UrmaWorkspaces::Key workspace;
 
-  bool operator==(const SessionKey& other) const { return engine == other.engine && window == other.window; }
-};
-
-struct SessionKeyHash {
-  size_t operator()(const SessionKey& k) const {
-    return std::hash<int>()(k.engine) ^ (std::hash<const void*>()(k.window) << 1);
+  bool operator==(const SessionKey& other) const {
+    return engine == other.engine && workspace == other.workspace;
   }
 };
 
-// The call-and-defined-Var pair for an AssignStmt binding the result of a
-// `pld.system.make_session` call. An EvalStmt form (session discarded) is not
-// an anchor candidate and not a mergeable duplicate: with no result Var,
-// nothing downstream can reference it either way, so there is nothing to
-// redirect and nothing it could be a redundant copy of.
 struct SessionCall {
-  VarPtr result;
+  VarPtr result;  // Empty for a discarded construction, which still claims the queue.
   CallPtr call;
 };
 
-std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
+std::optional<SessionCall> AsUrmaConstruction(const StmtPtr& stmt) {
   auto assign = As<AssignStmt>(stmt);
-  if (!assign) return std::nullopt;
-  auto call = As<Call>(assign->value_);
-  if (!call || !IsOp(call, "pld.system.make_session")) return std::nullopt;
-  return SessionCall{assign->var_, call};
+  auto eval = As<EvalStmt>(stmt);
+  if (!assign && !eval) return std::nullopt;
+  auto call = As<Call>(assign ? assign->value_ : eval->expr_);
+  // RDMA binds its own caller-provided UB scratch and never claims an URMA queue.
+  if (!IsOp(call, "pld.system.make_session") ||
+      call->GetKwarg<int>("engine", -1) == static_cast<int>(CommEngine::kRDMA)) {
+    return std::nullopt;
+  }
+  return SessionCall{assign ? assign->var_ : nullptr, call};
 }
 
 /// Exclude sessions with explicit policy from constructor reuse. A setter changes
@@ -289,46 +279,20 @@ class ControlledSessionCollector : public IRVisitor {
   std::unordered_map<const Var*, const Var*> alias_of_;
 };
 
-std::optional<SessionKey> KeyOf(const SessionCall& sc, const std::unordered_set<const Var*>& controlled,
-                                SessionOrigins* origins) {
-  // RDMA constructors bind caller-owned UB scratch. Each explicit session retains
-  // that storage and its own construction site, even for the same window.
-  const int engine = sc.call->GetKwarg<int>("engine", -1);
-  if (engine == static_cast<int>(CommEngine::kRDMA) || sc.call->args_.empty()) return std::nullopt;
-  if (sc.result && controlled.count(sc.result.get()) != 0) return std::nullopt;
-  // Null covers both "cannot see the origin" and "two windows reach this on different paths".
-  // Either way the two sessions are not proven interchangeable, so no key means no merge.
-  auto window = origins->Of(sc.call);
-  if (!window) return std::nullopt;
-  return SessionKey{engine, window.get()};
-}
-
-/**
- * @brief Per-function rewrite: collapses each later same-key
- *        `make_session` call into its dominating anchor.
- *
- * `anchors_` maps a key to the anchor Var chosen for the region currently
- * being visited. Two helpers scope its lifetime around a nested visit:
- *   - `WithIsolatedAnchors`: the nested region (an `if`/`for`/`while` body)
- *     sees every anchor already available, but anything it constructs itself
- *     is discarded when the helper returns — a branch arm or a loop body is
- *     not proven to execute, so a session it builds must not be assumed to
- *     exist afterward or in the sibling arm. An insertion log rolls back only
- *     anchors added in the nested region, avoiding a full map copy per branch.
- *   - `WithResetAnchors`: a `ScopeStmt` body sees no anchors at all and
- *     contributes none back — see the file comment on lane boundaries.
- *
- * `subst_` collects the rename a dropped duplicate's result Var needs. It is
- * applied once, after the whole function body has been visited, via
- * `transform_utils::Substitute` — so a later statement's Var-use visitation
- * does not need the final decision to already be in place while the pass is
- * still walking earlier statements.
- */
+// The native wait checks the AIV's current queue epoch. Every surviving URMA
+// construction may replace the owner, including a configured or discarded one.
+// A missing equivalence proof cannot establish that two workspaces are disjoint,
+// so only the latest dominating default construction is a candidate.
 class SessionMaterializer : public IRMutator {
  public:
   SessionMaterializer(std::unordered_map<const Var*, VarPtr>* subst,
-                      const std::unordered_set<const Var*>* controlled, SessionOrigins* origins)
-      : subst_(subst), controlled_(controlled), origins_(origins) {}
+                      const std::unordered_set<const Var*>* controlled, SessionOrigins* origins,
+                      UrmaWorkspaces* workspaces, const std::string& function)
+      : subst_(subst),
+        controlled_(controlled),
+        origins_(origins),
+        workspaces_(workspaces),
+        function_(function) {}
 
  protected:
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
@@ -336,16 +300,15 @@ class SessionMaterializer : public IRMutator {
     out.reserve(op->stmts_.size());
     bool changed = false;
     for (const auto& child : op->stmts_) {
-      if (auto sc = AsSessionCall(child)) {
-        if (auto key = KeyOf(*sc, *controlled_, origins_)) {
-          auto it = anchors_.find(*key);
-          if (it != anchors_.end()) {
-            (*subst_)[sc->result.get()] = it->second;  // dominated duplicate: drop, redirect
-            changed = true;
-            continue;
-          }
-          if (anchors_.emplace(*key, sc->result).second) added_keys_.push_back(*key);
+      if (auto sc = AsUrmaConstruction(child)) {
+        auto key = KeyOf(*sc);
+        if (key && anchor_ && anchor_->key == *key) {
+          (*subst_)[sc->result.get()] = anchor_->result;
+          changed = true;
+          continue;
         }
+        anchor_.reset();
+        if (key) anchor_ = Anchor{*key, sc->result};
         out.push_back(child);
         continue;
       }
@@ -357,70 +320,24 @@ class SessionMaterializer : public IRMutator {
     return SeqStmts::Flatten(std::move(out), op->span_);
   }
 
-  // A bare session call not wrapped in a SeqStmts: eligible to be *registered*
-  // as an anchor, and nothing more. Unlike the SeqStmts case above, this visitor
-  // cannot remove its own statement from its parent, so redirecting a duplicate
-  // onto an anchor here is not merely suboptimal but wrong — see the handler
-  // below, which enforces that no anchor can be visible at this point rather
-  // than narrating it.
-  //
-  // Only `Function::body_` and `ScopeStmt::body_` can still hold a bare
-  // statement. An `if`/`for`/`while` region is a `ControlFlowBody`, whose
-  // `stmts_` is always a `SeqStmts` even for one statement, so a duplicate in
-  // a branch or loop arm reaches the SeqStmts case above and is removed.
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    if (auto sc = AsSessionCall(op)) {
-      if (auto key = KeyOf(*sc, *controlled_, origins_)) {
-        auto it = anchors_.find(*key);
-        if (it != anchors_.end()) {
-          // Unreachable, and enforced rather than narrated. This arm sees only a *bare*
-          // AssignStmt -- `Function::body_` or a `ScopeStmt::body_` holding one statement --
-          // and neither can have a visible anchor: nothing precedes a function body, and
-          // WithResetAnchors has just cleared the map for a scope body. (A branch or loop arm
-          // is a ControlFlowBody, whose stmts_ is always a SeqStmts, so it takes the path
-          // above.) It matters because recording a substitution here without dropping the
-          // statement would be a defect, not a no-op: Substitute rewrites an AssignStmt's
-          // *definition* as well as its uses, turning the kept statement into a second
-          // construction bound to the anchor's name -- an SSA violation and exactly the clone
-          // `make_session`'s set_no_duplicate() forbids.
-          INTERNAL_CHECK_SPAN(false, op->span_)
-              << "MaterializeAsyncSessions: a dominating anchor reached a bare AssignStmt, where "
-                 "no anchor can be visible";
-        }
-        if (anchors_.emplace(*key, sc->result).second) added_keys_.push_back(*key);
-      }
-      return op;
-    }
-    return IRMutator::VisitStmt_(op);
-  }
-
-  // Both arms inherit the anchors already in scope: an anchor established
-  // before the `if` dominates both arms, and both run on the same lane. An
-  // anchor an arm constructs itself is rolled back when that arm's visit ends,
-  // so it never escapes into the sibling arm or past the `if`. The rollback is
-  // an insertion log, not a per-branch copy of the map (see
-  // WithIsolatedAnchors).
+  // Neither arm can export a new anchor. If either arm replaces the owner,
+  // the incoming session may already be stale after the join.
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
-    auto new_then = WithIsolatedAnchors([&] { return VisitControlFlowBody(op->then_body_); });
-    // An omitted else is an empty ControlFlowBody rather than a missing one, so
-    // it is visited unconditionally; visiting it adds no anchor and returns the
-    // same node, leaving `else_changed` false.
-    auto new_else = WithIsolatedAnchors([&] { return VisitControlFlowBody(op->else_body_); });
-    const bool then_changed = new_then.get() != op->then_body_.get();
-    const bool else_changed = new_else.get() != op->else_body_.get();
-    if (!then_changed && !else_changed) return op;
+    const auto incoming = anchor_;
+    auto new_then = VisitControlFlowBody(op->then_body_);
+    const bool then_preserved = Preserved(incoming);
+    anchor_ = incoming;
+    auto new_else = VisitControlFlowBody(op->else_body_);
+    if (!then_preserved || !Preserved(incoming)) anchor_.reset();
+    if (new_then == op->then_body_ && new_else == op->else_body_) return op;
     auto result = MutableCopy(op);
     result->then_body_ = std::move(new_then);
     result->else_body_ = std::move(new_else);
     return result;
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    return WithIsolatedAnchors([&] { return IRMutator::VisitStmt_(op); });
-  }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    return WithIsolatedAnchors([&] { return IRMutator::VisitStmt_(op); });
-  }
+  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return VisitLoop(op); }
+  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return VisitLoop(op); }
 
   // Every ScopeStmt kind resets to no visible anchors — see the file comment.
   StmtPtr VisitStmt_(const InCoreScopeStmtPtr& op) override {
@@ -455,34 +372,75 @@ class SessionMaterializer : public IRMutator {
   }
 
  private:
-  template <typename Fn>
-  auto WithIsolatedAnchors(Fn&& fn) -> std::invoke_result_t<Fn> {
-    const auto mark = added_keys_.size();
-    auto result = fn();
-    while (added_keys_.size() > mark) {
-      anchors_.erase(added_keys_.back());
-      added_keys_.pop_back();
+  struct Anchor {
+    SessionKey key;
+    VarPtr result;
+  };
+
+  bool Preserved(const std::optional<Anchor>& incoming) const {
+    return incoming && anchor_ && anchor_->result == incoming->result;
+  }
+
+  // A constructor at the end of the loop can invalidate even the first use
+  // on its next iteration. Inherit only if all constructions would disappear.
+  class LoopCheck : public IRVisitor {
+   public:
+    LoopCheck(const SessionMaterializer& owner, SessionKey key) : owner_(owner), key_(key) {}
+    void VisitStmt(const StmtPtr& stmt) override {
+      if (!safe || !stmt) return;
+      if (IsA<ScopeStmt>(stmt) || IsA<SimtScopeStmt>(stmt)) {
+        safe = false;
+      } else if (auto sc = AsUrmaConstruction(stmt)) {
+        safe = owner_.KeyOf(*sc) == key_;
+      } else {
+        IRVisitor::VisitStmt(stmt);
+      }
     }
+    bool safe = true;
+
+   private:
+    const SessionMaterializer& owner_;
+    SessionKey key_;
+  };
+
+  template <typename Loop>
+  StmtPtr VisitLoop(const Loop& op) {
+    const bool checked = loop_checked_;
+    if (anchor_ && !checked) {
+      LoopCheck check(*this, anchor_->key);
+      check.VisitStmt(op->body_->stmts_);
+      loop_checked_ = check.safe;
+      if (!check.safe) anchor_.reset();
+    }
+    auto result = IRMutator::VisitStmt_(op);
+    if (!loop_checked_) anchor_.reset();  // The loop may have zero iterations.
+    loop_checked_ = checked;
     return result;
   }
 
   template <typename Fn>
-  auto WithResetAnchors(Fn&& fn) -> std::invoke_result_t<Fn> {
-    auto saved = std::move(anchors_);
-    auto saved_added_keys = std::move(added_keys_);
-    anchors_.clear();
-    added_keys_.clear();
+  StmtPtr WithResetAnchors(Fn&& fn) {
+    // The region may run on this same AIV. Never restore a pre-scope owner.
+    anchor_.reset();
     auto result = fn();
-    anchors_ = std::move(saved);
-    added_keys_ = std::move(saved_added_keys);
+    anchor_.reset();
     return result;
   }
 
-  std::unordered_map<SessionKey, VarPtr, SessionKeyHash> anchors_;
-  std::vector<SessionKey> added_keys_;
+  std::optional<SessionKey> KeyOf(const SessionCall& sc) const {
+    if (!sc.result || controlled_->count(sc.result.get()) || sc.call->args_.empty()) return std::nullopt;
+    auto window = origins_->Of(sc.call);
+    if (!window) return std::nullopt;
+    return SessionKey{sc.call->GetKwarg<int>("engine", -1), workspaces_->ReuseKey(function_, window.get())};
+  }
+
+  std::optional<Anchor> anchor_;
+  bool loop_checked_ = false;
   std::unordered_map<const Var*, VarPtr>* subst_;
   const std::unordered_set<const Var*>* controlled_;
   SessionOrigins* origins_;
+  UrmaWorkspaces* workspaces_;
+  const std::string& function_;
 };
 
 /**
@@ -611,10 +569,9 @@ Pass MaterializeAsyncSessions() {
     // MutableCopy'd functions. Nothing here queries lineage after the plans are built, and a
     // freed Function address could be recycled by a later MutableCopy.
     const auto plans = BuildWindowIdentityPlans(result);
-    // Trace the proof on the original graph. Keep SessionKey window-specific
-    // until the optimizer and both legality checks enable cross-window reuse.
+    // Keep the original graph alive while rewriting functions in the copy.
+    UrmaWorkspaces workspaces(program, plans);
     if (LoggerManager::GetLevel() <= LogLevel::DEBUG) {
-      UrmaWorkspaces workspaces(program, plans);
       for (const auto& [gv, func] : program->functions_) {
         if (!func) continue;
         auto plan = plans.find(func->name_);
@@ -661,7 +618,7 @@ Pass MaterializeAsyncSessions() {
                              [&aliases](const ExprPtr& arg) { return aliases.ResolveCtx(arg); });
 
       std::unordered_map<const Var*, VarPtr> subst;
-      SessionMaterializer materializer(&subst, &controlled, &origins);
+      SessionMaterializer materializer(&subst, &controlled, &origins, &workspaces, func->name_);
       body = materializer.VisitStmt(body);
       if (!subst.empty()) body = transform_utils::Substitute(body, subst);
 

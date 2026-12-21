@@ -2178,6 +2178,98 @@ class TestL3UrmaAsyncChunking:
         case_run.assert_passed()
 
 
+def _build_two_window_put(*, use_final: bool):
+    half = SIZE // 2
+
+    @pl.jit.incore
+    def send_pair(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        status: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        x: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
+        y: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
+    ) -> tuple[
+        pl.Tensor[[1, SIZE], pl.FP32],
+        pld.DistributedTensor[[1, SIZE], pl.FP32],
+        pld.DistributedTensor[[1, SIZE], pl.FP32],
+    ]:
+        ctx = pld.get_comm_ctx(x)
+        peer = 1 - pld.rank(ctx)
+        flat = pl.tensor.view(inp, [SIZE])
+        left = pl.tensor.view(flat, [half], offsets=[0])
+        right = pl.tensor.view(flat, [half], offsets=[half])
+        # Different destination offsets make substituting the first window observable.
+        dst_x = pl.tensor.view(pl.tensor.view(x, [SIZE]), [half], offsets=[half])
+        dst_y = pl.tensor.view(pl.tensor.view(y, [SIZE]), [half], offsets=[0])
+        s = pld.system.make_session(ctx)
+        if use_final:
+            s.set_config(
+                cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
+            )
+            _, _prefix = pld.tensor.put_async_event(dst_x, peer, left, session=s)
+            s.set_config(cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+            _, end = pld.tensor.put_async_event(dst_y, peer, right, session=s)
+            ok = pld.system.wait_event(end)
+            if not ok:
+                status = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], status)
+        else:
+            # Keep both events outstanding. Serial waits can hide broken queue ownership.
+            _, first = pld.tensor.put_async_event(dst_x, peer, left, session=s)
+            t = pld.system.make_session(pld.get_comm_ctx(y))
+            _, second = pld.tensor.put_async_event(dst_y, peer, right, session=t)
+            ok1 = pld.system.wait_event(first)
+            ok2 = pld.system.wait_event(second)
+            if not ok1:
+                status = pl.store(pl.tile.full([1, half], dtype=pl.FP32, value=-1.0), [0, 0], status)
+            if not ok2:
+                status = pl.store(pl.tile.full([1, half], dtype=pl.FP32, value=-1.0), [0, half], status)
+        return status, x, y
+
+    @pl.jit.incore
+    def receive_pair(
+        x: pld.DistributedTensor[[1, SIZE], pl.FP32],
+        y: pld.DistributedTensor[[1, SIZE], pl.FP32],
+        done: pl.InOut[pld.DistributedTensor[[1, 16], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> tuple[pld.DistributedTensor[[1, 16], pl.INT32], pl.Tensor[[1, SIZE], pl.FP32]]:
+        # Each peer publishes after its local waits. Clear the signal for the next run.
+        peer = 1 - pld.rank(pld.get_comm_ctx(done))
+        pld.system.notify(done, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
+        pld.system.wait(done, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+        done = pl.store(pl.tile.full([1, 16], dtype=pl.INT32, value=0), [0, 0], done)
+        out = pl.store(pl.load(x, [0, half], [1, half]), [0, 0], out)
+        out = pl.store(pl.load(y, [0, 0], [1, half]), [0, half], out)
+        return done, out
+
+    @pl.jit
+    def chip_orch(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        status: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        x: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
+        y: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
+        done: pl.InOut[pld.DistributedTensor[[1, 16], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> None:
+        _, sent_x, sent_y = send_pair(inp, status, x, y)
+        receive_pair(sent_x, sent_y, done, out)
+
+    @pl.jit.host
+    def host_orch(
+        inputs: pl.Tensor[[2, 1, SIZE], pl.FP32],
+        status: pl.InOut[pl.Tensor[[2, 1, SIZE], pl.FP32]],
+        outputs: pl.Out[pl.Tensor[[2, 1, SIZE], pl.FP32]],
+    ) -> None:
+        x_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+        y_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+        done_buf = pld.alloc_window_buffer(64)
+        for rank in pl.range(pld.world_size()):
+            x = pld.window(x_buf, [1, SIZE], dtype=pl.FP32)
+            y = pld.window(y_buf, [1, SIZE], dtype=pl.FP32)
+            done = pld.window(done_buf, [1, 16], dtype=pl.INT32)
+            chip_orch(inputs[rank], status[rank], x, y, done, outputs[rank], worker=rank)
+
+    return host_orch
+
+
 def _build_controlled_put(*, nocqe_prefix: bool, row_loop: bool = False, configured: bool = False):
     row = SIZE // 16
     quarter = SIZE // 4
@@ -2828,10 +2920,17 @@ def test_plain_local_async_endpoint(case_run, test_config):
             id=case,
         )
         for case in ("gather_put_nocqe_final", "gather_put_batch_commit", "session_put_rows", "tile_put_rows")
-    ]
+    ],
+    pytest.param(
+        st.case(functools.partial(_build_two_window_put, use_final=False), name="urma_pair"), id="two_windows"
+    ),
+    pytest.param(
+        st.case(functools.partial(_build_two_window_put, use_final=True), name="urma_pair_final"),
+        id="two_windows_final",
+    ),
 )
 def test_controlled_gather_put(case_run, test_config):
-    """Controlled Gather PUT: NoCqe/Final commit and deferred batch publication.
+    """Check PUT completion for deferred batches and two windows sharing one workspace.
 
     ``status`` is a separate GM buffer, not the transfer destination window, so
     the WAIT boolean is asserted independently of payload equality (issue #3808).
