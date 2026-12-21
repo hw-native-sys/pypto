@@ -131,12 +131,16 @@ struct WrapperViewPlan {
 };
 
 WrapperViewPlan PlanWrapperViews(const FunctionPtr& wrapper, const CallPtr& inner,
-                                 const std::unordered_map<const Var*, size_t>& params) {
+                                 const std::unordered_map<const Var*, size_t>& params,
+                                 const std::unordered_set<const Var*>* candidate_views = nullptr) {
   WrapperViewPlan plan;
   std::unordered_set<const Var*> needed;
   for (const auto& arg : inner->args_) {
     auto var = AsVarLike(arg);
-    if (var && !params.count(var.get()) && !As<ScalarType>(var->GetType())) needed.insert(var.get());
+    if (var && !params.count(var.get()) && !As<ScalarType>(var->GetType()) &&
+        (!candidate_views || candidate_views->count(var.get()) != 0)) {
+      needed.insert(var.get());
+    }
   }
   if (needed.empty()) return plan;
 
@@ -189,10 +193,9 @@ const std::vector<TypePtr>& WrapperReturnSlots(const FunctionPtr& func) {
 
 // NoDep only controls scheduling. Check the kernel's returned
 // parameters, falling back to writable slots only for unknown lineage.
-bool MayReturnView(const WrapperViewPlan& plan, const CallPtr& call, const FunctionPtr& kernel,
+bool MayReturnView(const std::vector<bool>& is_view, const CallPtr& call, const FunctionPtr& kernel,
                    const std::vector<std::optional<size_t>>& returned) {
   if (kernel->return_types_.empty()) return false;
-  auto is_view = [&](size_t i) { return plan.views.count(AsVarLike(call->args_[i]).get()) != 0; };
   const auto& slots = WrapperReturnSlots(kernel);
   bool unknown = false;
   for (size_t i = 0; i < slots.size(); ++i) {
@@ -203,13 +206,13 @@ bool MayReturnView(const WrapperViewPlan& plan, const CallPtr& call, const Funct
       continue;
     }
     INTERNAL_CHECK_SPAN(*slot < call->args_.size(), call->span_) << "Internal error: invalid return slot";
-    if (is_view(*slot)) return true;
+    if (is_view[*slot]) return true;
   }
   if (unknown) {
     INTERNAL_CHECK_SPAN(kernel->param_directions_.size() == call->args_.size(), call->span_)
         << "Internal error: missing kernel parameter directions";
     for (size_t i = 0; i < call->args_.size(); ++i) {
-      if (is_view(i) && kernel->param_directions_[i] != ParamDirection::In) return true;
+      if (is_view[i] && kernel->param_directions_[i] != ParamDirection::In) return true;
     }
   }
   return false;
@@ -588,6 +591,134 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
     bridge_param_indices = &it->second;
   }
 
+  // Per-call selective dump rides on the outer Call's ``kAttrDumpVars``
+  // (e.g. a parent ``pl.dump_tag`` transferred onto the wrapper call by
+  // InlineFunctions). It can equally ride on the *inner* call's
+  // ``kAttrDumpVars`` — a ``pl.dump_tag`` inside the wrapped body (e.g. before
+  // a for-form ``pl.spmd`` loop) attaches to the inner InCore scope, which
+  // OutlineIncoreScopes carries onto the inner kernel Call. Match against
+  // all three calls: outer-arg Vars, inner-arg Vars, and the bridge Group
+  // call's Vars in the Spmd wrapper body.
+  std::set<const Var*> dump_var_set = CollectDumpVarSet(outer_call);
+  std::set<const Var*> inner_dump_var_set = CollectDumpVarSet(inner_call);
+  std::set<const Var*> bridge_dump_var_set =
+      has_bridge ? CollectDumpVarSet(bridge.bridge_call) : std::set<const Var*>{};
+
+  auto plan = PlanWrapperViews(wrapper_func, inner_call, wrapper_param_to_outer_idx);
+
+  // Local views created inside the bridging Spmd wrapper are passed to the
+  // Group call, not directly to the inner kernel call. Plan them against the
+  // bridge call too so ``x[i:i+1, :]`` used as a Group actual is materialized
+  // at the dispatch site. Only candidates whose definition is a top-level
+  // view call are planned here: complete-parameter SSA aliases resolve through
+  // ``bridge_param_indices`` and must not be mistaken for views.
+  WrapperViewPlan bridge_plan;
+  if (has_bridge) {
+    std::unordered_set<const Var*> bridge_view_candidates;
+    std::unordered_set<const Var*> view_def_vars;
+    for (const auto& stmt : transform_utils::FlattenToStmts(bridge.bridge_func->body_)) {
+      auto def = As<AssignStmt>(stmt);
+      if (!def) continue;
+      auto call = As<Call>(def->value_);
+      if (call && IsCallSiteMaterializableView(call)) view_def_vars.insert(def->var_.get());
+    }
+    for (size_t g = 0; g < bridge.bridge_call->args_.size(); ++g) {
+      auto var = AsVarLike(bridge.bridge_call->args_[g]);
+      if (!var || As<ScalarType>(var->GetType())) continue;
+      bool unresolved = g >= bridge_param_indices->size() || !(*bridge_param_indices)[g].has_value();
+      if (unresolved && view_def_vars.count(var.get()) != 0) bridge_view_candidates.insert(var.get());
+    }
+    std::unordered_map<const Var*, size_t> spmd_param_to_outer_idx;
+    for (size_t i = 0; i < bridge.bridge_func->params_.size(); ++i) {
+      spmd_param_to_outer_idx[bridge.bridge_func->params_[i].get()] = i;
+    }
+    bridge_plan = PlanWrapperViews(bridge.bridge_func, bridge.bridge_call, spmd_param_to_outer_idx,
+                                   &bridge_view_candidates);
+  }
+
+  // Emit a plan's definitions with fresh locals, substituting parameters
+  // through ``param_subst``. Reuse ordinary assignment codegen so typed
+  // scalars and view descriptors emit exactly as written.
+  auto emit_plan_definitions = [&](WrapperViewPlan& active_plan,
+                                   const std::unordered_map<const Var*, ExprPtr>& param_subst,
+                                   const Span& span) {
+    if (active_plan.definitions.empty()) return;
+    std::unordered_map<const Var*, ExprPtr> subst = param_subst;
+    for (const auto& stmt : active_plan.definitions) {
+      const auto& var = As<AssignStmt>(stmt)->var_;
+      auto name = active_plan.views.count(var.get()) ? "view" : var->name_hint_;
+      subst.emplace(var.get(), std::make_shared<Var>(name, var->GetType(), var->span_));
+    }
+    auto body = SeqStmts::Flatten(active_plan.definitions, span);
+    auto replay = transform_utils::Substitute(body, subst);
+    const auto stmts = transform_utils::FlattenToStmts(replay);
+    INTERNAL_CHECK_SPAN(stmts.size() == active_plan.definitions.size(), span)
+        << "Internal error: substitution changed wrapper definition count";
+    for (size_t i = 0; i < stmts.size(); ++i) {
+      auto def = As<AssignStmt>(stmts[i]);
+      INTERNAL_CHECK_SPAN(def, span) << "Internal error: expected a wrapper assignment";
+      retained_synthetic_vars_.push_back(def->var_);
+      VisitStmt_(def);
+      auto view = active_plan.views.find(As<AssignStmt>(active_plan.definitions[i])->var_.get());
+      if (view != active_plan.views.end()) view->second.name = GetVarName(def->var_);
+    }
+  };
+
+  if (has_bridge && !bridge_plan.definitions.empty()) {
+    std::unordered_map<const Var*, ExprPtr> bridge_subst;
+    for (size_t i = 0; i < bridge.bridge_func->params_.size(); ++i) {
+      INTERNAL_CHECK_SPAN(i < outer_call->args_.size(), outer_call->span_)
+          << "Internal error: Spmd-wrapper param " << i << " has no matching outer arg";
+      bridge_subst.emplace(bridge.bridge_func->params_[i].get(), outer_call->args_[i]);
+    }
+    emit_plan_definitions(bridge_plan, bridge_subst, bridge.bridge_call->span_);
+  }
+
+  enum class BridgeBindingKind { kOuterArg, kConstant, kView };
+  struct BridgeArgBinding {
+    BridgeBindingKind kind = BridgeBindingKind::kOuterArg;
+    size_t outer_idx = 0;
+    ExprPtr constant;
+    const Var* view_var = nullptr;
+  };
+  std::vector<BridgeArgBinding> bridge_bindings;
+  if (has_bridge) {
+    bridge_bindings.resize(wrapper_func->params_.size());
+    for (size_t g = 0; g < wrapper_func->params_.size(); ++g) {
+      INTERNAL_CHECK_SPAN(g < bridge.bridge_call->args_.size(), bridge.bridge_call->span_)
+          << "Internal error: Group param index " << g << " out of range for bridge call to '"
+          << wrapper_func->name_ << "' (" << bridge.bridge_call->args_.size() << " args).";
+      const auto& bridge_arg = bridge.bridge_call->args_[g];
+      auto& binding = bridge_bindings[g];
+      auto bridge_var = AsVarLike(bridge_arg);
+      if (!bridge_var) {
+        binding.kind = BridgeBindingKind::kConstant;
+        binding.constant = bridge_arg;
+        continue;
+      }
+      auto view_it = bridge_plan.views.find(bridge_var.get());
+      if (view_it != bridge_plan.views.end()) {
+        binding.kind = BridgeBindingKind::kView;
+        binding.outer_idx = view_it->second.base_param;
+        binding.view_var = bridge_var.get();
+        INTERNAL_CHECK_SPAN(binding.outer_idx < outer_call->args_.size(), outer_call->span_)
+            << "Internal error: bridged view base outer index " << binding.outer_idx << " out of range ("
+            << outer_call->args_.size() << " args).";
+        continue;
+      }
+      const auto& outer_idx = (*bridge_param_indices)[g];
+      INTERNAL_CHECK_SPAN(outer_idx.has_value(), bridge.bridge_call->span_)
+          << "Internal error: Spmd-wrapper arg for Group '" << wrapper_func->name_ << "' param " << g
+          << " does not map to any Spmd-wrapper parameter (deduped/aliased arg tracking "
+          << "is inconsistent).";
+      INTERNAL_CHECK_SPAN(*outer_idx < outer_call->args_.size(), outer_call->span_)
+          << "Internal error: outer arg index " << *outer_idx << " out of range (" << outer_call->args_.size()
+          << " args).";
+      binding.kind = BridgeBindingKind::kOuterArg;
+      binding.outer_idx = *outer_idx;
+    }
+  }
+
   // Resolve a ``wrapper_func`` (Group/Spmd) param position to the concrete
   // orchestration-level arg Expr, and report which ``outer_arg_directions``
   // slot governs it (``*dir_idx``). ``*dir_idx == kNoDir`` means the resolved
@@ -600,8 +731,8 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
   // With bridge (Spmd-wrapped Group): ``wrapper_idx`` is a Group param index.
   // The Group call inside the Spmd wrapper (``bridge.bridge_call``) passes one
   // expr per Group param at the same position; that expr is a Spmd-wrapper
-  // param or a complete-parameter SSA alias (resolved to its outer arg), or
-  // a constant.
+  // param or a complete-parameter SSA alias (resolved to its outer arg), a
+  // materialized local view from the Spmd wrapper, or a constant.
   constexpr size_t kNoDir = static_cast<size_t>(-1);
   auto resolve_outer_arg = [&](size_t wrapper_idx, size_t* dir_idx) -> ExprPtr {
     if (!has_bridge) {
@@ -611,78 +742,79 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       *dir_idx = wrapper_idx;
       return outer_call->args_[wrapper_idx];
     }
-    INTERNAL_CHECK_SPAN(wrapper_idx < bridge.bridge_call->args_.size(), bridge.bridge_call->span_)
+    INTERNAL_CHECK_SPAN(wrapper_idx < bridge_bindings.size(), bridge.bridge_call->span_)
         << "Internal error: Group param index " << wrapper_idx << " out of range for bridge call to '"
-        << wrapper_func->name_ << "' (" << bridge.bridge_call->args_.size() << " args).";
-    const auto& bridge_arg = bridge.bridge_call->args_[wrapper_idx];
-    auto bridge_var = AsVarLike(bridge_arg);
-    if (!bridge_var) {
-      *dir_idx = kNoDir;  // constant in the Spmd-wrapper body -> emit inline
-      return bridge_arg;
+        << wrapper_func->name_ << "' (" << bridge_bindings.size() << " params).";
+    const auto& binding = bridge_bindings[wrapper_idx];
+    if (binding.kind == BridgeBindingKind::kConstant) {
+      *dir_idx = kNoDir;
+      return binding.constant;
     }
-    const auto& outer_idx = (*bridge_param_indices)[wrapper_idx];
-    INTERNAL_CHECK_SPAN(outer_idx.has_value(), bridge.bridge_call->span_)
-        << "Internal error: Spmd-wrapper arg for Group '" << wrapper_func->name_ << "' param " << wrapper_idx
-        << " does not map to any Spmd-wrapper parameter (deduped/aliased arg tracking "
-        << "is inconsistent).";
-    INTERNAL_CHECK_SPAN(*outer_idx < outer_call->args_.size(), outer_call->span_)
-        << "Internal error: outer arg index " << *outer_idx << " out of range (" << outer_call->args_.size()
-        << " args).";
-    *dir_idx = *outer_idx;
-    return outer_call->args_[*outer_idx];
+    *dir_idx = binding.outer_idx;
+    if (binding.kind == BridgeBindingKind::kView) {
+      const auto& view = bridge_plan.views.at(binding.view_var);
+      auto ref = std::make_shared<Var>(view.name, wrapper_func->params_[wrapper_idx]->GetType(),
+                                       bridge.bridge_call->span_);
+      emit_name_map_[ref.get()] = view.name;
+      retained_synthetic_vars_.push_back(ref);
+      return ref;
+    }
+    return outer_call->args_[binding.outer_idx];
   };
 
-  // Per-call selective dump rides on the outer Call's ``kAttrDumpVars``
-  // (e.g. a parent ``pl.dump_tag`` transferred onto the wrapper call by
-  // InlineFunctions). It can equally ride on the *inner* call's
-  // ``kAttrDumpVars`` — a ``pl.dump_tag`` inside the wrapped body (e.g. before
-  // a for-form ``pl.spmd`` loop) attaches to the inner InCore scope, which
-  // OutlineIncoreScopes carries onto the inner kernel Call. Match against
-  // both: outer dump vars are outer-arg Vars, inner dump vars are inner-arg
-  // Vars (mapped to the outer arg below via ``wrapper_param_to_outer_idx``).
-  std::set<const Var*> dump_var_set = CollectDumpVarSet(outer_call);
-  std::set<const Var*> inner_dump_var_set = CollectDumpVarSet(inner_call);
-
-  auto plan = PlanWrapperViews(wrapper_func, inner_call, wrapper_param_to_outer_idx);
+  const bool has_materialized_views = !plan.views.empty() || !bridge_plan.views.empty();
   std::vector<ArgDirection> inner_directions;
-  if (!plan.views.empty()) {
+  if (has_materialized_views) {
     inner_directions = inner_call->GetArgDirections();
     INTERNAL_CHECK_SPAN(inner_directions.size() == inner_call->args_.size(), inner_call->span_)
         << "Internal error: missing wrapper kernel argument directions";
     if (!wrapper_func->return_types_.empty()) {
       auto kernel = program_->GetFunction(inner_call->op_->name_);
       INTERNAL_CHECK_SPAN(kernel, inner_call->span_) << "Internal error: missing wrapper kernel";
-      if (MayReturnView(plan, inner_call, kernel, GetReturnedParamIndices(kernel, /*tuple_elements=*/true))) {
+      std::vector<bool> inner_arg_is_view(inner_call->args_.size(), false);
+      for (size_t i = 0; i < inner_call->args_.size(); ++i) {
+        auto var = AsVarLike(inner_call->args_[i]);
+        if (!var) continue;
+        if (plan.views.count(var.get()) != 0) {
+          inner_arg_is_view[i] = true;
+          continue;
+        }
+        if (has_bridge) {
+          auto it = wrapper_param_to_outer_idx.find(var.get());
+          if (it != wrapper_param_to_outer_idx.end() &&
+              bridge_bindings[it->second].kind == BridgeBindingKind::kView) {
+            inner_arg_is_view[i] = true;
+          }
+        }
+      }
+      if (MayReturnView(inner_arg_is_view, inner_call, kernel,
+                        GetReturnedParamIndices(kernel, /*tuple_elements=*/true))) {
         CheckViewReturns(wrapper_func, GetReturnedParamIndices(wrapper_func, /*tuple_elements=*/true));
       }
     }
 
-    // Give each dispatch fresh locals and substitute the sequence once.
-    // Reuse ordinary assignment codegen for typed scalars and descriptors.
-    std::unordered_map<const Var*, ExprPtr> subst;
-    // Dynamic dimensions may be referenced only by the descriptor's type.
-    // Seed all wrapper parameters so type and operand remapping agree.
-    for (size_t index = 0; index < wrapper_func->params_.size(); ++index) {
-      size_t unused = kNoDir;
-      subst.emplace(wrapper_func->params_[index].get(), resolve_outer_arg(index, &unused));
+    if (has_bridge) {
+      for (const auto& entry : plan.views) {
+        const auto& view = entry.second;
+        INTERNAL_CHECK_SPAN(view.base_param < bridge_bindings.size(), inner_call->span_)
+            << "Internal error: view base param " << view.base_param << " out of range";
+        CHECK_SPAN(bridge_bindings[view.base_param].kind != BridgeBindingKind::kView, inner_call->span_)
+            << "Cannot materialize a local view of another local view; bind the inner view before the "
+               "dispatch scope";
+      }
     }
-    for (const auto& stmt : plan.definitions) {
-      const auto& var = As<AssignStmt>(stmt)->var_;
-      auto name = plan.views.count(var.get()) ? "view" : var->name_hint_;
-      subst.emplace(var.get(), std::make_shared<Var>(name, var->GetType(), var->span_));
-    }
-    auto body = SeqStmts::Flatten(plan.definitions, inner_call->span_);
-    auto replay = transform_utils::Substitute(body, subst);
-    const auto stmts = transform_utils::FlattenToStmts(replay);
-    INTERNAL_CHECK_SPAN(stmts.size() == plan.definitions.size(), inner_call->span_)
-        << "Internal error: substitution changed wrapper definition count";
-    for (size_t i = 0; i < stmts.size(); ++i) {
-      auto def = As<AssignStmt>(stmts[i]);
-      INTERNAL_CHECK_SPAN(def, inner_call->span_) << "Internal error: expected a wrapper assignment";
-      retained_synthetic_vars_.push_back(def->var_);
-      VisitStmt_(def);
-      auto view = plan.views.find(As<AssignStmt>(plan.definitions[i])->var_.get());
-      if (view != plan.views.end()) view->second.name = GetVarName(def->var_);
+
+    if (!plan.views.empty()) {
+      // Give each dispatch fresh locals and substitute the sequence once.
+      // Reuse ordinary assignment codegen for typed scalars and descriptors.
+      std::unordered_map<const Var*, ExprPtr> subst;
+      // Dynamic dimensions may be referenced only by the descriptor's type.
+      // Seed all wrapper parameters so type and operand remapping agree.
+      for (size_t index = 0; index < wrapper_func->params_.size(); ++index) {
+        size_t unused = kNoDir;
+        subst.emplace(wrapper_func->params_[index].get(), resolve_outer_arg(index, &unused));
+      }
+      emit_plan_definitions(plan, subst, inner_call->span_);
     }
   }
 
@@ -711,6 +843,29 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
     }
 
     auto it = wrapper_param_to_outer_idx.find(inner_arg_var.get());
+    if (it != wrapper_param_to_outer_idx.end() && has_bridge &&
+        bridge_bindings[it->second].kind == BridgeBindingKind::kView) {
+      const auto& binding = bridge_bindings[it->second];
+      const auto& view = bridge_plan.views.at(binding.view_var);
+      auto direction = inner_directions[inner_idx];
+      INTERNAL_CHECK_SPAN(direction != ArgDirection::Scalar, inner_call->span_)
+          << "Internal error: tensor view has scalar direction";
+      // Preserve explicit dependency overrides and never promote a read to a write.
+      auto outer = outer_arg_directions[binding.outer_idx];
+      if (outer == ArgDirection::NoDep || (outer == ArgDirection::InOut && direction != ArgDirection::Input &&
+                                           direction != ArgDirection::NoDep)) {
+        direction = outer;
+      }
+      bool dump = inner_dump_var_set.count(inner_arg_var.get()) > 0 ||
+                  bridge_dump_var_set.count(binding.view_var) > 0;
+      if (!dump) {
+        if (auto base = AsVarLike(outer_call->args_[binding.outer_idx])) {
+          dump = dump_var_set.count(base.get()) > 0;
+        }
+      }
+      params.push_back({direction, view.name, dump});
+      continue;
+    }
     if (it == wrapper_param_to_outer_idx.end()) {
       // Some wrapper-expansion paths can leave inner-call scalar ivs that are
       // not part of the user-visible wrapper signature. They should not be

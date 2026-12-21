@@ -469,21 +469,36 @@ class TestSpmdScopeTaskIdCodegen:
             Before.span,
         )
         transformed = self._mixed_spmd_pipeline(before)
-        if argument_kind != "aliases":
-            # A descriptor-changing view and a fresh allocation must never be
-            # guessed to be the caller's complete bias parameter.
+        if argument_kind == "fresh":
+            # A fresh allocation must never be guessed to be the caller's
+            # complete bias parameter.
             with pytest.raises(RuntimeError, match="does not map to any Spmd-wrapper parameter"):
                 self._codegen(transformed)
             return
 
         code = self._codegen(transformed)
-        for line in (
-            "params_t0.add_input(ext_a);",
-            "params_t0.add_input(ext_b);",
-            "params_t0.add_input(ext_bias);",
-            "params_t0.add_output(ext_out);",
-            "rt_submit_task(mixed_0, params_t0);",
-        ):
+        if argument_kind == "view":
+            # A local view in the Spmd wrapper is materialized at the dispatch
+            # site and forwarded as its own descriptor instead of being guessed
+            # to be the complete bias parameter.
+            view = re.search(r"Tensor (\w+) = ext_bias\.(?:view|reshape)\(", code)
+            assert view, code
+            expected = (
+                "params_t0.add_input(ext_a);",
+                "params_t0.add_input(ext_b);",
+                f"params_t0.add_input({view[1]});",
+                "params_t0.add_output(ext_out);",
+                "rt_submit_task(mixed_0, params_t0);",
+            )
+        else:
+            expected = (
+                "params_t0.add_input(ext_a);",
+                "params_t0.add_input(ext_b);",
+                "params_t0.add_input(ext_bias);",
+                "params_t0.add_output(ext_out);",
+                "rt_submit_task(mixed_0, params_t0);",
+            )
+        for line in expected:
             assert line in code, f"missing {line!r}\n{code}"
 
     def test_captured_dispatch_mixed_consumer_in_equals_out(self):
