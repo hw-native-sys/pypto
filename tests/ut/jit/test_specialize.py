@@ -856,8 +856,8 @@ def test_host_specializes_downstream_chip_in_explicit_return_order(first_result)
 
     @pl.jit.host
     def entry(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]):
-        left, right = produce(first, second)
-        return chip_consume(left)
+        left, right = produce(first, second, worker=0)
+        return chip_consume(left, worker=0)
 
     program = entry.specialize(torch.empty(64), torch.empty(32))
     consume = program.get_function("chip_consume")
@@ -879,9 +879,9 @@ def test_host_specializes_consumer_from_saved_chip_tuple():
 
     @pl.jit.host
     def entry(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]):
-        pair = produce(first, second)
+        pair = produce(first, second, worker=0)
         left = pair[0]
-        return consume(left)
+        return consume(left, worker=0)
 
     program = entry.specialize(torch.empty(64), torch.empty(32))
     consumer = program.get_function("consume")
@@ -899,10 +899,10 @@ def test_host_reuses_dependency_return_summary_for_equal_inputs(monkeypatch):
 
     @pl.jit.host
     def entry(a: pl.Out[pl.Tensor], b: pl.Out[pl.Tensor]):
-        first = chip(a, 2)
-        repeat = chip(a, 2)
-        different_shape = chip(b, 2)
-        different_constexpr = chip(a, 3)
+        first = chip(a, 2, worker=0)
+        repeat = chip(a, 2, worker=0)
+        different_shape = chip(b, 2, worker=0)
+        different_constexpr = chip(a, 3, worker=0)
         return first, repeat, different_shape, different_constexpr
 
     original = _tensor_meta.extract_local_tensor_metas
@@ -949,8 +949,8 @@ def test_host_shares_return_summary_across_independent_chip_callers(monkeypatch)
 
     @pl.jit.host
     def entry(out: pl.Out[pl.Tensor]):
-        left = chip_left(out)
-        right = chip_right(out)
+        left = chip_left(out, worker=0)
+        right = chip_right(out, worker=0)
         return left, right
 
     original = _tensor_meta.extract_local_tensor_metas
@@ -988,8 +988,8 @@ def test_host_infers_out_metadata_for_chip_returning_kernel_call():
 
     @pl.jit.host
     def entry(out: pl.Out[pl.Tensor]):
-        result = chip_produce(out)
-        return chip_consume(result)
+        result = chip_produce(out, worker=0)
+        return chip_consume(result, worker=0)
 
     program = entry.specialize(torch.empty(32))
     consume = program.get_function("chip_consume")
@@ -1026,8 +1026,8 @@ def test_host_preserves_metadata_for_qualified_chip_writeback(op):
 
     @pl.jit.host
     def entry(src: pl.Tensor, out: pl.Out[pl.Tensor]):
-        result = produce(src, out)
-        return chip_consume(result)
+        result = produce(src, out, worker=0)
+        return chip_consume(result, worker=0)
 
     program = entry.specialize(torch.empty((1, 32)), torch.empty((1, 64)))
     consume = program.get_function("chip_consume")

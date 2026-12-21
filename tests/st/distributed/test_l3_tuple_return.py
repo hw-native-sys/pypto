@@ -76,7 +76,7 @@ class L3TupleReturnProgram:
         out_sum: pl.Out[pl.Tensor[[128, 64], pl.FP32]],
         out_diff: pl.Out[pl.Tensor[[128, 64], pl.FP32]],
     ) -> tuple[pl.Tensor[[128, 64], pl.FP32], pl.Tensor[[128, 64], pl.FP32]]:
-        s, d = self.chip_orch(a, b, out_sum, out_diff)
+        s, d = self.chip_orch(a, b, out_sum, out_diff, worker=0)
         return s, d
 
 

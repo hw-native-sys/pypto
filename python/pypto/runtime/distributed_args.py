@@ -23,15 +23,6 @@ if TYPE_CHECKING:
     from .distributed_runner import DistributedWorker
 
 
-def read_host_scalar(tensor: Any, *indices: int) -> int | float | bool:
-    """Read caller-provided HOST metadata without transferring or waiting on device storage."""
-    import torch  # noqa: PLC0415
-
-    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
-        raise TypeError("HOST tensor.read requires a CPU tensor")
-    return tensor[indices].item()
-
-
 def _uint64(value: int) -> int:
     if type(value) is not int or not 0 <= value < 1 << 64:
         raise ValueError("expected an unsigned 64-bit domain reference field")
@@ -79,6 +70,16 @@ def validate_window_use(
             engine = "sdma"
     if engine in ("urma", "sdma") and engine not in owner._engines:
         raise ValueError(f"window {name!r} requires {engine} workspace")
+
+
+def bind_domain_tokens(domains: Sequence[CommDomain]) -> dict["CommDomainRef", dict[int, Any]]:
+    """Bind each ordering token once, preserving sparse logical worker IDs."""
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    return {
+        domain.ref: {rank: token.tensor((1,), DataType.INT32) for rank, token in domain._tokens.items()}
+        for domain in domains
+    }
 
 
 def pack_window_args(

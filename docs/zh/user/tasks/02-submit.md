@@ -130,14 +130,15 @@ L3 运行时的不透明任务句柄（`TaskHandle`）背书，每个 `deps=[pro
 `TaskArgs.add_dep_wait(producer)`：一条只约束执行顺序、不延长 producer 资源生命期的边。显式边叠加在自动维护的 per-rank 通信排序之上；当同一 rank 的派发通过通信 window 交互、而你想显式钉住顺序时使用它 —— 例如 WAIT 与同 rank 的 SEND 分属不同派发：
 
 ```python
-_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, device=rank)
-_received, _ = pl.submit(self.recv_orch, out, dst, signal, device=rank,
+_sent, send_task = pl.submit(self.send_orch, x, echo, dst, signal, peer, worker=rank)
+_received, _ = pl.submit(self.recv_orch, out, dst, signal, worker=rank,
                          deps=[send_task])
 ```
 
-HOST 提交同样要求显式传入全部实参，包括可写张量。
+HOST 向 CHIP 提交任务时必须显式指定逻辑 worker，单卡也要写 `worker=0`。
+提交时还要传入全部实参，包括可写张量。
 
-- **只有 `deps=` 可用。** `core_num`、`sync_start`、`allow_early_resolve` 与 `predicate=`
+- **`deps=` 可选。** `core_num`、`sync_start`、`allow_early_resolve` 与 `predicate=`
   在 L3 没有对应物，会被拒绝；`pl.spmd_submit` 同样在 HOST 级不可用。
 
 ### 用 TaskId 数组做扇入

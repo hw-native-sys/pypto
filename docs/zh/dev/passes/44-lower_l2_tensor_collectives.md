@@ -346,7 +346,7 @@ reg1 = domain.get_or_register_ccu(callables["chip"], ccu_id=0, worker=1)
 bindings = {0: [reg0], 1: [reg1]}
 for rank in range(2):
     # Construct this rank's task_args from its windows.
-    _submit_chip(orch, callables["chip"], task_args, config, rank, ccu_bindings=bindings[rank])
+    orch.submit_next_level(callables["chip"], task_args, config, worker=rank, ccu_bindings=bindings[rank])
 ```
 
 提交点只对应单个 worker 时直接传递句柄列表。调用方编写的按 rank 分支在生成的 HOST 中保留。
@@ -363,7 +363,7 @@ CCU 注册。同一域中，使用同一 CHIP callable、原生 CCU 模块和 wo
 其他条件/重复提交、动态 rank 选择、嵌套设备调用或控制流内的 CCU 窗口分配仍不支持。
 
 HOST Python 生成 `domain.get_or_register_ccu(callables[name], ccu_id=N, worker=rank)`，
-并向同一 rank 的 `_submit_chip` 传递 `ccu_bindings=[local_registration, ...]`。
+并向同一 rank 的 `orch.submit_next_level` 传递 `ccu_bindings=[local_registration, ...]`。
 序列是去重后的启动需求集合，下标和顺序没有身份含义。IR 的 `worker` 属性指定运行时 worker。
 register 通过 `chip_callee` 显式指定消费它的 callable。CCU 编号与 AIV `func_id` 一样，
 在每个 callable 内按首次使用顺序分配。CHIP codegen 只生成一份注册表，打包与 wrapper
@@ -379,7 +379,7 @@ register 通过 `chip_callee` 显式指定消费它的 callable。CCU 编号与 
 每个模块的编译设置超时，按 ID 顺序将完整的主机 ELF 交给
 `ChipCallable.build(..., ccu_modules=...)`。加载预编译产物时按原顺序恢复这些二进制，无需编译。
 
-HOST 在首次提交任务前将各模块注册到对应的通信域。`_submit_chip` 通过 `ccu_bindings`
+HOST 在首次提交任务前将各模块注册到对应的通信域。`orch.submit_next_level` 通过 `ccu_bindings`
 传递注册句柄，启用 DFX 时也沿用此路径。在设备端，
 `submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)` 通过上下文选择域，
 通过 ID 选择该域内的 mission。任务依赖保证共享同一 mission 的重复请求串行执行。

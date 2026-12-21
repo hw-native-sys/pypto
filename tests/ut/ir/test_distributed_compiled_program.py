@@ -66,7 +66,7 @@ class _L3AddProgram:
         b: pl.Tensor[[128, 128], pl.FP32],
         f: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
-        return self.chip_orch(a, b, f)
+        return self.chip_orch(a, b, f, worker=0)
 
 
 @pytest.fixture

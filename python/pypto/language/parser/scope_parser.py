@@ -28,7 +28,7 @@ from .diagnostics import (
     ParserTypeError,
     UnsupportedFeatureError,
 )
-from .dispatch_semantics import DispatchSemantics
+from .dispatch_semantics import DispatchSemantics, is_host_to_chip_dispatch
 from .enum_utils import (
     CACHE_POLICY_MAP,
     CACHE_POLICY_NAMES,
@@ -146,6 +146,7 @@ class AtKwargState:
     # ``Submit`` by the outliner (mirrors ``pl.submit(..., allow_early_resolve=)``).
     allow_early_resolve: bool = False
     split_mode: "ir.SplitMode | None" = None
+    worker_kw: ast.keyword | None = None
     # Optional cross-core pipe slot count from ``pl.cross_core_slot(slot_num=N)``
     # (or the deprecated ``pl.split(mode, slot_num=N)`` spelling). Stored on the
     # scope attrs and propagated to the outlined function attr.
@@ -182,11 +183,10 @@ SPMD_SCOPE_NAME_SUFFIX = "_spmd"
 
 
 # ``pl.at()`` kwargs whose AST node is stashed verbatim on ``AtKwargState`` for
-# later resolution: ``deps`` / ``no_dep_args`` / ``dumps`` are duplicate-checked
-# then resolved by ``_parse_at_meta``, and ``predicate`` by
-# ``_parse_at_predicate``.
-# Maps the kwarg name to its ``AtKwargState`` field.
+# later resolution. Check the scope level and role before parsing the worker
+# expression, which is evaluated in the caller.
 AT_STASH_KWARGS = {
+    "worker": "worker_kw",
     "deps": "deps_kw",
     "no_dep_args": "no_dep_args_kw",
     "dumps": "dumps_kw",
@@ -489,21 +489,20 @@ class ScopeParser:
             raise ParserSyntaxError(
                 "Unsupported **kwargs in pl.at()",
                 span=self.services.span_tracker.get_span(kw),
-                hint="Use pl.at(level=pl.Level.HOST, role=pl.Role.SubWorker)",
+                hint="Use explicit keywords such as pl.at(level=pl.Level.CORE_GROUP)",
             )
         else:
             raise ParserSyntaxError(
                 f"Unknown keyword argument '{kw.arg}' in pl.at()",
                 span=self.services.span_tracker.get_span(kw),
                 hint=(
-                    "Supported arguments: level, role, optimizations, deps, no_dep_args, dumps, "
+                    "Supported arguments: level, role, worker, optimizations, deps, no_dep_args, dumps, "
                     "allow_early_resolve, predicate, name_hint, windowize"
                 ),
             )
 
     def stash_at_kwarg(self, kw: ast.keyword, state: "AtKwargState") -> None:
-        """Stash a verbatim-kept ``pl.at()`` kwarg (``deps`` / ``no_dep_args`` /
-        ``dumps``) onto ``state``, rejecting a duplicate."""
+        """Save a ``pl.at()`` keyword for later resolution, rejecting duplicates."""
         assert kw.arg is not None  # caller dispatches here only for _AT_STASH_KWARGS keys
         attr = AT_STASH_KWARGS[kw.arg]
         if getattr(state, attr) is not None:
@@ -2206,6 +2205,12 @@ class ScopeParser:
         span = self.services.span_tracker.get_span(stmt)
 
         is_core_group = level == ir.Level.CORE_GROUP
+        # An inline CHIP orchestrator becomes a Call or Submit during outlining.
+        chip_dispatch = is_host_to_chip_dispatch(self.regions.effective_level, level, role)
+        if chip_dispatch and state.worker_kw is None:
+            raise ParserTypeError("HOST-to-CHIP pl.at() requires an explicit worker= argument", span=span)
+        if not chip_dispatch and state.worker_kw is not None:
+            raise ParserTypeError("pl.at(worker=...) requires a HOST-to-CHIP Orchestrator scope", span=span)
 
         # Both optimizations= entries lower onto the InCore scope: pl.split(...)
         # into split_, pl.cross_core_slot(...) into the slot_num attr. Neither
@@ -2237,6 +2242,9 @@ class ScopeParser:
             deps_kw, no_dep_args_kw, dumps_kw, optional_vars, state.allow_early_resolve, predicate, span
         )
         scope_attrs = self.append_cross_core_slots_attr(scope_attrs, state.cross_core_slots)
+        if state.worker_kw is not None:
+            scope_attrs = list(scope_attrs or [])
+            scope_attrs.append(("worker", self.callbacks.expression(state.worker_kw.value)))
         if state.windowize:
             scope_attrs = list(scope_attrs or [])
             scope_attrs.append(("windowize", True))

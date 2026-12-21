@@ -305,9 +305,45 @@ def test_host_tensor_delegates_to_simpler():
     assert result is sentinel
 
 
+def _submit_host_arg(wire, *, control=True):
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import pypto.language as pl  # noqa: PLC0415
+    from pypto import codegen  # noqa: PLC0415
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32]):
+            self.chip(x, worker=0)
+
+    module = {}
+    source = codegen.DistributedCodegen().generate(
+        Program, host_tensor_indices={"chip": [0]} if control else {}
+    )
+    assert "ImportRegistry" not in source
+    exec(source, module)
+    submit = MagicMock()
+    module["host"](
+        SimpleNamespace(submit_next_level=submit),
+        None,
+        None,
+        tensors={"x": wire},
+        callables={"chip": 1},
+        sub_ids={},
+        _keep=[],
+        world_size=1,
+    )
+    submit.assert_called_once()
+    return submit.call_args.args[1]
+
+
 @pytest.mark.parametrize("backend", ["fork", "posix"])
 def test_host_control_accepts_existing_host_wire_tensor(backend):
-    from pypto.runtime.distributed_runner import _ChipCallables, add_chip_tensor_arg  # noqa: PLC0415
     from simpler.buffer import (  # noqa: PLC0415
         AccessMode,
         BackendKind,
@@ -317,8 +353,6 @@ def test_host_control_accepts_existing_host_wire_tensor(backend):
     )
     from simpler.task_interface import (  # noqa: PLC0415
         DataType,
-        TaskArgs,
-        TensorArgType,
         TensorTransfer,
     )
 
@@ -336,11 +370,8 @@ def test_host_control_accepts_existing_host_wire_tensor(backend):
         backing = create_host_shared_buffer(64, mint_owner_instance_id(), 1, access=AccessMode.READ)
     try:
         wire = backing.tensor(shapes=(4,), dtype=DataType.FLOAT32, byte_offset=16)
-        callables = _ChipCallables()
-        callables.add("chip", object(), {"host_tensor_indices": [0]})
-        args = TaskArgs()
         with patch("simpler_setup.torch_interop.make_tensor_arg", side_effect=AssertionError("wire rebuilt")):
-            add_chip_tensor_arg(args, _worker(3), wire, TensorArgType.INPUT, callables, "chip", 0)
+            args = _submit_host_arg(wire)
         assert args.tensor_count() == 1
         assert args.tensor(0) == wire
         assert args.transfer(0) == TensorTransfer.NONE
@@ -349,36 +380,226 @@ def test_host_control_accepts_existing_host_wire_tensor(backend):
 
 
 def test_host_control_rejects_existing_device_wire_tensor():
-    from pypto.runtime.distributed_runner import _ChipCallables, add_chip_tensor_arg  # noqa: PLC0415
     from simpler.buffer import mint_owner_instance_id, wrap_device_malloc  # noqa: PLC0415
-    from simpler.task_interface import DataType, TaskArgs, TensorArgType  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
 
     backing = wrap_device_malloc(0x1000, 16, mint_owner_instance_id(), 1)
     wire = backing.tensor(shapes=(4,), dtype=DataType.FLOAT32)
-    callables = _ChipCallables()
-    callables.add("chip", object(), {"host_tensor_indices": [0]})
-    args = TaskArgs()
-    with pytest.raises(ValueError, match="host control tensor slot 0 requires a CPU tensor"):
-        add_chip_tensor_arg(args, _worker(3), wire, TensorArgType.INPUT, callables, "chip", 0)
-    assert args.tensor_count() == 0
+    with pytest.raises(ValueError, match="host control tensor slot 0 requires a HOST Tensor"):
+        _submit_host_arg(wire)
 
 
 def test_existing_host_wire_keeps_default_transfer_outside_control_slot():
-    from pypto.runtime.distributed_runner import _ChipCallables, add_chip_tensor_arg  # noqa: PLC0415
     from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id  # noqa: PLC0415
-    from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer  # noqa: PLC0415
+    from simpler.task_interface import DataType, TensorTransfer  # noqa: PLC0415
 
     backing = create_host_shared_buffer(16, mint_owner_instance_id(), 1)
     try:
         wire = backing.tensor(shapes=(4,), dtype=DataType.FLOAT32)
-        callables = _ChipCallables()
-        callables.add("chip", object(), {"host_tensor_indices": [1]})
-        args = TaskArgs()
-        add_chip_tensor_arg(args, _worker(3), wire, TensorArgType.INPUT, callables, "chip", 0)
+        args = _submit_host_arg(wire, control=False)
         assert args.tensor(0) == wire
         assert args.transfer(0) == TensorTransfer.H2D
     finally:
         backing.close()
+
+
+def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import pypto.language as pl  # noqa: PLC0415
+    from pypto import codegen  # noqa: PLC0415
+    from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
+    from simpler.task_interface import TensorTransfer  # noqa: PLC0415
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    size = pl.dynamic("size")
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[size, 4], pl.FP32], y: pl.Tensor[[1, 4], pl.FP32]):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[2, size, 4], pl.FP32], y: pl.Tensor[[1, 8], pl.FP32]):
+            for r in pl.range(2):
+                row = x[1 - r]
+                part = pl.tensor.slice(y, [1, 4], [0, r * 4])
+                self.chip(row, part, worker=r)
+
+    module = {}
+    source = codegen.DistributedCodegen().generate(Program, host_tensor_indices={"chip": [1]})
+    assert "pypto.runtime" not in source and "torch" not in source
+    exec(source, module)
+    chips = {"chip": 1}
+    storage = torch.arange(96, dtype=torch.float32).share_memory_()
+    received = []
+
+    def submit(cid, args, config, *, worker):
+        received.append((worker, args.tensor(0), args.tensor(1)))
+        assert args.transfer(0) == TensorTransfer.H2D
+        assert args.transfer(1) == TensorTransfer.NONE
+
+    with Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0]) as owner:
+        for n in (2, 3):
+            x = storage[8:].as_strided((2, n, 4), (16, 4, 1))
+            y = storage[48:56].reshape(1, 8)
+            bound = bind_host_tensors(owner, {"x": x, "y": y})
+            received.clear()
+            with patch(
+                "pypto.runtime.tensor_arg.make_tensor_arg", side_effect=AssertionError("late binding")
+            ):
+                module["host"](
+                    SimpleNamespace(submit_next_level=submit),
+                    None,
+                    SimpleNamespace(output_prefix=None),
+                    tensors=bound,
+                    callables=chips,
+                    sub_ids={},
+                    _keep=[],
+                    world_size=2,
+                )
+            assert [r for r, _, _ in received] == [0, 1]
+            for r, row, part in received:
+                assert row.buffer.identity == part.buffer.identity
+                assert row.shapes == (n, 4)
+                assert row.byte_offset == (8 + (1 - r) * 16) * 4
+                assert part.byte_offset == (48 + r * 4) * 4
+                assert row.strides == x.stride()[1:]
+                assert part.strides == y.stride()
+
+
+@pytest.mark.parametrize("size", [1, 2])
+def test_host_binding_rejects_lazy_negative_views(size):
+    from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
+
+    storage = torch.tensor([2 + 1j, 4 + 3j], dtype=torch.complex64).share_memory_()
+    view = storage.conj().imag[:size]
+    assert view.is_neg() and view.is_contiguous() == (size == 1)
+    owner = _worker(3)
+    with pytest.raises(ValueError, match="resolve_neg"):
+        bind_host_tensors(owner, {"x": view})
+    owner.make_tensor_arg.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "dim_name",
+    [
+        "rows",
+        "sum",
+        "zip",
+        "__host_view",
+        "builtins",
+        "closing",
+        "torch",
+        "AddressSpace",
+        "BufferCapability",
+        "ImportContext",
+        "ImportRegistry",
+        "MappedArg",
+        "HOST_CPU",
+    ],
+)
+def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name):
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import pypto.language as pl  # noqa: PLC0415
+    from pypto import codegen  # noqa: PLC0415
+    from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    rows = pl.dynamic(dim_name)
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[rows, 2], pl.INT32]):
+            pass
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[rows, 2], pl.INT32]):
+            count = pl.read(x, [1, 1])
+            for r in pl.range(count):
+                rank = rows - 1 - r
+                self.chip(x, worker=rank)
+
+    module = {}
+    source = codegen.DistributedCodegen().generate(Program)
+    assert "simpler_setup" not in source
+    storage = torch.zeros((3, 4), dtype=torch.int32).share_memory_()
+    backing = wrap_fork_inherited(storage.data_ptr(), storage.nbytes, mint_owner_instance_id(), 1)
+    wire = backing.tensor((3, 4), DataType.INT32)[1:, 1::2]
+    with patch.dict("sys.modules", {"simpler_setup": None, "simpler_setup.torch_interop": None}):
+        exec(source, module)
+        for count in (2, 1):
+            storage[2, 3] = count
+            ranks = []
+            orch = SimpleNamespace(submit_next_level=lambda *_, worker: ranks.append(worker))
+            module["host"](
+                orch,
+                None,
+                None,
+                tensors={"x": wire},
+                callables={"chip": 1},
+                sub_ids={},
+                _keep=[],
+                world_size=2,
+            )
+            assert ranks == [1 - r for r in range(count)]
+
+
+def test_host_assemble_maps_strided_aliases_without_setup():
+    import pypto.language as pl  # noqa: PLC0415
+    from pypto import codegen  # noqa: PLC0415
+    from simpler.buffer import (  # noqa: PLC0415
+        create_host_shared_buffer,
+        mint_owner_instance_id,
+        wrap_device_malloc,
+        wrap_fork_inherited,
+    )
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[2, 4], pl.FP32], out: pl.Out[pl.Tensor[[4, 8], pl.FP32]]):
+            out = pl.assemble(out, x, [1, 2])
+
+    module = {}
+    source = codegen.DistributedCodegen().generate(Program)
+    assert "simpler_setup" not in source and "pypto.runtime" not in source
+    assert source.count("ImportRegistry(ImportContext(") == 1
+
+    def run(x, out):
+        module["host"](
+            None, None, None, tensors={"x": x, "out": out}, callables={}, sub_ids={}, _keep=[], world_size=1
+        )
+
+    storage = create_host_shared_buffer(8 * 8 * 4 + 1, mint_owner_instance_id(), 1)
+    try:
+        wire = storage.tensor((8, 8), DataType.FLOAT32)
+        with storage.host_view() as raw:
+            torch.frombuffer(raw, dtype=torch.float32, count=64).copy_(torch.arange(64))
+        with patch.dict("sys.modules", {"simpler_setup": None, "simpler_setup.torch_interop": None}):
+            exec(source, module)
+            run(wire[:2, 1::2], wire[3:7])
+            device = wrap_device_malloc(1, 32, mint_owner_instance_id(), 2)
+            with pytest.raises(ValueError, match="requires a HOST tensor"):
+                run(device.tensor((2, 4), DataType.FLOAT32), wire[3:7])
+            readonly = torch.zeros((4, 8), dtype=torch.float32)
+            backing = wrap_fork_inherited(readonly.data_ptr(), readonly.nbytes, mint_owner_instance_id(), 3)
+            with pytest.raises(ValueError, match="DIRECT_STORE"):
+                run(wire[:2, 1::2], backing.tensor((4, 8), DataType.FLOAT32))
+            assert not readonly.any()
+
+        expected = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+        expected[4:6, 2:6] = expected[:2, 1::2]
+        with storage.host_view() as raw:
+            torch.testing.assert_close(
+                torch.frombuffer(raw, dtype=torch.float32, count=64).view(8, 8), expected
+            )
+    finally:
+        storage.close()
 
 
 if __name__ == "__main__":

@@ -19,6 +19,11 @@ import pytest
 from pypto import ir
 
 
+def test_at_forwards_chip_worker():
+    ctx = pl.at(ir.Level.CHIP, role=ir.Role.Orchestrator, worker=1)
+    assert ctx.worker == 1
+
+
 def test_at_forwards_allow_early_resolve():
     """pl.at(..., allow_early_resolve=True) carries the flag onto AtContext."""
     ctx = pl.at(ir.Level.CORE_GROUP, allow_early_resolve=True)
