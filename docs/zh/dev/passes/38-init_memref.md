@@ -50,6 +50,7 @@ program_with_memrefs = init_pass(program)
 3. **物化 level3 scratch**：在 PyPTO 或 DSA-RP 规划模式下，为缺失的编译器 scratch 插入普通 Vec `tile.create`。`tile.ci` 与窄化 `tile.cast` 仍仅适用于 A2/A3，必要的 `tile.sort32` scratch 则同时适用于 A2/A3 和 A5。`tile.sel` / `tile.sels` / `tile.prelu` 的 caller tmp 原样保留。窄化 `tile.cast` **仅在**显式携带 `saturation_mode=0` 时才分配 scratch：该缓冲区是为 PTOAS 的非饱和实现准备的，而饱和形式（即默认值，也是 Pass 合成 cast 的形状）走原生转换，从不读取它（参见 [LegalizeTileCast](19-legalize_tile_cast.md)）。PTOAS 规划器保持不变，由其 level-2 `PlanMemory` 管理隐式 scratch。
 4. **解析声明式分配**：收集所有单参数 `pl.MemRef(...)` 声明，并从绑定的 tile 推导出每块分配的大小与内存空间（见[声明式分配](#声明式分配)）
 5. **初始化 MemRef**：从 `TileType` 读取 `memory_space`（由 InferTileMemorySpace 设置），创建 MemRef 对象（addr=-1）并附加到变量类型
+   - **函数签名**中的可写张量形状和返回类型应引用同一个参数。重建参数 `x` 时，Pass 会同步更新返回形状中 `tensor.dim(x, 0)` 对 `x` 的引用，包括元组元素中的引用。
    - **tile.store**：结果与输出 tensor 参数共享 MemRef（由 `output_reuses_input_arg` 注册表属性指定）
    - **View 操作**（如 `tile.reshape`）：输出与输入 tile 共享 MemRef
    - **复用输入操作**（如 `tile.matmul_acc`、`tile.gemv_acc`）：输出与指定输入共享 MemRef（由 `output_reuses_input_arg` 注册表属性指定）
