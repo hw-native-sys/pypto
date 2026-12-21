@@ -765,6 +765,11 @@ Pass AutoTileMatmulL0();
  */
 Pass CanonicalizeTileSlice();
 
+/// Fold eligible terminal BF16 or FP16 cast/store sequences into Ascend950 Acc writeback.
+/// Configure the backend before applying this pass to InCore functions.
+/// Run after CanonicalizeTileSlice and before InferTileMemorySpace.
+Pass FoldFixpipeStoreCast();
+
 /**
  * @brief Infer target memory space for TileType variables in InCore functions
  *

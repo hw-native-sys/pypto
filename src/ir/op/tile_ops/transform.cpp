@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/tile_ops/cube_operand_view.h"
 
 namespace pypto {
 namespace ir {
@@ -1025,17 +1026,7 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
            "its native offset conversion disagrees with carrier dimensions";
   }
 
-  // A partial Mat->L0A/L0B extract is a compact boundary transfer, not a
-  // physical-width copy. PTO-ISA's non-compact TEXTRACT path does not receive
-  // valid-row/valid-col operands; selecting it for a box-padded tail copies
-  // padding as data (issue #2232). Keep this inference at the operation/type
-  // boundary so every producer of a partial tile.extract gets the same legal
-  // tile config, while full extracts and non-L0 destinations remain byte-
-  // identical to their historical non-compact form.
-  if ((target == MemorySpace::Left || target == MemorySpace::Right) &&
-      !tile_view_semantics::ShapeExprListsEquivalent(tile_view.valid_shape, dst_shape)) {
-    tile_view.compact = CompactMode::normal;
-  }
+  StampCubeOperandCompact(tile_view, target, dst_shape);
 
   // Canonicalize the view once, against the space it is actually a view of --
   // not against nullopt, which would let OpRegistry::Create re-interpret a

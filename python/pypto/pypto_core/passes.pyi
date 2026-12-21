@@ -320,6 +320,8 @@ class PassContext:
         enable_software_pipeline: bool = False,
         report_hardware_loops: bool = False,
         sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
+        *,
+        enable_fixpipe_store_cast: bool = False,
     ) -> None:
         """Create a PassContext with instruments and pass configuration (incl. memory planner).
 
@@ -388,6 +390,10 @@ class PassContext:
     def get_hardware_loop_reports(self) -> list[HardwareLoopQualification]: ...
     def get_enable_buffer_ir(self) -> bool:
         """Whether supported whole kernels use Buffer IR."""
+        ...
+
+    def get_enable_fixpipe_store_cast(self) -> bool:
+        """Whether to fold terminal BF16 or FP16 casts into A5 Acc stores."""
         ...
 
     def get_enable_software_pipeline(self) -> bool:
@@ -676,6 +682,9 @@ def auto_tile_matmul_l0() -> Pass:
     Already-L0 pipelines are not automatically marked for accumulator double
     buffering. Explicit buffering attributes are preserved.
     """
+
+def fold_fixpipe_store_cast() -> Pass:
+    """Fold terminal BF16 or FP16 rint casts into compatible Ascend950 Acc stores."""
 
 def canonicalize_tile_slice() -> Pass:
     """Create a pass that lowers Mat-resident ``tile.slice`` into ``tile.extract``.
@@ -1241,6 +1250,7 @@ __all__ = [
     "legalize_spmd_launches",
     "auto_tile_matmul_l0",
     "canonicalize_tile_slice",
+    "fold_fixpipe_store_cast",
     "infer_tile_memory_space",
     "insert_mx_scale_addr",
     "materialize_tensor_strides",

@@ -462,6 +462,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_fixpipe_spec.cpp
     src/backend/ascend/ascend_flat_gather_spec.cpp
     src/backend/ascend/ascend_l0_spec.cpp
+    src/backend/ascend/fold_fixpipe_store_cast_pass.cpp
     src/backend/ascend/ascend_local_software_pipeline_spec.cpp
     src/backend/ascend/ascend_mx_spec.cpp
     src/backend/ascend/ascend_reg_spec.cpp

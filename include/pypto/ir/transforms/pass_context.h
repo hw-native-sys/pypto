@@ -310,6 +310,7 @@ class PassContext {
    * @param enable_software_pipeline Lower eligible pipeline loops to rotating
    *        slots with explicit prefetch (default: false). Requires PyPTO memory
    *        planning and the tile IR pipeline.
+   * @param enable_fixpipe_store_cast Enable experimental A5 BF16 or FP16 Acc store folding.
    */
   explicit PassContext(std::vector<PassInstrumentPtr> instruments,
                        VerificationLevel verification_level = VerificationLevel::Basic,
@@ -319,7 +320,8 @@ class PassContext {
                        bool enable_pypto_l0c_double_buffer = false, RuntimeKind runtime = kDefaultRuntimeKind,
                        bool enable_buffer_ir = true, bool enable_software_pipeline = false,
                        bool report_hardware_loops = false,
-                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event);
+                       AutoSyncStrategy sync_strategy = AutoSyncStrategy::Event,
+                       bool enable_fixpipe_store_cast = false);
 
   /**
    * @brief Push this context onto the thread-local stack
@@ -398,6 +400,9 @@ class PassContext {
   /** @brief Whether eligible pipeline loops use explicit software pipelining. */
   [[nodiscard]] bool GetEnableSoftwarePipeline() const;
 
+  /// Opt in to the Ascend950 terminal BF16 or FP16 store fold.
+  [[nodiscard]] bool GetEnableFixpipeStoreCast() const { return enable_fixpipe_store_cast_; }
+
   /**
    * @brief Get the currently active context (top of thread-local stack)
    * @return Pointer to current context, or nullptr if none
@@ -439,6 +444,7 @@ class PassContext {
   bool enable_buffer_ir_;
   bool enable_software_pipeline_;
   AutoSyncStrategy sync_strategy_;
+  bool enable_fixpipe_store_cast_;
   PassContext* previous_;
 
   static thread_local PassContext* current_;

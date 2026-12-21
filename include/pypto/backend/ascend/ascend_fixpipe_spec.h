@@ -12,6 +12,7 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_FIXPIPE_SPEC_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_FIXPIPE_SPEC_H_
 
+#include <cstdint>
 #include <string>
 
 #include "pypto/backend/ascend/ascend_pto_ops.h"
@@ -28,6 +29,8 @@ struct AscendFixpipeSpec {
   bool plain_tmov_cast;  // TMOV can narrow without an explicit epilogue.
   bool same_dtype_relu;  // Unscaled writeback supports activation without narrowing.
 
+  // One physical Acc tile after tiling. The ND destination stride is in elements.
+  [[nodiscard]] bool SupportsNdStoreShape(int64_t rows, int64_t cols, int64_t row_stride) const;
   [[nodiscard]] bool SupportsUnscaledMatWriteback(DataType src, DataType dst, bool explicit_mode) const;
   // Packed control words can select ISA modes unavailable to floating-point scales.
   [[nodiscard]] bool SupportsFixpipePreQuant(DataType src, DataType dst, FixpipeDest dest,
