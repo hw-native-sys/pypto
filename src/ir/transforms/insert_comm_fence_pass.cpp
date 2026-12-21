@@ -610,8 +610,12 @@ bool IsUntaggedCacheInvalidAll(const StmtPtr& stmt) {
 bool MatchesReleaseTarget(const ExprPtr& candidate, const LocalRelease& release) {
   auto have = AsVarLike(candidate);
   if (!have) return false;
-  if (auto want = AsVarLike(release.target); want && have.get() == want.get()) return true;
-  if (auto alias = AsVarLike(release.target_alias); alias && have.get() == alias.get()) return true;
+  if (auto want = AsVarLike(release.target); want && have.get() == want.get()) {
+    return true;
+  }
+  if (auto alias = AsVarLike(release.target_alias); alias && have.get() == alias.get()) {
+    return true;
+  }
   return false;
 }
 
