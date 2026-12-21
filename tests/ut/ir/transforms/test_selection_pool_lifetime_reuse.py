@@ -7,14 +7,17 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Compiler-created If selection pools participate in ordinary lifetime reuse."""
+"""Storage reuse and synchronization for compiler-created If selections."""
+
+import re
 
 import pypto.language as pl
 import pytest
 from pypto import DataType, codegen, ir, passes
 from pypto.arith import Analyzer
-from pypto.backend import pto_backend
+from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.ir.pass_manager import PassManager
 
 _SLOT_BYTES = 4 * 8 * 4
 _POOL_BYTES = 2 * _SLOT_BYTES
@@ -262,6 +265,27 @@ def _conditional_reset_program(
     load_attrs = ', attrs={"pipeline_membership": "0:0"}' if protection == "pipeline" else ""
     if protection == "pipeline":
         producer = 'pl.tile.full([4, 8], dtype=pl.FP32, value=0.0, attrs={"pipeline_membership": "0:1"})'
+    pre_load = post_load = pre_reset = post_reset = ""
+    pre_store = post_store = exit_sync = ""
+    if protection == "flags":
+        post_load = """pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE3)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V)"""
+        pre_store = """pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE3)"""
+    elif protection == "tokens":
+        pre_load = "pl.system.get_buf(17, pipe=pl.PipeType.MTE2)"
+        post_load = "pl.system.rls_buf(17, pipe=pl.PipeType.MTE2)"
+        pre_reset = "pl.system.get_buf(17, pipe=pl.PipeType.V)"
+        post_reset = "pl.system.rls_buf(17, pipe=pl.PipeType.V)"
+        pre_store = "pl.system.get_buf(17, pipe=pl.PipeType.MTE3)"
+        post_store = "pl.system.rls_buf(17, pipe=pl.PipeType.MTE3)"
+    elif protection == "function_bufid":
+        pre_load = 'pl.func_attr({"ptoas_buffer_id_sync": True})'
+    if protection in ("flags", "tokens"):
+        exit_sync = """pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S)"""
     workspace = ""
     if protection == "workspace":
         workspace = """source = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
@@ -269,7 +293,9 @@ def _conditional_reset_program(
         workspace_result = pl.tile.sels(mask, source, current, -1.0)
         workspace_out = pl.tile.store(workspace_result, [4, 0], out)"""
     reset = f"""{before}
+            {pre_reset}
             reset = {producer}
+            {post_reset}
             {tail}
             selected = pl.yield_(reset)"""
     keep = "selected = pl.yield_(current)"
@@ -288,7 +314,9 @@ class ConditionalReset:
     @pl.function(type=pl.FunctionType.AIV)
     def main(self, pool: pl.Tensor[[4, 8], pl.FP32], flag: pl.Scalar[pl.INT32],
              out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
+        {pre_load}
         current{current_annotation} = pl.tile.load(pool, [0, 0], [4, 8], target_memory=pl.Mem.Vec{load_attrs})
+        {post_load}
         {workspace}
         {early_alias}
         if flag != 0:
@@ -296,7 +324,10 @@ class ConditionalReset:
         else:
             {otherwise}
         {after}
+        {pre_store}
         result = pl.tile.store(selected, [0, 0], out)
+        {post_store}
+        {exit_sync}
         return result
 """)
 
@@ -362,28 +393,184 @@ def test_conditional_selection_preserves_storage_constraints(
     )
 
 
+def _selection_pto(program: ir.Program, planner: passes.MemoryPlanner) -> str:
+    lowered = PassManager.get_strategy().run_passes(program)
+    modules = codegen.PTOCodegen().generate(lowered, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+    return modules if isinstance(modules, str) else "\n".join(modules.values())
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "old_use, protection, strategy",
+    [
+        ("none", "none", passes.AutoSyncStrategy.EVENT),
+        ("after", "none", passes.AutoSyncStrategy.EVENT),
+        ("none", "flags", passes.AutoSyncStrategy.EVENT),
+        ("none", "tokens", passes.AutoSyncStrategy.BUFID),
+        ("none", "function_bufid", passes.AutoSyncStrategy.EVENT),
+        ("none", "none", passes.AutoSyncStrategy.BUFID),
+    ],
+)
+def test_conditional_selection_no_join_barrier(ascend_backend, old_use, protection, strategy) -> None:
+    """Inspect the frontend join independently of any barriers introduced by PTOAS."""
+    program = _conditional_reset_program(old_use=old_use, protection=protection)
+    with passes.PassContext([], enable_buffer_ir=False, sync_strategy=strategy):
+        mlir = _selection_pto(program, passes.MemoryPlanner.PYPTO)
+    assert mlir.index("scf.if") < mlir.index("pto.tstore")
+    assert "pto.barrier <PIPE_ALL>" not in mlir
+    if protection == "tokens":
+        assert mlir.count("pto.get_buf") == mlir.count("pto.rls_buf") == 3
+    if protection == "flags":
+        assert mlir.count("pto.set_flag") == mlir.count("pto.wait_flag") == 4
+
+
 @pytest.mark.ptoas_compile
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "protection, strategy",
+    [
+        ("none", passes.AutoSyncStrategy.BUFID),
+        ("tokens", passes.AutoSyncStrategy.BUFID),
+        ("flags", passes.AutoSyncStrategy.EVENT),
+    ],
+)
+def test_conditional_selection_a5_sync(ascend_backend, protection, strategy, tmp_path) -> None:
+    """Explicit synchronization must cover the selected store as well as the overwrite."""
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    with passes.PassContext([], enable_buffer_ir=False, sync_strategy=strategy):
+        mlir = _selection_pto(_conditional_reset_program(protection=protection), passes.MemoryPlanner.PYPTO)
+        assert "pto.barrier <PIPE_ALL>" not in mlir
+        cpp = pto_backend._compile_pto_module(mlir, "main", str(tmp_path), sync_strategy=strategy)
+    store = cpp.index("TSTORE(")
+    body = cpp[cpp.index("TLOAD(") : store]
+    assert "pipe_barrier(PIPE_ALL)" not in body
+    if protection in ("flags", "tokens"):
+        _assert_event(cpp[store:], "MTE3", "S")
+    if protection == "flags":
+        _assert_selection_events(body, "none")
+        return
+    token = re.search(r"get_buf\(PIPE_MTE2, (\d+), 0\)", cpp)
+    assert token, cpp
+    buf_id = token.group(1)
+    if protection == "tokens":
+        assert buf_id == "17"
+    # The load and store must own their tokens even when the reset is skipped.
+    begin = cpp.index("if (", cpp.index("TLOAD("))
+    end = cpp.rindex("}", begin, store)
+    for region, pipe, op in (
+        (cpp[:begin], "MTE2", "TLOAD"),
+        (cpp[begin:end], "V", "TEXPANDS"),
+        (cpp[end:], "MTE3", "TSTORE"),
+    ):
+        acquire = region.index(f"get_buf(PIPE_{pipe}, {buf_id}, 0)")
+        release = region.index(f"rls_buf(PIPE_{pipe}, {buf_id}, 0)")
+        assert acquire < region.index(f"{op}(") < release
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_conditional_selection_distinct_windows_no_barrier(ascend_backend) -> None:
+    """Materializing two independently coalesced results does not drain the pipes."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            pool: pl.Tensor[[8, 8], pl.FP32],
+            flag: pl.Scalar[pl.INT32],
+            out: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+        ) -> pl.Tensor[[8, 8], pl.FP32]:
+            a = pl.tile.load(pool, [0, 0], [4, 8], target_memory=pl.Mem.Vec)
+            b = pl.tile.load(pool, [4, 0], [4, 8], target_memory=pl.Mem.Vec)
+            if flag != 0:
+                zero = pl.tile.full([4, 8], dtype=pl.FP32, value=0.0)
+                one = pl.tile.full([4, 8], dtype=pl.FP32, value=1.0)
+                first, second = pl.yield_(zero, one)
+            else:
+                first, second = pl.yield_(a, b)
+            _saved = pl.tile.store(first, [0, 0], out)
+            return pl.tile.store(second, [4, 0], out)
+
+    with passes.PassContext([], enable_buffer_ir=False):
+        after = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+    tiles, _, branches = _storage(after)
+    assert tiles["first"].slot_count_ == tiles["second"].slot_count_ == 1
+    assert not ir.MemRef.same_allocation(tiles["first"], tiles["second"])
+    assert all(isinstance(var.type, ir.ScalarType) for var in branches[0].return_vars)
+    body = next(iter(after.functions.values())).body
+    assert isinstance(body, ir.SeqStmts)
+    assert not any(
+        isinstance(stmt, ir.EvalStmt)
+        and isinstance(stmt.expr, ir.Call)
+        and stmt.expr.op.name == ir.get_op("system.bar_all").name
+        for stmt in body.stmts
+    )
+
+
+def _assert_event(text: str, src: str, dst: str) -> None:
+    """Require a matching event ID between the operations that share the window."""
+    direction = f"PIPE_{src}, PIPE_{dst}"
+    pair = rf"set_flag\({direction}, (EVENT_ID\d+)\);.*?wait_flag\({direction}, \1\);"
+    assert re.search(pair, text, re.DOTALL), text
+
+
+def _assert_selection_events(text: str, old_use: str) -> None:
+    """Check the two paths from TLOAD up to the selected TSTORE independently."""
+    # This kernel has a single flat If. PTOAS may omit an empty else arm.
+    branch = re.fullmatch(
+        r"([^{}]*)\bif\s*\([^{}]*\)\s*\{([^{}]*)\}(?:\s*else\s*\{([^{}]*)\})?([^{}]*)", text
+    )
+    assert branch, text
+    prefix, then_arm, else_arm, suffix = branch.groups(default="")
+    assert ("TEXPANDS(" in then_arm) != ("TEXPANDS(" in else_arm), text
+    for arm in (then_arm, else_arm):
+        path = prefix + arm + suffix
+        if old_use == "after":
+            # The old slot is stored first on both paths, independently of the fill.
+            _assert_event(path[: path.index("TSTORE(")], "MTE2", "MTE3")
+            if "TEXPANDS(" in arm:
+                _assert_event(path[path.index("TEXPANDS(") :], "V", "MTE3")
+            continue
+        if "TEXPANDS(" not in arm:
+            _assert_event(path, "MTE2", "MTE3")
+            continue
+        reset = path.index("TEXPANDS(")
+        _assert_event(path[reset:], "V", "MTE3")
+        if old_use == "before":
+            old_store = path.index("TSTORE(")
+            _assert_event(path[:old_store], "MTE2", "MTE3")
+            _assert_event(path[old_store:reset], "MTE3", "V")
+        else:
+            _assert_event(path[:reset], "MTE2", "V")
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", [*_PLANNERS, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("reset_in_else", [False, True])
-@pytest.mark.parametrize("old_use", ["none", "before"])
-def test_conditional_selection_single_slot_ptoas(
+@pytest.mark.parametrize("old_use", ["none", "before", "after"])
+def test_conditional_selection_ptoas(
     planner, reset_in_else, old_use, pass_verification_instruments, ascend_backend, tmp_path
 ) -> None:
-    """PTOAS handles shared-window accesses, including a store before overwrite."""
+    """PTOAS orders both single-slot overwrites and runtime selection across two slots."""
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
     before = _conditional_reset_program(reset_in_else=reset_in_else, old_use=old_use)
     with passes.PassContext(pass_verification_instruments, memory_planner=planner, enable_buffer_ir=False):
-        after = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
-        if planner == passes.MemoryPlanner.PYPTO:
-            after = passes.memory_reuse()(after)
-        if planner != passes.MemoryPlanner.PTOAS:
-            after = passes.allocate_memory_addr()(after)
-        modules = codegen.PTOCodegen().generate(after, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
-        mlir = modules if isinstance(modules, str) else "\n".join(modules.values())
-        assert "pto.alloc_multi_tile" not in mlir
+        mlir = _selection_pto(before, planner)
+        multi_tile = old_use == "after" and planner == passes.MemoryPlanner.PTOAS
+        assert ("pto.alloc_multi_tile" in mlir) == multi_tile
+        assert "pto.barrier <PIPE_ALL>" not in mlir
         cpp = pto_backend._compile_pto_module(mlir, "main", str(tmp_path), memory_planner=planner)
         assert "main" in cpp
+    # The exit helper contains a full barrier of its own. Only the drain
+    # between the last producer and the selected store is redundant.
+    body = cpp[cpp.index("TLOAD(") :]
+    store = body.rindex("TSTORE(")
+    assert "pipe_barrier(PIPE_ALL)" not in body[:store]
+    assert "ptoas_auto_sync_tail(" in body[store:]
+    _assert_selection_events(body[:store], old_use)
 
 
 @pytest.mark.parametrize("planner", [*_PLANNERS, passes.MemoryPlanner.PTOAS])

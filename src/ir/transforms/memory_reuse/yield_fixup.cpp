@@ -645,10 +645,6 @@ class YieldFixupMutator : public StorageBoundaryMutator {
  private:
   std::optional<StorageSelectionPlan> selections_;
 
-  static StmtPtr SelectionBarrier(const Span& span) {
-    return std::make_shared<EvalStmt>(OpRegistry::GetInstance().Create("system.bar_all", {}, {}, span), span);
-  }
-
   StmtPtr SelectionDescriptor(const VarPtr& original, const StorageSelectionPlan& plan) {
     const auto& variable = plan.tiles.at(original.get());
     const auto tile = As<TileType>(variable->GetType());
@@ -678,18 +674,15 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   StmtPtr FinishSelection(const std::vector<VarPtr>& original, const std::shared_ptr<IfStmt>& rewritten,
                           const StorageSelectionPlan& plan) {
-    std::vector<StmtPtr> suffix;
+    // Rebuilding a descriptor does not read the payload. Leave synchronization
+    // of actual accesses to PTOAS or the kernel's explicit synchronization.
+    std::vector<StmtPtr> statements{rewritten};
     for (size_t i = 0; i < original.size(); ++i) {
       if (!plan.tiles.count(original[i].get())) continue;
       rewritten->return_vars_[i] = AsVarLike(plan.indices.at(original[i].get()));
-      suffix.push_back(SelectionDescriptor(original[i], plan));
+      statements.push_back(SelectionDescriptor(original[i], plan));
     }
-    if (suffix.empty()) return rewritten;
-    // Wait after the region so branch-local asynchronous producers are also
-    // complete before a selected descriptor is consumed.
-    std::vector<StmtPtr> statements{rewritten, SelectionBarrier(rewritten->span_)};
-    statements.insert(statements.end(), suffix.begin(), suffix.end());
-    return SeqStmts::Flatten(statements, rewritten->span_);
+    return SeqStmts::Flatten(std::move(statements), rewritten->span_);
   }
 
   bool fixup_if_stmts_ = true;
