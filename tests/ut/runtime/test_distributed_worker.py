@@ -434,6 +434,23 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, monkeypatch):
         assert submit.call_count == 2
 
 
+def test_spmd_rejects_stacked_dense_parameter_before_submission(patched_setup):
+    """Only the SPMD input requires a dense descriptor, even in a mixed HOST entry."""
+    compiled = _fake_compiled([_param("other", [2, 4]), _param("x", [2, 4])], [])
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    entry = patched_setup["load_entry"].return_value[0]
+    entry._requires_spmd = True
+    entry._spmd_tensor_params = (1,)
+    with DistributedWorker(compiled) as rt:
+        stack = StackedDeviceTensor([_resident(rt, (4,), worker_id=i) for i in (0, 1)], (2, 4), [0, 1])
+        for dispatch in (rt.run, rt.submit):
+            with pytest.raises(TypeError, match=r"'x'.*StackedDeviceTensor.*pl\.Tensor.*pl\.Array"):
+                dispatch(compiled, stack, stack)
+        patched_setup["submit_dispatch"].assert_not_called()
+        rt.run(compiled, stack, torch.zeros(2, 4).share_memory_())
+        patched_setup["submit_dispatch"].assert_called_once()
+
+
 def test_spmd_preflight_requires_template_support(tmp_path, patched_setup):
     entry = tmp_path / "orchestration" / "host_orch.py"
     entry.parent.mkdir()

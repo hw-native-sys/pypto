@@ -3186,6 +3186,34 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
         invoke()
 
 
+def test_host_spmd_identifies_only_dense_group_parameters():
+    """Group dispatch needs a dense descriptor for x, while an ordinary call can index a stack."""
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            other: pl.Tensor[[2, 8], pl.FP32],
+            x: pl.Tensor[[2, 8], pl.FP32],
+            w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+        ):
+            self.chip(other[0], worker=0)
+            alias = x
+            with pld.spmd(2) as first:
+                self.chip(alias[pld.rank_idx()])
+            with pld.spmd(2, deps=[first]):
+                self.chip(w[pld.rank_idx()])
+
+    namespace = {}
+    exec(_host_spmd_source(Program), namespace)
+    assert namespace["host"]._spmd_tensor_params == (1,)
+
+
 def test_host_spmd_overrank_cpu_rows_are_already_bound():
     @pl.program
     class Program:

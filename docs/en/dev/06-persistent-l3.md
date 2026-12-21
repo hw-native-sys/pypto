@@ -162,9 +162,14 @@ a runtime with `SpmdTaskArgs` for `pld.spmd`.
 
 The worker binds CPU views, device shards and ordering tokens before entering
 the HOST callback. Declare a `StackedDeviceTensor` used by `pld.spmd` as
-`pl.Array[N, pl.Tensor[...]]`. The worker binds the shards as a tuple of
-Simpler tensors. For `weights[r]`, the generated code passes the entire tuple
-directly to `SpmdTaskArgs.add_tensor` in logical rank order.
+`pl.Array[N, pl.Tensor[...]]`. If you pass a stack to a plain `pl.Tensor`
+parameter captured by the group, `run` and `submit` raise `TypeError` before
+the HOST callback. Parameters used only by ordinary worker loops still
+accept a stack for whole-shard indexing.
+
+The worker binds the array's shards as a tuple of Simpler tensors. For
+`weights[r]`, the generated code passes the entire tuple directly to
+`SpmdTaskArgs.add_tensor` in logical rank order.
 
 For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
 `SpmdTaskArgs.add_scalar` call with a constant tuple of logical ranks.

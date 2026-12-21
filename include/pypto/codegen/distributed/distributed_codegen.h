@@ -255,7 +255,9 @@ class DistributedCodegen : public CodegenBase {
   /// emits the domain specification ahead of any inner
   /// AssignStmt — so referenced temps are not yet bound in the emitted Python
   /// when the scope's ``window_size`` / ``CommBufferSpec`` lines are written.
-  void CollectHostOrchVarDefs(const ir::FunctionPtr& func);
+  /// Return the dense HOST parameter indices captured by groups, or nullopt
+  /// if the entry contains no SPMD dispatch.
+  std::optional<std::set<size_t>> CollectHostOrchVarDefs(const ir::FunctionPtr& func);
   [[nodiscard]] std::string FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const;
 
   /// Emit ``<dim> = tensors["<param>"].shapes[<i>]`` (or an inverted affine
@@ -347,7 +349,6 @@ class DistributedCodegen : public CodegenBase {
   std::string current_expr_value_;
   std::set<std::string> window_source_keys_;
   std::vector<std::string> window_bindings_;
-  bool requires_spmd_ = false;
   bool requires_host_domain_ = false;
   bool requires_sdma_ = false;
   bool has_internal_domains_ = false;

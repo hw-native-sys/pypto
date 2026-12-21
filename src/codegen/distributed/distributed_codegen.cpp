@@ -499,7 +499,6 @@ void DistributedCodegen::EmitCapacityGuard(const std::string& name, const ir::Di
 void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   window_source_keys_.clear();
   window_bindings_.clear();
-  requires_spmd_ = false;
   requires_host_domain_ = false;
   requires_sdma_ = false;
   has_internal_domains_ = false;
@@ -593,9 +592,10 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // line is emitted before the rest of the body, so those temps are not
   // yet bound in the emitted Python at that point. Chip-level orchestrators
   // don't own comm allocations and skip this step.
+  std::optional<std::set<size_t>> spmd_tensor_params;
   if (is_host) {
-    CollectHostOrchVarDefs(func);
-    if (requires_spmd_) {
+    spmd_tensor_params = CollectHostOrchVarDefs(func);
+    if (spmd_tensor_params) {
       emitter_.EmitLine("from simpler.task_interface import SpmdTaskArgs");
       emitter_.EmitLine(
           "from simpler.spmd import array_element, view_fields, "
@@ -621,7 +621,12 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (external) {
     emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
   }
-  if (requires_spmd_) emitter_.EmitLine(func->name_ + "._requires_spmd = True");
+  if (spmd_tensor_params) {
+    emitter_.EmitLine(func->name_ + "._requires_spmd = True");
+    std::ostringstream indices;
+    for (auto index : *spmd_tensor_params) indices << index << ",";
+    emitter_.EmitLine(func->name_ + "._spmd_tensor_params = (" + indices.str() + ")");
+  }
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
   if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
   if (has_internal_domains_) emitter_.EmitLine(func->name_ + "._has_internal_domains = True");
@@ -660,11 +665,11 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   }
 
   void VisitExpr_(const ir::CallPtr& op) override {
-    CollectBindingTable(op);
+    CollectDispatch(op);
     IRVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const ir::SubmitPtr& op) override {
-    CollectBindingTable(op);
+    CollectDispatch(op);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -674,12 +679,18 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   };
   std::unordered_map<const ir::Var*, Registration> registrations;
   bool has_spmd = false;
+  std::vector<ir::ExprPtr> spmd_tensors;
   std::vector<std::vector<ir::VarPtr>> binding_tables;
 
  private:
   template <typename T>
-  void CollectBindingTable(const T& op) {
-    has_spmd |= op->HasAttr(ir::kAttrWorkers);
+  void CollectDispatch(const T& op) {
+    if (op->HasAttr(ir::kAttrWorkers)) {
+      has_spmd = true;
+      for (const auto& arg : op->args_) {
+        if (ir::IsA<ir::TensorType>(arg->GetType())) spmd_tensors.push_back(arg);
+      }
+    }
     if (op->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       binding_tables.push_back(op->template GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker));
     }
@@ -690,12 +701,11 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
 
 }  // namespace
 
-void DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
+std::optional<std::set<size_t>> DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
   host_orch_var_defs_.clear();
-  if (!func->body_) return;
+  if (!func->body_) return std::nullopt;
   HostOrchVarDefCollector collector(host_orch_var_defs_);
   collector.VisitStmt(func->body_);
-  requires_spmd_ = collector.has_spmd;
 
   // Place each table immediately after its last registration. All handles are then live
   // in the owning domains, and repeated dispatches can share it across rank loops.
@@ -725,6 +735,18 @@ void DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
     }
     lines.emplace_back("}");
   }
+
+  if (!collector.has_spmd) return std::nullopt;
+  // Only whole tensors captured by a group need dense descriptors. A separate
+  // HOST loop can still index an unrelated stack one shard at a time.
+  std::set<size_t> indices;
+  if (collector.spmd_tensors.empty()) return indices;
+  const auto sources = ir::return_lineage::TraceExprsToParamIndices(
+      collector.spmd_tensors, func->body_, func->params_, program_, std::nullopt, /*trace_if_merges=*/true);
+  for (auto index : sources) {
+    if (index) indices.insert(*index);
+  }
+  return indices;
 }
 
 std::string DistributedCodegen::FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const {

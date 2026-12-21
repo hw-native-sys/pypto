@@ -2232,6 +2232,7 @@ class DistributedWorker(Worker):
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "param_infos": tuple(infos),
+                    "spmd_tensor_params": tuple(getattr(entry_fn, "_spmd_tensor_params", ())),
                     "has_arrays": any(p.array_extent is not None for p in infos),
                     "shape_checks": shape_symbol_checks(infos),
                     "device_nums": len(prog._distributed_config.device_ids),
@@ -3492,6 +3493,16 @@ class DistributedWorker(Worker):
                 f"DistributedWorker expects {n_params} arguments (in-place, one per parameter), "
                 f"got {len(args)}. Parameters: {[p.name for p in param_infos]}"
             )
+
+        # A group slices a dense descriptor by stride. Resident shards have
+        # independent buffers, so they must enter the group as a tensor array.
+        for index in state["spmd_tensor_params"]:
+            if isinstance(args[index], StackedDeviceTensor):
+                raise TypeError(
+                    f"Parameter {param_infos[index].name!r} received a StackedDeviceTensor "
+                    "for a pl.Tensor used by pld.spmd(). Declare it as pl.Array[N, pl.Tensor[...]] "
+                    "with one element per logical rank."
+                )
 
         _ring_config.check_compatible(self._ring_config, config)
         frame, dispatch_id = self._next_dispatch_frame()

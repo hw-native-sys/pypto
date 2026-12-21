@@ -151,9 +151,8 @@ std::string SlicePlan(DistributedCodegen& cg, ScalarBindings& scalars, const ir:
     INTERNAL_CHECK_SPAN(values, slice->span_) << "Expected tensor.slice tuple operand";
     return values;
   };
-  CHECK_SPAN(
-      !slice->GetKwarg<bool>("clamp", false) && (slice->args_.size() <= 3 || tuple(3)->elements_.empty()),
-      slice->span_)
+  const bool has_valid_shape = slice->args_.size() > 3 && !tuple(3)->elements_.empty();
+  CHECK_SPAN(!slice->GetKwarg<bool>("clamp", false) && !has_valid_shape, slice->span_)
       << "pld.spmd requires a full slice without clamping or padding";
   std::vector<ir::ExprPtr> shape, bases, steps, drops;
   for (const auto& dim : tuple(1)->elements_) {

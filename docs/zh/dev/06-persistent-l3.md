@@ -134,6 +134,10 @@ Group 时按目标 Worker 校验分配身份。执行使用本机 mailbox 传输
 
 Worker 在进入 HOST 回调前绑定 CPU 视图、设备分片和保序 Token。在 `pld.spmd` 中使用
 `StackedDeviceTensor` 时，将对应形参声明为 `pl.Array[N, pl.Tensor[...]]`。
+如果将 `StackedDeviceTensor` 传给 Group 捕获的普通 `pl.Tensor` 形参，
+`run` 和 `submit` 会在进入 HOST 回调前抛出 `TypeError`。对于仅在普通 Worker
+循环中按索引读取整个分片的形参，仍可传入 `StackedDeviceTensor`。
+
 Worker 按逻辑 Rank 顺序把分片绑定为 Simpler Tensor 元组。对于 `weights[r]`，
 生成的代码将整个元组直接传给 `SpmdTaskArgs.add_tensor`。
 
