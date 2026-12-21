@@ -17,6 +17,7 @@ to return mocks the tests can inspect.
 """
 
 import gc
+import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -332,9 +333,13 @@ def test_host_dlopen_count_passthrough(fake_simpler_worker):
     w.close()
 
 
-def test_hbg_forwards_the_user_bucket_without_reading_arguments(fake_simpler_worker):
+def test_hbg_forwards_the_user_bucket_without_reading_arguments(fake_simpler_worker, monkeypatch):
     """A reused registration forwards the exact bucket, even with a new scalar."""
     from pypto.runtime.runner import _build_call_config  # noqa: PLC0415
+
+    # Exercise the real config builder without requiring Simpler in CPU-only CI.
+    fake_task_interface = SimpleNamespace(CallConfig=SimpleNamespace)
+    monkeypatch.setitem(sys.modules, "pypto.runtime.task_interface", fake_task_interface)
 
     compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
     compiled._build_call_config.side_effect = lambda config, **kw: _build_call_config(
