@@ -44,6 +44,8 @@ The pass counts uses of each SSA result, then rewrites calls in assignments and 
 
 The pass provides source-shaped scratch for each physical transpose because `FlattenTileNdTo2D` has already run. The views swap valid extents as well as the physical shape. An explicit Vec-to-Vec `tile.move` that changes ND/DN layout uses the same conversion.
 
+When an output has a declared `pl.MemRef`, the physical transpose writes to that slot. Subsequent transpose and reinterpret views alias it. Ordinary `[N, 1]` tensor destinations use an implicit DN descriptor, so an INT64 or UINT64 column already in DN needs no conversion.
+
 On A5, `FP8E4M3FN` and `FP8E5M2` use an `INT8` view for the transpose and an `INT8` scratch tile.
 The result is viewed again as the original FP8 type. Both views alias storage, so the single
 `TTRANS` preserves all payload bits without a numeric cast.
@@ -130,12 +132,13 @@ class After:
 
 Layout constraints are registered per op via `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` in `src/backend/ascend/pto_ops_elementwise.cpp` (e.g. row-major elementwise ops listed in `RowMajorOps()`, `tile.cast`, `tile.rsqrt`, `tile.cmps`, `tile.sort32`, `tile.mscatter`, ...).
 
-Every entry of that file's `kSimpleOps` table must name itself in exactly one of two sets, and `CheckSimpleOpLayoutClassified` fails registration otherwise:
+`CheckSimpleOpLayoutClassified` requires exactly one layout rule for each entry in `kSimpleOps`. The `set_row_major_matrix()` rule applies only to flat Vec matrices and preserves the axes of broadcast coefficients and reduction results.
 
 | Set | Meaning | Examples |
 | --- | ------- | -------- |
 | `RowMajorOps()` | The PTOAS lowering walks every operand and the result as one flat run of elements, so a `col_major` operand must be repaired first | `tile.add`, `tile.minimums`, `tile.neg`, `tile.xors` |
-| `LayoutAwareOps()` | The lowering reads the operand layout itself, so repairing it would change what the op computes | `tile.row_expand_sub`, `tile.row_sum`, `tile.matmul`, `tile.fillpad` |
+| `RowMajorMatrixOps()` | The first operand and result require row-major order when they are flat Vec matrices | `tile.row_expand_sub`, `tile.row_sum`, `tile.gather` |
+| `LayoutAwareOps()` | The lowering reads the operand layout itself | `tile.matmul`, `tile.fillpad` |
 
 The classification is per operator **family**: an operator and its scalar / carry variants address memory identically, so `tile.maximum`, `tile.maximums`, `tile.minimum` and `tile.minimums` all belong to the same set. Splitting a family is how a `col_major` carrier reached `pto.tmins` unrepaired and silently computed wrong numbers for every row but the first.
 

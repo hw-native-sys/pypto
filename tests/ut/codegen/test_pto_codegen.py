@@ -5195,6 +5195,141 @@ def test_pto_codegen_tensor_view_shape_and_layout():
     assert any(f"pto.partition_view {view_ssa}" in line for line in lines)
 
 
+@pytest.mark.parametrize("dtype", ["INT64", "UINT64"])
+def test_implicit_dn_column_store_needs_no_transpose(dtype):
+    """PTO already represents the default [N, 1] destination as DN, including 64-bit types."""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[[16, 1], pl.{dtype}], out: pl.Out[pl.Tensor[[16, 1], pl.{dtype}]]):
+        t = pl.load(x, [0, 0], [16, 1])
+        pl.store(t, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "blayout=col_major" in _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    assert "pto.ttrans " not in mlir and "pto.tmov " not in mlir
+
+
+@pytest.mark.parametrize("rows", [10, 16])
+@pytest.mark.parametrize("other_dn,store_dn", [(True, False), (True, True), (False, False)])
+def test_dn_load_branch_result_preserves_layout(rows, other_dn, store_dn):
+    """Both arms acquire Vec placement during inference, after the join type was built."""
+    dn = ", pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32{dn}],
+        y: pl.Tensor[[16, 32], pl.FP32{dn if other_dn else ""}],
+        flag: pl.Scalar[pl.INDEX],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32{dn if store_dn else ""}]],
+    ):
+        if flag < 1:
+            a = pl.load(x, [0, 0], [16, 32], valid_shape=[{rows}, 32])
+            t = pl.yield_(a)
+        else:
+            b = pl.load(y, [0, 0], [16, 32], valid_shape=[{rows}, 32])
+            t = pl.yield_(b)
+        pl.store(t, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    store = _single_line(_get_mlir_lines(mlir), "pto.tstore ")
+    assert f"partition_tensor_view<{rows}x32xf32>" in store
+    assert ("blayout=col_major" if store_dn else "blayout=row_major") in store
+    assert mlir.count("pto.ttrans ") == (0 if store_dn else 1)
+    if not store_dn:
+        # A mixed join converts the DN arm locally. A common DN result stays
+        # column-major until the ND store needs it.
+        assert (mlir.index("pto.ttrans ") > mlir.index("} else {")) == other_dn
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("expr", "op", "rows", "cols"),
+    [
+        ("pl.add(x, y)", "trowexpandadd", 16, 32),
+        ("pl.mul(x, y)", "trowexpandmul", 16, 32),
+        ("pl.row_min(x)", "trowmin", 16, 1),
+        ("pl.row_sum(x)", "trowsum", 16, 1),
+        ("pl.col_max(x)", "tcolmax", 1, 32),
+        ("pl.col_sum(x)", "tcolsum", 1, 32),
+    ],
+)
+def test_dn_matrix_axis_operations(tmp_path, backend_type, expr, op, rows, cols):
+    """Only the matrix changes layout. Coefficients and column results retain their DN axes."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[16, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[{rows}, {cols}], pl.FP32]],
+    ):
+        a = {expr}
+        out[0:{rows}, 0:{cols}] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    operation = _single_line(_get_mlir_lines(mlir), f"pto.{op} ")
+    assert "blayout=row_major" in operation.split(">", 1)[0]
+    if op.startswith("trow"):
+        assert "blayout=col_major" in operation
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("rows", [8, 10])
+def test_flat_gather_dn_tensor_indices(tmp_path, rows):
+    """A padded index load must not widen the gather or output window."""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32],
+        idx: pl.Tensor[[{rows}, 8], pl.INT32, pl.TensorView(stride=[1, {rows}], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]],
+    ):
+        a = pl.gather(x, idx)
+        out[0:{rows}, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    gather = _single_line(_get_mlir_lines(mlir), "pto.mgather ")
+    assert f"rows={rows}, cols=8" in gather and "blayout=col_major" not in gather
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+def test_flat_gather_computed_from_dn_matrix():
+    """Flat indices address the logical row-major order of the on-chip result."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+            idx: pl.Tensor[[8, 8], pl.INT32],
+            out: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+        ):
+            a = pl.gather(pl.abs(x), idx)
+            out[0:8, 0:8] = a
+
+    mlir = _generate_default_mlir(Program)
+    gather = _single_line(_get_mlir_lines(mlir), "pto.tgather ")
+    assert "rows=16, cols=32" in gather and "blayout=col_major" not in gather
+
+
 def test_dn_tile_scalar_offsets_use_physical_rows():
     """Constant and dynamic coordinates use the padded pitch for both reads and writes."""
 

@@ -434,7 +434,7 @@ class Before:
 
     @pytest.mark.parametrize("op_name", ["tile.row_expand_sub", "tile.row_sum", "tile.matmul"])
     def test_layout_aware_op_declares_no_input_constraint(self, op_name):
-        """The complement: an operator that reads the layout must not be repaired.
+        """A matrix-only requirement does not impose a layout on all operand shapes.
 
         A `row_expand` carrier's layout selects the broadcast rule, a reduction
         produces a `col_major` column, and matmul addresses fractals — rewriting
@@ -568,14 +568,65 @@ class Before:
                 pl.store(c, [0, 0], out)
 
         after = _run_pass(Before)
-        assert str(after).count("pl.tile.transpose(") == 3
         func = after.get_function("repro")
         assert func is not None and isinstance(func.body, ir.SeqStmts)
+        # A transpose with a bound result type is printed as pl._dump.call.
+        transposes = [
+            s.var.type
+            for s in func.body.stmts
+            if isinstance(s, ir.AssignStmt)
+            and isinstance(s.value, ir.Call)
+            and s.value.op.name == ir.get_op("tile.transpose").name
+        ]
+        assert len(transposes) == 3
+        restored = transposes[1]
+        assert isinstance(restored, ir.TileType) and restored.memref is not None
+        assert restored.memref.base_.name_hint == "buf"
         bound = [
             s.var.type for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "b"
         ]
         assert len(bound) == 1 and isinstance(bound[0], ir.TileType) and bound[0].memref is not None
+        ir.assert_structural_equal(bound[0].memref, restored.memref)
         ir.assert_structural_equal(_run_pass(after), after)
+
+    @pytest.mark.parametrize(
+        ("dtype", "expr"),
+        [
+            ("FP32", "pl.tile.exp(pl.tile.transpose_view(t))"),
+            ("FP32", "pl.tile.move(t, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.col_major)"),
+            ("FP8E4M3FN", "pl.tile.move(t, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.col_major)"),
+        ],
+    )
+    def test_layout_repair_binds_physical_write(self, dtype, expr):
+        """The final view and its backing transpose must use the declared slot."""
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[[32, 32], pl.{dtype}], out: pl.Out[pl.Tensor[[32, 32], pl.{dtype}]]):
+        t = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        bound: pl.Tile[[32, 32], pl.{dtype}, pl.MemRef("stage"), pl.Mem.Vec] = {expr}
+        pl.store(bound, [0, 0], out)
+""")
+        after = passes.init_mem_ref()(_run_pass(program))
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        bound = [
+            stmt
+            for stmt in func.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.var.type, ir.TileType)
+            and stmt.var.type.memref is not None
+            and stmt.var.type.memref.base_.name_hint == "stage"
+        ]
+        assert any(stmt.var.name_hint == "bound" for stmt in bound)
+        writes = [
+            stmt
+            for stmt in bound
+            if isinstance(stmt.value, ir.Call) and stmt.value.op.name == ir.get_op("tile.transpose").name
+        ]
+        assert len(writes) == 1
 
     def test_flat_unary_chain_stops_at_branch(self):
         """Even a single use in a nested block cannot elide the outer DN binding."""

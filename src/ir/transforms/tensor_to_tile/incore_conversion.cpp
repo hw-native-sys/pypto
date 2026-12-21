@@ -106,15 +106,7 @@ CallPtr MarkCompilerMatBridge(const CallPtr& call, MemorySpace space) {
 /// ``[B*M, N]`` tile; the box rule binds that packed extent, not this one).
 std::vector<ExprPtr> BoxCubeMAxis(const std::vector<ExprPtr>& shape, int64_t align, size_t axis,
                                   const Span& span) {
-  if (align <= 1 || shape.size() != 2 || axis >= shape.size()) return shape;
-  auto extent = As<ConstInt>(shape[axis]);
-  if (!extent || extent->value_ <= 0) return shape;
-
-  const int64_t remainder = extent->value_ % align;
-  if (remainder == 0) return shape;
-  auto boxed = shape;
-  boxed[axis] = std::make_shared<ConstInt>(extent->value_ + align - remainder, DataType::INDEX, span);
-  return boxed;
+  return tile_conversion_utils::AlignTileAxis(shape, align, axis, span);
 }
 
 /// Derive addressable extents from the actual tile's layout. Flat Vec TCVT

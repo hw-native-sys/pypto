@@ -42,6 +42,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
@@ -1085,16 +1086,35 @@ class TileMemorySpaceMutator : public IRMutator {
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto rewritten = As<IfStmt>(IRMutator::VisitStmt_(op));
-    if (operand_joins_.empty() || !rewritten->HasElse() || rewritten->return_vars_.empty()) return rewritten;
+    if (!rewritten->HasElse() || rewritten->return_vars_.empty()) return rewritten;
     auto then_values = rewritten->then_body_->yield_values_;
     auto else_values = rewritten->else_body_->yield_values_;
     auto vars = rewritten->return_vars_;
     std::vector<StmtPtr> then_moves, else_moves;
     for (size_t i = 0; i < vars.size(); ++i) {
       auto placement = operand_joins_.find(op->return_vars_[i]);
-      if (placement == operand_joins_.end()) continue;
       auto lhs = As<TileType>(then_values[i]->GetType());
       auto rhs = As<TileType>(else_values[i]->GetType());
+      if (placement == operand_joins_.end()) {
+        // A load without target_memory only acquires its DN layout when
+        // promoted to Vec. Preserve a common layout across the join. For
+        // mixed orders convert just the DN arm before it yields its bytes.
+        if (!lhs || !rhs || !IsFlatVecMatrix(*lhs) || !IsFlatVecMatrix(*rhs)) continue;
+        if (tile_view_semantics::GetEffectiveTileView(*lhs).blayout !=
+            tile_view_semantics::GetEffectiveTileView(*rhs).blayout) {
+          const auto name = auto_name::AddQualifier(vars[i]->name_hint_, "row_major");
+          then_values[i] = tile_conversion_utils::EnsureRowMajorMatrix(then_values[i], name, then_moves,
+                                                                       rewritten->then_body_->yield_span_);
+          else_values[i] = tile_conversion_utils::EnsureRowMajorMatrix(else_values[i], name, else_moves,
+                                                                       rewritten->else_body_->yield_span_);
+        }
+        auto type = InheritTileLayout(vars[i]->GetType(), then_values[i]->GetType());
+        if (type != vars[i]->GetType()) {
+          vars[i] = std::make_shared<Var>(vars[i]->name_hint_, std::move(type), vars[i]->span_);
+          var_cache_[op->return_vars_[i]] = vars[i];
+        }
+        continue;
+      }
       const auto target = placement->second;
 
       const bool different_pad = tile_view_semantics::GetEffectiveTileView(*lhs).pad !=
@@ -1117,7 +1137,7 @@ class TileMemorySpaceMutator : public IRMutator {
       vars[i] = std::make_shared<Var>(vars[i]->name_hint_, std::move(type), vars[i]->span_);
       var_cache_[op->return_vars_[i]] = vars[i];
     }
-    if (vars == rewritten->return_vars_) return rewritten;
+    if (vars == rewritten->return_vars_ && then_moves.empty() && else_moves.empty()) return rewritten;
     auto result = MutableCopy(rewritten);
     result->then_body_ = transform_utils::AppendInTrailingScope(
         rewritten->then_body_->WithYieldValues(std::move(then_values)), then_moves);

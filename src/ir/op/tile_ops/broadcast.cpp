@@ -33,6 +33,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -132,7 +133,9 @@ TypePtr DeduceTileRowExpandAddType(const std::vector<ExprPtr>& args,
       << row_type->shape_.size() << " dimensions";
 
   const TileView tile_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
-  CHECK(tile_view.blayout == TileLayout::row_major)
+  // A flat Vec matrix can still be materialized as ND by ResolveBackendOpLayouts.
+  // The coefficient below keeps its own packed-lane or DN interpretation.
+  CHECK(tile_view.blayout == TileLayout::row_major || IsFlatVecMatrix(*tile_type))
       << "The operator " << op_name << " requires src0 effective blayout to be row_major";
   CHECK(tile_type->dtype_ == row_type->dtype_)
       << "The operator " << op_name << " requires src0 and src1 to have the same dtype, but got "

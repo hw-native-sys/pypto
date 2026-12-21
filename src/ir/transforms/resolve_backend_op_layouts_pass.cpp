@@ -110,30 +110,28 @@ CallPtr CreateLayoutMoveCall(const ExprPtr& input, MemorySpace target_memory, co
   return call;
 }
 
+bool NeedsRowMajorInput(const backend::BackendTileLayoutSpec& spec, size_t i, const TileTypePtr& type) {
+  if (!type || IsRowMajor(type)) return false;
+  if (i == 0 && spec.row_major_matrix && IsFlatVecMatrix(*type)) return true;
+  return i < spec.input_layouts.size() && RequiresRowMajor(spec.input_layouts[i]);
+}
+
 bool NeedsInputRepair(const CallPtr& call, const backend::BackendTileLayoutSpec& spec) {
   if (IsDensePackedFp4DnCast(call) ||
       (IsDirectFp4E2M1ToFp8Cast(call) &&
        HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType())))) {
     return false;
   }
-  for (size_t i = 0; i < spec.input_layouts.size() && i < call->args_.size(); ++i) {
-    const auto& required_layout = spec.input_layouts[i];
-    if (!RequiresRowMajor(required_layout)) {
-      continue;
-    }
-    auto tile_type = As<TileType>(call->args_[i]->GetType());
-    if (!tile_type) {
-      continue;  // Non-tile inputs (scalars, shapes) are not subject to layout repair
-    }
-    if (!IsRowMajor(tile_type)) {
-      return true;
-    }
+  for (size_t i = 0; i < call->args_.size(); ++i) {
+    if (NeedsRowMajorInput(spec, i, As<TileType>(call->args_[i]->GetType()))) return true;
   }
   return false;
 }
 
 bool NeedsOutputRepair(const TileTypePtr& result_tile_type, const backend::BackendTileLayoutSpec& spec) {
-  return RequiresRowMajor(spec.output_layout) && result_tile_type && !IsRowMajor(result_tile_type);
+  return result_tile_type && !IsRowMajor(result_tile_type) &&
+         (RequiresRowMajor(spec.output_layout) ||
+          (spec.row_major_matrix && IsFlatVecMatrix(*result_tile_type)));
 }
 
 bool NeedsRepair(const CallPtr& call, const TileTypePtr& result_tile_type,
@@ -271,7 +269,8 @@ class BackendLayoutRepairMutator : public IRMutator {
       if (src && IsFlatVecMatrix(*src) &&
           !tile_view_semantics::GetEffectiveTileLayout(*src).SameOrder(target_layout)) {
         auto replacement = MutableCopy(op);
-        replacement->value_ = ConvertFlatVec(call->args_[0], target_layout.blayout, rewritten, call->span_);
+        replacement->value_ = ConvertFlatVec(call->args_[0], target_layout.blayout, rewritten, call->span_,
+                                             result_tile_type->memref_);
         rewritten.push_back(replacement);
         return MakeSeqOrSingle(std::move(rewritten), op->span_);
       }
@@ -333,7 +332,8 @@ class BackendLayoutRepairMutator : public IRMutator {
             return MakeSeqOrSingle(std::move(rewritten), op->span_);
           }
         }
-        restore_call = ConvertFlatVec(row_major_var, TileLayout::col_major, rewritten, call->span_);
+        restore_call = ConvertFlatVec(row_major_var, TileLayout::col_major, rewritten, call->span_,
+                                      result_tile_type->memref_);
       } else if (IsColumnVector(result_tile_type)) {
         restore_call = CreateReshapeCall(row_major_var, result_tile_type->shape_, call->span_);
       } else {
@@ -386,8 +386,8 @@ class BackendLayoutRepairMutator : public IRMutator {
            ValidExtentsEqual(GetValidShape(original), GetValidShape(repaired));
   }
 
-  static CallPtr InVec(const CallPtr& call) {
-    auto type = CloneTypeWithMemRef(call->GetType(), std::nullopt, MemorySpace::Vec);
+  static CallPtr InVec(const CallPtr& call, const std::optional<MemRefPtr>& memref = std::nullopt) {
+    auto type = CloneTypeWithMemRef(call->GetType(), memref, MemorySpace::Vec);
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
   }
 
@@ -401,7 +401,8 @@ class BackendLayoutRepairMutator : public IRMutator {
   // order while preserving logical coordinates, pair a zero-copy swap of
   // axes with a physical transpose. TTRANS requires row-major operands, so
   // the view goes before it for DN -> ND and after it for ND -> DN.
-  CallPtr ConvertFlatVec(ExprPtr input, TileLayout target, std::vector<StmtPtr>& stmts, const Span& span) {
+  CallPtr ConvertFlatVec(ExprPtr input, TileLayout target, std::vector<StmtPtr>& stmts, const Span& span,
+                         const std::optional<MemRefPtr>& destination = std::nullopt) {
     auto& registry = OpRegistry::GetInstance();
     auto type = As<TileType>(input->GetType());
     CHECK_SPAN(CanTransposeFlatVec(type->dtype_), span)
@@ -422,8 +423,12 @@ class BackendLayoutRepairMutator : public IRMutator {
     // operand explicitly so every planner sees its lifetime and storage.
     auto create = tile_conversion_utils::CreateTransposeScratch(*As<TileType>(input->GetType()), span);
     auto tmp = Bind(create, NextTempName("layout", {"scratch"}), stmts);
-    auto transposed = InVec(registry.Create(
-        "tile.transpose", {input, MakeIndexConst(0, span), MakeIndexConst(1, span), tmp}, span));
+    // Only TTRANS writes storage. Both trailing views alias its result, so
+    // InitMemRef must see the user's binding on the physical write itself.
+    auto transposed =
+        InVec(registry.Create("tile.transpose",
+                              {input, MakeIndexConst(0, span), MakeIndexConst(1, span), tmp}, span),
+              destination);
     if (IsMxFp8DataType(dtype)) {
       auto bytes = Bind(transposed, NextTempName("layout", {"transposed_bytes"}), stmts);
       transposed = registry.Create("tile.reinterpret_view", {bytes}, {{"dtype", dtype}}, span);
@@ -439,10 +444,9 @@ class BackendLayoutRepairMutator : public IRMutator {
     // Repeated operands such as add(x, x) share one conversion. Keep the
     // cache local to this call so writes between statements stay visible.
     std::unordered_map<const Var*, VarPtr> converted;
-    for (size_t i = 0; i < spec.input_layouts.size() && i < args.size(); ++i) {
-      if (!RequiresRowMajor(spec.input_layouts[i])) continue;
+    for (size_t i = 0; i < args.size(); ++i) {
       const auto type = As<TileType>(args[i]->GetType());
-      if (!type || IsRowMajor(type)) continue;
+      if (!NeedsRowMajorInput(spec, i, type)) continue;
 
       const auto src = AsVarLike(args[i]);
       if (auto it = nd_results_.find(src.get()); it != nd_results_.end()) {

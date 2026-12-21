@@ -771,6 +771,12 @@ BackendOpRegistryEntry& BackendOpRegistryEntry::set_output_layout(ir::TileLayout
   return *this;
 }
 
+BackendOpRegistryEntry& BackendOpRegistryEntry::set_row_major_matrix() {
+  if (!tile_layout_spec_) tile_layout_spec_.emplace();
+  tile_layout_spec_->row_major_matrix = true;
+  return *this;
+}
+
 BackendOpRegistryEntry::~BackendOpRegistryEntry() {
   if (backend_ && codegen_func_.has_value()) {
     backend_->FinalizeOpRegistration(op_name_, std::move(*codegen_func_), std::move(infer_pipe_func_),

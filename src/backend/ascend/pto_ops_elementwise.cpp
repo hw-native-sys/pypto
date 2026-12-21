@@ -86,9 +86,7 @@ using pto_ops_detail::RequireStaticValidShapeForPtoas;
 /// Membership is decided per operator family, not per operator: an operator and
 /// its scalar / carry variants address memory identically, so `tile.maximum`,
 /// `tile.maximums`, `tile.minimum` and `tile.minimums` all belong here.
-/// `kLayoutAwareOps` below holds the complement, and
-/// `CheckSimpleOpLayoutClassified` makes every `kSimpleOps` entry name itself in
-/// exactly one of the two -- a new operator cannot join the table unclassified.
+/// Matrix-only and layout-aware operations are classified separately below.
 static const std::unordered_set<std::string_view>& RowMajorOps() {
   static const std::unordered_set<std::string_view> kRowMajorOps = {
       // Tile x Tile binary ops
@@ -154,17 +152,10 @@ static const std::unordered_set<std::string_view>& RowMajorOps() {
   return kRowMajorOps;
 }
 
-/// The complement of `RowMajorOps()`: operators whose own lowering reads the
-/// operand layout, so rewriting it would change what the operator means.
-///
-/// * the `row_expand` / `col_expand` families broadcast a `[M, 1]` / `[1, N]`
-///   carrier, and a `row_major` carrier instead selects the packed 32-byte
-///   lane-block reading (see `tile.row_expand_add`'s contract);
-/// * the axis reductions and argmin/argmax produce a `col_major` column result;
-/// * matmul / concat / fillpad / move_fp / gather address fractals, windows or
-///   indices rather than a flat run.
-static const std::unordered_set<std::string_view>& LayoutAwareOps() {
-  static const std::unordered_set<std::string_view> kLayoutAwareOps = {
+/// Only the primary matrix and matrix result use ND. The broadcast carrier
+/// selects a packed or column interpretation, and reductions return vectors.
+static const std::unordered_set<std::string_view>& RowMajorMatrixOps() {
+  static const std::unordered_set<std::string_view> kRowMajorMatrixOps = {
       // Axis reductions: [M, N] -> [M, 1] / [1, N] column or row results.
       "tile.row_sum",
       "tile.row_max",
@@ -191,30 +182,34 @@ static const std::unordered_set<std::string_view>& LayoutAwareOps() {
       "tile.row_expand_max",
       "tile.row_expand_min",
       "tile.row_expand_expdif",
+      // Flat indices address the source in row-major order.
+      "tile.gather",
+  };
+  return kRowMajorMatrixOps;
+}
+
+static const std::unordered_set<std::string_view>& LayoutAwareOps() {
+  static const std::unordered_set<std::string_view> kLayoutAwareOps = {
       // Padding writes the tile's physical edge.
       "tile.fillpad",
-      // Fractal / window / index addressed.
+      // Fractal / window addressed.
       "tile.concat",
       "tile.move_fp",
-      "tile.gather",
   };
   return kLayoutAwareOps;
 }
 
-/// Fail registration when a `kSimpleOps` entry names neither set. Both readings
+/// Fail registration when a `kSimpleOps` entry has no unique layout rule. Both readings
 /// of an operand are silent at runtime -- a mis-read `col_major` tile computes
 /// wrong numbers rather than faulting -- so an unclassified operator must not
 /// reach codegen.
 static void CheckSimpleOpLayoutClassified(std::string_view op_name) {
   const bool row_major = RowMajorOps().count(op_name) > 0;
+  const bool matrix = RowMajorMatrixOps().count(op_name) > 0;
   const bool layout_aware = LayoutAwareOps().count(op_name) > 0;
-  INTERNAL_CHECK(row_major != layout_aware)
-      << "Internal error: backend operator '" << op_name << "' is "
-      << (row_major ? "in both RowMajorOps() and LayoutAwareOps()"
-                    : "in neither RowMajorOps() nor LayoutAwareOps()")
-      << ". Every kSimpleOps entry must declare whether its PTOAS lowering addresses its operands "
-         "linearly (RowMajorOps, so ResolveBackendOpLayouts repairs a col_major operand) or reads "
-         "their layout itself (LayoutAwareOps, so the layout is left alone).";
+  INTERNAL_CHECK(row_major + matrix + layout_aware == 1)
+      << "Internal error: backend operator '" << op_name
+      << "' must belong to exactly one of RowMajorOps, RowMajorMatrixOps or LayoutAwareOps";
 }
 
 static bool RequiresRowMajorLayout(std::string_view op_name) {
@@ -1177,6 +1172,8 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         reg_entry.set_input_layout(i, ir::TileLayout::row_major);
       }
       reg_entry.set_output_layout(ir::TileLayout::row_major);
+    } else if (RowMajorMatrixOps().count(entry.op_name)) {
+      reg_entry.set_row_major_matrix();
     }
   }
 
@@ -1282,10 +1279,10 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   }
 
   // tile.row_expand_add follows the PTOAS overloads with and without tmp.
-  // Its row-sensitive layout contract is validated by the IR op: the generic
-  // backend layout repair may reshape [M, 1] to [1, M], which changes semantics.
+  // Retain the coefficient's layout, including its packed-lane interpretation.
   if (ShouldRegister(exclude_ops, "tile.row_expand_add")) {
     auto reg_entry = backend.RegisterOp("tile.row_expand_add");
+    reg_entry.set_row_major_matrix();
     reg_entry.f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
       const size_t arity = op->args_.size();
       INTERNAL_CHECK_SPAN(arity == 2 || arity == 3, op->span_)
@@ -1361,6 +1358,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   // PTOAS pairs tmp operand with isBinary attribute; both present or both absent.
   if (ShouldRegister(exclude_ops, "tile.col_sum")) {
     backend.RegisterOp("tile.col_sum")
+        .set_row_major_matrix()
         .f_alias_rule([pto_target](const CallPtr& call) {
           // A5 binary TCOLSUM reuses the same scratch rows for each vector of columns.
           // If dst overlaps scratch, later vectors can overwrite completed column sums.

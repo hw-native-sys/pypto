@@ -45,6 +45,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -174,11 +175,26 @@ ConversionResult ConvertFlatGather(const std::vector<ExprPtr>& args, const Span&
   ExprPtr index = args[1];
   if (auto tensor = AsTensorTypeLike(index->GetType())) {
     const auto valid = GetValidShape(tensor);
+    // Only a compiler-inserted GM load may need conversion. An explicit
+    // index tile must already satisfy flat gather's unboxed ND contract.
+    const auto& shape = tensor->shape_;
+    const auto physical =
+        tile_conversion_utils::AlignTileAxis(shape, DnVecLoadRowAlignment(*tensor, shape), 0, span);
     index = emit(reg.Create("tile.load",
-                            {index, MakeZeroOffsets(2, span), MakeShapeTuple(tensor->shape_, span),
+                            {index, MakeZeroOffsets(2, span), MakeShapeTuple(physical, span),
                              MakeShapeTuple(valid, span)},
                             {{"target_memory", MemorySpace::Vec}}, span),
                  "gather_idx");
+    index = tile_conversion_utils::EnsureRowMajorMatrix(index, "gather_idx_nd", prologue, span);
+    if (physical != shape) {
+      // Gather derives its result shape from the indices. Drop any storage-only
+      // rows after conversion, when a prefix of ND rows is contiguous.
+      index = emit(reg.Create("tile.slice",
+                              {index, MakeShapeTuple(shape, span), MakeZeroOffsets(2, span),
+                               MakeShapeTuple(valid, span)},
+                              span),
+                   "gather_idx_window");
+    }
   }
   auto index_type = As<TileType>(index->GetType());
   INTERNAL_CHECK_SPAN(index_type, span) << "flat gather conversion requires a tile index after loading";

@@ -129,6 +129,8 @@ target 规范化为 `target_memory=Mat`。原始 `tile.load` IR 仍必须携带�
    同样的同步也适用于普通 `Var` / `IterArg` 别名：别名必须描述重写后的值，不能保留生产者在 move 之前的布局。
 6. **循环布局传播（Loop layout propagation）** —— 在访问循环体之前，`ForStmt` 和 `WhileStmt` 的携带值继承重写后初始值的物理布局（`blayout`、`slayout`、`fractal`）；循环结果继承该携带值布局，包括零次迭代的情况。携带值和结果各自的 shape、dtype、分配及 valid-shape 元数据保持不变。显式的非默认布局会被继承，而不是被内存空间的默认布局替代。
 
+7. **分支结果**继承两个分支返回的非分形 Vec 矩阵的共同物理布局。未显式指定目标内存的 DN 加载可能在确定内存空间时才得到 DN 布局。如果只有一个分支返回 DN，Pass 会在该分支合流前请求转换到 ND。结果保留自身的有效范围和存储绑定。
+
 ### 阶段 4 — 循环不变量 Mat 驻留（`loop_invariant_mat_residency`）
 
 所有 space 显式化后，一个独立的内部 transform 会识别形如 `tile.load(GM → Mat) → tile.transpose_view* → tile.move/tile.extract(Mat → Left/Right)` 的不变量前缀。对于精确的单一使用链，它会把整个不变前缀移到循环 preheader。它也会识别由编译器生成的 Mat panel：该 panel 的完整只读使用图可经过 `transpose_view` 和一个或多个 `move` / `extract` 分支到 matmul 的匹配操作数位置。在这种情况下，只会移动整个 panel 的 GM→Mat load；依赖 K 的 Left/Right 分级仍保留在原始循环或 pipeline 中。这样可将优化严格限定为驻留 matmul 操作数，而不是通用 tile LICM。因此静止 tensor-level 操作数只从 GM 加载一次，而依赖循环的对端操作数仍正常流式加载。

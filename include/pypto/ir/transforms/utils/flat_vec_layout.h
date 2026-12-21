@@ -49,7 +49,9 @@ inline int64_t DnVecLoadRowAlignment(const TensorType& src, const std::vector<Ex
 // required. Boxed tiles, Mat DMA and accumulator writeback have separate rules.
 inline std::optional<TileLayout> FlatVecStoreRepair(const TileType& src, const TensorType& dst) {
   if (src.GetMemorySpace() != MemorySpace::Vec || src.shape_.size() != 2) return std::nullopt;
-  const auto layout = tensor_view_semantics::GetTensorLayout(dst);
+  const auto layout = tensor_view_semantics::UsesImplicitColumnTensorLayout(dst)
+                          ? TensorLayout::DN
+                          : tensor_view_semantics::GetTensorLayout(dst);
   if (layout != TensorLayout::ND && layout != TensorLayout::DN) return std::nullopt;
   const auto view = tile_view_semantics::GetEffectiveTileView(src);
   const auto required = layout == TensorLayout::ND ? TileLayout::row_major : TileLayout::col_major;

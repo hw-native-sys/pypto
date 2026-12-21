@@ -93,6 +93,9 @@ using BackendPipeInferFunc = std::function<ir::PipeType(const ir::CallPtr& call)
 struct BackendTileLayoutSpec {
   std::vector<std::optional<ir::TileLayout>> input_layouts;
   std::optional<ir::TileLayout> output_layout;
+  // Axis operations constrain the primary matrix and any matrix result.
+  // Their coefficient, scratch and vector layouts remain op-specific.
+  bool row_major_matrix = false;
 };
 
 /**
@@ -154,6 +157,9 @@ class BackendOpRegistryEntry {
    * @return Reference to this entry for method chaining
    */
   BackendOpRegistryEntry& set_output_layout(ir::TileLayout layout);
+
+  /// Require ND for flat Vec matrices at argument zero and the result only.
+  BackendOpRegistryEntry& set_row_major_matrix();
 
   /**
    * @brief Finalize registration in destructor

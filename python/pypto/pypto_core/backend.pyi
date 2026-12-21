@@ -420,19 +420,18 @@ def get_backend_instance(backend_type: BackendType) -> Backend:
 def get_backend() -> Backend: ...
 def get_input_tile_layout(op_name: str, input_index: int) -> ir.TileLayout | None:
     """
-    Tile layout the configured backend requires for one input of an operator.
+    Unconditional tile layout the configured backend requires for an input.
 
-    ``ResolveBackendOpLayouts`` repairs an operand whose layout disagrees, so an
-    operator whose PTOAS lowering addresses its operands linearly must constrain
-    every tile input; one that reads the layout itself must constrain none.
+    Matrix-only requirements depend on the actual tile shape and layout.
+    ``ResolveBackendOpLayouts`` evaluates them at each call site.
 
     Args:
         op_name: Operator name, e.g. ``"tile.minimums"``
         input_index: Positional index of the input to query
 
     Returns:
-        The required :class:`ir.TileLayout`, or None when that input is
-        unconstrained (including when the operator declares no layout spec)
+        The required :class:`ir.TileLayout`, or None for unconstrained inputs
+        and rules that only apply to matrices.
 
     Raises:
         ValueError: If backend type has not been configured

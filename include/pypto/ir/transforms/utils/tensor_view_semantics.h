@@ -38,6 +38,14 @@ inline TensorLayout GetTensorLayout(const TensorType& type) {
   return type.tensor_view_ ? type.tensor_view_->layout : TensorLayout::ND;
 }
 
+/// PTO tensor descriptors represent ordinary trailing unit columns as DN.
+/// Layout repair and code generation must agree even without a TensorView.
+inline bool UsesImplicitColumnTensorLayout(const TensorType& type) {
+  const auto layout = GetTensorLayout(type);
+  return type.shape_.size() >= 2 && IsConstValue(type.shape_.back(), 1) && !IsMxTensorLayout(layout) &&
+         !IsConvTensorLayout(layout) && !type.dtype_.IsPackedFp4();
+}
+
 /// Check whether the physical ND view spans consecutive elements in row-major order.
 inline bool IsStaticContiguousTensor(const TensorType& type) {
   if (!type.tensor_view_) return true;

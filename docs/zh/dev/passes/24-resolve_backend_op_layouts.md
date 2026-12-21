@@ -44,6 +44,8 @@ program = repair(program)
 
 由于 `FlattenTileNdTo2D` 已执行，本 Pass 为每次物理转置创建与输入形状一致的临时缓冲区。视图同时交换有效范围和物理形状。显式调用 `tile.move` 在 Vec 内转换 ND/DN 布局时也采用同一转换方式。
 
+当输出声明了 `pl.MemRef` 时，物理转置直接写入指定的槽位，后续转置视图和类型重解释视图共享该存储。普通 `[N, 1]` 目标张量隐式使用 DN 描述符，因此已经按 DN 存放的 INT64 或 UINT64 列向量可以直接写回。
+
 同一次调用中的重复操作数共享一次转换。若修复后的结果没有显式分配存储，且只用于写回，则 ND 写回直接读取行优先的结果，DN 写回仍使用原布局。
 
 同一基本块内相邻的 `tile.exp`、`tile.sqrt` 和 `tile.abs` 赋值语句也可以复用 ND 结果。前后两个算子的输入和输出都必须要求行优先。中间结果必须是仅使用一次且未显式分配存储的非分形 Vec 矩阵。复用的 ND 结果必须保持相同的数据类型、形状和有效范围。例如，对 ND 矩阵执行 `transpose_view → exp → sqrt → abs` 时，只需在 `exp` 前物理转置一次，写回 DN 时才需要第二次转置。中间结果有其他用途、两条赋值之间有其他语句或跨越控制流边界时，保留该处的布局转换。
@@ -129,12 +131,13 @@ class After:
 
 Layout 约束通过 `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` 在 `src/backend/ascend/pto_ops_elementwise.cpp` 中按 op 注册（如 `RowMajorOps()` 列表中的 row-major elementwise op、`tile.cast`、`tile.rsqrt`、`tile.cmps`、`tile.sort32`、`tile.mscatter` 等）。
 
-该文件 `kSimpleOps` 表中的每个条目都必须恰好归入下面两个集合之一，否则 `CheckSimpleOpLayoutClassified` 会让注册失败：
+`CheckSimpleOpLayoutClassified` 要求 `kSimpleOps` 中的每个条目恰好对应一种布局规则。`set_row_major_matrix()` 只约束非分形 Vec 矩阵，保留广播系数和归约结果的轴方向。
 
 | 集合 | 含义 | 示例 |
 | ---- | ---- | ---- |
 | `RowMajorOps()` | PTOAS 下降时把所有操作数与结果当作一段连续元素线性遍历，因此 `col_major` 操作数必须先被修复 | `tile.add`、`tile.minimums`、`tile.neg`、`tile.xors` |
-| `LayoutAwareOps()` | 下降过程自身读取操作数 layout，改写 layout 会改变该 op 的语义 | `tile.row_expand_sub`、`tile.row_sum`、`tile.matmul`、`tile.fillpad` |
+| `RowMajorMatrixOps()` | 当第一个操作数或结果是非分形 Vec 矩阵时，要求该矩阵按行存放 | `tile.row_expand_sub`、`tile.row_sum`、`tile.gather` |
+| `LayoutAwareOps()` | 下降过程自身读取操作数布局 | `tile.matmul`、`tile.fillpad` |
 
 归类以算子**族**为单位：一个算子与它的标量 / 进位变体寻址方式相同，所以 `tile.maximum`、`tile.maximums`、`tile.minimum`、`tile.minimums` 同属一个集合。正是因为把一个族拆开，`col_major` 载体才会未经修复直达 `pto.tmins`，并在除首行外的每一行静默算出错误结果。
 

@@ -402,9 +402,8 @@ void BindBackend(nb::module_& m) {
         return spec->input_layouts[input_index];
       },
       nb::arg("op_name"), nb::arg("input_index"),
-      "Tile layout the configured backend requires for one input of `op_name`, or None when that "
-      "input is unconstrained. ResolveBackendOpLayouts repairs an operand that disagrees, so an "
-      "operator whose lowering addresses its operands linearly must constrain every tile input. "
+      "Unconditional tile layout the configured backend requires for one input of `op_name`. "
+      "Returns None for unconstrained inputs and for rules that depend on the tile being a matrix. "
       "Throws if the backend type has not been configured.");
 
   backend_mod.def("is_backend_configured", &backend::BackendConfig::IsConfigured,
