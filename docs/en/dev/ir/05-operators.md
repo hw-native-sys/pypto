@@ -752,6 +752,13 @@ class CrossCoreExample:
 
 See [TPUSH/TPOP ISA Reference](../../reference/pto-isa/01-tpush_tpop.md) and [Buffer Management](../../reference/pto-isa/02-buffer_management.md) for hardware details.
 
+## HOST SPMD operations
+
+| IR operation | DSL | Result and scope |
+| --- | --- | --- |
+| `tensor_array.get_element(a, i)` | `a[i]` or `pl.array.get_element(a, i)` | The referenced tensor, without copying. Require an integer in `[0, a.extent)`. Check constants at compile time and dynamic indices before selection. |
+| `dist.rank_idx()` | `pld.rank_idx()` | `INDEX` in the enclosing HOST SPMD launch. Only the worker mapping determines placement. |
+
 ## Distributed PUT and GET completion
 
 | Operator | Result |

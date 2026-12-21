@@ -93,6 +93,7 @@ class FunctionContext:
         # Current function level (set during parse_function). Drives
         # context-scoped op constraints (e.g. pld.system.world_size is host-only).
         self.func_level: ir.Level | None = None
+        self.func_role: ir.Role | None = None
 
         # Current function type (set during parse_function). Used by markers
         # whose validity is scoped to a specific function type — e.g.

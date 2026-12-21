@@ -73,7 +73,7 @@ class ScopedDispatchCollector : public IRVisitor {
 
  protected:
   void VisitStmt_(const SpmdScopeStmtPtr& op) override {
-    if (!op) return;
+    if (!op || op->HasAttr(kAttrWorkers)) return;
     // Everything outside the body evaluates at the caller's level: a launch
     // shape query inside `core_num_` is not itself a dispatch in this launch.
     VisitExpr(op->core_num_);

@@ -25,12 +25,14 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/scalar_output_hoist.h"
 #include "pypto/ir/transforms/utils/scope_outline_utils.h"
@@ -51,7 +53,37 @@ namespace {
 class DispatchArgumentHoister : public IRMutator {
  protected:
   StmtPtr VisitStmt_(const ClusterScopeStmtPtr& op) override { return Hoist(op); }
-  StmtPtr VisitStmt_(const SpmdScopeStmtPtr& op) override { return Hoist(op); }
+  StmtPtr VisitStmt_(const SpmdScopeStmtPtr& op) override {
+    if (!op->HasAttr(kAttrWorkers)) return Hoist(op);
+    CheckHostWorkers(op->GetAttr<std::vector<int32_t>>(kAttrWorkers), op->span_);
+    // The domain pass must see each window next to its HOST allocation.
+    // Keep rank-dependent slices and selections in the template even if
+    // their source is also referenced by a window descriptor.
+    std::vector<StmtPtr> windows;
+    std::vector<StmtPtr> members;
+    var_collectors::VarDefUseCollector local;
+    local.VisitStmt(op->body_);
+    for (const auto& stmt : transform_utils::FlattenToStmts(op->body_)) {
+      auto assignment = As<AssignStmt>(stmt);
+      auto call = assignment ? As<Call>(assignment->value_) : nullptr;
+      if (!IsOp(call, "pld.tensor.window")) {
+        members.push_back(stmt);
+        continue;
+      }
+      var_collectors::VarDefUseCollector inputs;
+      inputs.VisitExpr(call);
+      for (auto* var : inputs.var_uses) {
+        CHECK_SPAN(!local.var_defs.count(var), call->span_)
+            << "pld.spmd window arguments must be defined in the enclosing HOST function";
+      }
+      windows.push_back(stmt);
+    }
+    if (windows.empty()) return op;
+    auto launch = MutableCopy(op);
+    launch->body_ = SeqStmts::Flatten(std::move(members), op->span_);
+    windows.push_back(launch);
+    return SeqStmts::Flatten(std::move(windows), op->span_);
+  }
 
  private:
   template <typename ScopeT>
@@ -474,6 +506,7 @@ Pass OutlineClusterScopes() {
       if (wrapper && wrapper->body_ &&
           (wrapper->func_type_ == FunctionType::Group || wrapper->func_type_ == FunctionType::Spmd)) {
         AssertNoInnerDispatchPredicate(wrapper);
+        if (IsHostSpmd(wrapper)) (void)InspectHostSpmd(wrapper, program);
       }
     }
 

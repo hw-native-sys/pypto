@@ -44,7 +44,7 @@ inline bool IsTensorTypedArg(const ExprPtr& arg) {
   if (!arg) return false;
   TypePtr type = arg->GetType();
   if (!type) return false;
-  return AsTensorTypeLike(type) || As<TupleType>(type);
+  return AsTensorTypeLike(type) || As<TupleType>(type) || As<TensorArrayType>(type);
 }
 
 /// Substitute variable references in an expression by pointer identity.

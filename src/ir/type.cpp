@@ -534,6 +534,13 @@ void ValidateArrayExtent(const ExprPtr& extent) {
 
 }  // namespace
 
+TensorArrayType::TensorArrayType(int64_t extent, TensorTypePtr element_type)
+    : extent_(extent), element_type_(std::move(element_type)) {
+  CHECK(extent > 0) << "TensorArrayType extent must be positive, got " << extent;
+  // A distributed window has its own domain binding, outside the array ABI.
+  CHECK(IsA<TensorType>(element_type_)) << "TensorArrayType requires a plain Tensor element";
+}
+
 ArrayType::ArrayType(DataType dtype, ExprPtr extent)
     : ShapedType(dtype, std::vector<ExprPtr>{std::move(extent)}) {
   ValidateArrayDType(dtype_);

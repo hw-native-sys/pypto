@@ -89,6 +89,18 @@ def stacked_permuted(
     chip_add(a[1], b[1], f[1], worker=0)
 
 
+@pl.jit.host
+def array_spmd(
+    a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    b: pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]],
+    f: pl.Out[pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]]],
+) -> None:
+    with pld.spmd([1, 0]):
+        r = pld.rank_idx()
+        chip_add(a[1 - r], b[r], f[r])
+
+
+_ARRAY_SPMD_CASE = st.case(array_spmd, name="l3_array_spmd")
 _STACKED_IDENTITY_CASE = st.case(stacked_identity, name="l3_stacked_identity")
 _STACKED_PERMUTED_CASE = st.case(stacked_permuted, name="l3_stacked_permuted")
 
@@ -180,6 +192,26 @@ def _run_stacked(
 @pytest.mark.stages("compile")
 class TestL3StackedDeviceTensor:
     """L3 distributed runtime: per-card resident stacked weight, reused across dispatches."""
+
+    @st.cases(_ARRAY_SPMD_CASE)
+    def test_spmd_array(self, case_run):
+        """Reverse host rows, then add independently placed resident weights."""
+        shape = (N_RANKS, DIM, DIM)
+        a = torch.arange(N_RANKS * DIM * DIM, dtype=torch.float32).reshape(shape).share_memory_()
+        b = torch.stack([torch.full((DIM, DIM), value) for value in (11.0, 29.0)]).share_memory_()
+        result = torch.zeros_like(a).share_memory_()
+        with case_run.compiled.prepare(l2_transport="mailbox") as rt:
+            weights = rt.alloc_stacked_tensor(b, worker_ids=[1, 0])
+            outputs = rt.alloc_stacked_tensor(result, worker_ids=[1, 0])
+            try:
+                for _ in range(2):
+                    a.add_(3.0)
+                    rt(a, weights, outputs)
+                    rt.copy_stacked_from(outputs, result)
+                    torch.testing.assert_close(result, a.flip(0) + b)
+            finally:
+                rt.free_stacked_tensor(outputs)
+                rt.free_stacked_tensor(weights)
 
     @st.cases(_STACKED_IDENTITY_CASE)
     def test_identity(self, case_run):

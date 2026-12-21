@@ -34,6 +34,8 @@ class RegionContext:
         self.services = services
         self.scope_kind_stack: list[ir.ScopeKind] = []
         self.effective_level: ir.Level | None = None
+        # After outlining the wrapper body no longer contains a lexical scope.
+        self.host_spmd_wrapper = False
 
         # Set while parsing the body of an InCore scope the user declared with an
         # explicit ``optimizations=[pl.split(MODE)]`` — MODE included when it is
@@ -66,6 +68,11 @@ class RegionContext:
     def is_inside_scope(self, scope_kind: ir.ScopeKind) -> bool:
         """Return whether parsing is currently nested inside the given scope kind."""
         return scope_kind in self.scope_kind_stack
+
+    @property
+    def in_host_spmd(self) -> bool:
+        """Check both source scopes and printed HOST wrappers."""
+        return self.host_spmd_wrapper or self.services.scope_manager.in_scope_type("host_spmd")
 
     def require_reg_scope(self, span: ir.Span) -> None:
         if not self.is_inside_scope(ir.ScopeKind.Reg):

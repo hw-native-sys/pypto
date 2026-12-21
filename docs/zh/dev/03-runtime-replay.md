@@ -248,3 +248,14 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 `dfx_outputs/rank{r}/d{k}/`；onboard 泳道使用
 [运行时 DFX 开关](03-runtime-dfx.md) 里描述的抓图/计时两趟协议。
 因此「改完再跑」既支持正确性复检，也支持 L3 运行时诊断。
+
+### 重载后重新绑定数组
+
+含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 5。`array_extent`
+记录引用个数，元素的形状、Dtype、布局和方向单独记录。共享动态维度保留相等约束。
+入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
+
+使用 `DistributedCompiledProgram.from_dir(...)` 重载后，在
+[已准备的 Worker 上重新绑定数组](06-persistent-l3.md#绑定-host-tensor-数组)。
+数组的存储由调用方持有。单次 `replay()` 无法重建这些绑定，因此这类签名不生成
+`debug/run.py`。

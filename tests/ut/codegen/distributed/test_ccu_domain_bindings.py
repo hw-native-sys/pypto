@@ -11,6 +11,7 @@
 import ast
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import Error, ir
 from pypto.backend.pto_backend import generate
@@ -109,6 +110,42 @@ def _compile(program, output):
             dump_passes=True,
             distributed_config=DistributedConfig(device_ids=[0, 1, 2], num_sub_workers=0),
         )
+
+
+def test_spmd_context_slots_and_ccu_registrations_follow_worker_ids(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            src: pld.DistributedTensor[[1, 64], pl.BF16],
+            dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+            sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ):
+            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            x = pld.alloc_window_buffer(128)
+            y = pld.alloc_window_buffer(256)
+            z = pld.alloc_window_buffer(8)
+            with pld.spmd([2, 0]):
+                a = pld.window(x, [1, 64], dtype=pl.BF16)
+                b = pld.window(y, [2, 64], dtype=pl.BF16)
+                c = pld.window(z, [2, 1], dtype=pl.INT32)
+                self.chip(a, b, c)
+
+    _compile(Program, tmp_path)
+    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    assert "members=[0, 2]" in host
+    assert "_workers = [2, 0]" in host
+    assert host.count(".add_domain_context(__comm_d0)") == 3
+    assert host.count("add_order_tokens(") == 1
+    assert host.count('get_or_register_ccu(callables["chip"]') == 2
+    assert "0: [_ccu_registration_1]" in host
+    assert "2: [_ccu_registration_0]" in host
+    assert "ccu_bindings=__ccu_bindings_0)" in host
+    assert host.count("orch.submit_next_level_group(") == 1
 
 
 def test_mixed_ccu_modes_split_domains_with_the_same_workers(tmp_path):

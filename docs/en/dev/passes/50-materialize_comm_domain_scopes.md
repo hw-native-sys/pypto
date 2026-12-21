@@ -21,6 +21,13 @@ the IR types so downstream codegen has O(1) access.
 
 External HOST parameters receive their buffer slot and domain from the entry ABI. Only local allocations create an owning scope.
 
+For HOST SPMD the outer launch supplies the worker set. The launch retains
+its original order, so a group on `[2, 0]` can use a domain with members `[0, 2]`.
+Lookup uses the worker ID. Codegen emits one ordering token slot per domain
+and one context slot per distributed CHIP formal, including repeated contexts.
+CCU registrations refer to the underlying CHIP callable and are indexed by worker.
+All participants in a CCU collective must be present.
+
 ## Async workspace engines
 
 `CommDomainScopeStmt.engines` records the async workspace engines required by a

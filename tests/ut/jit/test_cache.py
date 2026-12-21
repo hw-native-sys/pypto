@@ -291,6 +291,20 @@ class TestMakeCacheKey:
         )
         assert k1 != k2
 
+    def test_tensor_array_extents_split_local_and_persistent_keys(self):
+        options: dict[str, Any] = {
+            "source_hash": "host",
+            "param_names": ["x"],
+            "tensor_shapes": {"x": (8, 8)},
+            "tensor_dtypes": {"x": DataType.FP32},
+            "dynamic_dims": set(),
+        }
+        keys = [
+            make_cache_key(**options, tensor_array_extents=extents) for extents in (None, {"x": 1}, {"x": 2})
+        ]
+        assert len(set(keys)) == 3
+        assert len({_specialization_digest(key) for key in keys}) == 3
+
     def test_different_tensor_layouts_cause_miss(self):
         """A layout can reach the annotation through a variable, leaving the
         source text — and so ``source_hash`` — identical. It must split the key

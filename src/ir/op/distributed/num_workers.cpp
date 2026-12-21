@@ -34,6 +34,17 @@ TypePtr DeduceNumWorkersType(const std::vector<ExprPtr>& args,
 
 }  // namespace
 
+REGISTER_OP("dist.rank_idx")
+    .set_description("Logical rank within the enclosing HOST SPMD dispatch")
+    .set_op_category("DistributedOp")
+    .no_argument()
+    .no_memory_spec()
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) -> TypePtr {
+      CHECK(args.empty() && kwargs.empty()) << "pld.rank_idx takes no arguments";
+      return std::make_shared<ScalarType>(DataType::INDEX);
+    });
+
 REGISTER_OP("pld.system.num_workers")
     .set_description(
         "Return the immediate-child count as scalar INT64: local devices for a HOST orchestrator, "

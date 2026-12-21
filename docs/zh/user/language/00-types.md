@@ -191,12 +191,19 @@ def layer_index(value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
 | `pl.Tensor[[shape], dtype]` | DDR | `x: pl.Tensor[[64, 128], pl.FP32]` |
 | `pl.Tile[[shape], dtype]` | 片上缓冲区（默认 Vec） | `t: pl.Tile[[64, 64], pl.FP32]` |
 | `pl.Scalar[dtype]` | 值，不是缓冲区 | `s: pl.Scalar[pl.FP32]` |
-| `pl.Array[extent, dtype]` | 核内数组 | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, dtype]` | 核内标量数组 | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, pl.Tensor[...]]` | HOST Tensor 引用数组 | `shards: pl.Array[2, pl.Tensor[[16, 16], pl.FP32]]` |
 | `pl.Tuple[T1, T2]` | — | 多值返回注解 |
 
 `pl.TaskId` 是 `pl.Scalar[pl.TASK_ID]` 的便捷别名。
 
-`pl.Array` 通常是创建出来的而不是注解出来的 —— 数组不跨函数边界，所以注解形式很少见。更新是函数式的：它产生一个新的数组值并重绑该名字，因此循环内的数组赋值和其他携带值一样是一个携带值。
+HOST 编排器可以接收多个独立绑定的 Tensor。数组长度必须为编译期正整数，所有元素的形状、
+数据类型和布局必须相同。`shards[i]` 和 `pl.array.get_element(shards, i)` 都在
+`0 <= i < extent` 范围内选取原 Tensor，保留其存储和维数。要让 CHIP 调用写入预分配的
+元素，需在数组类型外包裹 `pl.Out` 或 `pl.InOut`。禁止用 `shards[i] = value` 替换元素绑定。
+详见 [HOST 整组下发](../distributed/00-model.md#host-整组下发)。
+
+标量数组仍然局限于函数内部。标量更新产生新的数组值并重绑名字，因此循环内的数组赋值属于循环携带值。
 
 ```python
 arr = pl.array.create(16, pl.INT32)

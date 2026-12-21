@@ -740,6 +740,15 @@ class TileType(ShapedType):
         the canonical sparse ``tile_view`` storage directly.
         """
 
+class TensorArrayType(Type):
+    """Fixed-length HOST array of independently bound tensor references."""
+
+    def __init__(self, extent: int, element_type: TensorType) -> None: ...
+    @property
+    def extent(self) -> int: ...
+    @property
+    def element_type(self) -> TensorType: ...
+
 class ArrayType(ShapedType):
     """On-core array type (lives on scalar register file / C stack).
 

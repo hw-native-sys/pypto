@@ -41,7 +41,14 @@ from pypto.ir.param_info import ParamInfo
 from . import _calendar, _ring_config, tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
-from .distributed_args import bind_domain_tokens, entry_window_requirements, pack_window_args
+from .distributed_args import (
+    bind_domain_tokens,
+    bind_tensor_array,
+    entry_window_requirements,
+    pack_window_args,
+    shape_symbol_checks,
+    validate_bound_shape_symbols,
+)
 from .runner import (
     _CHIP_SWIMLANE_RECORDS_NAME,
     _apply_dispatch_overrides,
@@ -107,7 +114,7 @@ class _ValidatedShards:
     param: ParamInfo
     source: weakref.ReferenceType[StackedDeviceTensor]
     allocation_keys: tuple[tuple[int, int], ...]
-    bound: _BoundShards
+    bound: _BoundShards | tuple[Any, ...]
 
     def owners_match(self, arg: StackedDeviceTensor, buffers: dict[tuple[int, int], Any]) -> bool:
         # A freed allocation can be replaced at the same address. Never compare
@@ -450,20 +457,43 @@ class _BoundShards:
         return self.shards[index]
 
 
+class _BoundHostRows(tuple[Any, ...]):
+    """Local HOST views whose full shape exceeds the CHIP descriptor rank."""
+
+    @property
+    def shapes(self) -> tuple[int, ...]:
+        return (len(self), *self[0].shapes)
+
+
 def _bind_host_tensor(worker: Any, tensor: torch.Tensor) -> Any:
     """Bind the complete CPU view, including padding between dense rows."""
+    from simpler.task_interface import MAX_TENSOR_DIMS  # noqa: PLC0415
+
     # The descriptor carries strides and an offset, but no lazy sign bit.
     if tensor.is_neg():
         raise ValueError(
             "HOST binding cannot represent a lazy negative view. Call resolve_neg() before sharing."
         )
-    if tensor.is_contiguous():
+    if tensor.ndim <= MAX_TENSOR_DIMS and tensor.is_contiguous():
         return tensor_arg.make_tensor_arg(worker, tensor)
 
     from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
 
     if tensor.device.type != "cpu" or tensor.layout != torch.strided:
         raise ValueError("HOST binding requires strided CPU storage")
+    if tensor.ndim == MAX_TENSOR_DIMS + 1:
+        # A stacked input (e.g. a decode cache) can exceed the CHIP rank by
+        # its leading axis. Bind the storage once and name the local views.
+        if tensor.size(0) == 0:
+            raise ValueError("HOST shard binding requires nonempty strided CPU storage")
+        shape, strides = tuple(tensor.shape[1:]), tensor.stride()[1:]
+        dtype = torch_dtype_to_datatype(tensor.dtype).value
+        first = worker.make_tensor_arg(tensor, shapes=shape, strides=strides, dtype=dtype)
+        step = tensor.stride(0) * tensor.element_size()
+        return _BoundHostRows(
+            first.buffer.tensor(shape, dtype, strides=strides, byte_offset=first.byte_offset + r * step)
+            for r in range(tensor.size(0))
+        )
     return worker.make_tensor_arg(
         tensor,
         shapes=tuple(tensor.shape),
@@ -522,7 +552,10 @@ def _assemble_chip_callables(
     from ._prebuilt import BINARY_MANIFEST, BuildKind, load_prebuilt  # noqa: PLC0415
 
     ready_entry = (compiled.output_dir / BINARY_MANIFEST).is_file() and (
-        prefer_prebuilt or any(p.is_distributed for p in (vars(compiled).get("_param_infos") or ()))
+        prefer_prebuilt
+        or any(
+            p.is_distributed or p.array_extent is not None for p in (vars(compiled).get("_param_infos") or ())
+        )
     )
     if artifact_runtime is not None or ready_entry:
         chips = (
@@ -618,6 +651,14 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
             f"orchestration module is malformed — regenerate via distributed codegen."
         )
     entry_fn = entry_candidates[0]
+    if _requires_spmd(entry_fn):
+        from simpler import task_interface  # noqa: PLC0415
+
+        if not hasattr(task_interface, "SpmdTaskArgs"):
+            raise RuntimeError(
+                "This HOST entry requires Simpler SpmdTaskArgs support. "
+                "Install the matching Simpler runtime before preparing the Worker."
+            )
     if getattr(entry_fn, "_requires_host_domain", False):
         from simpler.orchestrator import Orchestrator  # noqa: PLC0415
 
@@ -627,6 +668,11 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
 
     specs = getattr(orch_module, "_intermediate_specs", None)
     return entry_fn, partial(_allocate_host_scratch, specs) if specs else None
+
+
+def _requires_spmd(entry_fn: Any) -> bool:
+    """Native SPMD expansion targets local L3 mailbox workers."""
+    return getattr(entry_fn, "_requires_spmd", False) is True
 
 
 def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
@@ -1751,7 +1797,9 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 runtime_name,
                 num_sub,
                 enable_sdma=enable_sdma,
-                use_direct_mpi=False if _uses_internal_domains(entry_fn) else None,
+                use_direct_mpi=False
+                if _uses_internal_domains(entry_fn) or _requires_spmd(entry_fn)
+                else None,
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
             _init_local_worker(w, runtime_env)
@@ -2135,6 +2183,8 @@ class DistributedWorker(Worker):
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "param_infos": tuple(infos),
+                    "has_arrays": any(p.array_extent is not None for p in infos),
+                    "shape_checks": shape_symbol_checks(infos),
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
                 }
@@ -2166,7 +2216,10 @@ class DistributedWorker(Worker):
                 and not inherited
                 and not window_sources
                 and not any(
-                    state["window_requirements"] or _uses_internal_domains(state["entry_fn"])
+                    state["window_requirements"]
+                    or state["has_arrays"]
+                    or _requires_spmd(state["entry_fn"])
+                    or _uses_internal_domains(state["entry_fn"])
                     for state in self._states.values()
                 )
             )
@@ -3186,8 +3239,10 @@ class DistributedWorker(Worker):
                     shard, f"Parameter {name!r} shard {index}", worker_id=worker_id
                 )
 
-    def _bind_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> Any:
-        """Validate ownership before binding a non-scalar to this dispatch frame."""
+    def _bind_prepared_stack(
+        self, info: ParamInfo, arg: StackedDeviceTensor, slot_id: int
+    ) -> _BoundShards | tuple[Any, ...]:
+        """Reuse validated descriptors only while the original allocations are live."""
         keys = None
         if type(arg) is StackedDeviceTensor and type(info) is ParamInfo:
             cached = self._validated_shards.get((slot_id, id(info)))
@@ -3200,20 +3255,33 @@ class DistributedWorker(Worker):
             else:
                 keys = self._local_shard_keys(arg)
 
-        if isinstance(arg, StackedDeviceTensor):
-            from pypto.ir.compiled_program import _validate_stacked_tensor  # noqa: PLC0415
+        from pypto.ir.compiled_program import (  # noqa: PLC0415
+            _validate_device_tensor,
+            _validate_stacked_tensor,
+        )
 
-            if keys is None:
-                self._validate_shard_owners(info.name, arg)
+        if keys is None:
+            self._validate_shard_owners(info.name, arg)
+        if info.array_extent is not None:
+            _validate_device_tensor(arg.shards[0], info)
+        else:
             _validate_stacked_tensor(arg, info)
-            bound = _BoundShards(
-                arg.full_shape, tuple(tensor_arg.make_tensor_arg(self._w, shard) for shard in arg.shards)
-            )
-            if keys is not None:
-                self._validated_shards[slot_id, id(info)] = _ValidatedShards(
-                    info, weakref.ref(arg), keys, bound
-                )
-            return bound
+        shards = tuple(tensor_arg.make_tensor_arg(self._w, shard) for shard in arg.shards)
+        bound = (
+            bind_tensor_array(info, shards)
+            if info.array_extent is not None
+            else _BoundShards(arg.full_shape, shards)
+        )
+        if keys is not None:
+            self._validated_shards[slot_id, id(info)] = _ValidatedShards(info, weakref.ref(arg), keys, bound)
+        return bound
+
+    def _bind_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> Any:
+        """Validate ownership before binding a non-scalar to this dispatch frame."""
+        if isinstance(arg, StackedDeviceTensor):
+            return self._bind_prepared_stack(info, arg, slot_id)
+        if info.array_extent is not None:
+            return bind_tensor_array(info, arg)
         if isinstance(arg, DeviceTensor):
             from pypto.ir.compiled_program import _validate_device_tensor  # noqa: PLC0415
 
@@ -3309,6 +3377,8 @@ class DistributedWorker(Worker):
                         tensors[info.name] = arg
                         continue
                     tensors[info.name] = self._bind_prepared_dispatch_arg(info, arg, frame.slot_id)
+                if state["shape_checks"]:
+                    validate_bound_shape_symbols(state["shape_checks"], tensors)
 
                 handle = DistributedRunHandle(
                     self, None, frame, dispatch_id, postprocess, capture_directory=capture_directory

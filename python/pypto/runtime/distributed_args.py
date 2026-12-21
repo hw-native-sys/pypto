@@ -9,6 +9,7 @@
 
 """Encode L3 argument pools and resolve external windows inside the active run."""
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -128,3 +129,125 @@ def pack_window_args(
     for scalar in contexts:
         entry_args.add_scalar(scalar)
     return entry_args, tuple(owners.values())
+
+
+def _element_dtypes(info: "ParamInfo") -> tuple[int, ...]:
+    """Map IR data types to wire enum values, including packed carrier alternatives."""
+    from simpler.task_interface import DataType as WireType  # noqa: PLC0415
+    from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
+
+    from pypto.ir.param_info import _to_torch_dtype  # noqa: PLC0415
+    from pypto.pypto_core import DataType  # noqa: PLC0415
+
+    if info.dtype == DataType.FP4E2M1X2:
+        return (WireType.FP4E2M1.value, WireType.UINT8.value)
+    if info.dtype == DataType.UINT64:
+        return (WireType.UINT64.value,)
+    dtype = _to_torch_dtype(info.dtype)
+    if dtype is not None:
+        try:
+            return (torch_dtype_to_datatype(dtype).value,)
+        except KeyError:
+            pass
+    raise TypeError(f"Tensor array {info.name!r} has unsupported Simpler dtype {info.dtype}")
+
+
+def _validate_element_layout(info: "ParamInfo", name: str, tensor: Any) -> None:
+    """Check the declared pitches and axis order without flattening a padded DEVICE view."""
+    strides: tuple[int, ...] = tensor.strides
+    shape: tuple[int, ...] = tensor.shapes
+    if info.element_strides and any(
+        required and required != actual
+        for required, actual in zip(info.element_strides, strides, strict=True)
+    ):
+        raise TypeError(f"{name} expects strides {info.element_strides}, got {strides}")
+    axes = list(reversed(range(len(shape))))
+    if info.layout in ("DN", "MX_B_DN") and len(axes) >= 2:
+        axes[0], axes[1] = axes[1], axes[0]
+    span = 1
+    for axis in axes:
+        stride = strides[axis]
+        if stride <= 0 or (shape[axis] > 1 and stride < span):
+            raise TypeError(f"{name} has invalid {info.layout} layout with strides {strides}")
+        span += stride * (shape[axis] - 1)
+
+
+def bind_tensor_array(info: "ParamInfo", value: Any) -> tuple[Any, ...]:
+    """Freeze one descriptor sequence and check each view against its local element type."""
+    from simpler.buffer import AccessMode, Tensor  # noqa: PLC0415
+
+    from pypto.pypto_core.ir import ParamDirection  # noqa: PLC0415
+
+    if not isinstance(value, (tuple, list)):
+        raise TypeError(f"Tensor array {info.name!r} requires an ordered list or tuple of Simpler tensors")
+    elements = tuple(cast(Sequence[Any], value))
+    if len(elements) != info.array_extent:
+        raise ValueError(
+            f"Tensor array {info.name!r} expects {info.array_extent} elements, got {len(elements)}"
+        )
+    allowed = _element_dtypes(info)
+    declared = info.shape or ()
+    for rank, tensor in enumerate(elements):
+        name = f"Tensor array {info.name!r} element {rank}"
+        if not isinstance(tensor, Tensor):
+            raise TypeError(f"{name} expects a registered Simpler Tensor, got {type(tensor).__name__}")
+        if tensor.dtype not in allowed:
+            raise TypeError(f"{name} expects dtype {info.dtype}, got wire dtype {tensor.dtype}")
+        shape = tensor.shapes
+        if len(shape) != len(declared) or any(
+            actual <= 0 or (required >= 0 and actual != required)
+            for actual, required in zip(shape, declared, strict=True)
+        ):
+            raise TypeError(f"{name} expects shape {tuple(declared)}, got {shape}")
+        if rank and (shape != elements[0].shapes or tensor.dtype != elements[0].dtype):
+            raise TypeError(f"{name} must match the first element's bound shape and dtype")
+        _validate_element_layout(info, name, tensor)
+        if tensor.buffer.access == AccessMode.READ and info.direction != ParamDirection.In:
+            raise ValueError(f"{name} requires writable storage for {info.direction.name}")
+        if tensor.buffer.access == AccessMode.WRITE and info.direction != ParamDirection.Out:
+            raise ValueError(f"{name} requires readable storage for {info.direction.name}")
+    return elements
+
+
+def bind_tensor_arrays(params: Sequence["ParamInfo"], tensors: dict[str, Any]) -> None:
+    """Bind HOST array parameters in a per-submission frame, before publishing the callback."""
+    for info in params:
+        if info.array_extent is not None:
+            tensors[info.name] = bind_tensor_array(info, tensors.get(info.name))
+    validate_bound_shape_symbols(shape_symbol_checks(params), tensors)
+
+
+_ShapeCheck = tuple["ParamInfo", tuple[tuple[int, int], ...]]
+
+
+def shape_symbol_checks(params: Sequence["ParamInfo"]) -> tuple[_ShapeCheck, ...]:
+    """Select shared dynamic extents once per signature, retaining dense input rank checks."""
+    counts = Counter(symbol for p in params for symbol in p.shape_symbols if symbol)
+    checks: list[_ShapeCheck] = []
+    for info in params:
+        if not info.shape_symbols:
+            continue
+        axes = tuple(
+            (axis, symbol) for axis, symbol in enumerate(info.shape_symbols) if symbol and counts[symbol] > 1
+        )
+        # Array element rank was already checked at binding.
+        if axes or info.array_extent is None:
+            checks.append((info, axes))
+    return tuple(checks)
+
+
+def validate_bound_shape_symbols(checks: tuple[_ShapeCheck, ...], tensors: dict[str, Any]) -> None:
+    """Check shared dimensions against this invocation's actual shapes."""
+    symbols: dict[int, int] = {}
+    for info, axes in checks:
+        value = tensors[info.name]
+        shape = value[0].shapes if info.array_extent is not None else value.shapes
+        if len(shape) != len(info.shape_symbols):
+            raise TypeError(f"Parameter {info.name!r} expects rank {len(info.shape_symbols)}, got {shape}")
+        for axis, symbol in axes:
+            actual = shape[axis]
+            if symbols.setdefault(symbol, actual) != actual:
+                raise ValueError(
+                    f"Parameter {info.name!r} axis {axis} must share dynamic extent {symbols[symbol]}, "
+                    f"got {actual}"
+                )

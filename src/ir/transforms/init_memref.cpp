@@ -729,6 +729,10 @@ class InitMemRefMutator : public IRMutator {
         program_(std::move(program)),
         align_vectors_(align_vectors) {}
 
+  // Rebind shape expressions such as tensor.dim(input, 0) to the same
+  // parameters used by the rewritten body and output types.
+  using IRMutator::RemapTypeViaVisitor;
+
   /// The MemRef a user binding asks for, sized to the slot it selects.
   /// Returns nullopt when `type` carries no binding.
   std::optional<MemRefPtr> UserBoundMemRef(const TypePtr& type) const {
@@ -1539,6 +1543,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   auto result_func = MutableCopy(normalized_func);
   result_func->params_ = new_params;
   result_func->body_ = new_body;
+  for (auto& type : result_func->return_types_) type = mutator.RemapTypeViaVisitor(type);
   // The custom function rebuild bypasses IRMutator::VisitFunction. Keep
   // parameter-valued attrs (including external return contracts) attached to
   // the fresh Vars whose tensor types now carry memory references.

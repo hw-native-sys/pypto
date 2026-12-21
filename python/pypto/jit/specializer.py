@@ -531,6 +531,8 @@ def _collect_annotation_dynamic_dims_cached(
         annotation = param.annotation
         if resolved_hints is not None and name in resolved_hints:
             annotation = resolved_hints[name]
+        if isinstance(annotation, _LangArray):
+            annotation = annotation.dtype
         if not isinstance(annotation, Tensor):
             continue
         shape = annotation.shape
@@ -584,6 +586,8 @@ def _build_tensor_annotation(
     if layout_slot is not None:
         slots.append(layout_slot)
     inner = f"{head}[{', '.join(slots)}]"
+    if meta.array_extent is not None:
+        inner = f"pl.Array[{meta.array_extent}, {inner}]"
     if is_inout:
         return f"pl.InOut[{inner}]"
     return f"pl.Out[{inner}]" if is_out else inner
@@ -702,6 +706,27 @@ def _contains_tile_annotation(annotation: Any) -> bool:
     return elements is not None and any(_contains_tile_annotation(element) for element in elements)
 
 
+def _array_annotation_source(annotation: _LangArray, metas: Mapping[str, TensorMeta], name: str) -> str:
+    """A type alias can hide the Array subscription from the AST classifier."""
+    if isinstance(annotation.dtype, _LangTensor):
+        direction = getattr(annotation, "_param_direction", None)
+        return _build_tensor_annotation(metas[name], is_out=direction == "Out", is_inout=direction == "InOut")
+    assert annotation.dtype is not None
+    return f"pl.Array[{annotation.extent}, {values.array_dtype_str(annotation.dtype)}]"
+
+
+def _inline_array_ir_type(annotation: _LangArray, path: tuple[int, ...]) -> _ir.Type | None:
+    """Render an annotation alias using the array kind determined by its element."""
+    if annotation.dtype is None or annotation.extent is None:
+        return None
+    if isinstance(annotation.dtype, _LangTensor):
+        element = _inline_annotation_ir_type(annotation.dtype, path)
+        return (
+            _ir.TensorArrayType(annotation.extent, element) if isinstance(element, _ir.TensorType) else None
+        )
+    return _ir.ArrayType(annotation.dtype, annotation.extent)
+
+
 def _inline_annotation_ir_type(annotation: Any, path: tuple[int, ...] = ()) -> _ir.Type | None:
     """Build canonical inline annotation types, retaining mixed Tuple elements."""
     elements = _tuple_annotation_elements(annotation)
@@ -722,9 +747,7 @@ def _inline_annotation_ir_type(annotation: Any, path: tuple[int, ...] = ()) -> _
     if isinstance(annotation, _LangScalar):
         return _ir.ScalarType(annotation.dtype) if annotation.dtype is not None else None
     if isinstance(annotation, _LangArray):
-        if annotation.dtype is None or annotation.extent is None:
-            return None
-        return _ir.ArrayType(annotation.dtype, annotation.extent)
+        return _inline_array_ir_type(annotation, path)
     # Tensor subclasses can carry a different IR object kind. Do not
     # silently erase that contract when retaining a mixed Tuple.
     if not isinstance(annotation, (_LangTile, _LangTensor)) or (
@@ -2093,6 +2116,14 @@ def _is_tensor_annotation(node: ast.expr) -> bool:
     if isinstance(node, ast.Attribute):
         return node.attr in ("Tensor", "DistributedTensor")
     if isinstance(node, ast.Subscript):
+        if (isinstance(node.value, ast.Attribute) and node.value.attr == "Array") or (
+            isinstance(node.value, ast.Name) and node.value.id == "Array"
+        ):
+            return (
+                isinstance(node.slice, ast.Tuple)
+                and len(node.slice.elts) == 2
+                and _is_tensor_annotation(node.slice.elts[1])
+            )
         return _is_tensor_annotation(node.value)
     return False
 
@@ -2531,9 +2562,7 @@ class Specializer:
                 continue
             ann_obj = _eval_annotation(ast.unparse(arg.annotation), ann_globals)
             if isinstance(ann_obj, _LangArray) and ann_obj.extent is not None and ann_obj.dtype is not None:
-                extra_param_anns[arg.arg] = (
-                    f"pl.Array[{ann_obj.extent}, {values.array_dtype_str(ann_obj.dtype)}]"
-                )
+                extra_param_anns[arg.arg] = _array_annotation_source(ann_obj, ctx.tensor_meta, arg.arg)
             elif _contains_tile_annotation(ann_obj):
                 # Keep the declared type independently of the function kind.
                 # Inlining reuses the caller's actual Tile without a Tile copy.

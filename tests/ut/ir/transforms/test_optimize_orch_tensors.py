@@ -2671,6 +2671,38 @@ class Program:
             with pytest.raises(ValueError, match="static physical strides"):
                 passes.optimize_orch_tensors()(program)
 
+    def test_host_spmd_rebinds_packed_pitch_before_rank_selection(self, tmp_path):
+        cpp = tmp_path / "external.cpp"
+        cpp.write_text('extern "C" void kernel_entry(long long* args) {}\n')
+        # HOST and the wrapper spell the width with independent symbols.
+        # The slice preserves the full local pitch on both ranks.
+        Before = pl.parse_program(f"""
+W = pl.dynamic("W")
+S = pl.dynamic("S")
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV, external_source={str(cpp)!r})
+    def kernel(self, x: pl.Tensor[[8, S], pl.FP32]):
+        ...
+
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def chip(self, x: pl.Tensor[[8, S], pl.FP32]):
+        self.kernel(x)
+
+    @pl.function(type=pl.FunctionType.Spmd)
+    def group(self, batch: pl.Tensor[[2, 8, S], pl.FP32]):
+        pl.func_attr({{"dispatch_level": "HOST"}})
+        r = pld.rank_idx()
+        slab = batch[r]
+        self.chip(slab)
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, x: pl.Tensor[[2, 8, W], pl.FP32]):
+        self.group(x, attrs={{"workers": [1, 0]}})
+""")
+        After = passes.optimize_orch_tensors()(Before)
+        ir.assert_structural_equal(After, Before)
+
     def test_packed_rank_slice_crosses_orchestration_and_graph(self):
         program = pl.parse_program("""
 W = pl.dynamic("W")

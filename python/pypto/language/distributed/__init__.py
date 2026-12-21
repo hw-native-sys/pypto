@@ -38,6 +38,9 @@ plus 2-segment unified-dispatch short form, just like ``pl``):
   ``pld.CommEngine.URMA``, ``pld.CommEngine.CCU_SCHED`` and ``pld.CommEngine.CCU_MS``.
 """
 
+from contextlib import AbstractContextManager
+
+from pypto.language.typing import Scalar
 from pypto.pypto_core.ir import (
     AsyncSubmitMode,
     AtomicType,
@@ -54,6 +57,7 @@ from .op import (
     nranks,
     num_workers,
     rank,
+    rank_idx,
     remote_load,
     remote_store,
     system,
@@ -63,6 +67,17 @@ from .op import (
     world_size,
 )
 from .typing import CommCtx, DistributedTensor
+
+
+def spmd(workers: int | list[int], *, deps: list[Scalar] | None = None) -> AbstractContextManager[Scalar]:
+    """Submit one CHIP call to each worker in order from a HOST orchestrator.
+
+    A positive integer selects workers from zero up to the given count.
+    ``rank_idx()`` indexes the ordered list. An optional ``as tid`` captures
+    completion of the entire group for use in later ``deps=`` arguments.
+    """
+    raise RuntimeError("pld.spmd() is only valid in a HOST orchestration DSL body")
+
 
 __all__ = [
     "AsyncSubmitMode",
@@ -79,8 +94,10 @@ __all__ = [
     "nranks",
     "num_workers",
     "rank",
+    "rank_idx",
     "remote_load",
     "remote_store",
+    "spmd",
     "system",
     "tensor",
     "tile",

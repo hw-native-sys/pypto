@@ -270,6 +270,11 @@ TypePtr IRMutator::RemapTypeViaVisitor(const TypePtr& type) {
   // accordingly. Copy-on-write inside CloneTypeWithMemRefAndRemapExprs is the
   // load-bearing no-op short-circuit — it returns the original type when no
   // embedded expression actually changes.
+  if (auto array = As<TensorArrayType>(type)) {
+    auto element = RemapTypeViaVisitor(array->element_type_);
+    if (element == array->element_type_) return type;
+    return std::make_shared<TensorArrayType>(array->extent_, As<TensorType>(element));
+  }
   if (auto tuple_type = As<TupleType>(type)) {
     std::vector<TypePtr> new_types;
     new_types.reserve(tuple_type->types_.size());

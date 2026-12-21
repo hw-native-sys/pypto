@@ -139,6 +139,18 @@ class TypeChecker : public IRVisitor {
   void VisitExpr(const ExprPtr& expr) override;
   void VisitExpr_(const CallPtr& op) override;
   void VisitExpr_(const SubmitPtr& op) override;
+  void VisitStmt_(const SpmdScopeStmtPtr& op) override {
+    const bool enclosing = host_spmd_;
+    if (op->HasAttr(kAttrWorkers)) {
+      if (host_spmd_ || !func_ || func_->level_ != Level::HOST || func_->role_ != Role::Orchestrator) {
+        RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                    "pld.spmd requires a HOST orchestrator outside any launch", op->span_);
+      }
+      host_spmd_ = true;
+    }
+    IRVisitor::VisitStmt_(op);
+    host_spmd_ = enclosing;
+  }
   void VisitStmt_(const ReturnStmtPtr& op) override;
   void VisitLoopStmt_(const LoopStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
@@ -151,6 +163,7 @@ class TypeChecker : public IRVisitor {
   ProgramPtr program_;
   /// The function being checked; its body is where a dispatch argument is traced.
   FunctionPtr func_;
+  bool host_spmd_ = false;
   /// Every value each Var can hold in ``func_``, and ``func_``'s parameters,
   /// built on first use for layout checks.
   std::unordered_map<const Var*, std::vector<ExprPtr>> var_values_;
@@ -214,6 +227,7 @@ void TypeChecker::RecordError(typecheck::ErrorType type, const std::string& mess
 void TypeChecker::VisitFunction(const FunctionPtr& func) {
   if (!func) return;
   func_ = func;
+  host_spmd_ = IsHostSpmd(func);
   var_values_.clear();
   func_params_.clear();
   var_values_built_ = false;
@@ -552,6 +566,7 @@ NzDispatchArg TypeChecker::ClassifyNzDispatchArg(const ExprPtr& arg) {
   // Any producer other than a slice (a reshape, a fresh tensor) re-associates
   // the axes in ways this check does not follow, so it is not trusted.
   auto call = As<Call>(arg);
+  if (IsOp(call, "tensor_array.get_element")) return ClassifyNzDispatchArg(call->args_[0]);
   if (!call || !IsOp(call, "tensor.slice")) return NzDispatchArg::kUntraced;
   if (!SliceKeepsMatrixWhole(call)) return NzDispatchArg::kWindow;
   return ClassifyNzDispatchArg(call->args_[0]);
@@ -708,9 +723,16 @@ void TypeChecker::VisitExpr_(const CallPtr& op) {
                     op->span_);
       }
     }
+    if (IsOp(op, "dist.rank_idx") && !host_spmd_) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH, "pld.rank_idx requires a pld.spmd scope",
+                  op->span_);
+    }
     CheckCcuArguments(op->args_, op->span_);
-    CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
-    CheckCallArgTypes(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
+    // The wrapper owns placement for the CHIP call, including the same
+    // whole-matrix ND-to-NZ boundary as an explicit worker dispatch.
+    const bool dispatch = op->HasAttr(kAttrWorker) || host_spmd_;
+    CheckCallArgLayouts(op->op_, op->args_, op->span_, dispatch);
+    CheckCallArgTypes(op->op_, op->args_, op->span_, dispatch);
   }
   IRVisitor::VisitExpr_(op);
 }
@@ -726,6 +748,10 @@ void TypeChecker::VisitExpr_(const SubmitPtr& op) {
 
 void TypeChecker::ValidateTypeValidShape(const TypePtr& type, const std::string& context, const Span& span) {
   if (!type) return;
+  if (auto array = As<TensorArrayType>(type)) {
+    ValidateTypeValidShape(array->element_type_, context, span);
+    return;
+  }
 
   if (auto tuple_type = As<TupleType>(type)) {
     for (size_t i = 0; i < tuple_type->types_.size(); ++i) {

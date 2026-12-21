@@ -124,6 +124,7 @@ DEFINE_KIND_TRAIT(RegType, ObjectKind::RegType)
 DEFINE_KIND_TRAIT(TensorType, ObjectKind::TensorType)
 DEFINE_KIND_TRAIT(DistributedTensorType, ObjectKind::DistributedTensorType)
 DEFINE_KIND_TRAIT(TileType, ObjectKind::TileType)
+DEFINE_KIND_TRAIT(TensorArrayType, ObjectKind::TensorArrayType)
 DEFINE_KIND_TRAIT(ArrayType, ObjectKind::ArrayType)
 DEFINE_KIND_TRAIT(TupleType, ObjectKind::TupleType)
 DEFINE_KIND_TRAIT(MemRefType, ObjectKind::MemRefType)
@@ -246,6 +247,7 @@ struct KindTrait<Type> {
                                          ObjectKind::DistributedTensorType,
                                          ObjectKind::TileType,
                                          ObjectKind::ArrayType,
+                                         ObjectKind::TensorArrayType,
                                          ObjectKind::TupleType,
                                          ObjectKind::WindowBufferType,
                                          ObjectKind::CommCtxType,

@@ -54,6 +54,7 @@ from pypto.runtime.distributed_runner import (
     _clear_dfx_dispatch_dirs,
     _collect_l3_swimlane,
     _construct_worker,
+    _load_orch_entry,
     _make_call_config,
     _register_callables,
     _submit_dispatch,
@@ -184,6 +185,7 @@ def patched_setup():
     simpler = ModuleType("simpler")
     simpler.__path__ = []
     task_interface = ModuleType("simpler.task_interface")
+    setattr(task_interface, "MAX_TENSOR_DIMS", 5)
     setattr(task_interface, "TaskArgs", MagicMock)
     setattr(task_interface, "DataType", SimpleNamespace(UINT8=object(), INT32=object()))
     setattr(task_interface, "RuntimeEnv", SimpleNamespace)
@@ -368,6 +370,77 @@ class TestSetupOnce:
         m["construct"].assert_called_once()
         assert m["worker"].init.call_count == 1
         rt.close()
+
+
+def test_tensor_array_frame_owns_ordered_bindings(patched_setup, monkeypatch):
+    """Two in-flight submissions retain separate snapshots even after list mutation."""
+    from pypto.runtime import distributed_args  # noqa: PLC0415
+
+    param = _ParamInfo("w", ParamDirection.In, [4], DataType.FP32, array_extent=2)
+    compiled = _fake_compiled([param], [])
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    backend = sys.modules["simpler.buffer"]
+    monkeypatch.setattr(backend, "Tensor", SimpleNamespace, raising=False)
+    monkeypatch.setattr(backend, "AccessMode", SimpleNamespace(READ="R", WRITE="W"))
+    monkeypatch.setattr("pypto.runtime.distributed_args._element_dtypes", lambda _info: (0,))
+
+    def wire(_worker, shard):
+        return SimpleNamespace(buffer=shard.buffer, shapes=shard.shape, strides=(1,), dtype=0)
+
+    submit = patched_setup["submit_dispatch"]
+    handles = [_ControlledNativeHandle(), _ControlledNativeHandle()]
+    submit.side_effect = handles
+    with patch.object(tensor_arg, "make_tensor_arg", wire), DistributedWorker(compiled) as rt:
+        shards = [_resident(rt, (4,), worker_id=i) for i in [1, 0]]
+        for shard in shards:
+            assert shard.buffer is not None
+            shard.buffer.access = "R"
+        stacked = StackedDeviceTensor(shards, (2, 4), [1, 0])
+        with pytest.raises(TypeError, match="ordered list or tuple"):
+            rt(torch.zeros(2, 4).share_memory_())
+        with pytest.raises(ValueError, match="expects 2"):
+            rt([wire(None, shards[0])])
+        submit.assert_not_called()
+        first = rt.submit(compiled, stacked)
+        try:
+            original = submit.call_args.args[2]["w"]
+            assert isinstance(original, tuple)
+            assert [t.buffer for t in original] == [shard.buffer for shard in shards]
+            edited = list(reversed(original))
+            second = rt.submit(compiled, edited)
+            edited.clear()
+            assert submit.call_args.args[2]["w"] == tuple(reversed(original))
+            assert submit.call_args_list[0].args[2]["w"] == original
+        finally:
+            for handle in handles:
+                handle.complete()
+        first.result()
+        second.result()
+        # A stack can reuse its validated tuple within the same dispatch slot.
+        # User lists still bind anew, and freeing any shard invalidates the hit.
+        cached = rt._bind_prepared_dispatch_arg(param, stacked, 0)
+        with patch(
+            "pypto.runtime.distributed_runner.bind_tensor_array", wraps=distributed_args.bind_tensor_array
+        ) as bind:
+            assert rt._bind_prepared_dispatch_arg(param, stacked, 0) is cached
+            bind.assert_not_called()
+            assert rt._bind_prepared_dispatch_arg(param, list(reversed(original)), 0) == tuple(
+                reversed(original)
+            )
+            bind.assert_called_once()
+        rt.free_tensor(shards[0], worker_id=1)
+        with pytest.raises(ValueError, match="shard 0"):
+            rt(stacked)
+        assert submit.call_count == 2
+
+
+def test_spmd_preflight_requires_template_support(tmp_path, patched_setup):
+    entry = tmp_path / "orchestration" / "host_orch.py"
+    entry.parent.mkdir()
+    entry.write_text("def host(): pass\nhost._pypto_distributed_entry = True\nhost._requires_spmd = True\n")
+    with pytest.raises(RuntimeError, match="SpmdTaskArgs"):
+        _load_orch_entry(tmp_path)
+    patched_setup["construct"].assert_not_called()
 
 
 class TestAsyncDispatchHandle:

@@ -383,6 +383,35 @@ def test_shared_collective_verifies_and_roundtrips_each_calls_tensor_shapes():
     ir.assert_structural_equal(result, pl.parse_program(ir.python_print(result)))
 
 
+@pytest.mark.parametrize(
+    "expression,valid", [("stack[r]", True), ("weights[r]", True), ("rows[:256, :]", False)]
+)
+def test_spmd_nz_requires_whole_matrices_before_and_after_outlining(expression, valid):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, w: pl.Tensor[[256, 256], pl.BF16, pl.NZ]):
+        pass
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, stack: pl.Tensor[[2, 256, 256], pl.BF16],
+             weights: pl.Array[2, pl.Tensor[[256, 256], pl.BF16]], rows: pl.Tensor[[512, 256], pl.BF16]):
+        with pld.spmd(2):
+            r = pld.rank_idx()
+            self.chip({expression})
+""")
+    diagnostics = _verify(program)
+    if valid:
+        assert diagnostics == []
+        outlined = passes.outline_cluster_scopes()(
+            passes.flatten_call_expr()(passes.convert_to_ssa()(program))
+        )
+        assert _verify(outlined) == []
+    else:
+        assert len(diagnostics) == 1 and diagnostics[0].error_code == _LAYOUT_MISMATCH
+
+
 def test_dispatch_accepts_a_leading_axis_shard_for_an_nz_parameter():
     """Each rank's plane of a per-shard-packed stack is itself NZ-packed."""
 

@@ -705,7 +705,7 @@ class UpwardExposedUseCollector : public IRVisitor {
     std::unordered_set<const Var*> descriptor_bound;
     var_collectors::VarDefUseCollector dependencies;
     for (const Var* var : ordered) {
-      if (auto type = AsTensorTypeLike(var->GetType())) {
+      if (auto type = CaptureTensorShapeType(var->GetType())) {
         for (const auto& dim : type->shape_) {
           if (auto symbol = DescriptorBoundSymbol(dim)) descriptor_bound.insert(symbol.get());
           dependencies.VisitExpr(dim);
@@ -795,7 +795,7 @@ class UpwardExposedUseCollector : public IRVisitor {
       // A retained tensor.dim in a captured type names another tensor. Capture
       // that tensor before its dependent parameter so the outlined signature
       // is self-contained. Bare dimension symbols remain signature-bound.
-      if (auto type = AsTensorTypeLike(var->GetType())) {
+      if (auto type = CaptureTensorShapeType(var->GetType())) {
         TensorTypeDependencyCollector dependencies;
         for (const auto& dim : type->shape_) dependencies.VisitExpr(dim);
         for (const Var* dependency : dependencies.tensors) RecordUse(dependency);
@@ -2551,6 +2551,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // spec belongs to the launch site, never to the outlined callee (see
   // ``kAttrCoreNum`` for why).
   auto spmd_scope = As<SpmdScopeStmt>(op);
+  const bool host_spmd = spmd_scope && spmd_scope->HasAttr(kAttrWorkers);
+  if (host_spmd) outlined_attrs.emplace_back(kAttrDispatchLevel, std::string("HOST"));
   if (auto incore = As<InCoreScopeStmt>(op)) {
     append_split_attr(incore->split_);
     append_slot_num_attr();
@@ -2760,6 +2762,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     call_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
   }
   if (scope_prestage_roots) call_attrs.emplace_back(kAttrPrestageRoots, true);
+  if (host_spmd) call_attrs.emplace_back(kAttrWorkers, op->GetAttr<std::vector<int32_t>>(kAttrWorkers));
 
   // Explicit task IDs and dependencies require Submit. Otherwise emit a plain Call.
   ExprPtr synthesised_call_expr;
@@ -2771,7 +2774,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     synthesised_call_expr = std::make_shared<Submit>(
         global_var, call_args, std::move(submit_deps), std::vector<std::pair<std::string, std::any>>{},
         std::move(call_attrs), call_return_type, op->span_,
-        /*core_num=*/spmd_scope ? std::optional<ExprPtr>(spmd_scope->core_num_) : std::nullopt,
+        /*core_num=*/spmd_scope && !host_spmd ? std::optional<ExprPtr>(spmd_scope->core_num_) : std::nullopt,
         /*sync_start=*/spmd_scope && spmd_scope->sync_start_,
         /*allow_early_resolve=*/scope_allow_early_resolve,
         /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt);
@@ -2779,7 +2782,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     // Launch spec last: the printer emits bespoke keys first and the rest in
     // ``attrs_`` order, and a reparse rebuilds them in printed order — so
     // appending keeps the dispatch structurally equal across print -> parse.
-    if (spmd_scope) {
+    if (spmd_scope && !host_spmd) {
       call_attrs.emplace_back(kAttrCoreNum, ExprPtr(spmd_scope->core_num_));
       if (spmd_scope->sync_start_) {
         call_attrs.emplace_back(kAttrSyncStart, true);

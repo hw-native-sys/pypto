@@ -638,6 +638,19 @@ x = arr[i]          # desugars to: x = pl.array.get_element(arr, i)
 The parser rebinds the LHS variable on `arr[i] = v` so subsequent reads see the
 updated array — same idiom as the Tensor/Tile subscript-write sugar.
 
+### TensorArrayType
+
+`pl.Array[N, pl.Tensor[shape, dtype]]` declares a fixed-length collection of
+independently bound tensor references. In C++ use `TensorArrayType(extent, element_type)`.
+The positive integer extent and the complete element type participate in equality,
+hashing and serialization. Each element keeps its own buffer identity and view.
+The container has no shared MemRef. A selection has exactly the element rank.
+
+Only HOST orchestrators and their outlined HOST SPMD wrappers can accept the
+array. `pl.Out` and `pl.InOut` refer to existing element storage. Element rebinding,
+window elements, nested arrays and returning a whole array are unsupported.
+See [HOST dispatch](../passes/11-outline_cluster_scopes.md) for rank selection.
+
 ### TupleType
 
 Heterogeneous tuple of types.

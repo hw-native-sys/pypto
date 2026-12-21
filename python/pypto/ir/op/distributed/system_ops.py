@@ -79,6 +79,11 @@ def defer_wait_event(event: Expr, session: Expr | None = None, *, span: Span | N
     return _ir_core.create_op_call("pld.system.defer_wait_event", args, {}, actual_span)
 
 
+def rank_idx(*, span: Span | None = None) -> Call:
+    """Build the logical INDEX of the current HOST SPMD member."""
+    return _ir_core.create_op_call("dist.rank_idx", [], {}, _get_span_or_capture(span, frame_offset=1))
+
+
 def num_workers(*, span: Span | None = None) -> Call:
     """Build the orchestration immediate-child count query, returning INT64.
 
@@ -212,6 +217,7 @@ __all__ = [
     "nranks",
     "num_workers",
     "rank",
+    "rank_idx",
     "wait",
     "wait_event",
     "world_size",
