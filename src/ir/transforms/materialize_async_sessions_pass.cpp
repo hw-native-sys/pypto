@@ -163,6 +163,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/session_origin.h"
+#include "src/ir/transforms/utils/urma_workspaces.h"
 
 namespace pypto {
 namespace ir {
@@ -610,6 +611,21 @@ Pass MaterializeAsyncSessions() {
     // MutableCopy'd functions. Nothing here queries lineage after the plans are built, and a
     // freed Function address could be recycled by a later MutableCopy.
     const auto plans = BuildWindowIdentityPlans(result);
+    // Trace the proof on the original graph. Keep SessionKey window-specific
+    // until the optimizer and both legality checks enable cross-window reuse.
+    if (LoggerManager::GetLevel() <= LogLevel::DEBUG) {
+      UrmaWorkspaces workspaces(program, plans);
+      for (const auto& [gv, func] : program->functions_) {
+        if (!func) continue;
+        auto plan = plans.find(func->name_);
+        if (plan == plans.end()) continue;
+        for (size_t index : plan->second.dist_param_indices) {
+          const auto& window = func->params_[index];
+          LOG_DEBUG << "MaterializeAsyncSessions: " << func->name_ << "." << window->name_hint_
+                    << " URMA workspace class " << workspaces.ClassOf(func->name_, window.get());
+        }
+      }
+    }
     for (auto& [gvar, func] : result->functions_) {
       if (!func || !func->body_) continue;
       // Only an InCore body issues explicit-session transfers. An orchestration function can still hold

@@ -34,6 +34,17 @@ session 背后的 window 由 `SessionOrigins`（`src/ir/transforms/utils/session
 
 Pass 只删除调用，不会复制或新建 session，从而保留 `make_session` 的 `set_no_duplicate()` lane 语义。未绑定结果的 `EvalStmt` 没有可被后续操作引用的结果，不参与复用。
 
+## URMA 工作区诊断
+
+[工作区分析](../../../../src/ir/transforms/utils/urma_workspaces.cpp) 将在所有调用点都共享同一 URMA 工作区的分布式形参划入同一组。
+每个已物化且启用 `urma` 引擎的 HOST 作用域各自建立一个初始分组。分析沿 `Call` 和 `Submit` 追踪别名、视图和返回的窗口。
+如果一次调用传入的两个窗口都来自域 A，另一次都来自域 B，这对形参仍满足条件。
+只要一次调用的两个窗口来自不同域，或任一绑定未知，就无法证明它们共享工作区。
+
+在调试日志级别下，Pass 输出每个形参的工作区组号。组号仅在同一函数内可比。
+零表示未知，即使两个组号都是零也无法证明共享。验证器和上下文物化 Pass 在跨窗口诊断中报告分析结果。
+每个使用方按需分析当前程序。URMA 跨窗口会话复用仍未启用，每笔传输保留各自的远端上下文、地址和偏移。
+
 ## 流水线位置
 
 紧跟 [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)，并在 [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 之前运行。此时通信域和 engine 已确定，而需要保留 session 身份的 host dispatch 结构尚未被降低。
@@ -51,7 +62,7 @@ Pass 产生的 `AsyncSessionsMaterialized` 属性检查四件事：
 1. 每个显式 session 参数都在同一函数中引用更早的 `make_session` 结果；
 2. 每个 Tensor 或 Tile 事件提交都带有完成模式，且与其 event 的消费者一致；`NoCqe` 提交没有消费者，被归类为 `"wait"`；
 3. 事件的 wait 指明了提交该传输的 session；
-4. 传输的远端端点——GET 的源、PUT 的目的，包括 view——与其 session 所基于的 window 解析到同一个 distributed tensor。
+4. URMA 传输的远端端点——GET 的源、PUT 的目的，包括 view——与其 session 所基于的 window 解析到同一个 distributed tensor。RDMA 在提交时检查已注册窗口是否与会话所属域一致。
 
 其中 (2) 与 (3) 只有在本 Pass 运行之后才成立。因此该属性**不**在 `GetDefaultVerifyProperties()` 中：显式的降低前 `run_verifier()` 必须继续接受用户书写的单参数 `pld.system.wait_event(e)`，而补全该形式的正是本 Pass。它仍保留在 `GetVerifiedProperties()` 中，因此流水线只在 Pass 声明产生该属性的位置检查它，而不会更早。
 
