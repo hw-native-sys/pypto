@@ -685,9 +685,14 @@ ReuseMap IdentifyReuseOpportunities(
       const uint64_t reserved_start = rit != reserved_end_by_space.end() ? rit->second : 0;
       auto footprint = [&](const std::vector<PackedBuffer>& bufs) {
         SpaceFootprint fp(space, *alloc_policy, reserved_start);
-        for (const auto& buf : bufs) {
-          (void)fp.OpenBuffer(buf.capacity);
-        }
+        auto is_ring = [&](const PackedBuffer& buf) {
+          return std::any_of(buf.members.begin(), buf.members.end(), [&](const PackedMember& member) {
+            const auto& var = lifetimes[member.interval_index].variable;
+            const auto ref = GetTypeMemRef(var->GetType());
+            return ref && (*ref)->slot_count_ > 1;
+          });
+        };
+        fp.VisitBuffers(bufs, is_ring, [&](const PackedBuffer& buf) { (void)fp.OpenBuffer(buf.capacity); });
         return fp.HighWater();
       };
       auto retry_with_subranges = [&]() {

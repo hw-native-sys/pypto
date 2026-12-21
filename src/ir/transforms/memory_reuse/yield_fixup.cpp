@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -38,12 +39,14 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/tile_buf_signature.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -198,6 +201,14 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   StmtPtr Run(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
     if (canonical_branch_storage_) names_.Collect(body, parameters);
+    // The legacy pipeline also tags rotating loads. Its subview protocol
+    // must keep the original carry addresses and backedge copies.
+    if (fixup_if_stmts_ && !canonical_branch_storage_ && !selections_) {
+      const auto* ctx = PassContext::Current();
+      const auto* target = ctx && ctx->GetEnableSoftwarePipeline() ? ctx->TryGetBackend() : nullptr;
+      const auto* spec = target ? target->GetExtension<backend::AscendLocalSoftwarePipelineSpec>() : nullptr;
+      forward_carries_ = spec && spec->supports_continuous_ring;
+    }
     if (selections_) {
       for (const auto& [old_var, replacement] : selections_->tiles) {
         var_remap_[old_var] = replacement;
@@ -221,6 +232,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto result = IRMutator::VisitStmt_(op);
     if (fixup_if_stmts_ && !canonical_branch_storage_ && !selections_) {
+      if (forward_carries_) {
+        if (auto base = GetPinnedAllocBase(op)) pinned_bases_.insert(base.get());
+      }
       const auto assignment = As<AssignStmt>(result);
       RecordBranchView(assignment->var_, assignment->value_);
     }
@@ -269,7 +283,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return std::make_shared<AssignStmt>(new_var, assignment->value_, assignment->span_);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return FixupLoop(op); }
+  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
+    if (forward_carries_ && !op->iter_args_.empty() && op->GetAttr<int>(kSoftwarePipelineSlotsAttr, 0) == 2) {
+      return FixupLoop(ForwardPipelineCarries(op));
+    }
+    return FixupLoop(op);
+  }
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return FixupLoop(op); }
 
   template <typename LoopPtr>
@@ -615,6 +634,149 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   bool fixup_if_stmts_ = true;
   bool canonical_branch_storage_ = false;
+  bool forward_carries_ = false;
+  std::set<const Var*> pinned_bases_;
+
+  // A final vector result can be hidden behind a layout-only reshape. Writing it
+  // directly to the carry avoids a backedge copy that extends the lifetime of a
+  // temporary (often a reused load buffer) to the very end of the iteration.
+  ForStmtPtr ForwardPipelineCarries(const ForStmtPtr& loop) const {
+    auto stmts = loop->body_->stmts_->stmts_;
+    auto yields = loop->body_->yield_values_;
+    bool rotating_load = false;
+    for (const auto& stmt : stmts) {
+      auto a = As<AssignStmt>(stmt);
+      if (!a) return loop;
+      auto call = As<Call>(a->value_);
+      auto tile = GetTileTypeWithMemRef(a->var_->GetType());
+      if (tile && GetDefinedMemRef(tile)->slot_count_ > 1 && call && IsOp(call, "tile.load") &&
+          call->GetAttr<bool>(kSoftwarePipelineSlotsAttr, false)) {
+        rotating_load = true;
+      }
+    }
+    if (!rotating_load) return loop;
+
+    auto plain = [&](const ExprPtr& value) -> TileTypePtr {
+      auto tile = GetTileTypeWithMemRef(value->GetType());
+      if (!tile || tile->GetMemorySpace() != MemorySpace::Vec || tile->shape_.size() != 2 ||
+          !As<ConstInt>(tile->shape_[0]) || !As<ConstInt>(tile->shape_[1])) return nullptr;
+      auto mem = GetDefinedMemRef(tile);
+      auto offset = As<ConstInt>(mem->byte_offset_);
+      if (mem->slot_count_ != 1 || pinned_bases_.count(mem->base_.get()) || !offset || offset->value_ != 0)
+        return nullptr;
+      return tile;
+    };
+    auto touches = [](const memref_collectors::MemRefWithSpaceCollector& uses, const MemRefPtr& mem) {
+      return std::any_of(uses.memrefs.begin(), uses.memrefs.end(),
+                         [&](const auto& ref) { return ref.first->base_ == mem->base_; });
+    };
+    bool changed = false;
+    for (size_t i = 1; i < stmts.size(); ++i) {
+      auto view = As<AssignStmt>(stmts[i]);
+      auto reshape = As<Call>(view->value_);
+      if (!reshape || !IsOp(reshape, "tile.reshape") || reshape->args_.empty()) continue;
+      auto def = As<AssignStmt>(stmts[i - 1]);
+      auto compute = As<Call>(def->value_);
+      if (!compute || reshape->args_[0] != def->var_ ||
+          !(IsOp(compute, "tile.add") || IsOp(compute, "tile.sub") || IsOp(compute, "tile.mul"))) continue;
+      auto pos = std::find(yields.begin(), yields.end(), view->var_);
+      if (pos == yields.end()) continue;
+      const auto index = static_cast<size_t>(pos - yields.begin());
+      if (index >= loop->iter_args_.size()) continue;
+      auto producer = plain(def->var_);
+      auto result = plain(view->var_);
+      auto carry = plain(loop->iter_args_[index]);
+      auto target = plain(loop->iter_args_[index]->initValue_);
+      if (!producer || !result || !carry || !target ||
+          !SamePhysicalWindow(GetDefinedMemRef(carry), GetDefinedMemRef(target))) continue;
+      auto src = GetDefinedMemRef(result);
+      auto dst = GetDefinedMemRef(target);
+      auto sig = TileBufSignature::FromTileType(*result);
+      if (src->base_ == dst->base_ || src->size_ != dst->size_ ||
+          !SamePhysicalWindow(src, GetDefinedMemRef(producer)) ||
+          sig != TileBufSignature::FromTileType(*target) ||
+          !sig.IsFullSlotAlias(TileBufSignature::FromTileType(*producer))) continue;
+
+      // No old-destination read or other live alias of either allocation may
+      // cross the new write. Include all parallel yields in this check.
+      memref_collectors::MemRefWithSpaceCollector uses;
+      for (size_t j = i + 1; j < stmts.size(); ++j) uses.VisitStmt(stmts[j]);
+      for (size_t j = 0; j < yields.size(); ++j) {
+        if (j != index) uses.VisitExpr(yields[j]);
+      }
+      if (touches(uses, src)) continue;
+      uses.VisitExpr(compute);
+      if (touches(uses, dst)) continue;
+
+      auto rebind = [&](const VarPtr& var) {
+        return std::make_shared<Var>(var->name_hint_, CloneTypeWithMemRef(var->GetType(), dst), var->span_);
+      };
+      auto output = rebind(def->var_);
+      auto alias = rebind(view->var_);
+      auto new_view = MutableCopy(reshape);
+      new_view->args_[0] = output;
+      stmts[i - 1] = std::make_shared<AssignStmt>(output, compute, def->span_);
+      stmts[i] = std::make_shared<AssignStmt>(alias, new_view, view->span_);
+      *pos = alias;
+      changed = true;
+    }
+
+    // A single-use pointwise update of the old carry can also run in place.
+    // Only the first (full tile) input is eligible. The broadcast operand,
+    // subsequent uses and all yields must be independent of the old storage.
+    for (size_t i = 0; i < stmts.size(); ++i) {
+      auto def = As<AssignStmt>(stmts[i]);
+      auto op = As<Call>(def->value_);
+      if (!op || op->args_.size() != 2 ||
+          !(IsOp(op, "tile.row_expand_mul") || IsOp(op, "tile.col_expand_mul"))) continue;
+      const auto& entry = OpRegistry::GetInstance().GetEntry(op->op_->name_);
+      if (!entry.IsInplaceSafe() || entry.ForbidOutputAliasArgs().count(0) ||
+          entry.GetArgEffect(0, op->kwargs_) != ArgEffect::Read) continue;
+      auto carry = As<IterArg>(op->args_[0]);
+      auto pos = std::find(loop->iter_args_.begin(), loop->iter_args_.end(), carry);
+      if (pos == loop->iter_args_.end()) continue;
+      auto input = plain(carry);
+      auto init = plain(carry->initValue_);
+      auto result = plain(def->var_);
+      if (!input || !init || !result) continue;
+      auto dst = GetDefinedMemRef(init);
+      auto src = GetDefinedMemRef(result);
+      auto sig = TileBufSignature::FromTileType(*input);
+      if (src->base_ == dst->base_ || src->size_ != dst->size_ ||
+          !SamePhysicalWindow(dst, GetDefinedMemRef(input)) || !sig.IsFullSlotAlias(sig) ||
+          sig != TileBufSignature::FromTileType(*init) || sig != TileBufSignature::FromTileType(*result))
+        continue;
+      auto index = static_cast<size_t>(pos - loop->iter_args_.begin());
+      if (index >= yields.size()) continue;
+      auto consumer = std::find_if(stmts.begin() + i + 1, stmts.end(), [&](const auto& stmt) {
+        return As<AssignStmt>(stmt)->var_ == yields[index];
+      });
+      if (consumer == stmts.end()) continue;
+      auto update = As<AssignStmt>(*consumer);
+      auto add = As<Call>(update->value_);
+      if (!add || !IsOp(add, "tile.add") || add->args_.size() != 2 || add->args_[0] != def->var_) continue;
+      memref_collectors::MemRefWithSpaceCollector uses;
+      uses.VisitExpr(op->args_[1]);
+      uses.VisitExpr(add->args_[1]);
+      for (auto it = stmts.begin() + i + 1; it != stmts.end(); ++it) {
+        if (it != consumer) uses.VisitStmt(*it);
+      }
+      for (const auto& value : yields) uses.VisitExpr(value);
+      if (touches(uses, dst) || touches(uses, src)) continue;
+      auto output = std::make_shared<Var>(def->var_->name_hint_, CloneTypeWithMemRef(result, dst),
+                                          def->var_->span_);
+      auto new_add = MutableCopy(add);
+      new_add->args_[0] = output;
+      stmts[i] = std::make_shared<AssignStmt>(output, op, def->span_);
+      *consumer = std::make_shared<AssignStmt>(update->var_, new_add, update->span_);
+      changed = true;
+    }
+    if (!changed) return loop;
+    auto updated = MutableCopy(loop);
+    updated->body_ = loop->body_->WithStmts(std::move(stmts))->WithYieldValues(std::move(yields));
+    return updated;
+  }
+
   std::set<const Var*> repaired_tile_aliases_;
   struct BranchView {
     CallPtr call;

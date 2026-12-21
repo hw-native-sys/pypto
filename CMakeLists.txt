@@ -492,6 +492,11 @@ set(PYPTO_SOURCES
 
 # Include Python bindings
 add_subdirectory(python/bindings)
+# Older PTOAS versions cannot synchronize co-live fixed-address slots (#1519).
+option(PYPTO_PTOAS_CONTINUOUS_RING "Target a PTOAS with continuous ring synchronization" OFF)
+set_property(SOURCE src/backend/ascend/ascend_local_software_pipeline_spec.cpp
+    TARGET_DIRECTORY pypto_native_objects APPEND PROPERTY COMPILE_DEFINITIONS
+    "PYPTO_PTOAS_CONTINUOUS_RING=$<BOOL:${PYPTO_PTOAS_CONTINUOUS_RING}>")
 
 # Native unit tests run without the Python extension or a device runtime.
 include(CTest)

@@ -23,6 +23,7 @@ The feature spans three passes, so the tests are grouped by what they pin down:
 """
 
 import re
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -791,6 +792,41 @@ class TestSlots:
     allocation, so they are contiguous and uniformly sized, and the index may be
     a runtime value so a rotation needs no unrolling.
     """
+
+    @pytest.mark.parametrize("reserved", [64, 128])
+    @pytest.mark.parametrize("pipeline", [False, True])
+    def test_fixed_slot_base_after_small_vec_buffer(self, ascend_backend, reserved, pipeline):
+        """A 64-byte Vec tile must not displace a scheduled ring off its 128-byte boundary."""
+        slots = pl.MemRef("slots", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def main(
+                self,
+                src: pl.Tensor[[1, 48], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 48], pl.FP32]],
+            ) -> pl.Tensor[[1, 48], pl.FP32]:
+                _ = pl.reserve_buffer(name="prefix", size=reserved)
+                small: pl.Tile[[1, 16], pl.FP32, pl.MemRef("aux"), pl.Mem.Vec] = pl.load(
+                    src, [0, 0], [1, 16], target_memory=pl.Mem.Vec
+                )
+                first: pl.Tile[[1, 32], pl.FP32, slots[0], pl.Mem.Vec] = pl.load(
+                    src, [0, 16], [1, 32], target_memory=pl.Mem.Vec
+                )
+                second: pl.Tile[[1, 32], pl.FP32, slots[1], pl.Mem.Vec] = pl.exp(first)
+                partial = pl.store(small, [0, 0], out)
+                return pl.store(second, [0, 16], partial)
+
+        with passes.PassContext([], enable_buffer_ir=False, enable_software_pipeline=pipeline):
+            refs = _tile_memrefs(passes.allocate_memory_addr()(_run_memory_pipeline(Before)))
+        actual = tuple(_const_offset(refs[name]) for name in ("small", "first", "second"))
+        cache = Path(__file__).resolve().parents[4] / "build" / "CMakeCache.txt"
+        enabled = cache.is_file() and "PYPTO_PTOAS_CONTINUOUS_RING:BOOL=ON" in cache.read_text().splitlines()
+        if pipeline and enabled:
+            assert actual == (384, 128, 256)
+        else:
+            assert actual == (reserved, reserved + 64, reserved + 192)
 
     @pytest.mark.parametrize("run_simplify", [False, True])
     def test_nested_constant_slot_index_has_a_static_address(self, run_simplify):

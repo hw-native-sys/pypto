@@ -319,6 +319,49 @@ class Loop:
 
 
 @pytest.mark.parametrize(
+    ("inner_else", "outer_else", "expected"),
+    [
+        ("inner", "outer", {"gm_origin.0": 1}),
+        ("x", "outer", {}),
+        ("inner", "x", {}),
+    ],
+)
+def test_guarded_submit_in_nested_carries_requires_both_backedges(inner_else, outer_else, expected):
+    program = pl.parse(f"""
+import pypto.language as pl
+@pl.program
+class Nested:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, arg: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+        return arg
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[16], pl.FP32], launch: pl.Scalar[pl.BOOL], keep: pl.Scalar[pl.BOOL],
+    ) -> pl.Tensor[[16], pl.FP32]:
+        a = pl.create_tensor([16], dtype=pl.FP32)
+        with pl.manual_scope():
+            for i, (outer,) in pl.range(0, 4, init_values=(a,)):
+                for j, (inner,) in pl.range(0, 4, init_values=(outer,)):
+                    if launch:
+                        value, task = pl.submit(self.kernel, inner)
+                        next_inner = pl.yield_(value)
+                    else:
+                        next_inner = pl.yield_({inner_else})
+                    (result,) = pl.yield_(next_inner)
+                if keep:
+                    next_outer = pl.yield_(result)
+                else:
+                    next_outer = pl.yield_({outer_else})
+                (final,) = pl.yield_(next_outer)
+        return final
+""")
+    assert isinstance(program, ir.Program)
+    annotated = passes.annotate_gm_origins()(program)
+    assert _origins(_kernel(annotated)) == expected
+
+
+@pytest.mark.parametrize(
     ("other", "expected"), [("a", {"gm_origin.0": 1}), ("same_storage", {"gm_origin.0": 1}), ("b", {})]
 )
 def test_both_branch_yields_must_have_the_same_root(other, expected):

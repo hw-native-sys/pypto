@@ -857,16 +857,32 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
       }
     }
 
-    bool bound = start_ci && stop_ci && stop_ci->value_ > start_ci->value_;
+    // A worker-strided loop may start at a runtime block index. Inside
+    // the body its IV is bounded even when a worker executes zero trips.
+    // Never substitute the lower bound for the actual start or trip count.
+    std::optional<int64_t> body_lower;
+    if (start_ci && stop_ci && stop_ci->value_ > start_ci->value_) {
+      body_lower = start_ci->value_;
+    } else if (!start_ci && stop_ci && stop_ci->dtype() == DataType::INDEX &&
+               GetScalarDtype(new_start) == DataType::INDEX &&
+               GetScalarDtype(op->loop_var_) == DataType::INDEX &&
+               !redefined_.count(op->loop_var_.get()) && IsNonnegativeQuery(new_start)) {
+      const auto step = As<ConstInt>(new_step);
+      if (step && step->value_ > 0 && stop_ci->value_ > 0 &&
+          stop_ci->value_ - 1 <= std::numeric_limits<int64_t>::max() - step->value_) {
+        body_lower = 0;
+      }
+    }
+    const bool bound = body_lower.has_value();
     // See FoldProvableComparison for why each condition is required.
     const bool static_loop_var =
-        bound && start_ci->dtype() == DataType::INDEX && stop_ci->dtype() == DataType::INDEX &&
+        bound && start_ci && start_ci->dtype() == DataType::INDEX && stop_ci->dtype() == DataType::INDEX &&
         GetScalarDtype(op->loop_var_) == DataType::INDEX && redefined_.count(op->loop_var_.get()) == 0 &&
         static_loop_ranges_
             .emplace(op->loop_var_.get(), std::make_pair(start_ci->value_, stop_ci->value_ - 1))
             .second;
     if (bound) {
-      analyzer_->Bind(op->loop_var_, start_ci->value_, stop_ci->value_);
+      analyzer_->Bind(op->loop_var_, *body_lower, stop_ci->value_);
     }
 
     // Snapshot var_remap_ around the body visit. Nested folds inside the body
@@ -1402,6 +1418,14 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
     scalar_binding_log_.push_back(var);
   }
 
+  // Arithmetic bounds saturate at int64 limits. For example, the product
+  // of a worker index and a positive constant can still wrap below zero.
+  // Only a builtin's result contract or a direct INDEX copy proves the sign.
+  bool IsNonnegativeQuery(const ExprPtr& expr) const {
+    if (As<Call>(expr)) return analyzer_->const_int_bound(expr).min_value >= 0;
+    return nonnegative_queries_.count(expr.get()) != 0;
+  }
+
   /// Register only a ConstIntBound for a symbolic scalar Var (no value
   /// substitution) and log it for scoped unbinding. This lets the analyzer
   /// prove dead branch guards from the value's range without inlining the
@@ -1425,6 +1449,10 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
     // that fact for the materialized result without eliminating the call.
     // Nested call expressions still cannot establish scalar bounds.
     if (!As<Call>(value) && call_presence_.Contains(value)) return;
+    if (GetScalarDtype(var) == DataType::INDEX && GetScalarDtype(value) == DataType::INDEX &&
+        !redefined_.count(var.get()) && IsNonnegativeQuery(value)) {
+      nonnegative_queries_.insert(var.get());
+    }
     analyzer_->const_int_bound.Update(var, analyzer_->const_int_bound(value));
     scalar_binding_log_.push_back(var);
   }
@@ -1435,6 +1463,7 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
   /// to siblings or to code after the region — required for pre-SSA soundness.
   void UnbindScalarsSince(size_t mark) {
     for (size_t i = scalar_binding_log_.size(); i > mark; --i) {
+      nonnegative_queries_.erase(scalar_binding_log_[i - 1].get());
       analyzer_->Unbind(scalar_binding_log_[i - 1]);
     }
     scalar_binding_log_.resize(mark);
@@ -1633,6 +1662,7 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
   /// Scalar Vars bound via BindScalar / BindScalarBound, in bind order. Used
   /// by UnbindScalarsSince to scope bindings to the region they were made in.
   std::vector<VarPtr> scalar_binding_log_;
+  std::unordered_set<const Expr*> nonnegative_queries_;
 
   /// How many Fold B clones are on the stack above the statement being
   /// visited. 0 in the original function body; incremented for each enclosing

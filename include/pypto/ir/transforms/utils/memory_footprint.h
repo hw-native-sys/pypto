@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_UTILS_MEMORY_FOOTPRINT_H_
 
 #include <cstdint>
+#include <vector>
 
 #include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memory_space.h"
@@ -35,6 +36,26 @@ class SpaceFootprint {
   SpaceFootprint(MemorySpace space, const MemoryAllocatorPolicy& policy, uint64_t reserved_start = 0)
       : space_(space), policy_(&policy), current_addr_(reserved_start) {}
 
+  /// Place fixed-address pipeline rings before smaller, less aligned scratch.
+  /// The same ordering and padding apply to the packer's capacity check, including
+  /// any reserved prefix. Leave the policy's order intact without a stronger constraint.
+  template <typename Buffer, typename IsRing, typename Place>
+  void VisitBuffers(const std::vector<Buffer>& buffers, IsRing is_ring, Place place) {
+    const uint64_t alignment = PipelineSlotAlignment();
+    if (alignment > policy_->AlignAddress(1, space_)) {
+      for (const auto& buffer : buffers) {
+        if (!is_ring(buffer)) continue;
+        current_addr_ = (current_addr_ + alignment - 1) / alignment * alignment;
+        place(buffer);
+      }
+      for (const auto& buffer : buffers) {
+        if (!is_ring(buffer)) place(buffer);
+      }
+      return;
+    }
+    for (const auto& buffer : buffers) place(buffer);
+  }
+
   /// Reserve one physical buffer of `slot_size` bytes. Returns its base address and advances the
   /// high-water mark past it. `slot_size` is the buffer's largest member (a base-group's slot size).
   [[nodiscard]] uint64_t OpenBuffer(uint64_t slot_size) {
@@ -48,6 +69,8 @@ class SpaceFootprint {
   [[nodiscard]] uint64_t HighWater() const { return current_addr_; }
 
  private:
+  [[nodiscard]] uint64_t PipelineSlotAlignment() const;
+
   MemorySpace space_;
   const MemoryAllocatorPolicy* policy_;
   uint64_t current_addr_;

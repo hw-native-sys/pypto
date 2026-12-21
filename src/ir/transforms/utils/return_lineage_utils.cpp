@@ -219,6 +219,7 @@ class BodyIndexCollector : public IRVisitor {
   std::unordered_map<const Var*, AssignStmtPtr> var_def;
   std::unordered_map<const Var*, const Var*> carry_src;
   std::unordered_map<const Var*, ExprPtr> carry_yields;
+  std::vector<const Var*> outer_tensor_carries;
   std::unordered_map<const Var*, std::vector<const Var*>> merge_srcs;
   std::unordered_map<const Var*, std::vector<ExprPtr>> tuple_merge_srcs;
   std::unordered_map<const Var*, std::pair<ExprPtr, ExprPtr>> tuple_carries;
@@ -277,6 +278,9 @@ class BodyIndexCollector : public IRVisitor {
       }
       auto init_var = AsVarLike(carry->initValue_);
       if (!init_var) continue;
+      if (AsTensorTypeLike(carry->GetType()) && carry_yields.count(init_var.get())) {
+        outer_tensor_carries.push_back(init_var.get());
+      }
       carry_src[iter_args[i].get()] = init_var.get();
       carry_yields[iter_args[i].get()] = yield->yield_values_[i];
       // A loop result must pass the carry's identity proof, not bypass it by
@@ -1024,6 +1028,16 @@ ReturnMap<Slot> TraceIndexedExprsToSlots(const std::vector<ExprPtr>& exprs, cons
   // the enclosing trace scope.
   auto& type_comparisons = Ctx().type_comparisons;
   if (!type_comparisons) type_comparisons.emplace();
+  if constexpr (std::is_same_v<Slot, StorageReturnSlot>) {
+    // A call can first query an inner carry whose result is the outer yield.
+    // Starting there caches an unknown inner root while proving its initializer,
+    // so the outer backedge sees that unknown. Start these inductions in lexical
+    // order instead. TraceVar still checks both yields and rejects dependent
+    // proofs if the enclosing loop changes storage.
+    for (const auto* outer : index.outer_tensor_carries) {
+      TraceVar(outer, index, param_indices, program, memo);
+    }
+  }
   for (const auto& expr : exprs) {
     std::optional<Slot> slot;
     if (expr) {

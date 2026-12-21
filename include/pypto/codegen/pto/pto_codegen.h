@@ -1093,6 +1093,7 @@ class PTOCodegen : public CodegenBase {
   /// a ptoas `pto.alloc_multi_tile` region whose slots are selected per use by
   /// `pto.multi_tile_get`. Also used with fixed addresses by software pipelines.
   struct MultiBufferRegion {
+    bool continuous = false;
     std::string region_ssa;       ///< The `%mb` handle the slots are taken from
     std::string mtb_type_str;     ///< `!pto.multi_tile_buf<<slot>, count=N>`
     std::string slot_type_str;    ///< The single-slot `!pto.tile_buf<...>` type
@@ -1203,10 +1204,13 @@ class PTOCodegen : public CodegenBase {
    *         that keep ordinary alloc_tile lowering. Unsupported declarations
    *         under the PTOAS planner have already raised in PlanMultiBufferRegions.
    */
-  bool TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf, const ir::Span& span);
+  bool TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf, const ir::VarPtr& tile);
 
   /// Existing operand whose region slot is also the in-place compute result.
   [[nodiscard]] ir::VarPtr FindMultiTileInputAlias(const ir::AssignStmtPtr& stmt) const;
+
+  /// Preserve the parent allocation when a same-shape row reshape folded to a plain alias.
+  [[nodiscard]] bool TryEmitDynamicRowAlias(const ir::AssignStmtPtr& stmt);
 
   /**
    * @brief Emit the `pto.alloc_multi_tile` declarations in the function head.
@@ -1311,6 +1315,8 @@ class PTOCodegen : public CodegenBase {
     std::vector<const ir::Var*> multi_buffer_region_order;
     /// Slot remainders proven to have nonnegative operands in canonical loops.
     std::set<const ir::Expr*> unsigned_slot_remainders;
+    /// Rotation offset relative to the defining tile's nearest scheduled loop.
+    std::map<const ir::Var*, int64_t> ring_phases;
     /// Canonical (induction, offset, count) remainders in one statement region.
     std::map<std::tuple<const ir::Expr*, int64_t, int64_t>, std::string> slot_index_ssa;
 
@@ -1463,6 +1469,7 @@ class PTOCodegen : public CodegenBase {
       multi_buffer_regions.clear();
       multi_buffer_region_order.clear();
       unsigned_slot_remainders.clear();
+      ring_phases.clear();
       slot_index_ssa.clear();
 
       tuple_element_index.clear();

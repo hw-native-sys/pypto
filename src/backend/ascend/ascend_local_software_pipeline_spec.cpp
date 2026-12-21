@@ -14,7 +14,9 @@
 namespace pypto::backend {
 
 const AscendLocalSoftwarePipelineSpec& GetAscend910LocalSoftwarePipelineSpec() {
-  static const AscendLocalSoftwarePipelineSpec spec{/*supports_runtime_bound=*/true};
+  static const AscendLocalSoftwarePipelineSpec spec{
+      /*supports_runtime_bound=*/true,
+      /*supports_continuous_ring=*/PYPTO_PTOAS_CONTINUOUS_RING};
   return spec;
 }
 

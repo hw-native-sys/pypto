@@ -20,6 +20,10 @@ namespace pypto::ir {
 /// Unsupported loops remain Pipeline for the ordinary unroll and reorder passes.
 FunctionPtr LowerSoftwarePipeline(const FunctionPtr& func);
 
+/// Lift independent GM loads out of a normalized, read-only transfer loop.
+/// Keeps the original slot rotation if moving a load cannot be justified.
+StmtPtr PrefetchReadOnlyTiles(const ForStmtPtr& loop);
+
 }  // namespace pypto::ir
 
 #endif  // PYPTO_IR_TRANSFORMS_UTILS_SOFTWARE_PIPELINE_H_

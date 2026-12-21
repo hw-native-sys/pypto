@@ -18,9 +18,11 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
@@ -46,6 +48,8 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/pipeline_loop_utils.h"
 #include "pypto/ir/transforms/utils/software_pipeline.h"
+#include "pypto/ir/transforms/utils/tile_buf_signature.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -113,6 +117,7 @@ class VarReadCollector : public IRVisitor {
 ///     type, which codegen rejects as "its slots hold differently shaped tiles".
 class DisqualifyingUseCollector : public IRVisitor {
  public:
+  explicit DisqualifyingUseCollector(bool fixed) : fixed_(fixed) {}
   std::set<const Var*> phi_carried;
   std::set<const Var*> inherit_consumed;
 
@@ -135,7 +140,9 @@ class DisqualifyingUseCollector : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& op) override {
-    RecordCallLike(op->op_, op->args_);
+    // A whole NZ/ZN transpose is a descriptor of the very same slot.
+    // RecordAlias still follows it for escape / phi checking.
+    if (!fixed_ || !IsOp(op, "tile.transpose_view")) RecordCallLike(op->op_, op->args_);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -169,7 +176,8 @@ class DisqualifyingUseCollector : public IRVisitor {
     auto call = As<Call>(op->value_);
     if (!call || !call->op_ || call->args_.empty()) return;
     if (!op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) return;
-    if (auto src = AsVarLike(call->args_[0])) alias_root_[op->var_.get()] = Root(src.get());
+    auto source = fixed_ ? op_predicates::GetBufferAliasSource(op->value_) : call->args_[0];
+    if (auto src = AsVarLike(source)) alias_root_[op->var_.get()] = Root(src.get());
   }
 
   /// The tile that owns the buffer `var` resolves to. SSA rules out a cycle; the
@@ -191,7 +199,12 @@ class DisqualifyingUseCollector : public IRVisitor {
 
   void RecordCallLike(const OpPtr& op_node, const std::vector<ExprPtr>& args) {
     if (!op_node || !op_predicates::OutputInheritsSourceBuffer(op_node->name_)) return;
-    for (const auto& arg : args) {
+    // An accumulator writeback aliases only the declared output operand.
+    // Independent Left/Right inputs remain eligible for slot rotation.
+    auto alias = op_predicates::BuiltinWritebackArgIndex(op_node, args.size()).value_or(0);
+    for (size_t i = 0; i < args.size(); ++i) {
+      if (fixed_ && i != alias) continue;
+      const auto& arg = args[i];
       VarReadCollector collector;
       collector.VisitExpr(arg);
       for (const Var* var : collector.vars) inherit_consumed.insert(Root(var));
@@ -199,6 +212,7 @@ class DisqualifyingUseCollector : public IRVisitor {
   }
 
   /// Alias target -> the tile whose buffer it shares.
+  bool fixed_;
   std::map<const Var*, const Var*> alias_root_;
 };
 
@@ -212,7 +226,30 @@ class DisqualifyingUseCollector : public IRVisitor {
 /// allocation from the largest tile bound to any of its slots.
 class PinnedAllocCollector : public IRVisitor {
  public:
-  explicit PinnedAllocCollector(const backend::BackendHandler* handler) : handler_(handler) {}
+  PinnedAllocCollector(const backend::BackendHandler* handler, bool fixed) : handler_(handler), fixed_(fixed) {}
+
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (fixed_ && !op_predicates::GetBufferAliasSource(op->value_)) {
+      auto tile = As<TileType>(op->var_->GetType());
+      if (tile && !tile->memref_ && tile->memory_space_) {
+        const auto space = *tile->memory_space_;
+        auto bytes = utils::StaticPhysicalAllocationBytes(tile, space, handler_);
+        if (bytes) {
+          scratch[space][op->var_.get()] = *bytes;
+        } else if (space == MemorySpace::Left || space == MemorySpace::Right) {
+          known_l0 = false;
+        }
+      }
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  bool known_l0 = true;
+
+  // Pinned regions cannot share storage with later unpinned transfers.
+  // Keep the size of each potential scratch tile to reserve at least the
+  // largest non-rotating transfer in the same bank.
+  std::map<MemorySpace, std::map<const Var*, uint64_t>> scratch;
 
   /// Pinned bytes already spoken for, per memory space.
   [[nodiscard]] std::map<MemorySpace, uint64_t> BytesPerSpace() const {
@@ -244,13 +281,16 @@ class PinnedAllocCollector : public IRVisitor {
   void Record(const VarPtr& var) {
     if (!var) return;
     auto tile_type = As<TileType>(var->GetType());
-    if (!tile_type || !tile_type->memref_.has_value()) return;
+    if (!tile_type || !tile_type->memref_) return;
     const auto& memref = *tile_type->memref_;
     if (!memref || !memref->base_ || !memref->is_pinned_) return;
     const auto& space_opt = tile_type->memory_space_;
     if (!space_opt.has_value()) return;
     auto size = utils::StaticPhysicalAllocationBytes(tile_type, *space_opt, handler_);
-    if (!size.has_value()) return;
+    if (!size.has_value()) {
+      if (*space_opt == MemorySpace::Left || *space_opt == MemorySpace::Right) known_l0 = false;
+      return;
+    }
 
     auto& alloc = allocs_[memref->base_.get()];
     alloc.space = *space_opt;
@@ -260,6 +300,7 @@ class PinnedAllocCollector : public IRVisitor {
   }
 
   const backend::BackendHandler* handler_;
+  bool fixed_;
   std::map<const Var*, Alloc> allocs_;
 };
 
@@ -267,22 +308,60 @@ class PinnedAllocCollector : public IRVisitor {
 struct Candidate {
   VarPtr var;
   std::shared_ptr<const TileType> tile_type;
+  VarPtr base = nullptr;
 };
 
 /// Rewrites eligible `pl.pipeline` loops to rotate through the slots of one
 /// declared allocation instead of being replicated by `LowerPipelineLoops`.
 class SlotBindingMutator : public IRMutator {
  public:
+  SlotBindingMutator(bool fixed, bool share_l0) : fixed_(fixed), share_l0_(share_l0) {}
+
+  // A full-bank ring can replace scratch transfers only if every competing
+  // transfer actually bound to a retired, signature-compatible allocation.
+  bool NeedsConservativePlan() const {
+    if (incomplete_pair_) return true;
+    for (auto space : deferred_) {
+      if (!scratch.at(space).empty()) return true;
+    }
+    return false;
+  }
+
   bool changed = false;
+  std::map<MemorySpace, std::map<const Var*, uint64_t>> scratch;
+
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    auto visited = IRMutator::VisitStmt_(op);
+    if (!fixed_ || !var_map_.count(op->var_)) return visited;
+    // Preserve the ownership proof on the producer, not on every enclosing
+    // allocation. The emitter can then distinguish explicit user MemRefs.
+    auto assign = As<AssignStmt>(visited);
+    auto call = As<Call>(assign->value_);
+    auto attrs = call->attrs_;
+    attrs.emplace_back(kSoftwarePipelineSlotsAttr, true);
+    auto bound = std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs),
+                                       assign->var_->GetType(), call->span_);
+    return std::make_shared<AssignStmt>(assign->var_, bound, assign->span_);
+  }
 
   /// Charge the budget for allocations the author pinned before this pass ran.
   void SeedCommittedBytes(std::map<MemorySpace, uint64_t> bytes) { committed_slot_bytes_ = std::move(bytes); }
 
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    if (op->kind_ != ForKind::Pipeline || !op->HasAttr(kPipelineStagesAttr)) {
+    // Cross-core skewing turns the original pipeline into a counted loop
+    // with explicit lane membership. Rotate the marked GM loads in place
+    // without changing the placement of any send, receive or release.
+    const bool skew = fixed_ && op->kind_ == ForKind::Sequential &&
+                      !op->HasAttr(kSoftwarePipelineSlotsAttr) &&
+                      std::any_of(op->body_->stmts_->stmts_.begin(), op->body_->stmts_->stmts_.end(),
+                                  [](const StmtPtr& stmt) {
+                                    auto call = transform_utils::GetCallFromStmt(stmt);
+                                    return call && IsOp(call, "tile.load") &&
+                                           call->HasAttr(kPipelineMembershipAttr);
+                                  });
+    if (!skew && (op->kind_ != ForKind::Pipeline || !op->HasAttr(kPipelineStagesAttr)))
       return IRMutator::VisitStmt_(op);
-    }
-    const auto factor = static_cast<int64_t>(op->GetAttr<int>(kPipelineStagesAttr, 0));
+    const auto factor = skew ? int64_t{2} : static_cast<int64_t>(op->GetAttr<int>(kPipelineStagesAttr, 0));
     INTERNAL_CHECK_SPAN(factor >= 1, op->span_)
         << "Internal error: pipeline_stages must be >= 1, got " << factor;
 
@@ -290,7 +369,7 @@ class SlotBindingMutator : public IRMutator {
     // previous `LowerPipelineLoops` run left behind. Nothing to multi-buffer:
     // leave the (kind, attr) pair whole for `CanonicalizeIOOrder` to scope on.
     std::vector<Candidate> candidates;
-    // This lowering rotates loads only. Demoting a dbC loop here would bypass
+    // Demoting a dbC loop here would bypass
     // the compute/drain ordering and Acc membership supplied by the replication
     // path, silently turning explicit accumulator buffering into single-C.
     const bool double_buffer_c = op->GetAttr<bool>(kPipelineDoubleBufferCAttr, false);
@@ -305,23 +384,67 @@ class SlotBindingMutator : public IRMutator {
       // below is then replicated with it, so no descendant may take a slot —
       // its `factor` clones would each select one slot of the same allocation
       // inside one loop body, which codegen rejects as co-live.
-      return VisitBodyWithAncestorFlag(op, factor > 1);
+      return VisitBodyWithAncestorFlag(op, !skew && factor > 1);
     }
 
-    for (const auto& candidate : candidates) BindSlot(op, candidate, factor);
+    // Make the logical iteration counter explicit for stepped loops. This
+    // keeps the ring selector a plain modulo and the tile offsets in source units.
+    auto loop = op;
+    if (fixed_ && (As<ConstInt>(op->step_)->value_ != 1 || As<ConstInt>(op->start_)->value_ != 0)) {
+      auto normalized = MutableCopy(op);
+      auto iv = std::make_shared<Var>(op->loop_var_->name_hint_ + "_ordinal", op->loop_var_->GetType(),
+                                      op->loop_var_->span_);
+      auto step = As<ConstInt>(op->step_)->value_;
+      auto start = As<ConstInt>(op->start_)->value_;
+      auto extent = As<ConstInt>(op->stop_)->value_ - start;
+      normalized->start_ = pipeline_loop::MakeConstIndex(0, op->span_);
+      normalized->loop_var_ = iv;
+      normalized->stop_ = pipeline_loop::MakeConstIndex(extent / step + (extent % step != 0), op->span_);
+      normalized->step_ = pipeline_loop::MakeConstIndex(1, op->span_);
+      ExprPtr source_iv = step == 1 ? ExprPtr(iv) : MakeMul(iv, op->step_, op->span_);
+      if (start) source_iv = MakeAdd(op->start_, source_iv, op->span_);
+      std::unordered_map<const Var*, ExprPtr> values{{op->loop_var_.get(), source_iv}};
+      normalized->body_ = transform_utils::Substitute(op->body_, values);
+      loop = normalized;
+    }
+    for (auto& candidate : candidates) BindSlot(loop, candidate, factor);
     changed = true;
 
-    auto visited = VisitBodyWithAncestorFlag(op, false);
+    auto visited = VisitBodyWithAncestorFlag(loop, false);
+    // Non-escaping slots are dead only after visiting the entire body.
+    // A later sibling may start at slot zero of this very same allocation
+    // if the previous invocation ended on the last slot of a full cycle.
+    if (fixed_ && As<ConstInt>(loop->stop_)->value_ % factor == 0) {
+      for (const auto& c : candidates) {
+        if (*c.tile_type->memory_space_ != MemorySpace::Vec)
+          available_[factor].push_back({TileBufSignature::FromTileType(*c.tile_type), c.base});
+      }
+    }
     auto for_stmt = As<ForStmt>(visited);
     INTERNAL_CHECK_SPAN(for_stmt, op->span_) << "Internal error: pipeline loop did not survive as a ForStmt";
 
-    // The slots carry the ping-pong now, so the loop is an ordinary sequential
+    // Rotation uses an ordinary sequential
     // one. Kind and attr are dropped together — `PipelineLoopValid` verifies the
     // bidirectional invariant `kind == Pipeline <=> pipeline_stages attr present`.
     auto cleaned = MutableCopy(for_stmt);
     cleaned->kind_ = ForKind::Sequential;
     cleaned->attrs_ = StripAttr(for_stmt->attrs_, kPipelineStagesAttr);
-    return cleaned;
+    if (fixed_) cleaned->attrs_.emplace_back(kSoftwarePipelineSlotsAttr, static_cast<int>(factor));
+    auto result = fixed_ && !skew ? PrefetchReadOnlyTiles(cleaned) : StmtPtr(cleaned);
+    // Check the actual bindings, including each reuse of a retired bank.
+    // Prefetch returns the original loop when it cannot schedule both moves.
+    if (!deferred_.empty()) {
+      std::set<MemorySpace> bound;
+      for (const auto& c : candidates) bound.insert(*c.tile_type->memory_space_);
+      for (auto space : deferred_) {
+        if (bound.count(space) &&
+            (result == cleaned || factor != 2 || As<ConstInt>(loop->stop_)->value_ % factor != 0 ||
+             candidates.size() != 2 || !bound.count(MemorySpace::Left) || !bound.count(MemorySpace::Right))) {
+          incomplete_pair_ = true;
+        }
+      }
+    }
+    return result;
   }
 
   ExprPtr VisitExpr_(const VarPtr& op) override { return Substitute(op); }
@@ -438,18 +561,45 @@ class SlotBindingMutator : public IRMutator {
   /// actually-invariant load costs nothing over the fallback either, since
   /// `LowerPipelineLoops` replicates its buffer `factor` times all the same.
   ///
-  /// The decline is all-or-nothing per loop. A load that *wants* a per-stage buffer
+  /// With the PTOAS planner the decline is all-or-nothing per loop. A load that *wants* a per-stage buffer
   /// but trips a codegen blocker cannot simply be dropped from the candidate list:
   /// any surviving candidate would still demote the loop to `Sequential`, and the
   /// blocked load would then reach neither this pass' slots nor `LowerPipelineLoops`'
-  /// replication, losing its per-stage privacy outright. Sending the whole loop down
-  /// the replication path keeps that fallback intact for every load in the body.
+  /// replication. The fixed-address path can leave a transfer single-buffered:
+  /// it preserves the access order and only rotates explicitly allocated slots.
   std::optional<std::vector<Candidate>> CollectCandidates(const ForStmtPtr& op, int64_t factor) {
     std::vector<Candidate> candidates;
     auto seq = op->body_->stmts_;
     if (!seq) return candidates;
 
-    DisqualifyingUseCollector uses;
+    // For fixed storage rotate only canonical, statically bounded loops.
+    // No transfer is moved across a guard, a communication op or a GM store.
+    if (fixed_) {
+      auto step = As<ConstInt>(op->step_);
+      auto start = As<ConstInt>(op->start_);
+      auto stop = As<ConstInt>(op->stop_);
+      if (!start || !stop || !step || start->dtype() != DataType::INDEX || stop->value_ <= start->value_ ||
+          step->dtype() != DataType::INDEX || stop->dtype() != DataType::INDEX ||
+          (stop->value_ - start->value_ - 1) / step->value_ < factor - 1 || factor > 4) return std::nullopt;
+    }
+    // Deeper read/write pipelines require the explicit prefetch planner to
+    // prove lifetime and event capacity for outstanding stores.
+    if (fixed_ && factor > 2) {
+      for (const auto& stmt : seq->stmts_) {
+        auto call = transform_utils::GetCallFromStmt(stmt);
+        if (call && IsOp(call, "tile.store")) return std::nullopt;
+      }
+    }
+    std::set<const Var*> stored;
+    if (fixed_ && factor == 2) {
+      for (const auto& stmt : seq->stmts_) {
+        auto call = transform_utils::GetCallFromStmt(stmt);
+        if (call && IsOp(call, "tile.store") && !call->args_.empty()) {
+          if (auto src = AsVarLike(call->args_[0])) stored.insert(src.get());
+        }
+      }
+    }
+    DisqualifyingUseCollector uses(fixed_);
     uses.VisitControlFlowBody(op->body_);
 
     for (const auto& stmt : seq->stmts_) {
@@ -459,7 +609,11 @@ class SlotBindingMutator : public IRMutator {
       if (!call || !call->op_) continue;
       // `tile.read` is deliberately absent: it returns a ScalarType element, not a
       // tile, so it allocates no buffer to rotate.
-      if (!IsOp(call, "tile.load")) continue;
+      const bool transfer = fixed_ && (IsOp(call, "tile.move") || IsOp(call, "tile.extract"));
+      const bool output = stored.count(assign->var_.get()) && IsOp(call, "tile.full");
+      if (!transfer && !output && !IsOp(call, "tile.load")) continue;
+      if (op->kind_ == ForKind::Sequential &&
+          (!IsOp(call, "tile.load") || !call->HasAttr(kPipelineMembershipAttr))) continue;
 
       auto tile_type = As<TileType>(assign->var_->GetType());
       if (!tile_type) continue;
@@ -470,6 +624,24 @@ class SlotBindingMutator : public IRMutator {
 
       // Past here the load wants a slot, so every remaining gate is a blocker.
       const Var* raw = assign->var_.get();
+      if (fixed_) {
+        if (!tile_type->memory_space_ ||
+            (tile_type->shape_.size() != 2 &&
+             !(tile_type->shape_.size() == 1 && *tile_type->memory_space_ == MemorySpace::Vec)) ||
+            !HasStaticValidExtents(tile_type) || uses.phi_carried.count(raw) ||
+            uses.inherit_consumed.count(raw) || tile_type->dtype_.GetBit() < 8) continue;
+        const auto space = *tile_type->memory_space_;
+        if (op->kind_ == ForKind::Sequential && space != MemorySpace::Mat) continue;
+        if (output && space != MemorySpace::Vec) continue;
+        if (transfer ? (space != MemorySpace::Left && space != MemorySpace::Right)
+                     : (space != MemorySpace::Mat && space != MemorySpace::Vec)) continue;
+        const auto* backend = PassContext::CurrentBackend();
+        const auto bytes = utils::StaticPhysicalAllocationBytes(tile_type, space, *backend);
+        const auto alignment = backend->GetMemAlignment(space);
+        if (!bytes || !*bytes || (alignment && *bytes % alignment)) continue;
+        candidates.push_back({assign->var_, tile_type});
+        continue;
+      }
       if (!IsMultiBufferSpace(tile_type->memory_space_) || !HasStaticValidExtents(tile_type) ||
           uses.phi_carried.count(raw) != 0 || uses.inherit_consumed.count(raw) != 0) {
         LOG_DEBUG << "LowerPipelineToSlots: declining the loop; '" << assign->var_->name_hint_
@@ -479,7 +651,38 @@ class SlotBindingMutator : public IRMutator {
 
       candidates.push_back({assign->var_, tile_type});
     }
-    if (!candidates.empty() && !SlotsFitOnChip(candidates, factor)) return std::nullopt;
+    if (fixed_) {
+      // Capacity belongs to each memory space separately. Avoid pinning
+      // a partial set of competing transfers in the same space.
+      std::map<MemorySpace, std::vector<Candidate>> banks;
+      for (const auto& c : candidates) banks[*c.tile_type->memory_space_].push_back(c);
+      candidates.clear();
+      const bool paired =
+          banks.size() == 2 && banks.count(MemorySpace::Left) && banks.count(MemorySpace::Right);
+      for (auto& [space, group] : banks) {
+        if (!SlotsFitOnChip(group, factor, paired)) {
+          if (space == MemorySpace::Vec) continue;
+          auto pool = available_[factor];
+          bool matched = true;
+          for (auto& c : group) {
+            auto sig = TileBufSignature::FromTileType(*c.tile_type);
+            auto it = std::find_if(pool.begin(), pool.end(),
+                                   [&](const auto& item) { return item.first == sig; });
+            if (it == pool.end()) {
+              matched = false;
+              break;
+            }
+            c.base = it->second;
+            pool.erase(it);
+          }
+          if (!matched) continue;
+          available_[factor] = std::move(pool);
+        }
+        candidates.insert(candidates.end(), group.begin(), group.end());
+      }
+    } else if (!candidates.empty() && !SlotsFitOnChip(candidates, factor)) {
+      return std::nullopt;
+    }
     return candidates;
   }
 
@@ -502,7 +705,7 @@ class SlotBindingMutator : public IRMutator {
   /// planned by ptoas with lifetime reuse, which the pass cannot model, so a space
   /// can still overflow on their account — that is ptoas' budget to enforce, not a
   /// footprint this pass introduced.
-  bool SlotsFitOnChip(const std::vector<Candidate>& candidates, int64_t factor) {
+  bool SlotsFitOnChip(const std::vector<Candidate>& candidates, int64_t factor, bool paired = false) {
     const auto* handler = PassContext::CurrentBackendHandler();
     std::map<MemorySpace, uint64_t> added;
     for (const auto& candidate : candidates) {
@@ -536,7 +739,26 @@ class SlotBindingMutator : public IRMutator {
       const uint64_t capacity = be->GetMemSize(space);
       if (capacity == 0) continue;  // unknown capacity for this space -> ungated
       const uint64_t committed = committed_slot_bytes_[space];
-      if (committed >= capacity || bytes > capacity - committed) {
+      uint64_t reserve = 0;
+      if (fixed_) {
+        for (const auto& [var, size] : scratch[space]) {
+          if (std::none_of(candidates.begin(), candidates.end(),
+                           [ptr = var](const Candidate& c) { return ptr == c.var.get(); })) {
+            reserve = std::max(reserve, size);
+          }
+        }
+      }
+      // Consecutive K loops may share a full L0 bank. Defer only the
+      // scratch reservation. The ring itself is still charged in full,
+      // so later transfers must use the existing retired-region pool.
+      if (share_l0_ && paired && factor == 2 && candidates.size() == 1 &&
+          (space == MemorySpace::Left || space == MemorySpace::Right) &&
+          committed == 0 && bytes == capacity && reserve != 0) {
+        deferred_.insert(space);
+        reserve = 0;
+      }
+      if (committed >= capacity || reserve > capacity - committed ||
+          bytes > capacity - committed - reserve) {
         LOG_DEBUG << "LowerPipelineToSlots: declining the loop; " << bytes << " bytes of " << factor
                   << "-slot regions plus " << committed << " already committed exceed the " << capacity
                   << "-byte capacity of memory space " << static_cast<int>(space);
@@ -554,14 +776,14 @@ class SlotBindingMutator : public IRMutator {
   /// resolves it through the same path as an author's declaration: one slot sized to
   /// the tile, the allocation sized to `factor` slots, the index folded into the byte
   /// offset with the slot geometry kept for codegen.
-  void BindSlot(const ForStmtPtr& op, const Candidate& candidate, int64_t factor) {
+  void BindSlot(const ForStmtPtr& op, Candidate& candidate, int64_t factor) {
     const Span& span = candidate.var->span_;
-    // One base Ptr per region. `InitMemRef` groups declarations by `base_` pointer
-    // identity, so a fresh Var per candidate keeps the regions apart without a
-    // name-uniqueness scheme.
-    auto base = std::make_shared<Var>("pipe_" + candidate.var->name_hint_, GetPtrType(), span);
+    // Only an explicitly matched, retired region can supply an existing base.
+    if (fixed_) scratch[*candidate.tile_type->memory_space_].erase(candidate.var.get());
+    if (!candidate.base)
+      candidate.base = std::make_shared<Var>("pipe_" + candidate.var->name_hint_, GetPtrType(), span);
     ExprPtr slot_index = BuildSlotIndex(op, factor, span);
-    auto memref = std::make_shared<MemRef>(std::static_pointer_cast<const Var>(base), int64_t{0}, uint64_t{0},
+    auto memref = std::make_shared<MemRef>(candidate.base, int64_t{0}, uint64_t{0},
                                            span, /*is_pinned=*/true, static_cast<uint64_t>(factor),
                                            std::make_optional(slot_index));
 
@@ -618,6 +840,11 @@ class SlotBindingMutator : public IRMutator {
   /// Set while visiting a subtree under a pipeline loop this pass declined — that
   /// loop will be replicated, and a slot taken below it would be replicated with it.
   bool unslotted_pipeline_ancestor_ = false;
+  std::map<int64_t, std::vector<std::pair<TileBufSignature, VarPtr>>> available_;
+  bool fixed_ = false;
+  bool share_l0_;
+  bool incomplete_pair_ = false;
+  std::set<MemorySpace> deferred_;
 };
 
 FunctionPtr TransformLowerPipelineToSlots(const FunctionPtr& func) {
@@ -628,22 +855,33 @@ FunctionPtr TransformLowerPipelineToSlots(const FunctionPtr& func) {
   auto* ctx = PassContext::Current();
   if (ctx == nullptr) return func;
   const auto planner = GetFunctionMemoryPlanner(func);
-  if (planner == MemoryPlanner::PyPTO && ctx->GetEnableSoftwarePipeline()) {
-    return LowerSoftwarePipeline(func);
+  const bool fixed = planner == MemoryPlanner::PyPTO && ctx->GetEnableSoftwarePipeline();
+  if (!fixed && planner != MemoryPlanner::PtoAS) return func;
+  auto scheduled = fixed ? LowerSoftwarePipeline(func) : func;
+  if (fixed) {
+    const auto* spec = PassContext::CurrentBackend()->GetExtension<backend::AscendLocalSoftwarePipelineSpec>();
+    if (!spec || !spec->supports_continuous_ring) return scheduled;
   }
-  // The opt-in fixed-address software pipeline and the existing PTOAS slot
-  // rotation are separate paths. The default PyPTO planner still unrolls.
-  if (planner != MemoryPlanner::PtoAS) return func;
 
-  SlotBindingMutator mutator;
-  PinnedAllocCollector pinned(ctx->GetBackendHandler());
-  pinned.VisitStmt(func->body_);
-  mutator.SeedCommittedBytes(pinned.BytesPerSpace());
-  auto new_body = mutator.VisitStmt(func->body_);
-  if (!mutator.changed) return func;
-  auto new_func = MutableCopy(func);
-  new_func->body_ = new_body;
-  return new_func;
+  // Keep existing explicit prefetch schedules. A pipeline declined by that
+  // planner may still rotate local transfers without moving a single GM access.
+  PinnedAllocCollector pinned(ctx->GetBackendHandler(), fixed);
+  pinned.VisitStmt(scheduled->body_);
+  auto bind = [&](bool share_l0) -> FunctionPtr {
+    SlotBindingMutator mutator(fixed, share_l0);
+    mutator.SeedCommittedBytes(pinned.BytesPerSpace());
+    if (fixed) mutator.scratch = pinned.scratch;
+    auto new_body = mutator.VisitStmt(scheduled->body_);
+    if (mutator.NeedsConservativePlan()) return nullptr;
+    if (!mutator.changed) return scheduled;
+    auto new_func = MutableCopy(scheduled);
+    new_func->body_ = new_body;
+    return new_func;
+  };
+  // A partial cycle, mismatched signature or non-slotted user prevents
+  // sharing. Retry once from the original IR with all reservations intact.
+  if (auto planned = bind(fixed && pinned.known_l0)) return planned;
+  return bind(false);
 }
 
 }  // namespace

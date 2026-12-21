@@ -289,6 +289,105 @@ class TestConstantFolding:
 
 
 class TestRangeAwareSimplification:
+    @pytest.mark.parametrize("rows", [512, 511])
+    def test_worker_strided_tail_guard(self, rows):
+        """The last worker visits tile 31, which may still need the partial-tile branch."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, out: pl.Tensor[[32], pl.INDEX]):
+                worker: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
+                for i in pl.range(worker, 32, 16):
+                    start: pl.Scalar[pl.INDEX] = i * 16
+                    valid: pl.Scalar[pl.INDEX] = pl.min(rows - start, 16)
+                    if valid == 16:
+                        pl.tensor.write(out, [i], i)
+                    else:
+                        pl.tensor.write(out, [i], valid)
+
+        @pl.program
+        class FullTiles:
+            @pl.function
+            def main(self, out: pl.Tensor[[32], pl.INDEX]):
+                worker: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
+                for i in pl.range(worker, 32, 16):
+                    pl.tensor.write(out, [i], i)
+
+        ir.assert_structural_equal(passes.simplify()(Before), FullTiles if rows == 512 else Before)
+
+    def test_worker_stride_keeps_runtime_tail(self):
+        """The static tile count alone does not guarantee a complete last tile."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, rows: pl.Scalar[pl.INDEX], out: pl.Tensor[[32], pl.INDEX]):
+                worker: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
+                for i in pl.range(worker, 32, 16):
+                    start: pl.Scalar[pl.INDEX] = i * 16
+                    valid: pl.Scalar[pl.INDEX] = pl.min(rows - start, 16)
+                    if valid == 16:
+                        pl.tensor.write(out, [i], i)
+                    else:
+                        pl.tensor.write(out, [i], valid)
+
+        ir.assert_structural_equal(passes.simplify()(Before), Before)
+
+    def test_worker_index_product_can_wrap_negative(self):
+        """Worker 4 starts at -4, so its first iteration must not write out of bounds."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, out: pl.Tensor[[32], pl.INDEX]):
+                worker: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
+                start: pl.Scalar[pl.INDEX] = worker * 4611686018427387903
+                for i in pl.range(start, 32, 16):
+                    if 0 <= i:
+                        pl.tensor.write(out, [i], i)
+
+        ir.assert_structural_equal(passes.simplify()(Before), Before)
+
+    def test_worker_start_simplifies_only_full_tiles(self):
+        """A worker can execute zero trips. Within the loop it visits only valid tile indices."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, n: pl.Scalar[pl.INDEX], out: pl.Tensor[[8], pl.INDEX]):
+                worker: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
+                for i in pl.range(worker, 8, 3):
+                    if i < 8:
+                        if i < n:
+                            pl.tensor.write(out, [i], i % 8)
+
+        # The static upper bound proves the outer check and the remainder.
+        # The last tile can still fall outside the runtime extent n.
+        @pl.program
+        class Expected:
+            @pl.function
+            def main(self, n: pl.Scalar[pl.INDEX], out: pl.Tensor[[8], pl.INDEX]):
+                worker: pl.Scalar[pl.INDEX] = pl.tile.get_block_idx()
+                for i in pl.range(worker, 8, 3):
+                    if i < n:
+                        pl.tensor.write(out, [i], i)
+
+        ir.assert_structural_equal(passes.simplify()(Before), Expected)
+
+    def test_signed_dynamic_loop_start_keeps_negative_guard(self):
+        """An arbitrary INDEX parameter can start below zero, unlike a block index."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, start: pl.Scalar[pl.INDEX], out: pl.Tensor[[8], pl.INDEX]):
+                for i in pl.range(start, 8, 3):
+                    if 0 <= i:
+                        pl.tensor.write(out, [i], i)
+
+        ir.assert_structural_equal(passes.simplify()(Before), Before)
+
     def test_floordiv_by_range_bound(self):
         """i // 8 should simplify to 0 when i is in [0, 8)."""
 

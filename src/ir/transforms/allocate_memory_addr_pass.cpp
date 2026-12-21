@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
@@ -65,6 +66,15 @@
 
 namespace pypto {
 namespace ir {
+
+uint64_t SpaceFootprint::PipelineSlotAlignment() const {
+  const auto* ctx = PassContext::Current();
+  if (!ctx || !ctx->GetEnableSoftwarePipeline()) return 0;
+  const auto* target = ctx->TryGetBackend();
+  if (!target) return 0;
+  const auto* spec = target->GetExtension<backend::AscendLocalSoftwarePipelineSpec>();
+  return spec && spec->supports_continuous_ring ? target->GetMemAlignment(space_) : 0;
+}
 
 namespace {
 
@@ -271,8 +281,8 @@ class MemRefUpdateMutator : public IRMutator {
           result_type = new_args[*reuse]->GetType();
         }
       }
-      return std::make_shared<Call>(op->op_, std::move(new_args), std::move(new_kwargs), result_type,
-                                    op->span_);
+      return std::make_shared<Call>(op->op_, std::move(new_args), std::move(new_kwargs), op->attrs_,
+                                    result_type, op->span_);
     }
     return op;
   }
@@ -430,7 +440,13 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       reserved_start = reserved_it->second;
     }
     SpaceFootprint footprint(space, policy, reserved_start);
-    for (const Var* base_key : base_order) {
+    auto is_ring = [&](const Var* base_key) {
+      const auto& members = base_groups.at(base_key);
+      return std::any_of(members.begin(), members.end(), [](const MemRefPtr& ref) {
+        return ref->slot_count_ > 1;
+      });
+    };
+    footprint.VisitBuffers(base_order, is_ring, [&](const Var* base_key) {
       const auto& group = base_groups.at(base_key);
 
       // Slot size = max member.size_.  The root MemRef (byte_offset == 0) is
@@ -477,7 +493,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
             old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_);
         memref_pairs.emplace_back(old_memref.get(), new_memref);
       }
-    }
+    });
 
     // Capacity is checked HERE because this is the only place the number is exact.
     // The footprint is built from each buffer'strue reserved size, so it counts a

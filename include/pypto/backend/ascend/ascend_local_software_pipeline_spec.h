@@ -16,6 +16,8 @@ namespace pypto::backend {
 
 struct AscendLocalSoftwarePipelineSpec {
   bool supports_runtime_bound = true;
+  // Requires the matching fixed-address, slot-aware InsertSync implementation.
+  bool supports_continuous_ring = false;
 };
 
 [[nodiscard]] const AscendLocalSoftwarePipelineSpec& GetAscend910LocalSoftwarePipelineSpec();

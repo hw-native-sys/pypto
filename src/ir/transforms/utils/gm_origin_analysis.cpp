@@ -76,6 +76,8 @@ struct FunctionState {
   // everywhere; never expand it to N placeholder operands at every site.
   size_t common_prefix = 0;
   Origins params;
+  bool single_site_leaf = false;
+  std::optional<size_t> disjoint_carry;
 };
 
 using CallGraph = std::map<const Function*, FunctionState>;
@@ -117,8 +119,21 @@ class LocalAllocations : public IRVisitor {
  public:
   std::vector<VarPtr> allocations;
   std::unordered_map<const Var*, size_t> counts;
+  std::unordered_map<const Var*, ExprPtr> backedges;
 
  protected:
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    if (loop->body_ && loop->iter_args_.size() == loop->body_->yield_values_.size()) {
+      for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+        const auto& carry = loop->iter_args_[i];
+        if (As<TensorType>(carry->GetType())) {
+          backedges.emplace(carry.get(), loop->body_->yield_values_[i]);
+        }
+      }
+    }
+    IRVisitor::VisitStmt_(loop);
+  }
+
   void VisitStmt_(const AssignStmtPtr& assign) override {
     if (AsTensorTypeLike(assign->var_->GetType())) {
       ++counts[assign->var_.get()];
@@ -133,7 +148,7 @@ class LocalAllocations : public IRVisitor {
 
 // Return one flat row of actual origins per outgoing site, in callee parameter
 // order. The lineage walk indexes the caller body once across all its sites.
-Origins TraceActuals(const ProgramPtr& program, const Function* func, const CallGraph& graph,
+Origins TraceActuals(const ProgramPtr& program, const Function* func, CallGraph& graph,
                      return_lineage::StorageTraceSession& session) {
   const auto& state = graph.at(func);
   LocalAllocations locals;
@@ -159,17 +174,37 @@ Origins TraceActuals(const ProgramPtr& program, const Function* func, const Call
   }
 
   std::vector<ExprPtr> queries;
+  struct CarryCheck {
+    FunctionState* leaf;
+    size_t begin;
+    size_t index;
+    IterArgPtr carry;
+  };
+  std::vector<CarryCheck> checks;
   for (const auto& site : state.calls) {
-    const auto count = graph.at(site.callee.get()).common_prefix;
-    for (size_t i = 0; i < count; ++i) {
+    auto& target = graph.at(site.callee.get());
+    const size_t begin = queries.size();
+    for (size_t i = 0; i < target.common_prefix; ++i) {
       queries.push_back(AsTensorTypeLike(site.callee->params_[i]->GetType()) ? site.call->args_[i] : nullptr);
+      if (target.single_site_leaf && HasOrchestrationBody(func)) {
+        auto carry = As<IterArg>(queries.back());
+        if (carry && locals.backedges.count(carry.get()) && !locals.counts.count(carry.get())) {
+          checks.push_back({&target, begin, i, carry});
+        }
+      }
     }
+  }
+  const size_t actual_count = queries.size();
+  for (const auto& check : checks) {
+    queries.push_back(check.carry->initValue_);
+    queries.push_back(locals.backedges.at(check.carry.get()));
   }
   const auto trace = return_lineage::TraceExprsToStorageRoots(queries, func, designated, program,
                                                               func->params_.size(), aliases, session);
   Origins actuals;
-  actuals.reserve(trace.size());
-  for (const auto& root : trace) {
+  actuals.reserve(actual_count);
+  for (size_t i = 0; i < actual_count; ++i) {
+    const auto& root = trace[i];
     if (!root) {
       actuals.emplace_back();
       continue;
@@ -178,10 +213,35 @@ Origins TraceActuals(const ProgramPtr& program, const Function* func, const Call
     const auto it = roots.find(root.get());
     actuals.push_back(it == roots.end() ? Origin(root) : it->second);
   }
+  if (checks.empty()) return actuals;
+  std::unordered_set<const Var*> local_roots;
+  for (size_t i = func->params_.size(); i < designated.size(); ++i) local_roots.insert(designated[i].get());
+  // A direct carry is either its initializer or the preceding yield. Keep both
+  // allocation sites distinct from every other tensor in this invocation.
+  // Repeated executions of one allocation site are never assumed disjoint.
+  size_t offset = actual_count;
+  for (const auto& check : checks) {
+    const auto& initial = trace[offset++];
+    const auto& next = trace[offset++];
+    if (actuals[check.begin + check.index] || initial == next || !local_roots.count(initial.get()) ||
+        !local_roots.count(next.get())) {
+      continue;
+    }
+    bool disjoint = true;
+    for (size_t i = 0; i < check.leaf->common_prefix; ++i) {
+      if (i == check.index || !queries[check.begin + i]) continue;
+      const auto& other = actuals[check.begin + i];
+      if (!other || *other == initial || *other == next) {
+        disjoint = false;
+        break;
+      }
+    }
+    if (disjoint) check.leaf->disjoint_carry = check.index;
+  }
   return actuals;
 }
 
-std::vector<std::optional<int>> NumberGroups(const Origins& roots) {
+std::vector<std::optional<int>> NumberGroups(const Origins& roots, std::optional<size_t> disjoint_carry = {}) {
   std::map<const Var*, int> groups{{nullptr, 0}};
   std::vector<std::optional<int>> result(roots.size());
   for (size_t i = 0; i < roots.size(); ++i) {
@@ -190,6 +250,9 @@ std::vector<std::optional<int>> NumberGroups(const Origins& roots) {
       result[i] = groups.emplace(root->get(), static_cast<int>(groups.size())).first->second;
     }
   }
+  // The set of possible roots is only a leaf-local group. Never forward a
+  // representative root to the general storage tracer.
+  if (disjoint_carry) result[*disjoint_carry] = static_cast<int>(groups.size());
   return result;
 }
 
@@ -234,6 +297,7 @@ GmOriginAnalysisResult AnalyzeGmOrigins(const ProgramPtr& program) {
     // Include that external call in the consensus even if another body calls
     // it with a fresh allocation. A called Graph, in contrast, is internal.
     const bool standalone = state.remaining == 0;
+    state.single_site_leaf = state.remaining == 1 && state.calls.empty() && IsInCoreType(func->func_type_);
     if (func->func_type_ == FunctionType::Orchestration ||
         (standalone && (HasOrchestrationBody(func) || IsInCoreType(func->func_type_)))) {
       state.has_binding = true;  // the implicit external site is already accounted for
@@ -257,7 +321,8 @@ GmOriginAnalysisResult AnalyzeGmOrigins(const ProgramPtr& program) {
   GmOriginAnalysisResult result;
   for (const auto& [func, state] : graph) {
     if (IsInCoreType(func->func_type_)) {
-      result[func] = NumberGroups(state.remaining == 0 ? state.params : Origins(func->params_.size()));
+      result[func] = state.remaining == 0 ? NumberGroups(state.params, state.disjoint_carry)
+                                          : NumberGroups(Origins(func->params_.size()));
     }
   }
   return result;

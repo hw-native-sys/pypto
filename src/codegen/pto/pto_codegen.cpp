@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
@@ -501,14 +502,27 @@ class CanonicalSlotCollector : public ir::IRVisitor {
   std::set<const ir::Expr*> remainders;
   std::set<const ir::Var*> unsupported_bases;
   std::set<const ir::Var*> verified_bases;
+  std::set<const ir::Var*> scheduled_bases;
+  std::set<const ir::Var*> transposed_slots;
+  std::map<const ir::Var*, int64_t> ring_phases;
 
   void VisitStmt_(const ir::ForStmtPtr& op) override {
     loops_.emplace(op->loop_var_.get(), op);
+    const auto* previous = innermost_;
+    innermost_ = op.get();
     const bool verified = op->HasAttr(ir::kSoftwarePipelineSlotsAttr);
     if (verified) ++verified_depth_;
     ir::IRVisitor::VisitStmt_(op);
     if (verified) --verified_depth_;
+    innermost_ = previous;
     loops_.erase(op->loop_var_.get());
+  }
+
+  void VisitStmt_(const ir::WhileStmtPtr& op) override {
+    const auto* previous = innermost_;
+    innermost_ = nullptr;
+    ir::IRVisitor::VisitStmt_(op);
+    innermost_ = previous;
   }
 
   void VisitStmt_(const ir::AssignStmtPtr& op) override {
@@ -521,9 +535,16 @@ class CanonicalSlotCollector : public ir::IRVisitor {
       const auto memref = ir::GetDefinedMemRef(tile);
       if (memref->slot_count_ > 1 && memref->slot_index_.has_value()) {
         if (verified_depth_) verified_bases.insert(memref->base_.get());
+        // An enclosing scheduled loop alone does not certify a user allocation.
+        if (auto call = As<ir::Call>(op->value_);
+            call && call->GetAttr<bool>(ir::kSoftwarePipelineSlotsAttr, false)) {
+          scheduled_bases.insert(memref->base_.get());
+        } else if (call && ir::IsOp(call, "tile.transpose_view")) {
+          transposed_slots.insert(op->var_.get());
+        }
         ExprPtr index = *memref->slot_index_;
         if (ir::AsVarLike(index)) index = ResolveScalarAlias(index);
-        if (!IsCanonical(index, memref->slot_count_)) {
+        if (!IsCanonical(index, memref->slot_count_, op->var_.get())) {
           unsupported_bases.insert(memref->base_.get());
         } else if (As<ir::FloorMod>(index)) {
           remainders.insert(index.get());
@@ -553,7 +574,7 @@ class CanonicalSlotCollector : public ir::IRVisitor {
     return IsIndex(expr) ? expr : nullptr;
   }
 
-  bool IsCanonical(const ExprPtr& index, uint64_t count) {
+  bool IsCanonical(const ExprPtr& index, uint64_t count, const ir::Var* tile) {
     if (auto constant = As<ir::ConstInt>(index)) {
       return constant->value_ >= 0 && static_cast<uint64_t>(constant->value_) < count;
     }
@@ -589,10 +610,22 @@ class CanonicalSlotCollector : public ir::IRVisitor {
       return false;
     }
     auto step = As<ir::ConstInt>(loop->step_);
-    return start && step && start->value_ >= 0 && step->value_ > 0 &&
-           (offset == 0 || stop_bound.max_value <= std::numeric_limits<int64_t>::max() - offset);
+    if (!start || !step || start->value_ < 0 || step->value_ <= 0 ||
+        (offset != 0 && stop_bound.max_value > std::numeric_limits<int64_t>::max() - offset)) {
+      return false;
+    }
+    // The scheduler uses a zero-based ordinal even for stepped source loops.
+    // A phase k means (iv + k) % count in the nearest enclosing for. A slot
+    // captured from an outer loop, or a constant seed/drain, has no such phase.
+    const int stages = loop->GetAttr<int>(ir::kSoftwarePipelineSlotsAttr, 0);
+    if (loop.get() == innermost_ && start->value_ == 0 && step->value_ == 1 && stages > 1 &&
+        static_cast<uint64_t>(stages) == count && offset < stages) {
+      ring_phases.emplace(tile, offset);
+    }
+    return true;
   }
 
+  const ir::ForStmt* innermost_ = nullptr;
   std::map<const ir::Var*, ir::ForStmtPtr> loops_;
   std::map<const ir::Var*, ExprPtr> definitions_;
   ir::arith::Analyzer analyzer_;
@@ -2098,7 +2131,8 @@ void PTOCodegen::BuildVarToMemRefMapping(const FunctionPtr& func) {
         // with no steady loop. Collect that IR fact before rendering any tile types.
         const auto call = As<ir::Call>(op->value_);
         if (memref->slot_count_ > 1 && call && call->GetAttr<bool>(ir::kSoftwarePipelineSlotsAttr, false) &&
-            (ir::IsOp(call, "tile.load") || ir::IsOp(call, "tile.create"))) {
+            (ir::IsOp(call, "tile.load") || ir::IsOp(call, "tile.create") ||
+             ir::IsOp(call, "tile.move") || ir::IsOp(call, "tile.extract") || ir::IsOp(call, "tile.full"))) {
           has_software_pipeline_slots = true;
         }
         const ir::Var* base_ptr = memref->base_.get();
@@ -2350,6 +2384,16 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   if (emit_tile_addr_ && !colive_collector.bases.empty()) use_addressed_slots = true;
   if (emit_tile_addr_) fs_.unsigned_slot_remainders = std::move(canonical_collector.remainders);
 
+  const auto* spec = backend_->GetExtension<backend::AscendLocalSoftwarePipelineSpec>();
+  if (emit_tile_addr_ && spec && spec->supports_continuous_ring) {
+    fs_.ring_phases = std::move(canonical_collector.ring_phases);
+  }
+  auto continuous = [&](const ir::Var* base) {
+    return emit_tile_addr_ && spec && spec->supports_continuous_ring &&
+           canonical_collector.scheduled_bases.count(base) &&
+           !canonical_collector.unsupported_bases.count(base);
+  };
+
   /// One allocation's slots, accumulated over every tile bound to it. `blocker`
   /// is empty while the allocation can still become a region, and otherwise says
   /// what stopped it — the author has to hear that, because under this planner a
@@ -2433,6 +2477,13 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
     const int64_t tile_valid_row = static_extents ? extents->first : 0;
     const int64_t tile_valid_col = static_extents ? extents->second : 0;
 
+    // Only a real zero-copy transpose_view may swap the physical axes.
+    // The fixed-base and exact per-slot byte checks below remain mandatory.
+    const bool transpose = continuous(memref->base_.get()) &&
+                           canonical_collector.transposed_slots.count(tile_var.get()) &&
+                           tile_type->memory_space_ == ir::MemorySpace::Mat && static_extents &&
+                           candidate.has_extents && tile_valid_row == candidate.valid_col &&
+                           tile_valid_col == candidate.valid_row;
     if (!memref->slot_index_.has_value() || !*memref->slot_index_) {
       candidate.blocker = "tile '" + tile_var->name_hint_ + "' binds it without selecting a slot";
     } else if (memref->slot_count_ != candidate.count) {
@@ -2441,7 +2492,7 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
       candidate.blocker = "ptoas supports " + std::to_string(kMinMultiTileBufSlots) + " to " +
                           std::to_string(kMaxMultiTileBufSlots) + " slots, and it declares " +
                           std::to_string(candidate.count);
-    } else if (type_str != candidate.slot_type_str &&
+    } else if (!transpose && type_str != candidate.slot_type_str &&
                !(emit_tile_addr_ && candidate.reference_tile &&
                  ir::TileBufSignature::FromTileType(*tile_type)
                      .IsFullSlotAlias(ir::TileBufSignature::FromTileType(
@@ -2454,7 +2505,7 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
       candidate.blocker = "tile '" + offender->name_hint_ +
                           "' has a runtime valid shape, and a region declares one static extent for "
                           "all its slots";
-    } else if ((tile_valid_row != candidate.valid_row || tile_valid_col != candidate.valid_col) &&
+    } else if (!transpose && (tile_valid_row != candidate.valid_row || tile_valid_col != candidate.valid_col) &&
                !(emit_tile_addr_ && ir::TileBufSignature::FromTileType(*tile_type)
                                         .IsFullSlotAlias(ir::TileBufSignature::FromTileType(
                                             *As<TileType>(candidate.reference_tile->GetType()))))) {
@@ -2462,7 +2513,10 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
                           "x" + std::to_string(candidate.valid_col) + " and " +
                           std::to_string(tile_valid_row) + "x" + std::to_string(tile_valid_col) +
                           "), and a region declares one valid extent for all of them";
-    } else if (!IsMultiBufferMemorySpace(tile_type->memory_space_)) {
+    } else if (!IsMultiBufferMemorySpace(tile_type->memory_space_) &&
+               !(continuous(memref->base_.get()) &&
+                 (tile_type->memory_space_ == ir::MemorySpace::Left ||
+                  tile_type->memory_space_ == ir::MemorySpace::Right))) {
       candidate.blocker = "ptoas multi-buffer covers the Vec, Mat and Acc memory spaces only";
     } else if (phi_collector.bases.count(memref->base_.get()) != 0) {
       candidate.blocker = "one of its slots is carried out of an if or a loop as a phi";
@@ -2486,8 +2540,11 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
       // Start with the flat Vec representation used by the software-pipeline
       // lowering. Packed carriers and matrix padding need a separate stride proof.
       const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile_type);
-      if (space != ir::MemorySpace::Vec || tile_type->dtype_.GetBit() < 8 ||
-          view.slayout != ir::TileLayout::none_box || !size || *size != memref->size_ || !base ||
+      const bool flat = space == ir::MemorySpace::Vec && view.slayout == ir::TileLayout::none_box;
+      const bool matrix = continuous(memref->base_.get()) &&
+                          (space == ir::MemorySpace::Mat || space == ir::MemorySpace::Left ||
+                           space == ir::MemorySpace::Right);
+      if ((!flat && !matrix) || tile_type->dtype_.GetBit() < 8 || !size || *size != memref->size_ || !base ||
           (alignment > 0 &&
            (static_cast<uint64_t>(*base) % alignment != 0 || memref->size_ % alignment != 0))) {
         candidate.blocker = "its addressed slot stride or region base cannot be represented exactly";
@@ -2533,11 +2590,22 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
          std::make_shared<ir::ConstInt>(candidate.valid_col, DataType::INDEX, ir::Span::unknown())});
     region.valid_row_ssa = GetOrEmitConstant(As<ir::ConstInt>(region_valid[0])->value_, DataType::INDEX);
     region.valid_col_ssa = GetOrEmitConstant(As<ir::ConstInt>(region_valid[1])->value_, DataType::INDEX);
+    region.continuous = continuous(base);
     region.count = candidate.count;
     region.slot_type_str = candidate.slot_type_str;
+    // A partial matrix operand must use the same physical shape convention
+    // as the ordinary Acc descriptor. Carry its logical size explicitly via
+    // alloc_multi_tile valid_row/valid_col, never round it up to the padding.
+    if (region.continuous) {
+      auto tile = As<TileType>(candidate.reference_tile->GetType());
+      const auto sig = ir::TileBufSignature::FromTileType(*tile);
+      if ((sig.memory_space == ir::MemorySpace::Left || sig.memory_space == ir::MemorySpace::Right) &&
+          (sig.v_row != sig.rows || sig.v_col != sig.cols))
+        region.slot_type_str = GetTileBufTypeStringFromTileType(tile);
+    }
     region.mtb_type_str = FormatMultiTileBufTypeString(region.slot_type_str, region.count);
     region.region_ssa = NewNamedTemp(base->name_hint_ + "_mb");
-    if (use_addressed_slots) {
+    if (use_addressed_slots && !region.continuous) {
       const auto type = As<TileType>(candidate.reference_tile->GetType());
       const auto c = ExtractTileTypeInfo(*type, GetTypeString(type->dtype_));
       region.slot_elements = static_cast<int64_t>(ir::GetDefinedMemRef(type)->size_) /
@@ -2564,7 +2632,8 @@ const PTOCodegen::MultiBufferRegion* PTOCodegen::GetMultiBufferRegion(const ir::
 }
 
 bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf,
-                                     const ir::Span& span) {
+                                     const ir::VarPtr& tile) {
+  const auto& span = tile->span_;
   const auto memref = ir::GetDefinedMemRef(type);
   const MultiBufferRegion* region = GetMultiBufferRegion(memref);
   if (region == nullptr) return false;
@@ -2624,8 +2693,12 @@ bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::str
       region->parent_type_str.empty() ? region->slot_type_str : region->flat_slot_type_str;
   const auto carrier = result_type == carrier_type ? tile_buf : NewNamedTemp("slot_carrier");
   if (region->parent_type_str.empty()) {
-    Emit(carrier + " = pto.multi_tile_get " + region_ssa + "[" + slot_ssa + "] : " + region->mtb_type_str +
-         " -> " + carrier_type);
+    std::string phase;
+    if (auto it = fs_.ring_phases.find(tile.get()); region->continuous && it != fs_.ring_phases.end()) {
+      phase = " {pypto.ring_phase = " + std::to_string(it->second) + " : i32}";
+    }
+    Emit(carrier + " = pto.multi_tile_get " + region_ssa + "[" + slot_ssa + "]" + phase + " : " +
+         region->mtb_type_str + " -> " + carrier_type);
   } else {
     const auto zero = GetOrEmitConstant(int64_t{0}, DataType::INDEX);
     Emit(carrier + " = pto.subview " + region_ssa + "[" + slot_ssa + ", " + zero + "] sizes [1, " +
@@ -2658,8 +2731,9 @@ void PTOCodegen::EmitMultiBufferRegionAllocs() {
     const auto valid_col = region.slot_type_str.find("v_col=?") != std::string::npos
                                ? " valid_col = " + region.valid_col_ssa
                                : "";
-    Emit(region.region_ssa + " = pto.alloc_multi_tile" + address + valid_row + valid_col + " : " +
-         region.mtb_type_str);
+    const std::string contract = region.continuous ? " {pypto.continuous_ring}" : "";
+    Emit(region.region_ssa + " = pto.alloc_multi_tile" + address + valid_row + valid_col + contract +
+         " : " + region.mtb_type_str);
   }
 }
 
@@ -2699,6 +2773,49 @@ ir::VarPtr PTOCodegen::FindMultiTileInputAlias(const AssignStmtPtr& stmt) const 
   return nullptr;
 }
 
+bool PTOCodegen::TryEmitDynamicRowAlias(const AssignStmtPtr& stmt) {
+  if (!emit_tile_addr_ || !fs_.has_software_pipeline_slots) return false;
+  const auto rhs = As<ir::Var>(stmt->value_);
+  if (!rhs) return false;
+  const auto source = LookupVarName(rhs);
+  const auto* row = GetSubviewMaterialization(source);
+  if (!row || row->emitted || row->const_offset || row->source_memory_space != ir::MemorySpace::Vec ||
+      row->view_rows != 1 || row->view_cols != row->source_cols || row->source_cols <= 0 ||
+      row->byte_offset_mod_32 != 0 || !IsLocallyBoundTileName(source)) {
+    return false;
+  }
+  const auto* spec = backend_->GetExtension<backend::AscendLocalSoftwarePipelineSpec>();
+  const auto col = As<ir::ConstInt>(row->col_offset);
+  if (!spec || !spec->supports_continuous_ring || !col || col->value_ != 0) return false;
+
+  const auto input = ir::GetTileTypeWithMemRef(rhs->GetType());
+  const auto output = ir::GetTileTypeWithMemRef(stmt->var_->GetType());
+  if (!input || !output || !ShareOneMemRefWindow(input, output) || IsParameterBackedTile(output) ||
+      ir::GetDefinedMemRef(input)->slot_count_ != 1 || ir::GetDefinedMemRef(output)->slot_count_ != 1) {
+    return false;
+  }
+  const auto sig = ir::TileBufSignature::FromTileType(*input);
+  if (sig.memory_space != ir::MemorySpace::Vec || sig.blayout != ir::TileLayout::row_major ||
+      sig.slayout != ir::TileLayout::none_box || sig.compact != ir::CompactMode::null ||
+      sig.dtype.GetBit() < 8 || sig.rows != 1 || sig.cols != row->view_cols ||
+      sig.v_row_dynamic || sig.v_col_dynamic || sig.v_row != sig.rows || sig.v_col != sig.cols ||
+      sig != ir::TileBufSignature::FromTileType(*output)) {
+    return false;
+  }
+  const auto type = GetViewTileBufTypeStringFromTileType(output);
+  if (type != GetSSATileBufType(source)) return false;
+
+  // A packed row already has the consumer's physical pitch. Give it a distinct
+  // descriptor without extracting data or losing its parent to a dynamic alloc.
+  const auto view = NewNamedTemp("row_view");
+  RegisterTileBufType(view, type, output);
+  RegisterTileViewName(view, source);
+  Emit(view + " = pto.treshape " + source + " : " + type + " -> " + type);
+  fs_.tile_aliases[stmt->var_.get()] = rhs;
+  BindVarToMlir(stmt->var_, view);
+  return true;
+}
+
 void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
                                      const std::shared_ptr<const ir::TileType>& tile_type) {
   auto var_key = GetVarKey(tile_var);
@@ -2728,7 +2845,7 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
   // one. Allocations with no eligible region keep ordinary addressed alloc_tile
   // lowering. An unsupported unaddressed declaration has already been rejected
   // by PlanMultiBufferRegions.
-  if (TryEmitMultiTileGet(tile_type, tile_buf, tile_var->span_)) {
+  if (TryEmitMultiTileGet(tile_type, tile_buf, tile_var)) {
     return;
   }
 
@@ -3383,6 +3500,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   }
 
   if (auto tile_type = ir::GetTileTypeWithMemRef(op->var_->GetType())) {
+    if (!call && TryEmitDynamicRowAlias(op)) return;
     if (!is_set_validshape && !alias_result_to_in_place_input && !multi_tile_alias) {
       EmitAllocTileForVar(op->var_, tile_type);
     }
@@ -3940,6 +4058,9 @@ std::string PTOCodegen::GetTileBufTypeStringFromTileType(
   // ordinary alloc_tile handles, which need dynamic validity for set_validshape.
   if (fs_.has_software_pipeline_slots && emit_tile_addr_ && tile_type->memref_ &&
       GetMultiBufferRegion(*tile_type->memref_)) {
+    const auto* region = GetMultiBufferRegion(*tile_type->memref_);
+    if (region->continuous && region->slot_type_str.find("v_row=?") != std::string::npos)
+      return region->slot_type_str;
     return GetViewTileBufTypeStringFromTileType(tile_type);
   }
   auto memory_space = tile_type->GetMemorySpace();

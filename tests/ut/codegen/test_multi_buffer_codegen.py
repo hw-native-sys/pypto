@@ -17,7 +17,8 @@ slot expression, instead of seeing N unrelated buffers.
 
 The default PyPTO path keeps ordinary addressed allocations. Software pipelines
 use fixed-address parent subviews for co-live loop slots at ``--pto-level=level3``;
-single-live-slot schedules can retain multi-buffer regions.
+single-live-slot schedules can retain multi-buffer regions. With a slot-aware
+PTOAS, compiler-scheduled rings use fixed-address multi-buffer regions.
 """
 
 # DSL function bodies are parsed as AST, not executed — suppress pyright errors.
@@ -25,6 +26,7 @@ single-live-slot schedules can retain multi-buffer regions.
 
 import math
 import re
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -816,6 +818,27 @@ class TestFallbacks:
         assert _lines(mlir, "pto.alloc_tile"), f"expected the ordinary alloc path:\n{mlir}"
 
 
+_CMAKE_CACHE = Path(__file__).resolve().parents[3] / "build" / "CMakeCache.txt"
+_CONTINUOUS_RING = (
+    _CMAKE_CACHE.is_file() and "PYPTO_PTOAS_CONTINUOUS_RING:BOOL=ON" in _CMAKE_CACHE.read_text().splitlines()
+)
+
+
+def _fixed_pipeline_regions(mlir: str, stage: int) -> list[str]:
+    """Check the selected backend contract independently of the emitted instructions."""
+    if not _CONTINUOUS_RING:
+        assert not _lines(mlir, "pto.alloc_multi_tile"), "Co-live slots require parent subviews"
+        regions = _lines(mlir, "pto.alloc_tile addr =")
+        assert all(f"rows={stage}" in line and "cols=1024" in line for line in regions), mlir
+        return regions
+    regions = _lines(mlir, "pto.alloc_multi_tile")
+    assert all("addr = " in line and "{pypto.continuous_ring}" in line for line in regions), mlir
+    assert all("rows=1, cols=1024" in line and f"count={stage}>" in line for line in regions), mlir
+    assert not _lines(mlir, "pto.subview"), mlir
+    assert set(_slot_parents(mlir).values()) == {line.split(" = ")[0] for line in regions}, mlir
+    return regions
+
+
 class TestFixedAddressMultiBuffer:
     @pytest.mark.parametrize("stage", [2, 3, 4])
     def test_compute_chain_reuses_one_input_region_through_the_store(self, stage):
@@ -839,10 +862,8 @@ class TestFixedAddressMultiBuffer:
                 return output
 
         mlir = _codegen(BinaryChain, passes.MemoryPlanner.PYPTO, enable_software_pipeline=True)
-        assert not _lines(mlir, "pto.alloc_multi_tile"), "Co-live slots require parent subviews"
-        regions = _lines(mlir, "pto.alloc_tile addr =")
+        regions = _fixed_pipeline_regions(mlir, stage)
         assert len(regions) == 2, mlir
-        assert all(f"rows={stage}" in line and "cols=1024" in line for line in regions), mlir
         # Two input streams retain exactly stage-1 preloads plus one steady load.
         assert len(_lines(mlir, "pto.tload")) == 2 * stage, mlir
         assert len(_lines(mlir, "pto.tstore")) == stage, mlir
@@ -872,7 +893,8 @@ class TestFixedAddressMultiBuffer:
             region_ranges.append((address, address + stage * 4096))
         region_ranges.sort()
         assert all(first[1] <= second[0] for first, second in zip(region_ranges, region_ranges[1:]))
-        assert len(_lines(mlir, "pto.alloc_tile")) == 2, "The chain needs no independent temporary"
+        expected_tiles = 0 if _CONTINUOUS_RING else 2
+        assert len(_lines(mlir, "pto.alloc_tile")) == expected_tiles, "Unexpected independent temporary"
         assert max(end for _, end in region_ranges) == 2 * stage * 4096
 
     def test_two_inputs_have_distinct_fixed_regions_and_inplace_compute(self):
@@ -896,10 +918,8 @@ class TestFixedAddressMultiBuffer:
                 return output
 
         mlir = _codegen(TwoInputs, passes.MemoryPlanner.PYPTO, enable_software_pipeline=True)
-        assert not _lines(mlir, "pto.alloc_multi_tile"), "Co-live slots require parent subviews"
-        regions = _lines(mlir, "pto.alloc_tile addr =")
+        regions = _fixed_pipeline_regions(mlir, 3)
         assert len(regions) == 2, mlir
-        assert all("rows=3" in line and "cols=1024" in line for line in regions), mlir
         addresses = {line.split("addr = ")[1].split()[0] for line in regions}
         assert addresses == {"%c0_i64", "%c12288_i64"}, mlir
         assert len(_lines(mlir, "pto.tload")) == 6, mlir
@@ -920,20 +940,34 @@ class TestFixedAddressMultiBuffer:
             enable_software_pipeline=True,
             simulate_lowered_slots=True,
         )
-        assert not _lines(mlir, "pto.alloc_multi_tile"), "PTOAS #1519 also affects static prefetch"
-        assert not _lines(mlir, "pto.multi_tile_get")
-        parents = set(_slot_parents(mlir).values())
-        regions = [line for line in _lines(mlir, "pto.alloc_tile addr =") if line.split(" = ")[0] in parents]
+        if _CONTINUOUS_RING:
+            regions = _fixed_pipeline_regions(mlir, 3)
+            gets = _lines(mlir, "pto.multi_tile_get")
+            # Two prologue loads, future/current in steady state, then both drain slots.
+            indices = [line.split("[", 1)[1].split("]", 1)[0] for line in gets]
+            (loop,) = _lines(mlir, "scf.for")
+            iv = loop.split()[1]
+            for i in [0, 1, 2, 61]:
+                actual = [_eval_index(mlir, idx, {iv: i}) for idx in indices]
+                assert actual == [0, 1, (i + 2) % 3, i % 3, 2, 0], mlir
+        else:
+            assert not _lines(mlir, "pto.alloc_multi_tile"), "PTOAS #1519 also affects static prefetch"
+            assert not _lines(mlir, "pto.multi_tile_get")
+            parents = set(_slot_parents(mlir).values())
+            regions = [
+                line for line in _lines(mlir, "pto.alloc_tile addr =") if line.split(" = ")[0] in parents
+            ]
+            gets = _lines(mlir, "pto.subview")
         assert len(regions) == 1, mlir
         assert "addr = %c0_i64" in regions[0], mlir
-        assert "rows=3, cols=1024" in regions[0], mlir
+        if not _CONTINUOUS_RING:
+            assert "rows=3, cols=1024" in regions[0], mlir
         assert "valid_row =" not in regions[0], mlir
         assert len(_lines(mlir, "scf.for")) == 1, mlir
         assert len(_lines(mlir, "pto.tload")) == 3, mlir
         assert len(_lines(mlir, "pto.tstore")) == 3, mlir
         assert len(_lines(mlir, "arith.remui")) >= 2, mlir
         assert not _lines(mlir, "arith.remsi"), mlir
-        gets = _lines(mlir, "pto.subview")
         handles = {line.split("=")[0].strip() for line in gets}
         assert len(gets) >= 6, mlir
         assert not (handles & {line.split("=")[0].strip() for line in _lines(mlir, "pto.alloc_tile")})

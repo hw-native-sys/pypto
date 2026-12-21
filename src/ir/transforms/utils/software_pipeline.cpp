@@ -70,6 +70,14 @@ class ExprReads : public IRVisitor {
   std::set<const Var*> vars;
   bool has_call = false;
 
+  // Walk operands and referenced attributes, excluding the transfer itself.
+  // Nested calls and submits may have effects and prohibit motion.
+  static bool Independent(const CallPtr& op, const Var* prior = nullptr) {
+    ExprReads reads;
+    reads.IRVisitor::VisitExpr_(op);
+    return !reads.has_call && (!prior || !reads.vars.count(prior));
+  }
+
   void VisitVarLike_(const VarPtr& var) override { vars.insert(var.get()); }
   void VisitExpr_(const CallPtr& call) override {
     has_call = true;
@@ -567,6 +575,8 @@ class SoftwarePipelineMutator : public IRMutator {
         }
         return SeqStmts::Flatten(std::move(kept), sequence->span_);
       }
+      // Nested consumers stay entirely in the current iteration.
+      if (As<ForStmt>(stmt)) return producer ? nullptr : stmt;
       auto assign = As<AssignStmt>(stmt);
       INTERNAL_CHECK_SPAN(assign, op->span_)
           << "Internal error: eligible pipeline statement must be an assignment";
@@ -582,7 +592,8 @@ class SoftwarePipelineMutator : public IRMutator {
         auto call = std::make_shared<Call>(OpRegistry::GetInstance().GetOp("tile.create"),
                                            std::vector<ExprPtr>{shape},
                                            std::vector<std::pair<std::string, std::any>>{
-                                               {"dtype", type->dtype_}, {"target_memory", MemorySpace::Vec}},
+                                               {"dtype", type->dtype_},
+                                               {"target_memory", type->memory_space_.value_or(MemorySpace::Vec)}},
                                            type, span);
         auto marked = call;
         marked->attrs_.emplace_back(kSoftwarePipelineSlotsAttr, true);
@@ -746,6 +757,88 @@ class SoftwarePipelineMutator : public IRMutator {
     return SeqStmts::Flatten(std::move(result), span);
   }
 
+  // This path does not speculate on memory aliasing. The entire body must
+  // have no GM writes, communication, control-dependent loads or unknown ops.
+  static bool ReadOnlyBody(const ControlFlowBodyPtr& body) {
+    for (const auto& stmt : transform_utils::FlattenToStmts(body->stmts_)) {
+      if (auto loop = As<ForStmt>(stmt)) {
+        if (loop->kind_ != ForKind::Sequential || !ReadOnlyBody(loop->body_)) return false;
+        continue;
+      }
+      auto a = As<AssignStmt>(stmt);
+      if (!a) return false;
+      auto call = As<Call>(a->value_);
+      if (!call) {
+        ExprReads reads;
+        reads.VisitExpr(a->value_);
+        if (reads.has_call || (!As<ScalarType>(a->var_->GetType()) && !AsVarLike(a->value_))) return false;
+        continue;
+      }
+      if (!ExprReads::Independent(call)) return false;
+      if (!IsOp(call, "tile.create") && !IsOp(call, "tile.load") &&
+          !IsOp(call, "tile.move") && !IsOp(call, "tile.extract") &&
+          !IsOp(call, "tile.transpose_view") && !IsOp(call, "tile.matmul") &&
+          !IsOp(call, "tile.matmul_acc")) return false;
+    }
+    return true;
+  }
+
+ public:
+  static StmtPtr Prefetch(const ForStmtPtr& op) {
+    LoopPlan plan;
+    plan.slots = op->GetAttr<int>(kSoftwarePipelineSlotsAttr, 0);
+    if (plan.slots != 2 || !ReadOnlyBody(op->body_)) return op;
+    plan.trips = As<ConstInt>(op->stop_)->value_;
+    plan.step = 1;
+    if (plan.trips < 2) return op;
+    std::string reason;
+    std::set<const Var*> local;
+    const auto body = transform_utils::FlattenToStmts(op->body_->stmts_);
+    const bool gm = std::any_of(body.begin(), body.end(), [](const StmtPtr& stmt) {
+      auto a = As<AssignStmt>(stmt);
+      auto call = a ? As<Call>(a->value_) : nullptr;
+      return call && IsOp(call, "tile.load");
+    });
+    for (const auto& stmt : body) {
+      auto a = As<AssignStmt>(stmt);
+      if (!a) {
+        for (const auto& out : As<ForStmt>(stmt)->return_vars_) local.insert(out.get());
+        continue;
+      }
+      local.insert(a->var_.get());
+      auto call = As<Call>(a->value_);
+      const bool transfer = !gm && call && (IsOp(call, "tile.extract") || IsOp(call, "tile.move"));
+      const bool load = transfer || (call && IsOp(call, "tile.load"));
+      if (!load && (call || !As<ScalarType>(a->var_->GetType()))) continue;
+      ExprReads reads;
+      // ReadOnlyBody already ruled out nested calls. Visit all operands,
+      // including attributes, when checking loop-carried dependencies.
+      reads.VisitExpr(a->value_);
+      for (const Var* input : reads.vars) {
+        if (input->GetKind() == ObjectKind::IterArg ||
+            (local.count(input) && !plan.scalars.count(input))) return op;
+      }
+      if (!load) {
+        if (!AnalyzeScalar(a, plan, reason)) return op;
+        continue;
+      }
+      auto tile = GetTileTypeWithMemRef(a->var_->GetType());
+      if (!tile || (transfer ? (tile->memory_space_ != MemorySpace::Left &&
+                               tile->memory_space_ != MemorySpace::Right)
+                            : tile->memory_space_ != MemorySpace::Mat) ||
+          !call->GetAttr<bool>(kSoftwarePipelineSlotsAttr, false)) return op;
+      if (transfer) {
+        auto input = As<TileType>(call->args_.front()->GetType());
+        if (!input || input->memory_space_ != MemorySpace::Mat) return op;
+      }
+      plan.loads.insert(a->var_.get());
+      plan.bases[a->var_.get()] = GetDefinedMemRef(tile)->base_;
+    }
+    if (plan.loads.empty()) return op;
+    return Build(op, plan);
+  }
+
+ private:
   std::set<const Var*> tensor_params_;
   IOCategoryOps io_;
   TileDefinitions definitions_;
@@ -754,7 +847,117 @@ class SoftwarePipelineMutator : public IRMutator {
   bool inside_pipeline_ = false;
 };
 
+/// A single-buffer operand must wait for its last reader. Keep independent
+/// rotating loads ahead of that wait on MTE2 and issue the matching ready
+/// operand first on MTE1.
+/// Only adjacent, independent transfers are exchanged. This never hoists a
+/// read across a store, branch, computation or loop boundary.
+ForStmtPtr PrioritizeReadyOperands(const ForStmtPtr& loop) {
+  if (loop->GetAttr<int>(kSoftwarePipelineSlotsAttr, 0) != 2) return loop;
+  const auto& body = loop->body_->stmts_->stmts_;
+  size_t first = 0;
+  while (first < body.size()) {
+    auto a = As<AssignStmt>(body[first]);
+    if (!a || !As<ScalarType>(a->var_->GetType())) break;
+    ++first;
+  }
+  if (first == body.size()) return loop;
+  auto load = [](const StmtPtr& stmt) -> AssignStmtPtr {
+    auto a = As<AssignStmt>(stmt);
+    auto call = a ? As<Call>(a->value_) : nullptr;
+    if (!call || !IsOp(call, "tile.load")) return nullptr;
+    auto tile = As<TileType>(a->var_->GetType());
+    return tile && tile->memory_space_ == MemorySpace::Mat ? a : nullptr;
+  };
+  auto late = load(body[first]);
+  if (!late || As<TileType>(late->var_->GetType())->memref_ ||
+      !ExprReads::Independent(As<Call>(late->value_))) return loop;
+  std::set<const Var*> ready;
+  size_t end = first + 1;
+  for (; end < body.size(); ++end) {
+    auto a = load(body[end]);
+    if (!a) break;
+    auto call = As<Call>(a->value_);
+    if (!call->GetAttr<bool>(kSoftwarePipelineSlotsAttr, false) ||
+        !ExprReads::Independent(call, late->var_.get())) return loop;
+    ready.insert(a->var_.get());
+  }
+  if (ready.empty()) return loop;
+
+  auto source = [](const CallPtr& call) -> VarPtr {
+    return call && !call->args_.empty() ? AsVarLike(call->args_.front()) : nullptr;
+  };
+  auto transfer = [](const AssignStmtPtr& a, bool rotating) -> CallPtr {
+    auto op = a ? As<Call>(a->value_) : nullptr;
+    if (!op || (!IsOp(op, "tile.extract") && !IsOp(op, "tile.move"))) return nullptr;
+    auto t = As<TileType>(a->var_->GetType());
+    if (!t || (t->memory_space_ != MemorySpace::Left && t->memory_space_ != MemorySpace::Right))
+      return nullptr;
+    if (rotating ? !op->GetAttr<bool>(kSoftwarePipelineSlotsAttr, false) : t->memref_.has_value())
+      return nullptr;
+    return op;
+  };
+
+  // Both loads and their independent local transfers must be schedulable.
+  // A direct matmul can bypass the wait only if its second operand rotates
+  // in both MAT and L0. A shared MAT operand has multiple nested reductions.
+  std::vector<size_t> consumers;
+  std::optional<size_t> direct;
+  for (size_t i = end; i < body.size(); ++i) {
+    auto a = As<AssignStmt>(body[i]);
+    auto op = a ? As<Call>(a->value_) : nullptr;
+    if (op && IsOp(op, "tile.transpose_view") && ready.count(source(op).get())) {
+      ready.insert(a->var_.get());
+      continue;
+    }
+    auto inner = As<ForStmt>(body[i]);
+    if (inner && inner->kind_ != ForKind::Pipeline) return loop;
+    if (!inner && (!consumers.empty() || end != first + 2 || body.size() != i + 3)) return loop;
+    const auto& stmts = inner ? inner->body_->stmts_->stmts_ : body;
+    const size_t at = inner ? 0 : i;
+    if (stmts.size() < at + 3) return loop;
+    auto x = As<AssignStmt>(stmts[at]);
+    auto y = As<AssignStmt>(stmts[at + 1]);
+    auto lhs = transfer(x, false);
+    auto rhs = transfer(y, !inner);
+    if (source(lhs) != late->var_ || !ready.count(source(rhs).get())) return loop;
+    if (As<TileType>(x->var_->GetType())->memory_space_ == As<TileType>(y->var_->GetType())->memory_space_)
+      return loop;
+    if (!ExprReads::Independent(lhs) || !ExprReads::Independent(rhs, x->var_.get())) return loop;
+    auto compute = transform_utils::GetCallFromStmt(stmts[at + 2]);
+    if (!compute || (!IsOp(compute, "tile.matmul") && !IsOp(compute, "tile.matmul_acc"))) return loop;
+    const auto& args = compute->args_;
+    if (std::find(args.begin(), args.end(), x->var_) == args.end() ||
+        std::find(args.begin(), args.end(), y->var_) == args.end()) return loop;
+    if (!inner) {
+      direct = i;
+      break;
+    }
+    consumers.push_back(i);
+  }
+  if (!direct && consumers.size() < 2) return loop;
+  auto scheduled = body;
+  std::rotate(scheduled.begin() + first, scheduled.begin() + first + 1, scheduled.begin() + end);
+  if (direct) {
+    std::swap(scheduled[*direct], scheduled[*direct + 1]);
+  } else {
+    // Only the first use can be stalled by the current single-buffer refill.
+    auto inner = MutableCopy(As<ForStmt>(body[consumers.front()]));
+    auto moves = inner->body_->stmts_->stmts_;
+    std::swap(moves[0], moves[1]);
+    inner->body_ = inner->body_->WithStmts(std::move(moves));
+    scheduled[consumers.front()] = inner;
+  }
+  auto result = MutableCopy(loop);
+  result->body_ = loop->body_->WithStmts(std::move(scheduled));
+  return result;
+}
+
 }  // namespace
+
+StmtPtr PrefetchReadOnlyTiles(const ForStmtPtr& loop) {
+  return SoftwarePipelineMutator::Prefetch(PrioritizeReadyOperands(loop));
+}
 
 FunctionPtr LowerSoftwarePipeline(const FunctionPtr& func) {
   SoftwarePipelineMutator mutator(func);
