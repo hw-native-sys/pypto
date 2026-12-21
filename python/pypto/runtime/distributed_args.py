@@ -10,6 +10,7 @@
 """Encode L3 argument pools and resolve external windows inside the active run."""
 
 from collections.abc import Sequence
+from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 from .comm_domain import CommDomain, DomainTensor
@@ -132,6 +133,15 @@ def pack_window_args(
     return entry_args, tuple(owners.values())
 
 
+@cache
+def _nz_carrier_dtypes(bits: int) -> tuple[int, ...]:
+    """Unmapped NZ elements use the same storage width as their resident carriers."""
+    from simpler.task_interface import DataType as WireType  # noqa: PLC0415
+    from simpler.task_interface import get_element_size  # noqa: PLC0415
+
+    return tuple(dtype.value for dtype in WireType if get_element_size(dtype) * 8 == bits)
+
+
 def _element_dtypes(info: "ParamInfo") -> tuple[int, ...]:
     """Map IR data types to wire enum values, including packed carrier alternatives."""
     from simpler.task_interface import DataType as WireType  # noqa: PLC0415
@@ -142,9 +152,11 @@ def _element_dtypes(info: "ParamInfo") -> tuple[int, ...]:
 
     if info.dtype == DataType.FP4E2M1X2:
         return (WireType.FP4E2M1.value, WireType.UINT8.value)
+    dtype = _to_torch_dtype(info.dtype)
+    if dtype is None and info.layout == "NZ":
+        return _nz_carrier_dtypes(info.dtype.get_bit())
     if info.dtype == DataType.UINT64:
         return (WireType.UINT64.value,)
-    dtype = _to_torch_dtype(info.dtype)
     if dtype is not None:
         try:
             return (torch_dtype_to_datatype(dtype).value,)

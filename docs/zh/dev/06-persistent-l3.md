@@ -131,11 +131,14 @@ with compiled.prepare() as rt:
 [NZ 顺序](passes/17-block_nz_tensor_views.md) 排列。每个描述符可以使用逻辑形状
 `[32, 64]` 或分块形状 `[1, 4, 2, 16, 16]`。绑定要求存储连续，保留 Buffer 和字节偏移，
 只调整描述符的形状与步长，原始字节保持不变。重载编译产物后，两个数组元素仍分别绑定。
+对于没有对应 Torch 类型的 NZ 元素，存储类型的位宽必须与元素位宽一致。例如，先将
+`pl.HF8` 数值编码并按 NZ 顺序排列，再用 `torch.uint8` 传入。各分片必须使用相同的存储类型。
 
 每次提交按逻辑 Rank 顺序保存描述符序列的快照。后续修改列表不会改变已接受任务的目标。
 调用方须将已注册的存储保留到运行完成，并为并发写入提供独立的 Buffer。Simpler 在提交
-Group 时按目标 Worker 校验分配身份。执行使用本机 mailbox 传输，`pld.spmd` 需要支持
-`SpmdTaskArgs` 的运行时。
+Group 时按目标 Worker 校验分配身份。数组和 `pld.spmd` 沿用 L3 的传输选择规则。
+满足条件的独立 A3 Worker 默认使用 Direct MPI。可通过 `compiled.prepare(l2_transport="mailbox")`
+显式选择本机 mailbox。两种传输方式下，`pld.spmd` 均要求运行时支持 `SpmdTaskArgs`。
 
 Worker 在进入 HOST 回调前绑定 CPU 视图、设备分片和保序 Token。普通 HOST 循环和
 `pld.spmd` 都要求将接收 `StackedDeviceTensor` 的形参声明为 `pl.Array[N, pl.Tensor[...]]`。

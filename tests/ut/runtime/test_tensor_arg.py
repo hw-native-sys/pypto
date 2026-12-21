@@ -687,6 +687,49 @@ def test_tensor_array_nz_rebinds_logical_shape_without_changing_storage(batch):
         store.close()
 
 
+@pytest.mark.parametrize(
+    "dtype,carrier,c0", [(PyPTOType.HF8, torch.uint8, 32), (PyPTOType.UINT16, torch.int16, 16)]
+)
+def test_unmapped_nz_array_binds_matching_resident_carriers(monkeypatch, dtype, carrier, c0):
+    from pypto.ir import param_info  # noqa: PLC0415
+    from pypto.runtime.tensor_arg import make_tensor_arg  # noqa: PLC0415
+    from simpler.buffer import mint_owner_instance_id, wrap_device_malloc  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    monkeypatch.delitem(param_info._DATATYPE_TO_TORCH, str(dtype), raising=False)
+    shape = (1, 64 // c0, 2, 16, c0)
+    info = ParamInfo("w", ParamDirection.In, shape, dtype, "NZ", array_extent=2)
+    owner = mint_owner_instance_id()
+    buffers = [wrap_device_malloc(0x10000 * i, 8192, owner, i) for i in (1, 2)]
+    shards = [DeviceTensor(b.base, (32, 64), carrier, buffer=b) for b in buffers]
+    wires = tuple(make_tensor_arg(_worker(3), shard) for shard in shards)
+    tensors = {"w": wires}
+    bind_tensor_arrays([info], tensors)
+    for bound, wire in zip(tensors["w"], wires, strict=True):
+        assert bound.shapes == shape
+        assert bound.dtype == wire.dtype and bound.buffer == wire.buffer
+
+    wrong_width = buffers[1].tensor((32, 64), DataType.FLOAT32)
+    with pytest.raises(TypeError, match="dtype"):
+        bind_tensor_arrays([info], {"w": [wrong_width, wrong_width]})
+    mixed = buffers[1].tensor((32, 64), DataType.INT8 if c0 == 32 else DataType.FLOAT16)
+    with pytest.raises(TypeError, match="must match the first element"):
+        bind_tensor_arrays([info], {"w": [wires[0], mixed]})
+    nd = ParamInfo("w", ParamDirection.In, (32, 64), dtype, "ND", array_extent=2)
+    with pytest.raises(TypeError, match="unsupported Simpler dtype"):
+        bind_tensor_arrays([nd], {"w": wires})
+
+
+def test_nz_array_with_torch_mapping_requires_exact_wire_dtype():
+    from simpler.buffer import mint_owner_instance_id, wrap_device_malloc  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    info = ParamInfo("w", ParamDirection.In, (1, 4, 2, 16, 16), PyPTOType.BF16, "NZ", array_extent=1)
+    wire = wrap_device_malloc(0x10000, 4096, mint_owner_instance_id(), 1).tensor((32, 64), DataType.FLOAT16)
+    with pytest.raises(TypeError, match="dtype"):
+        bind_tensor_arrays([info], {"w": [wire]})
+
+
 def test_six_dimensional_host_tensor_keeps_full_view_and_multi_axis_indexing():
     from pypto.runtime.distributed_runner import _bind_host_tensor  # noqa: PLC0415
     from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited  # noqa: PLC0415

@@ -159,13 +159,18 @@ use the logical shape `[32, 64]` or the blocked shape `[1, 4, 2, 16, 16]`.
 Binding requires contiguous storage and preserves the buffer and byte offset.
 It changes only the descriptor shape and strides, leaving the bytes untouched.
 The two array elements remain separate, including after artifact reload.
+For NZ element types without a Torch equivalent, the carrier must match
+the element's storage width. For example, pass pre-encoded `pl.HF8` values
+in NZ order as `torch.uint8` bytes. All shards must use the same carrier dtype.
 
 Each submission snapshots the sequence in logical rank order. Changing the
 list afterward cannot redirect an accepted task. Retain the registered
 storage until the run completes and give concurrent writes independent
 buffers. Simpler checks allocation identity against the selected worker at
-group submission. Execution uses the local mailbox transport and requires
-a runtime with `SpmdTaskArgs` for `pld.spmd`.
+group submission. Arrays and `pld.spmd` follow the usual L3 transport
+selection. Eligible standalone A3 workers use Direct MPI by default.
+Use `compiled.prepare(l2_transport="mailbox")` to select local mailbox
+explicitly. Both transports require `SpmdTaskArgs` for `pld.spmd`.
 
 The worker binds CPU views, device shards and ordering tokens before entering
 the HOST callback. A `StackedDeviceTensor` requires a parameter declared as

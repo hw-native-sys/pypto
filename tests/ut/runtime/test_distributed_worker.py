@@ -2205,6 +2205,38 @@ class TestWorkerConstruction:
         assert patched_setup["construct"].call_args.kwargs["startup_timeout_s"] == 1800.0
         rt.close()
 
+    @pytest.mark.parametrize(
+        ("array", "spmd", "transport"),
+        [
+            pytest.param(True, False, None, id="array-loop"),
+            pytest.param(False, True, None, id="dense-spmd"),
+            pytest.param(True, True, None, id="array-spmd"),
+            pytest.param(True, True, "mailbox", id="explicit-mailbox"),
+        ],
+    )
+    def test_prepare_array_and_spmd_transport(self, patched_setup, monkeypatch, array, spmd, transport):
+        monkeypatch.setattr(sys, "platform", "linux")
+        param = _array_param("x", 2, [8]) if array else _param("x", [2, 8])
+        compiled = _fake_compiled([param], [])
+        compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=spmd), None)
+
+        with DistributedWorker(compiled, l2_transport=transport):
+            assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (transport is None)
+
+    def test_one_shot_spmd_uses_default_transport(self, patched_setup):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
+
+        compiled = _fake_compiled([_param("x", [2, 8])], [])
+        compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+        patched_setup["load_entry"].return_value = (SimpleNamespace(_requires_spmd=True), None)
+
+        _execute_distributed(compiled, [torch.zeros(2, 8)])
+
+        assert patched_setup["construct"].call_args.kwargs.get("use_direct_mpi") is None
+
     def test_prepare_enables_sdma_before_transport_selection(self, patched_setup):
         from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
 

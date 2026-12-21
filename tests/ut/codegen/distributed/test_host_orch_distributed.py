@@ -3140,7 +3140,7 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
     from types import SimpleNamespace  # noqa: PLC0415
     from unittest.mock import Mock  # noqa: PLC0415
 
-    import simpler.task_interface as interface  # noqa: PLC0415
+    interface = pytest.importorskip("simpler.task_interface")
 
     @pl.program
     class Program:
@@ -3328,6 +3328,7 @@ def test_host_spmd_builds_one_template_in_logical_rank_order():
 def test_host_spmd_rank_scalar_expands_in_submission_order(workers):
     from unittest.mock import Mock  # noqa: PLC0415
 
+    pytest.importorskip("simpler.task_interface")
     from simpler.callable_identity import CallableHandle  # noqa: PLC0415
     from simpler.orchestrator import Orchestrator  # noqa: PLC0415
 

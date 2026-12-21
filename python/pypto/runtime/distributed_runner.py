@@ -667,7 +667,7 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
             f"orchestration module is malformed — regenerate via distributed codegen."
         )
     entry_fn = entry_candidates[0]
-    if _requires_spmd(entry_fn):
+    if getattr(entry_fn, "_requires_spmd", False) is True:
         from simpler import task_interface  # noqa: PLC0415
 
         if not hasattr(task_interface, "SpmdTaskArgs"):
@@ -684,11 +684,6 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
 
     specs = getattr(orch_module, "_intermediate_specs", None)
     return entry_fn, partial(_allocate_host_scratch, specs) if specs else None
-
-
-def _requires_spmd(entry_fn: Any) -> bool:
-    """Native SPMD expansion targets local L3 mailbox workers."""
-    return getattr(entry_fn, "_requires_spmd", False) is True
 
 
 def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
@@ -1832,9 +1827,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 runtime_name,
                 num_sub,
                 enable_sdma=enable_sdma,
-                use_direct_mpi=False
-                if _uses_internal_domains(entry_fn) or _requires_spmd(entry_fn)
-                else None,
+                use_direct_mpi=False if _uses_internal_domains(entry_fn) else None,
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
             _init_local_worker(w, runtime_env)
@@ -2192,7 +2185,6 @@ class DistributedWorker(Worker):
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "param_infos": tuple(infos),
-                    "has_arrays": any(p.array_extent is not None for p in infos),
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
                 }
@@ -2229,10 +2221,7 @@ class DistributedWorker(Worker):
                 and not inherited
                 and not window_sources
                 and not any(
-                    state["window_requirements"]
-                    or state["has_arrays"]
-                    or _requires_spmd(state["entry_fn"])
-                    or _uses_internal_domains(state["entry_fn"])
+                    state["window_requirements"] or _uses_internal_domains(state["entry_fn"])
                     for state in self._states.values()
                 )
             )

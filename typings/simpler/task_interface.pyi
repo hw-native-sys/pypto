@@ -27,6 +27,7 @@ from _task_interface import (
     RuntimeEnv,
     TaskArgs,
     TensorArgType,
+    get_element_size,
     scalar_to_uint64,
 )
 from _task_interface import SpmdTaskArgs as _SpmdTaskArgs
@@ -51,6 +52,7 @@ __all__ = [
     "Tensor",
     "TensorArgType",
     "TensorTransfer",
+    "get_element_size",
     "scalar_to_uint64",
 ]
 

@@ -243,7 +243,7 @@ class TestL3StackedDeviceTensor:
         a = torch.arange(N_RANKS * DIM * DIM, dtype=torch.float32).reshape(shape).share_memory_()
         b = torch.stack([torch.full((DIM, DIM), value) for value in (11.0, 29.0)]).share_memory_()
         result = torch.zeros_like(a).share_memory_()
-        with case_run.compiled.prepare(l2_transport="mailbox") as rt:
+        with case_run.compiled.prepare() as rt:
             weights = rt.alloc_stacked_tensor(b, worker_ids=[1, 0])
             outputs = rt.alloc_stacked_tensor(result, worker_ids=[1, 0])
             try:
