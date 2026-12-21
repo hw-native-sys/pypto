@@ -205,6 +205,63 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   codegen.Emit(codegen.ChipSubmitExpr(variant, ta_var, rank_expr));
 }
 
+/// Match the iteration space of each HOST template. Striped kernels divide
+/// tiles among blocks over the whole tensor or one output row.
+enum class HostTileLayout { kTensor, kScatterRow };
+
+[[nodiscard]] int64_t SelectHostTileElements(const CallPtr& call, HostTileLayout layout, int blocks,
+                                             const backend::HostCollectiveTiling& tuning) {
+  constexpr int64_t kDefault = ir::kDefaultCollectiveTileElements;
+  const int64_t tile_bytes = tuning.striped_tile_bytes;
+  if (tile_bytes == 0) return kDefault;
+
+  const auto target = As<ir::DistributedTensorType>(call->args_[0]->GetType());
+  INTERNAL_CHECK_SPAN(target, call->span_) << "HOST collective target must be distributed";
+  if (target->dtype_ != DataType::FP32 ||
+      (ir::IsOp(call, "builtin.tensor.allreduce") &&
+       call->GetAttr<int>("op") != static_cast<int>(ir::ReduceOp::kSum))) {
+    return kDefault;
+  }
+
+  // The two-buffer templates place their second tile at 0x10000. Keep
+  // both buffers within their 64 KiB slots, even for a future target.
+  const int64_t element_bytes = static_cast<int64_t>(target->dtype_.GetByte());
+  INTERNAL_CHECK_SPAN(tile_bytes <= 64 * 1024 && tile_bytes % element_bytes == 0, call->span_)
+      << "Invalid HOST collective tile size in bytes: " << tile_bytes;
+
+  // A dynamic outer rank count does not affect a static row. Never use
+  // window capacity here: multiple differently sized views can share it.
+  int64_t payload_bytes = element_bytes;
+  const size_t first_dim = layout == HostTileLayout::kTensor ? 0 : 1;
+  for (size_t i = first_dim; i < target->shape_.size(); ++i) {
+    auto dim = As<ConstInt>(target->shape_[i]);
+    if (!dim || dim->value_ <= 0 || __builtin_mul_overflow(payload_bytes, dim->value_, &payload_bytes)) {
+      return kDefault;
+    }
+  }
+  if (payload_bytes < tuning.min_payload_bytes || payload_bytes / tile_bytes < blocks) {
+    return kDefault;
+  }
+  return tile_bytes / element_bytes;
+}
+
+/// Specialize before deduplication so a small and a large call in the same
+/// program can never share the wrong binary. Only the width enters the key.
+void EmitTiledHostCollective(DistributedCodegen& codegen, const CallPtr& call, std::string variant,
+                             HostTileLayout layout, std::map<std::string, std::string> vars, int core_num) {
+  const auto& target = backend::GetBackend()->RequireExtension<backend::AscendTargetSpec>();
+  const int64_t elements = SelectHostTileElements(call, layout, core_num, target.memory.host_collectives);
+  if (elements != ir::kDefaultCollectiveTileElements) {
+    variant += "__tile" + std::to_string(elements);
+  }
+  if (codegen.MarkBuiltinEmitted(variant)) {
+    vars.emplace("tile_elements", std::to_string(elements));
+    vars.emplace("launch_core_count_method", target.toolchain.launch_spec_core_count_method);
+    codegen.RecordBuiltinNextLevel(call, variant, std::move(vars));
+  }
+  EmitBuiltinWindowCollectiveDispatch(codegen, call, variant, core_num);
+}
+
 }  // namespace
 
 REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
@@ -253,8 +310,7 @@ REGISTER_DISTRIBUTED_OP(pld_tensor_window, "pld.tensor.window") {
 /// Emit the chip dispatch shared by the mesh and ring host AllReduce builtins.
 ///
 /// Both algorithms take a static block count in the last HOST scalar slot.
-std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const CallPtr& op,
-                                      bool include_reduce_inst) {
+std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const CallPtr& op, bool mesh) {
   const int reduce_op = op->GetAttr<int>("op");
   const auto dtype = op->GetAttr<DataType>("dtype");
   const auto reduce_variant = ir::GetAllReduceOpVariant(reduce_op);
@@ -263,25 +319,28 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
   const int core_num = op->GetAttr<int>("core_num");
   INTERNAL_CHECK_SPAN(core_num > 0, op->span_) << "Internal error: invalid HOST allreduce block count";
 
-  if (dist_codegen.MarkBuiltinEmitted(variant)) {
-    std::map<std::string, std::string> template_vars{{"op_cpp", reduce_variant.cpp},
-                                                     {"dtype_cpp", dtype.ToCTypeString()}};
-    if (include_reduce_inst) {
-      template_vars["reduce_inst"] = reduce_variant.instruction;
+  std::map<std::string, std::string> vars{{"op_cpp", reduce_variant.cpp},
+                                          {"dtype_cpp", dtype.ToCTypeString()}};
+  if (mesh) {
+    vars.emplace("reduce_inst", reduce_variant.instruction);
+    EmitTiledHostCollective(dist_codegen, op, variant, HostTileLayout::kTensor, std::move(vars), core_num);
+  } else {
+    // The ring partitions shards and has its own fixed staging geometry.
+    if (dist_codegen.MarkBuiltinEmitted(variant)) {
+      vars.emplace("launch_core_count_method", backend::GetBackend()
+                                                   ->RequireExtension<backend::AscendTargetSpec>()
+                                                   .toolchain.launch_spec_core_count_method);
+      dist_codegen.RecordBuiltinNextLevel(op, variant, std::move(vars));
     }
-    template_vars["launch_core_count_method"] = backend::GetBackend()
-                                                    ->RequireExtension<backend::AscendTargetSpec>()
-                                                    .toolchain.launch_spec_core_count_method;
-    dist_codegen.RecordBuiltinNextLevel(op, variant, std::move(template_vars));
+    EmitBuiltinWindowCollectiveDispatch(dist_codegen, op, variant, core_num);
   }
-  EmitBuiltinWindowCollectiveDispatch(dist_codegen, op, variant, core_num);
   return "";
 }
 
 REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce, "builtin.tensor.allreduce") {
   auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
   INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/true);
+  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*mesh=*/true);
 }
 
 // ============================================================================
@@ -290,7 +349,7 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce, "builtin.tensor.allreduce") {
 REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce_ring, "builtin.tensor.allreduce_ring") {
   auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
   INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce_ring codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/false);
+  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*mesh=*/false);
 }
 
 // ============================================================================
@@ -327,16 +386,8 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_broadcast, "builtin.tensor.broadcast") {
       << "Internal error: builtin.tensor.broadcast core_num must be positive, got " << core_num
       << "; LowerHostTensorCollectives should have rejected it";
 
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(
-        op, variant,
-        {{"root_cpp", std::to_string(root)},
-         {"dtype_cpp", Fp32TypeCpp(dtype)},
-         {"launch_core_count_method", pypto::backend::GetBackend()
-                                          ->RequireExtension<pypto::backend::AscendTargetSpec>()
-                                          .toolchain.launch_spec_core_count_method}});
-  }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, core_num);
+  EmitTiledHostCollective(*dist_codegen, op, variant, HostTileLayout::kTensor,
+                          {{"root_cpp", std::to_string(root)}, {"dtype_cpp", Fp32TypeCpp(dtype)}}, core_num);
   return "";
 }
 
@@ -359,16 +410,9 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_reduce_scatter, "builtin.tensor.reduce_sc
       << "Internal error: builtin.tensor.reduce_scatter core_num must be positive, got " << core_num
       << "; LowerHostTensorCollectives should have rejected it";
 
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(
-        op, variant,
-        {{"op_cpp", ReduceScatterOpCpp(reduce_op)},
-         {"dtype_cpp", Fp32TypeCpp(dtype)},
-         {"launch_core_count_method", pypto::backend::GetBackend()
-                                          ->RequireExtension<pypto::backend::AscendTargetSpec>()
-                                          .toolchain.launch_spec_core_count_method}});
-  }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, core_num);
+  EmitTiledHostCollective(*dist_codegen, op, variant, HostTileLayout::kScatterRow,
+                          {{"op_cpp", ReduceScatterOpCpp(reduce_op)}, {"dtype_cpp", Fp32TypeCpp(dtype)}},
+                          core_num);
   return "";
 }
 

@@ -780,26 +780,17 @@ waits on `signal_base + peer * signal_stride + b` and notifies peer `p` at
 an independent counter. A rank-1 `[world_size]` signal (stride 1) is valid only
 for `core_num == 1`. An explicit signal may have spare lanes.
 
-**Mesh kernel partitioning.** Blocks own 256-element tiles block-cyclically — block
-`b` processes tiles `b, b + C, b + 2C, ...` for `C` launched blocks — so no two
-blocks touch the same chunk. Each block runs the ready barrier once, then a
-read-done barrier per chunk. That per-chunk barrier must stay **before** the
-store: without it a rank could overwrite its source chunk before the matching
-block on another rank has remote-loaded it. Blocks with no data still run the
-ready barrier, keeping ranks symmetric and letting `core_num` exceed the chunk
-count. Blocks at or beyond `signal_stride` have no lane to own, so they retire
-immediately without joining the barrier; `signal_stride` is equal on every rank,
-so all ranks retire the same blocks and the protocol stays symmetric.
+**Mesh kernel partitioning.** Block `b` owns tiles `b, b + C, b + 2C, ...` for `C = core_num`.
+CHIP uses 256 elements per tile. HOST defaults to 256 and [selects 4,096](passes/52-lower_host_tensor_collectives.md#host-kernel-tile-selection)
+for Ascend 910 FP32 `Sum` when the static view spans at least 64 KiB and contains at least one full 16 KiB tile per block.
+Blocks with `block_idx >= signal_stride` retire before the barriers on every rank.
+Every other block joins the ready barrier, even if it has no tiles. For each tile the block completes
+all remote reads and waits for its peers to do the same before overwriting the source.
 
-**Why one SPMD grid rather than `pl.parallel`.** `pl.parallel(N)` emits `N`
-independent tasks, each with its own TaskId and scheduling lifetime — unsafe for
-an in-place collective. Ranks may schedule chunk tasks in different orders, so a
-task waiting on another rank's matching chunk can deadlock, and conservative
-dependency tracking on the shared InOut window tends to serialize them anyway.
-One SPMD grid avoids both: `require_sync_start` admits all blocks together and
-`block_idx` gives deterministic, matching partitioning on every rank. That is a
-per-card admission guarantee, not a global simultaneous start across ranks — the
-ready barrier absorbs cross-rank launch skew.
+**One SPMD grid per rank.** `require_sync_start` admits all blocks together on each chip.
+The ready barrier handles launch skew across ranks, and `block_idx` assigns matching tiles on every rank.
+With `pl.parallel(N)`, ranks could schedule the independent tasks in different orders and deadlock
+waiting for a peer. Dependencies on the shared InOut window could also serialize those tasks.
 
 ### `pld.tensor.allgather`
 
@@ -831,40 +822,28 @@ pld.tensor.reduce_scatter(target, signal, *, op: ReduceOp = ReduceOp.Sum,
                           core_num: int = 1) -> DistributedTensorType(target)
 ```
 
-`target` is `[NR, SIZE]`. Each rank stages all `NR` chunks before the call; after
-it, rank `r`'s row `[r, 0:SIZE]` holds the element-wise reduction of chunk `r`
-across every rank (Sum/Max/Min/Prod by `ReduceOp`). On the HOST path, the signal
-may be rank-1 `[NR]` only when `core_num == 1`, or rank-2
-`[NR, signal_stride]` with a constant `signal_stride >= core_num`. The InCore
-path requires `[NR, 1]`.
+`target` has shape `[NR, SIZE]`. Each rank stages all `NR` rows. After the call, row `r` on rank `r`
+holds the element-wise reduction of row `r` across all ranks.
 
-For HOST calls, `core_num` selects the number of AIV blocks used by the
-reduce-scatter builtin (the HOST multi-core launch, mirroring allreduce). It
-must be a positive compile-time int no larger than the configured
-backend's AIV core count; the builtin is submitted with `require_sync_start`, so
-an over-subscribed launch is rejected instead of hanging. InCore calls must keep
-`core_num == 1`; an InCore collective inside a multi-block `pl.spmd` launch is
-rejected by `LowerCompositeOps` at compile time. Use the HOST `core_num` path or
-the managed CHIP/L2 rail for multi-core.
+**HOST.** The builtin supports FP32 `Sum`. Its [tile selection](passes/52-lower_host_tensor_collectives.md#host-kernel-tile-selection)
+uses one row (`SIZE` elements), so a dynamic `NR` still allows 4,096-element tiles on Ascend 910.
+Each block handles disjoint tiles and participates in one ready barrier and one read-complete
+barrier per call, regardless of the number of tiles.
 
-The row is walked in UB-sized chunks of at most 16 KiB. A static, 32-byte-aligned
-`SIZE` that fits one chunk keeps the single-tile path (ready barrier, peer loop,
-post-reduce barrier, store, epilogue); anything larger, not 32-byte aligned, or
-symbolic uses the chunked path: one ready barrier, then a read-complete barrier per chunk on
-generation `2 + chunk_index`, with a ragged final chunk carried as
-`valid_shape = min(chunk_cols, SIZE - offset)`. Either way a self-clearing
-epilogue restores the signal (see
-[Barrier-signal protocol](#barrier-signal-protocol)), so one signal serves
-back-to-back calls.
+The builtin requests `require_sync_start`. Choose a positive, compile-time `core_num` within the
+backend's AIV capacity. The signal shape is `[NR, signal_stride]` with a constant
+`signal_stride >= core_num`. A single block also accepts `[NR]`.
 
-Chunking is what makes a large, unaligned, or symbolic `SIZE` expressible at all:
-the single-tile form allocates the whole row as one VEC tile, which overflows the
-VEC budget for a real payload and is rejected by PTOAS whenever the row's byte
-width is not 32-byte aligned. A static `SIZE` below one chunk but not 32-byte
-aligned therefore also takes the chunked path, which rounds the physical chunk
-width up to the next aligned extent and keeps the logical width in `valid_shape`.
-A symbolic `SIZE` must be runtime-bound by a kernel scalar, loop variable, or
-physical tensor-shape parameter.
+**InCore.** `Sum`, `Max`, `Min` and `Prod` require `core_num == 1` and a signal of shape `[NR, 1]`.
+`LowerCompositeOps` rejects this collective inside a multi-block `pl.spmd` launch. A static, 32-byte-aligned row
+of at most 16 KiB fits one UB tile. After the ready barrier, the kernel reduces peer rows,
+synchronizes and stores the result. Larger, unaligned or symbolic rows use chunks of at most
+16 KiB to respect the UB budget and PTOAS alignment requirements. After one ready barrier,
+each chunk has a read-complete barrier at generation `2 + chunk_index`. The physical width
+rounds up to 32-byte alignment and `valid_shape = min(chunk_cols, SIZE - offset)` keeps the tail exact.
+Bind a symbolic `SIZE` to a kernel scalar, loop variable or physical tensor-shape parameter.
+
+Both paths [clear their signal credits](#barrier-signal-protocol) for reuse across ordered calls.
 
 ### `pld.system.notify` (TNOTIFY)
 
