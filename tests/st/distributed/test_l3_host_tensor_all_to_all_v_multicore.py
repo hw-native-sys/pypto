@@ -44,7 +44,8 @@ Two further cases close RFC #2521 §13.3's observability ask from the device log
 * **The submit width is ``B``, never ``L``, and over-capacity is atomic** —
   ``test_rejects_over_capacity_admission`` asks for a ``B`` above the device's
   AIV count with ``L != B``, and asserts the runtime's own submit-time message:
-  ``require_sync_start block_num=B > limit=<aiv_count>`` with ``FATAL(code=7)``.
+  ``require_sync_start block_num=B > limit=<aiv_count>`` with the platform's
+  ``REQUIRE_SYNC_START_INVALID`` code (100301 on A2/A3, 7 on A5).
   That is the width the runtime was about to launch, and the failure happens *at
   submit*, before any block is admitted.
 
@@ -789,7 +790,7 @@ class TestL3HostTensorAllToAllVMulticore:
 
     @pytest.mark.stages("compile")
     @st.cases(_make_stage1_only_param(2, 51, 50, "p2-l51-b50-over-capacity"))
-    def test_rejects_over_capacity_admission(self, case_run, test_config):
+    def test_rejects_over_capacity_admission(self, case_run, test_config, capfd):
         """``B`` above the device's AIV count fails at submit, never partially starts.
 
         K2 §11.2's *"failure to admit ``B`` atomically raises rather than partially
@@ -823,12 +824,18 @@ class TestL3HostTensorAllToAllVMulticore:
                 config=RunConfig(platform=test_config.platform),
             )
 
-        lines = _new_log_lines(log_root, before)
-        if log_root is None:
-            return  # the raise itself is the evidence when no log dir was exported
+        if test_config.platform.endswith("sim"):
+            # Simulators write runtime diagnostics to stderr, outside the device log directory.
+            lines = capfd.readouterr().err.splitlines()
+        elif log_root is not None:
+            lines = _new_log_lines(log_root, before)
+        else:
+            return  # Hardware without exported device logs only exposes the exception.
 
-        assert any("FATAL(code=7)" in line and "require_sync_start" in line for line in lines), (
-            f"{label}: no 'FATAL(code=7) ... require_sync_start' line among {len(lines)} new log line(s)"
+        code = 100301 if test_config.platform in ("a2a3", "a2a3sim") else 7
+        fatal = f"FATAL(code={code})"
+        assert any(fatal in line and "require_sync_start" in line for line in lines), (
+            f"{label}: no '{fatal} ... require_sync_start' line among {len(lines)} new log line(s)"
         )
         assert any(f"require_sync_start block_num={admitted} > limit=" in line for line in lines), (
             f"{label}: the rejected width is not B={admitted}; "
