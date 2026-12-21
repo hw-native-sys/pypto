@@ -554,8 +554,9 @@ void OrchestrationStmtCodegen::GenerateSingleReturnAlias(const Var* result_var, 
   // so this is a pointer-identity lookup; the fallback is reachable only for
   // IR with a single output, where it is unambiguous.
   const auto& ret_map = GetReturnedParamIndices(callee);
-  if (!ret_map.empty() && ret_map[0]) {
-    EmitTensorAlias(result_var, var_name, call, *ret_map[0]);
+  const auto returned_idx = ret_map.empty() ? std::nullopt : ret_map.front();
+  if (returned_idx) {
+    EmitTensorAlias(result_var, var_name, call, *returned_idx);
     return;
   }
 
