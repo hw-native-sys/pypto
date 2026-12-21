@@ -43,21 +43,23 @@
  *     `DCACHE_BYPASS` scalar `tensor.write` to a window): only a GM
  *     `system.fence`. These transfers bypass the producer scalar data cache.
  *   - after a **signal wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
- *     communication acquire. In kernels with GET waits or A5 HBG cached GM accesses,
- *     emit a non-elidable invalidate. The latter kernels also invalidate
- *     at task entry after dependency completion and before the first scalar access. PTOAS may omit a tagged
- *     acquire when scalar GM cache maintenance is unnecessary. Batched:
- *     a *pure wait-loop* (a for/while whose body contains only waits through
- *     seq/if nesting, with memory-inert control expressions) and a run of
+ *     communication acquire. In kernels with GET waits, A5 HBG cached GM accesses,
+ *     or mixed cached reads and `DCACHE_BYPASS` writes, emit a non-elidable
+ *     invalidate. A5 HBG kernels with cached GM accesses also invalidate at task
+ *     entry after dependency completion and before the first scalar access. PTOAS
+ *     may omit a tagged acquire when scalar GM cache maintenance is unnecessary.
+ *     Batched: a *pure wait-loop* (a for/while whose body contains only waits
+ *     through seq/if nesting, with memory-inert control expressions) and a run of
  *     consecutive waits each share ONE whole-GM cacheinvalid after the loop/run
  *     instead of one after every wait — nothing memory-touching happens between
  *     the waits, so after the last is equivalent to after every wait.
  *   - after a GET event completes, defer its whole-GM invalidate
  *     until the next potentially cached local payload access. Multiple waits
  *     can share it, including across intervening submissions and DMA.
- *   - before a cross-core syncall: release pending GM writes (a fence for DMA,
- *     a whole-cache clean and fence for scalar/opaque writes). After syncall,
- *     defer the acquire to the next cached payload access.
+ *   - before a cross-core syncall: release pending GM writes (a fence for DMA
+ *     or `DCACHE_BYPASS` scalar writes, a whole-cache clean and fence for cached
+ *     scalar/opaque writes). After syncall, defer the acquire to the next cached
+ *     payload access.
  *   - **notify**: nothing.
  *
  * Example sequences:
@@ -348,7 +350,8 @@ class SimtCacheSummary {
   std::unordered_map<const Function*, bool> resolved_;
 };
 
-// Device scalar LD/ST use the per-core D-cache. Communication and prefetch
+// Ordinary device scalar LD/ST use the per-core D-cache (`DCACHE_BYPASS`
+// scalar accesses bypass it directly to GM). Communication and prefetch
 // helpers may also touch cached GM (e.g. descriptor fields and peer offsets).
 // MTE tile transfers and register/VF arithmetic do not read GM through it.
 class KernelCacheAccess : public OperandVisitor {
@@ -357,6 +360,7 @@ class KernelCacheAccess : public OperandVisitor {
                     SimtCacheSummary& simt_summary)
       : program_(program), definitions_(definitions), simt_summary_(simt_summary) {}
   bool may_access = false;
+  bool may_access_bypass = false;
   bool has_gather_put = false;
   bool has_event_acquire = false;
   bool has_syncall = false;
@@ -391,9 +395,11 @@ class KernelCacheAccess : public OperandVisitor {
       const bool is_read = IsOp(call, "tensor.read");
       const bool is_write = IsOp(call, "tensor.write");
       const bool scalar = is_read || is_write;
+      const bool bypass_read = is_read && op_predicates::IsDCacheBypassRead(call);
+      const bool bypass_write = is_write && op_predicates::IsDCacheBypassWrite(call);
+      const bool bypass_scalar = bypass_read || bypass_write;
+      const bool cached_scalar = scalar && !bypass_scalar;
       if (scalar && !operands_only_) {
-        const bool bypass_read = is_read && op_predicates::IsDCacheBypassRead(call);
-        const bool bypass_write = is_write && op_predicates::IsDCacheBypassWrite(call);
         has_cached_read |= is_read && !bypass_read;
         has_cached_write |= is_write && !bypass_write;
         has_bypass_read |= bypass_read;
@@ -415,11 +421,10 @@ class KernelCacheAccess : public OperandVisitor {
              IsOp(call, "pld.system.defer_wait_event") || IsOp(call, "pld.system.make_session") ||
              IsOp(call, "pld.system.get_comm_ctx") || IsOp(call, "pld.system.rank") ||
              IsOp(call, "pld.system.nranks") || IsOp(call, "pld.system.wait"));
-        cached_payload |= (scalar && !op_predicates::IsDCacheBypassRead(call) &&
-                           !op_predicates::IsDCacheBypassWrite(call)) ||
-                          (distributed && !transport);
+        cached_payload |= cached_scalar || (distributed && !transport);
       }
-      may_access |= scalar ||
+      may_access_bypass |= bypass_scalar;
+      may_access |= cached_scalar ||
                     (distributed && !IsOp(call, "pld.system.get_comm_ctx") &&
                      !IsOp(call, "pld.system.defer_wait_event")) ||
                     category == "PrefetchOp";
@@ -1190,8 +1195,10 @@ class GmWrites : public OperandVisitor {
           writes = PendingPublish::kCleanAndFence;
         }
       } else if (ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
-        const auto write = entry->GetWriteChannel() == WriteChannel::Dma ? PendingPublish::kFenceOnly
-                                                                         : PendingPublish::kCleanAndFence;
+        const auto write =
+            (entry->GetWriteChannel() == WriteChannel::Dma || op_predicates::IsDCacheBypassWrite(call))
+                ? PendingPublish::kFenceOnly
+                : PendingPublish::kCleanAndFence;
         writes = std::max(writes, write);
       }
     }
@@ -1654,7 +1661,8 @@ class InsertCommMarkers : public StmtOnlyMutator {
     if (auto loop = As<LoopStmt>(stmt)) {
       KernelCacheAccess header(program_, definitions_, simt_summary_);
       header.InspectOperands(loop);
-      return header.may_access ? WaitPurity::kNotPure : ClassifyWaitPurity(loop->body_);
+      return (header.may_access || header.may_access_bypass) ? WaitPurity::kNotPure
+                                                             : ClassifyWaitPurity(loop->body_);
     }
     return ClassifyWaitLeaf(GetCallFromStmt(stmt));
   }
@@ -1662,7 +1670,7 @@ class InsertCommMarkers : public StmtOnlyMutator {
   bool ExprMayRead(const ExprPtr& expr) const {
     KernelCacheAccess access(program_, definitions_, simt_summary_);
     if (expr) access.VisitExpr(expr);
-    return access.may_access;
+    return access.may_access || access.may_access_bypass;
   }
 
   bool IsAcquireWait(const CallPtr& call) const {
@@ -1718,9 +1726,9 @@ class InsertCommMarkers : public StmtOnlyMutator {
 // was for: a read-only source takes no release, the first PUT after a write
 // takes one, and a repeated PUT with no intervening write reuses it.
 //
-// A GM fence drains every preceding MTE3 store, so it discharges those for
-// all roots at once; opaque or Scalar writes stay pending until whole-cache
-// maintenance and a fence.
+// A GM fence drains every preceding MTE3 store and `DCACHE_BYPASS` scalar
+// store, so it discharges those for all roots at once; opaque or cached
+// Scalar writes stay pending until whole-cache maintenance and a fence.
 class InsertGatherPayloadFences : public IRMutator {
  public:
   StmtPtr Run(const StmtPtr& body) { return RewriteBlock(body, PendingWrite::kNone); }
@@ -1731,7 +1739,7 @@ class InsertGatherPayloadFences : public IRMutator {
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return RewriteLeaf(op); }
 
  private:
-  enum class PendingWrite { kNone, kMte3, kUnknown };
+  enum class PendingWrite { kNone, kFenceOnly, kUnknown };
 
   // Incoming tensors may alias even when their SSA variables or MemRefs
   // differ: PyPTO has no runtime `noalias` contract, so two external tensor
@@ -1744,8 +1752,10 @@ class InsertGatherPayloadFences : public IRMutator {
     bool previous_whole_cache_clean = false;
   };
 
-  // Only the plain Vec-to-GM tile store follows the MTE3 path for which we
-  // can omit Scalar data-cache maintenance. Treat other writes conservatively.
+  // Only the plain Vec-to-GM tile store (MTE3) and DCACHE_BYPASS scalar store
+  // bypass the issuing core's scalar D-cache so we can omit cache maintenance.
+  // Treat other writes — and any store whose operands contain a nested GM write
+  // in unflattened IR — conservatively.
   static bool IsMte3Store(const CallPtr& call) {
     if (!IsOp(call, "tile.store") || call->args_.empty()) return false;
     const auto tile = As<TileType>(call->args_[0]->GetType());
@@ -1753,6 +1763,44 @@ class InsertGatherPayloadFences : public IRMutator {
     auto destination = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
     const auto* entry = LookupOpEntry(call->op_);
     return destination && entry && entry->GetArgEffect(*destination, call->kwargs_) == ArgEffect::Write;
+  }
+
+  class NestedGmWriteFinder : public IRVisitor {
+   public:
+    static bool HasWrite(const CallPtr& call) {
+      if (!call) return false;
+      NestedGmWriteFinder finder;
+      for (const auto& arg : call->args_) {
+        finder.VisitExpr(arg);
+        if (finder.found_) return true;
+      }
+      return false;
+    }
+
+   private:
+    void VisitExpr(const ExprPtr& expr) override {
+      if (found_ || !expr || !visited_.insert(expr.get()).second) return;
+      IRVisitor::VisitExpr(expr);
+    }
+    void VisitExpr_(const VarPtr&) override {}
+    void VisitExpr_(const IterArgPtr&) override {}
+    void VisitExpr_(const SubmitPtr&) override { found_ = true; }
+    void VisitExpr_(const CallPtr& op) override {
+      if (MayWriteGm(op)) {
+        found_ = true;
+        return;
+      }
+      IRVisitor::VisitExpr_(op);
+    }
+
+    bool found_ = false;
+    std::unordered_set<const Expr*> visited_;
+  };
+
+  static bool IsFenceOnlyStore(const CallPtr& call) {
+    if (!call) return false;
+    if (!IsMte3Store(call) && !op_predicates::IsDCacheBypassWrite(call)) return false;
+    return !NestedGmWriteFinder::HasWrite(call);
   }
 
   static bool MayWriteGm(const CallPtr& call) {
@@ -1812,11 +1860,11 @@ class InsertGatherPayloadFences : public IRMutator {
         state.pending = PendingWrite::kNone;
       }
     } else if (call && IsOp(call, "system.fence")) {
-      if (state.previous_whole_cache_clean || state.pending == PendingWrite::kMte3) {
+      if (state.previous_whole_cache_clean || state.pending == PendingWrite::kFenceOnly) {
         state.pending = PendingWrite::kNone;
       }
-    } else if (call && IsMte3Store(call)) {
-      if (state.pending == PendingWrite::kNone) state.pending = PendingWrite::kMte3;
+    } else if (call && IsFenceOnlyStore(call)) {
+      if (state.pending == PendingWrite::kNone) state.pending = PendingWrite::kFenceOnly;
     } else if ((call && MayWriteGm(call)) || (!call && IsPublishingStmt(stmt))) {
       state.pending = PendingWrite::kUnknown;
     }
@@ -1883,7 +1931,9 @@ Pass InsertCommFence() {
       KernelCacheAccess cache(program, definitions, simt_summary);
       cache.VisitStmt(func->body_);
       const bool entry_acquire = hbg_entry && cache.may_access;
-      InsertCommMarkers mutator(program, definitions, simt_summary, entry_acquire || cache.has_event_acquire);
+      const bool require_invalidate =
+          entry_acquire || cache.has_event_acquire || (cache.has_cached_read && cache.has_bypass_write);
+      InsertCommMarkers mutator(program, definitions, simt_summary, require_invalidate);
       auto body = func->body_;
       if (cache.has_syncall) body = MaterializeSyncAllOperands(program, gm_pipe).VisitStmt(body);
       body = mutator.MarkTopLevel(body, entry_acquire);
@@ -1902,7 +1952,10 @@ Pass InsertCommFence() {
           (cache.has_cached_read && cache.has_bypass_write) ||
           (cache.has_cached_write && (cache.has_bypass_read || cache.has_bypass_write));
       if (check_scalar_hazards && func->ir_stage_ == FunctionIRStage::Functional) {
-        VerifyScalarStaleReads(body);
+        auto is_acquire_barrier = [&definitions](const CallPtr& call) {
+          return IsOp(call, "pld.system.wait") || EventNeedsLocalAcquire(call, definitions);
+        };
+        VerifyScalarStaleReads(body, is_acquire_barrier);
       }
       if (body == func->body_) continue;
       auto updated = MutableCopy(func);

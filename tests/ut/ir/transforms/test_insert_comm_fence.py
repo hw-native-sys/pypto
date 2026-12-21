@@ -1050,6 +1050,239 @@ def test_cached_gm_at_task_entry(ascend_backend, runtime, entry_acquire):
         ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
 
 
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_hbg_entry_skips_dcache_bypass_only_kernels(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_read_only(self, flags: pl.Tensor[[8], pl.INT32]):
+            if pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_write_only(self, flags: pl.Out[pl.Tensor[[8], pl.INT32]], value: pl.Scalar[pl.INT32]):
+            pl.write(flags, [1], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_with_dma(
+            self,
+            src: pl.Tensor[[1, 8], pl.INT32],
+            flags: pl.Tensor[[8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+        ):
+            pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+            v = pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_bypass_and_cached_read(
+            self, flags: pl.Tensor[[8], pl.INT32], data: pl.Tensor[[8], pl.INT32]
+        ):
+            if pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                if pl.read(data, [0]) > 0:
+                    pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_bypass_with_cached_index(
+            self, flags: pl.Tensor[[8], pl.INT32], idx: pl.Tensor[[1], pl.INDEX]
+        ):
+            if pl.read(flags, [pl.read(idx, [0])], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_bypass_and_cached_write(
+            self,
+            flags: pl.Out[pl.Tensor[[8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], value)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_read_only(self, flags: pl.Tensor[[8], pl.INT32]):
+            if pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_write_only(self, flags: pl.Out[pl.Tensor[[8], pl.INT32]], value: pl.Scalar[pl.INT32]):
+            pl.write(flags, [1], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_with_dma(
+            self,
+            src: pl.Tensor[[1, 8], pl.INT32],
+            flags: pl.Tensor[[8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+        ):
+            pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+            v = pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_bypass_and_cached_read(
+            self, flags: pl.Tensor[[8], pl.INT32], data: pl.Tensor[[8], pl.INT32]
+        ):
+            pl.system.cacheinvalid()
+            if pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                if pl.read(data, [0]) > 0:
+                    pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_bypass_with_cached_index(
+            self, flags: pl.Tensor[[8], pl.INT32], idx: pl.Tensor[[1], pl.INDEX]
+        ):
+            pl.system.cacheinvalid()
+            if pl.read(flags, [pl.read(idx, [0])], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_bypass_and_cached_write(
+            self,
+            flags: pl.Out[pl.Tensor[[8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.system.cacheinvalid()
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], value)
+
+    _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_pure_wait_loop_not_batched_across_dcache_bypass_access(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_with_bypass_guard(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            for p in pl.range(4):
+                if pl.read(flags, [p], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                    pld.system.wait(signal=sig, offsets=[p, 0], expected=1, cmp=pld.WaitCmp.Ge)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_with_bypass_for_bound(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            for p in pl.range(pl.cast(pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)):
+                pld.system.wait(signal=sig, offsets=[p, 0], expected=1, cmp=pld.WaitCmp.Ge)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_with_bypass_while_cond(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            while pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def consecutive_waits_with_bypass_operand(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            pld.system.wait(
+                signal=sig,
+                offsets=[1, 0],
+                expected=pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS),
+                cmp=pld.WaitCmp.Ge,
+            )
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_with_bypass_guard(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            for p in pl.range(4):
+                if pl.read(flags, [p], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                    pld.system.wait(signal=sig, offsets=[p, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                    pl.system.cacheinvalid(comm_acquire=True)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_with_bypass_for_bound(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            for p in pl.range(pl.cast(pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)):
+                pld.system.wait(signal=sig, offsets=[p, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                pl.system.cacheinvalid(comm_acquire=True)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_with_bypass_while_cond(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            while pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                pl.system.cacheinvalid(comm_acquire=True)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def consecutive_waits_with_bypass_operand(
+            self,
+            flags: pl.Tensor[[4], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+        ):
+            pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            pl.system.cacheinvalid(comm_acquire=True)
+            pld.system.wait(
+                signal=sig,
+                offsets=[1, 0],
+                expected=pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS),
+                cmp=pld.WaitCmp.Ge,
+            )
+            pl.system.cacheinvalid(comm_acquire=True)
+
+    _assert_comm_equal(Before, Expected)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_hbg_entry_skips_dcache_bypass_while_poll_and_aic_pipeline(ascend_backend, default_pass_manager):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def poll_while_and_write(
+            self,
+            flag: pl.Tensor[[1], pl.INT32],
+            payload: pl.Tensor[[1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            while pl.read(flag, [0], cache=pl.CachePolicy.DCACHE_BYPASS) == 0:
+                pass
+            pl.system.fence()
+            val = pl.read(payload, [0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], val, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def aic_bypass_publish(
+            self,
+            payload: pl.Out[pl.Tensor[[1], pl.INT32]],
+            flag: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            pl.write(payload, [0], 42, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pl.write(flag, [0], 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        _assert_pipeline_ir(Before, Before, default_pass_manager)
+
+
 def _assert_pipeline_ir(before, expected, pass_manager):
     after = pass_manager.run_passes(before)
     # Lower the hand-written reference with the same pipeline, keeping its markers intact.
@@ -1207,6 +1440,389 @@ class {name}:
         # this tensor-level IR.
         ir.assert_structural_equal(passes.insert_comm_fence()(Before), _expected("Expected", ""))
         _assert_pipeline_ir(Before, _expected("ExpectedLowered", put_release), default_pass_manager)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
+)
+def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
+    ascend_backend, runtime, default_pass_manager
+):
+    entry_acquire = runtime == passes.RuntimeKind.HOST_BUILD_GRAPH
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_with_manual_fence_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def cached_then_bypass_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            other: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(other, [0], value)
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_then_cached_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            other: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(other, [0], value)
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def cached_then_fence_then_bypass_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            other: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(other, [0], value)
+            pl.system.fence()
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_then_repeated_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev0 = pld.tile.put_async(remote, 1, local, session)[1]
+            ev1 = pld.tile.put_async(remote, 2, local, session)[1]
+            pld.system.wait_event(ev0, session)
+            pld.system.wait_event(ev1, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_window_write_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local_win: pl.InOut[pld.DistributedTensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local_win, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev = pld.tile.put_async(remote, 1, local_win, session)[1]
+            pld.system.wait_event(ev, session)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_with_manual_fence_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def cached_then_bypass_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            other: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(other, [0], value)
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_then_cached_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            other: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(other, [0], value)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def cached_then_fence_then_bypass_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            other: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(other, [0], value)
+            pl.system.fence()
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_then_repeated_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            ev0 = pld.tile.put_async(remote, 1, local, session)[1]
+            ev1 = pld.tile.put_async(remote, 2, local, session)[1]
+            pld.system.wait_event(ev0, session)
+            pld.system.wait_event(ev1, session)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_window_write_then_put(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local_win: pl.InOut[pld.DistributedTensor[[32], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            pl.write(local_win, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            ev = pld.tile.put_async(remote, 1, local_win, session)[1]
+            pld.system.wait_event(ev, session)
+
+    with passes.PassContext([], runtime=runtime):
+        _assert_pipeline_ir(Before, Expected, default_pass_manager)
+
+    # Without a spurious cacheinvalid before put_async, a stale cached read after
+    # a DCACHE_BYPASS write and put_async is still diagnosed by VerifyScalarStaleReads.
+    @pl.program
+    class StaleAfterPut:
+        @pl.function(type=pl.FunctionType.AIV)
+        def f(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            old = pl.read(local, [0])
+            pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+            pl.write(out, [0], pl.read(local, [0]))
+
+    with passes.PassContext([], runtime=runtime), pytest.raises(pypto.Error, match="may read a stale value"):
+        default_pass_manager.run_passes(StaleAfterPut)
+
+    # Crossing a GET wait_event or signal wait after a fenced DCACHE_BYPASS write
+    # emits an untagged whole-GM acquire invalidate and passes VerifyScalarStaleReads
+    # on both TENSORMAP_AND_RINGBUFFER and HOST_BUILD_GRAPH.
+    @pl.program
+    class PutThenAcquireReuse:
+        @pl.function(type=pl.FunctionType.AIV)
+        def put_then_get_wait_event(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            old = pl.read(local, [0])
+            pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev_put = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev_put, session)
+            ev_get = pld.tile.get_async(local, 1, remote, session)[1]
+            pld.system.wait_event(ev_get, session)
+            pl.write(out, [0], pl.read(local, [0]))
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def put_then_signal_wait(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            old = pl.read(local, [0])
+            pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev = pld.tile.put_async(remote, 1, local, session)[1]
+            pld.system.wait_event(ev, session)
+            pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            pl.write(out, [0], pl.read(local, [0]))
+
+    with passes.PassContext([], runtime=runtime):
+        compiled = default_pass_manager.run_passes(PutThenAcquireReuse)
+        get_ir = str(compiled["put_then_get_wait_event"])
+        wait_ir = str(compiled["put_then_signal_wait"])
+        expected_ci = 2 if entry_acquire else 1
+        assert get_ir.count("pl.system.cacheinvalid()") == expected_ci
+        assert "comm_acquire" not in get_ir
+        assert wait_ir.count("pl.system.cacheinvalid()") == expected_ci
+        assert "comm_acquire" not in wait_ir
+
+    # Unfenced DCACHE_BYPASS writes before signal wait or GET wait_event must still
+    # be rejected: AcquireBarrier only advances FencedStale, never unfenced Stale.
+    @pl.program
+    class UnfencedBypassBeforeSignalWait:
+        @pl.function(type=pl.FunctionType.AIV)
+        def f(
+            self,
+            sig: pld.DistributedTensor[[4, 1], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            old = pl.read(local, [0])
+            pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            pl.write(out, [0], pl.read(local, [0]))
+
+    @pl.program
+    class UnfencedBypassBeforeGetWaitEvent:
+        @pl.function(type=pl.FunctionType.AIV)
+        def f(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            old = pl.read(local, [0])
+            pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+            ev_get = pld.tile.get_async(local, 1, remote, session)[1]
+            pld.system.wait_event(ev_get, session)
+            pl.write(out, [0], pl.read(local, [0]))
+
+    with passes.PassContext([], runtime=runtime), pytest.raises(pypto.Error, match="may read a stale value"):
+        default_pass_manager.run_passes(UnfencedBypassBeforeSignalWait)
+    with passes.PassContext([], runtime=runtime), pytest.raises(pypto.Error, match="may read a stale value"):
+        default_pass_manager.run_passes(UnfencedBypassBeforeGetWaitEvent)
+
+    # Anti-piggybacking: a DCACHE_BYPASS write *after* a GET wait_event (even if
+    # fenced) cannot rely on the earlier GET's deferred acquire invalidate.
+    @pl.program
+    class BypassWriteAfterGetEvent:
+        @pl.function(type=pl.FunctionType.AIV)
+        def f(
+            self,
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            other: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1], pl.INT32]],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            old = pl.read(local, [0])
+            ev_get = pld.tile.get_async(other, 1, remote, session)[1]
+            pld.system.wait_event(ev_get, session)
+            pl.write(local, [0], old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pl.write(out, [0], pl.read(local, [0]))
+
+    with passes.PassContext([], runtime=runtime), pytest.raises(pypto.Error, match="may read a stale value"):
+        default_pass_manager.run_passes(BypassWriteAfterGetEvent)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_gather_put_async_nested_cached_write_in_bypass_stays_conservative(ascend_backend):
+    # In standalone unflattened IR, a cached write chained inside the target operand of a
+    # DCACHE_BYPASS write must not be downgraded to fence-only before put_async.
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def chained(
+        self,
+        remote: pld.DistributedTensor[[32], pl.INT32],
+        local: pl.InOut[pl.Tensor[[32], pl.INT32]],
+        value: pl.Scalar[pl.INT32],
+    ):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        pl.write(pl.write(local, [1], value), [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+{release}        _put_res = pld.tile.put_async(remote, 1, local, session)
+"""
+    Before = pl.parse_program(source.format(name="Before", release=""))
+    Expected = pl.parse_program(
+        source.format(
+            name="Expected", release="        pl.system.cacheinvalid()\n        pl.system.fence()\n"
+        )
+    )
+    _assert_comm_equal(Before, Expected)
 
 
 @pytest.mark.parametrize(
@@ -2787,6 +3403,190 @@ def test_syncall_simt_launch_checks_writable_storage_and_cached_loads():
             )
 
     _assert_comm_equal(Before, Expected)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_syncall_dcache_bypass_write_uses_fence_only(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_only_handoff(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            v = pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_write_cached_read(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            v = pl.read(flags, [0])
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_with_manual_fence(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_branch_cached_and_bypass(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            other: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            cond: pl.Scalar[pl.BOOL],
+            value: pl.Scalar[pl.INT32],
+        ):
+            if cond:
+                pl.write(other, [0], value)
+            else:
+                pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_in_loop(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            for _ in pl.range(3):
+                pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def soft_syncall_bypass_only(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            ws: pl.InOut[pl.Tensor[[16], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=8, core_type=pl.KernelType.AIV
+            )
+            v = pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_only_handoff(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            v = pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_write_cached_read(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.system.cacheinvalid()
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            v = pl.read(flags, [0])
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_with_manual_fence(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def mixed_branch_cached_and_bypass(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            other: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            cond: pl.Scalar[pl.BOOL],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.system.cacheinvalid()
+            if cond:
+                pl.write(other, [0], value)
+            else:
+                pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def bypass_in_loop(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            for _ in pl.range(3):
+                pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+                pl.system.fence()
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def soft_syncall_bypass_only(
+            self,
+            flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+            ws: pl.InOut[pl.Tensor[[16], pl.INT32]],
+            out: pl.Out[pl.Tensor[[8], pl.INT32]],
+            value: pl.Scalar[pl.INT32],
+        ):
+            pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.fence()
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=8, core_type=pl.KernelType.AIV
+            )
+            v = pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.write(out, [0], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+    # In standalone unflattened IR, a nested cached write inside a DCACHE_BYPASS
+    # write before syncall must still emit cacheinvalid + fence.
+    nested_source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def f(self, flags: pl.InOut[pl.Tensor[[8], pl.INT32]], value: pl.Scalar[pl.INT32]):
+{entry}        pl.write(pl.write(flags, [1], value), [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+{release}        pl.system.syncall(core_type=pl.KernelType.AIV)
+"""
+    nested_before = pl.parse_program(nested_source.format(name="Before", entry="", release=""))
+    nested_expected = pl.parse_program(
+        nested_source.format(
+            name="Expected",
+            entry="        pl.system.cacheinvalid()\n",
+            release="        pl.system.cacheinvalid()\n        pl.system.fence()\n",
+        )
+    )
+    _assert_comm_equal(nested_before, nested_expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)

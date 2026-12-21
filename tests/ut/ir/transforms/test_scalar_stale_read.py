@@ -722,5 +722,179 @@ class Program:
         assert f"return_dirty.py:{line}:" in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "body, stale",
+    [
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            False,
+            id="straight-line-syncall-clears-stale-via-fence-and-acquire",
+        ),
+        pytest.param(
+            "for step in pl.range(4):\n"
+            "    if i == 0:\n"
+            "        pl.write(a, 0, pl.cast(step, pl.INT32), cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "    pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "    v = pl.read(a, 0)\n"
+            "    pl.write(out, 0, v, cache=pl.CachePolicy.DCACHE_BYPASS)",
+            False,
+            id="broadcast-loop-syncall-bypass-write-then-cached-read",
+        ),
+        pytest.param(
+            "for step in pl.range(i):\n"
+            "    if i > 0:\n"
+            "        pl.write(a, 0, pl.cast(step, pl.INT32), cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "    pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "    v = pl.read(a, 0)\n"
+            "    pl.write(out, 0, v, cache=pl.CachePolicy.DCACHE_BYPASS)",
+            False,
+            id="dynamic-broadcast-loop-syncall",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.system.cacheinvalid()\n"
+            "pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            False,
+            id="fence-then-cacheinvalid-then-syncall",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.system.cacheinvalid(a, [1], [0])\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            False,
+            id="syncall-then-region-cacheinvalid-stays-monotone",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.system.cacheinvalid(a, [1], [0])\n"
+            "pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.system.fence()\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            False,
+            id="fence-region-cacheinvalid-syncall-then-fence-stays-monotone",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.system.cacheinvalid(a, [1], [0])\n"
+            "pl.system.fence()\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            False,
+            id="fence-then-region-cacheinvalid-then-fence",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.system.cacheinvalid()\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="fence-then-bare-whole-cacheinvalid-without-syncall-still-rejected",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.system.cacheinvalid(a, [1], [0])\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="fence-then-bare-region-cacheinvalid-without-syncall-still-rejected",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="unfenced-bypass-write-after-syncall-still-rejected",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="fenced-bypass-write-after-syncall-cannot-piggyback-earlier-acquire",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "if i > 0:\n"
+            "    pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="conditional-syncall-still-rejected-on-skip-path",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.syncall(core_type=pl.KernelType.AIV)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="second-unfenced-bypass-write-after-syncall-still-rejected",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.system.cacheinvalid(a, [1], [16])\n"
+            "pl.system.fence()\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="fence-then-wrong-offset-cacheinvalid-then-fence-still-rejected",
+        ),
+    ],
+)
+def test_scalar_stale_read_with_syncall(body, stale, default_pass_manager):
+    program = _scalar_access_program(body)
+    if stale:
+        with pytest.raises(pypto.Error, match="may read a stale value"):
+            default_pass_manager.run_passes(program)
+    else:
+        assert default_pass_manager.run_passes(program)["kernel"] is not None
+
+
+def test_scalar_stale_read_soft_syncall_broadcast_loop(default_pass_manager):
+    program = pl.parse_program(
+        """@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self,
+        flags: pl.InOut[pl.Tensor[[8], pl.INT32]],
+        ws: pl.InOut[pl.Tensor[[16], pl.INT32]],
+        out: pl.Out[pl.Tensor[[4], pl.INT32]],
+    ):
+        bid = pl.tile.get_block_idx()
+        for step in pl.range(4):
+            if bid == 0:
+                pl.write(flags, [0], pl.cast(step, pl.INT32), cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT,
+                gm_workspace=ws,
+                used_cores=8,
+                core_type=pl.KernelType.AIV,
+            )
+            v = pl.read(flags, [0])
+            pl.write(out, [step], v, cache=pl.CachePolicy.DCACHE_BYPASS)
+""",
+        filename="soft_syncall_broadcast.py",
+    )
+    assert default_pass_manager.run_passes(program)["kernel"] is not None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
