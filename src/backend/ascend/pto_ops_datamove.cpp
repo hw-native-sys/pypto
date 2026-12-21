@@ -1328,7 +1328,7 @@ static std::string PackSortFields(codegen::PTOCodegen& cg, const std::vector<Exp
   };
   for (size_t i = 0; i < fields.size(); ++i) {
     const auto& field = fields[i];
-    const int64_t shift = 16 * i;
+    const int64_t shift = 16 * static_cast<int64_t>(i);
     if (auto n = ir::arith::TryEvaluateIntConstant(field)) {
       fixed |= *n << shift;
       continue;

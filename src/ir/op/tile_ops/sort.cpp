@@ -34,6 +34,7 @@
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/const_fold.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
@@ -278,7 +279,8 @@ TypePtr DeduceMergeSortType(const std::vector<ExprPtr>& args,
     for (size_t i = 1; i < 4; ++i) {
       CHECK(args[i] == args[0] && ProveValidExtentEqual(sizes[0], sizes[i]) != ProofResult::kFalse)
           << "tile.merge_sort repeats require four equal runs in the same tile";
-      const auto stride = MakeMul(sizes[0], arith::MakeConstInt(i * factor, DataType::INDEX));
+      const auto stride =
+          MakeMul(sizes[0], arith::MakeConstInt(static_cast<int64_t>(i) * factor, DataType::INDEX));
       const auto expected = MakeAdd(starts[0], stride);
       CHECK(ProveValidExtentEqual(expected, starts[i]) != ProofResult::kFalse)
           << "tile.merge_sort repeats require adjacent runs";
