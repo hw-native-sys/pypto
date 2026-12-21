@@ -188,8 +188,9 @@ a `DeprecationWarning`.
 
 On A5 HBG, pass `config=RunConfig(outer_calendar_hash=7)` when dispatching a
 compiled program, or call an eager kernel with `op(x, out, outer_calendar_hash=7)`.
-PyPTO forwards the bucket unchanged. Tensor shapes, strides, aliasing and scalar
-arguments do not change it automatically. Omitting it selects bucket `0`.
+PyPTO forwards the bucket unchanged. Simpler checks its type and range when PyPTO
+assigns it to `CallConfig.outer_calendar_hash` at dispatch. Tensor shapes, strides,
+aliasing and scalar arguments do not change it automatically. Omitting it selects bucket `0`.
 
 For each registered callable, reuse a bucket only when the outer task schedule
 is compatible. Choose another bucket if the task count, launch widths, Graph

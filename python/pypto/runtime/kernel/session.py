@@ -23,7 +23,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from pypto.runtime._calendar import validate_outer_calendar_hash
 from pypto.runtime.runtime_pin import check_runtime_pin
 
 from .arguments import SourcePool
@@ -211,7 +210,7 @@ def make_call_config(
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
     # Simpler requires an explicit bucket even when Calendar training is disabled.
-    cfg.outer_calendar_hash = validate_outer_calendar_hash(outer_calendar_hash)
+    cfg.outer_calendar_hash = outer_calendar_hash
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu

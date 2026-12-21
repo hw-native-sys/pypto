@@ -166,7 +166,8 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 
 在 A5 HBG 上，派发编译后的程序时传入 `config=RunConfig(outer_calendar_hash=7)`，
 即时执行时使用 `op(x, out, outer_calendar_hash=7)`。PyPTO 原样传递桶号，
-不会根据张量形状、步长、别名关系或标量参数自动修改。省略时使用 `0` 号桶。
+不会根据张量形状、步长、别名关系或标量参数自动修改。派发时，PyPTO 将桶号写入
+`CallConfig.outer_calendar_hash`，由 Simpler 校验类型和范围。省略时使用 `0` 号桶。
 
 同一个已注册的可调用对象只有在顶层任务调度兼容时才能复用桶号。任务数量、启动核数、
 Graph 位置或依赖关系变化时，请换用其他桶号。HOST 可以[为每次 CHIP 派发单独指定桶号](../distributed/03-execution.md)。

@@ -37,6 +37,7 @@ import functools
 import importlib.util
 import inspect
 import json
+import operator
 import shlex
 import subprocess
 import sys
@@ -64,7 +65,7 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassDumpLevel
 from pypto.ir.utils import caller_warning_stacklevel
 from pypto.pypto_core.passes import AutoSyncStrategy, DiagnosticCheckSet, DiagnosticPhase, MemoryPlanner
 
-from . import _calendar, _ring_config
+from . import _ring_config
 from .device_tensor import DeviceTensor
 
 if TYPE_CHECKING:
@@ -538,7 +539,6 @@ class RunConfig:
 
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
         self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
-        _calendar.validate_outer_calendar_hash(self.outer_calendar_hash)
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.
@@ -1229,7 +1229,8 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     """
     dfx_dir.mkdir(parents=True, exist_ok=True)
     spec_path = dfx_dir / (f"_dep_gen_spec_{run_id}.json" if run_id else "_dep_gen_spec.json")
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    # Simpler accepts integer-like buckets (e.g. numpy.uint64) that JSON cannot encode directly.
+    spec_path.write_text(json.dumps(spec, default=operator.index), encoding="utf-8")
     cmd = [sys.executable, "-m", "pypto.runtime._dep_gen_capture", str(spec_path)]
     try:
         # Bounded so a stalled dep_gen run can never hang the timing pass.

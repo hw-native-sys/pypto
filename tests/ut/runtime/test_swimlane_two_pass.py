@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 import pypto.runtime.runner as _runner
 import pytest
 import torch
@@ -238,6 +239,17 @@ def test_golden_capture_inherits_active_worker_capacities(tmp_path, monkeypatch,
         "ring_dep_pool": None,
     }
     stub_device_runner._execute_on_device.assert_called_once()
+
+
+def test_dep_capture_preserves_uint64_bucket(tmp_path, monkeypatch):
+    captured = {}
+
+    def capture(cmd, **kwargs):
+        captured.update(json.loads(Path(cmd[-1]).read_text(encoding="utf-8")))
+
+    monkeypatch.setattr(_runner.subprocess, "run", capture)
+    _runner._capture_deps_subprocess({"outer_calendar_hash": np.uint64(2**64 - 1)}, tmp_path)
+    assert captured["outer_calendar_hash"] == 2**64 - 1
 
 
 def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_device_runner):

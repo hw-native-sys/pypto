@@ -536,7 +536,7 @@ class DistributedCompiledProgram:
         a name exports the CHIP callable and its native signature. The caller
         owns Worker construction, registration, arguments, and execution.
         """
-        from pypto.runtime._calendar import for_export  # noqa: PLC0415
+        from pypto.runtime.runtime_base import chip_for_export  # noqa: PLC0415
 
         if entry is None:
             from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
@@ -560,7 +560,7 @@ class DistributedCompiledProgram:
                 alloc_intermediates=alloc_intermediates,
                 parameter_names=tuple(param.name for param in params),
                 chip_callables={
-                    name: for_export(
+                    name: chip_for_export(
                         chip, self.platform, runtime_name, bool(chips.host_tensor_indices.get(name))
                     )
                     for name, chip in chips.items()
@@ -591,7 +591,7 @@ class DistributedCompiledProgram:
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
             chip, runtime, config = _compile_and_assemble(chips[entry], self.platform)
-        chip = for_export(chip, self.platform, runtime, bool(config.get("host_tensor_indices")))
+        chip = chip_for_export(chip, self.platform, runtime, bool(config.get("host_tensor_indices")))
         return SimplerCallable(chip, runtime)
 
     @property
