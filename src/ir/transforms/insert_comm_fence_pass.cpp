@@ -362,6 +362,8 @@ class KernelCacheAccess : public OperandVisitor {
   bool has_syncall = false;
   bool cached_payload = false;
   bool has_cached_read = false;
+  bool has_cached_write = false;
+  bool has_bypass_read = false;
   bool has_bypass_write = false;
 
   [[nodiscard]] bool StartsPayloadAcquire() const { return has_event_acquire || has_syncall; }
@@ -386,10 +388,16 @@ class KernelCacheAccess : public OperandVisitor {
       has_gather_put |= IsOp(call, "pld.tile.put_async");
       has_event_acquire |= EventNeedsLocalAcquire(call, definitions_);
       const auto& category = entry->GetOpCategory();
-      const bool scalar = IsOp(call, "tensor.read") || IsOp(call, "tensor.write");
+      const bool is_read = IsOp(call, "tensor.read");
+      const bool is_write = IsOp(call, "tensor.write");
+      const bool scalar = is_read || is_write;
       if (scalar && !operands_only_) {
-        has_cached_read |= IsOp(call, "tensor.read") && !op_predicates::IsDCacheBypassRead(call);
-        has_bypass_write |= op_predicates::IsDCacheBypassWrite(call);
+        const bool bypass_read = is_read && op_predicates::IsDCacheBypassRead(call);
+        const bool bypass_write = is_write && op_predicates::IsDCacheBypassWrite(call);
+        has_cached_read |= is_read && !bypass_read;
+        has_cached_write |= is_write && !bypass_write;
+        has_bypass_read |= bypass_read;
+        has_bypass_write |= bypass_write;
       }
       // Async submissions and waits operate on private descriptors, the CQ,
       // and transport metadata. Their payload moves through DMA. Visit their
@@ -1889,8 +1897,11 @@ Pass InsertCommFence() {
         body = InsertPayloadAcquires(program, definitions, simt_summary).Run(body);
       }
       // Kernel splitting, GM vs. local tile selection and cache maintenance
-      // must all be settled before diagnosing a stale scalar load.
-      if (cache.has_cached_read && cache.has_bypass_write && func->ir_stage_ == FunctionIRStage::Functional) {
+      // must all be settled before diagnosing scalar cache-policy hazards.
+      const bool check_scalar_hazards =
+          (cache.has_cached_read && cache.has_bypass_write) ||
+          (cache.has_cached_write && (cache.has_bypass_read || cache.has_bypass_write));
+      if (check_scalar_hazards && func->ir_stage_ == FunctionIRStage::Functional) {
         VerifyScalarStaleReads(body);
       }
       if (body == func->body_) continue;

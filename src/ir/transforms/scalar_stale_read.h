@@ -16,7 +16,7 @@
 
 namespace pypto::ir::pass {
 
-// Check the final scalar GM operations of one lowered kernel.
+// Check mixed cached / DCACHE_BYPASS scalar GM accesses of one lowered kernel.
 void VerifyScalarStaleReads(const StmtPtr& body);
 
 }  // namespace pypto::ir::pass
