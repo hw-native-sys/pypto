@@ -42,13 +42,13 @@ _WINDOW_DTYPES = (
 )
 
 
-def _cleanup_on_exit(cleanup: Callable[[], None], exc: BaseException | None) -> None:
+def _cleanup_on_exit(cleanup: Callable[[bool], None], exc: BaseException | None) -> None:
     """Drain pending runs without replacing a failure already raised by the caller's block."""
     if exc is None:
-        cleanup()
+        cleanup(False)
         return
     try:
-        cleanup()
+        cleanup(True)
     except Exception:  # noqa: BLE001 - a cancelled successor must not mask its predecessor's error
         logging.getLogger(__name__).exception("Secondary failure while draining or releasing L3 resources")
 
@@ -204,7 +204,9 @@ class CommDomain:
         return self
 
     def __exit__(self, _exc_type: Any, exc: BaseException | None, _tb: Any) -> None:
-        _cleanup_on_exit(self.release, exc)
+        _cleanup_on_exit(
+            lambda unwinding: self._worker._release_external_domain(self, unwinding=unwinding), exc
+        )
 
     def _free(self) -> None:
         self._state = DomainState.CLOSING

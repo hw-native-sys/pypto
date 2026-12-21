@@ -293,8 +293,10 @@ class DistributedRunHandle:
                 or (
                     isinstance(exc, (KeyboardInterrupt, SystemExit))
                     and native_handle is not None
-                    and native_terminal is not True
-                    and not native_handle.done
+                    and (
+                        getattr(native_handle, "_error", exc) is not exc
+                        or (native_terminal is not True and not native_handle.done)
+                    )
                 )
             ):
                 # Waiting can be interrupted before the native fence. Retain the frame
@@ -340,6 +342,18 @@ class DistributedRunHandle:
             self._cv.notify_all()
         if error is not None:
             raise error
+
+    def _drain_result(self, *, unwinding: bool) -> BaseException | None:
+        """Collect terminal outcomes only. A fresh interruption must leave the frame live."""
+        try:
+            self.result()
+        except BaseException as exc:
+            if not self._terminal or self._error is not exc:
+                raise
+            if not unwinding:
+                return exc
+            logger.exception("Secondary dispatch failure while unwinding L3 resources")
+        return None
 
     def wait(self, timeout: float | None = None) -> None:
         """Wait for completion as an alias for :meth:`result`.
@@ -2448,6 +2462,33 @@ class DistributedWorker(Worker):
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
 
+    def _recover_interrupted_run(self, native: Any, predecessor: Any | None) -> None:
+        """An accepted handle can predate graph construction and dependency publication."""
+        run_id = getattr(native, "_run_id", None)
+        if run_id is None or native.finalized or native._in_hierarchical_fifo:
+            return
+        worker = self._w
+        try:
+            # The predecessor link is written only after close_run_submission.
+            # Otherwise positive acceptance also proves closure. A missing ACK
+            # is inconclusive, so cancel rather than wait on a possibly open graph.
+            if native._success_predecessor is not None or worker._orch._run_accepted(run_id):
+                if predecessor is not None:
+                    worker._attach_success_predecessor(native, predecessor)
+                native._in_hierarchical_fifo = True
+                return
+            if worker._building_run_resources is native._resources:
+                worker._building_run_resources = None
+            if predecessor is not None:
+                # Cancel staged work under Simpler's scheduler lock.
+                worker._resolve_held_run(run_id, False)
+            else:
+                error = worker._cancel_graph_submission(run_id, "interrupted graph submission")
+                if error is not None:
+                    raise error
+        except BaseException as exc:  # Keep unfenced storage alive through native teardown.
+            worker._abandon_unsettled_run(native, "Interrupted submission could not be settled", exc)
+
     def _submit_native_dispatch(
         self,
         handle: DistributedRunHandle,
@@ -2463,18 +2504,8 @@ class DistributedWorker(Worker):
         except BaseException as exc:
             if handle._native_handle is None:
                 handle._native_handle = self._recover_accepted_native_handle(accepted_before)
-                native = handle._native_handle
-                predecessor = state.get("success_predecessor")
-                # Simpler marks FIFO publication only after it links both sides
-                # of the dependency. An interrupt can leave a held run with a
-                # predecessor but no registration to release it on success.
-                if (
-                    native is not None
-                    and predecessor is not None
-                    and not native.finalized
-                    and not native._in_hierarchical_fifo
-                ):
-                    self._w._attach_success_predecessor(native, predecessor)
+                if handle._native_handle is not None:
+                    self._recover_interrupted_run(handle._native_handle, state.get("success_predecessor"))
             if handle._native_handle is None:
                 if self._persistent and self._persistent_error is None:
                     self._persistent_error = exc
@@ -3494,7 +3525,7 @@ class DistributedWorker(Worker):
         if self._closed:
             raise RuntimeError(f"DistributedWorker.{op}() called after close()")
 
-    def _drain_dispatch_handles(self) -> BaseException | None:
+    def _drain_dispatch_handles(self, *, unwinding: bool = False) -> BaseException | None:
         """Finalize every published dispatch in FIFO order."""
         first_error: BaseException | None = None
         while True:
@@ -3502,14 +3533,15 @@ class DistributedWorker(Worker):
                 if not self._active_dispatch_handles:
                     return first_error
                 handle = min(self._active_dispatch_handles, key=lambda item: item._dispatch_id)
-            try:
-                handle.result()
-            except BaseException as exc:  # noqa: BLE001 - close continues bounded cleanup
-                if first_error is None:
-                    first_error = exc
+            error = handle._drain_result(unwinding=unwinding)
+            if first_error is None:
+                first_error = error
 
     def close(self) -> None:
         """Drain registered runs and release all worker-owned resources."""
+        self._close_worker(False)
+
+    def _close_worker(self, unwinding: bool) -> None:
         # Serialize the admission transition with submit() and prevent two
         # callers from running teardown concurrently.
         with self._dispatch_submit_mu:
@@ -3531,7 +3563,7 @@ class DistributedWorker(Worker):
                 self._mpi_tensor_cv.wait_for(lambda: not self._mpi_initializing)
             first_error: BaseException | None = None
             if first_attempt:
-                drain_error = self._drain_dispatch_handles()
+                drain_error = self._drain_dispatch_handles(unwinding=unwinding)
                 if drain_error is not None:
                     first_error = self._remember_close_error(first_error, drain_error)
 
@@ -3602,7 +3634,7 @@ class DistributedWorker(Worker):
         return self
 
     def __exit__(self, _exc_type: Any, exc: BaseException | None, _tb: Any) -> None:
-        _cleanup_on_exit(self.close, exc)
+        _cleanup_on_exit(self._close_worker, exc)
 
     # ------------------------------------------------------------------
     # Explicit dispatch — mirror ChipWorker's run / register surface so
@@ -3692,7 +3724,7 @@ class DistributedWorker(Worker):
                 self._external_cleanup.discard(domain)
         return first_error
 
-    def _release_external_domain(self, domain: CommDomain) -> None:
+    def _release_external_domain(self, domain: CommDomain, *, unwinding: bool = False) -> None:
         with self._dispatch_submit_mu:
             if domain._state is DomainState.RELEASED:
                 return
@@ -3703,10 +3735,9 @@ class DistributedWorker(Worker):
 
         first_error: BaseException | None = None
         for handle in handles:
-            try:
-                handle.result()
-            except Exception as exc:  # Drain other users even when one run failed.
-                first_error = self._remember_close_error(first_error, exc)
+            error = handle._drain_result(unwinding=unwinding)
+            if error is not None:
+                first_error = self._remember_close_error(first_error, error)
 
         with self._dispatch_submit_mu:
             # A concurrent release or close may already have reclaimed the tokens.
