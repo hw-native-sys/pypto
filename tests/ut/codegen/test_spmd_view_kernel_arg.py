@@ -92,6 +92,26 @@ def test_slice_inside_spmd_is_materialized(tmp_path, copy_kernel):
     assert forwarded, source
 
 
+def test_mixed_extern_view_inside_spmd_is_materialized(tmp_path, cpp):
+    """A view in the Spmd wrapper passed to a mixed extern Group is materialized."""
+
+    @pl.jit.extern(core_type="mixed", aic_source=cpp, aiv_source=cpp)
+    def mix_2d(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+        for i in pl.range(4):
+            with pl.spmd(1):
+                out = mix_2d(x[i : i + 1, :], out)
+        return out
+
+    source = _orchestration(tmp_path, entry)
+
+    views = re.findall(r"Tensor (\w+) = \w+\.view\(", source)
+    assert views, source
+    assert re.search(rf"add_input\({re.escape(views[0])}\)", source), source
+
+
 def test_dump_tag_follows_materialized_view(tmp_path, copy_kernel):
     @pl.jit
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
