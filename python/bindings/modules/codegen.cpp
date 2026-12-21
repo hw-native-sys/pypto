@@ -171,6 +171,8 @@ void BindCodegen(nb::module_& m) {
            "    use_calendar: Honor per-CHIP outer_calendar_hash overrides on A5 HBG\n\n"
            "Returns:\n"
            "    Complete Python source code as a string")
+      .def("get_ordering_token_counts", &DistributedCodegen::GetOrderingTokenCounts,
+           "Maximum number of trailing INOUT ordering tensors per CHIP callable.")
       .def("get_builtin_next_level_specs", &DistributedCodegen::GetBuiltinNextLevelSpecs,
            "Return builtin chip-callable variants requested during the last generate() call.");
 

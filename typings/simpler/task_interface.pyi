@@ -13,6 +13,7 @@ Mirrors the real module's re-exports: the nanobind wire types from
 ``simpler.buffer``.
 """
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 
 from _task_interface import (
@@ -58,8 +59,6 @@ __all__ = [
 
 MAX_TENSOR_DIMS: int
 
-class CommDomainHandle: ...
-
 class SpmdTaskArgs(_SpmdTaskArgs):
     def add_domain_context(self, domain: CommDomainHandle) -> None: ...
 
@@ -71,3 +70,12 @@ class CommBufferSpec:
     nbytes: int
     load_from_host: bool = False
     store_to_host: bool = False
+
+class GlobalDomainMember:
+    buffers: dict[str, Buffer]
+
+class CommDomainHandle:
+    workers: tuple[int, ...]
+    name: str
+    def member(self, domain_rank: int) -> GlobalDomainMember: ...
+    def request(self) -> AbstractContextManager[object]: ...

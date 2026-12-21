@@ -454,6 +454,34 @@ def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) 
         dw.close()
 
 
+def test_mpi_registration_checks_host_entry_before_publishing(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary = _make_compiled("primary")
+    current = _make_compiled("current")
+    legacy = _make_compiled("legacy")
+    for program in (current, legacy):
+        program._get_metadata.return_value = ([SimpleNamespace(is_distributed=True)], [], [])
+    worker = _DummySimplerWorker()
+    monkeypatch.setattr(worker, "_pypto_uses_direct_mpi", True, raising=False)
+    windows = {0: (True, (), None)}
+    _wire_mocks(
+        monkeypatch,
+        worker,
+        {},
+        {},
+        entry_attrs_map={
+            current.output_dir: {"_window_requirements": windows, "_member_windows": True},
+            legacy.output_dir: {"_window_requirements": windows},
+        },
+    )
+    with DistributedWorker([primary]) as dw:
+        dw.register_program(current)
+        registered = list(worker.registered)
+        with pytest.raises(ValueError, match="MPI-compatible HOST entry"):
+            dw.replace_program(current, legacy, unregister_old=True)
+        assert worker.registered == registered
+        assert dw.unregister_program(current)
+
+
 def test_register_program_window_sources_snapshot_and_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

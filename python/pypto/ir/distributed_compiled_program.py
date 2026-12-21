@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from simpler.worker import CallableHandle
 
     from pypto.runtime._artifact_runtime import ArtifactRuntime
-    from pypto.runtime.distributed_runner import DistributedWorker, ReadOnlyHostTensor
+    from pypto.runtime.distributed_runner import BoundHost, DistributedWorker, ReadOnlyHostTensor
     from pypto.runtime.runner import RunConfig
 
 
@@ -115,7 +115,7 @@ class SimplerHostCallable:
         persistent: bool = True,
         domain_prefix: str = "",
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
-    ) -> Callable[..., None]:
+    ) -> "BoundHost":
         """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
 
         Supply Simpler descriptors and the handles returned by the caller's Worker
@@ -128,6 +128,8 @@ class SimplerHostCallable:
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
         to release domains at Run completion.
+        For retained Direct MPI Fabric windows, use `with bound.request(worker):`
+        around the Runs that use the returned callback.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
             _make_dispatch_orchestration,
@@ -786,8 +788,7 @@ class DistributedCompiledProgram:
         Per-call inputs and outputs are reused-in-place **shared-memory** host
         ``torch.Tensor`` buffers (allocated before ``prepare()``) and/or
         worker-resident ``DeviceTensor`` arguments. Non-shared host tensors are
-        rejected as direct dispatch arguments because the forked chip worker
-        cannot see a buffer allocated after the fork. Explicit
+        rejected as direct dispatch arguments on both transports. Explicit
         ``alloc_tensor(init=...)``, ``copy_to`` and ``copy_from`` operations may
         still use ordinary contiguous CPU tensors: the runtime stages them
         through an owned POSIX shared-memory ``Buffer``.
@@ -812,9 +813,9 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
-            enable_sdma: Select mailbox transport for A2/A3 Host domains created
-                later with ``workspace_engines=("sdma",)``. Simpler owns the device
-                workspace. Compiled SDMA requirements also select mailbox transport.
+            enable_sdma: Accepted for compatibility. Simpler initializes the device
+                workspace. Request peer access with workspace_engines=("sdma",)
+                on the domain and select the transport with l2_transport.
             disable_pgo: Disable online Calendar PGO for every chip function on
                 an A5 or A5 simulator ``host_build_graph`` worker for diagnostics.
             disable_pgo_for: Disable Calendar PGO for selected chip functions
@@ -845,12 +846,14 @@ class DistributedCompiledProgram:
                 shared but not writable, which makes ``copy_from`` into it raise
                 instead of faulting in the forked child.
             startup_timeout_s: Optional positive finite bound, in seconds, for
-                the forked worker hierarchy to report startup readiness. ``None``
+                the worker hierarchy to report startup readiness. ``None``
                 keeps Simpler's default timeout.
             rdma_config: Optional Simpler ``RdmaConfig`` or its field mapping,
                 applied to generated, persistent and external RDMA DEVICE domains.
                 External domains may override it in ``create_comm_domain``.
-            l2_transport: Set to ``"mailbox"`` for applications that require local device pointers.
+            l2_transport: Use ``"mailbox"`` for local device pointers. Supplying callbacks
+                selects mailbox by default to preserve fork-inherited state. Use ``"mpi"``
+                to require Direct MPI and pass callback results through explicit outputs.
 
         Returns:
             A :class:`DistributedWorker`; use it as a context manager or call

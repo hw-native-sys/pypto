@@ -32,8 +32,11 @@ Run the complete example with
 `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
 
 Newly generated HOST entries reuse internal communication domains across
-runs on the same Worker. For these entries, construct the local L3 Worker
-with `l2_transport="mailbox"` to expose rank-local window handles.
+runs on the same Worker. For retained Direct MPI Fabric windows, wrap one
+or more calls to `worker.run(bound)` in `with bound.request(worker):`,
+where `bound` is the result of `exported.bind(...)`. The first request
+allocates the windows before the computation. `compiled.prepare()` handles
+the request automatically.
 Simpler checks the name, members and layout on each run. When independent
 programs share a Worker, give each program with internal domains a distinct
 nonempty `domain_prefix` in `exported.bind(...)`, e.g. `"decode:"` for
@@ -71,7 +74,7 @@ generated HOST entry.
 > `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).
 
 A one-off compile-and-dispatch call is enough for a quick test. Production
-code instead amortizes setup — forking chip processes, assembling kernels —
+code instead amortizes setup — starting chip processes, assembling kernels —
 across many dispatches on a reusable `DistributedWorker`.
 
 Every HOST-to-CHIP call or `pl.submit` must select a logical worker, even
@@ -107,7 +110,7 @@ passes `x`, `2` and `3` to the CHIP program and selects worker `0` and bucket `1
 
 ## DistributedWorker
 
-Obtained via `compiled.prepare()`. Setup (fork, comm bootstrap, kernel assembly)
+Obtained via `compiled.prepare()`. Setup (worker startup, comm bootstrap, kernel assembly)
 happens once; dispatch happens many times.
 
 ```python
@@ -125,7 +128,7 @@ directly via `DistributedWorker(compiled)`, importable from
 
 | Method | Description |
 | ------ | ----------- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, disable_pgo=False, disable_pgo_for=(), callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | Create worker, fork chip processes, return `DistributedWorker`. Use as context manager. |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, window_sources=None, enable_sdma=False, disable_pgo=False, disable_pgo_for=(), callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, rdma_config=None, l2_transport=None)` | Create worker, start chip processes, return `DistributedWorker`. Use as context manager. |
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
@@ -146,15 +149,25 @@ directly via `DistributedWorker(compiled)`, importable from
 
 ### `prepare()` Parameters Worth Knowing
 
-On Linux, standalone A3 tensor-map L3 uses Direct MPI by default when the
+On Linux, standalone A3 tensor-map and host-build-graph L3 uses Direct MPI by default when the
 installed Simpler runtime supports it and the optional `mpi4py` package is
 installed. Other hosts and installations without MPI support use mailbox.
 `rt.alloc_tensor()` returns a `DeviceTensor` on either transport. Direct MPI
 tensors carry a Buffer handle and logical `worker_id`. Use them with
 `rt.copy_to(device, host)`, `rt.copy_from(host, device)`, and
 `rt.free_tensor(device)`. The host endpoint for these copies is a contiguous CPU tensor.
-Workloads using inherited host tensors, generated internal domains, external window sources or requirements,
-SubWorkers, or SDMA use mailbox and return pointer-backed tensors.
+Inherited host tensors require mailbox and return pointer-backed tensors.
+Supplying callbacks to `prepare()` selects mailbox for the whole worker by
+default, including when using the deprecated `sub_worker_overrides` alias.
+This preserves writes to shared tensors captured by the callbacks. Generated
+SubWorkers without overrides follow the usual transport selection.
+Use `compiled.prepare(callbacks=callbacks, l2_transport="mpi")` to require
+Direct MPI. MPI serializes callbacks, so return results through explicit output
+arguments. Each MPI SubWorker task can stage up to 1 MiB of Host data and
+write back up to 1 MiB. Select mailbox for larger local callbacks.
+A3 Host windows and domains with SDMA or
+RDMA workspaces require onboard `tensormap_and_ringbuffer` execution with all
+members on the L3 host.
 Code that previously checked `MpiDeviceTensor` can check `tensor.is_mpi`
 instead. Read `tensor.data_ptr` only for a pointer-backed tensor.
 Select `compiled.prepare(l2_transport="mailbox")` when an application needs
@@ -178,7 +191,7 @@ or a host pointer and pass the byte count explicitly.
   releases domains at Run completion. See `docs/en/dev/06-persistent-l3.md`.
 - **`extra_compiled`** — see "Several Programs on One Worker" below.
 - **`startup_timeout_s`** — optionally overrides Simpler's positive finite
-  startup-readiness deadline for the forked worker hierarchy. Leave it as
+  startup-readiness deadline for the worker hierarchy. Leave it as
   `None` to keep Simpler's default; increase it for legitimately slow cold
   starts rather than disabling the bound.
 
@@ -214,6 +227,10 @@ On A5, one rank may start its next run while another rank still reads the old
 window. Overlap submissions only when the communication protocol allows that
 reuse. PyPTO checks the first dispatch that creates a persistent domain before
 reusing it.
+
+Submit overlapping runs that share a retained Direct MPI Fabric domain from
+the same thread. Other threads can wait on their handles. The request keeps
+the domain live until the last run retires.
 
 If the next request overwrites data still in use, consumes the previous host
 result, or requires the previous dispatch to succeed, wait **before** preparing
@@ -439,8 +456,9 @@ and `rt.unregister_program(compiled_a)`:
   worker's `platform`, `device_ids`, and `runtime`, fit within the worker's
   initialized `num_sub_workers` capacity, satisfy `enable_sdma` requirements
   (including HOST-domain SDMA), and provide valid `callbacks` and
-  `window_sources`. Workers started in Direct MPI mode reject programs that
-  require internal domains or window sources.
+  `window_sources`. Direct MPI workers can register and replace programs with
+  internal domains or external windows. Recompile older HOST entries that
+  access local device contexts or prepare the worker with `l2_transport="mailbox"`.
 - **`reuse_base_tensors_from` restriction:** `DistributedWorker` forks child
   processes during `prepare()`/`__init__()`, so post-`init()` registration
   cannot create new pre-fork `FORK_SHM` host intermediate tensors (including
@@ -491,10 +509,10 @@ repo's own harness) is documented separately in the performance guide.
 
 ## Worked example
 
-`examples/runtime/distributed_callback.py` — a HOST-level `SubWorker` whose body is `...`,
-so it runs as a pure-Python callback in the forked orchestrator process. That is the shape
-to reach for when the logic cannot be written at compile time: a sampling closure over live
-model state, a host-side metric collector, a result inspector.
+`examples/runtime/distributed_callback.py` binds a Python callback to a HOST-level
+`SubWorker` declared with a `...` body. The callback reads the CHIP result and
+returns a metric through an explicit output tensor. Both `prepare()` and a
+caller-owned Simpler Worker can use the same callback.
 
 ## See Also
 
@@ -544,17 +562,18 @@ with DistributedWorker([prefill, decode]) as worker:
 windows on their creating worker. For the default `memory_source="device"`,
 omit `window_sources` and populate each window with a CHIP task. Leaving the
 domain's `with` block waits for accepted work and releases its allocations.
+Both mailbox and Direct MPI can hold windows until a Run completes, even
+when the task only uses Host tensors.
 
 On A2/A3 with `tensormap_and_ringbuffer`, a peer read such as `pld.tile.remote_load`
 from a window declared with `pld.alloc_window_buffer(..., memory_source="host")`
 automatically requests SDMA for the domain, even without prefetch.
 
-For an external Host window created after worker startup, pass `enable_sdma=True`
-to `DistributedWorker` or `compiled.prepare()` to select mailbox transport for
-peer access. Programs with compiled SDMA requirements already select mailbox.
-Pass `workspace_engines=("sdma",)` to `create_comm_domain()` to map peer windows.
-The domain shares the device workspace initialized by Simpler. Local reads
-with `pl.load` need neither setting.
+For external Host windows, pass `workspace_engines=("sdma",)` to
+`create_comm_domain()` to map peer windows. Simpler initializes the device
+workspace. Local reads with `pl.load` need no peer mapping. The legacy
+`enable_sdma` argument no longer selects mailbox. Use `l2_transport="mailbox"`
+when fork inheritance is required.
 
 On A5, asynchronous peer GET from a Host window requires
 `workspace_engines=("urma",)` and the native runtime's dense member order

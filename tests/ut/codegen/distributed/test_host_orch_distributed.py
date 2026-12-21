@@ -12,10 +12,10 @@
 Covers four orthogonal pieces of the host_orch emit:
 
 1. Generated domains use ``orch.get_or_allocate_domain`` on every Run.
-2. DistributedTensor formal → ``add_tensor(__comm_d0[<r>]
+2. DistributedTensor formal → ``add_tensor(__comm_d0.member(rank)
    .buffers["<name>"].tensor(shapes=..., dtype=...), ...)``.
 3. Explicit CommCtx scalar:
-   ``add_scalar(__comm_d0[<r>].device_ctx)`` placed AFTER all tensor adds,
+   ``add_domain_context(__comm_d0, rank)`` placed AFTER all tensor adds,
    in IR-arg order (matching the materialized incore function signature).
 4. Each CHIP dispatch forwards its explicit logical worker to orch.submit_next_level.
 """
@@ -30,6 +30,7 @@ import sys
 from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
+from types import SimpleNamespace
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -289,13 +290,13 @@ def test_dist_tensor_formal_emits_continuous_tensor_make():
     # Buffer.tensor for the DistributedTensor formal — keyed on
     # the alloc op's LHS name_hint (``data_buf``).
     assert re.search(
-        r'__comm_d0\[\w+\]\.buffers\["data_buf"\]\.tensor\('
+        r'__comm_d0\.member\(__comm_d0_ranks\[\w+\]\)\.buffers\["data_buf"\]\.tensor\('
         r"shapes=\(64,\), dtype=DataType\.FLOAT32\)",
         code,
     ), code
     # Trailing per-DistributedTensor ctx scalar — same rank index as
     # the Buffer.tensor above.
-    assert re.search(r"\.add_scalar\(__comm_d0\[\w+\]\.device_ctx\)", code), code
+    assert re.search(r"\.add_domain_context\(__comm_d0, __comm_d0_ranks\[\w+\]\)", code), code
     assert "pld.system.get_comm_ctx" not in code, code
     # Forward the rank to Simpler as the worker keyword argument.
     assert re.search(r"orch\.submit_next_level\(callables\[\"chip_orch\"\],.*config, worker=\w+\)", code), (
@@ -328,7 +329,9 @@ def test_host_slice_rejects_distributed_window():
         codegen.DistributedCodegen().generate(program)
 
 
-@pytest.mark.parametrize("dim_name", ["rows", "min", "builtins", "ValueError"])
+@pytest.mark.parametrize(
+    "dim_name", ["rows", "min", "builtins", "ValueError", "enumerate", "__comm_d0_ranks"]
+)
 def test_symbolic_window_slot_emits_capacity_guard(dim_name):
     """A symbolic slot size is checked at the window declaration, before the loop."""
 
@@ -367,6 +370,11 @@ def test_symbolic_window_slot_emits_capacity_guard(dim_name):
         if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__view_shape"
     )
     imports = [stmt for stmt in host.body[:start] if isinstance(stmt, ast.Import)]
+    rank_map = next(n for n in host.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.DictComp))
+    namespace = {dim_name: 2, "__comm_d0": SimpleNamespace(workers=(2, 0))}
+    exec(compile(ast.Module([*imports, rank_map], []), "<rank-map>", "exec"), namespace)
+    assert namespace[dim_name] == 2
+    assert namespace[ast.unparse(rank_map.targets[0])] == {2: 0, 0: 1}
     guard = imports + host.body[start : start + 4]
     loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For))
     assert guard[-1].lineno < loop.lineno
@@ -411,7 +419,7 @@ def test_symbolic_window_guard_is_emitted_once_for_multiple_dispatches():
 
 
 def test_two_dist_tensor_formals_emit_two_explicit_ctx_scalars():
-    """Two explicit ``CommCtx`` args emit two device_ctx scalars after tensors."""
+    """Two explicit ``CommCtx`` args bind two device contexts after tensors."""
 
     @pl.program
     class Prog:
@@ -437,7 +445,7 @@ def test_two_dist_tensor_formals_emit_two_explicit_ctx_scalars():
 
     # Two Buffer.tensor lines — one per DistributedTensor formal.
     cont_makes = re.findall(
-        r'__comm_d0\[\w+\]\.buffers\["([^"]+)"\]\.tensor\('
+        r'__comm_d0\.member\(__comm_d0_ranks\[\w+\]\)\.buffers\["([^"]+)"\]\.tensor\('
         r"shapes=(\([^)]*\)), dtype=DataType\.([A-Z0-9]+)\)",
         code,
     )
@@ -445,8 +453,8 @@ def test_two_dist_tensor_formals_emit_two_explicit_ctx_scalars():
     # IR-arg order: data first (FP32, name ``data_buf``), then signal (INT32, name ``signal_buf``).
     assert cont_makes[0] == ("data_buf", "(64,)", "FLOAT32"), cont_makes
     assert cont_makes[1] == ("signal_buf", "(1,)", "INT32"), cont_makes
-    # Two add_scalar lines — same rank index, same order as the two formals.
-    scalars = re.findall(r"\.add_scalar\(__comm_d0\[(\w+)\]\.device_ctx\)", code)
+    # Two add_domain_context lines — same rank index, same order as the two formals.
+    scalars = re.findall(r"\.add_domain_context\(__comm_d0, __comm_d0_ranks\[(\w+)\]\)", code)
     assert len(scalars) == 2, code
     assert scalars[0] == scalars[1], scalars  # both subscript the same rank
 
@@ -474,7 +482,7 @@ def test_wrapper_forwards_explicit_comm_ctx_param_as_scalar_name():
 
     code = _lower(Prog)
 
-    assert re.search(r"\.add_scalar\(__comm_d0\[\w+\]\.device_ctx\)", code), code
+    assert re.search(r"\.add_domain_context\(__comm_d0, __comm_d0_ranks\[\w+\]\)", code), code
     assert "pld.system.get_comm_ctx" not in code, code
 
 
@@ -507,8 +515,8 @@ def test_const_device_kwarg_renders_literal_worker():
 
     code = _lower(Prog)
     assert re.search(r"orch\.submit_next_level\(callables\[\"chip_orch\"\],.*config, worker=0\)", code), code
-    assert "__comm_d0[0].buffers" in code, code
-    assert "__comm_d0[0].device_ctx" in code, code
+    assert "__comm_d0.member(__comm_d0_ranks[0]).buffers" in code, code
+    assert ".add_domain_context(__comm_d0, __comm_d0_ranks[0])" in code, code
 
 
 def test_comm_group_program_emits_retained_domain():
@@ -548,10 +556,10 @@ def test_comm_group_program_emits_retained_domain():
         rf'CommBufferSpec\(name="data_buf", dtype="opaque", count=\(64 \* 4\), nbytes={aligned_size}\),',
         code,
     ), code
-    # All buffer / device_ctx lookups go through the handle; the legacy
+    # All buffer and context lookups go through the handle; the legacy
     # ``contexts`` parameter must not appear anywhere.
     assert "contexts[" not in code, code
-    assert re.search(r"__comm_d0\[\w+\]\.buffers", code), code
+    assert re.search(r"__comm_d0\.member\(__comm_d0_ranks\[\w+\]\)\.buffers", code), code
 
 
 def test_host_binds_partial_chip_return_after_direction_promotion():
@@ -908,19 +916,19 @@ def test_two_groups_emit_domain_acquisitions():
     assert d0_match.start() < d1_match.start(), code
 
     # Each dispatch's DistributedTensor arg routes through the right handle.
-    # group A dispatches: __comm_d0[...].buffers["buf_a"].tensor(...)
-    # and add_scalar(__comm_d0[...].device_ctx).
+    # group A dispatches: __comm_d0.member(rank).buffers["buf_a"].tensor(...)
+    # and add_domain_context(__comm_d0, rank).
     assert re.search(
-        r'__comm_d0\[\w+\]\.buffers\["buf_a"\]\.tensor\(',
+        r'__comm_d0\.member\(__comm_d0_ranks\[\w+\]\)\.buffers\["buf_a"\]\.tensor\(',
         code,
     ), code
     assert re.search(
-        r'__comm_d1\[\w+\]\.buffers\["buf_b"\]\.tensor\(',
+        r'__comm_d1\.member\(__comm_d1_ranks\[\w+\]\)\.buffers\["buf_b"\]\.tensor\(',
         code,
     ), code
     # The trailing per-tensor ctx scalar uses the matching handle too.
-    assert re.search(r"\.add_scalar\(__comm_d0\[\w+\]\.device_ctx\)", code), code
-    assert re.search(r"\.add_scalar\(__comm_d1\[\w+\]\.device_ctx\)", code), code
+    assert re.search(r"\.add_domain_context\(__comm_d0, __comm_d0_ranks\[\w+\]\)", code), code
+    assert re.search(r"\.add_domain_context\(__comm_d1, __comm_d1_ranks\[\w+\]\)", code), code
 
 
 def test_two_groups_handle_routing_is_per_dispatch_not_state_bleed():
@@ -958,7 +966,7 @@ def test_two_groups_handle_routing_is_per_dispatch_not_state_bleed():
     # Each dispatch site emits one Buffer.tensor line; the handle
     # prefix uniquely identifies the group.
     cont_makes = re.findall(
-        r'(__comm_d\d+)\[\w+\]\.buffers\["([^"]+)"\]\.tensor\(',
+        r'(__comm_d\d+)\.member\(\1_ranks\[\w+\]\)\.buffers\["([^"]+)"\]\.tensor\(',
         code,
     )
     assert cont_makes == [
@@ -967,7 +975,7 @@ def test_two_groups_handle_routing_is_per_dispatch_not_state_bleed():
     ], (cont_makes, code)
 
     # Each dispatch's explicit ctx scalar follows the same routing.
-    scalars = re.findall(r"\.add_scalar\((__comm_d\d+)\[\w+\]\.device_ctx\)", code)
+    scalars = re.findall(r"\.add_domain_context\((__comm_d\d+), \1_ranks\[\w+\]\)", code)
     assert scalars == ["__comm_d0", "__comm_d1"], (scalars, code)
 
 
@@ -1130,7 +1138,7 @@ def test_host_allreduce_builtin_codegen_submits_with_callable_key(use_calendar):
     assert "_keep.append(_ta_1)" in generated, generated
     assert "CallConfig()" not in generated, generated
     assert "pypto.runtime" not in generated, generated
-    assert ".add_scalar(__comm_d0[" in generated and "].domain_size)" in generated, generated
+    assert ".add_scalar(builtins.len(__comm_d0.workers))" in generated, generated
     assert ".add_scalar((64))" not in generated, generated
     assert "distributed_collectives" not in generated, generated
     assert "pld_collectives" not in generated, generated
@@ -1316,7 +1324,7 @@ def test_implicit_host_allreduce_builtin_codegen_materializes_signal():
     assert 'buffers["data_buf"]' in generated, generated
     assert 'buffers["signal_buf"]' not in generated, generated
     assert 'orch.submit_next_level(callables["builtin.tensor.allreduce__sum__fp32"]' in generated, generated
-    assert ".add_scalar(__comm_d0[" in generated and "].domain_size)" in generated, generated
+    assert ".add_scalar(builtins.len(__comm_d0.workers))" in generated, generated
     assert "data = data" not in generated, generated
 
     specs = cg.get_builtin_next_level_specs()
@@ -2473,7 +2481,7 @@ def test_host_window_without_urma_uses_domain_context():
     assert "memory_source=AddressSpace.HOST" in code
     assert "workspace_engines" not in code
     assert "_requires_sdma" not in code
-    assert "__comm_d0.device_context(0)" in code
+    assert ".add_domain_context(__comm_d0, __comm_d0_ranks[0])" in code
     assert "host._requires_host_domain = True" in code
     assert "validate_host_domain_runtime" not in code
 
@@ -2602,7 +2610,7 @@ def test_host_peer_mte_through_chip_call(use_urma):
     compile(code, "host_peer_access.py", "exec")
     assert "memory_source=AddressSpace.HOST" in code
     assert code.count('workspace_engines=("urma",)') == (2 if use_urma else 0)
-    assert "__comm_d0.device_context(0)" in code
+    assert ".add_domain_context(__comm_d0, __comm_d0_ranks[0])" in code
 
 
 def test_host_local_window_can_share_chip_with_device_peer_access():
@@ -2939,7 +2947,9 @@ def test_scatter_get_requires_urma_only_on_source(tmp_path):
     assert code.count('workspace_engines=("urma",)') == 1
     buffers = {
         name: domain
-        for domain, name in re.findall(r'(__comm_d\d+)\[[^\]]+\]\.buffers\["(\w+?)__ssa_v0"\]', code)
+        for domain, name in re.findall(
+            r'(__comm_d\d+)\.member\(\1_ranks\[[^\]]+\]\)\.buffers\["(\w+?)__ssa_v0"\]', code
+        )
     }
     # A local-only slot joins the default domain alongside the MTE signal.
     assert buffers["dst_buf"] == buffers["sig_buf"]
@@ -3288,6 +3298,32 @@ def test_host_spmd_reversed_bool_rows_use_storage_width():
     # Simpler's affine offset calculation expects bits per storage element.
     assert 'view_fields(_ta_0_t0, _ta_0_workers, "mask__ssa_v0", 8,' in source
     assert "((1, 8), (1, 0), (-1, 0), (0,))" in source
+
+
+def test_host_spmd_window_uses_domain_ranks_and_registers_ordering_token():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pld.DistributedTensor[[64], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            storage = pld.alloc_window_buffer(256)
+            with pld.spmd([1, 0]):
+                x = pld.window(storage, [64], dtype=pl.FP32)
+                self.chip(x)
+
+    program = passes.convert_to_ssa()(Program)
+    program = passes.flatten_call_expr()(program)
+    program = passes.outline_cluster_scopes()(program)
+    program = passes.derive_call_directions()(program)
+    source, generator = _lower_host_collectives(program)
+    compile(source, "host_spmd.py", "exec")
+    assert "_workers = [1, 0]" in source
+    assert "__comm_d0.member(__comm_d0_ranks[_worker]).buffers[" in source
+    assert "for _worker in _ta_0_workers" in source
+    assert generator.get_ordering_token_counts() == {"chip": 1}
 
 
 def test_host_spmd_builds_one_template_in_logical_rank_order():

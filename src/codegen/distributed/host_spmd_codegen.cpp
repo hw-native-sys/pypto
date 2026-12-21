@@ -339,9 +339,14 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       }
       contexts.push_back(domain);
       if (seen.insert(domain).second) tokens += "(" + domain + ", " + order + "),";
-      emitter_.EmitLine(args + ".add_tensor(window_members(" + domain + ", " + workers + ", " + slot + ", " +
-                        FormatShapeTuple(dist->shape_) + ", DataType." + DataTypeToSimplerEnum(dist->dtype_) +
-                        "), " + tag + ", name=" + name + ")");
+      // SPMD order can differ from domain order. MPI members have no local chip context.
+      const auto worker = LocalImportName("_worker");
+      const auto ranks = LocalImportName(domain + "_ranks");
+      emitter_.EmitLine(args + ".add_tensor(" + LocalImportName("builtins") + ".tuple(" + domain +
+                        ".member(" + ranks + "[" + worker + "]).buffers[" + slot +
+                        "].tensor(shapes=" + FormatShapeTuple(dist->shape_) + ", dtype=DataType." +
+                        DataTypeToSimplerEnum(dist->dtype_) + ") for " + worker + " in " + workers + "), " +
+                        tag + ", name=" + name + ")");
       continue;
     }
     auto binding = ResolveTensor(*this, plan, scalars, arg, name, ids.size());
@@ -379,7 +384,10 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     emitter_.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields +
                       ")");
   }
-  if (!tokens.empty()) emitter_.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
+  if (!tokens.empty()) {
+    RecordOrderingTokens(plan.chip->name_, seen.size());
+    emitter_.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
+  }
   for (const auto& line : scalar_lines) emitter_.EmitLine(line);
   if (submit) {
     for (const auto& dep : submit->deps_) {

@@ -11,7 +11,9 @@
 
 import logging
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -26,6 +28,44 @@ if TYPE_CHECKING:
     from simpler.comm_domain import CommDomainRef
 
     from .distributed_runner import DistributedWorker
+
+
+class DomainRequestBusy(RuntimeError):
+    """Another submitter owns this domain. No task was admitted."""
+
+
+class DomainRequests:
+    """Keep one Simpler request per domain across overlapping submissions by the same caller."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[Any, tuple[int, ExitStack, int]] = {}
+
+    @contextmanager
+    def acquire(self, domain: Any) -> Iterator[None]:
+        """Release only after the last run using this domain has retired, in either wait order."""
+        owner = threading.get_ident()
+        with self._lock:
+            if domain in self._active:
+                thread, scope, count = self._active[domain]
+                if thread != owner:
+                    raise DomainRequestBusy(f"domain {domain.name!r} belongs to another active request")
+            else:
+                scope = ExitStack()
+                scope.enter_context(domain.request())
+                count = 0
+            self._active[domain] = owner, scope, count + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                _, scope, count = self._active[domain]
+                if count == 1:
+                    del self._active[domain]
+                    scope.close()
+                else:
+                    self._active[domain] = owner, scope, count - 1
+
 
 _WINDOW_DTYPES = (
     DataType.FP32,
@@ -225,6 +265,8 @@ class CommDomain:
                 self._creation_run = None
             if self._native is not None and not self._native.freed:
                 self._native.release()
+                if self._native.released and not self._native.freed:
+                    self._worker._fence_domain_backing(self._native)
                 if not self._native.freed:
                     raise RuntimeError("communication domain release has not completed")
             for rank, token in list(self._tokens.items()):
