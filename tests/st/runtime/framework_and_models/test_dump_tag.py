@@ -468,18 +468,10 @@ class TestSpmdDumpsManifest:
     """Manifest validation for grid ``dumps=``."""
 
     @st.cases(_SPMD_DUMPS_CASE)
-    def test_only_dumped_dispatch_appears(self, case_run):
-        """Selective dump must drop the second, undumped dispatch.
-
-        Only the first grid carries ``dumps=[x, scratch]``; the second has no
-        ``dumps=``, so the manifest must contain entries from a single task.
-        """
+    def test_spmd_dump_selection(self, case_run, test_config):
+        """Selective dump must drop the second, undumped dispatch under the default level."""
         entries, _, _ = _load_dump_manifest(case_run)
-        task_ids = {e["task_id"] for e in entries}
-        assert len(task_ids) == 1, (
-            f"selective dump should retain entries from a single dispatch, "
-            f"found {len(task_ids)} task_ids={sorted(task_ids)}"
-        )
+        _check_two_stage_dump(entries, test_config.enable_dump_args)
 
     @st.cases(_SPMD_DUMPS_CASE)
     def test_dumped_roles_cover_input_and_inout(self, case_run):
