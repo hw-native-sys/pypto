@@ -473,6 +473,30 @@ def _assert_event(text: str, src: str, dst: str) -> None:
     assert re.search(pair, text, re.DOTALL), text
 
 
+def _assert_selection_events(text: str, old_use: str) -> None:
+    """Check the two paths from TLOAD up to the selected TSTORE independently."""
+    # This kernel has a single flat If. PTOAS may omit an empty else arm.
+    branch = re.fullmatch(
+        r"([^{}]*)\bif\s*\([^{}]*\)\s*\{([^{}]*)\}(?:\s*else\s*\{([^{}]*)\})?([^{}]*)", text
+    )
+    assert branch, text
+    prefix, then_arm, else_arm, suffix = branch.groups(default="")
+    assert ("TEXPANDS(" in then_arm) != ("TEXPANDS(" in else_arm), text
+    for arm in (then_arm, else_arm):
+        path = prefix + arm + suffix
+        if "TEXPANDS(" not in arm:
+            _assert_event(path, "MTE2", "MTE3")
+            continue
+        reset = path.index("TEXPANDS(")
+        _assert_event(path[reset:], "V", "MTE3")
+        if old_use == "before":
+            old_store = path.index("TSTORE(")
+            _assert_event(path[:old_store], "MTE2", "MTE3")
+            _assert_event(path[old_store:reset], "MTE3", "V")
+        else:
+            _assert_event(path[:reset], "MTE2", "V")
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", [*_PLANNERS, passes.MemoryPlanner.PTOAS])
@@ -495,16 +519,10 @@ def test_conditional_selection_single_slot_ptoas(
         # The exit helper contains a full barrier of its own. Only the drain
         # between the last producer and the selected store is redundant.
         body = cpp[cpp.index("TLOAD(") :]
-        reset = body.index("TEXPANDS(")
         store = body.rindex("TSTORE(")
         assert "pipe_barrier(PIPE_ALL)" not in body[:store]
         assert "ptoas_auto_sync_tail(" in body[store:]
-        _assert_event(body[: body.index("TSTORE(")], "MTE2", "MTE3")
-        _assert_event(body[reset:store], "V", "MTE3")
-        if old_use == "before":
-            _assert_event(body[body.index("TSTORE(") : reset], "MTE3", "V")
-        else:
-            _assert_event(body[:reset], "MTE2", "V")
+        _assert_selection_events(body[:store], old_use)
 
 
 @pytest.mark.parametrize("planner", [*_PLANNERS, passes.MemoryPlanner.PTOAS])
