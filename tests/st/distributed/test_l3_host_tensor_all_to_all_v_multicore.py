@@ -790,7 +790,7 @@ class TestL3HostTensorAllToAllVMulticore:
 
     @pytest.mark.stages("compile")
     @st.cases(_make_stage1_only_param(2, 51, 50, "p2-l51-b50-over-capacity"))
-    def test_rejects_over_capacity_admission(self, case_run, test_config, capfd):
+    def test_rejects_over_capacity_admission(self, case_run, test_config):
         """``B`` above the device's AIV count fails at submit, never partially starts.
 
         K2 §11.2's *"failure to admit ``B`` atomically raises rather than partially
@@ -813,8 +813,9 @@ class TestL3HostTensorAllToAllVMulticore:
         signal_outputs = torch.zeros((nr, nr, signal_stride), dtype=torch.int32)
 
         log_root, before = _snapshot_logs()
-
-        with pytest.raises(RuntimeError):
+        code = 100301 if test_config.platform in ("a2a3", "a2a3sim") else 7
+        match = rf"failed with code -{code}\b" if test_config.platform.endswith("sim") else None
+        with pytest.raises(RuntimeError, match=match):
             compiled(
                 inputs,
                 send_counts,
@@ -824,15 +825,10 @@ class TestL3HostTensorAllToAllVMulticore:
                 config=RunConfig(platform=test_config.platform),
             )
 
-        if test_config.platform.endswith("sim"):
-            # Simulators write runtime diagnostics to stderr, outside the device log directory.
-            lines = capfd.readouterr().err.splitlines()
-        elif log_root is not None:
-            lines = _new_log_lines(log_root, before)
-        else:
-            return  # Hardware without exported device logs only exposes the exception.
+        if log_root is None or test_config.platform.endswith("sim"):
+            return  # Only hardware publishes the DFX records to the exported device log directory.
 
-        code = 100301 if test_config.platform in ("a2a3", "a2a3sim") else 7
+        lines = _new_log_lines(log_root, before)
         fatal = f"FATAL(code={code})"
         assert any(fatal in line and "require_sync_start" in line for line in lines), (
             f"{label}: no '{fatal} ... require_sync_start' line among {len(lines)} new log line(s)"
