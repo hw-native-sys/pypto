@@ -1351,7 +1351,8 @@ class JITFunction:
         Every Out/InOut buffer must be supplied. Returns aliases of caller tensors
         without waiting for the queued callback or device work. Optional ``config``
         is a CompileOptions. On A5 HBG, pass ``outer_calendar_hash=`` to select
-        the uint64 Calendar bucket for this launch (default zero).
+        the uint64 Calendar bucket for this launch (default zero). This keyword
+        is reserved for dispatch. Pass any same-named kernel parameter positionally.
         Use ``op.compile(...)(...)`` for explicit program execution.
         """
         from ._kernel import invoke_jit  # noqa: PLC0415

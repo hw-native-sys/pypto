@@ -238,8 +238,11 @@ and require no kernel initialization. Program and kernel execution remain
 mutually exclusive within one process.
 
 On A5 HBG, `op(x, out, outer_calendar_hash=7)` selects the outer Calendar
-bucket for this submission. The JIT consumes this keyword before argument
-binding and cache lookup. The launch adapter writes the supplied unsigned
+bucket for this submission. The JIT reserves this keyword for dispatch and
+consumes it before argument binding and cache lookup. A same-named kernel
+parameter must be supplied positionally or have a default. For example,
+`op(x, 7, outer_calendar_hash=12)` passes `7` as the second argument and
+selects bucket `12`. The launch adapter writes the supplied unsigned
 64-bit value directly to `CallConfig.outer_calendar_hash` and defaults to
 `0`. Changing the bucket alone reuses the artifact and registration. Choose
 distinct buckets for incompatible schedules, even when training is disabled.

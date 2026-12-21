@@ -11,6 +11,7 @@
 
 import ast
 
+# These keywords always select dispatch settings. Same-named CHIP parameters are positional.
 ORCHESTRATOR_DISPATCH_KEYWORDS = frozenset({"worker", "device", "outer_calendar_hash"})
 GRAPH_DISPATCH_KEYWORDS = frozenset({"calendar_hash"})
 

@@ -931,6 +931,48 @@ def test_host_submit_keeps_worker_tensor_separate_from_placement():
     assert callee is not None and isinstance(callee.params[0].type, ir.TensorType)
 
 
+def test_host_dispatch_keywords_are_separate_from_same_named_chip_arguments():
+    @pl.jit
+    def chip(x: pl.Tensor, worker: pl.Scalar[pl.INDEX], outer_calendar_hash: pl.Scalar[pl.INDEX]):
+        return x
+
+    @pl.jit.host
+    def host(x: pl.Tensor):
+        x = chip(x, 2, 3, worker=0, outer_calendar_hash=12)
+        x, _done = pl.submit(chip, x, 4, 5, worker=1, outer_calendar_hash=0)
+        return x
+
+    program = host.specialize(torch.empty(16, 32))
+    assert "self.chip(x, 2, 3, worker=0, outer_calendar_hash=12)" in ir.python_print(program, format=False)
+    (submit,) = _submissions(program)
+    _, worker_arg, bucket_arg = submit.args
+    assert isinstance(worker_arg, ir.ConstInt) and worker_arg.value == 4
+    assert isinstance(bucket_arg, ir.ConstInt) and bucket_arg.value == 5
+    assert submit.attrs["worker"].value == 1
+    assert submit.attrs["outer_calendar_hash"].value == 0
+
+
+def test_host_calendar_keyword_cannot_supply_a_missing_chip_argument():
+    @pl.jit
+    def chip(x: pl.Tensor, outer_calendar_hash: pl.Scalar[pl.INDEX]):
+        return x
+
+    @pl.jit.host
+    def direct(x: pl.Tensor):
+        return chip(x, worker=0, outer_calendar_hash=7)
+
+    @pl.jit.host
+    def submitted(x: pl.Tensor):
+        x, _done = pl.submit(chip, x, worker=0, outer_calendar_hash=7)
+        return x
+
+    x = torch.empty(16, 32)
+    with pytest.raises(ParserTypeError, match=r"expects 2 argument\(s\), got 1"):
+        direct.specialize(x)
+    with pytest.raises(ValueError, match="missing runtime argument.*outer_calendar_hash"):
+        submitted.specialize(x)
+
+
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_host_chip_calendar_bucket_survives_call_and_submit(tmp_path, monkeypatch, ascend_backend):
     """The HOST owns the bucket expression, even when it is the only use of a local."""

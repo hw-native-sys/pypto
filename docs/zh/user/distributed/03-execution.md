@@ -25,6 +25,10 @@ CHIP 程序会生成不同的任务调度，请在各次调用或 `pl.submit` �
 `chip(x, count, worker=0, outer_calendar_hash=count)`。HOST 求出的整数桶号仅对本次派发生效。
 显式传入 `0` 可以覆盖非零的 HOST 桶号。下一次省略该参数时仍会继承 HOST 的值。
 
+HOST 直接调用 CHIP 或使用 `pl.submit` 时，`worker=` 和 `outer_calendar_hash=` 都是派发专用关键字。
+同名 CHIP 形参请按位置传入。例如，`chip(x, 2, 3, worker=0, outer_calendar_hash=12)`
+将 `x`、`2`、`3` 传给 CHIP 程序，选择 worker `0` 和 `12` 号桶。
+
 ## 向 Simpler 导出 HOST 编排
 
 新生成的入口接收 Simpler 描述符。调用 `worker.init()` 后，可使用

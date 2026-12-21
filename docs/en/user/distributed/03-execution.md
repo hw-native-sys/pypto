@@ -95,6 +95,11 @@ if `count` determines the number of tasks, use
 integer expression for that dispatch only. An explicit `0` overrides a nonzero
 HOST bucket. The next call without an override inherits the HOST value again.
 
+HOST-to-CHIP calls and `pl.submit` reserve both `worker=` and
+`outer_calendar_hash=` for dispatch. Pass same-named CHIP parameters
+positionally. For example, `chip(x, 2, 3, worker=0, outer_calendar_hash=12)`
+passes `x`, `2` and `3` to the CHIP program and selects worker `0` and bucket `12`.
+
 ## DistributedWorker
 
 Obtained via `compiled.prepare()`. Setup (fork, comm bootstrap, kernel assembly)

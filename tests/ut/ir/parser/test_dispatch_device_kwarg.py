@@ -194,6 +194,26 @@ def test_forward_placement_rejects_non_orchestrator():
                 return
 
 
+def test_integer_calendar_attrs_roundtrip_on_call_and_submit():
+    """Raw integer metadata must survive even when the keyword codec expects an Expr."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32]):
+            self.chip(x, worker=0, attrs={"outer_calendar_hash": 7})
+            _tid = pl.submit(self.chip, x, worker=0, attrs={"outer_calendar_hash": 9})
+
+    printed = ir.python_print(Program, format=False)
+    assert '"outer_calendar_hash": 7' in printed
+    assert '"outer_calendar_hash": 9' in printed
+    ir.assert_structural_equal(Program, pl.parse_program(printed))
+
+
 def test_device_int_literal():
     """``device=0`` lifts to a ConstInt stored on call.attrs['worker']."""
 

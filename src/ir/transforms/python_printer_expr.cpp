@@ -531,12 +531,13 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   stream_ << ")";
 }
 
-bool IRPythonPrinter::PrintCalendarHashKwarg(const std::vector<std::pair<std::string, std::any>>& attrs,
-                                             bool need_comma) {
+std::optional<std::string> IRPythonPrinter::PrintCalendarHashKwarg(
+    const std::vector<std::pair<std::string, std::any>>& attrs, bool need_comma) {
   for (const auto& [key, value] : attrs) {
     if (!IsCalendarHashAttr(key)) continue;
     const auto* expr = std::any_cast<ExprPtr>(&value);
-    if (!expr || !*expr) return false;
+    // A raw integer in attrs must retain its type through PrintAttrValue.
+    if (!expr || !*expr) continue;
     stream_ << (need_comma ? ", " : "") << key << "=";
     // The HOST parser accepts the full uint64 range in this keyword. Restore
     // the unsigned spelling of high-bit literals stored in ConstInt's int64_t.
@@ -547,9 +548,9 @@ bool IRPythonPrinter::PrintCalendarHashKwarg(const std::vector<std::pair<std::st
     } else {
       VisitExpr(*expr);
     }
-    return true;
+    return key;
   }
-  return false;
+  return std::nullopt;
 }
 
 void IRPythonPrinter::PrintCall(const CallPtr& op) {
@@ -607,7 +608,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         break;
       }
 
-      if (PrintCalendarHashKwarg(op->attrs_, need_kwarg_comma)) need_kwarg_comma = true;
+      const auto calendar_key = PrintCalendarHashKwarg(op->attrs_, need_kwarg_comma);
+      if (calendar_key) need_kwarg_comma = true;
 
       // Machine-only ``attrs={...}`` dict for IR metadata that has no user-facing
       // call kwarg. Two keys keep a bespoke emitter for clarity / arg-order
@@ -625,7 +627,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
       std::vector<const std::pair<std::string, std::any>*> generic_attrs;
       for (const auto& kv : op->attrs_) {
         const std::string& k = kv.first;
-        if (k == kAttrWorker || IsCalendarHashAttr(k)) continue;
+        if (k == kAttrWorker || k == calendar_key) continue;
         if (k == kAttrDumpVars || k == kAttrArgDirections) continue;  // bespoke emitters below
         generic_attrs.push_back(&kv);
       }
@@ -1371,19 +1373,18 @@ void IRPythonPrinter::VisitExpr_(const SubmitPtr& op) {
     stream_ << ")";
   }
 
-  PrintCalendarHashKwarg(op->attrs_, true);
+  const auto calendar_key = PrintCalendarHashKwarg(op->attrs_, true);
 
   // Surface the machine-only ``attrs={...}`` dict the same way Call does:
   // ``arg_directions`` keeps a bespoke emitter; every other attr (e.g.
   // ``arg_direction_overrides``) is rendered generically by ``PrintAttrValue``
-  // so nothing is silently dropped. ``dump_vars`` and Calendar buckets are
-  // skipped here — they are surfaced above as kwargs on the submit surface.
+  // so nothing is silently dropped. Skip only metadata already printed above.
   auto submit_arg_directions = op->GetArgDirections();
   const bool has_dirs = !submit_arg_directions.empty();
   std::vector<const std::pair<std::string, std::any>*> generic_attrs;
   for (const auto& kv : op->attrs_) {
     const std::string& k = kv.first;
-    if (k == kAttrDumpVars || IsCalendarHashAttr(k)) continue;
+    if (k == kAttrDumpVars || k == calendar_key) continue;
     if (k == kAttrArgDirections) continue;  // bespoke emitter below
     generic_attrs.push_back(&kv);
   }

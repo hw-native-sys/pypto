@@ -192,6 +192,11 @@ PyPTO forwards the bucket unchanged. Simpler checks its type and range when PyPT
 assigns it to `CallConfig.outer_calendar_hash` at dispatch. Tensor shapes, strides,
 aliasing and scalar arguments do not change it automatically. Omitting it selects bucket `0`.
 
+Eager calls reserve `outer_calendar_hash=` for dispatch. Pass a same-named kernel
+parameter positionally. For example, `op(x, 7, outer_calendar_hash=12)` passes
+`7` as the second argument and selects bucket `12`. Omitting the positional
+argument uses its default or raises `TypeError` if it is required.
+
 For each registered callable, reuse a bucket only when the outer task schedule
 is compatible. Choose another bucket if the task count, launch widths, Graph
 positions or dependencies change. A HOST can [override the bucket per CHIP

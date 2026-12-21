@@ -169,6 +169,10 @@ endpoint；应关闭该 worker 并创建新实例。分配回执未决时 close 
 不会根据张量形状、步长、别名关系或标量参数自动修改。派发时，PyPTO 将桶号写入
 `CallConfig.outer_calendar_hash`，由 Simpler 校验类型和范围。省略时使用 `0` 号桶。
 
+即时执行时，`outer_calendar_hash=` 是派发专用关键字。同名内核形参请按位置传入。
+例如，`op(x, 7, outer_calendar_hash=12)` 将 `7` 传给第二个形参，并选择 `12` 号桶。
+省略位置实参时使用该形参的默认值，缺少必填参数时会抛出 `TypeError`。
+
 同一个已注册的可调用对象只有在顶层任务调度兼容时才能复用桶号。任务数量、启动核数、
 Graph 位置或依赖关系变化时，请换用其他桶号。HOST 可以[为每次 CHIP 派发单独指定桶号](../distributed/03-execution.md)。
 每个 Graph 的 [`calendar_hash`](../language/01-functions.md) 独立于顶层桶号。
