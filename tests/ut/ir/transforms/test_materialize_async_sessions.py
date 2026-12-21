@@ -696,5 +696,31 @@ def test_tensor_wait_infers_submitting_session():
     ir.assert_structural_equal(_unstamped(_lower(Before)), _unstamped(_lower_prefix(Expected)))
 
 
+@pytest.mark.parametrize("completion", ["wait_event", "defer_wait_event"])
+def test_rejects_wrong_session_alias_without_optional_verification(completion):
+    # With automatic property checks disabled, the materializer is the last
+    # place that can still distinguish these two same-window constructors.
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32]):
+        ctx = pld.get_comm_ctx(window)
+        first = pld.system.make_session(ctx)
+        second = pld.system.make_session(ctx)
+        alias = second
+        _, event = pld.tensor.put_async_event(window, 1, src, session=first)
+        pending = event
+        pld.system.{completion}(pending, alias)
+""")
+    with passes.PassContext([], passes.VerificationLevel.NONE):
+        before = _lower_prefix(program)
+        with pytest.raises(ValueError, match="same session that submitted the transfer") as exc:
+            passes.materialize_async_sessions()(before)
+    # The completion names an alias. Both original constructors should be identifiable.
+    assert "first" in str(exc.value) and "second" in str(exc.value)
+    assert str(exc.value).count("created at") == 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
