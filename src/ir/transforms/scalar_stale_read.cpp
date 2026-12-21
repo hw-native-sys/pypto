@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "pypto/core/error.h"
+#include "pypto/core/logging.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -322,8 +323,9 @@ Effect Access(Action op, const Call* site = nullptr) {
           p.exit = Exit::StaleRead;
           p.hazard = site;
         } else if (dirty) {
-          // Reading a dirty element hits the dirty DCache copy without cleaning it;
-          // touching it before a fence also discards pending-clean status.
+          // Reading a dirty element hits the dirty DCache copy without cleaning it.
+          // Mirrors InvalidatingCached -> Cached: a cached access between cacheinvalid
+          // and fence breaks the atomic clean+fence completion pair.
           p.to = Stage::Dirty;
         } else {
           p.to = Stage::Cached;
