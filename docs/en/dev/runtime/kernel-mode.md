@@ -318,7 +318,10 @@ synchronize prior work to reclaim a destroyed graph; the new submission still
 returns without waiting for its own callback.
 If enqueue raises, attempt cancellation; cancellation alone is not cleanup proof.
 Already-consumed or unsafe tickets remain tracked. Explicit shutdown waits for
-remaining work. Simpler submission retains its existing capacity backpressure.
+remaining work. With diagnostics off and only DEVICE/NONE tensors, Simpler
+can poll for capacity and refuse an eager submission if it cannot enqueue
+in order. The adapter reports the failure to Torch. The callback cannot retry
+a consumed token. Retain owners until the ticket is safe to release.
 
 Unit tests use real initialization state transitions, JIT passes/codegen, shared
 artifact publication/restoration and binary validation, with external compiler

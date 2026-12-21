@@ -68,7 +68,7 @@ runtime option.
 For pre-#3262 A5 `GENERATED` artifacts, a recorded `percounter` name points to
 an include path that no longer resolves. Delete and recompile those artifacts.
 A recorded `host_build_graph` name still resolves, so the loader rebuilds from
-source against the current implementation. `_BINARY_SCHEMA = 3` rejects all
+source against the current implementation. Since schema 3, the loader has rejected all
 schema-2 `BINARY_READY` manifests before constructing any callable. This includes
 artifacts recorded under either A5 HBG name, since `host_build_graph` alone
 cannot distinguish the original scheduler's binaries from the current ones.

@@ -58,7 +58,7 @@ Simpler `#3262` 之前，`HOST_BUILD_GRAPH_EXPERIMENTAL` 在 A5 上选择名为
 
 对于 #3262 之前生成的 A5 `GENERATED` 制品，记录的 `percounter` 名称对应的头文件
 路径已无法解析，需要删除制品后重新编译。记录的 `host_build_graph` 名称仍可解析，
-加载器会用当前实现从源码重新构建。`_BINARY_SCHEMA = 3` 会在构造任何 callable 前
+加载器会用当前实现从源码重新构建。从 schema 3 开始，加载器会在构造任何 callable 前
 拒绝所有 schema-2 `BINARY_READY` 清单，包括记录了任一 A5 HBG 名称的制品，因为仅凭
 `host_build_graph` 这个名称无法区分原始调度器和当前调度器的二进制文件。
 

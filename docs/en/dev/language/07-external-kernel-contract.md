@@ -770,12 +770,17 @@ Ordinary extern validation does not impose the VPTO helper prohibition on other
 allocated sections, such as AscendC block-local storage. VPTO's additional
 self-contained-image checks remain enabled for helper builds.
 
-Mutable binary caches and `BINARY_READY` manifests use schema 4, including
-distributed parent and child manifests. Hardware kernels retain their linked
-ELF so Simpler can recover the alignment of `.text` from `sh_addralign` on
-every load. Two kernels with identical code may require different alignments.
-Simulator kernels retain their shared libraries. Older cache stamps invalidate
-cached payloads and sidecars. Rebuild older prebuilt artifacts from source.
+Mutable binary caches use schema 4 and include the runtime revision in the
+cache key. `BINARY_READY` manifests require schema 5 for single chips and
+distributed parents and children. Simpler #3848 removed the URMA workspace
+slot, moving `GlobalContext.l2_cache_offset` for A2/A3 TMR kernels. A prebuilt
+kernel compiled for the old layout can read the wrong offset for a BYPASS load.
+Rebuild all older prebuilt artifacts from source.
+
+Hardware kernels retain their linked ELF so Simpler can recover the alignment
+of `.text` from `sh_addralign` on every load. Two kernels with identical code
+may require different alignments. Simulator kernels retain their shared
+libraries. Older cache stamps invalidate cached payloads and sidecars.
 
 ## Versions and cache identity
 
@@ -810,7 +815,7 @@ Use [JIT cache counters](../10-jit-cache.md) to distinguish `generated_hits`,
 | Expected an unconfigured kernel | Discovery received a configured host launch | Call the original `@cb.kernel` object by name |
 | Text-only ELF or stack rejection | CCEC admission found an invalid entry, extra allocated data, relocations or missing/nonzero stack evidence | Link `kernel_entry` first, remove unsupported sections and spills, and regenerate static zero-stack reports |
 | Missing export statistics or preparation bypass | The optional package lacks `device_export_cache_info` or export caching is disabled | Use `cannbot-dsl >= 0.8.5`. Check `CANNBOTDSL_EXPORT_CACHE_DISABLE`, `CANNBOTDSL_CACHE_MEM_DISABLE` and the export cache entry and byte limits |
-| Unsupported prebuilt schema or inconsistent `binary_policy` | The READY reader requires schema 4 and matching per-kernel policy | Rebuild from source with the current toolchain. Editing a version number cannot restore ELF alignment metadata |
+| Unsupported prebuilt schema or inconsistent `binary_policy` | The READY reader requires schema 5 and matching per-kernel policy | Rebuild from source with the current toolchain. Editing the version cannot update compiled offsets or restore ELF alignment metadata |
 
 ## Validation Evidence & Limits
 

@@ -545,12 +545,12 @@ def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
-@pytest.mark.parametrize("schema", [1, 3])
+@pytest.mark.parametrize("schema", [1, 3, 4])
 @pytest.mark.parametrize("legacy_manifest", ["single", "parent", "child"])
 def test_pre_entry_validation_prebuilt_rejected_before_callable(
     tmp_path, fake_runtime, platform, legacy_manifest, schema
 ):
-    """Legacy READY artifacts lack entry validation or alignment metadata."""
+    """Older READY artifacts cannot certify entry validation, ELF alignment or the current dispatch ABI."""
     kind = BuildKind.SINGLE_CHIP if legacy_manifest == "single" else BuildKind.DISTRIBUTED
     _generated(tmp_path, kind)
     _prebuilt.prepare_prebuilt(tmp_path, platform, kind)

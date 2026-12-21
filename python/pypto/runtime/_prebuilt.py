@@ -34,7 +34,9 @@ BINARY_MANIFEST = "binary_manifest.json"
 # for the original scheduler. After #3262, that same name identifies the former
 # "percounter" implementation, so the runtime name alone cannot identify the ABI.
 # Schema 4 retains hardware ELFs, including .text alignment, in each kernel record.
-_BINARY_SCHEMA = 4
+# Schema 5 requires a rebuild after Simpler #3848 removed the URMA workspace slot.
+# Older A2/A3 TMR kernels using BYPASS still read GlobalContext.l2_cache_offset at its previous offset.
+_BINARY_SCHEMA = 5
 _DIRECTIONS = {"SCALAR", "IN", "OUT", "INOUT"}
 
 

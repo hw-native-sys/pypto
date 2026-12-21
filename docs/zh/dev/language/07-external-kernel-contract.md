@@ -593,10 +593,14 @@ PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF，也会在�
 普通 extern 校验不会施加 VPTO helper 对其他分配段的禁令，例如 AscendC 的 block-local
 存储段。Helper 构建仍执行 VPTO 的附加自包含镜像校验。
 
-可变二进制缓存和 `BINARY_READY` manifest 均使用 schema 4，包括分布式父级和子级
-manifest。硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
+可变二进制缓存使用 schema 4，缓存键包含运行时版本。单芯片和分布式父子级的
+`BINARY_READY` 清单均要求 schema 5。Simpler #3848 移除了 URMA 工作区槽位，
+导致 A2/A3 TMR 的 `GlobalContext.l2_cache_offset` 字段位置发生变化。
+按旧布局编译的内核执行 BYPASS 加载时可能读错偏移量。所有旧版预构建产物均需从源码重新构建。
+
+硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
 `.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
-仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。旧版预构建产物需从源码重新构建。
+仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。
 
 ## 版本与缓存身份
 
@@ -626,7 +630,7 @@ manifest。硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_a
 | 要求未配置的 kernel | 发现阶段收到已配置的主机启动对象 | 按名称调用原始 `@cb.kernel` 对象 |
 | text-only ELF 或栈检查失败 | CCEC 准入发现入口无效、多余的已分配数据、重定位，或栈证据缺失、用量非零 | 链接时把 `kernel_entry` 放在首位，消除不支持的段和寄存器溢出，重新生成静态零栈报告 |
 | 缺少导出统计或绕过准备缓存 | 可选包缺少 `device_export_cache_info` 或导出缓存已禁用 | 使用 `cannbot-dsl >= 0.8.5`。检查 `CANNBOTDSL_EXPORT_CACHE_DISABLE`、`CANNBOTDSL_CACHE_MEM_DISABLE` 和导出缓存的条目数及字节数上限 |
-| 预构建 schema 不受支持或 `binary_policy` 不一致 | READY 读取器要求 schema 4 且每个 kernel 的策略与配置一致 | 使用当前工具链从源码重建。修改版本号无法恢复 ELF 对齐元数据 |
+| 预构建 schema 不受支持或 `binary_policy` 不一致 | READY 读取器要求 schema 5 且每个 kernel 的策略与配置一致 | 使用当前工具链从源码重建。修改版本号无法更新已编译的偏移量或恢复 ELF 对齐元数据 |
 
 ## 验证证据与限制
 
