@@ -82,7 +82,18 @@ CPU 编译回归步骤：`pytest tests/ut/codegen/ --require-ptoas -m ptoas_comp
 槽位下标局部生成 `arith.remui`，不改变一般标量取模的语义。计算结果复用输入槽位时，
 codegen 也复用已定义的 tile 句柄；分别发射等价的槽位取模 SSA 可能妨碍 PTOAS 推导动态 event 调度。
 
-PyPTO 预留完整 region 并分配基地址。在 PTOAS level3 下，循环中不存在共活槽位的调度可以生成
+PyPTO 预留完整区域并分配基地址。在 A3（`Ascend910`）上，只有当 PTOAS 支持固定地址
+连续环（continuous ring）和按槽同步时，才可使用 `-DPYPTO_PTOAS_CONTINUOUS_RING=ON`
+构建。该选项默认为 `OFF`。启用软件流水后，若槽位索引、基地址和物理布局均满足要求，
+代码生成器可在调度器创建的 `pto.alloc_multi_tile` 上标注 `{pypto.continuous_ring}`。
+用户显式分配的缓冲区不会仅因位于已调度的循环内就获得该标记。
+
+若最内层循环从零开始、步长为一，且阶段数与槽数均为 `S`，则 `pto.multi_tile_get`
+上的 `{pypto.ring_phase = k : i32}` 表示选择槽位 `(iv + k) % S`。预取和排空时的
+常量索引以及来自外层循环的索引不标注阶段。PTOAS 负责插入事件，通知消费者数据已就绪，
+并保证最后一个读者完成后才能复用该槽。
+
+默认情况下，在 PTOAS level3 下，循环中不存在共活槽位的调度可以生成
 `pto.alloc_multi_tile addr = ...` 和 `pto.multi_tile_get`。共活预取槽位（包括静态循环），
 以及运行时或带条件的调度，使用 `pto.alloc_tile addr = <base>` 和 `pto.subview`，
 保留完整槽分配及已证明的静态有效维度，避免 PTOAS multi-tile 预取同步回退（#1519）。

@@ -31,6 +31,12 @@ For example, if a second call supplies the first allocation for both
 `arg0` and `arg1`, only `arg1` loses its annotation. It may alias `arg0`
 on that call. Parameter direction carries no allocation information.
 
+For an InCore leaf with one call site, a loop-carried tensor can have a
+separate positive group even when its origin changes. Its initial value and
+the previous iteration's yield must come from distinct local allocations,
+both proven disjoint from every other tensor argument. The group applies
+only to this signature. Neither allocation becomes the unique origin of the carry.
+
 An orchestration helper can return a tensor parameter or a view of it. The
 caller then uses the origin of the corresponding actual argument. If the
 helper instead returns a tensor it allocated, two views of that result share

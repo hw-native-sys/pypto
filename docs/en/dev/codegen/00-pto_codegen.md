@@ -477,7 +477,7 @@ not the FP32 accumulator. The accumulator itself remains FP32 for other users.
 
 Tile and Buffer entries emit `{pypto.gm_origin = N : i64}` on GM tensor pointers with proven provenance.
 Distinct groups within a signature prove disjoint storage. Equal groups or a missing annotation allow overlap.
-Group `0` denotes external storage. Positive groups identify internal `tensor.create` allocations.
+Group `0` denotes external storage. Positive groups identify disjoint sets of internal allocations.
 See [AnnotateGmOrigins](../passes/58-annotate_gm_origins.md).
 
 ## Code Generation Details

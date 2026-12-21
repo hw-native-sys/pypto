@@ -91,7 +91,21 @@ general scalar modulo semantics do not change. When a compute result reuses its
 input slot, codegen also reuses the dominating tile handle: independently emitted
 but equivalent slot remainders can prevent PTOAS from deriving the dynamic event schedule.
 
-PyPTO reserves the complete region and assigns its base address. At PTOAS level3,
+PyPTO reserves the complete region and assigns its base address. On A3
+(`Ascend910`), build with `-DPYPTO_PTOAS_CONTINUOUS_RING=ON` only when PTOAS
+supports fixed-address rings and per-slot synchronization. This option defaults
+to `OFF`. With software pipelining enabled, codegen can mark a scheduler-created
+`pto.alloc_multi_tile` with `{pypto.continuous_ring}` when the slot indices,
+base address and physical slot layout are valid. Enclosing a user allocation
+in a scheduled loop does not qualify it.
+
+For a zero-based, unit-step innermost loop with `S` stages and `S` slots,
+`{pypto.ring_phase = k : i32}` on `pto.multi_tile_get` means slot
+`(iv + k) % S`. Constant preload and drain indices and indices captured from
+outer loops have no phase. PTOAS inserts the events that signal readiness and
+protect each slot until its last reader finishes.
+
+By default, at PTOAS level3,
 schedules without co-live loop slots can emit `pto.alloc_multi_tile addr = ...`
 plus `pto.multi_tile_get`. Co-live prefetch slots, including static loops, and
 runtime or predicated schedules use `pto.alloc_tile addr = <base>` plus
