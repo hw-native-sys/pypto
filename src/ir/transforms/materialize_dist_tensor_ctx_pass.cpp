@@ -320,7 +320,8 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
       CHECK_SPAN(remote_ctx && session_ctx && (rdma || session_ctx == remote_ctx), call->span_)
           << call->op_->name_
           << " requires a session from the same DistributedTensor parameter as its remote "
-          << (is_put ? "destination " : "source ") << DescribeDistValue(window);
+          << (is_put ? "destination " : "source ") << DescribeDistValue(window) << ", got "
+          << GetHandleDefinitions().DescribeSession(op->args_[3]);
       // The session itself -- merging duplicates, stamping the completion mode and giving an
       // event-only wait its submitting session -- is MaterializeAsyncSessions' responsibility
       // and is already done by the time this runs. Naming an inline construction is not: that

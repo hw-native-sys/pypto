@@ -88,9 +88,8 @@ constexpr SessionConsumer kCompletionConsumers[] = {
 /// The event/consumer classification reuses the walk the pass stamps from, so pass and verifier
 /// cannot disagree about which consumer owns an event. It is reached through
 /// `ClassifyEventTransfers` rather than `CollectDeferredEventTransfers` because the latter
-/// *raises* on a handle defect: convenient for the pass, which runs once `AsyncHandleProvenance`
-/// has been verified, but wrong here — one property verifier that throws would suppress every
-/// diagnostic the others meant to report.
+/// raises on invalid input before the merge. Throwing in a property verifier would suppress
+/// diagnostics from the remaining checks.
 /// Deeper checks — lane duplication across ScopeStmt boundaries — are deferred (see
 /// materialize_async_sessions_pass.cpp's file comment for the same staged-scope reasoning).
 ///
@@ -241,7 +240,8 @@ class AsyncSessionsChecker : public IRVisitor {
       }
       Report(op, std::string(is_put ? "writes a remote destination " : "reads a remote source ") +
                      Describe(op->args_[is_put ? 0 : 2]) + ", which belongs to distributed tensor " +
-                     Describe(endpoint) + ", but its session was built from " + Describe(session));
+                     Describe(endpoint) + ", but its session was built from " + Describe(session) + " (" +
+                     definitions_.DescribeSession(op->args_[*session_index]) + ")");
     }
   }
 

@@ -3022,6 +3022,45 @@ def test_scatter_no_cqe_without_final_still_submits():
     assert "func.call @pypto_urma_wait_event" not in mlir
 
 
+@pytest.mark.parametrize("case", ["default", "deferred", "controlled"])
+def test_mixed_urma_sessions_preserve_completion_owners(case):
+    # Different directions, peers and offsets still share one window. A control
+    # on a Tile alias must keep its constructor separate from the Tensor PUT.
+    controls = ", cqe_policy=pld.UrmaCqePolicy.OneCqe" if case == "controlled" else ""
+    finish = "defer_wait_event" if case == "deferred" else "wait_event"
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[64], pl.FP32], src: pl.Tensor[[32], pl.FP32],
+               dst: pl.Tensor[[32], pl.FP32], peer: pl.Scalar[pl.INT32]):
+        left = pl.tensor.view(window, [32], offsets=[0])
+        right = pl.tensor.view(window, [32], offsets=[32])
+        first = pld.system.make_session(pld.get_comm_ctx(window))
+        second = pld.system.make_session(pld.get_comm_ctx(right))
+        selected = second
+        _written, sent = pld.tensor.put_async_event(left, peer, src, session=first)
+        pld.system.wait_event(sent, first)
+        _read, fetched = pld.tile.get_async(dst, 1 - peer, right, selected{controls})
+        pld.system.{finish}(fetched)
+""")
+    mlir = _generate_mlir_a5(program)
+    assert mlir.count("pto.comm.build_urma_session") == (2 if case == "controlled" else 1)
+    puts, waits = _urma_native_event_pairs(mlir, "put")
+    gets, _ = _urma_native_event_pairs(mlir, "get")
+    assert len(puts) == 1
+    assert waits == puts + gets
+    if case == "deferred":
+        # The GET result Var survives substitution. Losing that identity would
+        # route the GET to a native helper without a corresponding native wait.
+        assert not gets
+        assert mlir.count("func.call @pypto_urma_scatter_get_f32") == 1
+    else:
+        assert len(gets) == 1
+        assert puts[0][0] != gets[0][0]
+        assert (puts[0][1] != gets[0][1]) == (case == "controlled")
+
+
 @pytest.mark.parametrize(("direction", "deferred"), [("put", "gather_put"), ("get", "scatter_get")])
 def test_tensor_and_tile_events_share_urma_wrappers(direction, deferred):
     """Mix both APIs in one kernel so duplicate definitions and lost completion owners are visible."""

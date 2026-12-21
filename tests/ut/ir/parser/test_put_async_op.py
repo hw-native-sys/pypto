@@ -498,7 +498,7 @@ class P:
         # used to catch this ("session from the same DistributedTensor parameter"), and it is
         # phrased in windows rather than communication contexts. The program is rejected either
         # way; only the layer that reports it moved.
-        expected = "remote (source|destination).*but its session was built from"
+        expected = "remote (source|destination).*but its session was built from.*created at"
         with pytest.raises(pypto.Error, match=expected):
             default_pass_manager.run_passes(program)
 
@@ -542,7 +542,7 @@ class P:
     if backedge_window == "a":
         default_pass_manager.run_passes(program)
     else:
-        with pytest.raises(ValueError, match="session from the same DistributedTensor parameter"):
+        with pytest.raises(ValueError, match="session from the same DistributedTensor parameter.*created at"):
             default_pass_manager.run_passes(program)
 
 
