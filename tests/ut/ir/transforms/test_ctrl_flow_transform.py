@@ -947,6 +947,91 @@ def test_break_preserves_statements_before_break():
     ir.assert_structural_equal(After, Expected)
 
 
+def test_nested_continue_in_escape_prefix_is_lowered():
+    """A nested ``continue`` preceding the branch's trailing ``continue`` is lowered."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i in pl.range(0, 10, 1):
+                if i < 8:
+                    if i < 4:
+                        continue
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+                    continue
+                _z: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+            return pl.assemble(destination, x_0, [0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i in pl.range(10):
+                if i < 8:
+                    if i < 4:
+                        pass
+                    else:
+                        _y = pl.add(x_0, x_0)
+                else:
+                    _z = pl.add(x_0, x_0)
+            return pl.assemble(destination, x_0, [0])
+
+    After = passes.ctrl_flow_transform()(Before)
+    ir.assert_structural_equal(After, Expected)
+
+
+def test_nested_break_in_escape_prefix_is_lowered():
+    """A nested ``break`` preceding the branch's trailing ``break`` is lowered."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i in pl.range(0, 10, 1):
+                if i > 2:
+                    if i > 5:
+                        break
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+                    break
+                _z: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+            return pl.assemble(destination, x_0, [0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            i_idx: pl.Scalar[pl.INDEX] = 0
+            brk: pl.Scalar[pl.BOOL] = False
+            while i_idx < 10 and not brk:
+                if i_idx > 2:
+                    if i_idx > 5:
+                        brk: pl.Scalar[pl.BOOL] = True
+                        pl.yield_()
+                    else:
+                        _y = pl.add(x_0, x_0)
+                        pl.yield_()
+                    brk: pl.Scalar[pl.BOOL] = True
+                    pl.yield_()
+                else:
+                    _z = pl.add(x_0, x_0)
+                    pl.yield_()
+                if not brk:
+                    i_idx = i_idx + 1
+            return pl.assemble(destination, x_0, [0])
+
+    After = passes.ctrl_flow_transform()(Before)
+    ir.assert_structural_equal(After, Expected)
+
+
 def test_break_negative_step():
     """Break in for loop with negative step uses > condition."""
 
