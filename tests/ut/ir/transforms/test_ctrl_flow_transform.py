@@ -837,6 +837,116 @@ def test_continue_with_pre_continue_assignment():
     ir.assert_structural_equal(After, Expected)
 
 
+def test_continue_preserves_statements_before_continue():
+    """Statements preceding ``continue`` inside the branch must survive."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i in pl.range(0, 10, 1):
+                if i < 5:
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+                    continue
+                _z: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+            return pl.assemble(destination, x_0, [0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i in pl.range(10):
+                if i < 5:
+                    _y = pl.add(x_0, x_0)
+                else:
+                    _z = pl.add(x_0, x_0)
+            return pl.assemble(destination, x_0, [0])
+
+    After = passes.ctrl_flow_transform()(Before)
+    ir.assert_structural_equal(After, Expected)
+
+
+def test_continue_preserves_statements_before_continue_with_iter_args():
+    """Statements preceding ``continue`` survive on the yielding escape path."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
+                if i < 5:
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
+                    continue
+                _z: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
+                x_iter = pl.yield_(_z)
+            return pl.assemble(destination, x_iter, [0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
+                if i < 5:
+                    _y = pl.add(x_iter, x_iter)
+                    phi = pl.yield_(x_iter)
+                else:
+                    _z = pl.add(x_iter, x_iter)
+                    phi = pl.yield_(_z)
+                x_iter = pl.yield_(phi)
+            return pl.assemble(destination, x_iter, [0])
+
+    After = passes.ctrl_flow_transform()(Before)
+    ir.assert_structural_equal(After, Expected)
+
+
+def test_break_preserves_statements_before_break():
+    """Statements preceding ``break`` inside the branch must survive."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            for i in pl.range(0, 10, 1):
+                if i > 5:
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+                    break
+                _z: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
+            return pl.assemble(destination, x_0, [0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            i_idx: pl.Scalar[pl.INDEX] = 0
+            brk: pl.Scalar[pl.BOOL] = False
+            while i_idx < 10 and not brk:
+                if i_idx > 5:
+                    _y = pl.add(x_0, x_0)
+                    brk: pl.Scalar[pl.BOOL] = True
+                    pl.yield_()
+                else:
+                    _z = pl.add(x_0, x_0)
+                    pl.yield_()
+                if not brk:
+                    i_idx = i_idx + 1
+            return pl.assemble(destination, x_0, [0])
+
+    After = passes.ctrl_flow_transform()(Before)
+    ir.assert_structural_equal(After, Expected)
+
+
 def test_break_negative_step():
     """Break in for loop with negative step uses > condition."""
 
