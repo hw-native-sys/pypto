@@ -160,7 +160,8 @@ class PTOCodegen : public CodegenBase {
   PTOCodegen();
   explicit PTOCodegen(const backend::Backend* backend);
 
-  std::string Generate(const ir::ProgramPtr& program);
+  std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
+                       bool emit_source_loc = true);
 
   // CodegenBase interface
   std::string GetCurrentResultTarget() const override;
@@ -174,7 +175,7 @@ class PTOCodegen : public CodegenBase {
   std::string GetOrEmitConstant(int64_t value, DataType dt);   // int/index 重载
   std::string GetOrEmitConstant(double value, DataType dt);    // float 重载
   std::string GetTensorViewTypeString(const ir::TensorType* tensor_type) const;
-  std::string GetTileBufTypeString(const ir::MemRef* memref) const;
+  std::string GetTileBufTypeString(const ir::Var* base_ptr) const;
   std::string GetExprTypeAnnotation(const ir::ExprPtr& expr);
   std::string GetCurrentResultTileBufTypeString() const;
 };
@@ -184,13 +185,15 @@ class PTOCodegen : public CodegenBase {
 
 ### 实现组件
 
-**文件**: `src/codegen/pto/pto_codegen.cpp`
+实现位于 `src/codegen/pto/`。
 
 | 组件 | 用途 |
 | ---- | ---- |
 | `PTOCodegen` | 主访问者类 (继承 `CodegenBase`), 用于 IR 遍历 |
 | `PrepareTileStorage` | 构建 `TileStoragePlan`，记录 MemRef 标识、Tile 分配规格和共享存储组 |
-| 辅助函数 | `DataTypeToMLIRImpl()`, `MemorySpaceToMLIR()` |
+| `TileStorageEmitter` | 将存储计划绑定到 SSA 句柄，并在每个函数内跟踪分配、视图、别名和目标缓冲区 |
+| `CrossCoreEmitter` | 在模块内共享 GM 槽位偏移量，并在每个函数内跟踪管道绑定和 C2V 接收记录 |
+| 辅助函数 | `DataTypeToMLIR()`, `MemorySpaceToMLIR()` |
 
 ## Python API
 
@@ -514,7 +517,8 @@ Tile 与 Buffer 路径共用入口视图准备逻辑。准备阶段筛选函数�
 
 ### 分配生成
 
-基于附加到 TileType 变量的 MemRef 对象。代码生成器从关联的 TileType 推导 Tile 维度和数据类型:
+对于普通的固定地址分配，`TileStorageEmitter` 可为共享同一 MemRef 的变量发射不同的
+`pto.alloc_tile` 描述符。下例中，两个描述符的地址相同，形状不同。
 
 ```mlir
 %mi_tile = pto.alloc_tile addr = %c8320_i64 : !pto.tile_buf<loc=vec, dtype=f32, rows=16, cols=1,
@@ -529,8 +533,7 @@ Tile 与 Buffer 路径共用入口视图准备逻辑。准备阶段筛选函数�
 
 - 内存空间 (`TileType.memory_space_`) 映射到 `loc` 属性 (使用 PTO 地址空间名)
 - Tile 数据类型和维度从每个变量自身的 TileType 元数据推导
-- 每个 Tile 变量对应一次分配 (不是每个唯一 MemRef)
-- `addr` 属性来自 `MemRef.addr_`，输出为 `arith.constant ... : i64`
+- `addr` 属性来自 `MemRef.byte_offset_`：常量偏移输出为 `arith.constant ... : i64`，运行时偏移表达式则求值并按需转换为 `i64` SSA 值
 - 共享同一 MemRef 的变量共享相同的 `addr` SSA 值
 
 #### 由谁规划内存：`compile(memory_planner=...)`

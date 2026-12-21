@@ -38,7 +38,7 @@ pl.matmul_acc does this for its M axis automatically.
 ```
 
 `PrepareTileStorage` prepares `TileAllocSpec` structures and defers physical
-extent validation until allocation emission. At emission, `EmitAllocTileOperands`
+extent validation until allocation emission. At emission, `TileStorageEmitter::EmitAllocTileOperands`
 validates physical extents through `CheckDeferredExtents`. Direct calls to
 `PlanTileAllocSpec` validate physical extents immediately by default. For
 tensor-level `pl.matmul` and `pl.matmul_acc`, the *M axis* is boxed automatically by

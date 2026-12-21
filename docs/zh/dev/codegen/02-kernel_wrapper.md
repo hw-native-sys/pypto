@@ -131,15 +131,16 @@ device 构建会把 lane 传给显式重载，而 CPU simulation 和 in-core cos
 PTO-ISA 的普通双实参端点，因为这些实现已经对 lane context 建模，且不提供仅用于
 device 的显式 lane 重载。
 
-**检测范围。** 两层各自基于函数体独立检测 SPMD usage:
+**检测范围。** 两层共用同一套函数级 ABI 分析。
 
-- `MemRefCollectorVisitor::UsesSpmdBlockOps` / `UsesSubblockOp`(C++，位于
-  `src/codegen/pto/pto_codegen.cpp`)决定 PTOCodegen 是否给该函数签名追加
-  block / subblock 形参。
-- `_uses_spmd_block_ops` / `_uses_dynamic_subblock_id`(Python，位于
-  `python/pypto/backend/pto_backend.py`)决定 wrapper 是否把相应局部变量追加到
-  对内函数调用末尾。split `TPUSH` / `TPOP` 端点还由
-  `_runtime_split_fifo_endpoint_counts` 检测；它们复用该 subblock 实参，或请求上述
+- `PTOCodegen::EmitFunctionSignature` 读取 `backend::AnalyzeAscendKernelAbi`
+  返回的 `uses_spmd_block_ops` 和 `uses_subblock_param`，决定追加哪些
+  block 和 subblock 形参。
+- `_generate_kernel_wrapper`（Python，位于 `python/pypto/backend/pto_backend.py`）
+  直接读取 `abi.uses_spmd_block_ops` 来决定是否在内部函数调用末尾追加
+  block 实参，并依据 `abi.uses_subblock_param`（经由 `_uses_dynamic_subblock_id`）
+  或 split-FIFO 桥接结果（由 `_runtime_split_fifo_endpoint_counts` 检测）来决定是否追加
+  subblock 实参。split `TPUSH` / `TPOP` 端点复用该 subblock 实参，或请求上述
   私有形参。
 
 对于 SPMD 组内自身不调用 `tile.get_block_*` 的 sibling 函数
