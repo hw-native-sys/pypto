@@ -219,13 +219,23 @@ V2C pipe `id` 及出现顺序配对 push/pop，从实际消费方 `tpop` 契约�
 在支持片上直接 C2V 传输的后端（A5）上，未使用的 FIFO 令牌不能保护独立的 GM 读取：
 C2V 等待位于 PIPE_V，而 GM load 位于 MTE2。因此本 Pass 将完整、静态二维的行分区写入阶段
 改写为真正的 C2V 数据传输。每个 Acc 分区通过普通跨核 move 的 lowering 生成 push/pop，
-随后组装到私有 Vec 存储。FIFO finalizer 在组装后释放该分区，分区数量不受环深度限制。
+默认情况下，本 Pass 随后将各分区组装到私有 Vec 存储。FIFO finalizer 在组装后释放该分区，
+分区数量不受环深度限制。
 
-消费者的 load（包括循环或分支内的 load）改为从完整 Vec 快照切片并复制。复制保留原 load
-独立存储及原 load 的布局（包括列主序的 `[N, 1]` 消费者），原地修改 tile 不会破坏快照。
-带 padding 的尾块仅切片正的静态有效区域，
-再插入保持原物理形状的新 tile，并恢复 valid-shape 元数据，使 padding 保持无效。动态或空的
-消费者有效区域需要显式 tile move。生产侧 GM store 保留，以维持调用方可见
+消费者的 load（包括循环或分支内的 load）从完整 Vec 快照复制数据，保留原 load 的布局和
+独立存储。原地修改副本不会破坏快照。大多数 load 使用切片。对于带 padding 的切片，
+本 Pass 只将有效区域插入新的 tile，再恢复原有的有效形状。
+
+从多列快照读取 FP32 `[N, 1]` 时，逐行搬运可能因列偏移导致源地址未对齐，也可能因目标行跨度
+只有 4 字节导致写地址未对齐。本 Pass 从对齐的矩阵基址按元素索引 `(row + i) * width + col` 执行
+gather，再将连续的 `[1, N]` 结果 reshape 为列向量。对于只有 `V` 行有效的尾块，本 Pass
+在 gather 前将行索引上限设为 `row + V - 1`，在 reshape 前为 gather 得到的行向量设置
+`valid_shape=[1, V]`，使列视图继承有效形状 `[V, 1]`。即使只有一个有效元素，行向量的
+物理布局仍满足对齐约束。如果整个矩阵只写一次，且唯一的 load 在顶层紧跟该
+store，本 Pass 会在 pop 之前准备索引，直接从接收的 tile 执行 gather，随后释放 FIFO 槽位。
+其他情况仍使用私有快照，避免跨循环、分支或另一次传输占用槽位。
+
+动态或空的消费者有效区域需要显式 tile move。生产侧 GM store 保留，以维持调用方可见
 的张量写入；消费者的数据完全来自 C2V，不依赖这些 GM store。Pass 不插入流水线 barrier 或
 set/wait 指令。
 

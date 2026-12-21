@@ -6788,7 +6788,6 @@ class Before:
         ([0, 24], [32, 16], [32, 8]),
         ([24, 24], [16, 16], [8, 8]),
         ([0, 0], [48, 48], [32, 32]),
-        ([24, 7], [16, 1], [8, 1]),
     ],
 )
 def test_direct_c2v_padded_tail(offset, shape, valid):
@@ -6893,7 +6892,7 @@ class Before:
 
 
 def test_direct_c2v_column_copy():
-    """An unpadded column load must keep its column-major consumer layout."""
+    """An immediate gather owns its result and can release the C2V slot after one use (#3897)."""
 
     @pl.program
     class Before:
@@ -6932,26 +6931,81 @@ def test_direct_c2v_column_copy():
             rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
             acc = pl.matmul(lhs, rhs)
             scratch = pl.store(acc, [0, 0], scratch)
-            snapshot = pl.create_tile([32, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            rows = pl.tile.ci(0, [1, 32], dtype=pl.INT32)
+            offsets = pl.tile.muls(rows, 32)
+            indices = pl.tile.adds(offsets, 7)
+            tmp = pl.create_tile([1, 32], dtype=pl.INT32, target_memory=pl.Mem.Vec)
             payload = pl.move(
                 acc,
                 target_memory=pl.Mem.Vec,
                 blayout=pl.TileLayout.row_major,
                 slayout=pl.TileLayout.none_box,
             )
-            snapshot = pl.tile.assemble(snapshot, payload, [0, 0])
-            view = pl.tile.slice(snapshot, [32, 1], [0, 7], [32, 1])
-            value = pl.move(
-                view,
-                target_memory=pl.Mem.Vec,
-                blayout=pl.TileLayout.col_major,
-                slayout=pl.TileLayout.none_box,
-            )
+            packed = pl.tile.gather(payload, indices, tmp)
+            value = pl.tile.reshape(packed, [32, 1])
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
             return scratch, out
 
     ir.assert_structural_equal(_expand_raw(Before), _expand_raw(Expected), enable_auto_mapping=True)
+
+
+def test_direct_c2v_padded_columns_share_snapshot():
+    """Two readers must release the FIFO before gathering from their private snapshot."""
+    prefix = """
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self,
+        a: pl.Tensor[[32, 32], pl.FP32],
+        b: pl.Tensor[[32, 16], pl.FP32],
+        scratch: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8, 1], pl.FP32]],
+    ) -> tuple[pl.Tensor[[32, 16], pl.FP32], pl.Tensor[[8, 1], pl.FP32]]:
+        a_mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        b_mat = pl.load(b, [0, 0], [32, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(a_mat, target_memory=pl.Mem.Left)
+        right = pl.move(b_mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(left, right)
+        scratch = pl.store(acc, [0, 0], scratch)
+"""
+    suffix = """
+        result = pl.add(first, second)
+        out = pl.store(result, [0, 0], out)
+        return scratch, out
+"""
+    loads = """
+        first = pl.load(scratch, [24, 7], [16, 1], valid_shape=[8, 1])
+        second = pl.load(scratch, [24, 0], [16, 1], valid_shape=[8, 1])
+"""
+    transfers = """
+        init = pl.create_tile([32, 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        payload = pl.move(acc, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major,
+                          slayout=pl.TileLayout.none_box)
+        snapshot = pl.tile.assemble(init, payload, [0, 0])
+"""
+    for result, col in (("first", 7), ("second", 0)):
+        # The pitch is the snapshot width. Lanes 8..15 must never address row 32 or beyond.
+        transfers += f"""
+        rows = pl.tile.ci(24, [1, 16], dtype=pl.INT32)
+        bounded = pl.tile.minimums(rows, pl.const(24, pl.INT32) + pl.const(7, pl.INT32))
+        offsets = pl.tile.muls(bounded, 16)
+        indices = pl.tile.adds(offsets, {col})
+        tmp = pl.create_tile([1, 16], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+        packed = pl.tile.gather(snapshot, indices, tmp)
+        valid = pl.tile.set_validshape(packed, 1, 8)
+        {result} = pl.tile.reshape(valid, [16, 1])
+"""
+    before = pl.parse_program(prefix + loads + suffix)
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    passes.verify_properties(props, before, "pipeline_input")
+    after = _expand_raw(before)
+    expected = _expand_raw(pl.parse_program(prefix + transfers + suffix))
+    ir.assert_structural_equal(after, expected, enable_auto_mapping=True)
+    text = ir.python_print(after)
+    assert text.index("pl.system.tfree_to_aic") < text.index("pl.tile.gather")
 
 
 if __name__ == "__main__":
