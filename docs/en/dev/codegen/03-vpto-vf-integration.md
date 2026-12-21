@@ -203,7 +203,9 @@ and bounds use `index`. For example, `reg.compares` consumes the signed
 A scalar BOOL predicate lowers to `scf.if` within the same `pto.vecscope`.
 This also handles the branch left after folding a single iteration. Arms
 can access existing UB captures and yield scalar, VecReg or MaskReg values.
-Tile and Tensor joins and carries are unsupported. Scopes containing a
+A Tile result must alias the same captured UB view on both paths. A skipped
+store leaves its destination unchanged. Tensor joins and Tile or Tensor loop
+carries are unsupported. Scopes containing a
 squeeze-store stream cannot contain runtime branches.
 
 ## Required hardware loops

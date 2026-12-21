@@ -1069,6 +1069,47 @@ z = pl.tile.add(out, out)
     assert helper.source.count("pto.vmi.vadd") == int(flag < 0 and has_else)
 
 
+@pytest.mark.parametrize("has_else", [False, True])
+def test_runtime_tile_branch_reuses_destination_after_store(has_else):
+    body = """
+with pl.reg_scope():
+    value = pl.reg.load(src, lanes=64)
+    if n > 0:
+        dst = pl.reg.store(dst, value=value)
+"""
+    if has_else:
+        body += """
+    else:
+        dst = pl.reg.store(dst, offset=64, value=value)
+"""
+    body += """
+    reread = pl.reg.load(dst, lanes=64)
+    out = pl.reg.store(src, value=reread)
+z = pl.tile.add(out, dst)
+"""
+    result = PassManager.get_strategy().run_passes(program(body))
+    (helper,) = codegen.PTOCodegen().generate_bundle(result).helpers
+    assert helper.source.count("scf.if") == 1
+    assert helper.source.count("pto.vmi.vstore") == 2 + int(has_else)
+    assert helper.source.count("pto.vmi.vload") == 2
+    assert helper.parameter_effects == ["readwrite", "readwrite", "none"]
+
+
+def test_vf_binding_preserves_runtime_conditional_store():
+    source = program("""
+with pl.reg_scope():
+    value = pl.reg.load(src, lanes=64)
+    if n > 0:
+        unused = pl.reg.store(dst, value=value)
+z = pl.tile.add(dst, dst)
+""")
+    result = PassManager.get_strategy().run_passes(source)
+    (helper,) = codegen.PTOCodegen().generate_bundle(result).helpers
+    assert helper.source.count("scf.if") == 1
+    assert helper.source.count("pto.vmi.vstore") == 1
+    assert "pto.vmi.vstore" in helper.source.split("scf.if", 1)[1].split("}", 1)[0]
+
+
 def test_vf_binding_rejects_runtime_branch_inside_required_loop():
     source = program("""
 with pl.reg_scope():

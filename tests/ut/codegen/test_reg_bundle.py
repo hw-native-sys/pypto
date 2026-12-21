@@ -715,12 +715,80 @@ def test_unsupported_scalar_capture_reports_source(dtype):
     assert "register_kernel.py" in str(error.value)
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(("preceding_loop", "yield_tile"), [(False, False), (True, False), (False, True)])
+def test_vf_uniform_branch_guards_store(preceding_loop, yield_tile, tmp_path):
+    builder = IRBuilder()
+    with builder.function("conditional_store", span=SPAN, type=ir.FunctionType.AIV) as f:
+        row = f.param("row", ir.ScalarType(DataType.INDEX), SPAN)
+        tile_type = ir.TileType([128], DataType.INT16, memory_space=ir.MemorySpace.Vec)
+        dst = builder.let("dst", tile.full([128], DataType.INT16, 0), type=tile_type)
+        with builder.reg_scope(SPAN):
+            if preceding_loop:
+                index = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
+                with builder.for_loop(index, 0, 2, 1, hardware_loop_policy=ir.HardwareLoopPolicy.Require):
+                    builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 128}, SPAN)
+            condition = ir.Gt(row, ir.ConstInt(0, DataType.INDEX, SPAN), DataType.BOOL, SPAN)
+            with builder.if_stmt(condition, SPAN) as branch:
+                if yield_tile:
+                    branch.return_var("merged", tile_type, SPAN)
+                word = builder.emit_reg(
+                    "word",
+                    "reg.broadcast",
+                    [ir.ConstInt(1, DataType.INT16, SPAN)],
+                    {"lanes": 128, "dtype": DataType.INT16},
+                    SPAN,
+                )
+                written = builder.emit_reg_store("written", dst, word, span=SPAN)
+                if yield_tile:
+                    # The merged Tile has no uses inside this VF.
+                    builder.set_yield([written], SPAN)
+                    branch.else_(SPAN)
+                    builder.set_yield([dst], SPAN)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([f.get_result()], "ConditionalStore", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.parameter_effects == ["readwrite", "none"]
+    assert helper.source.count("scf.for") == int(preceding_loop)
+    assert helper.source.count("pto.vmi.vstore") == 1
+    assert "pto.vmi.vstore" in helper.source.split("scf.if", 1)[1].split("}", 1)[0]
+    compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_vf_folded_tile_store_yields_capture(tmp_path):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, n: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[2, 128], pl.INT16]]):
+            src = pl.tile.full([128], dtype=pl.INT16, value=1)
+            dst = pl.tile.full([128], dtype=pl.INT16, value=0)
+            # Folding the inner store leaves the captured dst only in the
+            # branch yields. The following load targets the merged Tile.
+            for u in pl.unroll(0, 1):
+                with pl.reg_scope():
+                    v = pl.reg.load(src, lanes=128)
+                    if n > 0:
+                        if u > 0:
+                            dst = pl.reg.store(dst, 0, v)
+                    r = pl.reg.load(dst, lanes=128)
+                    dst = pl.reg.store(dst, 0, r)
+            out = pl.store(pl.reshape(dst, [1, 128]), [0, 0], out)
+            return out
+
+    program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(Before)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert "pto.vmi.vload" in helper.source.split("scf.if", 1)[1]
+    assert helper.source.count("pto.vmi.vstore") == 1
+    compile_vf_bundle(bundle, tmp_path)
+
+
 @pytest.mark.parametrize("control_flow", ["for", "while"])
 def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     builder = IRBuilder()
     generator = codegen.PTOCodegen()
-    # The IR verifier rejects while before codegen; other control flow remains
-    # legal diagnostic IR but is outside executable helper admission.
     message = {
         "while": "WhileStmt.*RegScope",
         "for": "requires a signed scalar carry",
