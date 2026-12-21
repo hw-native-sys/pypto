@@ -112,6 +112,81 @@ def test_mixed_extern_view_inside_spmd_is_materialized(tmp_path, cpp):
     assert re.search(rf"add_input\({re.escape(views[0])}\)", source), source
 
 
+def test_mixed_bridge_no_dep_on_materialized_view(tmp_path, cpp):
+    """``pl.no_dep`` on a bridged Group actual survives view materialization."""
+
+    @pl.program
+    class NoDepBridge:
+        @pl.function(type=pl.FunctionType.AIC, external_source=cpp)
+        def mix_aic(
+            self,
+            x: pl.Tensor[[1, 128], pl.FP32],
+            out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+        ) -> pl.Tensor[[1, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def mix_aiv(
+            self,
+            x: pl.Tensor[[1, 128], pl.FP32],
+            out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+        ) -> pl.Tensor[[1, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.Group)
+        def mix(
+            self,
+            x: pl.Tensor[[1, 128], pl.FP32],
+            out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+        ) -> pl.Tensor[[1, 128], pl.FP32]:
+            r = self.mix_aic(x, out)
+            self.mix_aiv(x, out)
+            return r
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(self, x: pl.Tensor[[4, 128], pl.FP32], out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]):
+            pl.func_attr({"core_num": 1})
+            row = x[1:2, :]
+            self.mix(pl.no_dep(row), out)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, x: pl.Tensor[[4, 128], pl.FP32], out: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]):
+            self.wrapped(x, out)
+
+    source = _orchestration(tmp_path, NoDepBridge)
+    view = re.search(r"Tensor (\w+) = ext_x\.view\(", source)
+    assert view and f"add_no_dep({view[1]})" in source, source
+
+
+def test_returned_bridged_mixed_view_is_rejected(tmp_path, cpp):
+    """Returning a bridged view from the Spmd wrapper must not alias its parent."""
+
+    @pl.program
+    class ReturnedView:
+        @pl.function(type=pl.FunctionType.AIC, external_source=cpp)
+        def fill_aic(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.AIV, external_source=cpp)
+        def fill_aiv(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]: ...
+
+        @pl.function(type=pl.FunctionType.Group)
+        def fill(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+            r = self.fill_aic(out)
+            self.fill_aiv(out)
+            return r
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def wrapped(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+            pl.func_attr({"core_num": 1})
+            transposed = pl.transpose(out, axis1=0, axis2=1)
+            return self.fill(transposed)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def entry(self, out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]):
+            _part = self.wrapped(out)
+
+    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
+        _orchestration(tmp_path, ReturnedView)
+
+
 def test_dump_tag_follows_materialized_view(tmp_path, copy_kernel):
     @pl.jit
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
