@@ -1924,6 +1924,55 @@ def test_reinterpret_view_public_api_print_parse_roundtrip():
     assert python_print(reparsed, format=False) == printed
 
 
+def test_bitsort_merge_sort_print_parse_roundtrip():
+    """Preserve aliasing, runtime controls and disabled channels in printed Tile calls."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            values: pl.Tensor[[1, 256], pl.FP32],
+            indices: pl.Tensor[[1, 256], pl.UINT32],
+            groups: pl.Scalar[pl.INDEX],
+            length: pl.Scalar[pl.INDEX],
+            start: pl.Scalar[pl.INDEX],
+            output: pl.Out[pl.Tensor[[1, 512], pl.FP32]],
+        ) -> pl.Tensor[[1, 512], pl.FP32]:
+            v = pl.load(values, [0, 0], [1, 256])
+            i = pl.load(indices, [0, 0], [1, 256])
+            pairs = pl.tile.bitsort(v, i, repeat_times=8)
+            runs = pl.tile.merge_sort(
+                pairs,
+                pairs,
+                pairs,
+                pairs,
+                lengths=(32, 32, 32, 32),
+                offsets=(0, 64, 128, 192),
+                out_cols=512,
+                repeat_times=groups,
+            )
+            merged = pl.tile.merge_sort(
+                runs,
+                runs,
+                runs,
+                runs,
+                lengths=(length, 128, 0, 0),
+                offsets=(0, start, 0, 0),
+                out_cols=512,
+                exhausted=True,
+            )
+            return pl.store(merged, [0, 0], output)
+
+    printed = python_print(Program, format=False)
+    assert "pl.tile.bitsort(v, i, 8)" in printed
+    assert "pl.tile.merge_sort(pairs, pairs, pairs, pairs, lengths=[32, 32, 32, 32]" in printed
+    assert "offsets=[0, 64, 128, 192], repeat_times=groups" in printed
+    assert "lengths=[length, 128, 0, 0], offsets=[0, start, 0, 0]" in printed
+    assert "exhausted=True" in printed
+    ir.assert_structural_equal(Program, pl.parse_program(printed))
+
+
 def test_acc_init_cond_print_parse_roundtrip():
     """The accumulate ops' predicate must print in the form its DSL signature takes.
 

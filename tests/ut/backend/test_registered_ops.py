@@ -52,6 +52,8 @@ def test_backend_inventory_preserves_architecture_exclusions():
             "tile.bind_reserved_mat",
             "tile.bind_scale_addr",
             "tile.extract_into",
+            "tile.bitsort",
+            "tile.merge_sort",
             "tile.quant",
             "system.get_buf",
             "system.rls_buf",

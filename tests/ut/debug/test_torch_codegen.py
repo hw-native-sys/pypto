@@ -1012,7 +1012,7 @@ def test_tile_get_block_idx():
 
 
 # ---------------------------------------------------------------------------
-# Test: format-2 merge sort
+# Test: sorting and merging 8-byte proposals
 # ---------------------------------------------------------------------------
 
 
@@ -1026,6 +1026,106 @@ def _proposals(dtype: torch.dtype, keys: list[int], indices: list[int]) -> torch
         # Nonzero padding includes signaling NaNs to catch floating-point round trips.
         records.view(torch.int16)[:, 1] = torch.arange(len(keys), dtype=torch.int16) + 0x7C01
     return lanes.reshape(1, -1)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "torch_dtype", "width"), [(pl.FP16, torch.float16, 4), (pl.FP32, torch.float32, 2)]
+)
+def test_tile_bitsort_merge_sort_rounds(dtype: DataType, torch_dtype: torch.dtype, width: int) -> None:
+    """Follow the A5 indexer from eight blocks through two four-way groups and a final two-way merge."""
+    step = 32 * width
+    capacity = 320 * width
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def rank(
+        x: pl.Tile[[1, 320], dtype, pl.Mem.Vec],
+        ids: pl.Tile[[1, 320], pl.UINT32, pl.Mem.Vec],
+        blocks: pl.Scalar[pl.INT32],
+        groups: pl.Scalar[pl.INT32],
+    ):
+        a = pl.tile.bitsort(x, ids, blocks)
+        b = pl.tile.merge_sort(
+            a,
+            a,
+            a,
+            a,
+            lengths=(32, 32, 32, 32),
+            offsets=(0, step, 2 * step, 3 * step),
+            out_cols=capacity,
+            repeat_times=groups,
+        )
+        c = pl.tile.merge_sort(
+            b,
+            b,
+            b,
+            b,
+            lengths=(128, 128, 0, 0),
+            offsets=(0, 4 * step, 0, 0),
+            out_cols=capacity,
+        )
+        return a, b, c
+
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(rank, check_shapes=True), namespace)
+    # Pad 192 candidates to 256. The unused physical tail would outrank every
+    # real score. Descending indices expose incorrect tie-breaking, and their
+    # bits encode signaling NaNs in FP32 to catch floating-point conversions.
+    scores = [i % 7 for i in range(192)] + [-float("inf")] * 64 + [99] * 64
+    x = torch.tensor([scores], dtype=torch_dtype)
+    ids = 0xFF800200 - torch.arange(320).reshape(1, -1)
+    stages = namespace["rank"](x, ids, 8, 2)
+    for actual, group_size in zip(stages, (32, 128, 256), strict=True):
+        order = [
+            i
+            for start in range(0, 256, group_size)
+            for i in sorted(range(start, start + group_size), key=scores.__getitem__, reverse=True)
+        ]
+        assert actual._pypto_valid_shape == (1, 256 * width)
+        assert torch.equal(actual[0, : 256 * width : width], x[0, order])
+        assert torch.equal(actual.view(torch.int32)[0, 1:512:2], ids[0, order].int())
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_tile_merge_sort_unequal_windows(exhausted: bool) -> None:
+    """Two runs share a tile and the third starts inside another one."""
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def merge(
+        x: pl.Tile[[1, 16], pl.FP16, pl.Mem.Vec],
+        y: pl.Tile[[1, 16], pl.FP16, pl.Mem.Vec],
+        length: pl.Scalar[pl.INT32],
+        offset: pl.Scalar[pl.INT32],
+    ):
+        result = pl.tile.merge_sort(
+            x,
+            y,
+            x,
+            x,
+            lengths=(2, length, 1, 0),
+            offsets=(0, offset, 12, 0),
+            out_cols=32,
+            exhausted=exhausted,
+        )
+        return result
+
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(merge, check_shapes=True), namespace)
+    x = _proposals(torch.float16, [8, 6, 99, 4], [1, 2, 3, 4])
+    y = _proposals(torch.float16, [99, 9, 7, 5], [5, 6, 7, 8])
+    actual = namespace["merge"](x, y, 3, 4)
+    # The first source empties at 6. Four pairs were emitted then, although
+    # only one (the minimum enabled length) is guaranteed before seeing keys.
+    order = [5, 0, 6, 1] if exhausted else [5, 0, 6, 1, 7, 3]
+    expected = torch.cat([x, y], dim=1).view(torch.int64)[:, order]
+    assert actual._pypto_valid_shape == (1, 4 if exhausted else 24)
+    assert torch.equal(actual.view(torch.int64)[:, : len(order)], expected)
+    assert not actual.view(torch.int64)[:, len(order) :].any()
+    with pytest.raises(ValueError, match="merge_sort"):
+        namespace["merge"](x, y, 0, 4)
+    with pytest.raises(ValueError, match="merge_sort"):
+        namespace["merge"](x, y, 3, 8)
+    with pytest.raises(ValueError, match="merge_sort"):
+        namespace["merge"](x, y, 3, 2)  # within storage but not pair-aligned
 
 
 def test_tile_mrgsort_format2_issue_3926() -> None:

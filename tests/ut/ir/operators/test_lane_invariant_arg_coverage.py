@@ -64,6 +64,7 @@ _KWARGS: dict[str, dict] = {
     "tile.cmp": {"cmp_type": 0},
     "tile.gather_compare": {"cmp_mode": 0, "out_cols": 32},
     "tile.mrgsort_format2": {"exhausted": False},
+    "tile.merge_sort": {"out_cols": 128, "exhausted": False},
     # The multi-tile probe includes rsqrt scratch, which requires an explicit flag.
     "tile.rsqrt": {"high_precision": True},
     "tile.scatter_mask": {"mask_pattern": 1},
@@ -200,6 +201,19 @@ def _find_baseline(op_name, n_args, tile_idx):
     ``UNSEEDED_OPS``) crossed with a per-argument shape from ``_SHAPE_CANDIDATES``, which is what
     lets the row/col-expand families — whose second operand is a vector — reach a baseline.
     """
+    if op_name == ir.get_op("tile.bitsort").name:
+        args = [
+            _tile("values", [1, 32], DataType.FP32),
+            _tile("indices", [1, 32], DataType.UINT32),
+            _scalar("blocks", DataType.INDEX),
+        ]
+        return args, _deduce(op_name, args)
+    if op_name == ir.get_op("tile.merge_sort").name:
+        # Use four independent windows so each lane probe widens just one source.
+        sources = [_tile(f"a{i}", [1, 32], DataType.FP32) for i in range(4)]
+        windows = [ir.MakeTuple([ir.ConstInt(n, DataType.INDEX, SPAN)] * 4, SPAN) for n in (16, 0)]
+        operands = [*sources, *windows, ir.ConstInt(1, DataType.INDEX, SPAN)]
+        return operands, _deduce(op_name, operands)
     if op_name == ir.get_op("tile.dequant").name:
         # This full-width source and its per-row FP32 coefficients work on both targets.
         args = [

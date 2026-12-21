@@ -88,6 +88,14 @@ Mappings are registered by category:
 - cross-core pipe operations
 - `system.*` operations (no-op in debug codegen)
 
+### A5 block sort and merge
+
+`tile.bitsort` stably sorts each requested group of 32 scores and carries
+the supplied indices as raw 32-bit words. `tile.merge_sort` applies the
+format-2 reference below to each group of two to four UB windows. With
+early exhaustion, only the shortest enabled run's length is guaranteed
+valid. See [A5 block sorting and merging](../ir/05-tensor-tile-ops.md#a5-tile-sort).
+
 ### Format-2 merge sort
 
 `tile.mrgsort_format2` and `tensor.mrgsort_format2` merge 2–4 sorted single-row

@@ -23,8 +23,9 @@ from pypto.pypto_core.ir import (
     MemorySpace,
 )
 
-from ..typing import Scalar, Tensor, Tile
+from ..typing import IntLike, Scalar, Tensor, Tile
 from ._tile_common import _TensorT
+from ._utils import _normalize_intlike
 
 
 def scatter_update(input: Tile, *args: Any, **kwargs: Any) -> Tile:
@@ -73,6 +74,74 @@ def sort32(src: Tile, idx: Tile, *, tmp: Tile | None = None) -> Tile:
         Tile wrapping the dtype-dependent expanded sort32 output
     """
     call_expr = _ir_ops.sort32(src.unwrap(), idx.unwrap(), tmp=None if tmp is None else tmp.unwrap())
+    return Tile(expr=call_expr)
+
+
+def bitsort(values: Tile, indices: Tile, repeat_times: IntLike) -> Tile:
+    """Sort consecutive 32-element groups in descending order on A5.
+
+    Args:
+        values: Single-row FP16 or FP32 tile. Initialize all participating
+            elements, including any padding, before the sort.
+        indices: Matching UINT32 tile of indices to carry with the values.
+        repeat_times: Runtime or constant count of complete groups (1–255).
+
+    Returns:
+        A tile with space for one 8-byte pair per input element. Only the
+        first ``32 * repeat_times`` pairs are written, in independent runs.
+    """
+    repeats = repeat_times.unwrap() if isinstance(repeat_times, Scalar) else repeat_times
+    return Tile(expr=_ir_ops.bitsort(values.unwrap(), indices.unwrap(), repeats))
+
+
+def merge_sort(
+    src0: Tile,
+    src1: Tile,
+    src2: Tile,
+    src3: Tile,
+    *,
+    lengths: Sequence[IntLike],
+    offsets: Sequence[IntLike],
+    out_cols: int,
+    repeat_times: IntLike = 1,
+    exhausted: bool = False,
+) -> Tile:
+    """Merge two to four descending runs of 8-byte value/index pairs on A5.
+
+    Args:
+        src0: First single-row tile of pairs, such as a ``bitsort`` result.
+        src1: Second source. Sources may refer to the same tile.
+        src2: Third source. Pass a previous tile when disabled.
+        src3: Fourth source. Pass a previous tile when disabled.
+        lengths: Four pair counts (1–4095 per enabled channel). Only literal
+            trailing zeros disable channels. Runtime counts must be positive.
+        offsets: Four offsets in storage elements from the respective tile
+            bases. Each run must start at an 8-byte boundary and fit in the
+            source. Use zero for disabled channels.
+        out_cols: Static output capacity in storage elements. Reserve the
+            full merge even when stopping early. A pair uses two FP32 or
+            four FP16 elements.
+        repeat_times: Number of independent merge groups (1–255). Repeated merges
+            require four equal, adjacent runs in the same tile. Each group
+            starts immediately after the preceding group.
+        exhausted: Stop when one run empties. Requires a single merge group.
+
+    Returns:
+        One tile containing ``sum(lengths)`` pairs per group. With early
+        exhaustion, only the shortest active run's length is guaranteed
+        as a valid prefix.
+    """
+    call_expr = _ir_ops.merge_sort(
+        src0.unwrap(),
+        src1.unwrap(),
+        src2.unwrap(),
+        src3.unwrap(),
+        lengths=_normalize_intlike(lengths),
+        offsets=_normalize_intlike(offsets),
+        out_cols=out_cols,
+        repeat_times=repeat_times.unwrap() if isinstance(repeat_times, Scalar) else repeat_times,
+        exhausted=exhausted,
+    )
     return Tile(expr=call_expr)
 
 

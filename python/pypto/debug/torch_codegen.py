@@ -85,6 +85,11 @@ def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) 
         if view is not None and view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
             kw["_nz_c0"] = view.c0
+    elif op_name == _ir.get_op("tile.merge_sort").name:
+        # Only literal trailing zeros disable channels. An enabled runtime length
+        # of zero is invalid and must not change the source mask.
+        lengths = cast(_ir.MakeTuple, args[4]).elements
+        kw["_ways"] = sum(not isinstance(n, _ir.ConstInt) or n.value != 0 for n in lengths)
     elif op_name == _ir.get_op("tile.store").name:
         src, dst = args[0].type, args[2].type
         if (
@@ -1092,6 +1097,50 @@ def _tile_mrgsort_format2(srcs, tmp, exhausted=False):
 def _tensor_mrgsort_format2(srcs, exhausted=False):
     return _mrgsort_format2(srcs, None, exhausted)
 
+def _tile_bitsort(values, indices, repeat_times):
+    count = 32 * int(repeat_times)
+    if count <= 0 or count > min(values.numel(), indices.numel(), 32 * 255):
+        raise ValueError(f"bitsort cannot read {count} pairs from {values.shape} and {indices.shape}")
+    keys, order = values[:, :count].reshape(-1, 32).sort(descending=True, stable=True)
+    # Torch represents PyPTO UINT32 as int64. Narrow before writing the raw
+    # index word so even NaN bit patterns survive, including for padded FP16.
+    tags = indices[:, :count].to(torch.int32).reshape(-1, 32).gather(1, order)
+    width = 8 // values.element_size()
+    out = values.new_zeros((1, values.numel() * width))
+    out[0, :count * width:width] = keys.flatten()
+    out.view(torch.int32)[0, 1:count * 2:2] = tags.flatten()
+    return _buffer_set_valid(out, (1, count * width))
+
+def _tile_merge_sort(srcs, lengths, offsets, repeat_times, out_cols, exhausted):
+    lengths = _coerce_shape(lengths)[:len(srcs)]
+    offsets = _coerce_shape(offsets)
+    repeats = int(repeat_times)
+    width = 8 // srcs[0].element_size()
+    # Lengths count pairs. Offsets and the distance between successive
+    # groups count storage elements in the original tiles.
+    stride = sum(lengths) * width
+    if min(lengths) <= 0 or max(lengths) > 4095 or not 1 <= repeats <= 255 or repeats * stride > out_cols:
+        raise ValueError(f"merge_sort cannot merge {lengths} for {repeats} groups into {out_cols} columns")
+    if repeats > 1 and (len(set(lengths)) != 1 or any(
+        off != offsets[0] + i * lengths[0] * width for i, off in enumerate(offsets)
+    )):
+        raise ValueError("Repeated merge_sort requires equal, adjacent runs")
+    out = srcs[0].new_zeros((1, out_cols))
+    for start in range(0, repeats * stride, stride):
+        runs = []
+        for src, offset, length in zip(srcs, offsets, lengths):
+            begin = start + offset
+            end = begin + length * width
+            valid_rows, valid_cols = getattr(src, "_pypto_valid_shape", src.shape)
+            if begin < 0 or begin % width or not valid_rows or end > valid_cols:
+                raise ValueError(f"Invalid merge_sort window [{begin}, {end}) for {valid_cols} valid columns")
+            runs.append(src[:, begin:end])
+        out[:, start:start + stride] = _mrgsort_format2(runs, None, exhausted)
+    # On early suspension the number emitted depends on the keys. A consumer
+    # can rely only on the prefix guaranteed by the shortest enabled run.
+    valid = min(lengths) * width if exhausted else repeats * stride
+    return _buffer_set_valid(out, (1, valid))
+
 def _fillpad(tensor, pad_mode="zero"):
     valid_shape = getattr(tensor, "_pypto_valid_shape", None)
     full_shape = getattr(tensor, "_pypto_full_shape", tuple(tensor.shape))
@@ -1324,6 +1373,12 @@ def _handle_tile_mrgsort_format2(a: list[str], kw: dict[str, Any]) -> str:
     tmp = a[-1]
     exhausted = bool(kw.get("exhausted", False))
     return f"_tile_mrgsort_format2([{srcs}], {tmp}, exhausted={exhausted})"
+
+
+def _handle_tile_merge_sort(a: list[str], kw: dict[str, Any]) -> str:
+    srcs = ", ".join(a[: kw["_ways"]])
+    controls = ", ".join(a[4:])
+    return f"_tile_merge_sort([{srcs}], {controls}, {kw['out_cols']}, {kw.get('exhausted', False)})"
 
 
 def _handle_tensor_mrgsort_format2(a: list[str], kw: dict[str, Any]) -> str:
@@ -1740,6 +1795,8 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.move"] = _handle_tile_move
     m["tile.slice"] = _handle_slice
     m["tile.mrgsort_format2"] = _handle_tile_mrgsort_format2
+    m["tile.bitsort"] = lambda a, _kw: f"_tile_bitsort({', '.join(a)})"
+    m["tile.merge_sort"] = _handle_tile_merge_sort
     m["tile.extract"] = _handle_tile_extract
     m["tile.extract_into"] = lambda a, _kw: (
         f"{a[0]}.copy_(_tensor_slice({a[1]}, [{a[2]}, {a[3]}], {a[0]}.shape))"

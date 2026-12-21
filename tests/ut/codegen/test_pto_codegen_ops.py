@@ -5279,6 +5279,199 @@ class TestMrgSortCodegen:
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
         return codegen_instance.generate(single, emit_tile_addr=emit_tile_addr)
 
+    @staticmethod
+    def _sort_rounds(dtype, width):
+        # Eight initialized blocks can live in a larger physical tile. Keep
+        # the count dynamic so codegen cannot replace it with capacity / 32.
+        step = 32 * width
+        cols = 256 * width
+
+        @pl.program
+        class Rounds:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[1, 320], dtype],
+                idx: pl.Tensor[[1, 320], pl.UINT32],
+                blocks: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[1, cols], dtype]],
+            ) -> pl.Tensor[[1, cols], dtype]:
+                values = pl.load(src, [0, 0], [1, 320])
+                ids = pl.load(idx, [0, 0], [1, 320])
+                a = pl.tile.bitsort(values, ids, blocks)
+                b = pl.tile.merge_sort(
+                    a,
+                    a,
+                    a,
+                    a,
+                    lengths=(32, 32, 32, 32),
+                    offsets=(0, step, 2 * step, 3 * step),
+                    repeat_times=2,
+                    out_cols=cols,
+                )
+                c = pl.tile.merge_sort(
+                    b,
+                    b,
+                    b,
+                    b,
+                    lengths=(128, 128, 0, 0),
+                    offsets=(0, 4 * step, 0, 0),
+                    out_cols=cols,
+                )
+                return pl.store(c, [0, 0], out)
+
+        return Rounds
+
+    def test_bitsort_merge_sort_rounds(self):
+        program = self._sort_rounds(pl.FP32, 2)
+        mlir = self._generate_mlir(program, BackendType.Ascend950)
+        assert 'pto.backend = "vpto"' in mlir.splitlines()[0]
+        assert "pto.kernel, pto.kernel_kind = #pto.kernel_kind<vector>" in mlir
+        assert "pto.vecscope" not in mlir and "pto.tmov" not in mlir and "pto.textract" not in mlir
+        assert "pto.tsort32" not in mlir and "pto.tmrgsort" not in mlir
+        # Three nonzero word offsets in A and one in B. Disabled channels
+        # must not create more addresses. There is no copy between rounds.
+        assert mlir.count("pto.addptr") == 4
+        # For FP32 the four nonzero offsets are measured in words, not bytes.
+        constants = dict(re.findall(r"(%\w+) = arith.constant (\d+) : index", mlir))
+        offsets = re.findall(r"pto.addptr %\w+, (%\w+)", mlir)
+        assert [int(constants[name]) for name in offsets] == [64, 128, 192, 256]
+        assert re.findall(r"pto\.(barrier <PIPE_ALL>|vbitsort|vmrgsort4)", mlir) == [
+            "barrier <PIPE_ALL>",
+            "vbitsort",
+            "barrier <PIPE_ALL>",
+            "vmrgsort4",
+            "barrier <PIPE_ALL>",
+            "vmrgsort4",
+            "barrier <PIPE_ALL>",
+        ]
+        assert "arith.index_cast" in mlir and "!pto.ptr<ui32, ub>, index" in mlir
+        with pytest.raises((ValueError, RuntimeError), match="tile.bitsort"):
+            self._generate_mlir(program, BackendType.Ascend910)
+
+    def test_bitsort_uses_aligned_extract_for_misaligned_subview(self):
+        @pl.program
+        class Misaligned:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[1, 64], pl.FP32],
+                idx: pl.Tensor[[1, 32], pl.UINT32],
+                out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
+            ) -> pl.Tensor[[1, 64], pl.FP32]:
+                row = pl.load(src, [0, 0], [1, 64])
+                values = pl.tile.slice(row, [1, 32], [0, 2])
+                ids = pl.load(idx, [0, 0], [1, 32])
+                pairs = pl.tile.bitsort(values, ids, 1)
+                return pl.store(pairs, [0, 0], out)
+
+        # The slice starts eight bytes into the row. Legalization puts the
+        # values in a fresh aligned tile before the pointer is taken.
+        mlir = self._generate_mlir(Misaligned, BackendType.Ascend950)
+        extract = re.search(r"pto\.textract .* outs\((%\w+) :", mlir)
+        assert extract
+        ptr = re.search(rf"(%\w+) = pto\.tile_buf_addr {extract[1]} :", mlir)
+        assert ptr and re.search(rf"pto\.vbitsort %\w+, {ptr[1]},", mlir)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(("dtype", "width", "suffix"), [(pl.FP32, 2, "f32"), (pl.FP16, 4, "f16")])
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    def test_bitsort_merge_sort_llvm(self, tmp_path, dtype, width, suffix, planner):
+        compiler = find_ptoas_binary()
+        if compiler is None:
+            pytest.skip("PTOAS is not available")
+        program = self._sort_rounds(dtype, width)
+        level3 = planner == passes.MemoryPlanner.PYPTO
+        with passes.PassContext([], memory_planner=planner):
+            mlir = self._generate_mlir(program, BackendType.Ascend950, emit_tile_addr=level3)
+        source, output = tmp_path / "sort.pto", tmp_path / "sort.ll"
+        source.write_text(mlir)
+        result = subprocess.run(
+            [
+                compiler,
+                str(source),
+                "--pto-arch=a5",
+                "--enable-insert-sync",
+                "--emit-vpto-llvm-ir",
+                "--pto-level=level3" if level3 else "--pto-level=level2",
+                "-o",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        llvm = output.read_text()
+        assert f"call void @llvm.hivm.VBS32.V300.{suffix}" in llvm
+        # A merge writes its destination directly without a vector copy from scratch.
+        assert "@llvm.hivm.vld" not in llvm and "@llvm.hivm.vst" not in llvm
+        assert re.search(r"shl i64 %\w+, 56", llvm)  # runtime repeat field
+        merges = [
+            line for line in llvm.splitlines() if f"call void @llvm.hivm.VMRGSORT.{suffix}.V300" in line
+        ]
+        assert len(merges) == 2
+        # Four equal runs repeated twice, followed by two runs repeated once.
+        assert f"i64 {0x0020002000200020}, i64 {0xF02}" in merges[0]
+        assert f"i64 {0x00800080}, i64 {0x301}" in merges[1]
+        # Taking a UB address too early can end a source's lifetime before
+        # PTOAS places the destination. Check actual live ranges after both
+        # planners have run. LLVM represents UB byte offset zero as null.
+        writes = re.findall(
+            r"call void @llvm\.hivm\.(?:VBS32|VMRGSORT)[^(]*\("
+            r"ptr addrspace\(6\) (?:null|inttoptr \(i64 (\d+))",
+            llvm,
+        )
+        first, second, last = (int(address or 0) for address in writes)
+        live_bytes = 256 * 8
+        assert abs(first - second) >= live_bytes and abs(second - last) >= live_bytes
+        # Reusing the first destination for the final output is legal only
+        # after the previous instruction has finished reading the first run.
+        steps = re.split(r"call void @llvm\.hivm\.(?:VBS32|VMRGSORT)\.", llvm)
+        assert all("call void @llvm.hivm.BARRIER(" in step for step in steps)
+
+    def test_merge_sort_dynamic_controls(self):
+        @pl.program
+        class Dynamic:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[1, 512], pl.FP32],
+                groups: pl.Scalar[pl.INDEX],
+                length: pl.Scalar[pl.INT32],
+                offset: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[1, 512], pl.FP32]],
+            ) -> pl.Tensor[[1, 512], pl.FP32]:
+                a = pl.load(src, [0, 0], [1, 512])
+                b = pl.tile.merge_sort(
+                    a,
+                    a,
+                    a,
+                    a,
+                    lengths=(32, 32, 32, 32),
+                    offsets=(0, 64, 128, 192),
+                    out_cols=512,
+                    repeat_times=groups,
+                )
+                c = pl.tile.merge_sort(
+                    a,
+                    b,
+                    a,
+                    a,
+                    lengths=(8, length, 16, 0),
+                    offsets=(0, offset, 32, 0),
+                    out_cols=512,
+                    exhausted=True,
+                )
+                return pl.store(c, [0, 0], out)
+
+        mlir = self._generate_mlir(Dynamic, BackendType.Ascend950)
+        assert "arith.constant 3840 : i64" in mlir  # four channels, runtime repeat
+        assert "arith.constant 5889 : i64" in mlir  # three channels, stop on exhaustion
+        assert "arith.shli" in mlir and "arith.ori" in mlir and "arith.minsi" in mlir
+        assert mlir.count("pto.addptr") == 5
+
     def test_mrgsort_format1_const_block_len(self):
         """mrgsort with constant block_len=64 should generate pto.tmrgsort with i32 operand."""
 

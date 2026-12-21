@@ -174,6 +174,8 @@ def _register_contracts() -> None:
 
     _register("pl.tile.quant_mx_raw", "tile.tquant_mx_raw", requires="ir.mx_quant")
     _register("pl.tile.extract_into", "tile.extract_into", gated=True)
+    _register("pl.tile.bitsort", "tile.bitsort", gated=True)
+    _register("pl.tile.merge_sort", "tile.merge_sort", gated=True)
     _register(
         "pl.rem",
         "tile.rem",

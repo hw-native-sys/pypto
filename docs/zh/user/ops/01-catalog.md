@@ -170,6 +170,8 @@ Matmul 的 `acc_phase` 仅接受关键字传参；`matmul_acc` 保留现有 `ini
 | [`scatter`][pypto.language.tensor.scatter] [`scatter_update`][pypto.language.tensor.scatter_update] | `pl.` | 按索引 scatter；原地更新 |
 | [`mscatter`][pypto.language.tile.mscatter] | `pl.` (t) | 带掩码的 scatter |
 | [`sort32`][pypto.language.tensor.sort32] [`mrgsort`][pypto.language.tensor.mrgsort] | `pl.` | 对 32 元素组排序；归并已排序段 |
+| [`bitsort`][pypto.language.tile.bitsort] | `pl.tile.` | 在 A5 上按每组 32 个元素排序，同步重排 UINT32 索引，组数可在运行时指定 |
+| [`merge_sort`][pypto.language.tile.merge_sort] | `pl.tile.` | 直接从 [A5 UB 窗口](../../dev/ir/05-tensor-tile-ops.md#a5-tile-sort)归并两到四个有序段 |
 
 ## Block 身份
 

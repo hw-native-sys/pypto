@@ -14,6 +14,7 @@
  * @brief PTO codegen registration for data-movement / tile-view / shuffle ops.
  */
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -41,6 +42,7 @@
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
@@ -1261,6 +1263,129 @@ static std::string GetViewSourceType(codegen::PTOCodegen& codegen, const ir::Exp
   return src_type;
 }
 
+// Extract addresses from the actual tile descriptors, including subviews and
+// multi-buffer slots. Do this after each result allocation: caching pointers
+// across instructions ends the source tile's lifetime too soon in level2.
+static std::string SortPointer(codegen::PTOCodegen& cg, const ExprPtr& tile, const std::string& ptr_type,
+                               int64_t alignment, bool destination = false) {
+  const auto ssa = destination ? cg.GetCurrentResultTarget() : cg.GetExprAsCode(tile);
+  const auto type = destination ? cg.GetCurrentResultTileBufTypeString() : GetViewSourceType(cg, tile);
+  const auto tile_type = As<ir::TileType>(tile->GetType());
+  INTERNAL_CHECK_SPAN(tile_type && !type.empty(), tile->span_) << "Expected a sort tile descriptor";
+  if (const auto* view = cg.FindSubviewAncestor(ssa)) {
+    CHECK_SPAN(view->byte_offset_mod_32 >= 0 && view->byte_offset_mod_32 % alignment == 0, tile->span_)
+        << "Sort subview must be provably " << alignment << "-byte aligned";
+    // A reshape can hide the row gaps of a partial-width slice.
+    for (; view; view = cg.FindSubviewAncestor(view->source_ssa)) {
+      CHECK_SPAN(view->view_rows == 1 || (view->source_cols > 0 && view->view_cols == view->source_cols),
+                 tile->span_)
+          << "Sort inputs must occupy contiguous storage in the source tile";
+    }
+  } else if (tile_type->memref_) {
+    // A negative offset denotes a root allocation placed later by PTOAS.
+    const auto base = As<ir::ConstInt>((*tile_type->memref_)->byte_offset_);
+    CHECK_SPAN(!base || base->value_ < 0 || base->value_ % alignment == 0, tile->span_)
+        << "Sort tile base must be " << alignment << "-byte aligned";
+  }
+  auto ptr = cg.NewNamedTemp("sort_ptr");
+  cg.Emit(ptr + " = pto.tile_buf_addr " + ssa + " : " + type + " -> " + ptr_type);
+  return ptr;
+}
+
+static std::string SortPointerType(codegen::PTOCodegen& cg, const CallPtr& op) {
+  CHECK_SPAN(cg.IsAIVFunction(), op->span_) << op->op_->name_ << " requires an A5 vector kernel";
+  const auto tile = cg.GetCurrentResultTileType();
+  INTERNAL_CHECK_SPAN(tile && cg.GetCurrentResultVar(), op->span_) << "Expected a sort assignment target";
+  return "!pto.ptr<" + cg.GetTypeString(tile->dtype_) + ", ub>";
+}
+
+static std::string MakeBitSortCodegenPTO(const CallPtr& op, codegen::CodegenBase& base) {
+  auto& cg = AsPto(base);
+  const auto ptr = SortPointerType(cg, op);
+  const std::string idx_ptr = "!pto.ptr<ui32, ub>";
+  const auto dst = SortPointer(cg, cg.GetCurrentResultVar(), ptr, 32, true);
+  const auto src = SortPointer(cg, op->args_[0], ptr, 32);
+  const auto idx = SortPointer(cg, op->args_[1], idx_ptr, 32);
+  const auto repeats = cg.EmitCastToIndex(op->args_[2], cg.GetExprAsCode(op->args_[2]));
+  return "pto.vbitsort " + dst + ", " + src + ", " + idx + ", " + repeats + " : " + ptr + ", " + ptr + ", " +
+         idx_ptr + ", index";
+}
+
+// Each length occupies its own 16-bit lane. The config holds the repeat
+// count in bits 0..7, enabled sources in 8..11 and suspension in bit 12.
+// Fold constant fields together and widen runtime scalars before shifting.
+static std::string PackSortFields(codegen::PTOCodegen& cg, const std::vector<ExprPtr>& fields,
+                                  int64_t fixed) {
+  std::string packed;
+  auto combine = [&](const std::string& value) {
+    if (packed.empty()) {
+      packed = value;
+    } else {
+      const auto next = cg.NewTemp();
+      cg.Emit(next + " = arith.ori " + packed + ", " + value + " : i64");
+      packed = next;
+    }
+  };
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const auto& field = fields[i];
+    const int64_t shift = 16 * i;
+    if (auto n = ir::arith::TryEvaluateIntConstant(field)) {
+      fixed |= *n << shift;
+      continue;
+    }
+    auto value = cg.EmitCastToI64(field, cg.GetExprAsCode(field));
+    if (shift != 0) {
+      const auto shifted = cg.NewTemp();
+      cg.Emit(shifted + " = arith.shli " + value + ", " + cg.GetOrEmitConstant(shift, DataType::INT64) +
+              " : i64");
+      value = shifted;
+    }
+    combine(value);
+  }
+  if (fixed != 0 || packed.empty()) combine(cg.GetOrEmitConstant(fixed, DataType::INT64));
+  return packed;
+}
+
+static std::string MakeMergeSortCodegenPTO(const CallPtr& op, codegen::CodegenBase& base) {
+  auto& cg = AsPto(base);
+  const auto ptr = SortPointerType(cg, op);
+  const auto dst = SortPointer(cg, cg.GetCurrentResultVar(), ptr, 32, true);
+  const auto lengths = As<ir::MakeTuple>(op->args_[4]);
+  const auto offsets = As<ir::MakeTuple>(op->args_[5]);
+  INTERNAL_CHECK_SPAN(lengths && offsets, op->span_) << "Expected merge_sort lengths and offsets tuples";
+  std::array<std::string, 4> sources;
+  const auto first = SortPointer(cg, op->args_[0], ptr, 8);
+  int64_t mask = 0;
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto length = As<ir::ConstInt>(lengths->elements_[i]);
+    if (length && length->value_ == 0) {
+      // The instruction still takes four pointers. Never form an address
+      // into a disabled source, even when its allocation differs.
+      sources[i] = sources[0];
+      continue;
+    }
+    mask |= int64_t{1} << i;
+    const auto source = op->args_[i] == op->args_[0] ? first : SortPointer(cg, op->args_[i], ptr, 8);
+    const auto& offset = offsets->elements_[i];
+    if (ir::arith::TryEvaluateIntConstant(offset) == 0) {
+      sources[i] = source;
+    } else {
+      const auto index = cg.EmitCastToIndex(offset, cg.GetExprAsCode(offset));
+      sources[i] = cg.NewNamedTemp("sort_run");
+      cg.Emit(sources[i] + " = pto.addptr " + source + ", " + index + " : " + ptr + ", index -> " + ptr);
+    }
+  }
+  const auto counts = PackSortFields(cg, lengths->elements_, 0);
+  const int64_t config = (mask << 8) | (op->GetKwarg<bool>("exhausted", false) ? 1 << 12 : 0);
+  const auto control = PackSortFields(cg, {op->args_[6]}, config);
+  std::ostringstream instruction;
+  instruction << "pto.vmrgsort4 " << dst;
+  for (const auto& source : sources) instruction << ", " << source;
+  instruction << ", " << counts << ", " << control << " : " << ptr;
+  for (size_t i = 0; i < sources.size(); ++i) instruction << ", " << ptr;
+  return instruction.str() + ", i64, i64";
+}
+
 // Emit a metadata-only `pto.treshape` reinterpret of `src_arg` into the current
 // result. Shared by tile reshape/view codegen lambdas:
 // both lower a MemRef-less view (e.g. over a cross-core tpop slot) to a
@@ -1613,6 +1738,23 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     if (!ShouldRegister(exclude_ops, op_name)) return;
     backend.RegisterOp(op_name).f_codegen(std::move(fn));
   };
+
+  if (pto_target == AscendPtoTarget::kA5 && ShouldRegister(exclude_ops, "tile.bitsort")) {
+    backend.RegisterOp("tile.bitsort")
+        .f_codegen(MakeBitSortCodegenPTO)
+        .set_input_layout(0, ir::TileLayout::row_major)
+        .set_input_layout(1, ir::TileLayout::row_major)
+        .set_output_layout(ir::TileLayout::row_major);
+  }
+  if (pto_target == AscendPtoTarget::kA5 && ShouldRegister(exclude_ops, "tile.merge_sort")) {
+    backend.RegisterOp("tile.merge_sort")
+        .f_codegen(MakeMergeSortCodegenPTO)
+        .set_input_layout(0, ir::TileLayout::row_major)
+        .set_input_layout(1, ir::TileLayout::row_major)
+        .set_input_layout(2, ir::TileLayout::row_major)
+        .set_input_layout(3, ir::TileLayout::row_major)
+        .set_output_layout(ir::TileLayout::row_major);
+  }
 
   // tile.sort32 (TSORT32): all inputs and output must be row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.sort32")) {

@@ -24,6 +24,7 @@ from pypto.pypto_core.ir import (
 
 from ..utils import (
     _get_span_or_capture,
+    _normalize_expr,
     _to_make_tuple,
 )
 
@@ -215,6 +216,58 @@ def sort32(src: Expr, idx: Expr, span: Span | None = None, *, tmp: Expr | None =
     if tmp is not None:
         args.append(tmp)
     return _ir_core.create_op_call("tile.sort32", args, {}, actual_span)
+
+
+def _sort_operand(value: int | Expr, span: Span) -> Expr:
+    # Python bool is an int subclass. Do not silently turn True into one
+    # repeat or False into a disabled merge channel during normalization.
+    if isinstance(value, bool):
+        raise TypeError("Sort counts and offsets must be integer scalars, got bool")
+    return _normalize_expr(value, span)
+
+
+def bitsort(values: Expr, indices: Expr, repeat_times: int | Expr, span: Span | None = None) -> Call:
+    """Build an A5 block sort with an explicit runtime count of 32-pair runs."""
+    actual_span = _get_span_or_capture(span)
+    args = [values, indices, _sort_operand(repeat_times, actual_span)]
+    return _ir_core.create_op_call("tile.bitsort", args, {}, actual_span)
+
+
+def merge_sort(
+    src0: Expr,
+    src1: Expr,
+    src2: Expr,
+    src3: Expr,
+    *,
+    lengths: Sequence[int | Expr],
+    offsets: Sequence[int | Expr],
+    out_cols: int | ConstInt,
+    repeat_times: int | Expr = 1,
+    exhausted: bool = False,
+    span: Span | None = None,
+) -> Call:
+    """Merge A5 sorted runs using pair counts and storage-element offsets."""
+    actual_span = _get_span_or_capture(span)
+    if isinstance(out_cols, ConstInt):
+        out_cols = out_cols.value
+    if type(out_cols) is not int:
+        raise TypeError(f"merge_sort out_cols must be a static integer, got {type(out_cols).__name__}")
+    if type(exhausted) is not bool:
+        raise TypeError(f"merge_sort exhausted must be a static bool, got {type(exhausted).__name__}")
+
+    # Preserve each runtime expression in the IR. The backend packs the
+    # hardware fields after scalar lowering and UB address assignment.
+    args = [
+        src0,
+        src1,
+        src2,
+        src3,
+        _ir_core.MakeTuple([_sort_operand(n, actual_span) for n in lengths], actual_span),
+        _ir_core.MakeTuple([_sort_operand(o, actual_span) for o in offsets], actual_span),
+        _sort_operand(repeat_times, actual_span),
+    ]
+    kwargs = {"out_cols": out_cols, "exhausted": exhausted}
+    return _ir_core.create_op_call("tile.merge_sort", args, kwargs, actual_span)
 
 
 # ============================================================================

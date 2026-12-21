@@ -118,10 +118,12 @@ from ._tile_elementwise import subs as subs
 from ._tile_elementwise import subsc as subsc
 from ._tile_elementwise import xor as xor
 from ._tile_elementwise import xors as xors
+from ._tile_indexing import bitsort as bitsort
 from ._tile_indexing import gather as gather
 from ._tile_indexing import gather_compare as gather_compare
 from ._tile_indexing import gather_mask as gather_mask
 from ._tile_indexing import gatherb as gatherb
+from ._tile_indexing import merge_sort as merge_sort
 from ._tile_indexing import mgather as mgather
 from ._tile_indexing import mrgsort as mrgsort
 from ._tile_indexing import mscatter as mscatter
@@ -353,6 +355,8 @@ __all__ = [
     "tpop_from_aic",
     "tpop_from_aiv",
     "sort32",
+    "bitsort",
+    "merge_sort",
     "gather",
     "gatherb",
     "gather_mask",

@@ -147,6 +147,59 @@ Packed `FP4E2M1X2` 的 tile 字节别名需要 PYPTO 或 DSA_RP；PTOAS 0.65
 planner 要求；编排层另支持 shape 相同的 FP4/字节别名。
 Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 
+### A5 分组排序与归并 {#a5-tile-sort}
+
+使用 PyPTO 或 PTOAS 内存规划器时，可在 A5 核内（InCore）代码中调用 `pl.tile.bitsort` 和
+`pl.tile.merge_sort`。编译器在 `pto.vecscope` 外分别生成 VPTO 指令
+`pto.vbitsort` 和 `pto.vmrgsort4`。目前仅支持内核编译。使用 PTOAS 0.80 时，
+PyPTO 会保留 VPTO 目标文件，但运行时编排尚不能直接调用该文件中的内核。
+输入为统一缓冲区（UB）中的单行 Vec tile，结果写入新的 tile。
+每个分数与索引对占 8 字节，后 4 字节存放 UINT32 索引，前 4 字节存放 FP32 分数
+或带 16 位填充的 FP16 分数。因此，每对占 `w = 2` 个 FP32 或 `w = 4` 个 FP16 存储元素。
+
+`bitsort(values, indices, repeat_times)` 从形状均为 `[1, N]` 的分数和 UINT32
+索引 tile 中各读取 `32 * repeat_times` 个元素，每 32 个元素独立降序排列。
+分数相同时保留原始顺序。结果共有 `N * w` 列，其中前 `32 * repeat_times * w` 列有效。
+调用方需要显式初始化填充元素，例如为其指定最低优先级的分数。增大分配容量不会增加排序组数。
+
+`merge_sort(src0, src1, src2, src3, *, lengths, offsets, out_cols, repeat_times=1, exhausted=False)`
+归并数据类型相同的降序段。分数相同时优先取通道号较小的元素。IR 将两个四元组和
+重复次数保留为 SSA 操作数，在降低时计算 UB 地址并打包指令字段。
+
+| 参数 | 约束 |
+| ---- | ---- |
+| `lengths` | 启用前两路、三路或四路，每路 1–4095 对。只有末尾的字面量零才会禁用通道。运行时长度必须为正。 |
+| `offsets` | 从各自源 tile 的起始地址起，以存储元素为单位计数。每个有效窗口的起点须按 8 字节对齐，整个窗口必须位于源 tile 的有效列内。禁用的通道传入已有 tile，偏移为零。 |
+| `repeat_times` | 两个算子均支持 1–255 组。重复归并要求同一 tile 中的四个相邻有序段长度相等，且 `exhausted=False`。下一组起点前移 `w * sum(lengths)` 列，独立生成一个有序段。 |
+| `out_cols` | 静态指定的 `w` 的正整数倍。即使提前停止，也应至少预留 `w * repeat_times * sum(lengths)` 列。完整归并后有这么多列有效。 |
+| `exhausted=True` | 任意一路耗尽时停止。仅允许一组。保证前 `w * min(active_lengths)` 列有效。实际写入数量取决于分数，算子不返回该数量。 |
+
+编译器检查静态可知的边界与对齐条件。传入运行时整数操作数时，调用方须保证每次调用都满足这些条件。
+分组排序的输入地址及两个算子的输出地址均须按 32 字节对齐。
+
+假设将 192 个候选项填充到 256 个，以下 `@pl.jit.incore` 函数片段使用 FP32 的
+`values` 和 UINT32 的 `indices`。先将八组归并为两个各含 128 对的有序段，
+再将两段归并为一个含 256 对的有序段。
+
+```python
+pairs = pl.tile.bitsort(values, indices, repeat_times=8)
+runs = pl.tile.merge_sort(
+    pairs, pairs, pairs, pairs,
+    lengths=(32, 32, 32, 32), offsets=(0, 64, 128, 192), out_cols=512, repeat_times=2,
+)
+merged = pl.tile.merge_sort(
+    runs, runs, runs, runs,
+    lengths=(128, 128, 0, 0), offsets=(0, 256, 0, 0), out_cols=512,
+)
+```
+
+已有的 `sort32` 根据输入的有效形状确定排序范围。在 level 3 下，若有效宽度为动态值
+或不是 32 的倍数，则需要[临时空间](../passes/38-init_memref.md)。
+对于 512 个有效列的 FP32 输入，单输入的 `mrgsort(src, block_len=64)` 也能完成第一轮归并，
+组数由有效宽度推导。最后一轮两路归并使用多输入的 `mrgsort` 时，
+需要传入各路的源 tile 或视图及一个 `tmp` tile。
+上述 A5 调用无需临时 tile，也无需逐段复制。输入已分段有序时可从 `merge_sort` 开始。
+
 ### 累加器与 DMA 写回 {#per-column-fixpipe-writeback}
 
 向卷积布局的 GM 张量写回时，在目标张量上声明物理布局。Ascend950 支持

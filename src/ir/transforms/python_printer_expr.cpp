@@ -987,6 +987,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   const bool gather_kw_index = IsOp(op, "tensor.gather") && op->HasKwarg("dim") && op->args_.size() == 2;
 
   const bool window_view = IsOp(op, "tensor.view") && (op->args_.size() == 4 || op->args_.size() == 5);
+  const bool merge_sort = IsOp(op, "tile.merge_sort") && op->args_.size() == 7;
 
   // The lane remains a dataflow operand; the DSL exposes it as a keyword.
   const bool aiv_lane = (IsOp(op, "tile.tpush_to_aic") && op->args_.size() == 2) ||
@@ -1017,6 +1018,12 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (window_view && i >= 2) {
       constexpr const char* kWindowKeywords[] = {"offsets", "steps", "valid_shape"};
       stream_ << kWindowKeywords[i - 2] << "=";
+    }
+    // The four sources may alias. Keep their independent windows and repeat
+    // count as SSA operands while restoring the keyword-only DSL signature.
+    if (merge_sort && i >= 4) {
+      constexpr const char* kMergeKeywords[] = {"lengths", "offsets", "repeat_times"};
+      stream_ << kMergeKeywords[i - 4] << "=";
     }
     if (direct_tpush && i >= 1 && !(has_fixpipe_operand && i + 1 == op->args_.size())) {
       constexpr const char* kDirectPushKeywords[] = {"dst", "offset", "src_offset"};

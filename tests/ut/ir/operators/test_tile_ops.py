@@ -9152,6 +9152,91 @@ class TestTileSort32Ops:
         assert isinstance(tile.sort32(src, idx).type, ir.TileType)
 
 
+class TestA5TileSort:
+    @staticmethod
+    def _row(cols=512, dtype=DataType.FP32):
+        return ir.Var("row", ir.TileType([1, cols], dtype), ir.Span.unknown())
+
+    @pytest.mark.parametrize(("dtype", "width"), [(DataType.FP32, 2), (DataType.FP16, 4)])
+    def test_bitsort_only_writes_requested_blocks(self, dtype, width):
+        result = tile.bitsort(self._row(320, dtype), self._row(320, DataType.UINT32), 8).type
+        assert isinstance(result, ir.TileType)
+        assert result.shape == [1, 320 * width]
+        assert _valid_of(result) == [1, 256 * width]
+
+    @pytest.mark.parametrize("count", [0, -1, 256, 3])
+    def test_bitsort_count(self, count):
+        with pytest.raises(ValueError, match="repeat"):
+            tile.bitsort(self._row(64), self._row(64, DataType.UINT32), count)
+
+    def test_bitsort_types_and_shapes(self):
+        with pytest.raises(ValueError, match="uint32"):
+            tile.bitsort(self._row(), self._row(), 1)
+        with pytest.raises(ValueError, match="same shape"):
+            tile.bitsort(self._row(), self._row(64, DataType.UINT32), 1)
+        with pytest.raises(ValueError, match="FP16 or FP32"):
+            tile.bitsort(self._row(64, DataType.INT32), self._row(64, DataType.UINT32), 1)
+        with pytest.raises(ValueError, match="single-row"):
+            tile.bitsort(ir.Var("x", ir.TileType([2, 32], DataType.FP32), ir.Span.unknown()), self._row(), 1)
+        scalar = ir.Var("count", ir.ScalarType(DataType.FP32), ir.Span.unknown())
+        with pytest.raises(ValueError, match="integer scalar"):
+            tile.bitsort(self._row(), self._row(512, DataType.UINT32), scalar)
+
+    @pytest.mark.parametrize(("exhausted", "prefix"), [(False, 13), (True, 2)])
+    def test_merge_sort_valid_prefix(self, exhausted, prefix):
+        a, b = self._row(40, DataType.FP16), self._row(24, DataType.FP16)
+        result = tile.merge_sort(
+            a, b, a, b, lengths=(5, 6, 2, 0), offsets=(0, 0, 32, 0), out_cols=64, exhausted=exhausted
+        ).type
+        assert isinstance(result, ir.TileType)
+        assert result.shape == [1, 64]
+        assert _valid_of(result) == [1, prefix * 4]
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"lengths": (32, 32)}, "four lengths"),
+            ({"lengths": (32, 0, 0, 0), "offsets": (0, 0, 0, 0)}, "at least two"),
+            ({"lengths": (32, 0, 32, 0), "offsets": (0, 0, 128, 0)}, "trailing"),
+            ({"lengths": (32, 32, 0, 0), "offsets": (0, 64, 128, 0)}, "disabled"),
+            ({"lengths": (4096, 1, 1, 1)}, "4095"),
+            ({"offsets": (0, 63, 128, 192)}, "8-byte aligned"),
+            ({"offsets": (-2, 64, 128, 192)}, "nonnegative"),
+            ({"offsets": (0, 64, 128, 450)}, "source capacity"),
+            ({"out_cols": 254, "exhausted": True}, "too small"),
+            ({"out_cols": 511}, "whole"),
+            ({"repeat_times": 2, "out_cols": 256}, "too small"),
+            ({"repeat_times": 3, "out_cols": 768}, "source capacity"),
+            ({"repeat_times": 2, "exhausted": True}, "exhausted=False"),
+            ({"repeat_times": 2, "lengths": (32, 32, 32, 16)}, "equal runs"),
+            ({"repeat_times": 2, "offsets": (0, 64, 128, 194)}, "adjacent"),
+        ],
+    )
+    def test_merge_sort_invalid_windows(self, overrides, message):
+        a = self._row()
+        controls = {"lengths": (32, 32, 32, 32), "offsets": (0, 64, 128, 192), "out_cols": 512}
+        with pytest.raises(ValueError, match=message):
+            tile.merge_sort(a, a, a, a, **(controls | overrides))
+
+    def test_merge_sort_repeated_layout(self):
+        a, b = self._row(), self._row()
+        controls: dict[str, Any] = {
+            "lengths": (32, 32, 32, 32),
+            "offsets": (0, 64, 128, 192),
+            "out_cols": 512,
+            "repeat_times": 2,
+        }
+        assert _valid_of(tile.merge_sort(a, a, a, a, **controls).type) == [1, 512]
+        with pytest.raises(ValueError, match="same tile"):
+            tile.merge_sort(a, a, b, b, **controls)
+        with pytest.raises(ValueError, match="fp32"):
+            tile.merge_sort(a, a, a, self._row(512, DataType.FP16), **controls)
+        # A physical allocation has room for two groups but bitsort wrote only one.
+        pairs = tile.bitsort(self._row(256), self._row(256, DataType.UINT32), 4)
+        with pytest.raises(ValueError, match="source capacity"):
+            tile.merge_sort(pairs, pairs, pairs, pairs, **controls)
+
+
 class TestB03TriAndGatherOps:
     """IR contracts for TTRI, TGATHERB, and MGATHER."""
 

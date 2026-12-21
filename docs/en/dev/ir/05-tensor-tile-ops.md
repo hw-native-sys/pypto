@@ -161,6 +161,66 @@ rejects FP4 `treshape`. InCore tensor reinterpret operations lower to tile
 aliases and require the same planners; same-shape orchestration FP4/byte aliases are also supported.
 See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
+### A5 block sorting and merging {#a5-tile-sort}
+
+Use `pl.tile.bitsort` and `pl.tile.merge_sort` in A5 InCore code with either
+the PyPTO or PTOAS memory planner. They lower to `pto.vbitsort` and `pto.vmrgsort4`
+outside `pto.vecscope`. Support covers kernel compilation only. PyPTO retains
+the VPTO object but cannot call it from runtime orchestration with PTOAS 0.80.
+Both use single-row Vec tiles in unified buffer (UB) and return a new
+tile. Each pair occupies 8 bytes, with a UINT32 index in the second word.
+The first word holds an FP32 score or an FP16 score with 16 bits of padding.
+Thus one pair spans `w = 2` FP32 or `w = 4` FP16 storage elements.
+
+`bitsort(values, indices, repeat_times)` reads `32 * repeat_times` elements
+from matching `[1, N]` score and UINT32 index tiles. Each group of 32 sorts
+independently in descending order. Equal scores retain input order. The
+result has `N * w` columns, of which `32 * repeat_times * w` are valid.
+Initialize padding explicitly, for example with low-priority scores. A
+larger allocation does not cause additional groups to be sorted.
+
+`merge_sort(src0, src1, src2, src3, *, lengths, offsets, out_cols, repeat_times=1, exhausted=False)`
+merges descending runs of the same dtype. Equal scores favor the earlier
+source. The IR keeps the two four-element tuples and repeat count as SSA
+operands. Lowering computes the UB addresses and packs the instruction fields.
+
+| Argument | Contract |
+| -------- | -------- |
+| `lengths` | Supply 1–4095 pairs per enabled source. Enable the first two, three or four sources. Only literal trailing zeros disable sources. Runtime lengths must stay positive. |
+| `offsets` | Count storage elements from each source base. Each active window must start on an 8-byte boundary and fit within the source's valid columns. For disabled sources pass an existing tile and zero offset. |
+| `repeat_times` | Both ops accept 1–255 groups. Repeated merges require four equal-length, contiguous runs in one tile and `exhausted=False`. The next group advances by `w * sum(lengths)` columns and produces a separate run. |
+| `out_cols` | A static, positive multiple of `w`. Reserve at least `w * repeat_times * sum(lengths)` columns even with early exhaustion. This many columns are valid after a complete merge. |
+| `exhausted=True` | Stop when any source runs out. Use one group. The guaranteed valid prefix is `w * min(active_lengths)` columns. The actual count depends on the scores and is not returned. |
+
+The compiler checks known bounds and alignment. For runtime integer
+operands the caller must uphold these limits on every invocation. Align
+block sort inputs and all destination addresses to 32 bytes.
+
+For 192 candidates padded to 256, the following fragment inside
+`@pl.jit.incore` uses FP32 `values` and UINT32 `indices`. Eight groups
+become two runs of 128 pairs and then one run of 256 pairs.
+
+```python
+pairs = pl.tile.bitsort(values, indices, repeat_times=8)
+runs = pl.tile.merge_sort(
+    pairs, pairs, pairs, pairs,
+    lengths=(32, 32, 32, 32), offsets=(0, 64, 128, 192), out_cols=512, repeat_times=2,
+)
+merged = pl.tile.merge_sort(
+    runs, runs, runs, runs,
+    lengths=(128, 128, 0, 0), offsets=(0, 256, 0, 0), out_cols=512,
+)
+```
+
+Existing `sort32` uses the input valid shape. At level 3 a dynamic or
+non-32-aligned valid width requires [scratch space](../passes/38-init_memref.md).
+Single-input `mrgsort(src, block_len=64)` can also perform the first FP32
+merge round on 512 valid columns. It derives the group count from the width.
+For the final two-way merge, multi-input `mrgsort` takes separate source
+tiles or views and a `tmp` tile.
+The explicit A5 calls above need no scratch tile or per-run copy. If the
+input already contains sorted runs, start directly with `merge_sort`.
+
 ### Accumulator and DMA writeback {#per-column-fixpipe-writeback}
 
 For convolution GM output, declare the physical layout on the destination tensor.

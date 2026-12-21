@@ -88,6 +88,13 @@ torch_codegen(node: _ir.Program | _ir.Function, check_shapes: bool = False) -> s
 - cross-core 管道操作
 - `system.*` 操作（调试场景下按 no-op 处理）
 
+### A5 分组排序与归并
+
+`tile.bitsort` 对指定的每组 32 个分数进行稳定排序，按位保留传入的 32 位索引。
+`tile.merge_sort` 使用下文的格式 2 参考实现，逐组归并两至四个 UB 窗口。
+提前耗尽时，仅保证与最短启用输入等长的前缀有效。
+详见 [A5 分组排序与归并](../ir/05-tensor-tile-ops.md#a5-tile-sort)。
+
 ### 格式 2 归并排序
 
 `tile.mrgsort_format2` 和 `tensor.mrgsort_format2` 归并 2–4 路已排序的单行输入。

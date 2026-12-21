@@ -181,6 +181,8 @@ def _check_call(name: str, target: backend.BackendType, args: tuple[ir.Var, ...]
         "tensor.matmul_mx",
         "tensor.quant_mx",
         "tile.quant",
+        "tile.bitsort",
+        "tile.merge_sort",
         "tile.tmov_x2zz",
         "system.get_buf",
         "system.rls_buf",

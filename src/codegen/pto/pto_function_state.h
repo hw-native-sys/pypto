@@ -203,6 +203,7 @@ struct PTOCodegen::FunctionState {
     std::map<const ir::Var*, std::vector<ir::ExprPtr>> tuple_result_aliases;
     bool has_explicit_pipe_flags = false;
     bool has_manual_buffer_tokens = false;
+    bool previous_sort_fenced = false;
 
     void Reset() {
       tile_storage_plan.reset();
@@ -233,6 +234,7 @@ struct PTOCodegen::FunctionState {
       tuple_element_index.clear();
       tuple_result_aliases.clear();
       has_explicit_pipe_flags = false;
+      previous_sort_fenced = false;
       has_manual_buffer_tokens = false;
     }
   };
