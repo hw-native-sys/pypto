@@ -28,9 +28,10 @@ carried 的 `iter_arg`/`initValue` MemRef 沿 yield/producer 链向下传播来�
 
 在 Tile 路径中，If 选择的两个兼容、由编译器拥有的值可以使用同一 allocation 的不同 slot。
 两支 yield 与返回值都传递标量 slot 索引，再用 `tile.create` 重建描述符，不复制数据；
-即使同空间 TMOV 在硬件上合法，也不因选择而插入它。If 出口的 barrier 保证异步 producer
-完成后再使用所选视图。当前处理 Vec/Mat/Acc 的完整隐式描述符；显式分配、借用、写回、
-循环涉及的存储及 Buffer IR 保持原有路径。所有 planner 均复用既有 multi-buffer 表达。
+即使同空间 TMOV 在硬件上合法，也不因选择而插入它。若槽位在运行时确定，If 汇合点的屏障
+保证异步生产者完成后再使用所选视图。当前处理 Vec/Mat/Acc 的完整隐式描述符。
+显式分配、借用、写回、循环涉及的存储及 Buffer IR 保持原有路径。
+所有 planner 均复用既有 multi-buffer 表达。
 编译器创建的池保留完整分配容量与各 slot 身份，并以整个 allocation 为单位参与生命周期复用。
 
 ### 条件重置存储
@@ -51,8 +52,13 @@ saved = pl.tile.store(selected, [0, 0], out)
 
 这里 `current`、`reset` 和 `selected` 共享一个 65536 字节窗口。若另有一个独立存活的
 65536 字节 Tile，总容量由 196608 降为 131072 字节。两支均 yield 槽位零，重建的描述符
-使用常量偏移、`slot_count=1`，且不带 `slot_index`。共享窗口访问的同步由 PTOAS
-通过 `--enable-insert-sync` 处理；此优化不会在覆盖 producer 前插入 barrier。
+使用常量偏移、`slot_count=1`，且不带 `slot_index`。本 pass 不会在重置前插入屏障。
+
+在 Ascend 950（A5）上使用自动 `EVENT` 同步时，只有能证明 If 返回的所有 Tile
+共享同一个静态 UB 窗口，本 pass 才会省略汇合点的 `system.bar_all`。
+此时 PTOAS（`--enable-insert-sync`）可确保写回（MTE3）等待实际执行路径上的加载
+（MTE2）或重置（V）完成。显式同步（包括手动 Buffer-ID 操作）和 `BUFID` 模式
+均保留汇合点屏障。内核退出时的同步保持不变。
 
 普通 SSA 重命名上的读取仍算作对旧值的观察，即使重命名在 If 之后创建。读取选择结果
 则观察当前执行路径选中的值。同分支尾部或 If 之后独立读取 `current` 都会阻止合并。

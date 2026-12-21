@@ -34,7 +34,8 @@ On the Tile path, two compatible compiler-owned values selected by an If can use
 one allocation with disjoint slots. Both yields and the result carry a scalar
 slot index; `tile.create` reconstructs the selected descriptor without copying
 payloads. This also applies when a same-space move would be hardware-legal.
-An If exit barrier completes asynchronous producers before the selected view is used.
+When the slot is selected at runtime, a barrier at the If join waits for
+asynchronous producers before the selected view is used.
 The lowering retains full implicit descriptors in Vec/Mat/Acc and leaves explicit,
 borrowed, writeback, loop-touched and Buffer IR storage on their existing paths.
 All planners use the existing multi-buffer representation for the two slots.
@@ -61,9 +62,14 @@ saved = pl.tile.store(selected, [0, 0], out)
 Here `current`, `reset` and `selected` share one 65536-byte window. With another
 independently live 65536-byte tile, the total is 131072 bytes instead of 196608.
 Both arms yield slot zero, while the reconstructed descriptor has a constant
-offset, `slot_count=1` and no `slot_index`. Synchronization for shared-window
-accesses is handled by PTOAS with `--enable-insert-sync`; this optimization does
-not insert a barrier before the replacement producer.
+offset, `slot_count=1` and no `slot_index`. The pass adds no barrier before the reset.
+
+On Ascend 950 (A5) with automatic `EVENT` synchronization, the pass omits
+`system.bar_all` at the If join only when it can prove that all returned Tiles
+share one static UB window. PTOAS (`--enable-insert-sync`) can then order the
+store (MTE3) after the load (MTE2) or reset (V) on the path taken. Explicit
+synchronization, including manual Buffer-ID operations, and `BUFID` mode keep
+the join barrier. Kernel exit synchronization is unchanged.
 
 Reads through ordinary SSA renames count as observations of the old value, even
 if the rename is created after the If. Reading the selected result is different:
