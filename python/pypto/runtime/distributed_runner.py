@@ -1651,9 +1651,10 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     """Execute a distributed compiled program once via simpler Worker(level=3).
 
     One-shot path: runs the full setup, dispatches once, then tears the Worker
-    down. Supports host ``torch.Tensor`` inputs (placed in shared memory before
-    the fork). Device-resident arguments require a retained owner ``Buffer``
-    from this exact runtime Worker, which a one-shot call cannot expose; use
+    down. Scalar parameters are read from zero-dimensional CPU tensors. Tensor
+    parameters are shared before the fork. Device-resident arguments require a
+    retained owner ``Buffer`` from this exact runtime Worker, which a one-shot
+    call cannot expose. Use
     :meth:`DistributedCompiledProgram.prepare` → :class:`DistributedWorker`.
 
     Args:
@@ -1707,11 +1708,19 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     entry_fn, alloc_fn = _load_orch_entry(output_dir)
     enable_sdma = _requires_sdma(entry_fn, chip_sdma)
 
-    # Build tensor mapping from parameter names. One-shot inputs are host
-    # torch.Tensor objects and must be in shared memory before the fork.
+    # The one-shot API uses torch.Tensor for both kinds of arguments. Unbox
+    # scalar slots before prebinding turns tensors into Simpler descriptors.
     param_infos, _, _ = compiled._get_metadata()
-    tensors: dict[str, torch.Tensor | DeviceTensor | StackedDeviceTensor] = {}
+    tensors: dict[str, Any] = {}
     for info, arg in zip(param_infos, host_args, strict=True):
+        if info.shape is None:
+            if arg.device.type != "cpu" or arg.ndim != 0:
+                raise ValueError(
+                    f"Parameter {info.name!r} expects a zero-dimensional CPU tensor, "
+                    f"got shape {tuple(arg.shape)} on {arg.device}"
+                )
+            tensors[info.name] = arg.item()
+            continue
         if not arg.is_shared():
             arg.share_memory_()
         tensors[info.name] = arg
