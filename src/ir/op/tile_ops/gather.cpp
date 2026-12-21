@@ -40,6 +40,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/gather_compare_options.h"
 
 namespace pypto {
 namespace ir {
@@ -405,35 +406,7 @@ static TypePtr DeduceTileGatherCompareType(const std::vector<ExprPtr>& args,
   CHECK(tmp_type) << "The operator " << op_name << " requires tmp to be a TileType, but got "
                   << args[2]->GetType()->TypeName();
 
-  int cmp_mode = -1;
-  bool cmp_mode_seen = false;
-  int out_cols = -1;
-  bool out_cols_seen = false;
-  DataType count_dtype = DataType::INT32;
-  for (const auto& [key, value] : kwargs) {
-    if (key == "cmp_mode") {
-      cmp_mode = AnyCast<int>(value, "kwarg key: cmp_mode");
-      cmp_mode_seen = true;
-    } else if (key == "out_cols") {
-      out_cols = AnyCast<int>(value, "kwarg key: out_cols");
-      out_cols_seen = true;
-    } else if (key == "count_dtype") {
-      if (value.type() == typeid(DataType)) {
-        count_dtype = AnyCast<DataType>(value, "kwarg key: count_dtype");
-      } else {
-        count_dtype = static_cast<DataType>(AnyCast<int>(value, "kwarg key: count_dtype"));
-      }
-    }
-  }
-  CHECK(cmp_mode_seen) << "The operator " << op_name << " requires a 'cmp_mode' keyword argument";
-  CHECK(cmp_mode >= 0 && cmp_mode <= 5)
-      << "The operator " << op_name << " requires cmp_mode in [0, 5] (eq/ne/lt/le/gt/ge), but got "
-      << cmp_mode;
-  CHECK(out_cols_seen) << "The operator " << op_name << " requires an 'out_cols' keyword argument";
-  CHECK(out_cols > 0) << "The operator " << op_name << " requires out_cols > 0, but got " << out_cols;
-  CHECK(count_dtype == DataType::INT32 || count_dtype == DataType::UINT32)
-      << "The operator " << op_name << " requires count_dtype to be INT32 or UINT32, but got "
-      << count_dtype.ToString();
+  const auto options = ParseGatherCompareOptions(kwargs, op_name);
 
   // Physical rows size the allocation; only valid rows produce output data.
   // Keeping both in the deduced tuple makes memory planning and codegen agree
@@ -442,7 +415,7 @@ static TypePtr DeduceTileGatherCompareType(const std::vector<ExprPtr>& args,
   const auto src_view = tile_view_semantics::GetEffectiveTileView(*src_type);
   const ExprPtr& valid_rows = src_view.valid_shape[0];
   constexpr int64_t kVecRowBytes = 32;
-  const int64_t count_bytes = static_cast<int64_t>(count_dtype.GetByte());
+  const int64_t count_bytes = static_cast<int64_t>(options.count_dtype.GetByte());
   // Validate the storage-width contract before either division or remainder.
   // Dtype identity alone does not establish a nonzero GetByte() for analysis.
   INTERNAL_CHECK_SPAN(count_bytes > 0 && count_bytes <= kVecRowBytes && kVecRowBytes % count_bytes == 0,
@@ -467,7 +440,7 @@ static TypePtr DeduceTileGatherCompareType(const std::vector<ExprPtr>& args,
     auto block = std::make_shared<ConstInt>(counts_per_block, DataType::INDEX, rows_expr->span_);
     count_cols = MakeMul(MakeAdd(MakeFloorDiv(MakeSub(rows_expr, one), block), one), block);
   }
-  auto out_cols_expr = std::make_shared<ConstInt>(out_cols, DataType::INDEX, Span::unknown());
+  auto out_cols_expr = std::make_shared<ConstInt>(options.out_cols, DataType::INDEX, Span::unknown());
 
   TileView dst_view;
   dst_view.valid_shape = {valid_rows, out_cols_expr};
@@ -482,7 +455,7 @@ static TypePtr DeduceTileGatherCompareType(const std::vector<ExprPtr>& args,
   cdst_view.valid_shape = {one_expr, valid_rows};
   cdst_view.blayout = TileLayout::row_major;
   std::vector<ExprPtr> cdst_shape = {one_expr, count_cols};
-  auto cdst_type = std::make_shared<TileType>(cdst_shape, count_dtype, std::nullopt, cdst_view);
+  auto cdst_type = std::make_shared<TileType>(cdst_shape, options.count_dtype, std::nullopt, cdst_view);
 
   std::vector<TypePtr> elements{dst_type, cdst_type};
   return std::make_shared<TupleType>(std::move(elements));
