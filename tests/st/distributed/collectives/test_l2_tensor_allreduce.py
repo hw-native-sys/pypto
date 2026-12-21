@@ -280,9 +280,10 @@ def test_chip_allreduce_rejects_wrong_signal_domain(case_run, test_config):
     compiled = case_run.compiled
     inputs = torch.ones((nr, 1, 1024), dtype=torch.float32)
     args = (inputs, torch.tensor([2], dtype=torch.int16), torch.empty_like(inputs))
-    # TensorMap surfaces INVALID_ARGS (-5). HostBuildGraph maps a failed
-    # device completion to ASYNC_REGISTRATION_FAILED (-103).
-    with pytest.raises(RuntimeError, match=r"failed with code -(?:5|103)\b"):
+    # A2/A3 preserves INVALID_ARGS on both runtimes. Only A5 HostBuildGraph
+    # maps a failed device completion to ASYNC_REGISTRATION_FAILED.
+    expected = "100801" if test_config.platform == "a2a3sim" else "(?:5|103)"
+    with pytest.raises(RuntimeError, match=rf"failed with code -{expected}\b"):
         compiled(*args, config=test_config)
 
 

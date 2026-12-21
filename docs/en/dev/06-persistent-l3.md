@@ -79,10 +79,20 @@ invocation the HOST entry resolves each distinct ref through the active
 orchestrator, materializes each member's named buffer and device context, and
 attaches one ordering buffer per distinct domain to a CHIP dispatch.
 HOST orchestration passes distributed windows from the start of their named buffer.
-Submissions sharing a domain can occupy both dispatch frames, including when both
-write the same window. Simpler orders device accesses in submission order. Domain
-release rejects new uses and drains its accepted dispatches before freeing the ordering
-buffers. Worker close drains all accepted dispatches. Cold reload requires callers to
+Two submissions can occupy both frames while sharing a window. On A5 a chip
+can start the next run while a peer still reads the previous run's window.
+For a shared external domain or a repeated persistent internal domain, PyPTO
+passes the earlier native handle as `success_predecessor`. The next graph
+can be prepared early, but its device work waits for success on every rank.
+PyPTO waits for the first successful dispatch before treating its persistent
+domains as reusable. It also waits outside the callback when the next entry
+needs a fresh internal allocation, because a held callback cannot allocate
+device resources.
+Domain release rejects new uses and drains accepted dispatches and their
+active predecessors in submission order before freeing the ordering buffers.
+Waiting for a dependent handle observes the predecessor first and shares
+one timeout budget across both waits. A cancellation retains the original
+failure even after its predecessor's slot has been reused. Worker close drains all accepted dispatches. Cold reload requires callers to
 create the runtime resources and supply the windows again.
 
 An interrupted wait keeps the dispatch arguments and its domain alive. If native cancellation cannot confirm completion, the worker retains them until native teardown succeeds.

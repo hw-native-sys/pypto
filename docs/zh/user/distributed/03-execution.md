@@ -98,8 +98,8 @@ with compiled.prepare() as rt:
 
 ### 值得了解的 `prepare()` 参数
 
-当 Simpler 绑定支持 MPI 且已安装可选的 `mpi4py` 包时，独立的 A3 tensor-map L3 默认使用 Direct MPI。
-较早的 Simpler 版本、编译时未启用 MPI 的绑定以及未安装 `mpi4py` 的环境均使用 mailbox。
+在 Linux 上，当 Simpler 绑定支持 MPI 且已安装可选的 `mpi4py` 包时，独立的 A3 tensor-map L3 默认使用 Direct MPI。
+其他操作系统以及缺少 MPI 支持的环境使用 mailbox。
 两条路径的 `rt.alloc_tensor()` 都返回 `DeviceTensor`。Direct MPI 张量持有 Buffer 句柄和逻辑
 `worker_id`，可传给 `rt.copy_to(device, host)`、
 `rt.copy_from(host, device)` 和 `rt.free_tensor(device)`。拷贝的 Host 端
@@ -146,10 +146,16 @@ with compiled.prepare() as rt:
     second.result()
 ```
 
-同一 worker 上的分发可以共用外部 `DomainTensor` 窗口，包括连续写入同一个窗口。Simpler 按提交顺序执行这些任务。
+同一 worker 上的分发可以共用外部 `DomainTensor` 窗口，包括连续写入同一个窗口。
+当两次分发共享外部通信域或复用持久内部通信域时，PyPTO 会保证所有 rank 上的设备任务按提交顺序执行。
+独立的任务可以使用不同的通信域。所有读取方结束前，请保持共享输入不变，包括 HOST 构图期间。
 其他可变输入和输出 buffer 必须在重叠分发之间保持独立。对应的 `result()` 返回前不得修改或
 释放这些 buffer。只读常驻权重可以共享。关闭 worker 时会按 FIFO 顺序排空所有已接受
 的 handle。诊断用双遍 swimlane 采集仍保持同步，并返回一个已经完成的 handle。
+
+当 worker 或通信域的 `with` 代码块因异常退出时，PyPTO 仍会排空待处理任务。
+后续任务被取消等次生错误会记入日志，调用方收到原始异常。
+正常退出时，排空任务时发现的错误会直接抛给调用方。
 
 ### 常驻张量的所有权
 
@@ -279,8 +285,10 @@ outputs = torch.zeros_like(inputs)
 compiled(inputs, outputs)   # 阻塞直到所有 rank 完成
 ```
 
-one-shot 只接受 host `torch.Tensor` 参数。它会拒绝 `DeviceTensor` 和
-`StackedDeviceTensor`；这两种常驻参数都必须使用 prepared worker。
+one-shot 只接受 host `torch.Tensor` 参数。对于 `pl.Scalar[pl.INT32]` 参数，
+请传入零维 CPU 张量，例如 `torch.tensor(7, dtype=torch.int32)`。
+HOST 入口收到的是标量值 `7`。张量参数会绑定为 Simpler 描述符。
+`DeviceTensor` 和 `StackedDeviceTensor` 需要使用 prepared worker。
 
 ### 持久 Worker（重复派发）
 

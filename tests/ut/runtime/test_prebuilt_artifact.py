@@ -25,6 +25,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import CacheConfig, cache_stats, codegen, ir, passes
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
@@ -173,7 +174,7 @@ def fake_runtime(monkeypatch, device_elf):
             config.ORCHESTRATION,
             [(k, b"kernel bytes" if platform.endswith("sim") else device_elf()) for k in config.KERNELS],
             b"orchestration bytes",
-            "test_runtime",
+            config.RUNTIME_CONFIG.get("runtime", "test_runtime"),
             config.RUNTIME_CONFIG,
         )
 
@@ -343,6 +344,89 @@ def test_promote_all_children_and_restore_readonly(tmp_path, fake_runtime, monke
         assert restored.get_simpler_callable("right").callable == chips["right"][0]
     assert not list(store.root.rglob("__pycache__"))
     assert not (tmp_path / "readonly-runs").exists()
+
+
+def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, fake_runtime, monkeypatch):
+    from pypto._identity import ComponentInputs, ToolchainInputs  # noqa: PLC0415
+    from pypto.backend import pto_backend  # noqa: PLC0415
+    from pypto.jit import _build_identity, _toolchain, decorator  # noqa: PLC0415
+    from pypto.runtime import _device_image  # noqa: PLC0415
+
+    # Keep the installation fixed. Only the effective compiler options change.
+    # Exercise the real toolchain memo, JIT object lookup and on-disk READY lookup.
+    flags = ["-DPTO_RDMA_SUPPORTED", "-DPTO_RDMA_BACKEND_IN_DIE_SUPPORTED"]
+    sdk = SimpleNamespace(incore_compile_cache_token=lambda core: {"flags": list(flags)})
+    compiler = SimpleNamespace(sdk=sdk)
+    component = ComponentInputs(unavailable_reason=None, reported_version="fixed")
+    inventory = ToolchainInputs(component, component, component, component, component)
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: compiler)
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas")
+    monkeypatch.setattr(_build_identity, "discover_builds", lambda *args: inventory)
+    # The fake runtime emits a fixture ELF. Do not load the SDK text extractor
+    # when the public load() path restores that same image from disk.
+    monkeypatch.setattr(_device_image, "extract_device_text", lambda image: image)
+    monkeypatch.setattr(decorator, "_ptoas_available", lambda: True)
+    monkeypatch.setattr(
+        pto_backend,
+        "_run_ptoas",
+        lambda source, target, **kwargs: Path(target).write_text("// external PTOAS output\n"),
+    )
+    assemble = fake_runtime.runner._compile_and_assemble
+    publish = assemble.side_effect
+
+    def compile_with_flags(*args, **kwargs):
+        if "-DPTO_RDMA_BACKEND_IN_DIE_SUPPORTED" not in flags:
+            raise RuntimeError("A3 RDMA kernels require the PTO IN_DIE backend")
+        return publish(*args, **kwargs)
+
+    assemble.side_effect = compile_with_flags
+
+    @pl.jit.incore
+    def transfer(
+        src: pld.DistributedTensor[[1, 64], pl.FP32],
+        dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+        peer: pl.Scalar[pl.INT32],
+    ):
+        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+        session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+        pair = pld.tile.get_async(dst, peer, src, session)
+        pld.system.defer_wait_event(pair[1], session)
+        return pair[0]
+
+    @pl.jit
+    def entry(
+        src: pld.DistributedTensor[[1, 64], pl.FP32],
+        dst: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+        peer: pl.Scalar[pl.INT32],
+    ):
+        return transfer(src, dst, peer)
+
+    config = RunConfig(
+        backend_type=BackendType.Ascend910,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+    )
+    # The unit harness installs pass-dump hooks, which deliberately bypass
+    # persistence. Use the ordinary no-diagnostics context for this cache test.
+    with passes.PassContext([]):
+        identity = _toolchain.capture_toolchain("a2a3", "tensormap_and_ringbuffer")
+        assert identity.usable, identity.failures
+        compiled = entry.compile(config=config)
+        compiled.load()
+        before = cache_stats()
+        entry._artifact_objects.clear()
+        entry.compile(config=config).load()
+        assert cache_stats().ready_hits == before.ready_hits + 1, "must exercise an actual disk READY hit"
+        # Keep the in-memory object and persistent READY files. SDK capability
+        # removal must change identity before either path can return these ELFs.
+        assert assemble.call_count == 1
+        flags.pop()
+        with pytest.raises(RuntimeError, match="IN_DIE backend"):
+            entry.compile(config=config).load()
+        assert cache_stats().ready_hits == before.ready_hits + 1
+        assert assemble.call_count == 2
 
 
 @pytest.mark.parametrize("kind", list(BuildKind))
@@ -962,7 +1046,8 @@ def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_pat
     from pypto.jit._toolchain import SdkRoot, implicit_extern_include_dirs  # noqa: PLC0415
 
     monkeypatch.setitem(sys.modules, "simpler_setup", None)
-    # The compiler may already have imported Simpler in a previous test.
+    # Real compiler regressions may already have imported this adapter. Hide
+    # both import surfaces to model a cold process without the optional SDK.
     monkeypatch.setitem(sys.modules, "pypto.runtime.kernel_compiler", None)
     assert implicit_extern_include_dirs() == ()
     assert implicit_extern_include_dirs("a2a3", "tensormap_and_ringbuffer") == ()
@@ -2242,6 +2327,7 @@ def test_unresolved_linker_dependency_compiles_privately(tmp_path, automatic_jit
 
     from pypto.jit import _persistent, _toolchain  # noqa: PLC0415
 
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
     kernel, builds = automatic_jit_case
     script = tmp_path / "wrapper.so"
     script.write_text(command)

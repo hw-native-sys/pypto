@@ -267,12 +267,15 @@ pushed and popped through the ordinary boundary-move lowering, then assembled
 into private Vec storage. The FIFO finalizer frees each payload after assembly,
 so the number of producer partitions is not limited by the ring depth.
 
-Consumer loads, including loads inside loops or branches, become copies of
-slices of the completed Vec snapshot. Copies preserve the original load's
-independent storage and the original load layout, including column-major `[N, 1]`
-consumers, when tiles are modified in place. For a padded tail, only
-the positive static valid extent is sliced and inserted into a fresh tile with
-the original physical shape; valid-shape metadata keeps the padding invalid.
+Consumer loads, including loads inside loops or branches, copy a window of the
+completed Vec snapshot. Each copy preserves the load's original layout and
+independent storage so in-place updates leave the snapshot intact.
+For a padded tail, the pass copies only the positive static valid region into a
+fresh tile of the requested physical shape and restores its valid shape.
+An ND `TINSERT` checks both physical dimensions of its source. A `tile.slice`
+retains the snapshot's physical dimensions in native code, so when either exceeds
+the destination, the pass first packs the multi-column window with `tile.extract`.
+Single-column windows keep their separate column-major copy path.
 Dynamic or empty consumer valid extents require explicit tile moves. Producer GM stores are
 retained to preserve caller-visible tensor writes; consumer data comes entirely
 from C2V rather than those GM stores. The pass inserts no pipeline barriers or

@@ -124,8 +124,9 @@ directly via `DistributedWorker(compiled)`, importable from
 
 ### `prepare()` Parameters Worth Knowing
 
-Standalone A3 tensor-map L3 uses Direct MPI by default when the installed
-Simpler runtime supports it and the optional `mpi4py` package is installed. Earlier versions, bindings built without MPI development libraries, and environments without `mpi4py` use mailbox.
+On Linux, standalone A3 tensor-map L3 uses Direct MPI by default when the
+installed Simpler runtime supports it and the optional `mpi4py` package is
+installed. Other hosts and installations without MPI support use mailbox.
 `rt.alloc_tensor()` returns a `DeviceTensor` on either transport. Direct MPI
 tensors carry a Buffer handle and logical `worker_id`. Use them with
 `rt.copy_to(device, host)`, `rt.copy_from(host, device)`, and
@@ -186,12 +187,20 @@ with compiled.prepare() as rt:
 ```
 
 External `DomainTensor` windows can be shared across submissions on the same worker,
-including consecutive writes. Simpler executes these runs in submission order.
+including consecutive writes. When two runs share an external domain or reuse
+a persistent internal domain, PyPTO orders their device work across all ranks.
+Use separate domains for independent work. Keep shared input data stable until
+all readers finish, including during HOST graph construction.
 Other mutable input and output buffers must be distinct across overlapping dispatches. Do
 not modify or release those buffers before the corresponding `result()`
 returns. Read-only resident weights may be shared. Closing the worker drains
 all accepted handles in FIFO order. Diagnostic two-pass swimlane capture stays
 synchronous and returns an already-completed handle.
+
+When an exception leaves a worker or communication domain's `with` block,
+cleanup still drains pending runs. PyPTO logs secondary errors such as a
+cancelled successor and propagates the original exception. On normal exit,
+a pending run's failure propagates to the caller.
 
 ### Resident Tensor Ownership
 
@@ -337,9 +346,11 @@ outputs = torch.zeros_like(inputs)
 compiled(inputs, outputs)   # blocks until all ranks finish
 ```
 
-One-shot execution accepts host `torch.Tensor` parameters only. It rejects
-`DeviceTensor` and `StackedDeviceTensor`; use a prepared worker for either
-resident type.
+One-shot execution accepts host `torch.Tensor` arguments only. For a
+`pl.Scalar[pl.INT32]` parameter, pass a zero-dimensional CPU tensor such as
+`torch.tensor(7, dtype=torch.int32)`. The HOST entry receives the scalar
+value `7`. Tensor parameters are bound to Simpler descriptors.
+Use a prepared worker for `DeviceTensor` and `StackedDeviceTensor`.
 
 ### Persistent Worker (Repeated Dispatch)
 

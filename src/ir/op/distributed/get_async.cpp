@@ -186,13 +186,14 @@ REGISTER_OP("pld.tensor.get_async_event")
 
 REGISTER_OP("pld.tile.get_async")
     .set_description(
-        "Submit a single-peer GET using an existing URMA session and return (destination, completion event). "
+        "Submit a single-peer GET using an existing session and return (destination, completion event). "
         "The source must be in the session's remote window. The destination may be any dense local GM view.")
     .set_op_category("DistributedOp")
     .add_argument("dst", "Local GM destination tensor")
     .add_argument("peer", "Remote rank")
     .add_argument("src", "Remote window-bound source tensor")
-    .add_argument("session", "URMA session for the source communication domain")
+    .add_argument("session", "Async session for the source communication domain")
+    .add_argument("scratch", "Optional compiler-owned RDMA UB scratch, absent from the public API")
     .set_attr<int>("cqe_policy")
     .set_attr<int>("submit_mode")
     .set_attr<int>("batch_size")
@@ -204,10 +205,12 @@ REGISTER_OP("pld.tile.get_async")
     .set_arg_effect(1, ArgEffect::Read)
     .set_arg_effect(2, ArgEffect::Read)
     .set_mutable_session_arg(3)
+    .set_arg_effect(4, ArgEffect::ReadWrite)
+    .set_workspace_arg(4)
     .set_write_channel(WriteChannel::Dma)
     .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
       const std::string name = "pld.tile.get_async";
-      CHECK(args.size() == 4) << name << " requires (dst, peer, src, session)";
+      CHECK(args.size() == 4 || args.size() == 5) << name << " requires (dst, peer, src, session)";
       int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
       int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
       CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << "invalid cqe_policy";
@@ -218,6 +221,7 @@ REGISTER_OP("pld.tile.get_async")
           << "batch_size must be nonnegative and nonzero for deferred submission";
       ValidateGetEndpoints(args, name, true);
       CHECK(IsA<AsyncSessionType>(args[3]->GetType())) << name << " expects an AsyncSession";
+      if (args.size() == 5) CHECK(IsA<TileType>(args[4]->GetType())) << name << " expects UB scratch";
       return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});
     });
 

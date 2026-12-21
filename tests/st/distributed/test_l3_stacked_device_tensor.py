@@ -212,8 +212,8 @@ class TestL3StackedDeviceTensor:
 
         # Check the runtime's API before starting a worker. A regression in
         # PyPTO's transport selection must still fail the assertions below.
-        if "device_ips" not in signature(Worker).parameters:
-            pytest.skip("requires a Simpler runtime with default L3 Direct MPI")
+        if sys.platform != "linux" or "device_ips" not in signature(Worker).parameters:
+            pytest.skip("requires Linux and a Simpler runtime with default L3 Direct MPI")
         pytest.importorskip("mpi4py")
         if not hasattr(_task_interface, "_MpiDirectProgress"):
             pytest.skip("requires a Simpler binding built with MPI development libraries")

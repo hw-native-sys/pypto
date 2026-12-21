@@ -221,10 +221,12 @@ C2V 等待位于 PIPE_V，而 GM load 位于 MTE2。因此本 Pass 将完整、�
 改写为真正的 C2V 数据传输。每个 Acc 分区通过普通跨核 move 的 lowering 生成 push/pop，
 随后组装到私有 Vec 存储。FIFO finalizer 在组装后释放该分区，分区数量不受环深度限制。
 
-消费者的 load（包括循环或分支内的 load）改为从完整 Vec 快照切片并复制。复制保留原 load
-独立存储及原 load 的布局（包括列主序的 `[N, 1]` 消费者），原地修改 tile 不会破坏快照。
-带 padding 的尾块仅切片正的静态有效区域，
-再插入保持原物理形状的新 tile，并恢复 valid-shape 元数据，使 padding 保持无效。动态或空的
+消费者的 load（包括循环或分支内的 load）改为从完整 Vec 快照复制一个窗口。每份副本保留
+原 load 的布局与独立存储，原地修改 tile 不会破坏快照。
+对于带 padding 的尾块，Pass 只将各维均为正的静态有效区域复制到原物理形状的新 tile 中，
+再恢复其有效形状。ND `TINSERT` 会检查源 tile 的两个物理维度。由于 `tile.slice` 在原生
+代码中保留快照的物理行列数，只要其中一维超过目标，Pass 就先用 `tile.extract` 将多列窗口
+复制到紧凑的独立 tile 中。单列窗口保留原有的列主序复制路径。动态或空的
 消费者有效区域需要显式 tile move。生产侧 GM store 保留，以维持调用方可见
 的张量写入；消费者的数据完全来自 C2V，不依赖这些 GM store。Pass 不插入流水线 barrier 或
 set/wait 指令。

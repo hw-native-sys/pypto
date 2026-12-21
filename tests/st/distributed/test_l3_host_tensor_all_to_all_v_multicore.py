@@ -44,7 +44,8 @@ Two further cases close RFC #2521 §13.3's observability ask from the device log
 * **The submit width is ``B``, never ``L``, and over-capacity is atomic** —
   ``test_rejects_over_capacity_admission`` asks for a ``B`` above the device's
   AIV count with ``L != B``, and asserts the runtime's own submit-time message:
-  ``require_sync_start block_num=B > limit=<aiv_count>`` with ``FATAL(code=7)``.
+  ``require_sync_start block_num=B > limit=<aiv_count>`` with the platform's
+  ``REQUIRE_SYNC_START_INVALID`` code (100301 on A2/A3, 7 on A5).
   That is the width the runtime was about to launch, and the failure happens *at
   submit*, before any block is admitted.
 
@@ -812,8 +813,9 @@ class TestL3HostTensorAllToAllVMulticore:
         signal_outputs = torch.zeros((nr, nr, signal_stride), dtype=torch.int32)
 
         log_root, before = _snapshot_logs()
-
-        with pytest.raises(RuntimeError):
+        code = 100301 if test_config.platform in ("a2a3", "a2a3sim") else 7
+        match = rf"failed with code -{code}\b" if test_config.platform.endswith("sim") else None
+        with pytest.raises(RuntimeError, match=match):
             compiled(
                 inputs,
                 send_counts,
@@ -823,12 +825,13 @@ class TestL3HostTensorAllToAllVMulticore:
                 config=RunConfig(platform=test_config.platform),
             )
 
-        lines = _new_log_lines(log_root, before)
-        if log_root is None:
-            return  # the raise itself is the evidence when no log dir was exported
+        if log_root is None or test_config.platform.endswith("sim"):
+            return  # Only hardware publishes the DFX records to the exported device log directory.
 
-        assert any("FATAL(code=7)" in line and "require_sync_start" in line for line in lines), (
-            f"{label}: no 'FATAL(code=7) ... require_sync_start' line among {len(lines)} new log line(s)"
+        lines = _new_log_lines(log_root, before)
+        fatal = f"FATAL(code={code})"
+        assert any(fatal in line and "require_sync_start" in line for line in lines), (
+            f"{label}: no '{fatal} ... require_sync_start' line among {len(lines)} new log line(s)"
         )
         assert any(f"require_sync_start block_num={admitted} > limit=" in line for line in lines), (
             f"{label}: the rejected width is not B={admitted}; "
