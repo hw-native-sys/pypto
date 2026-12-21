@@ -13,6 +13,7 @@
 #define SRC_IR_TRANSFORMS_UTILS_ASYNC_COMPLETION_H_
 
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -54,6 +55,18 @@ class AsyncHandleDefinitions {
     return definition;
   }
 
+  // Diagnostics point through aliases to the constructor, even when two
+  // handles have identical contexts. The use site is the diagnostic span.
+  std::string DescribeSession(const ExprPtr& operand) {
+    const auto session = Resolve(operand);
+    auto var = AsVarLike(session.identity);
+    std::string description = var ? "'" + var->name_hint_ + "'" : "session";
+    if (session.value && session.value->span_.is_valid()) {
+      description += " created at " + session.value->span_.to_string();
+    }
+    return description;
+  }
+
   Definition EventProducer(const ExprPtr& event) {
     auto field = As<TupleGetItemExpr>(Resolve(event).value);
     return field && field->index_ == 1 ? Resolve(field->tuple_) : Definition{};
@@ -82,8 +95,8 @@ EventTransferClassification ClassifyEventTransfers(const StmtPtr& body);
 
 /// As `ClassifyEventTransfers`, but raises on a handle defect.
 ///
-/// For callers that run *after* `AsyncHandleProvenance` has been verified, where such a defect
-/// is a compiler bug rather than input. A verifier must use `ClassifyEventTransfers` instead:
+/// The materializer calls this on the original session definitions before any substitution.
+/// A verifier must use `ClassifyEventTransfers` instead:
 /// raising from one property verifier would hide every diagnostic another one meant to report.
 std::unordered_set<const Var*> CollectDeferredEventTransfers(const StmtPtr& body);
 }  // namespace pypto::ir

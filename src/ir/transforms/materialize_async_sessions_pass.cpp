@@ -81,7 +81,8 @@
  *
  * The pass owns the whole session lifetime, in this order:
  *
- *  1. ``SessionMaterializer`` merges equal-keyed constructions.
+ *  1. Classify completion on the original definitions, then let ``SessionMaterializer``
+ *     merge equal-keyed constructions. The classification is keyed by transfer result.
  *  2. ``SessionConsumerBinder`` stamps each submission's completion mode and gives an
  *     event-only ``wait_event`` the session its transfer was issued on. It runs last so a
  *     binding names the session that survived stage 1, never one just dropped.
@@ -518,8 +519,8 @@ class SessionMaterializer : public IRMutator {
  */
 class SessionConsumerBinder : public IRMutator {
  public:
-  explicit SessionConsumerBinder(const StmtPtr& body)
-      : definitions_(body), deferred_(CollectDeferredEventTransfers(body)) {}
+  SessionConsumerBinder(const StmtPtr& body, const std::unordered_set<const Var*>& deferred)
+      : definitions_(body), deferred_(deferred) {}
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -588,7 +589,7 @@ class SessionConsumerBinder : public IRMutator {
   const Var* current_lhs_ = nullptr;
   AsyncHandleDefinitions definitions_;
   std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
-  std::unordered_set<const Var*> deferred_;
+  const std::unordered_set<const Var*>& deferred_;
 };
 
 }  // namespace
@@ -612,6 +613,13 @@ Pass MaterializeAsyncSessions() {
       // make_session calls to merge, so stage 2 -- which exists for submissions -- is skipped
       // there rather than the whole pass.
       const bool has_submissions = IsInCoreType(func->func_type_);
+
+      // Classify on the authored handles even when pass verification is disabled.
+      // Substitution could otherwise turn wait_event(e, wrong) into a valid pair.
+      // Only session Vars are replaced, so the result tuple Vars that identify
+      // deferred submissions remain valid keys for the binder after the merge.
+      std::unordered_set<const Var*> deferred;
+      if (has_submissions) deferred = CollectDeferredEventTransfers(func->body_);
 
       // Stage 1: collapse equal-keyed constructions. The carve-out is computed on the same
       // body, because a session is excluded from merging by what its consumer carries.
@@ -638,7 +646,7 @@ Pass MaterializeAsyncSessions() {
 
       // Stage 2: bind consumers to the sessions that survived stage 1.
       if (has_submissions) {
-        SessionConsumerBinder consumers(body);
+        SessionConsumerBinder consumers(body, deferred);
         body = consumers.VisitStmt(body);
       }
 

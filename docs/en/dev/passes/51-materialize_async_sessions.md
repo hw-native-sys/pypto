@@ -4,7 +4,10 @@
 
 ## Stages
 
-The pass runs two ordered stages over each function body.
+For each InCore body, the pass first checks event ownership and records deferred
+submissions by their result tuple. It does so even when automatic property checks
+are disabled. Replacing a session leaves these tuple definitions intact.
+The two rewriting stages then run in order.
 
 | Stage | What it does | Why the order matters |
 | ----- | ------------ | --------------------- |
@@ -36,9 +39,12 @@ The pass removes calls only. It does not clone or create a session, preserving `
 
 Runs immediately after [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md) and before [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md). At this point the domain and engine are known, and the host dispatch structure that needs the session identity is still present.
 
-It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProvenance`. The first is produced by `FlattenCallExpr` in the common tensor prefix and is what guarantees every session operand is already a `Var`; the other two are produced by `MaterializeCommDomainScopes`, and `AsyncHandleProvenance` is what guarantees each event has a unique, statically traceable consumer, which stage 2's classification reads.
+It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProvenance`. The first is produced by `FlattenCallExpr` in the common tensor prefix and is what guarantees every session operand is already a `Var`; the other two are produced by `MaterializeCommDomainScopes`, and `AsyncHandleProvenance` is what guarantees each event has a unique, statically traceable consumer, whose completion mode is stamped in stage 2.
 
-`AsyncHandleProvenance`'s event/session pairing check must run **before** this pass deduplicates. A GET submitted on `s1` followed by `wait_event(e, s2)` has to be reported even when `s1` and `s2` share a reuse key; merging first would rewrite `s2` to `s1` and erase the mismatch. `MaterializeCommDomainScopes` produces that property one slot earlier, which is what keeps the distinction visible.
+`AsyncHandleProvenance`'s event/session pairing check must run **before** this pass deduplicates. A GET submitted on `s1` followed by `wait_event(e, s2)` has to be reported even when `s1` and `s2` share a reuse key; merging first would rewrite `s2` to `s1` and erase the mismatch. The pipeline normally checks this after `MaterializeCommDomainScopes`. A standalone
+`MaterializeAsyncSessions` invocation checks the original definitions too.
+When a wait names the wrong session through an alias, the diagnostic identifies
+the wait and both constructors when source locations are available.
 
 `MaterializeDistTensorCtx`, which runs later, keeps the check that a submission's session and its remote window come from the same `DistributedTensor` parameter. That check needs that pass's communication-context plan; the session itself does not, which is why the two are separated.
 

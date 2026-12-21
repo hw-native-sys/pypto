@@ -4,7 +4,9 @@
 
 ## 阶段
 
-Pass 对每个函数体依次运行两个阶段。
+对于每个 InCore 函数体，Pass 先校验事件归属，并以提交的结果元组为键记录延迟完成的提交。
+即使关闭自动属性校验也会执行此检查。替换 session 不会改变这些元组的定义。
+随后依次执行两个改写阶段。
 
 | 阶段 | 作用 | 顺序的意义 |
 | ---- | ---- | ---------- |
@@ -36,9 +38,11 @@ Pass 只删除调用，不会复制或新建 session，从而保留 `make_sessio
 
 紧跟 [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)，并在 [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 之前运行。此时通信域和 engine 已确定，而需要保留 session 身份的 host dispatch 结构尚未被降低。
 
-Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandleProvenance`。第一个由公共 tensor 前缀中的 `FlattenCallExpr` 产生，保证每个 session 参数已经是 `Var`；后两个由 `MaterializeCommDomainScopes` 产生，其中 `AsyncHandleProvenance` 保证每个 event 都有唯一且可静态追溯的消费者，这正是阶段 2 的判定所依赖的。
+Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandleProvenance`。第一个由公共 tensor 前缀中的 `FlattenCallExpr` 产生，保证每个 session 参数已经是 `Var`；后两个由 `MaterializeCommDomainScopes` 产生，其中 `AsyncHandleProvenance` 保证每个 event 都有唯一且可静态追溯的消费者，阶段 2 据此标记完成模式。
 
-`AsyncHandleProvenance` 的 event/session 配对检查必须在本 Pass 去重**之前**运行。在 `s1` 上提交的 GET 后跟 `wait_event(e, s2)`，即使 `s1` 与 `s2` 的复用 key 相同也必须被报告；若先合并，`s2` 会被改写为 `s1`，这一不匹配就被抹掉了。`MaterializeCommDomainScopes` 在前一个槽位产生该属性，正是这一点让该区分仍然可见。
+`AsyncHandleProvenance` 的 event/session 配对检查必须在本 Pass 去重**之前**运行。在 `s1` 上提交的 GET 后跟 `wait_event(e, s2)`，即使 `s1` 与 `s2` 的复用 key 相同也必须被报告；若先合并，`s2` 会被改写为 `s1`，这一不匹配就被抹掉了。流水线通常在 `MaterializeCommDomainScopes` 之后检查这一属性。
+单独调用 `MaterializeAsyncSessions` 时也会检查原始定义。
+如果等待操作通过别名引用了错误的 session，且源码位置信息可用，诊断会标明等待操作与两个构造点的位置。
 
 在其之后运行的 `MaterializeDistTensorCtx` 仍然负责检查提交的 session 与其远端 window 是否来自同一个 `DistributedTensor` 参数。该检查需要那个 Pass 的通信上下文计划，而 session 本身不需要——这正是两者分离的原因。
 
