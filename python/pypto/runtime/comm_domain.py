@@ -9,8 +9,9 @@
 
 """Worker-owned communication domains and their logical, named windows."""
 
+import logging
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -39,6 +40,17 @@ _WINDOW_DTYPES = (
     DataType.UINT32,
     DataType.UINT64,
 )
+
+
+def _cleanup_on_exit(cleanup: Callable[[bool], None], exc: BaseException | None) -> None:
+    """Drain pending runs without replacing a failure already raised by the caller's block."""
+    if exc is None:
+        cleanup(False)
+        return
+    try:
+        cleanup(True)
+    except Exception:  # noqa: BLE001 - a cancelled successor must not mask its predecessor's error
+        logging.getLogger(__name__).exception("Secondary failure while draining or releasing L3 resources")
 
 
 @dataclass(frozen=True)
@@ -191,8 +203,10 @@ class CommDomain:
         self._require_live()
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
-        self.release()
+    def __exit__(self, _exc_type: Any, exc: BaseException | None, _tb: Any) -> None:
+        _cleanup_on_exit(
+            lambda unwinding: self._worker._release_external_domain(self, unwinding=unwinding), exc
+        )
 
     def _free(self) -> None:
         self._state = DomainState.CLOSING

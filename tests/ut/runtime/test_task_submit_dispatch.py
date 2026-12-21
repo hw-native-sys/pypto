@@ -46,6 +46,9 @@ if str(_ST_DIR) not in sys.path:
     sys.path.insert(0, str(_ST_DIR))
 
 test_runner = importlib.import_module("harness.core.test_runner")
+# The lease module saves the original dispatch function at import time.
+# Load it before prepared-case tests patch execute_artifact_dir.
+worker_lease = importlib.import_module("harness.worker_lease")
 
 
 @pytest.fixture(autouse=True)
@@ -955,11 +958,10 @@ class TestSessionWorkerLease:
 
     @pytest.fixture
     def lease_mod(self):
-        mod = importlib.import_module("harness.worker_lease")
         try:
-            yield mod
+            yield worker_lease
         finally:
-            mod.shutdown_worker_lease()
+            worker_lease.shutdown_worker_lease()
 
     @staticmethod
     def _compiled_case(platform: str) -> SimpleNamespace:
