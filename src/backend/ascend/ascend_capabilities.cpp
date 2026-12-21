@@ -367,8 +367,8 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
       return result;
     });
   }
-  for (const auto* name :
-       {"pld.system.make_session", "pld.system.wait_event", "pld.system.defer_wait_event"}) {
+  for (const auto* name : {"pld.system.make_session", "pld.system.set_session_config",
+                           "pld.system.wait_event", "pld.system.defer_wait_event"}) {
     backend.RegisterOpSupportRule(name, [&backend, name](const auto&) { return Unsupported(backend, name); });
   }
   for (const auto* name : {"tile.sin", "tile.cos", "tile.select", "tile.scatter_update", "tile.aiv_shard",

@@ -205,34 +205,13 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
   return SessionCall{assign->var_, call};
 }
 
-/// Session Vars read by a submission that carries explicit controls.
+/// Exclude sessions with explicit policy from constructor reuse. A setter changes
+/// the policy seen by every alias, even when it restores construction defaults.
+/// Tile overrides are scoped to a post, but staged requests and batch counts
+/// still belong to the original queue. Neither kind of control can be merged.
 ///
-/// The controls are *session state*, not per-call arguments: PTOAS writes them onto the
-/// session (`ptoas_urma_prepare`) and never restores them, and codegen binds that session
-/// as `pto::comm::AsyncSession&` so every submission shares one instance. `can_submit`,
-/// the runtime's guard on the deferred path, admits a session only while `submitMode`,
-/// `cfg.urma.cqePolicy` and `rt.urma.batchWqeCount` hold their defaults.
-///
-/// Two of those three are neutralised downstream, which is why this is a conservative
-/// exclusion rather than a fix for a live defect: `pypto_urma_gather_put` resets
-/// `cqePolicy`, `submitMode` and `batchSize` before every deferred submission
-/// (`pypto_urma_set_deferred_defaults`), and a merged controlled/deferred pair passes on
-/// hardware. What it does *not* reset is `rt.urma.batchWqeCount` -- correctly, since
-/// dropping a pending batch count would lose submissions -- so that accumulator is the one
-/// piece of state a merge can still carry across. Declining to merge keeps this independent
-/// of an adapter detail that is not a contract.
-///
-/// Both halves of the test come from the operator registry rather than a hard-coded name:
-///   - `GetMutableSessionArg()` names the operand whose session state a submission may
-///     change for both Tensor events and Tile transfers.
-///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tile.get_async`
-///     and `pld.tile.put_async` register exactly `cqe_policy`, `submit_mode` and
-///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
-///     uses to force `wait_event` (`type_check_pass.cpp`), and the two cannot drift apart.
-///     Testing a hand-picked subset of the three would miss `cqe_policy`, which alone is
-///     enough to make `can_submit` reject the session.
-/// A submission op added later is covered without editing this pass, and an op carrying an
-/// unrelated kwarg is merely excluded — declining to merge is always correct.
+/// Record setters separately to route their ordinary submissions through the
+/// session-reading adapter. A legacy Tile override still supplies its own tuple.
 class ControlledSessionCollector : public IRVisitor {
  public:
   void VisitStmt_(const AssignStmtPtr& op) override {
@@ -254,7 +233,14 @@ class ControlledSessionCollector : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& op) override {
-    Record(op->op_, op->args_, !op->kwargs_.empty());
+    if (IsOp(op, "pld.system.set_session_config")) {
+      // Even a setter with all fields omitted writes the complete default policy.
+      if (!op->args_.empty()) {
+        if (auto session = AsVarLike(op->args_.front())) setters_.push_back(session.get());
+      }
+    } else {
+      Record(op->op_, op->args_, !op->kwargs_.empty());
+    }
     IRVisitor::VisitExpr_(op);
   }
 
@@ -272,9 +258,13 @@ class ControlledSessionCollector : public IRVisitor {
   /// `KeyOf` tests the `make_session` result, so excluding only the operand would miss an
   /// aliased session and merge it anyway. Excluding the whole chain makes the two agree
   /// whichever `Var` the binding happens to use.
-  [[nodiscard]] std::unordered_set<const Var*> Resolve() const {
+  [[nodiscard]] std::unordered_set<const Var*> Configured() const { return Resolve(setters_); }
+  [[nodiscard]] std::unordered_set<const Var*> Controlled() const { return Resolve(operands_); }
+
+ private:
+  std::unordered_set<const Var*> Resolve(const std::vector<const Var*>& operands) const {
     std::unordered_set<const Var*> excluded;
-    for (const auto* operand : operands_) {
+    for (const auto* operand : operands) {
       // `excluded` doubles as the visited set, so a loop-carried alias cycle terminates
       // and a shared chain prefix is walked once.
       for (const auto* var = operand; var != nullptr && excluded.insert(var).second;) {
@@ -285,7 +275,6 @@ class ControlledSessionCollector : public IRVisitor {
     return excluded;
   }
 
- private:
   /// Note the session operand of `op` when it is a submission carrying explicit controls.
   void Record(const OpPtr& op, const std::vector<ExprPtr>& args, bool has_controls) {
     if (!has_controls) return;
@@ -294,6 +283,7 @@ class ControlledSessionCollector : public IRVisitor {
     if (auto session = AsVarLike(args[*index])) operands_.push_back(session.get());
   }
 
+  std::vector<const Var*> setters_;
   std::vector<const Var*> operands_;
   std::unordered_map<const Var*, const Var*> alias_of_;
 };
@@ -519,8 +509,9 @@ class SessionMaterializer : public IRMutator {
  */
 class SessionConsumerBinder : public IRMutator {
  public:
-  SessionConsumerBinder(const StmtPtr& body, const std::unordered_set<const Var*>& deferred)
-      : definitions_(body), deferred_(deferred) {}
+  SessionConsumerBinder(const StmtPtr& body, const std::unordered_set<const Var*>& deferred,
+                        const std::unordered_set<const Var*>& configured)
+      : definitions_(body), deferred_(deferred), configured_(configured) {}
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -560,6 +551,17 @@ class SessionConsumerBinder : public IRMutator {
     // and a null `current_lhs_` classifies as "wait" by the same lookup.
     const std::string mode = deferred_.count(current_lhs_) != 0 ? kCompletionModeDefer : kCompletionModeWait;
     auto attrs = call->attrs_;
+    // Configured handles are never merged. Resolve the use too: a sibling alias
+    // need not occur on the setter's own path back to the constructor.
+    attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                               [](const auto& attr) { return attr.first == kAttrUrmaSessionConfig; }),
+                attrs.end());
+    if (!configured_.empty()) {
+      auto session = AsVarLike(definitions_.Resolve(call->args_[session_index]).identity);
+      if (configured_.count(session.get())) {
+        attrs.emplace_back(kAttrUrmaSessionConfig, true);
+      }
+    }
     auto entry = std::find_if(attrs.begin(), attrs.end(),
                               [](const auto& attr) { return attr.first == kAttrTileTransferCompletionMode; });
     if (entry != attrs.end()) {
@@ -590,6 +592,7 @@ class SessionConsumerBinder : public IRMutator {
   AsyncHandleDefinitions definitions_;
   std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
   const std::unordered_set<const Var*>& deferred_;
+  const std::unordered_set<const Var*>& configured_;
 };
 
 }  // namespace
@@ -626,7 +629,9 @@ Pass MaterializeAsyncSessions() {
       auto body = func->body_;
       ControlledSessionCollector collector;
       collector.VisitStmt(body);
-      const auto controlled = collector.Resolve();
+      auto controlled = collector.Controlled();
+      const auto configured = collector.Configured();
+      controlled.insert(configured.begin(), configured.end());
 
       // Resolve each session to the window it was built from. Aliases, views, writebacks,
       // tuple elements and callee returns are handled by the shared DistParamAliasCollector;
@@ -646,7 +651,7 @@ Pass MaterializeAsyncSessions() {
 
       // Stage 2: bind consumers to the sessions that survived stage 1.
       if (has_submissions) {
-        SessionConsumerBinder consumers(body, deferred);
+        SessionConsumerBinder consumers(body, deferred, configured);
         body = consumers.VisitStmt(body);
       }
 

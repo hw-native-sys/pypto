@@ -53,12 +53,13 @@ constexpr SessionConsumer kCompletionConsumers[] = {
     {"pld.system.defer_wait_event", 1},
 };
 
-/// Index of `op`'s session operand, whether it is a submission or a completion.
+/// Index of `op`'s session operand, for configuration, submission and completion.
 ///
 /// A submission is resolved through `set_mutable_session_arg`, the same registry declaration
 /// MaterializeAsyncSessions keys on, so the pass and this verifier cannot disagree about which
 /// operand is the session.
 [[nodiscard]] std::optional<size_t> SessionOperand(const CallPtr& op) {
+  if (IsOp(op, "pld.system.set_session_config") && !op->args_.empty()) return 0;
   if (auto index = SubmissionSessionIndex(op->op_, op->args_.size())) return index;
   for (const auto& consumer : kCompletionConsumers) {
     if (IsOp(op, consumer.op_name) && consumer.session_arg_index < op->args_.size()) {

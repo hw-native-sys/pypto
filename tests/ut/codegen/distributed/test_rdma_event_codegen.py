@@ -153,6 +153,15 @@ def test_rdma_wait_is_followup_scope():
         PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program(completion="wait"))
 
 
+@pytest.mark.parametrize("control", ["", "batch_size=8"])
+def test_rdma_rejects_urma_session_config_through_alias(control):
+    # Even an empty setter resets URMA policy. An alias of an RDMA session
+    # must retain its engine, including after its transfer was deferred.
+    source = program(extra=f"alias = session\n        alias.set_config({control})")
+    with pytest.raises((ValueError, Error), match="set_session_config requires an URMA session"):
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source)
+
+
 @pytest.mark.parametrize(
     "control",
     ["cqe_policy=pld.UrmaCqePolicy.OneCqe", "submit_mode=pld.AsyncSubmitMode.Immediate", "batch_size=1"],

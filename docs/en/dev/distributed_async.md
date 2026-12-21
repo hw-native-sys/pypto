@@ -34,7 +34,7 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 `pld.tensor.get_async_event(dst, peer, src, session=s)` and
 `pld.tensor.put_async_event(dst, peer, src, session=s)` use the same A5 emitters as their Tile counterparts.
 Build `s` from the remote endpoint (GET source or PUT destination). Each operation returns a destination
-alias and one event. The Tensor calls use default controls and accept dense, equal-shaped GM views
+alias and one event. The Tensor calls read session policy and accept dense, equal-shaped GM views
 of the same dtype. Lowering uses their offsets directly and preserves one completion owner per event.
 
 Both endpoints require row-major ND layout. Explicit strides must be static and match the dense
@@ -44,7 +44,27 @@ views independently of the subregion rules above.
 
 `pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
 
-For native GET and Gather PUT submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
+### Session policy
+
+`s.set_config(...)` and `pld.system.set_session_config(s, ...)` lower to the same ordered statement.
+Construction and every setter use `OneCqe`, `Immediate` and `UINT32_MAX` for omitted fields.
+An explicit `batch_size` must be an integer in `[0, INT32_MAX]` and positive for either deferred mode.
+A setter preserves the queue cursor, staged requests, counters and unconfirmed prefix. It issues no request.
+All aliases observe the write. If paths or loop iterations disagree, write the policy before submitting again.
+
+`Defer` compares the accumulated count on each affected queue with the current threshold.
+`DeferAndSubmit` publishes the batch. A wait preserves configuration and never publishes staged work.
+A `NoCqe` event cannot be consumed, even after a later setter selects `Final`.
+The caller must publish and wait on a covering payload-bearing `Final` on the same session and queue.
+Only implicit default submissions allow `defer_wait_event`, including when a subsequent setter precedes the defer.
+Explicit Tile controls apply a complete tuple for one post, then the persistent policy resumes.
+
+On A5 both directions pass the session by reference. For 15 prefix PUTs and one final row,
+the generated loop has one setter before it and one after it. The submit helper takes no
+policy arguments and performs no configuration stores on this path. The compiler may unroll the loop.
+Use the matched `tile_put_rows` and `session_put_rows` cases in `test_l3_urma_async.py` to check status
+and receiver data independently. The `session_get_batch_commit` case stages a GET below 8, changes the
+threshold to 2, posts another GET and checks both waits after publication.
 
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
@@ -60,7 +80,7 @@ and calls `simpler::urma::wait_native_event` with the original session and event
 the AIV advance the queues before the ISA checks their published tails. Check the Boolean
 result before using the data. A failed post or an unpublished completion target returns false.
 
-Choose one completion operation per event. With `pld.system.wait_event(event)` or
+Choose one completion operation per waitable event. With `pld.system.wait_event(event)` or
 `pld.system.wait_event(event, session)`, the issuing AIV waits on the native
 `TPUT_ASYNC` event. A successful wait lets the kernel reuse `src`. The receiver
 still needs cross-rank synchronization before reading the data. With
@@ -150,6 +170,8 @@ backing allocation is rejected instead of compiling. The task owns completion fo
 AIV can wait on or hand off to the task. Multi-SGE transfers remain future work.
 
 ## URMA session reuse
+
+Explicit Tile controls or any session setter disable automatic reuse, including after a reset.
 
 The compiler may reuse a `pld.system.make_session` result for later calls with the same engine and the same originating window in one function — the distributed tensor the session's context was queried from, so two separate `pld.system.get_comm_ctx(w)` queries on one window share a session. A session is peer-independent, so one session can serve submissions to multiple peers. This optimization removes duplicate constructions without moving a construction site: a session created in a branch or loop remains local to that region, and sessions are not reused across lane-changing scopes or functions. The user still gets one completion event per async submission and must complete each event according to the explicit-session API contract.
 

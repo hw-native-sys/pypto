@@ -33,6 +33,7 @@ from .system_ops import (
     num_workers,
     rank,
     rank_idx,
+    set_session_config,
     wait_event,
     world_size,
 )
@@ -70,6 +71,7 @@ __all__ = [
     "reduce_scatter",
     "remote_load",
     "wait_event",
+    "set_session_config",
     "system_ops",
     "tensor_ops",
     "tile_ops",

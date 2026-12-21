@@ -231,10 +231,27 @@ PUT 使用 `window, sent = pld.tensor.put_async_event(window, peer, src, session
 例如，形状为 `[1, 32]` 的视图要求步长为 `[32, 1]`。
 本地端可以是普通 GM。在同一 AIV 上，可以为该窗口的不同 peer 和视图复用 session。
 
-每个事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
-检查 `pld.system.wait_event(event)` 返回的布尔值。也可以通过
+每个可等待事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
+检查 `pld.system.wait_event(event)` 返回的布尔值。隐式默认提交也可以通过
 `pld.system.defer_wait_event(event)` 将完成责任移交给任务，此时缓冲区必须保持有效直至任务退役。
-接收方读取 PUT 结果前仍需跨 rank 同步。若需控制提交策略，请使用下面的 Tile 接口。
+接收方读取 PUT 结果前仍需跨 rank 同步。通过 `s.set_config(...)` 或 `pld.system.set_session_config(s, ...)` 设置后续 PUT 和 GET 的策略。
+每次配置均写入所有字段，省略项分别取初始值 `OneCqe`、`Immediate` 和 `UINT32_MAX`。
+配置保留暂存请求，不触发队列发布。
+
+在同一 peer 的同一队列上，令 `left` 和 `right` 为 `window` 的两个不重叠视图。
+第二次 PUT 携带最后一段数据并发布两次写入。
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(window))
+s.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=16)
+pld.tensor.put_async_event(left, peer, first, session=s)
+s.set_config(cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+_, done = pld.tensor.put_async_event(right, peer, second, session=s)
+ok = pld.system.wait_event(done)
+```
+
+第一个事件无需消费。复用任一源前先检查 `ok`，接收方读取任一视图前仍需跨 rank 同步。
+等待后配置继续有效。调用 `s.set_config()` 显式恢复默认值。单次覆盖可使用 Tile 控制参数。
 
 使用远端源窗口的上下文调用 `pld.system.make_session` 创建 ISA session。`pld.tile.get_async` 的本地目的可以是普通 GM 或任意域的窗口。每次调用可通过 `pld.UrmaCqePolicy` 和 `pld.AsyncSubmitMode` 设置 CQE 和提交策略。
 
@@ -293,7 +310,7 @@ PUT 处于同一个 `@pl.jit.incore` kernel 中。若要推广到两个以上的
 orchestration 中接受。`tests/st/distributed/test_l3_urma_async.py` 中两种形态都有：
 两 rank 形态见 `rendezvous`，全 rank 形态见 `rendezvous_readback`。
 
-调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 或 PUT 完成责任交给 task，省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
+调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 或 PUT 完成责任交给 task，使用未配置过的 session 并省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
 
 ## Put 和 Get (`pld.tensor.*`)
 

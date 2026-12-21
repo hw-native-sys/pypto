@@ -377,6 +377,9 @@ int main() {
     session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::Final;
     session.submitMode = pto::comm::AsyncSubmitMode::DEFER_AND_SUBMIT;
     session.batchSize = 4;
+    pto::comm::expected_policy = pto::comm::urma::UrmaCqePolicy::OneCqe;
+    pto::comm::expected_mode = pto::comm::AsyncSubmitMode::IMMEDIATE;
+    pto::comm::expected_batch = UINT32_MAX;
     pto::comm::native_posts = 0;
     pto::comm::fail_post = false;
     auto put = [&](float* dst) {
@@ -417,6 +420,18 @@ int main() {
     assert(!pypto_urma_wait_event(&raw_args, put(remote), session));
     assert(pto::comm::native_posts == 6 && submissions == 3);
     simpler::urma::poll_ok = true;
+
+    // A setter changes no queue state and an explicit Tile override lasts one post.
+    pypto_urma_set_session_config(session, 1, 1, 16);
+    assert(pto::comm::native_posts == 6 && submissions == 3);
+    auto overridden = pypto_urma_gather_put<true, true>(
+        &raw_args, ctx, session, scratch, remote + 1, local, 32, 1, 0, 0, UINT32_MAX);
+    assert(pypto_urma_wait_event(&raw_args, overridden, session));
+    pto::comm::expected_policy = pto::comm::urma::UrmaCqePolicy::NoCqe;
+    pto::comm::expected_mode = pto::comm::AsyncSubmitMode::DEFER;
+    pto::comm::expected_batch = 16;
+    (void)pypto_urma_submit_put<true>(&raw_args, ctx, session, scratch, remote + 1, local, 32, 1);
+    assert(errors == 8 && pto::comm::native_posts == 8 && submissions == 3);
   }
 }
 """

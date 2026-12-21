@@ -88,6 +88,8 @@ enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
 
 // Lowering records the unique completion mode of each event-returning transfer after SSA verification.
 inline constexpr char kAttrTileTransferCompletionMode[] = "completion_mode";
+// The session owns submission policy. A native post must leave its fields intact.
+inline constexpr char kAttrUrmaSessionConfig[] = "uses_session_config";
 // Its only two values. Named because the attribute is written by MaterializeAsyncSessions,
 // re-derived by the AsyncSessionsMaterialized verifier and read by the Ascend emitter to pick
 // the native versus adapter route: a typo in any one of them is a silent `false` that sends a

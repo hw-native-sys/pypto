@@ -94,6 +94,7 @@ def _register_async_communication() -> None:
         "tensor.get_async",
         "tensor.get_async_event",
         "tensor.put_async_event",
+        "system.set_session_config",
         "system.wait_event",
         "tensor.indexed_all_to_all_v",
     ):

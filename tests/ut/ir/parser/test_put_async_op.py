@@ -361,6 +361,105 @@ class P:
         _verify_async_handles(program)
 
 
+@pytest.mark.parametrize("policy", ["OneCqe", "NoCqe", "Final"])
+@pytest.mark.parametrize("mode", ["Immediate", "Defer", "DeferAndSubmit"])
+def test_session_config_roundtrip(ascend_backend, policy, mode):
+    controls = f"cqe_policy=pld.UrmaCqePolicy.{policy}, submit_mode=pld.AsyncSubmitMode.{mode}, batch_size=1"
+    body = f"alias = session\nalias.set_config({controls})\nSUBMIT"
+    if policy != "NoCqe":
+        body += "\npld.system.wait_event(event, alias)"
+    program = pl.parse_program(_transfer_kernel("get", body, "tensor"))
+    canonical = body.replace("alias.set_config(", "pld.system.set_session_config(alias, ")
+    ir.assert_structural_equal(program, pl.parse_program(_transfer_kernel("get", canonical, "tensor")))
+    ir.assert_structural_equal(program, pl.parse_program(str(program)))
+    _verify_async_handles(program)
+
+
+@pytest.mark.parametrize(
+    "controls, error",
+    [
+        ("batch_size=-1", "batch_size"),
+        ("batch_size=0", None),
+        ("batch_size=2147483647", None),
+        ("batch_size=2147483648", "batch_size"),
+        ("batch_size=True", "batch_size"),
+        ("submit_mode=pld.AsyncSubmitMode.Defer, batch_size=0", "batch_size"),
+        ("submit_mode=pld.AsyncSubmitMode.DeferAndSubmit, batch_size=0", "batch_size"),
+        ("cqe_policy=1", "cqe_policy"),
+        ("submit_mode=1", "submit_mode"),
+    ],
+)
+def test_session_config_controls(ascend_backend, controls, error):
+    source = _transfer_kernel("put", f"session.set_config({controls})", "tensor")
+    if error:
+        with pytest.raises((Error, ValueError, TypeError, InvalidOperationError), match=error):
+            pl.parse_program(source)
+    else:
+        _verify_async_handles(pl.parse_program(source))
+
+
+_NO_CQE = "session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe)"
+_WAIT = "pld.system.wait_event(event)"
+_POST = "pld.tensor.put_async_event(dst, peer, src, session=session)"
+
+
+@pytest.mark.parametrize(
+    "body, error",
+    [
+        (f"{_NO_CQE}\nSUBMIT\nsession.set_config(cqe_policy=pld.UrmaCqePolicy.Final)\n{_WAIT}", "NoCqe"),
+        (f"SUBMIT\n{_NO_CQE}\n{_WAIT}", None),
+        ("session.set_config()\nSUBMIT\npld.system.defer_wait_event(event)", "requires wait_event"),
+        (f"{_NO_CQE}\n{_POST}\nsession.set_config()\nSUBMIT\n{_WAIT}", None),
+        (f"if peer > 0:\n    {_NO_CQE}\nelse:\n    {_NO_CQE}\n{_POST}", None),
+        (f"if peer > 0:\n    {_NO_CQE}\nSUBMIT\n{_WAIT}", "ambiguous URMA"),
+        (f"if peer > 0:\n    session.set_config(batch_size=2)\nSUBMIT\n{_WAIT}", "ambiguous URMA"),
+        (f"if peer > 0:\n    {_NO_CQE}\nsession.set_config()\nSUBMIT\n{_WAIT}", None),
+        (f"for i in pl.range(peer):\n    {_NO_CQE}\nSUBMIT\n{_WAIT}", "ambiguous URMA"),
+        (f"for i in pl.range(peer):\n    SUBMIT\n    {_WAIT}\n    {_NO_CQE}", "loop iterations"),
+        (f"for i in pl.range(peer):\n    {_NO_CQE}\n    {_POST}", None),
+        (f"{_NO_CQE}\nfor i in pl.range(peer):\n    {_POST}\n    {_NO_CQE}\n{_POST}", None),
+        (f"for i in pl.range(peer):\n    SUBMIT\n    {_WAIT}\n    session.set_config()", None),
+        (
+            "for i in pl.range(peer):\n    SUBMIT\n    pld.system.defer_wait_event(event)"
+            "\n    session.set_config()",
+            "loop iterations",
+        ),
+        (f"SUBMIT\n{_NO_CQE}\npld.system.defer_wait_event(event)", None),
+        (
+            f"session.set_config(batch_size=8)\nSUBMIT\n{_WAIT}\nSUBMIT\npld.system.defer_wait_event(event)",
+            "requires wait_event",
+        ),
+        (
+            f"if peer > 0:\n    if peer > 1:\n        {_NO_CQE}\n    else:\n        {_NO_CQE}"
+            f"\nSUBMIT\n{_WAIT}",
+            "ambiguous URMA",
+        ),
+        (
+            f"if peer > 0:\n    if peer > 1:\n        {_NO_CQE}\nelse:\n    SUBMIT\n    {_WAIT}",
+            None,
+        ),
+        (
+            f"for i in pl.range(peer):\n    if peer > 0:\n        SUBMIT\n        {_WAIT}\n        {_NO_CQE}",
+            "loop iterations",
+        ),
+        (
+            f"for i in pl.range(peer):\n    if peer > 0:\n        {_NO_CQE}"
+            "\n        if i > 1:\n            continue\n        session.set_config()"
+            f"\nSUBMIT\n{_WAIT}",
+            "ambiguous URMA",
+        ),
+        ("unused = session.set_config()", "standalone statement"),
+    ],
+)
+def test_session_config_provenance(ascend_backend, body, error):
+    program = pl.parse_program(_transfer_kernel("put", body, "tensor"))
+    if error:
+        with pytest.raises(Error, match=error):
+            _verify_async_handles(program)
+    else:
+        _verify_async_handles(program)
+
+
 @pytest.mark.parametrize("direction", ["get", "put"])
 @pytest.mark.parametrize("api", ["tensor", "tile"])
 @pytest.mark.parametrize("region", ["branch", "loop"])

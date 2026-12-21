@@ -319,6 +319,19 @@ inline void ValidateAsyncEngine(const Kwargs& kwargs, const std::string& op_name
       << engine;
 }
 
+// Persistent setters and single-post Tile overrides use the same complete policy.
+inline void ValidateSubmissionControls(const Kwargs& kwargs, const std::string& name) {
+  int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
+  int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
+  CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
+  CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))
+      << name << " invalid submit_mode";
+  // An omitted threshold uses the backend default, which is positive in every mode.
+  int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
+  CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
+      << name << " batch_size must be nonnegative and nonzero for deferred submission";
+}
+
 // The peer rank selects an address; a floating-point scalar must not become a
 // rank coordinate. Only integer and index scalars are accepted.
 inline void ValidateAsyncPeer(const ExprPtr& peer, const std::string& op_name) {

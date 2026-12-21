@@ -38,6 +38,7 @@ namespace pypto::ir {
 /// which is exactly the operand a session pass must materialize, key on and bind completions to.
 /// Reading it keeps every stage agreeing on what a session operand is, and covers an op that
 /// gains one later without an edit here.
+/// Configuration writes also mutate the session but never issue a transfer.
 /// Returns nothing for a function call (`LookupOpEntry` rejects a `GlobalVar` on kind, before
 /// consulting the name), for an op declaring no such operand -- including the completion ops,
 /// which reference a session without mutating it -- and for malformed IR whose arity does not
@@ -48,7 +49,8 @@ namespace pypto::ir {
 /// separate copies had already drifted over where the arity bound lives.
 [[nodiscard]] inline std::optional<size_t> SubmissionSessionIndex(const OpPtr& op, size_t arg_count) {
   const auto* entry = LookupOpEntry(op);
-  if (entry == nullptr) return std::nullopt;
+  // A setter mutates the same handle as a transfer but never produces an event.
+  if (entry == nullptr || IsOp(op, "pld.system.set_session_config")) return std::nullopt;
   const auto index = entry->GetMutableSessionArg();
   if (!index || *index >= arg_count) return std::nullopt;
   return index;

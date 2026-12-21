@@ -210,6 +210,18 @@ class OpParser:
         )
         return self.attrs.attach_op_attrs(result, self.attrs.parse_op_attrs(call))
 
+    @staticmethod
+    def _op_path(node: ast.expr) -> list[str]:
+        """Split the qualified name of an operation or handle method."""
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+        parts.reverse()
+        return parts
+
     def parse_op_call(self, call: ast.Call) -> ir.Expr:
         """Parse operation call like pl.tensor.create() or pl.add().
 
@@ -221,17 +233,7 @@ class OpParser:
         """
         func = call.func
 
-        # Navigate through attribute chain to find operation
-        # e.g., pl.tensor.create -> ["pl", "tensor", "create"]
-        # e.g., pl.add -> ["pl", "add"]
-        attrs: list[str] = []
-        node = func
-        while isinstance(node, ast.Attribute):
-            attrs.insert(0, node.attr)
-            node = node.value
-
-        if isinstance(node, ast.Name):
-            attrs.insert(0, node.id)
+        attrs = self._op_path(func)
 
         # pl.aiv_shard / pl.aic_gather (also pl.tile.aiv_shard / pl.tile.aic_gather
         # and the printed pl.tensor.aiv_shard / pl.tensor.aic_gather high-level
@@ -248,6 +250,13 @@ class OpParser:
             and (len(attrs) == 2 or (len(attrs) == 3 and attrs[1] in ("tile", "tensor")))
         ):
             return self.parse_split_transfer_op(attrs[-1], call)
+
+        # Both spellings go through the same typed DSL wrapper and source span.
+        if isinstance(func, ast.Attribute) and func.attr == "set_config" and isinstance(func.value, ast.Name):
+            setter = ast.copy_location(
+                ast.Call(func=func, args=[func.value, *call.args], keywords=call.keywords), call
+            )
+            return self.parse_pld_category_op("system", "set_session_config", setter)
 
         # pld.<op> (2-segment unified short form)
         if len(attrs) == 2 and attrs[0] == "pld":

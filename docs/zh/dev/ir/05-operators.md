@@ -763,6 +763,7 @@ class CrossCoreExample:
 | 算子 | 返回值 |
 | ---- | ------ |
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | 当前 AIV 的 session，可跨 peer 和传输方向复用 |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | 语句，等价于 `s.set_config(...)`。原地替换策略，不发布请求。 |
 | `pld.tensor.put_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是远端目标窗口的别名 |
 | `pld.tensor.get_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是本地目标张量的别名 |
 | `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |

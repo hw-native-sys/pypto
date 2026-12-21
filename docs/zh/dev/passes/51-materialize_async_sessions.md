@@ -30,7 +30,7 @@ session 背后的 window 由 `SessionOrigins`（`src/ir/transforms/utils/session
 - 进入 scope 边界时会清除可见 anchor。该规则涵盖 `ScopeStmt` 子类和 SIMT scope，避免跨可能运行在不同 lane 的区域复用。
 - 无法确定来源 window 的调用保持不变——遍历看不到，或不同路径上有两个 window 到达该 context；这种保守的少合并避免把两个无关 window 当作同一个。
 - 只有作为 `DistributedTensor` 形参传入的 window 才算一个身份。由分配产生的 window，或在函数内没有 `get_comm_ctx`、直接基于 `CommCtx` *形参* 构造的 session，都解析不到来源，因此永不合并。后一种情况是有意的收窄：之前以通信上下文值为 key 时会合并它们，改用来源 window 换来的是识别同一个 window 上的两次独立查询——那才是实际会出现的情况。
-- 被携带显式控制项（`cqe_policy`、`submit_mode`、`batch_size`）的提交读取的 session 一律不合并。A5 运行时把提交模式、CQE 策略和延迟批计数保存在 session 对象上，只有三者都为默认值时才允许该 session 走延迟路径；合并受控 session 既会把批累加器并到一起，也可能把运行时将拒绝的 session 交给延迟路径。提交的 session 参数位置与"是否携带控制项"的判定都来自算子注册表，因此后续新增的提交算子无需修改本 Pass 即可覆盖。
+- 通过任何别名调用 setter（包括空参数的 `s.set_config()`）都会阻止合并。显式 Tile 覆盖也会阻止合并，因为队列可能仍有未发布的请求。Pass 为配置过的 session 上的提交标记 `uses_session_config`，未指定 Tile 覆盖参数的原生提交随后通过引用读取已有策略。
 
 Pass 只删除调用，不会复制或新建 session，从而保留 `make_session` 的 `set_no_duplicate()` lane 语义。未绑定结果的 `EvalStmt` 没有可被后续操作引用的结果，不参与复用。
 

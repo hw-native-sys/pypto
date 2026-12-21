@@ -20,26 +20,7 @@ from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, Span, UrmaCqePolicy
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
-from ..system_ops import _check_enum
-
-
-def _async_submission_controls(
-    op_name: str,
-    cqe_policy: UrmaCqePolicy | None,
-    submit_mode: AsyncSubmitMode | None,
-    batch_size: int | None,
-) -> dict[str, int]:
-    """Validate and encode the per-submission URMA CQE/submission controls."""
-    controls: dict[str, int] = {}
-    if cqe_policy is not None:
-        controls["cqe_policy"] = int(_check_enum(cqe_policy, UrmaCqePolicy, "cqe_policy", op_name))
-    if submit_mode is not None:
-        controls["submit_mode"] = int(_check_enum(submit_mode, AsyncSubmitMode, "submit_mode", op_name))
-    if batch_size is not None:
-        if type(batch_size) is not int or not 0 <= batch_size < (1 << 31):
-            raise ValueError("batch_size must be an integer in [0, INT32_MAX]")
-        controls["batch_size"] = batch_size
-    return controls
+from .system_ops import _async_submission_controls
 
 
 def put_async(

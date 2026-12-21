@@ -764,6 +764,7 @@ See [TPUSH/TPOP ISA Reference](../../reference/pto-isa/01-tpush_tpop.md) and [Bu
 | Operator | Result |
 | -------- | ------ |
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | An AIV-local session reusable across peers and transfer directions |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Statement equivalent to `s.set_config(...)`. Replace the policy in place without publishing requests. |
 | `pld.tensor.put_async_event(dst, peer, src, *, session)` | `(dst_after, event)` where `dst_after` aliases the remote destination window |
 | `pld.tensor.get_async_event(dst, peer, src, *, session)` | `(dst_after, event)` where `dst_after` aliases the local destination |
 | `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |

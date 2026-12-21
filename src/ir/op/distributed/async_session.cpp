@@ -109,15 +109,7 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
 TypePtr DeducePutAsyncType(const char* name, const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs,
                            bool compiler_scratch) {
   CheckArity(name, "dst, peer, src, session", 4, args, compiler_scratch);
-  int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
-  int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
-  CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
-  CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))
-      << name << " invalid submit_mode";
-  // An omitted threshold uses the backend default, which is positive in every mode.
-  int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
-  CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
-      << name << " batch_size must be nonnegative and nonzero for deferred submission";
+  comm_op::ValidateSubmissionControls(kwargs, name);
   comm_op::ValidateAsyncPeer(args[1], name);
   auto dst_type = As<DistributedTensorType>(args[0]->GetType());
   CHECK_SPAN(dst_type, args[0]->span_)
@@ -186,6 +178,25 @@ REGISTER_OP("pld.system.make_session")
     .set_arg_effect(1, ArgEffect::ReadWrite)
     .set_workspace_arg(1)
     .f_deduce_type(DeduceMakeSessionType);
+
+REGISTER_OP("pld.system.set_session_config")
+    .set_description("Replace the persistent URMA submission policy without posting or flushing work.")
+    .set_op_category("DistributedOp")
+    .add_argument("session", "AIV-local URMA session")
+    .set_attr<int>("cqe_policy")
+    .set_attr<int>("submit_mode")
+    .set_attr<int>("batch_size")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .set_no_duplicate()
+    .no_memory_spec()
+    .set_mutable_session_arg(0)
+    .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
+      constexpr const char* name = "pld.system.set_session_config";
+      CheckArity(name, "session", 1, args);
+      CheckHandle<AsyncSessionType>(name, "an AsyncSession", args[0], kMakeSessionOp);
+      comm_op::ValidateSubmissionControls(kwargs, name);
+      return GetUnknownType();
+    });
 
 // ============================================================================
 // pld.tile.put_async — submit one URMA write, return the destination alias and event

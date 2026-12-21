@@ -1560,6 +1560,28 @@ static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string
   return session_ref;
 }
 
+static std::string UrmaControlArgs(const CallPtr& op, codegen::PTOCodegen& cg) {
+  const auto policy =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
+  const auto mode_arg =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
+  const auto batch =
+      cg.GetOrEmitConstant(op->HasKwarg("batch_size") ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
+                                                      : static_cast<int64_t>(UINT32_MAX),
+                           DataType::UINT32);
+  return policy + ", " + mode_arg + ", " + batch;
+}
+
+static std::string MakeSetSessionConfigCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto& cg = AsPto(codegen_base);
+  const auto session = EmitUrmaSessionRef(cg, cg.GetExprAsCode(op->args_[0]));
+  const auto signature = std::string("(") + kSessionRef + ", ui32, ui32, ui32)";
+  cg.RegisterUrmaAdapter("pypto_urma_set_session_config", signature);
+  cg.Emit("func.call @pypto_urma_set_session_config(" + session + ", " + UrmaControlArgs(op, cg) +
+          ") : " + signature + " -> ()");
+  return "";
+}
+
 static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
   const auto builder = cg.ResolveAsyncSession(op->args_[3]);
@@ -1617,9 +1639,11 @@ static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   const bool native = mode == ir::kCompletionModeWait;
   const auto* put_adapter = native ? "pypto_urma_native_put_" : "pypto_urma_gather_put_";
   const auto* get_adapter = native ? "pypto_urma_native_get_" : "pypto_urma_scatter_get_";
-  const auto name = (is_put ? put_adapter : get_adapter) + suffix;
-  // Native PUT and GET submissions carry per-call CQE, submission and batch controls.
-  const bool has_controls = native;
+  const bool configured = native && op->kwargs_.empty() && op->HasAttr(ir::kAttrUrmaSessionConfig) &&
+                          op->GetAttr<bool>(ir::kAttrUrmaSessionConfig);
+  const auto* session_adapter = is_put ? "pypto_urma_session_put_" : "pypto_urma_session_get_";
+  const auto name = (configured ? session_adapter : is_put ? put_adapter : get_adapter) + suffix;
+  const bool has_controls = native && !configured;
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
                          ptr + ", " + ptr + ", i64, i64" + (has_controls ? ", ui32, ui32, ui32)" : ")");
 
@@ -1646,17 +1670,7 @@ static std::string MakeEventTransferCodegenPTO(const CallPtr& op, codegen::Codeg
     return "";
   }
 
-  if (has_controls) {
-    const auto policy =
-        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
-    const auto mode_arg =
-        cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
-    const auto batch = cg.GetOrEmitConstant(op->HasKwarg("batch_size")
-                                                ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
-                                                : static_cast<int64_t>(UINT32_MAX),
-                                            DataType::UINT32);
-    args += ", " + policy + ", " + mode_arg + ", " + batch;
-  }
+  if (has_controls) args += ", " + UrmaControlArgs(op, cg);
   const std::string native_signature = signature + " -> " + kUrmaEvent;
   cg.RegisterUrmaAdapter(name, native_signature);
   EmitUrmaCallResult(cg, "func.call @" + name + "(" + args + ") : " + native_signature, kUrmaEvent,
@@ -1827,6 +1841,7 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
         })
         .f_codegen(MakeUrmaSessionCodegenPTO);
   }
+  reg("pld.system.set_session_config", MakeSetSessionConfigCodegenPTO);
   reg("pld.tensor.put_async_event", MakeEventTransferCodegenPTO);
   reg("pld.tensor.get_async_event", MakeEventTransferCodegenPTO);
   reg("pld.tile.put_async", MakeEventTransferCodegenPTO);

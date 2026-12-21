@@ -2865,6 +2865,89 @@ def test_controlled_scatter_routes_each_submission_and_wait():
     assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 4), (2, 2, 2**32 - 1)]
 
 
+def test_configured_put_loop_uses_session_policy():
+    """The reference batch has two ordered policy writes and one covering wait."""
+    from pypto.backend.pto_backend import _generate_urma_transfer_adapter  # noqa: PLC0415
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pld.DistributedTensor[[4096], pl.FP32], local: pl.Tensor[[4096], pl.FP32]):
+            session = pld.system.make_session(pld.get_comm_ctx(window))
+            alias = session
+            alias.set_config(
+                cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=16
+            )
+            for i in pl.range(15):
+                dst = pl.tensor.view(window, [256], offsets=[i * 256])
+                src = pl.tensor.view(local, [256], offsets=[i * 256])
+                pld.tensor.put_async_event(dst, 1, src, session=session)
+            pld.system.set_session_config(
+                session, cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
+            )
+            last_dst = pl.tensor.view(window, [256], offsets=[3840])
+            last_src = pl.tensor.view(local, [256], offsets=[3840])
+            _, event = pld.tensor.put_async_event(last_dst, 1, last_src, session=alias)
+            pld.system.wait_event(event)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
+    mlir = codegen.PTOCodegen().generate(optimized)
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    ops = re.findall(
+        r"scf\.for|func.call @pypto_urma_(?:set_session_config|session_put_f32|wait_event)", mlir
+    )
+    setter = "func.call @pypto_urma_set_session_config"
+    submit = "func.call @pypto_urma_session_put_f32"
+    assert ops == [setter, "scf.for", submit, setter, submit, "func.call @pypto_urma_wait_event"]
+    values = {name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : i32", mlir)}
+    constants = {
+        name: values[source]
+        for name, source in re.findall(
+            r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : i32 to ui32", mlir
+        )
+    }
+    controls = re.findall(r"func.call @pypto_urma_set_session_config\(%\w+, (%\w+), (%\w+), (%\w+)\)", mlir)
+    assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 16), (2, 2, 2**32 - 1)]
+    func = optimized.get_function("kernel")
+    assert func is not None
+    adapter = _generate_urma_transfer_adapter(func)
+    assert (
+        "return pypto_urma_submit_put<true>(args, comm, session, scratch, dst, src, bytes, peer);" in adapter
+    )
+    native = adapter.split("AsyncEvent pypto_urma_submit_put(", 1)[1].split("return event;", 1)[0]
+    assert "TPUT_ASYNC" in native
+    assert "pypto_urma_set_" not in native and "batchSize" not in native
+
+
+def test_session_config_aliases_and_reset_prevent_reuse():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pld.DistributedTensor[[32], pl.FP32], local: pl.Tensor[[32], pl.FP32]):
+            ctx = pld.get_comm_ctx(window)
+            first = pld.system.make_session(ctx)
+            second = pld.system.make_session(ctx)
+            writer = second
+            reader = second
+            writer.set_config()
+            _, a = pld.tensor.get_async_event(local, 1, window, session=reader)
+            pld.system.wait_event(a)
+            _window, b = pld.tensor.put_async_event(window, 1, local, session=second)
+            pld.system.wait_event(b)
+            _, c = pld.tensor.get_async_event(local, 1, window, session=first)
+            pld.system.defer_wait_event(c)
+
+    mlir = _generate_mlir_a5(P)
+    assert mlir.count("pto.comm.build_urma_session") == 2
+    assert mlir.count("func.call @pypto_urma_set_session_config") == 1
+    assert mlir.count("func.call @pypto_urma_session_get_f32") == 1
+    assert mlir.count("func.call @pypto_urma_session_put_f32") == 1
+    assert mlir.count("func.call @pypto_urma_wait_event") == 2
+    assert mlir.count("func.call @pypto_urma_scatter_get_f32") == 1
+
+
 def _controlled_gather_put_program():
     @pl.program
     class P:

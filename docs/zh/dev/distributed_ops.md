@@ -52,6 +52,7 @@ SSA 值而存在。
 | 操作 | 结果 |
 | ---- | ---- |
 | `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 必须传入 `[1, 512]` UINT8 Vec scratch tile；A5 URMA 使用默认引擎。 |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | 语句，等价于 `s.set_config(...)`。原地替换策略，不发布请求。 |
 | `pld.tensor.put_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是远端目标窗口的别名 |
 | `pld.tensor.get_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是本地目标张量的别名 |
 | `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标共享存储。URMA 允许 `dst` 为普通 GM 或任意域的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用源窗口上下文创建 session。 |
@@ -74,7 +75,8 @@ PUT 的目标与 GET 的源分别位于远端窗口。对同一 InCore `Distribu
 - `wait_event(event)` 在当前核内等待原生 Gather PUT 或 Scatter GET 事件，返回成功标志。
 - `defer_wait_event(event)` 由 Simpler 将完成条件登记到发起传输的任务。依赖该任务的下游任务在其退役后可以使用结果。
 
-Tensor 事件使用默认提交策略。传输时指定 `session=s`。如需逐次控制提交方式或 CQE 策略，请使用 Tile API。
+Tensor 传输时指定 `session=s`，每次提交读取 `s` 的当前策略。通过任何别名配置过的 session 即使重置也不会被编译器合并。
+Tile 控制参数仅覆盖当前这次提交。只有隐式默认策略允许使用 `defer_wait_event`。详见 [session 策略](distributed_async.md#session-policy)。
 
 同一个 session 可以依次从不同 peer 取数。下例中，两个 GET 的 event 都交给了 `defer_wait_event`，因此 Simpler 会为发起任务登记这两次传输的完成条件。依赖该任务的下游任务在其逻辑完成后可以使用两个目标张量。
 

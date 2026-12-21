@@ -29,7 +29,7 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 `pld.tensor.get_async_event(dst, peer, src, session=s)` 和
 `pld.tensor.put_async_event(dst, peer, src, session=s)` 与对应的 Tile 算子共用 A5 代码生成路径。
 使用远端操作数（GET 的源或 PUT 的目标）创建 `s`。两者都返回目标别名和一个事件。
-Tensor 接口使用默认提交策略，要求两端为形状和数据类型相同的连续 GM 视图。
+Tensor 接口读取 session 的当前策略，要求两端为形状和数据类型相同的连续 GM 视图。
 降低时直接使用视图偏移，每个事件仅由一个完成操作负责。
 
 两端视图都必须采用行优先的 ND 布局。显式步长必须是静态值，且与行优先的紧密排列步长一致，
@@ -38,7 +38,24 @@ Tensor 接口使用默认提交策略，要求两端为形状和数据类型相�
 
 `pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
-原生 GET 和 Gather PUT 提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
+### Session policy
+
+`s.set_config(...)` 与 `pld.system.set_session_config(s, ...)` 降级为同一条有序语句。
+创建 session 和每次配置时，省略字段分别取默认值 `OneCqe`、`Immediate` 和 `UINT32_MAX`。
+显式 `batch_size` 必须是 `[0, INT32_MAX]` 内的整数，两种延迟模式均要求正数。
+配置保留队列游标、暂存请求、计数器和未确认前缀，不发起请求。所有别名均可见更新。
+若分支或循环迭代间策略不一致，应在下次提交前重新配置。
+
+`Defer` 使用当前阈值检查各受影响队列的累计请求数。`DeferAndSubmit` 发布批次。
+等待保留配置，不发布暂存请求。`NoCqe` 事件即使后来改为 `Final` 也不可消费。
+调用者必须在同一 session 的同一队列上发布并等待覆盖该前缀、携带数据的 `Final`。
+仅隐式默认提交允许 `defer_wait_event`，提交后修改配置不会改变这一规则。
+显式 Tile 参数仅为一次提交指定完整策略，之后继续使用持久配置。
+
+A5 两个方向均通过引用传递 session。对于 15 次前缀 PUT 加最后一行，生成代码在循环前后各配置一次。
+该路径的提交辅助函数不传入策略参数，也不写入配置。编译器可能展开循环。
+`test_l3_urma_async.py` 中的 `tile_put_rows` 和 `session_put_rows` 分别校验等待状态与接收端数据。
+`session_get_batch_commit` 先暂存一个低于阈值 8 的 GET，再将阈值改为 2 并提交第二个 GET，发布后检查两次等待。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
@@ -52,7 +69,7 @@ Tensor 接口使用默认提交策略，要求两端为形状和数据类型相�
 这样，发起操作的 AIV 会先推进队列，再由 ISA 检查已发布的队尾。使用数据前请检查布尔返回值。
 提交失败或目标完成位置尚未发布时，等待返回 false。
 
-每个事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
+每个可等待事件选择一种完成方式。调用 `pld.system.wait_event(event)` 或
 `pld.system.wait_event(event, session)` 时，发起传输的 AIV 在核内等待原生
 `TPUT_ASYNC` 事件。等待成功后，当前核即可复用 `src`。接收方在读取数据前仍需跨 rank 同步。
 调用 `pld.system.defer_wait_event(event)` 时，Simpler 将完成条件登记到所属任务，
@@ -127,6 +144,8 @@ ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态�
 发起传输的 AIV 可以等待该事件，也可以将完成责任移交给任务。多 SGE 传输仍属于后续工作。
 
 ## URMA session 复用
+
+显式 Tile 控制或任何 session 配置都会禁止自动合并，即使已重置配置。
 
 编译器可以在同一函数中，为 engine 和来源 window 相同的后续调用复用 `pld.system.make_session` 结果——来源 window 即 session 的 context 查询自哪个 distributed tensor，因此在同一个 window 上分别发起的两次 `pld.system.get_comm_ctx(w)` 查询会共用一个 session。Session 与 peer 无关，因此一个 session 可服务发往多个 peer 的提交。此优化只删除重复构造，不移动构造位置：在分支或循环内创建的 session 仍限制在该区域中，且不会跨 lane 变化的 scope 或函数复用。每次异步提交仍会产生一个完成 event；用户须按显式 session API 契约完成每个 event。
 

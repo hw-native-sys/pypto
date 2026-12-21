@@ -405,6 +405,7 @@ MIGRATION_FAMILIES = (
             "pld.tile.get",
             "pld.tile.put",
             "pld.system.make_session",
+            "pld.system.set_session_config",
             "pld.tile.get_async",
             "pld.tile.put_async",
             "pld.system.defer_wait_event",
@@ -426,6 +427,7 @@ MIGRATION_FAMILIES = (
         # emitter. Native wait and the Tensor transfer callbacks remain A5-only.
         a5_only=frozenset(
             {
+                "pld.system.set_session_config",
                 "pld.system.wait_event",
                 "pld.tensor.get_async",
                 "pld.tensor.get_async_event",

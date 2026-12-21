@@ -22,9 +22,19 @@ from collections.abc import Sequence
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import Call, CommEngine, Expr, NotifyOp, Span, WaitCmp
+from pypto.pypto_core.ir import (
+    AsyncSubmitMode,
+    Call,
+    CommEngine,
+    Expr,
+    NotifyOp,
+    Span,
+    UrmaCqePolicy,
+    WaitCmp,
+)
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
+from ..system_ops import _check_enum
 from .tensor_ops import _normalize_async_engine
 
 
@@ -54,6 +64,53 @@ def make_session(
         {"engine": engine_value},
         actual_span,
     )
+
+
+def _async_submission_controls(
+    op_name: str,
+    cqe_policy: UrmaCqePolicy | None,
+    submit_mode: AsyncSubmitMode | None,
+    batch_size: int | None,
+) -> dict[str, int]:
+    """Validate and encode the URMA CQE/submission controls."""
+    controls: dict[str, int] = {}
+    if cqe_policy is not None:
+        controls["cqe_policy"] = int(_check_enum(cqe_policy, UrmaCqePolicy, "cqe_policy", op_name))
+    if submit_mode is not None:
+        controls["submit_mode"] = int(_check_enum(submit_mode, AsyncSubmitMode, "submit_mode", op_name))
+    if batch_size is not None:
+        if type(batch_size) is not int or not 0 <= batch_size < (1 << 31):
+            raise ValueError("batch_size must be an integer in [0, INT32_MAX]")
+        controls["batch_size"] = batch_size
+    return controls
+
+
+def set_session_config(
+    session: Expr,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+    span: Span | None = None,
+) -> Call:
+    """Replace the URMA session policy in place without posting or flushing requests.
+
+    Omitted fields take their construction defaults. All aliases see the new policy.
+    A wait preserves the policy. Events keep the policy in effect at submission.
+
+    Args:
+        session: AIV-local URMA session.
+        cqe_policy: Completion policy. Defaults to OneCqe.
+        submit_mode: Publication policy. Defaults to Immediate.
+        batch_size: Threshold in [0, INT32_MAX], positive for deferred modes. Defaults to UINT32_MAX.
+        span: Source location. Captured from the caller when omitted.
+
+    Returns:
+        A statement call that updates the existing session.
+    """
+    name = "pld.system.set_session_config"
+    controls = _async_submission_controls(name, cqe_policy, submit_mode, batch_size)
+    return _ir_core.create_op_call(name, [session], controls, _get_span_or_capture(span, frame_offset=1))
 
 
 def wait_event(event: Expr, session: Expr | None = None, *, span: Span | None = None) -> Call:
@@ -230,6 +287,7 @@ __all__ = [
     "num_workers",
     "rank",
     "rank_idx",
+    "set_session_config",
     "wait",
     "wait_event",
     "world_size",
