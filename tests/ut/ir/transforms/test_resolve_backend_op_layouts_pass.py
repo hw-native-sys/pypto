@@ -495,6 +495,111 @@ class Before:
         ir.assert_structural_equal(after, Expected)
         ir.assert_structural_equal(_run_pass(after), after)
 
+    def test_flat_unary_chain_reuses_nd_result(self):
+        """Keep the swapped valid extents through the chain and the final ND store."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                d: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.abs(c)
+                pl.store(d, [0, 0], out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                t = pl.load(a, [0, 0], [16, 32], valid_shape=[13, 25], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                row = pl.tile.transpose_view(v)
+                tmp = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                x: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.transpose(row, 0, 1, tmp)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(x)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                d: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.abs(c)
+                pl.store(d, [0, 0], out)
+
+        after = _run_pass(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_flat_unary_chain_preserves_shared_dn_result(self):
+        """An additional use after sqrt still observes the original DN result of exp."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                a: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+                dn: pl.Out[
+                    pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)]
+                ],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                pl.store(c, [0, 0], out)
+                pl.store(b, [0, 0], dn)
+
+        after = _run_pass(Before)
+        # The input repair, exp restoration and sqrt input repair must all remain.
+        assert str(after).count("pl.tile.transpose(") == 3
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_flat_unary_chain_preserves_explicit_allocation(self):
+        """A single SSA use cannot rule out other readers of an explicitly bound buffer."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                buf: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 2048)
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.MemRef(buf, 0, 2048), pl.Mem.Vec] = pl.tile.exp(v)
+                c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                pl.store(c, [0, 0], out)
+
+        after = _run_pass(Before)
+        assert str(after).count("pl.tile.transpose(") == 3
+        func = after.get_function("repro")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        bound = [
+            s.var.type for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "b"
+        ]
+        assert len(bound) == 1 and isinstance(bound[0], ir.TileType) and bound[0].memref is not None
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    def test_flat_unary_chain_stops_at_branch(self):
+        """Even a single use in a nested block cannot elide the outer DN binding."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                flag: pl.Scalar[pl.BOOL],
+                a: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+            ):
+                t = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+                v = pl.tile.transpose_view(t)
+                b: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.exp(v)
+                if flag:
+                    c: pl.Tile[[32, 16], pl.FP32, pl.Mem.Vec] = pl.tile.sqrt(b)
+                    pl.store(c, [0, 0], out)
+
+        after = _run_pass(Before)
+        assert str(after).count("pl.tile.transpose(") == 3
+        ir.assert_structural_equal(_run_pass(after), after)
+
     def test_explicit_flat_layout_move_permutes_bytes(self):
         """A Vec copy cannot implement a change in matrix order."""
 

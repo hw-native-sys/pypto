@@ -176,15 +176,27 @@ std::optional<TileLayout> StoreRepair(const CallPtr& call) {
   return FlatVecStoreRepair(*src, *dst);
 }
 
-// If all uses are direct stores, reuse the repaired ND result for ND
-// destinations. Preserve the original layout for DN destinations. Other
-// users (including aliases and yields) may mutate or escape the tile.
-class StoreUses : public IRVisitor {
+// Layout requirements alone do not imply that an op is pure or preserves
+// coordinates. Only forward between these shape-preserving unary operations.
+bool IsRowMajorUnary(const CallPtr& call) {
+  if (!call || call->args_.size() != 1 ||
+      !(IsOp(call, "tile.exp") || IsOp(call, "tile.sqrt") || IsOp(call, "tile.abs"))) {
+    return false;
+  }
+  const auto* spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
+  return spec && !spec->input_layouts.empty() && RequiresRowMajor(spec->input_layouts[0]) &&
+         RequiresRowMajor(spec->output_layout);
+}
+
+// Count all uses before dropping a DN binding. A later alias or yield can
+// still require that binding even if the very next operation consumes ND.
+class LayoutUses : public IRVisitor {
  public:
   struct Counts {
     size_t total = 0;
     size_t stores = 0;
     size_t nd_stores = 0;
+    bool feeds_next_unary = false;
   };
 
   Counts Get(const VarPtr& var) const {
@@ -194,6 +206,23 @@ class StoreUses : public IRVisitor {
 
  private:
   std::unordered_map<const Var*, Counts> uses_;
+  void VisitStmt_(const SeqStmtsPtr& op) override {
+    // Adjacency within one sequence rules out intervening writes and crossing
+    // control-flow boundaries. Nested sequences track their own predecessor.
+    VarPtr previous;
+    for (const auto& stmt : op->stmts_) {
+      auto assign = As<AssignStmt>(stmt);
+      auto call = assign ? As<Call>(assign->value_) : nullptr;
+      if (IsRowMajorUnary(call)) {
+        if (previous && call->args_[0] == previous) uses_[previous.get()].feeds_next_unary = true;
+        previous = assign->var_;
+      } else {
+        previous.reset();
+      }
+      VisitStmt(stmt);
+    }
+  }
+
   void VisitVarLike_(const VarPtr& var) override { ++uses_[var.get()].total; }
   void VisitStmt_(const AssignStmtPtr& op) override { VisitValue(op->value_); }
   void VisitStmt_(const EvalStmtPtr& op) override { VisitValue(op->expr_); }
@@ -211,7 +240,7 @@ class StoreUses : public IRVisitor {
 
 class BackendLayoutRepairMutator : public IRMutator {
  public:
-  explicit BackendLayoutRepairMutator(const StoreUses& uses) : uses_(uses) {}
+  explicit BackendLayoutRepairMutator(const LayoutUses& uses) : uses_(uses) {}
 
   std::string NextTempName(const std::string& base, const std::vector<std::string>& qualifiers) {
     return auto_name::BuildName(auto_name::GetBaseName(base), qualifiers, "tmp",
@@ -295,9 +324,14 @@ class BackendLayoutRepairMutator : public IRMutator {
       CallPtr restore_call;
       if (flat) {
         const auto uses = uses_.Get(op->var_);
-        if (!result_tile_type->memref_ && uses.stores == uses.total && uses.nd_stores > 0) {
+        const bool stores_only = uses.stores == uses.total && uses.nd_stores > 0;
+        const bool unary_only = uses.total == 1 && uses.feeds_next_unary &&
+                                CanForwardND(result_tile_type, As<TileType>(row_major_var->GetType()));
+        if (!result_tile_type->memref_ && (stores_only || unary_only)) {
           nd_results_.emplace(op->var_.get(), row_major_var);
-          if (uses.nd_stores == uses.total) return MakeSeqOrSingle(std::move(rewritten), op->span_);
+          if (unary_only || uses.nd_stores == uses.total) {
+            return MakeSeqOrSingle(std::move(rewritten), op->span_);
+          }
         }
         restore_call = ConvertFlatVec(row_major_var, TileLayout::col_major, rewritten, call->span_);
       } else if (IsColumnVector(result_tile_type)) {
@@ -344,6 +378,14 @@ class BackendLayoutRepairMutator : public IRMutator {
   }
 
  private:
+  // The ND temporary must represent the same logical tile, including a
+  // partial tile's valid extents. A reshape or a boxed result cannot substitute.
+  static bool CanForwardND(const TileTypePtr& original, const TileTypePtr& repaired) {
+    return repaired && IsFlatVecMatrix(*repaired) && IsRowMajor(repaired) &&
+           original->dtype_ == repaired->dtype_ && PhysicalShapesEqual(original->shape_, repaired->shape_) &&
+           ValidExtentsEqual(GetValidShape(original), GetValidShape(repaired));
+  }
+
   static CallPtr InVec(const CallPtr& call) {
     auto type = CloneTypeWithMemRef(call->GetType(), std::nullopt, MemorySpace::Vec);
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
@@ -393,6 +435,10 @@ class BackendLayoutRepairMutator : public IRMutator {
       if (!type || IsRowMajor(type)) continue;
 
       const auto src = AsVarLike(args[i]);
+      if (auto it = nd_results_.find(src.get()); it != nd_results_.end()) {
+        args[i] = it->second;
+        continue;
+      }
       if (auto it = converted.find(src.get()); it != converted.end()) {
         args[i] = it->second;
         continue;
@@ -429,7 +475,7 @@ class BackendLayoutRepairMutator : public IRMutator {
     return store;
   }
 
-  const StoreUses& uses_;
+  const LayoutUses& uses_;
   std::unordered_map<const Var*, VarPtr> nd_results_;
   size_t temp_var_id_ = 0;
 };
@@ -442,7 +488,7 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
     return func;
   }
 
-  StoreUses uses;
+  LayoutUses uses;
   uses.VisitStmt(func->body_);
   BackendLayoutRepairMutator mutator(uses);
   auto new_body = mutator.VisitStmt(func->body_);

@@ -5193,6 +5193,40 @@ def test_pto_codegen_tensor_view_shape_and_layout():
     assert any(f"pto.partition_view {view_ssa}" in line for line in lines)
 
 
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    ("layout", "row_stride", "col_stride"),
+    [(pl.TensorLayout.ND, 16, 1), (pl.TensorLayout.DN, 1, 32)],
+)
+def test_pto_codegen_flat_unary_chain(backend_type, layout, row_stride, col_stride):
+    """Only the input and, for a DN destination, the output require a physical transpose."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[16, 32], pl.FP32],
+            out: pl.Out[
+                pl.Tensor[[32, 16], pl.FP32, pl.TensorView(stride=[row_stride, col_stride], layout=layout)]
+            ],
+        ):
+            t = pl.load(x, [0, 0], [16, 32])
+            v = pl.tile.transpose_view(t)
+            b = pl.exp(v)
+            c = pl.sqrt(b)
+            d = pl.abs(c)
+            pl.store(d, [0, 0], out)
+
+    mlir = _generate_default_mlir(Program)
+    expected = ["ttrans", "texp", "tsqrt", "tabs"]
+    if layout == pl.TensorLayout.DN:
+        expected.append("ttrans")
+    assert re.findall(r"pto\.(ttrans|tmov|texp|tsqrt|tabs) ", mlir) == expected
+
+
 def test_gm_slot_buffer_regions_do_not_overlap_across_pipes():
     """A second frontend pipe starts past the first pipe's FULL footprint.
 

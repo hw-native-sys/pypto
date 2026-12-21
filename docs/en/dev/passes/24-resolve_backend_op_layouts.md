@@ -44,7 +44,11 @@ The pass counts uses of each SSA result, then rewrites calls in assignments and 
 
 The pass provides source-shaped scratch for each physical transpose because `FlattenTileNdTo2D` has already run. The views swap valid extents as well as the physical shape. An explicit Vec-to-Vec `tile.move` that changes ND/DN layout uses the same conversion.
 
-Repeated operands in one call share a conversion. When a repaired result has no explicit allocation and all its users are stores, ND stores read the row-major result directly. The pass restores the original layout only if another user needs it. In a FIFO consumer the views stay connected to the popped slot until the physical transpose reads them. `SplitVectorKernel` keeps the handshakes and skips the transpose on the empty replay lane.
+Repeated operands in one call share a conversion. When a repaired result has no explicit allocation and all its users are stores, ND stores read the row-major result directly. A DN store still gets the original layout.
+
+Adjacent `tile.exp`, `tile.sqrt` and `tile.abs` assignments in the same block can also share ND results. Both operations must require row-major input and output. The intermediate must be a flat Vec matrix with one use and no explicit allocation. Its ND replacement must preserve the dtype, shape and valid extents. For example, `transpose_view → exp → sqrt → abs` on an ND matrix needs one physical transpose before `exp` and a second only for a DN destination. An additional use, an intervening statement or a control-flow boundary prevents forwarding across that edge.
+
+In a FIFO consumer the views stay connected to the popped slot until the physical transpose reads them. `SplitVectorKernel` keeps the handshakes and skips the transpose on the empty replay lane.
 
 Direct stores accept either flat layout for a physical single row or column with elements narrower than 64 bits. Matrix conversion requires unpacked 8-, 16- or 32-bit elements. The backend defers repairable mismatches during frontend verification and rejects any residual mismatch before emitting `pto.tstore`.
 
