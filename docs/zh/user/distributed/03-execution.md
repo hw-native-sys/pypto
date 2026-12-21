@@ -143,6 +143,10 @@ with compiled.prepare() as rt:
 释放这些 buffer。只读常驻权重可以共享。关闭 worker 时会按 FIFO 顺序排空所有已接受
 的 handle。诊断用双遍 swimlane 采集仍保持同步，并返回一个已经完成的 handle。
 
+当 worker 或通信域的 `with` 代码块因异常退出时，PyPTO 仍会排空待处理任务。
+后续任务被取消等次生错误会记入日志，调用方收到原始异常。
+正常退出时，排空任务时发现的错误会直接抛给调用方。
+
 ### 常驻张量的所有权
 
 常驻参数只能用于 prepared worker。`DeviceTensor` 必须由执行它的同一个

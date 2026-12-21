@@ -39,7 +39,14 @@ import torch
 from pypto.ir.param_info import ParamInfo
 
 from . import _calendar, _ring_config, tensor_arg
-from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
+from .comm_domain import (
+    CommDomain,
+    DomainBufferSpec,
+    DomainState,
+    DomainTensor,
+    _cleanup_on_exit,
+    allocate_external_domain,
+)
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
 from .runner import (
@@ -3733,8 +3740,8 @@ class DistributedWorker(Worker):
     def __enter__(self) -> DistributedWorker:
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
-        self.close()
+    def __exit__(self, _exc_type: Any, exc: BaseException | None, _tb: Any) -> None:
+        _cleanup_on_exit(self.close, exc)
 
     # ------------------------------------------------------------------
     # Explicit dispatch — mirror ChipWorker's run / register surface so

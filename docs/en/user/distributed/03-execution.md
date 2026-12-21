@@ -183,6 +183,11 @@ returns. Read-only resident weights may be shared. Closing the worker drains
 all accepted handles in FIFO order. Diagnostic two-pass swimlane capture stays
 synchronous and returns an already-completed handle.
 
+When an exception leaves a worker or communication domain's `with` block,
+cleanup still drains pending runs. PyPTO logs secondary errors such as a
+cancelled successor and propagates the original exception. On normal exit,
+a pending run's failure propagates to the caller.
+
 ### Resident Tensor Ownership
 
 Resident arguments are supported only on a prepared worker. A `DeviceTensor`
