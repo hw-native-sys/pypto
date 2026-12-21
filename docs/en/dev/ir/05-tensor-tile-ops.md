@@ -163,32 +163,55 @@ See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
 ### A5 block sorting and merging {#a5-tile-sort}
 
-Use `pl.tile.bitsort` and `pl.tile.merge_sort` in A5 InCore code with either
-the PyPTO or PTOAS memory planner. They lower to `pto.vbitsort` and `pto.vmrgsort4`
-outside `pto.vecscope`. Support covers kernel compilation only. PyPTO retains
-the VPTO object but cannot call it from runtime orchestration with PTOAS 0.80.
-Both use single-row Vec tiles in unified buffer (UB) and return a new
-tile. Each pair occupies 8 bytes, with a UINT32 index in the second word.
+The arguments to `pl.tile.sort32` and `pl.tile.mrgsort` select the instruction
+at compile time. Counts and offsets can still vary at runtime.
+
+| Tile call | Instruction | Work per call |
+| --------- | ----------- | ------------- |
+| `sort32(src, idx)` with optional `tmp` | `pto.tsort32` | Sort the input's valid region in blocks of 32. |
+| `sort32(src, idx, repeat_times=n)` | `pto.vbitsort` (A5 only) | Sort exactly `n` blocks of 32. |
+| `mrgsort(src, block_len=k)` | `pto.tmrgsort` format 1 | Merge runs in one tile, deriving the group count from its valid width. |
+| `mrgsort(a, b, ..., tmp=t)` | `pto.tmrgsort` format 2 | Merge two to four tiles or views into a result sized by `t`. |
+| `mrgsort(a, b, c, d, lengths=..., offsets=..., out_cols=...)` | `pto.vmrgsort4` (A5 only) | Merge two to four windows per group, with optional `repeat_times`. |
+
+In PTOAS 0.80 the A5 VPTO template for a statically aligned `pto.tsort32`
+already computes the repeat count from the valid width and emits `pto.vbitsort`.
+For a runtime count of complete blocks, pass `repeat_times` directly. This
+avoids relying on a VPTO template for a dynamic valid width. Both paths can
+produce the same hardware instruction for a fixed count.
+
+The two A5-only forms require no scratch tile. Omit `tmp` and `block_len`.
+Call them in InCore code outside `pl.reg_scope()`. Both read and write
+unified buffer (UB) tiles directly, outside `pto.vecscope`. In a VPTO module
+containing either instruction, the compiler inlines `pl.reg_scope(auto_sync=True)`
+regions and rejects `pl.reg_scope(auto_sync=False)`. Both the PyPTO and PTOAS
+memory planners support kernel compilation. With PTOAS 0.80, PyPTO retains
+the VPTO object but cannot call it from runtime orchestration.
+
+Use single-row Vec tiles of static width. Each pair occupies 8 bytes,
+with a UINT32 index in the second word.
 The first word holds an FP32 score or an FP16 score with 16 bits of padding.
 Thus one pair spans `w = 2` FP32 or `w = 4` FP16 storage elements.
 
-`bitsort(values, indices, repeat_times)` reads `32 * repeat_times` elements
-from matching `[1, N]` score and UINT32 index tiles. Each group of 32 sorts
+`sort32(src, idx, repeat_times=n)` reads `32 * n` elements from matching
+`[1, N]` score and UINT32 index tiles. Both inputs must have a valid row
+with at least `32 * n` valid columns. Each group of 32 sorts
 independently in descending order. Equal scores retain input order. The
-result has `N * w` columns, of which `32 * repeat_times * w` are valid.
-Initialize padding explicitly, for example with low-priority scores. A
-larger allocation does not cause additional groups to be sorted.
+result has `N * w` columns, of which `32 * n * w` are valid. When padding
+a group, initialize both the extra scores and the corresponding indices
+and include them in the valid region.
 
-`merge_sort(src0, src1, src2, src3, *, lengths, offsets, out_cols, repeat_times=1, exhausted=False)`
+`mrgsort(src0, src1, src2, src3, *, lengths, offsets, out_cols, repeat_times=1, exhausted=False)`
 merges descending runs of the same dtype. Equal scores favor the earlier
-source. The IR keeps the two four-element tuples and repeat count as SSA
-operands. Lowering computes the UB addresses and packs the instruction fields.
+source. The seven operands of `tile.mrgsort_format2` are the four source
+tiles, two four-element tuples and the repeat count. Lowering computes the
+UB addresses and packs the instruction fields.
 
 | Argument | Contract |
 | -------- | -------- |
 | `lengths` | Supply 1–4095 pairs per enabled source. Enable the first two, three or four sources. Only literal trailing zeros disable sources. Runtime lengths must stay positive. |
 | `offsets` | Count storage elements from each source base. Each active window must start on an 8-byte boundary and fit within the source's valid columns. For disabled sources pass an existing tile and zero offset. |
-| `repeat_times` | Both ops accept 1–255 groups. Repeated merges require four equal-length, contiguous runs in one tile and `exhausted=False`. The next group advances by `w * sum(lengths)` columns and produces a separate run. |
+| `repeat_times` | Both ops accept 1–255 groups. Unless the merge count is statically 1, supply four equal-length, contiguous runs in one tile and use `exhausted=False`. The next group advances by `w * sum(lengths)` columns and produces a separate run. |
 | `out_cols` | A static, positive multiple of `w`. Reserve at least `w * repeat_times * sum(lengths)` columns even with early exhaustion. This many columns are valid after a complete merge. |
 | `exhausted=True` | Stop when any source runs out. Use one group. The guaranteed valid prefix is `w * min(active_lengths)` columns. The actual count depends on the scores and is not returned. |
 
@@ -201,25 +224,23 @@ For 192 candidates padded to 256, the following fragment inside
 become two runs of 128 pairs and then one run of 256 pairs.
 
 ```python
-pairs = pl.tile.bitsort(values, indices, repeat_times=8)
-runs = pl.tile.merge_sort(
+pairs = pl.tile.sort32(values, indices, repeat_times=8)
+runs = pl.tile.mrgsort(
     pairs, pairs, pairs, pairs,
     lengths=(32, 32, 32, 32), offsets=(0, 64, 128, 192), out_cols=512, repeat_times=2,
 )
-merged = pl.tile.merge_sort(
+merged = pl.tile.mrgsort(
     runs, runs, runs, runs,
     lengths=(128, 128, 0, 0), offsets=(0, 256, 0, 0), out_cols=512,
 )
 ```
 
-Existing `sort32` uses the input valid shape. At level 3 a dynamic or
-non-32-aligned valid width requires [scratch space](../passes/38-init_memref.md).
-Single-input `mrgsort(src, block_len=64)` can also perform the first FP32
-merge round on 512 valid columns. It derives the group count from the width.
-For the final two-way merge, multi-input `mrgsort` takes separate source
-tiles or views and a `tmp` tile.
-The explicit A5 calls above need no scratch tile or per-run copy. If the
-input already contains sorted runs, start directly with `merge_sort`.
+For 512 valid FP32 columns, `pl.tile.mrgsort(pairs, block_len=64)` also
+performs the first merge round. The window form above reads the two final
+runs directly from one tile. If the input already contains sorted runs,
+start with `mrgsort`. For `sort32` without `repeat_times`, a dynamic or
+non-32-aligned valid width requires [scratch space](../passes/38-init_memref.md)
+at level 3.
 
 ### Accumulator and DMA writeback {#per-column-fixpipe-writeback}
 

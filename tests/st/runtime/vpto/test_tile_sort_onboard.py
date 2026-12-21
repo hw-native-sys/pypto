@@ -31,6 +31,7 @@ def _generate_sort(directory: Path, dtype, width: int) -> Path:
     step = 32 * width
     capacity = 320 * width
     cols = 256 * width
+    lanes = 32 * width
 
     @pl.jit.incore
     def sort_topk(
@@ -40,11 +41,18 @@ def _generate_sort(directory: Path, dtype, width: int) -> Path:
         result: pl.Out[pl.Tensor[[1, cols], dtype]],
         repeats: pl.Scalar[pl.INT32],
     ) -> tuple[pl.Tensor[[1, capacity], dtype], pl.Tensor[[1, cols], dtype]]:
-        values = pl.load(src, [0, 0], [1, 320])
+        values = pl.load(src, [0, 0], [1, 320], target_memory=pl.MemorySpace.Vec)
         indices = pl.load(ids, [0, 0], [1, 320])
-        a = pl.tile.bitsort(values, indices, repeats)
+        # Check the dependency from an inline VF to the native sort. Only
+        # the first register is updated, so stale reads alter the final order.
+        flat = pl.reshape(values, [320])
+        with pl.reg_scope():
+            r = pl.reg.load(flat, offset=0, lanes=lanes)
+            updated = pl.reg.store(flat, offset=0, value=pl.reg.add(r, r))
+        row = pl.reshape(updated, [1, 320])
+        a = pl.tile.sort32(row, indices, repeat_times=repeats)
         blocks = pl.store(a, [0, 0], blocks)
-        b = pl.tile.merge_sort(
+        b = pl.tile.mrgsort(
             a,
             a,
             a,
@@ -54,7 +62,7 @@ def _generate_sort(directory: Path, dtype, width: int) -> Path:
             out_cols=cols,
             repeat_times=2,
         )
-        c = pl.tile.merge_sort(
+        c = pl.tile.mrgsort(
             b,
             b,
             b,
@@ -145,6 +153,7 @@ def _worker(directory: Path, precision: str, device: int) -> None:
     blocks = torch.full((320 * width,), -777, dtype=dtype)
     merged = torch.full((256 * width,), -777, dtype=dtype)
     _execute(kernel, device, (scores, indices, blocks, merged))
+    scores[: 32 * width] *= 2
     assert torch.all(blocks[256 * width :] == -777)
     for actual, length in ((blocks, 32), (merged, 256)):
         # Stable order matters for ties. The index is the second 32-bit
@@ -157,7 +166,7 @@ def _worker(directory: Path, precision: str, device: int) -> None:
 
 
 @pytest.mark.parametrize("precision", ["fp16", "fp32"])
-def test_bitsort_merge_sort_onboard(precision: str, request: pytest.FixtureRequest, tmp_path: Path) -> None:
+def test_sort32_mrgsort_onboard(precision: str, request: pytest.FixtureRequest, tmp_path: Path) -> None:
     support = runpy.run_path(str(_FIXTURE))
     codegen_only = request.config.getoption("--codegen-only")
     if not codegen_only and os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":

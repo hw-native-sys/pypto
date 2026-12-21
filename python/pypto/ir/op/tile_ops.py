@@ -121,12 +121,10 @@ from ._tile_indexing import _MGATHER_COALESCE as _MGATHER_COALESCE
 from ._tile_indexing import _MGATHER_GATHER_OOB as _MGATHER_GATHER_OOB
 from ._tile_indexing import _resolve_mgather_coalesce as _resolve_mgather_coalesce
 from ._tile_indexing import _resolve_mgather_gather_oob as _resolve_mgather_gather_oob
-from ._tile_indexing import bitsort as bitsort
 from ._tile_indexing import gather as gather
 from ._tile_indexing import gather_compare as gather_compare
 from ._tile_indexing import gather_mask as gather_mask
 from ._tile_indexing import gatherb as gatherb
-from ._tile_indexing import merge_sort as merge_sort
 from ._tile_indexing import mgather as mgather
 from ._tile_indexing import mrgsort as mrgsort
 from ._tile_indexing import mrgsort_format1 as mrgsort_format1

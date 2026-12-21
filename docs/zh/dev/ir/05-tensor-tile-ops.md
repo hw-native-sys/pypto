@@ -149,28 +149,49 @@ Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 
 ### A5 分组排序与归并 {#a5-tile-sort}
 
-使用 PyPTO 或 PTOAS 内存规划器时，可在 A5 核内（InCore）代码中调用 `pl.tile.bitsort` 和
-`pl.tile.merge_sort`。编译器在 `pto.vecscope` 外分别生成 VPTO 指令
-`pto.vbitsort` 和 `pto.vmrgsort4`。目前仅支持内核编译。使用 PTOAS 0.80 时，
+编译器根据 `pl.tile.sort32` 和 `pl.tile.mrgsort` 的调用参数选择指令。
+组数、长度和偏移量仍可在运行时指定。
+
+| Tile 调用 | 指令 | 每次调用的操作 |
+| --------- | ---- | -------------- |
+| `sort32(src, idx)`，可选 `tmp` | `pto.tsort32` | 按输入的有效范围，每 32 个元素分组排序。 |
+| `sort32(src, idx, repeat_times=n)` | `pto.vbitsort`（仅 A5） | 排序指定的 `n` 组，每组 32 个元素。 |
+| `mrgsort(src, block_len=k)` | `pto.tmrgsort` 格式 1 | 归并同一 tile 内的有序段，组数由有效宽度推导。 |
+| `mrgsort(a, b, ..., tmp=t)` | `pto.tmrgsort` 格式 2 | 归并两到四个 tile 或视图，结果形状由 `t` 决定。 |
+| `mrgsort(a, b, c, d, lengths=..., offsets=..., out_cols=...)` | `pto.vmrgsort4`（仅 A5） | 每组归并两到四个窗口，可用 `repeat_times` 指定组数。 |
+
+在 PTOAS 0.80 中，有效宽度静态已知且按 32 对齐时，A5 的 VPTO 模板会将
+`pto.tsort32` 展开为 `pto.vbitsort`，重复次数由有效宽度推导。
+如果完整分组数在运行时才能确定，可直接传入 `repeat_times`，避免依赖动态有效宽度的
+VPTO 模板。分组数固定时，两种写法可以生成相同的硬件指令。
+
+两种 A5 专用形式均无需临时 tile，调用时不要传入 `tmp` 或 `block_len`。
+请在核内（InCore）代码的 `pl.reg_scope()` 之外调用。两条指令都在
+`pto.vecscope` 外直接读写统一缓冲区（UB）中的 tile。对于包含任一指令的 VPTO 模块，
+编译器会内联 `pl.reg_scope(auto_sync=True)`，并拒绝 `pl.reg_scope(auto_sync=False)`。
+PyPTO 和 PTOAS 内存规划器均支持编译此类内核。使用 PTOAS 0.80 时，
 PyPTO 会保留 VPTO 目标文件，但运行时编排尚不能直接调用该文件中的内核。
-输入为统一缓冲区（UB）中的单行 Vec tile，结果写入新的 tile。
+
+使用宽度静态已知的单行 Vec tile。
 每个分数与索引对占 8 字节，后 4 字节存放 UINT32 索引，前 4 字节存放 FP32 分数
 或带 16 位填充的 FP16 分数。因此，每对占 `w = 2` 个 FP32 或 `w = 4` 个 FP16 存储元素。
 
-`bitsort(values, indices, repeat_times)` 从形状均为 `[1, N]` 的分数和 UINT32
-索引 tile 中各读取 `32 * repeat_times` 个元素，每 32 个元素独立降序排列。
-分数相同时保留原始顺序。结果共有 `N * w` 列，其中前 `32 * repeat_times * w` 列有效。
-调用方需要显式初始化填充元素，例如为其指定最低优先级的分数。增大分配容量不会增加排序组数。
+`sort32(src, idx, repeat_times=n)` 从形状均为 `[1, N]` 的分数和 UINT32
+索引 tile 中各读取 `32 * n` 个元素。两个输入均须有一行有效数据，且有效列数至少为
+`32 * n`。每 32 个元素独立降序排列，分数相同时保留原始顺序。
+结果共有 `N * w` 列，其中前 `32 * n * w` 列有效。补齐分组时，
+调用方需要初始化填充的分数和对应的索引，并将它们计入有效范围。
 
-`merge_sort(src0, src1, src2, src3, *, lengths, offsets, out_cols, repeat_times=1, exhausted=False)`
-归并数据类型相同的降序段。分数相同时优先取通道号较小的元素。IR 将两个四元组和
-重复次数保留为 SSA 操作数，在降低时计算 UB 地址并打包指令字段。
+`mrgsort(src0, src1, src2, src3, *, lengths, offsets, out_cols, repeat_times=1, exhausted=False)`
+归并数据类型相同的降序段。分数相同时优先取通道号较小的元素。此时
+`tile.mrgsort_format2` 的七个操作数为四个源 tile、两个四元组和重复次数。
+编译器在降低时计算 UB 地址并打包指令字段。
 
 | 参数 | 约束 |
 | ---- | ---- |
 | `lengths` | 启用前两路、三路或四路，每路 1–4095 对。只有末尾的字面量零才会禁用通道。运行时长度必须为正。 |
 | `offsets` | 从各自源 tile 的起始地址起，以存储元素为单位计数。每个有效窗口的起点须按 8 字节对齐，整个窗口必须位于源 tile 的有效列内。禁用的通道传入已有 tile，偏移为零。 |
-| `repeat_times` | 两个算子均支持 1–255 组。重复归并要求同一 tile 中的四个相邻有序段长度相等，且 `exhausted=False`。下一组起点前移 `w * sum(lengths)` 列，独立生成一个有序段。 |
+| `repeat_times` | 两个算子均支持 1–255 组。若编译时无法确定归并组数为 1，则需指定同一 tile 中四个等长且相邻的有序段，并设置 `exhausted=False`。下一组起点前移 `w * sum(lengths)` 列，独立生成一个有序段。 |
 | `out_cols` | 静态指定的 `w` 的正整数倍。即使提前停止，也应至少预留 `w * repeat_times * sum(lengths)` 列。完整归并后有这么多列有效。 |
 | `exhausted=True` | 任意一路耗尽时停止。仅允许一组。保证前 `w * min(active_lengths)` 列有效。实际写入数量取决于分数，算子不返回该数量。 |
 
@@ -182,23 +203,21 @@ PyPTO 会保留 VPTO 目标文件，但运行时编排尚不能直接调用该�
 再将两段归并为一个含 256 对的有序段。
 
 ```python
-pairs = pl.tile.bitsort(values, indices, repeat_times=8)
-runs = pl.tile.merge_sort(
+pairs = pl.tile.sort32(values, indices, repeat_times=8)
+runs = pl.tile.mrgsort(
     pairs, pairs, pairs, pairs,
     lengths=(32, 32, 32, 32), offsets=(0, 64, 128, 192), out_cols=512, repeat_times=2,
 )
-merged = pl.tile.merge_sort(
+merged = pl.tile.mrgsort(
     runs, runs, runs, runs,
     lengths=(128, 128, 0, 0), offsets=(0, 256, 0, 0), out_cols=512,
 )
 ```
 
-已有的 `sort32` 根据输入的有效形状确定排序范围。在 level 3 下，若有效宽度为动态值
-或不是 32 的倍数，则需要[临时空间](../passes/38-init_memref.md)。
-对于 512 个有效列的 FP32 输入，单输入的 `mrgsort(src, block_len=64)` 也能完成第一轮归并，
-组数由有效宽度推导。最后一轮两路归并使用多输入的 `mrgsort` 时，
-需要传入各路的源 tile 或视图及一个 `tmp` tile。
-上述 A5 调用无需临时 tile，也无需逐段复制。输入已分段有序时可从 `merge_sort` 开始。
+对于 512 个有效列的 FP32 输入，`pl.tile.mrgsort(pairs, block_len=64)` 也能完成第一轮归并。
+最后一轮归并可像上面一样，通过窗口直接读取同一 tile 中的两段数据。
+输入已分段有序时可从 `mrgsort` 开始。调用 `sort32` 时若省略 `repeat_times`，
+且有效宽度为动态值或不是 32 的倍数，则在 level 3 下需要[临时空间](../passes/38-init_memref.md)。
 
 ### 累加器与 DMA 写回 {#per-column-fixpipe-writeback}
 

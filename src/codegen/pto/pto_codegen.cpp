@@ -82,6 +82,7 @@
 #include "src/codegen/pto/simt_emitter.h"
 #include "src/codegen/pto/tile_shape_verifier.h"
 #include "src/codegen/pto/vf_emitter.h"
+#include "src/ir/op/sort_utils.h"
 
 namespace pypto {
 namespace codegen {
@@ -248,10 +249,6 @@ bool ShouldAliasArrayUpdateResultToInput(const AssignStmtPtr& stmt) {
   auto call = As<ir::Call>(stmt->value_);
   return call && ir::IsOp(call, "array.update_element") && !call->args_.empty() &&
          As<ir::ArrayType>(stmt->var_->GetType());
-}
-
-bool IsDirectSort(const CallPtr& call) {
-  return ir::IsOp(call, "tile.bitsort") || ir::IsOp(call, "tile.merge_sort");
 }
 
 const auto& FlattenBody = transform_utils::FlattenToStmts;
@@ -433,7 +430,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     void VisitExpr_(const ir::CallPtr& call) override {
       // Unlike a VF, these instructions execute in the caller. Splitting
       // helpers into separate objects cannot make the caller legal in EmitC.
-      native_sort |= IsDirectSort(call);
+      native_sort |= ir::IsDirectTileSort(call);
       ir::IRVisitor::VisitExpr_(call);
     }
     void VisitStmt_(const ir::RegScopeStmtPtr& scope) override {
@@ -443,6 +440,13 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     void VisitStmt_(const ir::SimtLaunchStmtPtr&) override { found = true; }
   } detector;
   detector.VisitProgram(program);
+  // Direct sort requires a VPTO caller. Keep auto-synced register scopes
+  // inline because VPTO does not accept top-level VF adapter declarations.
+  if (detector.native_sort) {
+    CHECK(!detector.manual_sync)
+        << "Direct tile sorting cannot share a VPTO module with reg_scope(auto_sync=False)";
+    if (vf_emitter_->IsBundleOutput()) vf_emitter_->ConfigureBundle(true, false);
+  }
   // A manual RegScope carries its own PTOAS synchronization option, so even
   // a diagnostic bundle needs the individual helper modules in this case.
   if (vf_emitter_->IsBundleOutput() && detector.manual_sync) {
@@ -1816,7 +1820,7 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // pointers of VBITSORT and VMRGSORT4. Two adjacent sort assignments share
   // one fence. Never carry it into or out of a nested control-flow region.
   const auto assign = As<ir::AssignStmt>(stmt);
-  const bool direct_sort = assign && IsDirectSort(As<ir::Call>(assign->value_));
+  const bool direct_sort = assign && ir::IsDirectTileSort(As<ir::Call>(assign->value_));
   if (direct_sort && !fs_->tile.previous_sort_fenced) Emit("pto.barrier <PIPE_ALL>");
   fs_->tile.previous_sort_fenced = false;
   if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {

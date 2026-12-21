@@ -181,8 +181,6 @@ def _check_call(name: str, target: backend.BackendType, args: tuple[ir.Var, ...]
         "tensor.matmul_mx",
         "tensor.quant_mx",
         "tile.quant",
-        "tile.bitsort",
-        "tile.merge_sort",
         "tile.tmov_x2zz",
         "system.get_buf",
         "system.rls_buf",
@@ -198,6 +196,19 @@ def test_feature_errors_preserve_user_span_and_target(name):
     assert error.span.to_string() == _SPAN.to_string()
     assert error.severity == passes.DiagnosticSeverity.Error
     assert name in error.message and "910" in error.message
+
+
+def test_direct_tile_sort_uses_existing_ops_with_a5_only_controls():
+    for target in (backend.BackendType.Ascend910, backend.BackendType.Ascend950):
+        a5 = target == backend.BackendType.Ascend950
+        assert caps.is_supported(pl.tile.sort32, target)
+        assert caps.is_supported(pl.tile.mrgsort, target)
+        assert caps.is_supported(pl.tile.sort32, target, param="repeat_times") == a5
+        for param in ("lengths", "offsets", "out_cols", "repeat_times"):
+            assert caps.is_supported(pl.tile.mrgsort, target, param=param) == a5
+    for name in ("bitsort", "merge_sort"):
+        assert not hasattr(pl.tile, name)
+        assert not ir.is_op_registered(f"tile.{name}")
 
 
 @pytest.mark.parametrize("op", ["read", "write"])

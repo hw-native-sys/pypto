@@ -1031,7 +1031,7 @@ def _proposals(dtype: torch.dtype, keys: list[int], indices: list[int]) -> torch
 @pytest.mark.parametrize(
     ("dtype", "torch_dtype", "width"), [(pl.FP16, torch.float16, 4), (pl.FP32, torch.float32, 2)]
 )
-def test_tile_bitsort_merge_sort_rounds(dtype: DataType, torch_dtype: torch.dtype, width: int) -> None:
+def test_tile_sort32_mrgsort_rounds(dtype: DataType, torch_dtype: torch.dtype, width: int) -> None:
     """Follow the A5 indexer from eight blocks through two four-way groups and a final two-way merge."""
     step = 32 * width
     capacity = 320 * width
@@ -1043,8 +1043,8 @@ def test_tile_bitsort_merge_sort_rounds(dtype: DataType, torch_dtype: torch.dtyp
         blocks: pl.Scalar[pl.INT32],
         groups: pl.Scalar[pl.INT32],
     ):
-        a = pl.tile.bitsort(x, ids, blocks)
-        b = pl.tile.merge_sort(
+        a = pl.tile.sort32(x, ids, repeat_times=blocks)
+        b = pl.tile.mrgsort(
             a,
             a,
             a,
@@ -1054,7 +1054,7 @@ def test_tile_bitsort_merge_sort_rounds(dtype: DataType, torch_dtype: torch.dtyp
             out_cols=capacity,
             repeat_times=groups,
         )
-        c = pl.tile.merge_sort(
+        c = pl.tile.mrgsort(
             b,
             b,
             b,
@@ -1084,9 +1084,60 @@ def test_tile_bitsort_merge_sort_rounds(dtype: DataType, torch_dtype: torch.dtyp
         assert torch.equal(actual[0, : 256 * width : width], x[0, order])
         assert torch.equal(actual.view(torch.int32)[0, 1:512:2], ids[0, order].int())
 
+    for invalid in (0, 3, 256):
+        with pytest.raises(ValueError, match="mrgsort"):
+            namespace["rank"](x, ids, 8, invalid)
+    # The second group would read past the sorted prefix, but within the allocation.
+    with pytest.raises(ValueError, match="mrgsort window"):
+        namespace["rank"](x, ids, 7, 2)
+
+
+def test_tile_sort32_runtime_bounds() -> None:
+    """Both the key and index tile must cover every requested group."""
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def sort(
+        x: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+        ids: pl.Tile[[1, 64], pl.UINT32, pl.Mem.Vec],
+        blocks: pl.Scalar[pl.INT32],
+    ):
+        result = pl.tile.sort32(x, ids, repeat_times=blocks)
+        return result
+
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(sort, check_shapes=True), namespace)
+    x = torch.zeros(1, 64)
+    ids = torch.arange(64).reshape(1, -1)
+    for invalid in (0, 256):
+        with pytest.raises(ValueError, match="sort32 repeat_times"):
+            namespace["sort"](x, ids, invalid)
+    with pytest.raises(ValueError, match="sort32 cannot read"):
+        namespace["sort"](x, ids, 3)
+    for name, tile in (("src", x), ("idx", ids)):
+        for shape in ((0, 64), (1, 63)):
+            setattr(tile, "_pypto_valid_shape", shape)
+            with pytest.raises(ValueError, match=f"sort32 cannot read .* from {name}"):
+                namespace["sort"](x, ids, 2)
+        assert namespace["sort"](x, ids, 1)._pypto_valid_shape == (1, 64)
+        delattr(tile, "_pypto_valid_shape")
+
+
+def test_tile_sort32_scratch_is_not_repeat_times() -> None:
+    @pl.function(type=pl.FunctionType.AIV)
+    def sort(
+        x: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+        ids: pl.Tile[[1, 64], pl.UINT32, pl.Mem.Vec],
+        tmp: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
+    ):
+        result = pl.tile.sort32(x, ids, tmp=tmp)
+        return result
+
+    with pytest.raises(ValueError, match="tile.sort32 with explicit repeat_times"):
+        torch_codegen(sort)
+
 
 @pytest.mark.parametrize("exhausted", [False, True])
-def test_tile_merge_sort_unequal_windows(exhausted: bool) -> None:
+def test_tile_mrgsort_unequal_windows(exhausted: bool) -> None:
     """Two runs share a tile and the third starts inside another one."""
 
     @pl.function(type=pl.FunctionType.AIV)
@@ -1096,7 +1147,7 @@ def test_tile_merge_sort_unequal_windows(exhausted: bool) -> None:
         length: pl.Scalar[pl.INT32],
         offset: pl.Scalar[pl.INT32],
     ):
-        result = pl.tile.merge_sort(
+        result = pl.tile.mrgsort(
             x,
             y,
             x,
@@ -1120,11 +1171,12 @@ def test_tile_merge_sort_unequal_windows(exhausted: bool) -> None:
     assert actual._pypto_valid_shape == (1, 4 if exhausted else 24)
     assert torch.equal(actual.view(torch.int64)[:, : len(order)], expected)
     assert not actual.view(torch.int64)[:, len(order) :].any()
-    with pytest.raises(ValueError, match="merge_sort"):
-        namespace["merge"](x, y, 0, 4)
-    with pytest.raises(ValueError, match="merge_sort"):
+    for invalid in (-1, 0, 4096):
+        with pytest.raises(ValueError, match="mrgsort cannot merge"):
+            namespace["merge"](x, y, invalid, 4)
+    with pytest.raises(ValueError, match="mrgsort window"):
         namespace["merge"](x, y, 3, 8)
-    with pytest.raises(ValueError, match="merge_sort"):
+    with pytest.raises(ValueError, match="mrgsort window"):
         namespace["merge"](x, y, 3, 2)  # within storage but not pair-aligned
 
 

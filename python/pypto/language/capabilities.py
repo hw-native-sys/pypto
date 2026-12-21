@@ -174,8 +174,15 @@ def _register_contracts() -> None:
 
     _register("pl.tile.quant_mx_raw", "tile.tquant_mx_raw", requires="ir.mx_quant")
     _register("pl.tile.extract_into", "tile.extract_into", gated=True)
-    _register("pl.tile.bitsort", "tile.bitsort", gated=True)
-    _register("pl.tile.merge_sort", "tile.merge_sort", gated=True)
+    _register("pl.tile.sort32", "tile.sort32", params={"repeat_times": "ascend.direct_tile_sort"})
+    _register(
+        "pl.tile.mrgsort",
+        "tile.mrgsort_format1",
+        "tile.mrgsort_format2",
+        params={
+            name: "ascend.direct_tile_sort" for name in ("lengths", "offsets", "out_cols", "repeat_times")
+        },
+    )
     _register(
         "pl.rem",
         "tile.rem",

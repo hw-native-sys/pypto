@@ -58,6 +58,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/ir/op/sort_utils.h"
 
 namespace pypto {
 namespace backend {
@@ -1293,6 +1294,8 @@ static std::string SortPointer(codegen::PTOCodegen& cg, const ExprPtr& tile, con
 }
 
 static std::string SortPointerType(codegen::PTOCodegen& cg, const CallPtr& op) {
+  const auto support = cg.GetBackend().CheckOpSupport(op);
+  CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
   CHECK_SPAN(cg.IsAIVFunction(), op->span_) << op->op_->name_ << " requires an A5 vector kernel";
   const auto tile = cg.GetCurrentResultTileType();
   INTERNAL_CHECK_SPAN(tile && cg.GetCurrentResultVar(), op->span_) << "Expected a sort assignment target";
@@ -1739,27 +1742,19 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     backend.RegisterOp(op_name).f_codegen(std::move(fn));
   };
 
-  if (pto_target == AscendPtoTarget::kA5 && ShouldRegister(exclude_ops, "tile.bitsort")) {
-    backend.RegisterOp("tile.bitsort")
-        .f_codegen(MakeBitSortCodegenPTO)
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
-  }
-  if (pto_target == AscendPtoTarget::kA5 && ShouldRegister(exclude_ops, "tile.merge_sort")) {
-    backend.RegisterOp("tile.merge_sort")
-        .f_codegen(MakeMergeSortCodegenPTO)
-        .set_input_layout(0, ir::TileLayout::row_major)
-        .set_input_layout(1, ir::TileLayout::row_major)
-        .set_input_layout(2, ir::TileLayout::row_major)
-        .set_input_layout(3, ir::TileLayout::row_major)
-        .set_output_layout(ir::TileLayout::row_major);
-  }
+  auto check_sort_support = [pto_target](const CallPtr& call) -> OpSupportResult {
+    if (pto_target != AscendPtoTarget::kA5 && ir::IsDirectTileSort(call)) {
+      return {OpSupportStatus::Unsupported, call->op_->name_ + " with direct sort controls requires A5"};
+    }
+    return {OpSupportStatus::Supported, ""};
+  };
 
   // tile.sort32 (TSORT32): all inputs and output must be row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.sort32")) {
     backend.RegisterOp("tile.sort32")
+        .f_check_support(check_sort_support)
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          if (ir::IsDirectTileSort(op)) return MakeBitSortCodegenPTO(op, codegen);
           return MakeSort32CodegenPTO("pto.tsort32", op, codegen);
         })
         .set_input_layout(0, ir::TileLayout::row_major)
@@ -1795,7 +1790,9 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
   // tile.mrgsort_format2 (TMRGSORT format2): all inputs and output must be row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.mrgsort_format2")) {
     backend.RegisterOp("tile.mrgsort_format2")
+        .f_check_support(check_sort_support)
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          if (ir::IsDirectTileSort(op)) return MakeMergeSortCodegenPTO(op, codegen);
           return MakeMrgSortCodegenPTO("pto.tmrgsort", op, codegen);
         })
         .set_input_layout(0, ir::TileLayout::row_major)

@@ -54,6 +54,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ascend.ccu_collective` | No | Yes |
 | `ascend.manual_buffer_token` | No | Yes |
 | `ascend.direct_peer_push` | No | Yes |
+| `ascend.direct_tile_sort` | No | Yes |
 | `ascend.extended_cache_policy` | No | Yes |
 | `ascend.scalar_dcache_bypass` | No | Yes |
 | `ascend.atomic_add_bf16` | Yes | No |

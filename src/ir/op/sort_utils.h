@@ -20,11 +20,21 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/type.h"
 
 namespace pypto {
 namespace ir {
+
+/// A scalar repeat count replaces the optional sort32 scratch tile. The
+/// windowed mrgsort form adds lengths, offsets and repeats to four sources.
+inline bool IsDirectTileSort(const CallPtr& call) {
+  return (IsOp(call, "tile.sort32") && call->args_.size() == 3 &&
+          As<ScalarType>(call->args_[2]->GetType())) ||
+         (IsOp(call, "tile.mrgsort_format2") && call->args_.size() == 7);
+}
 
 /// TSORT32 stores each value-index pair in 8 bytes. Expressed in source
 /// elements, that consumes two FP32 slots or four FP16 slots per input value.

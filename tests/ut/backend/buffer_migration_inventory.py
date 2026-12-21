@@ -335,10 +335,7 @@ MIGRATION_FAMILIES = (
             "tile.sort32",
             "tile.mrgsort_format1",
             "tile.mrgsort_format2",
-            "tile.bitsort",
-            "tile.merge_sort",
         ),
-        a5_only=frozenset({"tile.bitsort", "tile.merge_sort"}),
     ),
     MigrationFamily(
         "G18: Scalar memory, local arrays and identities",

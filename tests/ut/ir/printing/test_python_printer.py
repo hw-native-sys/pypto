@@ -1924,7 +1924,35 @@ def test_reinterpret_view_public_api_print_parse_roundtrip():
     assert python_print(reparsed, format=False) == printed
 
 
-def test_bitsort_merge_sort_print_parse_roundtrip():
+def test_sort32_mrgsort_workspace_print_parse_roundtrip():
+    """Keep scratch tiles distinct from the scalar and window operands."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            values: pl.Tensor[[1, 32], pl.FP32],
+            indices: pl.Tensor[[1, 32], pl.UINT32],
+            output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+        ) -> pl.Tensor[[1, 128], pl.FP32]:
+            v = pl.load(values, [0, 0], [1, 32])
+            i = pl.load(indices, [0, 0], [1, 32])
+            scratch = pl.tile.create([1, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            left = pl.tile.sort32(v, i, tmp=scratch)
+            right = pl.tile.sort32(v, i)
+            workspace = pl.tile.create([1, 128], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            merged = pl.tile.mrgsort(left, right, tmp=workspace)
+            return pl.store(merged, [0, 0], output)
+
+    printed = python_print(Program, format=False)
+    assert "pl.tile.sort32(v, i, tmp=scratch)" in printed
+    assert "pl.tile.sort32(v, i)" in printed
+    assert "pl.tile.mrgsort_format2(left, right, workspace" in printed
+    ir.assert_structural_equal(Program, pl.parse_program(printed))
+
+
+def test_sort32_mrgsort_print_parse_roundtrip():
     """Preserve aliasing, runtime controls and disabled channels in printed Tile calls."""
 
     @pl.program
@@ -1941,8 +1969,8 @@ def test_bitsort_merge_sort_print_parse_roundtrip():
         ) -> pl.Tensor[[1, 512], pl.FP32]:
             v = pl.load(values, [0, 0], [1, 256])
             i = pl.load(indices, [0, 0], [1, 256])
-            pairs = pl.tile.bitsort(v, i, repeat_times=8)
-            runs = pl.tile.merge_sort(
+            pairs = pl.tile.sort32(v, i, repeat_times=8)
+            runs = pl.tile.mrgsort(
                 pairs,
                 pairs,
                 pairs,
@@ -1952,7 +1980,7 @@ def test_bitsort_merge_sort_print_parse_roundtrip():
                 out_cols=512,
                 repeat_times=groups,
             )
-            merged = pl.tile.merge_sort(
+            merged = pl.tile.mrgsort(
                 runs,
                 runs,
                 runs,
@@ -1965,9 +1993,10 @@ def test_bitsort_merge_sort_print_parse_roundtrip():
             return pl.store(merged, [0, 0], output)
 
     printed = python_print(Program, format=False)
-    assert "pl.tile.bitsort(v, i, 8)" in printed
-    assert "pl.tile.merge_sort(pairs, pairs, pairs, pairs, lengths=[32, 32, 32, 32]" in printed
+    assert "pl.tile.sort32(v, i, repeat_times=8)" in printed
+    assert "pl.tile.mrgsort(pairs, pairs, pairs, pairs, lengths=[32, 32, 32, 32]" in printed
     assert "offsets=[0, 64, 128, 192], repeat_times=groups" in printed
+    assert "out_cols=512" in printed
     assert "lengths=[length, 128, 0, 0], offsets=[0, start, 0, 0]" in printed
     assert "exhausted=True" in printed
     ir.assert_structural_equal(Program, pl.parse_program(printed))

@@ -5298,8 +5298,8 @@ class TestMrgSortCodegen:
             ) -> pl.Tensor[[1, cols], dtype]:
                 values = pl.load(src, [0, 0], [1, 320])
                 ids = pl.load(idx, [0, 0], [1, 320])
-                a = pl.tile.bitsort(values, ids, blocks)
-                b = pl.tile.merge_sort(
+                a = pl.tile.sort32(values, ids, repeat_times=blocks)
+                b = pl.tile.mrgsort(
                     a,
                     a,
                     a,
@@ -5309,7 +5309,7 @@ class TestMrgSortCodegen:
                     repeat_times=2,
                     out_cols=cols,
                 )
-                c = pl.tile.merge_sort(
+                c = pl.tile.mrgsort(
                     b,
                     b,
                     b,
@@ -5322,7 +5322,7 @@ class TestMrgSortCodegen:
 
         return Rounds
 
-    def test_bitsort_merge_sort_rounds(self):
+    def test_sort32_mrgsort_direct_rounds(self):
         program = self._sort_rounds(pl.FP32, 2)
         mlir = self._generate_mlir(program, BackendType.Ascend950)
         assert 'pto.backend = "vpto"' in mlir.splitlines()[0]
@@ -5346,10 +5346,10 @@ class TestMrgSortCodegen:
             "barrier <PIPE_ALL>",
         ]
         assert "arith.index_cast" in mlir and "!pto.ptr<ui32, ub>, index" in mlir
-        with pytest.raises((ValueError, RuntimeError), match="tile.bitsort"):
+        with pytest.raises((ValueError, RuntimeError), match="tile.sort32"):
             self._generate_mlir(program, BackendType.Ascend910)
 
-    def test_bitsort_uses_aligned_extract_for_misaligned_subview(self):
+    def test_direct_sort32_uses_aligned_extract_for_misaligned_subview(self):
         @pl.program
         class Misaligned:
             @pl.function(type=pl.FunctionType.InCore)
@@ -5362,7 +5362,7 @@ class TestMrgSortCodegen:
                 row = pl.load(src, [0, 0], [1, 64])
                 values = pl.tile.slice(row, [1, 32], [0, 2])
                 ids = pl.load(idx, [0, 0], [1, 32])
-                pairs = pl.tile.bitsort(values, ids, 1)
+                pairs = pl.tile.sort32(values, ids, repeat_times=1)
                 return pl.store(pairs, [0, 0], out)
 
         # The slice starts eight bytes into the row. Legalization puts the
@@ -5373,17 +5373,11 @@ class TestMrgSortCodegen:
         ptr = re.search(rf"(%\w+) = pto\.tile_buf_addr {extract[1]} :", mlir)
         assert ptr and re.search(rf"pto\.vbitsort %\w+, {ptr[1]},", mlir)
 
-    @pytest.mark.ptoas_compile
-    @pytest.mark.parametrize(("dtype", "width", "suffix"), [(pl.FP32, 2, "f32"), (pl.FP16, 4, "f16")])
-    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
-    def test_bitsort_merge_sort_llvm(self, tmp_path, dtype, width, suffix, planner):
+    @staticmethod
+    def _compile_sort_llvm(tmp_path, mlir, level3):
         compiler = find_ptoas_binary()
         if compiler is None:
             pytest.skip("PTOAS is not available")
-        program = self._sort_rounds(dtype, width)
-        level3 = planner == passes.MemoryPlanner.PYPTO
-        with passes.PassContext([], memory_planner=planner):
-            mlir = self._generate_mlir(program, BackendType.Ascend950, emit_tile_addr=level3)
         source, output = tmp_path / "sort.pto", tmp_path / "sort.ll"
         source.write_text(mlir)
         result = subprocess.run(
@@ -5403,7 +5397,55 @@ class TestMrgSortCodegen:
             check=False,
         )
         assert result.returncode == 0, result.stderr
-        llvm = output.read_text()
+        return output.read_text()
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("auto_sync", [True, False])
+    def test_direct_sort32_reg_scope_execution_bundle(self, tmp_path, auto_sync):
+        @pl.program
+        class Mixed:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[1, 64], pl.FP32],
+                idx: pl.Tensor[[1, 64], pl.UINT32],
+                out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+            ) -> pl.Tensor[[1, 128], pl.FP32]:
+                values = pl.load(src, [0, 0], [1, 64], target_memory=pl.MemorySpace.Vec)
+                ids = pl.load(idx, [0, 0], [1, 64])
+                flat = pl.reshape(values, [64])
+                with pl.reg_scope(auto_sync=auto_sync):
+                    r = pl.reg.load(flat, offset=0, lanes=64)
+                    z = pl.reg.store(flat, offset=0, value=pl.reg.add(r, r))
+                row = pl.reshape(z, [1, 64])
+                pairs = pl.tile.sort32(row, ids, repeat_times=2)
+                return pl.store(pairs, [0, 0], out)
+
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+        lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Mixed)
+        generator = codegen.PTOCodegen()
+        if not auto_sync:
+            with pytest.raises((ValueError, RuntimeError), match="auto_sync=False"):
+                generator.generate_bundle(lowered, diagnostic_only=False)
+            return
+        bundle = generator.generate_bundle(lowered, emit_source_loc=False, diagnostic_only=False)
+        assert not bundle.helpers
+        mlir = bundle.caller_source
+        assert 'pto.backend = "vpto"' in mlir
+        assert re.search(r"pto\.vecscope.*?\}.*?pto\.vbitsort", mlir, re.DOTALL)
+        llvm = self._compile_sort_llvm(tmp_path, mlir, level3=True)
+        assert "call void @llvm.hivm.VBS32.V300.f32" in llvm
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(("dtype", "width", "suffix"), [(pl.FP32, 2, "f32"), (pl.FP16, 4, "f16")])
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    def test_sort32_mrgsort_direct_llvm(self, tmp_path, dtype, width, suffix, planner):
+        program = self._sort_rounds(dtype, width)
+        level3 = planner == passes.MemoryPlanner.PYPTO
+        with passes.PassContext([], memory_planner=planner):
+            mlir = self._generate_mlir(program, BackendType.Ascend950, emit_tile_addr=level3)
+        llvm = self._compile_sort_llvm(tmp_path, mlir, level3)
         assert f"call void @llvm.hivm.VBS32.V300.{suffix}" in llvm
         # A merge writes its destination directly without a vector copy from scratch.
         assert "@llvm.hivm.vld" not in llvm and "@llvm.hivm.vst" not in llvm
@@ -5431,7 +5473,7 @@ class TestMrgSortCodegen:
         steps = re.split(r"call void @llvm\.hivm\.(?:VBS32|VMRGSORT)\.", llvm)
         assert all("call void @llvm.hivm.BARRIER(" in step for step in steps)
 
-    def test_merge_sort_dynamic_controls(self):
+    def test_mrgsort_dynamic_controls(self):
         @pl.program
         class Dynamic:
             @pl.function(type=pl.FunctionType.InCore)
@@ -5444,7 +5486,7 @@ class TestMrgSortCodegen:
                 out: pl.Out[pl.Tensor[[1, 512], pl.FP32]],
             ) -> pl.Tensor[[1, 512], pl.FP32]:
                 a = pl.load(src, [0, 0], [1, 512])
-                b = pl.tile.merge_sort(
+                b = pl.tile.mrgsort(
                     a,
                     a,
                     a,
@@ -5454,7 +5496,7 @@ class TestMrgSortCodegen:
                     out_cols=512,
                     repeat_times=groups,
                 )
-                c = pl.tile.merge_sort(
+                c = pl.tile.mrgsort(
                     a,
                     b,
                     a,
@@ -5471,6 +5513,8 @@ class TestMrgSortCodegen:
         assert "arith.constant 5889 : i64" in mlir  # three channels, stop on exhaustion
         assert "arith.shli" in mlir and "arith.ori" in mlir and "arith.minsi" in mlir
         assert mlir.count("pto.addptr") == 5
+        with pytest.raises((ValueError, RuntimeError), match="tile.mrgsort_format2"):
+            self._generate_mlir(Dynamic, BackendType.Ascend910)
 
     def test_mrgsort_format1_const_block_len(self):
         """mrgsort with constant block_len=64 should generate pto.tmrgsort with i32 operand."""

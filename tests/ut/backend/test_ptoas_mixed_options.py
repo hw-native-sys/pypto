@@ -44,7 +44,7 @@ class Program:
     def merge_pairs(self, x: pl.Tensor[[1, 128], pl.FP32],
                     out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]) -> pl.Tensor[[1, 128], pl.FP32]:
         a = pl.load(x, [0, 0], [1, 128])
-        b = pl.tile.merge_sort(a, a, a, a, lengths=(32, 32, 0, 0), offsets=(0, 64, 0, 0), out_cols=128)
+        b = pl.tile.mrgsort(a, a, a, a, lengths=(32, 32, 0, 0), offsets=(0, 64, 0, 0), out_cols=128)
         return pl.store(b, [0, 0], out)
 
     @pl.function(type=pl.FunctionType.Graph)
