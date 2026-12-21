@@ -441,21 +441,21 @@ def build_paged_attention_spmd_program(
                 if kv_blocks == 0 or pl.tensor.read(context_lens, [b]) <= 0:
                     zero_tile = pl.tile.full([q_tile, head_dim], dtype=pl.FP32, value=0.0)
                     out_tensor = pl.store(zero_tile, [dst_row, 0], out_tensor, [q_tile, head_dim])
-                    continue
-                oi_tile = pl.load(
-                    oi_batch,
-                    [b * q_tile, 0],
-                    [q_tile, head_dim],
-                    target_memory=pl.MemorySpace.Vec,
-                )
-                li_tile = pl.load(
-                    li_batch,
-                    [b * q_tile, 0],
-                    [q_tile, 1],
-                    target_memory=pl.MemorySpace.Vec,
-                )
-                dst_tile = pl.row_expand_div(oi_tile, li_tile)
-                out_tensor = pl.store(dst_tile, [dst_row, 0], out_tensor, [q_tile, head_dim])
+                else:
+                    oi_tile = pl.load(
+                        oi_batch,
+                        [b * q_tile, 0],
+                        [q_tile, head_dim],
+                        target_memory=pl.MemorySpace.Vec,
+                    )
+                    li_tile = pl.load(
+                        li_batch,
+                        [b * q_tile, 0],
+                        [q_tile, 1],
+                        target_memory=pl.MemorySpace.Vec,
+                    )
+                    dst_tile = pl.row_expand_div(oi_tile, li_tile)
+                    out_tensor = pl.store(dst_tile, [dst_row, 0], out_tensor, [q_tile, head_dim])
             return out_tensor
 
         # ── Orchestration ──────────────────────────────────────────────
