@@ -5233,38 +5233,34 @@ def test_shared_window_with_new_internal_domain_waits_before_allocation(patched_
 
 
 @pytest.mark.parametrize("scope", ["worker", "domain"])
-def test_shared_window_exit_preserves_first_run_error(patched_setup, external_window_worker, scope, caplog):
+@pytest.mark.parametrize("observe_failure", [True, False])
+def test_shared_window_exit_preserves_first_run_error(
+    patched_setup, external_window_worker, scope, observe_failure, caplog
+):
     worker, compiled, domain = external_window_worker
     failed, cancelled = _ControlledNativeHandle(), _ControlledNativeHandle()
     patched_setup["submit_dispatch"].side_effect = _submit_dispatch
     submit = patched_setup["worker"].submit
-    submit.side_effect = [failed, cancelled]
+    submit.side_effect = [_ImmediateNativeHandle(), failed, cancelled]
     error = RuntimeError("device failed with code -100801")
     with pytest.raises(RuntimeError) as raised:
         with worker if scope == "worker" else domain:
-            first = worker.submit(compiled, domain.tensor("table"))
-            worker.submit(compiled, domain.tensor("table"))
+            table = domain.tensor("table")
+            worker.submit(compiled, table)
+            second = worker.submit(compiled, table)
+            # The third run reuses slot zero. Its cancellation must not win over slot one's failure.
+            worker.submit(compiled, table)
             failed.complete(error)
             cancelled.complete(RuntimeError("predecessor failed"))
-            first.result()
+            if observe_failure:
+                second.result()
 
-    assert submit.call_args_list[1].kwargs == {"success_predecessor": failed}
+    assert submit.call_args_list[2].kwargs == {"success_predecessor": failed}
     assert raised.value is error
     assert cancelled.result_started.is_set()
-    assert "predecessor failed" in caplog.text
+    if observe_failure:
+        assert "predecessor failed" in caplog.text
     assert not worker._active_dispatch_handles
-    assert domain._native.freed
-
-
-@pytest.mark.parametrize("scope", ["worker", "domain"])
-def test_shared_window_exit_reports_unobserved_error(patched_setup, external_window_worker, scope):
-    worker, compiled, domain = external_window_worker
-    failed = _ControlledNativeHandle()
-    patched_setup["submit_dispatch"].side_effect = [failed]
-    with pytest.raises(RuntimeError, match="unobserved dispatch failure"):
-        with worker if scope == "worker" else domain:
-            worker.submit(compiled, domain.tensor("table"))
-            failed.complete(RuntimeError("unobserved dispatch failure"))
     assert domain._native.freed
 
 

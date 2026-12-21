@@ -3779,11 +3779,13 @@ class DistributedWorker(Worker):
 
     def _domain_handles(self, domain: CommDomain) -> list[DistributedRunHandle]:
         with self._dispatch_cv:
-            return [
+            handles = [
                 frame.handle
                 for frame in self._dispatch_frames
                 if frame.handle is not None and domain in frame.external_domains
             ]
+        # A newer run can reuse an earlier slot. Drain its predecessor first to retain the original error.
+        return sorted(handles, key=lambda handle: handle._dispatch_id)
 
     def create_comm_domain(
         self,
