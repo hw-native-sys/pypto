@@ -332,6 +332,12 @@ carries `dual_aiv_dispatch` — so both vector lanes run:
 | Mixed, `dual_aiv_dispatch` | `{aic_id, aiv_id, aiv_id}` |
 | Vector-only, `dual_aiv_dispatch` | `{INVALID_KERNEL_ID, aiv_id, aiv_id}` |
 
+A mixed kernel inside `pl.spmd` can receive a view such as a reshape of a slice.
+The outliner moves caller-computable slices before the scope. For a reshape
+that remains in the `Spmd` wrapper, orchestration builds the descriptor at
+the launch site and forwards it through the `Group` in kernel argument order.
+Bind fresh allocations and views whose base is still local before the scope.
+
 ## Operation Mappings
 
 | IR Operation | C++ Codegen | Description |

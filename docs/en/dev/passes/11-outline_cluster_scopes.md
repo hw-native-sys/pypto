@@ -35,6 +35,8 @@ moves top-level scalar assignments (including argument casts) and `tensor.slice`
 descriptors ahead of the dispatch scope when the caller can compute them.
 It processes nested dispatch scopes inside-out and preserves definition order.
 Slices that depend on a local device read or block index stay in their scope.
+If `dumps=[x]` selects a tensor, the pass also tags its hoisted slices so
+selective dumping follows the descriptors captured by the dispatch.
 
 For example, when a kernel call inside `with pl.spmd(1)` uses `w[layer]` and
 `layer` comes from an enclosing loop, the caller constructs the view on each

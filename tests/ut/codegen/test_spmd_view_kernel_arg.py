@@ -9,12 +9,10 @@
 
 """A tensor view created inside ``pl.spmd`` is materialized at its dispatch site.
 
-Regression for a host-built graph passing ``x[i:i + 1, :]`` directly to an
-external kernel: the call normalizer binds the view to a local SSA value inside
-the outlined SPMD wrapper, which the dispatcher rejected because only wrapper
-parameters could be forwarded. The view is orchestration-level IR, so it is
-emitted next to the dispatch, exactly as when the author binds it before the
-scope.
+Caller-computable slices move outside the dispatch scope during outlining.
+Other descriptors, such as a reshape of that slice, can remain local to the
+SPMD wrapper. Both direct kernels and mixed Groups must receive the selected
+region and its launch metadata.
 """
 
 import re
@@ -46,17 +44,23 @@ def cpp(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.fixture(params=["aiv", "mixed"])
+def kernel_type(request):
+    # A mixed external adds a Group between the SPMD wrapper and the kernel.
+    return request.param
+
+
 @pytest.fixture
-def copy_kernel(cpp):
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+def copy_kernel(cpp, kernel_type):
+    @pl.jit.extern(core_type=kernel_type, aiv_source=cpp, aic_source=cpp if kernel_type == "mixed" else None)
     def copy(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     return copy
 
 
 @pytest.fixture
-def fill_kernel(cpp):
-    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+def fill_kernel(cpp, kernel_type):
+    @pl.jit.extern(core_type=kernel_type, aiv_source=cpp, aic_source=cpp if kernel_type == "mixed" else None)
     def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
 
     return fill
@@ -76,7 +80,14 @@ def _orchestration(tmp_path: Path, entry) -> str:
     )
 
 
-def test_slice_inside_spmd_is_materialized(tmp_path, copy_kernel):
+def _slice_name(source: str, parent: str) -> str:
+    """Find the slice by its producer regardless of which stage assigned its name."""
+    view = re.search(rf"Tensor (\w+) = {parent}\.view\(", source)
+    assert view, source
+    return view[1]
+
+
+def test_slice_inside_spmd_is_materialized(tmp_path, copy_kernel, kernel_type):
     @pl.jit
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         for i in pl.range(4):
@@ -86,30 +97,13 @@ def test_slice_inside_spmd_is_materialized(tmp_path, copy_kernel):
 
     source = _orchestration(tmp_path, entry)
 
-    views = re.findall(r"Tensor (\w+) = \w+\.view\(", source)
-    assert views, source
-    forwarded = [name for name in views if re.search(rf"add_\w+\({re.escape(name)}\)", source)]
-    assert forwarded, source
-
-
-def test_mixed_extern_view_inside_spmd_is_materialized(tmp_path, cpp):
-    """A view in the Spmd wrapper passed to a mixed extern Group is materialized."""
-
-    @pl.jit.extern(core_type="mixed", aic_source=cpp, aiv_source=cpp)
-    def mix_2d(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
-
-    @pl.jit
-    def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
-        for i in pl.range(4):
-            with pl.spmd(1):
-                out = mix_2d(x[i : i + 1, :], out)
-        return out
-
-    source = _orchestration(tmp_path, entry)
-
-    views = re.findall(r"Tensor (\w+) = \w+\.view\(", source)
-    assert views, source
-    assert re.search(rf"add_input\({re.escape(views[0])}\)", source), source
+    # Forwarding the whole parameter would silently read row zero on every iteration.
+    view = _slice_name(source, "ext_x")
+    assert f"{view}_offsets[2] = {{static_cast<uint32_t>(i), 0}}" in source, source
+    assert re.findall(r"\.add_input\((\w+)\)", source) == [view], source
+    assert ".add_inout(ext_out)" in source, source
+    if kernel_type == "mixed":
+        assert "rt_submit_task(mixed_0, params_t0);" in source, source
 
 
 def test_mixed_bridge_no_dep_on_materialized_view(tmp_path, cpp):
@@ -366,12 +360,34 @@ def test_width_changing_view_is_rejected(tmp_path, cpp):
         _orchestration(tmp_path, WidthChange)
 
 
+def test_reshape_of_hoisted_slice_reaches_kernel(tmp_path, copy_kernel):
+    """The slice moves into orchestration, but the reshape stays in the Spmd wrapper."""
+
+    @pl.jit
+    def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+        with pl.spmd(1, dumps=[x]) as _tid:
+            rows = x[1:3, :]
+            out = copy_kernel(pl.reshape(rows, [1, 256]), out)
+        return out
+
+    source = _orchestration(tmp_path, entry)
+    rows = _slice_name(source, "ext_x")
+    assert f"{rows}_offsets[2] = {{1, 0}}" in source, source
+    view = re.search(rf"Tensor (\w+) = {rows}\.reshape\(", source)
+    assert view, source
+    assert f"{view[1]}_shapes[2] = {{1, 256}}" in source, source
+    assert re.findall(r"\.add_input\((\w+)\)", source) == [view[1]], source
+    assert f".dump({view[1]})" in source, source
+
+
 def test_nested_local_view_is_rejected(tmp_path, copy_kernel):
+    """Both reshapes stay in the wrapper, so the second has no parameter as its base."""
+
     @pl.jit
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         with pl.spmd(1):
-            rows = x[1:3, :]
-            out = copy_kernel(pl.reshape(rows, [1, 256]), out)
+            rows = pl.reshape(x, [2, 256])
+            out = copy_kernel(pl.reshape(rows, [1, 512]), out)
         return out
 
     with pytest.raises((ValueError, RuntimeError), match="another local view"):
@@ -395,8 +411,9 @@ def test_output_view_uses_outer_inout_direction(tmp_path, fill_kernel):
 
     source = _orchestration(tmp_path, entry)
 
-    assert re.search(r"add_inout\(view", source), source
-    assert not re.search(r"add_output\(view", source), source
+    view = _slice_name(source, "ext_out")
+    assert f"add_inout({view})" in source, source
+    assert f"add_output({view})" not in source, source
 
 
 def test_input_view_with_escaping_result_is_allowed(tmp_path, copy_kernel):
@@ -413,7 +430,8 @@ def test_input_view_with_escaping_result_is_allowed(tmp_path, copy_kernel):
 
     source = _orchestration(tmp_path, entry)
 
-    assert re.search(r"add_input\(view", source), source
+    view = _slice_name(source, "ext_x")
+    assert f"add_input({view})" in source, source
 
 
 def test_repeated_dispatch_can_return_parent(tmp_path, cpp):
@@ -540,18 +558,21 @@ def test_packed_view_result_is_rejected(tmp_path, cpp):
         _orchestration(tmp_path, PackedResult)
 
 
-def test_returned_view_preserves_offset(tmp_path, fill_kernel):
-    """The outliner rebuilds a returned partial view from the writable parent."""
+def test_returned_view_preserves_offset(tmp_path, fill_kernel, copy_kernel):
+    """The consumer must read the same hoisted row that the kernel wrote."""
 
     @pl.jit
-    def entry(out: pl.Out[pl.Tensor[[4, 128], pl.FP32]]):
+    def entry(out: pl.Out[pl.Tensor[[4, 128], pl.FP32]], result: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         with pl.spmd(1):
             part = fill_kernel(out[1:2, :])
-        return part
+        result = copy_kernel(part, result)
+        return out, result
 
     source = _orchestration(tmp_path, entry)
-    assert "add_output(view)" in source
-    assert re.search(r"offsets\[2\] = \{1, 0\}", source.split("add_output(view)")[-1]), source
+    view = _slice_name(source, "ext_out")
+    assert f"{view}_offsets[2] = {{1, 0}}" in source, source
+    assert f"params_t0.add_output({view})" in source, source
+    assert f"params_t1.add_input({view})" in source, source
 
 
 def test_readonly_view_of_inout_base_stays_input(tmp_path, copy_kernel):
@@ -573,12 +594,13 @@ def test_readonly_view_of_inout_base_stays_input(tmp_path, copy_kernel):
 
     source = _orchestration(tmp_path, entry)
 
-    assert re.search(r"add_input\(view", source), source
-    assert not re.search(r"add_inout\(view", source), source
+    view = _slice_name(source, "ext_x")
+    assert f"add_input({view})" in source, source
+    assert f"add_inout({view})" not in source, source
 
 
-def test_escaping_view_through_if_yield_is_rejected(tmp_path, fill_kernel):
-    """Outlining rejects a conditional result that would need a kernel copy."""
+def test_hoisted_view_through_if_yield(tmp_path, fill_kernel):
+    """Both branches return the same hoisted slice, so the wrapper has a single writeback."""
 
     @pl.jit
     def entry(
@@ -593,8 +615,10 @@ def test_escaping_view_through_if_yield_is_rejected(tmp_path, fill_kernel):
                 selected = part
         return selected
 
-    with pytest.raises((ValueError, RuntimeError), match="result needs a kernel copy"):
-        _orchestration(tmp_path, entry)
+    source = _orchestration(tmp_path, entry)
+    view = _slice_name(source, "ext_out")
+    assert f"{view}_offsets[2] = {{1, 0}}" in source, source
+    assert f"add_inout({view})" in source, source
 
 
 def test_control_flow_offset_is_rejected(tmp_path, copy_kernel):
