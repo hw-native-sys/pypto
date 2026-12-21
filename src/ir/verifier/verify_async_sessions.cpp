@@ -33,6 +33,7 @@
 #include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/session_origin.h"
+#include "src/ir/transforms/utils/urma_workspaces.h"
 
 namespace pypto {
 namespace ir {
@@ -104,8 +105,9 @@ class AsyncSessionsChecker : public IRVisitor {
   /// `aliases` must outlive this object and have already walked `body`.
   AsyncSessionsChecker(std::vector<Diagnostic>& diagnostics, const std::string& func_name,
                        const StmtPtr& body, const dist_tensor_alias::DistParamAliasCollector& aliases,
-                       bool windows_resolved)
+                       bool windows_resolved, UrmaWorkspaces* workspaces)
       : windows_resolved_(windows_resolved),
+        workspaces_(workspaces),
         diagnostics_(diagnostics),
         func_name_(func_name),
         definitions_(body),
@@ -241,7 +243,9 @@ class AsyncSessionsChecker : public IRVisitor {
       }
       Report(op, std::string(is_put ? "writes a remote destination " : "reads a remote source ") +
                      Describe(op->args_[is_put ? 0 : 2]) + ", which belongs to distributed tensor " +
-                     Describe(endpoint) + ", but its session was built from " + Describe(session));
+                     Describe(endpoint) + ", but its session was built from " + Describe(session) + " (" +
+                     definitions_.DescribeSession(op->args_[*session_index]) + ")" +
+                     workspaces_->DescribeMismatch(func_name_, session, endpoint));
     }
   }
 
@@ -318,6 +322,7 @@ class AsyncSessionsChecker : public IRVisitor {
 
   /// False when DistParamAliasCollector raised on this body, so no window identity is known.
   bool windows_resolved_;
+  UrmaWorkspaces* workspaces_;
   std::vector<Diagnostic>& diagnostics_;
   const std::string& func_name_;
   AsyncHandleDefinitions definitions_;
@@ -343,6 +348,7 @@ class AsyncSessionsMaterializedPropertyVerifier : public PropertyVerifier {
     // per-expression recursion is bounded by nesting depth, which that property pins to one;
     // run standalone on un-flattened IR it is merely deeper, not unbounded.
     const auto plans = BuildWindowIdentityPlans(program);
+    UrmaWorkspaces workspaces(program, plans);
     for (const auto& [gv, func] : program->functions_) {
       if (!func || !func->body_) continue;
       auto plan = plans.find(func->name_);
@@ -363,7 +369,8 @@ class AsyncSessionsMaterializedPropertyVerifier : public PropertyVerifier {
       } catch (const pypto::ValueError&) {
         windows_resolved = false;
       }
-      AsyncSessionsChecker checker(diagnostics, func->name_, func->body_, aliases, windows_resolved);
+      AsyncSessionsChecker checker(diagnostics, func->name_, func->body_, aliases, windows_resolved,
+                                   &workspaces);
       checker.VisitStmt(func->body_);
     }
   }

@@ -457,5 +457,103 @@ def test_rejects_an_alias_of_a_session_parameter():
     assert "does not resolve to a pld.system.make_session result" in _messages(diagnostics)
 
 
+def _workspace_program(calls: tuple[str, ...], submit: bool, shared: bool) -> ir.Program:
+    """Two allocations per source. The external window has no local workspace binding."""
+    host = []
+    for name in sorted(set("".join(calls)) - {"e"}):
+        source = "device" if name in "ab" else "host"
+        host.append(f'buf_{name} = pld.alloc_window_buffer(128, memory_source="{source}")')
+        host.append(f"{name} = pld.window(buf_{name}, [32], dtype=pl.FP32)")
+    for first, second in calls:
+        host.append(f"self.chip({first}, {second}, src, worker=0)")
+    dispatches = "\n        ".join(host)
+    launch = (
+        """with pl.manual_scope():
+            returned, tid = pl.submit(self.forward, y)
+            _done = pl.submit(self.kernel, x, returned, src, deps=[tid])"""
+        if submit
+        else """returned = self.forward(y)
+        self.kernel(x, returned, src)"""
+    )
+    return pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def forward(self, window: pl.InOut[pld.DistributedTensor[[32], pl.FP32]]
+                ) -> pld.DistributedTensor[[32], pl.FP32]:
+        return window
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, first: pld.DistributedTensor[[32], pl.FP32],
+               second: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[16], pl.FP32]):
+        left = pl.tensor.view(first, [16], offsets=[0])
+        right = pl.tensor.view(second, [16], offsets=[16])
+        s = pld.system.make_session(pld.get_comm_ctx(first))
+        _a, event = pld.tensor.put_async_event(left, 1, src, session=s)
+        pld.system.wait_event(event)
+        t = {"s" if shared else "pld.system.make_session(pld.get_comm_ctx(second))"}
+        _b, event = pld.tensor.put_async_event(right, 1, src, session=t)
+        pld.system.wait_event(event)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, x: pld.DistributedTensor[[32], pl.FP32],
+             y: pl.InOut[pld.DistributedTensor[[32], pl.FP32]], src: pl.Tensor[[16], pl.FP32]):
+        {launch}
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host_orch(self, src: pl.Tensor[[16], pl.FP32], e: pld.DistributedTensor[[32], pl.FP32]):
+        {dispatches}
+""")
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+@pytest.mark.parametrize(
+    "calls, proven",
+    [
+        (("ab",), True),
+        (("ac",), False),
+        (("ab", "cd"), True),  # Different domains per call, one workspace within each pair.
+        (("ab", "ac"), False),
+        (("ac", "ab"), False),  # A later match cannot undo a split.
+        (("ab", "ae"), False),  # A missing binding must participate in the intersection.
+        (("ee",), False),  # Two unknowns cannot establish a workspace.
+    ],
+)
+def test_workspace_proof_across_callers(calls, proven, submit, capfd):
+    """All three consumers must agree, even through a returned window and a view."""
+    previous = pypto.get_log_level()
+    try:
+        pypto.set_log_level(pypto.LogLevel.DEBUG)
+        # Inspect both consumers independently, before post-verification can raise.
+        with passes.PassContext([], passes.VerificationLevel.NONE):
+            program = _lowered(_workspace_program(calls, submit, shared=True))
+    finally:
+        pypto.set_log_level(previous)
+    trace = capfd.readouterr().err
+    groups = [
+        int(line.split()[-1])
+        for line in trace.splitlines()
+        if "MaterializeAsyncSessions: kernel." in line and "URMA workspace class" in line
+    ]
+    assert len(groups) == 2
+    assert (groups[0] != 0 and groups[0] == groups[1]) == proven
+
+    # Even a positive proof does not yet authorize sharing. Both checks
+    # retain the construction site and the conflicting transfer's span.
+    reason = "share a proven URMA workspace" if proven else "not proven across all callers"
+    (diagnostic,) = passes.PropertyVerifierRegistry.verify(_properties(), program)
+    assert "writes a remote destination" in diagnostic.message
+    assert "created at" in diagnostic.message
+    assert diagnostic.span.begin_line > 0
+    assert reason in diagnostic.message
+    with pytest.raises(ValueError, match=reason):
+        passes.materialize_dist_tensor_ctx()(program)
+
+    # A legal pair of independent sessions must survive the optimizer.
+    independent = _lowered(_workspace_program(calls, submit, shared=False))
+    assert not passes.PropertyVerifierRegistry.verify(_properties(), independent)
+    passes.materialize_dist_tensor_ctx()(independent)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

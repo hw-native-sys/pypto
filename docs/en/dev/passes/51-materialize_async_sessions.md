@@ -41,6 +41,21 @@ Stage 2's completion mode (`"wait"` or `"defer"`) records whether a transfer's e
 
 The pass removes calls only. It does not clone or create a session, preserving `make_session`'s `set_no_duplicate()` lane semantics. An unbound `EvalStmt` has no result that later operations can reference and is not a reuse candidate.
 
+## URMA workspace diagnostics
+
+The [workspace analysis](../../../../src/ir/transforms/utils/urma_workspaces.cpp) groups
+distributed parameters that share an URMA workspace at every call site. Each materialized
+HOST scope with the `urma` engine seeds a separate group. The analysis follows aliases,
+views and returned windows through `Call` and `Submit`. If one call passes windows from
+domain A and another passes windows from domain B, the pair still qualifies when each
+call stays within one domain. One split pair or unknown binding defeats that proof.
+
+At debug level the pass logs each parameter's workspace class. Compare classes only
+within a function. Zero means unknown, even when both parameters have class zero.
+The verifier and context materializer report the proof in cross-window diagnostics.
+Each consumer analyzes its current program on demand. Cross-window URMA reuse remains
+disabled. Each transfer retains its own remote context, address and offset.
+
 ## Pipeline position
 
 Runs immediately after [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md) and before [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md). At this point the domain and engine are known, and the host dispatch structure that needs the session identity is still present.

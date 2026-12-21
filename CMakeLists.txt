@@ -352,6 +352,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/spmd_launch_utils.cpp
     src/ir/transforms/utils/stmt_dependency_analysis.cpp
     src/ir/transforms/utils/transform_utils.cpp
+    src/ir/transforms/utils/urma_workspaces.cpp
     src/ir/transforms/utils/wrapper_call_utils.cpp
     src/ir/transforms/utils/window_alias_utils.cpp
     src/ir/transforms/utils/window_view_utils.cpp
