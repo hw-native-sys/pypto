@@ -68,9 +68,9 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
        /*recommended_innermost_dim_bytes=*/512,
        /*supports_extended_nz_dma_types=*/false,
        /*requires_sdma_for_host_peers=*/true,
-       // FP32 HOST sweeps on 910B2. Small messages lost parallelism with
-       // a 16 KiB stripe.
-       {/*min_payload_bytes=*/64 * 1024, /*striped_tile_bytes=*/16 * 1024}},
+       // FP32 HOST sweeps on 910B2. Small messages lost parallelism at these
+       // widths. The push kernels use one buffer and partition by destination.
+       {/*min_payload_bytes=*/64 * 1024, /*striped_tile_bytes=*/16 * 1024, /*push_tile_bytes=*/32 * 1024}},
       /*supports_matmul_tf32=*/false,
       /*supports_extended_cache_policy=*/false,
       /*supports_scalar_dcache_bypass=*/false,

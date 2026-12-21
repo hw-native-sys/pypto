@@ -207,16 +207,17 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
 }
 
 /// Match the iteration space of each HOST template. Striped kernels divide
-/// tiles among blocks over the whole tensor or one output row.
-enum class HostTileLayout { kTensor, kScatterRow };
+/// tiles among blocks. Push kernels divide destinations, each with a full row.
+enum class HostTileLayout { kTensor, kScatterRow, kPushRow };
 
 [[nodiscard]] int64_t SelectHostTileElements(const CallPtr& call, HostTileLayout layout, int blocks,
                                              const backend::HostCollectiveTiling& tuning) {
   constexpr int64_t kDefault = ir::kDefaultCollectiveTileElements;
-  const int64_t tile_bytes = tuning.striped_tile_bytes;
+  const bool push = layout == HostTileLayout::kPushRow;
+  const int64_t tile_bytes = push ? tuning.push_tile_bytes : tuning.striped_tile_bytes;
   if (tile_bytes == 0) return kDefault;
 
-  const auto target = As<ir::DistributedTensorType>(call->args_[0]->GetType());
+  const auto target = As<ir::DistributedTensorType>(call->args_[push ? 1 : 0]->GetType());
   INTERNAL_CHECK_SPAN(target, call->span_) << "HOST collective target must be distributed";
   if (target->dtype_ != DataType::FP32 ||
       (ir::IsOp(call, "builtin.tensor.allreduce") &&
@@ -241,7 +242,7 @@ enum class HostTileLayout { kTensor, kScatterRow };
       return kDefault;
     }
   }
-  if (payload_bytes < tuning.min_payload_bytes || payload_bytes / tile_bytes < blocks) {
+  if (payload_bytes < tuning.min_payload_bytes || (!push && payload_bytes / tile_bytes < blocks)) {
     return kDefault;
   }
   return tile_bytes / kElementBytes;
@@ -250,15 +251,19 @@ enum class HostTileLayout { kTensor, kScatterRow };
 /// Specialize before deduplication so a small and a large call in the same
 /// program can never share the wrong binary. Only the width enters the key.
 void EmitTiledHostCollective(DistributedCodegen& codegen, const CallPtr& call, std::string variant,
-                             HostTileLayout layout, std::map<std::string, std::string> vars, int core_num) {
+                             HostTileLayout layout, std::map<std::string, std::string> vars,
+                             std::optional<int> core_num = std::nullopt) {
   const auto& target = backend::GetBackend()->RequireExtension<backend::AscendTargetSpec>();
-  const int64_t elements = SelectHostTileElements(call, layout, core_num, target.memory.host_collectives);
+  const int64_t elements =
+      SelectHostTileElements(call, layout, core_num.value_or(1), target.memory.host_collectives);
   if (elements != ir::kDefaultCollectiveTileElements) {
     variant += "__tile" + std::to_string(elements);
   }
   if (codegen.MarkBuiltinEmitted(variant)) {
     vars.emplace("tile_elements", std::to_string(elements));
-    vars.emplace("launch_core_count_method", target.toolchain.launch_spec_core_count_method);
+    if (core_num) {
+      vars.emplace("launch_core_count_method", target.toolchain.launch_spec_core_count_method);
+    }
     codegen.RecordBuiltinNextLevel(call, variant, std::move(vars));
   }
   EmitBuiltinWindowCollectiveDispatch(codegen, call, variant, core_num);
@@ -427,10 +432,8 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_allgather, "builtin.tensor.allgather") {
   const auto dtype = op->GetAttr<DataType>("dtype");
   const std::string variant = op->op_->name_ + "__" + Fp32VariantSuffix(dtype);
 
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(dtype)}});
-  }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant);
+  EmitTiledHostCollective(*dist_codegen, op, variant, HostTileLayout::kPushRow,
+                          {{"dtype_cpp", Fp32TypeCpp(dtype)}});
   return "";
 }
 
@@ -443,10 +446,8 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_all_to_all, "builtin.tensor.all_to_all") 
   const auto dtype = op->GetAttr<DataType>("dtype");
   const std::string variant = op->op_->name_ + "__" + Fp32VariantSuffix(dtype);
 
-  if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(dtype)}});
-  }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant);
+  EmitTiledHostCollective(*dist_codegen, op, variant, HostTileLayout::kPushRow,
+                          {{"dtype_cpp", Fp32TypeCpp(dtype)}});
   return "";
 }
 

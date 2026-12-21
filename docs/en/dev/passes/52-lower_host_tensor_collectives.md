@@ -92,11 +92,12 @@ following FP32 specializations require at least 64 KiB of static payload.
 | ------------ | ------------------------ | ----------------: |
 | Mesh AllReduce (Sum), Broadcast | Entire tensor | 4,096 |
 | ReduceScatter (Sum) | One output row | 4,096 |
+| AllGather, fixed AllToAll | One destination row | 8,192 |
 
-These operations split tiles across blocks. Each block must have at least
-one full tile, so an eight-block call requires 128 KiB.
-A dynamic rank count is fine when the row size is static.
-A dynamic payload, a smaller view, or an untuned dtype,
+The first two rows split tiles across blocks. Each block must have at least
+one full tile, so an eight-block call requires 128 KiB. Push kernels transfer
+a full row to each destination. A dynamic rank count is fine when the row
+size is static. A dynamic payload, a smaller view, or an untuned dtype,
 reduction or target keeps the 256-element default. Ring, AllToAllV and CHIP
 retain their existing tile sizes.
 

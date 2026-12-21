@@ -1286,9 +1286,10 @@ def test_host_tile_selection_uses_payload_and_parallelism(ascend_backend, width,
     assert f".add_scalar({cores})" in generated
 
 
-@pytest.mark.parametrize(("width", "striped"), [(4096, "256"), (16384, "4096")])
-def test_host_row_tiles_exclude_rank_dimension(width, striped):
-    # A runtime rank count leaves the per-peer payload known.
+@pytest.mark.parametrize(("width", "striped", "push"), [(4096, "256", "256"), (16384, "4096", "8192")])
+def test_host_row_tiles_exclude_rank_dimension(width, striped, push):
+    # A runtime rank count leaves the per-peer payload known. Push blocks
+    # partition destinations, so a transfer tile can be larger than a stripe.
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -1298,17 +1299,25 @@ def test_host_row_tiles_exclude_rank_dimension(width, striped):
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
             buf = pld.alloc_window_buffer(pld.world_size() * width * pl.FP32.get_byte())
+            stage_buf = pld.alloc_window_buffer(pld.world_size() * width * pl.FP32.get_byte())
             sig = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
             signal = pld.window(sig, [pld.world_size()], dtype=pl.INT32)
             data = pld.window(buf, [pld.world_size(), width], dtype=pl.FP32)
+            one = pld.window(stage_buf, [1, width], dtype=pl.FP32)
+            stage = pld.window(stage_buf, [pld.world_size(), width], dtype=pl.FP32)
             for r in pl.range(pld.world_size()):
                 self.chip(data, worker=r)
+                self.chip(stage, worker=r)
             pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
+            pld.tensor.allgather(one, data, signal)
+            pld.tensor.all_to_all(stage, data, signal)
             return 0
 
     _, cg = _lower_host_collectives(Prog)
     assert {s.op_name: s.template_vars["tile_elements"] for s in cg.get_builtin_next_level_specs()} == {
         "builtin.tensor.reduce_scatter": striped,
+        "builtin.tensor.allgather": push,
+        "builtin.tensor.all_to_all": push,
     }
 
 

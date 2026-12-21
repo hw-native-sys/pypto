@@ -63,6 +63,7 @@ struct AscendKernelAbiSpec {
 struct HostCollectiveTiling {
   uint32_t min_payload_bytes = 0;
   uint32_t striped_tile_bytes = 0;
+  uint32_t push_tile_bytes = 0;
 };
 
 struct AscendMemorySpec {
