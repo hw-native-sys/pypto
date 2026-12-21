@@ -20,8 +20,10 @@ valid shape, and the source's dtype (FP16/FP32/INT16/INT32). Indices must refer 
 valid source elements; negative indexing and bounds checking are not provided.
 A contiguous ND source still in GM lowers directly to `tile.mgather`, without
 loading the entire source into UB. Both GM sources and indices may be local
-`DistributedTensor` windows. For a DN index tensor in GM, the compiler loads the
-valid window and converts it to ND, dropping any storage-only rows before gather.
+`DistributedTensor` windows. The compiler converts DN tensor indices to ND for
+both direct loads and slices, dropping any storage-only rows before gather.
+Computed sources such as `pl.abs(pl.slice(x_dn, shape, offsets))` also use
+row-major order for flat indexing. The source tensor in GM must still be contiguous ND.
 Explicit tile indices must be in Vec with an unboxed row-major
 layout; non-Vec indices must be moved first, and transposed/boxed index layouts
 are rejected before codegen. Physical index columns

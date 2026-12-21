@@ -18,8 +18,10 @@
 动态计算。结果为 Tensor，shape 和 valid shape 跟随索引，dtype 跟随源
 （FP16/FP32/INT16/INT32）。索引必须指向源的有效元素，不支持负索引或越界检查。
 仍位于 GM 的连续 ND 源直接下降为 `tile.mgather`，不会把整个源加载进 UB。
-GM 源与索引均可使用本地 `DistributedTensor` 窗口。对于 GM 中的 DN 索引张量，编译器加载
-有效窗口并将其转换为 ND，在 gather 前去掉仅为存储对齐而补齐的行。显式 Tile 索引必须位于 Vec，且为
+GM 源与索引均可使用本地 `DistributedTensor` 窗口。直接加载或切片得到的 DN 张量索引
+都会转换为 ND，在 gather 前去掉仅为存储对齐而补齐的行。
+对于 `pl.abs(pl.slice(x_dn, shape, offsets))` 等计算结果，扁平索引同样按行主序寻址。
+直接作为源传入的 GM 张量仍须为连续 ND。显式 Tile 索引必须位于 Vec，且为
 无分形的行主序布局；其他内存空间的索引需要先搬移到 Vec，转置/分形索引布局
 会在 codegen 前被拒绝。物理索引列数须为
 正的编译期常量：FP16/INT16 源要求为 16 的倍数，FP32/INT32 要求为 8 的倍数，

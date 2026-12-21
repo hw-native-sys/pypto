@@ -5287,8 +5287,11 @@ class Program:
 
 
 @pytest.mark.parametrize("rows", [8, 10])
-def test_flat_gather_dn_tensor_indices(tmp_path, rows):
+@pytest.mark.parametrize("sliced", [False, True])
+def test_flat_gather_dn_tensor_indices(tmp_path, rows, sliced):
     """A padded index load must not widen the gather or output window."""
+    pitch = 16 if sliced else rows
+    index = f"pl.slice(idx, [{rows}, 8], [2, 0])" if sliced else "idx"
     program = pl.parse_program(f"""
 import pypto.language as pl
 @pl.program
@@ -5296,10 +5299,10 @@ class Program:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(
         x: pl.Tensor[[16, 32], pl.FP32],
-        idx: pl.Tensor[[{rows}, 8], pl.INT32, pl.TensorView(stride=[1, {rows}], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[{pitch}, 8], pl.INT32, pl.TensorView(stride=[1, {pitch}], layout=pl.TensorLayout.DN)],
         out: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]],
     ):
-        a = pl.gather(x, idx)
+        a = pl.gather(x, {index})
         out[0:{rows}, 0:8] = a
 """)
     mlir = _generate_default_mlir(program)
@@ -5310,24 +5313,26 @@ class Program:
         pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 
 
-def test_flat_gather_computed_from_dn_matrix():
+@pytest.mark.parametrize("source", ["x", "pl.slice(x, [16, 32], [0, 0])", "pl.slice(x, [10, 32], [2, 0])"])
+def test_flat_gather_computed_from_dn_matrix(source):
     """Flat indices address the logical row-major order of the on-chip result."""
-
-    @pl.program
-    class Program:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
-            idx: pl.Tensor[[8, 8], pl.INT32],
-            out: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
-        ):
-            a = pl.gather(pl.abs(x), idx)
-            out[0:8, 0:8] = a
-
-    mlir = _generate_default_mlir(Program)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[8, 8], pl.INT32],
+        out: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+    ):
+        a = pl.gather(pl.abs({source}), idx)
+        out[0:8, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
     gather = _single_line(_get_mlir_lines(mlir), "pto.tgather ")
     assert "rows=16, cols=32" in gather and "blayout=col_major" not in gather
+    assert "pto.textract " not in mlir
 
 
 def test_dn_tile_scalar_offsets_use_physical_rows():
