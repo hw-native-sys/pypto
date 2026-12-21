@@ -1428,7 +1428,7 @@ void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
 // every producer partition crosses through a real boundary move, is assembled
 // into private Vec storage, and releases its FIFO slot before the next pop.
 // Keeping the original stores preserves caller-visible tensor side effects.
-// Consumer loads become copies of slices, preserving their snapshot semantics
+// Consumer loads become private copies of snapshot windows, preserving their values
 // even when a later vector operation overwrites its input tile in place.
 // This analysis is O(N log N): two IR walks, indexed SSA roots, and one sort
 // per disjoint tensor's partition list. No element-sized coverage bitmap.
@@ -1621,8 +1621,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       } else if (auto constant = As<ConstInt>(value)) {
         values.push_back(MakeIndexConst(constant->value_, value->span_));
       } else {
-        // GM load/store accepts narrow integers; on-chip slice/assemble only
-        // accepts 64-bit or INDEX coordinates. Widen without truncating them.
+        // Widen narrow GM coordinates for slice, extract and assemble, which
+        // require 64-bit integers or INDEX.
         values.push_back(MakeCast(value, DataType::INDEX, value->span_));
       }
     }
@@ -1750,9 +1750,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       const auto type = As<TileType>(read.call->GetType());
       const auto view = tile_view_semantics::GetEffectiveTileView(*type);
       const auto& valid = view.valid_shape.empty() ? type->shape_ : view.valid_shape;
-      // A GM load reads only its valid extent, whereas a slice's whole
-      // physical window must fit in the snapshot. Use that valid extent as
-      // the slice allocation; static dimensions are required by tile.slice.
+      // A GM load reads only its valid extent. Both slice and extract require
+      // their entire static window to fit in the snapshot, even at a padded edge.
       // Dynamic/empty valid regions need an explicit transfer instead of an
       // overhanging on-chip view whose bounds cannot be represented here.
       bool padded = false;
@@ -1763,12 +1762,24 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                "use explicit tile moves for dynamic or empty valid regions";
         padded |= count != static_value(type->shape_[dim]);
       }
-      auto valid_tuple = normalize_index_tuple(std::make_shared<MakeTuple>(valid, span));
-      auto slice = registry.Create(
-          "tile.slice", {snapshot, valid_tuple, normalize_index_tuple(read.call->args_[1]), valid_tuple},
-          span);
-      auto slice_var = std::make_shared<Var>(assign->var_->name_hint_ + "_c2v_slice", slice->GetType(), span);
-      std::vector<StmtPtr> emitted{std::make_shared<AssignStmt>(slice_var, slice, span)};
+      const auto valid_tuple = normalize_index_tuple(std::make_shared<MakeTuple>(valid, span));
+      const auto offsets = normalize_index_tuple(read.call->args_[1]);
+      // PTOAS subviews retain the snapshot's physical dimensions. ND TINSERT
+      // checks both against the destination, so pack oversized sources first
+      // (#3898). TEXTRACT cannot convert a row-major Vec to a column vector.
+      const bool needs_extract =
+          padded && static_value(valid[1]) > 1 &&
+          (rows > static_value(type->shape_[0]) || cols > static_value(type->shape_[1]));
+      const auto window =
+          needs_extract
+              ? registry.Create("tile.extract",
+                                {snapshot, offsets->elements_[0], offsets->elements_[1], valid_tuple},
+                                {{"target_memory", MemorySpace::Vec}}, span)
+              : registry.Create("tile.slice", {snapshot, valid_tuple, offsets, valid_tuple}, span);
+      auto window_var =
+          std::make_shared<Var>(assign->var_->name_hint_ + (needs_extract ? "_c2v_extract" : "_c2v_slice"),
+                                window->GetType(), span);
+      std::vector<StmtPtr> emitted{std::make_shared<AssignStmt>(window_var, window, span)};
       CallPtr copy;
       if (padded) {
         auto bind = [&](const std::string& suffix, const CallPtr& call) {
@@ -1785,7 +1796,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
             "_c2v_copy",
             registry.Create(
                 "tile.assemble",
-                {storage, slice_var, std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, span)},
+                {storage, window_var, std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, span)},
                 span));
         // The fresh allocation keeps the original physical shape and never
         // aliases the shared snapshot. Only the inserted region is valid;
@@ -1805,7 +1816,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
           kwargs.emplace_back("blayout", view.blayout);
           kwargs.emplace_back("slayout", view.slayout);
         }
-        copy = registry.Create("tile.move", {slice_var}, kwargs, span);
+        copy = registry.Create("tile.move", {window_var}, kwargs, span);
       }
       emitted.push_back(std::make_shared<AssignStmt>(
           assign->var_, transform_utils::PreserveCallAttrs(read.call, copy), span));

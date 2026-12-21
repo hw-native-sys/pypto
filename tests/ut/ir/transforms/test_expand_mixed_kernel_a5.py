@@ -6782,17 +6782,19 @@ class Before:
 
 
 @pytest.mark.parametrize(
-    ("offset", "shape", "valid"),
+    ("offset", "shape", "valid", "needs_extract"),
     [
-        ([24, 0], [16, 32], [8, 32]),
-        ([0, 24], [32, 16], [32, 8]),
-        ([24, 24], [16, 16], [8, 8]),
-        ([0, 0], [48, 48], [32, 32]),
-        ([24, 7], [16, 1], [8, 1]),
+        ([24, 0], [16, 32], [8, 32], True),
+        ([0, 24], [32, 16], [32, 8], True),
+        ([24, 24], [16, 16], [8, 8], True),
+        ([24, 24], [32, 32], [8, 8], False),
+        ([0, 0], [48, 48], [32, 32], False),
+        ([24, 7], [16, 1], [8, 1], False),
     ],
+    ids=["rows", "cols", "corner", "equal-size", "larger", "column-vector"],
 )
-def test_direct_c2v_padded_tail(offset, shape, valid):
-    """A padded GM load needs independent storage, not an overhanging tile view."""
+def test_direct_c2v_padded_tail(offset, shape, valid, needs_extract):
+    """ND TINSERT checks both physical dimensions of the snapshot behind a subview (#3898)."""
     valid_rows, valid_cols = valid
 
     @pl.program
@@ -6815,6 +6817,18 @@ def test_direct_c2v_padded_tail(offset, shape, valid):
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
             return scratch, out
+
+    row, col = offset
+
+    @pl.inline
+    def extract_window(snapshot):
+        return pl.tile.extract(snapshot, row, col, valid, target_memory=pl.Mem.Vec)
+
+    @pl.inline
+    def slice_window(snapshot):
+        return pl.tile.slice(snapshot, valid, offset, valid)
+
+    read_window = extract_window if needs_extract else slice_window
 
     @pl.program
     class Expected:
@@ -6840,9 +6854,9 @@ def test_direct_c2v_padded_tail(offset, shape, valid):
                 slayout=pl.TileLayout.none_box,
             )
             snapshot = pl.tile.assemble(snapshot, payload, [0, 0])
-            view = pl.tile.slice(snapshot, valid, offset, valid)
+            window = read_window(snapshot)
             storage = pl.create_tile(shape, dtype=pl.FP32, target_memory=pl.Mem.Vec)
-            copied = pl.tile.assemble(storage, view, [0, 0])
+            copied = pl.tile.assemble(storage, window, [0, 0])
             value = pl.set_validshape(copied, valid_rows, valid_cols)
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
