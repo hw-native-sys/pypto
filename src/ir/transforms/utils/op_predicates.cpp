@@ -154,6 +154,7 @@ ExprPtr GetBufferAliasSource(const ExprPtr& value) {
 bool IsBuiltinOp(const std::string& op_name) {
   return op_name.rfind("tile.", 0) == 0 || op_name.rfind("tensor.", 0) == 0 ||
          op_name.rfind("system.", 0) == 0 || op_name.rfind("array.", 0) == 0 ||
+         op_name.rfind("tensor_array.", 0) == 0 || op_name.rfind("dist.", 0) == 0 ||
          op_name.rfind("reg.", 0) == 0 || op_name == "pld.system.get_comm_ctx";
 }
 

@@ -89,7 +89,7 @@ def _wrap_arg(arg: Any) -> Any:
         return Tensor(expr=arg)
     if isinstance(t, ir.TileType):
         return Tile(expr=arg)
-    if isinstance(t, ir.ArrayType):
+    if isinstance(t, (ir.ArrayType, ir.TensorArrayType)):
         return Array(expr=arg)
     if isinstance(t, ir.RegType) and t.kind != ir.RegKind.UReg:
         return Reg(arg)

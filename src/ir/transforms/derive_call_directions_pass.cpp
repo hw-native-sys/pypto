@@ -454,6 +454,18 @@ class CallDirectionMutator : public IRMutator {
       return std::nullopt;
     }
 
+    // A selected tensor aliases a HOST array binding. Passing an input-only
+    // array through an outlined wrapper cannot confer write access to it.
+    for (size_t i = 0; i < effective.size(); ++i) {
+      if (effective[i] == ParamDirection::In) continue;
+      const auto* root = ResolveAnyRoot(call->args_[i], buffer_roots_);
+      if (!root || !IsA<TensorArrayType>(root->GetType())) continue;
+      auto param = enclosing_param_dir_by_root_.find(root);
+      CHECK_SPAN(param == enclosing_param_dir_by_root_.end() || param->second != ParamDirection::In,
+                 call->span_)
+          << "Cannot write input tensor array '" << root->name_hint_ << "'. Use pl.Out or pl.InOut";
+    }
+
     // Respect explicit call-site directions. The Call constructor's
     // ValidateArgDirectionsAttr already enforces size == args_.size(), and
     // some directions (e.g. NoDep) are not derivable here, so a populated

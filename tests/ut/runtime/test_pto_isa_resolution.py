@@ -22,6 +22,9 @@ def fake_simpler_pto_isa(monkeypatch, tmp_path):
     """Stand in for ``simpler_setup.pto_isa`` and count resolver calls."""
     pto_isa._resolve_pinned_pto_isa_root.cache_clear()
 
+    # The resolver exports its result directly. Restore the caller's environment
+    # on teardown so later kernel compilation cannot pick up this empty tree.
+    monkeypatch.setenv("PTO_ISA_ROOT", "")
     pinned_root = tmp_path / "managed" / "pto-isa"
     (pinned_root / "include").mkdir(parents=True)
 

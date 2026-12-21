@@ -612,6 +612,7 @@ class Projection {
     PROJECT_TYPE(DistributedTensorType)
     PROJECT_TYPE(TileType)
     PROJECT_TYPE(ArrayType)
+    PROJECT_TYPE(TensorArrayType)
     PROJECT_TYPE(TupleType)
     PROJECT_TYPE(BufferType)
     PROJECT_TYPE(MultiBufferType)

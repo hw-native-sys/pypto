@@ -34,6 +34,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
+#include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/type.h"
@@ -119,6 +120,8 @@ struct Use {
   CommEngine engine;
 };
 struct CallableUses {
+  // HOST templates forward the CHIP's registrations. Only the CHIP owns a callable.
+  std::string chip;
   std::vector<Use> requirements;
   // Codegen can package several shape-specific definition symbols as one module.
   std::map<std::string, std::string> representative;
@@ -201,6 +204,19 @@ Uses AnalyzeUses(const ProgramPtr& program) {
     scan.VisitStmt(func->body_);
     if (result[func->name_].requirements.empty()) result.erase(func->name_);
   }
+  if (result.empty()) return result;
+  for (const auto& [gv, func] : program->functions_) {
+    if (!IsHostSpmd(func)) continue;
+    auto plan = InspectHostSpmd(func, program);
+    auto uses = result.find(plan.chip->name_);
+    if (uses == result.end()) continue;
+    auto& forwarded = result[func->name_];
+    forwarded = uses->second;
+    forwarded.chip = plan.chip->name_;
+    for (auto& use : forwarded.requirements) {
+      for (auto& slot : use.params) slot = plan.Source(plan.dispatch->args_.at(slot));
+    }
+  }
   class RejectNested : public IRVisitor {
    public:
     explicit RejectNested(const Uses& uses) : uses_(uses) {}
@@ -221,7 +237,7 @@ Uses AnalyzeUses(const ProgramPtr& program) {
     const Uses& uses_;
   } reject_nested(result);
   for (const auto& [gv, func] : program->functions_) {
-    if (func->level_ != Level::HOST && func->body_) reject_nested.VisitStmt(func->body_);
+    if (func->level_ != Level::HOST && !IsHostSpmd(func) && func->body_) reject_nested.VisitStmt(func->body_);
   }
   return result;
 }
@@ -427,9 +443,11 @@ class HostBindings : public IRVisitor {
     }
     CHECK_SPAN(!call->HasAttr(kAttrCcuBindings), call->span_)
         << "CCU dispatch cannot mix direct and worker-indexed bindings";
-    const auto device = AsVarLike(origins.Root(call->template GetAttr<ExprPtr>(kAttrWorker)));
-    CHECK_SPAN(device && device.get() == rank_var_, call->span_)
-        << "CCU worker-indexed bindings require a rank-loop device";
+    if (!call->HasAttr(kAttrWorkers)) {
+      const auto device = AsVarLike(origins.Root(call->template GetAttr<ExprPtr>(kAttrWorker)));
+      CHECK_SPAN(device && device.get() == rank_var_, call->span_)
+          << "CCU worker-indexed bindings require a rank-loop device";
+    }
 
     // The verifier revisits a static rank loop once per worker. Index a dispatch's
     // invariant registrations once, then compare only its current worker's row.
@@ -469,11 +487,30 @@ class HostBindings : public IRVisitor {
           << "CCU binding table requires a CHIP callable with CCU requests";
       return;
     }
-    auto device = ResolveDevice(call->template GetAttr<ExprPtr>(kAttrWorker), call->span_);
+    if (IsHostSpmd(callee)) {
+      const auto workers = call->template GetAttr<std::vector<int32_t>>(kAttrWorkers);
+      CheckHostWorkers(workers, call->span_);
+      for (const auto& use : uses->second.requirements) {
+        CHECK_SPAN(workers.size() == static_cast<size_t>(use.ranks), call->span_)
+            << "pld.spmd must include every CCU collective member";
+      }
+      for (auto worker : workers) {
+        auto id = std::make_shared<ConstInt>(worker, DataType::INDEX, call->span_);
+        BindWorker(call, uses->second.chip, uses->second, ResolveDevice(id, call->span_));
+      }
+      return;
+    }
+    BindWorker(call, call->op_->name_, uses->second,
+               ResolveDevice(call->template GetAttr<ExprPtr>(kAttrWorker), call->span_));
+  }
+
+  template <typename T>
+  void BindWorker(const T& call, const std::string& chip, const CallableUses& uses,
+                  const DeviceSelection& device) {
     std::vector<VarPtr> handles;
     // Bindings are an unordered requirement set, not positional call-site IDs.
     std::set<RegistrationKey> required;
-    for (const auto& use : uses->second.requirements) {
+    for (const auto& use : uses.requirements) {
       CommDomainScopeStmtPtr domain;
       VarPtr allocation;
       for (auto param : use.params) {
@@ -497,7 +534,7 @@ class HostBindings : public IRVisitor {
             << "Communication domain '" << domain->name_hint_ << "' must use CCU mode "
             << CcuModeName(use.engine);
       }
-      RegistrationKey key{domain.get(), call->op_->name_, use.definition, device.constant};
+      RegistrationKey key{domain.get(), chip, use.definition, device.constant};
       if (!required.insert(key).second || verify_) continue;
       auto [it, inserted] = registrations_.try_emplace(key);
       if (inserted) {
@@ -511,8 +548,8 @@ class HostBindings : public IRVisitor {
         auto reg = std::make_shared<Var>(name, GetCcuRegistrationType(), call->span_);
         it->second = reg;
         auto invoke = MutableCopy(OpRegistry::GetInstance().Create(
-            "pld.system.register_ccu", {allocation},
-            {{"callee", use.definition}, {"chip_callee", call->op_->name_}}, call->span_));
+            "pld.system.register_ccu", {allocation}, {{"callee", use.definition}, {"chip_callee", chip}},
+            call->span_));
         invoke->attrs_.emplace_back(kAttrWorker, device.expr);
         auto registration = std::make_shared<AssignStmt>(reg, invoke, call->span_);
         after_alloc[allocation.get()].push_back(registration);

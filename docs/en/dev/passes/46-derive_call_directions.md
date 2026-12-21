@@ -19,6 +19,12 @@ The two layers must agree but are not identical: under `DeriveCallDirections`, a
 
 **When to use**: Run after the tile pipeline has stabilized (`SplitIncoreOrch` is required) and before any consumer that observes `Call.attrs["arg_directions"]`. In the `Default` strategy it sits between `FuseCreateAssembleToSlice` and the final `Simplify`.
 
+A HOST tensor array is a tensor argument for direction analysis. Selections alias
+the whole array conservatively. An input-only binding cannot be passed to a
+writable CHIP slot. The first write to an existing output uses `OutputExisting`.
+A previous writer or an enclosing `InOut` promotes it to `InOut` at the dispatch,
+including when an outlined HOST SPMD wrapper forwards the selected tensor.
+
 ## Properties
 
 | Required | Produced | Invalidated |

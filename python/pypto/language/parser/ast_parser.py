@@ -13,7 +13,7 @@ import ast
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn, cast
 
-from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR
+from pypto._function_attrs import AUTO_SCOPE_ATTR, DISPATCH_LEVEL_ATTR, EXTERNAL_SOURCE_ATTR
 from pypto.ir import IRBuilder
 from pypto.ir import op as ir_op
 from pypto.ir.printer import python_print
@@ -381,6 +381,25 @@ class ASTParser:
         self.expr_evaluator.bind_local_dynamic_symbol(declared.name, param_var)
         self.type_resolver.bind_local_dynamic_symbol(declared.name, param_var)
 
+    def _record_param_dim_symbols(self, param_type: ir.Type, span: ir.Span) -> None:
+        """Register symbols recoverable from an argument's local Tensor shape."""
+        if isinstance(param_type, ir.TensorArrayType):
+            if self.function.func_type != ir.FunctionType.Spmd and (
+                self.function.func_level != ir.Level.HOST or self.function.func_role != ir.Role.Orchestrator
+            ):
+                raise ParserTypeError(
+                    "Tensor array parameters require a HOST orchestrator",
+                    span=span,
+                    hint="Pass only the selected Tensor to a CHIP function.",
+                )
+            param_type = param_type.element_type
+        # A bare dynamic symbol names this dimension in the argument descriptor.
+        # Only these symbols can replace tensor.dim queries during parsing.
+        if isinstance(param_type, ir.TensorType):
+            for extent in param_type.shape:
+                if isinstance(extent, ir.Var):
+                    self.function.param_dim_symbols.add(extent.unique_id)
+
     def parse_function(
         self,
         func_def: ast.FunctionDef,
@@ -417,6 +436,10 @@ class ASTParser:
         self.type_resolver.register_window_definitions(func_def)
         self.function.func_name = func_name
         self.function.func_level = func_level
+        self.function.func_role = func_role
+        self.regions.host_spmd_wrapper = (
+            func_type == ir.FunctionType.Spmd and (func_attrs or {}).get(DISPATCH_LEVEL_ATTR) == "HOST"
+        )
         self.regions.effective_level = func_level
         # auto_scope rides in func_attrs; absent ⇒ default True.
         self.function.func_auto_scope = bool((func_attrs or {}).get(AUTO_SCOPE_ATTR, True))
@@ -486,14 +509,7 @@ class ASTParser:
                 )
                 symbols_used_so_far.update(collect_type_symbol_ids(param_type))
 
-                # A bare ``pl.dynamic()`` Var in a tensor param's shape names that
-                # argument's runtime extent. Orchestration codegen defines exactly
-                # these symbols from the task-arg descriptors, which is what makes
-                # them usable as values — and what ``_fold_tensor_dim`` folds onto.
-                if isinstance(param_type, ir.TensorType):
-                    for extent in param_type.shape:
-                        if isinstance(extent, ir.Var):
-                            self.function.param_dim_symbols.add(extent.unique_id)
+                self._record_param_dim_symbols(param_type, param_span)
 
                 # Register in scope
                 self.scope_manager.define_var(param_name, param_var, allow_redef=True)
@@ -650,6 +666,9 @@ class ASTParser:
             if value is OMIT_ATTR:
                 continue
             attrs[key] = value
+
+        if self.function.func_type == ir.FunctionType.Spmd and attrs.get(DISPATCH_LEVEL_ATTR) == "HOST":
+            self.regions.host_spmd_wrapper = True
 
         # The builder rejects a key already present, which covers a duplicate
         # across two pl.func_attr calls as well as one between the body and a
@@ -1133,6 +1152,10 @@ class ASTParser:
     ) -> ir.Var:
         """Assign to existing Var if possible, otherwise create a new let binding."""
         existing_var = self.scope_manager.lookup_var(var_name)
+        # Assignments in a HOST template are local to one logical member.
+        # Even a name also used by the enclosing function needs its own Var.
+        if self.scope_manager.current_scope_type() == "host_spmd":
+            existing_var = self.scope_manager.scopes[-1].get(var_name)
         in_graph = self.regions.is_inside_scope(ir.ScopeKind.Graph)
 
         if in_graph and is_dep_var_type(value_expr.type):

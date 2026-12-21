@@ -387,6 +387,13 @@ class SSAConverter {
 
   TypePtr SubstType(const TypePtr& type) {
     if (!type) return type;
+    if (auto array = As<TensorArrayType>(type)) {
+      // The element type can refer to a scalar parameter already versioned
+      // above. Preserve its local rank and remap those references in place.
+      auto element = SubstType(array->element_type_);
+      if (element == array->element_type_) return type;
+      return std::make_shared<TensorArrayType>(array->extent_, As<TensorType>(element));
+    }
     if (auto tuple = As<TupleType>(type)) {
       std::vector<TypePtr> elements;
       elements.reserve(tuple->types_.size());

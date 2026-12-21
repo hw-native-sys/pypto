@@ -234,6 +234,7 @@ class DistributedCodegen : public CodegenBase {
    *        hierarchy call (caller should fall back to standard lowering).
    *        Triggers UNREACHABLE if the call targets an invalid level/role.
    */
+  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   bool TryEmitHierarchyCall(const ir::ExprPtr& expr);
   void EmitDistIntrinsic(const ir::CallPtr& call);
   void EmitTreeReduce(const ir::CallPtr& call);
@@ -346,6 +347,7 @@ class DistributedCodegen : public CodegenBase {
   std::string current_expr_value_;
   std::set<std::string> window_source_keys_;
   std::vector<std::string> window_bindings_;
+  bool requires_spmd_ = false;
   bool requires_host_domain_ = false;
   bool requires_sdma_ = false;
   bool has_internal_domains_ = false;

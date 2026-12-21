@@ -144,8 +144,8 @@ that configuration, pass an integer scalar expression as
 `calendar_hash=` on `pl.graph("layer", calendar_hash=bucket)`,
 `pl.submit(layer, ..., calendar_hash=bucket)`, or a direct Graph call
 `layer(..., calendar_hash=bucket)` (including `0` as an explicit bucket ID).
-Runtimes without A5 Calendar PGO ignore `calendar_hash` (TMR drops it when
-inlining the Graph).
+On A5, the compiler supplies bucket `0` when the hint is absent. The A2/A3
+submit API omits the options argument. TMR drops the hint when inlining the Graph.
 
 For `tensormap_and_ringbuffer`, call the Graph as an ordinary function or use a
 Graph scope without an outer dependency or completion capture. The compiler

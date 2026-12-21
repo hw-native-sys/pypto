@@ -206,6 +206,7 @@ def _ensure_base_registry() -> None:
             (_ir.TileType, Tile),
             (_ir.ScalarType, Scalar),
             (_ir.ArrayType, Array),
+            (_ir.TensorArrayType, Array),
             (_ir.PtrType, Ptr),
             # Handle producers also pass through type-driven wrapping when
             # operation attrs or helper returns preserve their facade kind.
@@ -546,6 +547,11 @@ def annotation_to_type(facade: object) -> _ir.Type:
         return _ir.ScalarType(facade.dtype)
     if isinstance(facade, Array):
         assert facade.dtype is not None and facade.extent is not None
+        if isinstance(facade.dtype, Tensor):
+            element = annotation_to_type(facade.dtype)
+            if type(element) is not _ir.TensorType:
+                raise TypeError("Tensor arrays require plain Tensor elements")
+            return _ir.TensorArrayType(facade.extent, element)
         return _ir.ArrayType(facade.dtype, _shape_dim(facade.extent))
     if isinstance(facade, Ptr):
         return _ir.PtrType()
@@ -801,6 +807,8 @@ def _types_match(lhs: _ir.Type | None, rhs: _ir.Type | None) -> bool:
     assert rhs is not None
     if type(lhs) is not type(rhs):
         return False
+    if isinstance(lhs, _ir.TensorArrayType) and isinstance(rhs, _ir.TensorArrayType):
+        return lhs.extent == rhs.extent and _types_match(lhs.element_type, rhs.element_type)
     if _shape_has_symbolic_dim(lhs) or _shape_has_symbolic_dim(rhs):
         analyzer = _arith.Analyzer()
         lhs = _simplify_shape_dims(lhs, analyzer)

@@ -179,6 +179,43 @@ calls the `InCore` kernel with no
 `device=` argument. Each rank sees its own view of the symmetric window
 buffers through `CommContext`.
 
+### HOST group dispatch
+
+Use `pld.spmd` when a set of local workers runs the same CHIP function once each.
+Give it an ordered list of distinct nonnegative worker IDs or a positive count
+at compile time. `pld.spmd(2)` selects `[0, 1]`. The body may prepare arguments
+and make one CHIP call. Supply placement on the group and omit `worker=` and
+`device=` from that call.
+
+```python
+@pl.jit
+def chip(state: pl.Tensor, out: pl.Out[pl.Tensor]) -> None:
+    with pl.at(level=pl.Level.CORE_GROUP):
+        out[:, :] = state[:, :]
+
+@pl.jit.host
+def host(
+    state: pl.Array[2, pl.Tensor[[16, 16], pl.FP32]],
+    out: pl.Out[pl.Array[2, pl.Tensor[[16, 16], pl.FP32]]],
+):
+    with pld.spmd([1, 0]):
+        r = pld.rank_idx()
+        chip(state[r], out[r])
+```
+
+`pld.rank_idx()` (also `pld.system.rank_idx()`) returns the logical index within
+this scope. Here worker 1 receives `state[0]` and `out[0]`, while worker 0 receives
+`state[1]` and `out[1]`. Each [Tensor array](../language/00-types.md#container-types)
+must supply one accessible element per member, in logical order. For a single
+stacked Tensor, `x[r]` selects a view of its leading dimension instead.
+Use `pld.rank(ctx)` to read the rank within a communication domain.
+
+The group completes when every member finishes, even for a consumer that only
+reads `out[0]`. Capture the group's task ID with `as done` and pass `deps=[done]`
+to another group for an explicit ordering edge. Member-local names stay inside
+the scope. Keep per-member writes independent and use communication primitives
+for cross-rank synchronization.
+
 ### Window Buffer Lifetime
 
 `alloc_window_buffer(size)` creates per-rank buffers. `window(buf, shape, dtype)`

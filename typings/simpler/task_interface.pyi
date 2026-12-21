@@ -29,6 +29,7 @@ from _task_interface import (
     TensorArgType,
     scalar_to_uint64,
 )
+from _task_interface import SpmdTaskArgs as _SpmdTaskArgs
 
 from .buffer import Buffer, Tensor, TensorTransfer
 
@@ -45,6 +46,7 @@ __all__ = [
     "CoreCallable",
     "DataType",
     "RuntimeEnv",
+    "SpmdTaskArgs",
     "TaskArgs",
     "Tensor",
     "TensorArgType",
@@ -53,6 +55,11 @@ __all__ = [
 ]
 
 MAX_TENSOR_DIMS: int
+
+class CommDomainHandle: ...
+
+class SpmdTaskArgs(_SpmdTaskArgs):
+    def add_domain_context(self, domain: CommDomainHandle) -> None: ...
 
 @dataclass
 class CommBufferSpec:

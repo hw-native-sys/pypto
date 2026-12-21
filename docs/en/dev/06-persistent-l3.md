@@ -104,7 +104,7 @@ its named windows to independently compiled HOST entries. Each entry declares a
 static, contiguous ND `pld.DistributedTensor` for each window. Each invocation
 selects the owner and slot through its actual `DomainTensor` arguments.
 
-The schema 4 sidecar marks external parameters with `is_distributed` in declaration order.
+The schema 4 and 5 sidecars mark external parameters with `is_distributed` in declaration order.
 Reload uses these parameters to reconstruct the scalar suffix. Each window
 occupies one scalar slot holding its buffer index. The paired hidden context at
 the end occupies three uint64 slots for the eight-byte little-endian owner ID,
@@ -130,3 +130,59 @@ failure even after its predecessor's slot has been reused. Worker close drains a
 create the runtime resources and supply the windows again.
 
 An interrupted wait keeps the dispatch arguments and its domain alive. If native cancellation cannot confirm completion, the worker retains them until native teardown succeeds.
+
+## Binding HOST tensor arrays
+
+A HOST entry can accept `pl.Array[N, pl.Tensor[...]]` in any parameter
+direction. Supply all `N` elements, including preallocated `Out` elements.
+For a two-worker entry that reads `state[r]` and writes `out[r]` inside
+`pld.spmd([1, 0])`, the first shard belongs to worker 1.
+
+```python
+workers = [1, 0]
+with compiled.prepare() as rt:
+    state = rt.alloc_stacked_tensor(host_state, worker_ids=workers)
+    out = rt.alloc_stacked_tensor(host_out, worker_ids=workers)
+    rt(state, out)
+    rt.copy_stacked_from(out, host_out)
+```
+
+The two CPU tensors have shape `[2, *local_shape]`. The prepared worker
+checks each shard's owner and preserves its buffer identity and view offset.
+Both the prepared worker and `exported.bind(...)` accept a list or tuple of
+registered Simpler tensors. An ordinary stacked CPU tensor and a bare device
+pointer lack the separate element bindings an array requires.
+
+Each submission snapshots the sequence in logical rank order. Changing the
+list afterward cannot redirect an accepted task. Retain the registered
+storage until the run completes and give concurrent writes independent
+buffers. Simpler checks allocation identity against the selected worker at
+group submission. Execution uses the local mailbox transport and requires
+a runtime with `SpmdTaskArgs` for `pld.spmd`.
+
+The worker binds CPU views, device shards and ordering tokens before entering
+the HOST callback. Declare a `StackedDeviceTensor` used by `pld.spmd` as
+`pl.Array[N, pl.Tensor[...]]`. The worker binds the shards as a tuple of
+Simpler tensors. For `weights[r]`, the generated code passes the entire tuple
+directly to `SpmdTaskArgs.add_tensor` in logical rank order.
+
+For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
+`SpmdTaskArgs.add_scalar` call with a constant tuple of logical ranks.
+For workers `[3, 1]`, the tuple `(0, 1)` sends 0 to worker 3 and 1 to
+worker 1. A shared scalar occupies one slot in each member's argument list.
+
+For an array signature, preparation identifies all occurrences of each shared
+dynamic dimension. Each dispatch compares their current extents before calling
+HOST, including when the worker reuses resident descriptors. For example, if a
+weight element and a dense input both use `K`, they must agree on `K` for that
+dispatch. A dimension occurring only once needs no equality comparison.
+
+For a dense `pl.Tensor`, `x[r]` passes the original descriptor to the same
+method with the local shape, strides and byte distance between rows, including
+padding. If the CPU tensor exceeds the CHIP rank limit by one, the worker
+binds a tuple of local views over the same storage. General affine slices
+use the descriptor's current geometry. Dispatch-only code imports Simpler
+and never indexes a Torch tensor.
+
+`node.graph_build` measures the callback after binding. Include the blocking
+worker call when measuring the cost of both binding and execution.

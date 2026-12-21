@@ -41,7 +41,7 @@
 <op>         ::= identifier | <global_var>
 
 <type>       ::= <scalar_type> | <tensor_type> | <tile_type>
-               | <tuple_type> | <pipe_type> | <unknown_type>
+               | <tensor_array_type> | <tuple_type> | <pipe_type> | <unknown_type>
 
 <scalar_type> ::= "ScalarType" "(" <data_type> ")"
 <tensor_type> ::= "TensorType" "(" <data_type> "," <shape> [ "," <memref> ] ")"
@@ -49,6 +49,7 @@
                  [ "," <tile_type_arg> { "," <tile_type_arg> } ]
                  ")"
 <tile_type_arg> ::= <memref> | <tile_view> | <memory_space>
+<tensor_array_type> ::= "TensorArrayType" "(" positive_integer "," <tensor_type> ")"
 <tuple_type>  ::= "TupleType" "(" "[" <type_list> "]" ")"
 <pipe_type>   ::= "PipeType" "(" <pipe_kind> ")"
 
@@ -204,7 +205,7 @@ C++ 基类 `ControlFlowStmt` 保存 `IfStmt`、`ForStmt` 和 `WhileStmt` 的结�
 | **InCoreScopeStmt** | `name_hint_`, `body_`, `split_`（`SplitMode`，`None` 表示不切分） | InCore 区域；由 `OutlineIncoreScopes` 提取为 `Function(InCore)` |
 | **ClusterScopeStmt** | `name_hint_`, `body_` | Cluster 区域；由 `OutlineClusterScopes` 提取为 `Function(Group)` |
 | **HierarchyScopeStmt** | `name_hint_`, `body_`, `level_`, `role_`（可选） | 给定 Level/Role 的流水线阶段区域 |
-| **SpmdScopeStmt** | `name_hint_`, `body_`, `core_num_`（整型 `Expr`）, `sync_start_` | SPMD 启动区域；提取为 `Function(Spmd)` |
+| **SpmdScopeStmt** | `attrs_["workers"]` (仅 HOST), `name_hint_`, `body_`, `core_num_`（整型 `Expr`）, `sync_start_` | SPMD 启动区域；提取为 `Function(Spmd)` |
 | **SplitAivScopeStmt** | `name_hint_`, `body_`, `split_`（`SplitMode`，永不为 `None`）, `count_`（= 2） | 显式 AIV 切分区域（`pl.split_aiv`）；可嵌套；由 `LowerAutoVectorSplit` 下降、`ExpandMixedKernel` 消费并擦除 |
 | **GraphScopeStmt** | `name_hint_`, `body_` | 可录制的编排区域（`pl.graph`）；`name_hint_` 必填 —— 它决定 `OutlineGraphScopes` 提取出的函数名，进而决定运行时的 graph key |
 | **RuntimeScopeStmt** | `name_hint_`, `body_`, `manual_` | Orchestrator 运行时区域（`SIMPLER_SCOPE`）；`manual_=true` 选择手工依赖模式 |
@@ -401,6 +402,7 @@ for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], span, ir.ForKind.Paral
 | **ScalarType** | `dtype_` | 标量类型（INT64、FP32 等） |
 | **TensorType** | `shape_`, `dtype_`, `memref_`（可选） | 多维张量 (Tensor) |
 | **TileType** | `shape_`, `dtype_`, `memref_`（可选）, `tile_view_`（可选）, `memory_space_`（可选） | 统一缓冲区中的 Tile |
+| **TensorArrayType** | `extent_`, `element_type_` | HOST 有序 Tensor 引用 |
 | **TupleType** | `types_` | 类型元组 |
 | **PipeType** | `pipe_kind_` | 硬件流水线/屏障 |
 | **UnknownType** | - | 未知或推断类型 |
@@ -659,7 +661,7 @@ add_func = program.get_function("add")  # Access by name
 | **调用/访问** | 2 | Call, TupleGetItemExpr |
 | **操作** | 2 | Op, GlobalVar |
 | **语句** | 18 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
-| **类型** | 6 | ScalarType, TensorType, TileType, TupleType, PipeType, UnknownType |
+| **类型** | 7 | ScalarType, TensorType, TensorArrayType, TileType, TupleType, PipeType, UnknownType |
 | **函数** | 2 | Function, Program |
 
 ## 相关文档

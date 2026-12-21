@@ -1149,7 +1149,10 @@ class OpParser:
                 "(or the short form 'buf = pld.alloc_window_buffer(N)')",
             )
 
-        if op_name in ("world_size", "num_workers"):
+        if op_name == "rank_idx" and not self.regions.in_host_spmd:
+            raise ParserSyntaxError("pld.rank_idx() requires an enclosing pld.spmd() scope", span=span)
+
+        if op_name in ("world_size", "num_workers") and not self.regions.in_host_spmd:
             self.validate_host_or_cluster_scope(f"pld.system.{op_name}", span)
 
     def validate_host_or_cluster_scope(self, op_name: str, span: ir.Span) -> None:
@@ -1183,7 +1186,7 @@ class OpParser:
                 f"Unknown distributed operation 'pld.{op_name}'",
                 span=span,
                 hint="Available short forms: pld.world_size, pld.get_comm_ctx, pld.rank, "
-                "pld.nranks, pld.alloc_window_buffer, pld.window, pld.remote_load, "
+                "pld.rank_idx, pld.nranks, pld.alloc_window_buffer, pld.window, pld.remote_load, "
                 "pld.remote_store",
             )
 

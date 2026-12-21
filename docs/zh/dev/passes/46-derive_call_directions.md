@@ -19,6 +19,11 @@ PyPTO 采用**两层方向模型**（在 commit `c53dac0d` 引入）：
 
 **何时使用**：在 tile pipeline 稳定后运行（要求 `SplitIncoreOrch`），并在任何观察 `Call.attrs["arg_directions"]` 的消费者之前。在 `Default` 策略中它位于 `FuseCreateAssembleToSlice` 与最后一次 `Simplify` 之间。
 
+方向分析将 HOST Tensor 数组视为 Tensor 实参。元素选取保守地与整个数组建立别名。
+只读绑定不能传给 CHIP 的可写参数。首次写入已有输出使用 `OutputExisting`。
+存在前序写入者或外层声明为 `InOut` 时，调用点提升为 `InOut`。
+该规则同样适用于 HOST SPMD 包装函数转发的元素。
+
 ## Properties
 
 | Required | Produced | Invalidated |

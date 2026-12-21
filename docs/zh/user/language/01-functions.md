@@ -113,7 +113,8 @@ Graph 函数仍然写入调用方提供的张量，不能向调用方返回新�
 在 A5 HBG 上，同一 Graph 在结构配置相同时默认共享 Calendar PGO 的 `0` 号桶。
 若要在该配置内按执行开销分桶，可在 `pl.graph("layer", calendar_hash=bucket)`、`pl.submit(layer, ..., calendar_hash=bucket)`
 或直接 Graph 调用 `layer(..., calendar_hash=bucket)` 上传入整数标量表达式作为 `calendar_hash`
-（`0` 也是合法的显式桶号）。不支持 A5 Calendar PGO 的运行时会忽略该提示（TMR 展开 Graph 时直接丢弃）。
+（`0` 也是合法的显式桶号）。在 A5 上，未指定该提示时编译器传入桶号 `0`。
+A2/A3 的提交接口省略选项参数。TMR 在展开 Graph 时丢弃该提示。
 
 以 `tensormap_and_ringbuffer` 为目标时，直接调用 Graph 函数，或使用无需外层依赖和完成号
 的 Graph 作用域。编译器会拒绝以 Graph 为目标的 `pl.submit`，以及通过 `deps=` 或

@@ -170,6 +170,7 @@ for (x,) in pl.while_(init_values=(x_init,)):
 | `pl.at(level=pl.Level.HOST)` *(or any non-`CORE_GROUP` level)* | `Hierarchy` | Distributed hierarchy scope |
 | `pl.cluster()` | `Cluster` | Co-scheduled AIC+AIV group |
 | `pl.graph("name", deps=[...], calendar_hash=..., prestage_roots=True) as done` | `Graph` | Orchestration region. On HBG the required name identifies the outlined function, `deps`/capture describe its outer task, and optional integer `calendar_hash` selects an A5 Graph Calendar PGO bucket. On TMR the region is [flattened](../passes/01-lower_graph_for_runtime.md) |
+| `with pld.spmd(workers)` | `Spmd` with ordered `workers` attribute | One HOST group dispatch to local CHIP orchestrators |
 | `with pl.spmd(N)` / `for i in pl.spmd(N)` | `Spmd` (for-form wraps inner `InCore`) | SPMD multi-block dispatch — see [pl.spmd](#plspmd-multi-block-dispatch) |
 | `pl.spmd(N, optimizations=[pl.split(MODE)])` | `Spmd(InCore(split=MODE))` | Legacy split metadata on the inner InCore; non-NONE mixed-kernel splits are rejected |
 | `pl.spmd(N, optimizations=[pl.cross_core_slot(slot_num=N)])` | `Spmd(InCore(slot_num=N))` | Slot count applies to the inner InCore (both forms); compatible with explicit `pl.split_aiv` regions |
@@ -187,6 +188,16 @@ it is not normalized away. Unlike an outlined scope name, it need not be a
 Python identifier.
 
 See [Scopes and Placement](../../user/language/04-scopes.md) for examples.
+
+#### `pld.spmd` HOST group dispatch
+
+For a [HOST group](../../user/distributed/00-model.md#host-group-dispatch),
+the parser stores the ordered worker IDs in `SpmdScopeStmt.attrs["workers"]`.
+The scope contains the original CHIP call and its argument preparation.
+`pld.rank_idx()` becomes a local `dist.rank_idx` expression of type `INDEX`.
+After outlining, `dispatch_level="HOST"` identifies the wrapper and each outer
+Call or Submit carries its own worker order. A captured TaskId denotes group
+completion. Only the capture is visible to the surrounding scope.
 
 #### `pl.spmd` multi-block dispatch
 

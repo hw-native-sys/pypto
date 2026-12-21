@@ -225,15 +225,22 @@ their explicit operations.
 | `pl.Tensor[[shape], dtype]` | DDR | `x: pl.Tensor[[64, 128], pl.FP32]` |
 | `pl.Tile[[shape], dtype]` | On-chip buffer (Vec by default) | `t: pl.Tile[[64, 64], pl.FP32]` |
 | `pl.Scalar[dtype]` | Value, not a buffer | `s: pl.Scalar[pl.FP32]` |
-| `pl.Array[extent, dtype]` | On-core array | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, dtype]` | On-core scalar array | `a: pl.Array[16, pl.INT32]` |
+| `pl.Array[extent, pl.Tensor[...]]` | HOST array of Tensor references | `shards: pl.Array[2, pl.Tensor[[16, 16], pl.FP32]]` |
 | `pl.Tuple[T1, T2]` | — | Multi-value return annotation |
 
 `pl.TaskId` is a convenience alias for `pl.Scalar[pl.TASK_ID]`.
 
-`pl.Array` is normally created rather than annotated — arrays do not cross function
-boundaries, so the annotation form is rare. The update is functional — it produces a new
-array value and rebinds the name, so an array assignment inside a loop is a carried value
-like any other.
+A HOST orchestrator can receive a fixed number of independently bound Tensors.
+The extent must be a positive compile-time integer. All elements share the same
+shape, dtype and layout. `shards[i]` or `pl.array.get_element(shards, i)` selects
+the original Tensor for `0 <= i < extent`. The selected Tensor keeps its own
+storage and rank. Use `pl.Out` or `pl.InOut` around the array to let the CHIP call
+write preallocated elements. Replacing an element with `shards[i] = value` is
+invalid. See [HOST group dispatch](../distributed/00-model.md#host-group-dispatch).
+
+Scalar arrays remain local to a function. A scalar update produces a new array
+value and rebinds the name, so an array assignment inside a loop is a carried value.
 
 ```python
 arr = pl.array.create(16, pl.INT32)

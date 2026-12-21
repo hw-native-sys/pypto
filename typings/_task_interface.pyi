@@ -273,6 +273,28 @@ class TensorArgType(enum.Enum):
 class TaskHandle:
     pass
 
+class SpmdTaskArgs:
+    """Snapshot one template for an ordered local CHIP group."""
+
+    def __init__(self) -> None: ...
+    def add_tensor(
+        self,
+        tensor: Tensor | list[Tensor] | tuple[Tensor, ...],
+        tag: TensorArgType = TensorArgType.INPUT,
+        *,
+        shape: Sequence[int] | None = None,
+        strides: Sequence[int] | None = None,
+        offset_bytes: int = 0,
+        rank_stride_bytes: int = 0,
+        transfer: TensorTransfer | None = None,
+        name: str = "",
+    ) -> None: ...
+    def add_scalar(self, value: object) -> None:
+        """Append one shared scalar or one value per member from a list or tuple in worker order."""
+        ...
+    def add_dep(self, *handles: TaskHandle) -> None: ...
+    def add_dep_wait(self, *handles: TaskHandle) -> None: ...
+
 class TaskArgs:
     def __init__(self) -> None: ...
     def add_tensor(
@@ -337,6 +359,7 @@ class ProvenanceTable:
     def clear(self) -> None: ...
     def __len__(self) -> int: ...
     def __contains__(self, arg: CanonicalIdentity, /) -> bool: ...
+    def group_identities(self, members: list[TaskArgs]) -> frozenset[CanonicalIdentity]: ...
     def check_dispatch(self, args: TaskArgs, target_worker_id: int) -> object:
         """
         None when every device arg is live on target_worker_id, else (arg_index, reason).

@@ -9,11 +9,11 @@
 
 """Array wrapper type for PyPTO Language DSL.
 
-An ``Array`` is a small fixed-size homogeneous 1-D array that lives on the
-on-core scalar register file / C stack — distinct from ``Tensor`` (GM/DDR)
-and ``Tile`` (vector / cube hardware state).
+An ``Array`` holds homogeneous scalar values on the core or independently
+bound Tensor references on the HOST. The latter preserve the identity of
+each allocation. Indexing can select a writable Tensor without replacing it.
 
-Writes are SSA-functional: ``arr[i] = v`` desugars to
+Scalar writes are SSA-functional: ``arr[i] = v`` desugars to
 ``arr = pl.array.update_element(arr, i, v)``, which returns a *new* SSA value
 of ``ArrayType``. Codegen later lowers a chain of update_element Calls back
 to in-place C-stack mutation.
@@ -32,6 +32,7 @@ from pypto.pypto_core.ir import Expr
 
 if TYPE_CHECKING:
     from pypto.language.typing.scalar import Scalar
+    from pypto.language.typing.tensor import Tensor
 
 
 def _validate_array_meta_call(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
@@ -83,13 +84,12 @@ class ArrayMeta(type):
 
 
 class Array(metaclass=ArrayMeta):
-    """On-core array wrapper.
+    """Fixed-length array of scalar values or HOST Tensor references.
 
-    Annotation mode (used in type hints — rare; Arrays don't cross function
-    boundaries in v1, but the annotation is available for clarity and
-    forward-compat)::
+    Annotation mode::
 
         arr: pl.Array[16, pl.INT32]
+        shards: pl.Array[4, pl.Tensor[[64, 64], pl.FP32]]
 
     Runtime mode (the common path)::
 
@@ -101,7 +101,7 @@ class Array(metaclass=ArrayMeta):
     def __init__(
         self,
         extent: int | None = None,
-        dtype: DataType | None = None,
+        dtype: "DataType | Tensor | None" = None,
         expr: Expr | None = None,
         _annotation_only: bool = False,
     ) -> None:
@@ -125,7 +125,7 @@ class Array(metaclass=ArrayMeta):
         return self._expr
 
     @classmethod
-    def __class_getitem__(cls, item: tuple[int, DataType]) -> "Array":
+    def __class_getitem__(cls, item: "tuple[int, DataType | Tensor]") -> "Array":
         """The static-checker hook for ``Array[extent, dtype]`` syntax.
 
         Runtime never calls this — the ``ArrayMeta.__getitem__`` subscript
@@ -136,12 +136,14 @@ class Array(metaclass=ArrayMeta):
 
     # --- Indexing sugar -----------------------------------------------------
 
-    def __getitem__(self, index: "int | Expr | Scalar") -> "Scalar":  # noqa: F821
+    def __getitem__(self, index: "int | Expr | Scalar") -> "Scalar | Tensor":
         from pypto.language.op import array as _array_dsl  # noqa: PLC0415
 
         return _array_dsl.get_element(self, index)
 
-    def __setitem__(self, index: "int | Expr | Scalar | slice", value: "int | Expr | Scalar") -> None:
+    def __setitem__(
+        self, index: "int | Expr | Scalar | slice", value: "int | Expr | Scalar | Tensor"
+    ) -> None:
         """``arr[i] = v`` → ``array.update_element(arr, i, v)`` (functional rebind).
 
         The traced frontend's subscript-write sugar (the AST's
@@ -160,7 +162,10 @@ class Array(metaclass=ArrayMeta):
         """
         from pypto.language.ambient import active_frame  # noqa: PLC0415
         from pypto.language.op import array as _array_dsl  # noqa: PLC0415
+        from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
 
+        if isinstance(value, Tensor):
+            raise TypeError("Cannot replace a Tensor array element binding")
         if isinstance(index, slice):
             raise TypeError(
                 "Array item assignment takes a scalar index, not a slice; assign individual elements instead"

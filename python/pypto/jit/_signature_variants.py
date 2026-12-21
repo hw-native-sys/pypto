@@ -61,7 +61,7 @@ def _signature(
                     shape.append(("dynamic", symbols.setdefault(key, len(symbols))))
             # An omitted layout may inherit a downstream declaration; explicit
             # ND overrides it. Merging them makes specialization call-order dependent.
-            result.append((name, tuple(shape), meta.dtype, meta.layout))
+            result.append((name, tuple(shape), meta.dtype, meta.layout, meta.array_extent))
         elif name in scalars:
             result.append((name, scalars[name]))
         else:

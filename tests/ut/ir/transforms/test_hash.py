@@ -398,6 +398,7 @@ _TYPE_FACTORIES: dict[str, Callable[[], ir.Type]] = {
     ),
     "MultiBufferType": lambda: ir.MultiBufferType(ir.BufferType([64, 128], DataType.FP16, ir.Mem.Vec), 2),
     "ArrayType": lambda: ir.ArrayType(DataType.INT32, 16),
+    "TensorArrayType": lambda: ir.TensorArrayType(4, ir.TensorType([64, 128], DataType.FP32)),
     "TupleType": lambda: ir.TupleType([ir.ScalarType(DataType.INT64), ir.ArrayType(DataType.INT32, 8)]),
     "PtrType": lambda: ir.PtrType(),
     "WindowBufferType": lambda: ir.WindowBufferType(),

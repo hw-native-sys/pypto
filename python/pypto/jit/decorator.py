@@ -67,7 +67,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from pypto._artifact_contract import ArtifactExecutionMode
 from pypto._cache_config import capture_cache_config, record_stats, time_stage
@@ -82,6 +82,7 @@ from pypto.pypto_core import ir as _ir
 from pypto.pypto_core import passes as _passes
 from pypto.pypto_core.passes import runtime_kind_to_name
 from pypto.runtime.comm_domain import DomainTensor
+from pypto.runtime.device_tensor import StackedDeviceTensor
 from pypto.runtime.jit_cache import (
     resolve_compile_request as _resolve_compile_request,
 )
@@ -825,6 +826,7 @@ class JITFunction:
         tensor_meta: dict[str, TensorMeta] = {}
         scalar_dtypes = _arguments.param_scalar_dtypes(self._func)
         constexpr_names = _arguments.constexpr_params(self._func)
+        host_namespace = func_name_lookup(self._func) if self._func_type == "host" else None
         constexpr_values: dict[str, str] = {}
 
         from pypto.language.typing.scalar import RUNTIME  # noqa: PLC0415
@@ -846,6 +848,22 @@ class JITFunction:
                     f"mode ({self.__name__}.compile() with no tensor arguments), where it is "
                     f"now redundant."
                 )
+            if host_namespace is not None:
+                annotation = _arguments.resolve_annotation(sig.parameters[name].annotation, host_namespace)
+                array = _arguments.tensor_array_meta(
+                    annotation, entry_dyn_map.get(name, {}), name, self.__name__
+                )
+                if array is not None:
+                    elements = value.shards if isinstance(value, StackedDeviceTensor) else value
+                    if not isinstance(elements, (list, tuple)):
+                        raise TypeError(f"Tensor array {name!r} requires explicit element bindings")
+                    count = len(cast(Sequence[Any], elements))
+                    if count != array.array_extent:
+                        raise ValueError(
+                            f"Tensor array {name!r} expects {array.array_extent} elements, got {count}"
+                        )
+                    tensor_meta[name] = array
+                    continue
             if isinstance(value, DomainTensor):
                 from pypto.language.distributed.typing import DistributedTensor  # noqa: PLC0415
 
@@ -979,6 +997,10 @@ class JITFunction:
                 f"Give it a full 'pl.Tensor[[...], dtype]' annotation, or pass sample tensors "
                 f"to lower(*sample_tensors) or compile(*sample_tensors)."
             )
+            array = _arguments.tensor_array_meta(annotation, entry_dyn_map.get(name, {}), name, self.__name__)
+            if array is not None:
+                tensor_meta[name] = array
+                continue
             if isinstance(annotation, Tensor):
                 if annotation.shape is None or annotation.dtype is None:
                     raise TypeError(bare_msg)
@@ -1076,7 +1098,16 @@ class JITFunction:
         signature_mode = (
             allow_signature_mode
             and not args
-            and not any(_arguments.is_tensor(v) or isinstance(v, DomainTensor) for v in kwargs.values())
+            and not any(
+                _arguments.is_tensor(v)
+                or isinstance(v, (DomainTensor, StackedDeviceTensor))
+                or (
+                    self._func_type == "host"
+                    and isinstance(v, (list, tuple))
+                    and name not in _arguments.constexpr_params(self._func)
+                )
+                for name, v in kwargs.items()
+            )
         )
         bind = self._bind_args_from_signature(kwargs) if signature_mode else self._bind_args(args, kwargs)
         param_names, arguments, tensor_meta, scalar_dtypes, constexpr_values, per_func_dyn = bind
@@ -1229,6 +1260,9 @@ class JITFunction:
             tensor_shapes={n: m.static_shape() for n, m in specialization.tensor_meta.items()},
             tensor_dtypes={n: m.dtype for n, m in specialization.tensor_meta.items()},
             tensor_layouts={n: m.layout for n, m in specialization.tensor_meta.items()},
+            tensor_array_extents={
+                n: m.array_extent for n, m in specialization.tensor_meta.items() if m.array_extent is not None
+            },
             dep_layouts=self._dep_declared_layouts(),
             dynamic_dims={
                 (n, i) for n, m in specialization.tensor_meta.items() for i in m.dynamic_dim_indices()
