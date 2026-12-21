@@ -201,6 +201,16 @@ static bool BranchEndsWith(const ControlFlowBodyPtr& branch, ObjectKind target) 
   return !flat.empty() && flat.back()->GetKind() == target;
 }
 
+/// Statements preceding the trailing break/continue of an escaping branch.
+/// They must run before the escape and cannot be dropped.
+static std::vector<StmtPtr> BranchPrefixStmts(const ControlFlowBodyPtr& branch) {
+  const auto& flat = branch->stmts_->stmts_;
+  if (flat.empty()) {
+    return {};
+  }
+  return std::vector<StmtPtr>(flat.begin(), flat.end() - 1);
+}
+
 static std::vector<VarPtr> CreatePhiVars(const std::vector<ExprPtr>& values, int& counter, const Span& span) {
   std::vector<VarPtr> phis;
   phis.reserve(values.size());
@@ -302,8 +312,11 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
     // CASE A: continue at end of a branch → use CollectNormalPath
     if (then_ends || else_ends) {
       bool escape_in_then = then_ends;
-
-      auto continue_values = ResolveYieldAtEscape(original_yield_values, split.pre, iter_args);
+      auto escape_prefix_stmts =
+          BranchPrefixStmts(escape_in_then ? if_stmt->then_body_ : if_stmt->else_body_);
+      std::vector<StmtPtr> escape_scope(split.pre.begin(), split.pre.end());
+      escape_scope.insert(escape_scope.end(), escape_prefix_stmts.begin(), escape_prefix_stmts.end());
+      auto continue_values = ResolveYieldAtEscape(original_yield_values, escape_scope, iter_args);
       auto normal_stmts = CollectNormalPath(if_stmt, escape_in_then, split.post);
       // Resolve yield values considering the full normal-path scope (split.pre +
       // normal_stmts). Variables defined in split.post (now part of normal_stmts)
@@ -317,17 +330,18 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
           ProcessBodyForContinue(normal_stmts, iter_args, normal_yield_values, name_counter, span);
 
       if (original_yield_values.empty()) {
-        auto empty_body = std::make_shared<ControlFlowBody>(if_stmt->span_);
+        auto escape_body = std::make_shared<ControlFlowBody>(escape_prefix_stmts, std::vector<ExprPtr>{},
+                                                              if_stmt->span_);
         auto filled_body = std::move(normal_result).ToBody(if_stmt->span_);
-        ControlFlowBodyPtr then_body = escape_in_then ? empty_body : filled_body;
-        ControlFlowBodyPtr else_body = escape_in_then ? filled_body : empty_body;
+        ControlFlowBodyPtr then_body = escape_in_then ? escape_body : filled_body;
+        ControlFlowBodyPtr else_body = escape_in_then ? filled_body : escape_body;
         auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, then_body, else_body,
                                                std::vector<VarPtr>{}, if_stmt->span_);
         split.pre.push_back(new_if);
         return BodyResult{std::move(split.pre), {}};
       }
 
-      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, {}, continue_values,
+      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, escape_prefix_stmts, continue_values,
                                std::move(normal_result), name_counter, span);
     }
 
@@ -456,7 +470,11 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
       bool escape_in_then = then_ends;
       SplitAt split(stmts, i);
 
-      auto break_values = build_break_values(split.pre);
+      auto escape_prefix_stmts =
+          BranchPrefixStmts(escape_in_then ? if_stmt->then_body_ : if_stmt->else_body_);
+      std::vector<StmtPtr> escape_scope(split.pre.begin(), split.pre.end());
+      escape_scope.insert(escape_scope.end(), escape_prefix_stmts.begin(), escape_prefix_stmts.end());
+      auto break_values = build_break_values(escape_scope);
       auto normal_stmts = CollectNormalPath(if_stmt, escape_in_then, split.post);
       // Resolve yield values considering the full normal-path scope so that
       // variables defined in split.post (now part of normal_stmts) are kept.
@@ -466,7 +484,10 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
       auto normal_result =
           ProcessBodyForBreak(normal_stmts, break_var, iter_args, normal_yield_values, name_counter, span);
 
-      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, break_prefix(), break_values,
+      auto escape_stmts = escape_prefix_stmts;
+      auto prefix = break_prefix();
+      escape_stmts.insert(escape_stmts.end(), prefix.begin(), prefix.end());
+      return BuildEscapeIfStmt(if_stmt, escape_in_then, split.pre, escape_stmts, break_values,
                                std::move(normal_result), name_counter, span);
     }
 
