@@ -37,8 +37,6 @@ struct AscendToolchainSpec {
   bool supports_packed_fp4_incore = false;
   /// A5 HBG requires GraphSubmitOptions on every submit. A2/A3 has no such type.
   bool requires_graph_submit_options = false;
-  /// PTOAS InsertSync orders both arms of an If sharing a static UB window.
-  bool supports_static_ub_selection_events = false;
 };
 
 struct AscendKernelAbiSpec {

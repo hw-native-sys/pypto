@@ -55,8 +55,7 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
        /*requires_level3_tmp_scratch=*/true,
        /*honors_high_precision_algorithm=*/false,
        /*supports_packed_fp4_incore=*/false,
-       /*requires_graph_submit_options=*/false,
-       /*supports_static_ub_selection_events=*/false},
+       /*requires_graph_submit_options=*/false},
       {
           /*uses_l2_bypass_alias_offset=*/true,
           /*requires_runtime_subblock_bridge=*/true,
@@ -89,8 +88,7 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
        /*requires_level3_tmp_scratch=*/false,
        /*honors_high_precision_algorithm=*/true,
        /*supports_packed_fp4_incore=*/true,
-       /*requires_graph_submit_options=*/true,
-       /*supports_static_ub_selection_events=*/true},
+       /*requires_graph_submit_options=*/true},
       {
           /*uses_l2_bypass_alias_offset=*/false,
           /*requires_runtime_subblock_bridge=*/false,

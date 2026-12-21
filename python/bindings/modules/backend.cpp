@@ -275,9 +275,6 @@ void BindBackend(nb::module_& m) {
                    [](const AscendTargetSpec& spec) { return spec.toolchain.supports_packed_fp4_incore; })
       .def_prop_ro("requires_graph_submit_options",
                    [](const AscendTargetSpec& spec) { return spec.toolchain.requires_graph_submit_options; })
-      .def_prop_ro(
-          "supports_static_ub_selection_events",
-          [](const AscendTargetSpec& spec) { return spec.toolchain.supports_static_ub_selection_events; })
       .def_prop_ro("requires_sdma_for_host_peers",
                    [](const AscendTargetSpec& spec) { return spec.memory.requires_sdma_for_host_peers; })
       .def_prop_ro("gm_access_granularity_bytes",

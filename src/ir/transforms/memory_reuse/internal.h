@@ -66,8 +66,6 @@ struct StorageSelectionPlan {
   std::map<const Var*, VarPtr> tiles;
   std::map<const Var*, ExprPtr> indices;
   std::vector<StmtPtr> allocations;
-  // Function-wide permission. Each join must still prove a single static window.
-  bool allow_static_ub_events = false;
 };
 StmtPtr MaterializeStorageSelections(const StmtPtr& body, const std::vector<VarPtr>& parameters,
                                      StorageSelectionPlan plan);

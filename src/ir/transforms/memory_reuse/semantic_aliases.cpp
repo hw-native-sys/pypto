@@ -24,7 +24,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
@@ -47,7 +46,6 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
-#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -300,7 +298,6 @@ class DefMapVisitor : public IRVisitor {
   BindingReads binding_reads;
   std::vector<LoopStmtPtr> loops;  // Lexical preorder
   StmtPtr root;
-  bool has_explicit_sync_or_unknown_call = false;
 
   void Run(const StmtPtr& body) {
     root = body;
@@ -373,14 +370,7 @@ class DefMapVisitor : public IRVisitor {
     if (op->value_) VisitExpr(op->value_);
   }
 
-  void VisitStmt_(const RegScopeStmtPtr& op) override {
-    has_explicit_sync_or_unknown_call |= !op->AutoSync();
-    IRVisitor::VisitStmt_(op);
-  }
-
   void VisitStmt_(const SimtLaunchStmtPtr& op) override {
-    // A separately lowered helper can have effects outside the caller's event graph.
-    has_explicit_sync_or_unknown_call = true;
     for (const auto& dim : op->block_dims_) VisitExpr(dim);
     for (const auto& arg : op->args_) VisitExpr(arg);
     for (size_t i = 0; i < op->results_.size(); ++i) {
@@ -447,12 +437,9 @@ class DefMapVisitor : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& call) override {
-    const auto* entry = LookupOpEntry(call->op_);
-    // Explicit flags can disable InsertSync for the whole function, even in
-    // another region. An opaque call can hide its own ordering constraints.
-    has_explicit_sync_or_unknown_call |= !entry || !op_predicates::IsBuiltinOp(call->op_->name_) ||
-                                         entry->GetOpCategory() == "SyncOp" ||
-                                         entry->GetOpCategory() == "CrossCoreOp";
+    auto& registry = OpRegistry::GetInstance();
+    const auto* entry =
+        call->op_ && registry.IsRegistered(call->op_->name_) ? &registry.GetEntry(call->op_->name_) : nullptr;
     for (size_t i = 0; i < call->args_.size(); ++i) {
       const bool saved_binding = reading_initializer_;
       // A write-only destination does not consume its previous payload. Still
@@ -889,14 +876,6 @@ StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function) {
   reuse_protected_bases.insert(contracts.pipeline_bases.begin(), contracts.pipeline_bases.end());
   const auto single_slot = FindSingleSlotSelections(function, index, components, reuse_protected_bases);
   StorageSelectionPlan plan;
-  const auto* ctx = PassContext::Current();
-  const auto* target = ctx ? ctx->TryGetBackend() : nullptr;
-  const auto* spec = target ? target->GetExtension<backend::AscendTargetSpec>() : nullptr;
-  // A grouped kernel can opt into Buffer-ID independently of the caller's strategy.
-  plan.allow_static_ub_events = spec && spec->toolchain.supports_static_ub_selection_events &&
-                                ctx->GetSyncStrategy() == AutoSyncStrategy::Event &&
-                                !function->GetAttr<bool>(cross_core_pipe::kAttrPtoasBufferIdSync, false) &&
-                                !index.has_explicit_sync_or_unknown_call;
   const auto integer = [](uint64_t value, const Span& span) -> ExprPtr {
     return std::make_shared<ConstInt>(static_cast<int64_t>(value), DataType::INDEX, span);
   };
