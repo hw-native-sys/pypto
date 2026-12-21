@@ -28,12 +28,19 @@ from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
 from .tensor_ops import _normalize_async_engine
 
 
-def make_session(comm_ctx: Expr, *, engine: CommEngine = CommEngine.URMA, span: Span | None = None) -> Call:
+def make_session(
+    comm_ctx: Expr,
+    scratch: Expr | None = None,
+    *,
+    engine: CommEngine = CommEngine.URMA,
+    span: Span | None = None,
+) -> Call:
     """Create an AIV-local communication session that PUT and GET can reuse across peers.
 
     Args:
         comm_ctx: Communication context identifying the workspace.
-        engine: Communication engine. Currently only URMA is supported.
+        engine: URMA on A5, or RDMA on A3.
+        scratch: Required UINT8 Vec tile of shape [1, 512] for RDMA; omit for URMA.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -42,12 +49,17 @@ def make_session(comm_ctx: Expr, *, engine: CommEngine = CommEngine.URMA, span: 
     actual_span = _get_span_or_capture(span, frame_offset=1)
     engine_value = _normalize_async_engine(engine, "pld.system.make_session")
     return _ir_core.create_op_call(
-        "pld.system.make_session", [comm_ctx], {"engine": engine_value}, actual_span
+        "pld.system.make_session",
+        [comm_ctx] if scratch is None else [comm_ctx, scratch],
+        {"engine": engine_value},
+        actual_span,
     )
 
 
 def wait_event(event: Expr, session: Expr | None = None, *, span: Span | None = None) -> Call:
     """Wait in the issuing kernel for a distributed PUT or GET to complete.
+
+    RDMA currently supports defer_wait_event only; native waiting is not exposed.
 
     Args:
         event: Completion event returned by the transfer.

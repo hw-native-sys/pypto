@@ -299,13 +299,16 @@ class ControlledSessionCollector : public IRVisitor {
 
 std::optional<SessionKey> KeyOf(const SessionCall& sc, const std::unordered_set<const Var*>& controlled,
                                 SessionOrigins* origins) {
-  if (sc.call->args_.empty()) return std::nullopt;
+  // RDMA constructors bind caller-owned UB scratch. Each explicit session retains
+  // that storage and its own construction site, even for the same window.
+  const int engine = sc.call->GetKwarg<int>("engine", -1);
+  if (engine == static_cast<int>(CommEngine::kRDMA) || sc.call->args_.empty()) return std::nullopt;
   if (sc.result && controlled.count(sc.result.get()) != 0) return std::nullopt;
   // Null covers both "cannot see the origin" and "two windows reach this on different paths".
   // Either way the two sessions are not proven interchangeable, so no key means no merge.
   auto window = origins->Of(sc.call);
   if (!window) return std::nullopt;
-  return SessionKey{sc.call->GetKwarg<int>("engine", -1), window.get()};
+  return SessionKey{engine, window.get()};
 }
 
 /**

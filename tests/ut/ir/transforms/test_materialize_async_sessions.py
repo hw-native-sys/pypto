@@ -66,6 +66,33 @@ def test_reuses_same_context_session_in_a_straight_line_region():
     ir.assert_structural_equal(passes.materialize_async_sessions()(after), after)
 
 
+def test_explicit_rdma_sessions_keep_their_scratch_and_construction_sites():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pld.DistributedTensor[[1, 64], pl.FP32]):
+            ctx = pld.system.get_comm_ctx(window)
+            first = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            second = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            _a = pld.system.make_session(ctx, first, engine=pld.CommEngine.RDMA)
+            _b = pld.system.make_session(ctx, second, engine=pld.CommEngine.RDMA)
+            _c = pld.system.make_session(ctx, first, engine=pld.CommEngine.RDMA)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, window: pld.DistributedTensor[[1, 64], pl.FP32]):
+            ctx = pld.system.get_comm_ctx(window)
+            first = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            second = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+            _a = pld.system.make_session(ctx, first, engine=pld.CommEngine.RDMA)
+            _b = pld.system.make_session(ctx, second, engine=pld.CommEngine.RDMA)
+            _c = pld.system.make_session(ctx, first, engine=pld.CommEngine.RDMA)
+
+    after = passes.materialize_async_sessions()(passes.convert_to_ssa()(Before))
+    ir.assert_structural_equal(after, Expected)
+
+
 def test_does_not_merge_sessions_from_different_context_vars():
     @pl.program
     class Before:

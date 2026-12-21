@@ -135,6 +135,95 @@ sizes are checked in host orchestration. Static window declarations are now
 validated at compile time, so an existing program whose window view exceeds its
 backing allocation is rejected instead of compiling. The explicit-session PUT and GET paths are described above. Tensor-level explicit completion and multi-SGE transfers are future work.
 
-## Session reuse
+## URMA session reuse
 
 The compiler may reuse a `pld.system.make_session` result for later calls with the same engine and the same originating window in one function — the distributed tensor the session's context was queried from, so two separate `pld.system.get_comm_ctx(w)` queries on one window share a session. A session is peer-independent, so one session can serve submissions to multiple peers. This optimization removes duplicate constructions without moving a construction site: a session created in a branch or loop remains local to that region, and sessions are not reused across lane-changing scopes or functions. The user still gets one completion event per async submission and must complete each event according to the explicit-session API contract.
+
+## A3 RDMA sessions and events
+
+This release exposes explicit `make_session`, Tile PUT/GET, and `defer_wait_event` only.
+Tensor RDMA, implicit session creation/reuse and RDMA native `wait_event` are follow-up work.
+Existing URMA Tensor APIs and the default URMA engine are preserved.
+
+```python
+scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+pair = pld.tile.get_async(dst, peer, src, s)
+pld.system.defer_wait_event(pair[1], s)
+```
+
+PUT uses `pld.tile.put_async(dst, peer, src, s)`. Both directions return
+`(dst_alias, event)`. Tuple unpacking, direct `pair[1]` and omitted completion
+sessions are supported. Each event must be deferred exactly once; an explicit
+completion session must match its producer. The submission helper reuses that
+session, checks capacity and registers the condition once. Defer codegen is a
+verified marker and does not register it again. Submission/registration failure
+fails the task and blocks successors. AICPU observes conditions after the issuing
+AIV FIN; FIN alone does not establish RDMA success.
+
+The AIV adapter builds one peer-independent `pto::comm::AsyncSession` for each
+explicit constructor. The session binds scratch, local rank and sync ID on QP 0.
+Each transfer translates the remote view with `RdmaPeerTensor`, builds
+`RdmaTput(dst, src, workspace, peer)` or `RdmaTget(dst, src, workspace, peer)`
+and calls `send_request_entry(ctx, request, session)`. The peer may change
+between submissions. The tile operand stays live through the final PTOAS call
+so the planner cannot reuse its storage early. Only the constructor binds it.
+If the queue is busy, the adapter calls `fail_request` because the generated
+kernel cannot retry the unsent request.
+
+The constructor bridge obtains the task's deferred `AsyncCtx`, validates its
+communication domain/workspace and rank, adapts the explicit UB tile, and calls
+ISA `BuildAsyncSession<RDMA>`. A false constructor result fails the task even
+when no transfer follows. It does not post WQEs, poll or reclaim a CQ. PTOAS
+0.80's native builders lower to SDMA and URMA; the current URMA builder does not
+provide RDMA's rank/scratch/success contract. Until that native lowering exists,
+the small bridge keeps SDK task-state handling out of generated business code.
+Submission still owns defer registration; AICPU owns completion progress.
+
+Both endpoints must be contiguous, same-dtype registered windows in one RDMA-only
+DEVICE domain. QP 0 is used; positive byte counts must be 64-byte aligned and at
+most INT32_MAX. The caller creates a row-major UINT8 Vec tile of static shape `[1, 512]` and passes it
+once to `make_session`. Missing scratch or an incompatible dtype, shape, layout or
+memory space is rejected at construction. Every PUT/GET reuses this allocation; the
+compiler keeps it live through the last submission and does not create tiles or
+sessions. `rdma_config` still flows
+through prepare/create_comm_domain to the SDK. Host code prepares resources and
+schedules tasks.
+
+Transfer length uses the full `shape`. A `[1,64]` FP32 view with
+`valid_shape=[1,16]` still transfers 256 B. Dense symbolic single-row views
+`[1,n]` are supported. Views with gaps between rows are rejected.
+Existing URMA `pld.tensor.get_async_event`,
+`pld.tensor.put_async` and `pld.system.wait_event` contracts are not extended here.
+
+Binary cache entries and generated sidecars distinguish the effective SDK compile
+options. Switching RDMA ON to OFF therefore recompiles and rejects unsupported
+kernels even in an existing artifact directory with old `.o` files. Existing Simpler
+and PTO-ISA revision checks invalidate helper changes; no RDMA ABI field is stored.
+Regenerate older artifacts. The A3 SDK supplies the IN_DIE backend flags.
+Set `SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` to opt into the dedicated hardware
+tests. This test setting does not switch the SDK backend on or off.
+
+Dedicated acceptance covers Tile PUT/GET × defer × 256 B, 4 KiB and 64 KiB: reused
+explicit sessions, dependent GET consumers, remote PUT targets, unchanged sources,
+both canaries and failure blocking successors. Prepare device binaries outside
+the queue with `tests/scripts/prepare_rdma_onboard.py`, then submit each
+`test_registered_rdma_tile_events` case separately through task-submit. The GET
+preparation also creates `failure-get-defer-256/{fill_all,transfer_all,readback_all}`
+for `test_failed_rdma_blocks_successor`. Dedicated JUnit must have zero skips.
+CQ wraparound, concurrent tasks sharing a CQ and A5
+hardware are not established by these cases.
+
+A rejected request can poison its native run lane. Domain release and worker
+close can then report unconfirmed reclamation; native handles and ordering
+leases remain retained. Failure recovery is tracked in
+[simpler #2823](https://github.com/hw-native-sys/simpler/issues/2823).
+The isolated negative case verifies the propagated error, blocked consumer and
+retained ownership. It does not claim that failed-run resources were reclaimed.
+
+From an empty output directory, prepare all seven cases outside the device queue:
+
+```bash
+python tests/scripts/prepare_rdma_onboard.py build/rdma-onboard --operation=get
+python tests/scripts/prepare_rdma_onboard.py build/rdma-onboard --operation=put
+```

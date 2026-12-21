@@ -745,6 +745,7 @@ class DistributedCompiledProgram:
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: "Sequence[torch.Tensor | ReadOnlyHostTensor] | None" = None,
         startup_timeout_s: float | None = None,
+        rdma_config: Any = None,
         l2_transport: str | None = None,
     ) -> "DistributedWorker":
         """Prepare a reusable L3 execution handle (setup once, dispatch many).
@@ -821,6 +822,9 @@ class DistributedCompiledProgram:
             startup_timeout_s: Optional positive finite bound, in seconds, for
                 the forked worker hierarchy to report startup readiness. ``None``
                 keeps Simpler's default timeout.
+            rdma_config: Optional Simpler ``RdmaConfig`` or its field mapping,
+                applied to generated, persistent and external RDMA DEVICE domains.
+                External domains may override it in ``create_comm_domain``.
             l2_transport: Set to ``"mailbox"`` for applications that require local device pointers.
 
         Returns:
@@ -841,6 +845,7 @@ class DistributedCompiledProgram:
             sub_worker_overrides=sub_worker_overrides,
             inherited_host_tensors=inherited_host_tensors,
             startup_timeout_s=startup_timeout_s,
+            rdma_config=rdma_config,
             l2_transport=l2_transport,
         )
 

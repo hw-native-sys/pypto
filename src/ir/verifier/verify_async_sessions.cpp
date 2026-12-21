@@ -200,7 +200,7 @@ class AsyncSessionsChecker : public IRVisitor {
     }
   }
 
-  /// A transfer's remote endpoint and its session must come from the same window.
+  /// A URMA transfer's remote endpoint and its session must come from the same window.
   ///
   /// GET reads its remote *source* (arg 2); PUT writes its remote *destination* (arg 0). Either
   /// is addressed through the window's communication domain, so a session built from another
@@ -233,6 +233,13 @@ class AsyncSessionsChecker : public IRVisitor {
     auto session = origins_.Of(op->args_[*session_index]);
     if (!session) return;
     if (endpoint.get() != session.get()) {
+      // RDMA may use distinct registered windows in one domain. The submission
+      // helper checks the actual endpoint contexts against the session domain.
+      const auto builder = As<Call>(definitions_.Resolve(op->args_[*session_index]).value);
+      if (IsOp(builder, "pld.system.make_session") &&
+          builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+        return;
+      }
       Report(op, std::string(is_put ? "writes a remote destination " : "reads a remote source ") +
                      Describe(op->args_[is_put ? 0 : 2]) + ", which belongs to distributed tensor " +
                      Describe(endpoint) + ", but its session was built from " + Describe(session));
