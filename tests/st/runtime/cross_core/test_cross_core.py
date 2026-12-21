@@ -331,15 +331,16 @@ def c2v_nosplit(
     return c
 
 
-def _c2v_receive_three_slots_case(variant, planner, enabled):
+def _c2v_receive_case(variant, planner, enabled, local_slot_num):
     dynamic_wait = variant == "dynamic_wait"
     direct_store = variant == "direct_store"
+    ring_bytes = local_slot_num * 1024
 
     @pl.jit.incore(level=pl.Level.AIC)
     def cube(x: pl.Tensor[[48, 16], pl.FP16]):
         peer = pl.import_peer_buffer(name="ring", peer_func="vector")
         pl.aic_initialize_pipe(
-            peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=3
+            peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=local_slot_num
         )
         right = pl.load(x, [0, 0], [16, 16])
         for i in pl.unroll(3):
@@ -348,10 +349,9 @@ def _c2v_receive_three_slots_case(variant, planner, enabled):
 
     @pl.jit.incore(level=pl.Level.AIV)
     def vector(out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]):
-        # Give each unrolled receive its own UB slot to avoid early reuse on A3 (PTOAS #1875).
-        ring = pl.reserve_buffer(name="ring", size=3072, base=4096)
+        ring = pl.reserve_buffer(name="ring", size=ring_bytes, base=4096)
         pl.aiv_initialize_pipe(
-            ring, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=3
+            ring, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=local_slot_num
         )
         if dynamic_wait:
             event = pl.tile.get_block_idx() % 8
@@ -385,7 +385,8 @@ def _c2v_receive_three_slots_case(variant, planner, enabled):
         return product if direct_store else 2 * product
 
     mode = "default" if enabled else "tile"
-    name = f"c2v_receive_three_slots_{variant}_{planner.name.lower()}_{mode}"
+    layout = "wrap" if local_slot_num == 2 else "three_slots"
+    name = f"c2v_receive_{layout}_{variant}_{planner.name.lower()}_{mode}"
     case = st.case(
         main,
         inputs={
@@ -417,19 +418,17 @@ def _fifo_calls(body: ir.Stmt, *names: str) -> list[tuple[ir.AssignStmt | ir.Eva
     return calls
 
 
-@pytest.mark.platforms("a2a3", "a2a3sim")
-@pytest.mark.parametrize(
-    "variant, planner, enabled, _st_case",
-    [
-        _c2v_receive_three_slots_case(variant, planner, enabled)
+def _c2v_receive_cases(local_slot_num: int):
+    return [
+        _c2v_receive_case(variant, planner, enabled, local_slot_num)
         for variant in ("plain", "dynamic_wait", "direct_store")
         for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
         for enabled in (True, False)
-    ],
-)
-def test_c2v_receive_three_slots(test_runner, _cache_case_run, variant, planner, enabled):
-    """Check three C2V transfers with a separate local slot for each in both IR modes."""
-    case_run, work_dir = _cache_case_run
+    ]
+
+
+def _check_c2v_receive(test_runner, cached_run, variant, planner, enabled, local_slot_num):
+    case_run, work_dir = cached_run
     case_run.assert_passed()
     assert test_runner.config.memory_planner == case_run.case.get_memory_planner() == planner
     assert case_run.case.get_enable_buffer_ir() == enabled
@@ -448,10 +447,11 @@ def test_c2v_receive_three_slots(test_runner, _cache_case_run, variant, planner,
         assert endpoint.params[-1].name_hint == "__gm_pipe_buffer"
         assert endpoint.param_directions[-1] == ir.ParamDirection.Out
         ((_, init),) = _fifo_calls(endpoint.body, init_op)
-        assert init.kwargs["slot_num"] == init.kwargs["local_slot_num"] == 3
+        assert init.kwargs["slot_num"] == 3
+        assert init.kwargs["local_slot_num"] == local_slot_num
 
     ((_, ring),) = _fifo_calls(vector.body, "buffer.peer_reserve")
-    assert ring.kwargs["size"] == 3 * 1024
+    assert ring.kwargs["size"] == local_slot_num * 1024
     assert len(_fifo_calls(cube.body, "buffer.peer_push")) == 3
     # The secondary lane replays empty receives but still owes all three FIFO credits.
     assert vector.attrs["dual_aiv_dispatch"]
@@ -480,6 +480,25 @@ def test_c2v_receive_three_slots(test_runner, _cache_case_run, variant, planner,
         result = ir.flatten_to_stmts(lane)[-1]
         assert isinstance(result, ir.ReturnStmt)
         assert result.value[-1].same_as(vector.params[-1])
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.parametrize("variant, planner, enabled, _st_case", _c2v_receive_cases(local_slot_num=3))
+def test_c2v_receive_three_slots(test_runner, _cache_case_run, variant, planner, enabled):
+    """Give each unrolled receive its own UB slot to avoid early reuse on A3."""
+    _check_c2v_receive(test_runner, _cache_case_run, variant, planner, enabled, local_slot_num=3)
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.ci_unscheduled(
+    tier="quarantine",
+    reason="PTOAS can mix data from the first and third transfers when a C2V receive slot wraps.",
+    issue="https://github.com/hw-native-sys/PTOAS/issues/1875",
+)
+@pytest.mark.parametrize("variant, planner, enabled, _st_case", _c2v_receive_cases(local_slot_num=2))
+def test_c2v_receive_wrap(test_runner, _cache_case_run, variant, planner, enabled):
+    """Reproduce the A3 slot reuse hazard when the third receive wraps onto the first slot."""
+    _check_c2v_receive(test_runner, _cache_case_run, variant, planner, enabled, local_slot_num=2)
 
 
 def _nosplit_accumulation_inputs():
