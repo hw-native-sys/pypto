@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <set>
@@ -19,15 +20,19 @@
 #include <vector>
 
 #include "pypto/codegen/distributed/distributed_codegen.h"
+#include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/core/python_string.h"
 #include "pypto/ir/arith/analyzer.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type.h"
 #include "task_interface/data_type.h"
 
 namespace pypto::codegen {
@@ -90,8 +95,9 @@ class ScalarBindings : public ir::IRMutator {
       bool lhs = Varies(bin->left_);
       bool rhs = Varies(bin->right_);
       if (!lhs && !rhs) return false;
-      if (ir::As<ir::Add>(expr) || ir::As<ir::Sub>(expr) || (ir::As<ir::Mul>(expr) && lhs != rhs))
+      if (ir::As<ir::Add>(expr) || ir::As<ir::Sub>(expr) || (ir::As<ir::Mul>(expr) && lhs != rhs)) {
         return true;
+      }
     } else if (auto unary = ir::As<ir::UnaryExpr>(expr)) {
       if (!Varies(unary->operand_)) return false;
       if (ir::As<ir::Neg>(expr)) return true;
@@ -120,7 +126,9 @@ class ScalarBindings : public ir::IRMutator {
 
  protected:
   ir::ExprPtr VisitExpr_(const ir::VarPtr& var) override {
-    if (auto it = values_.find(var.get()); it != values_.end()) return it->second;
+    if (auto it = values_.find(var.get()); it != values_.end()) {
+      return it->second;
+    }
     auto it = plan_.definitions.find(var.get());
     if (it == plan_.definitions.end()) return var;  // dynamic dimension
     auto value = VisitExpr(it->second);
@@ -182,14 +190,16 @@ bool IsRankRow(const ir::CallPtr& slice, ScalarBindings& scalars) {
   auto offsets = ir::As<ir::MakeTuple>(slice->args_[2]);
   auto type = ir::AsTensorTypeLike(slice->args_[0]->GetType());
   if (!shape || !offsets || !type || type->shape_.size() < 2 ||
-      shape->elements_.size() != type->shape_.size() || offsets->elements_.size() != type->shape_.size())
+      shape->elements_.size() != type->shape_.size() || offsets->elements_.size() != type->shape_.size()) {
     return false;
+  }
   auto size = ir::As<ir::ConstInt>(shape->elements_[0]);
   if (!size || size->value_ != 1 || !scalars.IsRank(scalars.Simplify(offsets->elements_[0]))) return false;
   for (size_t i = 1; i < type->shape_.size(); ++i) {
     auto offset = ir::As<ir::ConstInt>(offsets->elements_[i]);
-    if (!offset || offset->value_ != 0 || !ir::AreExprsEqual(shape->elements_[i], type->shape_[i]))
+    if (!offset || offset->value_ != 0 || !ir::AreExprsEqual(shape->elements_[i], type->shape_[i])) {
       return false;
+    }
   }
   return true;
 }

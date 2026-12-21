@@ -15,15 +15,9 @@ from _task_interface import (
 
 from .buffer import AccessMode, Buffer, BufferLocation
 from .buffer_export import BufferExport
+from .callable_identity import CallableHandle
 from .device_memory import DynamicDeviceMemory, FixedDeviceMemory
 from .task_interface import Tensor
-
-class CallableHandle:
-    """Opaque public token returned by ``Worker.register``."""
-
-    hashid: str
-    kind: str
-    target_namespace: str
 
 class RunHandle:
     """Completion handle returned by ``Worker.submit``."""

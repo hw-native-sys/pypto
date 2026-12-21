@@ -20,6 +20,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/span.h"
 
 namespace pypto::ir {
 

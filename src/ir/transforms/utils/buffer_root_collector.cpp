@@ -178,10 +178,9 @@ void BufferRootCollector::VisitStmt_(const AssignStmtPtr& assign) {
       } else if (!aliases.empty()) {
         ShareRootCandidates(assign->var_, aliases[0]);
       }
-    } else if (IsOp(call, "tensor_array.get_element")) {
-      // Any two dynamic indices can select the same binding.
-      ShareRootCandidates(assign->var_, call->args_[0]);
-    } else if (follow_reshape_ && IsOp(call, "tensor.reshape") && !call->args_.empty()) {
+    } else if (!call->args_.empty() && (IsOp(call, "tensor_array.get_element") ||
+                                        (follow_reshape_ && IsOp(call, "tensor.reshape")))) {
+      // Any two dynamic array indices can select the same binding.
       ShareRootCandidates(assign->var_, call->args_[0]);
     } else if (IsOp(call, "tensor.slice") && !call->args_.empty()) {
       // Slicing a selected element still aliases a possibly shared array slot.

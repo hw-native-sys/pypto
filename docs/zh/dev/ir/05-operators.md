@@ -754,7 +754,7 @@ class CrossCoreExample:
 ## HOST SPMD 操作
 
 | IR 操作 | DSL | 结果和适用范围 |
-| --- | --- | --- |
+| ------- | --- | -------------- |
 | `tensor_array.get_element(a, i)` | `a[i]` 或 `pl.array.get_element(a, i)` | 直接引用对应 Tensor，不复制数据。要求整数索引属于 `[0, a.extent)`。常量在编译时检查，动态索引在读取前检查。 |
 | `dist.rank_idx()` | `pld.rank_idx()` | 当前 HOST SPMD 启动内的 `INDEX` 标量。由 Worker 映射决定实际放置。 |
 

@@ -11,13 +11,21 @@
 
 #include "pypto/ir/transforms/utils/host_spmd.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <unordered_set>
+#include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir {
 
