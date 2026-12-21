@@ -37,6 +37,7 @@ import functools
 import importlib.util
 import inspect
 import json
+import operator
 import shlex
 import subprocess
 import sys
@@ -365,9 +366,9 @@ class RunConfig:
             (1) trains Graph plans only, and ``"disabled"`` (2) trains neither.
             All modes reuse cached plans and cache static plans for untrained
             scopes. Other runtimes ignore the mode.
-        outer_calendar_hash: Unsigned 64-bit seed for the A5 HBG Calendar,
-            defaulting to zero. Reusable workers additionally distinguish chip
-            argument layouts and scalar values on each submission.
+        outer_calendar_hash: Caller-selected uint64 bucket for the A5 HBG outer
+            Calendar, defaulting to zero. Use different buckets for incompatible
+            task schedules. A HOST can override this value per CHIP dispatch.
         ring_task_window: Worker capacity in in-flight task slots. A scalar
             broadcasts to all four scope-depth rings. A list or tuple sets each
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
@@ -538,10 +539,6 @@ class RunConfig:
 
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
         self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
-        if type(self.outer_calendar_hash) is not int:
-            raise TypeError(f"outer_calendar_hash must be an integer, got {self.outer_calendar_hash!r}")
-        if not 0 <= self.outer_calendar_hash < 1 << 64:
-            raise ValueError(f"outer_calendar_hash must fit uint64, got {self.outer_calendar_hash!r}")
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.
@@ -1232,7 +1229,8 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     """
     dfx_dir.mkdir(parents=True, exist_ok=True)
     spec_path = dfx_dir / (f"_dep_gen_spec_{run_id}.json" if run_id else "_dep_gen_spec.json")
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    # Simpler accepts integer-like buckets (e.g. numpy.uint64) that JSON cannot encode directly.
+    spec_path.write_text(json.dumps(spec, default=operator.index), encoding="utf-8")
     cmd = [sys.executable, "-m", "pypto.runtime._dep_gen_capture", str(spec_path)]
     try:
         # Bounded so a stalled dep_gen run can never hang the timing pass.

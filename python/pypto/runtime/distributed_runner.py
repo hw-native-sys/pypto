@@ -38,7 +38,7 @@ import torch
 
 from pypto.ir.param_info import ParamInfo
 
-from . import _calendar, _ring_config, tensor_arg
+from . import _ring_config, tensor_arg
 from .comm_domain import (
     CommDomain,
     DomainBufferSpec,
@@ -57,7 +57,13 @@ from .runner import (
     _dfx_file,
     _warn_ignored_aicpu_thread_num,
 )
-from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer, validate_disable_pgo
+from .runtime_base import (
+    Worker,
+    allocate_simpler_buffer,
+    release_simpler_buffer,
+    uses_calendar,
+    validate_disable_pgo,
+)
 from .window_sources import bind_window_initializers, normalize_window_sources
 
 logger = logging.getLogger(__name__)
@@ -582,7 +588,7 @@ def _assemble_chip_callables(
         )
         callables = _ChipCallables()
         runtime_name = next(iter(chips.values()))[1]
-        callables.uses_calendar = _calendar.uses_calendar(compiled.platform, runtime_name)
+        callables.uses_calendar = uses_calendar(compiled.platform, runtime_name)
         for name, (chip_callable, _, config) in chips.items():
             callables.add(name, chip_callable, config)
         return (
@@ -624,7 +630,7 @@ def _assemble_chip_callables(
         )
     # Non-empty chip_callables guarantees the loop set runtime_name at least once.
     assert runtime_name is not None
-    chip_callables.uses_calendar = _calendar.uses_calendar(compiled.platform, runtime_name)
+    chip_callables.uses_calendar = uses_calendar(compiled.platform, runtime_name)
     return chip_callables, runtime_name, enable_sdma
 
 
@@ -868,7 +874,7 @@ def _register_callables(
     # ``Any`` here and threaded straight back into ``submit_sub`` /
     # ``submit_next_level``, which accept the handle.
     sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
-    # A host control tensor can change the schedule without changing the argument key.
+    # A host control tensor can change the schedule within a caller-selected bucket.
     # Only the registration policy needs this metadata. HOST receives ordinary handles.
     if isinstance(chip_callables, _ChipCallables) and chip_callables.uses_calendar:
         disable_pgo_for = disable_pgo_for.union(

@@ -11,7 +11,6 @@
 
 import importlib
 import math
-import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,14 +18,12 @@ from typing import TYPE_CHECKING, Any
 
 from pypto.ir.param_info import _DATATYPE_TO_CTYPE, block_nz_shape
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime._calendar import outer_calendar_hash, tensor_layouts
 from pypto.runtime.runtime_pin import check_runtime_pin
 
 if TYPE_CHECKING:
     import ctypes
 
-    from pypto.ir._artifact_metadata import ArtifactMetadata
-    from pypto.torch.interop import CallFrame, ScalarArgument
+    from pypto.torch.interop import ScalarArgument
 
 
 def _load_api() -> Any:
@@ -119,23 +116,6 @@ class SourcePool:
 
 def _typed_scalar(scalar: "ScalarArgument") -> "ctypes._SimpleCData[Any]":
     return _DATATYPE_TO_CTYPE[str(scalar.dtype)](scalar.value)
-
-
-def frame_calendar_hash(frame: "CallFrame", metadata: "ArtifactMetadata | None") -> int:
-    """Key an eager schedule by the views and scalar bits visible to orchestration."""
-    # Different dtypes can share storage, so compare their offsets in bytes.
-    tensors = (arg.metadata for arg in frame.tensors)
-    views = tensor_layouts(
-        (meta.storage_ptr, meta.data_ptr - meta.storage_ptr, meta.shape, meta.strides) for meta in tensors
-    )
-    # Generated SHMEM context pointers are a validated suffix of the signature.
-    # Ordinary UINT64 inputs can still control the number of tasks and Graph phases.
-    contexts = metadata.comm_context_bindings if metadata else None
-    scalars = frame.scalars[: -len(contexts)] if contexts else frame.scalars
-    # TaskArgs zero-extends the native-width representation, including float bits.
-    return outer_calendar_hash(
-        0, views, (int.from_bytes(bytes(_typed_scalar(scalar)), sys.byteorder) for scalar in scalars)
-    )
 
 
 class BorrowedArguments:

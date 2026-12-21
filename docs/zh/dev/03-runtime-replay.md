@@ -181,10 +181,11 @@ HOST 为 H2D，DEVICE 为 NONE。HOST 向 CHIP 发起调用或提交任务时必
 worker，生成的入口将该编号直接传给 Simpler。同层 SubWorker 调用使用
 `orch.submit_sub`，无需指定芯片编号。
 
-在 A5 和 A5 仿真的 `host_build_graph` 模式下，生成的 HOST 模块每次提交 CHIP 任务时，
-都会根据调用方的种子、实际张量布局、别名关系和标量实参计算 Calendar 键。
-即使提交失败，也会恢复原始种子。该辅助函数只依赖 Python 标准库和 Simpler。
-由于键中不包含张量内容，PyPTO 在注册或导出读取 HOST 控制张量的 CHIP 函数时会禁用其 PGO。
+在 A5 和 A5 仿真的 `host_build_graph` 模式下，每次 CHIP 提交默认继承
+`CallConfig.outer_calendar_hash`（默认值为 `0`）。普通调用或 `pl.submit` 上显式指定的
+`outer_calendar_hash` 仅覆盖本次提交的桶号。即使提交失败，生成的 HOST 辅助函数也会恢复原值。
+如果旧版 HOST 模块会根据张量布局和标量实参计算桶号，需要重新生成该模块才能使用新行为。
+PyPTO 在注册或导出读取 HOST 控制张量的 CHIP 函数时仍会禁用其 PGO。
 
 分布式（L3）程序——即 `@pl.jit.host` orchestrator 编译出的
 `DistributedCompiledProgram`——支持同样的「改 `.pto` 再重跑」循环，

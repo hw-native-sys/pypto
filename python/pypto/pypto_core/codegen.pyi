@@ -230,7 +230,7 @@ class DistributedCodegen:
             program: The IR Program (after OutlineHierarchyScopes)
             chip_results: Generated CHIP artifacts; required for CCU registrations
             host_tensor_indices: HOST tensor slots for each CHIP callable
-            use_calendar: Derive a scheduling key per CHIP submission for A5 host_build_graph
+            use_calendar: Honor per-CHIP outer_calendar_hash overrides on A5 HBG
 
         Returns:
             Complete Python source code as a string

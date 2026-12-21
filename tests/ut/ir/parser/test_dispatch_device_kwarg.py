@@ -105,14 +105,37 @@ def test_external_chip_placement_matches_method_calls():
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
             def host(self, x: pl.Tensor[[4], pl.FP32]):
                 for r in pl.range(2):
-                    chip(x, worker=r)
+                    chip(x, worker=r, outer_calendar_hash=r)
                 other(x, device=0)
 
     host = _get_func(Program, "host")
-    worker = _find_callee_call(host, "chip").attrs["worker"]
+    dispatch = _find_callee_call(host, "chip")
+    worker = dispatch.attrs["worker"]
     assert isinstance(worker, ir.Var) and worker.name_hint == "r"
+    assert dispatch.attrs["outer_calendar_hash"] is worker
     legacy = _find_callee_call(host, "other").attrs["worker"]
     assert isinstance(legacy, ir.ConstInt) and legacy.value == 0
+
+
+def test_outer_calendar_hash_preserves_high_bit_uint64_constants():
+    """Both captured and inline UINT64 constants use signed int64 storage."""
+    high_bit = ir.ConstInt(-(1 << 63), pl.UINT64, ir.Span.unknown())
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32]):
+            self.chip(x, worker=0, outer_calendar_hash=high_bit)
+            _tid = pl.submit(self.chip, x, worker=0, outer_calendar_hash=pl.const(-1, pl.UINT64))
+
+    printed = ir.python_print(Program, format=False)
+    assert f"outer_calendar_hash={1 << 63}" in printed
+    assert f"outer_calendar_hash={2**64 - 1}" in printed
+    ir.assert_structural_equal(Program, pl.parse_program(printed))
 
 
 def test_external_chip_requires_one_explicit_worker():
@@ -169,6 +192,26 @@ def test_forward_placement_rejects_non_orchestrator():
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(self):
                 return
+
+
+def test_integer_calendar_attrs_roundtrip_on_call_and_submit():
+    """Raw integer metadata must survive even when the keyword codec expects an Expr."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, x: pl.Tensor[[4], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[4], pl.FP32]):
+            self.chip(x, worker=0, attrs={"outer_calendar_hash": 7})
+            _tid = pl.submit(self.chip, x, worker=0, attrs={"outer_calendar_hash": 9})
+
+    printed = ir.python_print(Program, format=False)
+    assert '"outer_calendar_hash": 7' in printed
+    assert '"outer_calendar_hash": 9' in printed
+    ir.assert_structural_equal(Program, pl.parse_program(printed))
 
 
 def test_device_int_literal():

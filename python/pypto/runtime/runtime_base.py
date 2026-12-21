@@ -49,11 +49,23 @@ from .device_tensor import DeviceTensor, alloc_device_tensor, default_init_prep
 
 if TYPE_CHECKING:
     from simpler.buffer_export import BufferExport
+    from simpler.task_interface import ChipCallable
 
     from .worker import RegistrationHandle
 
 
 _log = logging.getLogger(__name__)
+
+
+def uses_calendar(platform: str, runtime: str) -> bool:
+    return platform in ("a5", "a5sim") and runtime == "host_build_graph"
+
+
+def chip_for_export(chip: ChipCallable, platform: str, runtime: str, reads_host_tensor: bool) -> ChipCallable:
+    """Preserve the host-tensor PGO opt-out when an external worker registers the exported chip."""
+    if reads_host_tensor and uses_calendar(platform, runtime):
+        return chip._with_calendar_pgo_disabled()
+    return chip
 
 
 def validate_disable_pgo(
@@ -62,9 +74,8 @@ def validate_disable_pgo(
     """Check Calendar options before looking up cached registrations or starting workers."""
     if not isinstance(disable_pgo, bool):
         raise TypeError("disable_pgo must be a bool")
-    if disable_pgo or disable_pgo_for:
-        if platform not in ("a5", "a5sim") or runtime != "host_build_graph":
-            raise ValueError("disable_pgo and disable_pgo_for require an A5 host_build_graph worker")
+    if (disable_pgo or disable_pgo_for) and not uses_calendar(platform, runtime):
+        raise ValueError("disable_pgo and disable_pgo_for require an A5 host_build_graph worker")
 
 
 def _has_simpler_device_memory(worker: object) -> bool:

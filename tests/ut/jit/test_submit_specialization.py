@@ -18,10 +18,12 @@ import pytest
 import torch
 from pypto import passes
 from pypto.backend import BackendType
+from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import CompiledProgram
 from pypto.jit import _arguments, _ast_analysis, _tensor_meta
 from pypto.jit.decorator import _discover_dep_bindings
 from pypto.jit.specializer import TensorMeta
+from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import ir
 from pypto.runtime.runner import ExecutionMode, RunConfig
 
@@ -927,6 +929,102 @@ def test_host_submit_keeps_worker_tensor_separate_from_placement():
     assert isinstance(submit.attrs["worker"], ir.ConstInt) and submit.attrs["worker"].value == 0
     callee = program.get_function("chip")
     assert callee is not None and isinstance(callee.params[0].type, ir.TensorType)
+
+
+def test_host_dispatch_keywords_are_separate_from_same_named_chip_arguments():
+    @pl.jit
+    def chip(x: pl.Tensor, worker: pl.Scalar[pl.INDEX], outer_calendar_hash: pl.Scalar[pl.INDEX]):
+        return x
+
+    @pl.jit.host
+    def host(x: pl.Tensor):
+        x = chip(x, 2, 3, worker=0, outer_calendar_hash=12)
+        x, _done = pl.submit(chip, x, 4, 5, worker=1, outer_calendar_hash=0)
+        return x
+
+    program = host.specialize(torch.empty(16, 32))
+    assert "self.chip(x, 2, 3, worker=0, outer_calendar_hash=12)" in ir.python_print(program, format=False)
+    (submit,) = _submissions(program)
+    _, worker_arg, bucket_arg = submit.args
+    assert isinstance(worker_arg, ir.ConstInt) and worker_arg.value == 4
+    assert isinstance(bucket_arg, ir.ConstInt) and bucket_arg.value == 5
+    assert submit.attrs["worker"].value == 1
+    assert submit.attrs["outer_calendar_hash"].value == 0
+
+
+def test_host_calendar_keyword_cannot_supply_a_missing_chip_argument():
+    @pl.jit
+    def chip(x: pl.Tensor, outer_calendar_hash: pl.Scalar[pl.INDEX]):
+        return x
+
+    @pl.jit.host
+    def direct(x: pl.Tensor):
+        return chip(x, worker=0, outer_calendar_hash=7)
+
+    @pl.jit.host
+    def submitted(x: pl.Tensor):
+        x, _done = pl.submit(chip, x, worker=0, outer_calendar_hash=7)
+        return x
+
+    x = torch.empty(16, 32)
+    with pytest.raises(ParserTypeError, match=r"expects 2 argument\(s\), got 1"):
+        direct.specialize(x)
+    with pytest.raises(ValueError, match="missing runtime argument.*outer_calendar_hash"):
+        submitted.specialize(x)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_host_chip_calendar_bucket_survives_call_and_submit(tmp_path, monkeypatch, ascend_backend):
+    """The HOST owns the bucket expression, even when it is the only use of a local."""
+    monkeypatch.setenv("PTOAS_ROOT", str(tmp_path / "missing_ptoas"))
+
+    @pl.jit
+    def chip(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]) -> pl.Tensor[[16, 32], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            tile = pl.load(x, [0, 0], [16, 32])
+            pl.store(pl.add(tile, 1.0), [0, 0], x)
+        return x
+
+    @pl.jit.host
+    def host(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]):
+        bucket = pld.num_workers() + 1
+        x = chip(x, worker=0, outer_calendar_hash=bucket)
+        x, _done = pl.submit(chip, x, worker=0, outer_calendar_hash=0)
+        x = chip(x, worker=0, outer_calendar_hash=0x8000000000000000)
+        x, _tail = pl.submit(chip, x, worker=0, outer_calendar_hash=0xFFFFFFFFFFFFFFFF)
+        return x
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        compiled = host.compile(
+            config=RunConfig(
+                backend_type=ascend_backend,
+                distributed_config=DistributedConfig(device_ids=[0]),
+                save_kernels_dir=str(tmp_path / "compiled"),
+                codegen_only=True,
+            ),
+        )
+    source = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
+    calls = [line for line in source.splitlines() if "_submit_chip(orch, callables[" in line]
+    assert len(calls) == 4
+    assert "outer_calendar_hash=bucket" in calls[0]
+    assert "outer_calendar_hash=0" in calls[1]
+    assert f"outer_calendar_hash={1 << 63}" in calls[2]
+    assert f"outer_calendar_hash={2**64 - 1}" in calls[3]
+    compile(source, "<host_orch>", "exec")
+
+
+@pytest.mark.parametrize("bucket", [True, 1.5, -1, 2**64])
+def test_host_chip_calendar_bucket_requires_integer(bucket):
+    @pl.jit
+    def chip(x: pl.Tensor):
+        return x
+
+    @pl.jit.host
+    def host(x: pl.Tensor):
+        return chip(x, worker=0, outer_calendar_hash=bucket)
+
+    with pytest.raises(ParserTypeError, match="outer_calendar_hash must"):
+        host.specialize(torch.empty(16, 32))
 
 
 def test_submitted_chip_keeps_its_implicit_output():

@@ -16,6 +16,7 @@ import warnings
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from pypto.backend import BackendType
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner
@@ -26,6 +27,7 @@ from pypto.runtime.runner import (
     ExecutionMode,
     RunConfig,
     RunOptions,
+    _apply_dispatch_overrides,
     _collect_dfx_artifacts,
     _execute_compiled,
 )
@@ -584,7 +586,7 @@ def test_invalid_calendar_pgo_mode(mode, error):
         RunConfig(calendar_pgo_mode=mode)
 
 
-@pytest.mark.parametrize("bucket", [0, 17, (1 << 64) - 1])
+@pytest.mark.parametrize("bucket", [0, 17, (1 << 64) - 1, np.uint64((1 << 64) - 1)])
 def test_outer_calendar_hash_is_dispatch_only(bucket, monkeypatch):
     from pypto.ir import DistributedConfig  # noqa: PLC0415
 
@@ -604,11 +606,13 @@ def test_l3_default_calendar_bucket_is_explicit(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "value,error", [(True, TypeError), (1.5, TypeError), (-1, ValueError), (1 << 64, ValueError)]
+    "value,error", [(True, ValueError), (1.5, TypeError), (-1, ValueError), (1 << 64, ValueError)]
 )
-def test_invalid_outer_calendar_hash(value, error):
+def test_simpler_validates_outer_calendar_hash_at_dispatch(value, error):
+    config = RunConfig(outer_calendar_hash=value)
+    interface = pytest.importorskip("simpler.task_interface")
     with pytest.raises(error, match="outer_calendar_hash"):
-        RunConfig(outer_calendar_hash=value)
+        _apply_dispatch_overrides(interface.CallConfig(), config)
 
 
 class TestMakeCallConfigRing:

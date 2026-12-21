@@ -12,7 +12,9 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pypto.language as pl
 import pytest
 import torch
@@ -25,7 +27,7 @@ from pypto.runtime.kernel.context import KernelState
 
 
 @pytest.fixture
-def copy_kernel(monkeypatch, tmp_path):
+def stub_eager_ptoas(monkeypatch):
     from pypto.backend import pto_backend  # noqa: PLC0415
     from pypto.jit import decorator  # noqa: PLC0415
 
@@ -38,6 +40,9 @@ def copy_kernel(monkeypatch, tmp_path):
         lambda source, target, **kwargs: Path(target).write_text("// fake external PTOAS output\n"),
     )
 
+
+@pytest.fixture
+def copy_kernel(stub_eager_ptoas):
     @pl.jit.incore
     def copy_core(x: pl.Tensor, out: pl.Out[pl.Tensor]):
         rows, cols = x.shape
@@ -113,6 +118,64 @@ def test_real_compiler_cache_callback_and_retirement(eager_env, copy_kernel, stu
     env.state.close()
     assert env.state.state is KernelState.CLOSED
     stub_device_runner._compile_and_assemble.assert_called_once()
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_outer_calendar_hash_is_eager_dispatch_metadata(
+    eager_env, copy_kernel, stub_device_runner, ascend_backend
+):
+    env = eager_env
+    env.init(platform="a5", runtime="host_build_graph")
+    chip, _, config = stub_device_runner._compile_and_assemble.return_value
+    stub_device_runner._compile_and_assemble.return_value = chip, "host_build_graph", config
+    x, out = env.tensor(), env.tensor()
+    bucket = np.uint64(2**64 - 1)
+    copy_kernel(x, 1, out, outer_calendar_hash=bucket)
+    copy_kernel(x, 1, out)
+    env.run_queue()
+    calls = [e for e in env.events if isinstance(e, tuple) and e[0] == "submit"]
+    assert [call[3].outer_calendar_hash for call in calls] == [bucket, 0]
+    assert len(copy_kernel._cache) == env.events.count("register") == 1
+    env.state.close()
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+def test_eager_calendar_keyword_is_reserved_for_dispatch(
+    eager_env, stub_eager_ptoas, stub_device_runner, ascend_backend
+):
+    # Selecting a bucket must leave the kernel's default argument intact.
+    default_value: Any = 1
+
+    @pl.jit
+    def op(x: pl.InOut[pl.Tensor], outer_calendar_hash: pl.Scalar[pl.INT32] = default_value):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            value = pl.load(x, [0, 0], [16, 16])
+            pl.store(pl.add(value, pl.cast(outer_calendar_hash, pl.FP32)), [0, 0], x)
+        return x
+
+    @pl.jit
+    def required(x: pl.Tensor, outer_calendar_hash: pl.Scalar[pl.INT32]):
+        return x
+
+    env = eager_env
+    if ascend_backend == BackendType.Ascend950:
+        env.init(platform="a5", runtime="host_build_graph")
+        chip, _, config = stub_device_runner._compile_and_assemble.return_value
+        stub_device_runner._compile_and_assemble.return_value = chip, "host_build_graph", config
+    else:
+        env.init()
+
+    x = env.tensor()
+    with pytest.raises(TypeError, match="missing a required argument: 'outer_calendar_hash'"):
+        required(x, outer_calendar_hash=7)
+    op(x, outer_calendar_hash=7)
+    op(x)
+    op(x, 8, outer_calendar_hash=12)
+    env.run_queue()
+    calls = [e for e in env.events if isinstance(e, tuple) and e[0] == "submit"]
+    assert [(e[2].scalars[0].value, e[3].outer_calendar_hash) for e in calls] == [(1, 7), (1, 0), (8, 12)]
+    assert len(op._cache) == env.events.count("register") == 1
+    env.state.close()
 
 
 def test_compile_keeps_program_contract_and_separate_cache(eager_env, copy_kernel, stub_device_runner):

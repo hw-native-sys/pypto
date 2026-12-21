@@ -218,7 +218,7 @@ class FlattenCallExprMutator : public IRMutator {
                                std::vector<std::pair<std::string, std::any>>* out) {
     bool changed = false;
     for (const auto& [k, v] : attrs) {
-      if (k == kAttrCalendarHash) {
+      if (IsCalendarHashAttr(k)) {
         if (const auto* expr = std::any_cast<ExprPtr>(&v); expr && *expr) {
           auto flattened = FlattenArgument(*expr);
           if (flattened.get() != expr->get()) {
@@ -227,7 +227,7 @@ class FlattenCallExprMutator : public IRMutator {
               changed = true;
             }
             for (auto& kv : *out) {
-              if (kv.first == kAttrCalendarHash) {
+              if (kv.first == k) {
                 kv.second = std::move(flattened);
                 break;
               }

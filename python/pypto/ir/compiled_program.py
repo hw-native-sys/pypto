@@ -606,9 +606,9 @@ class _RuntimeFacade:
 
     def get_simpler_callable(self) -> SimplerCallable:
         """Export the CHIP artifact without creating or initializing a Worker."""
-        from pypto.runtime._calendar import for_export  # noqa: PLC0415
+        from pypto.runtime.runtime_base import chip_for_export  # noqa: PLC0415
 
-        chip = for_export(
+        chip = chip_for_export(
             self.chip_callable, self.platform, self.runtime_name, bool(self._host_tensor_indices())
         )
         return SimplerCallable(chip, self.runtime_name)

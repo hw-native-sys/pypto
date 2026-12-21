@@ -168,7 +168,7 @@ void BindCodegen(nb::module_& m) {
            "    program: The IR Program (after OutlineHierarchyScopes)\n"
            "    chip_results: Generated CHIP artifacts; required for CCU registrations\n"
            "    host_tensor_indices: HOST tensor slots for each CHIP callable\n"
-           "    use_calendar: Derive a scheduling key per CHIP submission for A5 host_build_graph\n\n"
+           "    use_calendar: Honor per-CHIP outer_calendar_hash overrides on A5 HBG\n\n"
            "Returns:\n"
            "    Complete Python source code as a string")
       .def("get_builtin_next_level_specs", &DistributedCodegen::GetBuiltinNextLevelSpecs,
