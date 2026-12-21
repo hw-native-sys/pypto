@@ -346,9 +346,11 @@ outputs = torch.zeros_like(inputs)
 compiled(inputs, outputs)   # blocks until all ranks finish
 ```
 
-One-shot execution accepts host `torch.Tensor` parameters only. It rejects
-`DeviceTensor` and `StackedDeviceTensor`; use a prepared worker for either
-resident type.
+One-shot execution accepts host `torch.Tensor` arguments only. For a
+`pl.Scalar[pl.INT32]` parameter, pass a zero-dimensional CPU tensor such as
+`torch.tensor(7, dtype=torch.int32)`. The HOST entry receives the scalar
+value `7`. Tensor parameters are bound to Simpler descriptors.
+Use a prepared worker for `DeviceTensor` and `StackedDeviceTensor`.
 
 ### Persistent Worker (Repeated Dispatch)
 

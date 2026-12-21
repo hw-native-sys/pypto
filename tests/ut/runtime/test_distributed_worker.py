@@ -1940,6 +1940,43 @@ class TestOneShotRegression:
         patched_setup["dispatch"].assert_called_once()
         patched_setup["worker"].close.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("dtype", "torch_dtype", "value"),
+        [
+            (DataType.INT32, torch.int32, 7),
+            (DataType.FP32, torch.float32, 1.25),
+            (DataType.BOOL, torch.bool, False),
+        ],
+    )
+    def test_one_shot_prebinds_only_tensor_parameters(self, patched_setup, dtype, torch_dtype, value):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
+
+        scalar = _ParamInfo(name="n", direction=ParamDirection.In, shape=None, dtype=dtype)
+        compiled = _fake_compiled([_param("x", [4]), scalar], [])
+        x = torch.zeros(4)
+        # The one-shot API carries scalar values in typed, zero-dimensional CPU tensors.
+        n = torch.tensor(value, dtype=torch_dtype)
+        with patch.object(tensor_arg, "make_tensor_arg") as bind:
+            _execute_distributed(compiled, [x, n])
+
+        bind.assert_called_once_with(patched_setup["worker"], x)
+        bound = patched_setup["dispatch"].call_args.args[2]
+        assert bound["x"] is bind.return_value
+        assert type(bound["n"]) is type(value)
+        assert bound["n"] == value
+        assert x.is_shared()
+        assert not n.is_shared()
+
+    def test_one_shot_rejects_vector_for_scalar_parameter(self, patched_setup):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
+
+        scalar = _ParamInfo(name="n", direction=ParamDirection.In, shape=None, dtype=DataType.INT32)
+        compiled = _fake_compiled([scalar], [])
+        # Even a one-element vector supports .item(), but it is not a scalar carrier.
+        with pytest.raises(ValueError, match="Parameter 'n'.*zero-dimensional"):
+            _execute_distributed(compiled, [torch.tensor([7], dtype=torch.int32)])
+        patched_setup["construct"].assert_not_called()
+
     def test_one_shot_rejects_resident_tensor_before_setup(self, patched_setup):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 

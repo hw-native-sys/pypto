@@ -285,8 +285,10 @@ outputs = torch.zeros_like(inputs)
 compiled(inputs, outputs)   # 阻塞直到所有 rank 完成
 ```
 
-one-shot 只接受 host `torch.Tensor` 参数。它会拒绝 `DeviceTensor` 和
-`StackedDeviceTensor`；这两种常驻参数都必须使用 prepared worker。
+one-shot 只接受 host `torch.Tensor` 参数。对于 `pl.Scalar[pl.INT32]` 参数，
+请传入零维 CPU 张量，例如 `torch.tensor(7, dtype=torch.int32)`。
+HOST 入口收到的是标量值 `7`。张量参数会绑定为 Simpler 描述符。
+`DeviceTensor` 和 `StackedDeviceTensor` 需要使用 prepared worker。
 
 ### 持久 Worker（重复派发）
 
