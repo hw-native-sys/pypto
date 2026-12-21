@@ -768,7 +768,10 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
     inner_directions = inner_call->GetArgDirections();
     INTERNAL_CHECK_SPAN(inner_directions.size() == inner_call->args_.size(), inner_call->span_)
         << "Internal error: missing wrapper kernel argument directions";
-    if (!wrapper_func->return_types_.empty()) {
+    // A bridged dispatch's result aliases are emitted against the Spmd wrapper
+    // that outer_call actually invokes, not the inner Group it bridges to.
+    const FunctionPtr& return_owner = has_bridge ? bridge.bridge_func : wrapper_func;
+    if (!return_owner->return_types_.empty()) {
       auto kernel = program_->GetFunction(inner_call->op_->name_);
       INTERNAL_CHECK_SPAN(kernel, inner_call->span_) << "Internal error: missing wrapper kernel";
       std::vector<bool> inner_arg_is_view(inner_call->args_.size(), false);
@@ -789,7 +792,7 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       }
       if (MayReturnView(inner_arg_is_view, inner_call, kernel,
                         GetReturnedParamIndices(kernel, /*tuple_elements=*/true))) {
-        CheckViewReturns(wrapper_func, GetReturnedParamIndices(wrapper_func, /*tuple_elements=*/true));
+        CheckViewReturns(return_owner, GetReturnedParamIndices(return_owner, /*tuple_elements=*/true));
       }
     }
 
@@ -850,6 +853,12 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       auto direction = inner_directions[inner_idx];
       INTERNAL_CHECK_SPAN(direction != ArgDirection::Scalar, inner_call->span_)
           << "Internal error: tensor view has scalar direction";
+      const auto bridge_directions = bridge.bridge_call->GetArgDirections();
+      INTERNAL_CHECK_SPAN(it->second < bridge_directions.size(), bridge.bridge_call->span_)
+          << "Internal error: missing bridge argument directions";
+      if (bridge_directions[it->second] == ArgDirection::NoDep) {
+        direction = ArgDirection::NoDep;
+      }
       // Preserve explicit dependency overrides and never promote a read to a write.
       auto outer = outer_arg_directions[binding.outer_idx];
       if (outer == ArgDirection::NoDep || (outer == ArgDirection::InOut && direction != ArgDirection::Input &&
