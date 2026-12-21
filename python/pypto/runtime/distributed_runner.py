@@ -267,7 +267,7 @@ class DistributedRunHandle:
         predecessor = self._frame.predecessor if self._frame is not None else None
         waiting_on_predecessor = predecessor is not None
         try:
-            if predecessor is not None:
+            if predecessor is not None and not predecessor._terminal:
                 # Simpler consumes the original failure when cancelling a held successor.
                 # Cache it on the public handle, then fence the successor's own cleanup.
                 try:
@@ -277,7 +277,7 @@ class DistributedRunHandle:
                 except BaseException as exc:  # noqa: BLE001 - only a published outcome permits draining
                     if not predecessor._terminal or predecessor._error is not exc:
                         raise
-                waiting_on_predecessor = False
+            waiting_on_predecessor = False
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             if native_handle is None:
                 raise RuntimeError("DistributedRunHandle lost its native handle before completion")
@@ -304,7 +304,14 @@ class DistributedRunHandle:
                     self._cv.notify_all()
                 raise
             error = exc
-            if isinstance(exc, RuntimeError) and predecessor is not None and predecessor._error is not None:
+            # Simpler reports held-run cancellation as a plain RuntimeError.
+            # A separately failed preparation must keep its own diagnostic.
+            if (
+                predecessor is not None
+                and predecessor._error is not None
+                and isinstance(exc, RuntimeError)
+                and exc.args in (("predecessor failed",), ("predecessor failed before launch",))
+            ):
                 logger.warning("Dependent dispatch failed after its predecessor: %s", exc)
                 error = predecessor._error
 

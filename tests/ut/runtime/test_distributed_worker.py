@@ -5180,6 +5180,42 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
     assert first.done and second.done
 
 
+def test_independent_successor_failure_survives_predecessor_error(patched_setup, external_window_worker):
+    worker, compiled, domain = external_window_worker
+    failed, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [failed, successor]
+    table = domain.tensor("table")
+    first = worker.submit(compiled, table)
+    second = worker.submit(compiled, table)
+    failed.complete(RuntimeError("device error"))
+    successor.complete(RuntimeError("successor preparation failed"))
+    with pytest.raises(RuntimeError, match="successor preparation failed"):
+        second.result()
+    with pytest.raises(RuntimeError, match="device error"):
+        first.result()
+
+
+def test_polling_successor_does_not_reraise_predecessor(patched_setup, external_window_worker):
+    worker, compiled, domain = external_window_worker
+    failed, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [failed, successor]
+    table = domain.tensor("table")
+    worker.submit(compiled, table)
+    second = worker.submit(compiled, table)
+    error = RuntimeError("device error")
+    failed.complete(error)
+    try:
+        assert not second.done
+        traceback = error.__traceback__
+        assert traceback is not None
+        assert not second.done
+        assert error.__traceback__ is traceback
+    finally:
+        successor.complete(RuntimeError("predecessor failed"))
+        with pytest.raises(RuntimeError, match="device error"):
+            second.result()
+
+
 def test_reverse_wait_timeout_keeps_both_shared_runs_live(patched_setup, external_window_worker):
     worker, compiled, domain = external_window_worker
     native, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
