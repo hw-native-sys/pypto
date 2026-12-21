@@ -5174,6 +5174,24 @@ def test_exit_propagates_terminal_interrupt_after_cleanup(patched_setup, externa
     assert domain._native.freed
 
 
+def test_terminal_interrupt_precedes_retryable_release_failure(patched_setup, external_window_worker):
+    worker, compiled, domain = external_window_worker
+    native = _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].return_value = native
+    worker.submit(compiled, domain.tensor("table"))
+    error = SystemExit("terminal failure")
+    native.complete(error)
+    with patch.object(domain._native, "release"), pytest.raises(SystemExit) as raised:
+        domain.release()
+    assert raised.value is error
+    assert "release has not completed" in str(error.__context__)
+    assert worker._external_domains[domain.ref] is domain
+    patched_setup["worker"].release_buffer.assert_not_called()
+    domain.release()
+    assert domain.ref not in worker._external_domains
+    patched_setup["worker"].release_buffer.assert_called_once()
+
+
 @pytest.mark.parametrize("stage", ["building", "unlinked", "partial", "published"])
 def test_interrupted_shared_window_restores_missing_predecessor(patched_setup, external_window_worker, stage):
     worker, compiled, domain = external_window_worker

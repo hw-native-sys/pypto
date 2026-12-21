@@ -3743,8 +3743,12 @@ class DistributedWorker(Worker):
             # A concurrent release or close may already have reclaimed the tokens.
             # A frame with unconfirmed native completion still owns them.
             if self._external_domains.get(domain.ref) is domain and not self._domain_handles(domain):
-                domain._free()
-                self._external_domains.pop(domain.ref)
+                try:
+                    domain._free()
+                except Exception as exc:  # Preserve the first dispatch failure and allow a release retry.
+                    first_error = self._remember_close_error(first_error, exc)
+                else:
+                    self._external_domains.pop(domain.ref)
         if first_error is not None:
             raise first_error
 
