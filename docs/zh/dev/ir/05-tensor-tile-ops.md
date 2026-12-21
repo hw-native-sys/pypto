@@ -166,6 +166,11 @@ A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验
 [ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md) 会重新排列数据并保留逻辑坐标。
 `tile.transpose_view` 操作本身仍然是零拷贝视图。
 
+对于 DN 非分形 Vec 矩阵，`tile.read(t, [r, c])` 和 `tile.write(t, [r, c], value)` 的元素偏移量为
+`c * 物理行数 + r`。每个物理列的字节数必须是 32 的倍数。张量降级时，编译器会补齐物理行数，保持 GM 读写范围不变。
+显式加载有 10 个有效行的 FP32 矩阵时，可写成 `pl.tile.load(x, [0, 0], [16, 32], valid_shape=[10, 32])`。
+此时相邻两列的起始地址相距 16 个元素，每列只读取 10 个元素。
+
 | 源和量化参数 | Ascend 910（A2/A3） | Ascend 950（A5） |
 | ------------ | ------------------- | ---------------- |
 | Vec DMA | 支持等位宽搬运，NZ 按完整分形块写回 | NZ 还支持原生 8 位浮点类型 |

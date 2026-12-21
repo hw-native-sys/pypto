@@ -211,6 +211,17 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   INTERNAL_CHECK_SPAN(!shapes_tuple->elements_.empty(), op->span_)
       << "tile.load shapes tuple must have at least one element";
 
+  // Tensor lowering pads its own allocations. Preserve explicit tile shapes
+  // and diagnose an illegal pitch before passing the module to PTOAS.
+  const auto tile = codegen.GetCurrentResultTileType();
+  if (tile && ir::IsFlatVecMatrix(*tile)) {
+    const auto align = ir::DnVecLoadRowAlignment(*tensor_type, tile->shape_);
+    const auto rows = As<ir::ConstInt>(tile->shape_[0]);
+    CHECK_SPAN(!rows || rows->value_ % align == 0, op->span_)
+        << "DN Vec tile.load requires a 32-byte aligned column. Use a physical row count divisible by "
+        << align << " and specify the logical extent with valid_shape";
+  }
+
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tile_buf = codegen.GetCurrentResultTarget();
   INTERNAL_CHECK_SPAN(!tile_buf.empty(), op->span_) << "tile.load requires assignment target (tile_buf)";
@@ -279,8 +290,8 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
                                                     partition_type, offset_codes, size_codes, codegen);
 
-  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, tensor_view, codegen, tile_buf,
-                           tile_buf_type, valid_shape_tuple->elements_);
+  UseSingletonTransferView(tile, tensor_type, tensor_view, codegen, tile_buf, tile_buf_type,
+                           valid_shape_tuple->elements_);
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(";
   tload_line << tile_buf << " : " << tile_buf_type << ")" << attributes;
@@ -928,11 +939,9 @@ static std::string MakeTileAllocCodegenPTO(const CallPtr& op, codegen::CodegenBa
   return "";  // No MLIR emission - pto.alloc_tile generated from MemRefs in TileTypes
 }
 
-// Get or emit a flat offset SSA value for a MakeTuple of indices and shape.
-static std::string GetFlatOffsetSSA(const ir::MakeTuplePtr& indices_tuple,
+// Linearize coordinates ordered from the slowest to the fastest varying axis.
+static std::string GetFlatOffsetSSA(const std::vector<ir::ExprPtr>& indices,
                                     const std::vector<ir::ExprPtr>& shape, codegen::PTOCodegen& codegen) {
-  const auto& indices = indices_tuple->elements_;
-
   int64_t flat_offset = 0;
   bool all_constant = true;
   for (size_t i = 0; i < indices.size() && all_constant; ++i) {
@@ -971,6 +980,18 @@ static std::string GetFlatOffsetSSA(const ir::MakeTuplePtr& indices_tuple,
   return EmitFlatOffsetSSAFromValues(index_ssa, shape, codegen, "flat_offset");
 }
 
+static std::string GetTileElementOffsetSSA(const ir::MakeTuplePtr& indices, const ir::TileTypePtr& tile,
+                                           codegen::PTOCodegen& codegen) {
+  const auto& coords = indices->elements_;
+  const auto& shape = tile->shape_;
+  // DN stores columns contiguously. Use the physical pitch even on a partial tile.
+  if (coords.size() == 2 && ir::IsFlatVecMatrix(*tile) &&
+      ir::tile_view_semantics::GetEffectiveTileView(*tile).blayout == ir::TileLayout::col_major) {
+    return GetFlatOffsetSSA({coords[1], coords[0]}, {shape[1], shape[0]}, codegen);
+  }
+  return GetFlatOffsetSSA(coords, shape, codegen);
+}
+
 // Helper function for tile.read (indices -> flat offset -> pto.tgetval)
 static std::string MakeTileReadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
@@ -988,7 +1009,7 @@ static std::string MakeTileReadCodegenPTO(const CallPtr& op, codegen::CodegenBas
   std::string result = codegen.GetCurrentResultTarget();
   std::string scalar_type = codegen.GetTypeString(tile_type->dtype_);
 
-  std::string off = GetFlatOffsetSSA(indices_tuple, tile_type->shape_, codegen);
+  std::string off = GetTileElementOffsetSSA(indices_tuple, tile_type, codegen);
 
   std::ostringstream oss;
   oss << result << " = pto.tgetval ins(" << src << ", " << off;
@@ -1019,7 +1040,7 @@ static std::string MakeTileWriteCodegenPTO(const CallPtr& op, codegen::CodegenBa
   std::string value = codegen.GetExprAsCode(op->args_[2]);
   std::string value_type = codegen.GetExprTypeAnnotation(op->args_[2]);
 
-  std::string off = GetFlatOffsetSSA(indices_tuple, tile_type->shape_, codegen);
+  std::string off = GetTileElementOffsetSSA(indices_tuple, tile_type, codegen);
 
   std::ostringstream oss;
   oss << "pto.tsetval ins(" << off << ", " << value;
@@ -1043,7 +1064,7 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
                                              codegen::PTOCodegen& codegen) {
   const auto& view = type->tensor_view_;
   if (!view || (view->layout != ir::TensorLayout::ND && view->layout != ir::TensorLayout::DN)) {
-    return GetFlatOffsetSSA(indices, type->shape_, codegen);
+    return GetFlatOffsetSSA(indices->elements_, type->shape_, codegen);
   }
   const auto offset = ir::TensorElementOffset(type, indices);
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));

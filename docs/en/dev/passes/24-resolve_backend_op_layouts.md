@@ -44,6 +44,10 @@ The pass counts uses of each SSA result, then rewrites calls in assignments and 
 
 The pass provides source-shaped scratch for each physical transpose because `FlattenTileNdTo2D` has already run. The views swap valid extents as well as the physical shape. An explicit Vec-to-Vec `tile.move` that changes ND/DN layout uses the same conversion.
 
+On A5, `FP8E4M3FN` and `FP8E5M2` use an `INT8` view for the transpose and an `INT8` scratch tile.
+The result is viewed again as the original FP8 type. Both views alias storage, so the single
+`TTRANS` preserves all payload bits without a numeric cast.
+
 Repeated operands in one call share a conversion. When a repaired result has no explicit allocation and all its users are stores, ND stores read the row-major result directly. A DN store still gets the original layout.
 
 Adjacent `tile.exp`, `tile.sqrt` and `tile.abs` assignments in the same block can also share ND results. Both operations must require row-major input and output. The intermediate must be a flat Vec matrix with one use and no explicit allocation. Its ND replacement must preserve the dtype, shape and valid extents. For example, `transpose_view → exp → sqrt → abs` on an ND matrix needs one physical transpose before `exp` and a second only for a DN destination. An additional use, an intervening statement or a control-flow boundary prevents forwarding across that edge.

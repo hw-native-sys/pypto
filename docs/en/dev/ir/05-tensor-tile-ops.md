@@ -182,6 +182,12 @@ are column-major. When a store, an explicit Vec move or an elementwise operation
 other layout, [ResolveBackendOpLayouts](../passes/24-resolve_backend_op_layouts.md) reorders the
 data while preserving logical coordinates. The `tile.transpose_view` operation itself stays zero-copy.
 
+For a DN Vec matrix, `tile.read(t, [r, c])` and `tile.write(t, [r, c], value)` address
+`c * physical_rows + r`. Each physical column must span a multiple of 32 bytes. Tensor lowering
+pads the allocation and keeps the GM window unchanged. For an explicit FP32 tile with 10 valid
+rows, use `pl.tile.load(x, [0, 0], [16, 32], valid_shape=[10, 32])`. The column pitch is 16
+elements even though the load reads only 10 elements per column.
+
 | Source and control | Ascend 910 (A2/A3) | Ascend 950 (A5) |
 | ------------------ | ------------------ | --------------- |
 | Vec DMA | Equal-width transfers, including whole NZ boxes | Also supports native 8-bit floating-point types in NZ |

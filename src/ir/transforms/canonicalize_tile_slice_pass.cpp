@@ -1148,8 +1148,6 @@ VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const E
   const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
   const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, span);
   const auto valid = GetValidShape(As<TileType>(operand->GetType()));
-  const auto base_type = As<TileType>(base->GetType());
-  const auto base_view = tile_view_semantics::GetEffectiveTileView(*base_type);
   std::vector<std::pair<std::string, std::any>> kwargs{{"dtype", DataType::FP32}};
   if (force_vec) kwargs.emplace_back("target_memory", MemorySpace::Vec);
   auto allocate = registry.Create("tile.create", {shape}, kwargs, span);
@@ -1162,15 +1160,7 @@ VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const E
   const ExprPtr column_index = zero;
   auto input_row = MakeCanonicalIndexAdd(transposed ? column_index : row_index, row_offset, span);
   auto input_col = MakeCanonicalIndexAdd(transposed ? row_index : column_index, col_offset, span);
-  std::vector<ExprPtr> indices{input_row, input_col};
-  if (base_view.blayout == TileLayout::col_major) {
-    auto flat = MakeAdd(MakeMul(input_col, base_type->shape_[0], span), input_row, span);
-    // tile.read takes rank-matched indices and codegen linearizes them
-    // in row-major order; convert the physical column-major offset.
-    indices = {MakeFloorDiv(flat, base_type->shape_[1], span),
-               MakeFloorMod(flat, base_type->shape_[1], span)};
-  }
-  auto read_index = std::make_shared<MakeTuple>(indices, span);
+  auto read_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{input_row, input_col}, span);
   auto read = registry.Create("tile.read", {base, read_index}, span);
   auto value = std::make_shared<Var>(operand->name_hint_ + "_coeff_value", read->GetType(), span);
   auto write_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, zero}, span);

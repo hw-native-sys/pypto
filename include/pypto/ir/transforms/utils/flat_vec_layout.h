@@ -11,9 +11,11 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_FLAT_VEC_LAYOUT_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_FLAT_VEC_LAYOUT_H_
 
+#include <cstdint>
 #include <optional>
 #include <vector>
 
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -30,6 +32,17 @@ inline bool IsMatrixTransferShape(const std::vector<ExprPtr>& shape) {
 inline bool IsFlatVecMatrix(const TileType& tile) {
   return tile.GetMemorySpace() == MemorySpace::Vec && IsMatrixTransferShape(tile.shape_) &&
          tile_view_semantics::GetEffectiveTileView(tile).slayout == TileLayout::none_box;
+}
+
+// A flat DN load advances one column at a time in 32-byte units. The
+// row count here is physical. The GM window can have fewer valid rows.
+inline int64_t DnVecLoadRowAlignment(const TensorType& src, const std::vector<ExprPtr>& shape) {
+  if (tensor_view_semantics::GetTensorLayout(src) != TensorLayout::DN || !IsMatrixTransferShape(shape) ||
+      src.dtype_.IsPackedFp4()) {
+    return 1;
+  }
+  const auto bytes = static_cast<int64_t>(src.dtype_.GetByte());
+  return bytes > 0 && 32 % bytes == 0 ? 32 / bytes : 1;
 }
 
 // Return the layout needed by a direct store, only when a conversion is

@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/op_conversion_registry.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
@@ -585,6 +586,16 @@ struct ConsumerSpaceReq {
   int64_t cube_m_align = 0;
   size_t cube_m_axis = 0;
 };
+
+// Apply the same storage rule to a whole operand, a slice, and a load inserted
+// at the consumer. The GM window is always derived from the unpadded shape.
+std::vector<ExprPtr> LoadStorageShape(const TensorType& source, const std::vector<ExprPtr>& shape,
+                                      const ConsumerSpaceReq& req, const Span& span) {
+  if (req.space == MemorySpace::Vec) {
+    return BoxCubeMAxis(shape, DnVecLoadRowAlignment(source, shape), 0, span);
+  }
+  return BoxCubeMAxis(shape, req.cube_m_align, req.cube_m_axis, span);
+}
 
 bool NeedsFp8Boxing(const Var* var, const ConsumerSpaceReq& req) {
   const auto type = AsTensorTypeLike(var->GetType());
@@ -1257,9 +1268,12 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (IsOp(call, "tensor.slice")) {
       auto consumer_req = consumer_collector_.GetConsumerReq(op->var_.get());
       const auto slice_type = AsTensorTypeLike(op->var_->GetType());
+      const auto source = AsTensorTypeLike(call->args_[0]->GetType());
+      const bool dn_matrix = source && slice_type && DnVecLoadRowAlignment(*source, slice_type->shape_) > 1;
       const bool shared_payload = slice_type && IsLowPrecisionPayload(slice_type->dtype_) && consumer_req &&
                                   consumer_collector_.HasVectorUse(op->var_.get());
-      if (shared_payload || (!consumer_req && consumer_collector_.NeedsLowPrecisionStorage(op->var_.get()))) {
+      if (shared_payload ||
+          (!consumer_req && (dn_matrix || consumer_collector_.NeedsLowPrecisionStorage(op->var_.get())))) {
         consumer_req = ConsumerSpaceReq{MemorySpace::Vec};
       }
       if (consumer_req) {
@@ -1571,7 +1585,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
       auto expanded = ExpandStorage(transpose(source), {shape[1], shape[0]}, span, stmts);
       return transpose(expanded);
     }
-    auto expand = op_registry_.Create("tile.fillpad_expand", {source, MakeShapeTuple(shape, span)}, {}, span);
+    auto expand = op_registry_.Create("tile.fillpad_expand", {source, MakeShapeTuple(shape, span)},
+                                      {{"pad_value", PadValue::zero}}, span);
     auto storage = std::make_shared<Var>("boxed_storage", expand->GetType(), span);
     stmts.push_back(std::make_shared<AssignStmt>(storage, expand, span));
     auto valid = GetValidShape(type);
@@ -1819,12 +1834,13 @@ class TensorToTileMutator : public TypePropagatingMutator {
     return lowered;
   }
 
-  // A pointwise consumer of a shared low-bit value must see the same
-  // physical rectangle for both operands. The logical shapes are checked
-  // before any storage is enlarged, so this does not change broadcasting.
+  // A padded DN input or shared low-bit value can make equally shaped
+  // operands differ in physical storage. Preserve logical broadcasting.
   void ReconcileSharedVectorOperands(const VarPtr& result, const CallPtr& original,
                                      std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
-    if (!original || !consumer_collector_.NeedsLowPrecisionStorage(result.get()) || args.size() < 2) return;
+    if (!original || args.size() < 2) return;
+    const bool low_precision = consumer_collector_.NeedsLowPrecisionStorage(result.get());
+    if (!low_precision && !UsesDefaultTileInputs(original)) return;
     const auto logical = AsTensorTypeLike(result->GetType());
     if (!logical || logical->shape_.size() != 2) return;
     std::vector<size_t> matching;
@@ -1845,7 +1861,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
         if (*actual > *cur) physical[axis] = tile->shape_[axis];
       }
     }
-    if (matching.size() < 2) return;
+    if (matching.size() < 2 || (!low_precision && AreExprVectorsEqual(physical, logical->shape_))) return;
     for (const auto i : matching) {
       physical = BoxTileForStorage(*As<TileType>(args[i]->GetType()), physical, original->span_);
     }
@@ -1907,11 +1923,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
     std::vector<std::pair<std::string, std::any>> kwargs;
     if (req) kwargs.emplace_back("target_memory", req->space);
     AppendCachePolicyKwarg(source, cache_policies_, &kwargs);
-    ExprPtr shapes = MakeShapeTuple(tensor_type->shape_, span);
-    if (req && req->cube_m_align > 0) {
-      auto boxed = BoxCubeMAxis(tensor_type->shape_, req->cube_m_align, req->cube_m_axis, span);
-      if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
-    }
+    auto physical = LoadStorageShape(*tensor_type, tensor_type->shape_,
+                                     req.value_or(ConsumerSpaceReq{MemorySpace::Vec}), span);
+    auto shapes = MakeShapeTuple(physical, span);
     auto load = op_registry_.Create("tile.load", {source, offsets, shapes, valid}, kwargs, span);
     if (var && consumer_collector_.NeedsLowPrecisionStorage(var.get()) &&
         (!req || req->space == MemorySpace::Vec)) {
@@ -2047,14 +2061,10 @@ class TensorToTileMutator : public TypePropagatingMutator {
         << "tensor.slice conversion does not support rank-0 tiles; keep one unit axis or use tensor.read "
            "for a scalar result";
 
-    // A cube operand answered here rather than in BridgeInputSpaces must get the
-    // same row boxing, or a sliced left operand keeps its unaligned physical row
-    // count all the way to ptoas. `valid_shape` already names the slice window,
-    // so only the allocation grows. Skipped when the slice drops a dimension:
-    // the result is then not the rank-2 tile the M-axis rule is about.
+    // Only the allocation grows. valid_shape already names the slice window.
     ExprPtr physical_shape_arg = shape_arg;
-    if (req.cube_m_align > 0 && drop_dims.empty()) {
-      auto boxed = BoxCubeMAxis(full_shape, req.cube_m_align, req.cube_m_axis, call->span_);
+    if (drop_dims.empty()) {
+      auto boxed = LoadStorageShape(*tensor_type, full_shape, req, call->span_);
       if (!AreExprVectorsEqual(boxed, full_shape)) {
         physical_shape_arg = MakeShapeTuple(boxed, call->span_);
       }
@@ -2223,7 +2233,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
                          int64_t m_align, size_t m_axis, const ExprPtr& shared_n) -> VarPtr {
       auto offsets = MakeZeroOffsets(tensor_type->shape_.size(), call->span_);
       auto valid = MakeShapeTuple(GetValidShape(tensor_type), call->span_);
-      auto boxed = BoxCubeMAxis(tensor_type->shape_, m_align, m_axis, call->span_);
+      auto boxed = LoadStorageShape(*tensor_type, tensor_type->shape_, {space, m_align, m_axis}, call->span_);
       if (shared_n) boxed[m_axis] = shared_n;
       auto shapes = MakeShapeTuple(boxed, call->span_);
       std::vector<std::pair<std::string, std::any>> load_kw = {{"target_memory", space}};

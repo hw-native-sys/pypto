@@ -410,14 +410,24 @@ class BackendLayoutRepairMutator : public IRMutator {
     if (target == TileLayout::row_major) {
       input = Bind(registry.Create("tile.transpose_view", {input}, span), NextTempName("layout", {"view"}),
                    stmts);
-      type = As<TileType>(input->GetType());
+    }
+    // PTOAS accepts TTRANS on signed bytes, but not on FP8 payloads. Alias
+    // the row-major operand and result to preserve every bit, including NaNs.
+    const auto dtype = type->dtype_;
+    if (IsMxFp8DataType(dtype)) {
+      auto bytes = registry.Create("tile.reinterpret_view", {input}, {{"dtype", DataType::INT8}}, span);
+      input = Bind(bytes, NextTempName("layout", {"bytes"}), stmts);
     }
     // FlattenTileNdTo2D has already run. Supply the source-shaped scratch
     // operand explicitly so every planner sees its lifetime and storage.
-    auto create = tile_conversion_utils::CreateTransposeScratch(*type, span);
+    auto create = tile_conversion_utils::CreateTransposeScratch(*As<TileType>(input->GetType()), span);
     auto tmp = Bind(create, NextTempName("layout", {"scratch"}), stmts);
     auto transposed = InVec(registry.Create(
         "tile.transpose", {input, MakeIndexConst(0, span), MakeIndexConst(1, span), tmp}, span));
+    if (IsMxFp8DataType(dtype)) {
+      auto bytes = Bind(transposed, NextTempName("layout", {"transposed_bytes"}), stmts);
+      transposed = registry.Create("tile.reinterpret_view", {bytes}, {{"dtype", dtype}}, span);
+    }
     if (target == TileLayout::row_major) return transposed;
     auto data = Bind(transposed, NextTempName("layout", {"transposed"}), stmts);
     return registry.Create("tile.transpose_view", {data}, span);

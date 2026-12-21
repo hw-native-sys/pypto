@@ -33,6 +33,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::tile_conversion_utils {
 
