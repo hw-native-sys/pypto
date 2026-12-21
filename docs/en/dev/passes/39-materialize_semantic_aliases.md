@@ -40,12 +40,6 @@ All planners use the existing multi-buffer representation for the two slots.
 Compiler-created pools retain their full allocation capacity and slot identities,
 and participate in lifetime reuse as whole allocations.
 
-The pass adds no `system.bar_all` at the If join, even for a runtime slot
-index. With automatic `EVENT` or `BUFID` synchronization, PTOAS orders accesses
-to the selected storage. In functions with static explicit flags or manual
-Buffer-ID tokens, the author must enforce all pipeline dependencies on each
-path. Kernel exit synchronization is independent of storage selection.
-
 ### Conditional reset storage
 
 A Vec selection with one Tile result and two compatible producers can use one
@@ -66,12 +60,9 @@ saved = pl.tile.store(selected, [0, 0], out)
 Here `current`, `reset` and `selected` share one 65536-byte window. With another
 independently live 65536-byte tile, the total is 131072 bytes instead of 196608.
 Both arms yield slot zero, while the reconstructed descriptor has a constant
-offset, `slot_count=1` and no `slot_index`. The pass adds no barrier before the reset.
-
-On the keep path, the store (MTE3) must wait for the load (MTE2). On the
-reset path, the fill (V) must wait for the load and any store of the old
-value to finish before overwriting the slot. The final store must then wait
-for the fill.
+offset, `slot_count=1` and no `slot_index`. Synchronization for shared-window
+accesses is handled by PTOAS with `--enable-insert-sync`; this optimization does
+not insert a barrier before the replacement producer.
 
 Reads through ordinary SSA renames count as observations of the old value, even
 if the rename is created after the If. Reading the selected result is different:
