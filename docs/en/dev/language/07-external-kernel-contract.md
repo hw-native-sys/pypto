@@ -777,6 +777,12 @@ slot, moving `GlobalContext.l2_cache_offset` for A2/A3 TMR kernels. A prebuilt
 kernel compiled for the old layout can read the wrong offset for a BYPASS load.
 Rebuild all older prebuilt artifacts from source.
 
+For A2/A3 TMR, each chip manifest also records a digest of `dma_workspace.h`
+and `intrinsic.h`. Loading compares every chip against the installed Simpler
+headers before constructing any callable. This protects standalone distributed
+exports even when the build has no Git stamp. Any change to either header
+requires rebuilding these prebuilt artifacts.
+
 Hardware kernels retain their linked ELF so Simpler can recover the alignment
 of `.text` from `sh_addralign` on every load. Two kernels with identical code
 may require different alignments. Simulator kernels retain their shared

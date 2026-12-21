@@ -355,6 +355,7 @@ def _write_minimal_artifact(work_dir: Path) -> None:
 def _stub_assembly(device_runner, monkeypatch, tmp_path: Path, chip_build: Mock) -> BinaryCacheContext:
     _write_minimal_artifact(tmp_path)
     context = _context()
+    monkeypatch.setattr("pypto.runtime._prebuilt._dispatch_header_digest", lambda *_: "a" * 64)
     monkeypatch.setattr(device_runner, "ensure_pto_isa_root", Mock(return_value="/pto-isa"))
     monkeypatch.setattr(device_runner, "KernelCompiler", Mock(return_value=object()))
     monkeypatch.setattr(device_runner, "_current_binary_context", Mock(return_value=context))

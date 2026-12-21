@@ -751,6 +751,7 @@ def test_persistent_kernel_build_restore_and_binary_validation(
     native.ArgDirection = Direction
     native.CoreCallable = SimpleNamespace(build=lambda **kw: kw)
     native.ChipCallable = SimpleNamespace(build=lambda **kw: kw)
+    monkeypatch.setattr(_prebuilt, "_dispatch_header_digest", lambda *_: "a" * 64)
     monkeypatch.setattr(_prebuilt, "_native_callable_interface", lambda: native)
     monkeypatch.setattr(_callable_identity, "register_callable_identity", lambda *a: None)
     monkeypatch.setattr(device_runner, "register_callable_identity", lambda *a: None)

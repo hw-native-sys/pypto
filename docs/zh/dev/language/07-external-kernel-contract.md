@@ -598,6 +598,11 @@ PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF，也会在�
 导致 A2/A3 TMR 的 `GlobalContext.l2_cache_offset` 字段位置发生变化。
 按旧布局编译的内核执行 BYPASS 加载时可能读错偏移量。所有旧版预构建产物均需从源码重新构建。
 
+对于 A2/A3 TMR，每个芯片清单还会记录 `dma_workspace.h` 和 `intrinsic.h` 的摘要。
+加载时，PyPTO 在构造任何 callable 前将所有芯片的摘要与已安装的 Simpler 头文件逐一比对。
+即使构建时没有 Git 版本标记，独立分布式导出也会执行此检查。
+这两个头文件中的任一个发生变化时，都需要重新构建相关预编译产物。
+
 硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
 `.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
 仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。
