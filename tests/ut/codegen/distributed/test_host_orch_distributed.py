@@ -1147,6 +1147,7 @@ def test_host_allreduce_builtin_codegen_submits_with_callable_key(use_calendar):
     assert spec.template_vars == {
         "op_cpp": "ReduceOp::kSum",
         "reduce_inst": "TADD",
+        "tile_elements": "256",
         "dtype_cpp": "float",
         "launch_core_count_method": "set_block_num",
     }
@@ -1199,9 +1200,144 @@ def test_host_allreduce_builtin_supports_every_op(
     assert spec.template_vars == {
         "op_cpp": op_cpp,
         "reduce_inst": reduce_inst,
+        "tile_elements": "256",
         "dtype_cpp": "float",
         "launch_core_count_method": "set_block_num",
     }
+
+
+@pytest.mark.parametrize(("first", "second"), [(1024, 16384), (16384, 1024)])
+def test_host_mesh_tile_variants_share_by_width_in_either_order(first, second):
+    # The same allocation may have differently sized views. Deduplicating on
+    # only op and dtype would let the first call choose every later tile.
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, data: pld.DistributedTensor[[first], pl.FP32]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            buf = pld.alloc_window_buffer(65536 * pl.FP32.get_byte())
+            sig = pld.alloc_window_buffer(pld.world_size() * 4 * pl.INT32.get_byte())
+            signal = pld.window(sig, [pld.world_size(), 4], dtype=pl.INT32)
+            x = pld.window(buf, [first], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                self.chip(x, worker=r)
+            pld.tensor.allreduce(x, signal, op=pld.ReduceOp.Sum, core_num=4)
+            y = pld.window(buf, [second], dtype=pl.FP32)
+            pld.tensor.allreduce(y, signal, op=pld.ReduceOp.Sum, core_num=4)
+            z = pld.window(buf, [4, 8192], dtype=pl.FP32)
+            pld.tensor.allreduce(z, signal, op=pld.ReduceOp.Sum, core_num=4)
+            return 0
+
+    generated, cg = _lower_host_collectives(Prog)
+    specs = cg.get_builtin_next_level_specs()
+    base = "builtin.tensor.allreduce__sum__fp32"
+    wide = base + "__tile4096"
+    assert len(specs) == 2
+    assert {s.variant: s.template_vars["tile_elements"] for s in specs} == {base: "256", wide: "4096"}
+    expected = [base, wide] if first == 1024 else [wide, base]
+    assert re.findall(r'callables\["(builtin\.tensor\.allreduce[^"]+)"\]', generated) == [*expected, wide]
+    files = pto_backend._materialize_builtin_next_levels(specs)
+    for spec in specs:
+        path = f"next_levels/{spec.variant}/kernels/aiv/{spec.entry_symbol}_kernel.cpp"
+        assert f"kTileCount = {spec.template_vars['tile_elements']};" in files[path]
+        assert "{{" not in files[path]
+        read_done = files[path].split("TLOAD(recv_tile, remote_g);", 1)[1].split("pto::comm::TNOTIFY(", 1)[0]
+        assert "\n    pipe_barrier(PIPE_ALL);" in read_done
+
+
+@pytest.mark.parametrize(
+    ("ascend_backend", "width", "cores", "expected"),
+    [
+        (BackendType.Ascend910, 16383, 4, "256"),
+        (BackendType.Ascend910, 16384, 4, "4096"),
+        (BackendType.Ascend910, 16385, 4, "4096"),
+        (BackendType.Ascend910, 16384, 8, "256"),
+        (BackendType.Ascend910, 32768, 8, "4096"),
+        (BackendType.Ascend950, 65536, 4, "256"),
+    ],
+    indirect=["ascend_backend"],
+)
+def test_host_tile_selection_uses_payload_and_parallelism(ascend_backend, width, cores, expected):
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, data: pld.DistributedTensor[[width], pl.FP32]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            buf = pld.alloc_window_buffer(width * pl.FP32.get_byte())
+            sig = pld.alloc_window_buffer(pld.world_size() * 8 * pl.INT32.get_byte())
+            signal = pld.window(sig, [pld.world_size(), 8], dtype=pl.INT32)
+            data = pld.window(buf, [width], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                self.chip(data, worker=r)
+            pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=cores)
+            pld.tensor.broadcast(data, signal, root=1, core_num=cores)
+            return 0
+
+    generated, cg = _lower_host_collectives(Prog)
+    specs = cg.get_builtin_next_level_specs()
+    assert len(specs) == 2
+    assert all(s.template_vars["tile_elements"] == expected for s in specs)
+    assert f".add_scalar({cores})" in generated
+
+
+@pytest.mark.parametrize(("width", "striped"), [(4096, "256"), (16384, "4096")])
+def test_host_row_tiles_exclude_rank_dimension(width, striped):
+    # A runtime rank count leaves the per-peer payload known.
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, data: pld.DistributedTensor[[NR, width], pl.FP32]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            buf = pld.alloc_window_buffer(pld.world_size() * width * pl.FP32.get_byte())
+            sig = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
+            signal = pld.window(sig, [pld.world_size()], dtype=pl.INT32)
+            data = pld.window(buf, [pld.world_size(), width], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                self.chip(data, worker=r)
+            pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
+            return 0
+
+    _, cg = _lower_host_collectives(Prog)
+    assert {s.op_name: s.template_vars["tile_elements"] for s in cg.get_builtin_next_level_specs()} == {
+        "builtin.tensor.reduce_scatter": striped,
+    }
+
+
+def test_host_mesh_retains_portable_tile_for_unknown_payload_or_untuned_reduction():
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, data: pld.DistributedTensor[[65536], pl.FP32]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            buf = pld.alloc_window_buffer(pld.world_size() * 65536 * pl.FP32.get_byte())
+            sig = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
+            signal = pld.window(sig, [pld.world_size()], dtype=pl.INT32)
+            full = pld.window(buf, [65536], dtype=pl.FP32)
+            dynamic = pld.window(buf, [pld.world_size(), 65536], dtype=pl.FP32)
+            for r in pl.range(pld.world_size()):
+                self.chip(full, worker=r)
+            pld.tensor.allreduce(dynamic, signal, op=pld.ReduceOp.Sum)
+            pld.tensor.allreduce(full, signal, op=pld.ReduceOp.Max)
+            half = pld.window(buf, [65536], dtype=pl.FP16)
+            pld.tensor.allreduce(half, signal, op=pld.ReduceOp.Sum)
+            return 0
+
+    _, cg = _lower_host_collectives(Prog)
+    specs = cg.get_builtin_next_level_specs()
+    assert len(specs) == 3
+    assert all(s.template_vars["tile_elements"] == "256" for s in specs)
 
 
 def test_host_allreduce_multicore_codegen_propagates_launch_count():
@@ -1287,6 +1423,7 @@ def test_host_allreduce_builtin_codegen_supports_fp16_variant():
     assert specs[0].template_vars == {
         "op_cpp": "ReduceOp::kSum",
         "reduce_inst": "TADD",
+        "tile_elements": "256",
         "dtype_cpp": "half",
         "launch_core_count_method": "set_block_num",
     }

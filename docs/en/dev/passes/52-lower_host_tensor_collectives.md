@@ -82,6 +82,31 @@ consistent with the devices actually running.
 Assignments preserve the user-facing rebind idiom by appending
 `<result> = <original expr>` after the generated builtin calls.
 
+### HOST kernel tile selection
+
+After lowering, distributed codegen chooses a tile width from the target
+specification and the logical view passed to each call. On Ascend 910 the
+following FP32 specializations require at least 64 KiB of static payload.
+
+| HOST builtin | Payload per rank or peer | Elements per tile |
+| ------------ | ------------------------ | ----------------: |
+| Mesh AllReduce (Sum), Broadcast | Entire tensor | 4,096 |
+| ReduceScatter (Sum) | One output row | 4,096 |
+
+These operations split tiles across blocks. Each block must have at least
+one full tile, so an eight-block call requires 128 KiB.
+A dynamic rank count is fine when the row size is static.
+A dynamic payload, a smaller view, or an untuned dtype,
+reduction or target keeps the 256-element default. Ring, AllToAllV and CHIP
+retain their existing tile sizes.
+
+Codegen adds the selected nondefault width to the builtin key before
+deduplication. Two views of one window can therefore use different kernels.
+Views with the same specialization reuse a kernel regardless of their exact
+length. The launch count, signal layout and calling convention are unchanged.
+Mesh AllReduce drains pending remote reads before notifying peers that they
+may overwrite their inputs.
+
 ## Printed form
 
 The `builtin.tensor.*` operators are `internal_only` in the registry: no DSL

@@ -59,6 +59,12 @@ struct AscendKernelAbiSpec {
   bool requires_hbg_entry_dcache_invalidation = false;
 };
 
+/// Backend-local HOST tuning, in bytes. Zero widths keep the portable kernel.
+struct HostCollectiveTiling {
+  uint32_t min_payload_bytes = 0;
+  uint32_t striped_tile_bytes = 0;
+};
+
 struct AscendMemorySpec {
   /// Smallest GM fetch in bytes.
   uint32_t gm_access_granularity_bytes = 0;
@@ -70,6 +76,7 @@ struct AscendMemorySpec {
   bool supports_extended_nz_dma_types = false;
   /// Host-backed domains need an SDMA workspace to map other ranks' windows.
   bool requires_sdma_for_host_peers = false;
+  HostCollectiveTiling host_collectives{};
   [[nodiscard]] bool SupportsNzDmaDataType(DataType dtype) const;
 };
 

@@ -63,9 +63,14 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
           /*strips_no_split_single_lane_prologue_guard=*/false,
           /*requires_hbg_entry_dcache_invalidation=*/false,
       },
-      {/*gm_access_granularity_bytes=*/512, /*l2_cache_line_bytes=*/512,
-       /*recommended_innermost_dim_bytes=*/512, /*supports_extended_nz_dma_types=*/false,
-       /*requires_sdma_for_host_peers=*/true},
+      {/*gm_access_granularity_bytes=*/512,
+       /*l2_cache_line_bytes=*/512,
+       /*recommended_innermost_dim_bytes=*/512,
+       /*supports_extended_nz_dma_types=*/false,
+       /*requires_sdma_for_host_peers=*/true,
+       // FP32 HOST sweeps on 910B2. Small messages lost parallelism with
+       // a 16 KiB stripe.
+       {/*min_payload_bytes=*/64 * 1024, /*striped_tile_bytes=*/16 * 1024}},
       /*supports_matmul_tf32=*/false,
       /*supports_extended_cache_policy=*/false,
       /*supports_scalar_dcache_bypass=*/false,
