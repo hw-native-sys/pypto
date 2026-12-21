@@ -17,9 +17,11 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstddef>
 #include <map>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/codegen/distributed/comm_layout.h"
@@ -159,10 +161,14 @@ void BindCodegen(nb::module_& m) {
       .def(nb::init<>(), "Create a distributed code generator")
       .def("generate", &DistributedCodegen::Generate, nb::arg("program"),
            nb::arg("chip_results") = std::map<std::string, OrchestrationResult>{},
+           nb::arg("host_tensor_indices") = std::map<std::string, std::vector<std::size_t>>{},
+           nb::arg("use_calendar") = false,
            "Generate distributed Python code from IR Program.\n\n"
            "Args:\n"
            "    program: The IR Program (after OutlineHierarchyScopes)\n"
-           "    chip_results: Generated CHIP artifacts; required for CCU registrations\n\n"
+           "    chip_results: Generated CHIP artifacts; required for CCU registrations\n"
+           "    host_tensor_indices: HOST tensor slots for each CHIP callable\n"
+           "    use_calendar: Derive a scheduling key per CHIP submission for A5 host_build_graph\n\n"
            "Returns:\n"
            "    Complete Python source code as a string")
       .def("get_builtin_next_level_specs", &DistributedCodegen::GetBuiltinNextLevelSpecs,

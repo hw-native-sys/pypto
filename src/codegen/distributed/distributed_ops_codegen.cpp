@@ -169,8 +169,7 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
       const std::string arg_name = codegen.GetExprAsCode(call->args_[i]);
       INTERNAL_CHECK_SPAN(!arg_name.empty(), call->span_)
           << "Internal error: builtin tensor collective tile arg must resolve to a Python name";
-      codegen.Emit(ta_var + ".add_tensor(make_tensor_arg(orch._worker, tensors[\"" + arg_name + "\"]), " +
-                   tag + ")");
+      codegen.Emit(ta_var + ".add_tensor(tensors[\"" + arg_name + "\"], " + tag + ")");
       continue;
     }
     if (ir::As<ir::ScalarType>(call->args_[i]->GetType())) {
@@ -184,8 +183,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   // Order this task against every domain it touches, including local-only
   // operands. Tokens stay after the real tensors and are not forwarded to AIV.
   for (const auto& handle : ordering_handles) {
-    codegen.Emit(ta_var + ".add_tensor(make_tensor_arg(orch._worker, tensors[\"" + handle + "_ord\"][" +
-                 rank_expr + "]), TensorArgType.INOUT)");
+    codegen.Emit(ta_var + ".add_tensor(tensors[\"" + handle + "_ord\"][" + rank_expr +
+                 "], TensorArgType.INOUT)");
   }
   if (emit_rank_count) {
     codegen.Emit(ta_var + ".add_scalar(" + handle_var + "[" + rank_expr + "].domain_size)");
@@ -202,11 +201,8 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
   if (core_num.has_value()) {
     codegen.Emit(ta_var + ".add_scalar(" + std::to_string(*core_num) + ")");
   }
-  // _submit_chip preserves the run's DFX output_prefix and assigns the
-  // rank{w}/d{k} marker that identifies this collective in the swimlane.
   codegen.Emit("_keep.append(" + ta_var + ")");
-  codegen.Emit("_submit_chip(orch, callables[\"" + variant + "\"], " + ta_var + ", config, " + rank_expr +
-               ")");
+  codegen.Emit(codegen.ChipSubmitExpr(variant, ta_var, rank_expr));
 }
 
 }  // namespace
@@ -227,7 +223,7 @@ REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
 // The alloc op is consumed at compile time by ``MaterializeCommDomainScopes``; the
 // resulting ``WindowBuffer`` metadata is emitted as part of the domain's
 // ``buffers=[CommBufferSpec(...), ...]``
-// spec list wrapping the host_orch body. The host_orch.py module never needs
+// spec list before the first dispatch. The host_orch.py module never needs
 // to reach for the IR-level alloc op again — chip dispatch reads the device
 // wire view from ``__comm_d0[r].buffers["<name>"].tensor(...)`` instead. Returning
 // empty signals the surrounding ``AssignStmt`` visitor to drop the line.
@@ -449,9 +445,8 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_all_to_all_v, "builtin.tensor.all_to_all_
 //     reduction, must be a unit dim)
 //   * otherwise        → slice ``offset[axis] : offset[axis] + shape[axis]``
 //
-// The result is registered into the ``tensors`` dict so downstream
-// dispatch sites can ``chip_args.add_tensor(make_tensor_arg(orch._worker, tensors["t"]), ...)``
-// without an extra binding step.
+// A complete leading-axis selection needs only an integer index. Other
+// slices keep their explicit bounds and rank reduction.
 // ============================================================================
 REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
   auto& dist_codegen = dynamic_cast<DistributedCodegen&>(codegen);
@@ -491,12 +486,22 @@ REGISTER_DISTRIBUTED_OP(tensor_slice, "tensor.slice") {
     }
   }
 
+  const auto& input_shape = ir::As<ir::TensorType>(op->args_[0]->GetType())->shape_;
+  const auto& dims = shape_tuple->elements_;
+  const auto& offsets = offset_tuple->elements_;
+  bool whole_row = drop_dims.size() == 1 && drop_dims.count(0) && dims.size() == input_shape.size();
+  for (size_t i = 1; whole_row && i < dims.size(); ++i) {
+    const auto offset = As<ConstInt>(offsets[i]);
+    whole_row = offset && offset->value_ == 0 && ir::AreExprsEqual(dims[i], input_shape[i]);
+  }
+
   std::ostringstream indices;
-  for (size_t i = 0; i < shape_tuple->elements_.size(); ++i) {
+  const size_t index_count = whole_row ? 1 : dims.size();
+  for (size_t i = 0; i < index_count; ++i) {
     if (i > 0) indices << ", ";
     const std::string offset_i = codegen.GetExprAsCode(offset_tuple->elements_[i]);
     if (drop_dims.count(static_cast<int64_t>(i)) > 0) {
-      // Drop this axis via scalar indexing — torch reduces the rank by 1.
+      // Integer indexing drops this axis.
       indices << offset_i;
     } else {
       const std::string shape_i = codegen.GetExprAsCode(shape_tuple->elements_[i]);
@@ -585,11 +590,10 @@ REGISTER_DISTRIBUTED_OP(tensor_assemble, "tensor.assemble") {
     source_indices << "0:" << codegen.GetExprAsCode(source_valid_shape[i]);
   }
 
-  std::string source_expr = "tensors[\"" + source_name + "\"]";
-  if (source_rank > 0) {
-    source_expr += "[" + source_indices.str() + "]";
-  }
-  codegen.Emit("tensors[\"" + target_name + "\"][" + target_indices.str() + "] = " + source_expr);
+  const auto target = dist_codegen.HostTensorView(target_name, target_type->dtype_, /*write=*/true);
+  std::string source = dist_codegen.HostTensorView(source_name, source_type->dtype_);
+  if (source_rank > 0) source += "[" + source_indices.str() + "]";
+  codegen.Emit(target + "[" + target_indices.str() + "] = " + source);
   if (lhs != target_name) {
     codegen.Emit("tensors[\"" + lhs + "\"] = tensors[\"" + target_name + "\"]");
   }

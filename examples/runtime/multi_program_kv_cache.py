@@ -75,7 +75,7 @@ def prefill_chip(prompt: pl.Tensor, kv: pl.Out[pl.Tensor]):
 
 @pl.jit.host
 def prefill(prompt: pl.Tensor, kv: pl.Out[pl.Tensor]):
-    out_kv = prefill_chip(prompt, kv)
+    out_kv = prefill_chip(prompt, kv, worker=0)
     return out_kv
 
 
@@ -100,7 +100,7 @@ def decode_chip(token: pl.Tensor, kv: pl.Tensor, logits: pl.Out[pl.Tensor]):
 
 @pl.jit.host
 def decode(token: pl.Tensor, kv: pl.Tensor, logits: pl.Out[pl.Tensor]):
-    out = decode_chip(token, kv, logits)
+    out = decode_chip(token, kv, logits, worker=0)
     return out
 
 

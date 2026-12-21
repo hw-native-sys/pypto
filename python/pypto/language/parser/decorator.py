@@ -1331,7 +1331,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
             # This makes argument conversion independent of declaration order
             # and makes inferred returns available to acyclic callers.
             gvar_to_func: dict[ir.GlobalVar, ir.Function] = {}
-            pending_placements: list[tuple[ir.Level | None, ir.GlobalVar, ir.Span]] = []
+            pending_placements: list[tuple[ir.Level | None, ir.GlobalVar, ir.Span, bool]] = []
             external_functions: dict[str, ir.Function] = {}
 
             # Pre-scan: collect reserve_buffer metadata from all functions so that
@@ -1484,8 +1484,8 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                             )
                         external_functions[ext_name] = ext_func
 
-            for caller_level, target, span in pending_placements:
-                validate_placement_callee(caller_level, gvar_to_func[target], span)
+            for caller_level, target, span, has_worker in pending_placements:
+                validate_placement_callee(caller_level, gvar_to_func[target], span, has_worker=has_worker)
 
             # Combine internal and external functions
             all_functions = [gvar_to_func[global_vars[definition.name]] for definition in func_defs]

@@ -75,9 +75,8 @@ dispatch——若共用同一 prefix，各次 dispatch 会互相覆盖同名产�
 one-shot worker 每次 run 都会 fork 新的子进程，因此计数从 `d0` 重新开始；
 prepared / persistent worker 跨 run 复用同一个子进程，因此计数会**延续**，
 后续 run 的目录编号不从 0 开始。
-每次 dispatch 都归档在实际运行它的芯片下：带 `device=` 的按自身 rank，
-comm-less 的（没有 `device=`）则按被分配到的芯片——这类 dispatch 按提交
-顺序在程序的各芯片间轮询分配。每个叶子目录内是上表所述的产物，
+HOST 到 CHIP 的每次 dispatch 都归档在 `worker=` 指定的逻辑 rank 下，
+包括不使用通信窗口的调用。每个叶子目录内是上表所述的产物，
 因此在单个 dispatch 目录内 L2 契约完全适用。
 
 prepared worker 开启芯片泳道后，每次调用都写入
@@ -92,13 +91,10 @@ worker 关闭后仍可分析其 session。新 worker 首次在同一输出目录
 会清理已标记关闭的 session。并发 worker 分别使用各自的 session。若进程异常
 退出，可能留下未标记的 session 目录，确认 worker 已退出后可手动删除。
 
-该路径只记录 dispatch 跑在**哪里**，不记录它跑的是**什么**，因此
-`_submit_chip` 还会写一份 `dispatch_program.json`，指明背后的
-`next_levels/<program>`。kernel 名称必须经由它解析：`func_id` 是
-**每个 L2 program 独立的命名空间**——每个 program 的 kernel 都从 0 开始
-编号，所以跨 program 合并的 name map 会把一个 program 的 task 标成另一个
-program 的名字，既静默又看似合理。若某次 dispatch 的 program 无法解析，
-转换时使用匿名标签，而不是猜一个名字。
+运行完成后，PyPTO 将 Simpler 写入 `dispatch_identity.json` 的 `callable_digest`
+与已注册的句柄匹配。唯一匹配时，将对应的 `next_levels/<program>` 名称写入
+`dispatch_program.json`。每个 L2 程序的 kernel 都从零开始编号，因此转换器在对应
+程序内解析 `func_id`。无法确定所属程序的任务保留匿名标签。
 
 ## 泳道会把 workload 跑两遍（onboard）
 
@@ -343,7 +339,7 @@ python runtime/tools/scope_stats_plot.py \
 | 流水线打包 | [runner.py](../../../python/pypto/runtime/runner.py) | `DfxOptions` dataclass + `RunConfig.dfx_options()` |
 | 按 flag 后处理分发 | [runner.py](../../../python/pypto/runtime/runner.py) | `_collect_dfx_artifacts` |
 | kernel 名称映射合成 | [runner.py](../../../python/pypto/runtime/runner.py) | `_write_name_map` |
-| L3 每次 dispatch 的 program 标记 | [distributed_runner.py](../../../python/pypto/runtime/distributed_runner.py) | `_record_dispatch_program` / `_read_dispatch_program` |
+| L3 每次 dispatch 的 program 标记 | [distributed_runner.py](../../../python/pypto/runtime/distributed_runner.py) | `_label_dispatches` / `_read_dispatch_program` |
 | L3 每次 dispatch 的泳道转换 | [distributed_runner.py](../../../python/pypto/runtime/distributed_runner.py) | `_collect_l3_swimlane` / `_write_dispatch_name_map` |
 | pytest 入口 | [tests/st/conftest.py](../../../tests/st/conftest.py) | `pytest_addoption` |
 | Harness 流水线上下文 | [tests/st/harness/core/test_runner.py](../../../tests/st/harness/core/test_runner.py) | `start_pipeline(..., enable_*)` |

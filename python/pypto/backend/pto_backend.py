@@ -2758,6 +2758,7 @@ def _generate_with_distributed(
     # CHIP codegen owns callable-local IDs, just as it owns AIV func_ids.
     # Keep its results so HOST generation consumes the exact packaged CCU table.
     chip_results: dict[str, _codegen_core.OrchestrationResult] = {}
+    host_slots: dict[str, list[int]] = {}
     for func in transformed_program.functions.values():
         if func.func_type == _ir_core.FunctionType.Orchestration:
             chip_funcs = _collect_chip_task_functions(func, transformed_program)
@@ -2772,12 +2773,21 @@ def _generate_with_distributed(
                 runtime=runtime,
                 allow_reg_spill=allow_reg_spill,
                 orchestration_results=chip_results,
+                host_slots=host_slots,
             )
             for path, content in chip_files.items():
                 result_files[f"next_levels/{func.name}/{path}"] = content
 
+    # Calendar keys depend on each CHIP task, including scalars computed by HOST.
+    # Select the standalone helper at compile time so export needs no runtime hook.
+    target = _backend_core.get_ascend_target_spec() if _backend_core.is_backend_configured() else None
+    use_calendar = (
+        _passes.is_host_build_graph(runtime) and target is not None and target.pto_target_arch == "a5"
+    )
     cg = _codegen_core.DistributedCodegen()
-    result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results)
+    result_files["orchestration/host_orch.py"] = cg.generate(
+        transformed_program, chip_results, host_slots, use_calendar=use_calendar
+    )
     result_files.update(_materialize_builtin_next_levels(cg.get_builtin_next_level_specs(), runtime))
 
     # 3. HOST SubWorker functions → sub_workers/{name}.py
@@ -3105,6 +3115,23 @@ def _validate_external_bridge_runtime(program: _ir_core.Program, runtime: _passe
                 raise ValueError(f"External runtime bridge for {function.name} requires {required}")
 
 
+def _chip_host_tensor_indices(
+    orch_func: _ir_core.Function,
+    runtime: _passes.RuntimeKind,
+    emit_config: bool,
+    host_slots: dict[str, list[int]] | None,
+) -> list[int]:
+    """Share HBG control slots between a CHIP manifest and the L3 dispatcher."""
+    # Standalone L2 skips transfer validation when emitting raw PTO. L3 still
+    # generates the HOST dispatcher in that case and needs the same slot indices.
+    if (not emit_config and host_slots is None) or not _passes.is_host_build_graph(runtime):
+        return []
+    indices = _host_tensor_indices(orch_func)
+    if host_slots is not None and indices:
+        host_slots[orch_func.name] = indices
+    return indices
+
+
 def _generate_single_chip(
     transformed_program: _ir_core.Program,
     output_dir: str,
@@ -3116,6 +3143,7 @@ def _generate_single_chip(
     kernel_entry_scalar_count: int = 0,
     allow_reg_spill: bool = False,
     orchestration_results: dict[str, _codegen_core.OrchestrationResult] | None = None,
+    host_slots: dict[str, list[int]] | None = None,
 ) -> dict[str, str]:
     """Generate artifacts for a single-chip (L0-L2) program.
 
@@ -3333,8 +3361,9 @@ def _generate_single_chip(
             all_kernels_external = all(
                 r.code_name in codegen_free_kernels for r in orch_result.kernel_registrations
             )
-            if not skip_ptoas or all_kernels_external:
-                host_indices = _host_tensor_indices(orch_func) if _passes.is_host_build_graph(runtime) else []
+            emit_config = not skip_ptoas or all_kernels_external
+            host_indices = _chip_host_tensor_indices(orch_func, runtime, emit_config, host_slots)
+            if emit_config:
                 result_files["kernel_config.py"] = _generate_config_file(
                     orch_func.name,
                     orch_result.kernel_registrations,

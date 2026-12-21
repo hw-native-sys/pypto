@@ -51,50 +51,15 @@ from pypto.runtime.distributed_runner import (
     DistributedWorker,
     ReadOnlyHostTensor,
     _assemble_chip_callables,
-    _ChipCallables,
     _clear_dfx_dispatch_dirs,
     _collect_l3_swimlane,
     _construct_worker,
     _make_call_config,
     _register_callables,
-    _reset_dfx_dispatch_state,
-    _submit_chip,
     _submit_dispatch,
-    add_chip_tensor_arg,
-    prepare_rank_column,
     validate_host_domain_runtime,
 )
 from pypto.runtime.runner import RunConfig
-
-
-def test_rank_column_tracks_registered_storage(monkeypatch):
-    source = torch.arange(8).reshape(2, 4)
-    storage = source.untyped_storage()
-    registry = {}
-    worker = SimpleNamespace(_fork_tensor_handles=registry)
-    callables = _ChipCallables()
-    pack = MagicMock(side_effect=lambda *_: object())
-    monkeypatch.setattr(tensor_arg, "make_tensor_arg", pack)
-
-    def prepare():
-        column = prepare_rank_column(callables, worker, "host.x", source, (2, 4))
-        assert column is not None
-        return column
-
-    views, wires = prepare()
-    assert views is wires
-    assert pack.call_count == 0
-    registry[storage.data_ptr()] = SimpleNamespace(nbytes=storage.nbytes())
-    views, wires = prepare()
-    assert pack.call_count == 2
-    views[1].fill_(7)
-    assert source[1].tolist() == [7] * 4
-    assert prepare()[1] is wires
-    registry[storage.data_ptr()] = SimpleNamespace(nbytes=storage.nbytes())
-    assert prepare()[1] is not wires
-    assert pack.call_count == 4
-    assert prepare_rank_column(callables, worker, "host.x", source, (2, 3)) is None
-    assert prepare_rank_column(callables, worker, "host.x", source.T, (4, 2)) is None
 
 
 def _param(name: str, shape: list[int], direction: ParamDirection = ParamDirection.In) -> _ParamInfo:
@@ -220,7 +185,7 @@ def patched_setup():
     simpler.__path__ = []
     task_interface = ModuleType("simpler.task_interface")
     setattr(task_interface, "TaskArgs", MagicMock)
-    setattr(task_interface, "DataType", SimpleNamespace(UINT8=object()))
+    setattr(task_interface, "DataType", SimpleNamespace(UINT8=object(), INT32=object()))
     setattr(task_interface, "RuntimeEnv", SimpleNamespace)
     setattr(simpler, "task_interface", task_interface)
     # `simpler.buffer` is the zero-copy naming path: a test can tell a named range from a
@@ -257,8 +222,16 @@ def patched_setup():
                 "simpler.buffer": buffer_mod,
             },
         ),
+        patch.object(
+            tensor_arg,
+            "make_tensor_arg",
+            new=lambda worker, arg: arg.buffer if isinstance(arg, DeviceTensor) else object(),
+        ),
         patch(f"{mod}._assemble_chip_callables", return_value=chip_callables) as assemble,
-        patch(f"{mod}._load_orch_entry", return_value=(MagicMock(name="entry_fn"), None)) as load_entry,
+        patch(
+            f"{mod}._load_orch_entry",
+            return_value=(MagicMock(name="entry_fn"), None),
+        ) as load_entry,
         patch(f"{mod}._load_sub_worker_fns", return_value={}) as load_subs,
         patch(f"{mod}._load_required_callbacks", return_value=set()) as load_required,
         patch(f"{mod}._construct_worker", return_value=worker) as construct,
@@ -296,6 +269,33 @@ def _resident(
     tensor = rt.alloc_tensor(shape, torch.float32, worker_id=worker_id)
     assert isinstance(tensor, DeviceTensor)
     return tensor
+
+
+def test_prepared_host_entry_receives_bound_shards_in_logical_order(patched_setup):
+    compiled = _fake_compiled([_param("w", [2, -1, 4])], [])
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    worker = patched_setup["worker"]
+    _alloc_by_worker(worker, [_FakeBuffer(0x1000, 64), _FakeBuffer(0x2000, 64)])
+    wires = {0x1000: object(), 0x2000: object()}
+
+    def submit(_worker, _entry, tensors, *_args, **_kwargs):
+        bound = tensors["w"]
+        assert bound.shapes == (2, 4, 4)
+        assert bound[0] is wires[0x2000] and bound[1] is wires[0x1000]
+        with pytest.raises(IndexError):
+            _ = bound[-1]
+        with pytest.raises(TypeError):
+            _ = bound[0, 0:2]
+        return _ImmediateNativeHandle()
+
+    patched_setup["submit_dispatch"].side_effect = submit
+    with (
+        patch.object(tensor_arg, "make_tensor_arg", lambda worker, shard: wires[shard.data_ptr]),
+        DistributedWorker(compiled) as rt,
+    ):
+        stacked = rt.alloc_stacked_tensor(torch.zeros(2, 4, 4), worker_ids=[1, 0])
+        rt.run(compiled, stacked)
+    patched_setup["submit_dispatch"].assert_called_once()
 
 
 class TestSetupOnce:
@@ -498,12 +498,15 @@ class TestAsyncDispatchHandle:
         m = patched_setup
         allocated: list[object] = []
 
-        def alloc_intermediates(tensors):
+        def alloc_intermediates(tensors, *, world_size):
             scratch = object()
             allocated.append(scratch)
             tensors["scratch"] = scratch
 
-        m["load_entry"].return_value = (MagicMock(name="entry_fn"), alloc_intermediates)
+        m["load_entry"].return_value = (
+            MagicMock(name="entry_fn"),
+            alloc_intermediates,
+        )
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         natives = [_ControlledNativeHandle(), _ControlledNativeHandle()]
         m["submit_dispatch"].side_effect = natives
@@ -717,7 +720,8 @@ class TestPreparedSwimlaneTwoPass:
         run_dir = tmp_path / "runs" if prebuilt else compiled.output_dir
         if prebuilt:
             compiled._artifact_runtime = SimpleNamespace(directory=compiled.output_dir, run_directory=run_dir)
-        programs = {"target": object(), "drafter": object()}
+        programs = {name: SimpleNamespace(hashid=f"sha256:{name}") for name in ("target", "drafter")}
+        patched_setup["register"].return_value = ({}, programs)
         for program in programs:
             _write_chip_program(compiled.output_dir, program, f"{program}_kernel")
             if prebuilt:
@@ -732,7 +736,7 @@ class TestPreparedSwimlaneTwoPass:
         config = RunConfig(platform="a2a3", enable_chip_swimlane=1)
         captures: list[Path] = []
 
-        def emit_pass(*args, dfx_dispatch_idx, **_kwargs):
+        def emit_pass(*args, **_kwargs):
             cfg = args[self._CALL_CONFIG_ARG]
             k = len(captures)
             program = ("target", "drafter")[k // 2]
@@ -745,9 +749,6 @@ class TestPreparedSwimlaneTwoPass:
                 capture_index=k,
                 digest=program,
             )
-            orch = _RecordingOrch()
-            _reset_dfx_dispatch_state(orch, programs, dispatch_idx=dfx_dispatch_idx)
-            _submit_chip(orch, programs[program], None, cfg, 0)
             captures.append(capture)
             return _ImmediateNativeHandle()
 
@@ -1133,7 +1134,9 @@ class TestPreparedStackValidation:
                         handles[i - 2].result()
                     handles.append(rt.submit(compiled, stacks[i % 2], i))
                     native.complete()
-                    lengths.append(submit.call_args.args[2]["length"])
+                    tensors = submit.call_args.args[2]
+                    assert tensors["x"][0] is stacks[i % 2].shards[0].buffer
+                    lengths.append(tensors["length"])
                 assert lengths == [0, 1, 2, 3]
                 assert check.call_count == 2
 
@@ -1173,20 +1176,20 @@ class TestPreparedStackValidation:
         with DistributedWorker(_fake_compiled([info], [])) as rt:
             shard = _resident(rt, (4,))
             stack = StackedDeviceTensor([shard], (1, 4), [0])
-            rt._validate_prepared_dispatch_arg(info, stack)
+            bound = rt._bind_prepared_dispatch_arg(info, stack)
             _resident(rt, (4,))  # Unrelated allocations do not invalidate a live stack.
             with patch(
                 "pypto.ir.compiled_program._validate_stacked_tensor", wraps=_validate_stacked_tensor
             ) as check:
-                rt._validate_prepared_dispatch_arg(info, stack)
+                assert rt._bind_prepared_dispatch_arg(info, stack) is bound
                 check.assert_not_called()
                 equal_stack = StackedDeviceTensor([shard], (1, 4), [0])
-                rt._validate_prepared_dispatch_arg(info, equal_stack)
+                rt._bind_prepared_dispatch_arg(info, equal_stack)
                 assert check.call_count == 1
                 wrong = _param("x", [1, 5])
                 for _ in range(2):  # A failed metadata check must never populate the cache.
                     with pytest.raises(TypeError, match="expects shape"):
-                        rt._validate_prepared_dispatch_arg(wrong, equal_stack)
+                        rt._bind_prepared_dispatch_arg(wrong, equal_stack)
             ref = weakref.ref(equal_stack)
             del equal_stack, check
             gc.collect()
@@ -1198,7 +1201,7 @@ class TestPreparedStackValidation:
             stack = StackedDeviceTensor([_resident(rt, (4,))], (1, 4), [0])
             rt(stack)
             with patch.object(rt, "_closed", True), pytest.raises(RuntimeError, match="after close"):
-                rt._validate_prepared_dispatch_arg(info, stack)
+                rt._bind_prepared_dispatch_arg(info, stack)
 
     def test_mpi_shards_always_check_ownership(self, patched_setup):
         info = _param("x", [1, 4])
@@ -2354,7 +2357,7 @@ class TestLoadOrchEntry:
                 assert entry(None, None, None) == "ok"
             assert check.call_count == 1
 
-    def test_returns_alloc_intermediates_when_present(self, tmp_path):
+    def test_allocates_shared_tokens_from_intermediate_specs(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
 
         root = self._write_orch(
@@ -2362,44 +2365,17 @@ class TestLoadOrchEntry:
             "def host_orch(orch, _args, config, **kw):\n"
             "    return 'ok'\n\n\n"
             "host_orch._pypto_distributed_entry = True\n\n\n"
-            "def _alloc_intermediates(tensors):\n"
-            "    return None\n",
+            "def _intermediate_specs(world_size):\n"
+            "    yield 'tokens', (1,), 'int32', world_size\n",
         )
         entry_fn, alloc_fn = _load_orch_entry(root)
         assert entry_fn.__name__ == "host_orch"
-        assert alloc_fn is not None and alloc_fn.__name__ == "_alloc_intermediates"
-
-    def test_alloc_intermediates_accepts_both_signatures(self, tmp_path):
-        """The runtime must call a one-arg allocator without ``world_size``.
-
-        Codegen emits ``_alloc_intermediates(tensors, world_size=1)`` so it can size the
-        per-rank comm ordering tokens, but a ``build_output/`` produced by an older pypto
-        is still replayable via ``from_dir``, and callers may inject their own allocator.
-        Both shapes must work.
-        """
-        from pypto.runtime.distributed_runner import (  # noqa: PLC0415
-            _call_alloc_intermediates,
-        )
-
-        seen: dict[str, object] = {}
-
-        def old_style(tensors):
-            seen["old"] = True
-
-        def new_style(tensors, world_size=1):
-            seen["new"] = world_size
-
-        _call_alloc_intermediates(old_style, {}, 4)
-        _call_alloc_intermediates(new_style, {}, 4)
-        assert seen == {"old": True, "new": 4}
-
-        # A TypeError raised *inside* the allocator must propagate, not be mistaken for a
-        # signature mismatch and retried with fewer arguments.
-        def boom(tensors, world_size=1):
-            raise TypeError("inner failure")
-
-        with pytest.raises(TypeError, match="inner failure"):
-            _call_alloc_intermediates(boom, {}, 4)
+        assert alloc_fn is not None
+        tensors = {}
+        alloc_fn(tensors, world_size=4)
+        assert len(tensors["tokens"]) == 4
+        assert len({t.data_ptr() for t in tensors["tokens"]}) == 4
+        assert all(t.is_shared() and t.item() == 0 for t in tensors["tokens"])
 
     def test_no_marker_raises(self, tmp_path):
         from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
@@ -2542,7 +2518,7 @@ class TestMultiProgram:
 
         assert m["submit_dispatch"].call_count == 2
         for tensors in submitted_tensors:
-            assert tensors["kv"] is kv  # same pointer in both tensor maps
+            assert tensors["kv"] is kv.buffer
         rt.close()
 
     def test_register_each_program_returns_handle(self, patched_setup):
@@ -2715,8 +2691,8 @@ class TestAssembleChipCallables:
 
     @pytest.mark.parametrize("artifact_cached", [False, True])
     @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-    def test_host_transfer_contract_survives_registration(
-        self, tmp_path, stub_device_runner, monkeypatch, artifact_cached, platform
+    def test_host_control_disables_pgo_on_a5_hbg_registration(
+        self, tmp_path, stub_device_runner, artifact_cached, platform
     ):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])
         compiled.platform = platform
@@ -2731,34 +2707,10 @@ class TestAssembleChipCallables:
         callables, _, _ = _assemble_chip_callables(compiled)
         worker = MagicMock()
         _, registered = _register_callables(worker, {}, callables)
+        assert set(registered) == set(chips)
         options = {"disable_pgo": True} if platform == "a5sim" else {}
         worker.register.assert_any_call(chips["chip_a"][0], **options)
         worker.register.assert_any_call(chips["chip_b"][0])
-        buffer_module = ModuleType("simpler.buffer")
-        none_transfer = object()
-        setattr(buffer_module, "TensorTransfer", SimpleNamespace(NONE=none_transfer))
-        monkeypatch.setitem(sys.modules, "simpler.buffer", buffer_module)
-        # Inputs below are torch/DeviceTensor objects. Keep this registration
-        # unit test from importing native Simpler through the partially mocked
-        # package (which can retry an extension import after a failed import).
-        monkeypatch.setattr("pypto.runtime.distributed_runner._is_simpler_tensor", lambda tensor: False)
-        tensor = torch.zeros(2)
-        wire = object()
-        args = MagicMock()
-        with patch.object(
-            importlib.import_module("pypto.runtime.tensor_arg"), "make_tensor_arg", return_value=wire
-        ):
-            add_chip_tensor_arg(args, worker, tensor, "INOUT", registered, "chip_a", 1)
-            args.add_tensor.assert_called_once_with(wire, "INOUT", transfer=none_transfer)
-            args.reset_mock()
-            add_chip_tensor_arg(args, worker, tensor, "INPUT", registered, "chip_a", 0)
-            args.add_tensor.assert_called_once_with(wire, "INPUT")
-            args.reset_mock()
-            add_chip_tensor_arg(args, worker, tensor, "INOUT", registered, "chip_b", 1)
-            args.add_tensor.assert_called_once_with(wire, "INOUT")
-            resident = DeviceTensor(0xABCD, (2,), torch.float32)
-            with pytest.raises(ValueError, match="host control tensor slot 1 requires a CPU tensor"):
-                add_chip_tensor_arg(args, worker, resident, "INOUT", registered, "chip_a", 1)
 
     def test_raises_on_inconsistent_runtime(self, tmp_path, stub_device_runner):
         compiled = self._build(tmp_path, ["chip_a", "chip_b"])
@@ -2775,250 +2727,6 @@ class TestAssembleChipCallables:
         compiled: Any = SimpleNamespace(output_dir=tmp_path, platform="a2a3sim")
         with pytest.raises(RuntimeError, match="No chip-level tasks found"):
             _assemble_chip_callables(compiled)
-
-
-class _SpyDfxConfig:
-    """Minimal stand-in for ``CallConfig`` exposing a mutable ``output_prefix``."""
-
-    def __init__(self, output_prefix: str = "") -> None:
-        self.output_prefix = output_prefix
-
-
-class _RecordingOrch:
-    """Records the ``output_prefix`` each ``submit_next_level`` was handed."""
-
-    def __init__(self, chip_count: int | None = None) -> None:
-        self.calls: list[tuple[Any, int, str]] = []
-        # ``_submit_chip`` reads/writes this per-card dispatch counter on the
-        # orch; declare it so the attribute is known to the type checker.
-        self._dfx_dispatch_idx: dict[str, int] = {}
-        # ``_dispatch.orch_fn`` stamps the placement state on the real
-        # Orchestrator; mirror it here. Leaving ``chip_count`` unset models a
-        # caller that bypassed ``orch_fn``.
-        if chip_count is not None:
-            self._pypto_chip_count: int = chip_count
-        self._pypto_commless_seq: int = 0
-
-    def submit_next_level(self, callable_id: Any, task_args: Any, config: Any, *, worker: int) -> str:
-        self.calls.append((callable_id, worker, config.output_prefix))
-        return "submitted"
-
-
-class TestSubmitChip:
-    """``_submit_chip`` derives each dispatch's DFX dir; the runtime applies it."""
-
-    @pytest.mark.parametrize("dfx", [False, True])
-    @pytest.mark.parametrize("bindings", [[], [object(), object()]])
-    def test_forwards_ccu_bindings_to_selected_worker(self, tmp_path, dfx, bindings):
-        orch = _RecordingOrch()
-        submit = MagicMock(return_value="submitted")
-        orch.submit_next_level = submit
-        config = _SpyDfxConfig(output_prefix=str(tmp_path) if dfx else "")
-        assert _submit_chip(orch, "chip", "args", config, 1, ccu_bindings=bindings) == "submitted"
-        submit.assert_called_once_with("chip", "args", config, worker=1, ccu_bindings=bindings)
-        assert submit.call_args.kwargs["ccu_bindings"] is bindings
-
-    def test_forwards_the_base_prefix_unchanged(self):
-        orch = _RecordingOrch()
-        cfg = _SpyDfxConfig(output_prefix="/work/dfx_outputs")
-        ret = _submit_chip(orch, "chip_a", "ta", cfg, 3)
-        # The ChipWorker child appends ``rank{r}/d{k}``; this side must not.
-        assert orch.calls == [("chip_a", 3, "/work/dfx_outputs")]
-        assert cfg.output_prefix == "/work/dfx_outputs"
-        assert ret == "submitted"
-
-    def test_distinct_ranks_get_distinct_dirs(self, tmp_path):
-        chip_cids = {"chip": object()}
-        orch = _RecordingOrch()
-        _reset_dfx_dispatch_state(orch, chip_cids)
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-        for r in (0, 1, 2):
-            _submit_chip(orch, chip_cids["chip"], "ta", cfg, r)
-        # Each card's first dispatch is ``d0``, named by where the marker lands.
-        for r in (0, 1, 2):
-            assert (tmp_path / f"rank{r}" / "d0" / "dispatch_program.json").is_file()
-        assert [c[2] for c in orch.calls] == [str(tmp_path)] * 3
-
-    def test_multiple_dispatches_same_card_get_distinct_dirs(self, tmp_path):
-        # Several dispatches to ONE card must not share a dir (the runtime
-        # rewrites fixed-name artifacts per run, so a shared dir means
-        # all-but-the-last are clobbered). Each gets ``d{k}``.
-        chip_cids = {"chip_a": object(), "chip_b": object()}
-        orch = _RecordingOrch()
-        _reset_dfx_dispatch_state(orch, chip_cids)
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-        _submit_chip(orch, chip_cids["chip_a"], "ta", cfg, 0)
-        _submit_chip(orch, chip_cids["chip_b"], "ta", cfg, 0)  # different program, same card
-        _submit_chip(orch, chip_cids["chip_a"], "ta", cfg, 0)  # repeat dispatch, same card
-        assert sorted(d.name for d in (tmp_path / "rank0").iterdir()) == ["d0", "d1", "d2"]
-        assert [c[2] for c in orch.calls] == [str(tmp_path)] * 3
-
-    def test_oneshot_counter_resets_between_passes(self, tmp_path):
-        # The one-shot path forks a fresh child per pass, so its capture counter
-        # restarts; the reset with no ``dispatch_idx`` must mirror that.
-        chip_cids = {"chip": object()}
-        orch = _RecordingOrch()
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-        _reset_dfx_dispatch_state(orch, chip_cids)
-        _submit_chip(orch, chip_cids["chip"], "ta", cfg, 0)  # pass 1: d0
-        _reset_dfx_dispatch_state(orch, chip_cids)  # fresh child per pass
-        _submit_chip(orch, chip_cids["chip"], "ta", cfg, 0)  # pass 2: d0 again
-        assert [d.name for d in (tmp_path / "rank0").iterdir()] == ["d0"]
-
-    def test_shared_counter_spans_prepared_runs(self, tmp_path):
-        # A prepared or persistent worker reuses one child, whose
-        # ``local_capture_index`` spans the process. The worker-owned dict must
-        # therefore keep counting across runs instead of restarting at d0, or
-        # the marker lands in a directory with no capture (plan 135, RC2).
-        chip_cids = {"chip": object()}
-        shared: dict[str, int] = {}
-        orch = _RecordingOrch()
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-
-        for _ in range(2):  # one two-pass run: graph then timing
-            _reset_dfx_dispatch_state(orch, chip_cids, dispatch_idx=shared)
-            _submit_chip(orch, chip_cids["chip"], "ta", cfg, 0)
-
-        # A later run on the same worker continues the child's numbering.
-        _reset_dfx_dispatch_state(orch, chip_cids, dispatch_idx=shared)
-        _submit_chip(orch, chip_cids["chip"], "ta", cfg, 0)
-
-        assert sorted(d.name for d in (tmp_path / "rank0").iterdir()) == ["d0", "d1", "d2"]
-        for name in ("d0", "d1", "d2"):
-            assert (tmp_path / "rank0" / name / "dispatch_program.json").is_file()
-
-    def test_rejected_submit_does_not_advance_the_shared_counter(self, tmp_path):
-        # A synchronous rejection creates no capture. Counting it would put every
-        # later marker one directory ahead of the child's numbering -- which the
-        # per-run reset used to hide and a prepared worker's shared counter would
-        # not (plan 135 review, codex P2).
-        chip_cids = {"chip": object()}
-        shared: dict[str, int] = {}
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-
-        class _RejectingOrch(_RecordingOrch):
-            def submit_next_level(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
-                raise RuntimeError("stale simpler tensor")
-
-        orch = _RejectingOrch()
-        _reset_dfx_dispatch_state(orch, chip_cids, dispatch_idx=shared)
-        with pytest.raises(RuntimeError, match="stale simpler tensor"):
-            _submit_chip(orch, chip_cids["chip"], "ta", cfg, 0)
-        assert shared.get("rank0", 0) == 0, shared
-
-        # The next accepted submit reuses d0 and overwrites the stale marker.
-        ok = _RecordingOrch()
-        _reset_dfx_dispatch_state(ok, chip_cids, dispatch_idx=shared)
-        _submit_chip(ok, chip_cids["chip"], "ta", cfg, 0)
-        assert shared["rank0"] == 1
-        assert [d.name for d in (tmp_path / "rank0").iterdir()] == ["d0"]
-
-    def test_dfx_off_forwards_unchanged(self):
-        orch = _RecordingOrch()
-        cfg = _SpyDfxConfig(output_prefix="")
-        _submit_chip(orch, "chip", "ta", cfg, 5)
-        assert orch.calls == [("chip", 5, "")]
-        assert cfg.output_prefix == ""
-
-    def test_commless_dispatches_round_robin_over_chips(self, tmp_path):
-        # A comm-less dispatch (``worker=None``) names no chip, but simpler
-        # #1436 requires an exact target, so consecutive ones are handed out
-        # round-robin over the program's chips — a host_orch with one comm-less
-        # dispatch per chip still spreads across them.
-        chip_cids = {"chip": object()}
-        orch = _RecordingOrch(chip_count=2)
-        _reset_dfx_dispatch_state(orch, chip_cids)
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-        for _ in range(3):
-            _submit_chip(orch, chip_cids["chip"], "ta", cfg, None)
-        assert [c[1] for c in orch.calls] == [0, 1, 0]
-        # Each resolved chip gets its own dispatch counter.
-        for rel in ("rank0/d0", "rank1/d0", "rank0/d1"):
-            assert (tmp_path / rel / "dispatch_program.json").is_file()
-        assert [c[2] for c in orch.calls] == [str(tmp_path)] * 3
-
-    def test_commless_dispatch_without_chip_count_falls_back_to_chip_zero(self):
-        # A caller that bypassed ``orch_fn`` leaves no chip count on ``orch``;
-        # chip 0 always exists, so it is the safe fallback.
-        orch = _RecordingOrch()
-        cfg = _SpyDfxConfig(output_prefix="")
-        _submit_chip(orch, "chip", "ta", cfg, None)
-        _submit_chip(orch, "chip", "ta", cfg, None)
-        assert [c[1] for c in orch.calls] == [0, 0]
-
-    def test_pinned_dispatch_keeps_its_rank(self):
-        # A ``device=``-pinned dispatch is never re-placed, even when comm-less
-        # dispatches are round-robining alongside it.
-        orch = _RecordingOrch(chip_count=2)
-        cfg = _SpyDfxConfig(output_prefix="")
-        _submit_chip(orch, "chip", "ta", cfg, 1)
-        _submit_chip(orch, "chip", "ta", cfg, None)
-        _submit_chip(orch, "chip", "ta", cfg, 1)
-        assert [c[1] for c in orch.calls] == [1, 0, 1]
-
-    def test_records_each_dispatchs_l2_program(self, tmp_path):
-        # Issue #2169: ``rank{w}/d{k}`` says where a dispatch ran, not what it
-        # ran, and ``func_id`` only means something within one L2 program. The
-        # marker written here is what lets the offline post-pass label a
-        # dispatch's records with its own program's kernel names.
-        chip_cids = {"lm_head": object(), "mtp_decode_layer": object()}
-        orch = _RecordingOrch()
-        _reset_dfx_dispatch_state(orch, chip_cids)
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-
-        # One card, two different programs -> d0 and d1 name their own program.
-        _submit_chip(orch, chip_cids["mtp_decode_layer"], "ta", cfg, 0)
-        _submit_chip(orch, chip_cids["lm_head"], "ta", cfg, 0)
-
-        assert json.loads((tmp_path / "rank0" / "d0" / "dispatch_program.json").read_text()) == {
-            "program": "mtp_decode_layer"
-        }
-        assert json.loads((tmp_path / "rank0" / "d1" / "dispatch_program.json").read_text()) == {
-            "program": "lm_head"
-        }
-
-    def test_no_marker_when_chip_names_unstamped(self, tmp_path):
-        # A caller that bypassed ``_reset_dfx_dispatch_state`` leaves no name
-        # table on ``orch``; the dispatch must still go through (the marker is a
-        # diagnostic, never a precondition).
-        orch = _RecordingOrch()
-        cfg = _SpyDfxConfig(output_prefix=str(tmp_path))
-
-        _submit_chip(orch, "chip_a", "ta", cfg, 0)
-
-        assert orch.calls == [("chip_a", 0, str(tmp_path))]
-        assert not (tmp_path / "rank0" / "d0" / "dispatch_program.json").exists()
-
-
-class TestDfxCounterWiring:
-    """The prepared paths hand their process-scoped counter to the run closure."""
-
-    def test_prepared_native_dispatch_passes_the_worker_counter(self, monkeypatch):
-        import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
-
-        seen: dict[str, object] = {}
-
-        def _fake_submit(*_args: object, **kwargs: object) -> str:
-            seen.update(kwargs)
-            return "handle"
-
-        monkeypatch.setattr(dr, "_submit_dispatch", _fake_submit)
-        worker = dr.DistributedWorker.__new__(dr.DistributedWorker)
-        worker._persistent = False
-        worker._persistent_error = None
-        worker._w = object()
-        worker._dfx_dispatch_idx = {}
-        state = {
-            "entry_fn": None,
-            "chip_cids": {},
-            "sub_ids": {},
-            "device_nums": 1,
-            "window_sources": {},
-            "domain_prefix": "",
-        }
-
-        assert worker._submit_prepared_native(state, {}, None, []) == "handle"
-        assert seen["dfx_dispatch_idx"] is worker._dfx_dispatch_idx
 
 
 def _write_dfx_dispatch_dirs(dfx: Path, *rels: str) -> None:
@@ -3086,7 +2794,7 @@ def _write_chip_program(output_dir: Path, program: str, *kernel_names: str) -> N
 
 
 def _mark_dispatch_program(disp_dir: Path, program: str) -> None:
-    """Stamp the marker ``_submit_chip`` writes for a dispatch of *program*."""
+    """Stamp the marker ``_label_dispatches`` writes for a dispatch of *program*."""
     (disp_dir / "dispatch_program.json").write_text(json.dumps({"program": program}), encoding="utf-8")
 
 
@@ -3205,9 +2913,8 @@ class TestCollectL3Swimlane:
             assert (timing / "dispatch_identity.json").is_file()
 
     def test_collects_every_cards_dispatch_dirs(self, tmp_path, monkeypatch):
-        # Globbing ``rank*`` (rather than iterating a rank count) is what lets a
-        # run whose cards are not known up front — e.g. a comm-less program
-        # whose dispatches were placed round-robin — get converted at all.
+        # Discover ranks from completed dispatches because a run may use only
+        # a subset of the configured workers.
         seen = self._spy_generate_swimlane(monkeypatch)
         dfx = tmp_path / "dfx_outputs"
         # ``rank0/keepme`` carries a records file like a real dispatch dir, so
@@ -3476,7 +3183,7 @@ class TestCollectL3Swimlane:
     def test_folding_promotes_the_timing_marker_when_the_graph_pass_left_none(
         self, tmp_path, monkeypatch, fake_swimlane_converter
     ):
-        # ``_record_dispatch_program`` is best-effort, so the graph pass can fail
+        # ``_label_dispatches`` is best-effort, so the graph pass can fail
         # to write its marker while the timing pass succeeds. Filing the survivor
         # as ``dispatch_program.timing.json`` would hide it from
         # ``_read_dispatch_program`` and lose the labels (plan 135 review).
@@ -5162,7 +4869,10 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
             assert first._frame is not second._frame
             for handle in (first, second):
                 assert handle._frame is not None
-                assert handle._frame.tensors[".domain_tokens"][domain.ref] is domain._tokens
+                assert (
+                    handle._frame.tensors[".domain_tokens"][domain.ref][0]
+                    is domain._tokens[0].tensor.return_value
+                )
         finally:
             native.complete()
     domain.release()
@@ -5571,6 +5281,16 @@ def test_mpi_stacked_initialization_overlaps_and_close_drains(patched_setup, mon
     assert sorted(call.kwargs["worker_id"] for call in release.call_args_list) == [0, 1]
     assert not rt._mpi_initializing
     assert not rt._mpi_tensors
+
+
+def test_completed_capture_uses_simpler_callable_digest(tmp_path):
+    from pypto.runtime.distributed_runner import _label_dispatches  # noqa: PLC0415
+
+    directory = tmp_path / "rank1" / "d4"
+    directory.mkdir(parents=True)
+    (directory / "dispatch_identity.json").write_text('{"callable_digest": "abcd"}')
+    _label_dispatches(tmp_path, {"chip": SimpleNamespace(hashid="sha256:abcd")})
+    assert (directory / "dispatch_program.json").read_text() == '{"program": "chip"}'
 
 
 if __name__ == "__main__":

@@ -183,12 +183,15 @@ class TestL3SelfNotifyCreditReset:
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             worker.init()
+            from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
+
+            bound = bind_host_tensors(worker, tensors)
 
             def dispatch(**options):
                 outputs.fill_(-1)
                 worker.run(
                     exported.bind(
-                        tensors=tensors,
+                        tensors=bound,
                         callables=chips,
                         sub_ids={},
                         keepalive=[],

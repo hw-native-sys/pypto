@@ -8,6 +8,11 @@
 生成）变换为独立的 `Function(Opaque, level, role)` 定义，并将原作用域替换为
 对提取函数的调用。
 
+HOST 编排函数使用内联 CHIP 编排时必须显式选择逻辑 worker，例如
+`with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator, worker=r):`。
+该 Pass 将选择器保留在生成的 `Call` 或 `Submit` 的 `worker` 属性中。
+选择器由调用方求值，不会增加 CHIP 函数的参数。
+
 > **DSL 说明**：`pl.at(level=pl.Level.CORE_GROUP, ...)` 在解析层是一个特例
 > —— 它生成的是 `InCore` 作用域，而非 Hierarchy 作用域，
 > 后续由 `OutlineIncoreScopes` 处理（参见

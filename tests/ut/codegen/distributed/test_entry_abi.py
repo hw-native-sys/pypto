@@ -22,7 +22,12 @@ from pypto.ir.param_info import _extract_func_param_infos
 from pypto.pypto_core import codegen, passes
 from pypto.runtime import DomainBufferSpec
 from pypto.runtime.comm_domain import CommDomain, DomainState, build_domain_layout
-from pypto.runtime.distributed_args import decode_domain_ref, encode_domain_ref, pack_window_args
+from pypto.runtime.distributed_args import (
+    bind_domain_tokens,
+    decode_domain_ref,
+    encode_domain_ref,
+    pack_window_args,
+)
 
 
 @pl.program
@@ -85,7 +90,7 @@ def test_domain_prefix_survives_host_bindings(dim_name):
             orch,
             None,
             None,
-            tensors={"x": SimpleNamespace(shape=(8,)), "domain_prefix": 3},
+            tensors={"x": SimpleNamespace(shapes=(8,)), "domain_prefix": 3},
             callables={},
             sub_ids={},
             _keep=[],
@@ -103,8 +108,14 @@ def test_public_parameter_metadata_follows_source_order():
     host = codegen.DistributedCodegen().generate(program)
     assert "__index_0 = _args.scalar(0)" in host
     assert "__index_2 = _args.scalar(2)" in host
-    assert "__ref_0 = decode_domain_ref(_args, 3)" in host
-    assert "__ref_2 = decode_domain_ref(_args, 6)" in host
+    assert (
+        "__ref_0 = CommDomainRef(_args.scalar(3).to_bytes(8, 'little'), _args.scalar(4), _args.scalar(5))"
+        in host
+    )
+    assert (
+        "__ref_2 = CommDomainRef(_args.scalar(6).to_bytes(8, 'little'), _args.scalar(7), _args.scalar(8))"
+        in host
+    )
     assert "__slot_2 = __domain_2.buffers[__index_2].name" in host
     assert "_entry_bindings" not in host
     assert [(p.name, p.is_distributed) for p in params] == [
@@ -159,7 +170,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
         domains.append((owner, native))
     orch.get_domain.side_effect = dict((o.ref, n) for o, n in domains).__getitem__
     module["TaskArgs"] = MagicMock
-    module["_submit_chip"] = submit = MagicMock()
+    submit = orch.submit_next_level
     (d, _), (e, _) = domains
     # One ordering token per domain, but one context per window parameter, even for the same buffer twice.
     for a, b, expected in [
@@ -179,7 +190,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
             *encode_domain_ref(b.domain_ref),
         )
         assert entry_args.tensor_count() == 0
-        tensors = {"n": -7, "x": object(), ".domain_tokens": {owner.ref: owner._tokens for owner in owners}}
+        tensors = {"n": -7, "x": object(), ".domain_tokens": bind_domain_tokens(owners)}
         orch.get_domain.reset_mock()
         module["host"](
             orch,
@@ -192,7 +203,7 @@ def test_actual_dispatch_values_follow_runtime_slots():
             world_size=3,
         )
         assert orch.get_domain.call_count == len({a.domain_ref, b.domain_ref})
-        calls = submit.call_args.args[2].mock_calls
+        calls = submit.call_args.args[1].mock_calls
         assert [call.args[0] for call in calls] == expected
         submit.reset_mock()
         for pos in (0, 2):

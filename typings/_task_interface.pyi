@@ -23,6 +23,7 @@ Nanobind bindings for task_interface (DataType, Buffer/Tensor wire ABI, ChipTens
 
 import enum
 from collections.abc import Sequence
+from types import EllipsisType
 
 __build_commit__: str = "6e383fc57c12a8bd4dce045289b8b4f5d55a15f1"
 
@@ -185,6 +186,9 @@ class Tensor:
     def dtype(self) -> int:
         """The dtype's int wire value (a DataType enumerator's .value)."""
 
+    def __getitem__(
+        self, key: int | slice | EllipsisType | tuple[int | slice | EllipsisType, ...], /
+    ) -> Tensor: ...
     def __eq__(self, arg: Tensor, /) -> bool: ...
     def __repr__(self) -> str: ...
 

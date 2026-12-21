@@ -409,7 +409,7 @@ reg1 = domain.get_or_register_ccu(callables["chip"], ccu_id=0, worker=1)
 bindings = {0: [reg0], 1: [reg1]}
 for rank in range(2):
     # Construct this rank's task_args from its windows.
-    _submit_chip(orch, callables["chip"], task_args, config, rank, ccu_bindings=bindings[rank])
+    orch.submit_next_level(callables["chip"], task_args, config, worker=rank, ccu_bindings=bindings[rank])
 ```
 
 A dispatch with a single known worker passes its handle list directly. HOST
@@ -433,7 +433,7 @@ and CCU window allocations inside control flow remain unsupported.
 
 Generated HOST Python calls
 `domain.get_or_register_ccu(callables[name], ccu_id=N, worker=rank)` and passes
-`ccu_bindings=[local_registration, ...]` to `_submit_chip` for the same rank.
+`ccu_bindings=[local_registration, ...]` to `orch.submit_next_level` for the same rank.
 The sequence is a deduplicated launch requirement set; its positions and order
 have no identity meaning. The IR `worker` attr selects the runtime worker.
 The register op explicitly names its consuming `chip_callee`. Like AIV `func_id`,
@@ -456,7 +456,7 @@ binaries to `ChipCallable.build(..., ccu_modules=...)` in ID order. Prebuilt
 replay restores those binaries in the same order without invoking a compiler.
 
 HOST registers each module in its communication domain before the first task
-submission. `_submit_chip` forwards the registrations via `ccu_bindings`,
+submission. `orch.submit_next_level` forwards the registrations via `ccu_bindings`,
 including when DFX is enabled. On device,
 `submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)` selects the domain
 by context and the local mission by ID. Task dependencies serialize repeated

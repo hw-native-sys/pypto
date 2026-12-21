@@ -100,8 +100,8 @@ class L3ParallelReduceProgram:
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         sum_ab: pl.Tensor[[128, 128], pl.FP32] = pl.create_tensor([128, 128], dtype=pl.FP32)
         diff_ab: pl.Tensor[[128, 128], pl.FP32] = pl.create_tensor([128, 128], dtype=pl.FP32)
-        out_sum: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch_add(a, b, sum_ab)
-        out_diff: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch_sub(a, b, diff_ab)
+        out_sum: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch_add(a, b, sum_ab, worker=0)
+        out_diff: pl.Tensor[[128, 128], pl.FP32] = self.chip_orch_sub(a, b, diff_ab, worker=0)
         out_f: pl.Tensor[[128, 128], pl.FP32] = self.reduce_sum(out_sum, out_diff, f)
         return out_f
 
