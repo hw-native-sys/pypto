@@ -63,11 +63,11 @@ class _DummySimplerWorker:
     def init(self, prewarm_config: Any = None, **kwargs: Any) -> None:
         del prewarm_config, kwargs
 
-    def register(self, target: Any) -> SimpleNamespace:
+    def register(self, target: Any, *, disable_pgo: bool = False) -> SimpleNamespace:
         self._counter += 1
         if self.fail_on_register_index is not None and self._counter == self.fail_on_register_index:
             raise RuntimeError("simulated chip register failure")
-        handle = SimpleNamespace(id=self._counter, target=target)
+        handle = SimpleNamespace(id=self._counter, target=target, disable_pgo=disable_pgo)
         self.registered.append(handle)
         return handle
 
@@ -121,6 +121,11 @@ def _wire_mocks(
 ) -> None:
     monkeypatch.setattr(distributed_runner, "_construct_worker", lambda *a, **kw: simpler_worker)
     monkeypatch.setattr(distributed_runner, "_make_call_config", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        distributed_runner.tensor_arg,
+        "make_tensor_arg",
+        lambda worker, arg: SimpleNamespace(bound_from=arg),
+    )
     monkeypatch.setattr("pypto.runtime._execution_mode.claim_program_mode", lambda: None)
     monkeypatch.setattr(
         distributed_runner,
@@ -669,9 +674,9 @@ def test_replace_program_holds_submit_lock_across_register_and_unregister(
     orig_register = dummy_w.register
     orig_unregister = dummy_w.unregister
 
-    def tracked_register(target: Any) -> SimpleNamespace:
+    def tracked_register(target: Any, *, disable_pgo: bool = False) -> SimpleNamespace:
         lock_states.append(("register", dw._dispatch_submit_mu.locked()))
-        return orig_register(target)
+        return orig_register(target, disable_pgo=disable_pgo)
 
     def tracked_unregister(handle: SimpleNamespace) -> None:
         lock_states.append(("unregister", dw._dispatch_submit_mu.locked()))
@@ -682,6 +687,44 @@ def test_replace_program_holds_submit_lock_across_register_and_unregister(
     try:
         dw.replace_program(p0, p1, unregister_old=True)
         assert lock_states == [("register", True), ("unregister", True)]
+    finally:
+        dw.close()
+
+
+def test_register_program_preserves_calendar_and_pgo_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p0 = _make_compiled("p0")
+    p1 = _make_compiled("p1")
+    p0.platform = "a5sim"
+    p1.platform = "a5sim"
+    dummy_w = _DummySimplerWorker()
+    _wire_mocks(monkeypatch, dummy_w, {}, {})
+
+    def fake_assemble(prog: Any) -> tuple[_ChipCallables, str, bool]:
+        c = _ChipCallables()
+        if prog is p0:
+            c["shared_chip"] = object()
+            c["other_chip"] = object()
+            return c, "host_build_graph", False
+        c.uses_calendar = True
+        c["shared_chip"] = object()
+        c["hbg_chip"] = object()
+        c["plain_chip"] = object()
+        c.host_tensor_indices["hbg_chip"] = frozenset({0})
+        return c, "host_build_graph", False
+
+    monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
+
+    dw = DistributedWorker([p0], disable_pgo_for=("shared_chip",))
+    try:
+        dw.register_program(p1)
+        chip_cids = dw._states[p1]["chip_cids"]
+        assert chip_cids.uses_calendar is True
+        assert chip_cids.host_tensor_indices == {"hbg_chip": frozenset({0})}
+        assert chip_cids["shared_chip"].disable_pgo is True
+        assert chip_cids["hbg_chip"].disable_pgo is True
+        assert chip_cids["plain_chip"].disable_pgo is False
     finally:
         dw.close()
 

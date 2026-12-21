@@ -2079,21 +2079,14 @@ class DistributedWorker(Worker):
         l2_transport: str | None = None,
     ) -> None:
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
-        # Simpler owns allocations as Buffer objects. PyPTO continues exposing
-        # raw pointers from its public memory API and resolves them through this
-        # table at every control-plane operation. The retained handle is also
-        # attached to DeviceTensor for address-free wire TaskArgs.
-        self._device_buffers: dict[tuple[int, int], Any] = {}
-        self._mpi_tensor_owner = object()
-        self._mpi_tensor_cv = threading.Condition()
-        self._mpi_tensors: dict[int, DeviceTensor] = {}
-        self._mpi_initializing: set[int] = set()
+        self._init_runtime_state(persistent=persistent)
         if l2_transport not in (None, "mailbox"):
             raise ValueError(
                 f"l2_transport must be None (use the L3 default) or 'mailbox', got {l2_transport!r}"
             )
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
         disabled_names = _pgo_chip_names(disable_pgo_for)
+        self._disable_pgo_for = disabled_names
         self._rdma_config = normalize_rdma_config(rdma_config)
         window_sources = normalize_window_sources(window_sources)
         inherited, self._inherited_host_spans = self._resolve_inherited_host_tensors(inherited_host_tensors)
@@ -2112,28 +2105,6 @@ class DistributedWorker(Worker):
                 RuntimeWarning,
                 stacklevel=3,
             )
-        self._buffer_owner_id: bytes | None = None
-        self._buffer_id_seq = 0
-        # One Buffer object per canonical inherited host span, not per copy. Reusing only its
-        # identity is insufficient: each Python Buffer is an owning runtime handle, so creating
-        # aliases for one backing violates the one-allocation/one-Buffer invariant.
-        self._named_host_buffers: dict[tuple[int, int], Any] = {}
-        # Minting and first creation are not atomic while `alloc_stacked_tensor` runs one thread
-        # per chip through this path, so the cache, owner, and counter are guarded together.
-        self._named_host_buffer_mu = threading.Lock()
-        self._persistent = bool(persistent)
-        # Dispatch IDs restart on a new worker, even if it shares an output directory.
-        self._swimlane_session = f"session-{uuid.uuid4().hex}"
-        self._swimlane_session_dirs: set[Path] = set()
-        self._persistent_error: BaseException | None = None
-        self._ready_domain_prefixes: set[str] = set()
-        self._init_external_domains()
-        self._dispatch_cv = threading.Condition()
-        self._dispatch_frames = [_DispatchFrame(slot_id) for slot_id in range(2)]
-        self._active_dispatch_handles: set[DistributedRunHandle] = set()
-        self._next_dispatch_id = 1
-        self._accepting_dispatches = False
-        self._closing = False
 
         programs = list(compiled) if isinstance(compiled, Sequence) else [compiled]
         if not programs:
@@ -2276,6 +2247,40 @@ class DistributedWorker(Worker):
         # Live RegistrationHandles so close() can mark them closed. WeakSet
         # so handles that drop out of scope first don't pin DistributedWorker.
         self._handles: weakref.WeakSet[Any] = weakref.WeakSet()
+
+    def _init_runtime_state(self, *, persistent: bool) -> None:
+        """Initialize worker-lifetime buffer, DFX, domain, and dispatch bookkeeping."""
+        # Simpler owns allocations as Buffer objects. PyPTO continues exposing
+        # raw pointers from its public memory API and resolves them through this
+        # table at every control-plane operation. The retained handle is also
+        # attached to DeviceTensor for address-free wire TaskArgs.
+        self._device_buffers: dict[tuple[int, int], Any] = {}
+        self._mpi_tensor_owner = object()
+        self._mpi_tensor_cv = threading.Condition()
+        self._mpi_tensors: dict[int, DeviceTensor] = {}
+        self._mpi_initializing: set[int] = set()
+        self._buffer_owner_id: bytes | None = None
+        self._buffer_id_seq = 0
+        # One Buffer object per canonical inherited host span, not per copy. Reusing only its
+        # identity is insufficient: each Python Buffer is an owning runtime handle, so creating
+        # aliases for one backing violates the one-allocation/one-Buffer invariant.
+        self._named_host_buffers: dict[tuple[int, int], Any] = {}
+        # Minting and first creation are not atomic while `alloc_stacked_tensor` runs one thread
+        # per chip through this path, so the cache, owner, and counter are guarded together.
+        self._named_host_buffer_mu = threading.Lock()
+        self._persistent = bool(persistent)
+        # Dispatch IDs restart on a new worker, even if it shares an output directory.
+        self._swimlane_session = f"session-{uuid.uuid4().hex}"
+        self._swimlane_session_dirs: set[Path] = set()
+        self._persistent_error: BaseException | None = None
+        self._ready_domain_prefixes: set[str] = set()
+        self._init_external_domains()
+        self._dispatch_cv = threading.Condition()
+        self._dispatch_frames = [_DispatchFrame(slot_id) for slot_id in range(2)]
+        self._active_dispatch_handles: set[DistributedRunHandle] = set()
+        self._next_dispatch_id = 1
+        self._accepting_dispatches = False
+        self._closing = False
 
     def _register_and_start_worker(
         self,
@@ -3288,6 +3293,7 @@ class DistributedWorker(Worker):
     def _bind_intermediates(self) -> None:
         """Register scratch once per Worker and asynchronous frame."""
         for state in self._states.values():
+            state["base_tensor_layout"] = state["base_tensor_frames"][0]
             state["base_tensor_frames"] = tuple(
                 bind_host_tensors(self._w, frame) for frame in state["base_tensor_frames"]
             )
@@ -3765,26 +3771,27 @@ class DistributedWorker(Worker):
         alloc_fn: Any,
         world_size: int,
         reuse_base_tensors_from: DistributedCompiledProgram | None,
-    ) -> tuple[dict[str, Any], ...]:
+    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
         """Validate pre-fork FORK_SHM intermediate layout and inherit donor dispatch frames."""
         probe_tensors: dict[str, Any] = {}
         if alloc_fn is not None:
-            _call_alloc_intermediates(alloc_fn, probe_tensors, world_size)
+            alloc_fn(probe_tensors, world_size=world_size)
         if not probe_tensors:
-            return tuple({} for _ in self._dispatch_frames)
+            return tuple({} for _ in self._dispatch_frames), {}
         if reuse_base_tensors_from is not None:
             donor = self._states.get(reuse_base_tensors_from)
-            if (
-                donor is not None
-                and not donor.get("_unregistering")
-                and self._match_base_tensors(probe_tensors, donor["base_tensor_frames"][0])
-            ):
-                # Pre-fork FORK_SHM buffers live in the worker's two global _DispatchFrame
-                # slots; probe_tensors are post-fork and must never reach dispatch. Aliasing
-                # donor frames stays valid across dispatches and after donor unregistration
-                # because _dispatch_submit_mu serializes frame reuse and the inherited
-                # mappings outlive any single program entry.
-                return cast("tuple[dict[str, Any], ...]", donor["base_tensor_frames"])
+            if donor is not None and not donor.get("_unregistering"):
+                donor_layout = cast(
+                    "dict[str, Any]",
+                    donor.get("base_tensor_layout", donor["base_tensor_frames"][0]),
+                )
+                if self._match_base_tensors(probe_tensors, donor_layout):
+                    # Pre-fork FORK_SHM buffers live in the worker's two global _DispatchFrame
+                    # slots; probe_tensors are post-fork and must never reach dispatch. Aliasing
+                    # donor frames stays valid across dispatches and after donor unregistration
+                    # because _dispatch_submit_mu serializes frame reuse and the inherited
+                    # mappings outlive any single program entry.
+                    return cast("tuple[dict[str, Any], ...]", donor["base_tensor_frames"]), donor_layout
         raise RuntimeError(
             "Post-init DistributedWorker.register_program cannot create new pre-fork FORK_SHM "
             f"intermediate tensors {sorted(probe_tensors)} without a compatible "
@@ -3823,11 +3830,18 @@ class DistributedWorker(Worker):
                 sub_ids[name] = handle
                 registered_handles.append(handle)
             chip_cids = _ChipCallables()
+            chip_cids.uses_calendar = chip_callables.uses_calendar
+            chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
             for name, cc in chip_callables.items():
-                handle = self._w.register(cc)
+                # HBG host branches may depend on tensor contents, invisible to the argument key.
+                if name in self._disable_pgo_for or (
+                    chip_cids.uses_calendar and chip_cids.host_tensor_indices.get(name)
+                ):
+                    handle = self._w.register(cc, disable_pgo=True)
+                else:
+                    handle = self._w.register(cc)
                 chip_cids[name] = handle
                 registered_handles.append(handle)
-            chip_cids.host_tensor_indices = chip_callables.host_tensor_indices.copy()
             return sub_ids, chip_cids
         except BaseException as exc:
             self._rollback_registered_handles(registered_handles, exc)
@@ -3888,7 +3902,9 @@ class DistributedWorker(Worker):
             )
 
         world_size = len(compiled._distributed_config.device_ids)
-        base_tensor_frames = self._prepare_dynamic_base_tensors(alloc_fn, world_size, reuse_base_tensors_from)
+        base_tensor_frames, base_tensor_layout = self._prepare_dynamic_base_tensors(
+            alloc_fn, world_size, reuse_base_tensors_from
+        )
         sub_ids, chip_cids = self._register_program_callables(sub_worker_fns, chip_callables)
 
         program_index = self._next_persistent_index
@@ -3898,6 +3914,7 @@ class DistributedWorker(Worker):
             "entry_fn": entry_fn,
             "window_sources": bound_sources,
             "base_tensor_frames": base_tensor_frames,
+            "base_tensor_layout": base_tensor_layout,
             "param_infos": tuple(infos),
             "device_nums": world_size,
             "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
@@ -3996,7 +4013,10 @@ class DistributedWorker(Worker):
                 raise first_error
             raise RuntimeError("DistributedWorker.unregister_program() failed to release all resources")
 
+        domain_prefix = cast("str", state.get("domain_prefix", ""))
         self._states.pop(compiled)
+        if domain_prefix:
+            self._ready_domain_prefixes.discard(domain_prefix)
         self._sync_dispatch_selection()
         return True
 
