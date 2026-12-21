@@ -33,7 +33,6 @@
 #include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
-#include "task_interface/data_type.h"
 
 namespace pypto::codegen {
 namespace {
@@ -221,19 +220,9 @@ TensorBinding ResolveTensor(DistributedCodegen& cg, const ir::HostSpmdPlan& plan
     auto call = ir::As<ir::Call>(arg);
     if (!call) continue;
     if (ir::IsOp(call, "tensor.slice")) {
-      const auto source = ir::AsTensorTypeLike(call->args_[0]->GetType());
-      INTERNAL_CHECK_SPAN(source, call->span_) << "Expected a tensor slice source";
-      auto view = SlicePlan(cg, scalars, call);
-      if (source->shape_.size() > MAX_TENSOR_DIMS) {
-        // HOST storage one axis wider than a CHIP descriptor is already
-        // bound as a tuple of local views before the callback.
-        CHECK_SPAN(source->shape_.size() == MAX_TENSOR_DIMS + 1 && IsRankRow(call, scalars), call->span_)
-            << "A tensor exceeding the CHIP rank limit requires a full leading rank selection";
-        binding.sequence = true;
-      } else {
-        binding.views.push_back(std::move(view));
-        binding.rank_row = binding.views.size() == 1 && IsRankRow(call, scalars);
-      }
+      // Slice the complete HOST descriptor. Only the selected view crosses the CHIP boundary.
+      binding.views.push_back(SlicePlan(cg, scalars, call));
+      binding.rank_row = binding.views.size() == 1 && IsRankRow(call, scalars);
     } else {
       CHECK_SPAN(ir::IsOp(call, "tensor_array.get_element"), call->span_)
           << "Unsupported tensor operation inside pld.spmd";
@@ -363,9 +352,11 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       } else {
         std::string views;
         for (const auto& view : binding.views) views += view + ",";
-        fields = ", **view_fields(" + tensor + ", " + workers + ", " + name + ", " +
-                 std::to_string(type->dtype_.GetBit()) + ", (" + views + "), " +
-                 (binding.sequence ? "True" : "False") + ")";
+        // BOOL occupies one byte on the wire. Keep genuine sub-byte types subject
+        // to view_fields' whole-byte storage check.
+        const auto bits = type->dtype_ == DataType::BOOL ? 8 : type->dtype_.GetBit();
+        fields = ", **view_fields(" + tensor + ", " + workers + ", " + name + ", " + std::to_string(bits) +
+                 ", (" + views + "), " + (binding.sequence ? "True" : "False") + ")";
       }
     }
     emitter_.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields +

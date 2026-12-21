@@ -509,7 +509,9 @@ and dispatches a per-rank child — the canonical
 `for r in range(world_size): child(x[r], device=r)` — passing the whole host
 tensor re-uploads each `x[r]` slice to its card on **every** dispatch. To upload
 each shard **once** and keep it resident on its card, build a
-`StackedDeviceTensor` with `rt.alloc_stacked_tensor`:
+`StackedDeviceTensor` with `rt.alloc_stacked_tensor`. Declare its HOST parameter as
+`pl.Array[B, pl.Tensor[[N, M], dtype]]` and recompile if it previously used
+`pl.Tensor[[B, N, M], dtype]`. The loop can keep using `x[r]`.
 
 ```python
 host_a = torch.zeros((B, N, M), dtype=...).share_memory_()

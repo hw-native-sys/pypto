@@ -153,6 +153,13 @@ Both the prepared worker and `exported.bind(...)` accept a list or tuple of
 registered Simpler tensors. An ordinary stacked CPU tensor and a bare device
 pointer lack the separate element bindings an array requires.
 
+For `pl.Array[2, pl.Tensor[[32, 64], pl.FP16, pl.NZ]]`, pack each matrix in
+[NZ order](passes/17-block_nz_tensor_views.md) before upload. Each descriptor can
+use the logical shape `[32, 64]` or the blocked shape `[1, 4, 2, 16, 16]`.
+Binding requires contiguous storage and preserves the buffer and byte offset.
+It changes only the descriptor shape and strides, leaving the bytes untouched.
+The two array elements remain separate, including after artifact reload.
+
 Each submission snapshots the sequence in logical rank order. Changing the
 list afterward cannot redirect an accepted task. Retain the registered
 storage until the run completes and give concurrent writes independent
@@ -161,14 +168,17 @@ group submission. Execution uses the local mailbox transport and requires
 a runtime with `SpmdTaskArgs` for `pld.spmd`.
 
 The worker binds CPU views, device shards and ordering tokens before entering
-the HOST callback. Declare a `StackedDeviceTensor` used by `pld.spmd` as
-`pl.Array[N, pl.Tensor[...]]`. If you pass a stack to a plain `pl.Tensor`
-parameter captured by the group, `run` and `submit` raise `TypeError` before
-the HOST callback. Parameters used only by ordinary worker loops still
-accept a stack for whole-shard indexing.
+the HOST callback. A `StackedDeviceTensor` requires a parameter declared as
+`pl.Array[N, pl.Tensor[...]]` in both ordinary HOST loops and `pld.spmd`.
+`run` and `submit` reject a stack bound to a plain `pl.Tensor` before reserving
+a dispatch frame. When migrating a resident weight, replace
+`pl.Tensor[[N, R, C], dtype]` with `pl.Array[N, pl.Tensor[[R, C], dtype]]`
+and recompile. Keep the same `weights[r]` selection.
 
-The worker binds the array's shards as a tuple of Simpler tensors. For
-`weights[r]`, the generated code passes the entire tuple directly to
+The worker binds the array's shards as a tuple of Simpler tensors.
+All shards in an array must have the same shape and dtype, including
+the same size along each dynamic axis. For `weights[r]`, the generated code
+passes the entire tuple directly to
 `SpmdTaskArgs.add_tensor` in logical rank order.
 
 For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
@@ -176,17 +186,12 @@ For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
 For workers `[3, 1]`, the tuple `(0, 1)` sends 0 to worker 3 and 1 to
 worker 1. A shared scalar occupies one slot in each member's argument list.
 
-For an array signature, preparation identifies all occurrences of each shared
-dynamic dimension. Each dispatch compares their current extents before calling
-HOST, including when the worker reuses resident descriptors. For example, if a
-weight element and a dense input both use `K`, they must agree on `K` for that
-dispatch. A dimension occurring only once needs no equality comparison.
-
-For a dense `pl.Tensor`, `x[r]` passes the original descriptor to the same
-method with the local shape, strides and byte distance between rows, including
-padding. If the CPU tensor exceeds the CHIP rank limit by one, the worker
-binds a tuple of local views over the same storage. General affine slices
-use the descriptor's current geometry. Dispatch-only code imports Simpler
+For a dense `pl.Tensor`, `x[r]` passes the original descriptor to
+`SpmdTaskArgs.add_tensor` with the local shape, strides and byte distance between rows, including
+padding. A 6D HOST tensor stays a single descriptor. Its 5D row shape and
+strides are supplied to `add_tensor` when building the group. General affine
+slices use the descriptor's current geometry, with one byte per BOOL element.
+Dispatch-only code imports Simpler
 and never indexes a Torch tensor.
 
 `node.graph_build` measures the callback after binding. Include the blocking

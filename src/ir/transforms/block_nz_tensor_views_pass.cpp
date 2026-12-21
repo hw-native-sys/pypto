@@ -75,10 +75,17 @@ bool IsNzTensorType(const TypePtr& type) {
 }
 
 /// Rewrite an NZ-tagged TensorType / DistributedTensorType to its blocked
-/// shape, recursing into TupleType. Returns the input unchanged when there is
-/// nothing to block (identity-comparable by the caller).
+/// shape, recursing into tuples and HOST tensor arrays. Preserve type identity
+/// when there is nothing to block.
 TypePtr BlockNzType(const TypePtr& type, const Span& span) {
   if (!type) return type;
+
+  if (auto array = As<TensorArrayType>(type)) {
+    // The extent counts independent buffers. Only the local tensor has NZ axes.
+    auto element = BlockNzType(array->element_type_, span);
+    if (element == array->element_type_) return type;
+    return std::make_shared<TensorArrayType>(array->extent_, As<TensorType>(element));
+  }
 
   if (auto tuple_type = As<TupleType>(type)) {
     std::vector<TypePtr> new_elements;

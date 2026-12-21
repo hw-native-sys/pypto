@@ -287,8 +287,8 @@ correctness re-checks and L3 runtime diagnostics.
 
 For a HOST signature containing tensor arrays, schema 5 of `distributed_meta.json`
 records `array_extent` independently of each element's shape, dtype, layout and
-direction. Shared symbolic dimensions retain their equality constraints. The
-entry digest covers the generated HOST source, including ordered worker lists,
+direction. Dynamic dimensions are stored as `-1`. The entry digest covers
+the generated HOST source, including ordered worker lists,
 and the signature. Loading a mismatched pair fails before execution.
 
 Reload with `DistributedCompiledProgram.from_dir(...)`, then

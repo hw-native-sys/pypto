@@ -3186,8 +3186,42 @@ def test_host_spmd_forwards_array_and_dense_row_pitch(monkeypatch, container):
         invoke()
 
 
-def test_host_spmd_identifies_only_dense_group_parameters():
-    """Group dispatch needs a dense descriptor for x, while an ordinary call can index a stack."""
+def test_host_spmd_array_binding_through_if_and_loop():
+    """Aliases, branch results and loop carries must all reference the same HOST dictionary."""
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            x: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+            y: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+            n: pl.Scalar[pl.INDEX],
+        ):
+            selected = x
+            if n > 0:
+                selected = y
+            for i in pl.range(1, n):
+                selected = x
+            with pld.spmd(2):
+                self.chip(selected[pld.rank_idx()])
+
+    source = _host_spmd_source(Program)
+    # Bare names would read unbound locals before the group sees its descriptor tuple.
+    assert not any(
+        isinstance(node, ast.Name) and node.id.startswith("selected__")
+        for node in ast.walk(ast.parse(source))
+    )
+    assert 'tensors["selected__phi_' in source
+    assert 'tensors["selected__iter_' in source
+
+
+def test_host_spmd_mixed_dispatch_uses_signature_for_binding():
+    """Only the entry's requirement for the group API depends on its body."""
 
     @pl.program
     class Program:
@@ -3209,12 +3243,14 @@ def test_host_spmd_identifies_only_dense_group_parameters():
             with pld.spmd(2, deps=[first]):
                 self.chip(w[pld.rank_idx()])
 
-    namespace = {}
-    exec(_host_spmd_source(Program), namespace)
-    assert namespace["host"]._spmd_tensor_params == (1,)
+    source = _host_spmd_source(Program)
+    assert "host._requires_spmd = True" in source
+    assert "_spmd_tensor_params" not in source
+    assert "orch.submit_next_level(" in source
+    assert source.count("orch.submit_next_level_group(") == 2
 
 
-def test_host_spmd_overrank_cpu_rows_are_already_bound():
+def test_host_spmd_six_dimensional_source_passes_five_dimensional_view():
     @pl.program
     class Program:
         @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
@@ -3228,7 +3264,28 @@ def test_host_spmd_overrank_cpu_rows_are_already_bound():
 
     source = _host_spmd_source(Program)
     assert source.count(".add_tensor(") == 1
-    assert "rank_stride_bytes" not in source and "view_fields(" not in source
+    assert "shape=_ta_0_t0.shapes[1:], strides=_ta_0_t0.strides[1:]" in source
+    assert "rank_stride_bytes=_ta_0_t0.strides[0] * 4" in source
+    assert "view_fields(" not in source
+
+
+def test_host_spmd_reversed_bool_rows_use_storage_width():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, mask: pl.Tensor[[8], pl.BOOL]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, mask: pl.Tensor[[2, 8], pl.BOOL]):
+            with pld.spmd(2):
+                r = pld.rank_idx()
+                self.chip(mask[1 - r])
+
+    source = _host_spmd_source(Program)
+    # Simpler's affine offset calculation expects bits per storage element.
+    assert 'view_fields(_ta_0_t0, _ta_0_workers, "mask__ssa_v0", 8,' in source
+    assert "((1, 8), (1, 0), (-1, 0), (0,))" in source
 
 
 def test_host_spmd_builds_one_template_in_logical_rank_order():

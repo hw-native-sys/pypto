@@ -42,7 +42,6 @@ from pypto.pypto_core.ir import (
     ShapedType,
     TensorArrayType,
     TensorLayout,
-    Var,
 )
 
 # IR DataType -> torch.dtype mapping.
@@ -139,10 +138,6 @@ class _ParamInfo:
     # For tensor arrays all other type fields describe one element. The extent
     # counts descriptors, never a leading axis in that element's shape.
     array_extent: int | None = None
-    # Dense IDs encode shared symbolic axes across HOST parameters on replay.
-    # Zero is unconstrained. IDs are local to a signature, independent of Var names.
-    shape_symbols: tuple[int, ...] = ()
-    element_strides: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         # IR construction and passes own parameter legality. Metadata only
@@ -208,6 +203,15 @@ def arg_shape_as_declared(arg_shape: Sequence[int], info: _ParamInfo) -> list[in
     say) is left alone so it is reported as the mismatch it is.
     """
     if info.layout != "NZ":
+        return list(arg_shape)
+    # A HOST array may already contain wire descriptors in the compiled
+    # five-axis form. Blocking them again would fold the fractal axes into B.
+    if (
+        info.array_extent is not None
+        and info.shape is not None
+        and len(arg_shape) == len(info.shape) == 5
+        and tuple(arg_shape[1:]) == tuple(info.shape[1:])
+    ):
         return list(arg_shape)
     # A dynamic blocked batch can only come from logical [B, R, C]: the NZ
     # pass rejects dynamic leading extents at rank > 3. Entry code reads B
@@ -311,8 +315,6 @@ def _param_info_to_dict(info: _ParamInfo) -> dict[str, Any]:
         **({"c0": info.c0} if info.c0 is not None else {}),
         **({"is_distributed": True} if info.is_distributed else {}),
         **({"array_extent": info.array_extent} if info.array_extent is not None else {}),
-        **({"shape_symbols": list(info.shape_symbols)} if info.shape_symbols else {}),
-        **({"element_strides": list(info.element_strides)} if info.element_strides else {}),
     }
 
 
@@ -387,18 +389,8 @@ def _param_info_from_dict(d: dict[str, object]) -> _ParamInfo:
     extent = d.get("array_extent")
     if extent is not None and (type(extent) is not int or extent <= 0 or is_distributed or shape is None):
         raise ValueError("'array_extent' requires a positive length and a non-window tensor element")
-    symbols = d.get("shape_symbols", [])
-    strides = d.get("element_strides", [])
-    if not _is_int_list(symbols) or (symbols and (len(symbols) != len(shape or ()) or min(symbols) < 0)):
-        raise ValueError("'shape_symbols' must give one nonnegative ID per axis")
-    if not _is_int_list(strides) or (
-        strides and (extent is None or len(strides) != len(shape or ()) or min(strides) < 0)
-    ):
-        raise ValueError("'element_strides' must give one nonnegative stride per tensor array axis")
     return _ParamInfo(
         array_extent=extent,
-        shape_symbols=tuple(symbols),
-        element_strides=tuple(strides),
         is_distributed=is_distributed,
         name=name,
         direction=direction,
@@ -449,8 +441,6 @@ def _extract_func_param_infos(
     param_infos: list[_ParamInfo] = []
     output_indices: list[int] = []
 
-    has_arrays = host_entry and any(isinstance(param.type, TensorArrayType) for param in func.params)
-    symbol_ids: dict[int, int] = {}
     for i, (param, direction) in enumerate(zip(func.params, func.param_directions, strict=True)):
         param_type = param.type
         # MaterializeDistTensorCtx appends one input context per window after all public HOST parameters.
@@ -462,8 +452,6 @@ def _extract_func_param_infos(
         c0: int | None = None
 
         extent = None
-        symbols: tuple[int, ...] = ()
-        strides: tuple[int, ...] = ()
         if isinstance(param_type, TensorArrayType):
             if not host_entry:
                 raise TypeError(f"Tensor array parameter {param.name_hint!r} requires a HOST entry")
@@ -475,15 +463,6 @@ def _extract_func_param_infos(
             view = getattr(param_type, "tensor_view", None)
             layout = view.layout.name if view is not None else "ND"
             c0 = view.c0 if view is not None else None
-            if has_arrays and any(isinstance(dim, Var) for dim in param_type.shape):
-                symbols = tuple(
-                    symbol_ids.setdefault(dim.unique_id, len(symbol_ids) + 1) if isinstance(dim, Var) else 0
-                    for dim in param_type.shape
-                )
-            if extent is not None and view is not None and view.stride:
-                # A symbolic stride is checked against the bound layout, only
-                # concrete strides impose an exact descriptor pitch.
-                strides = tuple(dim.value if isinstance(dim, ConstInt) else 0 for dim in view.stride)
         elif isinstance(param_type, ScalarType):
             dtype = param_type.dtype
         elif isinstance(param_type, CommCtxType):
@@ -505,8 +484,6 @@ def _extract_func_param_infos(
                 c0=c0,
                 is_distributed=host_entry and isinstance(param_type, DistributedTensorType),
                 array_extent=extent,
-                shape_symbols=symbols,
-                element_strides=strides,
             )
         )
 

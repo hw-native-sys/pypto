@@ -67,6 +67,10 @@ def _param(name: str, shape: list[int], direction: ParamDirection = ParamDirecti
     return _ParamInfo(name=name, direction=direction, shape=shape, dtype=DataType.FP32)
 
 
+def _array_param(name: str, extent: int, local_shape: list[int]) -> _ParamInfo:
+    return _ParamInfo(name, ParamDirection.In, local_shape, DataType.FP32, array_extent=extent)
+
+
 def _fake_compiled(param_infos, output_indices):
     """A minimal stand-in for DistributedCompiledProgram used by DistributedWorker."""
     compiled = MagicMock(name="DistributedCompiledProgram")
@@ -132,6 +136,7 @@ class _FakeBuffer:
     def __init__(self, base: int, nbytes: int, *, host: bool = False, owner_worker_id: int = 0) -> None:
         self.nbytes = nbytes
         self.owner_worker_id = owner_worker_id
+        self.access = "READWRITE"
         self._backing = (ctypes.c_ubyte * nbytes)() if host else None
         self.base = ctypes.addressof(self._backing) if self._backing is not None else base
 
@@ -185,7 +190,6 @@ def patched_setup():
     simpler = ModuleType("simpler")
     simpler.__path__ = []
     task_interface = ModuleType("simpler.task_interface")
-    setattr(task_interface, "MAX_TENSOR_DIMS", 5)
     setattr(task_interface, "TaskArgs", MagicMock)
     setattr(task_interface, "DataType", SimpleNamespace(UINT8=object(), INT32=object()))
     setattr(task_interface, "RuntimeEnv", SimpleNamespace)
@@ -273,28 +277,38 @@ def _resident(
     return tensor
 
 
+@pytest.fixture
+def stack_wires(patched_setup, monkeypatch):
+    """Provide real descriptor geometry to the array validator without importing Simpler."""
+    backend = sys.modules["simpler.buffer"]
+    monkeypatch.setattr(backend, "Tensor", SimpleNamespace, raising=False)
+    monkeypatch.setattr(backend, "AccessMode", SimpleNamespace(READ="R", WRITE="W"))
+    monkeypatch.setattr("pypto.runtime.distributed_args._element_dtypes", lambda _info: (0,))
+
+    def wire(_worker, shard):
+        strides = torch.empty(shard.shape, device="meta").stride()
+        return SimpleNamespace(buffer=shard.buffer, shapes=shard.shape, strides=strides, dtype=0)
+
+    with patch.object(tensor_arg, "make_tensor_arg", wire):
+        yield wire
+
+
+@pytest.mark.usefixtures("stack_wires")
 def test_prepared_host_entry_receives_bound_shards_in_logical_order(patched_setup):
-    compiled = _fake_compiled([_param("w", [2, -1, 4])], [])
+    compiled = _fake_compiled([_array_param("w", 2, [-1, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
     worker = patched_setup["worker"]
-    _alloc_by_worker(worker, [_FakeBuffer(0x1000, 64), _FakeBuffer(0x2000, 64)])
-    wires = {0x1000: object(), 0x2000: object()}
+    buffers = _alloc_by_worker(worker, [_FakeBuffer(0x1000, 64), _FakeBuffer(0x2000, 64)])
 
     def submit(_worker, _entry, tensors, *_args, **_kwargs):
         bound = tensors["w"]
-        assert bound.shapes == (2, 4, 4)
-        assert bound[0] is wires[0x2000] and bound[1] is wires[0x1000]
-        with pytest.raises(IndexError):
-            _ = bound[-1]
-        with pytest.raises(TypeError):
-            _ = bound[0, 0:2]
+        assert isinstance(bound, tuple)
+        assert [item.shapes for item in bound] == [(4, 4), (4, 4)]
+        assert [item.buffer for item in bound] == buffers[::-1]
         return _ImmediateNativeHandle()
 
     patched_setup["submit_dispatch"].side_effect = submit
-    with (
-        patch.object(tensor_arg, "make_tensor_arg", lambda worker, shard: wires[shard.data_ptr]),
-        DistributedWorker(compiled) as rt,
-    ):
+    with DistributedWorker(compiled) as rt:
         stacked = rt.alloc_stacked_tensor(torch.zeros(2, 4, 4), worker_ids=[1, 0])
         rt.run(compiled, stacked)
     patched_setup["submit_dispatch"].assert_called_once()
@@ -372,25 +386,17 @@ class TestSetupOnce:
         rt.close()
 
 
-def test_tensor_array_frame_owns_ordered_bindings(patched_setup, monkeypatch):
+def test_tensor_array_frame_owns_ordered_bindings(patched_setup, stack_wires):
     """Two in-flight submissions retain separate snapshots even after list mutation."""
     from pypto.runtime import distributed_args  # noqa: PLC0415
 
     param = _ParamInfo("w", ParamDirection.In, [4], DataType.FP32, array_extent=2)
     compiled = _fake_compiled([param], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-    backend = sys.modules["simpler.buffer"]
-    monkeypatch.setattr(backend, "Tensor", SimpleNamespace, raising=False)
-    monkeypatch.setattr(backend, "AccessMode", SimpleNamespace(READ="R", WRITE="W"))
-    monkeypatch.setattr("pypto.runtime.distributed_args._element_dtypes", lambda _info: (0,))
-
-    def wire(_worker, shard):
-        return SimpleNamespace(buffer=shard.buffer, shapes=shard.shape, strides=(1,), dtype=0)
-
     submit = patched_setup["submit_dispatch"]
     handles = [_ControlledNativeHandle(), _ControlledNativeHandle()]
     submit.side_effect = handles
-    with patch.object(tensor_arg, "make_tensor_arg", wire), DistributedWorker(compiled) as rt:
+    with DistributedWorker(compiled) as rt:
         shards = [_resident(rt, (4,), worker_id=i) for i in [1, 0]]
         for shard in shards:
             assert shard.buffer is not None
@@ -399,7 +405,7 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, monkeypatch):
         with pytest.raises(TypeError, match="ordered list or tuple"):
             rt(torch.zeros(2, 4).share_memory_())
         with pytest.raises(ValueError, match="expects 2"):
-            rt([wire(None, shards[0])])
+            rt([stack_wires(None, shards[0])])
         submit.assert_not_called()
         first = rt.submit(compiled, stacked)
         try:
@@ -434,20 +440,20 @@ def test_tensor_array_frame_owns_ordered_bindings(patched_setup, monkeypatch):
         assert submit.call_count == 2
 
 
-def test_spmd_rejects_stacked_dense_parameter_before_submission(patched_setup):
-    """Only the SPMD input requires a dense descriptor, even in a mixed HOST entry."""
-    compiled = _fake_compiled([_param("other", [2, 4]), _param("x", [2, 4])], [])
+@pytest.mark.parametrize("spmd", [False, True])
+def test_stacked_tensor_requires_array_signature_before_submission(patched_setup, spmd):
+    compiled = _fake_compiled([_param("x", [2, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
-    entry = patched_setup["load_entry"].return_value[0]
-    entry._requires_spmd = True
-    entry._spmd_tensor_params = (1,)
+    patched_setup["load_entry"].return_value[0]._requires_spmd = spmd
     with DistributedWorker(compiled) as rt:
         stack = StackedDeviceTensor([_resident(rt, (4,), worker_id=i) for i in (0, 1)], (2, 4), [0, 1])
-        for dispatch in (rt.run, rt.submit):
-            with pytest.raises(TypeError, match=r"'x'.*StackedDeviceTensor.*pl\.Tensor.*pl\.Array"):
-                dispatch(compiled, stack, stack)
+        with patch.object(rt, "_next_dispatch_frame") as reserve:
+            for dispatch in (rt.run, rt.submit):
+                with pytest.raises(TypeError, match=r"'x'.*StackedDeviceTensor.*pl\.Array"):
+                    dispatch(compiled, stack)
+            reserve.assert_not_called()
         patched_setup["submit_dispatch"].assert_not_called()
-        rt.run(compiled, stack, torch.zeros(2, 4).share_memory_())
+        rt.run(compiled, torch.zeros(2, 4).share_memory_())
         patched_setup["submit_dispatch"].assert_called_once()
 
 
@@ -1107,7 +1113,7 @@ class TestPerCallValidation:
         owner.close()
 
     def test_rejects_stacked_tensor_with_raw_shard(self, patched_setup):
-        compiled = _fake_compiled([_param("a", [1, 128, 128])], [])
+        compiled = _fake_compiled([_array_param("a", 1, [128, 128])], [])
         rt = DistributedWorker(compiled)
         raw = DeviceTensor(0x1000, (128, 128), torch.float32)
         stacked = StackedDeviceTensor((raw,), (1, 128, 128), (0,))
@@ -1204,10 +1210,11 @@ class TestPerCallValidation:
         rt.close()
 
 
+@pytest.mark.usefixtures("stack_wires")
 class TestPreparedStackValidation:
     def test_reuses_stack_per_frame_while_rebinding_scalars(self, patched_setup):
         length = _ParamInfo("length", ParamDirection.In, None, DataType.INT32)
-        compiled = _fake_compiled([_param("x", [1, 4]), length], [])
+        compiled = _fake_compiled([_array_param("x", 1, [4]), length], [])
         natives = [_ControlledNativeHandle() for _ in range(4)]
         submit = patched_setup["submit_dispatch"]
         submit.side_effect = natives
@@ -1225,7 +1232,7 @@ class TestPreparedStackValidation:
                     handles.append(rt.submit(compiled, stacks[i % 2], i))
                     native.complete()
                     tensors = submit.call_args.args[2]
-                    assert tensors["x"][0] is stacks[i % 2].shards[0].buffer
+                    assert tensors["x"][0].buffer is stacks[i % 2].shards[0].buffer
                     lengths.append(tensors["length"])
                 assert lengths == [0, 1, 2, 3]
                 assert check.call_count == 2
@@ -1262,7 +1269,7 @@ class TestPreparedStackValidation:
             rt(StackedDeviceTensor([first, new_view], (2, 4, 4), [0, 1]))
 
     def test_exact_parameter_and_stack_identity_without_retaining_inputs(self, patched_setup):
-        info = _param("x", [1, -1])
+        info = _array_param("x", 1, [-1])
         with DistributedWorker(_fake_compiled([info], [])) as rt:
             shard = _resident(rt, (4,))
             stack = StackedDeviceTensor([shard], (1, 4), [0])
@@ -1276,7 +1283,7 @@ class TestPreparedStackValidation:
                 equal_stack = StackedDeviceTensor([shard], (1, 4), [0])
                 rt._bind_prepared_dispatch_arg(info, equal_stack)
                 assert check.call_count == 1
-                wrong = _param("x", [1, 5])
+                wrong = _array_param("x", 1, [5])
                 for _ in range(2):  # A failed metadata check must never populate the cache.
                     with pytest.raises(TypeError, match="expects shape"):
                         rt._bind_prepared_dispatch_arg(wrong, equal_stack)
@@ -1286,7 +1293,7 @@ class TestPreparedStackValidation:
             assert ref() is None
 
     def test_cached_stack_still_requires_ready_worker(self, patched_setup):
-        info = _param("x", [1, 4])
+        info = _array_param("x", 1, [4])
         with DistributedWorker(_fake_compiled([info], [])) as rt:
             stack = StackedDeviceTensor([_resident(rt, (4,))], (1, 4), [0])
             rt(stack)
@@ -1294,9 +1301,9 @@ class TestPreparedStackValidation:
                 rt._bind_prepared_dispatch_arg(info, stack)
 
     def test_mpi_shards_always_check_ownership(self, patched_setup):
-        info = _param("x", [1, 4])
+        info = _array_param("x", 1, [4])
         with DistributedWorker(_fake_compiled([info], [])) as rt:
-            buf = object()
+            buf = SimpleNamespace(access="READWRITE")
             shard = DeviceTensor._from_mpi((4,), torch.float32, buf, 0, rt._mpi_tensor_owner)
             rt._mpi_tensors[id(buf)] = shard
             stack = StackedDeviceTensor([shard], (1, 4), [0])
@@ -1622,7 +1629,7 @@ class TestDeviceMemoryApi:
 
 
 def _compiled_2cards():
-    compiled = _fake_compiled([_param("b", [2, 4, 4])], [])
+    compiled = _fake_compiled([_array_param("b", 2, [4, 4])], [])
     compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
     return compiled
 

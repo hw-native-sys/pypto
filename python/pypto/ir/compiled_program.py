@@ -106,8 +106,8 @@ from .param_info import arg_shape_as_declared as _arg_shape_as_declared
 
 # Type alias for arguments accepted by CompiledProgram.__call__().
 # Tensor params accept ``torch.Tensor`` (host), :class:`DeviceTensor`
-# (worker-resident — skips H2D/D2H, see ``pypto.runtime.DeviceTensor``), or, for
-# distributed programs, a :class:`StackedDeviceTensor` (per-card resident shards).
+# (worker-resident — skips H2D/D2H, see ``pypto.runtime.DeviceTensor``).
+# A prepared HOST array parameter accepts a StackedDeviceTensor of resident shards.
 # Scalar params accept Python primitives or ctypes scalars (which are
 # coerced to the correct ctypes type internally).
 _ResidentTensorArg: TypeAlias = DeviceTensor | StackedDeviceTensor
@@ -145,7 +145,7 @@ def _validate_fp4_carrier_shape(shape: Sequence[int], info: "_ParamInfo") -> Non
         )
 
 
-def _validate_resident_dtype(arg: DeviceTensor | StackedDeviceTensor, info: _ParamInfo) -> None:
+def _validate_resident_dtype(arg: DeviceTensor, info: _ParamInfo) -> None:
     """Check the mapped dtype, or the storage width of an unmapped NZ carrier."""
     expected_dtype = _to_torch_dtype(info.dtype)
     if expected_dtype is not None:
@@ -197,32 +197,16 @@ def _validate_device_tensor(arg: DeviceTensor, info: _ParamInfo) -> None:
 
 
 def _validate_stacked_tensor(arg: StackedDeviceTensor, info: _ParamInfo) -> None:
-    """Check a ``StackedDeviceTensor`` arg against IR parameter metadata.
-
-    The stacked tensor stands in for a ``[B, *tail]`` parameter the orchestrator
-    slices along its leading dimension, so its ``full_shape`` is validated the
-    same way as a :class:`DeviceTensor`'s shape: rank and every static dim must
-    agree; dynamic dims (``-1``) are skipped. Per-shard shapes and dtype
-    consistency are already enforced by ``StackedDeviceTensor.__init__``.
-
-    Raises:
-        TypeError: when ``full_shape`` rank/dims or dtype disagree with ``info``.
-    """
-    if info.shape is not None:
-        blocked_full_shape = _arg_shape_as_declared(arg.full_shape, info)
-        if len(info.shape) != len(blocked_full_shape):
-            raise TypeError(
-                f"Parameter {info.name!r} expects rank {len(info.shape)} "
-                f"(shape {tuple(info.shape)}); got StackedDeviceTensor full_shape {arg.full_shape}"
-            )
-        for expected_dim, actual_dim in zip(info.shape, blocked_full_shape, strict=True):
-            if expected_dim >= 0 and expected_dim != actual_dim:
-                raise TypeError(
-                    f"Parameter {info.name!r} expects shape {tuple(info.shape)}; "
-                    f"got StackedDeviceTensor full_shape {arg.full_shape}"
-                )
-    _validate_fp4_carrier_shape(arg.full_shape, info)
-    _validate_resident_dtype(arg, info)
+    """Validate the number of references and the common local shard type."""
+    if info.array_extent is None:
+        raise TypeError(f"StackedDeviceTensor requires a pl.Array parameter, got {info.name!r}")
+    if len(arg.shards) != info.array_extent:
+        raise ValueError(
+            f"Tensor array {info.name!r} expects {info.array_extent} elements, got {len(arg.shards)}"
+        )
+    # Construction guarantees equal shape and dtype for all shards. In particular,
+    # the number of shards never contributes to a local NZ batch dimension.
+    _validate_device_tensor(arg.shards[0], info)
 
 
 def _build_full_args(

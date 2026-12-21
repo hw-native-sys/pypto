@@ -9,7 +9,6 @@
 
 """Encode L3 argument pools and resolve external windows inside the active run."""
 
-from collections import Counter
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -155,14 +154,9 @@ def _element_dtypes(info: "ParamInfo") -> tuple[int, ...]:
 
 
 def _validate_element_layout(info: "ParamInfo", name: str, tensor: Any) -> None:
-    """Check the declared pitches and axis order without flattening a padded DEVICE view."""
+    """Check positive, non-overlapping strides in the declared axis order."""
     strides: tuple[int, ...] = tensor.strides
     shape: tuple[int, ...] = tensor.shapes
-    if info.element_strides and any(
-        required and required != actual
-        for required, actual in zip(info.element_strides, strides, strict=True)
-    ):
-        raise TypeError(f"{name} expects strides {info.element_strides}, got {strides}")
     axes = list(reversed(range(len(shape))))
     if info.layout in ("DN", "MX_B_DN") and len(axes) >= 2:
         axes[0], axes[1] = axes[1], axes[0]
@@ -172,6 +166,24 @@ def _validate_element_layout(info: "ParamInfo", name: str, tensor: Any) -> None:
         if stride <= 0 or (shape[axis] > 1 and stride < span):
             raise TypeError(f"{name} has invalid {info.layout} layout with strides {strides}")
         span += stride * (shape[axis] - 1)
+
+
+def _nz_element(info: "ParamInfo", name: str, tensor: Any) -> Any:
+    """Describe existing NZ bytes in blocked coordinates, preserving the view origin."""
+    from pypto.ir.param_info import arg_shape_as_declared  # noqa: PLC0415
+
+    shape = tuple(arg_shape_as_declared(tensor.shapes, info))
+    if len(shape) != 5:
+        raise TypeError(f"{name} expects a valid NZ shape, got {tensor.shapes}")
+    # Changing the descriptor cannot remove padding or convert ND data to NZ.
+    pitch = 1
+    for size, stride in zip(reversed(tensor.shapes), reversed(tensor.strides), strict=True):
+        if size > 1 and stride != pitch:
+            raise TypeError(f"{name} requires contiguous NZ storage, got strides {tensor.strides}")
+        pitch *= size
+    if shape == tensor.shapes:
+        return tensor
+    return tensor.buffer.tensor(shape, tensor.dtype, byte_offset=tensor.byte_offset)
 
 
 def bind_tensor_array(info: "ParamInfo", value: Any) -> tuple[Any, ...]:
@@ -189,26 +201,31 @@ def bind_tensor_array(info: "ParamInfo", value: Any) -> tuple[Any, ...]:
         )
     allowed = _element_dtypes(info)
     declared = info.shape or ()
+    blocked: list[Any] | None = [] if info.layout == "NZ" else None
     for rank, tensor in enumerate(elements):
         name = f"Tensor array {info.name!r} element {rank}"
         if not isinstance(tensor, Tensor):
             raise TypeError(f"{name} expects a registered Simpler Tensor, got {type(tensor).__name__}")
         if tensor.dtype not in allowed:
             raise TypeError(f"{name} expects dtype {info.dtype}, got wire dtype {tensor.dtype}")
+        if blocked is not None:
+            tensor = _nz_element(info, name, tensor)
+            blocked.append(tensor)
         shape = tensor.shapes
         if len(shape) != len(declared) or any(
             actual <= 0 or (required >= 0 and actual != required)
             for actual, required in zip(shape, declared, strict=True)
         ):
             raise TypeError(f"{name} expects shape {tuple(declared)}, got {shape}")
-        if rank and (shape != elements[0].shapes or tensor.dtype != elements[0].dtype):
+        first = blocked[0] if blocked is not None else elements[0]
+        if rank and (shape != first.shapes or tensor.dtype != first.dtype):
             raise TypeError(f"{name} must match the first element's bound shape and dtype")
         _validate_element_layout(info, name, tensor)
         if tensor.buffer.access == AccessMode.READ and info.direction != ParamDirection.In:
             raise ValueError(f"{name} requires writable storage for {info.direction.name}")
         if tensor.buffer.access == AccessMode.WRITE and info.direction != ParamDirection.Out:
             raise ValueError(f"{name} requires readable storage for {info.direction.name}")
-    return elements
+    return tuple(blocked) if blocked is not None else elements
 
 
 def bind_tensor_arrays(params: Sequence["ParamInfo"], tensors: dict[str, Any]) -> None:
@@ -216,40 +233,3 @@ def bind_tensor_arrays(params: Sequence["ParamInfo"], tensors: dict[str, Any]) -
     for info in params:
         if info.array_extent is not None:
             tensors[info.name] = bind_tensor_array(info, tensors.get(info.name))
-    validate_bound_shape_symbols(shape_symbol_checks(params), tensors)
-
-
-_ShapeCheck = tuple["ParamInfo", tuple[tuple[int, int], ...]]
-
-
-def shape_symbol_checks(params: Sequence["ParamInfo"]) -> tuple[_ShapeCheck, ...]:
-    """Select shared dynamic extents once per signature, retaining dense input rank checks."""
-    counts = Counter(symbol for p in params for symbol in p.shape_symbols if symbol)
-    checks: list[_ShapeCheck] = []
-    for info in params:
-        if not info.shape_symbols:
-            continue
-        axes = tuple(
-            (axis, symbol) for axis, symbol in enumerate(info.shape_symbols) if symbol and counts[symbol] > 1
-        )
-        # Array element rank was already checked at binding.
-        if axes or info.array_extent is None:
-            checks.append((info, axes))
-    return tuple(checks)
-
-
-def validate_bound_shape_symbols(checks: tuple[_ShapeCheck, ...], tensors: dict[str, Any]) -> None:
-    """Check shared dimensions against this invocation's actual shapes."""
-    symbols: dict[int, int] = {}
-    for info, axes in checks:
-        value = tensors[info.name]
-        shape = value[0].shapes if info.array_extent is not None else value.shapes
-        if len(shape) != len(info.shape_symbols):
-            raise TypeError(f"Parameter {info.name!r} expects rank {len(info.shape_symbols)}, got {shape}")
-        for axis, symbol in axes:
-            actual = shape[axis]
-            if symbols.setdefault(symbol, actual) != actual:
-                raise ValueError(
-                    f"Parameter {info.name!r} axis {axis} must share dynamic extent {symbols[symbol]}, "
-                    f"got {actual}"
-                )

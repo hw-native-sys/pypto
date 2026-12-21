@@ -704,7 +704,45 @@ def test_host_tensor_array_specialization_preserves_element_rank(tmp_path, spmd)
         reloaded(torch.zeros(2, M, N), torch.zeros(2, M, N))
 
 
-def test_host_tensor_array_dynamic_symbols_survive_replay(tmp_path):
+def test_host_specialization_requires_array_for_stacked_tensor():
+    from pypto.runtime import DeviceTensor, StackedDeviceTensor  # noqa: PLC0415
+
+    @jit.host
+    def host(x: pl.Tensor[[2, M, N], pl.FP32]):
+        return
+
+    shards = [DeviceTensor(0x1000 + i * 0x1000, (M, N), torch.float32) for i in (0, 1)]
+    with pytest.raises(TypeError, match=r"'x'.*StackedDeviceTensor.*pl\.Array"):
+        host.specialize(StackedDeviceTensor(shards, (2, M, N), [0, 1]))
+
+
+def test_host_tensor_array_nz_element_matches_chip_after_reload(tmp_path):
+    """The array extent is independent of the blocked local NZ shape."""
+
+    @jit
+    def chip(w: pl.Tensor[[32, 64], pl.BF16, pl.NZ]):
+        return
+
+    @jit.host
+    def host(w: pl.Array[2, pl.Tensor[[32, 64], pl.BF16, pl.NZ]]):
+        with pld.spmd(2):
+            chip(w[pld.rank_idx()])
+
+    compiled = compile_ir(
+        host.specialize(),
+        output_dir=str(tmp_path),
+        execution_mode=ExecutionMode.SIM,
+        skip_ptoas=True,
+        dump_passes=False,
+    )
+    for artifact in (compiled, DistributedCompiledProgram.from_dir(tmp_path)):
+        (info,) = artifact._get_metadata()[0]
+        assert info.array_extent == 2
+        assert info.layout == "NZ"
+        assert info.shape == (1, 4, 2, 16, 16)
+
+
+def test_host_tensor_array_dynamic_shape_survives_replay(tmp_path):
     rows = pl.dynamic("rows")
 
     @jit
@@ -731,7 +769,7 @@ def test_host_tensor_array_dynamic_symbols_survive_replay(tmp_path):
     reloaded = DistributedCompiledProgram.from_dir(tmp_path)
     state, out = reloaded._get_metadata()[0]
     assert state.shape == out.shape == (-1, N)
-    assert state.shape_symbols == out.shape_symbols == (1, 0)
+    assert state.array_extent == out.array_extent == 2
     # A worker permutation is part of the compiled HOST artifact's identity.
     source = tmp_path / "orchestration" / "host_orch.py"
     source.write_text(source.read_text().replace("[1, 0]", "[0, 1]"))

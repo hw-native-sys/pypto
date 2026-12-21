@@ -253,7 +253,7 @@ L3 replay 会把 `RunConfig` 中的运行时 DFX 字段透传到每个芯片派�
 ### 重载后重新绑定数组
 
 含 Tensor 数组的 HOST 签名使用 `distributed_meta.json` 的 schema 5。`array_extent`
-记录引用个数，元素的形状、Dtype、布局和方向单独记录。共享动态维度保留相等约束。
+记录引用个数，元素的形状、Dtype、布局和方向单独记录。动态维度记为 `-1`。
 入口摘要覆盖签名和生成的 HOST 源码，包括有序 Worker 列表。两者不匹配时加载失败。
 
 使用 `DistributedCompiledProgram.from_dir(...)` 重载后，在

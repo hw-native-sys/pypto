@@ -646,6 +646,12 @@ The positive integer extent and the complete element type participate in equalit
 hashing and serialization. Each element keeps its own buffer identity and view.
 The container has no shared MemRef. A selection has exactly the element rank.
 
+HOST branches and loop carries can select an entire array by reference. The
+generated HOST code keeps these aliases in the same tensor dictionary as the
+parameters. For NZ elements, blocking and stride materialization apply to the
+element type and its selections. The array extent stays independent of the
+blocked batch dimension.
+
 Only HOST orchestrators and their outlined HOST SPMD wrappers can accept the
 array. `pl.Out` and `pl.InOut` refer to existing element storage. Element rebinding,
 window elements, nested arrays and returning a whole array are unsupported.

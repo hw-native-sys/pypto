@@ -63,6 +63,12 @@ namespace codegen {
 namespace {
 constexpr const char kCommDomainHandlePrefix[] = "__";
 
+// A HOST array has one dictionary binding for the entire descriptor tuple.
+// Distributed windows have their own handle/slot path.
+bool IsHostTensorBinding(const ir::TypePtr& type) {
+  return ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type);
+}
+
 std::string HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) {
   return std::string(kCommDomainHandlePrefix) + scope->name_hint_;
 }
@@ -447,8 +453,7 @@ void DistributedCodegen::EmitExternalWindowArgs(const ir::FunctionPtr& func) {
       ++scalar_offset;
       emitter_.EmitLine(name + " = tensors[" + QuotePythonString(param->name_hint_) + "]");
     } else {
-      CHECK_SPAN(ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type), param->span_)
-          << "Unsupported HOST entry parameter";
+      CHECK_SPAN(IsHostTensorBinding(type), param->span_) << "Unsupported HOST entry parameter";
       if (name != param->name_hint_) {
         emitter_.EmitLine("tensors[" + QuotePythonString(name) + "] = tensors[" +
                           QuotePythonString(param->name_hint_) + "]");
@@ -592,10 +597,10 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // line is emitted before the rest of the body, so those temps are not
   // yet bound in the emitted Python at that point. Chip-level orchestrators
   // don't own comm allocations and skip this step.
-  std::optional<std::set<size_t>> spmd_tensor_params;
+  bool has_spmd = false;
   if (is_host) {
-    spmd_tensor_params = CollectHostOrchVarDefs(func);
-    if (spmd_tensor_params) {
+    has_spmd = CollectHostOrchVarDefs(func);
+    if (has_spmd) {
       emitter_.EmitLine("from simpler.task_interface import SpmdTaskArgs");
       emitter_.EmitLine(
           "from simpler.spmd import array_element, view_fields, "
@@ -621,12 +626,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (external) {
     emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
   }
-  if (spmd_tensor_params) {
-    emitter_.EmitLine(func->name_ + "._requires_spmd = True");
-    std::ostringstream indices;
-    for (auto index : *spmd_tensor_params) indices << index << ",";
-    emitter_.EmitLine(func->name_ + "._spmd_tensor_params = (" + indices.str() + ")");
-  }
+  if (has_spmd) emitter_.EmitLine(func->name_ + "._requires_spmd = True");
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
   if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
   if (has_internal_domains_) emitter_.EmitLine(func->name_ + "._has_internal_domains = True");
@@ -679,18 +679,12 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   };
   std::unordered_map<const ir::Var*, Registration> registrations;
   bool has_spmd = false;
-  std::vector<ir::ExprPtr> spmd_tensors;
   std::vector<std::vector<ir::VarPtr>> binding_tables;
 
  private:
   template <typename T>
   void CollectDispatch(const T& op) {
-    if (op->HasAttr(ir::kAttrWorkers)) {
-      has_spmd = true;
-      for (const auto& arg : op->args_) {
-        if (ir::IsA<ir::TensorType>(arg->GetType())) spmd_tensors.push_back(arg);
-      }
-    }
+    if (op->HasAttr(ir::kAttrWorkers)) has_spmd = true;
     if (op->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       binding_tables.push_back(op->template GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker));
     }
@@ -701,9 +695,9 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
 
 }  // namespace
 
-std::optional<std::set<size_t>> DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
+bool DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
   host_orch_var_defs_.clear();
-  if (!func->body_) return std::nullopt;
+  if (!func->body_) return false;
   HostOrchVarDefCollector collector(host_orch_var_defs_);
   collector.VisitStmt(func->body_);
 
@@ -736,17 +730,7 @@ std::optional<std::set<size_t>> DistributedCodegen::CollectHostOrchVarDefs(const
     lines.emplace_back("}");
   }
 
-  if (!collector.has_spmd) return std::nullopt;
-  // Only whole tensors captured by a group need dense descriptors. A separate
-  // HOST loop can still index an unrelated stack one shard at a time.
-  std::set<size_t> indices;
-  if (collector.spmd_tensors.empty()) return indices;
-  const auto sources = ir::return_lineage::TraceExprsToParamIndices(
-      collector.spmd_tensors, func->body_, func->params_, program_, std::nullopt, /*trace_if_merges=*/true);
-  for (auto index : sources) {
-    if (index) indices.insert(*index);
-  }
-  return indices;
+  return collector.has_spmd;
 }
 
 std::string DistributedCodegen::FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const {
@@ -1263,14 +1247,9 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
     return;
   }
 
-  // Tensor→tensor alias: ``t = kernel_param`` — emit as a tensors-dict
-  // reference so both names resolve via ``tensors[...]`` in the generated
-  // Python.  Bare Python names for tensors are invisible to the prepared
-  // runtime's tensor registry (issue #2180).
-  // Only plain TensorType (not DistributedTensorType) goes through the
-  // tensors dict; distributed tensors use window_buffer_ references.
-  if ((ir::As<ir::TensorType>(op->var_->GetType()) || ir::As<ir::TensorArrayType>(op->var_->GetType())) &&
-      ir::AsVarLike(op->value_)) {
+  // Alias the registry entry for both individual descriptors and arrays.
+  // A bare Python local would be invisible to later HOST dispatches (issue #2180).
+  if (IsHostTensorBinding(op->var_->GetType()) && ir::AsVarLike(op->value_)) {
     VisitExpr(op->value_);
     if (!current_expr_value_.empty()) {
       emitter_.EmitLine("tensors[\"" + var_name + "\"] = tensors[\"" + current_expr_value_ + "\"]");
@@ -1374,7 +1353,8 @@ bool DistributedCodegen::EmitBindings(const std::vector<ir::VarPtr>& targets,
     const auto name = SanitizeName(targets[i]->name_hint_);
     VisitExpr(values[i]);
     const auto value = std::exchange(current_expr_value_, "");
-    if (ir::AsTensorTypeLike(targets[i]->GetType())) {
+    const auto& type = targets[i]->GetType();
+    if (IsHostTensorBinding(type) || ir::IsA<ir::DistributedTensorType>(type)) {
       lhs << "tensors[\"" << name << "\"]";
       rhs << "tensors[\"" << value << "\"]";
     } else {

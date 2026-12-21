@@ -564,6 +564,10 @@ C++ 构造函数为 `TensorArrayType(extent, element_type)`。正整数长度和
 结构相等、哈希与序列化。元素保留自己的 Buffer 身份和视图，容器没有统一的 MemRef。
 取元素得到的 Tensor 与元素类型具有相同的维数。
 
+HOST 条件分支和循环携带值可以按引用选择整个数组。生成的 HOST 代码将这些别名和形参
+保存在同一个 Tensor 字典中。对于 NZ 元素，分块和步长具体化同时作用于元素类型及取出的
+Tensor，数组长度独立于分块后的批次维度。
+
 仅 HOST 编排函数及提取出的 HOST SPMD 包装函数可以接收该数组。
 `pl.Out` 和 `pl.InOut` 指向已有元素的存储。不支持替换元素引用、窗口元素、嵌套数组或
 返回整个数组。逻辑 Rank 的选取规则见 [HOST 下发](../passes/11-outline_cluster_scopes.md)。

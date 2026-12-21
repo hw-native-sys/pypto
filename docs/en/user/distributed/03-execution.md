@@ -245,16 +245,16 @@ with compiled.prepare() as rt:
 
 ## StackedDeviceTensor
 
-The prepared worker binds one Simpler descriptor per shard. `x[i]` selects
-the whole logical shard `i`. For example, with `worker_ids=[1, 0]` submit
-`x[0]` to worker 1 and `x[1]` to worker 0. The worker retains the full
-logical shape for dynamic extents. Partial trailing slices of a stack are
-unsupported.
+Declare the HOST parameter as `pl.Array[N, pl.Tensor[shape, dtype]]` for both
+worker loops and `pld.spmd`. Here `N` counts shards and `shape` describes one
+shard. The prepared worker binds one Simpler descriptor per shard. For
+example, with `worker_ids=[1, 0]` submit `x[0]` to worker 1 and `x[1]` to worker 0.
+A plain `pl.Tensor` parameter rejects a `StackedDeviceTensor`.
 
 Sharded across devices — obtained via `rt.alloc_stacked_tensor()`:
 
 ```python
-# Host tensor sharded along dim 0 — shard[i] lives on card i.
+# HOST weight parameter: pl.Array[4, pl.Tensor[[1024, 4096], pl.FP32]]
 with compiled.prepare() as rt:
     host_weights = torch.randn(4, 1024, 4096).contiguous()  # post-prepare host tensor
     stacked = rt.alloc_stacked_tensor(host_weights)

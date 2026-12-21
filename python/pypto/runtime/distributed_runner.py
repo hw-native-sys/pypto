@@ -53,8 +53,6 @@ from .distributed_args import (
     bind_tensor_array,
     entry_window_requirements,
     pack_window_args,
-    shape_symbol_checks,
-    validate_bound_shape_symbols,
 )
 from .rdma_config import normalize_rdma_config
 from .runner import (
@@ -128,7 +126,7 @@ class _ValidatedShards:
     param: ParamInfo
     source: weakref.ReferenceType[StackedDeviceTensor]
     allocation_keys: tuple[tuple[int, int], ...]
-    bound: _BoundShards | tuple[Any, ...]
+    bound: tuple[Any, ...]
 
     def owners_match(self, arg: StackedDeviceTensor, buffers: dict[tuple[int, int], Any]) -> bool:
         # A freed allocation can be replaced at the same address. Never compare
@@ -498,58 +496,20 @@ def _collect_program_swimlane(compiled: Any, dfx_base: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class _BoundShards:
-    """Wire descriptors in logical index order, independent of worker placement."""
-
-    shapes: tuple[int, ...]
-    shards: tuple[Any, ...]
-
-    def __getitem__(self, index: int) -> Any:
-        if type(index) is not int:
-            raise TypeError("Resident shards require a whole-shard integer index on the leading dimension")
-        if not 0 <= index < len(self.shards):
-            raise IndexError(f"shard index {index} out of range [0, {len(self.shards)})")
-        return self.shards[index]
-
-
-class _BoundHostRows(tuple[Any, ...]):
-    """Local HOST views whose full shape exceeds the CHIP descriptor rank."""
-
-    @property
-    def shapes(self) -> tuple[int, ...]:
-        return (len(self), *self[0].shapes)
-
-
 def _bind_host_tensor(worker: Any, tensor: torch.Tensor) -> Any:
     """Bind the complete CPU view, including padding between dense rows."""
-    from simpler.task_interface import MAX_TENSOR_DIMS  # noqa: PLC0415
-
     # The descriptor carries strides and an offset, but no lazy sign bit.
     if tensor.is_neg():
         raise ValueError(
             "HOST binding cannot represent a lazy negative view. Call resolve_neg() before sharing."
         )
-    if tensor.ndim <= MAX_TENSOR_DIMS and tensor.is_contiguous():
+    if tensor.is_contiguous():
         return tensor_arg.make_tensor_arg(worker, tensor)
 
     from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
 
     if tensor.device.type != "cpu" or tensor.layout != torch.strided:
         raise ValueError("HOST binding requires strided CPU storage")
-    if tensor.ndim == MAX_TENSOR_DIMS + 1:
-        # A stacked input (e.g. a decode cache) can exceed the CHIP rank by
-        # its leading axis. Bind the storage once and name the local views.
-        if tensor.size(0) == 0:
-            raise ValueError("HOST shard binding requires nonempty strided CPU storage")
-        shape, strides = tuple(tensor.shape[1:]), tensor.stride()[1:]
-        dtype = torch_dtype_to_datatype(tensor.dtype).value
-        first = worker.make_tensor_arg(tensor, shapes=shape, strides=strides, dtype=dtype)
-        step = tensor.stride(0) * tensor.element_size()
-        return _BoundHostRows(
-            first.buffer.tensor(shape, dtype, strides=strides, byte_offset=first.byte_offset + r * step)
-            for r in range(tensor.size(0))
-        )
     return worker.make_tensor_arg(
         tensor,
         shapes=tuple(tensor.shape),
@@ -2232,9 +2192,7 @@ class DistributedWorker(Worker):
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "param_infos": tuple(infos),
-                    "spmd_tensor_params": tuple(getattr(entry_fn, "_spmd_tensor_params", ())),
                     "has_arrays": any(p.array_extent is not None for p in infos),
-                    "shape_checks": shape_symbol_checks(infos),
                     "device_nums": len(prog._distributed_config.device_ids),
                     "domain_prefix": f"p{program_index}:" if _uses_internal_domains(entry_fn) else "",
                 }
@@ -3138,11 +3096,10 @@ class DistributedWorker(Worker):
         The leading dimension of *host* is the stack/shard dimension: shard ``i``
         (``host[i]``, shape ``host.shape[1:]``) is uploaded to worker
         ``worker_ids[i]`` and stays resident for the worker's lifetime. Pass the
-        returned :class:`~pypto.runtime.StackedDeviceTensor` in place of *host*
-        for a leading-dim-sharded program parameter (a ``[B, *tail]`` tensor the
-        orchestrator slices per rank: ``for r in range(world_size):
-        child(x[r], device=...)``). The runtime binds the wire descriptor for each shard before
-        submission. The generated HOST entry indexes the descriptors in logical
+        returned :class:`~pypto.runtime.StackedDeviceTensor` to a HOST parameter
+        declared as ``pl.Array[B, pl.Tensor[...]]``. Both ordinary loops and
+        ``pld.spmd`` use the same array signature. The runtime binds each shard
+        before submission. The generated HOST entry indexes descriptors in logical
         order and reuses the resident data without an H2D upload.
 
         Args:
@@ -3326,6 +3283,8 @@ class DistributedWorker(Worker):
           outputs back directly from the tensor — no ``copy_from`` needed.
         - a worker-resident :class:`~pypto.runtime.DeviceTensor` (e.g. a static
           weight from :meth:`alloc_tensor`) or a simpler ``Tensor``.
+        - for ``pl.Array[N, pl.Tensor[...]]``, a :class:`StackedDeviceTensor`
+          or an ordered sequence of N Simpler descriptors.
 
         A non-shared ``torch.Tensor`` is rejected: a buffer allocated after the
         fork is invisible to the chip worker.
@@ -3394,7 +3353,7 @@ class DistributedWorker(Worker):
 
     def _bind_prepared_stack(
         self, info: ParamInfo, arg: StackedDeviceTensor, slot_id: int
-    ) -> _BoundShards | tuple[Any, ...]:
+    ) -> tuple[Any, ...]:
         """Reuse validated descriptors only while the original allocations are live."""
         keys = None
         if type(arg) is StackedDeviceTensor and type(info) is ParamInfo:
@@ -3408,23 +3367,13 @@ class DistributedWorker(Worker):
             else:
                 keys = self._local_shard_keys(arg)
 
-        from pypto.ir.compiled_program import (  # noqa: PLC0415
-            _validate_device_tensor,
-            _validate_stacked_tensor,
-        )
+        from pypto.ir.compiled_program import _validate_stacked_tensor  # noqa: PLC0415
 
         if keys is None:
             self._validate_shard_owners(info.name, arg)
-        if info.array_extent is not None:
-            _validate_device_tensor(arg.shards[0], info)
-        else:
-            _validate_stacked_tensor(arg, info)
+        _validate_stacked_tensor(arg, info)
         shards = tuple(tensor_arg.make_tensor_arg(self._w, shard) for shard in arg.shards)
-        bound = (
-            bind_tensor_array(info, shards)
-            if info.array_extent is not None
-            else _BoundShards(arg.full_shape, shards)
-        )
+        bound = bind_tensor_array(info, shards)
         if keys is not None:
             self._validated_shards[slot_id, id(info)] = _ValidatedShards(info, weakref.ref(arg), keys, bound)
         return bound
@@ -3494,14 +3443,13 @@ class DistributedWorker(Worker):
                 f"got {len(args)}. Parameters: {[p.name for p in param_infos]}"
             )
 
-        # A group slices a dense descriptor by stride. Resident shards have
-        # independent buffers, so they must enter the group as a tensor array.
-        for index in state["spmd_tensor_params"]:
-            if isinstance(args[index], StackedDeviceTensor):
+        # Check the signature before reserving a frame, regardless of how HOST
+        # control flow selects a shard or dispatches it.
+        for info, arg in zip(param_infos, args, strict=True):
+            if info.array_extent is None and isinstance(arg, StackedDeviceTensor):
                 raise TypeError(
-                    f"Parameter {param_infos[index].name!r} received a StackedDeviceTensor "
-                    "for a pl.Tensor used by pld.spmd(). Declare it as pl.Array[N, pl.Tensor[...]] "
-                    "with one element per logical rank."
+                    f"Parameter {info.name!r} received a StackedDeviceTensor. "
+                    "Declare it as pl.Array[N, pl.Tensor[...]] with one element per shard."
                 )
 
         _ring_config.check_compatible(self._ring_config, config)
@@ -3545,8 +3493,6 @@ class DistributedWorker(Worker):
                         tensors[info.name] = arg
                         continue
                     tensors[info.name] = self._bind_prepared_dispatch_arg(info, arg, frame.slot_id)
-                if state["shape_checks"]:
-                    validate_bound_shape_symbols(state["shape_checks"], tensors)
 
                 predecessor = self._domain_predecessor(frame, state["domain_prefix"])
                 if predecessor is not None:

@@ -127,33 +127,34 @@ with compiled.prepare() as rt:
 都接受由已注册的 Simpler Tensor 组成的列表或元组。单个堆叠 CPU Tensor 或裸设备指针
 缺少数组所需的元素绑定。
 
+对于 `pl.Array[2, pl.Tensor[[32, 64], pl.FP16, pl.NZ]]`，上传前需分别把每个矩阵按
+[NZ 顺序](passes/17-block_nz_tensor_views.md) 排列。每个描述符可以使用逻辑形状
+`[32, 64]` 或分块形状 `[1, 4, 2, 16, 16]`。绑定要求存储连续，保留 Buffer 和字节偏移，
+只调整描述符的形状与步长，原始字节保持不变。重载编译产物后，两个数组元素仍分别绑定。
+
 每次提交按逻辑 Rank 顺序保存描述符序列的快照。后续修改列表不会改变已接受任务的目标。
 调用方须将已注册的存储保留到运行完成，并为并发写入提供独立的 Buffer。Simpler 在提交
 Group 时按目标 Worker 校验分配身份。执行使用本机 mailbox 传输，`pld.spmd` 需要支持
 `SpmdTaskArgs` 的运行时。
 
-Worker 在进入 HOST 回调前绑定 CPU 视图、设备分片和保序 Token。在 `pld.spmd` 中使用
-`StackedDeviceTensor` 时，将对应形参声明为 `pl.Array[N, pl.Tensor[...]]`。
-如果将 `StackedDeviceTensor` 传给 Group 捕获的普通 `pl.Tensor` 形参，
-`run` 和 `submit` 会在进入 HOST 回调前抛出 `TypeError`。对于仅在普通 Worker
-循环中按索引读取整个分片的形参，仍可传入 `StackedDeviceTensor`。
+Worker 在进入 HOST 回调前绑定 CPU 视图、设备分片和保序 Token。普通 HOST 循环和
+`pld.spmd` 都要求将接收 `StackedDeviceTensor` 的形参声明为 `pl.Array[N, pl.Tensor[...]]`。
+若传给普通 `pl.Tensor` 形参，`run` 和 `submit` 在分配派发帧前抛出 `TypeError`。
+迁移常驻权重时，将 `pl.Tensor[[N, R, C], dtype]` 改为
+`pl.Array[N, pl.Tensor[[R, C], dtype]]` 并重新编译，保留原有的 `weights[r]` 索引。
 
-Worker 按逻辑 Rank 顺序把分片绑定为 Simpler Tensor 元组。对于 `weights[r]`，
-生成的代码将整个元组直接传给 `SpmdTaskArgs.add_tensor`。
+Worker 按逻辑 Rank 顺序把分片绑定为 Simpler Tensor 元组。同一数组的各分片必须具有相同的
+形状和 Dtype，包括动态维度的实际大小。对于 `weights[r]`，生成的代码将整个元组直接传给
+`SpmdTaskArgs.add_tensor`。
 
 当 CHIP 的标量参数绑定到 `pld.rank_idx()` 时，HOST 调用一次
 `SpmdTaskArgs.add_scalar`，传入由逻辑 Rank 组成的常量元组。
 对于 Worker 列表 `[3, 1]`，元组 `(0, 1)` 将 0 传给 Worker 3，将 1 传给
 Worker 1。共享标量在每个成员的参数列表中占一个槽位。
 
-对于包含数组的签名，Worker 在准备阶段找出每个共享动态维度出现的位置。
-每次调用 HOST 前都会比较这些位置本次绑定的实际大小，即使常驻分片复用了描述符也要检查。
-例如，权重元素和稠密输入都使用动态维度 `K` 时，两者本轮的 `K` 必须相等。
-只出现一次的维度无需比较。
-
-对于稠密的 `pl.Tensor`，`x[r]` 向同一接口传入原始描述符、本地形状、步长和包含填充的
-行间字节距离。如果 CPU Tensor 的维数比 CHIP 描述符上限多一维，Worker 会在同一存储上
-为各行建立本地视图并绑定为元组。一般的仿射切片按本次绑定的形状和步长计算。
+对于稠密的 `pl.Tensor`，`x[r]` 向 `SpmdTaskArgs.add_tensor` 传入原始描述符、本地形状、步长和包含填充的
+行间字节距离。六维 HOST Tensor 仍绑定为一个描述符，构造 Group 时将选中的五维视图形状
+和步长传给 `add_tensor`。一般的仿射切片按本次绑定的形状和步长计算，BOOL 每个元素占一字节。
 仅负责下发的代码直接调用 Simpler，回调中无需对 Torch Tensor 做切片。
 
 `node.graph_build` 只计量绑定完成后的回调。若要同时衡量绑定和执行的开销，

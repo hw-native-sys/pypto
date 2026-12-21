@@ -613,14 +613,14 @@ def test_bound_tensor_array_keeps_descriptor_identity_and_dynamic_shape():
     from simpler.task_interface import DataType  # noqa: PLC0415
 
     params = (
-        ParamInfo("w", ParamDirection.In, [-1, 4], PyPTOType.FP32, array_extent=2, shape_symbols=(1, 0)),
-        ParamInfo("x", ParamDirection.In, [-1], PyPTOType.FP32, shape_symbols=(1,)),
+        ParamInfo("w", ParamDirection.In, [-1, 4], PyPTOType.FP32, array_extent=2),
+        ParamInfo("x", ParamDirection.In, [-1], PyPTOType.FP32),
     )
     store = create_host_shared_buffer(256, mint_owner_instance_id(), 1, access=AccessMode.READ)
     try:
         a = store.tensor(shapes=(2, 4), dtype=DataType.FLOAT32, byte_offset=16)
         b = store.tensor(shapes=(2, 4), dtype=DataType.FLOAT32, byte_offset=64)
-        shared = store.tensor(shapes=(2,), dtype=DataType.FLOAT32)
+        shared = store.tensor(shapes=(3,), dtype=DataType.FLOAT32)
         supplied = [b, a]
         entry = MagicMock()
         host = SimplerHostCallable(entry, None, ("w", "x"), {}, {}, frozenset(), "test", False, params)
@@ -631,6 +631,7 @@ def test_bound_tensor_array_keeps_descriptor_identity_and_dynamic_shape():
         callback(SimpleNamespace(), None, None)
         bound = entry.call_args.kwargs["tensors"]["w"]
         assert bound[0] is b and bound[1] is a
+        assert entry.call_args.kwargs["tensors"]["x"] is shared
         with pytest.raises(TypeError, match="dtype"):
             bind_tensor_arrays(params, {"w": [a, store.tensor(shapes=(2, 4), dtype=DataType.FLOAT16)]})
         with pytest.raises(TypeError, match="bound shape"):
@@ -638,8 +639,6 @@ def test_bound_tensor_array_keeps_descriptor_identity_and_dynamic_shape():
         with pytest.raises(TypeError, match="layout"):
             non_nd = store.tensor(shapes=(2, 4), dtype=DataType.FLOAT32, strides=(1, 2))
             bind_tensor_arrays(params, {"w": [a, non_nd]})
-        with pytest.raises(ValueError, match="dynamic extent"):
-            bind_tensor_arrays(params, {"w": [a, b], "x": store.tensor((3,), DataType.FLOAT32)})
         with pytest.raises(TypeError, match="registered Simpler Tensor"):
             bind_tensor_arrays(params, {"w": [a, 4096]})
         out = ParamInfo("out", ParamDirection.Out, [2, 4], PyPTOType.FP32, array_extent=2)
@@ -649,7 +648,46 @@ def test_bound_tensor_array_keeps_descriptor_identity_and_dynamic_shape():
         store.close()
 
 
-def test_spmd_rank_selection_precedes_wire_dimension_limit():
+@pytest.mark.parametrize("batch", [None, 3])
+def test_tensor_array_nz_rebinds_logical_shape_without_changing_storage(batch):
+    from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    logical = (32, 64) if batch is None else (batch, 32, 64)
+    blocked = (batch or 1, 4, 2, 16, 16)
+    param = ParamInfo(
+        "w",
+        ParamDirection.In,
+        (1 if batch is None else -1, *blocked[1:]),
+        PyPTOType.BF16,
+        layout="NZ",
+        array_extent=2,
+    )
+    store = create_host_shared_buffer(32768, mint_owner_instance_id(), 1)
+    try:
+        # The bytes are already NZ. Only the descriptor changes, once, at binding time.
+        a = store.tensor(logical, DataType.BFLOAT16, byte_offset=32)
+        b = store.tensor(blocked, DataType.BFLOAT16, byte_offset=16384)
+        tensors = {"w": [a, b]}
+        bind_tensor_arrays([param], tensors)
+        first, second = tensors["w"]
+        assert first.shapes == blocked and first.strides == (2048, 512, 256, 16, 1)
+        assert first.buffer == a.buffer and first.byte_offset == 32
+        assert second is b
+        assert a.shapes == logical
+        if batch is None:
+            padded = store.tensor((32, 64), DataType.BFLOAT16, strides=(80, 1))
+            with pytest.raises(TypeError, match="contiguous"):
+                bind_tensor_arrays([param], {"w": [padded, b]})
+        else:
+            wrong_batch = store.tensor((2, 32, 64), DataType.BFLOAT16)
+            with pytest.raises(TypeError, match="bound shape"):
+                bind_tensor_arrays([param], {"w": [a, wrong_batch]})
+    finally:
+        store.close()
+
+
+def test_six_dimensional_host_tensor_keeps_full_view_and_multi_axis_indexing():
     from pypto.runtime.distributed_runner import _bind_host_tensor  # noqa: PLC0415
     from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited  # noqa: PLC0415
 
@@ -663,7 +701,9 @@ def test_spmd_rank_selection_precedes_wire_dimension_limit():
     bound = _bind_host_tensor(worker, source)
     worker.make_tensor_arg.assert_called_once()
     assert bound.shapes == tuple(source.shape)
-    assert isinstance(bound, tuple)
+    assert bound.strides == source.stride()
+    assert bound[1, 2, :, :, 0, :].shapes == (2, 4, 8)
+    assert bound[1, 2, :, :, 0, :].byte_offset == source[1, 2].data_ptr() - storage.data_ptr()
     assert bound[0].byte_offset == storage[0].nbytes
     assert bound[1].byte_offset == 2 * storage[0].nbytes
     assert bound[1].shapes == tuple(source.shape[1:])

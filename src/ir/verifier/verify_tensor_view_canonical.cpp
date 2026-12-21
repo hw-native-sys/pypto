@@ -33,7 +33,7 @@ namespace {
 
 /// Walks every Var/IterArg/Call/Submit/Function-param/return type reachable from a
 /// program and asserts the tensor-like canonical-view invariant on each
-/// TensorType / DistributedTensorType (including nested TupleTypes).
+/// TensorType / DistributedTensorType (including elements of tuples and HOST tensor arrays).
 class TensorViewCanonicalVisitor : public IRVisitor {
  public:
   TensorViewCanonicalVisitor(std::vector<Diagnostic>& diagnostics, std::string func_name,
@@ -46,6 +46,8 @@ class TensorViewCanonicalVisitor : public IRVisitor {
     if (!type) return;
     if (auto tensor_type = AsTensorTypeLike(type)) {
       CheckTensorType(tensor_type, span);
+    } else if (auto array = As<TensorArrayType>(type)) {
+      CheckTensorType(array->element_type_, span);
     } else if (auto tuple_type = As<TupleType>(type)) {
       for (const auto& sub : tuple_type->types_) {
         CheckType(sub, span);

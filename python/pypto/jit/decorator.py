@@ -864,6 +864,11 @@ class JITFunction:
                         )
                     tensor_meta[name] = array
                     continue
+                if isinstance(value, StackedDeviceTensor):
+                    raise TypeError(
+                        f"Parameter {name!r} received a StackedDeviceTensor. "
+                        "Declare it as pl.Array[N, pl.Tensor[...]] with one element per shard."
+                    )
             if isinstance(value, DomainTensor):
                 from pypto.language.distributed.typing import DistributedTensor  # noqa: PLC0415
 

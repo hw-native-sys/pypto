@@ -194,14 +194,15 @@ with compiled.prepare() as rt:
 
 ## StackedDeviceTensor
 
-预先创建的 Worker 为每个分片绑定一个 Simpler 描述符。`x[i]` 选取逻辑分片 `i` 的全部数据。
-例如，指定 `worker_ids=[1, 0]` 时，将 `x[0]` 提交给 Worker 1，将 `x[1]` 提交给 Worker 0。
-Worker 保留完整的逻辑形状以恢复动态维度。堆叠张量不支持对尾部维度取局部切片。
+普通 Worker 循环和 `pld.spmd` 都要求将 HOST 形参声明为 `pl.Array[N, pl.Tensor[shape, dtype]]`。
+其中 `N` 是分片数量，`shape` 描述单个分片。预先创建的 Worker 为每个分片绑定一个 Simpler
+描述符。例如，指定 `worker_ids=[1, 0]` 时，将 `x[0]` 提交给 Worker 1，将 `x[1]` 提交给
+Worker 0。普通 `pl.Tensor` 形参拒绝接收 `StackedDeviceTensor`。
 
 跨设备分片——通过 `rt.alloc_stacked_tensor()` 获得：
 
 ```python
-# Host 张量沿 dim 0 分片——分片[i] 存在卡 i 上。
+# HOST weight parameter: pl.Array[4, pl.Tensor[[1024, 4096], pl.FP32]]
 with compiled.prepare() as rt:
     host_weights = torch.randn(4, 1024, 4096).contiguous()  # prepare() 后的 host 张量
     stacked = rt.alloc_stacked_tensor(host_weights)
