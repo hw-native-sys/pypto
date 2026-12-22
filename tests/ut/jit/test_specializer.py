@@ -2119,6 +2119,107 @@ class TestVariableRebinding:
         assert namespace["f"](False, True) == 2
         assert namespace["f"](False, False) == 3
 
+    @pytest.mark.parametrize("jump", ["break", "continue"])
+    def test_branch_join_precedes_loop_jump(self, jump: str):
+        source = f"""
+            def f(flag, mode):
+                for i in range(2):
+                    if flag:
+                        out = 1
+                        if True or mode == 2:
+                            out = 2
+                        {jump}
+                    else:
+                        out = 3
+                    use(out)
+                return out
+        """
+        transformed = self._transform(source)
+        branch = next(node for node in ast.walk(ast.parse(transformed)) if isinstance(node, ast.If))
+        assert ast.unparse(branch.body[-1]) == jump
+        namespace: dict[str, Any] = {"use": lambda x: x}
+        exec(transformed, namespace)
+        assert namespace["f"](True, 0) == 2
+        assert namespace["f"](False, 0) == 3
+
+    def test_selected_result_escapes_manual_scope(self):
+        source = """
+            def f(mode):
+                if mode == 1:
+                    with pl.manual_scope():
+                        n = 1
+                        if True or mode == 2:
+                            n = 3
+                else:
+                    n = 5
+                return n
+        """
+        namespace: dict[str, Any] = {"pl": SimpleNamespace(manual_scope=nullcontext)}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](1) == 3
+        assert namespace["f"](0) == 5
+
+    def test_branch_result_used_only_by_shape(self):
+        """A generated tensor.dim can be the only read of a branch result."""
+        source = """
+            def f(flag, mode, x, y):
+                if flag:
+                    item = x
+                    if True or mode == 2:
+                        item = y
+                else:
+                    item = x
+                return item.shape[0]
+        """
+        meta = TensorMeta((64, 128), DataType.FP32)
+        transformed = self._transform(source, tensor_meta={"x": meta, "y": meta})
+        namespace: dict[str, Any] = {
+            "pl": SimpleNamespace(tensor=SimpleNamespace(dim=lambda tensor, axis: tensor[axis]))
+        }
+        exec(transformed, namespace)
+        for flag in (True, False):
+            assert namespace["f"](flag, 0, (64, 128), (64, 128)) == 64
+
+    def test_selected_write_feeds_next_while_condition(self):
+        """The condition may be the only read of a value from a sibling loop."""
+        source = """
+            def f(mode):
+                for i in range(1):
+                    n = 1
+                step = 0
+                while n < 3 and step < 4:
+                    if True or mode == 2:
+                        n = 3
+                    step = step + 1
+                return step
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0) == 1
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "for i in range(1): n = 1",
+            "for i, (v,) in pl.range(1, init_values=(0,)): n = pl.yield_(v + 1)",
+        ],
+    )
+    def test_selected_write_preserves_value_when_next_loop_is_empty(self, setup: str):
+        source = f"""
+            def f(trips):
+                {setup}
+                for j in range(trips):
+                    if True or trips == 2:
+                        n = 3
+                return n
+        """
+        namespace: dict[str, Any] = {
+            "pl": SimpleNamespace(range=lambda count, init_values: [(0, init_values)], yield_=lambda x: x)
+        }
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0) == 1
+        assert namespace["f"](1) == 3
+
     def test_dead_guard_does_not_read_empty_sibling_loop_local(self):
         source = """
             def f():
