@@ -56,6 +56,10 @@ REGISTER_ORCHESTRATION_OP(array_create, ("array.create")) {
   CHECK(extent_const) << "array.create extent must be a compile-time ConstInt";
 
   std::string result_var = codegen.GetCurrentResultTarget();
+  // An unbound creation has no storage to initialize and no other side effects.
+  if (result_var.empty()) {
+    return "";
+  }
   // TASK_ID is opaque, not numeric — emit ``TaskId`` rather than letting
   // ``DataType::ToCTypeString`` fall through to its "unknown" default.
   const bool is_task_id = array_type->dtype_ == DataType::TASK_ID;

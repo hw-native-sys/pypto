@@ -681,6 +681,21 @@ def _compile_orch(program_cls) -> str:
 
 
 @pytest.mark.parametrize("dtype", ["INT32", "TASK_ID"])
+def test_orch_ignored_array_create(dtype: str):
+    """A standalone array creation must not emit an unnamed array or an initializer."""
+    prog = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16], pl.INT32]):
+        pl.array.create(4, pl.{dtype})
+""")
+    code = _compile_orch(prog)
+    assert not re.search(r"(?:TaskId|int32_t)\s*\[4\]", code), code
+    assert "__init_i" not in code, code
+
+
+@pytest.mark.parametrize("dtype", ["INT32", "TASK_ID"])
 def test_orch_ignored_inline_array_read(dtype: str):
     """Inlining an ignored return keeps the array lookup but has no local to declare."""
     prog = pl.parse_program(f"""
