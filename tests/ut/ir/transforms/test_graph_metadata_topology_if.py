@@ -491,7 +491,9 @@ def test_graph_hoists_division_with_unconditional_positive_clamp(then_prelude, o
         # Check the divisor of the hoisted operation itself. A division inside
         # the clamp (e.g. by 256) cannot satisfy the assertion on its own.
         assignments = [s for s in main.body.stmts if isinstance(s, ir.AssignStmt)]
-        (divisor,) = (s.value.right for s in assignments if isinstance(s.value, operation))
+        (hoisted,) = (s.value for s in assignments if isinstance(s.value, (ir.FloorDiv, ir.FloorMod)))
+        assert isinstance(hoisted, operation)
+        divisor = hoisted.right
         if isinstance(divisor, ir.Var):
             # Bare aliases disappear when the caller reconstructs the expression.
             (clamp,) = (s.value for s in assignments if s.var.same_as(divisor))
