@@ -2142,6 +2142,32 @@ class TestVariableRebinding:
         assert namespace["f"](True, 0) == 2
         assert namespace["f"](False, 0) == 3
 
+    @pytest.mark.parametrize("wrapper", [None, "manual_scope", "scope"])
+    def test_branch_join_keeps_outlined_tile_private(self, wrapper):
+        def kernel(input_name: str, rebind: bool) -> str:
+            body = (
+                f"with pl.at(level=pl.Level.CORE_GROUP):\n    tile = pl.load({input_name}, [0, 0], [8, 8])\n"
+            )
+            if rebind:
+                body += "    tile = pl.add(tile, tile)\n"
+            body += "    pl.store(tile, [0, 0], out)\n"
+            if wrapper:
+                return f"with pl.{wrapper}():\n" + textwrap.indent(body, "    ")
+            return body
+
+        source = (
+            "def f(flag, x, y, out):\n    if flag:\n"
+            + textwrap.indent(kernel("x", True), "        ")
+            + "    else:\n"
+            + textwrap.indent(kernel("y", False), "        ")
+            + textwrap.indent(kernel("x", False), "    ")
+            + "    return out\n"
+        )
+        tree = ast.parse(self._transform(source))
+        branch = next(node for node in ast.walk(tree) if isinstance(node, ast.If))
+        for arm in (branch.body, branch.orelse):
+            assert len(arm) == 1 and isinstance(arm[0], ast.With)
+
     def test_selected_result_escapes_manual_scope(self):
         source = """
             def f(mode):

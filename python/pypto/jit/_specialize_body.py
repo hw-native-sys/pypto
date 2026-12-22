@@ -15,7 +15,7 @@ and rebinding rules stay aligned with emitted source.
 """
 
 import ast
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pypto.language.diagnostics import ParserError
@@ -1186,15 +1186,27 @@ class BodyTransformer(ast.NodeTransformer):
             assignment.value = value
         return self._visit_scoped_body(selected)
 
+    @classmethod
+    def _runtime_writes(cls, body: Iterable[ast.stmt]) -> set[str]:
+        """Collect definite writes without crossing an outlined kernel boundary."""
+        written: set[str] = set()
+        for stmt in body:
+            if isinstance(stmt, ast.With) and _with_scope_names(stmt) <= {"scope", "manual_scope"}:
+                written.update(cls._runtime_writes(stmt.body))
+            elif isinstance(stmt, ast.If) and stmt.orelse:
+                written.update(cls._runtime_writes(stmt.body) & cls._runtime_writes(stmt.orelse))
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                for target in targets:
+                    written.update(cls._names_by_ctx(target, ast.Store))
+        return written
+
     def _branch_results(self, before: set[str], body: list[ast.stmt]) -> dict[str, str | int]:
         """Capture each new local's final alias or folded dimension at branch exit."""
         results: dict[str, str | int] = {}
         # A transparent scope can export a value even though the assignment
         # sits one level deeper. Conditional and zero-trip writes do not count.
-        exported: set[str] = set()
-        scopes: list[ast.stmt] = [stmt for stmt in body if isinstance(stmt, ast.With)]
-        if scopes:
-            self._collect_upward_exposed(scopes, exported, set(), may_skip_loops=True)
+        exported = self._runtime_writes(stmt for stmt in body if isinstance(stmt, ast.With))
         for name in self._assign_count.keys() - before:
             alias = self._var_renames.get(name, name)
             if self._assign_depth[name] != self._scope_depth and alias not in exported:
