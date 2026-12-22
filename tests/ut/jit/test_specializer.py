@@ -4026,6 +4026,91 @@ def test_decisive_boolean_operand_preserves_selected_graph_capture(partitions: i
     assert dependency.same_as(graph.attrs["task_id_var"])
 
 
+def test_mixed_guard_replaces_folded_dimension_at_function_scope():
+    source = """
+        def select(x, mode, width):
+            n = x.shape[0]
+            if True or mode == 2:
+                n = width
+            return n
+    """
+    tree = BodyTransformer({"x": TensorMeta((64,), DataType.FP32)}, set()).visit(
+        ast.parse(textwrap.dedent(source))
+    )
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    assert namespace["select"](None, 3, 17) == 17
+
+
+def test_selected_guard_replaces_branch_local_shape_after_rhs():
+    source = """
+        def select(flag, x, mode, width):
+            if flag:
+                n = x.shape[0]
+                if True or mode == 2:
+                    n = n + width
+            else:
+                n = 0
+            return n
+    """
+    tree = BodyTransformer({"x": TensorMeta((64,), DataType.FP32)}, set()).visit(
+        ast.parse(textwrap.dedent(source))
+    )
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    # Only the RHS inside the selected arm can still use the folded 64.
+    assert namespace["select"](True, None, 3, 17) == 81
+    assert namespace["select"](False, None, 3, 17) == 0
+
+
+def test_mixed_guard_preserves_enclosing_branch_result():
+    source = """
+        def select(flag, mode, x, y, z):
+            if flag:
+                out = x
+                if partitions == 1 and mode == 2:
+                    out = unreachable
+                else:
+                    out = y
+            else:
+                out = x
+                if partitions != 1 or mode == 2:
+                    out = z
+            return out
+    """
+    tree = BodyTransformer({}, set(), constexpr_values={"partitions": "2"}).visit(
+        ast.parse(textwrap.dedent(source))
+    )
+    assert not any(isinstance(node, ast.Name) and node.id == "unreachable" for node in ast.walk(tree))
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    x, y, z = object(), object(), object()
+    for mode in (2, 3):
+        assert namespace["select"](True, mode, x, y, z) is y
+        assert namespace["select"](False, mode, x, y, z) is z
+
+
+@pytest.mark.parametrize("loop", ["for j in range(n):", "while i < n:"])
+def test_mixed_guard_preserves_sibling_loop_carry(loop: str):
+    source = f"""
+        def accumulate(mode, n):
+            for k in range(1):
+                result = 10
+            i = 0
+            {loop}
+                if mode == 2 or True:
+                    result = result + 1
+                i = i + 1
+            return result
+    """
+    tree = BodyTransformer({}, set()).visit(ast.parse(textwrap.dedent(source)))
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
+    assert namespace["accumulate"](3, 0) == 10
+    assert namespace["accumulate"](3, 1) == 11
+    assert namespace["accumulate"](3, 4) == 14
+
+
 def test_decisive_boolean_operand_keeps_name_checks():
     ctx = _make_ctx(
         "guard",

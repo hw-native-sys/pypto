@@ -168,6 +168,7 @@ class BodyTransformer(ast.NodeTransformer):
         # updates and must NOT be renamed.
         self._assign_depth: dict[str, int] = {}
         self._scope_depth: int = 0
+        self._selected_guard_depth: int | None = None
         self._graph_captures: dict[str, str] | None = None
         self.graph_rebinds: dict[str, str | int] = {}
         self.has_scope_capture = False
@@ -271,14 +272,25 @@ class BodyTransformer(ast.NodeTransformer):
             and (self._active_shape_fold(name) is not None or self._is_folded_graph_capture(name))
         )
 
+    def _invalidate_written_shape(self, name: str) -> None:
+        # A selected guard writes unconditionally within its enclosing block.
+        # Keep the old fold for RHS reads, then expose the runtime assignment
+        # under its original name for the enclosing merge. A Graph instead
+        # needs the folded predecessor to populate graph_rebinds.
+        if self._simt_depth or (
+            self._scope_depth == self._selected_guard_depth
+            and self._assign_depth.get(name) == self._scope_depth - 1
+            and self._graph_captures is None
+        ):
+            self._shape_inlined.pop(name, None)
+
     def _visit_simple_assign(self, node: ast.Assign) -> ast.stmt:
         """Handle a single-target name assignment with alpha-renaming support."""
         var_name = cast(ast.Name, node.targets[0]).id
         source = self._known_tensor_name(node.value.id) if isinstance(node.value, ast.Name) else None
         value_meta = self._meta.get(source) if source is not None else None
         visited_value = self.visit(node.value)
-        if self._simt_depth:
-            self._shape_inlined.pop(var_name, None)
+        self._invalidate_written_shape(var_name)
         if var_name in self._assign_count:
             # Only rename at the same scope where the variable was first defined.
             # Rebindings at a deeper scope (inside for/with) are loop-carried
@@ -545,8 +557,7 @@ class BodyTransformer(ast.NodeTransformer):
         # int). Without this the un-inlined name leaks into the generated source
         # and the parser rejects it ("Unknown shape variable: W_PAD").
         node.annotation = self.visit(node.annotation)
-        if self._simt_depth:
-            self._shape_inlined.pop(var_name, None)
+        self._invalidate_written_shape(var_name)
         if var_name in self._assign_count:
             if self._needs_alpha_rename(var_name):
                 new_name = self._rebind(var_name)
@@ -1180,7 +1191,22 @@ class BodyTransformer(ast.NodeTransformer):
             # operand types. An empty guard introduces no temporary binding
             # or phi, and Simplify removes it after these checks.
             guard = ast.If(test=node.test, body=[ast.copy_location(ast.Pass(), node)], orelse=[])
-            return [ast.copy_location(guard, node), *self._visit_literal_if(node, condition)]
+            # Keep the original branch depth inside a surrounding scope.
+            # Otherwise a write to a branch result or loop carry becomes a
+            # same-depth local alias that the enclosing merge cannot see.
+            # At function scope, retain straight-line rebindings (including
+            # those that replace a folded shape with a runtime value).
+            outer_depth = self._scope_depth
+            previous_guard_depth = self._selected_guard_depth
+            if outer_depth:
+                self._scope_depth += 1
+                self._selected_guard_depth = self._scope_depth
+            try:
+                selected = self._visit_literal_if(node, condition)
+            finally:
+                self._scope_depth = outer_depth
+                self._selected_guard_depth = previous_guard_depth
+            return [ast.copy_location(guard, node), *selected]
         self._scope_depth += 1
         before = set(self._assign_count)
         node.body = self._visit_scoped_body(node.body)
