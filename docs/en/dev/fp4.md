@@ -236,17 +236,32 @@ Packed quantization needs PYPTO or DSA_RP with static addresses because PTOAS
 cannot reshape its custom FP4 type into the required static-valid descriptor.
 
 `pl.tile.quant_mx_raw` keeps source orientation and returns native packed data
-plus UINT8 exponent codes without composite scale boxing. Workspaces use the
-source dtype. Axis0 needs one source row pitch per group row, and axis1 needs one
-element per group for each workspace, doubled for scaling on the unrolled FP32 path.
-Their own valid shapes and strides do not affect the instruction’s workspace indexing.
-PyPTO emits zero-copy views for PTOAS v0.79. This assembler additionally rounds
-flat axis1 scaling storage to 128 elements for FP16/BF16 or 64 for FP32.
+plus UINT8 exponent codes without composite scale boxing. Both workspaces use
+the source dtype and contiguous storage. PyPTO checks their physical capacity
+independently of their valid shapes. A vector holds 128 FP16/BF16 or 64 FP32
+elements. For FP16/BF16 NV, the maximum workspace uses half that width.
+
+- **Axis0** groups 32 valid rows. Let `P` be the physical source columns and
+  `R` the number of group rows. The last group starts at `(R - 1) * P`.
+  Add the valid column count rounded up to the workspace's vector width, then
+  round the total up to a multiple of `P`. For a BF16 `[64, 64]` OCP source,
+  each workspace needs `64 + 128 = 192` elements. Its physical shape can be
+  `[3, 64]` while the valid group grid stays `[2, 64]`.
+- **Flat axis1** uses one element per group in each workspace. Round each
+  count up to its vector width. Double the scaling count before rounding on
+  the FP32 unrolled path, taken when the physical source has more than 1,024
+  elements and both its element count and `valid_rows * P` are multiples of 256.
+- **Canonical axis1** with multiple physical source rows rounds both capacities
+  up to a multiple of 32 bytes. Before rounding, add one element to each total
+  if FP32 has an odd number of groups per row. A single physical row uses the
+  flat rule.
+
 Contiguous boxed workspaces are supported with PYPTO and DSA_RP. The PTOAS
 level2 planner requires unboxed workspace views.
-Static partial valid regions are supported; axis1 requires tight physical/valid
-columns and FP4 physical columns divisible by 64. Axis0 groups 32 valid rows;
-`interleave=True` requires FP16/BF16 physical and valid rows divisible by 64.
+Static partial valid regions are supported. Flat axis1 requires equal physical
+and valid column counts. FP4 requires physical columns divisible by 64.
+On axis0, `interleave=True` requires FP16/BF16 physical and valid rows
+divisible by 64.
 See the [operator catalog](../user/ops/01-catalog.md) for the quantization entry
 points. Native FP4 matrix multiplication is available through Tensor and Tile APIs.
 `tensor.matmul_mx` consumes static oriented 2D ND/DN data: ND carriers are

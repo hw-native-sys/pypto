@@ -118,13 +118,23 @@ def quant_mx_raw(
     FP4 output halves physical and valid columns; native FP4 additionally
     requires physical columns divisible by 64 (32 carrier bytes). Partial valid rows are allowed.
 
-    The source is row-major and unboxed. Both write-only workspaces use the source
-    dtype. Their physical storage covers the group count on axis1, doubled for
-    scaling on the unrolled FP32 path. Axis0 needs one source row pitch per
-    group row. The workspaces' own valid shapes do not determine these addresses.
-    Use a contiguous region within a workspace tile. PTOAS v0.79 rounds flat
-    axis1 scaling capacity to 128 elements for B16 or 64 for FP32. Boxed
-    workspaces require the PYPTO or DSA_RP memory planner in this version.
+    The source is row-major and unboxed. Both write-only workspaces use the
+    source dtype and contiguous storage. Size each by physical capacity.
+    The workspace valid shape does not affect indexing.
+    A vector holds 128 FP16/BF16 or 64 FP32 elements. For FP16/BF16 NV,
+    the maximum workspace uses half that width.
+
+    On axis0, group rows start one physical source row apart. Round the last
+    group's valid columns up to a vector, then round the total to whole source
+    rows. A BF16 [64, 64] OCP source needs 64 + 128 = 192 elements per
+    workspace. The valid group grid remains [2, 64].
+
+    On flat axis1, round each workspace's group count up to its vector width.
+    Double the scaling count before rounding for unrolled FP32. Multi-row
+    canonical axis1 uses 32-byte alignment instead, with one extra element in
+    each workspace for an odd number of FP32 groups per row. A single
+    physical source row uses the flat rule.
+    Boxed workspaces require the PYPTO or DSA_RP memory planner.
     FP4E2M1X2 returns native carriers; MXFP8 returns
     INT8 carrier bytes. Exponents are flat by default on axis1 and grouped on axis0.
     Set ``canonical_axis1=True`` for padded input columns and a UINT8
