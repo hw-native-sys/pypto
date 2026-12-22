@@ -1386,8 +1386,8 @@ def test_notify_emits_comm_tnotify_with_attr():
     assert "#pto<notify_op atomic_add>" in mlir_add
 
 
-def test_remote_store_release_and_wait_acquire():
-    """Order the direct peer store before notify and acquire after wait."""
+def test_remote_store_release_and_terminal_wait():
+    """Order the peer store before notify. A terminal wait has no cached consumer."""
 
     @pl.program
     class P:
@@ -1419,8 +1419,8 @@ def test_remote_store_release_and_wait_acquire():
     assert "pto.barrier <PIPE_ALL>" not in between, between
     assert "single_cache_line" not in mlir, mlir
     wait_idx = next(i for i, line in enumerate(lines) if "pto.comm.twait(" in line)
-    acquire_idx = next(i for i, line in enumerate(lines) if "{pto.comm_acquire}" in line)
-    assert tnotify_idx < wait_idx < acquire_idx
+    assert tnotify_idx < wait_idx
+    assert "pto.cmo.cacheinvalid all" not in mlir
 
 
 def test_wait_emits_comm_twait_with_attr():

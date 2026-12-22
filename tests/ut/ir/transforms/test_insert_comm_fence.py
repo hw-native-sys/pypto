@@ -10,8 +10,7 @@
 
 """Unit tests for the ``InsertCommFence`` pass, as Before/Expected structural comparisons.
 
-The pass enforces the ptoas data-before-signal contract with purely-local rules
-(verified on ptoas 0.50); the ``notify`` itself needs no marker:
+The pass enforces the data-before-signal contract. The ``notify`` itself needs no marker.
 
 * **After every local publishing write** — a ``pl.store`` or cached scalar write
   into a window-bound destination, or a ``get`` into a window-bound local
@@ -26,7 +25,8 @@ The pass enforces the ptoas data-before-signal contract with purely-local rules
 * **After every opaque publishing write** — a ``Submit``, or a call to an
   unregistered user function: a whole-GM ``pl.system.cacheinvalid()`` followed by
   ``pl.system.fence()``.
-* **After a signal or GET wait**: a whole-GM ``pl.system.cacheinvalid()`` (no args).
+* **Before a cached payload access** following A5 HBG entry, a signal wait,
+  GET completion or syncall, emit one whole-GM ``pl.system.cacheinvalid()``.
 
 Each test builds a ``Before`` program, runs the pass, and structurally compares
 the result against a hand-written ``Expected``. The pass runs inside
@@ -602,7 +602,7 @@ def test_wait_then_read_inserts_whole_gm_cacheinvalid():
             out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
         ):
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.cacheinvalid()
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -637,7 +637,7 @@ def test_notify_wait_read_handshake():
         ):
             pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.cacheinvalid()
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -678,7 +678,7 @@ def test_pure_wait_loop_gets_single_whole_gm_cacheinvalid():
             for src in pl.range(nranks):
                 if src != me:
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.cacheinvalid()
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -711,18 +711,14 @@ def test_consecutive_waits_share_one_whole_gm_cacheinvalid():
         ):
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             pld.system.wait(signal=signal, offsets=[0, 1], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.cacheinvalid()
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
     ir.assert_structural_equal(_apply(Before), Expected)
 
 
-def test_bare_pure_wait_loop_batches_to_single_invalidate():
-    # A pure wait-loop as the SOLE body of the function (no enclosing SeqStmts)
-    # must still batch: the per-wait invalidates inside the loop are suppressed
-    # while visiting the bare body, and exactly ONE whole-GM cacheinvalid lands
-    # after the loop — not one per wait plus one after.
+def test_bare_wait_loop_without_consumer_needs_no_invalidate():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -736,28 +732,12 @@ def test_bare_pure_wait_loop_batches_to_single_invalidate():
                 if src != me:
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
 
-    @pl.program
-    class Expected:
-        @pl.function(type=pl.FunctionType.InCore)
-        def f(
-            self,
-            signal: pld.DistributedTensor[[1, N], pl.INT32],
-            nranks: pl.Scalar[pl.INT32],
-            me: pl.Scalar[pl.INT32],
-        ):
-            for src in pl.range(nranks):
-                if src != me:
-                    pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid(comm_acquire=True)
-
-    ir.assert_structural_equal(_apply(Before), Expected)
+    _assert_comm_equal(Before, Before)
 
 
-def test_control_expression_read_prevents_batching():
-    # A wait-loop whose control expression reads GM (an `if` condition on
-    # `pl.read`, which lowers to a cached `tensor.read`) is NOT pure: deferring
-    # the consume-side invalidate past the control read could let it observe
-    # stale peer data. Each wait keeps its own whole-GM cacheinvalid.
+def test_wait_reaches_cached_condition_on_back_edge_and_read_on_exit():
+    # The previous iteration may have waited. Both the next condition and
+    # the read on loop exit must see fresh data.
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -783,9 +763,10 @@ def test_control_expression_read_prevents_batching():
             out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
         ):
             for src in pl.range(nranks):
+                pl.system.cacheinvalid()
                 if pl.read(signal, [0, src]) != 0:
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
-                    pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.cacheinvalid()
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -793,11 +774,6 @@ def test_control_expression_read_prevents_batching():
 
 
 def test_wait_free_loop_is_left_untouched():
-    # A loop whose body has NO wait anywhere (here: empty) is not a pure
-    # wait-loop. Before the tri-state fix the empty SeqStmts body was vacuously
-    # "wait-only", so the pass appended a whole-GM cacheinvalid after it — a new
-    # ENTIRE_DATA_CACHE flush where the pre-pass code emitted nothing, in a pass
-    # whose point is removing flushes. It must be left untouched.
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -834,8 +810,6 @@ def test_wait_free_loop_as_bare_body_is_left_untouched():
 
 
 def test_if_with_empty_branches_is_left_untouched():
-    # `if c: pass` has no wait either (the empty then-branch is vacuously
-    # wait-only), so the loop must not be treated as a pure wait-loop.
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -854,10 +828,7 @@ def test_if_with_empty_branches_is_left_untouched():
     ir.assert_structural_equal(_apply(Before), Before)
 
 
-def test_if_with_wait_and_empty_else_is_still_pure():
-    # `if c: wait else: <empty>` must stay a pure wait-loop: the empty else
-    # classifies kPureNoWait and must NOT disqualify the loop (no memory access
-    # occurs on that path either). ONE whole-GM cacheinvalid after the loop.
+def test_conditional_wait_with_empty_else_reaches_post_loop_read():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -891,7 +862,7 @@ def test_if_with_wait_and_empty_else_is_still_pure():
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
                 else:
                     pass
-            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.cacheinvalid()
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -1127,8 +1098,8 @@ def test_hbg_entry_skips_dcache_bypass_only_kernels(ascend_backend):
         def mixed_bypass_and_cached_read(
             self, flags: pl.Tensor[[8], pl.INT32], data: pl.Tensor[[8], pl.INT32]
         ):
-            pl.system.cacheinvalid()
             if pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
+                pl.system.cacheinvalid()
                 if pl.read(data, [0]) > 0:
                     pl.system.fence()
 
@@ -1147,15 +1118,15 @@ def test_hbg_entry_skips_dcache_bypass_only_kernels(ascend_backend):
             out: pl.Out[pl.Tensor[[8], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
-            pl.system.cacheinvalid()
             pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.system.cacheinvalid()
             pl.write(out, [0], value)
 
     _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_pure_wait_loop_not_batched_across_dcache_bypass_access(ascend_backend):
+def test_wait_with_only_dcache_bypass_access_needs_no_invalidate(ascend_backend):
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
@@ -1200,56 +1171,7 @@ def test_pure_wait_loop_not_batched_across_dcache_bypass_access(ascend_backend):
                 cmp=pld.WaitCmp.Ge,
             )
 
-    @pl.program
-    class Expected:
-        @pl.function(type=pl.FunctionType.AIV)
-        def wait_with_bypass_guard(
-            self,
-            flags: pl.Tensor[[4], pl.INT32],
-            sig: pld.DistributedTensor[[4, 1], pl.INT32],
-        ):
-            for p in pl.range(4):
-                if pl.read(flags, [p], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
-                    pld.system.wait(signal=sig, offsets=[p, 0], expected=1, cmp=pld.WaitCmp.Ge)
-                    pl.system.cacheinvalid(comm_acquire=True)
-
-        @pl.function(type=pl.FunctionType.AIV)
-        def wait_with_bypass_for_bound(
-            self,
-            flags: pl.Tensor[[4], pl.INT32],
-            sig: pld.DistributedTensor[[4, 1], pl.INT32],
-        ):
-            for p in pl.range(pl.cast(pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)):
-                pld.system.wait(signal=sig, offsets=[p, 0], expected=1, cmp=pld.WaitCmp.Ge)
-                pl.system.cacheinvalid(comm_acquire=True)
-
-        @pl.function(type=pl.FunctionType.AIV)
-        def wait_with_bypass_while_cond(
-            self,
-            flags: pl.Tensor[[4], pl.INT32],
-            sig: pld.DistributedTensor[[4, 1], pl.INT32],
-        ):
-            while pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS) > 0:
-                pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
-                pl.system.cacheinvalid(comm_acquire=True)
-
-        @pl.function(type=pl.FunctionType.AIV)
-        def consecutive_waits_with_bypass_operand(
-            self,
-            flags: pl.Tensor[[4], pl.INT32],
-            sig: pld.DistributedTensor[[4, 1], pl.INT32],
-        ):
-            pld.system.wait(signal=sig, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid(comm_acquire=True)
-            pld.system.wait(
-                signal=sig,
-                offsets=[1, 0],
-                expected=pl.read(flags, [0], cache=pl.CachePolicy.DCACHE_BYPASS),
-                cmp=pld.WaitCmp.Ge,
-            )
-            pl.system.cacheinvalid(comm_acquire=True)
-
-    _assert_comm_equal(Before, Expected)
+    _assert_comm_equal(Before, Before)
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
@@ -1298,8 +1220,6 @@ def _assert_pipeline_ir(before, expected, pass_manager):
     "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
 )
 def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, default_pass_manager):
-    entry_acquire = runtime == passes.RuntimeKind.HOST_BUILD_GRAPH
-
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
@@ -1333,8 +1253,6 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
     class Expected:
         @pl.function(type=pl.FunctionType.AIV)
         def send(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
-            if entry_acquire:
-                pl.system.cacheinvalid()
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             event = pld.tile.put_async(remote, 1, local, session)[1]
             alias = event
@@ -1349,8 +1267,6 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
             dst: pl.Tensor[[32], pl.FP32],
             out: pl.Out[pl.Tensor[[1], pl.FP32]],
         ):
-            if entry_acquire:
-                pl.system.cacheinvalid()
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             first_put = pld.tile.put_async(remote, 1, local, session)[1]
             sent = pld.tile.put_async(remote, 1, local, session)[1]
@@ -1556,8 +1472,6 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
             local: pl.InOut[pl.Tensor[[32], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
-            if entry_acquire:
-                pl.system.cacheinvalid()
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
@@ -1571,8 +1485,6 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
             local: pl.InOut[pl.Tensor[[32], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
-            if entry_acquire:
-                pl.system.cacheinvalid()
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
@@ -1587,9 +1499,9 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
             local: pl.InOut[pl.Tensor[[32], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
             if entry_acquire:
                 pl.system.cacheinvalid()
-            session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(other, [0], value)
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.cacheinvalid()
@@ -1605,10 +1517,10 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
             local: pl.InOut[pl.Tensor[[32], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
-            if entry_acquire:
-                pl.system.cacheinvalid()
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
+            if entry_acquire:
+                pl.system.cacheinvalid()
             pl.write(other, [0], value)
             pl.system.cacheinvalid()
             pl.system.fence()
@@ -1623,9 +1535,9 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
             local: pl.InOut[pl.Tensor[[32], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
             if entry_acquire:
                 pl.system.cacheinvalid()
-            session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(other, [0], value)
             pl.system.fence()
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -1641,8 +1553,6 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
             local: pl.InOut[pl.Tensor[[32], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
-            if entry_acquire:
-                pl.system.cacheinvalid()
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
@@ -1658,8 +1568,6 @@ def test_gather_put_async_after_dcache_bypass_write_uses_fence_only(
             local_win: pl.InOut[pld.DistributedTensor[[32], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
-            if entry_acquire:
-                pl.system.cacheinvalid()
             session = pld.system.make_session(pld.get_comm_ctx(remote))
             pl.write(local_win, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
@@ -1827,9 +1735,9 @@ class {name}:
 
 @pytest.mark.parametrize(
     "bound, conditional, hoist",
-    [("1024", False, True), ("0", False, False), ("n", False, False), ("1024", True, False)],
+    [("1024", False, True), ("0", False, False), ("n", False, True), ("1024", True, True)],
 )
-def test_get_acquire_before_guaranteed_loop_consumer(bound, conditional, hoist):
+def test_get_acquire_before_loop_consumer(bound, conditional, hoist):
     read = "pl.write(out, [i], pl.read(dst, [0]))"
     acquire = "pl.system.cacheinvalid()"
     loop = f"for i in pl.range({bound}):"
@@ -1837,10 +1745,7 @@ def test_get_acquire_before_guaranteed_loop_consumer(bound, conditional, hoist):
         loop += "\n    if skip == 0:"
     body_indent = " " * (8 if conditional else 4)
     before_loop = f"{loop}\n{indent(read, body_indent)}"
-    if hoist:
-        expected_loop = f"{acquire}\n{before_loop}"
-    else:
-        expected_loop = f"{loop}\n{indent(acquire, body_indent)}\n{indent(read, body_indent)}"
+    expected_loop = f"{acquire}\n{before_loop}" if hoist else before_loop
     source = """
 @pl.program
 class {name}:
@@ -2130,7 +2035,7 @@ def test_entry_reuses_whole_gm_acquire_after_preamble(ascend_backend):
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
+def test_entry_defers_until_cached_payload_access(ascend_backend):
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
@@ -2243,7 +2148,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
     class Expected:
         @pl.function(type=pl.FunctionType.AIV)
         def after_tile_load(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _tile = pl.load(data, [0, 0], [1, 64])
             pl.system.cacheinvalid()
@@ -2251,7 +2155,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_tile_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             tile = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
             pl.store(tile, [0, 0], data)
@@ -2260,31 +2163,30 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid()
             _first = pl.read(data, [0, 0])
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_scalar_write(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid()
             pl.write(data, [0, 1], n)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_nested_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid()
             _idx = pl.cast(pl.read(data, [0, 0]) + 1, pl.INT32)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_fence(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.fence()
             pl.system.cacheinvalid()
@@ -2292,7 +2194,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_barrier(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.barrier(pipe=pl.PipeType.ALL)
             pl.system.cacheinvalid()
@@ -2300,7 +2201,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_region_cacheinvalid(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.cacheinvalid(data, [1, 64], [0, 0])
             pl.system.cacheinvalid()
@@ -2308,7 +2208,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.syncall(core_type=pl.KernelType.AIV)
             pl.system.cacheinvalid()
@@ -2316,7 +2215,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_if(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             if n > 0:
                 pl.system.cacheinvalid()
@@ -2325,7 +2223,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_for(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             for _i in pl.range(n):
                 pl.system.cacheinvalid()
@@ -2334,7 +2231,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_split_aiv(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                 pl.system.cacheinvalid()
@@ -2345,7 +2241,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         def after_get_comm_ctx(
             self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
         ):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _ctx = pld.get_comm_ctx(remote)
             pl.system.cacheinvalid()
@@ -2355,7 +2250,6 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         def after_wait(
             self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
         ):
-            pl.system.cacheinvalid()
             _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pld.system.wait(signal=remote, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             pl.system.cacheinvalid()
@@ -2522,7 +2416,9 @@ def test_syncall_scalar_publication_and_partial_write_acquire():
     _assert_comm_equal(Before, Expected)
 
 
-@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend910], indirect=True)
+@pytest.mark.parametrize(
+    "ascend_backend", [backend.BackendType.Ascend910, backend.BackendType.Ascend950], indirect=True
+)
 def test_syncall_tile_store_uses_one_fence(ascend_backend):
     @pl.program
     class Before:
@@ -2981,7 +2877,7 @@ def test_syncall_while_acquires_before_condition_on_both_back_edges():
     _assert_comm_equal(Before, Expected)
 
 
-def test_syncall_acquire_at_guaranteed_consumer():
+def test_syncall_acquire_hoists_before_read_loop():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
@@ -2991,7 +2887,7 @@ def test_syncall_acquire_at_guaranteed_consumer():
                 _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
-        def dynamic_trip_stays_inside(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+        def dynamic_trip_hoists(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
             pl.system.syncall(core_type=pl.KernelType.AIV)
             for _i in pl.range(n):
                 _value = pl.read(data, [0, 0])
@@ -3006,11 +2902,64 @@ def test_syncall_acquire_at_guaranteed_consumer():
                 _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
-        def dynamic_trip_stays_inside(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+        def dynamic_trip_hoists(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
             pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
             for _i in pl.range(n):
-                pl.system.cacheinvalid()
                 _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "loop",
+    [
+        "for i in pl.range(n):\n    for j in pl.range(n):\n        _v = pl.read(data, [i, j])",
+        "while n > 0:\n    _v = pl.read(data, [0, 0])",
+    ],
+)
+def test_hbg_wait_and_syncall_share_one_acquire_after_dma_before_loop(ascend_backend, loop):
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def consume(self, signal: pld.DistributedTensor[[1, 1], pl.INT32],
+                window: pld.DistributedTensor[[8, 64], pl.BF16],
+                data: pl.Tensor[[8, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+        pld.system.wait(signal, [0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        _tile = pld.tile.remote_load(window, 1, [0, 0], [1, 64])
+{acquire}
+{loop}
+        _next = pl.read(data, [0, 0])
+"""
+    before = pl.parse_program(source.format(name="Before", loop=indent(loop, " " * 8), acquire=""))
+    expected = pl.parse_program(
+        source.format(name="Expected", loop=indent(loop, " " * 8), acquire="        pl.system.cacheinvalid()")
+    )
+    _assert_comm_equal(before, expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
+def test_signal_wait_inside_loop_refreshes_acquire_each_iteration():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def consume(self, signal: pld.DistributedTensor[[1, 8], pl.INT32], data: pl.Tensor[[8], pl.INT32]):
+            for i in pl.range(8):
+                pld.system.wait(signal, [0, i], expected=1, cmp=pld.WaitCmp.Ge)
+                _tile = pl.load(data, [0], [8])
+                _v = pl.read(data, [i])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def consume(self, signal: pld.DistributedTensor[[1, 8], pl.INT32], data: pl.Tensor[[8], pl.INT32]):
+            for i in pl.range(8):
+                pld.system.wait(signal, [0, i], expected=1, cmp=pld.WaitCmp.Ge)
+                _tile = pl.load(data, [0], [8])
+                pl.system.cacheinvalid()
+                _v = pl.read(data, [i])
 
     _assert_comm_equal(Before, Expected)
 
@@ -3244,6 +3193,31 @@ def test_syncall_skippable_scope_preserves_pending_write():
             pl.system.cacheinvalid()
             pl.system.fence()
             pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_reuses_tagged_acquire_inside_skippable_scope():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                pl.system.cacheinvalid(comm_acquire=True)
+                _value = pl.read(data, [0, 0])
+            _next = pl.read(data, [0, 1])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                pl.system.cacheinvalid()
+                _value = pl.read(data, [0, 0])
+            pl.system.cacheinvalid()
+            _next = pl.read(data, [0, 1])
 
     _assert_comm_equal(Before, Expected)
 
@@ -3505,7 +3479,6 @@ def test_syncall_dcache_bypass_write_uses_fence_only(ascend_backend):
             out: pl.Out[pl.Tensor[[8], pl.INT32]],
             value: pl.Scalar[pl.INT32],
         ):
-            pl.system.cacheinvalid()
             pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
             pl.system.syncall(core_type=pl.KernelType.AIV)
@@ -3531,8 +3504,8 @@ def test_syncall_dcache_bypass_write_uses_fence_only(ascend_backend):
             cond: pl.Scalar[pl.BOOL],
             value: pl.Scalar[pl.INT32],
         ):
-            pl.system.cacheinvalid()
             if cond:
+                pl.system.cacheinvalid()
                 pl.write(other, [0], value)
             else:
                 pl.write(flags, [0], value, cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -4542,22 +4515,30 @@ def test_opaque_write_partial_marker_completion():
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
-def test_a5_mte3_store_and_signal_notification_have_no_hard_syncall_release(ascend_backend):
-    @pl.program
-    class Mesh:
-        @pl.function(type=pl.FunctionType.AIV)
-        def only_dma(
-            self,
-            signal: pld.DistributedTensor[[1, 1], pl.INT32],
-            stats: pl.Tensor[[1, 64], pl.FP32],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            pld.system.notify(signal, peer, [0, 0], 1, op=pld.NotifyOp.AtomicAdd)
-            row = pl.tile.full([1, 64], dtype=pl.FP32, value=1.0)
-            pl.store(row, [0, 0], stats)
-            pl.system.syncall(core_type=pl.KernelType.AIV)
-
-    _assert_comm_equal(Mesh, Mesh)
+@pytest.mark.parametrize(
+    "write, release",
+    [
+        ("", ""),
+        ("pl.store(row, [0, 0], stats)", "pl.system.fence()"),
+        ("pl.write(stats, [0, 0], peer)", "pl.system.cacheinvalid()\npl.system.fence()"),
+    ],
+)
+def test_a5_notify_publishes_only_its_signal_line(ascend_backend, write, release):
+    source = """
+@pl.program
+class {name}:
+    @pl.function(type=pl.FunctionType.AIV)
+    def publish(self, signal: pld.DistributedTensor[[1, 1], pl.INT32],
+                stats: pl.Tensor[[1, 64], pl.INT32], peer: pl.Scalar[pl.INT32]):
+        row = pl.tile.full([1, 64], dtype=pl.INT32, value=1)
+        {write}
+        pld.system.notify(signal, peer, [0, 0], 1, op=pld.NotifyOp.AtomicAdd)
+{release}
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+"""
+    before = pl.parse_program(source.format(name="Before", write=write, release=""))
+    expected = pl.parse_program(source.format(name="Expected", write=write, release=indent(release, " " * 8)))
+    _assert_comm_equal(before, expected)
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
@@ -4574,13 +4555,19 @@ def test_a5_hbg_dma_only_comm_elides_whole_cache_dcci(ascend_backend):
         ):
             pld.system.notify(signal, peer, [0, 0], 1, op=pld.NotifyOp.AtomicAdd)
             pld.system.wait(signal, [0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
             _peer_tile = pld.tile.remote_load(
                 window, peer, [0, 0], [1, 64], cache=pl.CachePolicy.NOT_ALLOC_KEEP
             )
-            row = pl.tile.full([1, 64], dtype=pl.FP32, value=1.0)
-            pl.store(row, [0, 0], stats)
-            pl.system.syncall(core_type=pl.KernelType.AIV)
             _after = pl.load(stats, [0, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def prefetch_only(self, data: pl.Tensor[[1, 4096], pl.FP32]):
+            ctx = pl.prefetch.make_context()
+            event = pl.prefetch.async_prefetch(data, ctx)
+            session = pl.prefetch.session(ctx)
+            pl.prefetch.wait(event, session)
+            _tile = pl.load(data, [0, 0], [1, 128])
 
     _assert_comm_equal(MeshPull, MeshPull, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
 

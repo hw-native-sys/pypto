@@ -17,31 +17,40 @@ The contract is **two-sided**:
   `pto.comm.ttest`) requires an explicit `pto.cmo.cacheinvalid all
   #pto.address_space<gm>` first, so the reader sees the peer's fresh write.
 
-A distributed GET can asynchronously overwrite cached local GM. Its event wait
-marks a whole-GM acquire as pending. Before the next scalar GM read, partial
-scalar write or opaque operation that may access cached payload, the pass emits
-one `system.cacheinvalid()`. Multiple completed GETs share this
-invalidate, including when another transfer is submitted between waits. A PUT updates
-peer GM. Pure tile DMA and register arithmetic can leave the acquire pending,
-and a kernel returning without a cached consumer needs no GET acquire.
+## Deferred payload acquires
+
+`InsertPayloadAcquires` tracks one pending acquire per control-flow path. It
+starts pending at A5 `HOST_BUILD_GRAPH` kernel entry. A signal `pld.system.wait`,
+a completed GET (`pld.system.wait_event`) or `system.syncall` sets the same
+state on every target. An event of unknown origin is treated as a GET. A PUT
+updates peer GM, so its completion does not start a local acquire. Submitting
+a transfer or deferring its wait does not establish completion.
+
+| Next operation | Effect on a pending acquire |
+| -------------- | --------------------------- |
+| Cached `tensor.read` or `tensor.write` | Invalidate before the access. A partial write can preserve stale bytes in the same line. |
+| SIMT launch with cached GM access, inline code, submit or opaque call | Invalidate before the operation. |
+| Tile DMA including `remote_load`, prefetch, `DCACHE_BYPASS` scalar access, local computation | Keep pending. |
+| Communication context, rank, session, submission, signal or wait operations | Keep pending. Communication metadata and the signal line are separate from cached payload. |
+| Whole-GM invalidate | Reuse it. A region invalidate or fence alone cannot discharge the acquire. |
+| Kernel exit without a cached consumer | Discard the pending state. |
+
+The pass assumes cached accesses can alias any GET destination. Consecutive
+waits and wait loops need no special handling. For example, this path uses a
+single invalidate even when the first two waits run in a loop.
 
 ```text
-GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
-       → cacheinvalid all → scalar_load(b)
+wait(signal) → wait(GET) → syncall → remote_load → cacheinvalid() → tensor.read
 ```
 
-At branches and loop headers the pass accounts for pending GETs on incoming
-paths, including loop back edges and exits. A statically nonempty `for` loop can
-share one invalidate before the loop when every trip consumes the pending GET
-and the body has no new GET wait or early exit. The pass conservatively treats
-scalar cached payload accesses as possible aliases of any GET destination.
-
-On A5 `HOST_BUILD_GRAPH` each kernel that may use its scalar D-cache also
-issues a whole-GM invalidate at entry. The pass reuses an unconditional whole-GM
-invalidate after a pure preamble such as a scalar cast, block-index lookup or
-`tile.arange` initialization. It removes `comm_acquire=True` from a reused marker.
-Control flow, GM accesses, synchronization and opaque calls end the preamble.
-A kernel whose only GM accesses are tile DMA or `CachePolicy.DCACHE_BYPASS` scalar accesses (with no communication, prefetch, or cached SIMT helpers) needs no entry invalidate.
+A pending acquire can move before a read loop, including nested loops, a
+conditional read, a dynamic trip count or a `while`. Executing one invalidate
+when the runtime trip count is zero is safe. A proven zero-trip body is
+skipped and the pending state passes through. A new acquire, an explicit
+whole-GM invalidate, a lane-predicated access or an early exit can prevent
+hoisting. For example, a loop that waits and then reads on every iteration
+still acquires after each wait. Loop back edges carry pending state to the
+next iteration, including a cached `while` condition.
 
 Both cache markers are the **same** `system.cacheinvalid` op, in two forms
 distinguished by arity:
@@ -51,11 +60,10 @@ distinguished by arity:
 | Region | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | Whole-GM | `system.cacheinvalid()` (no args) | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-Signal waits in kernels with an entry acquire, a GET wait, or mixed cached reads
-and `DCACHE_BYPASS` writes also use an untagged whole-GM invalidate. Other signal
-waits use `system.cacheinvalid(comm_acquire=True)`. Codegen adds `{pto.comm_acquire}`,
-which lets PTOAS omit the CMO when it proves scalar GM cache maintenance is
-unnecessary. Explicit and release markers remain untagged.
+New consumer invalidates are untagged. If an existing
+`system.cacheinvalid(comm_acquire=True)` satisfies a pending acquire and a
+cached consumer relies on it, the pass removes the tag so PTOAS cannot elide
+the operation. A marker with no such consumer retains its tag.
 
 `system.fence` lowers to `pto.fence.barrier_all #pto.fence_scope<gm>` — a GM
 barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
@@ -88,7 +96,9 @@ for access and invalidation choices.
 ## Cross-core publication at `system.syncall`
 
 Both hard and soft barriers can hand GM data from one core to another.
-The pending writes and barrier mode determine the required markers.
+Both modes release outstanding payload writes, including A5 Vec-to-GM MTE3
+stores. On A5, TNOTIFY publishes its own signal line. It adds no payload
+release requirement and leaves earlier pending writes intact.
 
 | Writes reaching the barrier | Markers immediately before `syncall` |
 | --------------------------- | ------------------------------------ |
@@ -115,7 +125,7 @@ Before an A5 `pld.tile.put_async` reads a local GM source, including a window-ba
 
 ## What the pass inserts
 
-The structural part of the pass places the following publication and signal markers.
+The pass places the following markers.
 
 - **after each local publishing write** — a `tile.store`, cached scalar
   `tensor.write`, or `get` into a window-bound local destination: a **region**
@@ -134,21 +144,9 @@ The structural part of the pass places the following publication and signal mark
   unregistered user function whose body is not analysed here (no single
   addressable region): a conservative **whole-GM** `system.cacheinvalid()` +
   `system.fence`;
-- **after a signal wait that requires cache maintenance** — a **whole-GM** `system.cacheinvalid` (the consume-side
-  invalidate before the next cacheable read). **Batched**: a run of consecutive
-  waits, or a *pure wait-loop* (a `for`/`while` whose body — through `if`/`seq`
-  nesting — contains only waits **and at least one**, e.g. the mesh composite's
-  `for src: if src != me: wait(...)`), performs no memory access between the
-  waits, so ONE whole-GM `cacheinvalid` is emitted after the run/loop instead
-  of one per wait — `(P-1)` whole-cache flushes become 1 per barrier generation.
-  The traversal stays structural (no dataflow), using a local pure-wait-loop
-  check; loops that also load (e.g. ring's per-step `wait; load`) are not pure
-  and keep the per-wait invalidate. A **wait-free** loop is not pure either: an
-  empty body is vacuously "wait-only", so the classification requires ≥ 1 wait
-  — otherwise the pass would append a whole-GM `cacheinvalid` after a loop that
-  emitted nothing before (a regression in a pass whose point is removing
-  flushes);
-- **notify** — nothing.
+- **before the first possibly cached payload access** following an acquire
+  boundary, insert a whole-GM `system.cacheinvalid()` unless already covered.
+- **notify** requires no additional marker.
 
 ```text
 store(win_a); store(win_b); notify        (local window stores)
@@ -212,7 +210,7 @@ Because region `system.cacheinvalid` rejects MX layouts, any local publishing
 write targeting an MX-layout window (notably `tile.store` into `MX_A_ZZ` /
 `MX_B_NN`) falls back to untagged whole-GM `system.cacheinvalid()`.
 
-### Markers land where the write / wait / notify is (always in scope)
+### Keep region markers in the scope of the write
 
 Placing the region cacheinvalid immediately after its write means the target `Var`
 is trivially in scope (the write just used it) — whether it is a window parameter,
@@ -230,13 +228,10 @@ pass stays idempotent.
 ```
 
 It runs after every statement-reordering pass in the Default pipeline
-(`SkewCrossCorePipeline`, `LowerPipelineLoops`, `CanonicalizeIOOrder`, ...). The
-inserted ops have no operands and no dependency edges, so an earlier insertion
-could be moved away from its notify/wait; running here keeps them adjacent through
-codegen. Only [`MaterializeValidShapeSymbols`](58-materialize_valid_shape_symbols.md)
-follows, and it rewrites device-kernel signatures rather than reordering statements. The passes before it only touch orchestration bodies (`Orchestration` and
-`Graph`), so the InCore IR
-this pass sees is exactly what codegen lowers.
+(`SkewCrossCorePipeline`, `LowerPipelineLoops`, `CanonicalizeIOOrder`, ...).
+This preserves the order of releases, synchronization and cached consumers
+through codegen. [`MaterializeValidShapeSymbols`](58-materialize_valid_shape_symbols.md)
+rewrites device-kernel signatures without reordering statements.
 
 ## Writes marked for cross-rank signals
 
@@ -252,33 +247,12 @@ this pass sees is exactly what codegen lowers.
 A `remote_load` returns a tile. Stores and GETs into a plain `Tensor` participate
 in cross-core publication when a later `syncall` can expose the write to other cores.
 
-## Publication and signal-wait traversal
+## Publication and reuse
 
-The signal-wait traversal carries one piece of control-flow state — a flag that suppresses the
-per-wait invalidate while visiting the body of a **pure wait-loop** (a `for`/`while`
-whose body contains only `pld.system.wait` through seq/if nesting — **at least
-one** — with memory-inert control expressions; a wait-free loop is not a pure
-wait-loop):
-
-- at each **local publishing write**, append `region cacheinvalid; fence` (falling back to untagged whole-GM `cacheinvalid(); fence` for MX-layout targets or impure scalar coordinates);
-- at each **bypass / remote publishing write** (`remote_store` / `put` /
-  `DCACHE_BYPASS` scalar `tensor.write` to a window), append `fence` only;
-- at each **wait**, append `cacheinvalid()` — **batched**: a pure wait-loop shares
-  ONE whole-GM `cacheinvalid()` after the loop, and a run of consecutive waits
-  shares ONE after the run. No memory access occurs between the waits, so an
-  invalidate after the last is equivalent to one after every wait — `(P-1)`
-  whole-cache flushes per barrier generation become 1 in the mesh composite.
-- **notify** is left untouched.
-
-`if`/`for`/`while` bodies are visited normally; the only special handling is
-wrapping a bare single-statement body (a write/wait that is the sole body of an
-`if`/`for` without an enclosing `SeqStmts`) so its marker still lands — a bare
-pure wait-loop body gets the same suppression and one `cacheinvalid()` after the
-loop. Because the rules are otherwise local and append-only, control flow is
-irrelevant: a write inside one loop is correctly marked whether or not its notify
-lives in another. A control expression that reads GM (`tensor.read`, whether cached or
-`DCACHE_BYPASS`) disqualifies a loop from being pure, so the acquire is never
-deferred past a GM read that could depend on peer data.
+`InsertCommMarkers` handles the producer side. It places each release next
+to the write, even when the corresponding notify occurs in another loop.
+`InsertSyncAllPublishes` and `InsertGatherPayloadFences` handle additional
+publication requirements before the consumer analysis runs.
 
 ```text
 store(win); notify                   -> store(win); cacheinvalid(win); fence; notify
@@ -292,8 +266,8 @@ whole-GM `system.cacheinvalid()` or a region `cacheinvalid` on the target (or
 its direct write-result alias) whose offsets match the release address (a
 mismatched offset or an elidable `comm_acquire=True` marker does not suppress
 publication; if the matching marker is missing a trailing `system.fence`, only
-the fence is appended). An existing whole-GM `cacheinvalid` immediately after a
-wait is likewise reused, so the pass stays idempotent.
+the fence is appended). The consumer analysis reuses whole-GM invalidates
+on the paths where they execute. Running the pass again is idempotent.
 
 ## Codegen interaction
 

@@ -822,17 +822,11 @@ void BindPass(nb::module_& m) {
              "ForStmt, so orchestration codegen reads the carry lowering instead of re-deriving\n"
              "it from an alias fixpoint. Runs last, after materialize_runtime_scopes.");
   passes.def("insert_comm_fence", &pass::InsertCommFence,
-             "Insert the ptoas data-before-signal markers. Local publishing write\n"
-             "(tile.store or tensor.write into a window-bound dst, get into a window-bound\n"
-             "local dst): a region system.cacheinvalid\n"
-             "+ GM system.fence. Remote write (remote_store / put): only system.fence — its\n"
-             "peer-region cacheinvalid is emitted by codegen (peer offset not yet\n"
-             "IR-expressible). Opaque write (Submit / unregistered call): a conservative\n"
-             "whole-GM system.cacheinvalid + system.fence. Signal waits acquire local GM.\n"
-             "Completed GETs share one whole-GM invalidate before the next cached payload access.\n"
-             "A5 HBG also acquires at entry for cached GM accesses.\n"
-             "Notify: nothing. Idempotent. Runs last, after all\n"
-             "statement-reordering passes.");
+             "Publish window writes with a GM fence and any required cache maintenance.\n"
+             "Release pending GM writes before syncall. A5 HOST_BUILD_GRAPH entry, signal waits,\n"
+             "GET completions and syncall share one whole-GM invalidate before the next\n"
+             "potentially cached payload access. DMA-only paths need no consumer invalidate.\n"
+             "Idempotent. Runs after statement reordering.");
   passes.def("normalize_stmt_structure", &pass::NormalizeStmtStructure,
              "Create a pass that normalizes statement structure");
   passes.def("derive_call_directions", &pass::DeriveCallDirections,

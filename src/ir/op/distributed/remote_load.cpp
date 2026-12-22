@@ -145,15 +145,15 @@ TypePtr DeduceRemoteLoadType(const std::vector<ExprPtr>& args,
       << ") must match target tensor rank (" << target_rank << ")";
   CHECK(target_rank > 0) << "pld.tile.remote_load requires at least one dimension on target";
 
+  const int cache = GetKwargOr<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
+  CHECK(IsTileCachePolicy(cache)) << "pld.tile.remote_load has invalid tile cache policy " << cache;
+
   // FP16 peer MTE transfers require a 32-byte-aligned final span on A2/A3.
   // LowerCompositeOps may therefore request an aligned physical tail while
   // separately retaining the real logical tail for set_validshape. The comm
   // domain reserves one extra 32-byte block, so exposing at most 15 additional
   // FP16 elements to this internal load remains within mapped window memory.
   // The public DSL never sets this attribute.
-  const int cache = GetKwargOr<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
-  CHECK(IsTileCachePolicy(cache)) << "pld.tile.remote_load has invalid tile cache policy " << cache;
-
   const bool allow_physical_tail_padding = GetKwargOr<bool>(kwargs, "allow_physical_tail_padding", false);
   std::vector<ExprPtr> source_physical = dist_type->shape_;
   std::vector<ExprPtr> source_valid = GetEffectiveTensorValidShape(*dist_type);

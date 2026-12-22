@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from typing import TypeGuard
 
 from pypto.ir.op.distributed import tile_ops as _ir_tile
+from pypto.language.op._utils import _tile_read_cache_policy
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Tile
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import ir as _ir
@@ -199,7 +200,7 @@ def remote_load(
         _normalize_intlike(offsets),
         _normalize_intlike(shape),
         normalized_valid_shape,
-        cache=cache,
+        cache=_tile_read_cache_policy(cache, "pld.tile.remote_load"),
     )
     return Tile(expr=call)
 

@@ -74,12 +74,8 @@ struct AscendMemorySpec {
 };
 
 struct AscendCommFenceSpec {
-  /// DMA-only HBG kernels can keep immutable context cached across signal waits.
-  bool hbg_dma_only_skips_dcache_invalidation = false;
   /// A notify publishes its own signal line before returning.
   bool notify_publishes_signal_line = false;
-  /// A hard AIV-only barrier drains local Vec-to-GM MTE3 stores.
-  bool hard_aiv_syncall_drains_local_mte3 = false;
 };
 
 struct AscendTargetSpec {
