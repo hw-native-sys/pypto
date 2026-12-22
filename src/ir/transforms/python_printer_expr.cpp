@@ -995,15 +995,12 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   const bool mgather_kw_scratch = mgather && mgather_coalesce == 1 && op->args_.size() >= 3;
   const bool mgather_kw_valid = mgather && ((mgather_coalesce == 0 && op->args_.size() == 3) ||
                                             (mgather_coalesce == 1 && op->args_.size() == 4));
-  // tensor.gather's axis form stores (input, index) positionally and `dim` as a
-  // kwarg, but the public `gather(input, dim=None, index=None, ...)` wrapper's
-  // second positional slot is `dim`, not `index` (its signature mirrors
-  // `gather(input, dim, index)`, matching the flat-form positional call
-  // `gather(input, index)`). Printing `index` positionally there collides
-  // with the explicit `dim=` kwarg -- Python raises "got multiple values for
-  // argument 'dim'" before the wrapper body ever runs. Print `index` as a
-  // keyword too whenever `dim` is present so the call reparses.
-  const bool gather_kw_index = IsOp(op, "tensor.gather") && op->HasKwarg("dim") && op->args_.size() == 2;
+  // Both DSL wrappers bind their second positional argument to dim. The IR
+  // stores dim separately, so name the following operands to avoid binding
+  // dim twice when reparsing. Flat gather keeps its positional index.
+  const bool axis_index = ((IsOp(op, "tensor.gather") && op->args_.size() == 2) ||
+                           (IsOp(op, "tensor.scatter") && op->args_.size() == 3)) &&
+                          op->HasKwarg("dim");
 
   const bool window_view = IsOp(op, "tensor.view") && (op->args_.size() == 4 || op->args_.size() == 5);
 
@@ -1023,7 +1020,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (sort32_kw_tmp && i == 2) continue;
     if (collective_kw_core_num && i + 1 == op->args_.size()) continue;
     if (mgather && i >= 2) continue;
-    if (gather_kw_index && i == 1) continue;
+    if (axis_index && i >= 1) continue;
     if (i > 0) stream_ << ", ";
 
     if (gm_init) stream_ << "gm_slot_tensor=";
@@ -1118,9 +1115,13 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     VisitExpr(op->args_[mgather_coalesce == 1 ? 3 : 2]);
     need_comma = true;
   }
-  if (gather_kw_index) {
+  if (axis_index) {
     stream_ << (need_comma ? ", " : "") << "index=";
     VisitExpr(op->args_[1]);
+    if (op->args_.size() == 3) {
+      stream_ << ", src=";
+      VisitExpr(op->args_[2]);
+    }
     need_comma = true;
   }
   if (IsOp(op, "system.task_dummy")) {

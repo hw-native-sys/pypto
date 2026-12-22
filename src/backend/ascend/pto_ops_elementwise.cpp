@@ -1158,6 +1158,10 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
       return MakeNaryCodegenPTO(pto_op, arity, op, codegen, i32_operand_idx);
     });
     if (std::string_view(entry.op_name) == "tile.gather") {
+      // TGATHER consumes the index stream in row order, independently of
+      // the source layout. A2/A3 also require the workspace to be ND.
+      reg_entry.set_input_layout(1, ir::TileLayout::row_major);
+      if (pto_target != AscendPtoTarget::kA5) reg_entry.set_input_layout(2, ir::TileLayout::row_major);
       reg_entry.f_check_support([&backend](const CallPtr& call) {
         for (const auto& arg : call->args_) {
           if (!arg) return OpSupportResult{OpSupportStatus::Unknown, "missing gather operand"};
@@ -1306,9 +1310,9 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     });
   }
 
-  reg("tile.transpose", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileTransposeCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.transpose")) {
+    backend.RegisterOp("tile.transpose").set_row_major_matrix().f_codegen(MakeTileTransposeCodegenPTO);
+  }
 
   reg("tile.col_expand", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeSingleOperandCodegenPTO({"tile.col_expand", "pto.tcolexpand", 1, ""}, op, codegen);

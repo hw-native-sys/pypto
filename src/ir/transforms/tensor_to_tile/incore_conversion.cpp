@@ -1292,7 +1292,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
         call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0), gm_reshape);
 
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    PrepareGatherOperands(As<Call>(op->value_), bridged_args, bridge_stmts);
+    PrepareIndexedOperands(As<Call>(op->value_), bridged_args, bridge_stmts);
     ReconcileSharedVectorOperands(op->var_, As<Call>(op->value_), bridged_args, bridge_stmts);
     auto conv_result =
         ConvertLowPrecisionProducer(*entry, op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
@@ -1345,7 +1345,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->expr_), 0));
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    PrepareGatherOperands(As<Call>(op->expr_), bridged_args, bridge_stmts);
+    PrepareIndexedOperands(As<Call>(op->expr_), bridged_args, bridge_stmts);
     auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
 
     std::vector<StmtPtr> stmts;
@@ -1409,13 +1409,17 @@ class TensorToTileMutator : public TypePropagatingMutator {
     }
   }
 
-  // Gather expands into row slices or flat offsets before layout resolution.
-  // Normalize DN matrices before either expansion sees their physical pitch.
-  void PrepareGatherOperands(const CallPtr& original, std::vector<ExprPtr>& args,
-                             std::vector<StmtPtr>& stmts) {
-    if (!IsOp(original, "tensor.gather") || args.size() != 2) return;
+  // Gather and scatter build row offsets, reshapes and preserve masks before
+  // layout resolution. Keep the physical DN pitch out of these calculations.
+  void PrepareIndexedOperands(const CallPtr& original, std::vector<ExprPtr>& args,
+                              std::vector<StmtPtr>& stmts) {
+    const bool gather = IsOp(original, "tensor.gather");
+    const bool update = IsOp(original, "tensor.scatter_update") || IsOp(original, "tile.scatter_update");
+    if (!gather && !update && !IsOp(original, "tensor.scatter") && !IsOp(original, "tensor.scatter_mask")) {
+      return;
+    }
     const auto& span = original->span_;
-    const bool has_dim = original->HasKwarg("dim");
+    const bool has_dim = gather && original->HasKwarg("dim");
     const auto index = AsTensorTypeLike(original->args_[1]->GetType());
     if (has_dim) {
       const int dim = original->GetKwarg<int>("dim");
@@ -1428,16 +1432,23 @@ class TensorToTileMutator : public TypePropagatingMutator {
       return var;
     };
     for (size_t i = 0; i < args.size(); ++i) {
-      // Explicit tiles must still satisfy the flat gather contract themselves.
       const auto logical = AsTensorTypeLike(original->args_[i]->GetType());
-      if (!logical || logical->shape_.size() != 2) continue;
       auto& arg = args[i];
-      const std::string name = i == 0 ? "gather_src" : "gather_idx";
+      if (!logical || logical->shape_.size() != 2) {
+        // tile.scatter_update also flattens its index before the backend
+        // can see it. Explicit tiles have no tensor load padding to trim.
+        if (update && i == 1) {
+          arg = tile_conversion_utils::EnsureRowMajorMatrix(arg, "su_idx_nd", stmts, span);
+        }
+        continue;
+      }
+      const std::string name =
+          gather ? (i == 0 ? "gather_src" : "gather_idx") : "scatter_arg" + std::to_string(i);
       if (auto tensor = AsTensorTypeLike(arg->GetType())) {
         // Flat gather reads its GM source directly. With dim, only DN
         // operands need staging before row addressing, even for a loop
         // over single rows: TLOAD cannot load a DN partition into an ND row.
-        if (!has_dim && i == 0) continue;
+        if (!gather || (!has_dim && i == 0)) continue;
         if (has_dim && (!tensor->tensor_view_ || tensor->tensor_view_->layout != TensorLayout::DN)) continue;
         auto valid = GetValidShape(tensor);
         auto shape = tensor->shape_;
@@ -1460,17 +1471,18 @@ class TensorToTileMutator : public TypePropagatingMutator {
                    name);
       }
       auto nd = tile_conversion_utils::EnsureRowMajorMatrix(arg, name + "_nd", stmts, span);
-      if (nd == arg) continue;
-      arg = nd;
-      if (i == 0) {
+      if (gather && i == 0) {
         // TTRANS writes a contiguous matrix even when its input was a view.
-        conversion_context_.packed_tiles.insert(nd);
+        if (nd != arg) conversion_context_.packed_tiles.insert(nd);
+        arg = nd;
         continue;
       }
-      // The index determines the output shape. Drop storage-only rows after
-      // the transpose, when a prefix of ND rows is contiguous.
+      // A prefix of ND rows is contiguous. A previous mask gather can
+      // already be ND and still carry the source's storage-only rows.
+      arg = nd;
       const auto tile = As<TileType>(nd->GetType());
-      if (!AreExprVectorsEqual(tile->shape_, logical->shape_)) {
+      if (tile && IsFlatVecMatrix(*tile) && !AreExprVectorsEqual(tile->shape_, logical->shape_) &&
+          tile_view_semantics::GetEffectiveTileView(*tile).blayout == TileLayout::row_major) {
         arg = emit(op_registry_.Create("tile.slice",
                                        {nd, MakeShapeTuple(logical->shape_, span), MakeZeroOffsets(2, span),
                                         MakeShapeTuple(GetValidShape(tile), span)},

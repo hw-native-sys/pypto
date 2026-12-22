@@ -134,7 +134,7 @@ Layout constraints are registered per op via `BackendOpRegistryEntry::set_input_
 
 `CheckSimpleOpLayoutClassified` requires exactly one layout rule for each entry in `kSimpleOps`. The `set_row_major_matrix()` rule applies only to flat Vec matrices and preserves the axes of broadcast coefficients and reduction results.
 
-Custom registrations also use these rules. `tile.quant` and `tile.dequant` require ND source matrices and keep the scale and offset columns in their original layouts. Mask and compare gathers read ND matrices. Compare gather writes indices and counts into separate row-major tiles.
+`tile.quant` and `tile.dequant` require ND source matrices and keep the scale and offset columns in their original layouts. `tile.gather` requires ND indices independently of the source matrix. Its fresh result follows the index shape. Mask gather keeps the source valid row count when it compacts columns. Compare gather writes indices and counts into separate row-major tiles.
 
 The compiler prepares DN matrices for a two-dimensional `tensor.gather` on the last axis before expanding it into row slices or flat index arithmetic. It aligns physical loads, converts each DN operand once and uses the logical index shape for the output.
 

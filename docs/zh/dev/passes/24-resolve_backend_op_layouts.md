@@ -133,7 +133,7 @@ Layout 约束通过 `BackendOpRegistryEntry::set_input_layout` / `set_output_lay
 
 `CheckSimpleOpLayoutClassified` 要求 `kSimpleOps` 中的每个条目恰好对应一种布局规则。`set_row_major_matrix()` 只约束非分形 Vec 矩阵，保留广播系数和归约结果的轴方向。
 
-自定义注册的算子也使用这些规则。`tile.quant` 和 `tile.dequant` 要求源矩阵为 ND，缩放和偏移系数列保留原布局。掩码和比较两种 gather 都读取 ND 矩阵，比较形式将索引和计数分别写入两个行优先的 tile。
+`tile.quant` 和 `tile.dequant` 要求源矩阵为 ND，缩放和偏移系数列保留原布局。`tile.gather` 独立检查索引的 ND 布局，新分配的结果采用索引的形状。掩码 gather 压缩列时保留源矩阵的有效行数。比较形式将索引和计数分别写入两个行优先的 tile。
 
 沿最后一维执行二维 `tensor.gather` 时，编译器在展开逐行切片或计算扁平索引前处理 DN 矩阵。加载时对齐物理存储，每个 DN 操作数只转换一次，输出形状按索引的逻辑形状确定。
 

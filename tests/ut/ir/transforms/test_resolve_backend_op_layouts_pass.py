@@ -657,6 +657,37 @@ class Program:
         )
         ir.assert_structural_equal(_run_pass(after), after)
 
+    @pytest.mark.parametrize("mask", [False, True])
+    def test_dn_gather_vector_binding(self, mask):
+        """Rebuilding the call with an ND source must preserve its vector result type."""
+        cols = 2 if mask else 16
+        expr = (
+            "pl.tile.gather_mask(t, mask_pattern=pl.tile.MaskPattern.P0101)"
+            if mask
+            else "pl.tile.gather(t, idx, tmp)"
+        )
+        before = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, {cols}], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[{"16, 1" if mask else "1, 16"}], pl.FP32]],
+    ):
+        t = pl.load(x, [0, 0], [16, {cols}], target_memory=pl.Mem.Vec)
+        idx = pl.tile.full([1, 16], pl.INT32, 0)
+        tmp = pl.tile.create([1, 16], pl.INT32)
+        a = {expr}
+        pl.store(a, [0, 0], out)
+""")
+        after = _run_pass(before)
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        result = next(s for s in func.body.stmts if isinstance(s, ir.AssignStmt) and s.var.name_hint == "a")
+        ir.assert_structural_equal(result.var.type, result.value.type)
+        ir.assert_structural_equal(_run_pass(after), after)
+
     @pytest.mark.parametrize("assigned", [False, True])
     def test_scatter_updates_original_dn_destination(self, assigned):
         """A later read of the destination must observe the scatter, even without a result binding."""

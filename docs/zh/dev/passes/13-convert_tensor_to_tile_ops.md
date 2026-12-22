@@ -468,7 +468,7 @@ URMA 保留四个操作数。后续仍由 `MaterializeAsyncSessions` 处理 sess
 
 ## Transpose 下沉
 
-`tensor.transpose` 下沉为一个 3-arg 的 **`tile.transpose(input, axis1, axis2)`**。PTO 后端的 `pto.ttrans` 指令需要一个 scratch 工作 tile（与源 tile 同 shape/同 dtype），但该 scratch 纯属 codegen 细节，并非语义操作数。[`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) 是 scratch 物化的**唯一归属**：它为 2D 以及逐页 >2D 的 transpose 统一产出 codegen-ready 的 4-arg 形态（`tile.create` + `tile.transpose(..., tmp)`），且仍在内存分配器之前（scratch 仍能拿到真实 UB 地址）。把 scratch 从高层 op 中移除后，`tensor.transpose` 与 DSL `pl.tile.transpose(tile, axis1, axis2)` 都与语义操作保持 1:1。
+`tensor.transpose` 下沉为 `tile.transpose(input, axis1, axis2)`。对于二维非分形 DN 矩阵，[`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) 复制其 ND 转置视图，得到独立的转置结果。对于二维 ND 矩阵或高维转置的每一页，该 Pass 在内存分配前为 `pto.ttrans` 创建与源形状相同的临时 tile。下例使用 ND 输入。
 
 ```python
 # 转换前
@@ -483,6 +483,8 @@ y_tile = pl.tile.transpose(x_tile, 0, 1, transpose_tmp)
 ```
 
 ## Scatter Update 下沉
+
+Scatter 操作按逻辑行数计算。在构造掩码或展平索引前，编译器将 DN 矩阵转换为 ND 并裁去为对齐而补的行。例如，将 `[2, 8]` 的 INT32 索引加载到对齐的 `[8, 8]` tile 后，按逻辑行序展平得到 16 个行号。按列散射时，临时行偏移向量按块对齐，有效长度仍为源矩阵行数。
 
 `tensor.scatter_update` / `tile.scatter_update`（整行散射，仅支持 `dim=-2`）下沉为逐元素的 `tile.scatter`（`pto.tscatter`）加上 `tile.sel` 保留混合。硬件 `pto.tscatter` 按扁平目标下标逐元素写入（`dst.flat[idx[k, c]] = src[k, c]`），且其 `dst` 操作数是 **write-only**（未写入的槽位不保留），因此本 pass 自行重建“未命中行保留 `input`”的语义。
 

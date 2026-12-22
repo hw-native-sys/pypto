@@ -89,10 +89,10 @@ static TypePtr DeduceTileGatherType(const std::vector<ExprPtr>& args,
   CHECK(tmp_type) << "The operator " << op_name << " requires third argument to be a TileType, but got "
                   << args[2]->GetType()->TypeName();
 
-  // Output: shape from indices tile, dtype from src tile, propagate tile_view
+  // TGATHER writes a fresh row-major result in index order. Inheriting
+  // the source layout would leave a DN binding after repairing the input.
   TileView tile_view;
-  tile_view.valid_shape = idx_type->shape_;
-  InheritTileViewLayout(tile_view, src_type);
+  tile_view.valid_shape = GetValidShape(idx_type);
   return std::make_shared<TileType>(idx_type->shape_, src_type->dtype_, std::nullopt, tile_view);
 }
 
@@ -300,8 +300,10 @@ static TypePtr DeduceTileGatherMaskType(const std::vector<ExprPtr>& args,
 
   std::vector<ExprPtr> out_shape = {src_shape[0], out_col_expr};
   TileView tile_view;
-  tile_view.valid_shape = out_shape;
-  InheritTileViewLayout(tile_view, src_type);
+  // Use the compacted shape's layout, including the implicit DN column
+  // for a single selected lane. Storage padding never adds valid rows.
+  tile_view.blayout = tile_view_semantics::InferImplicitTileLayoutFromShape(out_shape);
+  tile_view.valid_shape = {GetValidShape(src_type)[0], out_col_expr};
 
   // Read optional output_dtype kwarg for cross-type bit extraction (e.g. FP32→UINT32).
   // Hardware TGATHER mask form only requires sizeof(dst) == sizeof(src), not same type.

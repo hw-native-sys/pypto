@@ -2618,12 +2618,18 @@ void OpConversionRegistry::RegisterScatterOps() {
           // is about column vectors, not a 1-row scatter, so skip the arange.
           flat_idx = args[1];
         } else {
-          // row_arange[i] = i  (contiguous arange reshaped to [N, 1]).
-          auto row_flat = emit("tile.ci", {make_idx_dt(0), MakeShapeTuple({one, make_idx(n)}, span)}, ci_kw,
-                               "scatter_ci_rows");
-          auto row_ar = reshape_to(row_flat, {make_idx(n), one}, "scatter_row_arange");
+          // The arange row and its column alias need a full 32-byte block.
+          // Keep the extra lanes out of the row broadcast and scatter.
+          const int64_t block_elements = idx_dtype == DataType::INT16 ? 16 : 8;
+          auto storage = tile_conversion_utils::AlignTileAxis({one, make_idx(n)}, block_elements, 1, span);
+          auto row_flat =
+              emit("tile.ci", {make_idx_dt(0), MakeShapeTuple(storage, span)}, ci_kw, "scatter_ci_rows");
+          auto row_ar = reshape_to(row_flat, {storage[1], one}, "scatter_row_arange");
           // row_base[i] = i * dst_cols  (shape [N, 1]).
           auto row_base = emit("tile.muls", {row_ar, make_idx_dt(cols)}, {}, "scatter_row_base");
+          if (!IsConstValue(storage[1], n)) {
+            row_base = emit("tile.set_validshape", {row_base, make_idx(n), one}, {}, "scatter_row_window");
+          }
           // flat_idx[i, j] = index[i, j] + row_base[i]  (row-broadcast add → [N, K]).
           flat_idx = emit("tile.row_expand_add", {args[1], row_base}, {}, "scatter_flat_idx");
         }
