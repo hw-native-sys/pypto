@@ -102,11 +102,16 @@ conditions remain IR control flow. This step does not execute Python calls.
 
 For a guard such as `partitions == 1 and (mode == 2 or mode == 5)`, a
 compile-time `partitions = 2` rules out the first arm even when `mode` is
-dynamic. JIT recognizes a decisive `False` in `and` or `True` in `or` when
-the operands use only names, Boolean literals and simple integer comparisons.
-The complete guard still goes through the parser's existing name and type
-checks. Calls, subscripts and arithmetic keep both arms for normal parsing
-because DSL Boolean operators evaluate both operands.
+dynamic. JIT propagates known truth values through nested `and`, `or` and
+`not` over names, Boolean literals and simple comparisons of names and signed
+integer literals. A Graph exports a single completion, so capturing it with
+`as ready` does not require parsing the inactive arm. Direct dispatch captures
+outside a Graph can still require both arms for the parser's TaskId merge.
+The complete mixed condition still gets name and type checks. Calls,
+subscripts and arithmetic keep both arms for normal parsing because DSL
+Boolean operators evaluate both operands.
+Ordinary local scalar assignments remain runtime variables, even when
+their initializers are constant.
 
 ### Dynamic dimension metadata
 

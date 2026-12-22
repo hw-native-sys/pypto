@@ -3994,6 +3994,50 @@ def test_decisive_boolean_operand_prunes_before_shape_check():
         entry.specialize(partitions=1)
 
 
+def test_nested_boolean_guard_prunes_before_shape_check():
+    """Both disjuncts are impossible on CP2, even for an unknown mode."""
+
+    @pl.jit
+    def entry(x: pl.Tensor[[2048], pl.FP32], mode: pl.Scalar[pl.INT32], partitions: pl.constexpr):
+        if (partitions == 1 and mode == -1) or (not (partitions > 1) and mode == 5):
+            full = pl.reshape(x, [4096])
+            result = pl.yield_(full)
+        else:
+            result = pl.yield_(x)
+        return result
+
+    program = passes.simplify()(entry.specialize(partitions=2))
+    assert "if " not in python_print(program, format=False)
+    with pytest.raises(InvalidOperationError, match="cannot reshape"):
+        entry.specialize(partitions=1)
+
+
+def test_static_guard_prunes_before_checking_captured_graph():
+    """Binding the graph completion must not force the other arm through shape checking."""
+
+    @pl.jit(auto_scope=False)
+    def chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], partitions: pl.constexpr):
+        with pl.manual_scope():
+            if partitions == 1:
+                with pl.graph("full_rows") as ready:
+                    full = pl.reshape(c, [256, 128])
+                    with pl.at(level=pl.Level.CORE_GROUP) as _local:
+                        pl.store(pl.load(full, [0, 0], [128, 128]), [0, 0], c)
+            else:
+                with pl.graph("local_rows") as ready:
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
+                pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+        return c
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        function = chain.specialize(partitions=2).get_function("chain")
+        with pytest.raises(InvalidOperationError, match="cannot reshape"):
+            chain.specialize(partitions=1)
+    _assert_local_graph_dependency(function)
+
+
 @pytest.mark.parametrize("partitions", [2, 4])
 def test_decisive_boolean_operand_preserves_selected_graph_capture(partitions: int):
     """The downstream task must wait for the selected graph's completion."""
@@ -4016,6 +4060,10 @@ def test_decisive_boolean_operand_preserves_selected_graph_capture(partitions: i
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         function = chain.specialize().get_function("chain")
         chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    _assert_local_graph_dependency(function)
+
+
+def _assert_local_graph_dependency(function: ir.Function | None) -> None:
     assert function is not None and isinstance(function.body, ir.SeqStmts)
     runtime = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.RuntimeScopeStmt))
     assert isinstance(runtime.body, ir.SeqStmts)
@@ -4042,23 +4090,32 @@ def test_mixed_guard_replaces_folded_dimension_at_function_scope():
     assert namespace["select"](None, 3, 17) == 17
 
 
-def test_selected_guard_replaces_branch_local_shape_after_rhs():
+@pytest.mark.parametrize(
+    "body",
+    [
+        "n = x.shape[0]\nif True or mode == 2:\n    n = n + width",
+        "n = x.shape[0]\nif True:\n    n = n + width",
+        "n = x.shape[0]\nif True or mode == 2:\n    if mode == 3 or True:\n        n = n + width",
+        "if True or mode == 2:\n    n = x.shape[0]\nn = n + width",
+        "if True or mode == 2:\n    n = x.shape[0]\nif mode == 3 or True:\n    n = n + width",
+    ],
+    ids=["mixed", "literal", "nested", "write_after_guard", "consecutive"],
+)
+def test_selected_guard_replaces_branch_local_shape_after_rhs(body: str):
+    """Only the RHS can use the folded 64, including across successive selected arms."""
     source = """
         def select(flag, x, mode, width):
             if flag:
-                n = x.shape[0]
-                if True or mode == 2:
-                    n = n + width
+                BODY
             else:
                 n = 0
             return n
-    """
+    """.replace("                BODY", textwrap.indent(body, "                "))
     tree = BodyTransformer({"x": TensorMeta((64,), DataType.FP32)}, set()).visit(
         ast.parse(textwrap.dedent(source))
     )
     namespace: dict[str, Any] = {}
     exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
-    # Only the RHS inside the selected arm can still use the folded 64.
     assert namespace["select"](True, None, 3, 17) == 81
     assert namespace["select"](False, None, 3, 17) == 0
 
@@ -4140,6 +4197,17 @@ def test_decisive_boolean_operand_keeps_name_checks():
         ("mode == 2 or False", [1, 0]),
         ("True and (mode == 2 or mode == 5)", [1, 0]),
         ("mode == 2 or (False and mode == 5)", [1, 0]),
+        ("not (True or mode == 2)", [0]),
+        ("not False and 4 == 1 and mode != 0", [0]),
+        ("False and not (mode == 2)", [0]),
+        ("False and mode == -1", [0]),
+        ("-1 < 0 or mode == 5", [1]),
+        ("(False and mode == 2) or (False and mode == 5)", [0]),
+        ("(True or mode == 2) and (True or mode == 5)", [1]),
+        ("not (False or mode == 2)", [1, 0]),
+        ("False and (True or check(mode))", [1, 0]),
+        ("(True or mode == 2) or values[mode] == 2", [1, 0]),
+        ("True or mode == -other", [1, 0]),
         ("False and check(mode)", [1, 0]),
         ("True or 1 // mode > 0", [1, 0]),
         ("False and values[mode] == 2", [1, 0]),

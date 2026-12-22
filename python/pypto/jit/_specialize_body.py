@@ -16,7 +16,7 @@ and rebinding rules stay aligned with emitted source.
 
 import ast
 from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
 from pypto.language.diagnostics import ParserError
 from pypto.pypto_core import arith, ir
@@ -34,6 +34,12 @@ if TYPE_CHECKING:
     from .specializer import SpecializeContext
 
 _BindingValue = TypeVar("_BindingValue")
+
+
+class _SelectedBinding(NamedTuple):
+    """A binding introduced by a selected arm inside a surviving runtime scope."""
+
+    depth: int
 
 
 def return_value(node: ast.Return | None) -> ast.expr | None:
@@ -61,6 +67,22 @@ def _scope_call_name(value: ast.expr | None) -> str | None:
 
 def _with_scope_names(node: ast.With) -> set[str | None]:
     return {_scope_call_name(item.context_expr) for item in node.items}
+
+
+def _needs_capture_merge(node: ast.If, can_select: bool) -> bool:
+    """Keep the parser's branch merge for dispatch-local TaskId rebindings."""
+    pending: list[ast.AST] = [*node.body, *node.orelse]
+    while pending:
+        stmt = pending.pop()
+        if isinstance(stmt, ast.With):
+            # A Graph exports one completion. Its internal dispatch IDs do
+            # not escape, so they cannot require a merge in the outer if.
+            if can_select and "graph" in _with_scope_names(stmt):
+                continue
+            if any(isinstance(item.optional_vars, ast.Name) for item in stmt.items):
+                return True
+        pending.extend(ast.iter_child_nodes(stmt))
+    return False
 
 
 def _constant_condition(node: ast.expr) -> bool | None:
@@ -166,7 +188,7 @@ class BodyTransformer(ast.NodeTransformer):
         # Tracks the scope depth at which each variable was first assigned.
         # Rebindings at a deeper scope (e.g. inside a for/with) are loop-carried
         # updates and must NOT be renamed.
-        self._assign_depth: dict[str, int] = {}
+        self._assign_depth: dict[str, int | _SelectedBinding] = {}
         self._scope_depth: int = 0
         self._selected_guard_depth: int | None = None
         self._graph_captures: dict[str, str] | None = None
@@ -193,7 +215,13 @@ class BodyTransformer(ast.NodeTransformer):
         """Record a first (or tuple-unpack) assignment so later rebindings can be renamed."""
         if var_name not in self._assign_count:
             self._assign_count[var_name] = 1
-            self._assign_depth[var_name] = self._scope_depth
+            # A later write in the enclosing block must still reach the
+            # same branch result or loop carry after the guard is gone.
+            self._assign_depth[var_name] = (
+                _SelectedBinding(self._scope_depth)
+                if self._scope_depth == self._selected_guard_depth
+                else self._scope_depth
+            )
         self._used_names.add(var_name)
 
     def _rebind(self, var_name: str) -> str:
@@ -266,8 +294,12 @@ class BodyTransformer(ast.NodeTransformer):
         )
 
     def _needs_alpha_rename(self, name: str) -> bool:
-        # A folded name has no IR binding for the Graph body to assign to.
-        return self._scope_depth == self._assign_depth[name] or (
+        # A selected arm updates the enclosing binding. A folded name
+        # still needs a fresh binding when written inside a Graph.
+        local = (
+            self._scope_depth == self._assign_depth[name] and self._scope_depth != self._selected_guard_depth
+        )
+        return local or (
             self._graph_captures is not None
             and (self._active_shape_fold(name) is not None or self._is_folded_graph_capture(name))
         )
@@ -277,11 +309,11 @@ class BodyTransformer(ast.NodeTransformer):
         # Keep the old fold for RHS reads, then expose the runtime assignment
         # under its original name for the enclosing merge. A Graph instead
         # needs the folded predecessor to populate graph_rebinds.
-        if self._simt_depth or (
-            self._scope_depth == self._selected_guard_depth
-            and self._assign_depth.get(name) == self._scope_depth - 1
-            and self._graph_captures is None
-        ):
+        depth = self._assign_depth.get(name)
+        selected_write = (
+            isinstance(depth, _SelectedBinding) and depth.depth == self._scope_depth
+        ) or self._scope_depth == self._selected_guard_depth == depth
+        if self._simt_depth or (selected_write and self._graph_captures is None):
             self._shape_inlined.pop(name, None)
 
     def _visit_simple_assign(self, node: ast.Assign) -> ast.stmt:
@@ -1162,12 +1194,10 @@ class BodyTransformer(ast.NodeTransformer):
         (``exit_scope(leak_vars=True)``) and ConvertToSSA, as for ``@pl.program``.
         """
         node.test = self.visit(node.test)
+        literal = values.literal_condition(node.test)
+        condition = literal if literal is not None else values.decisive_boolean_condition(node.test)
         capture_condition = _constant_condition(node.test)
-        if capture_condition is not None and any(
-            isinstance(item, ast.withitem) and isinstance(item.optional_vars, ast.Name)
-            for stmt in (*node.body, *node.orelse)
-            for item in ast.walk(stmt)
-        ):
+        if capture_condition is not None and _needs_capture_merge(node, condition is not None):
             # Keep both bodies for the parser's yield handling. Isolate the
             # inactive capture so it cannot overwrite the live binding.
             self._scope_depth += 1
@@ -1182,30 +1212,22 @@ class BodyTransformer(ast.NodeTransformer):
             self._scope_depth -= 1
             return node
 
-        condition = values.literal_condition(node.test)
         if condition is not None:
-            return self._visit_literal_if(node, condition)
-        condition = values.decisive_boolean_operand(node.test)
-        if condition is not None:
-            # The parser still needs the entire guard to check names and
-            # operand types. An empty guard introduces no temporary binding
-            # or phi, and Simplify removes it after these checks.
-            guard = ast.If(test=node.test, body=[ast.copy_location(ast.Pass(), node)], orelse=[])
-            # Keep the original branch depth inside a surrounding scope.
-            # Otherwise a write to a branch result or loop carry becomes a
-            # same-depth local alias that the enclosing merge cannot see.
-            # At function scope, retain straight-line rebindings (including
-            # those that replace a folded shape with a runtime value).
-            outer_depth = self._scope_depth
+            # A known arm is straight-line code, including when it captures
+            # a Graph completion. Preserve the surrounding runtime scope
+            # across nested or consecutive selections.
             previous_guard_depth = self._selected_guard_depth
-            if outer_depth:
-                self._scope_depth += 1
+            if self._scope_depth:
                 self._selected_guard_depth = self._scope_depth
             try:
                 selected = self._visit_literal_if(node, condition)
             finally:
-                self._scope_depth = outer_depth
                 self._selected_guard_depth = previous_guard_depth
+            if literal is not None:
+                return selected
+            # A mixed guard still needs name and type checks. An empty guard
+            # introduces no bindings and Simplify removes it after parsing.
+            guard = ast.If(test=node.test, body=[ast.copy_location(ast.Pass(), node)], orelse=[])
             return [ast.copy_location(guard, node), *selected]
         self._scope_depth += 1
         before = set(self._assign_count)
