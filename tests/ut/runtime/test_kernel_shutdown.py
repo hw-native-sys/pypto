@@ -56,6 +56,8 @@ def framework(kernel_env, monkeypatch):
         "2.10.0.post2",
         "2.10.0.post7",
         "2.10.0.post7+cxx11-abi",
+        "2.10.0.post8",
+        "2.10.0.post8+cxx11-abi",
     ],
 )
 def test_framework_hook_drains_then_closes_once_before_teardown(kernel_env, framework, version):

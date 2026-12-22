@@ -159,7 +159,7 @@ pending ticket 在准备和入队前持有 registration 和每次调用的资源
 Torch、torch_npu、CANN 头文件及库，通过 `-DPYPTO_BUILD_TORCH_NPU=ON` 构建；
 它不链接 Simpler C++ 实现或独立 kernel ABI。默认 core 构建不要求这些可选依赖。
 即使启用 `PYTHONOPTIMIZE`，配置阶段仍会执行 C++11 ABI 检查。
-关闭逻辑包装已验证的框架 teardown hooks（torch_npu `2.6.0.post2`、`2.10.0.post2`、`2.10.0.post7`，
+关闭逻辑包装已验证的框架 teardown hooks（torch_npu `2.6.0.post2`、`2.10.0.post2`、`2.10.0.post7` 和 `2.10.0.post8`，
 允许构建后缀），在框架拆除前关闭 PyPTO。无法安全清理时通过 native anchor 保留资源
 直至进程退出，避免 context 销毁后运行析构。
 fork 子进程在框架拆除前通过 native anchor 保留继承的状态，不获取继承的锁，也不关闭父进程的 Worker。

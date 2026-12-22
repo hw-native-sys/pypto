@@ -208,8 +208,8 @@ headers/libraries. The configure-time C++11 ABI check also runs when
 `PYTHONOPTIMIZE` is enabled. It links no Simpler C++
 implementation or separate kernel ABI. The default core build does not require
 these optional dependencies. Shutdown wraps the verified framework teardown
-hooks (torch_npu `2.6.0.post2`, `2.10.0.post2`, and `2.10.0.post7`, allowing build suffixes), closing
-PyPTO before framework teardown. Unsafe cleanup retains a native lifetime anchor
+hooks (torch_npu `2.6.0.post2`, `2.10.0.post2`, `2.10.0.post7`, and `2.10.0.post8`, allowing
+build suffixes), closing PyPTO before framework teardown. Unsafe cleanup retains a native lifetime anchor
 through process exit rather than running destructors after context destruction.
 In a forked child, shutdown anchors the inherited state before framework teardown
 without acquiring inherited locks or closing the parent's Worker.
