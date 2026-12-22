@@ -370,6 +370,81 @@ def test_inline_computed_output_and_existing_out_keep_their_slots():
     assert projections == [1]
 
 
+def test_inferred_returns_forward_read_only_inputs_with_unchanged_directions():
+    """Only the producer's writable result crosses the ABI. The consumer also needs the original input."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def producer(self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]):
+            tile = pl.load(x, [0, 0], [16, 64])
+            result = pl.add(tile, 1.0)
+            out = pl.store(result, [0, 0], out)
+            return out, x
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def consumer(
+            self,
+            written: pl.Tensor[[16, 64], pl.FP32],
+            original: pl.Tensor[[16, 64], pl.FP32],
+            dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            lhs = pl.load(written, [0, 0], [16, 64])
+            rhs = pl.load(original, [0, 0], [16, 64])
+            diff = pl.sub(lhs, rhs)
+            return pl.store(diff, [0, 0], dst)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16, 64], pl.FP32], dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            tmp = pl.tensor.create([16, 64], dtype=pl.FP32)
+            written, original = self.producer(x, tmp)
+            result = self.consumer(written, original, dst)
+            return result
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def producer(
+            self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            tile = pl.tile.load(x, [0, 0], [16, 64], [16, 64])
+            result = pl.tile.adds(tile, 1.0)
+            _stored = pl.tile.store(result, [0, 0], out)
+            return out
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def consumer(
+            self,
+            written: pl.Tensor[[16, 64], pl.FP32],
+            original: pl.Tensor[[16, 64], pl.FP32],
+            dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            lhs = pl.tile.load(written, [0, 0], [16, 64], [16, 64])
+            rhs = pl.tile.load(original, [0, 0], [16, 64], [16, 64])
+            diff = pl.tile.sub(lhs, rhs)
+            return pl.tile.store(diff, [0, 0], dst)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16, 64], pl.FP32], dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            tmp = pl.tensor.create([16, 64], dtype=pl.FP32)
+            writeback = self.producer(x, tmp)
+            written = writeback
+            original = x
+            result = self.consumer(written, original, dst)
+            return result
+
+    After = _lower(Before)
+    _verify_writebacks(After)
+    ir.assert_structural_equal(After, Expected)
+    producer = _function(After, "producer")
+    assert len(producer.return_types) == 1
+    assert ir.returned_param_indices(producer, After) == [1]
+
+
 def test_inline_inferred_writebacks_feed_the_original_tensor_to_consumer():
     """Inferred writes can widen an inline launch without adding a storage argument."""
 
