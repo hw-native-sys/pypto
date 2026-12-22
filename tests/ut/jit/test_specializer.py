@@ -3994,9 +3994,9 @@ def test_decisive_boolean_operand_prunes_before_shape_check():
         entry.specialize(partitions=1)
 
 
-def test_decisive_boolean_operand_preserves_selected_graph_capture():
+@pytest.mark.parametrize("partitions", [2, 4])
+def test_decisive_boolean_operand_preserves_selected_graph_capture(partitions: int):
     """The downstream task must wait for the selected graph's completion."""
-    partitions = 2
 
     @pl.jit(auto_scope=False)
     def chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], mode: pl.Scalar[pl.INT32]):
