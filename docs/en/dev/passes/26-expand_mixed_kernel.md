@@ -297,12 +297,18 @@ loop/branch tensor origins are traced so escaped producer phases cannot evade
 diagnosis through a returned alias. Use explicit tile moves for these cases.
 Narrow integer load/store coordinates are widened to INDEX for the stricter
 on-chip slice/assemble contract; existing INT64, UINT64 and INDEX widths remain.
-A recognized cube-write/vector-read exchange containing authored cross-core
-events is rejected even when its write phase is otherwise unsupported: shared or reused event IDs do not prove GM visibility, and adding a
-FIFO can introduce a cycle through those waits. Use explicit tile moves or
-explicit AIC/AIV kernels for such mixed protocols. Events before the stores or
-after the loads do not exempt an exchange from diagnosis; this promotion does
-not prove authored event coverage.
+A5 keeps a user-managed GM exchange intact when a top-level MIX barrier separates
+all producer stores from all consumer loads. In split-AIV code the pass also
+recognizes paired FIX-to-MTE2 streams with matching iteration domains, guards,
+ring generations and in-slot row bounds, and a distinct return channel in the same
+loop pair. A fixed allocation must fit the last block's ring. For a
+resource-count launch the upper bound comes from the target. Distinct blocks
+need disjoint row ranges, even if the slots inside each block are reused.
+The author remains responsible for dynamically sized storage, payload coverage
+and credit balance.
+An unrelated event, a one-sided barrier or an unknown generation cannot establish
+this ordering. The pass rejects ambiguous exchanges instead of adding a FIFO that
+could form a cycle with the existing waits.
 
 A2/A3 retains its existing GM-backed pipe behavior: a single producer store and
 a later vector load in the same or a nested body receive a FIFO handshake. The

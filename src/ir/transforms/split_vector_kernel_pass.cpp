@@ -48,6 +48,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -687,11 +688,37 @@ FunctionPtr ProcessNoSplitDualAivFunction(const FunctionPtr& func) {
   return new_func;
 }
 
-// Native C2V construction synchronizes both AIV lanes even when the FIFO
-// payload has one consumer. Keep setup outside lane control, and dispatch the
-// second lane only for that setup. Unlike GM-backed replay, it must not pop or
-// free a slot: the native no-split producer signals only the primary consumer.
-FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const ProgramPtr& program) {
+// A standalone AIV block executes on one vector core. A mixed block occupies
+// a cluster, whose AIV-only and MIX hard barriers require both vector cores.
+std::unordered_set<const Function*> MixedVectorMembers(const ProgramPtr& program) {
+  std::unordered_set<const Function*> result;
+  for (const auto& [name, group] : program->functions_) {
+    if (group->func_type_ != FunctionType::Group) continue;
+    const auto members = DirectCallees(group, program);
+    if (std::none_of(members.begin(), members.end(),
+                     [](const auto& fn) { return fn->func_type_ == FunctionType::AIC; })) {
+      continue;
+    }
+    for (const auto& member : members) {
+      if (member->func_type_ == FunctionType::AIV) result.insert(member.get());
+    }
+  }
+  return result;
+}
+
+bool IsHardVectorBarrier(const CallPtr& call) {
+  if (!call || !IsOp(call, "system.syncall") || call->GetKwarg<std::string>("mode", "hard") != "hard") {
+    return false;
+  }
+  const auto core = call->GetKwarg<std::string>("core_type", "mix");
+  return core == "mix" || core == "aiv_only";
+}
+
+// The native FIFO has one payload consumer, but a hard MIX barrier waits for
+// both physical AIV lanes. Preserve the primary body, including its dataflow
+// across barriers. The second lane must never issue a second FIFO transaction.
+FunctionPtr ProcessNativeAivParticipation(const FunctionPtr& func, const ProgramPtr& program,
+                                          bool mixed_member) {
   if (func->func_type_ != FunctionType::AIV || !backend::BackendConfig::IsConfigured() ||
       PassContext::CurrentBackend()
           ->RequireExtension<backend::AscendCrossCoreSpec>()
@@ -701,42 +728,65 @@ FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const Progra
   }
   auto stmts = transform_utils::FlattenToStmts(func->body_);
   auto prefix = SplitNoSplitSharedPipeSetupPrefix(stmts);
-  bool has_c2v_init = false;
-  for (const auto& stmt : prefix.shared_setup_stmts) {
-    CallPtr call;
-    if (auto eval = As<EvalStmt>(stmt)) call = As<Call>(eval->expr_);
-    if (auto assign = As<AssignStmt>(stmt)) call = As<Call>(assign->value_);
-    if (call && IsOp(call, "system.aiv_initialize_pipe")) {
-      if (call->GetKwarg<int>("dir_mask", 0) != 1) return nullptr;
-      has_c2v_init = true;
-    }
-  }
-  if (!has_c2v_init) return nullptr;
-  cross_core_pipe::CrossCorePipeMetadata metadata;
-  cross_core_pipe::CollectCrossCorePipeMetadata(stmts, metadata);
-  if (metadata.v2c.has_ops) return nullptr;
-
-  class SubblockControlFinder : public IRVisitor {
+  class Participation : public IRVisitor {
    public:
-    bool found = false;
+    bool lane_control = false;
+    size_t barriers = 0;
+    size_t returns = 0;
 
    protected:
     void VisitExpr_(const CallPtr& call) override {
-      if (IsOp(call, "tile.get_subblock_idx")) found = true;
+      if (IsOp(call, "tile.get_subblock_idx")) lane_control = true;
+      if (IsHardVectorBarrier(call)) ++barriers;
       IRVisitor::VisitExpr_(call);
     }
-  } control;
-  control.VisitStmt(func->body_);
-  if (control.found) return nullptr;
+
+    void VisitStmt_(const ReturnStmtPtr& stmt) override {
+      ++returns;
+      IRVisitor::VisitStmt_(stmt);
+    }
+  } usage;
+  usage.VisitStmt(func->body_);
+
+  std::vector<StmtPtr> secondary;
+  if (mixed_member && usage.barriers) {
+    // Only an unconditional barrier has the same dynamic multiplicity on a
+    // lane that does no computation. Never hoist a barrier out of its region.
+    for (const auto& stmt : prefix.branch_stmts) {
+      if (const auto eval = As<EvalStmt>(stmt); eval && IsHardVectorBarrier(As<Call>(eval->expr_))) {
+        secondary.push_back(std::make_shared<EvalStmt>(eval->expr_, eval->span_));
+      }
+    }
+    const bool terminal = usage.returns == 0 || (usage.returns == 1 && As<ReturnStmt>(stmts.back()));
+    CHECK_SPAN(!usage.lane_control && terminal && secondary.size() == usage.barriers, func->span_)
+        << "A hard syncall in an unsplit mixed kernel requires unconditional top-level barriers "
+           "without early returns or lane-dependent control; use explicit split_aiv for per-lane control";
+  } else {
+    if (usage.lane_control) return nullptr;
+    bool has_c2v_init = false;
+    for (const auto& stmt : prefix.shared_setup_stmts) {
+      CallPtr call;
+      if (auto eval = As<EvalStmt>(stmt)) call = As<Call>(eval->expr_);
+      if (auto assign = As<AssignStmt>(stmt)) call = As<Call>(assign->value_);
+      if (call && IsOp(call, "system.aiv_initialize_pipe")) {
+        if (call->GetKwarg<int>("dir_mask", 0) != 1) return nullptr;
+        has_c2v_init = true;
+      }
+    }
+    if (!has_c2v_init) return nullptr;
+    cross_core_pipe::CrossCorePipeMetadata metadata;
+    cross_core_pipe::CollectCrossCorePipeMetadata(stmts, metadata);
+    if (metadata.v2c.has_ops) return nullptr;
+  }
 
   auto returned = return_lineage::ReturnedParamIndices(func, program);
   CHECK_SPAN(returned.size() == func->return_types_.size(), func->span_)
-      << "Native no-split C2V initialization requires returns to alias parameters; "
+      << "Native no-split AIV participation requires returns to alias parameters; "
          "use explicit split_aiv control for data-valued returns";
   std::vector<ExprPtr> inactive_returns;
   for (const auto& index : returned) {
     CHECK_SPAN(index && *index < func->params_.size(), func->span_)
-        << "Native no-split C2V initialization requires returns to alias parameters; "
+        << "Native no-split AIV participation requires returns to alias parameters; "
            "use explicit split_aiv control for data-valued returns";
     inactive_returns.push_back(func->params_[*index]);
   }
@@ -744,10 +794,10 @@ FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const Progra
   auto injected = InjectSubblockIdx(func, /*is_aiv=*/true);
   auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, func->span_);
   auto primary = std::make_shared<ControlFlowBody>(prefix.branch_stmts, std::vector<ExprPtr>{}, func->span_);
-  auto inactive = std::make_shared<ReturnStmt>(inactive_returns, func->span_);
+  secondary.push_back(std::make_shared<ReturnStmt>(inactive_returns, func->span_));
   auto branch = std::make_shared<IfStmt>(
       MakeEq(injected.subblock_idx_expr, zero, func->span_), primary,
-      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{inactive}, std::vector<ExprPtr>{}, func->span_),
+      std::make_shared<ControlFlowBody>(std::move(secondary), std::vector<ExprPtr>{}, func->span_),
       std::vector<VarPtr>{}, func->span_);
   std::vector<StmtPtr> body{injected.body_stmts.front()};
   body.insert(body.end(), prefix.shared_setup_stmts.begin(), prefix.shared_setup_stmts.end());
@@ -770,6 +820,7 @@ namespace pass {
 Pass SplitVectorKernel() {
   auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
     return_lineage::ScopedTraceCache return_cache;
+    const auto mixed_vectors = MixedVectorMembers(program);
     std::vector<FunctionPtr> new_functions;
     bool changed = false;
 
@@ -864,8 +915,8 @@ Pass SplitVectorKernel() {
         }
       }
 
-      if (auto native_c2v = ProcessNativeC2VInitialization(func, program)) {
-        new_functions.push_back(native_c2v);
+      if (auto native = ProcessNativeAivParticipation(func, program, mixed_vectors.count(func.get()) != 0)) {
+        new_functions.push_back(native);
         changed = true;
         continue;
       }

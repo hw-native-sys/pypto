@@ -37,6 +37,7 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
@@ -60,6 +61,7 @@
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/tpop_tfree_finalizer.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -1383,6 +1385,282 @@ struct GmAccessPhase {
   std::vector<GmAccess> loads;
 };
 
+// An authored protocol owns its GM transfer. Keep it intact only when a
+// matching release/acquire brackets every access in the phase. Event IDs
+// alone do not imply ordering: they can be reused, conditional or dynamic.
+class AuthoredGmOrder {
+ public:
+  explicit AuthoredGmOrder(std::optional<SpmdCoreCountBound> launch) : launch_(launch) {}
+
+  struct Domain {
+    size_t parent = 0;
+    size_t loop_begin = 0;
+    ForStmtPtr loop;
+    ExprPtr guard;
+  };
+
+  void Observe(const AssignStmtPtr& assign, const CallPtr& call, const Domain& domain, size_t position,
+               size_t begin) {
+    if (assign && As<ScalarType>(assign->var_->GetType())) {
+      if (const auto row = ParseRow(assign->value_)) rows_.emplace(assign->var_.get(), *row);
+    }
+    if (IsOp(call, "system.syncall") && begin == 0 &&
+        call->GetKwarg<std::string>("core_type", "mix") == "mix") {
+      barriers_.push_back(position);
+      return;
+    }
+    const bool set = IsOp(call, "system.sync_set");
+    if (!set && !IsOp(call, "system.sync_wait") && !IsOp(call, "system.set_intra_block") &&
+        !IsOp(call, "system.wait_intra_block"))
+      return;
+    has_events_ = true;
+    const auto literal = call->args_.size() == 1 ? As<ConstInt>(call->args_.front()) : nullptr;
+    const int64_t id = literal ? literal->value_ : call->GetKwarg<int>("event_id", -1);
+    if (id < 0 || id > 13) {
+      dynamic_id_ = true;
+      return;
+    }
+    auto& channel = channels_[id];
+    const auto pipe = static_cast<PipeType>(call->GetKwarg<int>("pipe", -1));
+    const auto core = call->GetKwarg<std::string>("core_type", "");
+    if (set && pipe == PipeType::FIX && core == "aic" && call->GetKwarg<int>("ffts_mode", -1) == 2) {
+      channel.sets.push_back({domain, position, begin});
+    } else if (IsOp(call, "system.sync_wait") && pipe == PipeType::MTE2 && core == "aiv") {
+      channel.waits.push_back({domain, position, begin});
+    } else {
+      channel.conflict = true;
+      // A reverse signal returns credit. Keep its ID separate from data
+      // publication. Balancing manually authored events remains a user obligation.
+      if (set && core == "aiv" && pipe == PipeType::MTE3 && call->GetKwarg<int>("ffts_mode", -1) == 2) {
+        channel.returns.push_back(position);
+      } else if (IsOp(call, "system.sync_wait") && core == "aic" && pipe == PipeType::MTE2) {
+        channel.reclaims.push_back(position);
+      }
+    }
+  }
+
+  void EndBlock(size_t begin, size_t end) { ends_[begin] = end; }
+  bool HasEvents() const { return has_events_; }
+
+  // Only structured streams in two explicit lanes are eligible. The two
+  // counted loops must run in the same enclosing region, with the same
+  // domain and predicate after induction-variable substitution. A single
+  // trailing pair in that region can drain the channel. Arbitrary event
+  // reuse, a one-sided barrier, or a surrounding pair is insufficient.
+  void Finish(bool split) {
+    if (!split || dynamic_id_) return;
+    for (const auto& [id, channel] : channels_) {
+      const auto& sets = channel.sets;
+      const auto& waits = channel.waits;
+      if (channel.conflict || sets.empty() || sets.size() != waits.size() || sets.size() > 2) continue;
+      const auto& release = sets.front();
+      const auto& acquire = waits.front();
+      if (!SameIterations(release.domain, acquire.domain) ||
+          !HasCredit(release.domain.loop_begin, acquire.domain.loop_begin))
+        continue;
+      if (sets.size() == 2 &&
+          (sets.back().begin != waits.back().begin || sets.back().domain.loop || waits.back().domain.loop ||
+           sets.back().begin != release.domain.parent || sets.back().domain.guard ||
+           waits.back().domain.guard || sets.back().position >= waits.back().position))
+        continue;
+      streams_.push_back({release.begin, release.position, acquire.position, ends_.at(acquire.begin),
+                          release.domain.loop->loop_var_.get(), acquire.domain.loop->loop_var_.get(),
+                          IterationFloor(release.domain)});
+    }
+  }
+
+  bool Orders(const GmAccessPhase& phase) const {
+    const auto& writes = phase.stores;
+    const auto& reads = phase.loads;
+    const auto barrier = std::upper_bound(barriers_.begin(), barriers_.end(), writes.back().order);
+    if (barrier != barriers_.end() && *barrier < reads.front().order) return true;
+    return std::any_of(streams_.begin(), streams_.end(), [&](const Stream& stream) {
+      return stream.start <= writes.front().order && writes.back().order < stream.release &&
+             stream.release < stream.acquire && stream.acquire < reads.front().order &&
+             reads.back().order < stream.end && SameRing(phase, stream);
+    });
+  }
+
+ private:
+  struct Endpoint {
+    Domain domain;
+    size_t position;
+    size_t begin;
+  };
+  struct Channel {
+    std::vector<Endpoint> sets, waits;
+    std::vector<size_t> returns, reclaims;
+    bool conflict = false;
+  };
+  struct Stream {
+    size_t start, release, acquire, end;
+    const Var* producer;
+    const Var* consumer;
+    int64_t first;
+  };
+
+  bool HasCredit(size_t producer, size_t consumer) const {
+    auto within = [&](const std::vector<size_t>& events, size_t block) {
+      auto it = std::lower_bound(events.begin(), events.end(), block);
+      return it != events.end() && *it < ends_.at(block);
+    };
+    for (const auto& [id, channel] : channels_) {
+      if (within(channel.reclaims, producer) && within(channel.returns, consumer)) return true;
+    }
+    return false;
+  }
+
+  // A delayed index is nonnegative only under the corresponding lower guard.
+  static int64_t IterationFloor(const Domain& domain) {
+    auto op = As<BinaryExpr>(domain.guard);
+    if (!op || (!As<Le>(op) && !As<Ge>(op))) return 0;
+    const auto iv = AsVarLike(As<Le>(op) ? op->right_ : op->left_);
+    const auto bound = As<ConstInt>(As<Le>(op) ? op->left_ : op->right_);
+    return iv == domain.loop->loop_var_ && bound ? std::max<int64_t>(0, bound->value_) : 0;
+  }
+
+  // The user owns the explicit stream's buffer credits and payloads. Check
+  // that its endpoints actually address the same row ring before preserving
+  // the protocol. Each subblock can select a different band inside one slot.
+  struct Row {
+    const Var* symbol = nullptr;  // unresolved induction variable, consumed by FloorMod
+    const Var* axis = nullptr;
+    int64_t lag = 0;
+    int64_t period = 0;
+    int64_t stride = 0;
+    int64_t block_stride = 0;
+    int64_t last = 0;  // inclusive upper bound on the in-slot displacement
+  };
+
+  // Parse block * block_stride + ((iv - lag) % period) * stride + lane_offset. A row
+  // expression is analyzed once at its definition; references are O(1).
+  std::optional<Row> ParseRow(const ExprPtr& expr) const {
+    if (const auto var = AsVarLike(expr)) {
+      auto it = rows_.find(var.get());
+      return it == rows_.end() ? Row{var.get()} : it->second;
+    }
+    Row row;
+    if (const auto c = As<ConstInt>(expr); c && c->value_ >= 0) {
+      row.last = c->value_;
+      return row;
+    }
+    if (IsOp(As<Call>(expr), "tile.get_block_idx")) {
+      row.block_stride = 1;
+      return row;
+    }
+    if (IsOp(As<Call>(expr), "tile.get_subblock_idx")) {
+      row.last = 1;
+      return row;
+    }
+    const auto op = As<BinaryExpr>(expr);
+    if (!op) return std::nullopt;
+    auto a = ParseRow(op->left_);
+    if (!a) return std::nullopt;
+    const auto c = As<ConstInt>(op->right_);
+    if (As<Sub>(expr) && c && c->value_ >= 0 && a->symbol && !a->axis && !a->last && !a->lag) {
+      a->lag = c->value_;
+      return a;
+    }
+    if (As<FloorMod>(expr) && c && c->value_ > 1 && a->symbol && !a->axis && !a->last) {
+      return Row{nullptr, a->symbol, a->lag, c->value_, 1, 0};
+    }
+    if (As<Mul>(expr) && c && c->value_ > 0 && !a->symbol) {
+      if (__builtin_mul_overflow(a->block_stride, c->value_, &a->block_stride) ||
+          __builtin_mul_overflow(a->stride, c->value_, &a->stride) ||
+          __builtin_mul_overflow(a->last, c->value_, &a->last))
+        return std::nullopt;
+      return a;
+    }
+    if (!As<Add>(expr)) return std::nullopt;
+    auto b = ParseRow(op->right_);
+    if (!b || a->symbol || b->symbol || (a->axis && b->axis)) return std::nullopt;
+    if (b->axis) std::swap(a, b);
+    if (__builtin_add_overflow(a->block_stride, b->block_stride, &a->block_stride) ||
+        __builtin_add_overflow(a->last, b->last, &a->last))
+      return std::nullopt;
+    return a;
+  }
+
+  // Distinct iterations may share a slot, distinct blocks may not. Use
+  // the caller's launch bound, including the target ceiling for resource
+  // queries. Never shrink a launch that participates in a hard barrier.
+  void CheckCapacity(const GmAccess& write, const Row& row) const {
+    const auto tensor = AsTensorTypeLike(write.call->args_[2]->GetType());
+    if (!tensor || tensor->shape_.size() != 2) return;
+    const auto rows = As<ConstInt>(tensor->shape_.front());
+    const int64_t blocks = launch_ ? launch_->max_cores : 1;
+    int64_t span;
+    CHECK_SPAN(!__builtin_mul_overflow(row.period, row.stride, &span), write.stmt->span_)
+        << "GM ring size overflows the row index";
+    CHECK_SPAN(blocks == 1 || row.block_stride >= span, write.stmt->span_)
+        << "GM ring block stride " << row.block_stride << " overlaps a " << span << "-row ring";
+    if (!rows) return;  // Dynamic storage is supplied by the caller.
+    CHECK_SPAN(
+        rows->value_ >= span && (blocks == 1 || blocks - 1 <= (rows->value_ - span) / row.block_stride),
+        write.stmt->span_)
+        << "GM ring capacity " << rows->value_ << " rows cannot cover a launch of up to " << blocks
+        << " blocks with block stride " << row.block_stride << " and " << span
+        << " rows per ring. Size the transfer tensor from the launch width.";
+  }
+
+  bool SameRing(const GmAccessPhase& phase, const Stream& stream) const {
+    std::optional<Row> ring;
+    const auto matches = [&](const GmAccess& access, const Var* axis, bool store) {
+      auto offset = As<MakeTuple>(access.call->args_[1]);
+      if (!offset || offset->elements_.size() != 2) return false;
+      // GM normalization may have materialized max(offset, 0). Strip it
+      // only here, and prove that the complete row is nonnegative below.
+      auto index = offset->elements_.front();
+      if (const auto clamp = As<Max>(index)) {
+        auto zero = As<ConstInt>(clamp->right_);
+        if (!zero || zero->value_ != 0) return false;
+        index = clamp->left_;
+      }
+      const auto row = ParseRow(index);
+      if (!row || row->symbol || row->axis != axis || row->lag > stream.first) return false;
+      const auto type = As<TileType>(store ? access.call->args_[0]->GetType() : access.call->GetType());
+      if (!type || type->shape_.size() != 2) return false;
+      const auto height = As<ConstInt>(type->shape_.front());
+      if (!height || height->value_ <= 0 || height->value_ > row->stride - row->last) return false;
+      if (!ring) ring = row;
+      return row->block_stride == ring->block_stride && row->lag == ring->lag &&
+             row->stride == ring->stride && row->period == ring->period;
+    };
+    for (const auto& write : phase.stores) {
+      if (write.affinity != CoreAffinity::CUBE || !matches(write, stream.producer, true)) return false;
+    }
+    for (const auto& read : phase.loads) {
+      if (read.affinity != CoreAffinity::VECTOR || !matches(read, stream.consumer, false)) return false;
+    }
+    CheckCapacity(phase.stores.front(), *ring);
+    return true;
+  }
+
+  static bool SameIterations(const Domain& producer, const Domain& consumer) {
+    const auto& a = producer.loop;
+    const auto& b = consumer.loop;
+    if (!a || !b || a == b || producer.parent != consumer.parent || a->kind_ != ForKind::Sequential ||
+        b->kind_ != ForKind::Sequential || !structural_equal(a->start_, b->start_) ||
+        !structural_equal(a->stop_, b->stop_) || !structural_equal(a->step_, b->step_))
+      return false;
+    const auto start = As<ConstInt>(a->start_);
+    const auto step = As<ConstInt>(a->step_);
+    if (!start || start->value_ != 0 || !step || step->value_ != 1) return false;
+    if (!producer.guard || !consumer.guard) return !producer.guard && !consumer.guard;
+    std::unordered_map<const Var*, VarPtr> mapping{{b->loop_var_.get(), a->loop_var_}};
+    return structural_equal(producer.guard, transform_utils::Substitute(consumer.guard, mapping));
+  }
+
+  bool has_events_ = false;
+  bool dynamic_id_ = false;
+  std::vector<size_t> barriers_;
+  std::unordered_map<int64_t, Channel> channels_;
+  std::optional<SpmdCoreCountBound> launch_;
+  std::unordered_map<const Var*, Row> rows_;
+  std::unordered_map<size_t, size_t> ends_;
+  std::vector<Stream> streams_;
+};
+
 // A removed Cube store can seed an AIV loop which only writes the same output.
 // Its destination handle is sufficient if the writes cannot touch the same elements.
 void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
@@ -1435,6 +1713,7 @@ void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
 std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                                           const std::unordered_map<const Stmt*, CoreAffinity>& stmt_map,
                                           bool has_split_consumers, const std::vector<VarPtr>& params,
+                                          std::optional<SpmdCoreCountBound> launch,
                                           std::unordered_set<const Var*>& aiv_store_seeds) {
   std::unordered_map<const Var*, const Var*> roots;
   // Plain tensor copies and loop carries preserve the initializer's SSA source.
@@ -1456,7 +1735,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
   // A conditional or loop can rebind a tensor to a different allocation. Its
   // subsequent accesses cannot be assigned to either origin uniquely.
   std::unordered_set<const Var*> ambiguous_origins;
-  bool authored_sync = false;
+  AuthoredGmOrder ordering(launch);
   bool authored_pipe = false;
   size_t order = 0;
   auto root = [&](const Var* var) {
@@ -1517,17 +1796,17 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       join_tensor_paths(loop->return_vars_[i], init, yielded_var(yield, i), loop->iter_args_[i].get());
     }
   };
-  std::function<void(const std::vector<StmtPtr>&, bool)> collect;
-  collect = [&](const std::vector<StmtPtr>& body, bool top_level) {
+  using Domain = AuthoredGmOrder::Domain;
+  std::function<void(const std::vector<StmtPtr>&, Domain)> collect;
+  collect = [&](const std::vector<StmtPtr>& body, const Domain& domain) {
+    const size_t begin = order;
+    const bool top_level = begin == 0;
     for (const auto& stmt : body) {
       const size_t position = order++;
       auto assign = As<AssignStmt>(stmt);
       auto eval = As<EvalStmt>(stmt);
       auto call = assign ? As<Call>(assign->value_) : eval ? As<Call>(eval->expr_) : nullptr;
-      if (IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
-          IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block")) {
-        authored_sync = true;
-      }
+      ordering.Observe(has_split_consumers ? assign : nullptr, call, domain, position, begin);
       if (IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe") ||
           IsOp(call, "tile.tpush_to_aiv") || IsOp(call, "tile.tpop_from_aic") ||
           IsOp(call, "tile.tpush_to_aic") || IsOp(call, "tile.tpop_from_aiv") ||
@@ -1580,11 +1859,16 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
         // Carrying a tensor escapes this static phase. Still track stable
         // origins so a post-loop load cannot evade the escape diagnostic.
         enter_carries(loop);
-        collect(loop->body_->stmts_->stmts_, false);
+        collect(loop->body_->stmts_->stmts_, {begin, order, As<ForStmt>(stmt), nullptr});
         exit_carries(loop);
       } else if (auto branch = As<IfStmt>(stmt)) {
-        collect(branch->then_body_->stmts_->stmts_, false);
-        if (branch->HasElse()) collect(branch->else_body_->stmts_->stmts_, false);
+        Domain guarded;
+        if (domain.loop && !domain.guard) {
+          guarded = domain;
+          guarded.guard = branch->condition_;
+        }
+        collect(branch->then_body_->stmts_->stmts_, guarded);
+        if (branch->HasElse()) collect(branch->else_body_->stmts_->stmts_, {});
         const auto then_yield = branch->then_body_;
         const auto else_yield = branch->else_body_;
         for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
@@ -1599,8 +1883,10 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
         }
       }
     }
+    ordering.EndBlock(begin, order);
   };
-  collect(stmts, true);
+  collect(stmts, {});
+  ordering.Finish(has_split_consumers);
   std::unordered_map<const Stmt*, StmtPtr> replacements;
   auto& registry = OpRegistry::GetInstance();
   auto static_value = [](const ExprPtr& expr) -> int64_t {
@@ -1646,6 +1932,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     const bool cube_writes = std::any_of(phase.stores.begin(), phase.stores.end(),
                                          [](const GmAccess& a) { return a.affinity == CoreAffinity::CUBE; });
     if (!cube_writes) continue;
+    if (!ambiguous_origins.count(origin) && ordering.Orders(phase)) continue;
     const auto tensor = As<TensorType>(origin->GetType());
     bool supported = tensor && tensor->shape_.size() == 2 && !escaped.count(origin) &&
                      !carried_origins.count(origin) && !authored_pipe && !has_split_consumers;
@@ -1699,11 +1986,9 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                    type->dtype_ == tensor->dtype_ && read.call->args_.size() == 4 &&
                    !read.call->GetKwarg<bool>("clamp", false);
     }
-    // Event presence alone never proves that a GM exchange is ordered. In
-    // particular, unrelated events must not exempt an unsupported phase from
-    // diagnosis. We do not prove authored event occurrences or add a FIFO
-    // alongside them, since the new FIFO could also introduce a wait cycle.
-    CHECK_SPAN(!authored_sync, phase.stores.front().stmt->span_)
+    // Adding FIFO endpoints alongside an unmatched protocol can introduce
+    // a wait cycle. Only the ordered GM phases above may retain their events.
+    CHECK_SPAN(!ordering.HasEvents(), phase.stores.front().stmt->span_)
         << "Direct C2V promotion cannot mix an automatic write phase with authored cross-core events; "
            "use explicit tile moves or explicit AIC/AIV kernels";
     CHECK_SPAN(supported, phase.stores.front().stmt->span_)
@@ -2622,7 +2907,8 @@ struct ExpandedKernel {
 };
 
 ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, const AivPlacement& placement,
-                                   bool had_regions, const ProgramPtr& program) {
+                                   bool had_regions, const ProgramPtr& program,
+                                   std::optional<SpmdCoreCountBound> launch) {
   SyncPlacementValidator(placement).VisitStmt(func->body_);
   // Custom pipelines may call this pass without LowerAutoVectorSplit. Do not
   // let retired mixed AUTO metadata reach the standalone AIV/AIC halving path.
@@ -2690,7 +2976,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
       PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>().requires_gm_pipe_buffer;
   if (!gm_pipe) {
     stmts = PromoteDirectC2VData(stmts, stmt_map, had_regions || func->GetAttr<bool>(kAttrSplitAiv, false),
-                                 func->params_, aiv_store_seeds);
+                                 func->params_, launch, aiv_store_seeds);
     tpop_defs = CollectTpopDefs(stmts);
     stmt_map.clear();
     var_affinity.clear();
@@ -3206,6 +3492,8 @@ Pass ExpandMixedKernel() {
     };
     std::unordered_map<std::string, RewriteInfo> rewrite_map;
     std::vector<FunctionPtr> new_functions;
+    const auto launches = CollectSpmdKernelCoreBounds(
+        program, backend::BackendConfig::IsConfigured() ? PassContext::CurrentBackend() : nullptr);
 
     for (const auto& [gvar, original_func] : program->functions_) {
       auto func = original_func;
@@ -3290,8 +3578,10 @@ Pass ExpandMixedKernel() {
       // original function name to resolve to a callable wrapper.
       bool has_group_caller = incore_with_group_caller.count(func->name_) > 0;
       bool needs_preserved_name = incore_with_preserved_name_caller.count(func->name_) > 0;
-      auto expanded = ExpandMixedFunction(func, /*create_group=*/needs_preserved_name || !has_group_caller,
-                                          placement, consumer.had_regions, program);
+      const auto launch = launches.find(original_func.get());
+      auto expanded = ExpandMixedFunction(
+          func, /*create_group=*/needs_preserved_name || !has_group_caller, placement, consumer.had_regions,
+          program, launch == launches.end() ? std::nullopt : std::optional{launch->second});
 
       new_functions.push_back(expanded.aic_func);
       new_functions.push_back(expanded.aiv_func);

@@ -62,20 +62,26 @@ pipe operations remain authoritative.
 ```text
 explicit split_aiv AIV/AIC -> stamp attrs, preserve body
 standalone AIV/AIC with split metadata -> lower standalone split body
-unsplit native C2V AIV -> share initialization, keep payload on AIV0
+native no-split C2V setup or mixed hard barrier -> dispatch both lanes, keep payload on AIV0
 unsplit AIV requiring dual dispatch -> build lane-1 handshake replay
 other functions -> unchanged
 ```
 
-## Native C2V initialization
+## Native AIV participation
 
-A native C2V-only pipe constructor synchronizes both AIV lanes even when
-`split=0` gives the payload to AIV0 only. For an unsplit AIV function with a
-leading C2V setup, no authored lane control and parameter-alias returns, this
-pass shares the buffer/pipe setup and sets `dual_aiv_dispatch=True`. A runtime
-lane predicate keeps TPOP, compute, stores and TFREE on AIV0; AIV1 returns the
-output parameters after setup. Data-valued returns require explicit `split_aiv`
-control. Explicit split/dual-dispatch functions and V2C paths are preserved.
+On A5, a no-split FIFO has one payload consumer. Both AIV lanes participate
+in a leading C2V-only pipe setup. A hard MIX or AIV barrier in a mixed
+kernel also requires both lanes, regardless of FIFO direction. Launching
+one block per cluster alone does not satisfy that requirement.
+
+For these cases the pass sets `dual_aiv_dispatch=True` and shares the leading
+pipe setup. AIV0 executes the original body. AIV1 executes the original
+unconditional hard barriers in order and returns aliases of the output
+parameters. It does no payload transfers or computation. Inferred participation
+rejects nested barriers, early returns and authored lane control when they
+prevent proving the same barrier sequence. Explicit `split_aiv` or dual-dispatch
+code keeps its own control flow. Soft barriers and standalone AIV launches
+do not trigger the mixed-barrier rule.
 
 The backend forwards lane identity through a runtime parameter. Pinned PTOAS
 can mistake that for absent lane control and add a hardware-AIV0 prologue gate;

@@ -1195,6 +1195,30 @@ def test_native_c2v_data_return_has_actionable_diagnostic():
         passes.split_vector_kernel()(passes.convert_to_ssa()(Before))
 
 
+@pytest.mark.parametrize("control", ["if ready:", "for i in pl.range(2):"])
+def test_native_mixed_barriers_are_never_hoisted_out_of_regions(control):
+    program = pl.parse_program(f"""
+@pl.program
+class ConditionalBarrier:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, ready: pl.Scalar[pl.BOOL]):
+        {control}
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, ready: pl.Scalar[pl.BOOL]):
+        {control}
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(self, ready: pl.Scalar[pl.BOOL]):
+        self.cube(ready)
+        self.vector(ready)
+""")
+    with pytest.raises(ValueError, match="unconditional top-level barriers"):
+        passes.split_vector_kernel()(passes.convert_to_ssa()(program))
+
+
 def test_native_c2v_preserves_authored_dual_dispatch():
     @pl.program
     class Before:

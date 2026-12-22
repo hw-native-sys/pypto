@@ -6593,6 +6593,118 @@ class Before:
         ir.assert_structural_equal(passes.expand_mixed_kernel()(Once), Once)
 
 
+def _split_gm_program(variant="matched", *, capacity=64, block_stride=32, blocks=2):
+    """Build two slot streams with separate publication and return events."""
+    wait = 2 if variant == "wrong_event" else 0
+    write, read = "(i % 2) * 16", "(j % 2) * 16"
+    if variant == "fixed":
+        write, read = "0", "0"
+    if variant == "reversed":
+        read = "((j + 1) % 2) * 16"
+    returned = (
+        ""
+        if variant == "no_return"
+        else """
+                pl.system.sync_set(1, pipe=pl.PipeType.MTE3, ffts_mode=2, core_type=pl.KernelType.AIV)
+"""
+    )
+    return pl.parse_program(f"""
+@pl.program
+class Stream:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 16], pl.FP16],
+               tmp: pl.InOut[pl.Tensor[[{capacity}, 16], pl.FP32]],
+               out: pl.Out[pl.Tensor[[128, 16], pl.FP32]]):
+        pl.func_attr({{"split_aiv": True}})
+        block = pl.tile.get_block_idx()
+        start = block * {block_stride}
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        for i in pl.range(4):
+            if i >= 2:
+                pl.system.sync_wait(1, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+            acc = pl.matmul(lhs, rhs)
+            pl.store(acc, [start + {write}, 0], tmp)
+            pl.system.sync_set(0, pipe=pl.PipeType.FIX, ffts_mode=2, core_type=pl.KernelType.AIC)
+        for drain in pl.range(2):
+            pl.system.sync_wait(1, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+        for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+            for j in pl.range({3 if variant == "unequal" else 4}):
+                pl.system.sync_wait({wait}, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+                vec = pl.load(tmp, [start + {read} + lane * 8, 0], [8, 16], target_memory=pl.Mem.Vec)
+                pl.store(vec, [block * 64 + j * 16 + lane * 8, 0], out)
+{returned}
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16], tmp: pl.InOut[pl.Tensor[[{capacity}, 16], pl.FP32]],
+             out: pl.Out[pl.Tensor[[128, 16], pl.FP32]]):
+        with pl.manual_scope():
+            tid = pl.spmd_submit(self.kernel, x, tmp, out, core_num={blocks})
+""")
+
+
+@pytest.mark.parametrize("variant", ["matched", "reversed", "fixed", "wrong_event", "unequal", "no_return"])
+def test_split_gm_exchange_preserves_matching_generation(variant):
+    """User-managed GM requires paired events and matching slot arithmetic."""
+    program = _split_gm_program(variant)
+    if variant == "matched":
+        text = _expand_raw(program).as_python()
+        assert text.count("system.sync_set(") == 2 and text.count("system.sync_wait(") == 3
+        assert "tpush_to_aiv" not in text and "tpop_from_aic" not in text
+    else:
+        with pytest.raises(ValueError, match="Direct C2V promotion"):
+            _expand_raw(program)
+
+
+@pytest.mark.parametrize(
+    ("capacity", "block_stride", "blocks", "error"),
+    [
+        (32, 32, 1, None),
+        (63, 32, 2, "GM ring capacity"),
+        (64, 16, 2, "GM ring block stride"),
+        (80, 48, 2, None),
+        (79, 48, 2, "GM ring capacity"),
+    ],
+)
+def test_split_gm_exchange_checks_last_block(capacity, block_stride, blocks, error):
+    program = _split_gm_program(capacity=capacity, block_stride=block_stride, blocks=blocks)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _expand_raw(program)
+    else:
+        assert "system.sync_set" in _expand_raw(program).as_python()
+
+
+@pytest.mark.parametrize("barrier", ["mix", "aic", "aiv", "before", "after"])
+def test_gm_exchange_requires_an_intervening_mixed_barrier(barrier):
+    """An all-participant barrier orders even a partial cross-lane GM window."""
+    core = barrier.upper() if barrier in ("aic", "aiv") else "MIX"
+    sync = f"        pl.system.syncall(core_type=pl.KernelType.{core})\n"
+    program = pl.parse_program(
+        "@pl.program\n"
+        "class Phase:\n"
+        "    @pl.function(type=pl.FunctionType.InCore)\n"
+        "    def main(self, x: pl.Tensor[[16, 16], pl.FP16],\n"
+        "             scratch: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],\n"
+        "             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):\n"
+        "        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)\n"
+        "        left = pl.move(mat, target_memory=pl.Mem.Left)\n"
+        "        acc = pl.matmul(left, pl.move(mat, target_memory=pl.Mem.Right))\n"
+        + (sync if barrier == "before" else "")
+        + "        scratch = pl.store(acc, [16, 0], scratch)\n"
+        + (sync if barrier in ("mix", "aic", "aiv") else "")
+        + "        vec = pl.load(scratch, [16, 0], [16, 16], target_memory=pl.Mem.Vec)\n"
+        + (sync if barrier == "after" else "")
+        + "        pl.store(pl.add(vec, vec), [0, 0], out)\n"
+    )
+    if barrier == "mix":
+        text = _expand_raw(program).as_python()
+        assert text.count("system.syncall(") == 2 and "tpush_to_aiv" not in text
+    else:
+        with pytest.raises(ValueError, match="Direct C2V promotion"):
+            _expand_raw(program)
+
+
 @pytest.mark.parametrize(
     ("partitions", "invalid"),
     [

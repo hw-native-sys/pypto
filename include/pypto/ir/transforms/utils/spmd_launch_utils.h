@@ -12,13 +12,21 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_SPMD_LAUNCH_UTILS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_SPMD_LAUNCH_UTILS_H_
 
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <unordered_map>
 #include <vector>
 
+#include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/base/visitor.h"
+
+namespace pypto::backend {
+class Backend;
+}
 
 namespace pypto::ir {
 
@@ -92,6 +100,26 @@ void ForEachSpmdLaunch(const ProgramPtr& program, const std::function<void(const
 /// Codegen preflight: every SPMD compute launch must be provably positive in
 /// its enclosing arithmetic context. Reuses the legalization pass's analysis.
 void VerifySpmdLaunchGuards(const ProgramPtr& program, const FunctionPtr& function);
+
+struct SpmdCoreCountBound {
+  int64_t min_cores = 1;
+  int64_t max_cores = 1;
+};
+
+/// Collects [min_cores, max_cores] (1 <= min_cores <= max_cores) for every
+/// device kernel in `program` whose executing callers launch it exclusively
+/// through bounded SPMD launch sites. Kernels with unguarded non-SPMD calls or
+/// unbounded launch counts are omitted.
+std::unordered_map<const Function*, SpmdCoreCountBound> CollectSpmdKernelCoreBounds(
+    const ProgramPtr& program, const backend::Backend* active_backend = nullptr);
+
+/// Returns proven machine-width bounds for SPMD identity intrinsics
+/// (`get_block_idx`, `get_block_num`, `get_subblock_idx`, optionally wrapped in
+/// a non-wrapping integer Cast), using caller-propagated `spmd_bound` and
+/// `active_backend` subblock geometry when available.
+std::optional<arith::ConstIntBound> TryGetSpmdIntrinsicBound(
+    const ExprPtr& expr, const std::optional<SpmdCoreCountBound>& spmd_bound,
+    const backend::Backend* active_backend = nullptr);
 
 }  // namespace pypto::ir
 

@@ -54,19 +54,21 @@ per-lane 形态（由上游 `LowerAutoVectorSplit` + `ExpandMixedKernel` 达成�
 ```text
 explicit split_aiv AIV/AIC -> stamp attrs, preserve body
 standalone AIV/AIC with split metadata -> lower standalone split body
-unsplit native C2V AIV -> share initialization, keep payload on AIV0
+native no-split C2V setup or mixed hard barrier -> dispatch both lanes, keep payload on AIV0
 unsplit AIV requiring dual dispatch -> build lane-1 handshake replay
 other functions -> unchanged
 ```
 
-## 原生 C2V 管道初始化
+## 原生 AIV 参与规则
 
-原生 C2V-only 管道的构造函数会同步两个 AIV，即使 `split=0` 的负载仅由 AIV0
-消费。对于前导语句为 C2V 初始化、没有手写 lane 控制且返回值对应参数的未拆分
-AIV 函数，本 pass 将缓冲区和管道初始化放在公共部分，并设置
-`dual_aiv_dispatch=True`。运行时 lane 条件将 TPOP、计算、写回和 TFREE 限定在
-AIV0；AIV1 完成初始化后返回输出参数。返回独立计算值的程序需要显式
-`split_aiv` 控制。已有显式拆分、双 lane 分派和 V2C 路径保持原有语义。
+A5 的无切分 FIFO 仅有一个载荷消费者。前导的单向 C2V 管道初始化需要两条 AIV 通道参与。
+混合核中的 MIX 或 AIV 硬屏障也要求两条通道同时参与，与 FIFO 方向无关。
+即使启动宽度已经覆盖所有集群，仍须保证每个集群内的屏障参与者齐全。
+
+上述场景会设置 `dual_aiv_dispatch=True` 并共享前导管道初始化。AIV0 执行完整原始函数体，
+AIV1 按原顺序执行无条件硬屏障，随后返回输出参数的别名，不重复载荷传输和计算。
+当嵌套屏障、提前返回或手写通道控制使编译器无法证明两侧的屏障序列一致时，编译器会报告错误。
+显式 `split_aiv` 和双通道派发保留原控制流。软屏障与独立启动的 AIV 不触发混合核屏障规则。
 
 后端通过参数传递运行时 lane 编号。固定版本的 PTOAS 可能因此误判为没有 lane
 控制，并在函数序言额外添加硬件 AIV0 条件；包装层仅在确认双 lane 分派和动态

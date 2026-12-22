@@ -27,7 +27,7 @@ Tests drive the Default pipeline on Ascend910 (48 VECTOR / 24 CUBE) and Ascend95
 import pypto
 import pypto.language as pl
 import pytest
-from pypto import backend
+from pypto import backend, codegen, ir
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import passes
 
@@ -578,8 +578,14 @@ def _aiv_wrong_query_program():
     return Prog
 
 
-def _mixed_query_program(width: str, *, barrier: str = "MIX"):
+def _mixed_query_program(width: str, *, barrier: str = "MIX", bidirectional: bool = False):
     """One mixed-kernel block occupies a cluster, including its AIV participants."""
+    load_a = "ta = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)"
+    if bidirectional:
+        load_a = (
+            "va = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)\n"
+            "        ta = pl.move(va, target_memory=pl.Mem.Mat)"
+        )
     return pl.parse(f"""
 import pypto.language as pl
 
@@ -593,7 +599,7 @@ class Prog:
         bias: pl.Tensor[[64, 64], pl.FP32],
         out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
     ) -> pl.Tensor[[64, 64], pl.FP32]:
-        ta = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        {load_a}
         tb = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
         tal = pl.move(ta, target_memory=pl.Mem.Left)
         tbl = pl.move(tb, target_memory=pl.Mem.Right)
@@ -826,6 +832,50 @@ class Cohort:
     )
     def test_a5_mixed_aiv_barrier_accepts_full_cluster_width(self, width):
         _run(_mixed_query_program(width, barrier="AIV"), backend.BackendType.Ascend950)
+
+    @pytest.mark.parametrize("barrier", ["MIX", "AIV"])
+    @pytest.mark.parametrize("bidirectional", [False, True])
+    def test_a5_mixed_hard_barrier_uses_both_vector_lanes(self, barrier, bidirectional):
+        """The native FIFO has one consumer, but both AIV lanes must reach the barrier."""
+        backend.reset_for_testing()
+        backend.set_backend_type(backend.BackendType.Ascend950)
+        program = _mixed_query_program(
+            "pl.system.available_cluster_count()", barrier=barrier, bidirectional=bidirectional
+        )
+        assert isinstance(program, ir.Program)
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+        (aic,) = [f for f in lowered.functions.values() if f.func_type == ir.FunctionType.AIC]
+        (aiv,) = [f for f in lowered.functions.values() if f.func_type == ir.FunctionType.AIV]
+        assert aiv.attrs["dual_aiv_dispatch"] is True
+        setup = ir.flatten_to_stmts(aiv.body)
+        (init,) = [
+            s.expr
+            for s in setup
+            if isinstance(s, ir.EvalStmt)
+            and isinstance(s.expr, ir.Call)
+            and s.expr.op.name == ir.get_op("system.aiv_initialize_pipe").name
+        ]
+        assert init.kwargs["dir_mask"] == (3 if bidirectional else 1)
+        (lanes,) = [s for s in setup if isinstance(s, ir.IfStmt)]
+        primary = [
+            s.expr
+            for s in lanes.then_body.stmts.stmts
+            if isinstance(s, ir.EvalStmt)
+            and isinstance(s.expr, ir.Call)
+            and s.expr.op.name == ir.get_op("system.syncall").name
+        ]
+        barrier_stmt, exit_stmt = lanes.else_body.stmts.stmts
+        assert len(primary) == 1 and isinstance(barrier_stmt, ir.EvalStmt)
+        ir.assert_structural_equal(primary[0], barrier_stmt.expr)
+        assert isinstance(exit_stmt, ir.ReturnStmt)
+
+        orch = lowered.get_function("orchestrator")
+        assert orch is not None
+        generated = codegen.generate_orchestration(lowered, orch)
+        ids = {r.code_name: r.func_id for r in generated.kernel_registrations}
+        assert f"= {{{ids[aic.name]}, {ids[aiv.name]}, {ids[aiv.name]}}};" in generated.code
+        assert "rt_available_cluster_count()" in generated.code
+        assert "set_require_sync_start(true)" in generated.code
 
     def test_a5_mixed_aiv_barrier_rejects_cluster_cap_below_target_maximum(self):
         width = "pl.min(32, pl.system.available_cluster_count())"
