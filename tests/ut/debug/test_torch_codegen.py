@@ -10,6 +10,7 @@
 """Tests for PyTorch code emission from PyPTO IR."""
 
 import importlib
+import threading
 from typing import Any
 
 import pypto.language as pl
@@ -375,6 +376,31 @@ def test_tensor_cast():
     assert ".to(torch.float16)" in code
 
 
+@pytest.mark.parametrize("saturation", [None, "off"])
+def test_tile_cast_preserves_region_and_saturation(saturation):
+    src = _tile_var("src", [2, 4])
+    call = ir.op.tile.cast(src, DataType.INT32, mode="round", saturation_mode=saturation)
+    out = ir.Var("out", call.type, _span())
+    body = ir.SeqStmts([ir.AssignStmt(out, call, _span()), ir.ReturnStmt([out], _span())], _span())
+    code = torch_codegen(_simple_function("convert", [src], body, [out.type]))
+    ns: dict[str, Any] = {}
+    exec(code, ns)  # noqa: S102
+    values = torch.tensor([[1.5, -2.5, 3e9, -3e9]]).repeat(2, 1)
+    setattr(values, "_pypto_valid_shape", (1, 4))
+    setattr(values, "_pypto_full_shape", (2, 4))
+
+    result = ns["convert"](values)
+    # Native overflow on some hosts already saturates, so check the emitted policy too.
+    assert f"saturation_mode={int(saturation != 'off')}" in code
+    expected = values.to(torch.int32)
+    expected[:, :2] = torch.tensor([2, -3])
+    if saturation != "off":
+        expected[:, 2:] = torch.tensor([2**31 - 1, -(2**31)])
+    torch.testing.assert_close(result, expected)
+    assert result._pypto_valid_shape == (1, 4)
+    assert result._pypto_full_shape == (2, 4)
+
+
 def test_nested_call_arg_preserves_call_codegen():
     """Nested call arg (cast(slice(...))) should emit slice expression, not tuple."""
     hidden_states = _tensor_var("hidden_states", [16, 512], DataType.BF16)
@@ -439,6 +465,52 @@ def test_tile_load_store(explicit_shape):
     code = torch_codegen(func)
     assert "_tile_load" in code
     assert "_tile_store" in code
+
+
+def test_scalar_read_keeps_its_value_across_an_aliasing_write():
+    @pl.program
+    class Snapshot:
+        @pl.function(type=pl.FunctionType.AIV)
+        def core(self, src: pl.InOut[pl.Tensor[[1], pl.INT32]], dst: pl.Out[pl.Tensor[[1], pl.INT32]]):
+            old = pl.read(src, 0)
+            pl.write(src, 0, old + old)
+            pl.write(dst, 0, old)
+
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(Snapshot), namespace)  # noqa: S102
+    src = torch.tensor([7], dtype=torch.int32)
+    dst = torch.zeros_like(src)
+    namespace["core"](src, dst)
+    assert src.item() == 14
+    assert dst.item() == 7
+
+
+@pytest.mark.parametrize(("rows", "cols"), [(0, 10), (7, 0), (5, 11), (8, 16)])
+def test_tile_store_reads_arithmetic_result_valid_region(rows, cols):
+    """Fresh Torch results lose tensor attributes but retain the IR operation's valid extent."""
+
+    @pl.program
+    class Partial:
+        @pl.function(type=pl.FunctionType.InCore)
+        def core(
+            self,
+            src: pl.Tensor[[8, 16], pl.FP32],
+            dst: pl.InOut[pl.Tensor[[8, 16], pl.FP32]],
+            height: pl.Scalar[pl.INDEX],
+            width: pl.Scalar[pl.INDEX],
+        ):
+            x = pl.load(src, [0, 0], [8, 16], valid_shape=[height, width])
+            y = pl.tile.adds(x, 3.0)
+            pl.store(y, [0, 0], dst)
+
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(Partial), namespace)  # noqa: S102
+    source = torch.arange(128, dtype=torch.float32).reshape(8, 16)
+    result = torch.full_like(source, -99.0)
+    expected = result.clone()
+    expected[:rows, :cols] = source[:rows, :cols] + 3.0
+    namespace["core"](source, result, rows, cols)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_unscaled_mat_move_reference_preserves_relu_and_cast():
@@ -1505,12 +1577,72 @@ def test_group_cross_core_no_split_bidirect_runs_with_runtime_scheduler(pipe_id)
     assert torch.allclose(out, src * 2)
 
 
+def test_sequential_group_after_dual_aiv_dispatch():
+    """The second Group sends one V2C payload even though the first sends two."""
+
+    @pl.program
+    class Groups:
+        @pl.function(type=pl.FunctionType.AIV)
+        def dual_send(self, x: pl.Tensor[[4, 2], pl.FP32], y: pl.Out[pl.Tensor[[4, 2], pl.FP32]]):
+            pl.func_attr({"dual_aiv_dispatch": True})
+            tile = pl.load(x, [0, 0], [4, 2])
+            pl.tpush_to_aic(tile, split=0)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def single_send(self, x: pl.Tensor[[4, 2], pl.FP32], y: pl.Out[pl.Tensor[[4, 2], pl.FP32]]):
+            tile = pl.load(x, [0, 0], [4, 2])
+            pl.tpush_to_aic(tile, split=0)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def receive(self, x: pl.Tensor[[4, 2], pl.FP32], y: pl.Out[pl.Tensor[[4, 2], pl.FP32]]):
+            tile = pl.tpop_from_aiv(shape=[4, 2], dtype=pl.FP32, split=0)
+            pl.store(tile, [0, 0], y)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def dual(self, x: pl.Tensor[[4, 2], pl.FP32], y: pl.Out[pl.Tensor[[4, 2], pl.FP32]]):
+            self.dual_send(x, y)
+            self.receive(x, y)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def single(self, x: pl.Tensor[[4, 2], pl.FP32], y: pl.Out[pl.Tensor[[4, 2], pl.FP32]]):
+            self.single_send(x, y)
+            self.receive(x, y)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            x: pl.Tensor[[4, 2], pl.FP32],
+            tmp: pl.Out[pl.Tensor[[4, 2], pl.FP32]],
+            y: pl.Out[pl.Tensor[[4, 2], pl.FP32]],
+        ):
+            self.dual(x, tmp)
+            self.single(tmp, y)
+
+    ns: dict[str, Any] = {}
+    exec(torch_codegen(Groups, backend_type=backend.BackendType.Ascend910), ns)  # noqa: S102
+    assert set(ns["_GROUP_META"]) == {"dual"}
+    x = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    y = torch.zeros_like(x)
+    ns["main"](x, torch.zeros_like(x), y)
+    torch.testing.assert_close(y, x, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("pipe_id", [0, 7])
-@pytest.mark.parametrize("explicit_fp32", [False, True])
+@pytest.mark.parametrize("plain_init", ["implicit", "default", "fp32"])
 @pytest.mark.parametrize("check_shapes", [False, True])
-def test_ordinary_groups_reset_c2v_epilogue(pipe_id, explicit_fp32, check_shapes):
-    """A default pipe after BF16/ReLU preserves FP32 values across ordinary groups."""
-    plain_options = ", c2v_dtype=pl.FP32" if explicit_fp32 else ""
+def test_ordinary_groups_reset_c2v_epilogue(pipe_id, plain_init, check_shapes):
+    """An ordinary Group uses its own epilogue even if it has no explicit pipe initializer."""
+    plain_aic = plain_aiv = ""
+    if plain_init != "implicit":
+        options = ", c2v_dtype=pl.FP32" if plain_init == "fp32" else ""
+        plain_aic = f"""
+        peer = pl.import_peer_buffer(name="plain", peer_func="plain_consumer")
+        pl.aic_initialize_pipe(c2v_consumer_buf=peer, dir_mask=1,
+            slot_size=32768, slot_num=2, id={pipe_id}{options})"""
+        plain_aiv = f"""
+        buf = pl.reserve_buffer(name="plain", size=65536)
+        pl.aiv_initialize_pipe(c2v_consumer_buf=buf, dir_mask=1,
+            slot_size=32768, slot_num=2, id={pipe_id}{options})"""
     source = f"""@pl.program
 class SequentialGroups:
     @pl.function(type=pl.FunctionType.AIC)
@@ -1552,10 +1684,7 @@ class SequentialGroups:
     @pl.function(type=pl.FunctionType.AIC)
     def plain_producer(self, a: pl.Tensor[[64, 128], pl.FP32],
                        b: pl.Tensor[[128, 128], pl.FP32],
-                       out: pl.Out[pl.Tensor[[64, 128], pl.FP32]]):
-        peer = pl.import_peer_buffer(name="plain", peer_func="plain_consumer")
-        pl.aic_initialize_pipe(c2v_consumer_buf=peer, dir_mask=1,
-            slot_size=32768, slot_num=2, id={pipe_id}{plain_options})
+                       out: pl.Out[pl.Tensor[[64, 128], pl.FP32]]):{plain_aic}
         a_mat = pl.load(a, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
         b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.Mem.Mat)
         left = pl.move(a_mat, target_memory=pl.Mem.Left)
@@ -1566,10 +1695,7 @@ class SequentialGroups:
     @pl.function(type=pl.FunctionType.AIV)
     def plain_consumer(self, a: pl.Tensor[[64, 128], pl.FP32],
                        b: pl.Tensor[[128, 128], pl.FP32],
-                       out: pl.Out[pl.Tensor[[64, 128], pl.FP32]]):
-        buf = pl.reserve_buffer(name="plain", size=65536)
-        pl.aiv_initialize_pipe(c2v_consumer_buf=buf, dir_mask=1,
-            slot_size=32768, slot_num=2, id={pipe_id}{plain_options})
+                       out: pl.Out[pl.Tensor[[64, 128], pl.FP32]]):{plain_aiv}
         value = pl.tpop_from_aic(shape=[64, 128], dtype=pl.FP32, split=0, id={pipe_id})
         pl.store(value, [0, 0], out)
         pl.tfree_to_aic(value, id={pipe_id})
@@ -1935,7 +2061,7 @@ def test_cross_core_pipe_ids_isolate_queues_in_both_directions(split, dual):
 
 
 def test_mixed_kernel_timeout_cancels_waiters_and_runtime_recovers():
-    """Timeout should cancel blocked waiters and clear cancel event for next runs."""
+    """Timeout should wake blocked waiters without cancelling the next Group."""
     ns: dict[str, Any] = {}
     exec(torch_codegen_module._PREAMBLE, ns)  # noqa: S102
 
@@ -1943,10 +2069,18 @@ def test_mixed_kernel_timeout_cancels_waiters_and_runtime_recovers():
     ns["_MIXED_KERNEL_TIMEOUT_SEC"] = 0.2
 
     def blocked_aic(_x):
+        ns["_cross_core_rt"].push_to_aiv(_x, 0, pipe_id=7)
         return ns["_cross_core_rt"].pop_from_aiv(0)
 
+    cancelled = threading.Event()
+
     def blocked_aiv(_x):
-        return ns["_cross_core_rt"].pop_from_aic(0)
+        try:
+            return ns["_cross_core_rt"].pop_from_aic(0)
+        except RuntimeError as error:
+            if "cancelled" in str(error):
+                cancelled.set()
+            raise
 
     ns["blocked_aic"] = blocked_aic
     ns["blocked_aiv"] = blocked_aiv
@@ -1958,7 +2092,8 @@ def test_mixed_kernel_timeout_cancels_waiters_and_runtime_recovers():
             torch.tensor(0.0),
         )
 
-    assert ns["_get_runtime_cancel_event"]() is None
+    assert cancelled.wait(timeout=5)
+    assert ns["_cross_core_rt"].snapshot(7)["to_aiv"] == 0
 
     def ok_aic(_x):
         return None
@@ -1974,6 +2109,39 @@ def test_mixed_kernel_timeout_cancels_waiters_and_runtime_recovers():
         torch.tensor(0.0),
     )
     assert torch.equal(out, torch.tensor([1.0], dtype=torch.float32))
+
+
+def test_mixed_kernel_retry_ignores_late_push_from_timed_out_worker():
+    """The first producer resumes only after the retry is using the same pipe ID."""
+    ns: dict[str, Any] = {}
+    exec(torch_codegen_module._PREAMBLE, ns)  # noqa: S102
+    resume = threading.Event()
+    sent = threading.Event()
+
+    def late_producer():
+        if resume.wait(timeout=10):
+            ns["_cross_core_rt"].push_to_aiv(torch.tensor([1.0]), 0)
+            sent.set()
+
+    def retry_producer():
+        resume.set()
+        assert sent.wait(timeout=5)
+        ns["_cross_core_rt"].push_to_aiv(torch.tensor([2.0]), 0)
+
+    def consume():
+        return ns["_cross_core_rt"].pop_from_aic(0)
+
+    ns.update(late=late_producer, retry=retry_producer, consume=consume)
+    ns["_MIXED_KERNEL_TIMEOUT_SEC"] = 0.2
+    try:
+        with pytest.raises(RuntimeError, match="Mixed-kernel execution timeout"):
+            ns["_run_mixed_kernels"]("first", {"aic": "late", "aiv": "consume"})
+
+        ns["_MIXED_KERNEL_TIMEOUT_SEC"] = 10
+        result = ns["_run_mixed_kernels"]("second", {"aic": "retry", "aiv": "consume"})
+        torch.testing.assert_close(result, torch.tensor([2.0]))
+    finally:
+        resume.set()
 
 
 def test_mixed_kernel_no_split_dual_aiv_dispatch_bidirect_pipe_runs():

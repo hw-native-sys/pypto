@@ -76,17 +76,24 @@ def _validate_reference_type(typ: _ir.Type) -> None:
         _validate_reference_type(typ.element_type)
 
 
-def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) -> dict[str, Any]:
+def _reference_call_kwargs(
+    op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool, render: Callable[[_ir.Expr], str]
+) -> dict[str, Any]:
     op_name = op.op.name
     args = op.args
     kw = dict(op.kwargs) if op.kwargs else {}
-    if op_name == _ir.get_op("tile.load").name:
+    if op_name in (_ir.get_op("tile.load").name, _ir.get_op("buffer.load").name):
         view = getattr(args[0].type, "tensor_view", None)
         if view is not None and view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
             kw["_nz_c0"] = view.c0
+    elif op_name == _ir.get_op("tile.cast").name:
+        kw["_preserve_region"] = True
     elif op_name == _ir.get_op("tile.store").name:
         src, dst = args[0].type, args[2].type
+        if isinstance(src, _ir.TileType):
+            view = src.get_effective_tile_view()
+            kw["_valid_shape"] = render(_ir.MakeTuple(view.valid_shape, op.span))
         if (
             a5_fixpipe
             and isinstance(src, _ir.TileType)
@@ -168,30 +175,20 @@ import threading
 import time
 import traceback
 from collections import defaultdict, deque
+from copy import copy as _copy_descriptor
 
 _PIPE_WAIT_TIMEOUT_SEC = 10.0
 _MIXED_KERNEL_TIMEOUT_SEC = 30.0
 
 _GROUP_META = {}
-_thread_local = threading.local()
-_runtime_cancel_event = None
 
 
 def _set_subblock_idx(idx):
-    _thread_local.subblock_idx = int(idx)
+    _cross_core_rt.subblock_idx = int(idx)
 
 
 def _get_subblock_idx():
-    return int(getattr(_thread_local, "subblock_idx", 0))
-
-
-def _set_runtime_cancel_event(event):
-    global _runtime_cancel_event
-    _runtime_cancel_event = event
-
-
-def _get_runtime_cancel_event():
-    return _runtime_cancel_event
+    return _cross_core_rt.subblock_idx
 
 
 def _copy_region_attrs(src, dst):
@@ -228,39 +225,27 @@ class _PipeQueues:
         self.to_aic_dual_nosplit = {0: deque(), 1: deque()}
 
 
-class _CrossCoreRuntime:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._cv = threading.Condition(self._lock)
-        self.reset()
+class _GroupPipes:
+    def __init__(self, no_split_dual_aiv_dispatch=False):
+        self.cv = threading.Condition()
+        self.no_split_dual_aiv_dispatch = bool(no_split_dual_aiv_dispatch)
+        self.pipes = defaultdict(_PipeQueues)
+        self.cancelled = False
 
-    def reset(self, no_split_dual_aiv_dispatch=False):
-        with self._cv:
-            self._no_split_dual_aiv_dispatch = bool(no_split_dual_aiv_dispatch)
-            # Independent frontend IDs own independent queues in both
-            # directions, including split and dual-AIV dispatch modes.
-            self._pipes = defaultdict(_PipeQueues)
-            self._cv.notify_all()
+    def cancel(self):
+        with self.cv:
+            self.cancelled = True
+            self.cv.notify_all()
 
     def snapshot(self, pipe_id=0):
-        with self._lock:
+        with self.cv:
             return self._snapshot_locked(pipe_id)
 
-    def notify_all(self):
-        with self._cv:
-            self._cv.notify_all()
-
-    def initialize_c2v_pipe(self, dtype, pre_relu=False, pipe_id=0):
-        with self._cv:
-            queues = self._pipes[int(pipe_id)]
-            queues.c2v_dtype = dtype
-            queues.pre_relu = bool(pre_relu)
-
     def _snapshot_locked(self, pipe_id=0):
-        queues = self._pipes[int(pipe_id)]
+        queues = self.pipes[int(pipe_id)]
         return {
             "pipe_id": int(pipe_id),
-            "no_split_dual_aiv_dispatch": self._no_split_dual_aiv_dispatch,
+            "no_split_dual_aiv_dispatch": self.no_split_dual_aiv_dispatch,
             "to_aiv": len(queues.to_aiv),
             "to_aiv_dual_nosplit": {
                 0: len(queues.to_aiv_dual_nosplit[0]),
@@ -281,22 +266,35 @@ class _CrossCoreRuntime:
             },
         }
 
-    def _wait_for_locked(self, predicate, op_name, split, lane, pipe_id=0):
-        deadline = time.monotonic() + _PIPE_WAIT_TIMEOUT_SEC
-        while not predicate():
-            cancel_event = _get_runtime_cancel_event()
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError(
-                    f"{op_name} cancelled (split={split}, lane={lane}); "
-                    f"pipe_state={self._snapshot_locked(pipe_id)}"
-                )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError(
-                    f"{op_name} timeout (split={split}, lane={lane}); "
-                    f"pipe_state={self._snapshot_locked(pipe_id)}"
-                )
-            self._cv.wait(timeout=min(0.05, remaining))
+    def wait_for(self, predicate, op_name, split, lane, pipe_id=0):
+        ready = self.cv.wait_for(lambda: self.cancelled or predicate(), timeout=_PIPE_WAIT_TIMEOUT_SEC)
+        if ready and not self.cancelled:
+            return
+        reason = "cancelled" if self.cancelled else "timeout"
+        raise RuntimeError(
+            f"{op_name} {reason} (split={split}, lane={lane}); "
+            f"pipe_state={self._snapshot_locked(pipe_id)}"
+        )
+
+
+class _CrossCoreRuntime(threading.local):
+    # Each worker keeps its original Group even if it outlives a timeout.
+    subblock_idx = 0
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self, no_split_dual_aiv_dispatch=False):
+        self.group = _GroupPipes(no_split_dual_aiv_dispatch)
+
+    def snapshot(self, pipe_id=0):
+        return self.group.snapshot(pipe_id)
+
+    def initialize_c2v_pipe(self, dtype, pre_relu=False, pipe_id=0):
+        with self.group.cv:
+            queues = self.group.pipes[int(pipe_id)]
+            queues.c2v_dtype = dtype
+            queues.pre_relu = bool(pre_relu)
 
     @staticmethod
     def _split_tile(tile, split, lane_stride=None, *, valid_shape=None):
@@ -391,8 +389,8 @@ class _CrossCoreRuntime:
     def push_to_aiv(self, tile, split, lane_stride=0, pipe_id=0, *, valid_shape=None):
         split = int(split)
         lane_stride = int(lane_stride)
-        with self._cv:
-            queues = self._pipes[int(pipe_id)]
+        with self.group.cv:
+            queues = self.group.pipes[int(pipe_id)]
             if queues.c2v_dtype is not None:
                 valid_shape = None
             if valid_shape is not None:
@@ -413,7 +411,7 @@ class _CrossCoreRuntime:
                     tile = torch.maximum(tile, torch.zeros_like(tile))
                 tile = _copy_region_attrs(source, tile.to(queues.c2v_dtype))
             if split == 0:
-                if self._no_split_dual_aiv_dispatch:
+                if self.group.no_split_dual_aiv_dispatch:
                     queues.to_aiv_dual_nosplit[0].append(_copy_region_attrs(tile, tile.clone()))
                     queues.to_aiv_dual_nosplit[1].append(_copy_region_attrs(tile, tile.clone()))
                 else:
@@ -424,30 +422,30 @@ class _CrossCoreRuntime:
                 queues.to_aiv_split[split][1].append(frame)
             else:
                 raise ValueError(f"Unsupported split mode for push_to_aiv: {split}")
-            self._cv.notify_all()
+            self.group.cv.notify_all()
 
     def pop_from_aic(self, split, pipe_id=0, aiv_subblockid=None):
         split = int(split)
         physical_lane = _get_subblock_idx()
         lane = physical_lane if aiv_subblockid is None else int(aiv_subblockid)
-        with self._cv:
-            queues = self._pipes[int(pipe_id)]
+        with self.group.cv:
+            queues = self.group.pipes[int(pipe_id)]
             if split == 0:
-                if self._no_split_dual_aiv_dispatch:
+                if self.group.no_split_dual_aiv_dispatch:
                     if lane not in (0, 1):
                         raise ValueError(
                             f"No-split dual-dispatch tpop_from_aic requires lane in {{0,1}}, got {lane}"
                         )
                     queue = queues.to_aiv_dual_nosplit[lane]
-                    self._wait_for_locked(lambda: len(queue) > 0, "tpop_from_aic", split, lane, pipe_id)
+                    self.group.wait_for(lambda: len(queue) > 0, "tpop_from_aic", split, lane, pipe_id)
                     return queue.popleft()
-                self._wait_for_locked(lambda: len(queues.to_aiv) > 0, "tpop_from_aic", split, lane, pipe_id)
+                self.group.wait_for(lambda: len(queues.to_aiv) > 0, "tpop_from_aic", split, lane, pipe_id)
                 return queues.to_aiv.popleft()
             if split in _SPLIT_CODES:
                 if lane not in (0, 1):
                     raise ValueError(f"Split tpop_from_aic requires lane in {{0,1}}, got {lane}")
                 queue = queues.to_aiv_split[split][physical_lane]
-                self._wait_for_locked(lambda: len(queue) > 0, "tpop_from_aic", split, physical_lane, pipe_id)
+                self.group.wait_for(lambda: len(queue) > 0, "tpop_from_aic", split, physical_lane, pipe_id)
                 part = queue.popleft()[lane]
                 # Each physical AIV has independent local storage, even when
                 # both readers choose the same logical band of a GM frame.
@@ -463,10 +461,10 @@ class _CrossCoreRuntime:
             raise ValueError(f"Unsupported odd split mode for push_to_aic: {split}")
         physical_lane = _get_subblock_idx()
         lane = physical_lane if aiv_subblockid is None else int(aiv_subblockid)
-        with self._cv:
-            queues = self._pipes[int(pipe_id)]
+        with self.group.cv:
+            queues = self.group.pipes[int(pipe_id)]
             if split == 0:
-                if self._no_split_dual_aiv_dispatch:
+                if self.group.no_split_dual_aiv_dispatch:
                     if lane not in (0, 1):
                         raise ValueError(
                             f"No-split dual-dispatch tpush_to_aic requires lane in {{0,1}}, got {lane}"
@@ -481,20 +479,20 @@ class _CrossCoreRuntime:
                 queues.to_aic_split[split][physical_lane].append((lane, payload))
             else:
                 raise ValueError(f"Unsupported split mode for push_to_aic: {split}")
-            self._cv.notify_all()
+            self.group.cv.notify_all()
 
     def pop_from_aiv(self, split, pipe_id=0):
         split = int(split)
         if _is_odd_split(split):
             raise ValueError(f"Unsupported odd split mode for pop_from_aiv: {split}")
         lane = _get_subblock_idx()
-        with self._cv:
-            queues = self._pipes[int(pipe_id)]
+        with self.group.cv:
+            queues = self.group.pipes[int(pipe_id)]
             if split == 0:
-                if self._no_split_dual_aiv_dispatch:
+                if self.group.no_split_dual_aiv_dispatch:
                     lane0_q = queues.to_aic_dual_nosplit[0]
                     lane1_q = queues.to_aic_dual_nosplit[1]
-                    self._wait_for_locked(
+                    self.group.wait_for(
                         lambda: len(lane0_q) > 0 and len(lane1_q) > 0,
                         "tpop_from_aiv",
                         split,
@@ -504,12 +502,12 @@ class _CrossCoreRuntime:
                     lane0_tile = lane0_q.popleft()
                     lane1_q.popleft()
                     return lane0_tile
-                self._wait_for_locked(lambda: len(queues.to_aic) > 0, "tpop_from_aiv", split, lane, pipe_id)
+                self.group.wait_for(lambda: len(queues.to_aic) > 0, "tpop_from_aiv", split, lane, pipe_id)
                 return queues.to_aic.popleft()
             if split in _SPLIT_CODES:
                 lane0_q = queues.to_aic_split[split][0]
                 lane1_q = queues.to_aic_split[split][1]
-                self._wait_for_locked(
+                self.group.wait_for(
                     lambda: len(lane0_q) > 0 and len(lane1_q) > 0,
                     "tpop_from_aiv",
                     split,
@@ -539,7 +537,8 @@ def _run_mixed_kernels(group_name, meta, *args):
     dual_aiv_dispatch = bool(meta.get("dual_aiv_dispatch", False))
     num_aiv_lanes = 2 if split in _SPLIT_CODES or dual_aiv_dispatch else 1
 
-    _cross_core_rt.reset(no_split_dual_aiv_dispatch=(split == 0 and dual_aiv_dispatch))
+    # Native no-split FIFOs have one consumer even if both lanes join a barrier.
+    replay = split == 0 and dual_aiv_dispatch and meta.get("gm_pipe", True)
     aic_fn = globals().get(aic_name)
     aiv_fn = globals().get(aiv_name)
     if aic_fn is None or aiv_fn is None:
@@ -548,88 +547,75 @@ def _run_mixed_kernels(group_name, meta, *args):
             f"aic={aic_name!r}, aiv={aiv_name!r}"
         )
 
-    run_cancel = threading.Event()
-    _set_runtime_cancel_event(run_cancel)
+    group = _GroupPipes(no_split_dual_aiv_dispatch=replay)
     failures = []
-    failure_lock = threading.Lock()
     results = {}
     results_lock = threading.Lock()
 
     def _runner(func, func_name, role, lane):
+        _cross_core_rt.group = group
+        _set_subblock_idx(0 if lane is None else lane)
         try:
-            _set_subblock_idx(0 if lane is None else lane)
             value = func(*args)
             with results_lock:
                 results[(role, lane)] = value
         except Exception:
-            if run_cancel.is_set():
-                return
-            with failure_lock:
+            with results_lock:
                 failures.append((func_name, lane, traceback.format_exc()))
-        finally:
-            _set_subblock_idx(0)
+            group.cancel()
 
-    try:
-        threads = [
+    threads = [
+        threading.Thread(
+            target=_runner,
+            args=(aic_fn, aic_name, "aic", None),
+            name=f"{group_name}-aic",
+        )
+    ]
+    for lane in range(num_aiv_lanes):
+        threads.append(
             threading.Thread(
                 target=_runner,
-                args=(aic_fn, aic_name, "aic", None),
-                name=f"{group_name}-aic",
+                args=(aiv_fn, aiv_name, "aiv", lane),
+                name=f"{group_name}-aiv-lane{lane}",
             )
-        ]
-        for lane in range(num_aiv_lanes):
-            threads.append(
-                threading.Thread(
-                    target=_runner,
-                    args=(aiv_fn, aiv_name, "aiv", lane),
-                    name=f"{group_name}-aiv-lane{lane}",
-                )
-            )
+        )
 
+    for t in threads:
+        t.start()
+
+    deadline = time.monotonic() + _MIXED_KERNEL_TIMEOUT_SEC
+    for t in threads:
+        remaining = max(0.0, deadline - time.monotonic())
+        t.join(timeout=remaining)
+
+    alive = [t.name for t in threads if t.is_alive()]
+    if alive:
+        group.cancel()
         for t in threads:
-            t.start()
+            if t.is_alive():
+                t.join(timeout=0.2)
+        alive_after_cancel = [t.name for t in threads if t.is_alive()]
+        if alive_after_cancel:
+            alive = alive_after_cancel
+        raise RuntimeError(
+            f"Mixed-kernel execution timeout for {group_name}; "
+            f"alive_threads={alive}; pipe_state={group.snapshot()}"
+        )
+    if failures:
+        fn, lane, tb = failures[0]
+        raise RuntimeError(
+            f"Mixed-kernel execution failed in {fn} (lane={lane}) for {group_name}\\n{tb}"
+        )
 
-        deadline = time.monotonic() + _MIXED_KERNEL_TIMEOUT_SEC
-        for t in threads:
-            remaining = max(0.0, deadline - time.monotonic())
-            t.join(timeout=remaining)
-
-        alive = [t.name for t in threads if t.is_alive()]
-        timed_out = len(alive) > 0
-
-        if timed_out or failures:
-            run_cancel.set()
-            _cross_core_rt.notify_all()
-            for t in threads:
-                if t.is_alive():
-                    t.join(timeout=0.2)
-
-        if timed_out:
-            alive_after_cancel = [t.name for t in threads if t.is_alive()]
-            if alive_after_cancel:
-                alive = alive_after_cancel
-            raise RuntimeError(
-                f"Mixed-kernel execution timeout for {group_name}; "
-                f"alive_threads={alive}; pipe_state={_cross_core_rt.snapshot()}"
-            )
-        if failures:
-            fn, lane, tb = failures[0]
-            raise RuntimeError(
-                f"Mixed-kernel execution failed in {fn} (lane={lane}) for {group_name}\\n{tb}"
-            )
-
-        if ("aiv", 0) in results:
-            return results[("aiv", 0)]
-        non_none_keys = [f"{role}:{lane}" for (role, lane), value in results.items() if value is not None]
-        if non_none_keys:
-            raise RuntimeError(
-                f"Mixed-kernel return contract violation for {group_name}; "
-                f"expected aiv lane 0, got non-None returns from {non_none_keys}"
-            )
-        return None
-    finally:
-        _set_runtime_cancel_event(None)
-        _set_subblock_idx(0)
+    if ("aiv", 0) in results:
+        return results[("aiv", 0)]
+    non_none_keys = [f"{role}:{lane}" for (role, lane), value in results.items() if value is not None]
+    if non_none_keys:
+        raise RuntimeError(
+            f"Mixed-kernel return contract violation for {group_name}; "
+            f"expected aiv lane 0, got non-None returns from {non_none_keys}"
+        )
+    return None
 
 
 def _run_group_call(group_name, *args):
@@ -708,10 +694,13 @@ def _fixpipe_word_multiplier(words, width, dtype):
     return bits.to(torch.int32).view(torch.float32)
 
 def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, partition=None, nz=False,
-                a5_acc_dtype=None, packed_scale=None, dma_copy=False, nz_c0=None):
+                a5_acc_dtype=None, packed_scale=None, dma_copy=False, nz_c0=None, valid_shape=None):
     offsets_t = _coerce_shape(offsets)
-    valid_shape = getattr(tile, "_pypto_valid_shape", tuple(tile.shape))
-    value = _buffer_read(tile, valid_shape)
+    # Tensor arithmetic returns a new object without the load's region
+    # metadata. Its SSA type still carries the current valid rectangle.
+    if valid_shape is None:
+        valid_shape = tuple(tile.shape)
+    value = _buffer_read(tile, getattr(tile, "_pypto_valid_shape", valid_shape))
     if relu:
         value = torch.relu(value)
     if dma_copy and value.dtype != output_tensor.dtype:
@@ -755,10 +744,15 @@ def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, 
     return output_tensor
 
 def _buffer_set_valid(buffer, valid_shape):
-    buffer._pypto_valid_shape = tuple(int(s) for s in valid_shape)
+    valid = _coerce_shape(valid_shape)
+    # Reject negative lengths before Python slices reinterpret them as end-relative.
+    if len(valid) != len(buffer.shape) or any(v < 0 or v > size for v, size in zip(valid, buffer.shape)):
+        raise ValueError(f"Buffer valid extent {valid} outside physical shape {tuple(buffer.shape)}")
+    buffer._pypto_valid_shape = valid
     return buffer
 
-def _buffer_alloc(pools, space, address, shape, dtype, valid_shape, dynamic_valid):
+def _buffer_alloc(pools, space, address, dynamic_valid, shape, dtype, valid_shape, *matrix_layout):
+    # Dynamic operands supply just the mutable axes, in logical axis order.
     dynamic = iter(dynamic_valid)
     valid = tuple(next(dynamic) if s < 0 else s for s in valid_shape)
     if address is None:
@@ -768,6 +762,8 @@ def _buffer_alloc(pools, space, address, shape, dtype, valid_shape, dynamic_vali
         for extent in shape:
             size *= extent
         buffer = pools[space][address:address + size].view(dtype).view(shape)
+    if matrix_layout:
+        return _MatrixBuffer(buffer.view(-1), shape, dtype, valid, *matrix_layout)
     return _buffer_set_valid(buffer, valid)
 
 class _MatrixBuffer:
@@ -776,7 +772,7 @@ class _MatrixBuffer:
         self.storage = storage.view(dtype)
         self.shape = shape
         self.dtype = dtype
-        self._pypto_valid_shape = valid
+        _buffer_set_valid(self, valid)
         rows, cols = shape
         if fractal == 1024:
             br, bc = 16, 16
@@ -797,12 +793,6 @@ class _MatrixBuffer:
     def write(self, data):
         self.storage[self.indices[:data.shape[0], :data.shape[1]]] = data.to(self.dtype)
 
-def _matrix_alloc(pools, space, address, shape, dtype, valid, row_major, inner_row_major, fractal):
-    size = shape[0] * shape[1] * torch.empty((), dtype=dtype).element_size()
-    storage = (torch.empty(size, dtype=torch.uint8) if address is None
-               else pools[space][address:address + size])
-    return _MatrixBuffer(storage, shape, dtype, valid, row_major, inner_row_major, fractal)
-
 class _PeerReserve:
     def __init__(self, size):
         self.storage = bytearray(size)
@@ -813,33 +803,45 @@ class _PeerReserve:
         self.stride = stride
         self.depth = depth
 
-    def pop(self, payload, shape, valid):
+    def pop(self, payload, shape, dtype, valid, *matrix_layout):
         if len(self.live) >= self.depth:
             raise ValueError("FIFO pop would overwrite a live borrow")
+        # A sender may crop to the transfer extent or send a full physical lane.
+        rows, cols = _coerce_shape(valid)
+        if payload.dtype != dtype or tuple(payload.shape) not in (tuple(shape), (rows, cols)):
+            raise ValueError("FIFO payload and receive descriptor disagree")
         count = shape[0] * shape[1]
         if count * payload.element_size() > self.stride:
             raise ValueError("FIFO payload does not fit in one slot")
         offset = self.next_slot * self.stride
-        # Slot starts are byte addresses and need not be multiples of the payload element size.
-        view = torch.frombuffer(self.storage, dtype=payload.dtype, count=count, offset=offset).view(shape)
-        rows, cols = _coerce_shape(valid)
-        view[:rows, :cols].copy_(payload[:rows, :cols])
+        # AIC receives the joined frame in a boxed Mat descriptor over
+        # the reserved slot. AIV receives just its lane as a Vec descriptor.
+        slot = torch.frombuffer(self.storage, dtype=dtype, count=count, offset=offset)
+        if matrix_layout:
+            view = _MatrixBuffer(slot, shape, dtype, valid, *matrix_layout)
+        else:
+            view = _buffer_set_valid(slot.view(shape), valid)
+        _buffer_write(view, payload[:rows, :cols])
         view._peer_reserve = self
         self.live.append(view)
         self.next_slot = (self.next_slot + 1) % self.depth
-        return _buffer_set_valid(view, valid)
+        return view
 
     def free(self, view):
         if not self.live or self.live[0] is not view:
             raise ValueError("FIFO free requires the oldest live borrow")
         self.live.popleft()
 
-def _buffer_alloc_slots(allocate, count, stride, pools, space, address, *descriptor):
-    return tuple(allocate(pools, space, None if address is None else address + slot * stride, *descriptor)
-                 for slot in range(count))
+def _buffer_alloc_slots(count, stride, pools, space, address, *descriptor):
+    return tuple(
+        _buffer_alloc(pools, space, None if address is None else address + slot * stride, *descriptor)
+        for slot in range(count)
+    )
 
 def _matrix_reshape(source, shape, dtype, valid, row_major, inner_row_major, fractal):
-    return _MatrixBuffer(source.storage.view(torch.uint8), shape, dtype, valid,
+    # A contiguous subview can start inside the root. Relabel its own bytes.
+    start = int(source.indices[0, 0])
+    return _MatrixBuffer(source.storage[start:].view(torch.uint8), shape, dtype, valid,
                          row_major, inner_row_major, fractal)
 
 def _buffer_read(buffer, shape):
@@ -858,6 +860,11 @@ def _buffer_active(buffer):
 
 def _buffer_copy(source, destination):
     _buffer_write(destination, _buffer_active(source))
+
+def _buffer_ci(start, destination, descending):
+    indices = torch.arange(destination.numel(), dtype=torch.int64, device=destination.device)
+    values = int(start) - indices if descending else int(start) + indices
+    destination.copy_(values.view(destination.shape).to(destination.dtype))
 
 def _buffer_gather(source, indices, destination):
     index = _buffer_active(indices).to(torch.int64)
@@ -908,6 +915,33 @@ def _buffer_extract(source, row, column, destination):
     data = _buffer_active(source)[int(row):int(row) + rows, int(column):int(column) + cols]
     _buffer_write(destination, data)
 
+def _cast(value, dtype, mode, *, saturation_mode):
+    if dtype == torch.int32 and value.dtype == torch.float32:
+        # FP64 represents INT32_MAX and keeps the half-step exact for ROUND.
+        v = value.double() if saturation_mode or mode == 2 else value
+        if mode == 2:
+            v = torch.floor(v.abs() + 0.5).copysign(v)
+        elif mode == 1:
+            v = torch.round(v)
+        elif mode == 3:
+            v = torch.floor(v)
+        elif mode == 4:
+            v = torch.ceil(v)
+        if saturation_mode:
+            bounds = torch.iinfo(dtype)
+            v = v.clamp(bounds.min, bounds.max)
+        return _copy_region_attrs(value, v.to(dtype))
+    result = value.to(dtype)
+    if mode == 2 and value.dtype == torch.float32 and dtype in (torch.float16, torch.bfloat16):
+        # ROUND breaks ties away from zero. Torch chooses the even neighbor.
+        # Only midpoints rounded inward need correction, including subnormals.
+        magnitude = value.abs()
+        lower = result.abs().float()
+        upper = torch.nextafter(result.abs(), torch.full_like(result, torch.inf))
+        inward_tie = (lower < magnitude) & (magnitude - lower == upper.float() - magnitude)
+        result = torch.where(inward_tie, upper.copysign(result), result)
+    return _copy_region_attrs(value, result)
+
 def _hf32_round(value, mode):
     # HF32 keeps FP32's exponent and ten fraction bits. Drop thirteen fraction
     # bits, with a half-ULP bias adjusted by the retained LSB for ties-to-even.
@@ -956,16 +990,25 @@ def _buffer_matmul(lhs, rhs, destination, accumulate, tf32_mode=None):
         product = product + _buffer_active(destination)
     _buffer_write(destination, product)
 
-def _buffer_load(tensor, offsets, valid, destination):
-    data = _tile_load(tensor, offsets, valid)
-    _buffer_write(destination, data)
+def _buffer_load(tensor, offsets, valid, destination, nz=False, nz_c0=None):
+    # The partition is expressed in GM coordinates. Local storage only sees
+    # the projected rectangle, including rank folding and NZ unblocking.
+    data = _tile_load(tensor, offsets, valid, nz=nz, nz_c0=nz_c0)
+    _buffer_write(destination, data.reshape(destination._pypto_valid_shape))
 
-def _buffer_store(source, offsets, valid, tensor):
-    data = _buffer_read(source, valid)
-    _tile_store(data, offsets, tensor)
+def _buffer_store(source, offsets, valid, tensor, atomic=0):
+    data = _buffer_active(source).reshape(_coerce_shape(valid))
+    _tile_store(data, offsets, tensor, atomic=atomic)
 
 def _buffer_subview(source, offsets, shape, valid):
     slices = tuple(slice(int(o), int(o) + s) for o, s in zip(offsets, shape))
+    if isinstance(source, _MatrixBuffer):
+        # Slice the physical index map so nested windows keep the original
+        # box pitch and all descriptors read and write the same storage.
+        view = _copy_descriptor(source)
+        view.shape = shape
+        view.indices = source.indices[slices]
+        return _buffer_set_valid(view, valid)
     return _buffer_set_valid(source[slices], valid)
 
 def _tensor_slice(tensor, offsets, shapes, valid_shape=None):
@@ -1253,9 +1296,18 @@ def _torch_buffer_dtype(dtype: DataType) -> str:
     return "torch.int32" if dtype == DataType.UINT32 else _torch_dtype(dtype)
 
 
+def _cast_expr(value: str, dtype: str, kw: dict[str, Any]) -> str:
+    mode = int(kw.get("mode", 0))
+    saturation = int(kw.get("saturation_mode", 1))
+    return f"_cast({value}, {dtype}, {mode}, saturation_mode={saturation})"
+
+
 def _handle_cast(a: list[str], kw: dict[str, Any]) -> str:
     dt = kw.get("target_type")
     dtype_str = _torch_dtype(dt) if isinstance(dt, DataType) else "torch.float32"
+    round_float = kw.get("mode", 0) == 2 and dt in (DataType.FP16, DataType.BF16)
+    if kw.get("_preserve_region") or dt == DataType.INT32 or round_float:
+        return _cast_expr(a[0], dtype_str, kw)
     return f"{a[0]}.to({dtype_str})"
 
 
@@ -1286,6 +1338,8 @@ def _handle_tile_store(a: list[str], kw: dict[str, Any]) -> str:
         options += ", dma_copy=True"
     if kw.get("pre_relu"):
         options += ", relu=True"
+    if "_valid_shape" in kw:
+        options += f", valid_shape={kw['_valid_shape']}"
     if "_partition" in kw:
         options += f", partition={kw['_partition']}"
     if kw.get("_nz"):
@@ -1444,147 +1498,107 @@ def _handle_tpop_from_aiv(_a: list[str], kw: dict[str, Any]) -> str:
     return f"_cross_core_rt.pop_from_aiv({_split_kwarg(kw)}{_pipe_id_kwarg(kw)})"
 
 
-# Built through the registry getter, which raises on an unregistered name, so a renamed operator
-# fails at import. A bare literal here would instead drop silently out of the membership test in
-# _collect_cross_core_split_from_expr and route the call down the wrong codegen path.
-_CROSS_CORE_SPLIT_OPS = {
-    _ir.get_op("buffer.peer_push").name,
+# Resolve through the registry so renamed transport operations fail at import.
+_FIFO_POPS = {
     _ir.get_op("buffer.peer_pop").name,
-    _ir.get_op("tile.tpush_to_aiv").name,
-    _ir.get_op("tile.tpush_to_aic").name,
     _ir.get_op("tile.tpop_from_aic").name,
     _ir.get_op("tile.tpop_from_aiv").name,
 }
+_FIFO_TRANSFERS = _FIFO_POPS | {
+    _ir.get_op("buffer.peer_push").name,
+    _ir.get_op("tile.tpush_to_aiv").name,
+    _ir.get_op("tile.tpush_to_aic").name,
+}
 
 
-def _collect_cross_core_split_from_expr(expr: _ir.Expr, out: set[int]) -> None:
-    if isinstance(expr, _ir.Call):
-        op_name = expr.op.name
-        if op_name in _CROSS_CORE_SPLIT_OPS:
-            kw = dict(expr.kwargs) if expr.kwargs else {}
-            out.add(_split_kwarg(kw))
-        for arg in expr.args:
-            _collect_cross_core_split_from_expr(arg, out)
-        return
+class _FifoUsage(_ir.IRVisitor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.splits: set[int] = set()
+        self.receives = False
 
-    if isinstance(expr, _ir.MakeTuple):
-        for e in expr.elements:
-            _collect_cross_core_split_from_expr(e, out)
-        return
-
-    if isinstance(expr, _ir.TupleGetItemExpr):
-        _collect_cross_core_split_from_expr(expr.tuple, out)
-        return
-
-    if isinstance(expr, _ir.BinaryExpr):
-        _collect_cross_core_split_from_expr(expr.left, out)
-        _collect_cross_core_split_from_expr(expr.right, out)
-        return
-
-    if isinstance(expr, _ir.UnaryExpr):
-        _collect_cross_core_split_from_expr(expr.operand, out)
-        return
+    def visit_call(self, op: _ir.Call) -> None:
+        if op.op.name in _FIFO_TRANSFERS:
+            self.splits.add(_split_kwarg(dict(op.kwargs)))
+            self.receives |= op.op.name in _FIFO_POPS
+        super().visit_call(op)
 
 
-def _collect_cross_core_split_from_stmt(stmt: _ir.Stmt | _ir.ControlFlowBody, out: set[int]) -> None:
-    if isinstance(stmt, _ir.ControlFlowBody):
-        _collect_cross_core_split_from_stmt(stmt.stmts, out)
-        for value in stmt.yield_values:
-            _collect_cross_core_split_from_expr(value, out)
-        return
-
-    if isinstance(stmt, _ir.SeqStmts):
-        for s in stmt.stmts:
-            _collect_cross_core_split_from_stmt(s, out)
-        return
-
-    if isinstance(stmt, (_ir.AssignStmt, _ir.EvalStmt)):
-        expr = stmt.value if isinstance(stmt, _ir.AssignStmt) else stmt.expr
-        _collect_cross_core_split_from_expr(expr, out)
-        return
-
-    if isinstance(stmt, _ir.ReturnStmt):
-        for v in stmt.value:
-            _collect_cross_core_split_from_expr(v, out)
-        return
-
-    if isinstance(stmt, (_ir.ForStmt, _ir.WhileStmt)):
-        if isinstance(stmt, _ir.ForStmt):
-            _collect_cross_core_split_from_expr(stmt.start, out)
-            _collect_cross_core_split_from_expr(stmt.stop, out)
-            _collect_cross_core_split_from_expr(stmt.step, out)
+def _forwarded_group_members(program: _ir.Program, group: _ir.Function) -> list[_ir.Function]:
+    """The concurrent runner passes the complete Group argument list to each endpoint."""
+    members: list[_ir.Function] = []
+    params = group.params
+    for stmt in _ir_core.flatten_to_stmts(group.body):
+        if isinstance(stmt, _ir.EvalStmt):
+            call = stmt.expr
+        elif isinstance(stmt, _ir.AssignStmt):
+            # A GM-backed FIFO appends a workspace output, followed by pure projections.
+            if isinstance(stmt.value, _ir.TupleGetItemExpr):
+                continue
+            call = stmt.value
+        elif isinstance(stmt, _ir.ReturnStmt):
+            if len(stmt.value) != 1 or not isinstance(stmt.value[0], _ir.Call):
+                continue
+            call = stmt.value[0]
         else:
-            _collect_cross_core_split_from_expr(stmt.condition, out)
-
-        iter_args = getattr(stmt, "iter_args", [])
-        for ia in iter_args:
-            if ia.initValue is not None:
-                _collect_cross_core_split_from_expr(ia.initValue, out)
-
-        _collect_cross_core_split_from_stmt(stmt.body, out)
-        return
-
-    if isinstance(stmt, _ir.IfStmt):
-        _collect_cross_core_split_from_expr(stmt.condition, out)
-        _collect_cross_core_split_from_stmt(stmt.then_body, out)
-        if stmt.has_else():
-            _collect_cross_core_split_from_stmt(stmt.else_body, out)
-        return
-
-    if isinstance(stmt, _ir.ScopeStmt):
-        _collect_cross_core_split_from_stmt(stmt.body, out)
-        return
+            return []
+        if not isinstance(call, (_ir.Call, _ir_core.Submit)) or not isinstance(call.op, _ir.GlobalVar):
+            return []
+        member = program.get_function(call.op.name)
+        if member is None or len(member.params) != len(params) or len(call.args) != len(params):
+            return []
+        if any(arg is not param for arg, param in zip(call.args, params, strict=True)):
+            return []
+        members.append(member)
+    return members
 
 
-def _collect_cross_core_splits(func: _ir.Function) -> set[int]:
-    splits: set[int] = set()
-    # Function.body is non-optional per the IR contract (SeqStmts for the empty case).
-    _collect_cross_core_split_from_stmt(func.body, splits)
-    return splits
-
-
-def _resolve_group_split_from_cross_core_ops(
-    group_name: str,
-    aic_func: _ir.Function,
-    aiv_func: _ir.Function,
-) -> int | None:
-    split_values = _collect_cross_core_splits(aic_func) | _collect_cross_core_splits(aiv_func)
-    if not split_values:
-        return None
-    if len(split_values) > 1:
-        raise ValueError(f"Conflicting cross-core split kwargs in group {group_name}: {sorted(split_values)}")
-    return next(iter(split_values))
-
-
-def _build_group_meta(program: _ir.Program) -> dict[str, dict[str, Any]]:
-    funcs_by_name = {func.name: func for func in program.functions.values()}
+def _build_group_meta(
+    program: _ir.Program, backend_type: _backend.BackendType | None
+) -> dict[str, dict[str, Any]]:
+    target = _backend.get_backend_instance(backend_type) if backend_type is not None else None
+    spec = (
+        _backend.get_ascend_cross_core_spec(target)
+        if target is not None or _backend.is_backend_configured()
+        else None
+    )
     group_meta: dict[str, dict[str, Any]] = {}
-
-    for func in program.functions.values():
-        if func.func_type != _ir.FunctionType.Group:
+    for group in program.functions.values():
+        if group.func_type != _ir.FunctionType.Group:
+            continue
+        members = _forwarded_group_members(program, group)
+        if len(members) != 2:
+            continue
+        sides = {member.func_type: member for member in members}
+        aic = sides.get(_ir.FunctionType.AIC)
+        aiv = sides.get(_ir.FunctionType.AIV)
+        if aic is None or aiv is None:
             continue
 
-        aic_name = f"{func.name}_aic"
-        aiv_name = f"{func.name}_aiv"
-        if aic_name not in funcs_by_name or aiv_name not in funcs_by_name:
+        usage = _FifoUsage()
+        usage.visit_stmt(members[0].body)
+        first_receives = usage.receives
+        usage.visit_stmt(members[1].body)
+        if len(usage.splits) > 1:
+            raise ValueError(
+                f"Conflicting cross-core split kwargs in group {group.name}: {sorted(usage.splits)}"
+            )
+        split = (
+            next(iter(usage.splits))
+            if usage.splits
+            else (_split_mode_to_int(group.split) or _split_mode_to_int(aiv.split))
+        )
+        dual = bool(aiv.attrs.get(DUAL_AIV_DISPATCH_ATTR, False))
+        # An unsplit producer followed by its consumer can replay in source
+        # order. A receive in the first endpoint can block waiting for the second.
+        if not (split or dual or first_receives):
             continue
-
-        aic_func = funcs_by_name[aic_name]
-        aiv_func = funcs_by_name[aiv_name]
-
-        split_from_ops = _resolve_group_split_from_cross_core_ops(func.name, aic_func, aiv_func)
-        if split_from_ops is not None:
-            split = split_from_ops
-        else:
-            split = _split_mode_to_int(func.split)
-            if split == 0:
-                split = _split_mode_to_int(aiv_func.split)
-        dual_aiv_dispatch = bool(getattr(aiv_func, "attrs", {}).get(DUAL_AIV_DISPATCH_ATTR, False))
-        group_meta[func.name] = {
-            "aic": aic_name,
-            "aiv": aiv_name,
+        group_meta[group.name] = {
+            "aic": aic.name,
+            "aiv": aiv.name,
             "split": split,
-            "dual_aiv_dispatch": dual_aiv_dispatch,
+            "dual_aiv_dispatch": dual,
+            "gm_pipe": spec is None or spec.requires_gm_pipe_buffer,
         }
 
     return group_meta
@@ -1728,7 +1742,9 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tensor.full"] = _handle_full
     m["tensor.slice"] = _handle_slice
     m["tensor.mrgsort_format2"] = _handle_tensor_mrgsort_format2
-    m["tensor.read"] = lambda a, _kw: f"{a[0]}[{a[1]}]"
+    # Integer indexing gives a 0-D view. A scalar SSA read must survive a
+    # later write through the same GM tensor or another view of its storage.
+    m["tensor.read"] = lambda a, _kw: f"{a[0]}[{a[1]}].clone()"
     m["tensor.write"] = lambda a, _kw: f"_write_and_return({a[0]}, {a[1]}, {a[2]})"
 
     # --- Tile-only ops ---
@@ -1782,8 +1798,10 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.subsc"] = lambda a, _kw: f"({a[0]} - {a[1]} + {a[2]})"
 
     # --- Default Buffer rollout: explicit destination writes ---
-    m["buffer.load"] = lambda a, _kw: f"_buffer_load({', '.join(a)})"
-    m["buffer.store"] = lambda a, _kw: f"_buffer_store({', '.join(a)})"
+    m["buffer.load"] = lambda a, kw: (
+        f"_buffer_load({', '.join(a)}, nz={kw.get('_nz', False)}, nz_c0={kw.get('_nz_c0')})"
+    )
+    m["buffer.store"] = lambda a, kw: f"_buffer_store({', '.join(a)}, atomic={int(kw.get('atomic', 0))})"
     m["buffer.set_validshape"] = lambda a, _kw: f"_buffer_set_valid({a[0]}, {a[1]})"
     m["buffer.copy"] = lambda a, _kw: f"_buffer_copy({', '.join(a)})"
     m["buffer.extract"] = lambda a, _kw: f"_buffer_extract({', '.join(a)})"
@@ -1816,12 +1834,17 @@ def _register_ops() -> None:  # noqa: PLR0915
             f"{fn([f'_buffer_active({a[0]})', f'torch.as_tensor({a[1]}, dtype={a[0]}.dtype)'], kw)})"
         )
     m["buffer.full"] = lambda a, _kw: f"_buffer_active({a[1]}).fill_({a[0]})"
+    m["buffer.rsqrt"] = lambda a, _kw: f"_buffer_write({a[1]}, torch.rsqrt(_buffer_active({a[0]})))"
+    m["buffer.ci"] = lambda a, kw: f"_buffer_ci({a[0]}, {a[1]}, {kw.get('descending', False)})"
+    m["buffer.fillpad"] = lambda a, kw: f"{a[1]}.copy_(_fillpad({a[0]}, {_pad_mode_literal(kw)}))"
     m["buffer.gather_compare"] = lambda a, kw: (
         f"_buffer_gather_compare({a[0]}, {a[1]}, {a[4]}, {a[5]}, {kw['cmp_mode']}, {kw.get('offset', 0)})"
     )
     m["buffer.gather"] = lambda a, _kw: f"_buffer_gather({a[0]}, {a[1]}, {a[3]})"
     m["buffer.scatter"] = lambda a, _kw: f"_buffer_scatter({a[0]}, {a[1]}, {a[2]})"
-    m["buffer.cast"] = lambda a, _kw: f"_buffer_write({a[1]}, _buffer_active({a[0]}).to({a[1]}.dtype))"
+    m["buffer.cast"] = lambda a, kw: (
+        f"_buffer_write({a[1]}, {_cast_expr(f'_buffer_active({a[0]})', f'{a[1]}.dtype', kw)})"
+    )
     m["buffer.cmp"] = lambda a, kw: (
         "_buffer_pack_predicate("
         f"{_handle_cmp([f'_buffer_active({a[0]})', f'_buffer_active({a[1]})'], kw)}, {a[2]})"
@@ -1922,7 +1945,6 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["buffer.peer_reserve"] = lambda _a, kw: f"_PeerReserve({kw['size']})"
     m["buffer.peer_reserve_addr"] = lambda a, _kw: a[0]
     m["buffer.peer_free"] = lambda a, _kw: f"{a[0]}._peer_reserve.free({a[0]})"
-    m["buffer.peer_push"] = lambda a, kw: _handle_tpush_to_aiv([f"_buffer_read({a[0]}, {a[1]})"], kw)
     m["system.aic_initialize_pipe"] = _handle_aic_initialize_pipe
 
 
@@ -2154,13 +2176,12 @@ class TorchCodegen(_ir.IRVisitor):
         bare name it would simply be undefined at ``exec``, so read it from the
         first parameter declaring it.
 
-        Orchestration only: a kernel is handed partial data for boundary tiles (see
-        the shape check above), so there a parameter's runtime shape is not the
-        extent its type declares.
+        Buffer kernels address the GM parameter directly, so they too need
+        runtime dimensions. Explicit scalar parameters already bind symbols.
         """
-        if not _ir.is_orchestration_like(func.func_type):
+        if not _ir.is_orchestration_like(func.func_type) and func.ir_stage != _ir.FunctionIRStage.Buffer:
             return
-        defined: set[str] = set()
+        defined = {self._name_of(param) for param in func.params}
         for param in func.params:
             if not isinstance(param.type, _ir.TensorType):
                 continue
@@ -2196,6 +2217,10 @@ class TorchCodegen(_ir.IRVisitor):
                 # InCore kernel params may receive partial data (boundary tiles),
                 # so only check dtype — not shape — for all function params.
                 self._emit_shape_dtype_check(self._name_of(p), p.type, shape=False)
+        if func.func_type == _ir.FunctionType.Group:
+            # Sequential Groups execute this body directly. Only endpoints
+            # within the same Group share queues and pipe configuration.
+            self._emit("_cross_core_rt.reset()")
         self._emit_dyn_dim_symbols(func)
         allocations = _BufferAllocationSizes()
         allocations.visit_stmt(func.body)
@@ -2261,11 +2286,10 @@ class TorchCodegen(_ir.IRVisitor):
         elif isinstance(op, _ir.Abs):
             self._expr_result = f"abs({operand})"
         elif isinstance(op, _ir.Cast):
-            self._expr_result = (
-                f"torch.as_tensor({operand}).to({_torch_dtype(op.dtype)})"
-                if hasattr(op, "dtype")
-                else f"int({operand})"
-            )
+            # Scalar casts carry their dtype on the result type. Keep the
+            # generated scalar usable as an index without truncating floats.
+            assert isinstance(op.type, _ir.ScalarType)
+            self._expr_result = f"torch.as_tensor({operand}).to({_torch_dtype(op.type.dtype)}).item()"
         else:
             self._expr_result = operand
 
@@ -2295,19 +2319,21 @@ class TorchCodegen(_ir.IRVisitor):
             or descriptor.fractal not in (512, 1024)
             or descriptor.blayout not in (_ir.TileLayout.row_major, _ir.TileLayout.col_major)
             or descriptor.slayout not in (_ir.TileLayout.row_major, _ir.TileLayout.col_major)
-            or any(extent < 0 for extent in descriptor.valid_shape)
+            or len(descriptor.shape) != 2
         ):
-            raise ValueError("torch_codegen requires static boxed matrix Buffer descriptors")
+            raise ValueError("torch_codegen requires rank-2 boxed matrix Buffer descriptors")
         return descriptor
 
     @staticmethod
-    def _matrix_descriptor_args(descriptor: _ir.BufferType) -> str:
-        return (
-            f"{tuple(descriptor.shape)!r}, {_torch_buffer_dtype(descriptor.dtype)}, "
-            f"{tuple(descriptor.valid_shape)!r}, "
-            f"{descriptor.blayout == _ir.TileLayout.row_major}, "
-            f"{descriptor.slayout == _ir.TileLayout.row_major}, {descriptor.fractal}"
-        )
+    def _buffer_descriptor_args(descriptor: _ir.BufferType, valid: str | None = None) -> str:
+        extents = valid if valid is not None else repr(tuple(descriptor.valid_shape))
+        args = f"{tuple(descriptor.shape)!r}, {_torch_buffer_dtype(descriptor.dtype)}, {extents}"
+        if descriptor.memory_space != _ir.MemorySpace.Vec:
+            args += (
+                f", {descriptor.blayout == _ir.TileLayout.row_major}, "
+                f"{descriptor.slayout == _ir.TileLayout.row_major}, {descriptor.fractal}"
+            )
+        return args
 
     def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str], kw: dict[str, Any]) -> bool:
         op_name = op.op.name
@@ -2316,37 +2342,45 @@ class TorchCodegen(_ir.IRVisitor):
         if op_name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
             descriptor = self._buffer_descriptor(op)
             address = arg_strs[1] if len(arg_strs) == 2 else "None"
-            if descriptor.memory_space == _ir.MemorySpace.Vec:
-                allocate = "_buffer_alloc"
-                args = (
-                    f"{tuple(descriptor.shape)!r}, {_torch_buffer_dtype(descriptor.dtype)}, "
-                    f"{tuple(descriptor.valid_shape)!r}, {arg_strs[0]}"
-                )
-            else:
-                allocate = "_matrix_alloc"
-                args = self._matrix_descriptor_args(descriptor)
-            prefix = f"{allocate}("
+            args = f"{arg_strs[0]}, {self._buffer_descriptor_args(descriptor)}"
+            prefix = "_buffer_alloc("
             if isinstance(op.type, _ir.MultiBufferType):
                 stride = descriptor.dtype.get_bit() // 8
                 for extent in descriptor.shape:
                     stride *= extent
-                prefix = f"_buffer_alloc_slots({allocate}, {op.type.slot_count}, {stride}, "
+                prefix = f"_buffer_alloc_slots({op.type.slot_count}, {stride}, "
             self._expr_result = (
                 f"{prefix}{self._buffer_pools_name}, {descriptor.memory_space.value}, {address}, {args})"
             )
-        elif (
-            self._has_buffer_reserve
-            and op_name == _ir.get_op("system.aiv_initialize_pipe").name
-            and kw.get("dir_mask") == 1
+        elif self._has_buffer_reserve and op_name in (
+            _ir.get_op("system.aiv_initialize_pipe").name,
+            _ir.get_op("system.aic_initialize_pipe").name,
         ):
-            depth = kw.get("local_slot_num", kw.get("slot_num", 8))
-            self._expr_result = f"{arg_strs[0]}.initialize({kw['slot_size']}, {depth})"
+            receiver = int(op_name == _ir.get_op("system.aic_initialize_pipe").name)
+            mask = int(kw["dir_mask"])
+            if not (mask & (1 << receiver)):
+                return False
+            depth = kw.get("local_slot_num", kw.get("slot_num", 4 if mask == 3 else 8))
+            self._expr_result = f"{arg_strs[receiver]}.initialize({kw['slot_size']}, {depth})"
+        elif op_name == _ir.get_op("buffer.peer_push").name:
+            source = op.args[0].type
+            assert isinstance(source, _ir.BufferType)
+            send = (
+                _handle_tpush_to_aic if source.memory_space == _ir.MemorySpace.Vec else _handle_tpush_to_aiv
+            )
+            self._expr_result = send([f"_buffer_read({arg_strs[0]}, {arg_strs[1]})"], kw)
         elif op_name == _ir.get_op("buffer.peer_pop").name:
-            payload = _handle_tpop_from_aic([], kw)
             descriptor = self._buffer_descriptor(op)
-            self._expr_result = f"{arg_strs[0]}.pop({payload}, {tuple(descriptor.shape)!r}, {arg_strs[1]})"
+            pop = (
+                _handle_tpop_from_aiv
+                if descriptor.memory_space == _ir.MemorySpace.Mat
+                else _handle_tpop_from_aic
+            )
+            args = self._buffer_descriptor_args(descriptor, arg_strs[1])
+            self._expr_result = f"{arg_strs[0]}.pop({pop([], kw)}, {args})"
         elif op_name == _ir.get_op("buffer.slot").name:
-            self._expr_result = f"{arg_strs[0]}[{arg_strs[1]}]"
+            # Each selection owns its metadata and aliases just the slot payload.
+            self._expr_result = f"_copy_descriptor({arg_strs[0]}[{arg_strs[1]}])"
         elif op_name == _ir.get_op("buffer.subview").name:
             descriptor = self._buffer_descriptor(op)
             valid = arg_strs[2] if len(arg_strs) == 3 else repr(tuple(descriptor.valid_shape))
@@ -2362,7 +2396,7 @@ class TorchCodegen(_ir.IRVisitor):
                 )
             else:
                 self._expr_result = (
-                    f"_matrix_reshape({arg_strs[0]}, {self._matrix_descriptor_args(descriptor)})"
+                    f"_matrix_reshape({arg_strs[0]}, {self._buffer_descriptor_args(descriptor)})"
                 )
         else:
             return False
@@ -2387,7 +2421,7 @@ class TorchCodegen(_ir.IRVisitor):
 
         # Evaluate arguments
         arg_strs = [self._visit_expr_str(a) for a in op.args]
-        kw = _reference_call_kwargs(op, arg_strs, self._a5_fixpipe)
+        kw = _reference_call_kwargs(op, arg_strs, self._a5_fixpipe, self._visit_expr_str)
 
         if self._visit_buffer_call(op, arg_strs, kw):
             return
@@ -2761,7 +2795,7 @@ def torch_codegen(
     """
     group_meta: dict[str, dict[str, Any]] = {}
     if isinstance(node, _ir.Program):
-        group_meta = _build_group_meta(node)
+        group_meta = _build_group_meta(node, backend_type)
 
     cg = TorchCodegen(check_shapes=check_shapes, group_meta=group_meta, backend_type=backend_type)
     lines = [_PREAMBLE]

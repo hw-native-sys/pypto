@@ -166,7 +166,8 @@ Cross-core 的入队/切分/合并路径同样会保留这两个属性，确保�
 
 ### 结构
 
-`_CrossCoreRuntime` 基于 `threading.Condition` 实现阻塞队列语义，维护：
+同一次调用的工作线程各自通过线程本地的 `_CrossCoreRuntime` 访问同一份 `_GroupPipes`。
+各管道 ID 独立维护以下通道，由 `threading.Condition` 协调读写。
 
 - 常规通道：
   - 发往 AIV：`_to_aiv` 与 `_to_aiv_split[split][lane]`
@@ -177,7 +178,7 @@ Cross-core 的入队/切分/合并路径同样会保留这两个属性，确保�
 
 同时提供：
 
-- `reset(no_split_dual_aiv_dispatch=False)`：每次 Group 调度前清空通道，并配置 no-split 双分发模式
+- `reset(no_split_dual_aiv_dispatch=False)` 为顺序执行的 Group 创建新队列并设置派发模式。
 - `snapshot()`：输出当前队列深度，用于超时诊断，包含 no-split 双分发模式与 dual-nosplit 队列深度
 
 ### push/pop 语义
@@ -221,15 +222,14 @@ split 维度定义：
 
 ### 元信息构建（`_build_group_meta`）
 
-对 Program 扫描 `FunctionType.Group` 函数，并按命名约定配对：
-
-- `<group>_aic`
-- `<group>_aiv`
+代码生成器读取 Group 中对 AIC 和 AIV 的直接调用，确认两端均按原顺序接收完整的 Group 参数。
+当 FIFO 存在切分、AIV 双通道派发，或先执行的端点需要接收数据时，调试器并发回放。
+无切分时，若发送端先执行且无需等待接收，调试器保留源码顺序。
 
 元信息字段：
 
 - `aic` / `aiv`：对应函数名
-- `split`：优先取 Group 的 split；若为 0，则回退 AIV 的 split
+- `split` 优先采用 FIFO 操作上的切分方式，缺失时依次读取 Group 和 AIV 的切分属性。
 - `dual_aiv_dispatch`：从 AIV attrs 读取；当 `split==0` 时，该标记会强制 debug 运行时按双 AIV lane 调度
 
 ### 调度入口
@@ -241,6 +241,13 @@ split 维度定义：
 
 `_run_group_call()` 在有 meta 时走 `_run_mixed_kernels()`。
 
+FIFO 队列、AIV 派发模式和各管道的类型转换及 ReLU 配置只在一次 Group 调用内共享。
+顺序执行的 Group 即使省略管道初始化，也从空队列和默认配置开始。
+并发回放时，只有本次调用的工作线程共享队列和取消信号，直到最后一个线程退出。
+即使重试使用相同的管道 ID，超时后仍在运行的线程也无法把数据发给新一轮。
+取消信号会唤醒等待 FIFO 的线程，但无法中断正在执行的 Torch 操作。
+如果旧线程尚未退出，重试时请使用独立的可写张量。
+
 ### 线程模型
 
 `_run_mixed_kernels(group_name, meta, *args)` 行为：
@@ -251,9 +258,8 @@ split 维度定义：
   - `split == 0 and dual_aiv_dispatch == True` -> 2 lane
   - `split == 0 and dual_aiv_dispatch == False` -> 1 lane
 - 每线程写入 thread-local `subblock_idx`（AIC 设为 0，AIV 为 lane id）
-- 运行时模式切换：
-  - 调度器调用 `reset(no_split_dual_aiv_dispatch=(split == 0 and dual_aiv_dispatch))`
-  - 仅在 group meta 指定时启用 no-split 双 lane pipe 语义
+- `gm_pipe` 记录后端是否使用 GM 工作区。无切分时，仅当使用 GM 管道且双通道派发同时成立，
+  调试器才为两个通道分别准备载荷。A5 原生传输在两个通道均参与屏障时仍只有一份载荷。
 - 返回值约定：仅采集 `aiv lane0` 的返回作为 Group 返回值；
   若其他 lane/role 产生非 `None` 返回，会抛出返回契约错误
 
@@ -282,7 +288,7 @@ split 维度定义：
 ## 当前限制
 
 - `system.*` 操作按 no-op 处理，仅保留语义占位
-- Group 配对依赖命名约定 `<group>_aic/_aiv`
+- 并发回放要求 Group 直接向一个 AIC 和一个 AIV 转发完整参数。
 - `split=1/2` 要求切分维度为偶数；`split=3/4` 要求为奇数
 - Group 返回值固定取 AIV lane0
 - 该运行时为单机 Python 语义模拟，不等价于硬件流水线时序

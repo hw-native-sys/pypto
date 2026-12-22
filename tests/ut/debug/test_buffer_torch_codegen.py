@@ -135,6 +135,33 @@ def test_hf32_buffer_matmul_reference(mode, accumulate):
     torch.testing.assert_close(result, torch.full_like(result, expected), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("saturation", [0, 1])
+def test_buffer_cast_respects_saturation_and_valid_extent(saturation):
+    span = ir.Span.unknown()
+    src = ir.Var("src", ir.BufferType([2, 2], pl.FP32, ir.MemorySpace.Vec), span)
+    dst = ir.Var("dst", ir.BufferType([2, 2], pl.INT32, ir.MemorySpace.Vec), span)
+    attrs = {"mode": 5, "saturation_mode": saturation}
+    call = ir.Call(ir.get_op("buffer.cast"), [src, dst], attrs, ir.VoidType(), span)
+    function = ir.Function(
+        "convert", [src, dst], [], ir.EvalStmt(call, span), span, ir_stage=ir.FunctionIRStage.Buffer
+    )
+    code = torch_codegen(function)
+    namespace = {}
+    exec(code, namespace)  # noqa: S102
+    values = torch.tensor([[3e9, -3.75], [1.0, 2.0]])
+    result = torch.full((2, 2), -1, dtype=torch.int32)
+    namespace["_buffer_set_valid"](values, (1, 2))
+    namespace["_buffer_set_valid"](result, (1, 2))
+    namespace["convert"](values, result)
+
+    assert f"saturation_mode={saturation}" in code
+    expected = values.to(torch.int32)
+    if saturation:
+        expected[0, 0] = 2**31 - 1
+    expected[1] = -1
+    torch.testing.assert_close(result, expected)
+
+
 def test_fifo_replay_preserves_distinct_slots_and_wraps_with_odd_byte_stride():
     namespace = {}
     exec(torch_codegen(ir.Program([], "fifo", ir.Span.unknown())), namespace)  # noqa: S102
@@ -142,17 +169,44 @@ def test_fifo_replay_preserves_distinct_slots_and_wraps_with_odd_byte_stride():
     reserve.initialize(stride=17, depth=2)
     first, second, third = (torch.full((2, 2), value, dtype=torch.float32) for value in (1, 2, 3))
 
-    first_view = reserve.pop(first, (2, 2), (2, 2))
-    second_view = reserve.pop(second, (2, 2), (2, 2))
+    descriptor = ((2, 2), torch.float32, (2, 2))
+    with pytest.raises(ValueError, match="payload and receive descriptor disagree"):
+        reserve.pop(first.half(), *descriptor)
+    first_view = reserve.pop(first, *descriptor)
+    second_view = reserve.pop(second, *descriptor)
     assert second_view.data_ptr() - first_view.data_ptr() == 17
     torch.testing.assert_close(first_view, first)
     reserve.free(first_view)
-    third_view = reserve.pop(third, (2, 2), (2, 2))
+    third_view = reserve.pop(third, *descriptor)
     assert third_view.data_ptr() == first_view.data_ptr()
     torch.testing.assert_close(third_view, third)
     torch.testing.assert_close(second_view, second)
     reserve.free(second_view)
     reserve.free(third_view)
+
+
+@pytest.mark.parametrize("valid", [(8, 16), (16, 7), (0, 0)])
+def test_fifo_replay_copies_only_the_valid_region_into_a_physical_slot(valid):
+    namespace = {}
+    exec(torch_codegen(ir.Program([], "fifo", ir.Span.unknown())), namespace)  # noqa: S102
+    shape = (16, 16)
+    source = torch.arange(256, dtype=torch.float32).view(shape)
+    size = source.nbytes
+    reserve = namespace["_PeerReserve"](size)
+    reserve.initialize(stride=size, depth=1)
+    previous = reserve.pop(torch.full_like(source, -1), shape, source.dtype, shape)
+    reserve.free(previous)
+
+    with pytest.raises(ValueError, match="payload and receive descriptor disagree"):
+        reserve.pop(source[:1], shape, source.dtype, valid)
+    payload = namespace["_buffer_read"](source, valid) if valid[0] else source
+    view = reserve.pop(payload, shape, source.dtype, valid)
+    expected = torch.full_like(source, -1)
+    rows, cols = valid
+    expected[:rows, :cols] = source[:rows, :cols]
+    torch.testing.assert_close(view, expected)
+    assert view._pypto_valid_shape == valid
+    reserve.free(view)
 
 
 def test_buffer_storage_views_alias_bytes_and_destination_writes():
