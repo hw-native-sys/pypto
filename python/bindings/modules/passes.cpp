@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/core/error.h"
@@ -41,6 +42,16 @@ namespace pypto {
 namespace python {
 
 using namespace pypto::ir;  // NOLINT(build/namespaces)
+
+// Keep the flat Python tuning API backed by the same per-invocation
+// calibration used by the C++ chooser.
+template <typename T>
+static void BindCost(nb::class_<utils::L0TileConfig>& config, const char* name,
+                     T backend::AscendL0CostModel::* field) {
+  config.def_prop_rw(
+      name, [field](const utils::L0TileConfig& cfg) { return cfg.cost_model.*field; },
+      [field](utils::L0TileConfig& cfg, T value) { cfg.cost_model.*field = value; });
+}
 
 void BindPass(nb::module_& m) {
   // Create a new 'passes' submodule (using 'passes' instead of 'pass' to avoid Python keyword)
@@ -999,13 +1010,13 @@ void BindPass(nb::module_& m) {
       .value("AStationary", utils::Stationarity::kAStationary)
       .value("BStationary", utils::Stationarity::kBStationary);
 
-  nb::class_<utils::L0TileConfig>(
+  nb::class_<utils::L0TileConfig> tile_config(
       l0_tile, "L0TileConfig",
       "Inputs to ChooseL0Tile: problem dims + hardware + schedule knobs. max_n caps the logical chosen "
       "tile-N extent (not the problem N); max_n_pipelined may tighten that bound when N moves through "
       "a full-K output pipeline, and max_n_nested_pipelined handles two nested pipeline levels. Zero "
-      "means unbounded.")
-      .def(nb::init<>())
+      "means unbounded.");
+  tile_config.def(nb::init<>())
       .def_rw("M", &utils::L0TileConfig::M)
       .def_rw("N", &utils::L0TileConfig::N)
       .def_rw("K", &utils::L0TileConfig::K)
@@ -1035,19 +1046,20 @@ void BindPass(nb::module_& m) {
       .def_rw("allow_b_stationary", &utils::L0TileConfig::allow_b_stationary)
       .def_rw("allow_double_buffer_c", &utils::L0TileConfig::allow_double_buffer_c)
       .def_rw("c_read", &utils::L0TileConfig::c_read)
-      .def_rw("bw_a", &utils::L0TileConfig::bw_a)
-      .def_rw("bw_b", &utils::L0TileConfig::bw_b)
       .def_rw("price_direct_store_edges", &utils::L0TileConfig::price_direct_store_edges)
-      .def_rw("bw_drain", &utils::L0TileConfig::bw_drain)
-      .def_rw("drain_fixed_cycles", &utils::L0TileConfig::drain_fixed_cycles)
-      .def_rw("drain_row_cycles", &utils::L0TileConfig::drain_row_cycles)
-      .def_rw("drain_penalty_cycles", &utils::L0TileConfig::drain_penalty_cycles)
-      .def_rw("drain_c0_bytes", &utils::L0TileConfig::drain_c0_bytes)
-      .def_rw("mad_head", &utils::L0TileConfig::mad_head)
-      .def_rw("mad_k_fractal_bytes", &utils::L0TileConfig::mad_k_fractal_bytes)
-      .def_rw("mad_fp32_passes", &utils::L0TileConfig::mad_fp32_passes)
       .def_rw("allow_padding", &utils::L0TileConfig::allow_padding)
       .def_rw("allow_k_boundary", &utils::L0TileConfig::allow_k_boundary);
+
+  BindCost(tile_config, "bw_a", &backend::AscendL0CostModel::bw_l0a);
+  BindCost(tile_config, "bw_b", &backend::AscendL0CostModel::bw_l0b);
+  BindCost(tile_config, "bw_drain", &backend::AscendL0CostModel::bw_drain);
+  BindCost(tile_config, "drain_fixed_cycles", &backend::AscendL0CostModel::drain_fixed_cycles);
+  BindCost(tile_config, "drain_row_cycles", &backend::AscendL0CostModel::drain_row_cycles);
+  BindCost(tile_config, "drain_penalty_cycles", &backend::AscendL0CostModel::drain_penalty_cycles);
+  BindCost(tile_config, "drain_c0_bytes", &backend::AscendL0CostModel::drain_c0_bytes);
+  BindCost(tile_config, "mad_head", &backend::AscendL0CostModel::mad_head_cycles);
+  BindCost(tile_config, "mad_k_fractal_bytes", &backend::AscendL0CostModel::mad_k_fractal_bytes);
+  BindCost(tile_config, "mad_fp32_passes", &backend::AscendL0CostModel::mad_fp32_passes);
 
   nb::class_<utils::L0TileResult>(l0_tile, "L0TileResult",
                                   "Output of ChooseL0Tile: the chosen (m, n, k) plus diagnostics")

@@ -212,11 +212,29 @@ K-schedule emission preserves the rebuilt MAD attributes, including seed referen
 - `wall ≈ max(C_load, C_mad) + C_drain` when FIXPIPE writeback from L0C is exposed (single L0C), or
 - `wall ≈ max(C_load, C_mad, C_drain) + min(compute, C_drain) / T` when the drain is hidden behind compute (double-buffered L0C, `T` output tiles). The `+ min(…)/T` term is the pipeline **fill/drain bubble** — the first tile's compute (or the last tile's drain) has no partner to overlap, so the ideal all-hidden `T·max` roofline undercounts by one tile's non-dominant pipe (50% of the smaller pipe for two output tiles and ≈25% at a 2×2 grid). This keeps dbC=2 from being over-picked on small grids.
 
-`C_load` is the L1→L0A/L0B operand traffic under the chosen loop order, scaled by the per-buffer bandwidths from `AscendL0Spec::cost_model` (on-device MTE1 sweep: `bw_l0a≈130`, `bw_l0b≈85` B/cyc, ~1.52:1); `C_mad` is the cube MAD cost (per-`TMATMUL` issue overhead × K-fractal count). `C_drain` is the FIXPIPE L0C writeback, charged **per output tile** as a **per-M-row** cost: `⌈M/m⌉·⌈N/n⌉ · (drain_fixed + m·(max(drain_row, bytes_c·n/bw_drain) + drain_penalty·(odd(⌈n/N0⌉)−1)))`. A direct fit of an on-device FIXPIPE sweep: FIXPIPE addresses one M-row of the `N1 M1 M0 N0` FRACTAL_NZ accumulator at a time (so cost ∝ `m`), each row a grouped `nburst`/`loop` over the `N1 = ⌈n/N0⌉` N-fractals (`N0 = 32/bytes_c = 8` for the fp32 L0C). The per-row cost is `max(floor, throughput)` — a fixed burst-issue **floor** `drain_row` (row addressing/setup, N-independent) that dominates narrow N, or the fractal **throughput** `bytes_c·n/bw_drain` that dominates wide N (crossover ~n=131) — plus the **misalignment** residual: a non-power-of-two fractal count serializes the odd part `odd(N1)−1` into extra passes at `drain_penalty` per M-row (the predicate is a **non-power-of-two `N1`**, not literally `N%32`: `n=80 → odd(10)=5` is penalized, and so is `n=96 → odd(12)=3` even though `96%32=0`; aligned power-of-two `N1` such as `n=128 → 16` pays nothing). Because the drain count is `⌈M/m⌉·⌈N/n⌉`, **splitting the output (M/N) adds drains but splitting K does not** (partial sums accumulate in one L0C, drained once per `(m,n)` block). The per-M-row form makes the chooser prefer **wide-N / small-M** tiles (fewer FIXPIPE rows per drain) and correctly prices a misaligned-N tile so it is not over-selected — e.g. `320×320` lands an aligned `(160,128,64)` instead of the drain-bound `160×80`. Device-validated (drain 0.93–1.09×, loads R²=0.993). The search is exhaustive over **all** legal `k` per `(m, n)` (not the largest legal k — `⌈K/k⌉·⌈k/kt⌉` is non-monotone in `k` when `kt ≠ align_k`). Wall ties break lexicographically on `(padded_compute, ⌈K/k⌉, C_load, …)`; the `C_load` key picks the lower-hidden-load aspect among MAD-bound `(m,n)`↔`(n,m)` ties (L0B's slower bandwidth favours fewer m-blocks).
+The backend owns one instruction cost model, `AscendL0Spec::cost_model`, in core cycles. The chooser counts issued instructions and combines their costs using the overlap rules above. It enumerates all legal K blocks because rounding a block to whole K fractals can change the ranking. Ties prefer less padded compute, fewer K blocks, then less load time.
 
-For a direct FP32 accumulator store to NZ global memory, AutoTile takes the write bandwidth from the target’s NZ store estimate (initially 122 B/cycle on A2/A3). Other destinations use the target’s general drain rate (118 B/cycle on A2/A3). For the full static floating-point stores described below, A2/A3 charges 0.65 cycles per row per extra burst pass for NZ and 2.6 for ND. The NZ coefficient was calibrated by comparing L0 schedules on 910B2 at output sizes 48 × 80 and 64 × 160. The row floor, issue overhead, and overlap with the next tile still follow the formula above. The operand traffic in this score starts at Mat (L1). A GM layout change that produces the same Mat tiles before the L0 loop adds the same input cost to every candidate schedule.
+- `C_load` sums Mat-to-Left and Mat-to-Right moves. A held panel moves once, a streamed panel moves on each traversal. GM loads that precede the same Mat-resident inputs are common to the candidates.
+- `C_mad` sums a startup cost and the work of the 16 × 16 output fractals **for each MAD**. The final K block pays for its actual depth. A K fractal spans 32 input bytes. FP32 needs two passes on A2/A3 and eight on A5.
+- `C_drain` charges one FIXPIPE write per output window, independent of the number of K blocks. A single-buffered direct FP32 store with matching BF16, FP16 or FP32 inputs and full static valid output uses the emitted ND or NZ window sizes, including tails. The double-buffered overlap estimate uses uniform windows.
 
-For A2/A3 matmuls with matching BF16, FP16, or FP32 inputs and a full static FP32 output stored directly to ND or NZ GM, a single-buffered schedule sums this cost over the actual store windows. Each boundary window pays one issue overhead, with its valid row count and column width determining its row and fractal costs. The double-buffered overlap estimate continues to use uniform tile sizes.
+For a window of `m` rows and `w` accumulator bytes per row, the device fits are as follows.
+
+| Instruction | A2/A3 (910) | A5 (950) |
+| ----------- | ----------- | -------- |
+| Mat to Left / Right | bytes divided by 129.7 / 85.4 | 28 + bytes / 256 |
+| MAD | 21 + fractal work | 97 + fractal work, with the longer output dimension charged at least three fractals |
+| Acc to ND GM | `164 + m × (max(4.45, w / 118) + 2.6 × (odd(ceil(w / 32)) − 1))` | For rows up to 128 bytes use `200 + m × w / 128`. Otherwise use `200 + 2m × ceil(w / 256)`, except for rows over 256 bytes ending off a 128-byte boundary, which use `350 + m × (1 + w / 80)`. |
+| Acc to NZ GM | `240 + m × w / 118` | `180 + m × w / 128` |
+| Acc to Mat | Same fit as the ND drain | `39 + m × w / 256` |
+
+The A2/A3 MTE1 and FIXPIPE fits come from forced-tile device sweeps including direct stores and Mat scratch (16–256 rows and 16–512 columns). `odd(x)` removes all powers of two. For FP32 with 80 columns the fractal count is 10 and its odd part is 5. At 96 columns the odd part is 3. For NZ, direct measurements across 115 shapes on Ascend910_9382 and 131 on Ascend950DT_9582 show that equal byte counts cost about the same across aspect ratios. These measurements cover full-row FP32 writes.
+
+The A2/A3 model retains the effective MTE1 and ND costs from the broader forced-tile sweep. In 56 isolated Ascend910_9382 matrix cases, their median absolute relative errors were 33% for Left, 14% for Right and 24% for ND. Use these estimates for ranking. A single instruction fenced on both sides can have a different latency.
+
+**Calibration.** The supplemental Ascend910_9382 and Ascend950DT_9582 sweeps used one core and warm GM buffers. For each shape, check the applicable all-ones matrix product or vector add, then time each operation separately with `SYS_CNT` and a pipeline barrier after each issue. Subtract the empty-loop slope from the median of seven paired slopes. Use 32 and 256 repetitions on 910 (36 core cycles per tick), 32 and 128 on 950 (1.65 cycles per tick). In a separate 950 sweep of 124 matrix configurations with K = 48, median absolute relative errors for isolated writes were 2.7% for ND and 0.4% for NZ. The 90th percentiles were 11.6% and 4.9%. These figures do not predict end-to-end speedup.
+
+The same model prices dense GM transfers and 16- or 32-bit vector work. `TADD`, `TEXP` and `TROWSUM` represent elementwise, special and row-reduction operations. The vector sweep used FP16 and FP32 inputs with 1–64 rows and 32–256 columns. Other operations in a class and shapes outside the sweep are approximations. Unknown GM routes have no estimate. Accumulator stores require the layout and window dimensions.
 
 The search ranges over the **design space** `P = (m, n, k, stationarity, dbC)`:
 
@@ -250,15 +268,15 @@ tests track that exact overflow as a strict expected failure; the system test
 excludes only PTOAS on A5/A5 simulation. A2/A3 PTOAS coverage is restored.
 This policy does not repair PTOAS allocation or change the numerical workload.
 
-The chooser API retains its dbC design points for explicit cost-model queries;
-its formulas and hardware constants are unchanged. Explicit buffering IR still
+The chooser API retains dbC design points for explicit cost queries.
+Explicit buffering IR still
 uses the existing lowering paths. Separate physical slots alone do not prove
 that FIXPIPE draining overlaps compute or that the resulting tile geometry is
 profitable. This policy makes no new claim about explicit-buffer performance.
 
 > **This is a model-driven tile change, not a behavior-neutral refactor.** The roofline objective replaced an earlier traffic-minimizing closed-form chooser, so the selected `(m, n, k)` differs from before for MAD-bound shapes. The pre/post tiles for representative shapes are pinned in `test_l0_tile_chooser.py::TestL0TilingRooflineMigration`.
 
-The full rationale (the perf-sim derivation of the bandwidth / MAD numbers, the stationarity and double-buffer findings) lives in the chooser header `l0_tile_chooser.h` and the perf-sim study `DESIGN_SPACE.md`. `ChooseL0Tile`'s optimum is verified against a brute-force re-enumeration of the same cost model in `tests/ut/ir/transforms/test_l0_tile_chooser.py` — an independent check of the *solver* (that it finds the model's global minimum), not of the model against hardware.
+`l0_tile_chooser.h` describes the search. A brute-force enumeration in `tests/ut/ir/transforms/test_l0_tile_chooser.py` checks the solver against the same objective. Device sweeps separately check instruction costs.
 
 ### Static valid-output bounds
 
