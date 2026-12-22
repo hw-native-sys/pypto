@@ -31,6 +31,7 @@
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/type.h"
@@ -225,13 +226,14 @@ enum class HostTileLayout { kTensor, kScatterRow };
 
   // The two-buffer templates place their second tile at 0x10000. Keep
   // both buffers within their 64 KiB slots, even for a future target.
-  const int64_t element_bytes = static_cast<int64_t>(target->dtype_.GetByte());
-  INTERNAL_CHECK_SPAN(tile_bytes <= 64 * 1024 && tile_bytes % element_bytes == 0, call->span_)
+  constexpr int64_t kElementBytes = sizeof(float);
+  constexpr int64_t kTileSlotBytes = 0x10000;
+  INTERNAL_CHECK_SPAN(tile_bytes <= kTileSlotBytes && tile_bytes % kElementBytes == 0, call->span_)
       << "Invalid HOST collective tile size in bytes: " << tile_bytes;
 
   // A dynamic outer rank count does not affect a static row. Never use
   // window capacity here: multiple differently sized views can share it.
-  int64_t payload_bytes = element_bytes;
+  int64_t payload_bytes = kElementBytes;
   const size_t first_dim = layout == HostTileLayout::kTensor ? 0 : 1;
   for (size_t i = first_dim; i < target->shape_.size(); ++i) {
     auto dim = As<ConstInt>(target->shape_[i]);
@@ -242,7 +244,7 @@ enum class HostTileLayout { kTensor, kScatterRow };
   if (payload_bytes < tuning.min_payload_bytes || payload_bytes / tile_bytes < blocks) {
     return kDefault;
   }
-  return tile_bytes / element_bytes;
+  return tile_bytes / kElementBytes;
 }
 
 /// Specialize before deduplication so a small and a large call in the same
