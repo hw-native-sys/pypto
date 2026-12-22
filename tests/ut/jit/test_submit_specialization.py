@@ -992,6 +992,8 @@ def test_host_chip_calendar_bucket_survives_call_and_submit(tmp_path, monkeypatc
         x, _done = pl.submit(chip, x, worker=0, outer_calendar_hash=0)
         x = chip(x, worker=0, outer_calendar_hash=0x8000000000000000)
         x, _tail = pl.submit(chip, x, worker=0, outer_calendar_hash=0xFFFFFFFFFFFFFFFF)
+        with pld.spmd(1):
+            chip(x, outer_calendar_hash=bucket)
         return x
 
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
@@ -1005,11 +1007,12 @@ def test_host_chip_calendar_bucket_survives_call_and_submit(tmp_path, monkeypatc
         )
     source = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
     calls = [line for line in source.splitlines() if "_submit_chip(orch, callables[" in line]
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert "outer_calendar_hash=bucket" in calls[0]
     assert "outer_calendar_hash=0" in calls[1]
     assert f"outer_calendar_hash={1 << 63}" in calls[2]
     assert f"outer_calendar_hash={2**64 - 1}" in calls[3]
+    assert "workers=" in calls[4] and "outer_calendar_hash=bucket" in calls[4]
     compile(source, "<host_orch>", "exec")
 
 

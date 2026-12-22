@@ -32,6 +32,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/utils/host_spmd.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::codegen {
@@ -74,6 +75,22 @@ class ScalarBindings : public ir::IRMutator {
     auto result = VisitExpr(value);
     const auto type = ir::As<ir::ScalarType>(result->GetType());
     return type && type->dtype_.IsInt() ? analyzer_.Simplify(result) : result;
+  }
+
+  ir::ExprPtr CalendarBucket() {
+    const auto& dispatch = plan_.dispatch;
+    if (!dispatch->HasAttr(ir::kAttrOuterCalendarHash)) return nullptr;
+    auto bucket = dispatch->GetAttr<ir::ExprPtr>(ir::kAttrOuterCalendarHash, nullptr);
+    CHECK_SPAN(ir::IsValidCalendarHashExpr(bucket), dispatch->span_)
+        << "outer_calendar_hash requires an integer scalar expression on a HOST-to-CHIP dispatch";
+    // One CallConfig covers every member. Resolve wrapper-local aliases before
+    // checking for rank reads, including those hidden in non-affine expressions.
+    bucket = Simplify(bucket);
+    ir::var_collectors::VarDefUseCollector refs;
+    refs.VisitExpr(bucket);
+    CHECK_SPAN(!refs.var_uses.count(rank_.get()), dispatch->span_)
+        << "pld.spmd requires a rank-independent outer_calendar_hash";
+    return bucket;
   }
 
   bool IsRank(const ir::ExprPtr& value) const {
@@ -372,17 +389,22 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       emitter_.EmitLine(args + ".add_dep_wait(" + GetExprAsCode(dep) + ")");
     }
   }
-  std::string ccu;
+  std::string options;
   if (call->HasAttr(ir::kAttrCcuBindingsByWorker)) {
     auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker);
-    ccu = ", ccu_bindings=" + ccu_binding_tables_.at(regs);
+    options = ", ccu_bindings=" + ccu_binding_tables_.at(regs);
   } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
-    ccu = ", ccu_bindings=" + FormatCcuBindings(regs);
+    options = ", ccu_bindings=" + FormatCcuBindings(regs);
+  }
+  if (auto bucket = scalars.CalendarBucket(); bucket && !calendar_submit_var_.empty()) {
+    options += ", outer_calendar_hash=" + GetExprAsCode(bucket);
   }
   emitter_.EmitLine("_keep.append(" + args + ")");
   const auto handle = args + "_handle";
-  emitter_.EmitLine(handle + " = orch.submit_next_level_group(callables[" + chip_name + "], " + args +
-                    ", config, workers=" + workers + ccu + ")");
+  const auto submit_group =
+      calendar_submit_var_.empty() ? "orch.submit_next_level_group(" : calendar_submit_var_ + "(orch, ";
+  emitter_.EmitLine(handle + " = " + submit_group + "callables[" + chip_name + "], " + args +
+                    ", config, workers=" + workers + options + ")");
   if (submit) tuple_element_task_handles_[{current_target_var_, 0}] = handle;
 }
 

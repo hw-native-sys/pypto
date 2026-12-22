@@ -62,7 +62,7 @@ def pass_verification_context(ascend_backend):
         yield
 
 
-def _lower(program, convert_to_ssa=False) -> str:
+def _lower(program, convert_to_ssa=False, *, use_calendar=False) -> str:
     """Apply the late host-distributed pipeline, then run distributed codegen directly."""
     if convert_to_ssa:
         program = passes.convert_to_ssa()(program)
@@ -70,7 +70,7 @@ def _lower(program, convert_to_ssa=False) -> str:
     program = passes.materialize_comm_domain_scopes()(program)
     program = passes.materialize_dist_tensor_ctx()(program)
     cg = codegen.DistributedCodegen()
-    return cg.generate(program)
+    return cg.generate(program, use_calendar=use_calendar)
 
 
 def _lower_host_collectives(program, *, use_calendar=False):
@@ -3092,7 +3092,7 @@ def test_materialized_scope_splits_when_buffers_gain_distinct_engines(ascend_bac
     assert code.count('workspace_engines=("urma",)') == 1
 
 
-def _host_spmd_source(program):
+def _host_spmd_source(program, *, use_calendar=False):
     """Exercise the wrapper transformations before the distributed late passes."""
     program = passes.convert_to_ssa()(program)
     program = passes.flatten_call_expr()(program)
@@ -3100,7 +3100,7 @@ def _host_spmd_source(program):
     program = passes.derive_call_directions()(program)
     ir.assert_structural_equal(program, ir.deserialize(ir.serialize(program)))
     ir.assert_structural_equal(program, pl.parse(ir.python_print(program, format=False)))
-    source = _lower(program)
+    source = _lower(program, use_calendar=use_calendar)
     compile(source, "host_spmd.py", "exec")
     assert "make_tensor_arg" not in source and "torch" not in source and "pypto.runtime" not in source
     return source
@@ -3362,6 +3362,92 @@ class Program:
     assert targets == workers
     assert [m.scalar_count() for m in members] == [2] * len(workers)
     assert [(m.scalar(0), m.scalar(1)) for m in members] == [(17, r) for r in range(len(workers))]
+
+
+@pytest.mark.parametrize(
+    ("use_calendar", "default", "expected"),
+    [
+        (True, 15, [42, 0, 2**64 - 1, 15]),
+        (True, None, [42, 0, 2**64 - 1, 0]),
+        (False, 15, [15] * 4),
+        (False, None, [None] * 4),
+    ],
+)
+def test_host_spmd_calendar_bucket_is_scoped_to_one_group(use_calendar, default, expected):
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    interface = pytest.importorskip("simpler.task_interface")
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, rank: pl.Scalar[pl.INDEX]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, bucket: pl.Scalar[pl.INDEX]):
+            with pld.spmd([1, 0]) as _done:
+                key = bucket + 1
+                self.chip(pld.rank_idx(), outer_calendar_hash=key)
+            with pld.spmd(2):
+                self.chip(pld.rank_idx(), outer_calendar_hash=0)
+            with pld.spmd(2):
+                self.chip(pld.rank_idx(), outer_calendar_hash=0xFFFFFFFFFFFFFFFF)
+            with pld.spmd(2):
+                self.chip(pld.rank_idx())
+
+    namespace = {}
+    exec(_host_spmd_source(Program, use_calendar=use_calendar), namespace)
+    seen = []
+
+    def submit(chip, args, config, *, workers):
+        # Snapshot the bucket before the HOST restores the shared CallConfig.
+        assert workers == ([1, 0] if not seen else [0, 1])
+        seen.append(config.outer_calendar_hash)
+
+    orch = SimpleNamespace(submit_next_level_group=submit)
+
+    def invoke(config):
+        namespace["host"](
+            orch,
+            None,
+            config,
+            tensors={"bucket__ssa_v0": 41},
+            callables={"chip": object()},
+            sub_ids={},
+            _keep=[],
+            world_size=2,
+        )
+
+    config = interface.CallConfig()
+    config.outer_calendar_hash = default
+    invoke(config)
+    assert seen == expected
+    assert config.outer_calendar_hash == default
+
+    orch.submit_next_level_group = Mock(side_effect=RuntimeError("rejected"))
+    with pytest.raises(RuntimeError, match="rejected"):
+        invoke(config)
+    assert config.outer_calendar_hash == default
+
+
+@pytest.mark.parametrize("key", ["r", "r + 1", "r % 2"])
+def test_host_spmd_rejects_rank_dependent_calendar_bucket(key):
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+    def chip(self, rank: pl.Scalar[pl.INDEX]):
+        return
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self):
+        with pld.spmd(2):
+            r = pld.rank_idx()
+            self.chip(r, outer_calendar_hash={key})
+""")
+    with pytest.raises(ValueError, match="rank-independent outer_calendar_hash"):
+        _host_spmd_source(program, use_calendar=True)
 
 
 def test_host_spmd_submit_dep_and_output_chain():

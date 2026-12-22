@@ -210,8 +210,9 @@ SubWorker calls use `orch.submit_sub` without a chip selector.
 
 On A5 `host_build_graph`, including simulation, each CHIP submission inherits
 `CallConfig.outer_calendar_hash` (default `0`). An explicit `outer_calendar_hash`
-on a call or `pl.submit` overrides the bucket for that submission. The generated
-HOST helper restores the original value even if submission fails. Regenerate
+on a call or `pl.submit` overrides the bucket for that submission. For `pld.spmd`,
+the HOST evaluates the CHIP call's rank-independent bucket once for the entire
+group. The generated HOST helper restores the original value even if submission fails. Regenerate
 older HOST modules that derive buckets from tensor layouts and scalar arguments
 to pick up this behavior. PyPTO still disables PGO when registering or exporting
 CHIP callables that read HOST control tensors.

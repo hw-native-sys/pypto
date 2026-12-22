@@ -95,6 +95,11 @@ if `count` determines the number of tasks, use
 integer expression for that dispatch only. An explicit `0` overrides a nonzero
 HOST bucket. The next call without an override inherits the HOST value again.
 
+Inside `pld.spmd`, set `outer_calendar_hash=` on the CHIP call. For example,
+`chip(x[r], count, outer_calendar_hash=count)` selects the same bucket for
+every worker. The expression must be independent of `pld.rank_idx()` because
+the group shares one `CallConfig`.
+
 HOST-to-CHIP calls and `pl.submit` reserve both `worker=` and
 `outer_calendar_hash=` for dispatch. Pass same-named CHIP parameters
 positionally. For example, `chip(x, 2, 3, worker=0, outer_calendar_hash=12)`

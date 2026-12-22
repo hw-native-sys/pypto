@@ -183,7 +183,8 @@ worker，生成的入口将该编号直接传给 Simpler。同层 SubWorker 调�
 
 在 A5 和 A5 仿真的 `host_build_graph` 模式下，每次 CHIP 提交默认继承
 `CallConfig.outer_calendar_hash`（默认值为 `0`）。普通调用或 `pl.submit` 上显式指定的
-`outer_calendar_hash` 仅覆盖本次提交的桶号。即使提交失败，生成的 HOST 辅助函数也会恢复原值。
+`outer_calendar_hash` 仅覆盖本次提交的桶号。在 `pld.spmd` 中，HOST 对 CHIP 调用的桶号表达式
+只求值一次，整组共用结果，因此该表达式不能依赖逻辑 rank。即使提交失败，生成的 HOST 辅助函数也会恢复原值。
 如果旧版 HOST 模块会根据张量布局和标量实参计算桶号，需要重新生成该模块才能使用新行为。
 PyPTO 在注册或导出读取 HOST 控制张量的 CHIP 函数时仍会禁用其 PGO。
 

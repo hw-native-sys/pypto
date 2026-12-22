@@ -345,13 +345,15 @@ void DistributedCodegen::EmitCalendarSubmit() {
   emitter_.EmitLine("");
   emitter_.EmitLine("def " + calendar_submit_var_ +
                     "(orch, chip, args, config, *, outer_calendar_hash=None, **kwargs):");
-  emitter_.AppendRaw(R"(    default_bucket = config.outer_calendar_hash
+  emitter_.AppendRaw(
+      R"(    submit = orch.submit_next_level_group if "workers" in kwargs else orch.submit_next_level
+    default_bucket = config.outer_calendar_hash
     if outer_calendar_hash is None and default_bucket is not None:
-        return orch.submit_next_level(chip, args, config, **kwargs)
+        return submit(chip, args, config, **kwargs)
     # Raw Simpler callers may supply an unset CallConfig. A5 requires a bucket.
     config.outer_calendar_hash = 0 if outer_calendar_hash is None else outer_calendar_hash
     try:
-        return orch.submit_next_level(chip, args, config, **kwargs)
+        return submit(chip, args, config, **kwargs)
     finally:
         config.outer_calendar_hash = default_bucket
 )");

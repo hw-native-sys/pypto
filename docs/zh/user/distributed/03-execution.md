@@ -25,6 +25,10 @@ CHIP 程序会生成不同的任务调度，请在各次调用或 `pl.submit` �
 `chip(x, count, worker=0, outer_calendar_hash=count)`。HOST 求出的整数桶号仅对本次派发生效。
 显式传入 `0` 可以覆盖非零的 HOST 桶号。下一次省略该参数时仍会继承 HOST 的值。
 
+在 `pld.spmd` 内，可在 CHIP 调用上指定 `outer_calendar_hash=`。例如，
+`chip(x[r], count, outer_calendar_hash=count)` 为所有 worker 选择同一个桶号。
+整组共享一个 `CallConfig`，因此桶号表达式不能依赖 `pld.rank_idx()`。
+
 HOST 直接调用 CHIP 或使用 `pl.submit` 时，`worker=` 和 `outer_calendar_hash=` 都是派发专用关键字。
 同名 CHIP 形参请按位置传入。例如，`chip(x, 2, 3, worker=0, outer_calendar_hash=12)`
 将 `x`、`2`、`3` 传给 CHIP 程序，选择 worker `0` 和 `12` 号桶。
