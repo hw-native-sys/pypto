@@ -34,7 +34,9 @@ BINARY_MANIFEST = "binary_manifest.json"
 # for the original scheduler. After #3262, that same name identifies the former
 # "percounter" implementation, so the runtime name alone cannot identify the ABI.
 # Schema 4 retains hardware ELFs, including .text alignment, in each kernel record.
-_BINARY_SCHEMA = 4
+# Schema 5 requires a rebuild after Simpler #3848 removed the URMA workspace slot.
+# Older A2/A3 TMR kernels using BYPASS still read GlobalContext.l2_cache_offset at its previous offset.
+_BINARY_SCHEMA = 5
 _DIRECTIONS = {"SCALAR", "IN", "OUT", "INOUT"}
 
 
@@ -78,6 +80,28 @@ def _save_bytes(root: Path, name: str, data: bytes) -> dict[str, Any]:
     return {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
+    """Identify the A2/A3 TMR layout even for unstamped wheels and off-pin checkouts."""
+    if platform not in ("a2a3", "a2a3sim") or runtime_name != "tensormap_and_ringbuffer":
+        return None
+
+    # Locate the same packaged headers as KernelCompiler without importing
+    # the compiler on a READY hit. The workspace count sizes an array before
+    # l2_cache_offset in GlobalContext, so both headers define the offset.
+    from pypto.jit._toolchain import _simpler_roots_from_package  # noqa: PLC0415
+
+    _, root = _simpler_roots_from_package()
+    if root is None:
+        raise ValueError("Cannot locate Simpler A2/A3 TMR dispatch headers")
+    digest = hashlib.sha256()
+    for header in (
+        root / "src/common/platform/include/common/dma_workspace.h",
+        root / "src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
+    ):
+        digest.update(hashlib.sha256(header.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def write_chip_binaries(
     directory: Path,
     platform: str,
@@ -112,6 +136,7 @@ def write_chip_binaries(
         "schema": _BINARY_SCHEMA,
         "platform": platform,
         "runtime_name": runtime_name,
+        "dispatch_header_digest": _dispatch_header_digest(platform, runtime_name),
         "runtime_config": runtime_config,
         "orchestration": {
             "function_name": orchestration["function_name"],
@@ -328,6 +353,7 @@ def _read_chip(
         "schema",
         "platform",
         "runtime_name",
+        "dispatch_header_digest",
         "runtime_config",
         "orchestration",
         "kernels",
@@ -461,6 +487,11 @@ def load_prebuilt(
     files. Without it, this helper hashes binaries (including private fallback).
     """
     records = read_prebuilt(directory, platform, kind, _validated_files=_validated_files)
+    # Standalone exports can bypass the JIT toolchain key. Check every chip
+    # before constructing even the first callable.
+    digest = _dispatch_header_digest(platform, next(iter(records.values()))["runtime_name"])
+    if any(record["dispatch_header_digest"] != digest for record in records.values()):
+        raise ValueError("Prebuilt dispatch headers differ from installed Simpler. Rebuild from source.")
     # Installed READY loading needs native constructors, not Worker setup.
     native = _native_callable_interface()
     ArgDirection = native.ArgDirection

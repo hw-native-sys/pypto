@@ -363,6 +363,7 @@ def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, fake_runtime, 
     monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: compiler)
     monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas")
     monkeypatch.setattr(_build_identity, "discover_builds", lambda *args: inventory)
+    monkeypatch.setattr(_prebuilt, "_dispatch_header_digest", lambda *_: "a" * 64)
     # The fake runtime emits a fixture ELF. Do not load the SDK text extractor
     # when the public load() path restores that same image from disk.
     monkeypatch.setattr(_device_image, "extract_device_text", lambda image: image)
@@ -545,12 +546,12 @@ def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
-@pytest.mark.parametrize("schema", [1, 3])
+@pytest.mark.parametrize("schema", [1, 3, 4])
 @pytest.mark.parametrize("legacy_manifest", ["single", "parent", "child"])
 def test_pre_entry_validation_prebuilt_rejected_before_callable(
     tmp_path, fake_runtime, platform, legacy_manifest, schema
 ):
-    """Legacy READY artifacts lack entry validation or alignment metadata."""
+    """Older READY artifacts cannot certify entry validation, ELF alignment or the current dispatch ABI."""
     kind = BuildKind.SINGLE_CHIP if legacy_manifest == "single" else BuildKind.DISTRIBUTED
     _generated(tmp_path, kind)
     _prebuilt.prepare_prebuilt(tmp_path, platform, kind)
@@ -566,6 +567,38 @@ def test_pre_entry_validation_prebuilt_rejected_before_callable(
         _prebuilt.load_prebuilt(tmp_path, platform, kind)
     fake_runtime.interface.CoreCallable.build.assert_not_called()
     fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+
+@pytest.mark.parametrize("header", ["dma_workspace.h", "intrinsic.h"])
+def test_standalone_prebuilt_checks_tmr_layout_before_export(tmp_path, fake_runtime, monkeypatch, header):
+    """A matching schema alone cannot identify the offset embedded by an off-pin compiler."""
+    root = tmp_path / "program"
+    _generated(root, BuildKind.DISTRIBUTED)
+    for path in (root / "next_levels").glob("*/kernel_config.py"):
+        path.write_text(path.read_text().replace("test_runtime", "tensormap_and_ringbuffer"))
+
+    # Model a wheel without a Git stamp or an available compiler.
+    package = tmp_path / "simpler_setup"
+    _write(package / "__init__.py", "")
+    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(__file__=str(package / "__init__.py")))
+    src = package / "_assets/src"
+    headers = {
+        "dma_workspace.h": src / "common/platform/include/common/dma_workspace.h",
+        "intrinsic.h": src / "a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
+    }
+    for path in headers.values():
+        _write(path, "// original layout")
+    _prebuilt.prepare_prebuilt(root, "a2a3sim", BuildKind.DISTRIBUTED)
+    compiled = DistributedCompiledProgram.from_dir(root)
+
+    headers[header].write_text("// changed layout")
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        compiled.get_simpler_callable("right")
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+    headers[header].write_text("// original layout")
+    assert compiled.get_simpler_callable("right").runtime_name == "tensormap_and_ringbuffer"
 
 
 def test_failed_child_never_publishes_ready_and_can_retry(tmp_path, fake_runtime):

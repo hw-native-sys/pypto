@@ -245,8 +245,10 @@ capsule 是同构建接口，不提供独立版本化 ABI。
 外层 JIT 返回、原生提交和设备完成是不同阶段。普通 eager ticket 仍需有界 `wait` 观察及
 `safe_to_release` 证明才能释放外部所有者。capture 外回收已销毁 graph 时可能同步历史工作，
 但新调用仍在入队后返回，不等待自身回调。入队抛异常时尝试取消，
-但取消本身不代表清理完成；已消费或清理未完成的 ticket 继续跟踪。显式 shutdown 等待剩余工作，
-Simpler 提交保留原有容量背压。
+但取消本身不代表清理完成；已消费或清理未完成的 ticket 继续跟踪。显式 shutdown 等待剩余工作。
+关闭诊断且张量均为 DEVICE/NONE 时，Simpler 可以轮询可用容量。若仍无法按序入队，
+它会拒绝本次 eager 提交，adapter 将失败报告给 Torch。回调不能重试已消费的令牌。
+在 ticket 确认可安全释放前，必须保留外部所有者。
 
 UT 使用真实初始化状态转换、JIT passes/codegen、公共产物发布/恢复及二进制校验，
 仅模拟外部编译器输出和 native/framework 边界。UT 不证明可选 adapter 真实编译、
