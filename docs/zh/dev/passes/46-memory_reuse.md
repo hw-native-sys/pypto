@@ -110,6 +110,7 @@ program_optimized = reuse_pass(program)
 7. **Yield 修复**：修复控制流返回变量的 MemRef 不一致。Acc→Acc 拷贝不合法，因此残留的不匹配 Acc 循环携带值会触发内部错误，而不是生成 `tile.move`：
    - **ForStmt**：确保 4 个循环携带变量（initValue、iter_arg、yield value、return_var）共享同一个 MemRef。若 MemRef 不同则在 yield 前插入 `tile.move`。`pl.yield_` 是**同时**重新绑定所有携带值，但实现它的拷贝是顺序执行的，因此这些拷贝之间要互相排序，而不是按 iter_arg 顺序发射：读取了另一条拷贝所写字节范围的拷贝先执行。缺少这一排序会让移位寄存器塌缩——对 `lag2 = lag1; lag1 = v`，先写 lag1 的缓冲区会让 lag2 读到*新的* lag1，循环携带的变成 `lag2 == lag1`（[#2481](https://github.com/hw-native-sys/pypto/issues/2481)）。交换（`cur, prev = prev, cur`）则不存在任何合法顺序，因此把其中一方先拷进一块新的暂存缓冲区、其回写再从暂存区读取；该分配像其他分配一样被提升到函数体首部。若两个携带值的缓冲区**重叠**——最常见的是两个携带值由同一个 tile 初始化，从而变成同一块缓冲区——任何顺序都无法挽救，在这里用 `CHECK` 直接报错，此时携带值还带着名字
    - **IfStmt**：把 return_vars 修补到规范缓冲区（then 分支），并为 yield 值位于其他缓冲区的分支插入一条写入该缓冲区的 `tile.move`，使经过该 `if` 的每条路径都写入 phi。分支的 yield 值可能是外层循环的 `IterArg`——`if cond: acc = f(acc)` 会让另一分支只剩裸的 `yield acc_iter`——因此分支用 `AsVarLike` 而非 `As<Var>` 匹配：`IterArg` 有自己的 `ObjectKind`，漏掉它会让该路径上的 phi 缓冲区从未被写入，而 return_var 仍被修补到兄弟分支的缓冲区上，于是循环携带值被喂入陈旧数据（[#2481](https://github.com/hw-native-sys/pypto/issues/2481)）
+     当两条分支 yield 的 Vec tile 具有相同的分配、字节偏移、窗口大小和流水线槽位时，以该结果为初值的循环会在处理循环体前，将循环携带值绑定到这个共享窗口。条件分支中的 `tile.gather_row` 随后原地更新目标行，其余行保留原值。[#3993](https://github.com/hw-native-sys/pypto/issues/3993)
 8. **移除冗余 alloc**：收集仍被 TileType 变量引用的所有 MemRef，然后移除不再使用的 `tile.alloc` 语句
 
 **复用条件**：

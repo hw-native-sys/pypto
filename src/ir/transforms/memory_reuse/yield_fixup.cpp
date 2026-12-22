@@ -479,15 +479,15 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       auto rv_tile = As<TileType>(new_return_vars[i]->GetType());
       if (!then_tile && !else_tile) continue;
 
-      // PTOAS owns reconciliation of distinct branch buffers. Only propagate
-      // an existing alias here: both arms must denote the exact same byte window,
-      // including its extent and pipeline slot, in the result's known memory
-      // space. Keep the result's view metadata; no producer is retargeted.
-      if (!fixup_if_stmts_ &&
-          (!SameKnownTileMemorySpace(then_tile, else_tile) || !SameKnownTileMemorySpace(then_tile, rv_tile) ||
-           !SamePhysicalWindow(GetDefinedMemRef(then_tile), GetDefinedMemRef(else_tile)))) {
-        continue;
-      }
+      // Packing can move both Vec arms together and leave their result on the old
+      // buffer. Publish their shared window before a loop binds its initializer
+      // and reconciles partial writebacks in its body (#3993).
+      const bool forward_shared_window =
+          (!fixup_if_stmts_ || (rv_tile && rv_tile->GetMemorySpace() == MemorySpace::Vec)) &&
+          SameKnownTileMemorySpace(then_tile, rv_tile) && SameKnownTileMemorySpace(then_tile, else_tile) &&
+          SamePhysicalWindow(GetDefinedMemRef(then_tile), GetDefinedMemRef(else_tile));
+      // PTOAS owns reconciliation of distinct branch buffers in every memory space.
+      if (!fixup_if_stmts_ && !forward_shared_window) continue;
 
       // Use then-branch MemRef as canonical target (fall back to else if then absent)
       auto target_tile = then_tile ? then_tile : else_tile;
@@ -525,8 +525,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         auto rv_memref = GetDefinedMemRef(rv_tile);
         // Metadata only, so realign anything not provably already the target.
         const bool shares_target =
-            fixup_if_stmts_ ? CompareBaseAddress(rv_memref, target_memref) == AddressRelation::kSame
-                            : SamePhysicalWindow(rv_memref, target_memref);
+            forward_shared_window ? SamePhysicalWindow(rv_memref, target_memref)
+                                  : CompareBaseAddress(rv_memref, target_memref) == AddressRelation::kSame;
         if (!shares_target) {
           auto new_rv_type = CloneTypeWithMemRefAndRemapExprs(
               rv_tile, target_memref, [this](const ExprPtr& e) { return VisitExpr(e); }, target_memory);
@@ -537,7 +537,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         }
         // A forwarding phi inherits the canonical arm's repaired storage even
         // if its own descriptor already names that window.
-        if ((!fixup_if_stmts_ && !shares_target) ||
+        if ((forward_shared_window && !shares_target) ||
             repaired_tile_aliases_.count((then_tile ? then_var : else_var).get())) {
           repaired_tile_aliases_.insert(new_return_vars[i].get());
         }

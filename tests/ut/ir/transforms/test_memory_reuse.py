@@ -10038,6 +10038,55 @@ class Projection:
         _assert_single_acc_buffer_no_move(after, "chained conditional matmul_acc")
         _assert_if_phi_arms_write_the_phi_buffer(after)
 
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+    @pytest.mark.parametrize("keep_scratch_live", [False, True], ids=["reuse", "live-scratch"])
+    def test_conditional_vec_gather_through_loop_carry(self, ascend_backend, keep_scratch_live):
+        """A partial row write and the unchanged row must survive the loop backedge (#3993)."""
+        store_scratch = "pl.tile.store(scratch, [2, 0], out)"
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self, src: pl.Tensor[[4, 16], pl.BF16], idx: pl.Tensor[[2], pl.INT32],
+        out: pl.Out[pl.Tensor[[4, 16], pl.BF16]],
+    ) -> pl.Tensor[[4, 16], pl.BF16]:
+        scratch = pl.tile.full([2, 16], dtype=pl.BF16, value=2.0)
+        {"" if keep_scratch_live else store_scratch}
+        tile = pl.tile.full([2, 16], dtype=pl.BF16, value=0.0)
+        if pl.tensor.read(idx, [0]) > 0:
+            tile = pl.tile.gather_row(tile, src, [0, 0], [0, 0], [1, 16])
+        for r in pl.range(2):
+            row = pl.tensor.read(idx, [r])
+            if row >= 0:
+                tile = pl.tile.gather_row(tile, src, [r, 0], [pl.cast(row, pl.INDEX), 0], [1, 16])
+        pl.tile.store(tile, [0, 0], out)
+        {store_scratch if keep_scratch_live else ""}
+        return out
+""")
+        after = _run_pipeline(passes.convert_to_ssa()(before))
+        function = after.get_function("kernel")
+        assert function is not None
+        (loop,) = (stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.ForStmt))
+        (branch,) = (stmt for stmt in loop.body.stmts if isinstance(stmt, ir.IfStmt))
+        (updated,) = branch.then_body.yield_values
+        (gather,) = (
+            stmt.value
+            for stmt in branch.then_body.stmts
+            if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(updated)
+        )
+        assert isinstance(gather, ir.Call) and gather.op.name == ir.get_op("tile.gather_row").name
+        (carry,) = loop.iter_args
+        assert gather.args[0].same_as(carry)
+        assert branch.else_body.yield_values[0].same_as(carry)
+        assert loop.body.yield_values[0].same_as(branch.return_vars[0])
+        window = _carry_memref(carry.initValue)
+        assert window is not None
+        for value in (carry, updated, branch.return_vars[0], loop.return_vars[0]):
+            memref = _carry_memref(value)
+            assert memref is not None
+            ir.assert_structural_equal(memref, window)
+
     def test_chained_conditional_gather_row_shares_one_l1_buffer(self, ascend_backend):
         """Two chained `if`s over one in-place `gather_row` keep a single L1 buffer.
 
