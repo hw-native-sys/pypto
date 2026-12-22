@@ -22,7 +22,7 @@ lowering/compiler plumbing 使用的额外内部 op 未纳入，也不列 VPTO�
 
 ## 内存规划视图编译看护（Planner View Compilation Guard）
 
-`system-tests-a5sim` CI 作业使用固定版本的 PTOAS，在安装设备运行时之前运行
+`test-sim` CI 作业使用固定版本的 PTOAS，在安装设备运行时之前运行
 `fillpad_inplace` 的内存规划和视图回归测试：
 
 ```bash

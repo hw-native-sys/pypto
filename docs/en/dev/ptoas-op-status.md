@@ -31,7 +31,7 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 
 ## Planner View Compilation Guard
 
-The `system-tests-a5sim` CI job runs the `fillpad_inplace` planner/view regressions
+The `test-sim` CI job runs the `fillpad_inplace` planner/view regressions
 with its pinned PTOAS installation, before installing the device runtime:
 
 ```bash

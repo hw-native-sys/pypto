@@ -19,6 +19,7 @@ import ast
 import dataclasses
 import inspect
 import json
+import math
 import os
 import queue
 import shutil
@@ -59,6 +60,7 @@ from harness.core.test_runner import (  # noqa: E402
     CompileOverrides,
     TestRunner,
     _cache_key,
+    _resolve_case_dfx,
     bind_compile_overrides,
     bind_multi_card,
     cleanup_inline_exec_dirs,
@@ -76,6 +78,7 @@ from harness.core.test_runner import (  # noqa: E402
     shutdown_pipeline,
     start_pipeline,
 )
+from harness.ready_batches import ReadyBatches  # noqa: E402
 
 # Re-export the case fixtures so pytest discovers them session-wide.
 from harness.st import case_handle, case_run  # noqa: E402,F401
@@ -292,6 +295,17 @@ def pytest_addoption(parser):
         help="With --collect-only and --precompile-workers, build cases and golden data into a fresh DIR "
         "without opening a device. During execution, consume those artifacts from the same checkout.",
     )
+    parser.addoption(
+        "--stream-batch-size",
+        type=int,
+        default=0,
+        help="Publish prepared cases to the suite runner during collection (0 disables).",
+    )
+    parser.addoption(
+        "--stream-max-wait", type=float, default=10.0, help="Batch publication deadline in seconds"
+    )
+    parser.addoption("--stream-validation", default=None, help=argparse.SUPPRESS)
+    parser.addoption("--stream-deferred", default=None, help=argparse.SUPPRESS)
     parser.addoption(
         "--execute-via-task-submit",
         action="store_true",
@@ -984,9 +998,63 @@ def tensor_shape(request):
 @pytest.hookimpl(tryfirst=True)
 def pytest_cmdline_main(config: pytest.Config) -> int | None:
     """Dispatch a grouped hardware run before pytest opens a local test session."""
+    size = config.getoption("--stream-batch-size")
+    if size:
+        wait = config.getoption("--stream-max-wait")
+        if not 1 <= size <= 64 or not math.isfinite(wait) or wait <= 0:
+            raise pytest.UsageError("Streaming requires 1..64 keys per batch and a positive finite wait")
+        if not config.option.collectonly or not config.getoption("--prepared-cases"):
+            raise pytest.UsageError("--stream-batch-size requires --collect-only and --prepared-cases")
+    if config.getoption("--stream-deferred") is not None and (
+        config.option.collectonly
+        or not config.getoption("--prepared-cases")
+        or config.getoption("--device-workers") != 1
+    ):
+        raise pytest.UsageError("Deferred streaming requires prepared cases and one device worker")
+    if config.getoption("--stream-validation") is not None and (
+        config.option.collectonly
+        or not config.getoption("--prepared-cases")
+        or config.getoption("--device-workers") is not None
+        or config.getoption("--execute-via-task-submit")
+        or config.getoption("--precompile-workers") is not None
+        or os.environ.get("TASK_DEVICE")
+    ):
+        raise pytest.UsageError("Streaming validation requires prepared cases on a card-free host")
     if config.getoption("--device-workers") is not None:
         return device_workers.run(config, _PROJECT_ROOT)
     return None
+
+
+@pytest.hookimpl(specname="pytest_collection_modifyitems", trylast=True)
+def pytest_select_stream_items(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Enforce disjoint host and device collections, including extra positional selectors."""
+    validation = config.getoption("--stream-validation")
+    native = config.getoption("--stream-deferred")
+    if validation is None and native is None:
+        return
+    directory = config.getoption("--prepared-cases")
+    results = json.loads((directory / "stream-results.json").read_text(encoding="utf-8"))
+    if results["session"] != (validation or native):
+        raise pytest.UsageError("Streaming session does not match the device results")
+    assigned = set(results["deferred"])
+    if validation is not None:
+        expected = json.loads((directory / "stream-items.json").read_text(encoding="utf-8"))
+        if [item.nodeid for item in items] != expected:
+            raise pytest.UsageError("Streaming preparation and validation collections differ")
+        assigned = set(expected) - assigned
+
+    selected, skipped = [], []
+    for item in items:
+        if item.nodeid in assigned:
+            selected.append(item)
+            assigned.remove(item.nodeid)
+        else:
+            skipped.append(item)
+    if assigned:
+        raise pytest.UsageError(f"Missing assigned streaming items: {sorted(assigned)}")
+    if skipped:
+        config.hook.pytest_deselected(items=skipped)
+        items[:] = selected
 
 
 # Skip markers
@@ -2331,13 +2399,14 @@ def _item_expects_failure(item: pytest.Item) -> bool:
     return False
 
 
-def _discover_cases(
+def _discover_cases(  # noqa: PLR0913
     session: pytest.Session,
     seen: dict[str, PTOTestCase],
     session_memory_planner: MemoryPlanner | None,
     session_platform: str,
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] | None = None,
     xfail_only_keys: set[str] | None = None,
+    ready_items: dict[str, list[str]] | None = None,
 ) -> None:
     """Fill *seen* from every collected item, and record the ones that miss.
 
@@ -2364,7 +2433,8 @@ def _discover_cases(
     discarded: dict[str, PTOTestCase] = {}
     required_keys: set[str] = set()
     xfail_keys: set[str] = set()
-    need_item_cases = exec_runs is not None or xfail_only_keys is not None
+    deferred_keys: set[str] = set()
+    need_item_cases = exec_runs is not None or xfail_only_keys is not None or ready_items is not None
     session_forked = bool(_get_opt(session.config, "--forked", False))
     for item in session.items:
         # Session hook: without this it walks tests/ut bodies too. See _is_st_item.
@@ -2386,15 +2456,18 @@ def _discover_cases(
             session_platform,
             item_cases if (runs and need_item_cases) else None,
         )
-        if runs and xfail_only_keys is not None and item_cases:
+        keys = [
+            _cache_key(tc, tc.get_platform() or session_platform, session_memory_planner) for tc in item_cases
+        ]
+        if runs and xfail_only_keys is not None and keys:
             target_keys = xfail_keys if _item_expects_failure(item) else required_keys
-            for tc in item_cases:
-                target_keys.add(_cache_key(tc, tc.get_platform() or session_platform, session_memory_planner))
+            target_keys.update(keys)
         is_isolated = not getattr(getattr(session.config, "option", None), "collectonly", False) and (
             session_forked
             or item.get_closest_marker("isolated_process") is not None
             or item.get_closest_marker("forked") is not None
         )
+        publish = False
         if runs and exec_runs is not None and item_cases and not is_isolated:
             item_stages = _resolve_item_stages(item, session.config)
             if "validate" in item_stages:
@@ -2402,12 +2475,30 @@ def _discover_cases(
                 exec_runs.extend(
                     (tc, item_dfx) for tc in item_cases if getattr(tc, "_stage1_only", False) is not True
                 )
+                publish = (
+                    ready_items is not None
+                    and len(item_cases) == 1
+                    and "case_handle" not in (fixture_names or ())
+                    and _first_marker(item, "_st_precompile") is None
+                    and not _item_expects_failure(item)
+                    and not _resolve_case_dfx(item_cases[0], item_dfx).any()
+                )
+        if ready_items is not None:
+            if publish:
+                ready_items.setdefault(keys[0], []).append(item.nodeid)
+            else:
+                deferred_keys.update(keys)
         if found or "test_runner" not in getattr(item, "fixturenames", ()):
             continue
         if not runs:
             continue
         _undiscovered_items.append(item.nodeid)
 
+    # Keep all users of a shared key in one pass. Otherwise the deferred pass could
+    # overwrite the output while the host is validating it.
+    if ready_items is not None:
+        for key in deferred_keys:
+            ready_items.pop(key, None)
     if xfail_only_keys is not None:
         xfail_only_keys.clear()
         xfail_only_keys.update(xfail_keys - required_keys)
@@ -2458,6 +2549,8 @@ def _maybe_install_worker_lease(config: pytest.Config) -> None:
     opt = getattr(config, "option", None)
     if getattr(opt, "collectonly", False) or _get_opt(config, "--codegen-only", False):
         return
+    if _get_opt(config, "--stream-validation", None) is not None:
+        return
     if _get_opt(config, "--forked", False) or _get_opt(config, "--execute-via-task-submit", False):
         return
     if _get_opt(config, "--precompile-workers", None) is not None:
@@ -2492,6 +2585,25 @@ def _write_prepared_collection_meta(cache_dir: Path, items: list[pytest.Item]) -
     (cache_dir / "collection_meta.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
 
 
+def _stream_items(session: pytest.Session) -> dict[str, list[str]] | None:
+    """Keep selections requiring separate execution passes behind the original barrier."""
+    if not _get_opt(session.config, "--stream-batch-size", 0) or not session.config.option.collectonly:
+        return None
+    if session.testsfailed:
+        return None
+    if _get_opt(session.config, "--forked", False) or len({i.nodeid for i in session.items}) != len(
+        session.items
+    ):
+        return None
+    if any(
+        item.get_closest_marker(marker) is not None
+        for item in session.items
+        for marker in ("isolated_process", "forked", "dfx", "multi_card")
+    ):
+        return None
+    return {}
+
+
 def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[str, PTOTestCase]) -> bool:
     """Return True for consumers, which never start compiler or device pools at collection."""
     if config.getoption("--execute-via-task-submit") or config.getoption("--codegen-only"):
@@ -2511,6 +2623,7 @@ def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[s
         _parse_memory_planner(config.getoption("--memory-planner")),
         session_id=os.environ.get("PYPTO_PREPARED_SESSION_ID"),
         device_ids=_worker_device_ids(config),
+        stream_validation=_get_opt(config, "--stream-validation", None),
     )
     return True
 
@@ -2546,6 +2659,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] = []
     xfail_only_keys: set[str] = set()
 
+    ready_items = _stream_items(session)
     _discover_cases(
         session,
         seen,
@@ -2553,6 +2667,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         session_platform,
         exec_runs,
         xfail_only_keys,
+        ready_items,
     )
 
     # Read the task-submit / pipeline options *before* the empty-discovery guard:
@@ -2605,6 +2720,18 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     analyze_auto_scopes_for_deps: bool = session.config.getoption("--analyze-auto-scopes-for-deps")
 
     cache_dir = _precompile_directory(session.config, prepared_dir, execute_via_task_submit)
+    ready_batches = None
+    if ready_items and prepared_dir is not None:
+        _write_prepared_collection_meta(cache_dir, session.items)
+        (cache_dir / "stream-items.json").write_text(
+            json.dumps([item.nodeid for item in session.items]), encoding="utf-8"
+        )
+        ready_batches = ReadyBatches(
+            cache_dir,
+            session.config.getoption("--stream-batch-size"),
+            ready_items,
+            max_wait=session.config.getoption("--stream-max-wait"),
+        )
 
     # Build the device pool from --device.  N parallel executes max.
     devices = _parse_device_option(session.config.getoption("--device"))
@@ -2651,8 +2778,9 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             exec_runs=exec_runs,
             fork_mode=bool(_get_opt(session.config, "--forked", False)),
             xfail_only_keys=xfail_only_keys,
+            ready_batches=ready_batches,
         )
-        if execute_mode == "prepare-only":
+        if execute_mode == "prepare-only" and ready_batches is None:
             _write_prepared_collection_meta(cache_dir, session.items)
     finally:
         _clear_thread_log_level()

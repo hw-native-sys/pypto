@@ -15,7 +15,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +50,10 @@ def run_streaming_command(
     cwd: Path | None = None,
     tail_lines: int = 400,
     transcript_path: Path | None = None,
+    echo: bool = True,
+    on_line: Callable[[str], None] | None = None,
 ) -> tuple[int, str, float]:
-    """Stream subprocess stdout/stderr to ``sys.stdout`` and return ``(code, tail, elapsed_sec)``."""
+    """Optionally echo subprocess stdout/stderr to ``sys.stdout`` and return ``(code, tail, elapsed_sec)``."""
     start, tail = time.monotonic(), deque[str](maxlen=tail_lines)
     if transcript_path is not None:
         transcript_path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,8 +70,11 @@ def run_streaming_command(
         ) as proc:
             if proc.stdout is not None:
                 for line in proc.stdout:
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
+                    if on_line is not None:
+                        on_line(line)
+                    if echo:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
                     if log_fh is not None:
                         log_fh.write(line)
                     tail.append(line)
@@ -124,6 +129,7 @@ def write_timings_json(
     stage_sec: Mapping[str, float] | None = None,
     total_sec: float = 0.0,
     failed_stage: str | None = None,
+    streaming: Mapping[str, float | int | None] | None = None,
 ) -> None:
     """Write standardized ``timings.json`` for one suite execution."""
     sec = stage_sec or {}
@@ -140,4 +146,6 @@ def write_timings_json(
         failed_stage=failed_stage,
         slowest_items=list(slowest[:20]),
     )
+    if streaming is not None:
+        payload["streaming"] = dict(streaming)
     write_json_file(path, payload)

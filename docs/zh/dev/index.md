@@ -34,6 +34,26 @@ PyPTO 的构成：IR、pass 流水线、代码生成，以及围绕它们的基�
 | [PTOAS 算子状态矩阵](ptoas-op-status.md) | 编译器当前会发射哪些 PTOAS 公开与兼容算子 |
 | [FP4](fp4.md) | 打包 E2M1x2/E1M2x2 类型、字节载体 ABI 与现有 E2M1 算子支持 |
 
+## CI 测试任务
+
+下表中的大部分任务沿用首个测试套件在 `tests/ci/suites.py` 中的名称。
+`ut` 表示单元测试，`st` 表示系统测试。`shard` 指测试分片，即一组测试用例。
+A2/A3 的两个任务分别运行 A 组（`shard-a`）和 B 组（`shard-b`），资源充足时可以并行执行。
+
+| 任务 | 测试范围 |
+| ---- | -------- |
+| `ut-host` | 主机端单元测试和仓库 lint 测试 |
+| `st-codegen` | 无需上板的代码生成测试 |
+| `st-a2a3-shard-a` | 示例、测试框架、通用运行时、进程隔离和 Torch-NPU 互操作测试 |
+| `st-a2a3-shard-b` | 算子、跨核、分页注意力、Torch-NPU eager、capture 和双进程 SHMEM 测试 |
+| `st-a2a3-dist` | A2/A3 分布式和多卡测试 |
+| `st-a5-onboard` | CI Full 中的 A5 真机测试 |
+| `test-sim` | PTOAS 单元测试，以及 A2/A3 和 A5 模拟器测试 |
+| `st-a5-daily` | Daily CI 中的 A5 真机测试 |
+
+分片 A 把 Torch-NPU 互操作测试和其他 `st-a2a3-isolated` 测试放在同一次单卡申请中，
+每个用例通过 `--forked` 在独立进程中运行。该套件和 `st-a2a3-torch-npu` 均需安装 `torch_npu`。
+
 ## 每张卡运行一个系统测试 worker
 
 在已激活环境的工作树中运行 `python -m pytest tests/st/runtime/ops/test_gemv_a5.py --platform=a5 --device-workers=4`，
@@ -42,13 +62,55 @@ PyPTO 的构成：IR、pass 流水线、代码生成，以及围绕它们的基�
 `--task-queue-timeout` 和 `--task-max-time` 分别设置排队和执行的秒数。
 此模式适用于各自只需一张卡的测试。只收集用例或只生成代码时不申请卡。
 
+## 流水执行已准备好的 A2/A3 用例
+
+CI Full 为 `st-a2a3-shard-b` 设置了 `stream-batch-size: '64'`。在能访问设备队列的已激活工作树中，
+可用以下命令运行相同策略。
+
+```bash
+python -m tests.ci.run_suite --suite st-a2a3-shard-b --stream-batch-size 64
+```
+
+省略该选项或设为 0 时，等全部准备完成后再申请设备。16 个准备线程负责编译和计算 golden。
+主机按平台和运行时分别组批。同组凑齐 64 个不同的编译键、最早就绪的键已等待 10 秒
+（`--stream-max-wait`）或准备结束时，主机发布该批次。
+
+每次向队列申请一张卡。每批结束后，只有下一批已经就绪且平台和运行时相同，才继续用这张卡执行。
+否则立即还卡。每次申请最多连续执行 4 批（`--stream-max-batches`，范围 1–4），设为 1 即每批单独申请。
+等待新批次期间不占卡。
+
+主机上的 pytest 校验已保存的输出，同时由单独的单卡 pytest 进程处理预期失败、自定义执行等剩余用例。
+准备结束后，如果已有剩余用例需要上板，最后几个待执行批次可以与它们共用一次申请。
+合并条件为批次上限大于 1、待执行批次数未超过该上限，且全部待执行用例数不超过
+`stream-batch-size × stream-max-batches`。
+合并的 JUnit 报告保留原测试 ID。申请失败或输出缺失时，套件直接报错，不重复上板。
+需要单独执行 DFX 或进程隔离测试的用例集沿用原来的两阶段流程。
+
+A2/A3 两个分片都显示 pytest 会话信息、分组进度、结果计数和耗时。
+在 GitHub Actions 中展开套件末尾的 `Test cases`，可以查看带类名和参数的完整 pytest 用例 ID。
+标题列出选中、跳过和缺失结果的数量。缺失结果指 pytest 已选中该用例，但未报告完成。
+清单只覆盖本次选中的用例，无法发现收集前就被排除的测试。
+
+流水执行期间，`executed` 表示已拿到设备输出、等待校验的用例数。
+`pass`、`fail`、`skip` 和 `xfail` 只统计 pytest 报告的结果。主机校验和剩余用例共用一份汇总。
+套件产物的 `stream-logs/` 保留完整日志和各轮用例清单。双进程 SHMEM 步骤按运行时分组，
+准备日志、上板日志和各 rank 的 JUnit 报告保存在 `st-a2a3-shmem-reports` 中。
+
+对比不同运行时，请核对 `total_sec` 和 JUnit 测试 ID。`timings.json` 的 `streaming` 字段中，
+`keys_executed_before_manifest` 统计准备结束前已完成整批执行的编译键数。
+`batch_allocations` 统计成功的流水申请次数，不含剩余用例。
+`batches_in_native_pass` 统计与剩余用例合并执行的批次数。
+`batch_submit_sec` 包含排队和启动时间，`batch_execute_sec` 只统计分配到设备后的批次循环时间。
+`prepare_execute_overlap_sec` 包含排队时间，这些时间均不能直接表示设备利用率。
+编译和 golden 耗时分别按并行线程累加。
+
 ## A5 真机 CI
 
-`onboard-tests-a5` 在申请卡之前用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`
+`st-a5-onboard` 在申请卡之前用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`
 并行准备能由测试框架发现的 mixed-kernel、GEMV 和 MX 用例，将编译产物、输入和 golden 输出写入
-当前工作树的新目录。扩展寄存器产物也在申请设备前构建。随后一次申请四张卡，在同一次 pytest 调用中通过
-`--prepared-cases=DIR` 和 `--device-workers=4` 执行算子、常驻 VF 和扩展寄存器测试。
-四个 worker 从同一份用例清单领取测试。HF32 用例在测试体内修改编译器行为并编译。
+当前工作树的新目录。随后通过 `--prepared-cases=DIR` 和 `--device-workers=4` 让四个 worker
+执行已准备的测试。标记为需要进程隔离的用例由另一次 pytest 调用执行。
+HF32 用例在测试体内修改编译器行为并编译。
 
 ## 按需运行 A5 分布式 CI
 

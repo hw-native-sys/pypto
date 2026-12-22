@@ -10,45 +10,18 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections import Counter
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Any, cast
 
 import pytest
 
-_BAR_WIDTH, _HEARTBEAT_SEC = 20, 15.0
-
-
-def _group_name(nodeid: str) -> str:
-    raw = nodeid.split("::", 1)[0].replace("\\", "/")
-    parts = [p for p in PurePosixPath(raw).parts if p not in ("", ".")]
-    if len(parts) >= 2 and parts[0] == "tests":
-        sec, subs = parts[1], parts[2:-1]
-        if sec == "ut":
-            return f"ut/{subs[0]}" if subs else "ut"
-        return ("/".join(("st", *subs[:2])) if subs else "st") if sec == "st" else sec
-    return parts[0] if len(parts) >= 2 else "."
-
-
-def _counts_str(cnt: Counter[str]) -> str:
-    parts = [f"pass={cnt['pass']}", f"fail={cnt['fail']}"] + ([f"err={cnt['err']}"] if cnt["err"] else [])
-    return " ".join(parts + [f"skip={cnt['skip']}"] + [f"{k}={cnt[k]}" for k in ("xfail", "xpass") if cnt[k]])
-
-
-def _bar_pct(done: int, total: int) -> tuple[str, int]:
-    eff = max(total, done)
-    if eff <= 0 or done >= eff:
-        pct, fill = 100, _BAR_WIDTH
-    elif done <= 0:
-        pct, fill = 0, 0
-    else:
-        pct, fill = min(99, max(1, (done * 100) // eff)), (done * _BAR_WIDTH) // eff
-    f_ch, e_ch = ("\u2588", "\u2591") if "utf" in (sys.stdout.encoding or "utf-8").lower() else ("#", "-")
-    return f"[{f_ch * fill}{e_ch * (_BAR_WIDTH - fill)}]", pct
+from tests.ci.progress import HEARTBEAT_SEC, ProgressLayout, counts_str, group_name
 
 
 @dataclass
@@ -71,6 +44,7 @@ class _Group:
 class _CIProgressPlugin:
     def __init__(self, config: pytest.Config) -> None:
         self._config, self._groups = config, dict[str, _Group]()
+        self._ids: Sequence[str] = ()
         self._recorded = self._in_summary = False
         self._total = self._done_groups = 0
         self._start = self._last_emit = _monotonic()
@@ -85,20 +59,13 @@ class _CIProgressPlugin:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
 
-    def _summary_line(self, name: str, done: int, total: int, cnt: Counter[str], elapsed: float) -> str:
-        eff = max(total, done)
-        bar, pct = _bar_pct(done, eff)
-        nw, cw = max(14, *(len(n) for n in self._groups)), max(4, len(str(max(self._total, eff))))
-        return (
-            f"  {name:<{nw}} {bar} {pct:3d}% ({done:>{cw}}/{eff:>{cw}})  {_counts_str(cnt)}  ({elapsed:.1f}s)"
-        )
-
     def _record_ids(self, nodeids: Sequence[str]) -> None:
         if self._recorded:
             return
         self._recorded = True
+        self._ids = nodeids
         for nid in nodeids:
-            gname = _group_name(nid)
+            gname = group_name(nid)
             self._groups.setdefault(gname, _Group(gname)).total += 1
             self._total += 1
         self._last_emit = _monotonic()
@@ -122,7 +89,7 @@ class _CIProgressPlugin:
         return res
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        now, nid, gname = _monotonic(), report.nodeid, _group_name(report.nodeid)
+        now, nid, gname = _monotonic(), report.nodeid, group_name(report.nodeid)
         grp = self._groups.setdefault(gname, _Group(gname))
         grp.start = now if grp.start is None else grp.start
         if report.when in ("setup", "call"):
@@ -146,44 +113,59 @@ class _CIProgressPlugin:
             grp.outcomes[nid] = state
         grp.finished.add(nid)
         grp.end, done = now, len(grp.finished)
-        num_g = max(1, len(self._groups))
-        gw, nw = len(str(num_g)), max(14, *(len(n) for n in self._groups))
+        layout = ProgressLayout(self._groups.keys(), self._total)
         tot_done = sum(len(g.finished) for g in self._groups.values())
         if not grp.reported and grp.total > 0 and done >= grp.total:
             grp.reported = True
             self._done_groups += 1
-            bar, pct = _bar_pct(tot_done, self._total)
             self._emit(
-                f"[{self._done_groups:>{gw}}/{num_g:>{gw}}] {bar} {pct:3d}%  "
-                f"{gname:<{nw}}  {_counts_str(grp.counts())}  ({grp.elapsed(now):.1f}s)"
+                layout.line(self._done_groups, tot_done, gname, counts_str(grp.counts()), grp.elapsed(now))
             )
             self._last_emit = now
-        elif (now - self._last_emit) >= _HEARTBEAT_SEC and tot_done < self._total:
-            bar, pct = _bar_pct(tot_done, self._total)
+        elif (now - self._last_emit) >= HEARTBEAT_SEC and tot_done < self._total:
             agg = sum((g.counts() for g in self._groups.values()), Counter[str]())
-            self._emit(
-                f"[{'.' * gw}/{num_g:>{gw}}] {bar} {pct:3d}%  "
-                f"{'running...':<{nw}}  {_counts_str(agg)}  ({now - self._start:.1f}s)"
-            )
+            self._emit(layout.line(None, tot_done, "running...", counts_str(agg), now - self._start))
             self._last_emit = now
+
+    def pytest_sessionfinish(self) -> None:
+        """Save exact IDs on the controller, once per pass, including setup skips and interrupted tests."""
+        directory = self._config.getoption("ci_case_dir")
+        if directory is None:
+            return
+        xml = self._config.getoption("xmlpath")
+        stem = Path(xml).stem if xml else "collected"
+        cases: dict[str, str | None] = dict.fromkeys(self._ids)
+        for group in self._groups.values():
+            for nid in group.finished:
+                cases[nid] = group.outcomes[nid]
+        path = Path(directory) / f"{stem}.cases.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
 
     @pytest.hookimpl(tryfirst=True, wrapper=True)
     def pytest_terminal_summary(
         self, terminalreporter: Any, exitstatus: int, config: pytest.Config
     ) -> Generator[None, Any, Any]:
         self._in_summary = True
-        if self._groups:
+        if self._groups and not self._config.option.collectonly:
             now, agg, tot_done, tot_items = _monotonic(), Counter[str](), 0, 0
+            layout = ProgressLayout(self._groups.keys(), self._total)
             terminalreporter.write_sep("=", "grouped test progress summary")
             for g in sorted(self._groups.values(), key=lambda x: x.name):
                 done, cnt = max(len(g.finished), len(g.outcomes)), g.counts()
                 tot_done, tot_items, agg = tot_done + done, tot_items + max(g.total, done), agg + cnt
-                terminalreporter.write_line(self._summary_line(g.name, done, g.total, cnt, g.elapsed(now)))
+                terminalreporter.write_line(layout.summary(g.name, done, g.total, cnt, g.elapsed(now)))
             elapsed = max(0.0, now - self._start)
-            terminalreporter.write_line(self._summary_line("TOTAL", tot_done, tot_items, agg, elapsed))
+            terminalreporter.write_line(layout.summary("TOTAL", tot_done, tot_items, agg, elapsed))
         return (yield)
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--ci-case-dir", help="Directory for per-pass pytest node IDs and outcomes")
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    if not cast(Any, config).getoption("collectonly", default=False) and not hasattr(config, "workerinput"):
+    if not hasattr(config, "workerinput") and (
+        not config.option.collectonly or config.getoption("ci_case_dir")
+    ):
         config.pluginmanager.register(_CIProgressPlugin(config), "_ci_progress")

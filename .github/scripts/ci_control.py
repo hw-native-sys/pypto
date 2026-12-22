@@ -41,16 +41,16 @@ REQUIRED = {
     "changes",
     "toolchain",
     "lint-gate",
-    "unit-tests",
+    "ut-host",
     "examples-tests",
-    "codegen-tests",
-    "system-tests",
-    "system-tests-direct",
-    "dist-system-tests",
+    "st-codegen",
+    "st-a2a3-shard-a",
+    "st-a2a3-shard-b",
+    "st-a2a3-dist",
     "pypto-lib-compile",
     "pypto-lib-model",
-    "onboard-tests-a5",
-    "system-tests-a5sim",
+    "st-a5-onboard",
+    "test-sim",
 }
 OPTIONAL = {"pre-commit", "clang-tidy"}
 SERVING_RESULTS = {"serving-guard-a2a3": "a2a3-result", "serving-guard-a5": "a5-result"}

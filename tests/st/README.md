@@ -170,7 +170,7 @@ values. The graph test changes its input between replays, and runs with both
 
 These tests need two torchrun processes, CPU-prepared kernels, the PyPTO Torch
 NPU adapter and the CANN SHMEM library on `LD_LIBRARY_PATH`. The
-`system-tests-direct` job prepares the kernels before requesting cards and runs
+`st-a2a3-shard-b` job prepares the kernels before requesting cards and runs
 each combination in fresh processes. Its CI launcher activates the same toolchain
 from a clean environment in both phases. The two local ranks use an IPv4
 loopback rendezvous with a dynamically allocated port. For a local run, keep `PYTHONPATH` and `LD_LIBRARY_PATH`

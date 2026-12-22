@@ -36,6 +36,27 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [PTOAS Op Status Matrix](ptoas-op-status.md) | Which public and compatibility PTOAS ops the compiler currently emits |
 | [FP4](fp4.md) | Packed E2M1x2/E1M2x2 types, byte-carrier ABI, and existing E2M1 operator support |
 
+## CI test jobs
+
+Most jobs below use the name of their first suite in `tests/ci/suites.py`.
+`ut` stands for unit tests and `st` for system tests. A shard is a group of test cases.
+The two A2/A3 jobs run different groups (`shard-a` and `shard-b`) in parallel when runners are available.
+
+| Job | Coverage |
+| --- | -------- |
+| `ut-host` | Host unit tests and repository lint tests |
+| `st-codegen` | Code generation without device execution |
+| `st-a2a3-shard-a` | Examples, test harness, general runtime tests, process-isolated tests and Torch-NPU interop |
+| `st-a2a3-shard-b` | Operators, cross-core tests, paged attention, Torch-NPU eager and capture tests, and two-rank SHMEM |
+| `st-a2a3-dist` | A2/A3 distributed and multi-card tests |
+| `st-a5-onboard` | A5 hardware tests in CI Full |
+| `test-sim` | PTOAS unit tests and simulator tests for A2/A3 and A5 |
+| `st-a5-daily` | A5 hardware tests in Daily CI |
+
+Shard A runs Torch-NPU interop in the same single-card request as the other
+`st-a2a3-isolated` tests. Each test runs in its own process with `--forked`. Both this suite
+and `st-a2a3-torch-npu` require `torch_npu`.
+
 ## One system-test worker per device
 
 From an activated checkout, `python -m pytest tests/st/runtime/ops/test_gemv_a5.py --platform=a5 --device-workers=4`
@@ -45,14 +66,61 @@ Inside an existing allocation the same command reuses its cards if the count mat
 `--task-queue-timeout` and `--task-max-time` set the queue and execution limits in seconds.
 Use this mode for independent single-card tests. Collection and codegen-only runs do not reserve cards.
 
+## Stream prepared A2/A3 cases
+
+CI Full sets `stream-batch-size: '64'` for `st-a2a3-shard-b`. To run the same policy from an
+activated checkout with access to the device queue, use
+
+```bash
+python -m tests.ci.run_suite --suite st-a2a3-shard-b --stream-batch-size 64
+```
+
+Omit the flag or set it to zero to wait for all preparation before requesting a device.
+The 16 preparation workers compile cases and calculate golden data. Each platform and runtime
+combination has its own batch. The host publishes a batch when it reaches 64 distinct compile keys,
+the oldest ready key has waited 10 seconds (`--stream-max-wait`), or preparation finishes.
+
+Each queue request borrows one card. After each batch, the worker takes the next batch only if it is
+already available and uses the same platform and runtime. The worker releases the card as soon as
+either condition fails or it reaches four batches (`--stream-max-batches`, range 1–4). Set the limit
+to one for a separate allocation per batch. Only the host waits for more work.
+
+Pytest validates the recorded outputs on the host while a separate single-card pytest pass handles
+deferred items, including expected failures and cases with custom execution. Once preparation
+finishes, a short group of remaining batches can share that request if there is already deferred
+work. This requires a batch limit above one, at most that many batches and at most
+`stream-batch-size × stream-max-batches` pending test IDs. The runner preserves
+test IDs in the merged JUnit report. A failed allocation or missing output fails the suite without
+replaying the device work. Selections requiring separate DFX or isolated passes keep the existing
+two-stage plan.
+
+Both A2/A3 shards show the pytest session header, grouped progress, outcome counts and elapsed
+times. Expand `Test cases` at the end of a suite in GitHub Actions to see the full pytest IDs,
+including class names and parameters. The heading counts selected, skipped and missing results.
+A missing result means pytest selected the case but did not report its completion. The list
+covers the selected tests only. It cannot detect a test excluded before collection.
+
+During streaming, `executed` counts items with device outputs awaiting validation. Only pytest
+results contribute to `pass`, `fail`, `skip` and `xfail`. The host and deferred passes share one
+summary. The `stream-logs/` directory in each suite artifact retains the full transcripts and
+per-pass case lists. The two-rank SHMEM step groups rank results by runtime and stores its
+preparation and device logs and per-rank JUnit reports in `st-a2a3-shmem-reports`.
+
+Compare `total_sec` and the JUnit test IDs across runs. In the `streaming` section of `timings.json`,
+`keys_executed_before_manifest` counts keys in batches completed before preparation finished.
+`batch_allocations` counts successful streaming requests, excluding the deferred pass.
+`batches_in_native_pass` counts batches combined with deferred items.
+`batch_submit_sec` includes queue wait and startup, while `batch_execute_sec` measures the batch loop
+inside the allocation. `prepare_execute_overlap_sec` includes queue wait. Neither interval measures
+device utilization. Compile and golden worker seconds are summed over parallel workers.
+
 ## A5 onboard CI
 
-`onboard-tests-a5` prepares the discovered mixed-kernel, GEMV and MX cases using
+`st-a5-onboard` prepares the discovered mixed-kernel, GEMV and MX cases using
 `--collect-only --precompile-workers=16 --prepared-cases=DIR` before requesting cards.
 This writes the compiled programs, inputs and golden outputs to a fresh directory in the checkout.
-The host also builds the extended register artifacts before requesting devices. One pytest invocation runs the
-operators, persistent VF tests and extended register test with `--prepared-cases=DIR` and `--device-workers=4`.
-All four workers draw from the same test list for the duration of one allocation.
+Four workers run the prepared tests with `--prepared-cases=DIR` and `--device-workers=4`.
+Tests marked for process isolation run in a separate pytest invocation.
 The HF32 test patches the compiler inside its test body and compiles there.
 
 ## Run A5 distributed CI on demand

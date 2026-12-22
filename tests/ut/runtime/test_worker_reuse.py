@@ -23,7 +23,7 @@ from pypto.runtime import ChipWorker, RunConfig
 
 # ``_execute_on_device`` is imported lazily inside individual tests to keep
 # this module importable in environments where the underlying ``simpler``
-# package is not installed (e.g. unit-tests CI). ``device_runner`` eagerly
+# package is not installed (e.g. ut-host CI). ``device_runner`` eagerly
 # imports ``simpler.task_interface`` at module load.
 
 

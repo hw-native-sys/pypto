@@ -12,6 +12,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -22,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.ci import run_pypto_lib_models, run_suite  # noqa: E402
+from tests.ci import progress, run_pypto_lib_models, run_suite, streaming  # noqa: E402
 from tests.ci.bundle import sanitize_xml_text, write_single_error_junit, write_timings_json  # noqa: E402
 from tests.ci.suites import SUITES, SuiteSpec, get_suite  # noqa: E402
 
@@ -42,12 +44,13 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
     assert SUITES["st-a2a3-shard-a"].forked is False and SUITES["st-a2a3-shard-b"].forked is False
     assert SUITES["st-a5-onboard"].forked is False and SUITES["st-a5-daily"].forked is False
     assert SUITES["st-sim"].forked is True and SUITES["st-a5sim"].forked is True
-    assert (
-        SUITES["st-a2a3-isolated"].forked is True and SUITES["st-a2a3-isolated"].requires_torch_npu is False
-    )
-    assert (
-        SUITES["st-a2a3-torch-npu"].forked is True and SUITES["st-a2a3-torch-npu"].requires_torch_npu is True
-    )
+    isolated = SUITES["st-a2a3-isolated"]
+    kernels = SUITES["st-a2a3-torch-npu"]
+    assert kernels.exclude_targets == ("tests/st/runtime/kernel/test_torch_interop.py",)
+    assert kernels.exclude_targets[0] in isolated.targets
+    for group in (isolated, kernels):
+        assert group.forked and group.requires_torch_npu and group.device_workers == 1
+    assert isolated.extra_env == kernels.extra_env and isolated.marker_expr == kernels.marker_expr
     assert dict(SUITES["st-a2a3-torch-npu"].extra_env)["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
     assert SUITES["ut-ptoas-sim"].prebuild_hooks == ("verify_sim_toolchain",)
     assert SUITES["st-a5-onboard"].prebuild_hooks == ()
@@ -255,6 +258,7 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     stale_out = tmp_path / "build/ci/st-a2a3-shard-a"
     _write(stale_out / "junit.xml", "<testsuite/>\n")
     _write(stale_out / "timings.json", "{}\n")
+    _write(stale_out / "stream-logs" / "prepare.log", "old\n")
     exec_gh_out = tmp_path / "exec_gh_output"
     exec_gh_out.touch()
     missing_dev = subprocess.run(
@@ -276,7 +280,70 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     assert missing_dev.returncode != 0 and "DEVICE_ID is empty" in missing_dev.stdout
     assert not (stale_out / "junit.xml").exists()
     assert not (stale_out / "timings.json").exists()
+    assert not (stale_out / "stream-logs").exists()
+    upload = action["runs"]["steps"][-1]["with"]["path"]
+    assert any(path.endswith("/stream-logs/*.log") for path in upload.splitlines())
     assert "report_ready=true" not in exec_gh_out.read_text(encoding="utf-8")
+
+    (tmp_path / "activate.sh").write_text(
+        'echo setup\npython() { printf "%s\\n" "$@" > args; }\n', encoding="utf-8"
+    )
+    for size in ("", "64"):
+        result = subprocess.run(
+            ["bash", "-c", exec_script],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "GITHUB_OUTPUT": str(exec_gh_out),
+                "SUITE_NAME": "st-a2a3-shard-b",
+                "OUTPUT_DIR": "build/ci/st-a2a3-shard-b",
+                "TASK_SUBMIT_DEVICE_IN": "runner",
+                "PLACEHOLDER_IF_MISSING": "",
+                "DEVICE_ID": "6",
+                "STREAM_BATCH_SIZE": size,
+            },
+            check=True,
+            capture_output=True,
+        )
+        assert result.stdout == result.stderr == b""
+        assert (tmp_path / "build/ci/st-a2a3-shard-b/activate.log").read_text() == "setup\n"
+        args = (tmp_path / "args").read_text(encoding="utf-8").splitlines()
+        assert args[-2:] == ["--task-submit-device", "6"]
+        assert [arg for arg in args if arg.startswith("--stream")] == (
+            ["--stream-batch-size=64"] if size else []
+        )
+
+
+@pytest.mark.parametrize("failure,status", [("false", 1), ("exit 17", 17), ("return 9", 9)])
+def test_grouped_activation_failure_retains_the_transcript(tmp_path, failure, status):
+    """An ERR trap in a sourced file can send its own diagnostic back into the hidden log."""
+    steps = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())["runs"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "execute")
+    (tmp_path / "activate.sh").write_text(
+        f"echo setup\nfor i in {{1..6}}; do echo error-$i >&2; done\n{failure}\necho unreachable\n"
+    )
+    output = tmp_path / "outputs"
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "SUITE_NAME": "st-a2a3-shard-b",
+            "OUTPUT_DIR": "out",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == status and not result.stdout
+    errors = [f"error-{i}" for i in range(1, 7)]
+    assert result.stderr.splitlines() == errors[-5:]
+    assert (tmp_path / "out/activate.log").read_text().splitlines() == ["setup", *errors]
+    assert output.read_text().splitlines() == ["report_ready=true"]
+    upload = steps[-1]
+    assert upload["if"] == "always() && steps.execute.outputs.report_ready == 'true'"
+    assert any(line.endswith("/activate.log") for line in upload["with"]["path"].splitlines())
 
 
 def test_unforked_device_suite_splits_isolated_and_dfx_pass_only_when_needed(
@@ -409,6 +476,266 @@ def test_unforked_device_suite_splits_isolated_and_dfx_pass_only_when_needed(
     monkeypatch.setattr(run_suite, "run_streaming_command", fake_run_only_iso)
     assert run_suite.execute_suite(spec, out_only_iso, task_submit_device="0", cwd=tmp_path) == 0
     assert len(recorded_only_iso) == 2 and "--forked" in recorded_only_iso[1]
+
+
+def test_ready_batch_cli_is_opt_in_and_scoped_to_shard_b(tmp_path, capsys):
+    def plan(*args):
+        assert run_suite.main(["--dry-run", "--output-dir", str(tmp_path), *args]) == 0
+        return json.loads(capsys.readouterr().out)["commands"]
+
+    normal = plan("--suite", "st-a2a3-shard-b")
+    streamed = plan("--suite", "st-a2a3-shard-b", "--stream-batch-size", "32")
+    assert [c["stage"] for c in streamed] == ["prepare", "execute"]
+    assert "stream" not in normal[1] and normal[1]["cmd"] == streamed[1]["cmd"]
+    assert "--stream-batch-size=32" in streamed[0]["cmd"]
+    assert "--stream-max-wait=10.0" in streamed[0]["cmd"]
+    assert streamed[1]["stream"] == {"size": 32, "max_batches": 4, "device": "auto"}
+    custom = plan(
+        "--suite",
+        "st-a2a3-shard-b",
+        "--stream-batch-size",
+        "--stream-max-wait=2.5",
+        "--stream-max-batches=3",
+        "--task-submit-device=6,7",
+    )
+    assert custom[1]["stream"] == {"size": 64, "max_batches": 3, "device": "6,7"}
+    assert "--stream-max-wait=2.5" in custom[0]["cmd"]
+    for invalid in (
+        "--stream-batch-size=65",
+        "--stream-max-wait=nan",
+        "--stream-max-wait=0",
+        "--stream-max-batches=0",
+        "--stream-max-batches=5",
+        "--extra-pytest-arg=--stream-validation=stale",
+    ):
+        with pytest.raises(SystemExit, match="2"):
+            plan("--suite", "st-a2a3-shard-b", invalid)
+    for arg in ("-n2", "--numprocesses=2", "--device-group-size=2", "--task-max-time=30"):
+        with pytest.raises(SystemExit, match="2"):
+            plan("--suite", "st-a2a3-shard-b", "--stream-batch-size=64", f"--extra-pytest-arg={arg}")
+    for name, size in (("st-a2a3-dist", "16"), ("st-a5-onboard", "32"), ("st-a2a3-shard-b", "-1")):
+        with pytest.raises(SystemExit, match="2"):
+            plan("--suite", name, "--stream-batch-size", size)
+    with pytest.raises(SystemExit, match="2"):
+        plan("--suite", "st-a5-onboard", "--extra-pytest-arg=--stream-batch-size=1")
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_stream_console_keeps_full_transcript_out_of_progress(tmp_path, capsys, exit_code):
+    cmd = [
+        sys.executable,
+        "-c",
+        f"print('collected case\\n' * 2000); print('last diagnostic'); raise SystemExit({exit_code})",
+    ]
+    code, output, _ = run_suite._run_logged_phase("prepare", cmd, tmp_path, dict(os.environ), tmp_path)
+    assert code == exit_code
+    assert "last diagnostic" in output
+    transcript = (tmp_path / "stream-logs" / "prepare.log").read_text()
+    assert transcript.count("collected case") == 2000 and "last diagnostic" in transcript
+    console = capsys.readouterr()
+    assert not console.out
+    assert len(console.err.splitlines()) <= 6
+    assert ("last diagnostic" in console.err) == bool(exit_code)
+    assert ("prepare.log" in console.err) == bool(exit_code)
+
+
+@pytest.mark.parametrize(
+    "name", ["st-a2a3-shard-a", "st-a2a3-shard-b", "st-a2a3-torch-npu", "st-a2a3-isolated"]
+)
+def test_native_grouped_progress_includes_one_folded_test_list(tmp_path, monkeypatch, capsys, name):
+    """Exercise the real plugin with class and parameter IDs and an xdist controller."""
+    test = "tests/st/examples/02_intermediate/test_activation.py"
+    _write(
+        tmp_path / test,
+        "import pytest\n"
+        "class TestActivation:\n"
+        "    @pytest.mark.parametrize('kind', ['swiglu', 'geglu'])\n"
+        "    def test_activation(self, kind):\n"
+        "        if kind == 'geglu': pytest.skip('unavailable')\n",
+    )
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    out = tmp_path / "out"
+    # Run a host-only selection without changing which suites opt into grouped output.
+    suite = SuiteSpec(name=name, tier="pr", targets=(test,), platform="host", host_workers=1)
+    assert run_suite.execute_suite(suite, out, cwd=tmp_path) == 0
+    console = capsys.readouterr()
+    assert not console.err
+    visible, group = console.out.split("::group::")
+    assert group.count("::endgroup::") == 1 and group.endswith("::endgroup::\n")
+    assert "2 selected, 1 skipped, 0 missing" in group
+    for kind in ("swiglu", "geglu"):
+        nodeid = f"{test}::TestActivation::test_activation[{kind}]"
+        assert group.count(nodeid) == 1 and nodeid not in visible
+    assert visible.count("test session starts") == visible.count("grouped test progress summary") == 1
+    assert "platform " in visible and "rootdir: " in visible and "1 worker [2 items]" in visible
+    assert "[1/1]" in visible and "st/examples/02_intermediate" in visible
+    assert "TOTAL" in visible and "pass=1 fail=0 skip=1" in visible
+    assert "generated xml file:" in visible and "1 passed, 1 skipped" in visible
+
+
+def test_collection_listing_preserves_unreported_cases_in_a_split_suite(tmp_path, monkeypatch, capsys):
+    """The collection pass includes a case that the execution pass deselects."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    test = "tests/st/harness/test_sample.py"
+    _write(tmp_path / test, "def test_first(): pass\ndef test_missing(): pass\n")
+    suite = SUITES["st-a2a3-shard-a"]
+    out = tmp_path / "out"
+    steps = run_suite.build_suite_plan(suite, out)["commands"]
+    env = run_suite._build_subprocess_env({})
+    for step in steps:
+        cmd = step["cmd"]
+        args = [arg for arg in cmd if arg.startswith(("--ci-case-dir=", "--junitxml="))]
+        # Use the same plugin and reporting paths as the real suite without requesting hardware.
+        extra = ["--collect-only", "-q"] if step["stage"] == "prepare" else ["-k", "first"]
+        code, output, _ = run_suite._run_logged_phase(
+            step["stage"],
+            [sys.executable, "-m", "pytest", test, "-p", "pytest_ci_progress", *args, *extra],
+            out,
+            env,
+            tmp_path,
+            native=step["stage"] == "execute",
+        )
+        assert code == 0, output
+    progress.show_cases(progress.read_cases(out / "stream-logs"))
+    visible, group = capsys.readouterr().out.split("::group::")
+    assert "2 selected, 0 skipped, 1 missing" in group
+    assert f"Missing results (1)\n{test}::test_missing" in group
+    assert f"Reported (1)\n{test}::test_first" in group
+    assert test not in visible
+
+
+def test_progress_keeps_raw_noise_and_commands_out_of_the_console(monkeypatch, capsys):
+    for line in (
+        "[DEVICE] test_id -> 0",
+        "[npu-lock] acquired",
+        "[TIMING] trace",
+        "warning: ...",
+        "[./3] [####----------------]  24%  running...  pass=12 fail=0 skip=0  (27.6s)",
+    ):
+        progress.pytest_line(line)
+    assert capsys.readouterr().out == (
+        "[./3] [####----------------]  24%  running...  pass=12 fail=0 skip=0  (27.6s)\n"
+    )
+    cases = {"tests/a.py::test_param[a\n::warning::]": "pass", "tests/b.py::test_missing": None}
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    progress.show_cases(cases)
+    assert not capsys.readouterr().out
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    progress.show_cases(cases)
+    output = capsys.readouterr().out
+    assert "1 missing" in output and "Missing results (1)\ntests/b.py::test_missing" in output
+    assert "\n::warning::" not in output
+    assert output.count("::group::") == output.count("::endgroup::") == 1
+
+
+def test_stream_progress_merges_outcomes_and_keeps_all_case_ids(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    nodeids = [
+        f"tests/st/runtime/{name}/test_x.py::test_value[{i}]"
+        for name in ("ops", "cross_core")
+        for i in range(2)
+    ]
+    _write(tmp_path / "collected.cases.json", json.dumps(dict.fromkeys(nodeids)))
+    _write(tmp_path / "validation.cases.json", json.dumps({nodeids[0]: "pass", nodeids[2]: "pass"}))
+    _write(tmp_path / "deferred.cases.json", json.dumps({nodeids[1]: "skip", nodeids[3]: "xfail"}))
+    report = tmp_path / "junit.xml"
+    report.touch()
+    cases = progress.read_cases(tmp_path)
+    assert list(cases) == nodeids
+    start = time.monotonic() - 30
+    stream = streaming.StreamProgress(start)
+    stream.begin(nodeids, SUITES["st-a2a3-shard-b"])
+    stream.record([nodeids[0], nodeids[2]], start + 15)
+    running = capsys.readouterr().out
+    assert "[./2]" in running and "50%" in running and "executed=2/4" in running
+    assert "pass=" not in running and "100%" not in running
+    stream.finish(cases, report, 120)
+    progress.show_cases(cases)
+    output = capsys.readouterr().out
+    visible, group = output.split("::group::")
+    assert "[1/2]" in visible and "[2/2]" in visible and "75%" in visible
+    assert visible.count("grouped test progress summary") == 1
+    assert "TOTAL" in visible and "pass=2 fail=0 skip=1 xfail=1" in visible
+    assert "2 passed, 1 skipped, 1 xfailed in 120.00s (0:02:00)" in visible
+    assert all(group.count(nid) == 1 for nid in nodeids)
+
+
+@pytest.mark.parametrize("fail_prepare", [False, True])
+def test_streaming_suite_starts_one_consumer_and_reports_late_compile_error(
+    tmp_path, monkeypatch, fail_prepare, capsys
+):
+    consumer = threading.Event()
+    prepared = tmp_path / "prepared_cases"
+    calls = []
+
+    def fake_stage(name, step, **kwargs):
+        calls.append(step["stage"])
+        if step["stage"] == "prepare":
+            _write(prepared / "collection_meta.json", '{"unforked_pass_items": 3, "forked_pass_items": 0}')
+            batch = {"keys": ["a"], "nodeids": ["test_a"], "published_at": time.monotonic()}
+            _write(prepared / "ready-0.json", json.dumps(batch))
+            assert consumer.wait(timeout=5), "runner waited for the full prepare barrier"
+            if fail_prepare:
+                return 2, "late compile failure", 1.0
+            _write(prepared / "prepare-times.json", '{"compile_worker_sec": 4.0, "golden_worker_sec": 0.3}')
+            _write(prepared / "prepared.json", '["a","b"]')
+            return 0, "", 1.0
+        assert not (prepared / "prepared.json").exists()
+        step["progress"].begin(["test_a"], SUITES[name])
+        _write(tmp_path / "stream-logs/junit.cases.json", '{"test_a": "pass"}')
+        _write(prepared / "first-dispatch", str(time.monotonic()))
+        _write(tmp_path / "junit.xml", '<testsuite><testcase name="test_a"/></testsuite>')
+        consumer.set()
+        return 0, "", 0.5
+
+    monkeypatch.setattr(run_suite, "_run_stage_step", fake_stage)
+    status = run_suite.execute_suite(SUITES["st-a2a3-shard-b"], tmp_path, stream_batch_size=32)
+    assert calls == ["prepare", "execute"]
+    assert status == (2 if fail_prepare else 0)
+    console = capsys.readouterr().out
+    assert console.count("test session starts") == 1
+    assert ("grouped test progress summary" in console) == (not fail_prepare)
+    assert ("100%" in console) == (not fail_prepare)
+    timings = json.loads((tmp_path / "timings.json").read_text())
+    assert timings["failed_stage"] == ("prepare" if fail_prepare else None)
+    assert timings["prepare_sec"] == 1.0 and timings["execute_sec"] == 0.5
+    stream = timings["streaming"]
+    assert stream["batch_size"] == 32 and stream["batch_count"] == 1
+    assert 0 <= stream["first_batch_sec"] <= stream["first_dispatch_sec"]
+    assert stream["prepare_execute_overlap_sec"] > 0
+    assert stream["compile_worker_sec"] == (None if fail_prepare else 4.0)
+    assert stream["golden_worker_sec"] == (None if fail_prepare else 0.3)
+    assert (prepared / "stream-aborted").exists() == fail_prepare
+    assert (tmp_path / "junit.xml").read_text().count('name="test_a"') == 1
+    if fail_prepare:
+        assert "late compile failure" in (tmp_path / "junit.xml").read_text()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_streaming_suite_no_batch_waits_for_preparation(tmp_path, monkeypatch, failure):
+    prepared = tmp_path / "prepared_cases"
+    _write(prepared / "ready-0.json", "stale")
+    calls = []
+
+    def fake_stage(name, step, **kwargs):
+        calls.append(step["stage"])
+        assert not (prepared / "ready-0.json").exists()
+        if step["stage"] == "prepare":
+            if failure:
+                return 1, "compile error", 0.1
+            _write(prepared / "collection_meta.json", '{"unforked_pass_items": 0, "forked_pass_items": 1}')
+            _write(prepared / "prepared.json", "[]")
+        else:
+            assert (prepared / "prepared.json").is_file()
+            assert "--forked" in step["cmd"]
+            assert "--stream-batch-size=32" not in step["cmd"]
+        return 0, "", 0.1
+
+    monkeypatch.setattr(run_suite, "_run_stage_step", fake_stage)
+    status = run_suite.execute_suite(SUITES["st-a2a3-shard-b"], tmp_path, stream_batch_size=32)
+    assert calls == (["prepare"] if failure else ["prepare", "execute"])
+    assert status == int(failure)
+    assert json.loads((tmp_path / "timings.json").read_text())["streaming"]["batch_count"] == 0
 
 
 if __name__ == "__main__":

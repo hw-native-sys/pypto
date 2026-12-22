@@ -16,8 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
-
-from harness.core.environment import activated_shell_command
+from task_submit import activated_shell_command, task_command
 
 
 def allocated_devices(raw: str, count: int) -> list[int]:
@@ -118,19 +117,13 @@ def run(config: pytest.Config, project_root: Path) -> int | None:
     )
     try:
         return subprocess.run(
-            [
-                "task-submit",
-                "--device",
-                task_submit_device,
-                "--device-num",
-                str(total_cards),
-                "--timeout",
-                str(config.getoption("--task-queue-timeout")),
-                "--max-time",
-                str(config.getoption("--task-max-time")),
-                "--run",
+            task_command(
                 child,
-            ],
+                device=task_submit_device,
+                cards=total_cards,
+                queue_timeout=config.getoption("--task-queue-timeout"),
+                max_time=config.getoption("--task-max-time"),
+            ),
             check=False,
         ).returncode
     except OSError as exc:
