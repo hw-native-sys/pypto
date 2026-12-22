@@ -1,10 +1,9 @@
 # AutoTileMatmulL0 Pass
 
-Automatic L0C double buffering is disabled for PYPTO and DSA_RP, including the
-legacy `enable_pypto_l0c_double_buffer=True` opt-in. These planners select the
-best single-C geometry using the full L0C capacity. PTOAS retains its existing
-automatic dbC selection for native allocator compatibility, independently of
-the legacy flag. Explicit buffering attributes and their lowering are preserved.
+PYPTO compares one and two L0C buffers for eligible BF16 matmuls writing FP32
+directly to GM. DSA_RP uses one buffer. PTOAS retains its existing search for
+native allocator compatibility. The legacy `enable_pypto_l0c_double_buffer`
+flag has no effect on selection. Explicit buffering attributes are preserved.
 
 L0 tiling for static 2D `tile.matmul`, `tile.matmul_acc`, and `tile.matmul_bias`: pick an L0 tile shape `(m, n, k)` from the active backend's L0 capacities and rewrite the call into a 2-stage pipelined K-loop with per-iter Mat→Left/Right `tile.extract`s. Capacity checks use the accumulator's physical L0C footprint, not just its logical shape. When that footprint exceeds L0c, the pass M/N-tiles a fresh plain or biased matmul, or the canonical frontend split-K create/pipeline/store chain, into `[m, n]` output sub-tiles.
 
@@ -207,7 +206,7 @@ Result-use classification counts all reads once per function after canonical spl
 
 K-schedule emission preserves the rebuilt MAD attributes, including seed references remapped to each canonical output tile. K-only result substitution also remaps expression-valued keyword references in retained consumers.
 
-`ChooseL0Tile` picks the L0 GEMM tile by an **exhaustive roofline search**, not a closed form. For every legal aligned `(m, n, k)` — each a multiple of `AscendL0Spec::fractal_alignment`, with `AlignUp(m, l0c_align_m) × n` used for the L0C budget — it estimates wall-clock in core cycles and returns the minimum:
+`ChooseL0Tile` uses an **exhaustive roofline search** to rank L0 GEMM schedules before applying the buffering policy. Each legal `(m, n, k)` follows `AscendL0Spec::fractal_alignment`, with `AlignUp(m, l0c_align_m) × n` used for the L0C budget. The model estimates elapsed time in core cycles.
 
 - `wall ≈ max(C_load, C_mad) + C_drain` when FIXPIPE writeback from L0C is exposed (single L0C), or
 - `wall ≈ max(C_load, C_mad, C_drain) + min(compute, C_drain) / T` when the drain is hidden behind compute (double-buffered L0C, `T` output tiles). The `+ min(…)/T` term is the pipeline **fill/drain bubble** — the first tile's compute (or the last tile's drain) has no partner to overlap, so the ideal all-hidden `T·max` roofline undercounts by one tile's non-dominant pipe (50% of the smaller pipe for two output tiles and ≈25% at a 2×2 grid). This keeps dbC=2 from being over-picked on small grids.
@@ -216,7 +215,21 @@ K-schedule emission preserves the rebuilt MAD attributes, including seed referen
 
 For a direct FP32 accumulator store to NZ global memory, AutoTile takes the write bandwidth from the target’s NZ store estimate (initially 122 B/cycle on A2/A3). Other destinations use the target’s general drain rate (118 B/cycle on A2/A3). For the full static floating-point stores described below, A2/A3 charges 0.65 cycles per row per extra burst pass for NZ and 2.6 for ND. The NZ coefficient was calibrated by comparing L0 schedules on 910B2 at output sizes 48 × 80 and 64 × 160. The row floor, issue overhead, and overlap with the next tile still follow the formula above. The operand traffic in this score starts at Mat (L1). A GM layout change that produces the same Mat tiles before the L0 loop adds the same input cost to every candidate schedule.
 
-For A2/A3 matmuls with matching BF16, FP16, or FP32 inputs and a full static FP32 output stored directly to ND or NZ GM, a single-buffered schedule sums this cost over the actual store windows. Each boundary window pays one issue overhead, with its valid row count and column width determining its row and fractal costs. The double-buffered overlap estimate continues to use uniform tile sizes.
+For A2/A3 matmuls with matching BF16, FP16, or FP32 inputs and a full static FP32 output stored directly to ND or NZ GM, a single-buffered schedule sums this cost over the actual store windows. Each boundary window pays one issue overhead, with its valid row count and column width determining its row and fractal costs. PYPTO extends this pricing to eligible BF16 double-buffered stores.
+For a partial grid, let `T = ceil(M/m) · ceil(N/n)` and `F = floor(M/m) · floor(N/n)`.
+Only the full rectangle runs in the pipeline. Its `F - 1` adjacent pairs each hide
+`min(compute/T, cost of one full store)` cycles. Peeled stores pay their full
+cost. A5 and PTOAS retain uniform-window pricing when ranking tiles.
+
+On A5, PYPTO compares the best single-buffer and double-buffer schedules after
+ranking them separately. If the buffered schedule adds writes, it must also
+save enough exposed compute time to cover their fixed issue cost. Both
+schedules write the same valid output bytes, so this check ignores any
+apparent transfer savings from padding or changing the tile width. With
+`S` single-buffer stores and `T > S` buffered stores, require
+`compute_buffered - overlap + (T - S) · drain_fixed < compute_single`.
+The overlap uses only the `F - 1` adjacent full tiles described above.
+If the check fails, PYPTO keeps the original single-buffer tile and loop order.
 
 The search ranges over the **design space** `P = (m, n, k, stationarity, dbC)`:
 
@@ -231,15 +244,28 @@ held operand is pinned **single-buffered** across the moving grid (`k == K`) by
 a `ForKind::Sequential` outer loop in `BuildFullKPipelined`; a pipelined outer
 loop would require twice its full-L0 budget.
 
-**Planner-specific automatic dbC policy.** `AutoTileMatmulL0` sets
-`allow_double_buffer_c=false` before invoking `ChooseL0Tile` for PYPTO and
-DSA_RP, regardless of the stored legacy flag. These planners search the genuine
-single-C design space, rather than selecting at half capacity and stripping
-the buffering afterward. PTOAS retains `allow_double_buffer_c=true`: forcing
-its existing chained-matmul workloads to single-C exposes a native Left-memory
-packing limitation. Preserving its previous enumeration avoids that compile
-regression; it does not repair the allocator or establish a dbC speedup.
-Automatic recognition of existing L0 pipelines remains disabled for all planners.
+### Automatic L0C selection by planner
+
+- PYPTO considers two buffers for a fresh `tile.matmul` whose two BF16 operands
+  come from Mat loads in the same statement sequence. The entire static FP32
+  result must have a single direct ND store to GM. Inside an existing
+  `pl.pipeline`, PYPTO keeps one accumulator because the enclosing loop can
+  replicate the inner tail alongside both accumulators. The search preserves the
+  full single-buffer budget. A two-buffer candidate must fit two physical Acc
+  tiles, use full K, have at least two complete inner iterations and beat the
+  best single-buffer cost. Ties keep one buffer. FP32 inputs, bias, caller-owned
+  accumulators, source reductions and Mat scratch keep their existing schedules.
+- DSA_RP searches only single-buffer candidates.
+- PTOAS retains its previous search to avoid a native Left-memory packing
+  regression for chained matmuls.
+
+All planners preserve existing pipeline annotations without adding new ones.
+
+When both output axes are pipelined and the inner loop has an odd number of
+full tiles, lowering can move two copies of the tail extract ahead of the
+inner pair. For two or more full outer iterations, PYPTO checks that all four
+moving panels fit in L0A or L0B. A sequential outer loop can still use two
+accumulators without replicating that tail.
 
 The original BF16 `(256x256 @ 256x256) @ 256x64` chain still exposes a
 **pre-existing PTOAS A5 limitation** with this preserved policy: a 64 KiB Left
@@ -250,11 +276,12 @@ tests track that exact overflow as a strict expected failure; the system test
 excludes only PTOAS on A5/A5 simulation. A2/A3 PTOAS coverage is restored.
 This policy does not repair PTOAS allocation or change the numerical workload.
 
-The chooser API retains its dbC design points for explicit cost-model queries;
-its formulas and hardware constants are unchanged. Explicit buffering IR still
-uses the existing lowering paths. Separate physical slots alone do not prove
-that FIXPIPE draining overlaps compute or that the resulting tile geometry is
-profitable. This policy makes no new claim about explicit-buffer performance.
+Explicit cost-model queries retain uniform double-buffer pricing by default.
+With `allow_double_buffer_c` enabled, set `model_direct_store_buffering` to
+prefer one buffer on ties and check the cost of additional writes. Also setting
+`price_direct_store_edges` uses actual boundary costs in the ranking and
+removes the need for the uniform-window check. Explicit buffering uses the existing
+lowering. Separate physical slots alone do not prove overlap.
 
 > **This is a model-driven tile change, not a behavior-neutral refactor.** The roofline objective replaced an earlier traffic-minimizing closed-form chooser, so the selected `(m, n, k)` differs from before for MAD-bound shapes. The pre/post tiles for representative shapes are pinned in `test_l0_tile_chooser.py::TestL0TilingRooflineMigration`.
 

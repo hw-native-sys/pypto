@@ -276,8 +276,7 @@ def _choose_a2a3_l0(
     n: int,
     *,
     planner: MemoryPlanner,
-    bytes_a: int,
-    bytes_b: int,
+    dtype: torch.dtype,
     reduction_iterations: int = 1,
     reduction_pipeline_stages: int = 1,
     independent_output_tiles: bool = False,
@@ -293,14 +292,18 @@ def _choose_a2a3_l0(
     cfg.M, cfg.K, cfg.N = m, k, n
     cfg.l0a_bytes = cfg.l0b_bytes = 64 * 1024
     cfg.l0c_bytes = 128 * 1024
-    cfg.bytes_a, cfg.bytes_b, cfg.bytes_c = bytes_a, bytes_b, 4
+    cfg.bytes_a = cfg.bytes_b = dtype.itemsize
+    cfg.bytes_c = 4
     cfg.reduction_iterations = reduction_iterations
     cfg.reduction_pipeline_stages = reduction_pipeline_stages
     cfg.independent_output_tiles = independent_output_tiles
     cfg.price_direct_store_edges = direct_store
     cfg.allow_a_stationary = True
     cfg.allow_b_stationary = True
-    cfg.allow_double_buffer_c = planner == MemoryPlanner.PTOAS
+    cfg.model_direct_store_buffering = (
+        planner == MemoryPlanner.PYPTO and direct_store and dtype == torch.bfloat16
+    )
+    cfg.allow_double_buffer_c = planner == MemoryPlanner.PTOAS or cfg.model_direct_store_buffering
     cfg.allow_k_boundary = True
     return _core_passes.l0_tile_chooser.choose_l0_tile(cfg)
 
@@ -814,12 +817,7 @@ class TestMatmulAutoL0NonAlignedK(PTOTestCase):
 
 
 class TestMatmulAutoL0AStationary(PTOTestCase):
-    """Historical BF16 A-stationary workloads, now selected with single-C.
-
-    The calling test checks each shape's actual stationarity. A-stationary
-    holds A in L0A and pipelines B; historical shapes may instead select an
-    output-stationary plan when automatic dbC is excluded.
-    """
+    """BF16 workloads covering planner-specific A-stationary and output-stationary schedules."""
 
     __test__ = False
 
@@ -987,12 +985,7 @@ class TestChainedMatmulMatScratch(PTOTestCase):
 
 
 class TestMatmulAutoL0BStationary(PTOTestCase):
-    """Historical BF16 B-stationary workloads, now selected with single-C.
-
-    The calling test checks each shape's actual stationarity. B-stationary
-    holds B in L0B and pipelines A; historical shapes may instead select an
-    output-stationary plan when automatic dbC is excluded.
-    """
+    """BF16 workloads covering planner-specific B-stationary and output-stationary schedules."""
 
     __test__ = False
 
@@ -1057,10 +1050,8 @@ class TestMatmulAutoL0MNGrid(PTOTestCase):
     """BF16 matmul whose [M, N] output exceeds L0c — AutoTileMatmulL0 tiles it into an
     output-stationary M/N grid stored to DDR (the DirectGmPlacer path).
 
-    M=512, N=512, K=64 (bf16): the [512, 512] FP32 output (1 MiB) far exceeds L0c, so
-    the chooser picks (256, 128, 64) output-stationary → a 2×4 grid of full-K [256, 128]
-    sub-tiles, each stored to its DDR offset.  Validates the M/N grid + direct-store on
-    device (the other AutoL0 s-tests are K-only)."""
+    The 1 MiB FP32 result exceeds L0C. On A2/A3 PyPTO uses 64x256 output
+    windows with two accumulators, each stored at its own GM offset."""
 
     __test__ = False
 
@@ -1124,11 +1115,8 @@ class TestMatmulAutoL0MNGrid(PTOTestCase):
 class TestMatmulAutoL0MNBoundaryPeel(PTOTestCase):
     """BF16 matmul whose chosen tile does not divide M/N — the L-shaped boundary peel.
 
-    M=272, N=416, K=32 (bf16): output [272, 416] exceeds L0c; the chooser picks
-    (144, 208, 32) output-stationary.  144 does not divide 272, so the pass pipelines
-    the ``[0,144)×[0,416)`` interior and peels the ``[144,272)`` M-tail into straight-line
-    partial tiles (no collapse to a tiny exact-divisor tile).  Validates the boundary
-    peel on device."""
+    On A2/A3 PyPTO uses 144x128 windows for the 272x416 result. The
+    remaining 128 rows and 32 columns drain outside the main pipeline."""
 
     __test__ = False
 
@@ -1786,7 +1774,7 @@ class TestMatmulOperations:
     @pytest.mark.parametrize("m,k,n,l0_k", _AUTOL0_K_SPLIT_SHAPES)
     def test_matmul_autol0(self, test_runner, platform, planner, m, k, n, l0_k):
         """910 FP32 operands — calibrated K-split schedules under every planner."""
-        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=4, bytes_b=4, direct_store=True)
+        choice = _choose_a2a3_l0(m, k, n, planner=planner, dtype=torch.float32, direct_store=True)
         assert (choice.m, choice.n, choice.k) == (m, n, l0_k)
         assert choice.stationarity == _core_passes.l0_tile_chooser.Stationarity.OutputStationary
         assert not choice.double_buffer_c
@@ -1844,24 +1832,25 @@ class TestMatmulOperations:
     @pytest.mark.platforms("a2a3", "a2a3sim")
     @pytest.mark.parametrize("platform", PLATFORMS)
     @pytest.mark.parametrize(
-        "planner,m,k,n,expected_tile",
+        "planner,m,k,n,expected_tile,held",
         [
-            pytest.param(MemoryPlanner.PYPTO, 256, 128, 544, (256, 128, 128), id="pypto"),
-            pytest.param(MemoryPlanner.DSA_RP, 48, 352, 96, (48, 96, 32), id="dsa_rp"),
-            pytest.param(MemoryPlanner.PTOAS, 48, 352, 96, (48, 32, 352), id="ptoas"),
+            pytest.param(MemoryPlanner.PYPTO, 256, 128, 544, (128, 128, 128), False, id="pypto"),
+            pytest.param(MemoryPlanner.PYPTO, 48, 352, 96, (48, 32, 352), True, id="pypto-held-a"),
+            pytest.param(MemoryPlanner.DSA_RP, 48, 352, 96, (48, 96, 32), False, id="dsa_rp"),
+            pytest.param(MemoryPlanner.PTOAS, 48, 352, 96, (48, 32, 352), True, id="ptoas"),
         ],
     )
-    def test_matmul_autol0_a_stationary(self, test_runner, platform, planner, m, k, n, expected_tile):
+    def test_matmul_autol0_a_stationary(self, test_runner, platform, planner, m, k, n, expected_tile, held):
         """Keep the historical shapes with planner-specific accumulator policy."""
-        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=2, bytes_b=2, direct_store=True)
+        choice = _choose_a2a3_l0(m, k, n, planner=planner, dtype=torch.bfloat16, direct_store=True)
         assert (choice.m, choice.n, choice.k) == expected_tile
         expected_stationarity = (
             _core_passes.l0_tile_chooser.Stationarity.AStationary
-            if planner != MemoryPlanner.DSA_RP
+            if held
             else _core_passes.l0_tile_chooser.Stationarity.OutputStationary
         )
         assert choice.stationarity == expected_stationarity
-        assert choice.double_buffer_c == (planner == MemoryPlanner.PTOAS)
+        assert choice.double_buffer_c == (planner != MemoryPlanner.DSA_RP)
         cfg = RunConfig(platform=platform, rtol=2e-3, atol=2e-3)
         result = test_runner.run(
             TestMatmulAutoL0AStationary(
@@ -1944,24 +1933,25 @@ class TestMatmulOperations:
     @pytest.mark.platforms("a2a3", "a2a3sim")
     @pytest.mark.parametrize("platform", PLATFORMS)
     @pytest.mark.parametrize(
-        "planner,m,k,n,expected_tile",
+        "planner,m,k,n,expected_tile,held",
         [
-            pytest.param(MemoryPlanner.PYPTO, 192, 64, 512, (64, 512, 64), id="pypto"),
-            pytest.param(MemoryPlanner.DSA_RP, 64, 80, 256, (64, 256, 16), id="dsa_rp"),
-            pytest.param(MemoryPlanner.PTOAS, 64, 80, 256, (32, 256, 80), id="ptoas"),
+            pytest.param(MemoryPlanner.PYPTO, 192, 64, 512, (64, 256, 64), False, id="pypto"),
+            pytest.param(MemoryPlanner.PYPTO, 64, 80, 256, (32, 256, 80), True, id="pypto-held-b"),
+            pytest.param(MemoryPlanner.DSA_RP, 64, 80, 256, (64, 256, 16), False, id="dsa_rp"),
+            pytest.param(MemoryPlanner.PTOAS, 64, 80, 256, (32, 256, 80), True, id="ptoas"),
         ],
     )
-    def test_matmul_autol0_b_stationary(self, test_runner, platform, planner, m, k, n, expected_tile):
+    def test_matmul_autol0_b_stationary(self, test_runner, platform, planner, m, k, n, expected_tile, held):
         """Keep the historical shapes with planner-specific accumulator policy."""
-        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=2, bytes_b=2, direct_store=True)
+        choice = _choose_a2a3_l0(m, k, n, planner=planner, dtype=torch.bfloat16, direct_store=True)
         assert (choice.m, choice.n, choice.k) == expected_tile
         expected_stationarity = (
             _core_passes.l0_tile_chooser.Stationarity.BStationary
-            if planner != MemoryPlanner.DSA_RP
+            if held
             else _core_passes.l0_tile_chooser.Stationarity.OutputStationary
         )
         assert choice.stationarity == expected_stationarity
-        assert choice.double_buffer_c == (planner == MemoryPlanner.PTOAS)
+        assert choice.double_buffer_c == (planner != MemoryPlanner.DSA_RP)
         cfg = RunConfig(platform=platform, rtol=2e-3, atol=2e-3)
         result = test_runner.run(
             TestMatmulAutoL0BStationary(
@@ -2026,8 +2016,7 @@ class TestMatmulOperations:
             case.K_CHUNK,
             case.N,
             planner=planner,
-            bytes_a=2,
-            bytes_b=2,
+            dtype=torch.bfloat16,
             reduction_iterations=case.NUM_CHUNKS if canonical_schedule else 1,
             reduction_pipeline_stages=2 if canonical_schedule else 1,
             independent_output_tiles=canonical_schedule,

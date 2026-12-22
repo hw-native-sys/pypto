@@ -90,10 +90,9 @@ inline constexpr const char* kPipelineOverlapStoresAttr = "pipeline_overlap_stor
 /// overlaps tile i+1's MAD. Under ``memory_planner=PTOAS``, InitMemRef keeps the
 /// co-live buffers distinct and ptoas places them. Under the PyPTO planner,
 /// ``LowerPipelineLoops`` adds a depth-2 pipeline membership and MemoryReuse
-/// preserves the pair. Automatic dbC selection is disabled for PyPTO/DSA-RP;
-/// PTOAS retains it. Existing-pipeline recognition stays disabled for every
-/// planner. This attribute remains available for
-/// explicit scheduling intent and is preserved by AutoTile. Its downstream
+/// preserves the pair. AutoTile may select dbC for eligible PyPTO BF16 direct
+/// stores and PTOAS grids. DSA-RP uses single C. Existing pipelines keep their
+/// explicit buffering intent under every planner. The attribute's downstream
 /// lowering is unchanged; the separate slots alone do not establish profitable
 /// compute/drain overlap. Consumed (stripped) by
 /// ``CanonicalizeIOOrder`` alongside ``pipeline_stages`` and

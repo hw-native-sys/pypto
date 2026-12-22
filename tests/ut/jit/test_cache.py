@@ -480,8 +480,8 @@ class TestMakeCacheKey:
     def test_dbc_double_buffer_flag_splits_legacy_pypto_key(self):
         """Preserve the historical PYPTO key split for the compatibility flag.
 
-        Automatic dbC is disabled regardless of this value; distinct keys
-        preserve the legacy cache contract, not different AutoTile output.
+        Automatic L0C selection is independent of this value. Distinct keys
+        preserve the legacy cache contract.
         """
         key_off = self._make_key(
             param_names=["a"],

@@ -427,9 +427,7 @@ void BindPass(nb::module_& m) {
            "optional disabled diagnostic checks, memory planner selection, the stored legacy "
            "L0C double-buffer compatibility flag, the target Simpler runtime ABI, and default-on "
            "whole-kernel Buffer IR selection, software pipeline opt-in, and PTOAS synchronization policy. "
-           "Automatic dbC remains disabled "
-           "for PyPTO and DSA-RP; "
-           "PTOAS retains its existing selection regardless of the flag")
+           "The legacy flag does not affect automatic L0C selection.")
       .def(
           "__enter__",
           [](PassContext& self) -> PassContext& {
@@ -688,8 +686,8 @@ void BindPass(nb::module_& m) {
              "tail. Plain tile.matmul may also use an M/N grid with direct-GM placement or an\n"
              "on-chip Mat scratch for chained matmul consumers; compatible f32->bf16/f16 rint\n"
              "casts fold into the FIXPIPE writeback. Full-K grids support output-, A-, and\n"
-             "B-stationary schedules. Automatic dbC is excluded before selection for PyPTO and DSA-RP;\n"
-             "PTOAS retains its existing selection, independently of the legacy opt-in flag.\n"
+             "B-stationary schedules. PyPTO considers double buffering for eligible BF16 direct\n"
+             "stores to FP32. DSA-RP uses single C and PTOAS retains its existing selection.\n"
              "Existing L0 pipelines are not automatically\n"
              "marked for accumulator double buffering; explicit buffering attributes are preserved.\n"
              "Mat-resident tile.matmul_bias is supported with accumulator-typed bias, bias-once K\n"
@@ -1038,6 +1036,7 @@ void BindPass(nb::module_& m) {
       .def_rw("bw_a", &utils::L0TileConfig::bw_a)
       .def_rw("bw_b", &utils::L0TileConfig::bw_b)
       .def_rw("price_direct_store_edges", &utils::L0TileConfig::price_direct_store_edges)
+      .def_rw("model_direct_store_buffering", &utils::L0TileConfig::model_direct_store_buffering)
       .def_rw("bw_drain", &utils::L0TileConfig::bw_drain)
       .def_rw("drain_fixed_cycles", &utils::L0TileConfig::drain_fixed_cycles)
       .def_rw("drain_row_cycles", &utils::L0TileConfig::drain_row_cycles)
@@ -1063,7 +1062,7 @@ void BindPass(nb::module_& m) {
       .def_ro("perf_hint", &utils::L0TileResult::perf_hint);
 
   l0_tile.def("choose_l0_tile", &utils::ChooseL0Tile, nb::arg("config"),
-              "Pick the minimum-cost L0 tile shape (m, n, k) under the roofline cost model.");
+              "Pick an L0 GEMM schedule using the roofline model and buffering policy.");
 }
 
 }  // namespace python
