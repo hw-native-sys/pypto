@@ -15,7 +15,7 @@ PTO ISA 支持 Mat 上的 `pto.subview` 作为零拷贝别名（无数据搬运�
 | 目标**地址**正确 | `AllocateMemoryAddr` 会把 `ConstInt` 偏移折叠成 `base + off`；但**动态**偏移无法编码为 `ConstInt` 地址，会退化到裸源基址——抽出的窗口于是落到源 tile 的第 0 行（#1640）。 |
 | 目标**布局**一致 | slice 缓冲区是稠密的（行间距 = slice 列数），而源窗口是跨步的（行间距 = 源列数）。二者只有在窗口**连续**时才相同：单行，或覆盖全部列。多行 tile 的列切片（`t[:, a:b]`）会在自己仍然存活的源上做 跨步 → 稠密 的重排并将其摧毁——只有第 0 行幸存，因为它的稠密目标地址恰好等于其源地址（#2010）。 |
 
-只要任一条件不成立，该操作数就会被替换为新的 `tile.extract(..., target_memory=Vec)`，其结果获得独立、非继承的分配。`tile.extract` 注册为 `not_inplace_safe()`，因此 [`MemoryReuse`](46-memory_reuse.md) 也不会把这块新缓冲区重新放回源 tile 上。若实例化本身就是恒等拷贝，则该 slice 保持原样——它继续共享源缓冲区，而不必付出一份重复分配的代价。
+只要任一条件不成立，该操作数就会被替换为新的 `tile.extract(..., target_memory=Vec)`，其结果获得独立、非继承的分配。`tile.extract` 注册为 `not_inplace_safe()`，因此 [`MemoryReuse`](46-memory_reuse.md) 也不会把这块新缓冲区重新放回源 tile 上。若 3 参数 slice 的实例化本身就是对齐的恒等拷贝，则该 slice 保持原样——它继续共享源缓冲区，而不必付出一份重复分配的代价。相反，对于带显式 `valid_shape` 的满秩非转置 4 参数 Vec slice（以及链在其上的 3 参数 Vec slice 或普通 SSA 别名），在喂给 `tile.col_expand_*` 时一律实例化为新的 `tile.extract(..., target_memory=Vec)`（若缩小了有效区域则后接 `tile.set_validshape`），以避免 `memory_planner=PTOAS` 合并存储组时丢弃缩小后的有效范围，并避免无 MemRef 或参数承载的源 tile 产生未定义的惰性实例化目标。
 
 此外，PTO 向量指令要求 tile 操作数的基址按 32 字节对齐。零拷贝 Vec slice 的起始地址为
 
@@ -43,7 +43,7 @@ transpose view、交换轴的向量 reshape 及降低秩的列 slice 保留相�
 
 **失效属性 (Invalidated)**：无。
 
-**何时使用**：一律在默认 tile 阶段流水线中运行。也处理带有显式有效范围、保留完整秩的打包 FP4 ND 切片。
+**何时使用**：一律在默认 tile 阶段流水线中运行。本 pass 同样处理带显式有效范围的满秩非转置 Vec 切片（及其链式切片与普通 SSA 别名），以及带显式有效范围、保留完整秩的打包 FP4 ND 切片。
 
 ## API
 
@@ -61,20 +61,20 @@ program_canon = passes.canonicalize_tile_slice()(program)
 
 对每个 InCore 类型的 function，分四步：
 
-1. **收集 (Collect)** —— 索引每个 value 为规范 3 参数形式 `tile.slice(src, shape, offset)` 的 `AssignStmt`。若某 slice 的 `src` 本身又是一个已记录的 slice，则进行剥离 (peel) 并累加偏移，使每个条目最终解析为一个非 slice 的 base tile 加上总偏移 `(off_row, off_col)`。分析前会解析直接的 `ConstInt` SSA 定义及其普通别名，避免字面量偏移在 `ConvertToSSA` 后被误判为动态值；同时保留标量 SSA 定义用于模对齐证明，例如 `block_idx * 32` 虽是动态值，但可静态确定其为 32 个元素的倍数。普通改写处理三参数形式。FP4 解码还处理带显式有效范围、保留完整秩的打包 ND 窗口。
+1. **收集 (Collect)** —— 索引每个 value 为规范 3 参数形式 `tile.slice(src, shape, offset)`（以及用于精确累加器折叠的满有效范围 4 参数 `Acc` slice）的 `AssignStmt`、每个满秩非转置 4 参数 Vec `tile.slice(src, shape, offset, valid_shape)`（不含打包 FP4）及链在其上的 3 参数 Vec slice，以及已跟踪 slice 的普通 SSA 别名（`a = s`）。若某 slice 的 `src` 本身是已记录的 slice 或其普通别名，则以 O(1) 剥离 (peel) 并累加偏移，使每个条目解析为一个非 slice 的 base tile 加上总偏移 `(off_row, off_col)`，同时保留它是否源自显式 `valid_shape` 链。分析前会解析直接的 `ConstInt` SSA 定义及其普通别名，避免字面量偏移在 `ConvertToSSA` 后被误判为动态值；同时保留标量 SSA 定义用于模对齐证明，例如 `block_idx * 32` 虽是动态值，但可静态确定其为 32 个元素的倍数。FP4 解码单独跟踪带显式有效范围、保留完整秩的打包 FP4 ND 窗口。
 
-2. **规划定义处 extract (Plan definition-site extracts)**（仅 Vec slice） —— 同时满足以下两点时，slice 通过把其自身定义替换为 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)` 来实例化：
-   - 按下面的消费者规则，某个消费者会实例化它（一个惰性 textract 不是恒等拷贝的 `tile.col_expand_*` 操作数，或地址无法证明对齐的普通 call 操作数、别名、循环初始值或 yield）；并且
-   - function 中没有任何地方可能写入它的存储。存储共享是用 union-find 在普通别名、继承源缓冲区的输出（视图与原地算子，从 registry 读取）以及循环 / if 合并上构建的等价类。写入指声明的回写操作数（`set_output_reuses_input`）、声明的 scratch 或按绝对索引寻址的目的地（`set_lane_invariant_arg`），或未注册 call 的任意操作数。
+2. **规划定义处 extract (Plan definition-site extracts)**（仅 Vec slice，同时覆盖规范 3 参数和已跟踪 4 参数 / 链式 Vec slice） —— 在一次遍历中收集消费者使用标记（跳过调用方可观测的写入目的地），再通过一次逆序 O(N) 扫描沿普通 SSA 别名边（`a = s`）反向传播，使仅经由别名消费的不可变 slice 也能满足定义处实例化条件。同时满足以下两点时，slice 通过把其自身定义替换为 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`（若其 `valid_shape` 窄于物理形状则后接 `tile.set_validshape`）来实例化：
+   - 按下面的消费者规则，某个消费者会实例化它（对于规范 3 参数 Vec slice，为惰性 textract 非恒等拷贝或地址未对齐的 `tile.col_expand_*` 操作数；对于已跟踪 4 参数或链式 Vec slice，为任意 `tile.col_expand_*` 操作数；对两者皆包括地址无法证明对齐的普通读 call 操作数、别名、循环初始值或 yield）；并且
+   - function 中没有任何地方可能写入它的存储。存储共享是用 union-find 在普通别名、继承源缓冲区的输出（视图与原地算子，从 registry 读取）以及循环 / if 合并上构建的等价类。写入指声明的函数式写效应、声明的回写操作数（`set_output_reuses_input`）、声明的 scratch 或按绝对索引寻址的目的地（`set_lane_invariant_arg`），或未注册 call 的任意操作数。
 
-   此后对该 slice 的所有引用都读取这个 extract，下面的消费者规则因此不再匹配它。slice 按程序顺序规划：已规划 slice 的链式 slice 会被重定基到该 extract 上（base = extract，偏移从链式 slice 自身的偏移重新开始），因为 extract 是一块新的稠密缓冲区——其对齐按这块缓冲区重新计算，而不是原来的根。
+   此后对该 slice 的所有引用都读取实例化后的结果，下面的消费者规则因此不再匹配它。slice 及其普通别名按程序顺序规划：已规划 slice（或已规划 slice 的普通别名）的链式 slice 会被重定基到该已规划结果上（base = 已规划结果，偏移从链式 slice 自身的偏移重新开始），因为 extract 是一块新的稠密缓冲区——其对齐按这块缓冲区重新计算，而不是原来的根。
 
 3. **改写消费者 (Rewrite consumers)** —— 对每个剩余的 slice：
    - **`tile.extract(slice, ir, ic, shape)`** → `tile.extract(base, ir + off_row, ic + off_col, shape)`。extract 直接读取 slice 的源 tile；当两个加数都是 `ConstInt` 时对索引加法做常量折叠。
    - **`tile.matmul` / `tile.matmul_acc` / `tile.matmul_bias` 的操作数**（仅 Mat slice） → 该操作数被替换为一个新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Left|Right)`——lhs 操作数用 `Left`，rhs 操作数用 `Right`。（`tile.matmul_acc` 的累加器操作数位于 `Acc`，永远不会是 Mat slice。）
-   - **`tile.col_expand_*` 的操作数**（仅 Vec slice） → 当惰性 `pto.textract` 不是恒等拷贝时——即偏移是动态的，或窗口在基 tile 中不连续（行数大于 1 *且* 比基 tile 窄）——该操作数被替换为一个新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`。两个操作数都会检查。常量偏移且窗口连续的 slice 保持原样。
-   - **普通 call 的操作数**（仅 Vec slice，位于 `AssignStmt` 或 `EvalStmt` 中） → 计算 `(base_byte_offset * 8 + (off_row * base_cols + off_col) * storage_bits) mod 256`。取模前会计入已知的具体 MemRef 字节偏移；内存规划哨兵值按对齐的根分配处理，而非常量基址偏移无法在静态证明。分析会沿普通别名、加减法及乘法追踪标量 SSA 定义，以证明动态倍数仍满足对齐。若结果非零或无法证明，则把操作数替换为新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`。`tile.slice` 自身会被跳过，以便剥离链式视图；`tile.extract` 使用上面的直接折叠规则。
-   - **SSA 逃逸 (SSA escape)**（仅 Vec slice） → 未对齐 slice 经过普通别名赋值时，在别名定义处进行物化。未对齐的循环初始值在进入循环前物化，并通过其 `IterArg` 替换；由 `yield` 携带的未对齐值则在 yield 前物化。这样别名和循环携带的 SSA 身份无法绕过普通 call 的查找。
+   - **`tile.col_expand_*` 的操作数**（仅 Vec slice） → 对于规范 3 参数 Vec slice，当惰性 `pto.textract` 不是恒等拷贝——即偏移是动态的，或窗口在基 tile 中不连续（行数大于 1 *且* 比基 tile 窄）——或地址无法证明按 32 字节对齐时，该操作数被替换为一个新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`；对齐且常量偏移连续的 3 参数窗口保持原样。对于已跟踪的满秩非转置 4 参数 Vec slice（以及链在其上的 3 参数 Vec slice 或普通 SSA 别名），该操作数一律替换为 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`（若缩小了有效区域则后接 `tile.set_validshape`）。两个操作数都会检查。
+   - **普通 call 的操作数**（仅 Vec slice——包括规范 3 参数、已跟踪 4 参数 / 链式 slice 及普通 SSA 别名——位于 `AssignStmt` 或 `EvalStmt` 中） → 计算 `(base_byte_offset * 8 + (off_row * base_cols + off_col) * storage_bits) mod 256`。取模前会计入已知的具体 MemRef 字节偏移；内存规划哨兵值按对齐的根分配处理，而非常量基址偏移无法在静态证明。分析会沿普通别名、加减法及乘法追踪标量 SSA 定义，以证明动态倍数仍满足对齐。若结果非零或无法证明，则把操作数替换为新的 `tile.extract(base, off_row, off_col, slice_shape, target_memory=Vec)`（若缩小了有效区域则后接 `tile.set_validshape`）。调用方可观测的写入目的地（如 `tile.write`、`tile.fillpad_inplace`）会被跳过，使写入仍作用于原别名视图。`tile.slice` 自身会被跳过，以便剥离链式视图；`tile.extract` 使用上面的直接折叠规则。
+   - **SSA 逃逸 (SSA escape)**（仅 Vec slice） → 未对齐的已跟踪 slice 经过普通别名赋值时，若其存储从未被写入则在别名定义处物化；若存储可能被写入，则别名保持零拷贝并传播来源，使各读取点按当前存储物化而写入仍落到根 tile。未对齐的循环初始值在进入循环前物化，并仅替换对应 `IterArg` 的初始值（保留循环体内对该 slice 的直接读取指向当前存储）；由 `yield` 携带的未对齐值则在 yield 前物化（存在尾部 `split_aiv` 区域时留在其中）。上述情形在有效区域缩小时均追加 `tile.set_validshape`。
 
    Vec 消费者规则只作用于第 2 步未规划的 slice——即其存储可能在定义与消费者之间被写入的 slice。此时只有放在消费者处的拷贝才能读到视图本应读到的内容。
 
@@ -82,7 +82,7 @@ program_canon = passes.canonicalize_tile_slice()(program)
    提取所需窗口。SSA 重命名和 `tile.set_validshape` 会保留父 tile 和字节偏移。
    转换按操作数的有效范围解码原始打包类型。
 
-4. **删除死 slice (Drop dead slices)** —— 收集剩余消费者后，逆序遍历切片定义。每个活跃切片将其父切片标记为活跃，随后删除未使用的窗口，包括带显式 FP4 有效范围的链式切片。
+4. **删除死 slice (Drop dead slices)** —— 收集剩余消费者后，逆序遍历已跟踪视图定义。每个活跃视图将其父视图标记为活跃，随后删除未使用的视图，包括规范切片、已跟踪的 4 参数 Vec 切片、已跟踪切片的普通 SSA 别名，以及带显式 FP4 有效范围的链式切片。
 
 本 pass 按函数运行。
 
@@ -365,7 +365,7 @@ stride，应放宽或删除该拒绝，而不是把它保留为长期规则。
 | 喂给 matmul 族操作数的 Mat-resident `tile.slice`（3 参数） | 替换为 `tile.extract(target_memory=Left\|Right)`；删除 slice |
 | 喂给 `tile.col_expand_*` 的动态偏移 Vec `tile.slice`（3 参数） | 替换为 `tile.extract(target_memory=Vec)`；删除 slice（#1640——地址退化到裸源基址） |
 | 喂给 `tile.col_expand_*` 的常量偏移**非连续** Vec `tile.slice`（多行 *且* 比基 tile 窄，如 `t[:, a:b]`） | 替换为 `tile.extract(target_memory=Vec)`；删除 slice（#2010——稠密重排会写在自己仍然存活的源上） |
-| 喂给 `tile.col_expand_*` 的常量偏移**连续** Vec `tile.slice`（3 参数；单行，或覆盖源的全部列） | 保持原样（惰性 textract 是安全的恒等拷贝；继续共享源缓冲区） |
+| 喂给 `tile.col_expand_*` 的常量偏移**连续**且可证明按 32 字节对齐的 Vec `tile.slice`（3 参数；单行，或覆盖源的全部列） | 保持原样（惰性 textract 是安全的恒等拷贝；继续共享源缓冲区） |
 | 喂给 `tile.col_expand_*` 的满秩非转置带显式 `valid_shape` 的 Vec `tile.slice`（4 参数，或链在其上的 3 参数 Vec slice） | 替换为 `tile.extract(target_memory=Vec)`（若缩小了有效区域则后接 `tile.set_validshape`）；删除 slice（避免 PTOAS 存储合并丢弃缩小后的 `valid_shape`，并避免无 MemRef 或参数承载 tile 产生未定义惰性目标） |
 | 喂给普通 call 读操作数、继承地址无法证明按 32 字节对齐的 Vec `tile.slice`（3 参数，或满秩非转置 4 参数 Vec slice 及其链） | 替换为 `tile.extract(target_memory=Vec)`（若缩小了有效区域则后接 `tile.set_validshape`）；删除 slice（#1789）。调用方可观测的写入目的地（如 `tile.write`、`tile.fillpad_inplace`）保留原别名视图 |
 | 喂给普通 call、继承地址可证明按 32 字节对齐的 Vec `tile.slice` | 保持原样；继续使用零拷贝 subview |
@@ -376,7 +376,7 @@ stride，应放宽或删除该拒绝，而不是把它保留为长期规则。
 | 其他带 `valid_shape`（非 Vec、降秩或转置）或 `drop_dims` 的 `tile.slice` | 普通改写会跳过这类 slice。若消费者为 col-expand，动态偏移或非连续窗口会触发 codegen 的 `INTERNAL_CHECK`。Acc 累加器检查使用每个窗口记录的物理基址和偏移 |
 | 用作 matmul **累加器**、且窗口既不覆盖父 tile 全部行范围、也不落在单个 16 列 block 内的 `Acc` `tile.slice` | **拒绝**并抛出 `ValueError`，错误信息给出切列的写法——MAD 没有目的地 stride，该写入会静默落到错误的行 tile 上（pto-isa#253）。操作数不必**就是**该 slice：循环 `IterArg` 携带、普通 SSA 别名，或保持形状的视图 / 原地算子都会被解析回同一窗口（见"把累加器操作数解析回它所指的窗口"） |
 | 其他位于 Left/Right/Acc 的 `tile.slice`，含**连续**的 Acc 累加器窗口 | 不处理（无匹配的消费者） |
-| 既无规范 slice 也无已跟踪的打包 FP4 ND 窗口的函数 | 完成 Acc 累加器检查后原样返回 |
+| 既无已跟踪切片、普通切片别名也无重索引视图的函数 | 完成 Acc 累加器检查后原样返回 |
 
 ## 参见
 

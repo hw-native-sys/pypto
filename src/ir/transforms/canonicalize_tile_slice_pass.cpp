@@ -64,8 +64,13 @@
 ///
 /// Whenever either condition fails, the operand is replaced by a fresh
 /// ``tile.extract(src, or, oc, shape, target_memory=Vec)`` — whose result gets
-/// its own non-inherited allocation — which removes the aliasing.  An
-/// identity-copy slice is left untouched so it keeps sharing the source buffer.
+/// its own non-inherited allocation — which removes the aliasing.  An aligned
+/// identity-copy 3-argument slice is left untouched so it keeps sharing the
+/// source buffer.  Full-rank, non-transposed 4-argument Vec slices carrying an
+/// explicit ``valid_shape`` (and 3-argument Vec slices or plain SSA aliases
+/// chained on them) are always materialized for ``tile.col_expand_*`` — and
+/// materialized when unaligned for ordinary read operands — with
+/// ``tile.set_validshape`` appended whenever the valid extent is narrowed.
 ///
 /// Finally, PTO vector instructions require their tile operands' base addresses
 /// to be 32-byte aligned.  A zero-copy Vec subview inherits
