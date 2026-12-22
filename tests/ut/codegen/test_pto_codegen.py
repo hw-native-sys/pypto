@@ -5335,6 +5335,177 @@ class Program:
     assert "pto.textract " not in mlir
 
 
+@pytest.mark.parametrize(
+    ("backend_type", "op", "dtype", "result"),
+    [
+        (BackendType.Ascend950, "quant", "FP32", "INT8"),
+        (BackendType.Ascend910, "dequant", "INT16", "FP32"),
+        (BackendType.Ascend950, "dequant", "INT16", "FP32"),
+    ],
+)
+def test_dn_quantization_source(tmp_path, backend_type, op, dtype, result):
+    """Only the source matrix changes layout. The coefficient columns retain their pitch."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 64], pl.{dtype}, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        scale: pl.Tensor[[16, 1], pl.FP32],
+        offset: pl.Tensor[[16, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 64], pl.{result}]],
+    ):
+        a = pl.{op}(x, scale{", offset" if op == "dequant" else ""})
+        out[0:16, 0:64] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    operation = _single_line(_get_mlir_lines(mlir), f"pto.t{op} ")
+    assert "blayout=row_major" in operation.split(">", 1)[0]
+    assert "cols=1," in operation and "blayout=col_major" in operation
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("sliced", [False, True])
+def test_gather_last_dim_dn_matrices(tmp_path, backend_type, sliced):
+    """Both DN loads need aligned storage. The gather must process only ten rows."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    rows = 18 if sliced else 10
+    source = "pl.slice(x, [10, 32], [2, 0])" if sliced else "x"
+    index = "pl.slice(idx, [10, 8], [2, 0])" if sliced else "idx"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[{rows}, 32], pl.FP32, pl.TensorView(stride=[1, {rows}], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[{rows}, 8], pl.INT32, pl.TensorView(stride=[1, {rows}], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[10, 8], pl.FP32]],
+    ):
+        a = pl.gather({source}, dim={1 if sliced else -1}, index={index})
+        out[0:10, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    assert mlir.count("pto.ttrans ") == 2
+    assert all("rows=16," in line for line in _find_lines(lines, "pto.tload "))
+    assert "blayout=col_major" not in _single_line(lines, "pto.tgather ")
+    assert "partition_tensor_view<10x8xf32>" in _single_line(lines, "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("rows,source", [(1, "x"), (10, "pl.abs(x)")])
+def test_gather_last_dim_dn_prefix(tmp_path, backend_type, rows, source):
+    """A strided row needs a DN load. A computed source can forward its adjacent ND result."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[{rows}, 8], pl.INT32],
+        out: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]],
+    ):
+        a = pl.gather({source}, dim=-1, index=idx)
+        out[0:{rows}, 0:8] = a
+""")
+    mlir = _generate_default_mlir(program)
+    assert mlir.count("pto.ttrans ") == 1
+    assert "blayout=col_major" not in _single_line(_get_mlir_lines(mlir), "pto.tgather ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("compare", [False, True])
+def test_dn_gather_mask_and_compare(tmp_path, backend_type, compare):
+    """Compare produces a pair of ND tiles. Preserve both tuple projections."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    operation = (
+        "a, c = pl.tile.gather_compare(t, pl.const(0.5, pl.FP32), tmp, cmp_mode='gt', out_cols=64, "
+        "count_dtype=pl.INT32)"
+        if compare
+        else "a = pl.tile.gather_mask(t, mask_pattern=pl.tile.MaskPattern.P0101)"
+    )
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 64], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, {64 if compare else 32}], pl.{"INT32" if compare else "FP32"}]],
+        counts: pl.Out[pl.Tensor[[1, 16], pl.INT32]],
+    ):
+        t = pl.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+        {"tmp = pl.tile.create([1, 8192], pl.UINT8)" if compare else ""}
+        {operation}
+        pl.store(a, [0, 0], out)
+        {"pl.store(c, [0, 0], counts)" if compare else ""}
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    assert mlir.count("pto.ttrans ") == 1
+    assert "blayout=col_major" not in _single_line(lines, "pto.tgather ")
+    assert len(_find_lines(lines, "pto.tstore ")) == (2 if compare else 1)
+    # PTOAS on A5 requires unsigned compare outputs, even for an ND input.
+    if find_ptoas_binary() is not None and (not compare or backend_type == BackendType.Ascend910):
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("mask", [False, True])
+def test_dn_scatter_reuses_converted_destination(tmp_path, backend_type, mask):
+    """The scatter must write into the same ND tile produced by the destination repair."""
+    backend.reset_for_testing()
+    backend.set_backend_type(backend_type)
+    operation = (
+        "pl.tile.scatter_mask(dst, src, mask_pattern=pl.tile.MaskPattern.P0101)"
+        if mask
+        else "pl.tile.scatter(dst, src, index)"
+    )
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[16, 16], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        idx: pl.Tensor[[16, 16], pl.INT32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ):
+        dst = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        src = pl.load(y, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        {"index = pl.load(idx, [0, 0], [16, 16], target_memory=pl.Mem.Vec)" if not mask else ""}
+        a = {operation}
+        pl.store(a, [0, 0], out)
+""")
+    mlir = _generate_default_mlir(program)
+    lines = _get_mlir_lines(mlir)
+    scatter = _single_line(lines, "pto.tscatter ")
+    assert "blayout=col_major" not in scatter
+    assert mlir.count("pto.ttrans ") == (2 if mask else 3)
+    dst = scatter.split("outs(", 1)[1].split(" :", 1)[0]
+    assert any(f"outs({dst} :" in line for line in _find_lines(lines, "pto.ttrans "))
+    assert f"ins({dst} :" in _single_line(lines, "pto.tstore ")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+
 def test_dn_tile_scalar_offsets_use_physical_rows():
     """Constant and dynamic coordinates use the padded pitch for both reads and writes."""
 

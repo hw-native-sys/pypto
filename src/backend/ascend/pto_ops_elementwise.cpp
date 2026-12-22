@@ -1225,6 +1225,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
 
   if (ShouldRegister(exclude_ops, "tile.dequant")) {
     backend.RegisterOp("tile.dequant")
+        .set_row_major_matrix()
         .f_check_support([pto_target](const CallPtr& op) { return CheckDequantSupport(pto_target, op); })
         .f_codegen([](const CallPtr& op, codegen::CodegenBase& codegen) {
           const auto support = AsPto(codegen).GetBackend().CheckOpSupport(op);
@@ -1291,15 +1292,19 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     });
   }
 
-  reg("tile.quant", [](const CallPtr& op, codegen::CodegenBase& codegen_base) {
-    auto& codegen = AsPto(codegen_base);
-    INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)
-        << "Internal error: tile.quant requires src, scale, and an optional offset";
-    const char* quant_type = op->args_.size() == 2 ? "INT8_SYM" : "INT8_ASYM";
-    codegen.Emit("pto.tquant " + GenerateInsOutsClause(op, codegen) + " {quant_type = #pto<quant_type " +
-                 quant_type + ">}");
-    return std::string("");
-  });
+  if (ShouldRegister(exclude_ops, "tile.quant")) {
+    auto reg_entry = backend.RegisterOp("tile.quant");
+    reg_entry.set_row_major_matrix();
+    reg_entry.f_codegen([](const CallPtr& op, codegen::CodegenBase& codegen_base) {
+      auto& codegen = AsPto(codegen_base);
+      INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)
+          << "Internal error: tile.quant requires src, scale, and an optional offset";
+      const char* quant_type = op->args_.size() == 2 ? "INT8_SYM" : "INT8_ASYM";
+      codegen.Emit("pto.tquant " + GenerateInsOutsClause(op, codegen) + " {quant_type = #pto<quant_type " +
+                   quant_type + ">}");
+      return std::string("");
+    });
+  }
 
   reg("tile.transpose", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileTransposeCodegenPTO(op, codegen);

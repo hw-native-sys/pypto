@@ -628,6 +628,67 @@ class Program:
         ]
         assert len(writes) == 1
 
+    def test_layout_move_refreshes_padding_and_consumers(self):
+        """The physical transpose drops the old pad descriptor on both sides of the assignment."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(self, x: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]):
+                a = pl.load(x, [0, 0], [16, 32], valid_shape=[12, 32], target_memory=pl.Mem.Vec)
+                p = pl.fillpad(a, pad_value=pl.PadValue.zero)
+                b = pl.tile.move(p, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.col_major)
+                pl.store(b, [0, 0], out)
+
+        after = _run_pass(Before)
+        func = after.get_function("repro")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        assignments = [stmt for stmt in func.body.stmts if isinstance(stmt, ir.AssignStmt)]
+        bound = next(stmt for stmt in assignments if stmt.var.name_hint == "b")
+        assert isinstance(bound.var.type, ir.TileType) and bound.var.type.tile_view is not None
+        assert bound.var.type.tile_view.pad == pl.PadValue.null
+        ir.assert_structural_equal(bound.var.type, bound.value.type)
+        # The ND store needs a second conversion. Its view must read the updated binding.
+        assert any(
+            isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == ir.get_op("tile.transpose_view").name
+            and stmt.value.args[0] is bound.var
+            for stmt in assignments
+        )
+        ir.assert_structural_equal(_run_pass(after), after)
+
+    @pytest.mark.parametrize("assigned", [False, True])
+    def test_scatter_updates_original_dn_destination(self, assigned):
+        """A later read of the destination must observe the scatter, even without a result binding."""
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[16, 32], pl.FP32, pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN)],
+        y: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ):
+        dst = pl.load(x, [0, 0], [16, 32], target_memory=pl.Mem.Vec)
+        src = pl.load(y, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        {"b = " if assigned else ""}pl.tile.scatter_mask(dst, src, mask_pattern=pl.tile.MaskPattern.P0101)
+        pl.store(dst, [0, 0], out)
+""")
+        after = _run_pass(program)
+        func = after.get_function("kernel")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        writes = [
+            stmt.value
+            for stmt in func.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == ir.get_op("tile.assemble").name
+        ]
+        assert len(writes) == 1 and isinstance(writes[0].args[0], ir.Var)
+        assert writes[0].args[0].name_hint == "dst"
+        ir.assert_structural_equal(_run_pass(after), after)
+
     def test_flat_unary_chain_stops_at_branch(self):
         """Even a single use in a nested block cannot elide the outer DN binding."""
 

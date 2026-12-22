@@ -471,7 +471,8 @@ static TypePtr DeduceTileGatherCompareType(const std::vector<ExprPtr>& args,
 
   TileView dst_view;
   dst_view.valid_shape = {valid_rows, out_cols_expr};
-  InheritTileViewLayout(dst_view, src_type);
+  // TGATHER writes indices in row order regardless of the source layout.
+  dst_view.blayout = TileLayout::row_major;
   std::vector<ExprPtr> dst_shape = {rows_expr, out_cols_expr};
   auto dst_type = std::make_shared<TileType>(dst_shape, DataType::INT32, std::nullopt, dst_view);
 

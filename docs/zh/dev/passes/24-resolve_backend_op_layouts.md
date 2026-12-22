@@ -42,13 +42,13 @@ program = repair(program)
 | 线性运算的列向量 `[N, 1]` | 先 reshape 成 `[1, N]`，若运算保持形状再将结果 reshape 回去 |
 | 其他布局约束，包括分形 tile | 沿用已有的 `tile.move` 路径 |
 
-由于 `FlattenTileNdTo2D` 已执行，本 Pass 为每次物理转置创建与输入形状一致的临时缓冲区。视图同时交换有效范围和物理形状。显式调用 `tile.move` 在 Vec 内转换 ND/DN 布局时也采用同一转换方式。
+由于 `FlattenTileNdTo2D` 已执行，本 Pass 为每次物理转置创建与输入形状一致的临时缓冲区。视图同时交换有效范围和物理形状。显式调用 `tile.move` 在 Vec 内转换 ND/DN 布局时也采用同一转换方式。结果变量及其使用处采用新 tile 的描述信息，包括物理转置后的填充模式。
 
 当输出声明了 `pl.MemRef` 时，物理转置直接写入指定的槽位，后续转置视图和类型重解释视图共享该存储。普通 `[N, 1]` 目标张量隐式使用 DN 描述符，因此已经按 DN 存放的 INT64 或 UINT64 列向量可以直接写回。
 
 同一次调用中的重复操作数共享一次转换。若修复后的结果没有显式分配存储，且只用于写回，则 ND 写回直接读取行优先的结果，DN 写回仍使用原布局。
 
-同一基本块内相邻的 `tile.exp`、`tile.sqrt` 和 `tile.abs` 赋值语句也可以复用 ND 结果。前后两个算子的输入和输出都必须要求行优先。中间结果必须是仅使用一次且未显式分配存储的非分形 Vec 矩阵。复用的 ND 结果必须保持相同的数据类型、形状和有效范围。例如，对 ND 矩阵执行 `transpose_view → exp → sqrt → abs` 时，只需在 `exp` 前物理转置一次，写回 DN 时才需要第二次转置。中间结果有其他用途、两条赋值之间有其他语句或跨越控制流边界时，保留该处的布局转换。
+同一基本块内相邻的 `tile.exp`、`tile.sqrt` 和 `tile.abs` 赋值语句也可以复用 ND 结果。前后两个算子的输入和输出都必须要求行优先。中间结果必须是仅使用一次且未显式分配存储的非分形 Vec 矩阵。复用的 ND 结果必须保持相同的数据类型、形状和有效范围。例如，对 ND 矩阵执行 `transpose_view → exp → sqrt → abs` 时，只需在 `exp` 前物理转置一次，写回 DN 时才需要第二次转置。若相邻的 `tile.move` 请求形状和有效范围相同且未绑定存储的 ND 矩阵，也可以直接复用这一结果。这样 `gather(abs(x), dim=-1, index=idx)` 就可以省去转回 DN 再转为 ND 的两次转换。中间结果有其他用途、两条赋值之间有其他语句或跨越控制流边界时，保留该处的布局转换。
 
 对于 FIFO 消费者，视图在物理转置读取前始终引用弹出的槽位。`SplitVectorKernel` 在空回放分支中保留握手并跳过物理转置。
 
@@ -132,6 +132,14 @@ class After:
 Layout 约束通过 `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` 在 `src/backend/ascend/pto_ops_elementwise.cpp` 中按 op 注册（如 `RowMajorOps()` 列表中的 row-major elementwise op、`tile.cast`、`tile.rsqrt`、`tile.cmps`、`tile.sort32`、`tile.mscatter` 等）。
 
 `CheckSimpleOpLayoutClassified` 要求 `kSimpleOps` 中的每个条目恰好对应一种布局规则。`set_row_major_matrix()` 只约束非分形 Vec 矩阵，保留广播系数和归约结果的轴方向。
+
+自定义注册的算子也使用这些规则。`tile.quant` 和 `tile.dequant` 要求源矩阵为 ND，缩放和偏移系数列保留原布局。掩码和比较两种 gather 都读取 ND 矩阵，比较形式将索引和计数分别写入两个行优先的 tile。
+
+沿最后一维执行二维 `tensor.gather` 时，编译器在展开逐行切片或计算扁平索引前处理 DN 矩阵。加载时对齐物理存储，每个 DN 操作数只转换一次，输出形状按索引的逻辑形状确定。
+
+两种 scatter 都会原地更新 ND 目标。如果其他使用处或显式分配的存储能观察到原 DN 目标，Pass 会将结果转回 DN 并写入原目标。仅使用一次且未绑定存储的加载结果可以省去这次写回。
+
+简单算子表使用以下分类。
 
 | 集合 | 含义 | 示例 |
 | ---- | ---- | ---- |

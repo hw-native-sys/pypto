@@ -42,7 +42,7 @@ The pass counts uses of each SSA result, then rewrites calls in assignments and 
 | Column vector `[N, 1]` for a linear op | Reshape to `[1, N]`, then reshape the result back when the operation preserves shape |
 | Other layout constraints, including boxed tiles | Use the existing `tile.move` route |
 
-The pass provides source-shaped scratch for each physical transpose because `FlattenTileNdTo2D` has already run. The views swap valid extents as well as the physical shape. An explicit Vec-to-Vec `tile.move` that changes ND/DN layout uses the same conversion.
+The pass provides source-shaped scratch for each physical transpose because `FlattenTileNdTo2D` has already run. The views swap valid extents as well as the physical shape. An explicit Vec-to-Vec `tile.move` that changes ND/DN layout uses the same conversion. The result variable and its users take the new tile descriptor, including the physical transpose's padding mode.
 
 When an output has a declared `pl.MemRef`, the physical transpose writes to that slot. Subsequent transpose and reinterpret views alias it. Ordinary `[N, 1]` tensor destinations use an implicit DN descriptor, so an INT64 or UINT64 column already in DN needs no conversion.
 
@@ -52,7 +52,7 @@ The result is viewed again as the original FP8 type. Both views alias storage, s
 
 Repeated operands in one call share a conversion. When a repaired result has no explicit allocation and all its users are stores, ND stores read the row-major result directly. A DN store still gets the original layout.
 
-Adjacent `tile.exp`, `tile.sqrt` and `tile.abs` assignments in the same block can also share ND results. Both operations must require row-major input and output. The intermediate must be a flat Vec matrix with one use and no explicit allocation. Its ND replacement must preserve the dtype, shape and valid extents. For example, `transpose_view → exp → sqrt → abs` on an ND matrix needs one physical transpose before `exp` and a second only for a DN destination. An additional use, an intervening statement or a control-flow boundary prevents forwarding across that edge.
+Adjacent `tile.exp`, `tile.sqrt` and `tile.abs` assignments in the same block can also share ND results. Both operations must require row-major input and output. The intermediate must be a flat Vec matrix with one use and no explicit allocation. Its ND replacement must preserve the dtype, shape and valid extents. For example, `transpose_view → exp → sqrt → abs` on an ND matrix needs one physical transpose before `exp` and a second only for a DN destination. An adjacent `tile.move` that requests an unbound ND matrix of the same shape and valid extent can also take this result directly. This saves a round trip through DN for `gather(abs(x), dim=-1, index=idx)`. An additional use, an intervening statement or a control-flow boundary prevents forwarding across that edge.
 
 In a FIFO consumer the views stay connected to the popped slot until the physical transpose reads them. `SplitVectorKernel` keeps the handshakes and skips the transpose on the empty replay lane.
 
@@ -133,6 +133,14 @@ class After:
 Layout constraints are registered per op via `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` in `src/backend/ascend/pto_ops_elementwise.cpp` (e.g. row-major elementwise ops listed in `RowMajorOps()`, `tile.cast`, `tile.rsqrt`, `tile.cmps`, `tile.sort32`, `tile.mscatter`, ...).
 
 `CheckSimpleOpLayoutClassified` requires exactly one layout rule for each entry in `kSimpleOps`. The `set_row_major_matrix()` rule applies only to flat Vec matrices and preserves the axes of broadcast coefficients and reduction results.
+
+Custom registrations also use these rules. `tile.quant` and `tile.dequant` require ND source matrices and keep the scale and offset columns in their original layouts. Mask and compare gathers read ND matrices. Compare gather writes indices and counts into separate row-major tiles.
+
+The compiler prepares DN matrices for a two-dimensional `tensor.gather` on the last axis before expanding it into row slices or flat index arithmetic. It aligns physical loads, converts each DN operand once and uses the logical index shape for the output.
+
+Both scatter forms update their ND destination in place. When another use or an explicit allocation can observe the original DN destination, the pass writes the converted result back to that destination. An unbound, single-use load needs no writeback.
+
+The simple operator table uses the following classifications.
 
 | Set | Meaning | Examples |
 | --- | ------- | -------- |

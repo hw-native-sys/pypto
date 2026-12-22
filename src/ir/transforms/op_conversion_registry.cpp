@@ -1982,7 +1982,7 @@ void OpConversionRegistry::RegisterGatherOps() {
             // materialize_src_contig) so the flat-index gather addresses it
             // correctly. TensorType sources are already contiguous (tile.load).
             VarPtr gather_src = inp_full;
-            if (As<TileType>(input->GetType())) {
+            if (As<TileType>(input->GetType()) && !context.packed_tiles.count(input)) {
               gather_src = materialize_src_contig(inp_full, I0, S1, input_dtype, "gather_src");
             }
             auto idx_sh = MakeShapeTuple({make_idx(I0), make_idx(K)}, span);

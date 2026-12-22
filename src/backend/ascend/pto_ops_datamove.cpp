@@ -1684,30 +1684,32 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
         .set_output_layout(ir::TileLayout::row_major);
   }
 
-  // tile.gather_mask (TGATHER mask form): only src operand + maskPattern attribute
-  reg("tile.gather_mask", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeGatherMaskCodegenPTO(op, codegen);
-  });
-  // tile.gather_compare (TGATHER compare form, two outputs):
-  // 3-input op returning TupleType{dst, cdst}; outs() bound to downstream
-  // TupleGetItemExpr consumers (parser desugars `dst, cdst = ...`).
-  reg("tile.gather_compare", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeGatherCompareCodegenPTO(op, codegen);
-  });
+  // TGATHER operates on row-major matrices. The compare form also
+  // returns a separate, contiguous row of counts.
+  if (ShouldRegister(exclude_ops, "tile.gather_mask")) {
+    backend.RegisterOp("tile.gather_mask").set_row_major_matrix().f_codegen(MakeGatherMaskCodegenPTO);
+  }
+  if (ShouldRegister(exclude_ops, "tile.gather_compare")) {
+    backend.RegisterOp("tile.gather_compare").set_row_major_matrix().f_codegen(MakeGatherCompareCodegenPTO);
+  }
   // The paired scale address is emitted on alloc_tile.
   for (const auto* name : {"tile.bind_scale_addr", "tile.tget_scale_addr"}) {
     reg(name, [](const ir::CallPtr&, codegen::CodegenBase&) -> std::string { return {}; });
   }
-  // tile.scatter (TSCATTER index form, DPS): 3-input op (dst, src, indexes).
-  reg("tile.scatter", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeScatterCodegenPTO(op, codegen);
-  });
-  // tile.scatter_mask (DPS): 2-input op (dst, src) + maskPattern attr. PyPTO
-  // codegen form lowered to a pto.tscatter mask emission — not a distinct ISA
-  // instruction (see MakeScatterMaskCodegenPTO).
-  reg("tile.scatter_mask", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeScatterMaskCodegenPTO(op, codegen);
-  });
+  // Both TSCATTER forms read the old destination and write back to it.
+  if (ShouldRegister(exclude_ops, "tile.scatter")) {
+    backend.RegisterOp("tile.scatter")
+        .set_row_major_matrix()
+        .set_input_layout(1, ir::TileLayout::row_major)
+        .set_input_layout(2, ir::TileLayout::row_major)
+        .f_codegen(MakeScatterCodegenPTO);
+  }
+  if (ShouldRegister(exclude_ops, "tile.scatter_mask")) {
+    backend.RegisterOp("tile.scatter_mask")
+        .set_row_major_matrix()
+        .set_input_layout(1, ir::TileLayout::row_major)
+        .f_codegen(MakeScatterMaskCodegenPTO);
+  }
 
   // tile.mrgsort_format2 (TMRGSORT format2): all inputs and output must be row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.mrgsort_format2")) {

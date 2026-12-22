@@ -24,6 +24,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/flat_vec_layout.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir {
@@ -54,7 +55,8 @@ TypePtr DeduceQuantType(const std::vector<ExprPtr>& args) {
   CHECK(args.size() == 2 || args.size() == 3) << "tile.quant requires src, scale, and an optional offset";
   auto src = CheckQuantInput(args[0], "source");
   const auto src_view = tile_view_semantics::GetEffectiveTileView(*src);
-  CHECK_SPAN(tile_view_semantics::TileLayoutSpec::From(src_view).IsND(), args[0]->span_)
+  CHECK_SPAN(tile_view_semantics::TileLayoutSpec::From(src_view).IsND() || IsFlatVecMatrix(*src),
+             args[0]->span_)
       << "tile.quant requires a row-major unboxed source tile";
   const auto physical_cols = As<ConstInt>(src->shape_[1]);
   constexpr int kDestinationRowAlignment = 32;

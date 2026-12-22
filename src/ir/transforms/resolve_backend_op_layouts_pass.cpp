@@ -186,6 +186,14 @@ bool IsRowMajorUnary(const CallPtr& call) {
          RequiresRowMajor(spec->output_layout);
 }
 
+// The ND temporary must represent the same logical tile, including a
+// partial tile's valid extents. A reshape or a boxed result cannot substitute.
+bool CanForwardND(const TileTypePtr& original, const TileTypePtr& repaired) {
+  return original && repaired && IsFlatVecMatrix(*repaired) && IsRowMajor(repaired) &&
+         original->dtype_ == repaired->dtype_ && PhysicalShapesEqual(original->shape_, repaired->shape_) &&
+         ValidExtentsEqual(GetValidShape(original), GetValidShape(repaired));
+}
+
 // Count all uses before dropping a DN binding. A later alias or yield can
 // still require that binding even if the very next operation consumes ND.
 class LayoutUses : public IRVisitor {
@@ -194,7 +202,8 @@ class LayoutUses : public IRVisitor {
     size_t total = 0;
     size_t stores = 0;
     size_t nd_stores = 0;
-    bool feeds_next_unary = false;
+    bool feeds_next_nd = false;
+    bool fresh_load = false;
   };
 
   Counts Get(const VarPtr& var) const {
@@ -211,18 +220,27 @@ class LayoutUses : public IRVisitor {
     for (const auto& stmt : op->stmts_) {
       auto assign = As<AssignStmt>(stmt);
       auto call = assign ? As<Call>(assign->value_) : nullptr;
-      if (IsRowMajorUnary(call)) {
-        if (previous && call->args_[0] == previous) uses_[previous.get()].feeds_next_unary = true;
-        previous = assign->var_;
-      } else {
-        previous.reset();
+      const bool unary = IsRowMajorUnary(call);
+      if (previous && call && call->args_.size() == 1 && call->args_[0] == previous) {
+        // A gather bridge may request ND immediately after an ND unary op.
+        // Forward only into an unbound, shape-preserving conversion.
+        const auto target = As<TileType>(assign->var_->GetType());
+        uses_[previous.get()].feeds_next_nd =
+            unary || (IsOp(call, "tile.move") && target && !target->memref_ &&
+                      CanForwardND(As<TileType>(previous->GetType()), target));
       }
+      previous = unary ? assign->var_ : nullptr;
       VisitStmt(stmt);
     }
   }
 
   void VisitVarLike_(const VarPtr& var) override { ++uses_[var.get()].total; }
-  void VisitStmt_(const AssignStmtPtr& op) override { VisitValue(op->value_); }
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (auto call = As<Call>(op->value_); call && IsOp(call, "tile.load")) {
+      uses_[op->var_.get()].fresh_load = true;
+    }
+    VisitValue(op->value_);
+  }
   void VisitStmt_(const EvalStmtPtr& op) override { VisitValue(op->expr_); }
   void VisitValue(const ExprPtr& value) {
     if (auto call = As<Call>(value); call && IsOp(call, "tile.store") && !call->args_.empty()) {
@@ -245,10 +263,11 @@ class BackendLayoutRepairMutator : public IRMutator {
                                 static_cast<int>(temp_var_id_++));
   }
 
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+  StmtPtr VisitStmt_(const AssignStmtPtr& original) override {
+    auto op = As<AssignStmt>(IRMutator::VisitStmt_(original));
     auto call = As<Call>(op->value_);
     if (!call) {
-      return IRMutator::VisitStmt_(op);
+      return op;
     }
 
     std::vector<StmtPtr> rewritten;
@@ -268,9 +287,21 @@ class BackendLayoutRepairMutator : public IRMutator {
       const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
       if (src && IsFlatVecMatrix(*src) &&
           !tile_view_semantics::GetEffectiveTileLayout(*src).SameOrder(target_layout)) {
+        auto nd = nd_results_.find(AsVarLike(call->args_[0]).get());
+        if (nd != nd_results_.end()) {
+          var_remap_[op->var_.get()] = nd->second;
+          return MakeSeqOrSingle({}, op->span_);
+        }
         auto replacement = MutableCopy(op);
         replacement->value_ = ConvertFlatVec(call->args_[0], target_layout.blayout, rewritten, call->span_,
                                              result_tile_type->memref_);
+        // TTRANS creates a fresh tile. In particular it does not carry a
+        // fillpad descriptor through the physical write. Keep all uses of
+        // the binding in sync with the new view and retain any explicit slot.
+        auto type =
+            CloneTypeWithMemRef(replacement->value_->GetType(), result_tile_type->memref_, MemorySpace::Vec);
+        replacement->var_ = std::make_shared<Var>(op->var_->name_hint_, type, op->var_->span_);
+        var_remap_[op->var_.get()] = replacement->var_;
         rewritten.push_back(replacement);
         return MakeSeqOrSingle(std::move(rewritten), op->span_);
       }
@@ -278,7 +309,16 @@ class BackendLayoutRepairMutator : public IRMutator {
 
     auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
     if (!layout_spec || !NeedsRepair(call, result_tile_type, *layout_spec)) {
-      return IRMutator::VisitStmt_(op);
+      return op;
+    }
+
+    // Compare-form gather writes two row-major outputs. Only its source
+    // needs repair, and the workspace and tuple projections stay unchanged.
+    if (IsOp(call, "tile.gather_compare")) {
+      auto replacement = MutableCopy(op);
+      replacement->value_ = RepairInputs(call, *layout_spec, op->var_->name_hint_, false, rewritten);
+      rewritten.push_back(replacement);
+      return MakeSeqOrSingle(std::move(rewritten), op->span_);
     }
 
     INTERNAL_CHECK_SPAN(result_tile_type, op->span_)
@@ -311,6 +351,13 @@ class BackendLayoutRepairMutator : public IRMutator {
              "declaration and its type deduction disagree.";
     }
 
+    if (auto write = RestoreDestination(call, repaired_call, rewritten)) {
+      auto replacement = MutableCopy(op);
+      replacement->value_ = write;
+      rewritten.push_back(replacement);
+      return MakeSeqOrSingle(std::move(rewritten), op->span_);
+    }
+
     if (NeedsOutputRepair(result_tile_type, *layout_spec)) {
       // Type deduction on the rebuilt call may leave its memory unspecified.
       // Memory inference has already run, so keep the resolved Vec space.
@@ -324,11 +371,11 @@ class BackendLayoutRepairMutator : public IRMutator {
       if (flat) {
         const auto uses = uses_.Get(op->var_);
         const bool stores_only = uses.stores == uses.total && uses.nd_stores > 0;
-        const bool unary_only = uses.total == 1 && uses.feeds_next_unary &&
+        const bool forward_nd = uses.total == 1 && uses.feeds_next_nd &&
                                 CanForwardND(result_tile_type, As<TileType>(row_major_var->GetType()));
-        if (!result_tile_type->memref_ && (stores_only || unary_only)) {
+        if (!result_tile_type->memref_ && (stores_only || forward_nd)) {
           nd_results_.emplace(op->var_.get(), row_major_var);
-          if (unary_only || uses.nd_stores == uses.total) {
+          if (forward_nd || uses.nd_stores == uses.total) {
             return MakeSeqOrSingle(std::move(rewritten), op->span_);
           }
         }
@@ -353,10 +400,11 @@ class BackendLayoutRepairMutator : public IRMutator {
     return MakeSeqOrSingle(std::move(rewritten), op->span_);
   }
 
-  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
+  StmtPtr VisitStmt_(const EvalStmtPtr& original) override {
+    auto op = As<EvalStmt>(IRMutator::VisitStmt_(original));
     auto call = As<Call>(op->expr_);
     if (!call) {
-      return IRMutator::VisitStmt_(op);
+      return op;
     }
 
     std::vector<StmtPtr> rewritten;
@@ -368,24 +416,21 @@ class BackendLayoutRepairMutator : public IRMutator {
     }
     auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
     if (!layout_spec || !NeedsInputRepair(call, *layout_spec)) {
-      return IRMutator::VisitStmt_(op);
+      return op;
     }
 
     auto replacement = MutableCopy(op);
-    replacement->expr_ = RepairInputs(call, *layout_spec, "layout_fix", true, rewritten);
+    auto repaired = RepairInputs(call, *layout_spec, "layout_fix", true, rewritten);
+    if (auto write = RestoreDestination(call, repaired, rewritten)) {
+      Bind(write, NextTempName("layout", {"writeback"}), rewritten);
+      return MakeSeqOrSingle(std::move(rewritten), op->span_);
+    }
+    replacement->expr_ = repaired;
     rewritten.push_back(std::move(replacement));
     return MakeSeqOrSingle(std::move(rewritten), op->span_);
   }
 
  private:
-  // The ND temporary must represent the same logical tile, including a
-  // partial tile's valid extents. A reshape or a boxed result cannot substitute.
-  static bool CanForwardND(const TileTypePtr& original, const TileTypePtr& repaired) {
-    return repaired && IsFlatVecMatrix(*repaired) && IsRowMajor(repaired) &&
-           original->dtype_ == repaired->dtype_ && PhysicalShapesEqual(original->shape_, repaired->shape_) &&
-           ValidExtentsEqual(GetValidShape(original), GetValidShape(repaired));
-  }
-
   static CallPtr InVec(const CallPtr& call, const std::optional<MemRefPtr>& memref = std::nullopt) {
     auto type = CloneTypeWithMemRef(call->GetType(), memref, MemorySpace::Vec);
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
@@ -436,6 +481,26 @@ class BackendLayoutRepairMutator : public IRMutator {
     if (target == TileLayout::row_major) return transposed;
     auto data = Bind(transposed, NextTempName("layout", {"transposed"}), stmts);
     return registry.Create("tile.transpose_view", {data}, span);
+  }
+
+  // A destination-passing operation must both reuse its ND argument at
+  // codegen and make the update visible through aliases of the original DN
+  // destination. A fresh, single-use load has no other readers to update.
+  CallPtr RestoreDestination(const CallPtr& call, const CallPtr& repaired, std::vector<StmtPtr>& stmts) {
+    auto& registry = OpRegistry::GetInstance();
+    const auto reuse = registry.GetEntry(call->op_->name_).GetOutputReusesInputArg();
+    if (!reuse || call->args_[*reuse] == repaired->args_[*reuse]) return nullptr;
+    const auto& dst = call->args_[*reuse];
+    const auto type = As<TileType>(dst->GetType());
+    if (!type || !IsFlatVecMatrix(*type)) return nullptr;
+    const auto uses = uses_.Get(AsVarLike(dst));
+    if (uses.fresh_load && uses.total == 1 && !type->memref_) return nullptr;
+
+    auto result = Bind(repaired, NextTempName("layout", {"updated"}), stmts);
+    auto dn = ConvertFlatVec(result, TileLayout::col_major, stmts, call->span_);
+    auto value = Bind(dn, NextTempName("layout", {"restored"}), stmts);
+    return registry.Create("tile.assemble",
+                           {dst, value, tile_conversion_utils::MakeZeroOffsets(2, call->span_)}, call->span_);
   }
 
   CallPtr RepairInputs(const CallPtr& call, const backend::BackendTileLayoutSpec& spec,

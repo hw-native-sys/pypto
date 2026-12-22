@@ -1292,7 +1292,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
         call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0), gm_reshape);
 
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    PrepareFlatGatherOperands(As<Call>(op->value_), bridged_args, bridge_stmts);
+    PrepareGatherOperands(As<Call>(op->value_), bridged_args, bridge_stmts);
     ReconcileSharedVectorOperands(op->var_, As<Call>(op->value_), bridged_args, bridge_stmts);
     auto conv_result =
         ConvertLowPrecisionProducer(*entry, op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
@@ -1345,7 +1345,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->expr_), 0));
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    PrepareFlatGatherOperands(As<Call>(op->expr_), bridged_args, bridge_stmts);
+    PrepareGatherOperands(As<Call>(op->expr_), bridged_args, bridge_stmts);
     auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
 
     std::vector<StmtPtr> stmts;
@@ -1409,50 +1409,74 @@ class TensorToTileMutator : public TypePropagatingMutator {
     }
   }
 
-  // A tensor slice may already have become a padded DN Vec tile. Use the
-  // original argument types to distinguish it from an explicit index tile,
-  // which must still satisfy the flat gather contract on its own.
-  void PrepareFlatGatherOperands(const CallPtr& original, std::vector<ExprPtr>& args,
-                                 std::vector<StmtPtr>& stmts) {
-    if (!IsOp(original, "tensor.gather") || original->HasKwarg("dim") || args.size() != 2) return;
+  // Gather expands into row slices or flat offsets before layout resolution.
+  // Normalize DN matrices before either expansion sees their physical pitch.
+  void PrepareGatherOperands(const CallPtr& original, std::vector<ExprPtr>& args,
+                             std::vector<StmtPtr>& stmts) {
+    if (!IsOp(original, "tensor.gather") || args.size() != 2) return;
     const auto& span = original->span_;
-    if (AsTensorTypeLike(original->args_[0]->GetType())) {
-      auto packed = tile_conversion_utils::EnsureRowMajorMatrix(args[0], "gather_src_nd", stmts, span);
-      if (packed != args[0]) {
-        // The physical transpose writes a fresh contiguous matrix.
-        conversion_context_.packed_tiles.insert(packed);
-        args[0] = packed;
-      }
+    const bool has_dim = original->HasKwarg("dim");
+    const auto index = AsTensorTypeLike(original->args_[1]->GetType());
+    if (has_dim) {
+      const int dim = original->GetKwarg<int>("dim");
+      if (!index || index->shape_.size() != 2 || (dim != -1 && dim != 1)) return;
     }
 
-    const auto logical = AsTensorTypeLike(original->args_[1]->GetType());
-    if (!logical) return;
-    auto& index = args[1];
     auto emit = [&](const CallPtr& call, const std::string& name) {
       auto var = std::make_shared<Var>(name, call->GetType(), span);
       stmts.push_back(std::make_shared<AssignStmt>(var, call, span));
       return var;
     };
-    if (auto tensor = AsTensorTypeLike(index->GetType())) {
-      const auto physical = LoadStorageShape(*tensor, tensor->shape_, {MemorySpace::Vec}, span);
-      index = emit(op_registry_.Create("tile.load",
-                                       {index, MakeZeroOffsets(2, span), MakeShapeTuple(physical, span),
-                                        MakeShapeTuple(GetValidShape(tensor), span)},
+    for (size_t i = 0; i < args.size(); ++i) {
+      // Explicit tiles must still satisfy the flat gather contract themselves.
+      const auto logical = AsTensorTypeLike(original->args_[i]->GetType());
+      if (!logical || logical->shape_.size() != 2) continue;
+      auto& arg = args[i];
+      const std::string name = i == 0 ? "gather_src" : "gather_idx";
+      if (auto tensor = AsTensorTypeLike(arg->GetType())) {
+        // Flat gather reads its GM source directly. With dim, only DN
+        // operands need staging before row addressing, even for a loop
+        // over single rows: TLOAD cannot load a DN partition into an ND row.
+        if (!has_dim && i == 0) continue;
+        if (has_dim && (!tensor->tensor_view_ || tensor->tensor_view_->layout != TensorLayout::DN)) continue;
+        auto valid = GetValidShape(tensor);
+        auto shape = tensor->shape_;
+        if (has_dim && i == 0) {
+          // Only the rows covered by the index are read.
+          shape[0] = index->shape_[0];
+          valid[0] = shape[0];
+        }
+        auto physical = LoadStorageShape(*tensor, shape, {MemorySpace::Vec}, span);
+        // A single requested row still has the full DN column pitch in GM.
+        // Give TLOAD a DN matrix descriptor even for this short window.
+        if (has_dim && IsConstValue(shape[0], 1) && !IsConstValue(shape[1], 1)) {
+          const auto bytes = static_cast<int64_t>(tensor->dtype_.GetByte());
+          physical = BoxCubeMAxis(shape, 32 / bytes, 0, span);
+        }
+        arg = emit(op_registry_.Create("tile.load",
+                                       {arg, MakeZeroOffsets(2, span), MakeShapeTuple(physical, span),
+                                        MakeShapeTuple(valid, span)},
                                        {{"target_memory", MemorySpace::Vec}}, span),
-                   "gather_idx");
-    }
-    auto nd = tile_conversion_utils::EnsureRowMajorMatrix(index, "gather_idx_nd", stmts, span);
-    if (nd == index) return;
-    index = nd;
-    // Gather derives its output shape from the index. Remove storage-only
-    // rows after conversion, when a prefix of ND rows is contiguous.
-    const auto tile = As<TileType>(nd->GetType());
-    if (!AreExprVectorsEqual(tile->shape_, logical->shape_)) {
-      index = emit(op_registry_.Create("tile.slice",
+                   name);
+      }
+      auto nd = tile_conversion_utils::EnsureRowMajorMatrix(arg, name + "_nd", stmts, span);
+      if (nd == arg) continue;
+      arg = nd;
+      if (i == 0) {
+        // TTRANS writes a contiguous matrix even when its input was a view.
+        conversion_context_.packed_tiles.insert(nd);
+        continue;
+      }
+      // The index determines the output shape. Drop storage-only rows after
+      // the transpose, when a prefix of ND rows is contiguous.
+      const auto tile = As<TileType>(nd->GetType());
+      if (!AreExprVectorsEqual(tile->shape_, logical->shape_)) {
+        arg = emit(op_registry_.Create("tile.slice",
                                        {nd, MakeShapeTuple(logical->shape_, span), MakeZeroOffsets(2, span),
                                         MakeShapeTuple(GetValidShape(tile), span)},
                                        span),
-                   "gather_idx_window");
+                   name + "_window");
+      }
     }
   }
 
@@ -1956,6 +1980,13 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (default_compute && var && (!req || consumer_collector_.HasVectorUse(var.get())) &&
         (IsLowPrecisionPayload(tensor_type->dtype_) ||
          consumer_collector_.NeedsLowPrecisionStorage(var.get()))) {
+      req = ConsumerSpaceReq{MemorySpace::Vec};
+    }
+    // A known Vec compute input needs its DN pitch at type deduction time.
+    // Otherwise an intermediate such as abs(x) looks ND until memory
+    // inference, after gather has already expanded into row slices.
+    if (default_compute && !req && var && consumer_collector_.HasVectorUse(var.get()) &&
+        DnVecLoadRowAlignment(*tensor_type, tensor_type->shape_) > 1) {
       req = ConsumerSpaceReq{MemorySpace::Vec};
     }
     // There is no GM -> Acc load. Keep the natural load so memory inference
