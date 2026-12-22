@@ -32,14 +32,12 @@ namespace dsa {
  * semantic aliases have been materialized: each buffer belongs to one fixed
  * memory pool and has one conservative half-open lifetime. Correctness
  * constraints are hard. A reuse penalty is activated when two lifetime-
- * compatible buffers occupy overlapping byte ranges.
+ * compatible buffers occupy overlapping byte ranges. The weight may be per
+ * pair or per byte of intersection.
  *
- * For n buffers, R configured orders, W paired windows and a bounded
- * number of reserved ranges per pool, constructive search takes
- * O(R * (n^2 + W) log(n + W)). Each order sweeps sorted hard and soft
- * boundaries. The explicit conflict graph can itself have O(n^2) edges.
- * If every constructive order fails, a feasibility-only fallback tests at
- * most the configured number of aligned candidates across all pools.
+ * Solve uses deterministic branch and bound on signed differences of base
+ * addresses. All pools share one budget. Search can stop before optimality,
+ * in which case only independently validated, complete layouts are returned.
  */
 
 using BufferId = uint32_t;
@@ -71,9 +69,51 @@ struct Buffer {
   uint64_t alignment = 1;
   PoolId pool = 0;
   Interval lifetime;
+  // Proven co-reachable subintervals for the capacity sweep, sorted and
+  // disjoint within `lifetime`. Null uses the full lifetime; an empty vector
+  // excludes conservative liveness from the proof. Placement always enforces
+  // the full lifetime and all explicit separations.
+  std::optional<std::vector<Interval>> capacity_lifetimes = std::nullopt;
 };
 
 struct Separation {
+  BufferId first = 0;
+  BufferId second = 0;
+};
+
+/// Equal-size buffers in one pool may reuse the entire byte range or be
+/// disjoint. This never overrides a lifetime conflict or a hard separation.
+struct ExactOrDisjoint {
+  BufferId first = 0;
+  BufferId second = 0;
+};
+
+/// A non-empty byte range relative to a root's base address.
+struct ByteWindow {
+  uint64_t offset = 0;
+  uint64_t size = 0;
+};
+
+enum class WindowRule : uint8_t { kDisjoint, kExactOrDisjoint };
+
+/// The adapter proves layout and row-stride compatibility before allowing
+/// exact aliasing. All rules on a pair apply together, including whole-root
+/// exclusions. Overlap outside these operand windows is otherwise allowed.
+/// Windows can be conservative bounds. To certify whole-root exclusion
+/// for capacity proofs the adapter must emit an explicit Separation.
+struct WindowConstraint {
+  BufferId first = 0;
+  BufferId second = 0;
+  ByteWindow first_window;
+  ByteWindow second_window;
+  WindowRule rule = WindowRule::kDisjoint;
+};
+
+/// Buffers whose coarse linear lifetimes overlap solely because they live on
+/// mutually exclusive control-flow arms (e.g. opposite arms of an scf.if
+/// yielding to the same phi slot). Explicit `separations` always take
+/// precedence over `non_interfering`.
+struct NonInterferingPair {
   BufferId first = 0;
   BufferId second = 0;
 };
@@ -103,6 +143,7 @@ struct ReusePenalty {
   /// Empty uses both whole allocations. Otherwise this record charges its
   /// weight once if any of the paired windows overlaps after translation.
   std::vector<PairedReuseWindow> windows{};
+  bool per_byte = false;  ///< Charge per overlapping root byte, otherwise once per overlap.
 };
 
 struct DsaProblem {
@@ -111,6 +152,9 @@ struct DsaProblem {
   std::vector<Separation> separations;
   std::vector<ReusePenalty> reuse_penalties;
   std::vector<SameBaseOrDisjoint> same_base_or_disjoint{};
+  std::vector<NonInterferingPair> non_interfering;
+  std::vector<ExactOrDisjoint> exact_or_disjoint;
+  std::vector<WindowConstraint> window_constraints;
 };
 
 struct DsaSolution {
@@ -129,68 +173,91 @@ struct ObjectiveValue {
   std::map<PoolId, uint64_t> peak_by_pool;
 };
 
-enum class SolveStatus {
-  kFeasible,
-  // Complete exact fallback proved that no capacity-fitting placement exists.
-  kNoFit,
-  kInvalidProblem,
-  // The constructive search failed and the exact fallback reached its fixed
-  // work budget before proving feasibility or infeasibility.
-  kSearchExhausted,
+enum class SolveStatus { kFeasible, kNoFit, kInvalidProblem };
+
+// SearchExhausted can accompany either Feasible (incumbent available) or
+// NoFit (no complete layout yet). Only ProvenInfeasible rules out this problem.
+enum class StopReason { kOptimal, kProvenInfeasible, kSearchExhausted, kInvalidProblem };
+
+[[nodiscard]] const char* StopReasonName(StopReason reason);
+
+enum class PlacementGoal : uint8_t {
+  /// Minimize (reuse_cost, total_peak, max_peak). Preserves compact packing for
+  /// peak estimation and synthetic solver benchmarks.
+  kMinimizePeak,
+  /// Use spare SRAM to avoid unnecessary reuse. Try disjoint placement first,
+  /// then favor least-recently-used slots and minimize cost without peak tie-breaks.
+  kAntiAliasing,
 };
 
+struct SolverOptions {
+  // Hard limits across all pools. Zero grants no work of that kind.
+  uint64_t max_nodes = 4096;
+  uint64_t max_propagations = 65536;
+  PlacementGoal goal = PlacementGoal::kMinimizePeak;
+};
+
+/// Select cost-only optimality while keeping the standard search budgets.
+[[nodiscard]] constexpr SolverOptions DefaultPlacementOptions() {
+  SolverOptions options;
+  options.goal = PlacementGoal::kAntiAliasing;
+  return options;
+}
+
 struct SolverStatistics {
-  uint64_t candidate_offsets_evaluated = 0;
-  size_t orders_evaluated = 0;
-  size_t selected_order = 0;
-  bool first_fit_seed_feasible = false;
-  bool selected_first_fit_seed = false;
-  uint64_t exact_candidates_evaluated = 0;
-  bool exact_fallback_used = false;
-  bool exact_search_complete = false;
+  // Zero if no complete multi-pool incumbent was obtained.
+  uint64_t first_solution_nodes = 0;
+  uint64_t first_solution_propagations = 0;
+  uint64_t nodes = 0;         ///< Search nodes entered, including each nonempty pool's root.
+  uint64_t propagations = 0;  ///< Selected pair constraints processed by the propagation queue.
 };
 
 struct DsaResult {
   SolveStatus status = SolveStatus::kInvalidProblem;
+  StopReason stop_reason = StopReason::kInvalidProblem;
   std::optional<DsaSolution> solution;
   ObjectiveValue objective;
   SolverStatistics statistics;
   std::vector<std::string> diagnostics;
+  // Roots implicated in the unsuccessful pool. Hints for the scheduler
+  // only, never a capacity certificate.
+  std::vector<BufferId> blocked_buffers;
 };
 
-struct CanonicalGreedyOptions {
-  uint64_t seed = 0;
-  size_t random_restarts = 4;
-  uint64_t exact_search_candidate_budget = 100000;
+/// Proven reason why every member of a CapacityViolation must be pairwise disjoint.
+enum class CapacityWitnessKind : uint8_t {
+  kSingleRoot,      ///< One root exceeds pool.capacity - reserved_bytes.
+  kActiveWindow,    ///< Pairwise lifetime-interfering clique active on [window.begin, window.end).
+  kHardSeparation,  ///< Clique of buffers forced pairwise separate by explicit separations.
+};
+
+/// Necessary capacity condition proved violated on a single pool:
+///   sum(buffer.size for id in buffers) > available_bytes
+/// where available_bytes = pool.capacity - bytes(union(pool.reserved_ranges)).
+struct CapacityViolation {
+  PoolId pool = 0;
+  CapacityWitnessKind kind = CapacityWitnessKind::kActiveWindow;
+  Interval window;
+  std::vector<BufferId> buffers;
+  uint64_t required_bytes = 0;
+  uint64_t available_bytes = 0;
+};
+
+struct CapacityCheckResult {
+  std::vector<CapacityViolation> violations;
+  std::vector<std::string> diagnostics;
+
+  [[nodiscard]] bool has_violation() const noexcept { return !violations.empty(); }
 };
 
 /**
- * @brief Deterministic canonical greedy solver for the PyPTO DSA-RP model.
+ * @brief Minimize reuse cost within a deterministic budget. Only kMinimizePeak uses peaks as tie-breakers.
  *
- * For each buffer, the solver tests offset zero, aligned ends of forbidden
- * base ranges and soft overlap boundaries. It rejects candidates
- * that violate hard constraints or capacity, then chooses the minimum
- * incremental reuse cost and lowest offset. It evaluates size-, birth-, and
- * incident-weight orders plus deterministic seeded restarts.
- *
- * A capacity-fitting penalty-blind first-fit result is retained as an
- * incumbent. Consequently, canonical greedy never discards a placement known
- * to fit merely because one of its locally greedy orders gets stuck.
- * If first fit and all priced orders fail, the solver retries without soft
- * costs, including orders generated independently of those costs. It compares
- * all recovered placements using the original objective. If no incumbent exists, backtracking
- * explores every aligned address up to a fixed candidate budget. It either
- * returns a witness, proves no fit, or reports search exhaustion explicitly.
+ * Hard disjunctions and soft overlap thresholds partition the same search
+ * tree. A NoFit result applies only to this numeric instance. Consult
+ * stop_reason to distinguish exhaustion from an infeasibility proof.
  */
-class CanonicalGreedySolver {
- public:
-  explicit CanonicalGreedySolver(CanonicalGreedyOptions options = {});
-
-  [[nodiscard]] DsaResult Solve(const DsaProblem& problem) const;
-
- private:
-  CanonicalGreedyOptions options_;
-};
+[[nodiscard]] DsaResult Solve(const DsaProblem& problem, SolverOptions options = {});
 
 /**
  * @brief Validate the model independently of the placement algorithm.
@@ -198,6 +265,16 @@ class CanonicalGreedySolver {
  * An empty result means the problem is well formed.
  */
 [[nodiscard]] std::vector<std::string> ValidateProblem(const DsaProblem& problem);
+
+/**
+ * @brief Check provable per-pool capacity lower bounds before address search.
+ *
+ * Reports only pairwise-separated witness sets whose total bytes exceed
+ * `pool.capacity - bytes(union(reserved_ranges))`. Passing this check does not
+ * prove feasibility: fragmentation, reservation placement, or alignment can
+ * still prevent a layout.
+ */
+[[nodiscard]] CapacityCheckResult CheckCapacity(const DsaProblem& problem);
 
 /**
  * @brief Recompute every structural and capacity invariant for a solution.
@@ -225,6 +302,14 @@ class CanonicalGreedySolver {
 [[nodiscard]] DsaProblem RelaxSeparationsToPenalties(const DsaProblem& problem,
                                                      const std::vector<Separation>& relaxable,
                                                      uint64_t weight);
+
+/**
+ * @brief Estimate peaks with relaxed capacities and no reuse prices.
+ *
+ * Unavailability is reported as nullopt. A peak is a ranking hint only and can
+ * exceed capacity even when another bounded placement exists.
+ */
+[[nodiscard]] std::optional<std::map<PoolId, uint64_t>> EstimateUnboundedPoolPeaks(const DsaProblem& problem);
 
 /**
  * @brief Count selected pairs whose placed byte ranges overlap.

@@ -23,6 +23,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
+#include "pypto/ir/type.h"
 
 namespace pypto {
 namespace ir {
@@ -69,6 +70,14 @@ struct AllocationHazardInputs {
 
 using AllocationForbidAliasMap = std::map<const Var*, std::vector<VarPtr>>;
 
+/// Keep actual operand types until placement. Two uses of one allocation can
+/// refer to different views, with different offsets or physical layouts.
+struct AllocationOperandPair {
+  TileTypePtr input;
+  TileTypePtr output;
+  bool target_allows_conversion = false;
+};
+
 /**
  * @brief Correctness facts shared by legacy reuse and DSA allocation planning.
  */
@@ -82,9 +91,13 @@ struct AllocationConstraintAnalysis {
 
 /**
  * @brief Collect allocation correctness facts without making a placement decision.
+ *
+ * When requested, append the read/write operand pairs for planners that
+ * can place distinct roots at partially overlapping byte ranges.
  */
 [[nodiscard]] AllocationConstraintAnalysis AnalyzeAllocationConstraints(
-    const FunctionPtr& func, const LifetimeAnalysisResult& lifetimes, const char* consumer);
+    const FunctionPtr& func, const LifetimeAnalysisResult& lifetimes, const char* consumer,
+    std::vector<AllocationOperandPair>* operand_pairs = nullptr);
 
 }  // namespace ir
 }  // namespace pypto

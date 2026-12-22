@@ -160,6 +160,19 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
     }
   }
 
+  // Preserve the operand constraint even when a pipeline separation on
+  // the same pair is later relaxed into a price.
+  for (const auto& [first, second] : allocation_plan.same_origin_or_disjoint) {
+    const auto a = buffer_by_interval.at(first);
+    const auto b = buffer_by_interval.at(second);
+    if (!a || !b) continue;
+    if (prepared.strict_problem.buffers[*a].size == prepared.strict_problem.buffers[*b].size) {
+      prepared.strict_problem.exact_or_disjoint.push_back({*a, *b});
+    } else {
+      prepared.strict_problem.same_base_or_disjoint.push_back({*a, *b});
+    }
+  }
+
   std::map<BufferPair, uint64_t> penalty_weights;
   const std::vector<RecognizedReusePenalty> recognized =
       backend != nullptr ? RecognizeReusePenalties(func, allocation_plan, *backend)

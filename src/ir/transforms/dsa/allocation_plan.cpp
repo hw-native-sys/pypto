@@ -27,17 +27,50 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/tile_buf_signature.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
 namespace ir {
 namespace dsa_adapter {
+namespace {
+
+// The native in-place contract covers the same origin. A subview, rotating
+// slot or unknown pitch cannot prove this from allocation bases alone.
+bool IsWholeRoot(const TileTypePtr& type, const LifetimeInterval& root) {
+  const auto memory = GetDefinedMemRef(type);
+  if (memory->slot_count_ != 1 || memory->slot_index_ || memory->size_ != root.size ||
+      transform_utils::EvalConstInt(memory->byte_offset_) != 0) {
+    return false;
+  }
+  const auto& view = type->tile_view_;
+  if (view && (!view->stride.empty() ||
+               (view->start_offset && transform_utils::EvalConstInt(view->start_offset) != 0))) {
+    return false;
+  }
+  return !type->shape_.empty() && type->shape_.size() <= 2 &&
+         utils::StaticPhysicalAllocationBytes(type, root.memory_space) == root.size;
+}
+
+bool CanShareOrigin(const AllocationOperandPair& pair, const LifetimeInterval& input,
+                    const LifetimeInterval& output) {
+  if (!IsWholeRoot(pair.input, input) || !IsWholeRoot(pair.output, output)) return false;
+  auto src = TileBufSignature::FromTileType(*pair.input).RootSignature();
+  const auto dst = TileBufSignature::FromTileType(*pair.output).RootSignature();
+  if (pair.target_allows_conversion) src.dtype = dst.dtype;
+  return src == dst;
+}
+
+}  // namespace
 
 AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   LifetimeAnalysisResult analysis = AnalyzeAllocationLifetimes(func);
-  const AllocationConstraintAnalysis constraints = AnalyzeAllocationConstraints(func, analysis, "DSA-RP");
+  std::vector<AllocationOperandPair> operand_pairs;
+  const auto constraints = AnalyzeAllocationConstraints(func, analysis, "DSA-RP", &operand_pairs);
 
   AllocationPlan plan;
   plan.intervals = std::move(analysis.lifetimes);
@@ -220,6 +253,25 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
       }
     }
   }
+
+  // Split read/write ticks permit in-place reuse at a statement boundary.
+  // Constrain only actual operands of that instruction. Existing prohibitions
+  // still win, including a different view of the same allocation pair.
+  std::set<std::pair<size_t, size_t>> origins;
+  for (const auto& pair : operand_pairs) {
+    const auto src = base_to_index.find(GetDefinedMemRef(pair.input)->base_.get());
+    const auto dst = base_to_index.find(GetDefinedMemRef(pair.output)->base_.get());
+    if (src == base_to_index.end() || dst == base_to_index.end() || src == dst) continue;
+    const auto& input = intervals[src->second];
+    const auto& output = intervals[dst->second];
+    if (input.memory_space != output.memory_space || input.last_use_point != output.def_point) continue;
+    if (CanShareOrigin(pair, input, output)) {
+      origins.insert(std::minmax(src->second, dst->second));
+    } else {
+      add_separation(src->second, dst->second, AllocationSeparationReason::SemanticNoAlias);
+    }
+  }
+  plan.same_origin_or_disjoint.assign(origins.begin(), origins.end());
 
   plan.separations.reserve(separation_reasons.size());
   for (const auto& [indices, reasons] : separation_reasons) {

@@ -292,8 +292,9 @@ class ForbidAliasCollector : public IRVisitor {
   // *values* need no such mapping: enforcement compares physical MemRef bases,
   // which every group member already shares.
   ForbidAliasCollector(const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
-                       const BufferViewAnalysis* views, const StmtPtr& body)
-      : views_(views), tuples_(body) {
+                       const BufferViewAnalysis* views, const StmtPtr& body,
+                       std::vector<AllocationOperandPair>* operand_pairs)
+      : views_(views), tuples_(body), operand_pairs_(operand_pairs) {
     for (const auto& [var, group] : sharing_groups) {
       if (!group.empty()) member_to_rep_[var.get()] = group[0].get();
     }
@@ -366,6 +367,10 @@ class ForbidAliasCollector : public IRVisitor {
           const auto source = GetTypeMemRef(call->args_[1]->GetType()).value_or(nullptr);
           if (target && source && target->base_ != source->base_) forbid_arg(1);
         }
+        // Buffer recipes require equal physical extents for exact aliasing.
+        // A target-specific Tile rule may also allow e.g. a narrowing cast.
+        const bool allow_conversion = !views_ && rule && rule->forbidden_output_alias_args.has_value();
+        RecordOperandPairs(op->var_, call, entry, allow_conversion);
         RecordForOutput(op->var_, forbidden_inputs);
         if (const auto tuple = tuples_.Get(op->var_)) {
           for (const auto& output : tuple->outputs) {
@@ -374,6 +379,7 @@ class ForbidAliasCollector : public IRVisitor {
             for (const auto& other : tuple->outputs) {
               if (other != output) forbidden.push_back(other);
             }
+            RecordOperandPairs(output, call, entry, allow_conversion);
             RecordForOutput(output, forbidden);
           }
         }
@@ -388,6 +394,22 @@ class ForbidAliasCollector : public IRVisitor {
   ForbidAliasMap Take() { return std::move(forbidden_); }
 
  private:
+  void RecordOperandPairs(const VarPtr& output, const CallPtr& call, const OpRegistryEntry& entry,
+                          bool allow_conversion) {
+    if (!operand_pairs_ || entry.GetIRStage() != OpIRStage::Functional ||
+        entry.GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess) {
+      return;
+    }
+    const auto dst = GetTileTypeWithMemRef(output->GetType());
+    if (!dst) return;
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      const auto src = GetTileTypeWithMemRef(call->args_[i]->GetType());
+      if (src && ArgEffectReads(entry.GetArgEffect(i, call->kwargs_))) {
+        operand_pairs_->push_back({src, dst, allow_conversion});
+      }
+    }
+  }
+
   void RecordForOutput(const VarPtr& output, const std::vector<VarPtr>& forbidden_inputs) {
     if (!output || forbidden_inputs.empty()) return;
     if (As<TupleType>(output->GetType())) {
@@ -404,6 +426,7 @@ class ForbidAliasCollector : public IRVisitor {
   ForbidAliasMap forbidden_;
   const BufferViewAnalysis* views_;
   BufferTupleResults tuples_;
+  std::vector<AllocationOperandPair>* operand_pairs_;
   std::map<const Var*, std::vector<VarPtr>> tuple_forbidden_;
   std::map<const Var*, const Var*> member_to_rep_;  ///< sharing-group member -> representative
 };
@@ -946,7 +969,8 @@ std::map<const Var*, uint64_t> CollectPinnedAllocSizes(const StmtPtr& body, cons
 // retains individual output keys, which selection planning folds by base.
 void CollectAccessConstraints(const FunctionPtr& func,
                               const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
-                              AllocationConstraintAnalysis& result) {
+                              AllocationConstraintAnalysis& result,
+                              std::vector<AllocationOperandPair>* operand_pairs = nullptr) {
   result.needs_load_tpop_hazard_guard = NeedsLoadTpopHazardGuard(func);
   if (result.needs_load_tpop_hazard_guard) {
     HazardInputCollector collector;
@@ -966,7 +990,8 @@ void CollectAccessConstraints(const FunctionPtr& func,
   const auto* context = PassContext::Current();
   std::optional<BufferViewAnalysis> views;
   if (context && context->GetEnableBufferIR() && IsBufferIRSelected(func)) views.emplace(func->body_);
-  ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr, func->body_);
+  ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr, func->body_,
+                                        operand_pairs);
   forbid_collector.VisitStmt(func->body_);
   result.forbid_alias = forbid_collector.Take();
 }
@@ -975,7 +1000,8 @@ void CollectAccessConstraints(const FunctionPtr& func,
 
 AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& func,
                                                           const LifetimeAnalysisResult& lifetimes,
-                                                          const char* consumer) {
+                                                          const char* consumer,
+                                                          std::vector<AllocationOperandPair>* operand_pairs) {
   AllocationConstraintAnalysis result;
   result.declared_allocation_sizes = CollectPinnedAllocSizes(func->body_, func->span_, consumer);
   for (const auto& [base, size] : result.declared_allocation_sizes) {
@@ -983,7 +1009,7 @@ AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& fun
     result.declared_allocation_bases.insert(base);
   }
   ValidateDeclaredAllocs(func->body_, result.declared_allocation_bases, lifetimes);
-  CollectAccessConstraints(func, lifetimes.var_sharing_groups, result);
+  CollectAccessConstraints(func, lifetimes.var_sharing_groups, result, operand_pairs);
   // Retirement needs tracked lifetimes and declared-allocation exclusions.
   // Keep this proof out of the shared, lifetime-free storage-selection path.
   if (!result.target_hazard_inputs.retirable_pipeline_scratch_bases.empty()) {

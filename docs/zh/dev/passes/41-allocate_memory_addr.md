@@ -63,7 +63,7 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
    放置中排除。
 3. **选择放置**：
    - `PYPTO`：按名称排序 MemRef，并顺序分配对齐地址。
-   - `DSA_RP`：构建下述进程内问题并运行 canonical greedy。
+   - `DSA_RP`：构建下述进程内问题并运行有界相对地址搜索。
 4. **原地更新**：使用 `MemRefUpdateMutator` 完成以下操作：
    - 将变量类型（TileType/TensorType）中的旧 MemRef 引用替换为包含实际地址的新 MemRef
    - 把 `system.reserve_buffer` 的 kwargs 改写为显式 `base`
@@ -92,25 +92,40 @@ transform 中重复维护架构 route 表，也不调用或模拟 ptoas 的同�
 `Theta(B^2)` 个生命周期冲突或候选 penalty pair，因此 recognizer 与 solver graph 构造
 最坏为二次复杂度。该复杂度例外仅限 opt-in 的 `DSA_RP` planner；默认 planner 不变。
 
-独立求解器还支持当前 IR 适配器尚未生成的两类关系。同基址或不相交约束允许两个
-大小不同的 buffer 使用相同的起始地址，禁止基址不同的重叠。其他硬约束仍然有效。
-带权惩罚可以指定相对于两个 buffer 基址的成对字节窗口。放置后只要有一对窗口重叠，
-该记录就计入一次权重。不同记录的代价相加。窗口列表为空时使用完整 buffer 的重叠范围。
+### 地址搜索与结果保证
 
-Canonical greedy 尝试合法基址区间和惩罚窗口的对齐边界。在每种顺序内先最小化增量
-惩罚，再选最低地址。比较不同顺序时依次最小化复用代价、各池峰值之和以及最大单池峰值。
-可行的 first-fit 放置始终作为候选保留。如果 first-fit 和所有带权顺序都失败，求解器会忽略惩罚重试，
-并加入独立于权重生成的顺序。求解器按原始惩罚比较重试得到的所有可行放置，
-代价相同时仍按上述峰值规则择优。
+每个分配根的起始地址必须满足对齐要求并避开保留区。求解器通过两个基址的有符号差值
+描述相对位置。两个窗口必须分离时，任一窗口都可以排在前面。允许精确重合时，两个窗口
+还可以从同一地址开始。对于偏移 `d_i` 和 `d_j`，这一选择要求
+`base_j - base_i = d_i - d_j`。同一对分配根上的所有硬约束必须同时满足。
 
-若所有构造顺序均失败，回溯搜索会枚举对齐地址，直到找到可行放置、证明某个池的所有放置
-都不可行（`kNoFit`），或达到候选预算（`kSearchExhausted`）。每次求解的所有池默认
-共享 100,000 个候选的预算。回溯仅检查可行性。分配器在写回前独立验证所选放置。
+若一条指令最后一次读取输入并定义输出，两个生命周期在该指令处相接。分配器只允许
+物理布局兼容的完整 Tile 共用基址，包括目标平台明确支持的原地转换。其他情况必须
+分开存放，避免输出错位覆盖尚未读取的输入字节。即使放宽流水线意图，禁止别名的
+显式约束仍然有效。
+
+求解器在各连通分量内传播相对地址上下界，跳过不可用的地址区间。先寻找完整可行布局，
+再用剩余预算降低加权复用代价。硬约束允许时，求解器可以接受局部重叠以改善整体代价。
+同一固定权重记录只要有一对窗口重叠就收取一次费用。数值接口还支持按分配根的重叠字节数计费。
+
+本 Pass 调用 `Solve` 时使用默认的 `kMinimizePeak`，在复用代价相同时依次比较各池峰值之和与
+最大单池峰值。调用方也可通过 `DefaultPlacementOptions()` 选择 `kAntiAliasing`，利用空闲容量
+分开缓冲区。复用代价为零即达到该目标的最优值。
+
+每次求解默认由所有池共享 4,096 个节点和 65,536 次传播的预算。
+求解结果分别说明是否已有完整布局，以及搜索为何停止。
+
+| 结果 | 含义 |
+| ---- | ---- |
+| `kFeasible` | 已有完整布局。即使预算耗尽，也须在写回前验证这个布局。 |
+| `kNoFit` 与 `kProvenInfeasible` | 已证明任何布局都不满足约束。 |
+| `kNoFit` 与 `kSearchExhausted` | 预算内未找到布局，可行性仍未知。 |
+| `kInvalidProblem` | 报告编译器错误。 |
 
 流水线意图采用先硬后软策略。
 
 1. 将所有请求的流水线分离作为硬约束运行求解器。
-2. 若返回 `kNoFit` 或 `kSearchExhausted`，则仅放宽唯一理由为流水线意图的分离，
+2. 若返回 `kNoFit`，则仅放宽唯一理由为流水线意图的分离，
    改为单位复用惩罚后再次求解。
 3. 若最终放置重叠了放宽的 pair，发出 `PH-DSA-001` 性能诊断。语义和目标 hazard 分离
    始终是硬约束。若放宽后的搜索也失败，诊断会区分已证明该分配问题不可行和搜索预算耗尽。
@@ -194,7 +209,7 @@ Pass AllocateMemoryAddr();
 - `dsa_adapter::BuildDsaAllocationPlan` 在
   `src/ir/transforms/dsa/allocation_plan.cpp` 中推导保守生命周期和强制 separation
 - `dsa_adapter::BuildProblem` 构建精简的进程内 DSA-RP 模型
-- `dsa::CanonicalGreedySolver` 搜索满足容量的放置，
+- `dsa::Solve` 搜索满足容量的放置，
   `dsa::ValidateSolution` 独立验证结果
 - `MemRefUpdateMutator` 在一次遍历中更新变量与表达式类型中的 MemRef，并改写已解析的
   `system.reserve_buffer` base；`tile.alloc` 保持为指针与大小声明
@@ -218,10 +233,10 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 - 测试 MemRef 去重的原始指针唯一性
 - 测试无后端配置时的默认策略行为
 - 测试容量诊断会归因跨核流水 ring 预留的字节数（见下文）
-- 测试 DSA-RP 几何、容量、硬约束、惩罚激活、确定性 canonical-greedy 放置、
+- 测试 DSA-RP 几何、容量、硬约束、惩罚激活、确定性有界搜索、
   以及独立验证
 - 直接测试 solver 之前的精确 recognizer edge 集合，并测试最终放置几何
-- 检查成对字节代价、同基址合法性、忽略惩罚的重试，以及已证明不可行与预算耗尽的区别
+- 检查成对字节代价、同基址合法性、约束传播，以及已证明不可行与预算耗尽的区别
 
 ## 分配策略
 

@@ -1461,6 +1461,29 @@ def test_default_fp32_softmax_preserves_live_input_and_partial_output(tmp_path, 
         _run_ptoas(str(path), str(tmp_path / "softmax.cpp"), ["--pto-arch=a2", f"--pto-level={level}"])
 
 
+def test_dsa_rp_tile_softmax_avoids_partial_operand_overlap() -> None:
+    # A short reduction result can leave room for shifted to start one column
+    # vector above exponent. An in-place exponential must reuse the whole input.
+    program = _softmax_program((64, 64), (64, 64))
+    kernel = _kernel(_lower(program, passes.MemoryPlanner.DSA_RP, enabled=False))
+    assert isinstance(kernel.body, ir.SeqStmts)
+    (exp,) = [
+        stmt
+        for stmt in kernel.body.stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == ir.get_op("tile.exp").name
+    ]
+    assert isinstance(exp.value, ir.Call)
+    src, dst = exp.value.args[0].type, exp.var.type
+    assert isinstance(src, ir.TileType) and isinstance(dst, ir.TileType)
+    assert src.memref is not None and dst.memref is not None
+    x, y = src.memref.byte_offset_, dst.memref.byte_offset_
+    assert isinstance(x, ir.ConstInt) and isinstance(y, ir.ConstInt)
+    assert src.memref.size_ == dst.memref.size_ == 64 * 64 * 4
+    assert x.value == y.value or abs(x.value - y.value) >= src.memref.size_
+
+
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("kind", ["off", "fp16", "dynamic"])
 def test_softmax_selection_preserves_unopened_forms(planner, kind):

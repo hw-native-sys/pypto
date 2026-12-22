@@ -69,8 +69,8 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
    exclude their ranges from ordinary placement.
 3. **Select placement**:
    - `PYPTO`: sort MemRefs by name and allocate sequential aligned addresses.
-   - `DSA_RP`: build the in-memory problem described below and run canonical
-     greedy.
+   - `DSA_RP`: build the in-memory problem described below and run bounded
+     relative-address search.
 4. **Update in place**: Use `MemRefUpdateMutator` to:
    - Replace old MemRef references in variable types (TileType/TensorType) with new MemRefs containing real addresses
    - Rewrite `system.reserve_buffer` kwargs with the resolved explicit `base`
@@ -108,33 +108,49 @@ so recognition and solver graph construction are quadratic in the worst case.
 This documented complexity exception is confined to the opt-in `DSA_RP`
 planner; the default planner is unchanged.
 
-The standalone solver also accepts two kinds of input that the current IR
-adapter does not yet produce. A same-base-or-disjoint pair can share a start
-address even if its sizes differ. Any staggered overlap is illegal. Other
-hard constraints still apply. A weighted penalty can specify pairs of byte
-windows relative to the two buffer bases. If any pair overlaps after
-placement, the record contributes its weight once. Separate records add.
-An empty window list selects whole-buffer overlap.
+### Address search and guarantees
 
-Canonical greedy tries aligned boundaries of legal base ranges and penalty
-windows. Within each order it minimizes incremental penalty, then address.
-Across orders it minimizes reuse cost, then total peak and maximum pool peak.
-A feasible first-fit placement remains a candidate throughout. If first fit
-and all priced orders fail, the solver retries with penalties disabled,
-including orders generated independently of the weights. It compares every
-feasible retry using the original penalties and the same peak tie-breakers.
+Each root starts at an aligned address outside reserved ranges. The solver
+represents the relative position of two roots by the signed difference of
+their base addresses. For disjoint windows it can order either window first.
+An exact-or-disjoint rule also admits equal window starts. With window offsets
+`d_i` and `d_j`, that alternative requires `base_j - base_i = d_i - d_j`.
+All hard constraints on a pair apply together.
 
-If no constructive order fits, a backtracking search tries aligned addresses
-until it finds a feasible placement, rules out every placement in a pool
-(`kNoFit`), or reaches the candidate budget (`kSearchExhausted`). The default
-limit is 100,000 candidates across all pools per solve. This fallback seeks
-feasibility only. The allocator validates every selected placement before
-writeback.
+When an instruction reads an input for the last time and defines its output,
+the two lifetimes meet at that instruction. The allocator permits a common
+base only for compatible whole tiles, including conversions permitted by the
+target. Otherwise the operands must be disjoint. This prevents a shifted
+output from overwriting unread input bytes. Explicit no-alias rules still
+apply, even after relaxing pipeline intent.
+
+The solver propagates these bounds through each connected component, skipping
+holes in address domains. It searches for a complete feasible layout first,
+then spends the remaining budget improving the weighted reuse cost. A pair
+may overlap when its price is worth paying and the hard constraints allow it.
+A fixed-weight record is charged once if any paired window overlaps.
+The numeric API also supports a rate per overlapping root byte.
+
+The pass calls `Solve` with the default `kMinimizePeak` goal, which breaks
+reuse-cost ties by total and maximum pool peak. Callers can opt into
+`kAntiAliasing` with `DefaultPlacementOptions()` to spend spare capacity
+separating buffers. A zero-cost layout is optimal for that goal.
+
+One solve shares a default budget of 4,096 nodes and 65,536 propagations
+across pools. The result separates the available layout from the reason
+the search stopped.
+
+| Result | Meaning |
+| ------ | ------- |
+| `kFeasible` | A complete layout exists. Validate it before writeback, including on budget exhaustion. |
+| `kNoFit` with `kProvenInfeasible` | The constraints rule out every layout. |
+| `kNoFit` with `kSearchExhausted` | No layout was found within the budget. Feasibility remains open. |
+| `kInvalidProblem` | Report a compiler error. |
 
 Pipeline intent uses a strict-then-soft policy.
 
 1. Run the solver with all requested pipeline separations hard.
-2. On either `kNoFit` or `kSearchExhausted`, relax only separations whose
+2. On `kNoFit`, relax only separations whose
    sole reason is pipeline intent, add unit reuse penalties and solve again.
 3. Emit the `PH-DSA-001` performance diagnostic if the selected placement
    overlaps a relaxed pair. Semantic and target-hazard separations stay hard.
@@ -224,7 +240,7 @@ Pass AllocateMemoryAddr();
 - `dsa_adapter::BuildDsaAllocationPlan` derives conservative lifetimes and
   mandatory separations in `src/ir/transforms/dsa/allocation_plan.cpp`
 - `dsa_adapter::BuildProblem` derives the narrow in-memory DSA-RP model
-- `dsa::CanonicalGreedySolver` searches capacity-fitting placements and
+- `dsa::Solve` searches capacity-fitting placements and
   `dsa::ValidateSolution` independently checks the result
 - `MemRefUpdateMutator` updates MemRefs in variable and expression types and
   rewrites resolved `system.reserve_buffer` bases in one traversal; `tile.alloc`
@@ -250,9 +266,9 @@ passes.def("allocate_memory_addr", &pass::AllocateMemoryAddr,
 - Tests default policy behavior without a backend configured
 - Tests the capacity diagnostic attributes reserved cross-core pipe bytes (see below)
 - Tests DSA-RP geometry, capacity, hard constraints, penalty activation,
-  deterministic canonical-greedy placement, and independent validation
+  deterministic bounded search, and independent validation
 - Tests exact pre-solver recognized-edge sets as well as their final placement geometry
-- Checks paired byte costs, equal-base legality, geometry retries and the distinction between
+- Checks paired byte costs, equal-base legality, constraint propagation and the distinction between
   a proved no-fit and an exhausted search budget
 
 ## Allocation Policy

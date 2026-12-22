@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -44,6 +45,8 @@ struct AllocationSeparation {
 struct AllocationPlan {
   std::vector<LifetimeInterval> intervals;
   std::vector<AllocationSeparation> separations;
+  /// True last-read/first-write operands that can share an origin but may not partially overlap.
+  std::vector<std::pair<size_t, size_t>> same_origin_or_disjoint;
   /// Full byte extent of each author-declared allocation. This can exceed any
   /// member MemRef when the declaration contains multiple runtime-selected
   /// slots.
