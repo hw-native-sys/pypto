@@ -420,9 +420,12 @@ ProgramPtr RebuildDirectionABI(const ProgramPtr& original, const ProgramPtr& upd
   Layouts layouts;
   for (const auto& [gv, func] : updated->functions_) {
     auto before = original->GetFunction(func->name_);
-    if (fixed_entries.count(func->name_) || !before || before->param_directions_ == func->param_directions_) {
-      continue;
-    }
+    if (fixed_entries.count(func->name_) || !before) continue;
+    // Tensor lowering also materializes previously untyped returns. They
+    // may forward inputs even when the writable parameters already match.
+    const bool inferred_returns =
+        materialized && before->return_types_.empty() && !func->return_types_.empty();
+    if (!inferred_returns && before->param_directions_ == func->param_directions_) continue;
     auto layout =
         Plan(updated, func, before, TensorOrder(func, IdentityOrder(func)), std::nullopt, materialized);
     if (!std::is_sorted(layout.order.begin(), layout.order.end()) || layout.slots.has_value()) {
