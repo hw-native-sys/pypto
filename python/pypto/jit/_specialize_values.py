@@ -350,3 +350,27 @@ def literal_condition(node: ast.expr) -> bool | None:
         except (KeyError, TypeError):
             return None
     return None
+
+
+def decisive_boolean_operand(node: ast.expr) -> bool | None:
+    """Find a decisive literal in a pure `and`/`or` guard after substitution."""
+    if not isinstance(node, ast.BoolOp):
+        return None
+
+    # Only names, Boolean literals and simple integer comparisons can occur
+    # here. In particular, keep calls, indexing and arithmetic on the normal
+    # path: both operands are evaluated in the DSL, even in False and expr.
+    def simple(term: ast.expr) -> bool:
+        if isinstance(term, ast.BoolOp):
+            return all(simple(value) for value in term.values)
+        if isinstance(term, ast.Compare) and len(term.ops) == 1:
+            return isinstance(term.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) and all(
+                isinstance(value, ast.Name) or (isinstance(value, ast.Constant) and type(value.value) is int)
+                for value in (term.left, term.comparators[0])
+            )
+        return isinstance(term, ast.Name) or (isinstance(term, ast.Constant) and type(term.value) is bool)
+
+    if not simple(node):
+        return None
+    decisive = isinstance(node.op, ast.Or)
+    return decisive if any(literal_condition(value) is decisive for value in node.values) else None

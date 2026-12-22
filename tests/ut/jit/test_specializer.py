@@ -43,7 +43,7 @@ from pypto.jit.specializer import (
     specialize,
     tile_annotation_fingerprints,
 )
-from pypto.language.parser.diagnostics import UndefinedVariableError
+from pypto.language.parser.diagnostics import InvalidOperationError, UndefinedVariableError
 from pypto.pypto_core import DataType, ir, passes
 from pypto.runtime.runner import ExecutionMode, RunConfig
 
@@ -3974,6 +3974,97 @@ def test_runtime_condition_remains_an_ir_branch():
     tree = ast.parse("if count == 2:\n    x = 1\nelse:\n    x = 3\n")
     transformed = BodyTransformer({}, set(), param_names=["count"]).visit(tree)
     assert any(isinstance(node, ast.If) for node in ast.walk(transformed))
+
+
+def test_decisive_boolean_operand_prunes_before_shape_check():
+    """Only the single-partition path can reshape the input into 4096 rows."""
+
+    @pl.jit
+    def entry(x: pl.Tensor[[2048], pl.FP32], mode: pl.Scalar[pl.INT32], partitions: pl.constexpr):
+        if partitions == 1 and (mode == 2 or mode >= 5):
+            full = pl.reshape(x, [4096])
+            result = pl.yield_(full)
+        else:
+            result = pl.yield_(x)
+        return result
+
+    program = passes.simplify()(entry.specialize(partitions=2))
+    assert "if " not in python_print(program, format=False)
+    with pytest.raises(InvalidOperationError, match="cannot reshape"):
+        entry.specialize(partitions=1)
+
+
+def test_decisive_boolean_operand_preserves_selected_graph_capture():
+    """The downstream task must wait for the selected graph's completion."""
+    partitions = 2
+
+    @pl.jit(auto_scope=False)
+    def chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], mode: pl.Scalar[pl.INT32]):
+        with pl.manual_scope():
+            if partitions == 1 and (mode == 2 or mode >= 5):
+                with pl.graph("full_rows") as ready:
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+            else:
+                with pl.graph("local_rows") as ready:
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
+                pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
+        return c
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        function = chain.specialize().get_function("chain")
+        chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    assert function is not None and isinstance(function.body, ir.SeqStmts)
+    runtime = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.RuntimeScopeStmt))
+    assert isinstance(runtime.body, ir.SeqStmts)
+    (graph,) = (stmt for stmt in runtime.body.stmts if isinstance(stmt, ir.GraphScopeStmt))
+    (consumer,) = (stmt for stmt in runtime.body.stmts if isinstance(stmt, ir.InCoreScopeStmt))
+    assert graph.name_hint == "local_rows"
+    (dependency,) = consumer.attrs["manual_dep_edges"]
+    assert dependency.same_as(graph.attrs["task_id_var"])
+
+
+def test_decisive_boolean_operand_keeps_name_checks():
+    ctx = _make_ctx(
+        "guard",
+        """
+        def guard(x: pl.Tensor[[8], pl.FP32]):
+            if unknown == 2 or True:
+                return x
+            else:
+                return x
+        """,
+        func_type="inline",
+        param_names=["x"],
+        tensor_meta={"x": TensorMeta((8,), DataType.FP32)},
+        auto_scope=False,
+    )
+    ctx.py_globals = {"pl": pl}
+    with pytest.raises(UndefinedVariableError, match="unknown"):
+        _specialized_function(ctx)
+
+
+@pytest.mark.parametrize(
+    ("condition", "selected"),
+    [
+        ("mode == 2 or True", [1]),
+        ("False and (mode == 2 or mode == 5)", [0]),
+        ("mode == 2 and True", [1, 0]),
+        ("mode == 2 or False", [1, 0]),
+        ("True and (mode == 2 or mode == 5)", [1, 0]),
+        ("mode == 2 or (False and mode == 5)", [1, 0]),
+        ("False and check(mode)", [1, 0]),
+        ("True or 1 // mode > 0", [1, 0]),
+        ("False and values[mode] == 2", [1, 0]),
+    ],
+)
+def test_decisive_boolean_operand_only_selects_pure_guards(condition, selected):
+    tree = ast.parse(f"if {condition}:\n    x = 1\nelse:\n    x = 0\n")
+    transformed = BodyTransformer({}, set(), param_names=["mode"]).visit(tree)
+    assignments = [node.value for node in ast.walk(transformed) if isinstance(node, ast.Assign)]
+    assert [value.value for value in assignments if isinstance(value, ast.Constant)] == selected
 
 
 @pytest.mark.parametrize(

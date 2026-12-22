@@ -1174,6 +1174,13 @@ class BodyTransformer(ast.NodeTransformer):
         condition = values.literal_condition(node.test)
         if condition is not None:
             return self._visit_literal_if(node, condition)
+        condition = values.decisive_boolean_operand(node.test)
+        if condition is not None:
+            # The parser still needs the entire guard to check names and
+            # operand types. An empty guard introduces no temporary binding
+            # or phi, and Simplify removes it after these checks.
+            guard = ast.If(test=node.test, body=[ast.copy_location(ast.Pass(), node)], orelse=[])
+            return [ast.copy_location(guard, node), *self._visit_literal_if(node, condition)]
         self._scope_depth += 1
         before = set(self._assign_count)
         node.body = self._visit_scoped_body(node.body)

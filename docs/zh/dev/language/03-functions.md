@@ -82,6 +82,12 @@ second = slice_kernel.compile()  # A distinct specialization with 64 rows.
 Tile 形状或类型。选中分支的显式 `pl.yield_` 会转换为普通结果绑定，helper 选中的返回类型
 也会传递给下游 helper 的特化。依赖运行时值的条件仍保留为 IR 控制流。这一步不会执行 Python 调用。
 
+例如，条件为 `partitions == 1 and (mode == 2 or mode == 5)`，且编译期已知
+`partitions = 2` 时，即使 `mode` 是运行时值，也可排除第一个分支。对于只包含变量名、
+布尔字面量和简单整数比较的逻辑条件，JIT 可根据 `and` 中的 `False` 或 `or` 中的
+`True` 选定分支。完整条件仍由解析器执行已有的名称和类型检查。由于 DSL 逻辑运算会对两侧求值，
+包含调用、下标或算术运算的条件仍保留两个分支交给解析器处理。
+
 ### 动态维度元数据
 
 解析特化程序前，JIT 会推导局部 `TensorMeta`，为仅有裸张量注解的 helper 补齐实参类型。
