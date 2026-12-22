@@ -111,13 +111,13 @@ void CheckAllReduceSignalCapacity(const CallPtr& call, const ExprPtr& signal_exp
   CheckStaticSignalCapacity(call, signal_expr, world_size, core_num, /*allow_wider_lanes=*/true);
 }
 
-/// Validate any other multicore-capable HOST collective (plan 85/B6b:
-/// reduce_scatter, broadcast — same block-indexed signal-lane contract as
-/// allreduce's mesh branch, just without allreduce's ring/mesh mode split).
-/// ``world_size_known`` is accepted for signature parity with
-/// ``HostCollectiveRule::ValidateFn`` but unused: passing ``world_size=0`` for
-/// the dynamic-domain case already makes the shape[0] bound vacuous (see
-/// ``CheckAllReduceSignalCapacity`` above, which this mirrors).
+/// Validate the block count and signal lanes for HOST broadcast, reduce_scatter,
+/// allgather and all_to_all. Like mesh allreduce, each uses one lane per block
+/// and allows a signal stride larger than `core_num`.
+///
+/// The validation hook passes `world_size_known`, but this check only needs
+/// `world_size`. For a dynamic domain, passing zero skips the lower bound on
+/// the number of signal rows while still checking the lane count.
 void CheckMulticoreHostCollectiveCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t world_size,
                                           bool /*world_size_known*/, const char* op_name) {
   // Default to 1 so a direct-IR caller (hand-built or deserialised `.pto`) that
@@ -328,16 +328,16 @@ struct HostCollectiveRule {
   // CHECK_SPAN before GetWindowBuffer, so a plain Tensor reaching HOST
   // lowering is a user error, not an INTERNAL_CHECK. (arg index, role)
   std::vector<std::pair<size_t, const char*>> host_bound_args;
-  // Optional full replacement for the generic signal-capacity check, for a
-  // collective whose validation can't be expressed as "required_lanes=1,
-  // exact match" (allreduce: ring/mesh mode split + core_num; all_to_all_v:
-  // accepts any S and lets the runtime entry reject an insufficient one;
-  // broadcast/reduce_scatter since plan 85/B6b: core_num-wide lanes). Null
-  // for every rule that's happy with the plain CheckStaticSignalCapacity(call,
-  // signal, world_size) call EmitPerDeviceBuiltinCalls falls back to
-  // (barrier, allgather, all_to_all). Generalizes what used to be two
-  // IsOp(call, "pld.tensor.allreduce") / IsOp(call, "pld.tensor.all_to_all_v")
-  // branches hardcoded into EmitPerDeviceBuiltinCalls itself (plan 85/B6a).
+  // This hook replaces the default signal-capacity check. Only barrier leaves
+  // it empty, so EmitPerDeviceBuiltinCalls falls back to
+  // CheckStaticSignalCapacity(call, signal, world_size) for exactly one lane.
+  //
+  // broadcast, reduce_scatter, allgather and all_to_all use
+  // CheckMulticoreHostCollectiveCapacity to require at least `core_num` lanes
+  // per rank. allreduce selects the ring or mesh check. all_to_all_v accepts
+  // any positive stride here because only the runtime knows how many blocks
+  // it will launch and can check that the stride covers them.
+  //
   // Deliberately last: every existing rule's brace-init lists fields only up
   // to the last one it needs, so appending here (rather than inserting
   // earlier) leaves every current positional initializer valid.
