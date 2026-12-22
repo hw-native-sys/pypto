@@ -359,7 +359,7 @@ def _fp4_raw_quant(
     with pl.spmd(1):
         block = pl.tile.get_block_idx()
         values = pl.tile.load(src, [block * 3, 0], [3, 64])
-        max_workspace = pl.tile.set_validshape(pl.tile.create([1, 16], pl.BF16), 1, 6)
+        max_workspace = pl.tile.set_validshape(pl.tile.create([1, 128], pl.BF16), 1, 6)
         scaling_workspace = pl.tile.set_validshape(pl.tile.create([1, 128], pl.BF16), 1, 6)
         quantized, exp = pl.tile.quant_mx_raw(
             values, max_workspace, scaling_workspace, group_axis=1, dtype=pl.fp4e2m1x2
@@ -370,6 +370,8 @@ def _fp4_raw_quant(
 
 
 def _make_fp4_raw_interleave(algorithm):
+    max_elements = 256 if algorithm == "nv" else 320
+
     @pl.jit(auto_scope=False)
     def quantize(
         src: pl.Tensor[[128, 64], pl.BF16],
@@ -379,8 +381,10 @@ def _make_fp4_raw_interleave(algorithm):
         with pl.spmd(1):
             block = pl.tile.get_block_idx()
             values = pl.tile.load(src, [block * 128, 0], [128, 64])
-            max_workspace = pl.tile.set_validshape(pl.tile.create([1, 288], pl.BF16), 1, 32)
-            scaling_workspace = pl.tile.set_validshape(pl.tile.create([1, 288], pl.BF16), 1, 32)
+            # Four groups at pitch 64. The last scale load spans 128 BF16
+            # elements. NV reads only 64 maxima, OCP reads the full vector.
+            max_workspace = pl.tile.set_validshape(pl.tile.create([1, max_elements], pl.BF16), 1, 32)
+            scaling_workspace = pl.tile.set_validshape(pl.tile.create([1, 320], pl.BF16), 1, 32)
             quantized, exp = pl.tile.quant_mx_raw(
                 values,
                 max_workspace,

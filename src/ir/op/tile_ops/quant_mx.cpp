@@ -46,6 +46,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/quant_mx_workspace.h"
 
 namespace pypto {
 namespace ir {
@@ -257,7 +258,7 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
   const DataType dtype = ParseDtype(kwargs);
   const int group_axis = ParseGroupAxis(kwargs, kOpName, span, /*required=*/true);
   const MxQuantTypeInfo type_info = ResolveMxQuantType(dtype, kOpName, span);
-  CheckQuantAlgorithm(kwargs, kOpName, span);
+  const auto algorithm = CheckQuantAlgorithm(kwargs, kOpName, span);
   bool interleave = false;
   bool canonical_axis1 = false;
   for (const auto& [key, value] : kwargs) {
@@ -324,19 +325,10 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
 
   CHECK_SPAN(src_view.blayout == TileLayout::row_major && src_view.slayout == TileLayout::none_box, span)
       << "The operator " << kOpName << " requires a row-major unboxed src tile";
-  const int64_t grouped_rows = group_axis == 0 ? valid_rows->value_ / kMXGroupSize : valid_rows->value_;
-  const int64_t grouped_cols = group_axis == 0 ? valid_cols->value_ : valid_cols->value_ / kMXGroupSize;
-  CHECK_SPAN(grouped_rows <= std::numeric_limits<int64_t>::max() / grouped_cols, span)
-      << "The operator " << kOpName << " scale-group count overflows int64";
-  const int64_t groups = grouped_rows * grouped_cols;
+  const auto geometry = GetMxQuantGeometry(src_type, group_axis, algorithm, canonical_axis1, span);
+  CheckRawWorkspaceCapacity(max_type, "max scratch", geometry.amax.Elements(), kOpName, span);
+  CheckRawWorkspaceCapacity(scaling_type, "scaling scratch", geometry.scaling.Elements(), kOpName, span);
   auto make_dim = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
-  const int64_t physical_elements = GetStaticPhysicalElementCount(src_type, "source", kOpName, span);
-  const int64_t required = group_axis == 0 ? grouped_rows * dim1_const->value_ : groups;
-  const bool unroll = group_axis == 1 && !canonical_axis1 && src_type->dtype_ == DataType::FP32 &&
-                      physical_elements > 1024 && physical_elements % 256 == 0 &&
-                      (valid_rows->value_ * dim1_const->value_) % 256 == 0;
-  CheckRawWorkspaceCapacity(max_type, "max scratch", required, kOpName, span);
-  CheckRawWorkspaceCapacity(scaling_type, "scaling scratch", unroll ? 2 * required : required, kOpName, span);
 
   TileView dst_view;
   std::vector<ExprPtr> dst_shape = src_type->shape_;
@@ -352,8 +344,9 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
   auto raw_dst_type = std::make_shared<TileType>(dst_shape, type_info.raw_dst_dtype, std::nullopt, dst_view);
 
   const bool grouped_exponents = group_axis == 0 || canonical_axis1;
-  const int64_t aux_rows = grouped_exponents ? grouped_rows : 1;
-  const int64_t aux_cols = grouped_exponents ? grouped_cols : groups;
+  const int64_t aux_rows = grouped_exponents ? geometry.group_rows : 1;
+  const int64_t aux_cols =
+      grouped_exponents ? geometry.group_cols : geometry.group_rows * geometry.group_cols;
   std::vector<ExprPtr> exp_shape = {make_dim(aux_rows), make_dim(aux_cols)};
   TileView exp_view;
   exp_view.valid_shape = exp_shape;
@@ -498,6 +491,55 @@ TypePtr DeduceTileTMovX2ZzType(const std::vector<ExprPtr>& args,
 }
 
 }  // namespace
+
+MxQuantGeometry GetMxQuantGeometry(const TileTypePtr& src, int group_axis, const std::string& algorithm,
+                                   bool canonical_axis1, const Span& span) {
+  // Check the physical product before computing group counts or the pitched
+  // extent. Each group spans 32 source elements before vector padding.
+  const int64_t elements = GetStaticPhysicalElementCount(src, "source", "tile.tquant_mx", span);
+  const int64_t pitch = As<ConstInt>(src->shape_[1])->value_;
+  const auto valid = tile_view_semantics::GetEffectiveTileView(*src).valid_shape;
+  const int64_t rows = As<ConstInt>(valid[0])->value_;
+  const int64_t cols = As<ConstInt>(valid[1])->value_;
+  const int64_t group_rows = group_axis == 0 ? rows / kMXGroupSize : rows;
+  const int64_t group_cols = group_axis == 0 ? cols : cols / kMXGroupSize;
+  const int64_t groups = group_rows * group_cols;
+  const bool fp32 = src->dtype_ == DataType::FP32;
+  const bool b16_nv = !fp32 && algorithm == "nv";
+  // CheckSrcBasics restricts the source to FP32, FP16 or BF16.
+  const int64_t element_bytes = fp32 ? 4 : 2;
+  const int64_t block = 32 / element_bytes;
+  const int64_t vector = 256 / element_bytes;
+  const int64_t max_load = b16_nv ? vector / 2 : vector;
+  auto align = [](int64_t n, int64_t width) { return (n + width - 1) / width * width; };
+  if (group_axis == 0) {
+    // Axis0 uses the source pitch for both scratch descriptors. Include the
+    // last vector access, then round to whole rows without extending valid_shape.
+    auto pitched = [&](int64_t load) -> MxWorkspaceShape {
+      const int64_t last_rows = (align(cols, load) + pitch - 1) / pitch;
+      return {group_rows - 1 + last_rows, pitch, group_rows, group_cols};
+    };
+    return {group_rows, group_cols, pitched(max_load), pitched(vector)};
+  }
+
+  auto workspace = [&](int64_t required) -> MxWorkspaceShape {
+    return {1, align(required, block), 1, groups};
+  };
+  // The physical exponent row count selects the instruction variant. A
+  // one-row exponent is flat even when the caller requested canonical form.
+  if (canonical_axis1 && As<ConstInt>(src->shape_[0])->value_ > 1) {
+    // FP32 processes groups in pairs without padding between rows. For B16,
+    // rounding to a Vec block already covers the single-pass max write.
+    const auto scratch = workspace(groups + (fp32 ? group_cols % 2 : 0));
+    return {group_rows, group_cols, scratch, scratch};
+  }
+
+  // Flat scaling descriptors must cover whole 256-byte vectors.
+  // The FP32 unrolled kernel stores two scales per group.
+  const bool unroll = fp32 && elements > 1024 && elements % 256 == 0 && (rows * pitch) % 256 == 0;
+  return {group_rows, group_cols, workspace(align(groups, max_load)),
+          workspace(align(unroll ? 2 * groups : groups, vector))};
+}
 
 REGISTER_OP("tile.tquant_mx")
     .set_op_category("TileOp")
