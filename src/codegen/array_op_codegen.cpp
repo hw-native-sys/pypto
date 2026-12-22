@@ -84,23 +84,25 @@ REGISTER_ORCHESTRATION_OP(array_create, ("array.create")) {
 }
 
 REGISTER_ORCHESTRATION_OP(array_get_element, ("array.get_element")) {
-  // array.get_element(array, index) -> ScalarType. Emit ``dtype tmp = arr[i];``.
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_) << "array.get_element requires 2 arguments";
 
   std::string array_name = codegen.GenerateExprString(op->args_[0]);
   std::string index_expr = codegen.GenerateExprString(op->args_[1]);
 
   auto result_type = As<ScalarType>(op->GetType());
-  CHECK(result_type) << "array.get_element must return ScalarType";
+  INTERNAL_CHECK_SPAN(result_type, op->span_) << "array.get_element must return ScalarType";
+  const std::string result_var = codegen.GetCurrentResultTarget();
+  const std::string access = array_name + "[" + index_expr + "]";
+  // An ignored inline return reaches codegen as an EvalStmt without a declaration target.
+  if (result_var.empty()) {
+    return "(void)" + access + ";";
+  }
+
   // TASK_ID is opaque — same special case as ``array.create``.
   std::string cpp_type =
       result_type->dtype_ == DataType::TASK_ID ? "TaskId" : result_type->dtype_.ToCTypeString();
 
-  std::string result_var = codegen.GetCurrentResultTarget();
-
-  std::ostringstream oss;
-  oss << cpp_type << " " << result_var << " = " << array_name << "[" << index_expr << "];";
-  return oss.str();
+  return cpp_type + " " + result_var + " = " + access + ";";
 }
 
 REGISTER_ORCHESTRATION_OP(array_update_element, ("array.update_element")) {

@@ -680,6 +680,27 @@ def _compile_orch(program_cls) -> str:
     raise AssertionError("no Orchestration function found in program")
 
 
+@pytest.mark.parametrize("dtype", ["INT32", "TASK_ID"])
+def test_orch_ignored_inline_array_read(dtype: str):
+    """Inlining an ignored return keeps the array lookup but has no local to declare."""
+    prog = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.Inline)
+    def stage(self, seed: pl.Scalar[pl.{dtype}]) -> pl.Scalar[pl.{dtype}]:
+        carry = pl.array.create(1, pl.{dtype})
+        carry[0] = seed
+        return carry[0]
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16], pl.INT32], seed: pl.Scalar[pl.{dtype}]):
+        self.stage(seed)
+""")
+    code = _compile_orch(prog)
+    assert re.search(r"\(void\)\w+\[0\];", code), code
+    assert not re.search(r"(?:TaskId|int32_t)\s*=", code), code
+
+
 def test_orch_array_store_under_runtime_predicate_shares_one_backing():
     """A runtime-predicated array store mutates the one backing C-stack array.
 
