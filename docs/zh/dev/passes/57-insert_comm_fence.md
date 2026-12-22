@@ -31,7 +31,7 @@ pass 保守地把经过标量缓存的数据访问视为可能与 GET 目的区�
 A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
 当入口只有标量类型转换、读取核索引或 `tile.arange` 初始化等纯计算时，pass 复用紧随其后、
 无条件执行的全 GM 缓存失效，并移除其中的 `comm_acquire=True`。遇到控制流、GM 访存、同步或
-不透明调用即停止查找。纯 tile DMA 拷贝无需入口维护。
+不透明调用即停止查找。仅执行 tile DMA 或 `CachePolicy.DCACHE_BYPASS` 标量 GM 访存（且不含通信、预取或缓存 SIMT 辅助函数）的 kernel 无需入口维护。
 
 两处缓存标记都是**同一个** `system.cacheinvalid` op，按参数个数分两种形态：
 
@@ -40,7 +40,7 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 | 区域 | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | 全 GM | `system.cacheinvalid()`（无参） | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-带入口维护或 GET 等待的 kernel 在信号等待后也使用无标记的全 GM 缓存失效指令。其他信号等待使用
+带入口维护、GET 等待，或混用缓存标量读与 `DCACHE_BYPASS` 标量写的 kernel 在信号等待后也使用无标记的全 GM 缓存失效指令。其他信号等待使用
 `system.cacheinvalid(comm_acquire=True)`，允许 PTOAS 在不需要缓存维护时省略 CMO。
 
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
@@ -56,6 +56,7 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 - 先通过缓存执行 `tensor.write`，再通过 `DCACHE_BYPASS` 执行 `tensor.write`（脏缓存行后续写回可能覆盖旁路写入）。
 
 上述冲突在发生前均需要覆盖该地址的无标签 `system.cacheinvalid` 加 `system.fence`（单独的栅栏无法清理或失效 DCache）。
+跨获取屏障（`system.syncall`、`pld.system.wait` 或 GET `pld.system.wait_event`）时，在屏障前经 `system.fence()` 发布的 `DCACHE_BYPASS` `tensor.write`，配合屏障后的无标签全 GM 获取标记 `system.cacheinvalid()`，同样会在后续缓存读之前清除陈旧状态。
 在同一个 kernel 的多个 `pl.split_aiv` 区域之间，每个 AIV 核各自保留缓存访问记录。
 
 检查器通过写操作返回的别名、循环携带的值和视图，匹配底层张量与字节偏移。不同分支分别创建的
@@ -69,8 +70,8 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 | 到达屏障时的写入状态 | 紧邻 `syncall` 之前的标记 |
 | -------------------- | ------------------------- |
 | 没有写入，或所有写入均已发布 | 无 |
-| DMA 或 FIXPIPE 写入，包括向 GM 支持的管道推送数据 | `system.fence()` |
-| 标量 GM 写入，或不透明操作可能写入了 GM | `system.cacheinvalid()` 后接 `system.fence()` |
+| DMA、FIXPIPE 或 `DCACHE_BYPASS` 标量写入，包括向 GM 支持的管道推送数据 | `system.fence()` |
+| 经缓存的标量 GM 写入，或不透明操作可能写入了 GM | `system.cacheinvalid()` 后接 `system.fence()` |
 
 pass 在分支汇合、循环回边和退出边上取最强的待发布要求。无标签的全 GM 缓存失效会写回待发布的
 标量写入，之后的 GM 栅栏完成发布。区域失效或可消除的 acquire 无法保证已写回所有脏缓存行。
@@ -82,7 +83,7 @@ pass 在分支汇合、循环回边和退出边上取最强的待发布要求。
 
 ## Gather PUT 源数据的发布
 
-A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）之前，该 pass 检查当前直线代码块中的前序写入。GM 栅栏等待尚未完成的 Vec 到 GM 的 MTE3 Tile 写入。没有再次发生可能与源别名的写入时，后续 PUT 可以复用该栅栏。内核入口的只读源无需额外发布。该 pass 以直线代码块为单位维护一个待发布写入状态，而不是按源缓冲区分别跟踪。若要把发布收窄到 PUT 实际读取的缓冲区，就必须证明被写缓冲区与该源互不重叠，而 PyPTO 没有运行时 `noalias` 契约：不同的 SSA 变量、MemRef 乃至不同的张量参数都可能指向同一块分配，因此对其中任意一个的写入都可能正是这次 PUT 需要发布的写入。对于完全无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），同样由该状态覆盖。对于无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），按影响所有源处理。对于控制流边界以及未知或 Scalar 写入，无法证明源已发布时，该 pass 会保守地生成整 GM 缓存维护和 GM 栅栏。描述符发布仍由 Gather 适配器执行单缓存行清理和 DDR 屏障。
+A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）之前，该 pass 检查当前直线代码块中的前序写入。GM 栅栏等待尚未完成的 Vec 到 GM 的 MTE3 Tile 写入及 `DCACHE_BYPASS` 标量写入。没有再次发生可能与源别名的写入时，后续 PUT 可以复用该栅栏。内核入口的只读源无需额外发布。该 pass 以直线代码块为单位维护一个待发布写入状态，而不是按源缓冲区分别跟踪。若要把发布收窄到 PUT 实际读取的缓冲区，就必须证明被写缓冲区与该源互不重叠，而 PyPTO 没有运行时 `noalias` 契约：不同的 SSA 变量、MemRef 乃至不同的张量参数都可能指向同一块分配，因此对其中任意一个的写入都可能正是这次 PUT 需要发布的写入。对于完全无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），同样由该状态覆盖。对于无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），按影响所有源处理。对于控制流边界以及未知或经缓存的 Scalar 写入，无法证明源已发布时，该 pass 会保守地生成整 GM 缓存维护和 GM 栅栏。描述符发布仍由 Gather 适配器执行单缓存行清理和 DDR 屏障。
 
 ## 本 pass 插入什么
 
@@ -214,8 +215,8 @@ codegen 最终降级的 IR。
 `if`/`for`/`while` 的 body 正常递归访问；唯一的特殊处理是包裹裸单语句 body（作为 `if`/`for`
 唯一 body、且无外层 `SeqStmts` 的写/wait），使其标记也能落上 —— 裸纯 wait 循环 body 同样获得
 抑制，并在循环后落一条 `cacheinvalid()`。由于其余规则都是局部且只追加，控制流无关紧要：某个
-循环内的写会被正确标记，无论其 notify 是否在另一个循环。读取 GM 的控制表达式（`tensor.read`
-降级为缓存加载）会使循环不再“纯”，从而 invalidate 绝不会被推迟到可能读到陈旧 peer 数据的读取之后。
+循环内的写会被正确标记，无论其 notify 是否在另一个循环。读取 GM 的控制表达式（`tensor.read`，无论是否启用
+`DCACHE_BYPASS`）会使循环不再“纯”，从而 acquire 绝不会被推迟到可能依赖 peer 数据的 GM 读取之后。
 
 ```text
 store(win); notify                   -> store(win); cacheinvalid(win); fence; notify

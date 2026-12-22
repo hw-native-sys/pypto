@@ -41,7 +41,7 @@ issues a whole-GM invalidate at entry. The pass reuses an unconditional whole-GM
 invalidate after a pure preamble such as a scalar cast, block-index lookup or
 `tile.arange` initialization. It removes `comm_acquire=True` from a reused marker.
 Control flow, GM accesses, synchronization and opaque calls end the preamble.
-An ordinary tile DMA copy needs no entry invalidate.
+A kernel whose only GM accesses are tile DMA or `CachePolicy.DCACHE_BYPASS` scalar accesses (with no communication, prefetch, or cached SIMT helpers) needs no entry invalidate.
 
 Both cache markers are the **same** `system.cacheinvalid` op, in two forms
 distinguished by arity:
@@ -51,10 +51,11 @@ distinguished by arity:
 | Region | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | Whole-GM | `system.cacheinvalid()` (no args) | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-Signal waits in kernels with an entry acquire or GET wait also use an untagged
-whole-GM invalidate. Other signal waits use `system.cacheinvalid(comm_acquire=True)`. Codegen
-adds `{pto.comm_acquire}`, which lets PTOAS omit the CMO when it proves scalar
-GM cache maintenance is unnecessary. Explicit and release markers remain untagged.
+Signal waits in kernels with an entry acquire, a GET wait, or mixed cached reads
+and `DCACHE_BYPASS` writes also use an untagged whole-GM invalidate. Other signal
+waits use `system.cacheinvalid(comm_acquire=True)`. Codegen adds `{pto.comm_acquire}`,
+which lets PTOAS omit the CMO when it proves scalar GM cache maintenance is
+unnecessary. Explicit and release markers remain untagged.
 
 `system.fence` lowers to `pto.fence.barrier_all #pto.fence_scope<gm>` — a GM
 barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
@@ -72,8 +73,12 @@ it rejects:
   `tensor.write` writeback.
 
 Each hazard requires an untagged covering `system.cacheinvalid` followed by `system.fence`
-before the conflicting access (a fence alone cannot clean or invalidate DCache). Each AIV
-lane keeps its own cache history across `pl.split_aiv` regions in the same kernel.
+before the conflicting access (a fence alone cannot clean or invalidate DCache). Across an
+acquire barrier (`system.syncall`, `pld.system.wait`, or a GET `pld.system.wait_event`), a
+`DCACHE_BYPASS` `tensor.write` published by `system.fence()` before the barrier and followed
+by the barrier's untagged whole-GM acquire `system.cacheinvalid()` also clears the stale
+state for a subsequent cached read. Each AIV lane keeps its own cache history across
+`pl.split_aiv` regions in the same kernel.
 
 The check matches the underlying tensor and byte offset through write aliases, loop-carried
 values and views. Views created in separate branches can match when both resolve to the
@@ -88,8 +93,8 @@ The same rules apply to AIV-only, AIC-only and mixed participants.
 | Writes reaching the barrier | Markers immediately before `syncall` |
 | --------------------------- | ------------------------------------ |
 | None, or all writes already published | None |
-| DMA or FIXPIPE stores, including pushes to a GM-backed pipe | `system.fence()` |
-| Scalar GM writes or possible opaque GM writes | `system.cacheinvalid()` followed by `system.fence()` |
+| DMA, FIXPIPE, or `DCACHE_BYPASS` scalar stores, including pushes to a GM-backed pipe | `system.fence()` |
+| Cached scalar GM writes or possible opaque GM writes | `system.cacheinvalid()` followed by `system.fence()` |
 
 The pass joins the strongest outstanding requirement across branches, loop back
 edges and exits. An untagged whole-GM invalidate cleans pending scalar writes.
@@ -106,7 +111,7 @@ consume an earlier acquire.
 
 ## Gather PUT source publication
 
-Before an A5 `pld.tile.put_async` reads a local GM source, including a window-backed source, the pass checks for preceding writes in its straight-line block. A GM fence drains pending Vec-to-GM MTE3 Tile stores. It covers later PUTs until another potentially aliasing write. Read-only sources at kernel entry need no payload release. The pass keeps one pending-write state per straight-line block rather than one per source buffer. Scoping the release to the buffer a PUT reads would require the written buffer and the source to be provably disjoint, and PyPTO has no runtime `noalias` contract: distinct SSA variables, MemRefs, or tensor parameters may all name one allocation, so a store to any of them may be the write this PUT has to publish. A write whose target cannot be named at all — an opaque or unregistered callee, or a Submit — is covered by the same state. A write whose target buffer cannot be named — an opaque or unregistered callee, or a Submit — is treated as affecting every source. Across control-flow boundaries or for unknown or Scalar writes, the pass conservatively uses a whole-GM clean and a GM fence when it cannot prove the source is already published. Descriptor publication still uses the Gather adapter's own cache-line clean and DDR barrier.
+Before an A5 `pld.tile.put_async` reads a local GM source, including a window-backed source, the pass checks for preceding writes in its straight-line block. A GM fence drains pending Vec-to-GM MTE3 Tile stores and `DCACHE_BYPASS` scalar stores. It covers later PUTs until another potentially aliasing write. Read-only sources at kernel entry need no payload release. The pass keeps one pending-write state per straight-line block rather than one per source buffer. Scoping the release to the buffer a PUT reads would require the written buffer and the source to be provably disjoint, and PyPTO has no runtime `noalias` contract: distinct SSA variables, MemRefs, or tensor parameters may all name one allocation, so a store to any of them may be the write this PUT has to publish. A write whose target cannot be named at all — an opaque or unregistered callee, or a Submit — is covered by the same state. A write whose target buffer cannot be named — an opaque or unregistered callee, or a Submit — is treated as affecting every source. Across control-flow boundaries or for unknown or cached Scalar writes, the pass conservatively uses a whole-GM clean and a GM fence when it cannot prove the source is already published. Descriptor publication still uses the Gather adapter's own cache-line clean and DDR barrier.
 
 ## What the pass inserts
 
@@ -271,9 +276,9 @@ wrapping a bare single-statement body (a write/wait that is the sole body of an
 pure wait-loop body gets the same suppression and one `cacheinvalid()` after the
 loop. Because the rules are otherwise local and append-only, control flow is
 irrelevant: a write inside one loop is correctly marked whether or not its notify
-lives in another. A control expression that reads GM (`tensor.read` lowers to a
-cached load) disqualifies a loop from being pure, so the invalidate is never
-deferred past a read that could observe stale peer data.
+lives in another. A control expression that reads GM (`tensor.read`, whether cached or
+`DCACHE_BYPASS`) disqualifies a loop from being pure, so the acquire is never
+deferred past a GM read that could depend on peer data.
 
 ```text
 store(win); notify                   -> store(win); cacheinvalid(win); fence; notify

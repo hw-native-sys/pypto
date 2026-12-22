@@ -251,9 +251,13 @@ enum class Stage {
   Cached,
   Dirty,
   Stale,
+  FencedStale,
+  AcquireFencedStale,
   InvalidatingCached,
   InvalidatingDirty,
   InvalidatingStale,
+  InvalidatingFencedStale,
+  InvalidatingAcquireFencedStale,
   Count,
 };
 constexpr int kNumStages = static_cast<int>(Stage::Count);
@@ -277,9 +281,13 @@ const Effect kIdentity{{Stage::Empty, Stage::Empty},
                        {Stage::Cached, Stage::Cached},
                        {Stage::Dirty, Stage::Dirty},
                        {Stage::Stale, Stage::Stale},
+                       {Stage::FencedStale, Stage::FencedStale},
+                       {Stage::AcquireFencedStale, Stage::AcquireFencedStale},
                        {Stage::InvalidatingCached, Stage::InvalidatingCached},
                        {Stage::InvalidatingDirty, Stage::InvalidatingDirty},
-                       {Stage::InvalidatingStale, Stage::InvalidatingStale}};
+                       {Stage::InvalidatingStale, Stage::InvalidatingStale},
+                       {Stage::InvalidatingFencedStale, Stage::InvalidatingFencedStale},
+                       {Stage::InvalidatingAcquireFencedStale, Stage::InvalidatingAcquireFencedStale}};
 
 void Add(Effect& effect, const Path& incoming) {
   if (std::find(effect.begin(), effect.end(), incoming) == effect.end()) {
@@ -310,11 +318,27 @@ Effect Then(const Effect& left, const Effect& right) {
   return paths;
 }
 
-enum class Action { Read, BypassRead, BypassWrite, CachedStore, Reset, Invalidate, Fence };
+enum class Action {
+  Read,
+  BypassRead,
+  BypassWrite,
+  CachedStore,
+  Reset,
+  Invalidate,
+  WholeInvalidate,
+  AcquireBarrier,
+  Fence
+};
 Effect Access(Action op, const Call* site = nullptr) {
   auto paths = kIdentity;
   for (auto& p : paths) {
-    const bool stale = p.from == Stage::Stale || p.from == Stage::InvalidatingStale;
+    const bool acquire_fenced_stale =
+        p.from == Stage::AcquireFencedStale || p.from == Stage::InvalidatingAcquireFencedStale;
+    const bool invalidating_fenced_stale =
+        p.from == Stage::InvalidatingFencedStale || p.from == Stage::InvalidatingAcquireFencedStale;
+    const bool fenced_stale =
+        p.from == Stage::FencedStale || acquire_fenced_stale || invalidating_fenced_stale;
+    const bool stale = p.from == Stage::Stale || p.from == Stage::InvalidatingStale || fenced_stale;
     const bool dirty = p.from == Stage::Dirty || p.from == Stage::InvalidatingDirty;
     switch (op) {
       case Action::Read:
@@ -345,7 +369,8 @@ Effect Access(Action op, const Call* site = nullptr) {
           p.exit = Exit::DirtyBypassWrite;
           p.hazard = site;
         } else if (p.from != Stage::Empty) {
-          p.to = p.from == Stage::InvalidatingCached || p.from == Stage::InvalidatingStale
+          p.to = p.from == Stage::InvalidatingCached || p.from == Stage::InvalidatingStale ||
+                         invalidating_fenced_stale
                      ? Stage::InvalidatingStale
                      : Stage::Stale;
           p.write = site;
@@ -360,18 +385,40 @@ Effect Access(Action op, const Call* site = nullptr) {
         p.to = Stage::Empty;
         break;
       case Action::Invalidate:
+      case Action::WholeInvalidate:
         if (p.from == Stage::Cached || p.from == Stage::InvalidatingCached) {
           p.to = Stage::InvalidatingCached;
         } else if (dirty) {
           p.to = Stage::InvalidatingDirty;
+        } else if (op == Action::WholeInvalidate && acquire_fenced_stale) {
+          // A DCACHE_BYPASS store already drained by `system.fence()` before an
+          // acquire barrier (`syncall`, `wait`, or GET `wait_event`) is visible in GM;
+          // the barrier's untagged whole-GM acquire invalidate drops any stale clean
+          // copy before a subsequent cached load.
+          p.to = Stage::Empty;
+        } else if (acquire_fenced_stale) {
+          // Preserve the acquire-barrier fact across a region invalidate so a later
+          // whole-GM acquire or fence can still complete monotonically.
+          p.to = Stage::InvalidatingAcquireFencedStale;
+        } else if (fenced_stale) {
+          p.to = Stage::InvalidatingFencedStale;
         } else if (stale) {
           p.to = Stage::InvalidatingStale;
         }
         break;
+      case Action::AcquireBarrier:
+        if (p.from == Stage::FencedStale) {
+          p.to = Stage::AcquireFencedStale;
+        } else if (p.from == Stage::InvalidatingFencedStale) {
+          p.to = Stage::InvalidatingAcquireFencedStale;
+        }
+        break;
       case Action::Fence:
         if (p.from == Stage::InvalidatingCached || p.from == Stage::InvalidatingDirty ||
-            p.from == Stage::InvalidatingStale) {
+            p.from == Stage::InvalidatingStale || invalidating_fenced_stale) {
           p.to = Stage::Empty;
+        } else if (p.from == Stage::Stale) {
+          p.to = Stage::FencedStale;
         }
         break;
     }
@@ -474,7 +521,8 @@ struct Region {
 
 class Checker : public IRVisitor {
  public:
-  Checker(KernelFacts& facts, int lane) : facts_(facts), lane_(lane) {}
+  Checker(KernelFacts& facts, int lane, const AcquireBarrierPredicate& is_acquire_barrier)
+      : facts_(facts), lane_(lane), is_acquire_barrier_(is_acquire_barrier) {}
 
   void Run(const StmtPtr& body, const Address* focus = nullptr) {
     focus_ = focus;
@@ -482,7 +530,7 @@ class Checker : public IRVisitor {
     Report();
     // Groups share transitions, not source spans. Replay just one failing
     // address to recover the sites on a single path.
-    if (failed_) Checker(facts_, lane_).Run(body, keys_[*failed_]);
+    if (failed_) Checker(facts_, lane_, is_acquire_barrier_).Run(body, keys_[*failed_]);
   }
 
  private:
@@ -564,10 +612,14 @@ class Checker : public IRVisitor {
       region_.Append(Access(Action::Fence));
       return;
     }
+    if (IsOp(call, "system.syncall") || (is_acquire_barrier_ && is_acquire_barrier_(call))) {
+      region_.Append(Access(Action::AcquireBarrier));
+      return;
+    }
     const bool invalidate = IsOp(call, "system.cacheinvalid");
     if (invalidate && call->GetKwarg<bool>("comm_acquire", false)) return;
     if (invalidate && call->args_.empty()) {
-      region_.Append(Access(Action::Invalidate));
+      region_.Append(Access(Action::WholeInvalidate));
       return;
     }
     if (!invalidate && !IsOp(call, "tensor.read") && !IsOp(call, "tensor.write")) {
@@ -685,6 +737,7 @@ class Checker : public IRVisitor {
 
   KernelFacts& facts_;
   int lane_;
+  const AcquireBarrierPredicate& is_acquire_barrier_;
   const Address* focus_ = nullptr;
   std::unordered_map<Address, size_t, AddressHash> targets_;
   std::vector<const Address*> keys_;
@@ -694,10 +747,10 @@ class Checker : public IRVisitor {
 };
 }  // namespace
 
-void VerifyScalarStaleReads(const StmtPtr& body) {
+void VerifyScalarStaleReads(const StmtPtr& body, const AcquireBarrierPredicate& is_acquire_barrier) {
   KernelFacts facts;
   facts.Collect(body);
-  Checker(facts, 0).Run(body);
-  if (!facts.lanes.empty()) Checker(facts, 1).Run(body);
+  Checker(facts, 0, is_acquire_barrier).Run(body);
+  if (!facts.lanes.empty()) Checker(facts, 1, is_acquire_barrier).Run(body);
 }
 }  // namespace pypto::ir::pass
