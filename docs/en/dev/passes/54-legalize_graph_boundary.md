@@ -71,9 +71,12 @@ through those two base classes and treats everything else as a leaf.
 Hoisted scalars and tensors follow the boundary ABI described below.
 
 Hoisting a scalar out of a conditional also moves its evaluation before the guard.
-A branch-local integer division or remainder that would require hoisting is rejected
-unless its divisor is a literal other than zero or minus one. Compute the guarded
-value at the call site or move the conditional outside the Graph.
+For integer division and remainder, the divisor can be a literal other than zero
+or minus one, or an integer `max` with a representable positive literal bound.
+The bound can be inline or named by a same-type scalar assignment. For example,
+`d = pl.max(1, n - 8)` makes `n // d` safe even when `n <= 8`. This proof does
+not rely on the guard, cross a cast, or excuse an unsafe division inside the
+`max`. Keep other guarded divisions at the call site with their guards.
 
 ### A bare rename is deleted, not accepted
 

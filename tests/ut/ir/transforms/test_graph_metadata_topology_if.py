@@ -17,7 +17,7 @@ from pypto.pypto_core import codegen, ir
 from pypto.pypto_core import passes as core_passes
 
 
-def _program(case):
+def _program(case, *, then_prelude: str = ""):
     implicit = case == "posthoist"
     guarded = case == "guarded_division"
     tail = "" if implicit else ", width: pl.Scalar[pl.INDEX]"
@@ -51,7 +51,7 @@ class P:
         data: pl.Tensor[[1], pl.INT32]{tail},
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         if {condition}:
-{calls}        else:
+{then_prelude}{calls}        else:
 {fallback}        return out
 """
     if case == "no_caller":
@@ -461,6 +461,63 @@ def test_graph_hoisting_does_not_speculate_guarded_integer_division(case):
         pytest.raises(ValueError, match="guarded integer division"),
     ):
         passes.legalize_graph_boundary()(_lower(_program(case)))
+
+
+@pytest.mark.parametrize(
+    ("then_prelude", "operation"),
+    [
+        (
+            "            passes = pl.max((width + 255) // 256, 1)\n"
+            "            count = (width + passes - 1) // passes\n",
+            ir.FloorDiv,
+        ),
+        (
+            "            passes = pl.max(1, width - 8)\n"
+            "            alias = passes\n"
+            "            count = width // alias\n",
+            ir.FloorDiv,
+        ),
+        ("            rest = width % pl.max(1, width - 8)\n", ir.FloorMod),
+    ],
+)
+def test_graph_hoists_division_with_unconditional_positive_clamp(then_prelude, operation):
+    # Even when width <= 8, the host may evaluate the clamped divisor before the Graph.
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        normalized = _lower(_program("metadata", then_prelude=then_prelude))
+        legalized = passes.legalize_graph_boundary()(normalized)
+        assert _diagnostics(legalized) == []
+        main = legalized.get_function("main")
+        assert main is not None and isinstance(main.body, ir.SeqStmts)
+        # Check the divisor of the hoisted operation itself. A division inside
+        # the clamp (e.g. by 256) cannot satisfy the assertion on its own.
+        assignments = [s for s in main.body.stmts if isinstance(s, ir.AssignStmt)]
+        (divisor,) = (s.value.right for s in assignments if isinstance(s.value, operation))
+        if isinstance(divisor, ir.Var):
+            # Bare aliases disappear when the caller reconstructs the expression.
+            (clamp,) = (s.value for s in assignments if s.var.same_as(divisor))
+        else:
+            clamp = divisor
+        assert isinstance(clamp, ir.Max)
+        assert any(isinstance(v, ir.ConstInt) and v.value == 1 for v in (clamp.left, clamp.right))
+
+
+@pytest.mark.parametrize(
+    "divisor",
+    [
+        "pl.max(0, width - 8)",
+        "pl.max(-1, width - 8)",
+        "pl.cast(pl.max(1, width - 8), pl.INT32)",
+        "pl.max(1, 16 // (width - 8))",
+    ],
+)
+def test_graph_rejects_clamps_that_need_the_guard(divisor):
+    # The original guard implies width > 8. The caller has no such guarantee.
+    prelude = f"            divisor = {divisor}\n            count = width // divisor\n"
+    with (
+        passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
+        pytest.raises(ValueError, match="guarded integer division"),
+    ):
+        passes.legalize_graph_boundary()(_lower(_program("metadata", then_prelude=prelude)))
 
 
 def test_graph_rejects_a_recording_path_with_no_nodes():
