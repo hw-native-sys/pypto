@@ -337,40 +337,29 @@ class SPMDSyncStartMixedProgram:
         return out
 
 
-@pl.program
-class SPMDEarlyResolveProgram:
-    """Single SPMD submission with allow_early_resolve=True: elementwise add over 4 blocks.
+@pl.jit.incore
+def _spmd_add_block(
+    a: pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32],
+    b: pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32],
+    out: pl.Out[pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32]],
+) -> pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32]:
+    offset = pl.tile.get_block_idx() * TILE_ROWS
+    tile_a = pl.load(a, [offset, 0], [TILE_ROWS, TILE_COLS])
+    tile_b = pl.load(b, [offset, 0], [TILE_ROWS, TILE_COLS])
+    out = pl.store(pl.add(tile_a, tile_b), [offset, 0], out)
+    return out
 
-    Executes the speculative-dispatch hint end to end. This proves the flag survives
-    lowering and does not change the computed result; it does not observe whether the
-    dispatch was staged early, which needs a swimlane / L2 record.
-    """
 
-    @pl.function(type=pl.FunctionType.InCore)
-    def spmd_add(
-        self,
-        a: pl.Tensor[[512, 128], pl.FP32],
-        b: pl.Tensor[[512, 128], pl.FP32],
-        out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
-    ) -> pl.Tensor[[512, 128], pl.FP32]:
-        block_idx = pl.tile.get_block_idx()
-        offset = block_idx * 128
-        tile_a = pl.load(a, [offset, 0], [128, 128])
-        tile_b = pl.load(b, [offset, 0], [128, 128])
-        tile_c = pl.add(tile_a, tile_b)
-        out = pl.store(tile_c, [offset, 0], out)
-        return out
-
-    @pl.function(type=pl.FunctionType.Orchestration)
-    def orchestrator(
-        self,
-        a: pl.Tensor[[512, 128], pl.FP32],
-        b: pl.Tensor[[512, 128], pl.FP32],
-        out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
-    ) -> pl.Tensor[[512, 128], pl.FP32]:
-        with pl.spmd(4, allow_early_resolve=True):
-            out = self.spmd_add(a, b, out)
-        return out
+@pl.jit
+def spmd_early_resolve(
+    a: pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32],
+    b: pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32],
+    out: pl.Out[pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32]],
+) -> pl.Tensor[[TOTAL_ROWS, TILE_COLS], pl.FP32]:
+    """Check the result with speculative dispatch enabled. Timing requires a swimlane or L2 record."""
+    with pl.spmd(CORE_NUM, allow_early_resolve=True):
+        out = _spmd_add_block(a, b, out)
+    return out
 
 
 @pl.program
@@ -591,7 +580,7 @@ class SPMDEarlyResolveTestCase(_BaseSPMDTestCase):
         ]
 
     def get_program(self) -> Any:
-        return SPMDEarlyResolveProgram
+        return spmd_early_resolve.specialize()
 
     def compute_expected(self, tensors, params=None):
         tensors["out"][:] = tensors["a"] + tensors["b"]

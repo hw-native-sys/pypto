@@ -363,62 +363,42 @@ _SPMD_DUMPS_BLOCKS = 4
 _SPMD_DUMPS_BLOCK_ROWS = _SPMD_DUMPS_ROWS // _SPMD_DUMPS_BLOCKS
 
 
-def _build_spmd_dumps_program():
-    """Build a two-dispatch SPMD pipeline with ``dumps=`` on the first dispatch only."""
-    ROWS, COLS, BLOCKS = _SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS, _SPMD_DUMPS_BLOCKS
-    BLOCK_ROWS = _SPMD_DUMPS_BLOCK_ROWS
+@pl.jit.incore
+def _spmd_add_one(
+    x: pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32],
+    scratch: pl.InOut[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+) -> pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]:
+    row = pl.tile.get_block_idx() * _SPMD_DUMPS_BLOCK_ROWS
+    tile = pl.load(x, [row, 0], [_SPMD_DUMPS_BLOCK_ROWS, _SPMD_DUMPS_COLS])
+    # Read the zero-initialized scratch so the manifest records a genuine inout slot.
+    previous = pl.load(scratch, [row, 0], [_SPMD_DUMPS_BLOCK_ROWS, _SPMD_DUMPS_COLS])
+    result = pl.add(pl.add(tile, 1.0), previous)
+    scratch = pl.store(result, [row, 0], scratch)
+    return scratch
 
-    @pl.program
-    class SpmdDumpsProgram:
-        """``out = (x + 1) * 2`` over row blocks; only the first grid dumps x + scratch."""
 
-        @pl.function(type=pl.FunctionType.InCore)
-        def add_one(
-            self,
-            x: pl.Tensor[[ROWS, COLS], pl.FP32],
-            scratch: pl.InOut[pl.Tensor[[ROWS, COLS], pl.FP32]],
-        ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
-            block_idx = pl.tile.get_block_idx()
-            row = block_idx * BLOCK_ROWS
-            t: pl.Tile[[BLOCK_ROWS, COLS], pl.FP32] = pl.load(x, [row, 0], [BLOCK_ROWS, COLS])
-            r: pl.Tile[[BLOCK_ROWS, COLS], pl.FP32] = pl.add(t, 1.0)  # x + 1
-            # Read scratch (init 0.0) so it is a genuine InOut slot: adding the
-            # zero-initialised buffer leaves the result == x + 1, and the read
-            # makes codegen register scratch via add_inout (dump role "inout").
-            s: pl.Tile[[BLOCK_ROWS, COLS], pl.FP32] = pl.load(scratch, [row, 0], [BLOCK_ROWS, COLS])
-            acc: pl.Tile[[BLOCK_ROWS, COLS], pl.FP32] = pl.add(r, s)  # (x + 1) + 0
-            ret: pl.Tensor[[ROWS, COLS], pl.FP32] = pl.store(acc, [row, 0], scratch)
-            return ret
+@pl.jit.incore
+def _spmd_scale(
+    scratch: pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32],
+    out: pl.Out[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+) -> pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]:
+    row = pl.tile.get_block_idx() * _SPMD_DUMPS_BLOCK_ROWS
+    tile = pl.load(scratch, [row, 0], [_SPMD_DUMPS_BLOCK_ROWS, _SPMD_DUMPS_COLS])
+    out = pl.store(pl.mul(tile, 2.0), [row, 0], out)
+    return out
 
-        @pl.function(type=pl.FunctionType.InCore)
-        def scale(
-            self,
-            scratch: pl.Tensor[[ROWS, COLS], pl.FP32],
-            out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-        ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
-            block_idx = pl.tile.get_block_idx()
-            row = block_idx * BLOCK_ROWS
-            t: pl.Tile[[BLOCK_ROWS, COLS], pl.FP32] = pl.load(scratch, [row, 0], [BLOCK_ROWS, COLS])
-            r: pl.Tile[[BLOCK_ROWS, COLS], pl.FP32] = pl.mul(t, 2.0)  # scratch * 2
-            ret: pl.Tensor[[ROWS, COLS], pl.FP32] = pl.store(r, [row, 0], out)
-            return ret
 
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(
-            self,
-            x: pl.Tensor[[ROWS, COLS], pl.FP32],
-            scratch: pl.InOut[pl.Tensor[[ROWS, COLS], pl.FP32]],
-            out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-        ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
-            # First grid dumps its input x and inout scratch; the second has no
-            # dumps=, so the selective filter must drop it entirely.
-            with pl.spmd(BLOCKS, dumps=[x, scratch]):
-                scratch = self.add_one(x, scratch)
-            with pl.spmd(BLOCKS):
-                out = self.scale(scratch, out)
-            return out
-
-    return SpmdDumpsProgram
+@pl.jit
+def _spmd_dumps_pipeline(
+    x: pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32],
+    scratch: pl.InOut[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+    out: pl.Out[pl.Tensor[[_SPMD_DUMPS_ROWS, _SPMD_DUMPS_COLS], pl.FP32]],
+):
+    """Dump the first grid's input and inout slots and leave the second grid untagged."""
+    with pl.spmd(_SPMD_DUMPS_BLOCKS, dumps=[x, scratch]):
+        scratch = _spmd_add_one(x, scratch)
+    with pl.spmd(_SPMD_DUMPS_BLOCKS):
+        out = _spmd_scale(scratch, out)
 
 
 class _SpmdDumpsPipelinePTO(PTOTestCase):
@@ -445,7 +425,7 @@ class _SpmdDumpsPipelinePTO(PTOTestCase):
         ]
 
     def get_program(self) -> Any:
-        return _build_spmd_dumps_program()
+        return _spmd_dumps_pipeline.specialize()
 
     def compute_expected(self, tensors, params=None):
         # out = (x + 1) * 2 element-wise.
@@ -469,7 +449,7 @@ class TestSpmdDumpsManifest:
 
     @st.cases(_SPMD_DUMPS_CASE)
     def test_spmd_dump_selection(self, case_run, test_config):
-        """Selective dump must drop the second, undumped dispatch under the default level."""
+        """Only partial mode should omit the second, untagged dispatch."""
         entries, _, _ = _load_dump_manifest(case_run)
         _check_two_stage_dump(entries, test_config.enable_dump_args)
 
