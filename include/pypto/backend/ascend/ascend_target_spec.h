@@ -73,16 +73,10 @@ struct AscendMemorySpec {
   [[nodiscard]] bool SupportsNzDmaDataType(DataType dtype) const;
 };
 
-struct AscendCommFenceSpec {
-  /// A notify publishes its own signal line before returning.
-  bool notify_publishes_signal_line = false;
-};
-
 struct AscendTargetSpec {
   AscendToolchainSpec toolchain;
   AscendKernelAbiSpec kernel_abi;
   AscendMemorySpec memory;
-  AscendCommFenceSpec comm_fence;
   bool supports_matmul_tf32;
   bool supports_extended_cache_policy;
   bool supports_scalar_dcache_bypass;

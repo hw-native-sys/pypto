@@ -78,7 +78,7 @@ wait(signal) → wait(GET) → syncall → remote_load → cacheinvalid() → te
 ## 在 `system.syncall` 处跨核发布数据
 
 硬屏障和软屏障都需要发布尚未完成的载荷写入，包括 A5 上 Vec 到 GM 的 MTE3 写入。
-A5 的 TNOTIFY 自行发布信号行，不会增加载荷发布需求，也不会清除此前的待发布写入。
+A2/A3 和 A5 的 TNOTIFY 均自行发布信号行，不会增加载荷发布需求，也不会清除此前的待发布写入。
 
 | 到达屏障时的写入状态 | 紧邻 `syncall` 之前的标记 |
 | -------------------- | ------------------------- |

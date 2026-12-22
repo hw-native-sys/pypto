@@ -97,7 +97,7 @@ for access and invalidation choices.
 
 Both hard and soft barriers can hand GM data from one core to another.
 Both modes release outstanding payload writes, including A5 Vec-to-GM MTE3
-stores. On A5, TNOTIFY publishes its own signal line. It adds no payload
+stores. On A2/A3 and A5, TNOTIFY publishes its own signal line. It adds no payload
 release requirement and leaves earlier pending writes intact.
 
 | Writes reaching the barrier | Markers immediately before `syncall` |

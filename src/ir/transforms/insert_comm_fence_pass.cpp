@@ -1095,8 +1095,7 @@ enum class PendingPublish { kNone, kFenceOnly, kCleanAndFence };
 // write channel identifies both MTE and FIXPIPE even before tile space inference.
 class GmWrites : public OperandVisitor {
  public:
-  GmWrites(const ProgramPtr& program, bool gm_pipe, backend::AscendCommFenceSpec comm_fence = {})
-      : program_(program), gm_pipe_(gm_pipe), comm_fence_(comm_fence) {}
+  GmWrites(const ProgramPtr& program, bool gm_pipe) : program_(program), gm_pipe_(gm_pipe) {}
   PendingPublish writes = PendingPublish::kNone;
 
  private:
@@ -1115,7 +1114,7 @@ class GmWrites : public OperandVisitor {
       return;
     }
     // TNOTIFY publishes its signal line independently of earlier payload writes.
-    if (comm_fence_.notify_publishes_signal_line && IsOp(call, "pld.system.notify")) return;
+    if (IsOp(call, "pld.system.notify")) return;
     if ((gm_pipe_ && op_predicates::IsTPush(call)) || IsOp(call, "buffer.store")) {
       writes = std::max(writes, PendingPublish::kFenceOnly);
       return;
@@ -1150,7 +1149,6 @@ class GmWrites : public OperandVisitor {
 
   const ProgramPtr& program_;
   bool gm_pipe_;
-  backend::AscendCommFenceSpec comm_fence_;
 };
 
 // The normal pipeline has already flattened nested calls. For standalone IR,
@@ -1191,8 +1189,7 @@ class MaterializeSyncAllOperands : public StmtOnlyMutator {
 // Missing flow denotes an unreachable edge, distinct from a reachable clean edge.
 class InsertSyncAllPublishes : public StmtOnlyMutator {
  public:
-  InsertSyncAllPublishes(const ProgramPtr& program, bool gm_pipe, backend::AscendCommFenceSpec comm_fence)
-      : program_(program), gm_pipe_(gm_pipe), comm_fence_(comm_fence) {}
+  InsertSyncAllPublishes(const ProgramPtr& program, bool gm_pipe) : program_(program), gm_pipe_(gm_pipe) {}
 
   StmtPtr Run(const StmtPtr& body) {
     Analyze(body, PendingPublish::kNone);
@@ -1224,7 +1221,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
   Flow Analyze(const ControlFlowBodyPtr& body, State state) {
     auto flow = Analyze(body->stmts_, state);
     if (flow.next && !body->yield_values_.empty()) {
-      GmWrites yields(program_, gm_pipe_, comm_fence_);
+      GmWrites yields(program_, gm_pipe_);
       yields.InspectYields(body);
       flow.next = std::max(*flow.next, yields.writes);
     }
@@ -1249,7 +1246,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
       }
       return flow;
     }
-    GmWrites operands(program_, gm_pipe_, comm_fence_);
+    GmWrites operands(program_, gm_pipe_);
     operands.InspectOperands(stmt);
     state = std::max(state, operands.writes);
     if (auto branch = As<IfStmt>(stmt)) {
@@ -1293,7 +1290,7 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
     if (trips && *trips == 0) return {entry};
     // A while re-evaluates its condition after fallthrough and continue,
     // whereas for bounds and both kinds of loop initializers execute once.
-    GmWrites test(program_, gm_pipe_, comm_fence_);
+    GmWrites test(program_, gm_pipe_);
     if (auto cond = As<WhileStmt>(loop)) test.InspectOperand(cond->condition_);
     State header = entry;
     for (;;) {
@@ -1311,7 +1308,6 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
 
   const ProgramPtr& program_;
   bool gm_pipe_;
-  backend::AscendCommFenceSpec comm_fence_;
   std::unordered_map<const Stmt*, std::array<std::optional<Flow>, 3>> memo_;
   std::unordered_map<const Stmt*, State> releases_;
 };
@@ -1648,7 +1644,6 @@ Pass InsertCommFence() {
                            target->kernel_abi.requires_hbg_entry_dcache_invalidation;
     const auto* cross_core = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
     const bool gm_pipe = !cross_core || cross_core->requires_gm_pipe_buffer;
-    const auto comm_fence = target ? target->comm_fence : backend::AscendCommFenceSpec{};
     SimtCacheSummary simt_summary(program);
     auto result = MutableCopy(program);
     for (auto& [gvar, func] : result->functions_) {
@@ -1665,7 +1660,7 @@ Pass InsertCommFence() {
         body = InsertGatherPayloadFences().Run(body);
       }
       if (cache.has_syncall) {
-        body = InsertSyncAllPublishes(program, gm_pipe, comm_fence).Run(body);
+        body = InsertSyncAllPublishes(program, gm_pipe).Run(body);
       }
       if ((hbg_entry || cache.StartsPayloadAcquire()) && cache.MayCachePayload()) {
         body = InsertPayloadAcquires(program, definitions, simt_summary).Run(body, hbg_entry);

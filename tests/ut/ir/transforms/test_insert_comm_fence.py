@@ -4514,7 +4514,10 @@ def test_opaque_write_partial_marker_completion():
     ir.assert_structural_equal(_apply(after), after)
 
 
-@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "ascend_backend", [backend.BackendType.Ascend910, backend.BackendType.Ascend950], indirect=True
+)
+@pytest.mark.parametrize("op", ["AtomicAdd", "Set"])
 @pytest.mark.parametrize(
     "write, release",
     [
@@ -4523,7 +4526,7 @@ def test_opaque_write_partial_marker_completion():
         ("pl.write(stats, [0, 0], peer)", "pl.system.cacheinvalid()\npl.system.fence()"),
     ],
 )
-def test_a5_notify_publishes_only_its_signal_line(ascend_backend, write, release):
+def test_notify_publishes_only_its_signal_line(ascend_backend, op, write, release):
     source = """
 @pl.program
 class {name}:
@@ -4532,12 +4535,14 @@ class {name}:
                 stats: pl.Tensor[[1, 64], pl.INT32], peer: pl.Scalar[pl.INT32]):
         row = pl.tile.full([1, 64], dtype=pl.INT32, value=1)
         {write}
-        pld.system.notify(signal, peer, [0, 0], 1, op=pld.NotifyOp.AtomicAdd)
+        pld.system.notify(signal, peer, [0, 0], 1, op=pld.NotifyOp.{op})
 {release}
         pl.system.syncall(core_type=pl.KernelType.AIV)
 """
-    before = pl.parse_program(source.format(name="Before", write=write, release=""))
-    expected = pl.parse_program(source.format(name="Expected", write=write, release=indent(release, " " * 8)))
+    before = pl.parse_program(source.format(name="Before", op=op, write=write, release=""))
+    expected = pl.parse_program(
+        source.format(name="Expected", op=op, write=write, release=indent(release, " " * 8))
+    )
     _assert_comm_equal(before, expected)
 
 
