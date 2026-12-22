@@ -124,6 +124,9 @@ directly via `DistributedWorker(compiled)`, importable from
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
+| `rt.register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)` | Dynamically register a compatible program after worker initialization. |
+| `rt.unregister_program(compiled)` | Drain dispatches, release program-scoped persistent domains, and unregister callables. Returns `False` if not registered. |
+| `rt.replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)` | Atomically register `new_compiled` reusing `old_compiled`'s pre-fork intermediate frames, optionally unregistering `old_compiled`. |
 | `rt.alloc_tensor(shape, dtype, *, init=None)` | Allocate an owned resident tensor. `init` copies from the host once. |
 | `rt.free_tensor(tensor)` | Release an owned resident tensor. |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | Explicit staged H2D copy. `dst_offset` and `src_offset` address sub-ranges: copy from `src_host_ptr + src_offset` into `dst_dev_ptr + dst_offset`. `dst_offset + nbytes` must fit the device allocation. A host `torch.Tensor` source only needs to be CPU-contiguous and may be created after `prepare()`. |
@@ -405,11 +408,31 @@ with compiled_a.prepare(extra_compiled=[compiled_b]) as rt:
 ```
 
 The worker reuses its chip processes and comm setup — no fork penalty.
-`compiled_b` must be passed via `extra_compiled=` for `rt.run(compiled_b, ...)`
-to find it; passing an unregistered program raises `ValueError`. Preparing
-more than one program also puts the worker in multi-program mode, where the
-`rt(*args)` shortcut is ambiguous and raises `TypeError` — dispatch every
-program explicitly through `rt.run(...)`, including the primary one.
+Pass additional programs at construction via `extra_compiled=`, or register
+compatible programs dynamically after initialization with
+`rt.register_program(compiled_b, ...)`, `rt.replace_program(compiled_a, compiled_b, ...)`,
+and `rt.unregister_program(compiled_a)`:
+
+- **Compatibility checks:** dynamically registered programs must match the
+  worker's `platform`, `device_ids`, and `runtime`, fit within the worker's
+  initialized `num_sub_workers` capacity, satisfy `enable_sdma` requirements
+  (including HOST-domain SDMA), and provide valid `callbacks` and
+  `window_sources`. Workers started in Direct MPI mode reject programs that
+  require internal domains or window sources.
+- **`reuse_base_tensors_from` restriction:** `DistributedWorker` forks child
+  processes during `prepare()`/`__init__()`, so post-`init()` registration
+  cannot create new pre-fork `FORK_SHM` host intermediate tensors (including
+  per-rank comm ordering tokens). A program with no host intermediates can be
+  registered directly; a program with host intermediates must pass
+  `reuse_base_tensors_from=donor` (or use `replace_program`) where `donor` is a
+  currently registered program with matching intermediate tensor keys, shapes,
+  and dtypes. Otherwise registration raises `RuntimeError`.
+- **Single- vs multi-program dispatch:** having two or more live programs puts
+  the worker in multi-program mode, where the `rt(*args)` shortcut is ambiguous
+  and raises `TypeError` — dispatch explicitly via `rt.run(...)`. Unregistering
+  down to a single live program restores `rt(*args)` targeting the remaining
+  program. Passing an unregistered program to `rt.run(...)` raises
+  `ValueError`.
 
 ## CLI Launch
 

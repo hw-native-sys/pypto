@@ -57,6 +57,40 @@ dispatch contract as ordinary runs: up to two PyPTO metadata frames may be
 published, while the backend's negotiated depth determines how many device
 runs can actually overlap.
 
+## Dynamic post-init registration and hot-swap
+
+On an already-initialized `DistributedWorker` (including `persistent=True`),
+programs can be registered, replaced, or unregistered live without recreating
+resident `DeviceTensor` buffers or external `CommDomain` windows:
+
+- `register_program(compiled, *, callbacks=None, window_sources=None, reuse_base_tensors_from=None)`
+  validates platform, device IDs, runtime, sub-worker capacity, combined chip
+  and HOST-domain SDMA readiness (`_requires_sdma`), callback names/arities,
+  normalized `window_sources` snapshots, and Direct MPI restrictions before
+  broadcasting callables via `simpler.Worker.register()`. If any callable
+  registration fails, previously registered handles are rolled back.
+- **Pre-fork `FORK_SHM` reuse (`reuse_base_tensors_from`):** child processes
+  cannot see host shared-memory allocations created after `init()`. Programs
+  with empty `_alloc_intermediates` register directly; otherwise callers must
+  supply a live `reuse_base_tensors_from` program whose probed intermediate
+  tensors match in keys, shapes, and dtypes. The new program aliases the
+  donor's two worker-global `_DispatchFrame` slots, which stay valid even if
+  the donor program is later unregistered.
+- **Monotonic `domain_prefix` isolation & cleanup:** every dynamically
+  registered program using internal domains receives a fresh strictly
+  monotonic `p{k}:` prefix so its retained `CommDomain`s never collide with
+  earlier or external domains. `unregister_program(compiled)` drains pending
+  dispatches (rejecting concurrent `close()` and abandoned native frames),
+  releases retained internal domains matching `domain_prefix` via
+  `self._w.live_domains` (falling back to `self._w._live_domains` when
+  `live_domains` is absent; older mocks/workers exposing neither skip this
+  step and rely on `close()`), and unregisters callable handles. Partial
+  cleanup failures retain unresolved handles/domains in state for retry.
+- `replace_program(old_compiled, new_compiled, *, callbacks=None, window_sources=None, unregister_old=False)`
+  executes registration and optional unregistration atomically under the
+  worker dispatch lock and keeps `_multi_program` and `_compiled` aligned with
+  the live program registry.
+
 ## Runtime dependency
 
 PyPTO submits through `Worker.submit()` and drains outstanding dispatch handles
