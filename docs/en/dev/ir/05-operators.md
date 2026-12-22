@@ -712,7 +712,7 @@ ID, the reference restores identity transport for that ID.
 | --------- | ---- | ----------- | ------ |
 | `system.reserve_buffer` | 0 | Reserve named cross-core buffer (consumer side) | `name`, `size`, `base`*, `as_ptr`* |
 | `system.import_peer_buffer` | 0 | Import buffer from peer function (producer side) | `name`, `peer_func`, `as_ptr`* |
-| `tile.bind_reserved_mat` | 3 | Bind a reserved Ptr, physical shape and byte offset as a [borrowed A5 Mat view](../language/08-shared-mat-views.md) via `pl.tile.from_buffer`. | `dtype` |
+| `tile.bind_reserved_mat` | 3 | Bind a reserved Ptr, physical shape and byte offset as a borrowed A5 Mat view via `pl.tile.from_buffer`. | `dtype` |
 
 \* `base` defaults to `AUTO (-1)` for compiler-assigned addresses. The optional internal
 `as_ptr` flag records a direct `pl.Ptr` assignment. Omit it for the default INT32 FIFO handle.

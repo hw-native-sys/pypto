@@ -18,8 +18,13 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/stmt.h"
 
 namespace pypto::ir::cross_core_pipe {
+
+// ExpandMixedKernel's resident_mat rewrite synthesizes a reservation for a
+// recognized load/update pattern. These checks also cover explicit reservations
+// and are shared by the verifier, memory planners and PTO codegen.
 
 /// Ptr results supplied by the Group, excluded from private allocation plans.
 std::set<const Var*> CollectReservedMatBases(const StmtPtr& body);

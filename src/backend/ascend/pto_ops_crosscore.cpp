@@ -1058,7 +1058,7 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     codegen.Emit(addr + " = arith.extui " + codegen.GetExprAsCode(op->args_[0]) + " : i32 to i64");
     if (op->args_.size() == 3) {
       auto offset = As<ir::ConstInt>(op->args_[2]);
-      CHECK_SPAN(offset && offset->value_ >= 0, op->span_) << "Expected static Mat byte_offset";
+      INTERNAL_CHECK_SPAN(offset && offset->value_ >= 0, op->span_) << "Expected static Mat byte_offset";
       if (offset->value_ != 0) {
         const auto delta = codegen.NewTemp();
         const auto effective = codegen.NewTemp();

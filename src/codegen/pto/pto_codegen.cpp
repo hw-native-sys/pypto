@@ -1376,8 +1376,10 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         // Bind each descriptor individually, even when two share the exact MemRef.
         result_tile_type = tile_type;
         const auto writeback = ir::op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-        // An AIV assemble writes through its borrowed Mat or FIFO target.
-        if (IsAIVFunction() && ir::IsOp(call, "tile.assemble")) {
+        // A partial insert must preserve the exact destination handle on both cores.
+        if (reserved_mat && ir::IsOp(call, "tile.assemble")) {
+          result_buf = GetExprAsCode(call->args_[0]);
+        } else if (IsAIVFunction() && ir::IsOp(call, "tile.assemble")) {
           const auto target = GetExprAsCode(call->args_[0]);
           const auto target_type = GetSSATileBufType(target);
           result_buf = target_type == GetTileBufTypeStringFromTileType(tile_type)
@@ -1392,8 +1394,12 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
           result_buf = EnsureTileView(source, GetSSATileBufType(source), tile_type, "writeback_view");
         } else {
           result_buf = NewNamedTemp(op->var_->name_hint_);
-          std::string type_str = GetTileBufTypeStringFromTileType(tile_type);
-          if (!type_str.empty()) RegisterTileBufType(result_buf, type_str, tile_type);
+          // A borrowed view has no alloc_tile declaration. Registering a type
+          // here would let the view emitter reuse an undefined SSA value.
+          if (!(reserved_mat && ir::op_predicates::IsBufferAliasingViewOp(call->op_->name_))) {
+            const auto type_str = GetTileBufTypeStringFromTileType(tile_type);
+            if (!type_str.empty()) RegisterTileBufType(result_buf, type_str, tile_type);
+          }
         }
         BindVarToMlir(op->var_, result_buf);
       } else if (alias_array_update_to_input) {

@@ -623,6 +623,16 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 
   // Step 1: Resolve reserve_buffer bases before assigning tile addresses.
   auto reserve_resolution = ResolveReserveBufferBases(func, *policy);
+  // A space with only borrowed tiles never enters the private allocator's
+  // footprint loop. Check its resolved floor before dispatching either planner.
+  if (backend::BackendConfig::IsConfigured()) {
+    for (const auto& [space, end] : reserve_resolution.reserved_end_by_space) {
+      const auto limit = backend::GetBackend()->GetMemSize(space);
+      CHECK_SPAN(limit == 0 || end <= limit, func->span_)
+          << MemorySpaceToString(space) << " buffer usage (" << end << " bytes) exceeds platform limit ("
+          << limit << " bytes)" << ReservedBytesNote(reserve_resolution, space, func->name_);
+    }
+  }
 
   // Step 2: Collect all unique MemRef objects from TileType variables
   auto memrefs = memref_collectors::CollectMemRefsWithSpace(func->body_);

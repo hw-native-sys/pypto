@@ -19,9 +19,13 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_allocator_policy.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/storage_size.h"
@@ -29,6 +33,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::cross_core_pipe {
 namespace {
@@ -168,7 +173,7 @@ class MatBindings : public IRVisitor {
     reservation.rows = rows->value_;
   }
 
-  CallPtr Origin(const ExprPtr& value) const {
+  [[nodiscard]] CallPtr Origin(const ExprPtr& value) const {
     auto it = definitions_.find(AsVarLike(value).get());
     return it == definitions_.end() ? nullptr : it->second;
   }

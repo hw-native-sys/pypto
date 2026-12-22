@@ -10,7 +10,6 @@
 | [函数与程序结构](03-functions.md) | 函数类型、参数方向、跨模块复用、打印 IR |
 | [集成手写 C++ Kernel](04-external-kernels.md) | 从 PyPTO 程序中调用已有的手写 C++ InCore kernel |
 | [GM 缓存访问策略与 L2 Hint](05-cache-policy.md) | 作用域声明与单次搬运的 `cache=` 控制：统一使用 `CachePolicy` 选择 A2/A3 运行时别名或 A5 模式 |
-| [RFC 4023 共享 L1 Tile 视图](08-shared-mat-views.md) | 别名规则和 W13 验收用例 |
 
 ## 另请参阅
 

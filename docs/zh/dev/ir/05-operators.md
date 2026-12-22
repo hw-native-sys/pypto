@@ -712,7 +712,7 @@ Torch 参考实现也按 `id` 隔离各管道的队列。
 | ---- | ---- | ---- | ------ |
 | `system.reserve_buffer` | 0 | 预留跨核通信命名缓冲区（消费者侧） | `name`, `size`, `base`*, `as_ptr`* |
 | `system.import_peer_buffer` | 0 | 从同组对等函数导入缓冲区（生产者侧） | `name`, `peer_func`, `as_ptr`* |
-| `tile.bind_reserved_mat` | 3 | 将预留区的 Ptr、物理形状和字节偏移绑定为 [A5 借用 Mat 视图](../language/08-shared-mat-views.md)。DSL 入口为 `pl.tile.from_buffer`。 | `dtype` |
+| `tile.bind_reserved_mat` | 3 | 将预留区的 Ptr、物理形状和字节偏移绑定为 A5 借用 Mat 视图。DSL 入口为 `pl.tile.from_buffer`。 | `dtype` |
 
 \* `base` 默认为 `AUTO (-1)`，由编译器自动分配地址。内部属性 `as_ptr` 记录直接赋值的 `pl.Ptr` 注解，
 省略时保留 INT32 FIFO 句柄。旧版 i32 IR 中零偏移的双操作数 `tile.bind_reserved_mat` 仍可回读。

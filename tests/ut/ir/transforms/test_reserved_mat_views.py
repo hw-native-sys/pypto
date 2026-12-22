@@ -24,7 +24,7 @@ from pypto.language.diagnostics import ParserError
         ("AIV", 'import_peer_buffer(name="weights", peer_func="cube")'),
     ],
 )
-@pytest.mark.parametrize("annotation", ["", ": pl.Scalar[pl.INT32]", ": pl.Ptr"])
+@pytest.mark.parametrize("annotation", ["", ": pl.Scalar[pl.INT32]", ": pl.Ptr", ": Ptr"])
 def test_reservation_dispatch(ns, kind, call, annotation):
     program = pl.parse_program(f"""
 @pl.program
@@ -37,7 +37,7 @@ class Probe:
     assert function
     stmt = function.body
     assert isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
-    ptr = annotation == ": pl.Ptr"
+    ptr = annotation.endswith("Ptr")
     for ty in (stmt.value.type, stmt.var.type):
         if ptr:
             assert isinstance(ty, ir.PtrType)
@@ -177,6 +177,60 @@ def test_miswired_handles_with_matching_counts():
 
     with pytest.raises(ValueError, match="capacity of reservation 'first'"):
         passes.expand_mixed_kernel()(Shared)
+
+
+def test_shared_offset_expression():
+    span = ir.Span.unknown()
+    addr = ir.Var("weights", ir.PtrType(), span)
+    offset: ir.Expr = ir.ConstInt(0, pl.INDEX, span)
+    # Each node has two edges to the same child. Folding by path would visit
+    # over a billion nodes for these 31 distinct expressions.
+    for _ in range(30):
+        offset = ir.Add(offset, offset, pl.INDEX, span)
+    call = tile_ops.from_buffer(addr, [64, 32], pl.FP16, byte_offset=offset)
+    assert isinstance(call.args[2], ir.ConstInt) and call.args[2].value == 0
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("base", [524288 - 8192, 524288])
+def test_reserved_only_mat_capacity(planner, base):
+    @pl.program
+    class Shared:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self):
+            addr: pl.Ptr = pl.reserve_buffer(name="weights", size=8192, base=base)
+            _tile = pl.tile.from_buffer(addr, [64, 64], pl.FP16)
+
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        lowered = passes.init_mem_ref()(passes.expand_mixed_kernel()(Shared))
+        if base == 524288:
+            with pytest.raises(ValueError, match="Mat buffer usage .* exceeds platform limit"):
+                passes.allocate_memory_addr()(lowered)
+        else:
+            assert passes.allocate_memory_addr()(lowered)
+
+
+@pytest.mark.parametrize("column", [0, 32])
+def test_reserved_mat_slice_join(column):
+    @pl.program
+    class Shared:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(self, flag: pl.Scalar[pl.BOOL]):
+            base: pl.Ptr = pl.reserve_buffer(name="weights", size=8192)
+            mat = pl.tile.from_buffer(base, [64, 64], pl.FP16)
+            a = pl.tile.slice(mat, [64, 32], [0, 0])
+            b = pl.tile.slice(mat, [64, 32], [0, column])
+            if flag:
+                _selected = pl.yield_(a)
+            else:
+                _selected = pl.yield_(b)
+
+    expanded = passes.expand_mixed_kernel()(Shared)
+    if column:
+        with pytest.raises(ValueError, match="same window"):
+            passes.init_mem_ref()(expanded)
+    else:
+        assert "tile.alloc(" not in str(passes.init_mem_ref()(expanded))
 
 
 def test_reserved_mat_branch_inside_loop():

@@ -487,6 +487,45 @@ def test_cross_view_writes_survive_optimization(tmp_path, planner, inner):
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("op", ["transpose_view", "reshape", "assemble"])
+def test_reserved_mat_result_handle(tmp_path, planner, op):
+    """Views need an SSA definition. A partial Acc insert needs the original Mat destination."""
+    operation = {
+        "transpose_view": "y = pl.tile.transpose_view(w)",
+        "reshape": "y = pl.tile.reshape(w, [32, 128])",
+        "assemble": """lhs = pl.tile.move(w, target_memory=pl.Mem.Left)
+        rhs = pl.tile.extract(w, 0, 0, [64,32], target_memory=pl.Mem.Right)
+        y = pl.tile.assemble(mat, pl.tile.matmul(lhs, rhs), [0,32])""",
+    }[op]
+    program = pl.parse_program(f"""
+@pl.program
+class Shared:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, x: pl.Tensor[[64,64],pl.FP16],
+               out: pl.Out[pl.Tensor[[32,32],pl.FP32]]) -> pl.Tensor[[32,32],pl.FP32]:
+        base: pl.Ptr = pl.reserve_buffer(name="weights", size=8192)
+        mat = pl.tile.from_buffer(base, [64,64], pl.FP16)
+        w = pl.tile.gather_row(mat, x, [0,0], [0,0], [64,64])
+        {operation}
+        left = pl.tile.extract(y, 0, 0, [32,32], target_memory=pl.Mem.Left)
+        right = pl.tile.extract(y, 0, 0, [32,32], target_memory=pl.Mem.Right)
+        return pl.tile.store(pl.tile.matmul(left, right), [0,0], out)
+""")
+    with passes.PassContext([], memory_planner=planner):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=False,
+        )
+    text = (tmp_path / "ptoas" / "kernel.pto").read_text()
+    assert text.count("pto.reserve_buffer") == 1
+    assert "pto.tinsert " in text if op == "assemble" else "pto.treshape " in text
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_adjacent_mat_reservations_stay_distinct(tmp_path, planner):
     @pl.program
     class Adjacent:

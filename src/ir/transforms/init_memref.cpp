@@ -149,16 +149,18 @@ class ReservedMatStorage {
     };
     if (!reserved(a) && !reserved(b)) return;
     CHECK_SPAN(
-        a && b && a->memref_ == b->memref_ && a->dtype_ == b->dtype_ &&
-            tile_view_semantics::ShapeExprListsEquivalent(a->shape_, b->shape_) &&
+        a && b && a->memref_ && b->memref_ && (*a->memref_)->size_ == (*b->memref_)->size_ &&
+            CompareBaseAddress(*a->memref_, *b->memref_) == AddressRelation::kSame &&
+            a->dtype_ == b->dtype_ && tile_view_semantics::ShapeExprListsEquivalent(a->shape_, b->shape_) &&
             tile_view_semantics::GetEffectiveTileView(*a) == tile_view_semantics::GetEffectiveTileView(*b),
         rhs->span_)
         << "Merging reserved Mat views requires the same window and compatible descriptors";
   }
 
   void CheckLoop(const std::vector<IterArgPtr>& args, const ControlFlowBodyPtr& body) const {
-    for (size_t i = 0; i < args.size() && i < body->yield_values_.size(); ++i)
+    for (size_t i = 0; i < args.size() && i < body->yield_values_.size(); ++i) {
       CheckJoin(args[i], body->yield_values_[i]);
+    }
   }
 
  private:
