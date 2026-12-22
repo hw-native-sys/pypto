@@ -45,10 +45,10 @@ TypePtr DeduceUnknownType(const std::vector<ExprPtr>& args,
 }
 
 // PTO emits `pto.reserve_buffer` / `pto.import_reserved_buffer` with `-> i32` result.
-TypePtr DeduceI32ScalarType(const std::vector<ExprPtr>& args,
-                            const std::vector<std::pair<std::string, std::any>>& kwargs) {
+TypePtr DeduceBufferType(const std::vector<ExprPtr>& args,
+                         const std::vector<std::pair<std::string, std::any>>& kwargs) {
   (void)args;
-  (void)kwargs;
+  if (GetKwargOr<bool>(kwargs, "as_ptr", false)) return GetPtrType();
   return std::make_shared<ScalarType>(DataType::INT32);
 }
 
@@ -416,7 +416,8 @@ REGISTER_OP("system.reserve_buffer")
     .set_attr<std::string>("name")
     .set_attr<int>("size")
     .set_attr<int>("base")
-    .f_deduce_type(DeduceI32ScalarType);
+    .set_attr<bool>("as_ptr")
+    .f_deduce_type(DeduceBufferType);
 
 // Import a peer function's buffer
 REGISTER_OP("system.import_peer_buffer")
@@ -425,7 +426,8 @@ REGISTER_OP("system.import_peer_buffer")
     .no_argument()
     .set_attr<std::string>("name")
     .set_attr<std::string>("peer_func")
-    .f_deduce_type(DeduceI32ScalarType);
+    .set_attr<bool>("as_ptr")
+    .f_deduce_type(DeduceBufferType);
 
 }  // namespace ir
 }  // namespace pypto

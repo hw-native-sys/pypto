@@ -755,10 +755,12 @@ PipeBufOperand = Expr | int | float | _UnwrapsToExpr
 
 def _consumer_buf_operand(buf: PipeBufOperand, span: Span) -> Expr:
     """Build positional operand for pipe init: Expr passthrough; int (incl. 0 / ``AUTO``) -> ConstInt."""
-    if isinstance(buf, Expr):
-        return buf
     if isinstance(buf, _UnwrapsToExpr):
-        return buf.unwrap()
+        buf = buf.unwrap()
+    if isinstance(buf, Expr):
+        if isinstance(buf.type, _ir_core.PtrType):
+            raise TypeError("FIFO initialization requires a Scalar handle, got pl.Ptr")
+        return buf
     if isinstance(buf, float):
         return ConstInt(int(buf), DataType.INT32, span)
     return ConstInt(buf, DataType.INT32, span)

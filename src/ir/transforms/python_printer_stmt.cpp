@@ -115,7 +115,10 @@ void IRPythonPrinter::VisitStmt_(const AssignStmtPtr& op) {
   const bool stale_alias_binding =
       reassignment && !As<Call>(op->value_) && tile && tile->memref_ && (*tile->memref_)->is_pinned_;
   VisitExpr(op->var_);
-  if (!concise_ && !stale_alias_binding) {
+  const auto call = As<Call>(op->value_);
+  const bool ptr_reservation = As<PtrType>(op->var_->GetType()) && (IsOp(call, "system.reserve_buffer") ||
+                                                                    IsOp(call, "system.import_peer_buffer"));
+  if (ptr_reservation || (!concise_ && !stale_alias_binding)) {
     stream_ << ": " << Print(op->var_->GetType());
   }
   stream_ << " = ";

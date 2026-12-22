@@ -23,11 +23,16 @@ _ROOT = Path(__file__).resolve().parents[3]
 _SPAN = ir.Span("capability_example.py", 12, 4)
 _INTERNAL_LOWERING = frozenset(
     {
-        ir.get_op("tile.bind_reserved_mat").name,
         ir.get_op("tile.bind_scale_addr").name,
         ir.get_op("tile.tget_scale_addr").name,
     }
 )
+
+
+def test_reserved_mat_view_contract():
+    assert caps.get_contract(pl.tile.from_buffer).ir_ops == ("tile.bind_reserved_mat",)
+    assert caps.is_supported(pl.tile.from_buffer, backend.BackendType.Ascend950)
+    assert not caps.is_supported(pl.tile.from_buffer, backend.BackendType.Ascend910)
 
 
 def test_contract_ids_and_public_op_coverage():

@@ -171,6 +171,7 @@ from ._tile_memory import extract_into as extract_into
 from ._tile_memory import fillpad as fillpad
 from ._tile_memory import fillpad_expand as fillpad_expand
 from ._tile_memory import fillpad_inplace as fillpad_inplace
+from ._tile_memory import from_buffer as from_buffer
 from ._tile_memory import full as full
 from ._tile_memory import gather_row as gather_row
 from ._tile_memory import load as load

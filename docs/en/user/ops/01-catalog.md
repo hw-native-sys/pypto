@@ -15,6 +15,7 @@ this page does not repeat them.
 | -------- | ----- | ------------ |
 | [`create_tensor`][pypto.language.tensor.create] | `pl.` | Allocate a DDR tensor. `manual_dep=True` opts it out of dependency tracking for its lifetime |
 | [`create_tile`][pypto.language.tile.create] | `pl.` (t) | Allocate an on-chip buffer |
+| [`from_buffer`][pypto.language.tile.from_buffer] | `pl.tile.` | Borrow an NZ Mat view of an A5 L1 reservation annotated with `pl.Ptr`. `byte_offset` defaults to zero. |
 | [`create_l1`][pypto.language.tensor.create_l1] | `pl.` (t) | Allocate in L1 explicitly |
 | [`full`][pypto.language.tensor.full] | `pl.` | A tensor filled with a constant |
 | [`arange`][pypto.language.tensor.ci] | `pl.` | Consecutive integers (`tensor.ci`) |
@@ -30,8 +31,8 @@ this page does not repeat them.
 | [`load`][pypto.language.tile.load] | `pl.` (t) | DDR → `Vec` (default) or `Mat`, via `target_memory=` |
 | [`store`][pypto.language.tile.store] | `pl.` (t) | On-chip → DDR. Acc convolution writeback supports `pl.NHWC`, `pl.NCHW` and `pl.NCDHW` on Ascend950, and `pl.NC1HWC0` on Ascend910. |
 | [`move`][pypto.language.tile.move] | `pl.` (t) | On-chip → on-chip; the only path into `Left` / `Right` / `Bias` |
-| [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | Reserve a cross-core buffer |
-| [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | Reference a peer core's buffer |
+| [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | Reserve a FIFO buffer or assign to `pl.Ptr` for shared Mat views. |
+| [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | Import a peer FIFO buffer or use `pl.Ptr` for an AIC Mat reservation. |
 
 See [Memory and Data Movement](../language/03-memory.md) for which moves are legal.
 

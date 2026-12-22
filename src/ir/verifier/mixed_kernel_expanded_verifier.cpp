@@ -50,6 +50,7 @@
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/dead_code_elimination.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/tpop_tfree_finalizer.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
@@ -224,11 +225,6 @@ void TryCountReserveImportFromStmt(const StmtPtr& stmt, int& reserve_count, int&
 void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type, int& required_reserve_count,
                                      int& required_import_count) {
   if (!call || !call->op_) return;
-  if (IsOp(call, "tile.bind_reserved_mat")) {
-    if (func_type == FunctionType::AIC) ++required_reserve_count;
-    if (func_type == FunctionType::AIV) ++required_import_count;
-    return;
-  }
   if (!op_predicates::IsTilePipeInitializer(call)) return;
   const int dir_mask = call->GetKwarg<int>("dir_mask", 0);
   const bool c2v_active = (dir_mask & kDirMaskC2V) != 0;
@@ -263,12 +259,14 @@ void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve
   }
 }
 
-void VerifyReserveAndImportPeerBufferCoverage(const FunctionPtr& func, std::vector<Diagnostic>& diagnostics) {
+void VerifyReserveAndImportPeerBufferCoverage(const FunctionPtr& func, int mat_addresses,
+                                              std::vector<Diagnostic>& diagnostics) {
   if (!func->body_) return;
   int reserve_count = 0;
   int import_count = 0;
-  int required_reserve_count = 0;
-  int required_import_count = 0;
+  // Views of an address are counted once, including direct SSA aliases.
+  int required_reserve_count = func->func_type_ == FunctionType::AIC ? mat_addresses : 0;
+  int required_import_count = func->func_type_ == FunctionType::AIV ? mat_addresses : 0;
   WalkStmtsCountReserveImport(FlattenBody(func->body_), reserve_count, import_count, required_reserve_count,
                               required_import_count, func->func_type_);
   if (reserve_count < required_reserve_count) {
@@ -1123,6 +1121,7 @@ class MixedKernelExpandedPropertyVerifierImpl : public PropertyVerifier {
   void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
     if (!program) return;
     VerifyFixpipeContracts(program, diagnostics);
+    const auto mat_uses = cross_core_pipe::ValidateReservedMatBindings(program);
     for (const auto& [gv, func] : program->functions_) {
       if (!func || !func->body_) continue;
       VerifyRegScopes(func, diagnostics, true);
@@ -1135,7 +1134,9 @@ class MixedKernelExpandedPropertyVerifierImpl : public PropertyVerifier {
       if (func->func_type_ == FunctionType::AIC || func->func_type_ == FunctionType::AIV) {
         TpopMemoryVerifier verifier(diagnostics, func->name_, func->func_type_);
         verifier.VisitStmt(func->body_);
-        VerifyReserveAndImportPeerBufferCoverage(func, diagnostics);
+        const auto mat = mat_uses.find(func.get());
+        VerifyReserveAndImportPeerBufferCoverage(
+            func, mat == mat_uses.end() ? 0 : static_cast<int>(mat->second.size()), diagnostics);
         VerifyCrossCorePipeSetup(func, diagnostics);
         VerifyInitializePipeOperands(func, diagnostics);
         VerifyTpopTfreeMatching(func, diagnostics);

@@ -59,6 +59,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -625,6 +626,10 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 
   // Step 2: Collect all unique MemRef objects from TileType variables
   auto memrefs = memref_collectors::CollectMemRefsWithSpace(func->body_);
+  const auto reserved = cross_core_pipe::CollectReservedMatBases(func->body_);
+  memrefs.erase(std::remove_if(memrefs.begin(), memrefs.end(),
+                               [&](const auto& entry) { return reserved.count(entry.first->base_.get()); }),
+                memrefs.end());
   const RelativeMemRefOffsets relative_offsets = FoldRelativeMemRefOffsets(memrefs, func->body_);
 
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
@@ -707,7 +712,8 @@ namespace {
  */
 class AllocatedMemoryAddrVerifier : public IRVisitor {
  public:
-  explicit AllocatedMemoryAddrVerifier(std::vector<Diagnostic>& diagnostics) : diagnostics_(diagnostics) {}
+  AllocatedMemoryAddrVerifier(std::vector<Diagnostic>& diagnostics, const StmtPtr& body)
+      : diagnostics_(diagnostics), reserved_(cross_core_pipe::CollectReservedMatBases(body)) {}
 
   void VisitVarLike_(const VarPtr& op) override {
     if (!op || !op->GetType()) return;
@@ -716,6 +722,7 @@ class AllocatedMemoryAddrVerifier : public IRVisitor {
       auto memory_space = tile_type->GetMemorySpace();
       INTERNAL_CHECK_SPAN(memory_space.has_value(), op->span_)
           << "TileType with MemRef must have memory_space for address verification";
+      if (reserved_.count((*tile_type->memref_)->base_.get())) return;
       CheckMemRefAddr(tile_type->memref_.value(), *memory_space, op->name_hint_, op->span_);
     }
   }
@@ -726,6 +733,7 @@ class AllocatedMemoryAddrVerifier : public IRVisitor {
 
  private:
   std::vector<Diagnostic>& diagnostics_;
+  std::set<const Var*> reserved_;
   std::set<const MemRef*> seen_;
   std::unordered_map<MemorySpace, uint64_t> high_water_;
 
@@ -781,7 +789,7 @@ class AllocatedMemoryAddrPropertyVerifierImpl : public PropertyVerifier {
     for (const auto& [gv, func] : program->functions_) {
       if (!func || !func->body_) continue;
 
-      AllocatedMemoryAddrVerifier verifier(diagnostics);
+      AllocatedMemoryAddrVerifier verifier(diagnostics, func->body_);
       verifier.VisitStmt(func->body_);
 
       if (!be) continue;

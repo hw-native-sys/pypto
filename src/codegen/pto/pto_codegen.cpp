@@ -1270,6 +1270,12 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     return;
   }
   auto rhs_var = AsVarLike(op->value_);
+  if (rhs_var && As<ir::PtrType>(op->var_->GetType()) && As<ir::PtrType>(rhs_var->GetType())) {
+    if (auto address = LookupVarName(rhs_var); !address.empty()) {
+      BindVarToMlir(op->var_, address);
+      return;
+    }
+  }
   if (rhs_var && As<ir::TupleType>(op->var_->GetType())) {
     if (const auto* aliases = tile_storage_emitter_->FindTupleResultAliases(rhs_var.get())) {
       tile_storage_emitter_->RecordTupleResultAliases(op->var_.get(), *aliases);
@@ -1304,6 +1310,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   const auto* entry = tile_storage_emitter_->HasPlan()
                           ? tile_storage_emitter_->Plan().FindTileVarAlloc(op->var_.get())
                           : nullptr;
+  const bool reserved_mat = tile_storage_emitter_->HasPlan() &&
+                            tile_storage_emitter_->Plan().IsReservedMat(As<TileType>(op->var_->GetType()));
   const bool alias_result_to_in_place_input = entry && entry->aliases_in_place_input;
   const bool alias_array_update_to_input = ShouldAliasArrayUpdateResultToInput(op);
   const auto multi_tile_alias = multi_buffer_emitter_->FindMultiTileInputAlias(op);
@@ -1332,7 +1340,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
                        "pld.tile.remote_load inferred valid_shape");
   }
 
-  if (auto tile_type = ir::GetTileTypeWithMemRef(op->var_->GetType())) {
+  if (auto tile_type = ir::GetTileTypeWithMemRef(op->var_->GetType()); tile_type && !reserved_mat) {
     if (!is_set_validshape && !alias_result_to_in_place_input && !multi_tile_alias) {
       EmitAllocTileForVar(op->var_, tile_type);
     }
@@ -1347,7 +1355,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
       std::string result_buf =
           op->var_->name_hint_;  // Seed for readable MLIR names when no tile buffer exists.
       std::shared_ptr<const TileType> result_tile_type;
-      if (auto tile_type = ir::GetTileTypeWithMemRef(op->var_->GetType())) {
+      if (auto tile_type = ir::GetTileTypeWithMemRef(op->var_->GetType()); tile_type && !reserved_mat) {
         if (alias_result_to_in_place_input) {
           result_buf = GetExprAsCode(call->args_[0]);
           INTERNAL_CHECK(!result_buf.empty())
@@ -1364,14 +1372,11 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         }
         result_tile_type = tile_type;
       } else if (auto tile_type = As<TileType>(op->var_->GetType())) {
-        // A MemRef-less tile result (e.g. a cross-core tpop result, whose data
-        // lives in the reserved C2V/V2C slot) still needs a %-SSA name bound so
-        // consumers resolve it; its tile_buf type comes from the TileType since
-        // there is no MemRef to read. Register it before the op codegen runs so
-        // GetCurrentResultTileBufTypeString() can emit the `-> type` annotation.
+        // FIFO receives and reserved Mat views have no private allocation entry.
+        // Bind each descriptor individually, even when two share the exact MemRef.
         result_tile_type = tile_type;
         const auto writeback = ir::op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-        // A MemRef-less AIV assemble writes through its borrowed Mat or FIFO target.
+        // An AIV assemble writes through its borrowed Mat or FIFO target.
         if (IsAIVFunction() && ir::IsOp(call, "tile.assemble")) {
           const auto target = GetExprAsCode(call->args_[0]);
           const auto target_type = GetSSATileBufType(target);
@@ -1481,7 +1486,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         return;
       }
     } else if (auto tile_type = As<TileType>(op->var_->GetType());
-               tile_type && (!tile_type->memref_ || !emit_tile_addr_ || IsParameterBackedTile(tile_type))) {
+               tile_type && (!tile_type->memref_ || reserved_mat || !emit_tile_addr_ ||
+                             IsParameterBackedTile(tile_type))) {
       // Bare tile SSA alias (`lhs = rhs`) under memory_planner=PTOAS. `lhs` and
       // `rhs` denote the identical tile value, so `lhs` must resolve to `rhs`'s
       // CURRENT SSA binding. This matters when `rhs` is a view (tile.reshape /

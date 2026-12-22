@@ -142,6 +142,7 @@ def _register_contracts() -> None:
         param_ops={"dst": ("tile.tpush_to_aiv_direct",)},
         aliases=("pl.system.tpush_to_aiv",),
     )
+    _register("pl.tile.from_buffer", "tile.bind_reserved_mat", gated=True)
     _register("pl.tile.mark_remote_written", "tile.mark_remote_written", requires="ascend.direct_peer_push")
     for name in ("get_buf", "rls_buf"):
         _register(

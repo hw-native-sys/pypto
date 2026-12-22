@@ -811,6 +811,49 @@ class ASTParser:
                 self.comments.discard_stale_pending_before(stmt)
             self.parse_statement(stmt)
 
+    @staticmethod
+    def _ptr_marker(ann: ast.expr) -> str | None:
+        if isinstance(ann, ast.Name):
+            name = ann.id
+        elif isinstance(ann, ast.Attribute) and isinstance(ann.value, ast.Name) and ann.value.id == "pl":
+            name = ann.attr
+        else:
+            return None
+        return name if name in ("Ptr", "MemRefType") else None
+
+    def _parse_ptr_assignment(self, target: ast.Name, call: ast.Call, marker: str, span: ir.Span) -> bool:
+        """Recognize Ptr-returning allocations and direct reservations before parsing the RHS."""
+        var_name = target.id
+        if self.ops.is_printed_alloc_call(call):
+            value_expr = self.ops.parse_printed_alloc_call(call)
+            # Adopt the Var a signature annotation already interned for this
+            # name. A parameter's MemRef may name a base Ptr allocated here, and
+            # the signature parses first; minting a second Var would leave the
+            # parameter's MemRef pointing at a different allocation identity
+            # than the alloc that defines it.
+            ptr_var = self.type_resolver.interned_base_ptr(var_name) or ir.Var(var_name, ir.PtrType(), span)
+            self.builder.emit(ir.AssignStmt(ptr_var, value_expr, span))
+            self.scope_manager.define_var(var_name, ptr_var, span=span)
+            return True
+
+        # Printer round-trip: ``buf: pl.Ptr = pld.[tensor.]alloc_window_buffer(N)``.
+        # The printer adds a ``pl.Ptr`` annotation for clarity; route the
+        # annotated form through the same dedicated alloc parser as the
+        # unannotated form.
+        if is_pld_call(call, "alloc_window_buffer") or _is_dump_call(call, "alloc_window_buffer"):
+            self._parse_alloc_window_buffer_assignment(target, call)
+            return True
+
+        if marker == "Ptr":
+            reservation = self.ops.parse_ptr_reservation(call)
+            if reservation is not None:
+                var = self._assign_or_let(var_name, reservation, span)
+                self.scope_manager.define_var(var_name, var, span=span)
+                self.ops.buffer_meta.pop(var_name, None)
+                return True
+
+        return False
+
     def parse_annotated_assignment(self, stmt: ast.AnnAssign) -> None:  # noqa: PLR0912
         """Parse annotated assignment: var: type = value.
 
@@ -852,37 +895,12 @@ class ASTParser:
                 span=self.span_tracker.get_span(stmt),
                 hint="Provide a value for the assignment",
             )
-        is_ptr_type_annotation = (
-            isinstance(stmt.annotation, ast.Attribute)
-            and isinstance(stmt.annotation.value, ast.Name)
-            and stmt.annotation.value.id == "pl"
-            and stmt.annotation.attr in ("Ptr", "MemRefType")
-        ) or (isinstance(stmt.annotation, ast.Name) and stmt.annotation.id in ("Ptr", "MemRefType"))
-
+        marker = self._ptr_marker(stmt.annotation)
         if (
-            is_ptr_type_annotation
+            marker
             and isinstance(stmt.value, ast.Call)
-            and self.ops.is_printed_alloc_call(stmt.value)
+            and self._parse_ptr_assignment(stmt.target, stmt.value, marker, span)
         ):
-            value_expr = self.ops.parse_printed_alloc_call(stmt.value)
-            # Adopt the Var a signature annotation already interned for this
-            # name. A parameter's MemRef may name a base Ptr allocated here, and
-            # the signature parses first; minting a second Var would leave the
-            # parameter's MemRef pointing at a different allocation identity
-            # than the alloc that defines it.
-            ptr_var = self.type_resolver.interned_base_ptr(var_name) or ir.Var(var_name, ir.PtrType(), span)
-            self.builder.emit(ir.AssignStmt(ptr_var, value_expr, span))
-            self.scope_manager.define_var(var_name, ptr_var, span=span)
-            return
-
-        # Printer round-trip: ``buf: pl.Ptr = pld.[tensor.]alloc_window_buffer(N)``.
-        # The printer adds a ``pl.Ptr`` annotation for clarity; route the
-        # annotated form through the same dedicated alloc parser as the
-        # unannotated form.
-        if is_ptr_type_annotation and (
-            is_pld_call(stmt.value, "alloc_window_buffer") or _is_dump_call(stmt.value, "alloc_window_buffer")
-        ):
-            self._parse_alloc_window_buffer_assignment(stmt.target, stmt.value)
             return
 
         # Printer round-trip: ``res: pl.Tuple[..., TASK_ID] = pl.submit(...)``.
@@ -914,6 +932,12 @@ class ASTParser:
             value_expr = self.calls.build_submit_single_lhs_expr(stmt.value, is_spmd=True)
         else:
             value_expr = self.parse_expression(stmt.value)
+
+        if marker == "Ptr" and not isinstance(value_expr.type, ir.PtrType):
+            raise ParserTypeError(
+                "pl.Ptr requires a direct reserve_buffer or import_peer_buffer call or an existing Ptr",
+                span=span,
+            )
 
         # Validate annotation value types and preserve omitted inferred metadata.
         override_type = None
@@ -1122,7 +1146,7 @@ class ASTParser:
         self.scope_manager.define_var(var_name, var, span=span)
 
         # Track buffer metadata for attribute access (e.g., pipe_buf.base)
-        if isinstance(stmt.value, ast.Call):
+        if isinstance(stmt.value, ast.Call) and not isinstance(value_expr.type, ir.PtrType):
             self.ops.track_buffer_meta(var_name, stmt.value)
 
     @staticmethod

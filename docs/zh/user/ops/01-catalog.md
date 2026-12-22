@@ -10,6 +10,7 @@
 | ---- | ---- | ---- |
 | [`create_tensor`][pypto.language.tensor.create] | `pl.` | 分配 DDR 张量。`manual_dep=True` 让它在整个生命周期退出依赖跟踪 |
 | [`create_tile`][pypto.language.tile.create] | `pl.` (t) | 分配片上缓冲区 |
+| [`from_buffer`][pypto.language.tile.from_buffer] | `pl.tile.` | 基于标注为 `pl.Ptr` 的 A5 L1 预留区构造 NZ Mat 视图。`byte_offset` 默认为零。 |
 | [`create_l1`][pypto.language.tensor.create_l1] | `pl.` (t) | 显式在 L1 上分配 |
 | [`full`][pypto.language.tensor.full] | `pl.` | 用常量填充的张量 |
 | [`arange`][pypto.language.tensor.ci] | `pl.` | 连续整数（`tensor.ci`） |
@@ -25,8 +26,8 @@
 | [`load`][pypto.language.tile.load] | `pl.` (t) | DDR → `Vec`（默认）或 `Mat`，经由 `target_memory=` |
 | [`store`][pypto.language.tile.store] | `pl.` (t) | 片上 → DDR。Acc 卷积写回在 Ascend950 上支持 `pl.NHWC`、`pl.NCHW` 和 `pl.NCDHW`，在 Ascend910 上支持 `pl.NC1HWC0`。 |
 | [`move`][pypto.language.tile.move] | `pl.` (t) | 片上 → 片上；进入 `Left` / `Right` / `Bias` 的唯一途径 |
-| [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | 预留跨核缓冲区 |
-| [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | 引用对端核的缓冲区 |
+| [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | 预留 FIFO 缓冲区。用 `pl.Ptr` 接收时预留共享 Mat 存储。 |
+| [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | 导入对端 FIFO 缓冲区。用 `pl.Ptr` 接收时导入 AIC 的 Mat 预留区。 |
 
 哪些搬运合法见 [内存与数据搬运](../language/03-memory.md)。
 
