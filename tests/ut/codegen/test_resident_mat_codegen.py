@@ -526,6 +526,38 @@ class Shared:
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_reserved_mat_slice_move(tmp_path, planner):
+    """Move keeps the slice in codegen, whereas extract can fold it into its offsets."""
+
+    @pl.program
+    class Shared:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(
+            self, x: pl.Tensor[[64, 64], pl.FP16], out: pl.Out[pl.Tensor[[64, 64], pl.FP32]]
+        ) -> pl.Tensor[[64, 64], pl.FP32]:
+            base: pl.Ptr = pl.reserve_buffer(name="weights", size=8192)
+            mat = pl.tile.from_buffer(base, [64, 64], pl.FP16)
+            w = pl.tile.gather_row(mat, x, [0, 0], [0, 0], [64, 64])
+            window = pl.tile.slice(w, [64, 32], [0, 32])
+            left = pl.tile.move(window, target_memory=pl.Mem.Left)
+            right = pl.tile.extract(w, 0, 0, [32, 64], target_memory=pl.Mem.Right)
+            return pl.tile.store(pl.tile.matmul(left, right), [0, 0], out)
+
+    with passes.PassContext([], memory_planner=planner):
+        ir.compile(
+            Shared,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=False,
+        )
+    text = (tmp_path / "ptoas" / "kernel.pto").read_text()
+    window = re.search(r"(%\w+) = pto\.subview .* sizes \[64, 32\]", text)
+    assert window and f"pto.tmov ins({window[1]} " in text
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_adjacent_mat_reservations_stay_distinct(tmp_path, planner):
     @pl.program
     class Adjacent:
