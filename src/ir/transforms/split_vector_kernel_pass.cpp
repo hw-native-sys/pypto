@@ -712,9 +712,10 @@ FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const Progra
     }
   }
   if (!has_c2v_init) return nullptr;
-  cross_core_pipe::CrossCorePipeMetadata metadata;
-  cross_core_pipe::CollectCrossCorePipeMetadata(stmts, metadata);
-  if (metadata.v2c.has_ops) return nullptr;
+  cross_core_pipe::CrossCorePipes pipes;
+  cross_core_pipe::CollectCrossCorePipeMetadata(stmts, pipes);
+  const auto has_v2c = [](const auto& pipe) { return pipe.second.v2c.has_ops; };
+  if (std::any_of(pipes.begin(), pipes.end(), has_v2c)) return nullptr;
 
   class SubblockControlFinder : public IRVisitor {
    public:

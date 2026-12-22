@@ -106,6 +106,62 @@ def test_v2c_to_resident_l1(arch, tmp_path):
             assert op in cpp
 
 
+def _gm_fifo_with_tile_transfers(gm_id):
+    @pl.program
+    class Transfer:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            q: pl.Tensor[[32, 512], pl.BF16],
+            fifo: pl.Tensor[[64, 512], pl.BF16],
+            out: pl.Out[pl.Tensor[[32, 512], pl.FP32]],
+        ):
+            with pl.spmd(1, name_hint="mixed_fifo"):
+                blk = pl.tile.get_block_idx()
+                pl.aiv_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=gm_id)
+                pl.aic_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=gm_id)
+                kv = pl.tile.create([32, 512], pl.BF16, target_memory=pl.Mem.Mat)
+                for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=gm_id)
+                    data = pl.tile.full([16, 512], dtype=pl.BF16, value=1.0)
+                    written = pl.tile.store(data, [0, 0], entry)
+                    pl.tpush_gm_entry_to_aic(written, split=1, id=gm_id)
+                received = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=gm_id)
+                kv = pl.tile.gather_row(kv, received, [0, 0], [0, 0], [32, 512])
+                pl.tfree_gm_entry_to_aiv(received)
+                qt = pl.tile.load(q, [blk, 0], [32, 512], target_memory=pl.Mem.Mat)
+                raw = pl.matmul(qt, pl.tile.transpose_view(kv))
+                for _ in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                    shard = pl.aiv_shard(raw)
+                    w = pl.aic_gather(pl.cast(shard, target_type=pl.BF16, mode="rint"))
+                pl.tile.store(pl.matmul(w, kv), [0, 0], out)
+
+    return Transfer
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.ptoas_compile
+def test_gm_fifo_preserves_automatic_tile_pipe(arch, tmp_path):
+    """The explicit GM ring and the implicit shard/gather pipe have independent storage."""
+    mlir = _generate(_gm_fifo_with_tile_transfers(2), arch)
+    assert mlir.count("gm_slot_tensor =") == 2
+    assert mlir.count("pto.reserve_buffer") == 2
+    assert mlir.count('slot_buffer", size = 8192') == 2
+    assert mlir.count("pto.import_reserved_buffer") == 2
+    for side in ("aic", "aiv"):
+        init = f"pto.{side}_initialize_pipe"
+        assert mlir.count(init + " {id = 2, dir_mask = 2, slot_size = 32768, slot_num = 2}") == 1
+        # Automatic initializers omit the default ID (0).
+        assert mlir.count(init + " {dir_mask = 3, slot_size = 4096, slot_num = 2}") == 1
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "mixed_fifo", str(tmp_path))
+
+
+def test_gm_fifo_cannot_share_automatic_tile_pipe_id():
+    with pytest.raises(ValueError, match="GM FIFO.*id 0.*Tile"):
+        _generate(_gm_fifo_with_tile_transfers(0), BackendType.Ascend950)
+
+
 @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
 @pytest.mark.ptoas_compile
 def test_c2v_global_entry(arch, tmp_path):

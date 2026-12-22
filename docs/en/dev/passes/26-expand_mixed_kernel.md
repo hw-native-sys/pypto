@@ -310,7 +310,7 @@ nested consumer wait is hoisted before its enclosing loop/branch, so it executes
 once per producer. This A5 change does not add multi-store GM notification
 support or new restrictions to A2/A3.
 
-When split kernels contain cross-core `tpush`/`tpop`, the pass also prepends the required frontend pipe setup automatically:
+When the split kernels transfer Tiles on the default pipe (`id=0`) and neither peer explicitly initializes it, the pass prepends the following operations.
 
 - `system.reserve_buffer(...)` on the consumer side
 - `system.import_peer_buffer(...)` on the producer side
@@ -319,7 +319,9 @@ When split kernels contain cross-core `tpush`/`tpop`, the pass also prepends the
 In addition, the pass inserts `system.tfree_to_aic(...)` / `system.tfree_to_aiv(...)`
 after every consumer-side `tpop` chain.
 
-Setup is derived from the split bodies:
+Each pipe ID is independent. For example, a caller-owned GM FIFO on `id=2` can coexist with the default Tile pipe used by `pl.aiv_shard` and `pl.aic_gather`. A GM FIFO uses its `gm_slot_tensor` directly and needs no Tile buffers. Give it a different ID if the kernel also uses the default Tile pipe. A kernel with only GM FIFO transfers gets no automatic Tile setup.
+
+Explicit Tile pipes require matching initialization on both peers. The pass preserves these initializers and uses only the default pipe's Tile transfers to infer its directions, layout, slot size and required depth.
 
 - `dir_mask`: `C2V=1`, `V2C=2`, bidirectional=`3`
 - `id`: omitted for automatic setup, so PTOAS uses the default frontend pipe id `0`
@@ -330,7 +332,7 @@ Setup is derived from the split bodies:
 - buffer names: `<func>_c2v_slot_buffer` / `<func>_v2c_slot_buffer`
 - reserve-buffer base: `AUTO` on insertion, then resolved to an explicit address by `AllocateMemoryAddr`
 
-When cross-core directions use different tile sizes, the pass picks `max(all observed tile byte sizes)` as the common `slot_size` for `initialize_pipe`. Smaller tiles leave unused bytes in each slot but hardware correctness is preserved. Explicit user-authored programs can still create multiple independent pipes by supplying different `id` values to `initialize_pipe` and matching `tpush` / `tpop` / `tfree` ops.
+When the two directions of the default pipe use different tile sizes, both use the larger `slot_size`. Smaller tiles leave unused bytes in each slot.
 
 ### MX scale V2C transport
 
@@ -824,7 +826,7 @@ output handle directly to make its defining store visible to the analysis.
 - no remaining `FunctionType::InCore` function contains both Cube and Vector tile ops
 - `tile.tpop_from_aiv` in AIC lands in `MemorySpace::Mat`
 - `tile.tpop_from_aic` in AIV lands in `MemorySpace::Vec`
-- AIC/AIV functions with cross-core `tpush`/`tpop` also contain the required pipe setup
+- each Tile `tpush`/`tpop` in AIC/AIV has a preceding initializer on that core with the same pipe ID and an enabled direction for that transfer
 - every AIC/AIV `tile.tpop_*` has a matching `system.tfree_*`
 - cross-core tile ops have statically known tile shapes (required for auto pipe setup)
 
@@ -851,7 +853,7 @@ true last use of that tile.
 | Two-stage post-split loop-state repair | First makes loop-carried state valid, then re-strips iter_args after DCE removes dead shared aliases, with a final DCE to clean up exposed init-value chains |
 | Auto-generated pipe setup | Tensor-level mixed kernels do not need handwritten `reserve_buffer` / `import_peer_buffer` / `initialize_pipe`; the pass derives them from cross-core tile ops |
 | Auto-generated tfree chains | Consumer-side split kernels insert missing `tfree` calls, rewrite them to free the canonical popped tile value, and delay obviously early frees within the same block without reordering independent `tpop` chains |
-| Max-slot-size policy | Uses `max(all tile byte sizes)` as the single `initialize_pipe.slot_size`, matching the backend assumption of one automatic reserve/import buffer per direction while preserving legacy bidirectional `dir_mask=3` behavior |
+| Max-slot-size policy | Uses the largest Tile on the default pipe to size one automatic reserve/import buffer per active direction, including bidirectional `dir_mask=3` |
 
 ## C2V Fixpipe contract
 
@@ -876,4 +878,4 @@ Supported A5 FIFO modes for NZ2ND and NZ2DN
 
 `no_convert` preserves FP32/INT32. `f32_f16` and `f32_bf16` convert FP32 without a scale. ReLU is `no_relu` or `normal_relu` before quantization. Use an Acc input, `dir_mask=1`, `nosplit=true` and `split=0` for push/pop. Free inherits split and id from pop. Python defaults `nosplit` to true with an epilogue and leaves it omitted otherwise. The ND shorthand uses an FP32 Acc input. `c2v_dtype` selects an FP32, FP16 or BF16 payload and the pop uses the same type. `c2v_dtype` / `pre_relu` exclude a structured epilogue. Scalar controls are FP32. Move packed i64/u64 vector controls from unboxed row-major Mat to Scaling with the same layout. Use a full-valid `[1, N]` with positive `N` divisible by 16 and at least as large as the producer column count. The planner budgets 4 KiB for Scaling, separately from MX sidecars. Keep controls immutable through TPUSH and their allocations live to function end. Use `pl.set_quant_scalar` for scalar modes and `pl.set_quant_vector` for per-column modes. Signed byte controls set bit 46 in each packed control word. Configure before TPUSH in the same block and for the same id. Prepare Scaling tiles before the vector setter, or repeat the setter after any operation that produces a Scaling tile. Control flow, another id's setter, and `pre_quant` writeback invalidate state. Pipelines containing setters and their ancestors run sequentially, including stage=1. For a vector-quantized 32×16 tile, pass `dir_mask=1, slot_size=1024, slot_num=2, id=0, nosplit=True, acc_push_epilogue={"layout": "nz2nd", "quant": "deqf16_vec", "relu": "no_relu"}` to both init calls. Omit `local_slot_num` on A5 and reserve `slot_size * slot_num` bytes on the consumer (2048 here). Set `pl.set_quant_vector(controls, id=0)` before the push and use `split=0` on both endpoints.
 
-`MixedKernelExpanded` checks payload type, physical layout, converted slot bytes, local ring capacity and peer ids. Current PTOAS needs one consumer tile type per id. NZ2NZ uses the canonical 512-byte Vec boxing. The verifier checks endpoint counts for straight-line code and simple Boolean branches, including shared arguments across Groups and per-launch bindings for literal Boolean arguments. Each Group that dispatches either Fixpipe endpoint must dispatch its matched peer. The pair may appear together in multiple Groups. It tracks retained slots across nested blocks and checks ring depth and FIFO release order. Place conditional launches in orchestration. Spmd wrappers forward arguments and dispatch their Group directly. For other manual control flow, balance messages on both peers. For an explicit non-ND layout, automatic A5 setup applies the same layout to both inits for Acc-only C2V transfers with `split=0` and no user-authored setup, with or without Buffer IR. For mixed directions, use separate explicit pipes or a row-major move followed by a real transpose. Omitted layouts use legacy transport. Transpose scratch uses its own SSA type. `ir::AccPushEpilogue` survives serialization, comparison/hash and printing. `PipeDirectionMetadata` records `acc_push_layouts`, `has_acc_push`, `has_non_acc_push`, `has_nonzero_split`, and `non_fp32_acc_push`. `CreateInitializePipe` emits the contract on both peers. GlobalTensor FIFO uses a separate contract. `test_c2v_fixpipe.py` covers peer validation, round trips and native PTOAS in both Buffer IR modes. JIT system tests compare non-square DN transpose views with exact integer goldens and a row-major transpose control. Explicit AIC/AIV JIT peers are declared with `jit.incore` and dispatched under `CORE_GROUP`.
+`MixedKernelExpanded` checks payload type, physical layout, converted slot bytes, local ring capacity and peer ids. Current PTOAS needs one consumer tile type per id. NZ2NZ uses the canonical 512-byte Vec boxing. The verifier checks endpoint counts for straight-line code and simple Boolean branches, including shared arguments across Groups and per-launch bindings for literal Boolean arguments. Each Group that dispatches either Fixpipe endpoint must dispatch its matched peer. The pair may appear together in multiple Groups. It tracks retained slots across nested blocks and checks ring depth and FIFO release order. Place conditional launches in orchestration. Spmd wrappers forward arguments and dispatch their Group directly. For other manual control flow, balance messages on both peers. For an explicit non-ND layout, automatic A5 setup applies the same layout to both inits for Acc-only C2V transfers with `split=0` and no user-authored setup for `id=0`, with or without Buffer IR. For mixed directions, use separate explicit pipes or a row-major move followed by a real transpose. Omitted layouts use legacy transport. Transpose scratch uses its own SSA type. `ir::AccPushEpilogue` survives serialization, comparison/hash and printing. `PipeDirectionMetadata` records `acc_push_layouts`, `has_acc_push`, `has_non_acc_push`, `has_nonzero_split`, and `non_fp32_acc_push`. `CreateInitializePipe` emits the contract on both peers. GlobalTensor FIFO uses a separate contract. `test_c2v_fixpipe.py` covers peer validation, round trips and native PTOAS in both Buffer IR modes. JIT system tests compare non-square DN transpose views with exact integer goldens and a row-major transpose control. Explicit AIC/AIV JIT peers are declared with `jit.incore` and dispatched under `CORE_GROUP`.
