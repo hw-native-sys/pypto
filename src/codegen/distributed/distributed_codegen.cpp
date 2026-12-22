@@ -63,6 +63,12 @@ namespace codegen {
 namespace {
 constexpr const char kCommDomainHandlePrefix[] = "__";
 
+// A HOST array has one dictionary binding for the entire descriptor tuple.
+// Distributed windows have their own handle/slot path.
+bool IsHostTensorBinding(const ir::TypePtr& type) {
+  return ir::IsA<ir::TensorType>(type) || ir::IsA<ir::TensorArrayType>(type);
+}
+
 std::string HandleVarForScope(const ir::CommDomainScopeStmtPtr& scope) {
   return std::string(kCommDomainHandlePrefix) + scope->name_hint_;
 }
@@ -339,13 +345,15 @@ void DistributedCodegen::EmitCalendarSubmit() {
   emitter_.EmitLine("");
   emitter_.EmitLine("def " + calendar_submit_var_ +
                     "(orch, chip, args, config, *, outer_calendar_hash=None, **kwargs):");
-  emitter_.AppendRaw(R"(    default_bucket = config.outer_calendar_hash
+  emitter_.AppendRaw(
+      R"(    submit = orch.submit_next_level_group if "workers" in kwargs else orch.submit_next_level
+    default_bucket = config.outer_calendar_hash
     if outer_calendar_hash is None and default_bucket is not None:
-        return orch.submit_next_level(chip, args, config, **kwargs)
+        return submit(chip, args, config, **kwargs)
     # Raw Simpler callers may supply an unset CallConfig. A5 requires a bucket.
     config.outer_calendar_hash = 0 if outer_calendar_hash is None else outer_calendar_hash
     try:
-        return orch.submit_next_level(chip, args, config, **kwargs)
+        return submit(chip, args, config, **kwargs)
     finally:
         config.outer_calendar_hash = default_bucket
 )");
@@ -447,7 +455,7 @@ void DistributedCodegen::EmitExternalWindowArgs(const ir::FunctionPtr& func) {
       ++scalar_offset;
       emitter_.EmitLine(name + " = tensors[" + QuotePythonString(param->name_hint_) + "]");
     } else {
-      CHECK_SPAN(ir::IsA<ir::TensorType>(type), param->span_) << "Unsupported HOST entry parameter";
+      CHECK_SPAN(IsHostTensorBinding(type), param->span_) << "Unsupported HOST entry parameter";
       if (name != param->name_hint_) {
         emitter_.EmitLine("tensors[" + QuotePythonString(name) + "] = tensors[" +
                           QuotePythonString(param->name_hint_) + "]");
@@ -591,8 +599,16 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   // line is emitted before the rest of the body, so those temps are not
   // yet bound in the emitted Python at that point. Chip-level orchestrators
   // don't own comm allocations and skip this step.
+  bool has_spmd = false;
   if (is_host) {
-    CollectHostOrchVarDefs(func);
+    has_spmd = CollectHostOrchVarDefs(func);
+    if (has_spmd) {
+      emitter_.EmitLine("from simpler.task_interface import SpmdTaskArgs");
+      emitter_.EmitLine(
+          "from simpler.spmd import array_element, view_fields, "
+          "window_members, add_order_tokens, require_host");
+    }
+
     // Recover pl.dynamic() shape dims into local bindings before the body walk
     // so per-rank host slices that reference a dynamic dim resolve at runtime
     // instead of raising NameError (#1873). Bindings are emitted at the top of
@@ -612,6 +628,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   if (external) {
     emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
   }
+  if (has_spmd) emitter_.EmitLine(func->name_ + "._requires_spmd = True");
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
   if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
   if (has_internal_domains_) emitter_.EmitLine(func->name_ + "._has_internal_domains = True");
@@ -650,11 +667,11 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   }
 
   void VisitExpr_(const ir::CallPtr& op) override {
-    CollectBindingTable(op);
+    CollectDispatch(op);
     IRVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const ir::SubmitPtr& op) override {
-    CollectBindingTable(op);
+    CollectDispatch(op);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -663,11 +680,13 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
     size_t order;
   };
   std::unordered_map<const ir::Var*, Registration> registrations;
+  bool has_spmd = false;
   std::vector<std::vector<ir::VarPtr>> binding_tables;
 
  private:
   template <typename T>
-  void CollectBindingTable(const T& op) {
+  void CollectDispatch(const T& op) {
+    if (op->HasAttr(ir::kAttrWorkers)) has_spmd = true;
     if (op->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       binding_tables.push_back(op->template GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker));
     }
@@ -678,9 +697,9 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
 
 }  // namespace
 
-void DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
+bool DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
   host_orch_var_defs_.clear();
-  if (!func->body_) return;
+  if (!func->body_) return false;
   HostOrchVarDefCollector collector(host_orch_var_defs_);
   collector.VisitStmt(func->body_);
 
@@ -712,6 +731,8 @@ void DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
     }
     lines.emplace_back("}");
   }
+
+  return collector.has_spmd;
 }
 
 std::string DistributedCodegen::FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const {
@@ -822,6 +843,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
     std::string param_name;  // already SanitizeName-d
     int dim_idx;
     ir::ExprPtr expr;
+    bool array;
   };
 
   // First-seen order + best (invertible-preferred) source per canonical Var*.
@@ -829,7 +851,8 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
   std::unordered_map<const ir::Var*, DimSource> dyn_var_best;
 
   for (const auto& param : func->params_) {
-    auto tensor_type = ir::AsTensorTypeLike(param->GetType());
+    const auto array = ir::As<ir::TensorArrayType>(param->GetType());
+    auto tensor_type = array ? array->element_type_ : ir::AsTensorTypeLike(param->GetType());
     if (!tensor_type) continue;
     const std::string param_name = SanitizeName(param->name_hint_);
     for (size_t dim_idx = 0; dim_idx < tensor_type->shape_.size(); ++dim_idx) {
@@ -839,7 +862,8 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         auto it = dyn_var_best.find(key);
         if (it == dyn_var_best.end()) {
           dyn_var_order.push_back(key);
-          dyn_var_best.emplace(key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim});
+          dyn_var_best.emplace(
+              key, DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr});
           continue;
         }
         // Upgrade source if the previously-seen dim is non-invertible and this
@@ -848,7 +872,7 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
         const bool prev_invertible = !InvertShapeDimForVar(it->second.expr, it->second.var, "S").empty();
         const bool cur_invertible = !InvertShapeDimForVar(dim, dyn_var, "S").empty();
         if (!prev_invertible && cur_invertible) {
-          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim};
+          it->second = DimSource{dyn_var, param_name, static_cast<int>(dim_idx), dim, array != nullptr};
         }
       }
     }
@@ -856,8 +880,9 @@ void DistributedCodegen::EmitHostOrchDynamicDimBindings(const ir::FunctionPtr& f
 
   for (const ir::Var* key : dyn_var_order) {
     const DimSource& src = dyn_var_best.at(key);
-    const std::string shape_access =
-        "tensors[\"" + src.param_name + "\"].shapes[" + std::to_string(src.dim_idx) + "]";
+    std::string source = "tensors[\"" + src.param_name + "\"]";
+    if (src.array) source += "[0]";
+    const std::string shape_access = source + ".shapes[" + std::to_string(src.dim_idx) + "]";
     const std::string value_expr = InvertShapeDimForVar(src.expr, src.var, shape_access);
     // Surface a non-invertible dynamic dim as a documented user-facing
     // limitation (mirrors the device-side ValueError), rather than silently
@@ -1120,6 +1145,10 @@ bool DistributedCodegen::TryEmitHierarchyCall(const ir::ExprPtr& expr) {
   auto callee = program_->GetFunction(gv->name_);
   if (!callee) return false;
 
+  if (ir::IsHostSpmd(callee)) {
+    EmitHostSpmd(call, callee, submit);
+    return true;
+  }
   INTERNAL_CHECK(callee->level_.has_value() && callee->role_.has_value() &&
                  current_func_->level_.has_value() && current_func_->role_.has_value());
 
@@ -1220,13 +1249,9 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
     return;
   }
 
-  // Tensor→tensor alias: ``t = kernel_param`` — emit as a tensors-dict
-  // reference so both names resolve via ``tensors[...]`` in the generated
-  // Python.  Bare Python names for tensors are invisible to the prepared
-  // runtime's tensor registry (issue #2180).
-  // Only plain TensorType (not DistributedTensorType) goes through the
-  // tensors dict; distributed tensors use window_buffer_ references.
-  if (ir::As<ir::TensorType>(op->var_->GetType()) && ir::AsVarLike(op->value_)) {
+  // Alias the registry entry for both individual descriptors and arrays.
+  // A bare Python local would be invisible to later HOST dispatches (issue #2180).
+  if (IsHostTensorBinding(op->var_->GetType()) && ir::AsVarLike(op->value_)) {
     VisitExpr(op->value_);
     if (!current_expr_value_.empty()) {
       emitter_.EmitLine("tensors[\"" + var_name + "\"] = tensors[\"" + current_expr_value_ + "\"]");
@@ -1330,7 +1355,8 @@ bool DistributedCodegen::EmitBindings(const std::vector<ir::VarPtr>& targets,
     const auto name = SanitizeName(targets[i]->name_hint_);
     VisitExpr(values[i]);
     const auto value = std::exchange(current_expr_value_, "");
-    if (ir::AsTensorTypeLike(targets[i]->GetType())) {
+    const auto& type = targets[i]->GetType();
+    if (IsHostTensorBinding(type) || ir::IsA<ir::DistributedTensorType>(type)) {
       lhs << "tensors[\"" << name << "\"]";
       rhs << "tensors[\"" << value << "\"]";
     } else {
@@ -1419,6 +1445,16 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
     return;
   }
 
+  if (ir::IsOp(op, "tensor_array.get_element")) {
+    auto name = QuotePythonString(GetExprAsCode(op->args_[0]));
+    auto index = GetExprAsCode(op->args_[1]);
+    emitter_.EmitLine("from simpler.spmd import array_element");
+    emitter_.EmitLine("tensors[" + QuotePythonString(current_target_var_) + "] = array_element(tensors[" +
+                      name + "], " + index + ", " + name + ")");
+    current_expr_value_.clear();
+    return;
+  }
+  CHECK_SPAN(!ir::IsOp(op, "dist.rank_idx"), op->span_) << "pld.rank_idx() requires a pld.spmd scope";
   // dist.* intrinsic ops
   if (op->op_->name_.rfind("dist.", 0) == 0) {
     EmitDistIntrinsic(op);

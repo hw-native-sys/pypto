@@ -341,7 +341,9 @@ class MultiInstanceFunctions {
    protected:
     void VisitStmt_(const SpmdScopeStmtPtr& op) override {
       auto core_num = As<ConstInt>(op->core_num_);
-      const bool multi = !(core_num && core_num->value_ == 1);
+      // HOST ranks execute on independent CHIP workers. Only L2 blocks
+      // can share the device cache line tracked by this verifier.
+      const bool multi = !op->HasAttr(kAttrWorkers) && !(core_num && core_num->value_ == 1);
       depth_ += multi ? 1 : 0;
       IRVisitor::VisitStmt_(op);
       depth_ -= multi ? 1 : 0;
@@ -414,7 +416,7 @@ class ScalarWriteVisitor : public IRVisitor {
  protected:
   void VisitStmt_(const SpmdScopeStmtPtr& op) override {
     auto core_num = As<ConstInt>(op->core_num_);
-    const bool multi = !(core_num && core_num->value_ == 1);
+    const bool multi = !op->HasAttr(kAttrWorkers) && !(core_num && core_num->value_ == 1);
     const size_t mark = scope_local_stack_.size();
     if (multi) {
       const std::string count = core_num ? std::to_string(core_num->value_) : "a runtime number of";

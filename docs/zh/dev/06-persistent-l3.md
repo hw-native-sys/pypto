@@ -90,7 +90,7 @@ Simpler 缓存域句柄并在关闭时回收。旧版 HOST 产物需重新编译
 HOST 入口。每个入口以静态、连续 ND 的 `pld.DistributedTensor` 声明窗口。
 每次调用传入的 `DomainTensor` 决定域和槽位。
 
-schema 4 的分布式 metadata 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
+schema 4 和 5 的分布式 metadata 按声明顺序记录形参，用 `is_distributed` 标记外部窗口。
 冷加载时按这个顺序恢复 scalar 后缀。每个窗口占一个 scalar 槽，存放
 buffer index。配对的隐藏 ctx 位于后缀，占三个 uint64 槽，依次为按小端编码的
 8 字节 owner ID、domain ID 和 generation。这些 scalar 由 HOST 回调原有的 `TaskArgs` 传递。普通 tensor 和保留 Python 类型的 scalar 仍按名称供 HOST 切片和控制流使用。
@@ -106,3 +106,59 @@ PyPTO 会先等第一次派发成功，再将对应的持久通信域视为可�
 资源，并传入对应窗口。
 
 等待被中断时，worker 会继续持有该任务的参数和通信域。如果底层取消操作无法确认任务已经结束，worker 会保留这些资源，直到原生 worker 成功关闭。
+
+## 绑定 HOST Tensor 数组
+
+HOST 入口支持各个参数方向的 `pl.Array[N, pl.Tensor[...]]`。调用方提供全部
+`N` 个元素，包括预先分配的 `Out` 元素。例如，一个双卡入口在
+`pld.spmd([1, 0])` 中读取 `state[r]` 并写入 `out[r]`，首个分片属于 Worker 1。
+
+```python
+workers = [1, 0]
+with compiled.prepare() as rt:
+    state = rt.alloc_stacked_tensor(host_state, worker_ids=workers)
+    out = rt.alloc_stacked_tensor(host_out, worker_ids=workers)
+    rt(state, out)
+    rt.copy_stacked_from(out, host_out)
+```
+
+两个 CPU Tensor 的形状均为 `[2, *local_shape]`。已准备的 Worker 校验每个分片的
+归属，并保留对应的 Buffer 身份和视图偏移。已准备的 Worker 和 `exported.bind(...)`
+都接受由已注册的 Simpler Tensor 组成的列表或元组。单个堆叠 CPU Tensor 或裸设备指针
+缺少数组所需的元素绑定。
+
+对于 `pl.Array[2, pl.Tensor[[32, 64], pl.FP16, pl.NZ]]`，上传前需分别把每个矩阵按
+[NZ 顺序](passes/17-block_nz_tensor_views.md) 排列。每个描述符可以使用逻辑形状
+`[32, 64]` 或分块形状 `[1, 4, 2, 16, 16]`。绑定要求存储连续，保留 Buffer 和字节偏移，
+只调整描述符的形状与步长，原始字节保持不变。重载编译产物后，两个数组元素仍分别绑定。
+对于没有对应 Torch 类型的 NZ 元素，存储类型的位宽必须与元素位宽一致。例如，先将
+`pl.HF8` 数值编码并按 NZ 顺序排列，再用 `torch.uint8` 传入。各分片必须使用相同的存储类型。
+
+每次提交按逻辑 Rank 顺序保存描述符序列的快照。后续修改列表不会改变已接受任务的目标。
+调用方须将已注册的存储保留到运行完成，并为并发写入提供独立的 Buffer。Simpler 在提交
+Group 时按目标 Worker 校验分配身份。数组和 `pld.spmd` 沿用 L3 的传输选择规则。
+满足条件的独立 A3 Worker 默认使用 Direct MPI。可通过 `compiled.prepare(l2_transport="mailbox")`
+显式选择本机 mailbox。两种传输方式下，`pld.spmd` 均要求运行时支持 `SpmdTaskArgs`。
+
+Worker 在进入 HOST 回调前绑定 CPU 视图、设备分片和保序 Token。普通 HOST 循环和
+`pld.spmd` 都要求将接收 `StackedDeviceTensor` 的形参声明为 `pl.Array[N, pl.Tensor[...]]`。
+若传给普通 `pl.Tensor` 形参，`run` 和 `submit` 在分配派发帧前抛出 `TypeError`。
+迁移常驻权重时，将 `pl.Tensor[[N, R, C], dtype]` 改为
+`pl.Array[N, pl.Tensor[[R, C], dtype]]` 并重新编译，保留原有的 `weights[r]` 索引。
+
+Worker 按逻辑 Rank 顺序把分片绑定为 Simpler Tensor 元组。同一数组的各分片必须具有相同的
+形状和 Dtype，包括动态维度的实际大小。对于 `weights[r]`，生成的代码将整个元组直接传给
+`SpmdTaskArgs.add_tensor`。
+
+当 CHIP 的标量参数绑定到 `pld.rank_idx()` 时，HOST 调用一次
+`SpmdTaskArgs.add_scalar`，传入由逻辑 Rank 组成的常量元组。
+对于 Worker 列表 `[3, 1]`，元组 `(0, 1)` 将 0 传给 Worker 3，将 1 传给
+Worker 1。共享标量在每个成员的参数列表中占一个槽位。
+
+对于稠密的 `pl.Tensor`，`x[r]` 向 `SpmdTaskArgs.add_tensor` 传入原始描述符、本地形状、步长和包含填充的
+行间字节距离。六维 HOST Tensor 仍绑定为一个描述符，构造 Group 时将选中的五维视图形状
+和步长传给 `add_tensor`。一般的仿射切片按本次绑定的形状和步长计算，BOOL 每个元素占一字节。
+仅负责下发的代码直接调用 Simpler，回调中无需对 Torch Tensor 做切片。
+
+`node.graph_build` 只计量绑定完成后的回调。若要同时衡量绑定和执行的开销，
+还需记录 Worker 阻塞调用的耗时。

@@ -894,6 +894,7 @@ class JitKernel:
         """Check if ``entry.specialize(**constexpr_kwargs)`` can run without meta tensors."""
         from pypto.jit._arguments import constexpr_params, resolve_annotation  # noqa: PLC0415
         from pypto.jit.specializer import func_name_lookup  # noqa: PLC0415
+        from pypto.language.typing.array import Array  # noqa: PLC0415
         from pypto.language.typing.constexpr import ConstexprMarker  # noqa: PLC0415
         from pypto.language.typing.dynamic import DynVar  # noqa: PLC0415
         from pypto.language.typing.scalar import Scalar  # noqa: PLC0415
@@ -912,6 +913,9 @@ class JitKernel:
                     constexpr_kwargs[name] = bound[name]
                 elif param.default is inspect.Parameter.empty:
                     return False, {}
+                continue
+            if isinstance(ann, Array) and isinstance(ann.dtype, Tensor):
+                # HOST arrays carry their full element specification in the signature.
                 continue
             if isinstance(ann, Tensor):
                 if ann.shape is None or ann.dtype is None:

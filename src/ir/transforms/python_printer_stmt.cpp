@@ -599,6 +599,23 @@ void IRPythonPrinter::VisitStmt_(const GraphScopeStmtPtr& op) {
 }
 
 void IRPythonPrinter::VisitStmt_(const SpmdScopeStmtPtr& op) {
+  if (op->HasAttr(kAttrWorkers)) {
+    const auto workers = op->GetAttr<std::vector<int32_t>>(kAttrWorkers);
+    stream_ << "with pld.spmd([";
+    for (size_t i = 0; i < workers.size(); ++i) {
+      if (i) stream_ << ", ";
+      stream_ << workers[i];
+    }
+    stream_ << "]";
+    PrintScopeDepsAttr(op);
+    stream_ << ")";
+    PrintScopeTaskIdVarSuffix(op);
+    stream_ << ":\n";
+    IncreaseIndent();
+    PrintStmtBlock(op->body_);
+    DecreaseIndent();
+    return;
+  }
   // Detect the ``for i in pl.spmd(...):`` desugaring emitted by the parser:
   // SpmdScopeStmt(body=InCoreScopeStmt(body=<AssignStmt(i, Call(tile.get_block_idx)), ...>)).
   // Printing it back as a for-loop keeps round-trips stable: the for-form binds the

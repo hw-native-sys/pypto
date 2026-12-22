@@ -101,6 +101,8 @@ def collect_type_symbol_ids(param_type: ir.Type, key: Callable[[ir.Var], int] = 
             if isinstance(operand, ir.Expr):
                 walk(operand)
 
+    if isinstance(param_type, ir.TensorArrayType):
+        param_type = param_type.element_type
     if isinstance(param_type, ir.TensorType):
         for dim in param_type.shape:
             walk(dim)

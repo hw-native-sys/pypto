@@ -58,7 +58,15 @@ class ArrayNotEscapedVerifierImpl : public PropertyVerifier {
     for (size_t i = 0; i < func->params_.size(); ++i) {
       const auto& param = func->params_[i];
       if (!param) continue;
-      if (TypeContainsArray(param->GetType())) {
+      if (TypeContainsArray<TensorArrayType>(param->GetType()) &&
+          (!IsA<TensorArrayType>(param->GetType()) ||
+           !((func->level_ == Level::HOST && func->role_ == Role::Orchestrator) || IsHostSpmd(func)))) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "ArrayNotEscaped", 0,
+                                 "TensorArrayType parameter '" + param->name_hint_ +
+                                     "' is only supported on HOST orchestrators and HOST SPMD wrappers",
+                                 param->span_);
+      }
+      if (TypeContainsArray<ArrayType>(param->GetType())) {
         std::ostringstream msg;
         msg << "Function '" << func->name_ << "' parameter #" << i << " ('" << param->name_hint_
             << "') has type containing ArrayType. ArrayType lives on the on-core scalar "
@@ -71,7 +79,12 @@ class ArrayNotEscapedVerifierImpl : public PropertyVerifier {
 
     // Return types
     for (size_t i = 0; i < func->return_types_.size(); ++i) {
-      if (TypeContainsArray(func->return_types_[i])) {
+      if (TypeContainsArray<TensorArrayType>(func->return_types_[i])) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "ArrayNotEscaped", 0,
+                                 "TensorArrayType cannot be returned. Supply existing output bindings.",
+                                 func->span_);
+      }
+      if (TypeContainsArray<ArrayType>(func->return_types_[i])) {
         std::ostringstream msg;
         msg << "Function '" << func->name_ << "' return type #" << i
             << " contains ArrayType. ArrayType lives on the on-core scalar register file / "
@@ -87,12 +100,13 @@ class ArrayNotEscapedVerifierImpl : public PropertyVerifier {
   /// Returns true if the type is ArrayType, or a TupleType transitively containing ArrayType.
   /// We don't have to look inside Tensor / Tile / ScalarType because those can't carry an
   /// ArrayType element.
+  template <typename Array>
   static bool TypeContainsArray(const TypePtr& type) {
     if (!type) return false;
-    if (IsA<ArrayType>(type)) return true;
+    if (IsA<Array>(type)) return true;
     if (auto tup = As<TupleType>(type)) {
       for (const auto& t : tup->types_) {
-        if (TypeContainsArray(t)) return true;
+        if (TypeContainsArray<Array>(t)) return true;
       }
     }
     return false;

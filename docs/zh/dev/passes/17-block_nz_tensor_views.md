@@ -405,12 +405,10 @@ pto-isa 的 NZ `GlobalTensor` 只有**一个** batch 槽位，因此逻辑 `[G, 
 为 `[1, 16, 16, 16, 32]`，stride 为 `[131072, 8192, 512, 32, 1]`。
 该声明描述预打包的内存布局，kernel 内无需重新打包权重。
 
-逻辑 rank-3 的 `[B, R, C]` 参数支持动态 batch。对应的 `DeviceTensor.shape` 或
-`StackedDeviceTensor.full_shape` 也必须是 rank 3：入口从第一个逻辑维度读取 `B`。
-即使分块形状能够匹配，rank-2 或 rank-4+ 的实参也会在 dispatch 前被拒绝。
-
-多卡入口声明的正是 rank-4 参数（`[RANKS, E, R, C]`，dispatch 前按 rank 切片），
-因此这个折叠是分布式程序能携带 NZ 权重的前提。
+逻辑 rank-3 的 `[B, R, C]` 参数支持动态 batch，入口从第一个逻辑维度读取 `B`。
+将 `StackedDeviceTensor` 绑定到 `pl.Array[N, pl.Tensor[[B, R, C], dtype, pl.NZ]]`
+时按分片检查形状，数组长度 `N` 独立于本地批次大小 `B`。对于已经分块的分片，
+五维描述符的首维提供 `B`。
 
 ### 对 NZ 张量做切片
 
@@ -438,6 +436,10 @@ NZ 实参到达 orchestration 入口时同样带着*逻辑* shape：调用方就
 权重的，只有编译后的形参是分块的。入口处会把它一次性改写成分块形式（纯元数据的
 reshape，元素与顺序都不变），这样由它派生的每个 `Tensor::view` 都是按同一个 rank
 去做 clamp 的。
+
+对于 [HOST Tensor 数组](../06-persistent-l3.md#绑定-host-tensor-数组)，
+`BlockNzTensorViews` 把元素类型和每次选取的结果改写为相同的分块形状。
+Worker 在 HOST 回调前将逻辑描述符转换为分块描述符，也接受已符合该分块形状的描述符。
 
 亚字节类型（`INT4`、`UINT4`、`HF4` 和 `BOOL`）仍不在此降低过程的支持范围内。
 打包 FP4 x2 类型的载体元素占用一个字节；仅定义该类型并不会启用 NZ 执行。

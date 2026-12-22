@@ -172,7 +172,7 @@ inline std::unordered_set<const Var*> CollectStmtDefinedVars(const StmtPtr& stmt
 ///
 /// Covers: TensorType/DistributedTensorType::shape_, tensor_view_.{valid_shape, stride};
 ///         TileType::shape_, tile_view_.{valid_shape, stride, start_offset};
-///         TupleType elements (recursively).
+///         TensorArrayType and TupleType elements (recursively).
 inline void VisitTypeExprFields(IRVisitor& visitor, const TypePtr& type) {
   if (!type) return;
 
@@ -212,6 +212,10 @@ inline void VisitTypeExprFields(IRVisitor& visitor, const TypePtr& type) {
   } else if (auto shaped = As<ShapedType>(type)) {
     visit_memref(shaped->memref_);
     visit_exprs(shaped->shape_);
+  } else if (auto array = As<TensorArrayType>(type)) {
+    // The array binds the element descriptor's symbols once, regardless
+    // of the number of independent storage references.
+    VisitTypeExprFields(visitor, array->element_type_);
   } else if (auto tuple_type = As<TupleType>(type)) {
     for (const auto& elem : tuple_type->types_) {
       VisitTypeExprFields(visitor, elem);

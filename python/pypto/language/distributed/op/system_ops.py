@@ -94,12 +94,17 @@ def defer_wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> 
     return _ir_system.defer_wait_event(_unwrap(event), _unwrap(session))
 
 
+def rank_idx() -> Scalar:
+    """Return the logical INDEX of this member in the current ``pld.spmd`` worker list."""
+    return Scalar(expr=_ir_system.rank_idx())
+
+
 def num_workers() -> Scalar:
     """Return the immediate-child count as an INT64 Scalar.
 
     HOST orchestrators count local devices; CLUSTER_0 orchestrators count
     nodes. This is independent of a global communication domain's rank count.
-    Callable only in an orchestration context, outside InCore/SPMD scopes.
+    Callable only in an orchestration context, including HOST group templates.
     CLUSTER_0 parsing is supported; executable cluster lowering is not yet
     available. In HOST codegen the value uses the existing world_size binding.
     """
@@ -116,7 +121,7 @@ def world_size() -> Scalar:
     .. warning::
 
        The parser accepts this call in HOST and CLUSTER_0 orchestration,
-       outside nested InCore and SPMD scopes.
+       including HOST group templates, outside nested device scopes.
 
     .. seealso::
 
@@ -274,6 +279,7 @@ __all__ = [
     "nranks",
     "num_workers",
     "rank",
+    "rank_idx",
     "wait",
     "wait_event",
     "world_size",

@@ -11,6 +11,7 @@
 
 import pypto
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import ir, passes
 
@@ -33,6 +34,62 @@ def _launch_calls(func):
 
 class TestOutlineClusterScopes:
     """Test OutlineClusterScopes pass."""
+
+    def test_host_spmd_captures_arrays_and_keeps_rank_local(self):
+        @pl.program
+        class Before:
+            @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+            def chip(
+                self,
+                w: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+                rank: pl.Scalar[pl.INDEX],
+            ):
+                return
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(
+                self,
+                w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            ):
+                with pld.spmd([2, 0]):
+                    r = pld.rank_idx()
+                    self.chip(w[r], out[r], r)
+
+        @pl.program
+        class Expected:
+            @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+            def chip(
+                self,
+                w: pl.Tensor[[8], pl.FP32],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+                rank: pl.Scalar[pl.INDEX],
+            ):
+                return
+
+            @pl.function(type=pl.FunctionType.Spmd)
+            def host_spmd_0(
+                self,
+                w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            ):
+                pl.func_attr({"dispatch_level": "HOST"})
+                r = pld.rank_idx()
+                weight = w[r]
+                result = out[r]
+                self.chip(weight, result, r)
+
+            @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+            def host(
+                self,
+                w: pl.Array[2, pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Array[2, pl.Tensor[[8], pl.FP32]]],
+            ):
+                self.host_spmd_0(w, out, attrs={"workers": [2, 0]})
+
+        After = passes.outline_cluster_scopes()(passes.flatten_call_expr()(Before))
+        ir.assert_structural_equal(After, Expected)
 
     def test_reject_cluster_copy_outside_kernel(self):
         """Group dispatch cannot copy a computed tensor into an output buffer."""

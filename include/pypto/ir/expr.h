@@ -435,6 +435,8 @@ inline constexpr const char* kAttrArgDirections = "arg_directions";
  * IR construction are normalized without cloning the referenced expression.
  */
 inline constexpr const char* kAttrWorker = "worker";
+/// Ordered logical-rank to child-worker mapping on a HOST Spmd scope or its dispatch.
+inline constexpr const char* kAttrWorkers = "workers";
 // Source compatibility for C++ callers; old wire keys are handled explicitly by normalization.
 inline constexpr const char* kAttrDevice = kAttrWorker;
 

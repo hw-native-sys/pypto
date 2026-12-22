@@ -234,6 +234,7 @@ class DistributedCodegen : public CodegenBase {
    *        hierarchy call (caller should fall back to standard lowering).
    *        Triggers UNREACHABLE if the call targets an invalid level/role.
    */
+  void EmitHostSpmd(const ir::CallPtr& call, const ir::FunctionPtr& wrapper, const ir::SubmitPtr& submit);
   bool TryEmitHierarchyCall(const ir::ExprPtr& expr);
   void EmitDistIntrinsic(const ir::CallPtr& call);
   void EmitTreeReduce(const ir::CallPtr& call);
@@ -254,7 +255,8 @@ class DistributedCodegen : public CodegenBase {
   /// emits the domain specification ahead of any inner
   /// AssignStmt — so referenced temps are not yet bound in the emitted Python
   /// when the scope's ``window_size`` / ``CommBufferSpec`` lines are written.
-  void CollectHostOrchVarDefs(const ir::FunctionPtr& func);
+  /// Return whether this entry needs the Simpler group submission API.
+  bool CollectHostOrchVarDefs(const ir::FunctionPtr& func);
   [[nodiscard]] std::string FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const;
 
   /// Emit ``<dim> = tensors["<param>"].shapes[<i>]`` (or an inverted affine

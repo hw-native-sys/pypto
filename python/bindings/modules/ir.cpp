@@ -202,7 +202,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       // payloads (e.g. ``manual_dep_edges=[1]``) and fail later in codegen
       // instead of raising at parse time.
       auto seq = nb::cast<nb::sequence>(item.second);
-      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr) {
+      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr || key == kAttrWorkers) {
         std::vector<int32_t> idxs;
         for (auto elem : seq) {
           if (nb::isinstance<nb::bool_>(elem) || !nb::isinstance<nb::int_>(elem)) {
@@ -762,6 +762,12 @@ void BindIR(nb::module_& m) {
       "valid_shape expands to shape; an absent view uses the implicit fields derived from "
       "(shape, memory_space). Callers needing semantic fields should use this method.");
   BindFields<TileType>(tile_type_class);
+
+  auto tensor_array = nb::class_<TensorArrayType, Type>(
+      ir, "TensorArrayType", "Fixed-length HOST array of independently bound tensor references.");
+  tensor_array.def(nb::init<int64_t, TensorTypePtr>(), nb::arg("extent"), nb::arg("element_type"),
+                   "Create a tensor array with a positive static length.");
+  BindFields<TensorArrayType>(tensor_array);
 
   // ArrayType - on-core fixed-size 1-D homogeneous array (C-stack local)
   auto array_type_class = nb::class_<ArrayType, ShapedType>(

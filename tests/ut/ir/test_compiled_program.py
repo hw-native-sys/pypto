@@ -1704,7 +1704,11 @@ def test_nz_device_tensor_shape_and_sidecar_round_trip(dtype, torch_dtype, c0):
     assert _validate_device_tensor(arg, restored) is None
     shards = [DeviceTensor(0x1000 + i * 0x100000, (4, 256, 512), torch_dtype) for i in range(2)]
     stacked = StackedDeviceTensor(shards, (2, 4, 256, 512), [0, 1])
-    assert _validate_stacked_tensor(stacked, restored) is None
+    # The two independent references do not contribute to the local NZ batch of four.
+    array = _ParamInfo("w", ir.ParamDirection.In, [4, 512 // c0, 16, 16, c0], dtype, "NZ", array_extent=2)
+    assert _validate_stacked_tensor(stacked, _param_info_from_dict(_param_info_to_dict(array))) is None
+    with pytest.raises(TypeError, match="pl.Array"):
+        _validate_stacked_tensor(stacked, restored)
     wrong_shape = DeviceTensor(0x1000, (2, 3, 256, 512), torch_dtype)
     with pytest.raises(TypeError, match="expects shape"):
         _validate_device_tensor(wrong_shape, restored)
@@ -1717,14 +1721,21 @@ def test_nz_device_tensor_shape_and_sidecar_round_trip(dtype, torch_dtype, c0):
 @pytest.mark.parametrize("reload_metadata", [False, True])
 def test_dynamic_batch_nz_validation_requires_logical_rank_three(stacked, reload_metadata):
     """Entry code reads B from shapes[0], so blocking must not erase a rank mismatch."""
-    info = _ParamInfo("w", ir.ParamDirection.In, [-1, 16, 16, 16, 32], DataType.INT8, "NZ")
+    info = _ParamInfo(
+        "w",
+        ir.ParamDirection.In,
+        [-1, 16, 16, 16, 32],
+        DataType.INT8,
+        "NZ",
+        array_extent=2 if stacked else None,
+    )
     if reload_metadata:
         info = _param_info_from_dict(json.loads(json.dumps(_param_info_to_dict(info))))
 
     def validate(shape):
         if stacked:
-            shards = [DeviceTensor(0x1000 + i * 0x100000, shape[1:], torch.int8) for i in range(shape[0])]
-            arg = StackedDeviceTensor(shards, shape, list(range(shape[0])))
+            shards = [DeviceTensor(0x1000 + i * 0x100000, shape, torch.int8) for i in range(2)]
+            arg = StackedDeviceTensor(shards, (2, *shape), [0, 1])
             return _validate_stacked_tensor(arg, info)
         return _validate_device_tensor(DeviceTensor(0x1000, shape, torch.int8), info)
 
@@ -1831,7 +1842,7 @@ def test_schema3_nz_normalization_preserves_distinct_lowered_signature(tmp_path)
 )
 def test_unmapped_nz_stacked_tensor_requires_matching_carrier_width(monkeypatch, dtype, carrier_dtype, c0):
     monkeypatch.delitem(param_info._DATATYPE_TO_TORCH, str(dtype), raising=False)
-    info = _ParamInfo("weight", ir.ParamDirection.In, [2, 64 // c0, 2, 16, c0], dtype, "NZ")
+    info = _ParamInfo("weight", ir.ParamDirection.In, [1, 64 // c0, 2, 16, c0], dtype, "NZ", array_extent=2)
 
     def stacked(torch_dtype):
         shards = [DeviceTensor(0x1000 + i * 0x10000, (32, 64), torch_dtype) for i in range(2)]

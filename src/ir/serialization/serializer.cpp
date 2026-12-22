@@ -517,6 +517,9 @@ class IRSerializer::Impl {
     } else if (auto multi_buffer_type = As<MultiBufferType>(type)) {
       type_map["element_type"] = SerializeType(multi_buffer_type->element_type_, zone);
       type_map["slot_count"] = msgpack::object(multi_buffer_type->slot_count_, zone);
+    } else if (auto array = As<TensorArrayType>(type)) {
+      type_map["extent"] = msgpack::object(array->extent_, zone);
+      type_map["element_type"] = SerializeType(array->element_type_, zone);
     } else if (auto array_type = As<ArrayType>(type)) {
       type_map["dtype"] = msgpack::object(array_type->dtype_.Code(), zone);
       std::vector<msgpack::object> shape_vec;

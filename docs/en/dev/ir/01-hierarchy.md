@@ -41,7 +41,7 @@ This document provides a complete reference of all IR node types, organized by c
 <op>         ::= identifier | <global_var>
 
 <type>       ::= <scalar_type> | <tensor_type> | <tile_type>
-               | <tuple_type> | <pipe_type> | <unknown_type>
+               | <tensor_array_type> | <tuple_type> | <pipe_type> | <unknown_type>
 
 <scalar_type> ::= "ScalarType" "(" <data_type> ")"
 <tensor_type> ::= "TensorType" "(" <data_type> "," <shape> [ "," <memref> ] ")"
@@ -49,6 +49,7 @@ This document provides a complete reference of all IR node types, organized by c
                  [ "," <tile_type_arg> { "," <tile_type_arg> } ]
                  ")"
 <tile_type_arg> ::= <memref> | <tile_view> | <memory_space>
+<tensor_array_type> ::= "TensorArrayType" "(" positive_integer "," <tensor_type> ")"
 <tuple_type>  ::= "TupleType" "(" "[" <type_list> "]" ")"
 <pipe_type>   ::= "PipeType" "(" <pipe_kind> ")"
 
@@ -210,7 +211,7 @@ The concrete statements define their reflection field order and retain their Pyt
 | **InCoreScopeStmt** | `name_hint_`, `body_`, `split_` (`SplitMode`, `None` = no split) | InCore region; outlined to `Function(InCore)` |
 | **ClusterScopeStmt** | `name_hint_`, `body_` | Cluster region; outlined to `Function(Group)` |
 | **HierarchyScopeStmt** | `name_hint_`, `body_`, `level_`, `role_` (optional) | Pipeline-stage region for a given Level/Role |
-| **SpmdScopeStmt** | `name_hint_`, `body_`, `core_num_` (integer-typed `Expr`), `sync_start_` | SPMD launch region; outlined to `Function(Spmd)` |
+| **SpmdScopeStmt** | `attrs_["workers"]` (HOST only), `name_hint_`, `body_`, `core_num_` (integer-typed `Expr`), `sync_start_` | SPMD launch region; outlined to `Function(Spmd)` |
 | **SplitAivScopeStmt** | `name_hint_`, `body_`, `split_` (`SplitMode`, never `None`), `count_` (= 2) | Explicit AIV-split region (`pl.split_aiv`); nestable; lowered by `LowerAutoVectorSplit`, consumed by `ExpandMixedKernel` |
 | **GraphScopeStmt** | `name_hint_`, `body_` | Recordable orchestration region (`pl.graph`); `name_hint_` is required — it names the function `OutlineGraphScopes` outlines it into, and hence the runtime's graph key |
 | **RuntimeScopeStmt** | `name_hint_`, `body_`, `manual_` | Orchestrator runtime region (`SIMPLER_SCOPE`); `manual_=true` selects manual dependency mode |
@@ -449,6 +450,7 @@ The `kind_` field (`ForKind` enum) distinguishes sequential (`ForKind.Sequential
 | **ScalarType** | `dtype_` | Scalar type (INT64, FP32, etc.) |
 | **TensorType** | `shape_`, `dtype_`, `memref_` (optional) | Multi-dimensional tensor |
 | **TileType** | `shape_`, `dtype_`, `memref_` (optional), `tile_view_` (optional), `memory_space_` (optional) | Tile in unified buffer |
+| **TensorArrayType** | `extent_`, `element_type_` | Ordered HOST tensor references |
 | **TupleType** | `types_` | Tuple of types |
 | **PipeType** | `pipe_kind_` | Hardware pipeline/barrier |
 | **UnknownType** | - | Unknown or inferred type |
@@ -719,7 +721,7 @@ Functions stored in sorted map for deterministic ordering. GlobalVar names must 
 | **Call/Access** | 2 | Call, TupleGetItemExpr |
 | **Operations** | 2 | Op, GlobalVar |
 | **Statements** | 18 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
-| **Types** | 6 | ScalarType, TensorType, TileType, TupleType, PipeType, UnknownType |
+| **Types** | 7 | ScalarType, TensorType, TensorArrayType, TileType, TupleType, PipeType, UnknownType |
 | **Functions** | 2 | Function, Program |
 
 ## Related Documentation

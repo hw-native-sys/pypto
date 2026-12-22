@@ -71,7 +71,7 @@ def chip_add(
 @pl.jit.host
 def stacked_identity(
     a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
-    b: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    b: pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]],
     f: pl.Out[pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32]],
 ) -> None:
     for r in pl.range(pld.world_size()):
@@ -81,7 +81,7 @@ def stacked_identity(
 @pl.jit.host
 def stacked_permuted(
     a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
-    b: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    b: pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]],
     f: pl.Out[pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32]],
 ) -> None:
     # Keep each shard on its consumer's rank via worker_ids=[1, 0].
@@ -89,7 +89,62 @@ def stacked_permuted(
     chip_add(a[1], b[1], f[1], worker=0)
 
 
+@pl.jit.host
+def stacked_all_resident(
+    a: pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]],
+    b: pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]],
+    f: pl.Out[pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]]],
+) -> None:
+    for r in pl.range(pld.world_size()):
+        chip_add(a[r], b[r], f[r], worker=r)
+
+
+@pl.jit.host
+def array_spmd(
+    a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    b: pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]],
+    f: pl.Out[pl.Array[N_RANKS, pl.Tensor[[DIM, DIM], pl.FP32]]],
+) -> None:
+    with pld.spmd([1, 0]):
+        r = pld.rank_idx()
+        chip_add(a[1 - r], b[r], f[r])
+
+
+@pl.jit.incore
+def nz_product(
+    x: pl.Tensor[[16, 64], pl.FP16],
+    w: pl.Tensor[[32, 64], pl.FP16, pl.NZ],
+    out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+) -> pl.Tensor[[16, 32], pl.FP32]:
+    xt = pl.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+    wt = pl.load(w, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+    return pl.store(pl.matmul(xt, pl.tile.transpose_view(wt)), [0, 0], out)
+
+
+@pl.jit
+def chip_nz_product(
+    x: pl.Tensor[[16, 64], pl.FP16],
+    w: pl.Tensor[[32, 64], pl.FP16, pl.NZ],
+    out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+) -> pl.Tensor[[16, 32], pl.FP32]:
+    return nz_product(x, w, out)
+
+
+@pl.jit.host
+def array_nz_spmd(
+    x: pl.Tensor[[N_RANKS, 16, 64], pl.FP16],
+    w: pl.Array[N_RANKS, pl.Tensor[[32, 64], pl.FP16, pl.NZ]],
+    out: pl.Out[pl.Tensor[[N_RANKS, 16, 32], pl.FP32]],
+) -> None:
+    with pld.spmd([1, 0]):
+        r = pld.rank_idx()
+        chip_nz_product(x[r], w[r], out[r])
+
+
+_ARRAY_SPMD_CASE = st.case(array_spmd, name="l3_array_spmd")
+_ARRAY_NZ_SPMD_CASE = st.case(array_nz_spmd, name="l3_array_nz_spmd")
 _STACKED_IDENTITY_CASE = st.case(stacked_identity, name="l3_stacked_identity")
+_ALL_RESIDENT_CASE = st.case(stacked_all_resident, name="l3_stacked_all_resident")
 _STACKED_PERMUTED_CASE = st.case(stacked_permuted, name="l3_stacked_permuted")
 
 
@@ -181,6 +236,46 @@ def _run_stacked(
 class TestL3StackedDeviceTensor:
     """L3 distributed runtime: per-card resident stacked weight, reused across dispatches."""
 
+    @st.cases(_ARRAY_SPMD_CASE)
+    def test_spmd_array(self, case_run):
+        """Reverse host rows, then add independently placed resident weights."""
+        shape = (N_RANKS, DIM, DIM)
+        a = torch.arange(N_RANKS * DIM * DIM, dtype=torch.float32).reshape(shape).share_memory_()
+        b = torch.stack([torch.full((DIM, DIM), value) for value in (11.0, 29.0)]).share_memory_()
+        result = torch.zeros_like(a).share_memory_()
+        with case_run.compiled.prepare() as rt:
+            weights = rt.alloc_stacked_tensor(b, worker_ids=[1, 0])
+            outputs = rt.alloc_stacked_tensor(result, worker_ids=[1, 0])
+            try:
+                for _ in range(2):
+                    a.add_(3.0)
+                    rt(a, weights, outputs)
+                    rt.copy_stacked_from(outputs, result)
+                    torch.testing.assert_close(result, a.flip(0) + b)
+            finally:
+                rt.free_stacked_tensor(outputs)
+                rt.free_stacked_tensor(weights)
+
+    @st.cases(_ARRAY_NZ_SPMD_CASE)
+    def test_spmd_nz_array(self, case_run):
+        """Logical and blocked descriptors must address the same per-worker NZ bytes."""
+        rng = torch.Generator().manual_seed(72)
+        x = torch.randint(-3, 4, (N_RANKS, 16, 64), generator=rng).half().share_memory_()
+        w = torch.randint(-3, 4, (N_RANKS, 32, 64), generator=rng).half()
+        expected = x.float() @ w.float().transpose(1, 2)
+        # Pack each matrix separately. The leading rank never participates in NZ blocking.
+        packed = w.reshape(N_RANKS, 2, 16, 4, 16).permute(0, 3, 1, 2, 4).contiguous().share_memory_()
+        out = torch.empty_like(expected).share_memory_()
+        with case_run.compiled.prepare(l2_transport="mailbox") as rt:
+            for local_shape in ((32, 64), (1, 4, 2, 16, 16)):
+                weights = rt.alloc_stacked_tensor(packed.view(N_RANKS, *local_shape), worker_ids=[1, 0])
+                try:
+                    out.zero_()
+                    rt(x, weights, out)
+                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                finally:
+                    rt.free_stacked_tensor(weights)
+
     @st.cases(_STACKED_IDENTITY_CASE)
     def test_identity(self, case_run):
         """Default ``worker_ids=range(B)`` with a ``worker=r`` orchestrator."""
@@ -202,7 +297,7 @@ class TestL3StackedDeviceTensor:
         _run_stacked(case_run.compiled, worker_ids=[1, 0], l2_transport="mailbox")
 
     @pytest.mark.platforms("a2a3", "a2a3sim", reason="Direct MPI L3 buffer handles target A2/A3")
-    @st.cases(_STACKED_IDENTITY_CASE)
+    @st.cases(_ALL_RESIDENT_CASE)
     def test_mpi_buffer_handles(self, case_run):
         """Round trip two MPI ranks' owned buffers through resident CHIP tasks."""
         compiled = case_run.compiled
@@ -238,9 +333,8 @@ class TestL3StackedDeviceTensor:
             worker.run(compiled, left, right, out)
             worker.copy_stacked_from(out, actual)
             torch.testing.assert_close(actual, a + b)
-            actual.zero_()
-            worker.run(compiled, a, right, actual)
-            torch.testing.assert_close(actual, a + b)
+            with pytest.raises(TypeError, match="ordered list or tuple"):
+                worker.run(compiled, a, right, actual)
 
             with pytest.raises(ValueError, match="different rank"):
                 worker.free_tensor(shard, worker_id=0)

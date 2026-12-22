@@ -751,6 +751,13 @@ class CrossCoreExample:
 
 参阅 [TPUSH/TPOP ISA 参考](../../reference/pto-isa/01-tpush_tpop.md) 和[缓冲区管理](../../reference/pto-isa/02-buffer_management.md)了解硬件细节。
 
+## HOST SPMD 操作
+
+| IR 操作 | DSL | 结果和适用范围 |
+| ------- | --- | -------------- |
+| `tensor_array.get_element(a, i)` | `a[i]` 或 `pl.array.get_element(a, i)` | 直接引用对应 Tensor，不复制数据。要求整数索引属于 `[0, a.extent)`。常量在编译时检查，动态索引在读取前检查。 |
+| `dist.rank_idx()` | `pld.rank_idx()` | 当前 HOST SPMD 启动内的 `INDEX` 标量。由 Worker 映射决定实际放置。 |
+
 ## 分布式 PUT 和 GET 的完成操作
 
 | 算子 | 返回值 |

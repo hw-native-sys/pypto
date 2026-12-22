@@ -460,6 +460,12 @@ class IRDeserializer::Impl : public detail::DeserializerContext {
           static_cast<PadValue>(ReadTypeInteger<uint8_t>(fields.at("pad"), "pad")),
           static_cast<CompactMode>(ReadTypeInteger<uint8_t>(fields.at("compact"), "compact")));
     }
+    if (type_kind == "TensorArrayType") {
+      const auto fields = ReadRequiredTypeFields(obj, type_kind, {"type_kind", "element_type", "extent"});
+      return std::make_shared<TensorArrayType>(
+          ReadTypeInteger<int64_t>(fields.at("extent"), "extent"),
+          As<TensorType>(DeserializeType(fields.at("element_type"), zone)));
+    }
     if (type_kind == "MultiBufferType") {
       const auto fields = ReadRequiredTypeFields(obj, type_kind, {"type_kind", "element_type", "slot_count"});
       auto element_type = As<BufferType>(DeserializeType(fields.at("element_type"), zone));

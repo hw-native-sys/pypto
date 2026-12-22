@@ -1423,7 +1423,7 @@ class Program:
         _generate_orch_code(passes.convert_to_ssa()(program))
 
 
-def test_reassigned_tensor_write_in_graph_helper():
+def test_reassigned_tensor_write_in_graph_helper(ascend_backend):
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.Graph)

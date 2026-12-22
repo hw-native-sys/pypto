@@ -40,6 +40,7 @@ from pypto.pypto_core.ir import (
     Program,
     ScalarType,
     ShapedType,
+    TensorArrayType,
     TensorLayout,
 )
 
@@ -134,6 +135,9 @@ class _ParamInfo:
     layout: str | None = None
     is_distributed: bool = False
     c0: int | None = None
+    # For tensor arrays all other type fields describe one element. The extent
+    # counts descriptors, never a leading axis in that element's shape.
+    array_extent: int | None = None
 
     def __post_init__(self) -> None:
         # IR construction and passes own parameter legality. Metadata only
@@ -199,6 +203,15 @@ def arg_shape_as_declared(arg_shape: Sequence[int], info: _ParamInfo) -> list[in
     say) is left alone so it is reported as the mismatch it is.
     """
     if info.layout != "NZ":
+        return list(arg_shape)
+    # A HOST array may already contain wire descriptors in the compiled
+    # five-axis form. Blocking them again would fold the fractal axes into B.
+    if (
+        info.array_extent is not None
+        and info.shape is not None
+        and len(arg_shape) == len(info.shape) == 5
+        and tuple(arg_shape[1:]) == tuple(info.shape[1:])
+    ):
         return list(arg_shape)
     # A dynamic blocked batch can only come from logical [B, R, C]: the NZ
     # pass rejects dynamic leading extents at rank > 3. Entry code reads B
@@ -301,6 +314,7 @@ def _param_info_to_dict(info: _ParamInfo) -> dict[str, Any]:
         "layout": info.layout,
         **({"c0": info.c0} if info.c0 is not None else {}),
         **({"is_distributed": True} if info.is_distributed else {}),
+        **({"array_extent": info.array_extent} if info.array_extent is not None else {}),
     }
 
 
@@ -372,7 +386,11 @@ def _param_info_from_dict(d: dict[str, object]) -> _ParamInfo:
         raise ValueError("'is_distributed' must be a boolean")
     if is_distributed and (not shape or any(d <= 0 for d in shape) or raw_layout != "ND"):
         raise ValueError("External windows require a positive static ND shape")
+    extent = d.get("array_extent")
+    if extent is not None and (type(extent) is not int or extent <= 0 or is_distributed or shape is None):
+        raise ValueError("'array_extent' requires a positive length and a non-window tensor element")
     return _ParamInfo(
+        array_extent=extent,
         is_distributed=is_distributed,
         name=name,
         direction=direction,
@@ -405,6 +423,8 @@ MAX_KERNEL_SCALARS = 128
 
 def validate_l2_capacity(parameters: Sequence[ParamInfo]) -> None:
     """Check ChipStorageTaskArgs pools only at the single-chip boundary."""
+    if any(p.array_extent is not None for p in parameters):
+        raise ValueError("Tensor arrays can only be bound at a HOST entry")
     tensors = sum(p.shape is not None for p in parameters)
     if tensors > MAX_KERNEL_TENSORS or len(parameters) - tensors > MAX_KERNEL_SCALARS:
         raise ValueError("Signature exceeds L2 argument capacity")
@@ -431,6 +451,12 @@ def _extract_func_param_infos(
         layout: str | None = None
         c0: int | None = None
 
+        extent = None
+        if isinstance(param_type, TensorArrayType):
+            if not host_entry:
+                raise TypeError(f"Tensor array parameter {param.name_hint!r} requires a HOST entry")
+            extent = param_type.extent
+            param_type = param_type.element_type
         if isinstance(param_type, ShapedType):
             dtype = param_type.dtype
             shape = [dim.value if isinstance(dim, ConstInt) else -1 for dim in param_type.shape]
@@ -457,6 +483,7 @@ def _extract_func_param_infos(
                 layout=layout,
                 c0=c0,
                 is_distributed=host_entry and isinstance(param_type, DistributedTensorType),
+                array_extent=extent,
             )
         )
 

@@ -48,7 +48,12 @@ from .comm_domain import (
     allocate_external_domain,
 )
 from .device_tensor import DeviceTensor, StackedDeviceTensor
-from .distributed_args import bind_domain_tokens, entry_window_requirements, pack_window_args
+from .distributed_args import (
+    bind_domain_tokens,
+    bind_tensor_array,
+    entry_window_requirements,
+    pack_window_args,
+)
 from .rdma_config import normalize_rdma_config
 from .runner import (
     _CHIP_SWIMLANE_RECORDS_NAME,
@@ -121,7 +126,7 @@ class _ValidatedShards:
     param: ParamInfo
     source: weakref.ReferenceType[StackedDeviceTensor]
     allocation_keys: tuple[tuple[int, int], ...]
-    bound: _BoundShards
+    bound: tuple[Any, ...]
 
     def owners_match(self, arg: StackedDeviceTensor, buffers: dict[tuple[int, int], Any]) -> bool:
         # A freed allocation can be replaced at the same address. Never compare
@@ -491,21 +496,6 @@ def _collect_program_swimlane(compiled: Any, dfx_base: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class _BoundShards:
-    """Wire descriptors in logical index order, independent of worker placement."""
-
-    shapes: tuple[int, ...]
-    shards: tuple[Any, ...]
-
-    def __getitem__(self, index: int) -> Any:
-        if type(index) is not int:
-            raise TypeError("Resident shards require a whole-shard integer index on the leading dimension")
-        if not 0 <= index < len(self.shards):
-            raise IndexError(f"shard index {index} out of range [0, {len(self.shards)})")
-        return self.shards[index]
-
-
 def _bind_host_tensor(worker: Any, tensor: torch.Tensor) -> Any:
     """Bind the complete CPU view, including padding between dense rows."""
     # The descriptor carries strides and an offset, but no lazy sign bit.
@@ -578,7 +568,10 @@ def _assemble_chip_callables(
     from ._prebuilt import BINARY_MANIFEST, BuildKind, load_prebuilt  # noqa: PLC0415
 
     ready_entry = (compiled.output_dir / BINARY_MANIFEST).is_file() and (
-        prefer_prebuilt or any(p.is_distributed for p in (vars(compiled).get("_param_infos") or ()))
+        prefer_prebuilt
+        or any(
+            p.is_distributed or p.array_extent is not None for p in (vars(compiled).get("_param_infos") or ())
+        )
     )
     if artifact_runtime is not None or ready_entry:
         chips = (
@@ -674,6 +667,14 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
             f"orchestration module is malformed — regenerate via distributed codegen."
         )
     entry_fn = entry_candidates[0]
+    if getattr(entry_fn, "_requires_spmd", False) is True:
+        from simpler import task_interface  # noqa: PLC0415
+
+        if not hasattr(task_interface, "SpmdTaskArgs"):
+            raise RuntimeError(
+                "This HOST entry requires Simpler SpmdTaskArgs support. "
+                "Install the matching Simpler runtime before preparing the Worker."
+            )
     if getattr(entry_fn, "_requires_host_domain", False):
         from simpler.orchestrator import Orchestrator  # noqa: PLC0415
 
@@ -3084,11 +3085,10 @@ class DistributedWorker(Worker):
         The leading dimension of *host* is the stack/shard dimension: shard ``i``
         (``host[i]``, shape ``host.shape[1:]``) is uploaded to worker
         ``worker_ids[i]`` and stays resident for the worker's lifetime. Pass the
-        returned :class:`~pypto.runtime.StackedDeviceTensor` in place of *host*
-        for a leading-dim-sharded program parameter (a ``[B, *tail]`` tensor the
-        orchestrator slices per rank: ``for r in range(world_size):
-        child(x[r], device=...)``). The runtime binds the wire descriptor for each shard before
-        submission. The generated HOST entry indexes the descriptors in logical
+        returned :class:`~pypto.runtime.StackedDeviceTensor` to a HOST parameter
+        declared as ``pl.Array[B, pl.Tensor[...]]``. Both ordinary loops and
+        ``pld.spmd`` use the same array signature. The runtime binds each shard
+        before submission. The generated HOST entry indexes descriptors in logical
         order and reuses the resident data without an H2D upload.
 
         Args:
@@ -3272,6 +3272,8 @@ class DistributedWorker(Worker):
           outputs back directly from the tensor — no ``copy_from`` needed.
         - a worker-resident :class:`~pypto.runtime.DeviceTensor` (e.g. a static
           weight from :meth:`alloc_tensor`) or a simpler ``Tensor``.
+        - for ``pl.Array[N, pl.Tensor[...]]``, a :class:`StackedDeviceTensor`
+          or an ordered sequence of N Simpler descriptors.
 
         A non-shared ``torch.Tensor`` is rejected: a buffer allocated after the
         fork is invisible to the chip worker.
@@ -3338,8 +3340,10 @@ class DistributedWorker(Worker):
                     shard, f"Parameter {name!r} shard {index}", worker_id=worker_id
                 )
 
-    def _bind_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> Any:
-        """Validate ownership before binding a non-scalar to this dispatch frame."""
+    def _bind_prepared_stack(
+        self, info: ParamInfo, arg: StackedDeviceTensor, slot_id: int
+    ) -> tuple[Any, ...]:
+        """Reuse validated descriptors only while the original allocations are live."""
         keys = None
         if type(arg) is StackedDeviceTensor and type(info) is ParamInfo:
             cached = self._validated_shards.get((slot_id, id(info)))
@@ -3352,20 +3356,23 @@ class DistributedWorker(Worker):
             else:
                 keys = self._local_shard_keys(arg)
 
-        if isinstance(arg, StackedDeviceTensor):
-            from pypto.ir.compiled_program import _validate_stacked_tensor  # noqa: PLC0415
+        from pypto.ir.compiled_program import _validate_stacked_tensor  # noqa: PLC0415
 
-            if keys is None:
-                self._validate_shard_owners(info.name, arg)
-            _validate_stacked_tensor(arg, info)
-            bound = _BoundShards(
-                arg.full_shape, tuple(tensor_arg.make_tensor_arg(self._w, shard) for shard in arg.shards)
-            )
-            if keys is not None:
-                self._validated_shards[slot_id, id(info)] = _ValidatedShards(
-                    info, weakref.ref(arg), keys, bound
-                )
-            return bound
+        if keys is None:
+            self._validate_shard_owners(info.name, arg)
+        _validate_stacked_tensor(arg, info)
+        shards = tuple(tensor_arg.make_tensor_arg(self._w, shard) for shard in arg.shards)
+        bound = bind_tensor_array(info, shards)
+        if keys is not None:
+            self._validated_shards[slot_id, id(info)] = _ValidatedShards(info, weakref.ref(arg), keys, bound)
+        return bound
+
+    def _bind_prepared_dispatch_arg(self, info: Any, arg: Any, slot_id: int = 0) -> Any:
+        """Validate ownership before binding a non-scalar to this dispatch frame."""
+        if isinstance(arg, StackedDeviceTensor):
+            return self._bind_prepared_stack(info, arg, slot_id)
+        if info.array_extent is not None:
+            return bind_tensor_array(info, arg)
         if isinstance(arg, DeviceTensor):
             from pypto.ir.compiled_program import _validate_device_tensor  # noqa: PLC0415
 
@@ -3424,6 +3431,15 @@ class DistributedWorker(Worker):
                 f"DistributedWorker expects {n_params} arguments (in-place, one per parameter), "
                 f"got {len(args)}. Parameters: {[p.name for p in param_infos]}"
             )
+
+        # Check the signature before reserving a frame, regardless of how HOST
+        # control flow selects a shard or dispatches it.
+        for info, arg in zip(param_infos, args, strict=True):
+            if info.array_extent is None and isinstance(arg, StackedDeviceTensor):
+                raise TypeError(
+                    f"Parameter {info.name!r} received a StackedDeviceTensor. "
+                    "Declare it as pl.Array[N, pl.Tensor[...]] with one element per shard."
+                )
 
         _ring_config.check_compatible(self._ring_config, config)
         frame, dispatch_id = self._next_dispatch_frame()

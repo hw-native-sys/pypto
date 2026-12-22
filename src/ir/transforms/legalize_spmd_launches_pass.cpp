@@ -481,6 +481,7 @@ std::unordered_map<std::string, CalleeInfo> BuildCalleeInfo(const ProgramPtr& pr
   auto effective = ComputeWrapperEffectiveDirections(program);
   std::unordered_map<std::string, CalleeInfo> callees;
   for (const auto& [_, func] : program->functions_) {
+    if (IsHostSpmd(func)) continue;
     auto type = func->func_type_;
     if (type != FunctionType::InCore && type != FunctionType::AIC && type != FunctionType::AIV &&
         type != FunctionType::Group && type != FunctionType::Spmd) {

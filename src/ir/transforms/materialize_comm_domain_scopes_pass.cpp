@@ -635,8 +635,15 @@ class DispatchAnalyzer : public IRVisitor {
         break;
       }
     }
-    if (!device) return;
-    DeviceDescriptor desc = ResolveDeviceDescriptor(device, for_stack_, var_defs_, op->span_);
+    DeviceDescriptor desc;
+    if (op->HasAttr(kAttrWorkers)) {
+      // Domain membership is a set. The dispatch retains the ordered permutation.
+      auto workers = op->GetAttr<std::vector<int32_t>>(kAttrWorkers);
+      desc.subset.insert(workers.begin(), workers.end());
+    } else {
+      if (!device) return;
+      desc = ResolveDeviceDescriptor(device, for_stack_, var_defs_, op->span_);
+    }
     for (const auto& arg : op->args_) {
       auto arg_var = AsVarLike(arg);
       if (!arg_var) continue;
@@ -1290,7 +1297,7 @@ ExternalWindowAnalysis AnalyzeExternalWindows(const ProgramPtr& program, const F
   std::unordered_map<std::string, dist_tensor_alias::FunctionCtxPlan> plans;
   std::map<std::string, FunctionPtr> chips;
   for (const auto& [gv, function] : program->functions_) {
-    if (IsChipOrch(function)) chips[function->name_] = function;
+    if (IsChipOrch(function) || IsHostSpmd(function)) chips[function->name_] = function;
     plans[function->name_].returned_param_indices = return_lineage::ReturnedParamIndices(function, program);
   }
   auto& host_plan = plans.at(host->name_);
@@ -1345,7 +1352,7 @@ Pass MaterializeCommDomainScopes() {
     // analyzer can recognise host → chip Calls.
     std::map<std::string, FunctionPtr> chip_orchs;
     for (const auto& [gv, func] : program->functions_) {
-      if (IsChipOrch(func)) chip_orchs[func->name_] = func;
+      if (IsChipOrch(func) || IsHostSpmd(func)) chip_orchs[func->name_] = func;
     }
 
     std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;

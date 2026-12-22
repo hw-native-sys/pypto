@@ -332,6 +332,17 @@ class CallParser:
         param_info = [f"{p.name_hint}: {d.name}" for p, d in zip(func_obj.params, func_obj.param_directions)]
         raise ParserTypeError(message, span=span, hint=f"Parameters: {param_info}")
 
+    def _validate_host_spmd_call(
+        self, callee: ir.Function | None, span: ir.Span, *, as_submit: bool = False
+    ) -> None:
+        """Check the same HOST contract for method and bare-name CHIP calls."""
+        if not self.dispatch.regions.in_host_spmd:
+            return
+        if as_submit:
+            raise ParserSyntaxError("A pld.spmd() group cannot contain a nested submit", span=span)
+        if callee is not None and (callee.level != ir.Level.CHIP or callee.role != ir.Role.Orchestrator):
+            raise ParserTypeError("pld.spmd() requires a CHIP orchestrator callee", span=span)
+
     def parse_kernel_call(
         self,
         method_attr: ast.Attribute,
@@ -376,6 +387,7 @@ class CallParser:
             )
         gvar = self.bindings.global_vars[method_name]
         func_obj = self.bindings.gvar_to_func.get(gvar)
+        self._validate_host_spmd_call(func_obj, span, as_submit=as_submit)
 
         # Reject unknown kwargs (``attrs`` always; ``deps`` / ``dumps`` only on
         # submit; ``core_num`` / ``sync_start`` only on spmd_submit; ``device``
@@ -431,13 +443,12 @@ class CallParser:
         # device spellings recovered from dispatch attrs.
         worker_expr = self.dispatch.parse_dispatch_worker_kwarg(keywords, extra_attrs, func_obj, span)
         caller_level = self.dispatch.regions.effective_level
-        if worker_expr is not None or (
-            caller_level is not None and caller_level.value == ir.Level.HOST.value
-        ):
+        has_worker = worker_expr is not None or self.dispatch.regions.in_host_spmd
+        if has_worker or (caller_level is not None and caller_level.value == ir.Level.HOST.value):
             if func_obj is None:
-                self.bindings.pending_placements.append((caller_level, gvar, span, worker_expr is not None))
+                self.bindings.pending_placements.append((caller_level, gvar, span, has_worker))
             else:
-                validate_placement_callee(caller_level, func_obj, span, has_worker=worker_expr is not None)
+                validate_placement_callee(caller_level, func_obj, span, has_worker=has_worker)
         # ``pl.spmd_submit`` parses the SPMD launch spec (``core_num=`` /
         # ``sync_start=``) into a (positive int Expr, bool) pair recorded on
         # the resulting Submit.
@@ -488,7 +499,7 @@ class CallParser:
                 return_types,
                 is_inline=bool(return_types) and func_obj.func_type == ir.FunctionType.Inline,
                 callee=func_obj,
-                worker_dispatch=worker_expr is not None,
+                worker_dispatch=has_worker,
             )
             return_types = self.argument_bound_return_types(func_obj, args, return_types)
             return_types = self.kernel_writeback_types(func_obj, args, return_types)
@@ -1025,6 +1036,7 @@ class CallParser:
         func_name = ext_func.name
         span = self.services.span_tracker.get_span(call)
 
+        self._validate_host_spmd_call(ext_func, span)
         # Validate no naming conflict with internal program functions
         if func_name in self.bindings.global_vars:
             raise ParserSyntaxError(
@@ -1069,7 +1081,10 @@ class CallParser:
                 call.keywords, extra_attrs, ext_func, span
             )
             validate_placement_callee(
-                self.dispatch.regions.effective_level, ext_func, span, has_worker=worker_expr is not None
+                self.dispatch.regions.effective_level,
+                ext_func,
+                span,
+                has_worker=worker_expr is not None or self.dispatch.regions.in_host_spmd,
             )
         else:
             self.reject_keyword_args(func_name, call, span)
@@ -1088,7 +1103,7 @@ class CallParser:
             # after expansion supplies their final arguments. Format checks remain active.
             is_inline=bool(return_types) and ext_func.func_type == ir.FunctionType.Inline,
             callee=ext_func,
-            worker_dispatch=worker_expr is not None,
+            worker_dispatch=worker_expr is not None or self.dispatch.regions.in_host_spmd,
         )
         return_types = self.argument_bound_return_types(ext_func, args, return_types)
         return_types = self.kernel_writeback_types(ext_func, args, return_types)

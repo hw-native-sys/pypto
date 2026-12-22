@@ -449,7 +449,9 @@ with DistributedWorker(compiled) as rt:
 当 HOST orchestrator 把一个 `[B, N, M]` 权重按首维切片并分发到每张卡——即规范写法
 `for r in range(world_size): child(x[r], device=r)`——直接传整块 host 张量会在**每次**
 dispatch 都把 `x[r]` 切片重新上传到对应卡。要让每个分片**只上传一次**并常驻在自己那张卡上,
-用 `rt.alloc_stacked_tensor` 构造一个 `StackedDeviceTensor`:
+用 `rt.alloc_stacked_tensor` 构造一个 `StackedDeviceTensor`。将对应的 HOST 形参声明为
+`pl.Array[B, pl.Tensor[[N, M], dtype]]`。如果原来使用 `pl.Tensor[[B, N, M], dtype]`，
+修改签名后重新编译，循环中仍使用 `x[r]`。
 
 ```python
 host_a = torch.zeros((B, N, M), dtype=...).share_memory_()

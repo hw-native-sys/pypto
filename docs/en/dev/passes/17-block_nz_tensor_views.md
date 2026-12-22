@@ -463,14 +463,11 @@ For a given panel PTOAS receives shape `[1, 16, 16, 16, 32]` and strides
 `[131072, 8192, 512, 32, 1]`. This declaration describes the prepacked
 allocation and generates no weight repacking in the kernel.
 
-A dynamic batch is supported for logical rank-3 `[B, R, C]` parameters. Their
-`DeviceTensor.shape` or `StackedDeviceTensor.full_shape` must also have rank 3:
-the entry reads `B` from the first logical extent. Rank-2 or rank-4+ arguments
-are rejected before dispatch, even when their blocked shape would otherwise match.
-
-A rank-4 parameter is what a multi-card entry declares (`[RANKS, E, R, C]`,
-sliced per rank before dispatch), so the fold is what lets a distributed program
-carry NZ weights at all.
+A dynamic batch is supported for logical rank-3 `[B, R, C]` parameters. The entry
+reads `B` from the first logical extent. For a `StackedDeviceTensor` bound to
+`pl.Array[N, pl.Tensor[[B, R, C], dtype, pl.NZ]]`, this check applies to each
+shard. The array extent `N` stays independent of the local batch `B`.
+An already blocked shard supplies `B` in the first axis of its 5D descriptor.
 
 ### Slicing an NZ tensor
 
@@ -505,6 +502,11 @@ the caller allocates the weight that way, and only the compiled parameter is
 blocked. The entry restates it in blocked terms once (a metadata-only reshape,
 same elements in the same order), so every `Tensor::view` derived from it clamps
 against the rank it is written in.
+
+For a [HOST tensor array](../06-persistent-l3.md#binding-host-tensor-arrays),
+`BlockNzTensorViews` rewrites the element type and every selection to the same
+blocked shape. The worker normalizes logical descriptors before the HOST
+callback and accepts descriptors already matching that blocked shape.
 
 Sub-byte dtypes (`INT4`, `UINT4`, `HF4`, and `BOOL`) remain outside this
 lowering's supported scope. Packed FP4 x2 types have byte-sized carrier elements;

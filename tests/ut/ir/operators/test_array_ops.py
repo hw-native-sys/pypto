@@ -31,6 +31,35 @@ def _extent(t: ir.ArrayType) -> int:
 # ----------------------------------------------------------------------------
 
 
+def test_tensor_array_type_roundtrip_and_selection():
+    element = ir.TensorType([4, 8], DataType.FP32)
+    array = ir.TensorArrayType(3, element)
+    var = ir.Var("entries", array, ir.Span.unknown())
+    restored = ir.deserialize(ir.serialize(var))
+    assert isinstance(restored, ir.Var)
+    assert isinstance(restored.type, ir.TensorArrayType)
+    ir.assert_structural_equal(array, restored.type)
+    assert ir.structural_hash(array) == ir.structural_hash(restored.type)
+    for other in (
+        ir.TensorArrayType(4, element),
+        ir.TensorArrayType(3, ir.TensorType([4, 8], DataType.INT32)),
+    ):
+        assert not ir.structural_equal(array, other)
+        assert ir.structural_hash(array) != ir.structural_hash(other)
+    result = ir_array.get_element(var, 2)
+    assert result.op.name == ir.get_op("tensor_array.get_element").name
+    ir.assert_structural_equal(result.type, element)
+    for index in (-1, 3):
+        with pytest.raises(ValueError, match="out of bounds"):
+            ir_array.get_element(var, index)
+    with pytest.raises(ValueError, match="must be an integer"):
+        ir_array.get_element(var, ir.Var("index", ir.ScalarType(DataType.FP32), ir.Span.unknown()))
+    with pytest.raises(ValueError, match="positive"):
+        ir.TensorArrayType(0, element)
+    with pytest.raises(ValueError, match="plain Tensor"):
+        ir.TensorArrayType(3, ir.DistributedTensorType([4, 8], DataType.FP32))
+
+
 def test_array_type_construct_int_extent():
     t = ir.ArrayType(DataType.INT32, 16)
     assert t.dtype == DataType.INT32

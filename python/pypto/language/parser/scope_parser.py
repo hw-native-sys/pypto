@@ -45,7 +45,9 @@ from .syntax_helpers import (
     is_cache_policy_marker,
     is_dep_var_type,
     is_pl_call,
+    is_pld_call,
     is_self_method_call,
+    references_ir_binding,
     spmd_body_calls,
     spmd_body_has_call,
 )
@@ -1386,6 +1388,103 @@ class ScopeParser:
                 bindings = self.services.scope_manager.exit_scope(leak_vars=True)
         self.remember_graph_dispatch_tensor(scope_attrs, bindings)
 
+    def _host_spmd_workers(self, node: ast.expr) -> list[int]:
+        """Evaluate placement without substituting a shadowed closure variable."""
+        span = self.services.span_tracker.get_span(node)
+        if references_ir_binding(node, self.services.scope_manager.lookup_var):
+            raise ParserTypeError("pld.spmd() workers must be compile-time constants", span=span)
+        success, value = self.services.expr_evaluator.try_eval_expr(node)
+        if success and type(value) is int and 0 < value <= 2**31 - 1:
+            return list(range(value))
+        if not success or not isinstance(value, list) or not value:
+            raise ParserTypeError(
+                "pld.spmd() requires a positive worker count or a non-empty list of worker IDs",
+                span=span,
+            )
+        workers = cast(list[int], value)
+        if any(type(worker) is not int or not 0 <= worker < 2**31 for worker in workers):
+            raise ParserTypeError("pld.spmd() worker IDs must be non-negative int32 values", span=span)
+        if len(set(workers)) != len(workers):
+            raise ParserTypeError("pld.spmd() worker IDs must be distinct", span=span)
+        return workers
+
+    def parse_host_spmd_scope(self, stmt: ast.With, call: ast.Call) -> None:
+        """Build one HOST group template, keeping all member bindings lexical."""
+        span = self.services.span_tracker.get_span(stmt)
+        if (
+            self.regions.effective_level != ir.Level.HOST
+            or (
+                not self.regions.is_inside_scope(ir.ScopeKind.Hierarchy)
+                and self.function.func_role != ir.Role.Orchestrator
+            )
+            or any(
+                self.regions.is_inside_scope(kind)
+                for kind in (ir.ScopeKind.InCore, ir.ScopeKind.Spmd, ir.ScopeKind.Cluster, ir.ScopeKind.Graph)
+            )
+        ):
+            raise ParserSyntaxError("pld.spmd() requires a HOST orchestrator outside any launch", span=span)
+        if len(call.args) > 1:
+            raise ParserSyntaxError("pld.spmd() takes one worker count or list", span=span)
+        workers_node = call.args[0] if call.args else None
+        deps_kw = None
+        for kw in call.keywords:
+            if kw.arg == "workers" and workers_node is None:
+                workers_node = kw.value
+            elif kw.arg == "deps" and deps_kw is None:
+                deps_kw = kw
+            else:
+                raise ParserSyntaxError(
+                    f"pld.spmd() got unexpected or repeated keyword '{kw.arg or '**kwargs'}'",
+                    span=self.services.span_tracker.get_span(kw),
+                )
+        if workers_node is None:
+            raise ParserSyntaxError("pld.spmd() requires a worker count or list", span=span)
+        workers = self._host_spmd_workers(workers_node)
+
+        for child in stmt.body:
+            if not isinstance(child, (ast.Assign, ast.AnnAssign, ast.Expr)):
+                raise ParserSyntaxError(
+                    "pld.spmd() only permits argument expressions and one CHIP call",
+                    span=self.services.span_tracker.get_span(child),
+                )
+        nested = next(
+            spmd_body_calls(
+                stmt.body, lambda node: is_pl_call(node, "submit") or is_pl_call(node, "spmd_submit")
+            ),
+            None,
+        )
+        if nested is not None:
+            raise ParserSyntaxError(
+                "A pld.spmd() group cannot contain a nested submit",
+                span=self.services.span_tracker.get_span(nested),
+                hint="Use deps= and an optional task ID capture on the group.",
+            )
+        if self.spmd_body_kernel_dispatch_count(stmt.body) != 1:
+            raise ParserSyntaxError("pld.spmd() requires exactly one CHIP call", span=span)
+
+        capture = stmt.items[0].optional_vars
+        attrs = (
+            self.parse_at_meta(deps_kw, None, None, capture, False, None, span, construct="pld.spmd") or []
+        )
+        attrs.append(("workers", workers))
+        tid = self.emit_scope_task_id_placeholder(attrs, span)
+        # The worker order belongs to the dispatch. Reuse the Spmd scope
+        # carrier without inferring an InCore region or exporting its locals.
+        with (
+            self.services.builder.scope(ir.ScopeKind.Spmd, span, core_num=len(workers), attrs=attrs),
+            self.regions.scope_kind_context(ir.ScopeKind.Spmd),
+        ):
+            self.services.scope_manager.enter_scope("host_spmd")
+            try:
+                self.callbacks.body(stmt.body)
+                self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
+            finally:
+                self.services.scope_manager.exit_scope()
+        if tid is not None and isinstance(capture, ast.Name):
+            previous = self._previous_dispatch_capture(capture.id)
+            tid = self._finalize_dispatch_capture(capture.id, tid, previous, span)
+            self.bind_dispatch_capture(capture.id, tid, span)
+
     def parse_spmd_scope(
         self,
         stmt: ast.With,
@@ -1584,6 +1683,14 @@ class ScopeParser:
         direct access to the block index without a separate kernel
         declaration.
         """
+        # The generic iterator classifier only sees the final attribute.
+        # Do not silently turn a HOST group into a device block launch.
+        if is_pld_call(iter_call, "spmd"):
+            raise ParserSyntaxError(
+                "pld.spmd() requires HOST scope syntax",
+                span=self.services.span_tracker.get_span(iter_call),
+                hint="Use 'with pld.spmd(workers):' and bind 'r = pld.rank_idx()' inside.",
+            )
         spmd_hint = (
             "Use 'for i in pl.spmd(4):' — the loop variable is bound to the "
             "per-block index (equivalent to pl.tile.get_block_idx())."
@@ -2774,6 +2881,14 @@ class ScopeParser:
 
         if _is_dump_call(context_expr, "comm_domain"):
             self.parse_comm_domain_scope(stmt, context_expr)
+            return
+
+        if (
+            is_pld_call(context_expr, "spmd")
+            and isinstance(context_expr.func, ast.Attribute)
+            and isinstance(context_expr.func.value, ast.Name)
+        ):
+            self.parse_host_spmd_scope(stmt, context_expr)
             return
 
         # Map DSL function names to ScopeKind values

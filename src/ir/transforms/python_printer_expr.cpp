@@ -716,6 +716,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     }
   }
   if (barrier_pipe) op_name = "system.barrier";
+  if (IsOp(op, "dist.rank_idx")) op_name = "pld.rank_idx";
+  if (IsOp(op, "tensor_array.get_element")) op_name = "array.get_element";
   if (IsOp(op, "pld.tensor.alloc_window_buffer")) {
     // SSA renames the bound Var without changing the allocation's logical name.
     op_name = "_dump.alloc_window_buffer";

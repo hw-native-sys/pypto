@@ -23,6 +23,10 @@ other.
 # Immutable whole-kernel selection, retained through storage and lowering (bool).
 BUFFER_IR_SELECTED_ATTR = "buffer_ir_selected"
 
+# OutlineClusterScopes marks HOST Spmd wrappers with "HOST". Retained through
+# distributed codegen and printing so their bodies can resolve logical ranks.
+DISPATCH_LEVEL_ATTR = "dispatch_level"
+
 # AIV kernel running on BOTH vector sub-lanes of a mixed kernel (bool).
 DUAL_AIV_DISPATCH_ATTR = "dual_aiv_dispatch"
 
@@ -71,6 +75,7 @@ __all__ = [
     "BUFFER_IR_SELECTED_ATTR",
     "BUILTIN_TEMPLATE_DIR_ATTR",
     "BUILTIN_TEMPLATE_VARS_ATTR",
+    "DISPATCH_LEVEL_ATTR",
     "DUAL_AIV_DISPATCH_ATTR",
     "EXTERNAL_BINARY_POLICY_ATTR",
     "EXTERNAL_PREFLIGHT_SOURCE_ATTR",

@@ -104,6 +104,33 @@ class TestBasic:
         assert len(branches) == 1
         assert branches[0].has_else()
 
+    def test_result_dimension_refers_to_rebuilt_parameter(self):
+        # A parameter-dependent annotation needs the parser's signature scope.
+        Before = pl.parse_program("""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self,
+        state: pl.Tensor[[8, 32], pl.FP32],
+        view: pl.Out[pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]],
+    ) -> pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]:
+        return view
+""")
+        Expected = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(
+        self,
+        state: pl.Tensor[[8, 32], pl.FP32, pl.MemRef("mem_ddr_0", 0, 1024)],
+        view: pl.Out[pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32, pl.MemRef("mem_ddr_1", 0, 0)]],
+    ) -> pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]:
+        return view
+""")
+        After = passes.init_mem_ref()(Before)
+        ir.assert_structural_equal(After, Expected)
+
     def test_simple_load_add_store(self):
         """load-add-store sequence: Vec tiles get unique MemRefs, params get DDR."""
 

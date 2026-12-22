@@ -171,6 +171,21 @@ Group 情形多一步：其规格是从被调用方*内部*提取的，其中的
 Orchestration 代码生成通过 `EffectiveLaunchSpec` 读取该规格：优先取调度点自身的 attrs；
 启动函数回退路径保留，用于手写或反序列化 IR 中仍在函数上写常量 `core_num` 的情形。
 
+## HOST SPMD 下发
+
+`pld.spmd` 用带有序 `workers` 属性的 `SpmdScopeStmt` 表示，作用域计数记录成员个数。
+提取时仅把 Worker 列表作为放置属性移到外层 Call 或 Submit，并在 Spmd 函数上设置
+`dispatch_level="HOST"`。Block 启动相关 Pass 跳过该包装函数。
+
+包装函数捕获完整的 Tensor 数组和输入视图。由 HOST 提供全部操作数的窗口声明移到分配所在层。
+逻辑 Rank、元素选择和切片留在域内。分布式代码生成沿 SSA 绑定找到唯一的 CHIP 调用，
+生成一份 `SpmdTaskArgs` 并调用一次 `submit_next_level_group`。捕获的 TaskId 在所有成员完成后才就绪。
+
+编译器化简切片起点并证明它可表示为 `b + a*r`。绑定时检查首尾 Rank 在各维的边界。
+嵌套切片按当前视图的元素步长累加相对偏移，再删除长度为一的索引维度。
+原始字节偏移保留在源描述符中。反向选取可产生负的 Rank 步长。
+HOST/H2D 要求所选视图连续。
+
 ## 实现
 
 **头文件**：`include/pypto/ir/transforms/passes.h`

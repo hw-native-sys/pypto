@@ -67,6 +67,7 @@ from .param_info import bind_complete_args, collect_output_values
 # ``_META_SCHEMA`` on any incompatible format change.
 _META_SCHEMA = 3
 _EXTERNAL_META_SCHEMA = 4
+_TENSOR_ARRAY_META_SCHEMA = 5
 
 if TYPE_CHECKING:
     from _task_interface import ChipCallable
@@ -89,6 +90,7 @@ class SimplerHostCallable:
     required_callbacks: frozenset[str]
     runtime_name: str
     enable_sdma: bool
+    _params: tuple[_ParamInfo, ...] = field(default=(), repr=False)
 
     def bind_sub_workers(
         self, callbacks: Mapping[str, Callable[..., None]] | None = None
@@ -138,6 +140,14 @@ class SimplerHostCallable:
                 f"Missing registered CHIP handles {sorted(missing_chips)} or "
                 f"SubWorker handles {sorted(missing_subs)}"
             )
+        if any(p.array_extent is not None for p in self._params):
+            from pypto.runtime.distributed_args import bind_tensor_arrays  # noqa: PLC0415
+
+            # Preserve each bind's ordered descriptor snapshot through completion,
+            # even when the caller mutates its dict or input lists after submission.
+            tensors = dict(tensors)
+            bind_tensor_arrays(self._params, tensors)
+            keepalive.append(tensors)
         return _make_dispatch_orchestration(
             self.entry,
             tensors,
@@ -362,7 +372,7 @@ class DistributedCompiledProgram:
                 self._output_dir, keep=(_DISTRIBUTED_META_FILENAME, "orchestration/host_orch.py")
             )
             self._persist_metadata()
-            if not any(p.is_distributed for p in self._param_infos or ()):
+            if not any(p.is_distributed or p.array_extent is not None for p in self._param_infos or ()):
                 _write_debug_runner(self._output_dir, self._platform, self._get_metadata)
             else:
                 (self._output_dir / "debug" / "run.py").unlink(missing_ok=True)
@@ -406,8 +416,9 @@ class DistributedCompiledProgram:
                 "aicpu_thread_num": dc.aicpu_thread_num,
             },
         }
-        if any(p.is_distributed for p in param_infos):
-            meta["schema"] = _EXTERNAL_META_SCHEMA
+        arrays = any(p.array_extent is not None for p in param_infos)
+        if arrays or any(p.is_distributed for p in param_infos):
+            meta["schema"] = _TENSOR_ARRAY_META_SCHEMA if arrays else _EXTERNAL_META_SCHEMA
             meta["entry_digest"] = _host_entry_digest(
                 self._output_dir / "orchestration" / "host_orch.py", param_infos
             )
@@ -473,7 +484,9 @@ class DistributedCompiledProgram:
         # of an enum member -- surfaces as one ValueError naming the file and
         # the recompile fix, rather than whichever internal exception it raised.
         meta = _load_meta(
-            meta_path, filename=_DISTRIBUTED_META_FILENAME, schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA)
+            meta_path,
+            filename=_DISTRIBUTED_META_FILENAME,
+            schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA, _TENSOR_ARRAY_META_SCHEMA),
         )
         platform = _reload_platform(
             meta["backend_type"],
@@ -486,7 +499,13 @@ class DistributedCompiledProgram:
         raw = meta["raw"]
         entry = meta_path.parent / "orchestration" / "host_orch.py"
         external = any(p.is_distributed for p in param_infos)
-        if raw["schema"] == _EXTERNAL_META_SCHEMA:
+        arrays = any(p.array_extent is not None for p in param_infos)
+        if arrays != (raw["schema"] == _TENSOR_ARRAY_META_SCHEMA):
+            raise ValueError(f"Tensor arrays require distributed schema {_TENSOR_ARRAY_META_SCHEMA}")
+        if arrays:
+            if not entry.is_file() or raw.get("entry_digest") != _host_entry_digest(entry, param_infos):
+                raise ValueError("Tensor array metadata disagrees with the generated HOST entry")
+        elif raw["schema"] == _EXTERNAL_META_SCHEMA:
             if (
                 not external
                 or not entry.is_file()
@@ -569,6 +588,7 @@ class DistributedCompiledProgram:
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
                 enable_sdma=_requires_sdma(host_entry, chip_sdma),
+                _params=tuple(params),
             )
 
         from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime
@@ -686,6 +706,11 @@ class DistributedCompiledProgram:
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
         param_infos, output_indices, return_types = self._get_metadata()
+        if any(p.array_extent is not None for p in param_infos):
+            raise TypeError(
+                "Tensor arrays require a prepared DistributedWorker or exported HOST callable. "
+                "Bind each array, including Out arrays, to existing Simpler tensors."
+            )
         if any(p.is_distributed for p in param_infos):
             raise TypeError(
                 "Use a prepared DistributedWorker and pass a DomainTensor for each external window"

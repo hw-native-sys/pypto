@@ -764,6 +764,14 @@ class Function : public IRNode {
 
 using FunctionPtr = std::shared_ptr<const Function>;
 
+inline constexpr const char* kAttrDispatchLevel = "dispatch_level";
+
+/// HOST Spmd describes a single Group submission. Only CHIP Spmd denotes a block launch.
+inline bool IsHostSpmd(const FunctionPtr& func) {
+  return func && func->func_type_ == FunctionType::Spmd &&
+         func->GetAttr<std::string>(kAttrDispatchLevel) == "HOST";
+}
+
 /// Pack declared return positions into a call-like expression's result type.
 /// Plain calls use UnknownType for zero results, the result itself for one,
 /// and TupleType for multiple results. Submit always adds a trailing TaskId

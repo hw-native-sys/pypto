@@ -178,10 +178,20 @@ void BufferRootCollector::VisitStmt_(const AssignStmtPtr& assign) {
       } else if (!aliases.empty()) {
         ShareRootCandidates(assign->var_, aliases[0]);
       }
-    } else if (follow_reshape_ && IsOp(call, "tensor.reshape") && !call->args_.empty()) {
+    } else if (!call->args_.empty() && (IsOp(call, "tensor_array.get_element") ||
+                                        (follow_reshape_ && IsOp(call, "tensor.reshape")))) {
+      // Any two dynamic array indices can select the same binding.
       ShareRootCandidates(assign->var_, call->args_[0]);
-    } else if (IsOp(call, "tensor.create") || IsOp(call, "tensor.slice")) {
-      RecordOwningRoot(assign->var_, /*region_only=*/IsOp(call, "tensor.slice"));
+    } else if (IsOp(call, "tensor.slice") && !call->args_.empty()) {
+      // Slicing a selected element still aliases a possibly shared array slot.
+      auto root = buffer_roots.find(AsVarLike(call->args_[0]).get());
+      if (root != buffer_roots.end() && IsA<TensorArrayType>(root->second->GetType())) {
+        ShareRootCandidates(assign->var_, call->args_[0]);
+      } else {
+        RecordOwningRoot(assign->var_, /*region_only=*/true);
+      }
+    } else if (IsOp(call, "tensor.create")) {
+      RecordOwningRoot(assign->var_);
     } else if (IsOp(call, "tensor.assemble") || IsOp(call, "tensor.write")) {
       if (call->args_.size() == 3) {
         ShareRootCandidates(assign->var_, call->args_[0]);

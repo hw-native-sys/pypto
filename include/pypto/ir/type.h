@@ -876,6 +876,28 @@ class ArrayType : public ShapedType {
 
 using ArrayTypePtr = std::shared_ptr<const ArrayType>;
 
+/// Fixed collection of HOST tensor references. The container has no common
+/// MemRef or leading dimension. Selection preserves each binding's storage.
+class TensorArrayType : public Type {
+ public:
+  TensorArrayType(int64_t extent, TensorTypePtr element_type);
+
+  [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::TensorArrayType; }
+  [[nodiscard]] std::string TypeName() const override { return "TensorArrayType"; }
+
+  static constexpr auto GetFieldDescriptors() {
+    return std::tuple_cat(
+        Type::GetFieldDescriptors(),
+        std::make_tuple(reflection::UsualField(&TensorArrayType::extent_, "extent"),
+                        reflection::UsualField(&TensorArrayType::element_type_, "element_type")));
+  }
+
+  int64_t extent_;
+  TensorTypePtr element_type_;
+};
+
+using TensorArrayTypePtr = std::shared_ptr<const TensorArrayType>;
+
 /**
  * @brief Tuple type representation
  *

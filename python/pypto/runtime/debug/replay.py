@@ -186,11 +186,17 @@ def replay(
         compiled = DistributedCompiledProgram.from_dir(
             work_dir, backend_type=config.backend_type, execution_mode=config.execution_mode
         )
-        if any(p.is_distributed for p in compiled._get_metadata()[0]):
+        params = compiled._get_metadata()[0]
+        if any(p.is_distributed for p in params):
             raise ValueError(
                 "replay() cannot bind external communication windows. Load the program with from_dir(), "
                 "recreate their domains and sources on a prepared DistributedWorker, "
                 "and pass domain.tensor(name)."
+            )
+        if any(p.array_extent is not None for p in params):
+            raise ValueError(
+                "replay() cannot create registered tensor arrays. Load the program with from_dir(), "
+                "prepare its DistributedWorker and bind existing tensor arrays."
             )
 
     named_tensors: list[tuple[str, torch.Tensor]] | None = None

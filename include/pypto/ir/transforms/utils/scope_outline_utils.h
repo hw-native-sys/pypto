@@ -61,6 +61,13 @@ struct CallWriteTarget {
 /// `.claude/rules/ir-kind-traits.md`).
 [[nodiscard]] std::vector<CallWriteTarget> CallWriteTargets(const CallPtr& call);
 
+/// Shape made available by binding a captured tensor or array. The array
+/// itself has no storage descriptor, but each element binds the same symbols.
+inline TensorTypePtr CaptureTensorShapeType(const TypePtr& type) {
+  if (auto array = As<TensorArrayType>(type)) return array->element_type_;
+  return AsTensorTypeLike(type);
+}
+
 class VarCollector : public IRVisitor {
  public:
   std::unordered_map<const Var*, TypePtr> var_types;
@@ -74,7 +81,7 @@ class VarCollector : public IRVisitor {
     var_objects[var.get()] = var;
     known_names.insert(var->name_hint_);
     runtime_bindings.insert(var.get());
-    if (auto tensor = AsTensorTypeLike(var->GetType())) {
+    if (auto tensor = CaptureTensorShapeType(var->GetType())) {
       for (const auto& dim : tensor->shape_) {
         // Orchestration extracts bare dimensions from its tensor arguments.
         if (auto symbol = AsVarLike(dim)) {

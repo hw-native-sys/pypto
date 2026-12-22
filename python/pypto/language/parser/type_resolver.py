@@ -155,6 +155,7 @@ _TYPE_KIND_NAMES: dict[type, str] = {
     ir.TileType: "Tile",
     ir.ScalarType: "Scalar",
     ir.ArrayType: "Array",
+    ir.TensorArrayType: "Tensor array",
     ir.RegType: "Reg",
 }
 
@@ -687,7 +688,7 @@ class TypeResolver:
             return ir.RegType(shape, self.resolve_dtype(dtype_node), kind)
 
         if type_name == "Array":
-            # pl.Array[N, dtype] — N is an int literal, dtype is a DataType ref.
+            # Keep the scalar dtype path independent of the Tensor annotation path.
             if not isinstance(slice_value, ast.Tuple) or len(slice_value.elts) != 2:
                 raise ParserTypeError(
                     f"Array subscript requires [extent, dtype], got: {ast.unparse(slice_value)}",
@@ -703,8 +704,20 @@ class TypeResolver:
                     span=self._get_span(extent_node),
                     hint="Use a positive integer literal for the extent",
                 )
-            dtype = self.resolve_dtype(dtype_node)
-            return ir.ArrayType(dtype, extent_value)
+            if isinstance(dtype_node, ast.Subscript):
+                if self._get_type_name(dtype_node.value) != "Tensor":
+                    raise ParserTypeError(
+                        "Array elements must be a scalar dtype or a plain Tensor annotation",
+                        span=self._get_span(dtype_node),
+                    )
+                if extent_value <= 0:
+                    raise ParserTypeError(
+                        "Tensor array extent must be positive", span=self._get_span(extent_node)
+                    )
+                element = self._resolve_subscript_type(dtype_node)
+                assert isinstance(element, ir.TensorType)
+                return ir.TensorArrayType(extent_value, element)
+            return ir.ArrayType(self.resolve_dtype(dtype_node), extent_value)
 
         if type_name == "Tuple":
             return self._resolve_tuple_subscript_type(subscript_node)
@@ -1890,6 +1903,18 @@ class TypeResolver:
                 span=span,
                 hint=f"Change annotation to: {ir.python_print_type(inferred_type)}",
             )
+
+        if isinstance(annotation_type, ir.TensorArrayType) and isinstance(inferred_type, ir.TensorArrayType):
+            if annotation_type.extent != inferred_type.extent:
+                raise ParserTypeError(
+                    f"Tensor array '{var_name}' has extent {inferred_type.extent}, "
+                    f"expected {annotation_type.extent}",
+                    span=span,
+                )
+            self.validate_annotation_consistency(
+                annotation_type.element_type, inferred_type.element_type, var_name, span, _visited=_visited
+            )
+            return
 
         if isinstance(annotation_type, ir.TupleType) and isinstance(inferred_type, ir.TupleType):
             if len(annotation_type.types) != len(inferred_type.types):

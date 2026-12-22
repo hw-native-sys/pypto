@@ -345,6 +345,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/result_alias_utils.cpp
     src/ir/transforms/utils/scalar_offset_facts.cpp
     src/ir/transforms/utils/scalar_output_hoist.cpp
+    src/ir/transforms/utils/host_spmd.cpp
     src/ir/transforms/utils/scope_outline_utils.cpp
     src/ir/transforms/utils/split_axis_utils.cpp
     src/ir/transforms/utils/spmd_launch_utils.cpp
@@ -443,6 +444,7 @@ set(PYPTO_SOURCES
     src/codegen/pto/tile_storage_emitter.cpp
     src/codegen/pto/pto_type_utils.cpp
     src/codegen/distributed/distributed_codegen.cpp
+    src/codegen/distributed/host_spmd_codegen.cpp
     src/codegen/distributed/distributed_op_registry.cpp
     src/codegen/distributed/distributed_ops_codegen.cpp
     src/codegen/distributed/distributed_scalar_expr_codegen.cpp

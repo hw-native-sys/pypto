@@ -210,8 +210,9 @@ SubWorker calls use `orch.submit_sub` without a chip selector.
 
 On A5 `host_build_graph`, including simulation, each CHIP submission inherits
 `CallConfig.outer_calendar_hash` (default `0`). An explicit `outer_calendar_hash`
-on a call or `pl.submit` overrides the bucket for that submission. The generated
-HOST helper restores the original value even if submission fails. Regenerate
+on a call or `pl.submit` overrides the bucket for that submission. For `pld.spmd`,
+the HOST evaluates the CHIP call's rank-independent bucket once for the entire
+group. The generated HOST helper restores the original value even if submission fails. Regenerate
 older HOST modules that derive buckets from tensor layouts and scalar arguments
 to pick up this behavior. PyPTO still disables PGO when registering or exporting
 CHIP callables that read HOST control tensors.
@@ -282,3 +283,16 @@ dispatch. Artifacts are written under
 `dfx_outputs/rank{r}/d{k}/`; onboard swimlane uses the graph/timing two-pass
 protocol described in [Runtime DFX Flags](03-runtime-dfx.md). The edit-and-rerun loop therefore supports both
 correctness re-checks and L3 runtime diagnostics.
+
+### Rebinding arrays after reload
+
+For a HOST signature containing tensor arrays, schema 5 of `distributed_meta.json`
+records `array_extent` independently of each element's shape, dtype, layout and
+direction. Dynamic dimensions are stored as `-1`. The entry digest covers
+the generated HOST source, including ordered worker lists,
+and the signature. Loading a mismatched pair fails before execution.
+
+Reload with `DistributedCompiledProgram.from_dir(...)`, then
+[bind fresh arrays on a prepared worker](06-persistent-l3.md#binding-host-tensor-arrays).
+Array storage belongs to the caller. One-shot `replay()` cannot recreate these
+bindings and no `debug/run.py` is generated for such signatures.

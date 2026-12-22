@@ -20,11 +20,17 @@ It must:
 - delegate a host ``torch.Tensor`` to simpler's worker-aware wire helper.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from pypto.ir.distributed_compiled_program import SimplerHostCallable
+from pypto.ir.param_info import ParamInfo
+from pypto.pypto_core import DataType as PyPTOType
+from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime import DeviceTensor
+from pypto.runtime.distributed_args import bind_tensor_arrays
 
 # ``task_interface`` eagerly imports the optional ``simpler`` runtime package;
 # skip the module when simpler is unavailable (same pattern as
@@ -600,6 +606,151 @@ def test_host_assemble_maps_strided_aliases_without_setup():
             )
     finally:
         storage.close()
+
+
+def test_bound_tensor_array_keeps_descriptor_identity_and_dynamic_shape():
+    from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    params = (
+        ParamInfo("w", ParamDirection.In, [-1, 4], PyPTOType.FP32, array_extent=2),
+        ParamInfo("x", ParamDirection.In, [-1], PyPTOType.FP32),
+    )
+    store = create_host_shared_buffer(256, mint_owner_instance_id(), 1, access=AccessMode.READ)
+    try:
+        a = store.tensor(shapes=(2, 4), dtype=DataType.FLOAT32, byte_offset=16)
+        b = store.tensor(shapes=(2, 4), dtype=DataType.FLOAT32, byte_offset=64)
+        shared = store.tensor(shapes=(3,), dtype=DataType.FLOAT32)
+        supplied = [b, a]
+        entry = MagicMock()
+        host = SimplerHostCallable(entry, None, ("w", "x"), {}, {}, frozenset(), "test", False, params)
+        callback = host.bind(
+            tensors={"w": supplied, "x": shared}, callables={}, sub_ids={}, keepalive=[], world_size=2
+        )
+        supplied.reverse()
+        callback(SimpleNamespace(), None, None)
+        bound = entry.call_args.kwargs["tensors"]["w"]
+        assert bound[0] is b and bound[1] is a
+        assert entry.call_args.kwargs["tensors"]["x"] is shared
+        with pytest.raises(TypeError, match="dtype"):
+            bind_tensor_arrays(params, {"w": [a, store.tensor(shapes=(2, 4), dtype=DataType.FLOAT16)]})
+        with pytest.raises(TypeError, match="bound shape"):
+            bind_tensor_arrays(params, {"w": [a, store.tensor(shapes=(3, 4), dtype=DataType.FLOAT32)]})
+        with pytest.raises(TypeError, match="layout"):
+            non_nd = store.tensor(shapes=(2, 4), dtype=DataType.FLOAT32, strides=(1, 2))
+            bind_tensor_arrays(params, {"w": [a, non_nd]})
+        with pytest.raises(TypeError, match="registered Simpler Tensor"):
+            bind_tensor_arrays(params, {"w": [a, 4096]})
+        out = ParamInfo("out", ParamDirection.Out, [2, 4], PyPTOType.FP32, array_extent=2)
+        with pytest.raises(ValueError, match="writable"):
+            bind_tensor_arrays([out], {"out": [a, b]})
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("batch", [None, 3])
+def test_tensor_array_nz_rebinds_logical_shape_without_changing_storage(batch):
+    from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    logical = (32, 64) if batch is None else (batch, 32, 64)
+    blocked = (batch or 1, 4, 2, 16, 16)
+    param = ParamInfo(
+        "w",
+        ParamDirection.In,
+        (1 if batch is None else -1, *blocked[1:]),
+        PyPTOType.BF16,
+        layout="NZ",
+        array_extent=2,
+    )
+    store = create_host_shared_buffer(32768, mint_owner_instance_id(), 1)
+    try:
+        # The bytes are already NZ. Only the descriptor changes, once, at binding time.
+        a = store.tensor(logical, DataType.BFLOAT16, byte_offset=32)
+        b = store.tensor(blocked, DataType.BFLOAT16, byte_offset=16384)
+        tensors = {"w": [a, b]}
+        bind_tensor_arrays([param], tensors)
+        first, second = tensors["w"]
+        assert first.shapes == blocked and first.strides == (2048, 512, 256, 16, 1)
+        assert first.buffer == a.buffer and first.byte_offset == 32
+        assert second is b
+        assert a.shapes == logical
+        if batch is None:
+            padded = store.tensor((32, 64), DataType.BFLOAT16, strides=(80, 1))
+            with pytest.raises(TypeError, match="contiguous"):
+                bind_tensor_arrays([param], {"w": [padded, b]})
+        else:
+            wrong_batch = store.tensor((2, 32, 64), DataType.BFLOAT16)
+            with pytest.raises(TypeError, match="bound shape"):
+                bind_tensor_arrays([param], {"w": [a, wrong_batch]})
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "dtype,carrier,c0", [(PyPTOType.HF8, torch.uint8, 32), (PyPTOType.UINT16, torch.int16, 16)]
+)
+def test_unmapped_nz_array_binds_matching_resident_carriers(monkeypatch, dtype, carrier, c0):
+    from pypto.ir import param_info  # noqa: PLC0415
+    from pypto.runtime.tensor_arg import make_tensor_arg  # noqa: PLC0415
+    from simpler.buffer import mint_owner_instance_id, wrap_device_malloc  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    monkeypatch.delitem(param_info._DATATYPE_TO_TORCH, str(dtype), raising=False)
+    shape = (1, 64 // c0, 2, 16, c0)
+    info = ParamInfo("w", ParamDirection.In, shape, dtype, "NZ", array_extent=2)
+    owner = mint_owner_instance_id()
+    buffers = [wrap_device_malloc(0x10000 * i, 8192, owner, i) for i in (1, 2)]
+    shards = [DeviceTensor(b.base, (32, 64), carrier, buffer=b) for b in buffers]
+    wires = tuple(make_tensor_arg(_worker(3), shard) for shard in shards)
+    tensors = {"w": wires}
+    bind_tensor_arrays([info], tensors)
+    for bound, wire in zip(tensors["w"], wires, strict=True):
+        assert bound.shapes == shape
+        assert bound.dtype == wire.dtype and bound.buffer == wire.buffer
+
+    wrong_width = buffers[1].tensor((32, 64), DataType.FLOAT32)
+    with pytest.raises(TypeError, match="dtype"):
+        bind_tensor_arrays([info], {"w": [wrong_width, wrong_width]})
+    mixed = buffers[1].tensor((32, 64), DataType.INT8 if c0 == 32 else DataType.FLOAT16)
+    with pytest.raises(TypeError, match="must match the first element"):
+        bind_tensor_arrays([info], {"w": [wires[0], mixed]})
+    nd = ParamInfo("w", ParamDirection.In, (32, 64), dtype, "ND", array_extent=2)
+    with pytest.raises(TypeError, match="unsupported Simpler dtype"):
+        bind_tensor_arrays([nd], {"w": wires})
+
+
+def test_nz_array_with_torch_mapping_requires_exact_wire_dtype():
+    from simpler.buffer import mint_owner_instance_id, wrap_device_malloc  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    info = ParamInfo("w", ParamDirection.In, (1, 4, 2, 16, 16), PyPTOType.BF16, "NZ", array_extent=1)
+    wire = wrap_device_malloc(0x10000, 4096, mint_owner_instance_id(), 1).tensor((32, 64), DataType.FLOAT16)
+    with pytest.raises(TypeError, match="dtype"):
+        bind_tensor_arrays([info], {"w": [wire]})
+
+
+def test_six_dimensional_host_tensor_keeps_full_view_and_multi_axis_indexing():
+    from pypto.runtime.distributed_runner import _bind_host_tensor  # noqa: PLC0415
+    from simpler.buffer import mint_owner_instance_id, wrap_fork_inherited  # noqa: PLC0415
+
+    storage = torch.empty((3, 3, 2, 4, 1, 8), dtype=torch.float32)
+    source = storage[1:]
+    backing = wrap_fork_inherited(storage.data_ptr(), storage.nbytes, mint_owner_instance_id(), 1)
+    worker = _worker(3)
+    worker.make_tensor_arg.side_effect = lambda t, **kw: backing.tensor(
+        byte_offset=t.data_ptr() - storage.data_ptr(), **kw
+    )
+    bound = _bind_host_tensor(worker, source)
+    worker.make_tensor_arg.assert_called_once()
+    assert bound.shapes == tuple(source.shape)
+    assert bound.strides == source.stride()
+    assert bound[1, 2, :, :, 0, :].shapes == (2, 4, 8)
+    assert bound[1, 2, :, :, 0, :].byte_offset == source[1, 2].data_ptr() - storage.data_ptr()
+    assert bound[0].byte_offset == storage[0].nbytes
+    assert bound[1].byte_offset == 2 * storage[0].nbytes
+    assert bound[1].shapes == tuple(source.shape[1:])
+    assert bound[1].strides == source.stride()[1:]
 
 
 if __name__ == "__main__":

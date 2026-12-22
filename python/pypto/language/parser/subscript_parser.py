@@ -69,6 +69,12 @@ class SubscriptParser:
         base_expr = self.callbacks.expression(target.value)
         base_type = base_expr.type
 
+        if isinstance(base_type, ir.TensorArrayType):
+            raise ParserTypeError(
+                "Cannot replace a Tensor array element binding",
+                span=span,
+                hint="Pass the selected Tensor to a CHIP output or InOut parameter.",
+            )
         if isinstance(base_type, ir.ArrayType):
             self.parse_array_subscript_assignment(target, base_expr, var_name, value_node, span)
             return
@@ -350,7 +356,7 @@ class SubscriptParser:
             return self.parse_tensor_subscript(subscript, value_expr, value_type, span)
         if isinstance(value_type, ir.TileType):
             return self.parse_tile_subscript(subscript, value_expr, value_type, span)
-        if isinstance(value_type, ir.ArrayType):
+        if isinstance(value_type, (ir.ArrayType, ir.TensorArrayType)):
             return self.parse_array_subscript(subscript, value_expr, span)
 
         raise ParserTypeError(
@@ -360,16 +366,16 @@ class SubscriptParser:
         )
 
     def parse_array_subscript(self, subscript: ast.Subscript, value_expr: ir.Expr, span: ir.Span) -> ir.Expr:
-        """Parse array subscript: ``arr[i]`` -> array.get_element."""
+        """Select a scalar or Tensor reference according to the source array type."""
         index_node = subscript.slice
-        if isinstance(index_node, ast.Tuple):
+        if isinstance(index_node, (ast.Tuple, ast.Slice)):
             raise ParserTypeError(
                 "Array subscript requires a single index (rank-1 in v1)",
                 span=span,
                 hint="Use arr[i], not arr[i, j]",
             )
         index_expr = self.callbacks.expression(index_node)
-        return ir.create_op_call("array.get_element", [value_expr, index_expr], {}, span)
+        return ir_op.array.get_element(value_expr, index_expr, span)
 
     def parse_tuple_subscript(self, subscript: ast.Subscript, value_expr: ir.Expr, span: ir.Span) -> ir.Expr:
         """Parse tuple subscript: ``t[0]`` -> TupleGetItemExpr."""

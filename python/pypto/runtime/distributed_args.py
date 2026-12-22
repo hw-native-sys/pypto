@@ -10,6 +10,7 @@
 """Encode L3 argument pools and resolve external windows inside the active run."""
 
 from collections.abc import Sequence
+from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 from .comm_domain import CommDomain, DomainTensor
@@ -130,3 +131,117 @@ def pack_window_args(
     for scalar in contexts:
         entry_args.add_scalar(scalar)
     return entry_args, tuple(owners.values())
+
+
+@cache
+def _nz_carrier_dtypes(bits: int) -> tuple[int, ...]:
+    """Unmapped NZ elements use the same storage width as their resident carriers."""
+    from simpler.task_interface import DataType as WireType  # noqa: PLC0415
+    from simpler.task_interface import get_element_size  # noqa: PLC0415
+
+    return tuple(dtype.value for dtype in WireType if get_element_size(dtype) * 8 == bits)
+
+
+def _element_dtypes(info: "ParamInfo") -> tuple[int, ...]:
+    """Map IR data types to wire enum values, including packed carrier alternatives."""
+    from simpler.task_interface import DataType as WireType  # noqa: PLC0415
+    from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
+
+    from pypto.ir.param_info import _to_torch_dtype  # noqa: PLC0415
+    from pypto.pypto_core import DataType  # noqa: PLC0415
+
+    if info.dtype == DataType.FP4E2M1X2:
+        return (WireType.FP4E2M1.value, WireType.UINT8.value)
+    dtype = _to_torch_dtype(info.dtype)
+    if dtype is None and info.layout == "NZ":
+        return _nz_carrier_dtypes(info.dtype.get_bit())
+    if info.dtype == DataType.UINT64:
+        return (WireType.UINT64.value,)
+    if dtype is not None:
+        try:
+            return (torch_dtype_to_datatype(dtype).value,)
+        except KeyError:
+            pass
+    raise TypeError(f"Tensor array {info.name!r} has unsupported Simpler dtype {info.dtype}")
+
+
+def _validate_element_layout(info: "ParamInfo", name: str, tensor: Any) -> None:
+    """Check positive, non-overlapping strides in the declared axis order."""
+    strides: tuple[int, ...] = tensor.strides
+    shape: tuple[int, ...] = tensor.shapes
+    axes = list(reversed(range(len(shape))))
+    if info.layout in ("DN", "MX_B_DN") and len(axes) >= 2:
+        axes[0], axes[1] = axes[1], axes[0]
+    span = 1
+    for axis in axes:
+        stride = strides[axis]
+        if stride <= 0 or (shape[axis] > 1 and stride < span):
+            raise TypeError(f"{name} has invalid {info.layout} layout with strides {strides}")
+        span += stride * (shape[axis] - 1)
+
+
+def _nz_element(info: "ParamInfo", name: str, tensor: Any) -> Any:
+    """Describe existing NZ bytes in blocked coordinates, preserving the view origin."""
+    from pypto.ir.param_info import arg_shape_as_declared  # noqa: PLC0415
+
+    shape = tuple(arg_shape_as_declared(tensor.shapes, info))
+    if len(shape) != 5:
+        raise TypeError(f"{name} expects a valid NZ shape, got {tensor.shapes}")
+    # Changing the descriptor cannot remove padding or convert ND data to NZ.
+    pitch = 1
+    for size, stride in zip(reversed(tensor.shapes), reversed(tensor.strides), strict=True):
+        if size > 1 and stride != pitch:
+            raise TypeError(f"{name} requires contiguous NZ storage, got strides {tensor.strides}")
+        pitch *= size
+    if shape == tensor.shapes:
+        return tensor
+    return tensor.buffer.tensor(shape, tensor.dtype, byte_offset=tensor.byte_offset)
+
+
+def bind_tensor_array(info: "ParamInfo", value: Any) -> tuple[Any, ...]:
+    """Freeze one descriptor sequence and check each view against its local element type."""
+    from simpler.buffer import AccessMode, Tensor  # noqa: PLC0415
+
+    from pypto.pypto_core.ir import ParamDirection  # noqa: PLC0415
+
+    if not isinstance(value, (tuple, list)):
+        raise TypeError(f"Tensor array {info.name!r} requires an ordered list or tuple of Simpler tensors")
+    elements = tuple(cast(Sequence[Any], value))
+    if len(elements) != info.array_extent:
+        raise ValueError(
+            f"Tensor array {info.name!r} expects {info.array_extent} elements, got {len(elements)}"
+        )
+    allowed = _element_dtypes(info)
+    declared = info.shape or ()
+    blocked: list[Any] | None = [] if info.layout == "NZ" else None
+    for rank, tensor in enumerate(elements):
+        name = f"Tensor array {info.name!r} element {rank}"
+        if not isinstance(tensor, Tensor):
+            raise TypeError(f"{name} expects a registered Simpler Tensor, got {type(tensor).__name__}")
+        if tensor.dtype not in allowed:
+            raise TypeError(f"{name} expects dtype {info.dtype}, got wire dtype {tensor.dtype}")
+        if blocked is not None:
+            tensor = _nz_element(info, name, tensor)
+            blocked.append(tensor)
+        shape = tensor.shapes
+        if len(shape) != len(declared) or any(
+            actual <= 0 or (required >= 0 and actual != required)
+            for actual, required in zip(shape, declared, strict=True)
+        ):
+            raise TypeError(f"{name} expects shape {tuple(declared)}, got {shape}")
+        first = blocked[0] if blocked is not None else elements[0]
+        if rank and (shape != first.shapes or tensor.dtype != first.dtype):
+            raise TypeError(f"{name} must match the first element's bound shape and dtype")
+        _validate_element_layout(info, name, tensor)
+        if tensor.buffer.access == AccessMode.READ and info.direction != ParamDirection.In:
+            raise ValueError(f"{name} requires writable storage for {info.direction.name}")
+        if tensor.buffer.access == AccessMode.WRITE and info.direction != ParamDirection.Out:
+            raise ValueError(f"{name} requires readable storage for {info.direction.name}")
+    return tuple(blocked) if blocked is not None else elements
+
+
+def bind_tensor_arrays(params: Sequence["ParamInfo"], tensors: dict[str, Any]) -> None:
+    """Bind HOST array parameters in a per-submission frame, before publishing the callback."""
+    for info in params:
+        if info.array_extent is not None:
+            tensors[info.name] = bind_tensor_array(info, tensors.get(info.name))

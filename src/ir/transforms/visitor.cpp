@@ -55,7 +55,8 @@ void IRVisitor::VisitExpr(const ExprPtr& expr) { ExprFunctor<void>::VisitExpr(ex
 void IRVisitor::VisitStmt(const StmtPtr& stmt) { StmtFunctor<void>::VisitStmt(stmt); }
 
 void IRVisitor::VisitVarLike_(const VarPtr& op) {
-  if (auto tensor_type = As<TensorType>(op->GetType())) {
+  auto array = As<TensorArrayType>(op->GetType());
+  if (auto tensor_type = array ? array->element_type_ : As<TensorType>(op->GetType())) {
     for (const auto& dim : tensor_type->shape_) {
       VisitExpr(dim);
     }
