@@ -4114,6 +4114,41 @@ def test_pto_codegen_if_stmt_scalar_result_preserves_integer_dtype():
     assert "-> (index)" not in if_line, f"Did not expect index-typed if-result: {if_line}"
 
 
+def test_pto_codegen_interleaved_loop_carries():
+    """A tensor between two i32 carries keeps its storage without taking an SCF result slot."""
+
+    @pl.program
+    class NestedLoops:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            data: pld.DistributedTensor[[16, 16], pl.INT32],
+            left: pl.Scalar[pl.INT32],
+            right: pl.Scalar[pl.INT32],
+            data_ctx: pld.CommCtx,
+        ):
+            for _i, (x, window, y) in pl.range(2, init_values=(left, data, right)):
+                for a, carried, b in pl.while_(init_values=(x, window, y)):
+                    pl.cond(a < b)
+                    first, alias, second = pl.yield_(b, carried, a)
+                result, view, _other = pl.yield_(first, alias, second)
+            pld.system.wait(view, offsets=[0, 0], expected=result, cmp=pld.WaitCmp.Eq)
+
+    # Emit directly so a pass cannot fold away the loop or its middle carry.
+    lines = _get_mlir_lines(PTOCodegen().generate(NestedLoops, emit_source_loc=False))
+    outer = _single_line(lines, "scf.for")
+    inner = _single_line(lines, "scf.while")
+    assert "-> (i32, i32)" in outer and "-> (i32, i32)" in inner
+    # Same-typed values can swap undetected by the type checker. Only the inner
+    # backedge reverses the pair, using the after-region arguments.
+    a, b = re.findall(r"%\w+", _single_line(lines, "^bb0("))
+    yields = _find_lines(lines, "scf.yield")
+    assert yields == [f"scf.yield {b}, {a} : i32, i32", f"scf.yield {inner.split(' = ')[0]} : i32, i32"]
+    data_view = _single_line(lines, "pto.make_tensor_view %arg0").split(" = ")[0]
+    _single_line(lines, f"pto.partition_view {data_view},")
+    assert f", {outer.split(',')[0]} :" in _single_line(lines, "pto.comm.twait")
+
+
 def test_pto_codegen_mixed_scalar_and_tile_iter_args():
     """Test that mixed iter_args (tile + scalar) emit only scalar iter_args in PTO.
 
@@ -5022,22 +5057,29 @@ def test_nested_sampled_tensor_views_share_storage_and_compose_offsets(tmp_path,
         pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 
 
-def test_sampled_tensor_view_rejects_loop_carried_origin_change():
+@pytest.mark.parametrize("mixed", [False, True])
+def test_sampled_tensor_view_rejects_loop_carried_origin_change(mixed):
     ib = IRBuilder()
-    span = ir.Span.unknown()
+    span = ir.Span("window.py", 7, 5)
     with ib.function("kernel", type=ir.FunctionType.InCore) as f:
         source = f.param("source", ir.TensorType([8, 4], DataType.FP32))
         seed = ib.let("seed", tensor_ops.view(source, [1, 4], offsets=[0, 0]))
         row = ib.var("row", ir.ScalarType(DataType.INDEX))
-        with ib.for_loop(row, 0, 8, 1) as loop:
+        with ib.for_loop(row, 0, 8, 1, span=span) as loop:
+            # A preceding scalar must not hide the illegal tensor rebind when
+            # codegen selects just the SSA positions for scf.yield.
+            if mixed:
+                loop.iter_arg("index", ir.ConstInt(0, DataType.INDEX, span))
+                loop.return_var("last_index")
             loop.iter_arg("carry", seed)
             loop.return_var("last")
             next_window = ib.let("next", tensor_ops.view(source, [1, 4], offsets=[row, 0]))
-            ib.set_yield([next_window], span)
+            ib.set_yield([row, next_window] if mixed else [next_window], span)
         ib.return_stmt()
     program = ir.Program([f.get_result()], "WindowCarry", span)
-    with pytest.raises(ValueError, match="loop-carried tensor must keep its GM origin"):
+    with pytest.raises(ValueError, match="loop-carried tensor must keep its GM origin") as exc:
         _generate_mlir(program)
+    assert "window.py:7:5" in str(exc.value)
 
 
 def test_pto_codegen_tensor_view_with_tile_scalar_shape_default_pipeline():

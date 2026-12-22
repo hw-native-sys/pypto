@@ -1163,6 +1163,11 @@ class PTOCodegen : public CodegenBase {
   /// Spell scalar/vector/mask value types carried by SCF iter_args and results.
   /// Tile handles follow the separate mutable-storage control-flow path.
   std::string GetValueCarryTypeString(const ir::TypePtr& type) const;
+
+  /// Bind in-place storage and return the source indices of the SCF value carries.
+  [[nodiscard]] std::vector<size_t> PrepareLoopCarries(const ir::LoopStmt& loop);
+  void EmitLoopValueYields(const ir::LoopStmt& loop, const std::vector<size_t>& ssa_indices,
+                           const std::string& value_types);
   void CheckLoopTensorYields(const std::vector<ir::IterArgPtr>& iter_args, const ir::Span& span) const;
   std::string GetScalarIterArgTypeString(const std::shared_ptr<const ir::ScalarType>& scalar_type) const;
 };
