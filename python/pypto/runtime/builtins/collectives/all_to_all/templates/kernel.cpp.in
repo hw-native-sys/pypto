@@ -108,6 +108,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     dest_end = 0;
   }
 
+  // Keep the read-only outgoing staging window (input) separate from target,
+  // where peers deposit incoming rows. If they alias, a peer can overwrite
+  // an outgoing row before this rank's block has sent it. The barrier runs
+  // after the pushes, too late to protect that read.
   __gm__ {{dtype_cpp}} *input_local =
       reinterpret_cast<__gm__ {{dtype_cpp}} *>(input_tensor->buffer.addr) + input_tensor->start_offset;
   __gm__ {{dtype_cpp}} *target =
