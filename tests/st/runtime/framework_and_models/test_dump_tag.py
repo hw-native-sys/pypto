@@ -409,14 +409,13 @@ def _build_spmd_dumps_program():
             x: pl.Tensor[[ROWS, COLS], pl.FP32],
             scratch: pl.InOut[pl.Tensor[[ROWS, COLS], pl.FP32]],
             out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-        ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+        ):
             # First grid dumps its input x and inout scratch; the second has no
-            # dumps=, so the selective filter must drop it entirely.
+            # dumps=, so partial mode omits the second dispatch.
             with pl.spmd(BLOCKS, dumps=[x, scratch]):
                 scratch = self.add_one(x, scratch)
             with pl.spmd(BLOCKS):
                 out = self.scale(scratch, out)
-            return out
 
     return SpmdDumpsProgram
 
@@ -469,7 +468,7 @@ class TestSpmdDumpsManifest:
 
     @st.cases(_SPMD_DUMPS_CASE)
     def test_spmd_dump_selection(self, case_run, test_config):
-        """Selective dump must drop the second, undumped dispatch under the default level."""
+        """Only partial mode should omit the second, untagged dispatch."""
         entries, _, _ = _load_dump_manifest(case_run)
         _check_two_stage_dump(entries, test_config.enable_dump_args)
 
