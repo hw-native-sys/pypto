@@ -55,6 +55,8 @@ Coverage:
   ``tile.reshape``, and an unassigned ``EvalStmt`` accumulator call).
 """
 
+import time
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
@@ -2385,6 +2387,135 @@ class TestSliceIntoColExpand:
                 return s0, s1
 
         ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    @staticmethod
+    def _build_four_arg_slice_chain_program(
+        chain_len: int,
+        consumer_count: int,
+        *,
+        col_offset: int,
+        prefix_canonical: bool = False,
+    ) -> ir.Program:
+        """Build an InCore program with a chain of ``chain_len`` tracked 4-arg
+        Vec slices followed by ``consumer_count`` ordinary ``tile.muls`` uses of
+        the final slice."""
+        lines = [
+            "@pl.program",
+            "class Program:",
+            "    @pl.function(type=pl.FunctionType.InCore)",
+            "    def kernel(",
+            "        self,",
+            "        table: pl.Tensor[[1, 32], pl.FP32],",
+            "        out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],",
+            "    ) -> pl.Tensor[[1, 16], pl.FP32]:",
+            "        table_t: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(",
+            "            table, [0, 0], [1, 32], target_memory=pl.Mem.Vec",
+            "        )",
+        ]
+        prev = "table_t"
+        first_col = col_offset
+        if prefix_canonical:
+            lines.append(
+                f"        c0: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = "
+                f"pl.tile.slice(table_t, [1, 16], [0, {col_offset}])"
+            )
+            prev = "c0"
+            first_col = 0
+        for idx in range(chain_len):
+            step_col = first_col if idx == 0 else 0
+            valid_cols = 8 if idx == chain_len - 1 else 16
+            cur = f"s_{idx}"
+            lines.append(
+                f"        {cur}: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = "
+                f"pl.tile.slice({prev}, [1, 16], [0, {step_col}], valid_shape=[1, {valid_cols}])"
+            )
+            prev = cur
+        for idx in range(consumer_count):
+            lines.append(
+                f"        m_{idx}: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls({prev}, 0.5)"
+            )
+        lines.append(f"        out = pl.store(m_{consumer_count - 1}, [0, 0], out)")
+        lines.append("        return out")
+        return pl.parse_program("\n".join(lines) + "\n")
+
+    @pytest.mark.parametrize("prefix_canonical", [False, True], ids=["direct", "with-canonical-ancestor"])
+    def test_unaligned_four_arg_slice_chain_materializes_once_and_drops_chain(self, prefix_canonical):
+        """A chain of tracked 4-arg Vec slices with many ordinary consumers of
+        the tail slice materializes once at the tail definition and drops every
+        dead slice in the chain."""
+        before = self._build_four_arg_slice_chain_program(
+            chain_len=16,
+            consumer_count=16,
+            col_offset=1,
+            prefix_canonical=prefix_canonical,
+        )
+        after = _run_pass(before)
+        kernel = after.get_function("kernel")
+        assert kernel is not None
+        assert isinstance(kernel.body, ir.SeqStmts)
+
+        tile_slice_op = ir.get_op("tile.slice").name
+        tile_extract_op = ir.get_op("tile.extract").name
+        tile_set_validshape_op = ir.get_op("tile.set_validshape").name
+        tile_muls_op = ir.get_op("tile.muls").name
+
+        op_names = [
+            stmt.value.op.name
+            for stmt in kernel.body.stmts
+            if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+        ]
+        assert op_names.count(tile_slice_op) == 0
+        assert op_names.count(tile_extract_op) == 1
+        assert op_names.count(tile_set_validshape_op) == 1
+        assert op_names.count(tile_muls_op) == 16
+
+        set_valid_stmts = [
+            stmt
+            for stmt in kernel.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == tile_set_validshape_op
+        ]
+        assert len(set_valid_stmts) == 1
+        materialized_var = set_valid_stmts[0].var
+        muls_stmts = [
+            stmt
+            for stmt in kernel.body.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == tile_muls_op
+        ]
+        for stmt in muls_stmts:
+            assert isinstance(stmt.value, ir.Call)
+            ir.assert_structural_equal(stmt.value.args[0], materialized_var)
+
+    def test_aligned_four_arg_slice_chain_left_untouched_and_scales_linearly(self):
+        """An aligned chain of K tracked 4-arg Vec slices with K ordinary
+        consumers (no canonical ancestor) stays untouched and runs without
+        quadratic ancestor-walk blowup."""
+
+        def run_timed(size: int, repeats: int = 3) -> float:
+            before = self._build_four_arg_slice_chain_program(
+                chain_len=size,
+                consumer_count=size,
+                col_offset=0,
+                prefix_canonical=False,
+            )
+            best = float("inf")
+            for _ in range(repeats):
+                with passes.PassContext([], passes.VerificationLevel.NONE):
+                    start = time.perf_counter()
+                    after = passes.canonicalize_tile_slice()(before)
+                    best = min(best, time.perf_counter() - start)
+            if size <= 100:
+                ir.assert_structural_equal(after, before)
+            return best
+
+        run_timed(32, repeats=1)
+        small = run_timed(100)
+        large = run_timed(800)
+        # An 8x size increase is ~8x under O(N) vs ~64x under O(N^2).
+        assert large < small * 24 + 0.1, (small, large)
 
 
 class TestVecExtractPlacement:
