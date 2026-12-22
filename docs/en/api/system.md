@@ -216,8 +216,10 @@ to another physical core or change the executing kernel.
 The FIFO lane follows the backend transport. A5's Acc→UB C2V pipe returns
 the executing AIV's local UB slot; an explicit pop lane does not remap that
 slot to the other physical AIV. Use the matching physical lane on this path.
-The pinned GM-backed C2V implementation uses the lane for its GM band offset;
-that route needs separate device validation.
+The GM-backed C2V implementation uses the lane for its GM band offset; that
+route is exercised on A5 via the external `DIR_C2V_GM` kernel in
+`tests/st/runtime/cross_core/test_explicit_aiv_lane.py`
+([#3789](https://github.com/hw-native-sys/pypto/pull/3789)).
 
 PTO-ISA CPU simulation does not implement the explicit-lane FIFO overloads. Such
 endpoints report a compile-time diagnostic under `__CPU_SIM`; the lane is
@@ -228,7 +230,9 @@ reference FIFO are separate paths.
 static and dynamic lanes with exact goldens and twelve transfers through a
 four-slot ring. Its A5 V2C cases swap the logical lanes to distinguish explicit
 selection from an ignored operand. Local C2V cases use matching physical
-lanes. A3 and A5 execution results must be recorded separately.
+lanes, and `test_odd_gm_c2v_lane` verifies A5 GM-backed Tile C2V odd splits 3
+and 4 across implicit, matching and swapped lanes over six frames and two
+slots. A3 and A5 execution results must be recorded separately.
 
 ## L1 to UB boundary
 
@@ -252,10 +256,15 @@ The alternatives require separate contracts:
   separately authored algorithm when that input is still available; it does
   not copy an arbitrary existing L1 tile.
 
-PTOAS v0.79 lowers the A5 DMA op `pto.mte_l1_ub` through VPTO to
-`copy_cbuf_to_ubuf`. Compiling the same op through PyPTO's level-3 EmitC path with
-automatic synchronization fails to legalize `pto.mte_l1_ub`. The DMA integration is
-tracked in [#3543](https://github.com/hw-native-sys/pypto/pull/3543).
+PTOAS lowers the raw A5 DMA op `pto.mte_l1_ub` through VPTO to
+`copy_cbuf_to_ubuf`, while PyPTO's level-3 EmitC path with automatic
+synchronization fails to legalize `pto.mte_l1_ub`. Because subsequent hardware
+generations removed the direct L1→UB link, PyPTO withdrew the direct lowering
+drafts ([#3543](https://github.com/hw-native-sys/pypto/pull/3543),
+[#3667](https://github.com/hw-native-sys/pypto/pull/3667)), and the companion
+[PTO-ISA #472](https://github.com/hw-native-sys/pto-isa/issues/472) and
+[PTOAS #1802](https://github.com/hw-native-sys/PTOAS/issues/1802) requests were
+closed as not planned.
 
 ::: pypto.language.system
     options:

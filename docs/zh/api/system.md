@@ -193,8 +193,9 @@ HF8。单独启用 ReLU 时，FP32 可输出 FP32、FP16 或 BF16，整块或目
 
 FIFO lane 的效果取决于后端传输路径。A5 的 Acc→UB C2V 管道返回当前
 AIV 的本地 UB 槽；显式 pop lane 不会把该槽重定位到另一个物理 AIV。
-该路径应使用匹配的物理 lane。当前固定版本的 GM-backed C2V 实现将
-lane 用于 GM 数据分带偏移；该路径仍需单独进行真机验证。
+该路径应使用匹配的物理 lane。GM-backed C2V 实现将 lane 用于 GM 数据分带偏移，
+已在 A5 真机上通过 `tests/st/runtime/cross_core/test_explicit_aiv_lane.py`
+中的外部 `DIR_C2V_GM` 内核完成验证（[#3789](https://github.com/hw-native-sys/pypto/pull/3789)）。
 
 PTO-ISA CPU 模拟器尚未实现显式 lane 的 FIFO 重载。这些端点在 `__CPU_SIM`
 下报告编译期诊断；不会删除 lane 来选择其他重载。NPU 执行与
@@ -203,7 +204,9 @@ PyTorch 参考 FIFO 属于独立路径。
 `tests/st/runtime/cross_core/test_explicit_aiv_lane.py` 使用精确 golden
 检查省略、静态和动态 lane，并通过四槽环形缓冲完成十二次传输。
 A5 V2C 用例交换逻辑 lane，区分显式选择与忽略操作数的行为；本地
-C2V 用例使用匹配的物理 lane。A3、A5 的运行结果必须分别记录。
+C2V 用例使用匹配的物理 lane，`test_odd_gm_c2v_lane` 则通过双槽六帧精确校验了
+A5 GM-backed Tile C2V 奇数拆分（split 3/4）在隐式、同号和交换 lane 下的行为。
+A3、A5 的运行结果必须分别记录。
 
 ## L1 到 UB 的支持边界
 
@@ -225,10 +228,13 @@ C2V 用例使用匹配的物理 lane。A3、A5 的运行结果必须分别记录
   当原始 GM 输入仍可用时，可以单独编写在 AIV 重新读取的算法，
   但这不等于复制已有的任意 L1 tile。
 
-PTOAS v0.79 的 VPTO 路径能将 A5 DMA 指令 `pto.mte_l1_ub` 降低为
-`copy_cbuf_to_ubuf`。用 PyPTO 的 level-3 EmitC 路径启用自动同步编译相同指令时，
-后端在 `pto.mte_l1_ub` 的合法化阶段报错。DMA 接入进度见
-[#3543](https://github.com/hw-native-sys/pypto/pull/3543)。
+PTOAS 的 VPTO 路径能将原始 A5 DMA 指令 `pto.mte_l1_ub` 降低为
+`copy_cbuf_to_ubuf`，但通过 PyPTO 的 level-3 EmitC 路径并启用自动同步编译该指令时，
+后端在 `pto.mte_l1_ub` 的合法化阶段报错。由于后续代际硬件移除了 L1→UB 直连通路，
+PyPTO 已撤回直接降低方案草案（[#3543](https://github.com/hw-native-sys/pypto/pull/3543)、
+[#3667](https://github.com/hw-native-sys/pypto/pull/3667)），配套的
+[PTO-ISA #472](https://github.com/hw-native-sys/pto-isa/issues/472) 与
+[PTOAS #1802](https://github.com/hw-native-sys/PTOAS/issues/1802) 也已按不计划支持关闭。
 
 ::: pypto.language.system
     options:
