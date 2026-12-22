@@ -194,6 +194,16 @@ The generated code applies the descriptor offset with `MappedArg` and builds
 a zero-copy PyTorch view with the operand dtype and element strides. The
 dispatch frame keeps the backing storage alive through completion.
 
+For plain CPU `torch.Tensor` arguments, allocate shared storage before
+`prepare()` forks the workers. Each prepared `DistributedWorker` caches at
+most one HOST descriptor per parameter and dispatch slot. A new view can reuse
+the descriptor when the Torch storage identity, base address, capacity, byte
+offset, shape, strides and dtype match. The worker assumes that the backing
+remains registered for the lifetime of the shared storage. Changing storage or
+view metadata triggers rebinding. After dispatch completes, updating values
+in place with `copy_()` preserves the binding. Unregistering a program drops
+its cached HOST descriptors.
+
 Regenerate builds whose HOST entry expects PyTorch tensors before replaying them.
 
 The generated `host_orch.py` uses Simpler directly. It describes shared scratch

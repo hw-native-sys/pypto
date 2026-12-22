@@ -31,7 +31,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, cast
 
 import numpy as np
 import torch
@@ -74,7 +74,7 @@ from .window_sources import bind_window_initializers, normalize_window_sources
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from simpler.task_interface import TaskArgs
+    from simpler.task_interface import TaskArgs, Tensor
 
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram, DistributedConfig
 
@@ -135,6 +135,15 @@ class _ValidatedShards:
             if buffers.get(key) is not shard.buffer:
                 return False
         return True
+
+
+class _BoundHostView(NamedTuple):
+    """Last HOST view for a parameter and slot. Only the dispatch frame retains the storage."""
+
+    param: ParamInfo
+    storage: weakref.ReferenceType[torch.UntypedStorage]
+    view: tuple[int, int, int, torch.Size, tuple[int, ...], torch.dtype]
+    bound: Tensor
 
 
 @dataclass
@@ -1589,16 +1598,14 @@ def _collect_l3_swimlane(
 def _is_simpler_tensor(arg: Any) -> bool:
     """True if *arg* is a simpler ``Tensor``.
 
-    Returns ``False`` (rather than raising) when simpler is unavailable, so the
-    DeviceTensor-only path stays importable without the runtime package.
+    Reuse the lazy module cache to avoid an import per prebound argument.
+    Return ``False`` when the optional runtime is unavailable.
     """
     try:
-        from .task_interface import (  # noqa: PLC0415
-            Tensor,
-        )
+        task_interface, _, _ = tensor_arg._modules()
     except ImportError:
         return False
-    return isinstance(arg, Tensor)
+    return isinstance(arg, task_interface.Tensor)
 
 
 def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and execution options
@@ -3312,6 +3319,55 @@ class DistributedWorker(Worker):
         # stack per parameter and frame, even if the caller rotates inputs every run.
         return {}
 
+    @cached_property
+    def _bound_host_views(self) -> dict[tuple[int, int], _BoundHostView]:
+        # submit() serializes access. Replacing a slot's entry bounds the cache
+        # even if every dispatch supplies a different allocation.
+        return {}
+
+    def _bind_prepared_host(self, info: ParamInfo, arg: torch.Tensor, slot_id: int) -> Tensor:
+        """Reuse a HOST descriptor for the same shared Torch storage and view."""
+        # Ordinary CPU tensors can check sharing on the same untyped storage
+        # used for the lookup. Preserve Torch overrides and special layouts.
+        storage = None
+        if (
+            type(arg) is torch.Tensor
+            and not torch.overrides.has_torch_function((arg,))
+            and arg.device.type == "cpu"
+            and arg.layout == torch.strided
+            and not arg.is_nested
+        ):
+            storage = arg.untyped_storage()
+        if not (storage.is_shared() if storage is not None else arg.is_shared()):
+            raise TypeError(
+                f"Parameter {info.name!r}: a host torch.Tensor passed to a DistributedWorker "
+                "must be shared memory allocated BEFORE prepare() (call .share_memory_() and "
+                "reuse the same buffer across dispatches), so the forked chip worker can see it."
+            )
+
+        if storage is None or arg.is_neg():
+            return _bind_host_tensor(self._w, arg)
+
+        # The prepared worker owns a stable registration for each live pre-fork
+        # allocation. Keep only a weak storage identity to guard against address reuse.
+        base = storage.data_ptr()
+        # Distinct Tensor objects can describe the same bytes. Snapshot metadata
+        # so set_() and in-place view changes invalidate a hit, but copy_() does not.
+        view = (base, storage.nbytes(), arg.data_ptr() - base, arg.shape, arg.stride(), arg.dtype)
+        key = (slot_id, id(info))
+        cached = self._bound_host_views.get(key)
+        if (
+            cached is not None
+            and cached.param is info
+            and cached.storage() is storage
+            and cached.view == view
+        ):
+            return cached.bound
+
+        bound = _bind_host_tensor(self._w, arg)
+        self._bound_host_views[key] = _BoundHostView(info, weakref.ref(storage), view, bound)
+        return bound
+
     def _local_shard_keys(self, arg: StackedDeviceTensor) -> tuple[tuple[int, int], ...] | None:
         """Batch the explicit-placement owner checks, falling back for diagnostics or MPI."""
         if arg.shards[0].is_mpi:
@@ -3383,13 +3439,7 @@ class DistributedWorker(Worker):
             _validate_device_tensor(arg, info)
             return tensor_arg.make_tensor_arg(self._w, arg)
         if isinstance(arg, torch.Tensor):
-            if not arg.is_shared():
-                raise TypeError(
-                    f"Parameter {info.name!r}: a host torch.Tensor passed to a DistributedWorker "
-                    "must be shared memory allocated BEFORE prepare() (call .share_memory_() and "
-                    "reuse the same buffer across dispatches), so the forked chip worker can see it."
-                )
-            return _bind_host_tensor(self._w, arg)
+            return self._bind_prepared_host(info, arg, slot_id)
         if not _is_simpler_tensor(arg):
             raise TypeError(
                 f"DistributedWorker parameter {info.name!r} got {type(arg).__name__}; expected a "
@@ -3684,6 +3734,7 @@ class DistributedWorker(Worker):
         if self._close_complete:
             self._device_buffers.clear()
             self._validated_shards.clear()
+            self._bound_host_views.clear()
         return first_error
 
     def __enter__(self) -> DistributedWorker:
@@ -4037,6 +4088,9 @@ class DistributedWorker(Worker):
 
         domain_prefix = cast("str", state.get("domain_prefix", ""))
         self._states.pop(compiled)
+        for info in state["param_infos"]:
+            for frame in self._dispatch_frames:
+                self._bound_host_views.pop((frame.slot_id, id(info)), None)
         if domain_prefix:
             self._ready_domain_prefixes.discard(domain_prefix)
         self._sync_dispatch_selection()

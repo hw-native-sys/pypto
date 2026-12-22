@@ -20,6 +20,8 @@ It must:
 - delegate a host ``torch.Tensor`` to simpler's worker-aware wire helper.
 """
 
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -31,6 +33,7 @@ from pypto.pypto_core import DataType as PyPTOType
 from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime import DeviceTensor
 from pypto.runtime.distributed_args import bind_tensor_arrays
+from pypto.runtime.distributed_runner import DistributedWorker
 
 # ``task_interface`` eagerly imports the optional ``simpler`` runtime package;
 # skip the module when simpler is unavailable (same pattern as
@@ -473,6 +476,94 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
                 assert part.byte_offset == (48 + r * 4) * 4
                 assert row.strides == x.stride()[1:]
                 assert part.strides == y.stride()
+
+
+@pytest.fixture
+def prepared_host_worker():
+    """Exercise the real Simpler registration table without starting chip workers."""
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    with Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0]) as owner:
+        rt = DistributedWorker.__new__(DistributedWorker)
+        rt._w = owner
+        rt._closed = False
+        yield rt
+
+
+def test_prepared_host_reuses_equivalent_views_without_retaining_storage(prepared_host_worker):
+    rt = prepared_host_worker
+    info = ParamInfo("x", ParamDirection.In, [4, 4], PyPTOType.FP32)
+    x = torch.zeros(4, 4).share_memory_()
+    storage_ref = weakref.ref(x.untyped_storage())
+    first = rt._bind_prepared_dispatch_arg(info, x)
+    x.copy_(torch.ones_like(x))
+    with patch.object(rt._w, "make_tensor_arg", side_effect=AssertionError("unexpected rebind")):
+        assert rt._bind_prepared_dispatch_arg(info, x.view_as(x)) is first
+    del x
+    gc.collect()
+    assert storage_ref() is None
+
+
+def test_prepared_host_preserves_tensor_subclass_binding(prepared_host_worker):
+    info = ParamInfo("x", ParamDirection.In, [4], PyPTOType.FP32)
+    x = torch.zeros(4).share_memory_()
+    bind = prepared_host_worker._bind_prepared_dispatch_arg
+    first = bind(info, x)
+    # A subclass sharing the cached view can override Torch operations.
+    assert bind(info, torch.nn.Parameter(x, requires_grad=False)) is not first
+    assert bind(info, x) is first
+
+
+def test_prepared_host_rebinds_changed_view_and_storage(prepared_host_worker):
+    rt = prepared_host_worker
+    info = ParamInfo("x", ParamDirection.In, [-1, -1], PyPTOType.FP32)
+    storage = torch.arange(64, dtype=torch.float32).share_memory_()
+    x = storage[:16].view(4, 4)
+    bind = rt._bind_prepared_dispatch_arg
+    first = bind(info, x)
+    x.transpose_(0, 1)
+    transposed = bind(info, x)
+    assert transposed.strides == (1, 4)
+    assert bind(info, x) is transposed
+    x.as_strided_((4, 4), (1, 4), 16)
+    assert bind(info, x).byte_offset == 64
+    x.as_strided_((2, 4), (1, 4), 16)
+    assert bind(info, x).shapes == (2, 4)
+    flat = storage[:16].view(4, 4)
+    assert bind(info, flat.view(torch.int32)).dtype != bind(info, flat).dtype
+
+    # set_ can replace the backing without changing the Python object or its shape.
+    replacement = torch.zeros_like(flat).share_memory_()
+    flat.set_(replacement.untyped_storage(), 0, (4, 4))
+    changed = bind(info, flat)
+    assert changed.buffer.identity != first.buffer.identity
+    assert bind(info, flat.view_as(flat)) is changed
+    flat.set_(torch.zeros_like(flat).untyped_storage(), 0, (4, 4))
+    with pytest.raises(TypeError, match="shared memory"):
+        bind(info, flat)
+
+
+def test_prepared_host_cache_does_not_mask_negative_view(prepared_host_worker):
+    info = ParamInfo("x", ParamDirection.In, [2], PyPTOType.FP32)
+    storage = torch.ones(2, dtype=torch.complex64).share_memory_()
+    bind = prepared_host_worker._bind_prepared_dispatch_arg
+    normal = bind(info, storage.imag)
+    # The lazy sign bit is the only difference in the metadata of these views.
+    with pytest.raises(ValueError, match="resolve_neg"):
+        bind(info, storage.conj().imag)
+    assert bind(info, storage.imag) is normal
+
+
+def test_prepared_host_failed_rebind_keeps_previous_view(prepared_host_worker):
+    rt = prepared_host_worker
+    info = ParamInfo("x", ParamDirection.In, [4], PyPTOType.FP32)
+    x = torch.zeros(8).share_memory_()
+    first = rt._bind_prepared_dispatch_arg(info, x[:4])
+    with patch.object(rt._w, "make_tensor_arg", side_effect=ValueError("binding failed")):
+        with pytest.raises(ValueError, match="binding failed"):
+            rt._bind_prepared_dispatch_arg(info, x[4:])
+        assert rt._bind_prepared_dispatch_arg(info, x[:4]) is first
+    assert rt._bind_prepared_dispatch_arg(info, x[4:]).byte_offset == 16
 
 
 @pytest.mark.parametrize("size", [1, 2])

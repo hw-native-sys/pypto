@@ -1132,6 +1132,69 @@ class TestPerCallValidation:
         patched_setup["submit_dispatch"].assert_called_once()
         rt.close()
 
+    def test_host_views_reuse_each_dispatch_slot_and_clear_on_close(self, patched_setup):
+        compiled = _fake_compiled([_param("x", [4])], [])
+        storage = torch.zeros(12).share_memory_()
+        submit = patched_setup["submit_dispatch"]
+        natives = [_ControlledNativeHandle() for _ in range(5)]
+        submit.side_effect = natives
+        with DistributedWorker(compiled) as rt:
+            handles = []
+            wires = []
+            # Alternate two live slots, then replace only the first slot's binding.
+            for i, start in enumerate((0, 4, 0, 4, 8)):
+                if i >= 2:
+                    handles[i - 2].result()
+                handles.append(rt.submit(compiled, storage[start : start + 4]))
+                natives[i].complete()
+                wires.append(submit.call_args.args[2]["x"])
+            assert wires[0] is wires[2] and wires[1] is wires[3]
+            assert wires[4] is not wires[0]
+            assert len(rt._bound_host_views) == 2
+        assert not rt._bound_host_views
+
+    def test_host_views_are_local_to_each_worker(self, patched_setup):
+        info = _param("x", [4])
+        compiled = _fake_compiled([info], [])
+        x = torch.zeros(4).share_memory_()
+        with DistributedWorker(compiled) as first, DistributedWorker(compiled) as second:
+            view = first._bind_prepared_dispatch_arg(info, x)
+            assert second._bind_prepared_dispatch_arg(info, x) is not view
+            assert first._bind_prepared_dispatch_arg(info, x) is view
+
+    def test_host_view_hit_respects_torch_function_mode(self, patched_setup):
+        class ReportUnshared(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.is_shared:
+                    return False
+                return func(*args, **(kwargs or {}))
+
+        info = _param("x", [4])
+        x = torch.zeros(4).share_memory_()
+        with DistributedWorker(_fake_compiled([info], [])) as rt:
+            rt._bind_prepared_dispatch_arg(info, x)
+            with ReportUnshared(), pytest.raises(TypeError, match="shared memory"):
+                rt._bind_prepared_dispatch_arg(info, x)
+
+    def test_prebound_tensor_uses_cached_task_interface(self, patched_setup):
+        info = _param("a", [4])
+        interface = SimpleNamespace(Tensor=SimpleNamespace)
+        wire = interface.Tensor()
+        with DistributedWorker(_fake_compiled([info], [])) as rt:
+            with patch.object(tensor_arg, "_modules", return_value=(interface, None, None)):
+                assert rt._bind_prepared_dispatch_arg(info, wire) is wire
+                # The module is cached, but the Tensor type must still follow replacements.
+                interface.Tensor = _FakeBuffer
+                with pytest.raises(TypeError, match="expected a shared-memory"):
+                    rt._bind_prepared_dispatch_arg(info, wire)
+
+    def test_invalid_argument_without_simpler_reports_type_error(self, patched_setup):
+        with DistributedWorker(_fake_compiled([_param("a", [4])], [])) as rt:
+            with patch.object(tensor_arg, "_modules", side_effect=ImportError):
+                with pytest.raises(TypeError, match="got object"):
+                    rt(object())
+        patched_setup["submit_dispatch"].assert_not_called()
+
     def test_rejects_non_shared_host_torch_tensor(self, patched_setup):
         compiled = _fake_compiled([_param("a", [128, 128]), _param("b", [128, 128])], [])
         rt = DistributedWorker(compiled)
@@ -2614,6 +2677,23 @@ class TestMultiProgram:
         rt.run(prog_a, a)
         assert m["submit_dispatch"].call_args.args[1] is entry_a
         rt.close()
+
+    def test_unregister_releases_only_the_removed_programs_host_views(self, patched_setup):
+        prog_a = _fake_compiled([_param("a", [4])], [])
+        prog_b = _fake_compiled([_param("b", [4])], [])
+        x = torch.zeros(4).share_memory_()
+        submit = patched_setup["submit_dispatch"]
+        with DistributedWorker([prog_a, prog_b]) as rt:
+            rt.run(prog_a, x)
+            handle = rt.submit(prog_b, x)
+            view_b = submit.call_args.args[2]["b"]
+            handle.result()
+            assert len(rt._bound_host_views) == 2
+            assert rt.unregister_program(prog_a)
+            assert len(rt._bound_host_views) == 1
+            handle = rt.submit(prog_b, x)
+            assert submit.call_args.args[2]["b"] is view_b
+            handle.result()
 
     def test_num_sub_workers_is_max_across_programs(self, patched_setup):
         m = patched_setup
