@@ -16,7 +16,7 @@ and rebinding rules stay aligned with emitted source.
 
 import ast
 from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pypto.language.diagnostics import ParserError
 from pypto.pypto_core import arith, ir
@@ -34,12 +34,6 @@ if TYPE_CHECKING:
     from .specializer import SpecializeContext
 
 _BindingValue = TypeVar("_BindingValue")
-
-
-class _SelectedBinding(NamedTuple):
-    """A binding introduced by a selected arm inside a surviving runtime scope."""
-
-    depth: int
 
 
 def return_value(node: ast.Return | None) -> ast.expr | None:
@@ -182,15 +176,20 @@ class BodyTransformer(ast.NodeTransformer):
         # Maps local variable name → current (latest) renamed alias.
         # Empty until the variable is assigned a second time.
         self._var_renames: dict[str, str] = {}
+        # Only materialize a common result if a later read needs it. Two
+        # branches may use the same scratch name with unrelated local types.
+        self._branch_joins: dict[str, tuple[ast.If, str | int, str | int]] = {}
+        # Same-depth versions from a sibling loop. A read of the incoming
+        # version before its first write identifies an implicit carry.
+        self._loop_inputs: dict[tuple[str, int], bool] = {}
         # Reverse map: generated alias → original user variable name.
         # Used to rewrite error messages so users see their original names.
         self._alias_to_original: dict[str, str] = {}
         # Tracks the scope depth at which each variable was first assigned.
         # Rebindings at a deeper scope (e.g. inside a for/with) are loop-carried
         # updates and must NOT be renamed.
-        self._assign_depth: dict[str, int | _SelectedBinding] = {}
+        self._assign_depth: dict[str, int] = {}
         self._scope_depth: int = 0
-        self._selected_guard_depth: int | None = None
         self._graph_captures: dict[str, str] | None = None
         self.graph_rebinds: dict[str, str | int] = {}
         self.has_scope_capture = False
@@ -215,13 +214,7 @@ class BodyTransformer(ast.NodeTransformer):
         """Record a first (or tuple-unpack) assignment so later rebindings can be renamed."""
         if var_name not in self._assign_count:
             self._assign_count[var_name] = 1
-            # A later write in the enclosing block must still reach the
-            # same branch result or loop carry after the guard is gone.
-            self._assign_depth[var_name] = (
-                _SelectedBinding(self._scope_depth)
-                if self._scope_depth == self._selected_guard_depth
-                else self._scope_depth
-            )
+            self._assign_depth[var_name] = self._scope_depth
         self._used_names.add(var_name)
 
     def _rebind(self, var_name: str) -> str:
@@ -294,27 +287,14 @@ class BodyTransformer(ast.NodeTransformer):
         )
 
     def _needs_alpha_rename(self, name: str) -> bool:
-        # A selected arm updates the enclosing binding. A folded name
-        # still needs a fresh binding when written inside a Graph.
-        local = (
-            self._scope_depth == self._assign_depth[name] and self._scope_depth != self._selected_guard_depth
+        local = self._scope_depth == self._assign_depth[name] and not self._loop_inputs.get(
+            (name, self._assign_count[name]), False
         )
+        # A folded name has no IR binding for the Graph body to assign to.
         return local or (
             self._graph_captures is not None
             and (self._active_shape_fold(name) is not None or self._is_folded_graph_capture(name))
         )
-
-    def _invalidate_written_shape(self, name: str) -> None:
-        # A selected guard writes unconditionally within its enclosing block.
-        # Keep the old fold for RHS reads, then expose the runtime assignment
-        # under its original name for the enclosing merge. A Graph instead
-        # needs the folded predecessor to populate graph_rebinds.
-        depth = self._assign_depth.get(name)
-        selected_write = (
-            isinstance(depth, _SelectedBinding) and depth.depth == self._scope_depth
-        ) or self._scope_depth == self._selected_guard_depth == depth
-        if self._simt_depth or (selected_write and self._graph_captures is None):
-            self._shape_inlined.pop(name, None)
 
     def _visit_simple_assign(self, node: ast.Assign) -> ast.stmt:
         """Handle a single-target name assignment with alpha-renaming support."""
@@ -322,7 +302,8 @@ class BodyTransformer(ast.NodeTransformer):
         source = self._known_tensor_name(node.value.id) if isinstance(node.value, ast.Name) else None
         value_meta = self._meta.get(source) if source is not None else None
         visited_value = self.visit(node.value)
-        self._invalidate_written_shape(var_name)
+        if self._simt_depth:
+            self._shape_inlined.pop(var_name, None)
         if var_name in self._assign_count:
             # Only rename at the same scope where the variable was first defined.
             # Rebindings at a deeper scope (inside for/with) are loop-carried
@@ -589,7 +570,8 @@ class BodyTransformer(ast.NodeTransformer):
         # int). Without this the un-inlined name leaks into the generated source
         # and the parser rejects it ("Unknown shape variable: W_PAD").
         node.annotation = self.visit(node.annotation)
-        self._invalidate_written_shape(var_name)
+        if self._simt_depth:
+            self._shape_inlined.pop(var_name, None)
         if var_name in self._assign_count:
             if self._needs_alpha_rename(var_name):
                 new_name = self._rebind(var_name)
@@ -627,9 +609,13 @@ class BodyTransformer(ast.NodeTransformer):
         they admit exactly the same values.
         """
         if isinstance(node.ctx, ast.Load):
+            if self._loop_inputs:
+                version = (node.id, self._assign_count.get(node.id, 0))
+                if version in self._loop_inputs:
+                    self._loop_inputs[version] = True
             # Check active renames first — a rebinding supersedes any earlier inlining.
             if node.id in self._var_renames:
-                return ast.Name(id=self._var_renames[node.id], ctx=ast.Load())
+                return self._read_alias(self._var_renames[node.id])
             # A constexpr parameter folds to its call-site value. This must
             # precede the ``_used_names`` guard below: a parameter is always a
             # local, so that guard would skip it and the name would survive into
@@ -886,6 +872,19 @@ class BodyTransformer(ast.NodeTransformer):
                 # Expr / Return / Assert / ... — pure reads.
                 exposed.update(self._names_by_ctx(stmt, ast.Load) - written)
 
+    def _visit_loop_body(self, statements: list[ast.stmt], scoped: set[str]) -> list[ast.stmt]:
+        """Track reads in the selected arms that the loop prepass cannot see."""
+        previous = self._loop_inputs
+        self._loop_inputs = {
+            (name, self._assign_count[name]): False
+            for name, depth in self._assign_depth.items()
+            if depth == self._scope_depth and name not in scoped
+        }
+        try:
+            return self._visit_scoped_body(statements)
+        finally:
+            self._loop_inputs = previous
+
     def _classify_loop_locals(self, statements: list[ast.stmt]) -> tuple[list[str], list[str]]:
         """Classify same-depth name collisions in a loop body into ``(carried, fresh)``.
 
@@ -970,9 +969,7 @@ class BodyTransformer(ast.NodeTransformer):
             self._assign_depth[var_name] = self._scope_depth
             bridge = ast.Assign(
                 targets=[ast.Name(id=new_name, ctx=ast.Store())],
-                value=ast.Name(id=current_name, ctx=ast.Load())
-                if folded is None
-                else ast.Constant(value=folded),
+                value=self._read_alias(current_name) if folded is None else ast.Constant(value=folded),
                 lineno=0,
                 col_offset=0,
             )
@@ -1072,7 +1069,7 @@ class BodyTransformer(ast.NodeTransformer):
             for name in fresh:
                 self._forget_rename_bookkeeping(name)
             self._scope_depth += 1
-            node.body = self._visit_scoped_body(node.body)
+            node.body = self._visit_loop_body(node.body, scoped_names)
             self._scope_depth -= 1
             if bridges:
                 return bridges + [node]
@@ -1113,7 +1110,7 @@ class BodyTransformer(ast.NodeTransformer):
         node.test = self.visit(node.test)
         self._scope_depth += 1
         try:
-            node.body = self._visit_scoped_body(node.body)
+            node.body = self._visit_loop_body(node.body, set())
         finally:
             self._scope_depth -= 1
             self._while_runtime_names = outer_runtime_names
@@ -1178,6 +1175,42 @@ class BodyTransformer(ast.NodeTransformer):
             assignment.value = value
         return self._visit_scoped_body(selected)
 
+    def _branch_results(self, before: set[str]) -> dict[str, str | int]:
+        """Capture each new local's final alias or folded dimension at branch exit."""
+        results: dict[str, str | int] = {}
+        for name in self._assign_count.keys() - before:
+            if self._assign_depth[name] != self._scope_depth:
+                continue
+            folded = self._active_shape_fold(name)
+            results[name] = self._var_renames.get(name, name) if folded is None else folded
+        return results
+
+    def _merge_branch_results(self, node: ast.If, left: dict[str, str | int], before: set[str]) -> None:
+        """Record both reaching values without forcing a join for unused locals."""
+        if not left or any(
+            isinstance(body[-1], ast.Return) or self._loop_yield_targets(body)
+            for body in (node.body, node.orelse)
+        ):
+            return
+        right = self._branch_results(before)
+        for name in sorted(left.keys() & right.keys()):
+            # Both arms define the result, so it can also reach an outer join.
+            self._assign_depth[name] = self._scope_depth - 1
+            if left[name] == right[name]:
+                continue
+            self._branch_joins[self._rebind(name)] = (node, left[name], right[name])
+
+    def _read_alias(self, name: str) -> ast.Name:
+        """On first use, publish each arm's final value under the same alias."""
+        join = self._branch_joins.pop(name, None)
+        if join is not None:
+            node, left, right = join
+            for body, source in ((node.body, left), (node.orelse, right)):
+                value = self._read_alias(source) if isinstance(source, str) else ast.Constant(source)
+                assign = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
+                body.append(ast.fix_missing_locations(ast.copy_location(assign, body[-1])))
+        return ast.Name(id=name, ctx=ast.Load())
+
     def visit_If(self, node: ast.If) -> ast.stmt | list[ast.stmt]:
         """Visit If; treat the two branches as mutually-exclusive sibling scopes.
 
@@ -1213,16 +1246,9 @@ class BodyTransformer(ast.NodeTransformer):
             return node
 
         if condition is not None:
-            # A known arm is straight-line code, including when it captures
-            # a Graph completion. Preserve the surrounding runtime scope
-            # across nested or consecutive selections.
-            previous_guard_depth = self._selected_guard_depth
-            if self._scope_depth:
-                self._selected_guard_depth = self._scope_depth
-            try:
-                selected = self._visit_literal_if(node, condition)
-            finally:
-                self._selected_guard_depth = previous_guard_depth
+            # The surviving arm is ordinary straight-line code. In particular,
+            # a local may change dtype or shape through a fresh binding.
+            selected = self._visit_literal_if(node, condition)
             if literal is not None:
                 return selected
             # A mixed guard still needs name and type checks. An empty guard
@@ -1235,9 +1261,12 @@ class BodyTransformer(ast.NodeTransformer):
         if node.orelse:
             # then-branch locals are invisible to the else-branch: forget them
             # so a same-named else-branch assignment is a fresh first binding.
+            left = self._branch_results(before)
             for name in set(self._assign_count) - before:
                 self._forget_rename_bookkeeping(name)
+                self._shape_inlined.pop(name, None)
             node.orelse = self._visit_scoped_body(node.orelse)
+            self._merge_branch_results(node, left, before)
         self._scope_depth -= 1
         return node
 

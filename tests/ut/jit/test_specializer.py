@@ -2081,6 +2081,58 @@ class TestVariableRebinding:
         assert "x_v1 = 2" in out  # intra-branch rebind still versioned
         assert "use(x_v1)" in out  # in-branch read follows the rename
 
+    def test_selected_guard_keeps_scratch_local_to_each_arm(self):
+        """Only the returned value crosses the join, even when both arms use tile."""
+        source = """
+            def select(flag, x):
+                if flag:
+                    tile = load(x)
+                    if True:
+                        tile = convert(tile)
+                    result = consume(tile)
+                else:
+                    tile = load(x)
+                    result = consume(tile)
+                return result
+        """
+        tree = ast.parse(self._transform(source))
+        branch = next(node for node in ast.walk(tree) if isinstance(node, ast.If))
+        assert ast.unparse(branch.body[-1]) == "result = consume(tile_v1)"
+        assert ast.unparse(branch.orelse[-1]) == "result = consume(tile)"
+
+    def test_nested_branch_publishes_selected_result(self):
+        source = """
+            def f(first, second):
+                if first:
+                    result = 4
+                elif second:
+                    result = 1
+                    if True:
+                        result = result + 1
+                else:
+                    result = 3
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](True, False) == 4
+        assert namespace["f"](False, True) == 2
+        assert namespace["f"](False, False) == 3
+
+    def test_dead_guard_does_not_read_empty_sibling_loop_local(self):
+        source = """
+            def f():
+                for i in range(0):
+                    value = 1
+                for j in range(1):
+                    if False:
+                        value = value + 1
+                return 42
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"]() == 42
+
     def test_single_for_loop_carried_unchanged(self):
         """A single for loop with loop-carried variable is NOT renamed."""
         src = """
@@ -3974,6 +4026,47 @@ def test_runtime_condition_remains_an_ir_branch():
     tree = ast.parse("if count == 2:\n    x = 1\nelse:\n    x = 3\n")
     transformed = BodyTransformer({}, set(), param_names=["count"]).visit(tree)
     assert any(isinstance(node, ast.If) for node in ast.walk(transformed))
+
+
+def test_selected_guard_allows_local_tile_cast():
+    """A selected arm in a kernel may rebind a fresh local to a different dtype."""
+
+    @pl.jit
+    def convert(
+        x: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.InOut[pl.Tensor[[128, 128], pl.FP16]],
+        cast_fp16: pl.constexpr,
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            tile = pl.load(x, [0, 0], [128, 128])
+            if cast_fp16:
+                tile = pl.cast(tile, pl.FP16)
+            pl.store(tile, [0, 0], out)
+        return out
+
+    program = convert.specialize(cast_fp16=True)
+    assert program.get_function("convert") is not None
+
+
+def test_selected_guard_allows_loop_local_tile_cast():
+    """A tile first defined in a selected arm is local to each loop iteration."""
+
+    @pl.jit
+    def convert(
+        x: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.InOut[pl.Tensor[[128, 128], pl.FP16]],
+        enabled: pl.constexpr,
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            for i in pl.range(2):
+                if enabled:
+                    tile = pl.load(x, [i * 64, 0], [64, 128])
+                tile = pl.cast(tile, pl.FP16)
+                pl.store(tile, [i * 64, 0], out)
+        return out
+
+    program = convert.specialize(enabled=True)
+    assert program.get_function("convert") is not None
 
 
 def test_decisive_boolean_operand_prunes_before_shape_check():
