@@ -194,9 +194,9 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       //   - kAttrArgDirections             -> vector<ArgDirection>
       //   - kAttrArgDirectionOverrides     -> vector<int32_t>
       //   - kSimtBlockDimsAttr            -> vector<int32_t> (derived helper metadata)
-      //   - kAttrResourceDeps /
-      //     kAttrManualDepEdges /
+      //   - kAttrManualDepEdges /
       //     kAttrCompilerManualDepEdges /
+      //     kAttrResourceDeps /
       //     kAttrArgDirOverrideVars /
       //     kAttrDumpVars                  -> vector<VarPtr>
       // Inferring from the first element would silently accept mismatched
@@ -217,9 +217,8 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
           idxs.push_back(static_cast<int32_t>(v));
         }
         kwargs.emplace_back(key, std::move(idxs));
-      } else if (key == kAttrResourceDeps || key == kAttrManualDepEdges ||
-                 key == kAttrCompilerManualDepEdges || key == kAttrArgDirOverrideVars ||
-                 key == kAttrDumpVars) {
+      } else if (key == kAttrManualDepEdges || key == kAttrCompilerManualDepEdges ||
+                 key == kAttrResourceDeps || key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
         std::vector<VarPtr> vars;
         for (auto elem : seq) {
           if (!nb::isinstance<Var>(elem)) {

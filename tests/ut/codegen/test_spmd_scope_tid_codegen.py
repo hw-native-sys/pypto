@@ -740,39 +740,6 @@ class TestSpmdScopeTaskIdCodegen:
         assert hbg.count("params_t0.launch_spec.set_phase_anchor(true);") == 1
 
 
-@pytest.mark.parametrize(("scope", "capture"), [("spmd", False), ("spmd", True), ("cluster_spmd", False)])
-def test_dispatch_scope_hoists_scalar_argument_conversions(tmp_path, scope, capture):
-    """A dispatch wrapper must receive scalar conversions as caller inputs."""
-    backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910)
-    call = "out = self.kernel(src, out, count)"
-    binding = " as done" if capture else ""
-    launch = f"with pl.spmd(2){binding}:\n            " + call
-    if scope == "cluster_spmd":
-        launch = f"with pl.cluster(){binding}:\n            with pl.spmd(2):\n                " + call
-    program = pl.parse_program(f"""@pl.program
-class ScalarDispatch:
-    @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, src: pl.Tensor[[16, 128], pl.FP32],
-               out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INT32]):
-        tile = pl.load(src, [0, 0], [16, 128])
-        return pl.store(pl.add(tile, pl.cast(count, pl.FP32)), [0, 0], out)
-
-    @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, src: pl.Tensor[[16, 128], pl.FP32],
-             out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INDEX]):
-        {launch}
-        return out
-""")
-    try:
-        compile_program(program, output_dir=str(tmp_path), skip_ptoas=True)
-        cpp = next((tmp_path / "orchestration").glob("*.cpp")).read_text()
-        assert "static_cast<int32_t>(count)" in cpp
-        assert "rt_submit_aiv_task" in cpp
-    finally:
-        backend.reset_for_testing()
-
-
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_calendar_resource_predecessor_is_separate_from_completion(tmp_path, ascend_backend):
     """A protected Mesh must not become a completion prerequisite of Gather."""
@@ -797,8 +764,6 @@ def test_calendar_resource_predecessor_is_separate_from_completion(tmp_path, asc
             return out
 
     pipeline = TestSpmdScopeTaskIdCodegen
-    # Exercise the normal round-trip instruments and binary serialization
-    # before selecting the backend at code generation.
     outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(P))
     clustered = passes.outline_cluster_scopes()(outlined)
     transformed = passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(clustered))
@@ -815,7 +780,6 @@ def test_calendar_resource_predecessor_is_separate_from_completion(tmp_path, asc
         other = "deps" if deps == "resource_deps" else "resource_deps"
         assert f"params_t2_{other}[params_t2_{other}_count++] = {alias[1]};" not in code
 
-    # Compile the resource dependency call against the actual A5 orchestration headers.
     main_cpp = tmp_path / "main.cpp"
     main_cpp.write_text(code)
     _assert_orchestration_compiles(main_cpp, arch="a5")
@@ -853,3 +817,36 @@ class Program:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(("scope", "capture"), [("spmd", False), ("spmd", True), ("cluster_spmd", False)])
+def test_dispatch_scope_hoists_scalar_argument_conversions(tmp_path, scope, capture):
+    """A dispatch wrapper must receive scalar conversions as caller inputs."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+    call = "out = self.kernel(src, out, count)"
+    binding = " as done" if capture else ""
+    launch = f"with pl.spmd(2){binding}:\n            " + call
+    if scope == "cluster_spmd":
+        launch = f"with pl.cluster(){binding}:\n            with pl.spmd(2):\n                " + call
+    program = pl.parse_program(f"""@pl.program
+class ScalarDispatch:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, src: pl.Tensor[[16, 128], pl.FP32],
+               out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INT32]):
+        tile = pl.load(src, [0, 0], [16, 128])
+        return pl.store(pl.add(tile, pl.cast(count, pl.FP32)), [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, src: pl.Tensor[[16, 128], pl.FP32],
+             out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INDEX]):
+        {launch}
+        return out
+""")
+    try:
+        compile_program(program, output_dir=str(tmp_path), skip_ptoas=True)
+        cpp = next((tmp_path / "orchestration").glob("*.cpp")).read_text()
+        assert "static_cast<int32_t>(count)" in cpp
+        assert "rt_submit_aiv_task" in cpp
+    finally:
+        backend.reset_for_testing()

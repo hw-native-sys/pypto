@@ -727,14 +727,13 @@ void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const
 
 void OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::string& task_var) {
   const std::string deps_arr = task_var + "_deps";
-  const std::string deps_cnt = deps_arr + "_count";
+  const std::string deps_cnt = task_var + "_deps_count";
   if (EmitDependencyArray(call, GetDependencyEdges(call), deps_arr, deps_cnt)) {
     EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_cnt + ");");
   }
 }
 
-// Both edge kinds support scalar ids, array carries and invalid optional slots.
-// Keep the emitted-name set local to one array: an id may occur in both.
+// Deduplicate each list separately because a TaskId may appear in both.
 bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, const std::vector<DepEdge>& edges,
                                                    const std::string& deps_arr, const std::string& deps_cnt) {
   const size_t dep_capacity = CountManualDeps(edges, call);

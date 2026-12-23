@@ -541,7 +541,7 @@ def test_scope_predicate_for_form():
 
 @pytest.mark.parametrize("deps_src", ["", "resource_deps=[g_tid], "])
 def test_scope_predicate_operand_producer_must_be_in_deps(deps_src):
-    """A placement edge cannot establish visibility of the predicate tensor."""
+    """Same contract as the call form: omitting deps= is caught."""
     with pytest.raises(ParserSyntaxError, match="produced by the task"):
         _scope_program("rc[0, 0] > 0", deps_src=deps_src)
 

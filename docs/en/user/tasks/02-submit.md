@@ -17,10 +17,12 @@ written, not by preference:
 | -------- | ------------ | -------------- |
 | `with pl.at(level=..., deps=[...]) as tid:` | `@pl.jit` and `@pl.function` | An inline region |
 | `with pl.spmd(n, deps=[...]) as tid:` | `@pl.jit` and `@pl.function` | An inline multi-block region |
-| `result, tid = pl.submit(kernel, ...)` | `@pl.jit` and `@pl.program` | A pre-declared kernel |
+| `result, tid = pl.submit(self.kernel, ...)` | `@pl.program` classes only | A pre-declared kernel |
 
-The scope forms bind a TaskId with `as`. Both `pl.submit` and `pl.spmd_submit` return one.
-In `@pl.jit`, pass the kernel by name. In a `@pl.program` class, pass `self.kernel`.
+The two scope forms bind the TaskId with `as`; `pl.submit` returns it. `pl.submit` requires
+its callee to be written as `self.<kernel>` — a method of the enclosing `@pl.program` class
+— so it is not reachable from a `@pl.jit` function, where kernels are plain module-level
+functions. All three feed the same `deps=` machinery.
 
 **Explicit edges are not tied to manual scope.** `deps=` composes with automatic tracking —
 the final wait set is the union of both — so an explicit edge is perfectly at home in an
@@ -82,17 +84,17 @@ with pl.spmd(4, name_hint="stage2", deps=[first]) as second:
     ...
 ```
 
-All three `pl.spmd` forms accept `deps=`, `resource_deps=`, `predicate=` and
-`allow_early_resolve=`. Use `as tid` when a later task needs this TaskId.
+It accepts `deps=`, `predicate=` and `allow_early_resolve=`, which makes it the one inline
+form that carries a dispatch predicate.
+
+All three forms take `deps=` and `resource_deps=`. Binding with `as` is what gives you *this* dispatch's TaskId,
+so you only need it when a later task must reference this one — `with pl.spmd(4, deps=[...]):`
+and `for i in pl.spmd(4, deps=[...]):` declare edges just as well without naming themselves.
 
 ### Resource dependencies on A5
 
 With `runtime="host_build_graph"` on A5, use `resource_deps=` on standalone
 `pl.spmd`, `pl.submit` or `pl.spmd_submit` when a task may hold a core while waiting for a peer.
-
-`pl.submit` and `pl.spmd_submit` now reserve `resource_deps=` for dispatch.
-If a JIT kernel has a parameter named `resource_deps`, pass it positionally.
-For example, change `pl.submit(kernel, x, out, resource_deps=32)` to `pl.submit(kernel, x, out, 32)`.
 
 ```python
 with pl.spmd(TP_SIZE, name_hint="engram_allgather",
@@ -104,27 +106,33 @@ Gather waits for local publication through `deps=[published]`. It can overlap wi
 the previous Mesh named by `comm_ready`. The scheduler lets that Mesh and its
 prerequisites make progress even if Gather blocks. Resource edges add no device
 wait, provide no data visibility guarantee and leave tensor lifetimes unchanged. Keep
-predicate producers in `deps=`. `sync_start` still controls whether all blocks launch together.
+predicate producers in `deps=`.
 
 Both endpoints must be ordinary kernels in the same Calendar phase on the same device.
 Only name earlier tasks. Graph calls, recorded Graph bodies, dummy barriers and L3
 HOST submissions do not support resource edges. When an SPMD launch has zero blocks,
 its completion handle still carries the launch's dependencies. Codegen omits that
 handle from the resource list because the empty launch occupies no cores.
-Empty lists, `None` entries and
-invalid loop seeds contribute no edges. When no valid resource TaskId remains,
-the task uses ordinary submission. Keep resource edges fixed for each
-[`outer_calendar_hash`](../execution/01-run.md). The model must match sends and
+Empty lists, `None` entries and invalid loop seeds contribute no edges. When no valid
+resource TaskId remains, the task uses ordinary submission. Keep resource edges fixed for
+each [`outer_calendar_hash`](../execution/01-run.md). The model must match sends and
 receives across ranks and reset signals before reuse.
+
+On `pl.submit` and `pl.spmd_submit`, pass any kernel parameter named `resource_deps`
+positionally because the keyword is reserved for dispatch.
 
 ### `pl.submit`
 
-In a `@pl.jit` function, dispatch a named kernel with optional launch settings.
+For programs written as a `@pl.program` class with pre-declared kernels:
 
 ```text
-result, tid = pl.submit(kernel, *kernel_args, deps=[...], resource_deps=[...],
-                        dumps=[...], allow_early_resolve=False, timing_slot=N, predicate=(...))
+result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], resource_deps=[...], dumps=[...],
+                        allow_early_resolve=False, timing_slot=N, predicate=(...))
 ```
+
+The positional slots after the callee are the kernel's own arguments; everything else is an
+optional keyword. The callee **must** be written `self.<kernel>` — any other expression is a
+parse error.
 
 Pass every callee parameter explicitly, including `Out` tensors. Allocate temporary outputs with
 `pl.create_tensor(...)`. Omitting a trailing `Out` parameter raises a parser arity error.
@@ -224,7 +232,7 @@ like any other. See [Control Flow](../language/02-control-flow.md).
 
 | Symptom | Likely cause | Fix |
 | ------- | ------------ | --- |
-| **Unsupported resource dependency** | A non-A5 or non-HBG dispatch | Use an ordinary A5 Host Build Graph kernel task |
+| **`pl.submit(...) first argument must be a self.<kernel> method reference`** | `pl.submit` used in a `@pl.jit` function | Use `with pl.at(..., deps=[...]) as tid:` — or `with pl.spmd(n, deps=[...]) as tid:` for a multi-block dispatch |
 | **`pl.submit is a DSL parser construct and cannot be called directly`** | Used outside a decorated function body | Move it inside the decorated body |
 | **`unpacks 1 result value(s) but kernel returns 0`** | The kernel writes an `Out` parameter and declares no return type | Unpack only what the kernel returns, or give it a return type |
 | **`deps= entries must be a TaskId variable`** | A TaskId reached by indexing a flat submit result | Bind the TaskId to its own name and pass that |

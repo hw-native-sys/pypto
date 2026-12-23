@@ -957,7 +957,7 @@ class ScopeParser:
             f"pl.spmd() got unexpected keyword argument '{kw.arg}'",
             span=self.services.span_tracker.get_span(anchor),
             hint="Supported keywords: 'sync_start', 'name_hint', 'optimizations', 'deps', "
-            "'resource_deps', 'dumps', 'allow_early_resolve', 'predicate'",
+            "'resource_deps', 'allow_early_resolve', 'predicate'",
         )
 
     def parse_spmd_kwargs(

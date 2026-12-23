@@ -1015,8 +1015,8 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
 /// Emit an explicit `MixedKernels{INVALID, id, id}` instead: two active AIV slots
 /// make it a MIX-shape task, so the scheduler places both lanes of one cluster
 /// under the same block_idx and gives them sub_block_id 0 and 1. The cluster's AIC
-/// core is simply unused. Resource edges use the same MixedKernels ABI even
-/// for a single lane. The unused kernel IDs keep their original invalid values.
+/// core is simply unused. Non-dual-AIV kernels keep `rt_submit_{aic,aiv}_task`,
+/// which dispatches across independent cores, unless resource edges require `MixedKernels`.
 OrchestrationStmtCodegen::SubmitEmission OrchestrationStmtCodegen::BuildSingleKernelSubmit(
     const CallPtr& call, CoreType core_type, const FunctionPtr& kernel_func, int func_id,
     const std::string& task_var) {
@@ -1029,7 +1029,6 @@ OrchestrationStmtCodegen::SubmitEmission OrchestrationStmtCodegen::BuildSingleKe
   const std::string lanes = core_type == CoreType::CUBE
                                 ? id + ", INVALID_KERNEL_ID, INVALID_KERNEL_ID"
                                 : "INVALID_KERNEL_ID, " + id + ", " + (dual ? id : "INVALID_KERNEL_ID");
-  // Preserve the ordinary dispatch path if all optional predecessors are invalid.
   return {dual ? "rt_submit_task(" + mixed_var + ", " + task_var + ")" : single,
           {"MixedKernels " + mixed_var + " = {" + lanes + "};"},
           mixed_var};

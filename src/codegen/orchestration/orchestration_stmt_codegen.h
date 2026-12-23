@@ -78,7 +78,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
  public:
   using ManualTaskIdBinding = std::variant<int, std::string, std::vector<std::string>>;
 
-  /// User-written completion and resource edges must resolve to a visible TaskId.
+  /// Only compiler-derived edges may be dropped when a TaskId is out of scope.
+  /// See ``ResolveDepEdgeBinding``.
   enum class DepKind { Completion, Compiler, Resource };
   struct DepEdge {
     ir::VarPtr var;
@@ -676,7 +677,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, ArrayPhiBinding> pending_array_phis_;
   std::unordered_map<const ir::Var*, DynamicTaskIdCollection> dynamic_task_id_collections_;
   bool needs_vector_include_ = false;
-  // Name of the per-invocation set, only if an empty SPMD result reaches resource_deps.
+  // Empty SPMD completions are valid for deps but excluded from resource_deps.
   std::string empty_launch_ids_;
   /// Names of mutable Tensor values declared in each generated C++ block.
   /// Tuple-output alias emission must avoid redeclaring names already declared

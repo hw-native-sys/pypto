@@ -328,7 +328,7 @@ class LaunchSpecStamper : public IRMutator {
 };
 
 /// Assert no ``Submit`` inside a Group / Spmd wrapper body carries a dispatch
-/// predicate. Applied to every wrapper in the resulting program — freshly
+/// predicate or resource dependencies. Applied to every wrapper in the resulting program — freshly
 /// outlined here, or already declared by the input program.
 ///
 /// A ``with pl.at(level=pl.Level.CORE_GROUP, predicate=...):`` nested inside
