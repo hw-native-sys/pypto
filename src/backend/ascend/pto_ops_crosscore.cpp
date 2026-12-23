@@ -1054,8 +1054,19 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     auto& codegen = AsPto(codegen_base);
     CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
         << "A resident L1 update requires the PyPTO or DSA_RP memory planner to bind its shared address";
-    const auto addr = codegen.NewTemp();
+    auto addr = codegen.NewTemp();
     codegen.Emit(addr + " = arith.extui " + codegen.GetExprAsCode(op->args_[0]) + " : i32 to i64");
+    if (op->args_.size() == 3) {
+      auto offset = As<ir::ConstInt>(op->args_[2]);
+      INTERNAL_CHECK_SPAN(offset && offset->value_ >= 0, op->span_) << "Expected static Mat byte_offset";
+      if (offset->value_ != 0) {
+        const auto delta = codegen.NewTemp();
+        const auto effective = codegen.NewTemp();
+        codegen.Emit(delta + " = arith.constant " + std::to_string(offset->value_) + " : i64");
+        codegen.Emit(effective + " = arith.addi " + addr + ", " + delta + " : i64");
+        addr = effective;
+      }
+    }
     const auto type = codegen.GetCurrentResultTileBufTypeString();
     auto [rows, cols] = codegen.GetCurrentResultTpopValidShapeOperands(/*include_full_extent=*/true);
     auto line = codegen.GetCurrentResultTarget() + " = pto.alloc_tile addr = " + addr;

@@ -58,6 +58,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -3354,6 +3355,9 @@ Pass ExpandMixedKernel() {
 
     auto expanded = std::make_shared<Program>(new_functions, program->name_, program->span_);
     cross_core_pipe::ValidateGmFifoContracts(expanded);
+    // Validate after Group specialization has rewritten peer names. This contract
+    // must hold even when optional property verification is disabled.
+    cross_core_pipe::ValidateReservedMatBindings(expanded);
     return expanded;
   };
 

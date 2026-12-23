@@ -39,6 +39,7 @@
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -443,6 +444,7 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
     return {lifetimes, {}};
   }
   const auto allocation_sizes = memref_collectors::CollectAllocSizes(func_body);
+  const auto reserved = cross_core_pipe::CollectReservedMatBases(func_body);
 
   // Step 2: Build MemRef sharing groups (keyed by base_ Ptr identity)
   std::map<const Var*, std::vector<VarPtr>> memref_groups;
@@ -484,6 +486,7 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
       continue;
     }
 
+    if (reserved.count((*tile_type->memref_)->base_.get())) continue;
     std::vector<VarPtr> sharing_group;
     if (var_sharing_groups.count(var)) {
       sharing_group = var_sharing_groups[var];

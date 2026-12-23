@@ -835,6 +835,11 @@ std::string TileStorageEmitter::GetCurrentResultTileBufTypeString() const {
   }
   if (current_result_tile_type_) {
     if (const auto& memref = current_result_tile_type_->memref_) {
+      // A reserved Mat base is untyped and may back several different views.
+      // Before a subview defines its SSA value, use its own descriptor.
+      if (tile_storage_plan_ && tile_storage_plan_->IsReservedMat(current_result_tile_type_)) {
+        return GetTileBufTypeStringFromTileType(current_result_tile_type_);
+      }
       return GetTileBufTypeString((*memref)->base_.get());
     }
   }

@@ -42,6 +42,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
 #include "pypto/ir/transforms/utils/tile_slot_schedule.h"
 #include "pypto/ir/type.h"
@@ -210,7 +211,8 @@ class TileStoragePlanner : public ir::IRVisitor {
   void VisitStmt_(const ir::AssignStmtPtr& op) override {
     if (auto tile = ir::GetTileTypeWithMemRef(op->var_->GetType())) {
       if (check_dtype_) check_dtype_(tile->dtype_);
-      RecordAssignment(op, tile);
+      // The bind op emits a separate descriptor at the reservation SSA address.
+      if (!plan_.IsReservedMat(tile)) RecordAssignment(op, tile);
     }
     IRVisitor::VisitStmt_(op);
   }
@@ -239,7 +241,7 @@ class TileStoragePlanner : public ir::IRVisitor {
   void VisitExpr_(const ir::VarPtr& var) override {
     if (iter_arg_ids_.count(var->UniqueId())) return;
     const auto tile = ir::GetTileTypeWithMemRef(var->GetType());
-    if (!tile) return;
+    if (!tile || plan_.IsReservedMat(tile)) return;
     auto [it, first] = plan_.memref_to_tile_type.try_emplace(ir::GetDefinedMemRef(tile)->base_.get(), tile);
     // Retain the original validity (e.g. a load), but inherit fillpad's padding.
     if (!first && tile->tile_view_ && tile->tile_view_->pad != ir::PadValue::null) {
@@ -338,7 +340,11 @@ TileStoragePlan PrepareTileStorage(const ir::Function& func, bool emit_tile_addr
     plan.param_tile_allocs.emplace(param.get(), PlanTileAllocSpec(tile, false, false, nullptr, &param->span_,
                                                                   /*validate_extents=*/false));
   }
-  if (func.body_) TileStoragePlanner(plan, mx_scale_payloads, check_dtype).VisitStmt(func.body_);
+  if (func.body_) {
+    TileStoragePlanner planner(plan, mx_scale_payloads, check_dtype);
+    plan.reserved_mat_bases = ir::cross_core_pipe::CollectReservedMatBases(func.body_);
+    planner.VisitStmt(func.body_);
+  }
   return plan;
 }
 

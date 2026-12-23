@@ -329,6 +329,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/core_affinity.cpp
     src/ir/transforms/utils/core_side_ops.cpp
     src/ir/transforms/utils/cross_core_pipe.cpp
+    src/ir/transforms/utils/reserved_mat.cpp
     src/ir/transforms/utils/deep_clone_utils.cpp
     src/ir/transforms/utils/dead_code_elimination.cpp
     src/ir/transforms/utils/direction_abi.cpp

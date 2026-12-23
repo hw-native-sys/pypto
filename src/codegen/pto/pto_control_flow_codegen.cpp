@@ -326,7 +326,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // copying into a common allocation would require an illegal L0 move.
         const bool matrix_handle = !emit_tile_addr_ && (tile_type->memory_space_ == ir::MemorySpace::Left ||
                                                         tile_type->memory_space_ == ir::MemorySpace::Right);
-        if (!tile_type->memref_ || matrix_handle) {
+        if (!tile_type->memref_ || matrix_handle || tile_storage_emitter_->Plan().IsReservedMat(tile_type)) {
           // If both arms yield the same already-bound descriptor, it dominates
           // the join. Keep its TPOP provenance and runtime valid shape so a
           // subsequent dynamic view can replay directly from that descriptor.
@@ -768,7 +768,8 @@ std::vector<size_t> PTOCodegen::PrepareLoopCarries(const ir::LoopStmt& loop) {
       }
       RegisterCommCtxFor(iter_arg, comm_ctx);
       RegisterCommCtxFor(return_var, comm_ctx);
-    } else if (auto tile_type = ir::GetTileTypeWithMemRef(type)) {
+    } else if (auto tile_type = ir::GetTileTypeWithMemRef(type);
+               tile_type && !tile_storage_emitter_->Plan().IsReservedMat(tile_type)) {
       const auto memref = ir::GetDefinedMemRef(tile_type);
       tile_storage_emitter_->BindVarToMemRef(iter_arg, memref->base_.get());
       tile_storage_emitter_->BindVarToMemRef(return_var, memref->base_.get());

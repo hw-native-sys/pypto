@@ -386,6 +386,35 @@ def assemble(
     return Tile(expr=call_expr)
 
 
+def from_buffer(
+    buffer: Ptr,
+    shape: Sequence[int],
+    dtype: DataType,
+    *,
+    byte_offset: IntLike = 0,
+) -> Tile:
+    """Borrow a Tile view into an A5 L1 reservation.
+
+    Views may overlap. Each must fit independently
+    and use the same physical row count. Different dtypes reinterpret the
+    underlying bytes. Binding performs no allocation, transfer or synchronization.
+    Order conflicting accesses explicitly and keep FIFO storage separate.
+
+    Args:
+        buffer: Ptr from an AIC reserve_buffer or its AIV import_peer_buffer.
+        shape: Static positive rank-2 physical shape consisting of whole NZ fractals.
+        dtype: Element type of this view.
+        byte_offset: Static non-negative byte offset aligned for Mat storage.
+
+    Returns:
+        A Tile descriptor borrowing the reservation.
+    """
+    if not isinstance(buffer, Ptr):  # pyright: ignore[reportUnnecessaryIsInstance]  # DSL input validation
+        raise TypeError("tile.from_buffer requires a named pl.Ptr reservation")
+    offset = byte_offset.unwrap() if isinstance(byte_offset, Scalar) else byte_offset
+    return Tile(expr=_ir_ops.from_buffer(buffer.unwrap(), shape, dtype, byte_offset=offset))
+
+
 def mark_remote_written(tile: Tile) -> Call:
     """Declare the valid region of a Vec tile initialized by a completed peer write.
 

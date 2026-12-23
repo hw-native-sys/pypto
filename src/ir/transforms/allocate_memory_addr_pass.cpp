@@ -59,6 +59,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
+#include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -137,6 +138,15 @@ std::string ReservedBytesNote(const ReserveBufferResolution& resolution, MemoryS
         "tile that crosses the cube/vector boundary";
   }
   return note;
+}
+
+void CheckSpaceCapacity(const FunctionPtr& func, const ReserveBufferResolution& resolution, MemorySpace space,
+                        uint64_t used) {
+  if (!backend::BackendConfig::IsConfigured()) return;
+  const auto limit = backend::GetBackend()->GetMemSize(space);
+  CHECK_SPAN(limit == 0 || used <= limit, func->span_)
+      << MemorySpaceToString(space) << " buffer usage (" << used << " bytes) exceeds platform limit ("
+      << limit << " bytes)" << ReservedBytesNote(resolution, space, func->name_);
 }
 
 class StripPipelineMembershipMutator : public IRMutator {
@@ -396,10 +406,14 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     const std::vector<MemRefWithSpace>& memrefs, const ReserveBufferResolution& reserve_resolution,
     const MemoryAllocatorPolicy& policy, const std::map<const Var*, uint64_t>& reserved_alloc_sizes,
     const RelativeMemRefOffsets& relative_offsets, const std::set<const Var*>& mx_bases,
-    const std::string& func_name) {
+    const FunctionPtr& func) {
   const ReservedEndBySpace& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
-  // Group MemRefs by memory space
+  // A reservation contributes to the footprint even when no private MemRef
+  // follows it. In that case the initial cursor is already the high-water mark.
   std::unordered_map<MemorySpace, std::vector<MemRefPtr>> space_to_memrefs;
+  for (const auto& entry : reserved_end_by_space) {
+    space_to_memrefs.try_emplace(entry.first);
+  }
   for (const auto& [memref, memory_space] : memrefs) {
     space_to_memrefs[memory_space].push_back(memref);
   }
@@ -494,13 +508,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     // being constant. Reconstructing it downstream from the addressed tiles cannot
     // do either: a slot nobody binds leaves no MemRef to see, and a runtime slot
     // index leaves no constant to add up.
-    if (backend::BackendConfig::IsConfigured()) {
-      const uint64_t limit = backend::GetBackend()->GetMemSize(space);
-      const uint64_t used = footprint.HighWater();
-      CHECK(limit == 0 || used <= limit)
-          << MemorySpaceToString(space) << " buffer usage (" << used << " bytes) exceeds platform limit ("
-          << limit << " bytes)" << ReservedBytesNote(reserve_resolution, space, func_name);
-    }
+    CheckSpaceCapacity(func, reserve_resolution, space, footprint.HighWater());
   }
 
   // Sort by byte_offset (ascending order) so alloc statements are in address order.
@@ -534,8 +542,14 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
 
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
-    const ReservedEndBySpace& reserved_end_by_space, const std::vector<MemRefWithSpace>& memrefs,
+    const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
     const RelativeMemRefOffsets& relative_offsets) {
+  // DSA-RP requires valid reserved ranges as input and only builds pools for
+  // live intervals. Validate every reservation before the empty-plan return.
+  const auto& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
+  for (const auto& [space, end] : reserved_end_by_space) {
+    CheckSpaceCapacity(func, reserve_resolution, space, end);
+  }
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
@@ -625,13 +639,16 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 
   // Step 2: Collect all unique MemRef objects from TileType variables
   auto memrefs = memref_collectors::CollectMemRefsWithSpace(func->body_);
+  const auto reserved = cross_core_pipe::CollectReservedMatBases(func->body_);
+  memrefs.erase(std::remove_if(memrefs.begin(), memrefs.end(),
+                               [&](const auto& entry) { return reserved.count(entry.first->base_.get()); }),
+                memrefs.end());
   const RelativeMemRefOffsets relative_offsets = FoldRelativeMemRefOffsets(memrefs, func->body_);
 
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
   std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
   if (planner == MemoryPlanner::DsaRP) {
-    memref_pairs =
-        PlanWithDsaRP(func, *policy, reserve_resolution.reserved_end_by_space, memrefs, relative_offsets);
+    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets);
   } else {
     // Multi-slot compiler pools also reserve more than a single member window;
     // their full capacity survives reuse without acquiring pinned ownership.
@@ -647,7 +664,7 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
     }
     memref_pairs =
         AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
-                                memref_collectors::CollectMxFp8Bases(func->body_), func->name_);
+                                memref_collectors::CollectMxFp8Bases(func->body_), func);
   }
 
   if (memref_pairs.empty() && reserve_resolution.resolved_bases.empty()) {
@@ -707,7 +724,8 @@ namespace {
  */
 class AllocatedMemoryAddrVerifier : public IRVisitor {
  public:
-  explicit AllocatedMemoryAddrVerifier(std::vector<Diagnostic>& diagnostics) : diagnostics_(diagnostics) {}
+  AllocatedMemoryAddrVerifier(std::vector<Diagnostic>& diagnostics, const StmtPtr& body)
+      : diagnostics_(diagnostics), reserved_(cross_core_pipe::CollectReservedMatBases(body)) {}
 
   void VisitVarLike_(const VarPtr& op) override {
     if (!op || !op->GetType()) return;
@@ -716,6 +734,7 @@ class AllocatedMemoryAddrVerifier : public IRVisitor {
       auto memory_space = tile_type->GetMemorySpace();
       INTERNAL_CHECK_SPAN(memory_space.has_value(), op->span_)
           << "TileType with MemRef must have memory_space for address verification";
+      if (reserved_.count((*tile_type->memref_)->base_.get())) return;
       CheckMemRefAddr(tile_type->memref_.value(), *memory_space, op->name_hint_, op->span_);
     }
   }
@@ -726,6 +745,7 @@ class AllocatedMemoryAddrVerifier : public IRVisitor {
 
  private:
   std::vector<Diagnostic>& diagnostics_;
+  std::set<const Var*> reserved_;
   std::set<const MemRef*> seen_;
   std::unordered_map<MemorySpace, uint64_t> high_water_;
 
@@ -781,7 +801,7 @@ class AllocatedMemoryAddrPropertyVerifierImpl : public PropertyVerifier {
     for (const auto& [gv, func] : program->functions_) {
       if (!func || !func->body_) continue;
 
-      AllocatedMemoryAddrVerifier verifier(diagnostics);
+      AllocatedMemoryAddrVerifier verifier(diagnostics, func->body_);
       verifier.VisitStmt(func->body_);
 
       if (!be) continue;

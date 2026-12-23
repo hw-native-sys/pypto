@@ -2287,6 +2287,41 @@ def _group_memory_planner(
     return default
 
 
+def _check_reserved_mat_events(members: list[_ir_core.Function], cpp: str) -> None:
+    """Check static intra-block events against the flag bases assigned by PTOAS."""
+    if "TPipe<" not in cpp:
+        return
+    bindings = frozenset({_ir_core.get_op("tile.bind_reserved_mat").name})
+    if not any(_function_uses_ops(func, bindings) for func in members):
+        return
+
+    # Only EmitC has the final flag_base. Ignore uses in template arguments
+    # and ordinary intra-core set_flag/wait_flag, which have a separate namespace.
+    flags: dict[int, int] = {}
+    for base, direction in re.findall(
+        r"^\s*auto \w+ = TPipe<(\d+),\s*Direction::DIR_(C2V|V2C|BOTH),", cpp, re.MULTILINE
+    ):
+        start = int(base)
+        for event in range(start, start + (4 if direction == "BOTH" else 2)):
+            flags[event] = flags[event + 16] = start
+
+    def check_event(op: _ir_core.Call) -> bool:
+        event = op.kwargs.get("event_id")
+        if op.args and isinstance(op.args[0], _ir_core.ConstInt):
+            event = op.args[0].value
+        if event in flags:
+            raise ValueError(
+                f"{op.op.name} event {event} conflicts with TPipe flag_base={flags[event]} at {op.span}"
+            )
+        return False
+
+    events = frozenset(
+        _ir_core.get_op(name).name for name in ("system.set_intra_block", "system.wait_intra_block")
+    )
+    for func in members:
+        _function_uses_ops(func, events, check_event)
+
+
 def _emit_group_output(
     result_files: dict[str, str],
     group_name: str,
@@ -2335,6 +2370,7 @@ def _emit_group_output(
             object_bytes = object_file.read()
         _emit_vpto_object(result_files, os.path.join("kernels", f"{group_name}.o"), object_bytes, output_dir)
         return
+    _check_reserved_mat_events(members, ptoas_cpp)
     group_uses_spmd = any(_uses_spmd_block_ops(f) for f in members)
     # Each member compiles the whole PTOAS translation unit, including the
     # sibling declarations that mention Simpler's session type.

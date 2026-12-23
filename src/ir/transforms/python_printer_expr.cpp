@@ -1135,6 +1135,9 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     need_comma = true;
   }
   for (const auto& [key, value] : op->kwargs_) {
+    if (key == "as_ptr" && (IsOp(op, "system.reserve_buffer") || IsOp(op, "system.import_peer_buffer"))) {
+      continue;
+    }
     if (has_physical_remote_tail && key == "allow_physical_tail_padding") continue;
     // Inside a live SplitAivScopeStmt region the per-op ``split=`` int on
     // aiv_shard/aic_gather is redundant: the region node's mode is the

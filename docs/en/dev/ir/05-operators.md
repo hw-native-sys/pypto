@@ -710,10 +710,13 @@ ID, the reference restores identity transport for that ID.
 
 | Operation | Args | Description | Kwargs |
 | --------- | ---- | ----------- | ------ |
-| `system.reserve_buffer` | 0 | Reserve named cross-core buffer (consumer side) | `name`, `size`, `base`* |
-| `system.import_peer_buffer` | 0 | Import buffer from peer function (producer side) | `name`, `peer_func` |
+| `system.reserve_buffer` | 0 | Reserve named cross-core buffer (consumer side) | `name`, `size`, `base`*, `as_ptr`* |
+| `system.import_peer_buffer` | 0 | Import buffer from peer function (producer side) | `name`, `peer_func`, `as_ptr`* |
+| `tile.bind_reserved_mat` | 3 | Bind a reserved Ptr, physical shape and byte offset as a borrowed A5 Mat view via `pl.tile.from_buffer`. | `dtype` |
 
-\* `base` defaults to `AUTO (-1)` for compiler-assigned address.
+\* `base` defaults to `AUTO (-1)` for compiler-assigned addresses. The optional internal
+`as_ptr` flag records a direct `pl.Ptr` assignment. Omit it for the default INT32 FIFO handle.
+The two-operand form of `tile.bind_reserved_mat` remains readable for legacy i32 IR at offset zero.
 
 In explicit JIT Groups, symbolic `peer_func` names resolve through inline wrappers
 around Group members and inside nested inline initializers. Each specialization of

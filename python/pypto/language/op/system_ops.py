@@ -15,7 +15,7 @@ lower to the same IR transfer ops, distinguished by their operand/result types.
 """
 
 from collections.abc import Sequence
-from typing import overload
+from typing import TYPE_CHECKING, overload
 
 from pypto.ir.op import system_ops as _ir_ops
 from pypto.ir.op.system_ops import (
@@ -707,38 +707,54 @@ def tpop_from_aiv(
     return Tile(expr=call)
 
 
-def reserve_buffer(*, name: str, size: int, base: int = AUTO, span: Span | None = None) -> Scalar:
-    """Reserve a named buffer for cross-core communication.
+if TYPE_CHECKING:
+    from typing_extensions import TypeVar
 
-    Args:
-        name: Buffer name for cross-core reference.
-        size: Buffer size in bytes.
-        base: Base address in local SRAM. Use AUTO (-1) to let the compiler
-              pick a non-conflicting address, or an explicit integer for
-              manual kernels.
-        span: Optional source span.
+    from ..typing import Ptr
 
-    Returns:
-        ``pl.Scalar[pl.INT32]`` wrapping the ``system.reserve_buffer`` IR call (PTO ``... -> i32``).
-    """
-    call = _ir_ops.reserve_buffer(name=name, size=size, base=base, span=span)
-    return Scalar(DataType.INT32, call)
+    _Result = TypeVar("_Result", Scalar, Ptr, default=Scalar)
 
+    def reserve_buffer(*, name: str, size: int, base: int = AUTO, span: Span | None = None) -> _Result: ...
+    def import_peer_buffer(*, name: str, peer_func: str = "", span: Span | None = None) -> _Result: ...
+else:
 
-def import_peer_buffer(*, name: str, peer_func: str = "", span: Span | None = None) -> Scalar:
-    """Import a buffer from a peer function in the same group.
+    def reserve_buffer(*, name: str, size: int, base: int = AUTO, span: Span | None = None) -> Scalar:
+        """Reserve a named buffer for cross-core communication.
 
-    Args:
-        name: Buffer name to import (must match peer's reserve_buffer name).
-        peer_func: Name of the peer function that owns the buffer. Omit it in
-            an automatically outlined mixed kernel to select the other member.
-        span: Optional source span.
+        In DSL functions a direct assignment annotated with ``pl.Ptr`` selects
+        storage for ``pl.tile.from_buffer``. FIFO calls default to INT32.
 
-    Returns:
-        ``pl.Scalar[pl.INT32]`` wrapping the ``system.import_peer_buffer`` IR call (PTO ``... -> i32``).
-    """
-    call = _ir_ops.import_peer_buffer(name=name, peer_func=peer_func, span=span)
-    return Scalar(DataType.INT32, call)
+        Args:
+            name: Buffer name for cross-core reference.
+            size: Buffer size in bytes.
+            base: Base address in local SRAM. Use AUTO (-1) to let the compiler
+                  pick a non-conflicting address, or an explicit integer for
+                  manual kernels.
+            span: Optional source span.
+
+        Returns:
+            ``pl.Scalar[pl.INT32]`` wrapping the ``system.reserve_buffer`` IR call (PTO ``... -> i32``).
+        """
+        call = _ir_ops.reserve_buffer(name=name, size=size, base=base, span=span)
+        return Scalar(DataType.INT32, call)
+
+    def import_peer_buffer(*, name: str, peer_func: str = "", span: Span | None = None) -> Scalar:
+        """Import a buffer from a peer function in the same group.
+
+        In DSL functions a direct assignment annotated with ``pl.Ptr`` selects
+        storage for ``pl.tile.from_buffer``. FIFO calls default to INT32.
+
+        Args:
+            name: Buffer name to import (must match peer's reserve_buffer name).
+            peer_func: Name of the peer function that owns the buffer. Omit it in
+                an automatically outlined mixed kernel to select the other member.
+            span: Optional source span.
+
+        Returns:
+            ``pl.Scalar[pl.INT32]`` wrapping the ``system.import_peer_buffer`` IR call (PTO ``... -> i32``).
+        """
+        call = _ir_ops.import_peer_buffer(name=name, peer_func=peer_func, span=span)
+        return Scalar(DataType.INT32, call)
 
 
 def task_invalid(*, span: Span | None = None) -> Scalar:

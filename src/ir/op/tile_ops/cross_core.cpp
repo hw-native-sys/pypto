@@ -706,19 +706,39 @@ REGISTER_OP("tile.bind_reserved_mat")
     .set_description("Bind a Mat descriptor to the base of a group L1 reservation")
     .set_op_category("CrossCoreOp")
     .add_argument("address", "Base returned by reserve_buffer or import_peer_buffer")
-    .add_argument("shape", "Physical Mat shape")
+    .add_argument("shape", "Static physical NZ Mat shape")
+    .add_argument("byte_offset", "Relative byte offset for Ptr bindings")
     .set_attr<DataType>("dtype")
     .set_output_memory(MemorySpace::Mat)
     .no_execution_memory_access()
     .f_deduce_type([](const auto& args, const auto& kwargs) -> TypePtr {
-      CHECK(args.size() == 2) << "tile.bind_reserved_mat requires a reservation address and shape";
+      CHECK(args.size() == 2 || args.size() == 3)
+          << "tile.bind_reserved_mat requires a reservation, shape and byte offset";
       const auto addr = As<ScalarType>(args[0]->GetType());
       const auto shape = As<MakeTuple>(args[1]);
-      CHECK(addr && addr->dtype_ == DataType::INT32 && shape && shape->elements_.size() == 2)
-          << "tile.bind_reserved_mat requires an i32 address and a rank-2 shape";
+      // The two-operand form is retained for previously generated internal IR.
+      CHECK(shape && shape->elements_.size() == 2) << "tile.bind_reserved_mat requires a rank-2 shape";
+      if (args.size() == 2) {
+        CHECK(addr && addr->dtype_ == DataType::INT32) << "Legacy Mat binding requires an i32 address";
+      } else {
+        CHECK(As<PtrType>(args[0]->GetType())) << "tile.from_buffer requires a pl.Ptr reservation";
+        const auto offset = As<ConstInt>(args[2]);
+        CHECK(offset && (offset->dtype().IsInt() || offset->dtype() == DataType::INDEX) &&
+              offset->value_ >= 0)
+            << "tile.from_buffer requires a non-negative static integer byte_offset";
+      }
       const auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", "tile.bind_reserved_mat");
-      return std::make_shared<TileType>(shape->elements_, dtype, std::nullopt, std::nullopt,
-                                        MemorySpace::Mat);
+      auto tile =
+          std::make_shared<TileType>(shape->elements_, dtype, std::nullopt, std::nullopt, MemorySpace::Mat);
+      const auto rows = As<ConstInt>(shape->elements_[0]);
+      const auto cols = As<ConstInt>(shape->elements_[1]);
+      CHECK_SPAN(rows && cols && rows->value_ > 0 && cols->value_ > 0, shape->span_)
+          << "tile.from_buffer requires a static positive rank-2 shape";
+      const auto alignment = tile_view_semantics::GetBoxedTileAlignment(*tile);
+      CHECK_SPAN(alignment && rows->value_ % alignment->rows == 0 && cols->value_ % alignment->cols == 0,
+                 shape->span_)
+          << "tile.from_buffer requires whole NZ fractals";
+      return tile;
     });
 
 REGISTER_OP("tile.tpush_to_aiv_direct")

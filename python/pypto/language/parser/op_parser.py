@@ -749,6 +749,34 @@ class OpParser:
             return cast("list[Any]", result)
         return self.callbacks.expression(value)
 
+    def parse_ptr_reservation(self, call: ast.Call) -> ir.Expr | None:
+        """Only a direct annotated reservation chooses a Ptr result."""
+        import pypto.language.op as pl_op  # noqa: PLC0415
+
+        func = call.func
+        if not isinstance(func, ast.Attribute) or func.attr not in ("reserve_buffer", "import_peer_buffer"):
+            return None
+        root = func.value
+        if isinstance(root, ast.Attribute) and root.attr == "system":
+            root = root.value
+        elif getattr(pl_op, func.attr, None) is not getattr(_dsl_system, func.attr):
+            return None
+        if not isinstance(root, ast.Name) or root.id != "pl":
+            return None
+        span = self.services.span_tracker.get_span(call)
+        args = [self.parse_op_positional_arg(arg) for arg in call.args]
+        kwargs = self.parse_op_kwargs(call)
+        attrs = self.attrs.parse_op_attrs(call)
+        try:
+            # Bind the public signature before adding the private IR selector.
+            bound = inspect.signature(getattr(_dsl_system, func.attr)).bind(*args, **kwargs)
+            bound.apply_defaults()
+            bound.arguments.pop("span")
+            result = ir.create_op_call(f"system.{func.attr}", [], {**bound.arguments, "as_ptr": True}, span)
+        except (TypeError, ValueError) as exc:
+            raise InvalidOperationError(f"pl.system.{func.attr}: {exc}", span=span) from exc
+        return self.attrs.attach_op_attrs(result, attrs)
+
     def dispatch_op(
         self,
         module: Any,
@@ -984,10 +1012,28 @@ class OpParser:
         extent = shape[axis]
         return extent if self.is_param_dim_symbol(extent) else None
 
+    def _check_offset_arithmetic(self, call: ast.Call) -> None:
+        # Ordinary Python constant folding can hide an overflowing intermediate
+        # behind a later subtraction. Check each foldable subtree before parsing.
+        for keyword in call.keywords:
+            if keyword.arg != "byte_offset" or not isinstance(keyword.value, (ast.BinOp, ast.UnaryOp)):
+                continue
+            for node in ast.walk(keyword.value):
+                if not isinstance(node, (ast.BinOp, ast.UnaryOp)) or not self.callbacks.can_fold_expr(node):
+                    continue
+                ok, value = self.services.expr_evaluator.try_eval_expr(node)
+                if ok and isinstance(value, int) and not -(1 << 63) <= value < (1 << 63):
+                    raise ParserTypeError(
+                        "tile.from_buffer byte_offset overflows int64",
+                        span=self.services.span_tracker.get_span(node),
+                    )
+
     def parse_tile_op(self, op_name: str, call: ast.Call) -> ir.Expr:
         """Parse tile operation."""
         if op_name == "alloc":
             return self.parse_printed_alloc_call(call)
+        if op_name == "from_buffer":
+            self._check_offset_arithmetic(call)
         if hasattr(_dsl_tile, op_name):
             return self.dispatch_op(_dsl_tile, "pl.tile", op_name, call)
         return self.dispatch_ir_builder_op(ir_op.tile, "pl.tile", op_name, call)

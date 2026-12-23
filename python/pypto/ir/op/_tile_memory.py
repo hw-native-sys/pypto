@@ -407,6 +407,82 @@ def assemble(
     return _ir_core.create_op_call("tile.assemble", args, kwargs, actual_span)
 
 
+def _static_byte_offset(value: int | Expr) -> int:
+    """Fold signed address arithmetic before narrowing to an IR index."""
+    # Keep the wrappers alive while caching by identity. Expr.__eq__ builds
+    # IR comparisons, and shared subexpressions can have exponentially many paths.
+    folded: dict[int, tuple[Expr, int]] = {}
+
+    def fold(node: int | Expr) -> int:
+        if isinstance(node, Expr) and (entry := folded.get(id(node))) is not None:
+            return entry[1]
+        if isinstance(node, int) and not isinstance(node, bool):
+            result = node
+        elif isinstance(node, ConstInt) and (node.dtype.is_int() or node.dtype == DataType.INDEX):
+            result = node.value
+        elif isinstance(node, (_ir_core.Add, _ir_core.Sub, _ir_core.Mul)):
+            lhs = fold(node.left)
+            rhs = fold(node.right)
+            if isinstance(node, _ir_core.Add):
+                result = lhs + rhs
+            elif isinstance(node, _ir_core.Sub):
+                result = lhs - rhs
+            else:
+                result = lhs * rhs
+        else:
+            raise TypeError("tile.from_buffer requires a static integer byte_offset")
+        if isinstance(node, Expr) and isinstance(node.type, _ir_core.ScalarType):
+            dtype = node.type.dtype
+            if dtype.is_int():
+                limit = 1 << (dtype.get_bit() - int(dtype.is_signed_int()))
+                if not (-limit if dtype.is_signed_int() else 0) <= result < limit:
+                    raise ValueError(f"tile.from_buffer byte_offset overflows {dtype}")
+        if not -(1 << 63) <= result < (1 << 63):
+            raise ValueError("tile.from_buffer byte_offset overflows int64")
+        if isinstance(node, Expr):
+            folded[id(node)] = (node, result)
+        return result
+
+    return fold(value)
+
+
+def from_buffer(
+    buffer: Expr,
+    shape: Sequence[int | Expr],
+    dtype: DataType,
+    *,
+    byte_offset: int | Expr = 0,
+    span: Span | None = None,
+) -> Call:
+    """Borrow a Tile view into an A5 L1 reservation.
+
+    Views may overlap. Each must fit independently
+    and use the same physical row count. Different dtypes reinterpret the
+    underlying bytes. Binding performs no allocation, transfer or synchronization.
+    Order conflicting accesses explicitly and keep FIFO storage separate.
+
+    Args:
+        buffer: Ptr from an AIC reserve_buffer or its AIV import_peer_buffer.
+        shape: Static positive rank-2 physical shape consisting of whole NZ fractals.
+        dtype: Element type of this view.
+        byte_offset: Static non-negative byte offset aligned for Mat storage.
+        span: Optional source span.
+
+    Returns:
+        An IR call producing a Tile descriptor borrowing the reservation.
+    """
+    if not isinstance(buffer.type, _ir_core.PtrType):
+        raise TypeError("tile.from_buffer requires a named pl.Ptr reservation")
+    actual_span = _get_span_or_capture(span)
+    offset = ConstInt(_static_byte_offset(byte_offset), DataType.INDEX, actual_span)
+    return _ir_core.create_op_call(
+        "tile.bind_reserved_mat",
+        [buffer, _to_make_tuple(shape, actual_span), offset],
+        {"dtype": dtype},
+        actual_span,
+    )
+
+
 def mark_remote_written(tile: Expr, *, span: Span | None = None) -> Call:
     """Credit a completed peer write to a Vec view without emitting an instruction."""
     return _ir_core.create_op_call("tile.mark_remote_written", [tile], {}, _get_span_or_capture(span))
