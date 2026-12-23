@@ -158,7 +158,8 @@ ConversionResult ConvertTensorMul(const std::vector<ExprPtr>& args,
       prologue.push_back(std::make_shared<AssignStmt>(cast_var, cast_expr, span));
       return cast_var;
     };
-    auto slice_shape = MakeShapeTuple(vector->shape_, span);
+    auto slice_shape =
+        MakeShapeTuple({to_index_extent(vector->shape_[0]), to_index_extent(vector->shape_[1])}, span);
     auto slice_offsets = MakeZeroOffsets(2, span);
     auto narrowed_valid =
         MakeShapeTuple({to_index_extent(vector_valid[0]), to_index_extent(matrix_valid[1])}, span);

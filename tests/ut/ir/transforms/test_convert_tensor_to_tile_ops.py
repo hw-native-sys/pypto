@@ -1659,6 +1659,44 @@ class TestConvertTensorToTileOps:
         after = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(after, Expected)
 
+    def test_mul_col_broadcast_normalizes_int32_physical_vector_shape_to_index(self):
+        """Explicit INT32 physical shape dims on the broadcast vector must be
+        normalized to index-like constants when ``ConvertTensorMul`` synthesizes
+        the narrowing 4-arg ``tile.slice``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[
+                    [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+                ],
+                c: pl.Tensor[[pl.const(1, pl.INT32), pl.const(32, pl.INT32)], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                prod = pl.mul(x, c)
+                s0 = pl.assemble(out, prod, [0, 0])
+                return s0
+
+            @pl.function
+            def main(
+                self,
+                x: pl.Tensor[
+                    [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+                ],
+                c: pl.Tensor[[pl.const(1, pl.INT32), pl.const(32, pl.INT32)], pl.FP32],
+            ):
+                out = pl.create_tensor([8, 32], dtype=pl.FP32)
+                _res = self.kernel(x, c, out)
+
+        after = passes.convert_tensor_to_tile_ops()(Before)
+        ir_text = str(after)
+        assert "pl.tile.slice(" in ir_text, ir_text
+        assert "pl.tile.col_expand_mul(" in ir_text, ir_text
+        assert "pl.cast(" not in ir_text, ir_text
+        assert "col_valid_idx" not in ir_text, ir_text
+
     def test_div_default_row_broadcast_routes_to_row_expand_div(self):
         """The supported [M, N] / [M, 1] tensor broadcast never reaches exact tile.div."""
         before = _make_before(

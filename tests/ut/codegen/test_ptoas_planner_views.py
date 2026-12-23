@@ -1382,6 +1382,144 @@ def test_col_expand_mul_narrowed_vector_preserves_valid_shape(tmp_path, planner)
 
 
 @pytest.mark.parametrize(
+    "dtype",
+    [pl.INT16, pl.INT32],
+    ids=["int16", "int32"],
+)
+@pytest.mark.parametrize(
+    "planner",
+    [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS],
+    ids=["pypto", "ptoas"],
+)
+def test_col_expand_mul_narrowed_integer_vector_a2a3_uses_tadds(tmp_path, dtype, planner):
+    """A2/A3 ``pto.textract`` rejects INT16/INT32, so narrowing a covering
+    INT16/INT32 vector for ``tile.col_expand_mul`` must materialize via
+    ``pto.tadds(..., 0)`` + ``pto.set_validshape`` and compile with PTOAS."""
+
+    @pl.program
+    class NarrowedIntColBroadcast:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x_narrow: pl.Tensor[
+                [8, 32], dtype, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+            ],
+            x_full: pl.Tensor[[8, 32], dtype],
+            c: pl.Tensor[[1, 32], dtype],
+            out0: pl.Out[pl.Tensor[[8, 32], dtype]],
+            out1: pl.Out[pl.Tensor[[8, 32], dtype]],
+        ) -> tuple[pl.Tensor[[8, 32], dtype], pl.Tensor[[8, 32], dtype]]:
+            prod0 = pl.mul(x_narrow, c)
+            prod1 = pl.mul(x_full, c)
+            s0 = pl.assemble(out0, prod0, [0, 0])
+            s1 = pl.assemble(out1, prod1, [0, 0])
+            return s0, s1
+
+    mlir = _emit_pto(NarrowedIntColBroadcast, planner)
+    mul_lines = [strip_loc(ln) for ln in mlir.splitlines() if "pto.tcolexpandmul" in ln]
+    assert len(mul_lines) == 2, mlir
+    assert "pto.textract" not in mlir, mlir
+    assert "pto.tadds" in mlir, mlir
+    assert "pto.set_validshape" in mlir, mlir
+    first_ins = re.search(r"ins\(([^,]+),\s*([^\s:]+)", mul_lines[0])
+    second_ins = re.search(r"ins\(([^,]+),\s*([^\s:]+)", mul_lines[1])
+    assert first_ins and second_ins, mul_lines
+    assert first_ins.group(2) != second_ins.group(2), mlir
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "TCOLEXPANDMUL(" in cpp, cpp
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [pl.INT16, pl.INT32],
+    ids=["int16", "int32"],
+)
+@pytest.mark.parametrize(
+    "planner",
+    [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS],
+    ids=["pypto", "ptoas"],
+)
+def test_col_expand_mul_unaligned_narrowed_integer_slice_a2a3_compiles(tmp_path, dtype, planner):
+    """Unaligned narrowed INT16/INT32 Vec slice on A2/A3 must narrow on the
+    fresh carrier ``pto.textract`` tile BEFORE the reverse ``tile.reinterpret_view``
+    so both PYPTO and PTOAS planners compile cleanly under PTOAS v0.80."""
+
+    @pl.program
+    class UnalignedNarrowedIntSlice:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[8, 16], dtype],
+            table: pl.Tensor[[1, 32], dtype],
+            out: pl.Out[pl.Tensor[[8, 16], dtype]],
+        ) -> pl.Tensor[[8, 16], dtype]:
+            x_t: pl.Tile[[8, 16], dtype, pl.Mem.Vec] = pl.tile.load(
+                x, [0, 0], [8, 16], valid_shape=[8, 8], target_memory=pl.Mem.Vec
+            )
+            table_t: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                table, [0, 0], [1, 32], target_memory=pl.Mem.Vec
+            )
+            v: pl.Tile[[1, 16], dtype, pl.Mem.Vec] = pl.tile.slice(
+                table_t, [1, 16], [0, 1], valid_shape=[1, 8]
+            )
+            prod: pl.Tile[[8, 16], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, v)
+            out = pl.store(prod, [0, 0], out)
+            return out
+
+    mlir = _emit_pto(UnalignedNarrowedIntSlice, planner)
+    assert "pto.textract" in mlir, mlir
+    assert "pto.set_validshape" in mlir, mlir
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "TCOLEXPANDMUL(" in cpp, cpp
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [pl.INT16, pl.INT32],
+    ids=["int16", "int32"],
+)
+@pytest.mark.parametrize(
+    "planner",
+    [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS],
+    ids=["pypto", "ptoas"],
+)
+def test_col_expand_mul_shifted_aligned_integer_slice_a2a3_compiles(tmp_path, dtype, planner):
+    """Canonical 3-arg aligned shifted INT16/INT32 Vec slice feeding
+    ``tile.col_expand_mul`` on A2/A3 must materialize through equal-width
+    carrier ``pto.textract`` instead of illegal lazy i16/i32 ``pto.textract``
+    or inplace-safe ``pto.tadds``."""
+
+    @pl.program
+    class ShiftedAlignedIntSlice:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[8, 32], dtype],
+            table: pl.Tensor[[2, 32], dtype],
+            out: pl.Out[pl.Tensor[[8, 32], dtype]],
+        ) -> pl.Tensor[[8, 32], dtype]:
+            x_t: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                x, [0, 0], [8, 32], target_memory=pl.Mem.Vec
+            )
+            table_t: pl.Tile[[2, 32], dtype, pl.Mem.Vec] = pl.tile.load(
+                table, [0, 0], [2, 32], target_memory=pl.Mem.Vec
+            )
+            row: pl.Tile[[1, 32], dtype, pl.Mem.Vec] = pl.tile.slice(table_t, [1, 32], [1, 0])
+            prod: pl.Tile[[8, 32], dtype, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, row)
+            out = pl.store(prod, [0, 0], out)
+            return out
+
+    mlir = _emit_pto(ShiftedAlignedIntSlice, planner)
+    assert "pto.textract" in mlir, mlir
+    assert "pto.tadds" not in mlir, mlir
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "TCOLEXPANDMUL(" in cpp, cpp
+
+
+@pytest.mark.parametrize(
     "planner",
     [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS],
     ids=["pypto", "ptoas"],
@@ -1393,6 +1531,15 @@ def test_col_expand_mul_narrowed_tpop_tile_has_defined_ssa(tmp_path, planner):
 
     @pl.program
     class NarrowedTpopVec:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube_producer(self):
+            c2v_peer = pl.import_peer_buffer(name="c2v", peer_func="kernel")
+            pl.aic_initialize_pipe(c2v_peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+            tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc] = pl.tile.create(
+                [16, 16], pl.FP32, target_memory=pl.Mem.Acc
+            )
+            pl.tpush_to_aiv(tile, split=0)
+
         @pl.function(type=pl.FunctionType.AIV)
         def kernel(
             self,

@@ -172,8 +172,7 @@ TypePtr DeduceTileRowExpandAddType(const std::vector<ExprPtr>& args,
 // Type deduction for column expand operations
 TypePtr DeduceTileColExpandType(const std::vector<ExprPtr>& args,
                                 const std::vector<std::pair<std::string, std::any>>& kwargs,
-                                const std::string& op_name,
-                                bool allow_divisor_superset = false) {
+                                const std::string& op_name, bool allow_divisor_superset = false) {
   CHECK(args.size() == 2) << "The operator " << op_name << " requires exactly 2 arguments, but got "
                           << args.size();
 
@@ -232,8 +231,9 @@ TypePtr DeduceTileColExpandType(const std::vector<ExprPtr>& args,
         << FormatShape(target_valid);
   } else {
     CHECK(ProveValidExtentEqual(col_valid.back(), target_valid.back()) != ProofResult::kFalse)
-        << "The operator " << op_name << " requires matching valid column extents, but got col_tile valid_shape "
-        << FormatShape(col_valid) << " against target valid_shape " << FormatShape(target_valid);
+        << "The operator " << op_name
+        << " requires matching valid column extents, but got col_tile valid_shape " << FormatShape(col_valid)
+        << " against target valid_shape " << FormatShape(target_valid);
   }
 
   // Result has same shape as target, with promoted dtype
