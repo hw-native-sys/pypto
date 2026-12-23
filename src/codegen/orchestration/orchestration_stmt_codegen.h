@@ -81,10 +81,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   /// Only compiler-derived edges may be dropped when a TaskId is out of scope.
   /// See ``ResolveDepEdgeBinding``.
   enum class DepKind { Completion, Compiler, Resource };
-  struct DepEdge {
-    ir::VarPtr var;
-    DepKind kind;
-  };
 
   /// Backing storage of one TaskId array carry — see ``array_carry_vars_``.
   struct ArrayCarryEntry {
@@ -322,7 +318,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void EmitTaskSubmitAndBind(const std::string& submit_expr, bool capture_outputs);
 
-  const ManualTaskIdBinding* ResolveDepEdgeBinding(const DepEdge& edge, const ir::CallPtr& call) const;
+  const ManualTaskIdBinding* ResolveDepEdgeBinding(const ir::VarPtr& edge, DepKind kind,
+                                                   const ir::CallPtr& call) const;
 
   void CollectCompilerDepTaskIds(const ir::ProgramPtr& program);
 
@@ -334,18 +331,24 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void EmitTaskParamsDecl(const std::string& task_var, const std::string& args_type = "CoreTaskArgs");
 
+  /// A submit expression plus the lines that must precede it (emitted by
+  /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).
+  struct SubmitEmission {
+    std::string expr;
+    std::vector<std::string> pre_lines;
+    std::string mixed_var;
+  };
+
   struct TaskDispatchPlan {
     std::string comment;
     std::string task_var;
-    std::vector<std::string> pre_lines;
+    SubmitEmission submit;
     std::vector<ParamEntry> params;
     ir::CallPtr call;
     ir::ExprPtr launch_core_num;
     bool launch_sync_start{false};
     bool launch_may_defer{false};
     bool launch_phase_anchor{false};
-    std::string submit_expr;
-    std::string mixed_var;
     bool capture_outputs{false};
     /// Direct kernel calls emit ``set_dependencies`` *before* the launch spec;
     /// wrapper paths (Spmd/Group/Mixed) emit it *after*. This mirrors the
@@ -367,14 +370,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   void EmitLaunchSpec(const TaskDispatchPlan& plan);
 
   void AppendExternalPreflight(TaskDispatchPlan& plan, const ir::FunctionPtr& kernel_func);
-
-  /// A submit expression plus the lines that must precede it (emitted by
-  /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).
-  struct SubmitEmission {
-    std::string expr;
-    std::vector<std::string> pre_lines;
-    std::string mixed_var;
-  };
 
   TaskDispatchPlan BuildTaskDispatchPlan(const std::string& comment, const ir::CallPtr& call,
                                          std::vector<ParamEntry>&& params, const ir::ExprPtr& launch_core_num,
@@ -674,7 +669,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, DynamicTaskIdCollection> dynamic_task_id_collections_;
   bool needs_vector_include_ = false;
   // Empty SPMD completions are valid for deps but excluded from resource_deps.
-  bool has_resource_deps_ = false;
+  bool check_resource_dummies_ = false;
   std::string empty_launch_ids_;
   /// Names of mutable Tensor values declared in each generated C++ block.
   /// Tuple-output alias emission must avoid redeclaring names already declared

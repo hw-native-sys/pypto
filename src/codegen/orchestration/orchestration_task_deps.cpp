@@ -28,7 +28,6 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
-#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
@@ -72,7 +71,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
     void VisitStmt_(const AssignStmtPtr& assign) override {
       RecordDefinition(assign->var_.get());
-      if (cg_.has_resource_deps_) definitions_[assign->var_.get()] = {assign->value_};
+      if (cg_.check_resource_dummies_) definitions_[assign->var_.get()] = {assign->value_};
       auto tuple_key_it = cg_.tuple_var_to_key_.find(assign->var_.get());
       if (tuple_key_it != cg_.tuple_var_to_key_.end()) {
         auto elements_it = cg_.tuple_var_to_elements_.find(tuple_key_it->second);
@@ -87,7 +86,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
     void VisitStmt_(const ForStmtPtr& loop) override {
       IRVisitor::VisitStmt_(loop);
-      if (!cg_.has_resource_deps_) return;
+      if (!cg_.check_resource_dummies_) return;
       const auto trips = transform_utils::EvalConstTripCount(loop).value_or(0);
       if (trips <= 0) return;
       for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
@@ -107,7 +106,9 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
     }
 
     void VisitExpr_(const SubmitPtr& submit) override {
-      for (const auto& dep : submit->resource_deps_) CheckResource(dep);
+      if (cg_.check_resource_dummies_) {
+        for (const auto& dep : submit->resource_deps_) CheckResourceDummy(dep);
+      }
       RecordCompilerDepRefs(submit->attrs_);
       IRVisitor::VisitExpr_(submit);
     }
@@ -118,9 +119,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
       const IterArg* array_arg = nullptr;
     };
 
-    // Reject only definite non-kernel endpoints. Simpler checks the actual TaskId
-    // at control-flow joins and when a dynamic write may have replaced a slot.
-    void CheckResource(const ExprPtr& dep) {
+    void CheckResourceDummy(const ExprPtr& dep) {
       // Only an untouched slot of this loop result can be traced to its seed.
       // A value written from another slot may come from a previous iteration.
       const IterArg* array_arg = nullptr;
@@ -147,12 +146,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
           if (auto tuple = As<MakeTuple>(value)) value = source(tuple->elements_.at(item->index_));
           continue;
         }
-        if (auto submit = As<Submit>(value)) {
-          auto callee = cg_.program_->GetFunction(submit->op_->name_);
-          CHECK_SPAN(!callee || callee->func_type_ != FunctionType::Graph, submit->span_)
-              << "resource_deps cannot name a Graph completion handle";
-          return;
-        }
+        if (As<Submit>(value)) return;
         auto call = As<Call>(value);
         if (!call) break;
         if (IsOp(call, "system.task_dummy")) {
@@ -167,13 +161,13 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
           if (index) {
             const auto selected = transform_utils::EvalConstInt(index);
             if (index == call->args_[1] || (slot && slot == selected)) {
-              CheckResource(call->args_[2]);
+              CheckResourceDummy(call->args_[2]);
               return;
             }
             if (!slot || !selected) break;
           } else {
             if (!slot) break;
-            if (overwritten.insert(*slot).second) CheckResource(call->args_[2]);
+            if (overwritten.insert(*slot).second) CheckResourceDummy(call->args_[2]);
           }
         } else {
           return;
@@ -446,16 +440,16 @@ std::string OrchestrationStmtCodegen::EmitDynamicCompilerDepBarrier(
 /// would be left unordered against its producer, which surfaces at runtime
 /// as a silent stale read — so fail loudly instead of emitting wrong code.
 const OrchestrationStmtCodegen::ManualTaskIdBinding* OrchestrationStmtCodegen::ResolveDepEdgeBinding(
-    const DepEdge& edge, const CallPtr& call) const {
-  if (!edge.var) return nullptr;
-  const auto* binding = ResolveManualTaskIdBinding(edge.var.get());
+    const VarPtr& edge, DepKind kind, const CallPtr& call) const {
+  if (!edge) return nullptr;
+  const auto* binding = ResolveManualTaskIdBinding(edge.get());
   if (binding == nullptr) {
-    if (edge.kind != DepKind::Compiler) {
+    if (kind != DepKind::Compiler) {
       // ``GetSSABaseName`` can itself strip to "" (see the loop-var note
       // below), so fall back on the stripped result, not the raw hint.
-      std::string name = GetSSABaseName(edge.var->name_hint_);
+      std::string name = GetSSABaseName(edge->name_hint_);
       if (name.empty()) name = "<anonymous>";
-      CHECK_SPAN(edge.kind != DepKind::Resource, call->span_)
+      CHECK_SPAN(kind != DepKind::Resource, call->span_)
           << "resource_deps=[" << name << "] has no visible TaskId binding. Keep the producer and consumer "
           << "in the same scope or carry the TaskId out of the loop.";
       CHECK_SPAN(false, call->span_)
@@ -475,7 +469,7 @@ const OrchestrationStmtCodegen::ManualTaskIdBinding* OrchestrationStmtCodegen::R
   // accepts ``Scalar[TASK_ID]`` Vars, so an edge always resolves to a TaskId
   // binding (string variant) or a TaskId iter_arg array (vector variant).
   INTERNAL_CHECK_SPAN(std::get_if<int>(binding) == nullptr, call->span_)
-      << "Internal error: manual_dep_edge var '" << edge.var->name_hint_
+      << "Internal error: manual_dep_edge var '" << edge->name_hint_
       << "' resolves to a kernel-Call LHS (int variant). Expected "
       << "a Scalar[TASK_ID] Var (string variant).";
   return binding;
@@ -487,6 +481,7 @@ void OrchestrationStmtCodegen::CollectCompilerDepTaskIds(const ProgramPtr& progr
     std::unordered_set<const Var*> vars;
     std::unordered_set<std::string> loop_return_task_id_keys;
     bool has_resource_deps = false;
+    bool has_dummy = false;
 
    protected:
     void VisitStmt_(const ForStmtPtr& for_stmt) override {
@@ -499,6 +494,7 @@ void OrchestrationStmtCodegen::CollectCompilerDepTaskIds(const ProgramPtr& progr
     }
 
     void VisitExpr_(const CallPtr& call) override {
+      has_dummy |= IsOp(call, "system.task_dummy");
       CollectFromAttrs(call->attrs_);
       IRVisitor::VisitExpr_(call);
     }
@@ -529,7 +525,7 @@ void OrchestrationStmtCodegen::CollectCompilerDepTaskIds(const ProgramPtr& progr
 
   Collector collector;
   collector.VisitProgram(program);
-  has_resource_deps_ = collector.has_resource_deps;
+  check_resource_dummies_ = collector.has_resource_deps && collector.has_dummy;
   compiler_dep_task_id_vars_ = std::move(collector.vars);
   compiler_dep_loop_return_task_id_keys_ = std::move(collector.loop_return_task_id_keys);
   compiler_dep_task_id_keys_.clear();
@@ -625,7 +621,7 @@ bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, DepKind 
   };
   auto collect = [&](const char* key, DepKind source) {
     for (const auto& var : call->GetAttr<std::vector<VarPtr>>(key)) {
-      const auto* binding = ResolveDepEdgeBinding({var, source}, call);
+      const auto* binding = ResolveDepEdgeBinding(var, source, call);
       if (!binding) continue;
       if (auto* slots = std::get_if<std::vector<std::string>>(binding)) {
         for (const auto& slot : *slots) append(slot);

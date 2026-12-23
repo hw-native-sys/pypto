@@ -168,7 +168,7 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
   if (!deps_before_launch) cg.EmitManualDeps(call, task_var);
   // Pre-submit checks must observe the final launch spec and task metadata,
   // including settings supplied by explicit submissions and wrapper functions.
-  for (const auto& line : pre_lines) {
+  for (const auto& line : submit.pre_lines) {
     cg.EmitIndentedLine(line);
   }
   if (call->HasAttr(kAttrResourceDeps)) {
@@ -177,11 +177,11 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
     if (cg.EmitDependencyArray(call, DepKind::Resource, array, count)) {
       // An optional loop-carried TaskId can be invalid at iteration zero.
       // No empty resource list or invalid placeholder crosses the ABI.
-      submit_expr = count + " ? rt_submit_task_with_resource_deps(" + mixed_var + ", " + task_var + ", " +
-                    array + ", " + count + ") : " + submit_expr;
+      submit.expr = count + " ? rt_submit_task_with_resource_deps(" + submit.mixed_var + ", " + task_var +
+                    ", " + array + ", " + count + ") : " + submit.expr;
     }
   }
-  cg.EmitTaskSubmitAndBind(submit_expr, capture_outputs);
+  cg.EmitTaskSubmitAndBind(submit.expr, capture_outputs);
 }
 
 // Map an IR ArgDirection directly to the runtime Arg::add_* method name.
@@ -953,9 +953,8 @@ void OrchestrationStmtCodegen::AppendExternalPreflight(TaskDispatchPlan& plan,
   // The checker sees the final launch and tensor-first argument ordering, even
   // when an Spmd/Group wrapper permutes the caller's parameters.
   const std::string check = symbol + "(" + plan.task_var + ");";
-  if (std::find(plan.pre_lines.begin(), plan.pre_lines.end(), check) == plan.pre_lines.end()) {
-    plan.pre_lines.push_back(check);
-  }
+  auto& lines = plan.submit.pre_lines;
+  if (std::find(lines.begin(), lines.end(), check) == lines.end()) lines.push_back(check);
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDispatchPlan(
@@ -965,8 +964,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
   TaskDispatchPlan plan;
   plan.comment = comment;
   plan.task_var = CurrentTaskVarName();
-  plan.pre_lines = std::move(submit.pre_lines);
-  plan.mixed_var = std::move(submit.mixed_var);
+  plan.submit = std::move(submit);
   plan.params = std::move(params);
   plan.call = call;
   plan.launch_core_num = launch_core_num;
@@ -990,7 +988,6 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
     }
     AppendExternalPreflight(plan, kernel);
   }
-  plan.submit_expr = std::move(submit.expr);
   plan.capture_outputs = capture_outputs;
   return plan;
 }

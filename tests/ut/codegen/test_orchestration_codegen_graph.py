@@ -812,8 +812,8 @@ def test_graph_helper_binds_submit_task_ids():
 
 
 @pytest.mark.parametrize("site", ["graph-launch", "recorded-task", "graph-predecessor"])
-def test_graph_rejects_resource_deps(site):
-    """Neither the Graph shell nor a recorded kernel is an ordinary Calendar task."""
+def test_graph_resource_deps(site):
+    """Codegen checks submission paths. Simpler validates the predecessor TaskId."""
     inner = "resource_deps" if site == "recorded-task" else "deps"
     outer = "resource_deps" if site == "graph-launch" else "deps"
     after = (
@@ -840,8 +840,13 @@ class Program:
         {after}
         return out
 """)
-    with pytest.raises(PartialCodegenError, match="resource_deps.*Graph"):
-        _compile_orch(program, platform="a5")
+    if site == "graph-predecessor":
+        code = _compile_orch(program, platform="a5")
+        assert re.search(r"_resource_deps\[\w+\+\+\] = done;", code)
+        assert "rt_submit_task_with_resource_deps(" in code
+    else:
+        with pytest.raises(PartialCodegenError, match="resource_deps.*Graph"):
+            _compile_orch(program, platform="a5")
 
 
 def _alloc_batch_sizes(body: str) -> list[int]:

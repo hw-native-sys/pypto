@@ -1838,8 +1838,9 @@ def test_empty_spmd_completion_is_filtered_only_for_resources(tmp_path, ascend_b
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
             with pl.manual_scope():
+                gate = pl.system.task_dummy(deps=[])
                 (), tid = pl.spmd_submit(self.kernel, x, core_num=n)
-                _ = pl.submit(self.kernel, x, deps=[tid], resource_deps=[tid])
+                _ = pl.submit(self.kernel, x, deps=[tid, gate], resource_deps=[tid])
 
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
@@ -1848,7 +1849,9 @@ def test_empty_spmd_completion_is_filtered_only_for_resources(tmp_path, ascend_b
         code = _generate_orch_code(restored)
     assert "rt_submit_dummy_task(" in code
     assert re.search(r"empty_spmd_task_ids\w*\.insert\(spmd_empty_tid\w*\)", code), code
-    assert re.search(r"if \((\w+)\.is_valid\(\)\) params_t1_deps\[", code), code
+    deps = re.findall(r"if \((\w+)\.is_valid\(\)\) params_t1_deps\[\w+\+\+\] = \1;", code)
+    assert len(deps) == 2 and "gate" in deps, code
+    assert "empty_spmd_task_ids.insert(gate)" not in code
     assert re.search(r"&& !empty_spmd_task_ids\w*\.count\(\w+\)\) params_t1_resource_deps\[", code), code
     assert "params_t1_resource_deps_count ? rt_submit_task_with_resource_deps(" in code
     source = tmp_path / "empty.cpp"
