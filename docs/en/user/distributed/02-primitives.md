@@ -16,7 +16,7 @@ lower-level primitives only when building a custom protocol.
 | `WaitCmp` | `Eq`, `Ge` | Wait predicate. `Eq`: block until signal slot equals expected value. `Ge`: block until signal slot >= expected value. |
 | `ReduceOp` | `Sum`, `Max`, `Min`, `Prod` | Reduction operator for collective operations. Support is per-operation: `allreduce` accepts all four; `reduce_scatter` accepts all four on the InCore rail, while the HOST builtin rail currently lowers only `Sum`. |
 | `AtomicType` | `None_`, `Add` | Remote-store combine mode. `None_`: plain store. `Add`: atomically accumulate into peer's destination — requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination, and a `bf16` destination requires the Ascend910 (A2/A3) profile. |
-| `pld.CommEngine` | `URMA` | Compile-time engine selector for the async transfer ops' `engine=` kwarg. `URMA` is the only variant today. Those ops are not covered by this chapter yet — see [Distributed Operators](../../dev/distributed_ops.md) for their current status. |
+| `pld.CommEngine` | `URMA` | Tensor async transfers use A5 URMA. Explicit Tile sessions also support A3 RDMA with deferred completion. |
 | `DistributedTensor` | — | A tensor view bound to a comm-domain window buffer. Every collective and RMA op requires this type on the window side. |
 | `pld.CommCtx` | — | Communication context handle. Produced by `get_comm_ctx()`; consumed by `rank()` and `nranks()`. |
 
@@ -343,6 +343,26 @@ get(dst, peer=B, src, ...)   this rank: dst (Out) <--read---  peer B: src (In)
 | Name | Signature | Mutation | Description |
 | ---- | --------- | -------- | ----------- |
 | `get` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, chunk_rows=0, chunk_cols=0, pipeline=False) -> Call` | `dst: Out`, `src: In` | Read peer rank's `src` into local `dst`. `src` **must** be window-bound; `dst` may be plain `Tensor`. |
+
+### Asynchronous Put and Get
+
+On A5, `pld.tensor.put_async` and `pld.tensor.get_async` use `pld.CommEngine.URMA`.
+The caller supplies URMA-accessible memory. Both operations return an alias of `dst`.
+Read the result in a dependent task after the producer completes.
+
+Pass `dst_offsets`, `src_offsets` and `shape` together or omit all three. Both endpoints must
+be dense row-major views. For a contiguous region, every dimension **after** the first
+non-singleton transfer dimension must span the full extent on both endpoints. For example,
+on `[4, 4]` endpoints at offsets `[0, 0]`, `[2, 4]` is valid and `[2, 2]` is not.
+
+| Name | Signature | Description |
+| ---- | --------- | ----------- |
+| `put_async` | `(dst: DT, peer: IntLike, src: DT \| Tensor, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT` | Write local `src` into peer rank's `dst` without blocking. Completion is owned by the enclosing task; there is no event to wait on. |
+| `get_async` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT \| Tensor` | Read peer rank's `src` into local `dst` without blocking, with completion owned by the enclosing task. |
+| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | Dense full-view GET with an event. Accepts no offsets or shape. Frontend and IR only. |
+
+Check `pl.capabilities.is_supported("pld.tensor.get_async_event", backend)` before use.
+For an executable GET with an event, use `pld.tile.get_async` with an explicit session.
 
 ### Chunking and Pipelining Constraints
 
