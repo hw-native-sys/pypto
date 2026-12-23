@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <string>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+
 namespace pypto {
 namespace ir {
 namespace utils {
@@ -148,25 +150,10 @@ struct L0TileConfig {
   // true, C traffic doubles in the cost estimate.
   bool c_read = false;
 
-  // Cost-model parameters (filled from
-  // AscendL0Spec::cost_model). Bandwidths are in BYTES PER CYCLE so the
-  // chooser scores wall-clock directly: an exposed drain uses
-  // max(C_load, C_mad) + C_drain; dbC=2 overlaps the drain and includes one
-  // fill/drain bubble.
-  // Defaults are Ascend a2a3 (910) for the common BF16 x BF16 -> FP32 GEMM, so
-  // standalone callers (tests) get a sane model without wiring a backend.
-  double bw_a = 129.7;                // L1->L0A bytes/cycle (on-device MTE1 sweep, R^2 0.993).
-  double bw_b = 85.4;                 // L1->L0B bytes/cycle (on-device MTE1 sweep; ~1.52:1 vs L0A).
-  double bw_drain = 118.0;            // FIXPIPE per-row byte throughput, L0C bytes/cycle (dominates wide N).
-  double drain_fixed_cycles = 164.0;  // Per-FIXPIPE-drain fixed issue overhead, m-independent (sweep).
-  double drain_row_cycles =
-      4.45;  // Per-M-row FLOOR (burst-issue setup); per-row = max(floor, bytes_c*n/bw_drain).
-  double drain_penalty_cycles =
-      2.6;                       // Misalignment: cycles per M-row per extra serial burst pass (odd(N1)-1).
-  int drain_c0_bytes = 32;       // NZ fractal C0 in bytes (N0 = C0 / bytes_c; 8 fp32).
-  int mad_head = 21;             // Fixed per-TMATMUL issue overhead.
-  int mad_k_fractal_bytes = 32;  // Cube K-fractal width (kt = this / bytes_a).
-  int mad_fp32_passes = 2;       // Cube passes/K-fractal for full fp32 MMAD (arch-specific; a2a3=2, a5=8).
+  // Copy the selected device calibration once. Standalone calls keep the
+  // A2/A3 defaults and the Python chooser's individually tunable fields.
+  backend::AscendL0CostModel cost_model{};
+  backend::AscendL0CostModel::DrainTarget drain_target = backend::AscendL0CostModel::DrainTarget::Nd;
 
   // Whether the chooser may pick a tile dimension larger than the problem
   // dimension (i.e. pad M / N / K up to reach `min_m` / `min_n` / `min_k`).
@@ -233,10 +220,8 @@ struct L0TileResult {
   // For the full-K output-stationary emit (BuildFullKPipelined at k == K), which
   // operand is hoisted to the outer loop (loaded once per outer step, reused
   // across the inner sweep): true = hold A (rows outer), false = hold B (cols
-  // outer). This is the SAME bandwidth-weighted decision the wall cost is scored
-  // under (LoadCycles' min-hoist), recorded here so the emit obeys the scored
-  // hoist by construction rather than re-deriving it from raw byte traffic (the
-  // ~130:85 L0A:L0B ratio makes "fewest bytes" and "fewest cycles" disagree).
+  // outer). The chooser and emitter share this decision because the lowest
+  // byte count can still cost more cycles due to issue overhead or asymmetric bandwidth.
   // Only meaningful for output-stationary k == K; A/B-stationary force the loop
   // order from `stationarity`, and split-K (k < K) uses a different emitter.
   bool os_holds_a = true;
@@ -264,8 +249,7 @@ struct L0TileResult {
 /**
  * @brief Pick the minimum-wall L0 GEMM design point under the roofline model.
  *
- * Scores the roofline cost model (see DESIGN_SPACE.md in the pto-isa cost-model
- * study) over the design space and returns the minimum-wall design point
+ * Scores device instruction costs over the design space and returns the minimum-wall design point
  *   P = (m, n, k, stationarity, dbC),
  * where dbA / dbB are derived from `stationarity` (moving operand -> depth 2,
  * stationary -> depth 1). Inner prefetch depth is at most 2; an enclosing
@@ -288,23 +272,11 @@ struct L0TileResult {
  *      are scored -- ceil(K/k)*ceil(k/kt) is non-monotone in k when kt != align_k,
  *      so the largest legal k is not always wall-optimal.
  *   3. Score each tile by wall (cycles):
- *        C_mad  = ceil(M/m)*ceil(N/n) *
- *                 (ceil(K/k)*mad_head + cpr*ceil(m/16)*Kfrac*ceil(n/16))
- *          Kfrac = floor(K/k)*ceil(k/kt) + ceil((K - floor(K/k)*k)/kt)
- *                  (the K-peel tail is scored at its own width, not rounded to k)
- *        C_drain for uniform store windows = ceil(M/m)*ceil(N/n) *
- *                  (drain_fixed + m*(max(drain_row, bytes_c*n/BW_drain) + drain_penalty*(odd(N1)-1)))
- *                  (per output tile: m-independent fixed issue overhead + a PER-M-ROW
- *                   cost = max(floor, throughput) [floor drain_row for narrow N,
- *                   byte throughput for wide N] plus the misalignment residual
- *                   odd(N1)-1 -- N1 = ceil(n/N0), N0 = drain_c0_bytes/bytes_c = 8
- *                   (fp32 L0C); M/N-split adds drains, K-split does not)
- *        C_load (BW-weighted, by stationarity):
- *          OS full-K : min(held-A, held-B) route (hoist the cheaper operand; the
- *                      recorded os_holds_a drives the emit) — held-A / held-B as below
- *          OS split-K: ba*M*K*ceil(N/n)/BW_A + bb*K*N*ceil(M/m)/BW_B  (both re-streamed)
- *          A-stat    : ba*M*K/BW_A           + bb*K*N*ceil(M/m)/BW_B   (k==K, held-A)
- *          B-stat    : ba*M*K*ceil(N/n)/BW_A + bb*K*N/BW_B             (k==K, held-B)
+ *        C_mad sums device MAD cycles for full K blocks and the final peel.
+ *        C_drain charges each output window once using its FIXPIPE target.
+ *        C_load sums the MTE1 cost of the chosen panel traversals. At full K
+ *        a stationary operand is held while its peer streams. Split K reloads
+ *        both panels and keeps the accumulator resident.
  *        compute = max(C_load, C_mad)
  *        With price_direct_store_edges, sum the same per-window cost at actual M/N extents
  *        for a single-buffered direct store. Each partial window still issues a store.
@@ -313,7 +285,7 @@ struct L0TileResult {
  *                  + min(compute, C_drain)/T                 (dbC == 2)
  *          where T = ceil(M/m)*ceil(N/n); the second term is the one-tile
  *          pipeline fill/drain bubble.
- *      with kt = mad_k_fractal_bytes/bytes_a, cpr = bytes_a/2. Ties break by lex
+ *      Ties break by lex
  *      (padded_compute, ceil(K/k), C_load, -m*n, -k) -- the C_load key picks the
  *      lower-hidden-load aspect among MAD-bound (m,n)<->(n,m) ties.
  *   4. Pick the global minimum-wall point across all enumerated combinations.
