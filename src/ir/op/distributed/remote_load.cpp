@@ -145,6 +145,9 @@ TypePtr DeduceRemoteLoadType(const std::vector<ExprPtr>& args,
       << ") must match target tensor rank (" << target_rank << ")";
   CHECK(target_rank > 0) << "pld.tile.remote_load requires at least one dimension on target";
 
+  const int cache = GetKwargOr<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
+  CHECK(IsTileCachePolicy(cache)) << "pld.tile.remote_load has invalid tile cache policy " << cache;
+
   // FP16 peer MTE transfers require a 32-byte-aligned final span on A2/A3.
   // LowerCompositeOps may therefore request an aligned physical tail while
   // separately retaining the real logical tail for set_validshape. The comm
@@ -269,6 +272,7 @@ REGISTER_OP("pld.tile.remote_load")
     .add_argument("shape", "Tile shape per dimension (MakeTuple of scalars)")
     .add_argument("valid_shape", "Optional valid tile extent for ragged tails (MakeTuple of scalars)")
     .set_attr<bool>("allow_physical_tail_padding")
+    .set_attr<int>("cache")
     .no_memory_spec()
     // Pulls a peer's window into a fresh SSA tile: every operand is a read.
     .no_arg_writes()

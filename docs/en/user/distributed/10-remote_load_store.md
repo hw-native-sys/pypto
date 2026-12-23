@@ -7,6 +7,10 @@ Move one slice between ranks with `pld.tile.remote_load` and
 
 **Suggested reading order:** 01 → 02 → 03 → 04 → **05** → 06 — this page is step 05.
 
+On A5, pass `cache=pl.CachePolicy.NOT_ALLOC_KEEP` to stream a peer
+window into a local tile without allocating L2 cache lines. The
+producer still publishes the window data before notifying the reader.
+
 ## The idea
 
 A window is symmetric: you can reach *any* rank's slice of it, not just your

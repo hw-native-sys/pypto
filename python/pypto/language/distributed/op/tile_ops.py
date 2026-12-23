@@ -17,10 +17,11 @@ from collections.abc import Sequence
 from typing import TypeGuard
 
 from pypto.ir.op.distributed import tile_ops as _ir_tile
+from pypto.language.op._utils import _tile_read_cache_policy
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Tile
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, UrmaCqePolicy
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, CachePolicy, Call, Expr, UrmaCqePolicy
 
 from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
@@ -141,6 +142,8 @@ def remote_load(
     offsets: Sequence[IntLike],
     shape: Sequence[IntLike],
     valid_shape: Sequence[IntLike] | None = None,
+    *,
+    cache: CachePolicy | None = None,
 ) -> Tile:
     """Load a region of ``peer`` rank's slice of a DistributedTensor into a local tile.
 
@@ -156,9 +159,8 @@ def remote_load(
            data, peer=peer, offsets=[0, 0], shape=[1, SIZE]
        )
 
-    All arguments are positional-or-keyword (mirroring :func:`pl.tile.load`),
-    so the printed IR — which emits them positionally — round-trips through
-    the parser. Callers may still pass them by keyword for readability.
+    The first five arguments accept positional or keyword syntax. The printed
+    IR keeps them positional and preserves the keyword-only ``cache`` attribute.
 
     Args:
         target: A window-bound :class:`pld.DistributedTensor` (any rank, any
@@ -175,6 +177,10 @@ def remote_load(
             inference must be runtime-bound by a kernel scalar, loop variable,
             or physical tensor-shape parameter; a type-metadata-only symbol is
             rejected during PTO codegen.
+        cache: On A2/A3, omit this argument or use ``CachePolicy.DEFAULT``.
+            On A5, ``CachePolicy.NOT_ALLOC_KEEP`` streams peer data without
+            allocating L2 lines. ``CachePolicy.BYPASS`` selects the same A5 mode.
+
     Returns:
         A local :class:`pl.Tile` of the requested shape, dtype equal to
         ``target.dtype``.
@@ -195,6 +201,7 @@ def remote_load(
         _normalize_intlike(offsets),
         _normalize_intlike(shape),
         normalized_valid_shape,
+        cache=_tile_read_cache_policy(cache, "pld.tile.remote_load"),
     )
     return Tile(expr=call)
 

@@ -270,7 +270,7 @@ management is not modeled.
 ### `pld.tile.remote_load` (TLOAD)
 
 ```text
-pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])
+pld.tile.remote_load(target, peer, offsets, shape, valid_shape=None, *, cache=None)
     -> TileType(shape, target.dtype)
 ```
 
@@ -296,8 +296,11 @@ Verifier: `target` must be `DistributedTensorType`; `peer` must be a
 `ScalarType` rank index; `offsets` / `shape` / optional `valid_shape` must each
 be a `MakeTuple` whose rank equals `target.shape.size()`.
 
-DSL (`python/pypto/language/distributed/op/tile_ops.py`) accepts positional or
-keyword arguments; the IR op keeps them positional, matching `tile.load`.
+The DSL accepts the first five arguments by position or name. The IR stores them
+positionally and records the keyword-only `cache` as an optional integer attribute.
+On A2/A3, omit `cache` or use `pl.CachePolicy.DEFAULT`. A5 also accepts the
+[tile load policies](language/05-cache-policy.md), including `NOT_ALLOC_KEEP`
+for streaming peer data. On A5, `BYPASS` maps to `NOT_ALLOC_KEEP`.
 
 ### `pld.tile.remote_store` / `pld.tensor.remote_store` (TSTORE)
 

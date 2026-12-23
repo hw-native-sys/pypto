@@ -992,30 +992,17 @@ def classify_iter_arg_carry() -> Pass:
     """
 
 def insert_comm_fence() -> Pass:
-    """Insert the ptoas data-before-signal markers (all via ``system.cacheinvalid``).
+    """Order GM payloads across communication, task and cross-core boundaries.
 
-    The ``pld.system.notify`` itself needs no marker:
+    Publish window writes with a GM fence and any required cache maintenance.
+    Remote writes and bypass scalar window writes need only the fence. Opaque
+    writes require whole-GM maintenance. Release pending GM writes before syncall.
 
-    * After each **local** publishing write — a ``tile.store`` or ``tensor.write``
-      into a window-bound ``DistributedTensor`` (a peer can ``remote_load`` it), or
-      a ``get`` into a window-bound local destination — a region
-      ``system.cacheinvalid`` of the written region immediately followed by a GM
-      ``system.fence``.
-    * After each **remote** publishing write (``remote_store`` / ``put``) — only a
-      GM ``system.fence``. Its peer-offset address is not yet expressible in the IR,
-      so the peer-region cacheinvalid is emitted by the op's codegen as a workaround;
-      the release fence is always an explicit ``system.fence`` op inserted here.
-    * After each **opaque** publishing write — a ``Submit`` or a call to an
-      unregistered user function (no single addressable region) — a conservative
-      whole-GM ``system.cacheinvalid`` + ``system.fence``.
-    * Signal waits acquire local GM. Completed GETs share one whole-GM invalidate
-      before the next possibly cached payload access. A5 HOST_BUILD_GRAPH
-      also acquires at entry to kernels using the scalar D-cache.
+    A5 HOST_BUILD_GRAPH entry, signal waits, GET completions and syncall share
+    one whole-GM invalidate before the next potentially cached payload access.
+    DMA-only paths need no consumer invalidate.
 
-    The pass is idempotent.
-
-    Runs last in the Default pipeline, after all statement-reordering passes, so the
-    inserted markers stay adjacent through codegen.
+    The pass is idempotent and runs after statement reordering.
     """
 
 class NestedCallErrorType(Enum):

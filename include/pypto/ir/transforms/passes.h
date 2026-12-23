@@ -1102,26 +1102,15 @@ Pass ClassifyIterArgCarry();
 Pass StampTfreeSplit();
 
 /**
- * @brief Insert the ptoas data-before-signal markers around cross-rank publish
- *        and consume points (all via `system.cacheinvalid`).
+ * @brief Order GM payloads across communication, task and cross-core boundaries.
  *
- * The `pld.system.notify` itself needs no marker:
- *   - after each **local** publishing write (`tile.store` or `tensor.write` into
- *     a window-bound destination, or `get` into a window-bound local
- *     destination): a region `system.cacheinvalid` of the written region
- *     immediately followed by a GM `system.fence`;
- *   - after each **remote** publishing write (`remote_store` / `put`): only a GM
- *     `system.fence`. Its data lands at a peer-offset address whose offset is not
- *     yet expressible in the IR, so the peer-region `pto.cmo.cacheinvalid` is
- *     emitted by the op's codegen as a workaround; the release fence is always an
- *     explicit `system.fence` op inserted here (codegen must not embed it);
- *   - after each **opaque** publishing write (a `Submit`, or a call to an
- *     unregistered user function whose body is not analysed here, so it has no
- *     single addressable region): a conservative no-arg (whole-GM)
- *     `system.cacheinvalid` followed by a GM `system.fence`;
- *   - after signal waits: a whole-GM acquire. Completed GETs share one
- *     whole-GM invalidate before the next possibly cached payload access. A5 HBG
- *     kernels using the scalar D-cache also acquire at entry.
+ * Publish window writes with a GM fence and any required cache maintenance.
+ * Remote writes and bypass scalar window writes need only the fence. Opaque
+ * writes require whole-GM maintenance. Release pending GM writes before syncall.
+ *
+ * A5 HOST_BUILD_GRAPH entry, signal waits, GET completions and syncall share
+ * one whole-GM invalidate before the next potentially cached payload access.
+ * DMA-only paths need no consumer invalidate.
  *
  * Idempotent. Runs after statement reordering to preserve cache/fence placement.
  */

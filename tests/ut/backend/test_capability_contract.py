@@ -257,6 +257,15 @@ def test_scalar_dcache_bypass_is_an_a5_tensor_access_option(op):
             assert "DCache bypass requires an A5" in diagnostics[0].message
 
 
+def test_remote_load_cache_policy_capability():
+    assert caps.get_contract(pld.tile.remote_load) is caps.get_contract("pld.remote_load")
+    for target in (backend.BackendType.Ascend910, backend.BackendType.Ascend950):
+        assert caps.is_supported(pld.remote_load, target)
+        assert caps.is_supported(pld.tile.remote_load, target, param="extended_cache_policy") == (
+            target == backend.BackendType.Ascend950
+        )
+
+
 def test_target_specific_parameters_and_device_context():
     a = backend.BackendType.Ascend910
     b = backend.BackendType.Ascend950

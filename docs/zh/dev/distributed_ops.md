@@ -237,7 +237,7 @@ rank 分叉的控制流会死锁，由 `TWAIT` 的自旋计数断言暴露。
 ### `pld.tile.remote_load`（TLOAD）
 
 ```text
-pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])
+pld.tile.remote_load(target, peer, offsets, shape, valid_shape=None, *, cache=None)
     -> TileType(shape, target.dtype)
 ```
 
@@ -259,8 +259,10 @@ Verifier：`target` 必须是 `DistributedTensorType`；`peer` 必须是 `Scalar
 rank 索引；`offsets` / `shape` / 可选 `valid_shape` 必须各为 `MakeTuple`,
 其 rank 等于 `target.shape.size()`。
 
-DSL（`python/pypto/language/distributed/op/tile_ops.py`）接受位置或关键字参数；
-IR 算子保持位置参数，与 `tile.load` 一致。
+DSL 的前五个参数可按位置或名称传入，IR 按位置保存。仅限关键字的参数 `cache`
+在 IR 中保存为可选的整数属性。A2/A3 上请省略 `cache` 或使用 `pl.CachePolicy.DEFAULT`。
+A5 还支持 [Tile 加载策略](language/05-cache-policy.md)，包括用于流式读取对端数据的
+`NOT_ALLOC_KEEP`。A5 上的 `BYPASS` 映射到 `NOT_ALLOC_KEEP`。
 
 ### `pld.tile.remote_store` / `pld.tensor.remote_store`（TSTORE）
 

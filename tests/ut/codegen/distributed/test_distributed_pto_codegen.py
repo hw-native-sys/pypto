@@ -1026,6 +1026,50 @@ def test_remote_load_uses_comm_layout_constants():
     assert any("%c2_i64" in line for line in divsi_lines), kernel
 
 
+@pytest.mark.parametrize(
+    "cache", [None, pl.CachePolicy.DEFAULT, pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.BYPASS]
+)
+def test_remote_load_cache_policy_support_matches_codegen(cache):
+    """A2/A3's local BYPASS offset cannot be applied to a peer window."""
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            data: pld.DistributedTensor[[2, 64], pl.BF16],
+            out: pl.Out[pl.Tensor[[1, 64], pl.BF16]],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            tile = pld.tile.remote_load(
+                data,
+                peer,
+                [0, 0],
+                [1, 64],
+                cache=cache,
+            )
+            return pl.store(tile, [0, 0], out)
+
+    assert not ir.check_backend_support(P, BackendType.Ascend950)
+    kernel = _split_module(_generate_mlir_a5(P))["kernel"]
+    peer_loads = [line for line in kernel.splitlines() if "pto.tload" in line and "_peer_pview" in line]
+    assert len(peer_loads) == 1, kernel
+    diagnostics = ir.check_backend_support(P, BackendType.Ascend910)
+    if cache in (None, pl.CachePolicy.DEFAULT):
+        assert not diagnostics
+        assert "l2_hint" not in peer_loads[0]
+        assert "l2_hint" not in _generate_mlir(P)
+        return
+
+    assert "l2_hint = #pto.load_l2_hint<not_alloc_keep>" in peer_loads[0]
+    assert len(diagnostics) == 1
+    assert diagnostics[0].rule_name == "BackendCapabilitiesValid"
+    assert "pld.tile.remote_load" in diagnostics[0].message
+    assert "A2/A3 supports only DEFAULT" in diagnostics[0].message
+    with pytest.raises(ValueError, match="A2/A3 supports only DEFAULT"):
+        _generate_mlir(P)
+
+
 def test_remote_load_peer_view_preserves_explicit_tensor_view_layout_and_strides():
     """remote_load reuses explicit TensorView metadata for the peer view."""
 
@@ -1356,8 +1400,8 @@ def test_notify_emits_comm_tnotify_with_attr():
     assert "#pto<notify_op atomic_add>" in mlir_add
 
 
-def test_remote_store_release_and_wait_acquire():
-    """Order the direct peer store before notify and acquire after wait."""
+def test_remote_store_release_and_terminal_wait():
+    """Order the peer store before notify. A terminal wait has no cached consumer."""
 
     @pl.program
     class P:
@@ -1389,8 +1433,8 @@ def test_remote_store_release_and_wait_acquire():
     assert "pto.barrier <PIPE_ALL>" not in between, between
     assert "single_cache_line" not in mlir, mlir
     wait_idx = next(i for i, line in enumerate(lines) if "pto.comm.twait(" in line)
-    acquire_idx = next(i for i, line in enumerate(lines) if "{pto.comm_acquire}" in line)
-    assert tnotify_idx < wait_idx < acquire_idx
+    assert tnotify_idx < wait_idx
+    assert "pto.cmo.cacheinvalid all" not in mlir
 
 
 def test_wait_emits_comm_twait_with_attr():

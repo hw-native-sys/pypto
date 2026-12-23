@@ -14,24 +14,35 @@
   要求显式插入一条 `pto.cmo.cacheinvalid all #pto.address_space<gm>`，使读方看到 peer
   的最新写。
 
-异步 GET 会覆盖本地 GM。GET 的 `wait_event` 完成后，pass 记下需要刷新本核缓存；
-首次可能通过 D-cache 读取数据、部分标量写或不透明调用之前，再插入一条
-`system.cacheinvalid()`。即使两次等待之间还有其他传输提交，
-多个已完成的 GET 也可以共用这条失效指令。PUT 写入 peer 的 GM。纯 tile DMA 和寄存器运算
-无需消费这次失效；kernel 返回前始终没有缓存消费者时可以省掉它。
+## 延迟到首次缓存访问前执行 Acquire
+
+`InsertPayloadAcquires` 在每条控制流路径上记录是否有待处理的 Acquire。
+A5 的 `HOST_BUILD_GRAPH` 内核在入口设置该状态。所有目标上的信号等待
+`pld.system.wait`、GET 完成（`pld.system.wait_event`）和 `system.syncall`
+也设置同一个状态。来源未知的事件按 GET 处理。PUT 更新对端 GM，等待它完成
+不会产生本地 Acquire。提交传输或推迟等待也不代表传输已完成。
+
+| 后续操作 | 对待处理 Acquire 的影响 |
+| -------- | ----------------------- |
+| 经过缓存的 `tensor.read` 或 `tensor.write` | 访问前失效。局部写可能保留同一缓存行的旧字节。 |
+| 访问缓存 GM 的 SIMT 启动、内联代码、Submit 或不透明调用 | 操作前失效。 |
+| 包括 `remote_load` 在内的 Tile DMA、预取、`DCACHE_BYPASS` 标量访问、本地计算 | 保留待处理状态。 |
+| 通信上下文、rank、会话、提交、信号和等待操作 | 保留待处理状态。通信元数据和信号行与经过缓存的载荷分开维护。 |
+| 全 GM 缓存失效 | 复用该操作。仅区域失效或 fence 无法消除待处理状态。 |
+| 未遇到缓存访问就退出内核 | 丢弃待处理状态。 |
+
+pass 保守地假设缓存访问可能与任意 GET 目的地址重叠。连续等待和等待循环无需单独判定纯性。
+以下路径只需一次失效，即使前两次等待在循环中执行也是如此。
 
 ```text
-GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
-       → cacheinvalid all → scalar_load(b)
+wait(signal) → wait(GET) → syncall → remote_load → cacheinvalid() → tensor.read
 ```
 
-pass 在分支汇合、循环回边及退出处合并待处理状态。如果能静态确定 `for` 循环至少执行一次，
-每次迭代都访问缓存，并且循环体内没有新的 GET 等待或提前退出，就可以在循环前统一执行一次缓存失效。
-pass 保守地把经过标量缓存的数据访问视为可能与 GET 目的区重叠。
-A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
-当入口只有标量类型转换、读取核索引或 `tile.arange` 初始化等纯计算时，pass 复用紧随其后、
-无条件执行的全 GM 缓存失效，并移除其中的 `comm_acquire=True`。遇到控制流、GM 访存、同步或
-不透明调用即停止查找。仅执行 tile DMA 或 `CachePolicy.DCACHE_BYPASS` 标量 GM 访存（且不含通信、预取或缓存 SIMT 辅助函数）的 kernel 无需入口维护。
+待处理的 Acquire 可以外提到读循环前，包括嵌套循环、条件读取、动态次数循环和 `while`。
+运行时循环次数为零时，允许额外执行一次安全的缓存失效。静态可证明为零次时跳过循环体，
+把待处理状态传到循环后。循环内产生新的 Acquire、显式全 GM 失效、按 lane 执行的访问
+或提前退出时，可能无法外提。例如每轮先等待再读的循环仍在每轮等待后执行失效。
+循环回边将待处理状态传给下一轮，包括经过缓存的 `while` 条件。
 
 两处缓存标记都是**同一个** `system.cacheinvalid` op，按参数个数分两种形态：
 
@@ -40,8 +51,9 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 | 区域 | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | 全 GM | `system.cacheinvalid()`（无参） | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-带入口维护、GET 等待，或混用缓存标量读与 `DCACHE_BYPASS` 标量写的 kernel 在信号等待后也使用无标记的全 GM 缓存失效指令。其他信号等待使用
-`system.cacheinvalid(comm_acquire=True)`，允许 PTOAS 在不需要缓存维护时省略 CMO。
+新插入的消费侧失效不带标签。若已有的 `system.cacheinvalid(comm_acquire=True)`
+满足待处理的 Acquire 且后续缓存访问依赖它，pass 会去掉标签，防止 PTOAS 省略该操作。
+没有此类访问时保留标签。
 
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
 屏障，强于裸的 `pto.barrier <PIPE_ALL>`。
@@ -65,7 +77,8 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 
 ## 在 `system.syncall` 处跨核发布数据
 
-硬屏障和软屏障均可用于核间 GM 数据交接。仅 AIV、仅 AIC 以及 AIC/AIV 混合参与时均采用相同规则。
+硬屏障和软屏障都需要发布尚未完成的载荷写入，包括 A5 上 Vec 到 GM 的 MTE3 写入。
+A2/A3 和 A5 的 TNOTIFY 均自行发布信号行，不会增加载荷发布需求，也不会清除此前的待发布写入。
 
 | 到达屏障时的写入状态 | 紧邻 `syncall` 之前的标记 |
 | -------------------- | ------------------------- |
@@ -100,17 +113,8 @@ A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）
   标量 `tensor.write`：只插一条 `system.fence`；
 - **每个不透明发布写之后** —— 一个 `Submit`，或对未注册用户函数（其函数体不在本 pass 内分析,
   没有单一可寻址区域）的调用：保守地插一条**全 GM** `system.cacheinvalid()` + `system.fence`；
-- **每个信号等待之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
-  的失效）。**会做批量合并**：连续的一段 wait，或一个**纯 wait 循环**（`for`/`while` 的循环体
-  经 `if`/`seq` 嵌套后只含 wait **且至少含一条**，例如 mesh composite 的
-  `for src: if src != me: wait(...)`），在 wait 之间不会有任何内存访问，因此只在循环/序列
-  **之后**发**一条**全 GM `cacheinvalid`，而不是每个 wait 一条——每个屏障代次从 `(P-1)`
-  次整缓存刷新降为 1 次。遍历仍保持结构化（无数据流分析），用一个局部的纯 wait 循环判定；
-  同时含 load 的循环（如 ring 逐 step 的 `wait; load`）不算纯循环，仍保留逐 wait 失效。
-  **无 wait 的循环同样不算纯**：空 body 是空真地“只含 wait”，因此判定要求 ≥ 1 条 wait——
-  否则 pass 会给一个原本什么都不发的循环追加全 GM `cacheinvalid`（在一个以移除刷新为目标的
-  pass 里反而引入回归）；
-- **notify** —— 什么都不插。
+- **在 Acquire 边界后首次可能经过缓存的载荷访问前**，若尚未覆盖，则插入全 GM `system.cacheinvalid()`。
+- **notify** 无需额外标记。
 
 ```text
 store(win_a); store(win_b); notify        （本地窗口写）
@@ -164,7 +168,7 @@ notify 为何无需标记、fence 为何落在写：ptoas 把所需的释放 fen
 由于区域 `system.cacheinvalid` 不支持 MX 布局，任何写入 MX 布局窗口的本地发布写
 （尤其是写入 `MX_A_ZZ` / `MX_B_NN` 的 `tile.store`）均回退为无标签全 GM `system.cacheinvalid()`。
 
-### 标记落在写 / wait / notify 所在处（必在作用域内）
+### 区域标记与写入保持在同一作用域
 
 把区域 cacheinvalid 紧插在其写之后，目标 `Var` 天然在作用域内（写刚用过它）—— 无论它是
 window 参数、别名（`dv = pl.tensor.view(win); remote_store(dv)`）、循环携带的 `iter_arg`，
@@ -178,11 +182,10 @@ window 参数、别名（`dv = pl.tensor.view(win); remote_store(dv)`）、循�
 ... -> ClassifyIterArgCarry -> InsertCommFence -> MaterializeValidShapeSymbols   (最后)
 ```
 
-它在 Default 流水线中运行于所有会重排语句的 pass
-（`SkewCrossCorePipeline`、`LowerPipelineLoops`、`CanonicalizeIOOrder` ...）之后。插入的
-op 无操作数、无依赖边，若更早插入可能被挪离其 notify/wait；放在这里可让它们在 codegen 前
-保持相邻。它之前的 pass 只改动编排体（`Orchestration` 与 `Graph`），因此本 pass 看到的 InCore IR 正是
-codegen 最终降级的 IR。
+本 pass 在 Default 流水线中所有会重排语句的 pass（`SkewCrossCorePipeline`、
+`LowerPipelineLoops`、`CanonicalizeIOOrder` 等）之后运行，确保发布、同步与缓存访问
+的顺序保持到代码生成阶段。后续的 [`MaterializeValidShapeSymbols`](58-materialize_valid_shape_symbols.md)
+只改写设备内核签名，不会重排语句。
 
 ## 跨 rank 信号需要标记的写入
 
@@ -198,25 +201,10 @@ codegen 最终降级的 IR。
 `remote_load` 返回一个 tile。写入普通 `Tensor` 的 store 或 GET 在后续 `syncall`
 可能使其他核观察到该写入时参与跨核发布。
 
-## 发布和信号等待的结构遍历
+## 发布与复用
 
-信号等待的遍历只携带一项控制流状态 —— 一个标志位：在访问**纯 wait 循环**（`for`/`while` 的 body
-经 seq/if 嵌套后只含 `pld.system.wait` —— **至少一条** —— 且控制表达式不触达内存；无 wait
-的循环不算纯 wait 循环）的 body 时抑制逐 wait 的 invalidate：
-
-- 每个**本地发布写**处追加 `region cacheinvalid; fence`（MX 布局目标或不纯标量坐标回退为无标签全 GM `cacheinvalid(); fence`）；
-- 每个**旁路 / 远端发布写**（`remote_store` / `put` / 写入窗口的 `DCACHE_BYPASS` 标量 `tensor.write`）处只追加 `fence`；
-- 每个 **wait** 处追加 `cacheinvalid()` —— **批量**：纯 wait 循环在循环后共享一条全 GM
-  `cacheinvalid()`，连续 wait 序列在序列后共享一条。wait 之间没有内存访问，因此最后一次 wait
-  之后 invalidate 等价于每次 wait 之后都 invalidate —— 在 mesh composite 中每个屏障代际的
-  `(P-1)` 次整缓存冲刷变为 1 次。
-- **notify** 保持不动。
-
-`if`/`for`/`while` 的 body 正常递归访问；唯一的特殊处理是包裹裸单语句 body（作为 `if`/`for`
-唯一 body、且无外层 `SeqStmts` 的写/wait），使其标记也能落上 —— 裸纯 wait 循环 body 同样获得
-抑制，并在循环后落一条 `cacheinvalid()`。由于其余规则都是局部且只追加，控制流无关紧要：某个
-循环内的写会被正确标记，无论其 notify 是否在另一个循环。读取 GM 的控制表达式（`tensor.read`，无论是否启用
-`DCACHE_BYPASS`）会使循环不再“纯”，从而 acquire 绝不会被推迟到可能依赖 peer 数据的 GM 读取之后。
+`InsertCommMarkers` 负责生产侧，即使对应的 notify 位于另一个循环，也会将发布操作紧接在写入之后。
+`InsertSyncAllPublishes` 和 `InsertGatherPayloadFences` 在消费侧分析前补齐各自所需的发布操作。
 
 ```text
 store(win); notify                   -> store(win); cacheinvalid(win); fence; notify
@@ -227,8 +215,8 @@ for: { notify; store(win) }           -> for: { notify; store(win); cacheinvalid
 写之后紧跟的已存在 `cacheinvalid` 只有在真正覆盖目标地址时才会被复用且**不重复插入**
 ——即无标签全 GM `system.cacheinvalid()`，或目标（含写结果直接别名）与偏移均匹配的区域
 `cacheinvalid`（偏移不匹配或可省略的 `comm_acquire=True` 标记不会抑制发布；若匹配标记后
-缺少 `system.fence`，则仅补齐该 fence）。紧接 wait 之后已存在的全 GM `cacheinvalid` 同样
-复用，故本 pass 幂等。
+缺少 `system.fence`，则仅补齐该 fence）。消费侧分析在全 GM 失效实际执行的路径上复用已有操作。
+重复运行本 pass 保持幂等。
 
 ## 与 Codegen 的关系
 

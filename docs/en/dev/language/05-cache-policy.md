@@ -22,9 +22,9 @@ unchanged from the DSL to codegen.
 `pl.CachePolicy` is the shared enum for both targets. Its nine members use
 semantic IDs rather than raw ISA encodings.
 
-On A2/A3, only `DEFAULT=0` and `BYPASS=1` are supported. BYPASS adds the
-runtime-provided nocache offset to the load address; no A5 instruction mode is
-selected. Stores support DEFAULT only.
+On A2/A3, local tile loads support `DEFAULT=0` and `BYPASS=1`. BYPASS adds the
+runtime-provided nocache offset to the local load address. Peer windows lack
+this alias offset, so `pld.tile.remote_load` and stores support DEFAULT only.
 
 On A5, the six modes below are translated to direction-specific PTO-ISA
 encodings. A2/A3 rejects these modes. Legacy `CachePolicy.BYPASS` reads still
@@ -103,6 +103,7 @@ path; forced Buffer lowering rejects unsupported transfer policies.
 | ------- | ----------- | ---------- | -------- |
 | `pl.set_cache_policy(t, policy)` | tile loads from `t` in the enclosing scope | a standalone statement at the top level of a `pl.at(...)` / `pl.spmd(...)` body | Tensor programming — the GM reads are implicit (`pl.matmul`, `pl.assemble`, slicing) and there is no load call to annotate |
 | `pl.load(..., cache=policy)` | one read | a kwarg on the load | Tile programming — you already name the access |
+| `pld.tile.remote_load(..., cache=policy)` | one peer read | keyword only | Select an A5 load policy for a peer window. A2/A3 supports only DEFAULT. |
 | `pl.gather_row(..., cache=policy)` | one window read | keyword only | Set the GM policy for each transfer directly into a UB or L1 subwindow |
 | `pl.store(..., cache=policy)` | one write | a kwarg on the store | Explicit A5 store cache control |
 | `pl.tensor.read/write(..., cache=policy)` | one GM element | a keyword on a scalar access | Read or write through the A5 scalar DCache with `DEFAULT`, or bypass it with `DCACHE_BYPASS` |

@@ -17,7 +17,7 @@ from collections.abc import Sequence
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, Span, UrmaCqePolicy
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, CachePolicy, Call, Expr, Span, UrmaCqePolicy
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
 from ..system_ops import _check_enum
@@ -130,9 +130,10 @@ def remote_load(
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
     *,
+    cache: CachePolicy | int | None = None,
     span: Span | None = None,
 ) -> Call:
-    """Build a ``pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])`` Call.
+    """Build a ``pld.tile.remote_load`` call with an optional cache policy.
 
     Args:
         target: A :class:`ir.Expr` with type :class:`ir.DistributedTensorType`
@@ -147,13 +148,15 @@ def remote_load(
             must be runtime-bound by a kernel scalar, loop variable, or physical
             tensor-shape parameter; a type-metadata-only symbol is rejected
             during PTO codegen.
+        cache: Optional tile load policy. A2/A3 accepts only the default for
+            peer loads. A5 maps ``CachePolicy.BYPASS`` to ``CachePolicy.NOT_ALLOC_KEEP``.
         span: Optional source span (auto-captured if absent).
 
     Returns:
         :class:`ir.Call` with result type :class:`ir.TileType` (shape =
         ``shape``, dtype = ``target.dtype``).
     """
-    return _build_remote_load(target, peer, offsets, shape, valid_shape, span=span)
+    return _build_remote_load(target, peer, offsets, shape, valid_shape, cache=cache, span=span)
 
 
 def _remote_load_with_physical_tail_padding(
@@ -185,6 +188,7 @@ def _build_remote_load(
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None,
     *,
     allow_physical_tail_padding: bool = False,
+    cache: CachePolicy | int | None = None,
     span: Span | None = None,
 ) -> Call:
     """Build a public or lowering-only remote-load call."""
@@ -194,7 +198,9 @@ def _build_remote_load(
     args: list[Expr] = [target, peer, offsets_tuple, shape_tuple]
     if valid_shape is not None:
         args.append(_to_make_tuple(valid_shape, actual_span))
-    kwargs: dict[str, bool] = {}
+    kwargs: dict[str, bool | int] = {}
+    if cache is not None:
+        kwargs["cache"] = int(cache)
     if allow_physical_tail_padding:
         kwargs["allow_physical_tail_padding"] = True
     return _ir_core.create_op_call(
