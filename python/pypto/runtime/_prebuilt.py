@@ -81,24 +81,32 @@ def _save_bytes(root: Path, name: str, data: bytes) -> dict[str, Any]:
 
 
 def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
-    """Identify the A2/A3 TMR layout even for unstamped wheels and off-pin checkouts."""
-    if platform not in ("a2a3", "a2a3sim") or runtime_name != "tensormap_and_ringbuffer":
+    """Identify dispatch ABIs even for unstamped wheels and off-pin checkouts."""
+    headers: tuple[str, ...]
+    if runtime_name == "host_build_graph":
+        # Simpler #3660 requires framework_check_orch_abi and a matching OrchOps
+        # table on every HBG backend. Older manifests have a null digest.
+        headers = ("src/common/host_build_graph/host/orch_ops.h",)
+    elif platform in ("a2a3", "a2a3sim") and runtime_name == "tensormap_and_ringbuffer":
+        # The workspace count sizes an array before l2_cache_offset in
+        # GlobalContext, so both headers define the offset.
+        headers = (
+            "src/common/platform/include/common/dma_workspace.h",
+            "src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
+        )
+    else:
         return None
 
     # Locate the same packaged headers as KernelCompiler without importing
-    # the compiler on a READY hit. The workspace count sizes an array before
-    # l2_cache_offset in GlobalContext, so both headers define the offset.
+    # the compiler on a READY hit.
     from pypto.jit._toolchain import _simpler_roots_from_package  # noqa: PLC0415
 
     _, root = _simpler_roots_from_package()
     if root is None:
-        raise ValueError("Cannot locate Simpler A2/A3 TMR dispatch headers")
+        raise ValueError(f"Cannot locate Simpler dispatch headers for {runtime_name}")
     digest = hashlib.sha256()
-    for header in (
-        root / "src/common/platform/include/common/dma_workspace.h",
-        root / "src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
-    ):
-        digest.update(hashlib.sha256(header.read_bytes()).digest())
+    for header in headers:
+        digest.update(hashlib.sha256((root / header).read_bytes()).digest())
     return digest.hexdigest()
 
 

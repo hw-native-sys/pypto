@@ -601,6 +601,39 @@ def test_standalone_prebuilt_checks_tmr_layout_before_export(tmp_path, fake_runt
     assert compiled.get_simpler_callable("right").runtime_name == "tensormap_and_ringbuffer"
 
 
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_hbg_checks_all_children_before_export(tmp_path, fake_runtime, monkeypatch, platform, legacy):
+    """Reject a pre-ABI-check child or a changed OrchOps table before building any callable."""
+    root = tmp_path / "program"
+    _generated(root, BuildKind.DISTRIBUTED, platform)
+    for path in (root / "next_levels").glob("*/kernel_config.py"):
+        path.write_text(path.read_text().replace("test_runtime", "host_build_graph"))
+
+    package = tmp_path / "simpler_setup"
+    _write(package / "__init__.py", "")
+    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(__file__=str(package / "__init__.py")))
+    header = package / "_assets/src/common/host_build_graph/host/orch_ops.h"
+    _write(header, "// ABI v2")
+    _prebuilt.prepare_prebuilt(root, platform, BuildKind.DISTRIBUTED)
+    compiled = DistributedCompiledProgram.from_dir(root)
+
+    manifest = root / "next_levels/right" / _prebuilt.BINARY_MANIFEST
+    original = manifest.read_text()
+    if legacy:
+        manifest.write_text(json.dumps({**json.loads(original), "dispatch_header_digest": None}))
+    else:
+        header.write_text("// changed OrchOps")
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        compiled.get_simpler_callable("left")
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+    manifest.write_text(original)
+    header.write_text("// ABI v2")
+    assert compiled.get_simpler_callable("left").runtime_name == "host_build_graph"
+
+
 def test_failed_child_never_publishes_ready_and_can_retry(tmp_path, fake_runtime):
     store, handle = _publish(tmp_path, BuildKind.DISTRIBUTED)
     runtime = ArtifactRuntime(store, handle, "a2a3sim", tmp_path / "runs")
