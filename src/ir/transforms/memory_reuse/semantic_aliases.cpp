@@ -1225,6 +1225,52 @@ class ReachableEventIndex {
   size_t size_ = 0;
 };
 
+// Both selection paths query the allocator's constraints by original base.
+// Build this index lazily, once per analysis, after proving a candidate dead.
+struct SelectionConstraints {
+  std::set<const Var*> blocked_bases;
+  std::set<const Var*> load_bases;
+  std::set<const Var*> tpop_bases;
+  std::map<const Var*, std::set<const Var*>> forbidden;
+
+  static const Var* BaseOf(const Var* value) {
+    const auto memory = GetTypeMemRef(value->GetType());
+    return memory ? (*memory)->base_.get() : nullptr;
+  }
+
+  explicit SelectionConstraints(const FunctionPtr& function) {
+    const auto constraints = CollectStorageSelectionConstraints(function);
+    const auto& hazards = constraints.target_hazard_inputs;
+    blocked_bases.insert(hazards.written_workspace_bases.begin(), hazards.written_workspace_bases.end());
+    for (const auto* value : hazards.load_derived) load_bases.insert(BaseOf(value));
+    for (const auto* value : hazards.reads_tpop) tpop_bases.insert(BaseOf(value));
+    for (const auto& [writer, operands] : constraints.forbid_alias) {
+      for (const auto& operand : operands) forbidden[BaseOf(writer)].insert(BaseOf(operand.get()));
+    }
+  }
+
+  bool Forbids(const Var* writer, const Var* input) const {
+    const auto found = forbidden.find(writer);
+    return found != forbidden.end() && found->second.count(input);
+  }
+
+  bool CanOverwrite(const Var* writer, const Var* target, const Var* original) const {
+    bool load = false;
+    bool tpop = false;
+    for (const auto* base : {writer, target, original}) {
+      if (blocked_bases.count(base)) return false;
+      load |= load_bases.count(base) != 0;
+      tpop |= tpop_bases.count(base) != 0;
+    }
+    // Preserve split-AIV load/tpop separation and both directions of no-alias.
+    if (load && tpop) return false;
+    for (const auto* base : {target, original}) {
+      if (Forbids(writer, base) || Forbids(base, writer)) return false;
+    }
+    return true;
+  }
+};
+
 // Prove an optional overwrite before fixing the pool's capacity. This deliberately
 // handles one Tile-valued If and two fresh producers per component. Loop-touched
 // storage, views and other existing selection exclusions stay conservative.
@@ -1261,30 +1307,7 @@ std::set<const Var*> FindSingleSlotSelections(const FunctionPtr& function, const
   std::map<const Var*, ReachableEventIndex> reads;
   for (auto& [value, observations] : events) reads[value].Build(std::move(observations));
 
-  // Consume the same correctness facts as the allocation planners. Build them
-  // lazily once, only when a candidate passes the control-flow/liveness proof.
-  bool constraints_ready = false;
-  std::set<const Var*> blocked_bases;
-  std::set<const Var*> load_bases;
-  std::set<const Var*> tpop_bases;
-  std::map<const Var*, std::set<const Var*>> forbidden;
-  const auto base_of = [](const Var* value) -> const Var* {
-    const auto memory = GetTypeMemRef(value->GetType());
-    return memory ? (*memory)->base_.get() : nullptr;
-  };
-  auto prepare_constraints = [&]() {
-    if (constraints_ready) return;
-    constraints_ready = true;
-    const auto constraints = CollectStorageSelectionConstraints(function);
-    const auto& hazards = constraints.target_hazard_inputs;
-    blocked_bases.insert(hazards.written_workspace_bases.begin(), hazards.written_workspace_bases.end());
-    for (const auto* value : hazards.load_derived) load_bases.insert(base_of(value));
-    for (const auto* value : hazards.reads_tpop) tpop_bases.insert(base_of(value));
-    for (const auto& [writer, operands] : constraints.forbid_alias) {
-      for (const auto& operand : operands) forbidden[base_of(writer)].insert(base_of(operand.get()));
-    }
-  };
-
+  std::optional<SelectionConstraints> constraints;
   std::set<const Var*> result;
   for (const auto& [root, members] : components) {
     VarPtr selected;
@@ -1295,11 +1318,11 @@ std::set<const Var*> FindSingleSlotSelections(const FunctionPtr& function, const
       const auto& definition = index.defs.at(value);
       const auto tile = GetTileTypeWithMemRef(value->GetType());
       if (!tile || tile->GetMemorySpace() != MemorySpace::Vec ||
-          protected_bases.count(base_of(value.get()))) {
+          protected_bases.count(SelectionConstraints::BaseOf(value.get()))) {
         eligible = false;
         break;
       }
-      bases.insert(base_of(value.get()));
+      bases.insert(SelectionConstraints::BaseOf(value.get()));
       if (definition.kind == VarDef::kIfReturn) {
         if (selected) {
           eligible = false;
@@ -1334,14 +1357,14 @@ std::set<const Var*> FindSingleSlotSelections(const FunctionPtr& function, const
                                       reverse.stmt_order.at(overwrite.definition_stmt.get()))) {
       continue;
     }
-    prepare_constraints();
+    if (!constraints) constraints.emplace(function);
     bool has_load = false;
     bool has_tpop = false;
     for (const auto* base : bases) {
-      if (blocked_bases.count(base)) eligible = false;
-      has_load |= load_bases.count(base) != 0;
-      has_tpop |= tpop_bases.count(base) != 0;
-      if (const auto found = forbidden.find(base); found != forbidden.end()) {
+      if (constraints->blocked_bases.count(base)) eligible = false;
+      has_load |= constraints->load_bases.count(base) != 0;
+      has_tpop |= constraints->tpop_bases.count(base) != 0;
+      if (const auto found = constraints->forbidden.find(base); found != constraints->forbidden.end()) {
         for (const auto* operand : found->second) {
           if (bases.count(operand)) eligible = false;
         }
@@ -1796,6 +1819,48 @@ class TopDownRetargeter {
     return std::move(rewrites_);
   }
 
+  // Collect storage contracts and postorder together. Index once against the
+  // unchanged body, then consult CurrentTileType for earlier decisions in a
+  // chain. Each slot makes a bounded number of logarithmic queries.
+  std::map<VarPtr, TypePtr> CoalesceConditionalOverwriteIfPhis(const FunctionPtr& func, const StmtPtr& body) {
+    struct Candidates : IRVisitor {
+      std::vector<IfStmtPtr> branches;
+      std::set<const Var*> protected_bases;
+
+      void VisitExpr(const ExprPtr&) override {}
+      void VisitStmt_(const AssignStmtPtr& assign) override {
+        if (auto base = GetPinnedAllocBase(assign)) protected_bases.insert(base.get());
+        if (auto call = As<Call>(assign->value_);
+            call && !call->GetAttr<std::string>(kPipelineMembershipAttr, std::string()).empty()) {
+          protected_bases.insert(SelectionConstraints::BaseOf(assign->var_.get()));
+        }
+      }
+      void VisitStmt_(const IfStmtPtr& branch) override {
+        IRVisitor::VisitStmt_(branch);
+        if (!branch->HasElse()) return;
+        for (const auto& result : branch->return_vars_) {
+          const auto tile = GetTileTypeWithMemRef(result->GetType());
+          if (tile && tile->GetMemorySpace() == MemorySpace::Vec) {
+            branches.push_back(branch);
+            break;
+          }
+        }
+      }
+    } candidates;
+    candidates.VisitStmt(body);
+    if (candidates.branches.empty()) return {};
+    protected_branch_bases_ = std::move(candidates.protected_bases);
+    for (const auto& param : func->params_) {
+      if (const auto* base = SelectionConstraints::BaseOf(param.get())) protected_branch_bases_.insert(base);
+    }
+    BuildAnalysis(body, /*index_branch_storage=*/true);
+    std::optional<SelectionConstraints> constraints;
+    for (const auto& branch : candidates.branches) {
+      CoalesceOverwriteSlots(func, branch, constraints);
+    }
+    return std::move(rewrites_);
+  }
+
   /// Give divergent branch results independent destinations before planning.
   /// Direct, unaliased branch-local producers may write these fresh destinations;
   /// the shared YieldFixup materializes the remaining arm transfers afterwards.
@@ -1806,7 +1871,7 @@ class TopDownRetargeter {
     // authoritative declaration contract. Preserve those output bindings.
     if (auto body = As<SeqStmts>(func_body)) {
       for (const auto& stmt : body->stmts_) {
-        if (auto base = GetPinnedAllocBase(stmt)) pinned_branch_bases_.insert(base.get());
+        if (auto base = GetPinnedAllocBase(stmt)) protected_branch_bases_.insert(base.get());
       }
     }
     VisitBranchStorage(func_body, allocations);
@@ -1919,6 +1984,7 @@ class TopDownRetargeter {
   std::map<const MemRef*, size_t> memref_component_;
   std::map<size_t, ReachableEventIndex> physical_access_index_;
   std::map<const Var*, VersionedReachableEventIndex> alias_read_index_;
+  std::map<size_t, VersionedReachableEventIndex> physical_read_index_;
   std::map<const Var*, ReachableEventIndex> recurring_alias_read_index_;
   std::map<size_t, ReachableEventIndex> recurring_physical_read_index_;
   std::map<VarPtr, TypePtr> rewrites_;
@@ -1926,7 +1992,7 @@ class TopDownRetargeter {
   std::set<VarPtr> visiting_;  // cycle guard
   std::map<const Var*, size_t> storage_handle_counts_;
   std::map<const Var*, const Var*> branch_storage_handle_bases_;
-  std::set<const Var*> pinned_branch_bases_;
+  std::set<const Var*> protected_branch_bases_;
   uint64_t branch_storage_counter_ = 0;
 
   void BuildAnalysis(const StmtPtr& func_body, bool index_branch_storage = false) {
@@ -1948,7 +2014,7 @@ class TopDownRetargeter {
     reverse_stmt_order_ = std::move(reverse_v.stmt_order);
     reverse_stmt_end_order_ = std::move(reverse_v.stmt_end_order);
     BuildAliasFamilies();
-    BuildAccessIndexes(def_v.reads, def_v.writes);
+    BuildAccessIndexes(def_v.reads, def_v.writes, index_branch_storage);
     BuildRecurringReadIndexes(def_v.condition_reads, def_v.observation_reads, def_v.binding_reads,
                               def_v.loops);
     if (!index_branch_storage) return;
@@ -1979,32 +2045,143 @@ class TopDownRetargeter {
     }
   }
 
-  void RetargetBranchProducer(const VarPtr& var, const StmtPtr& branch, const MemRefPtr& target,
-                              std::optional<MemorySpace> memory) {
+  const VarDef* FreshBranchProducer(const VarPtr& var, const StmtPtr& branch) {
     auto def = defs_.find(var);
     if (def == defs_.end() || def->second.kind != VarDef::kAssign ||
-        !IsInside(def->second.definition_stmt, branch) || rewrites_.count(var) != 0) {
-      return;
+        !IsInside(def->second.definition_stmt, branch) || rewrites_.count(var)) {
+      return nullptr;
     }
-    auto tile = GetTileTypeWithMemRef(var->GetType());
-    if (!tile || pinned_branch_bases_.count(GetDefinedMemRef(tile)->base_.get()) != 0 ||
-        storage_handle_counts_[GetDefinedMemRef(tile)->base_.get()] != 1) {
-      return;
-    }
-    auto assign = As<AssignStmt>(def->second.assign_stmt);
-    auto call = assign ? As<Call>(assign->value_) : nullptr;
-    const auto& registry = OpRegistry::GetInstance();
-    if (!call || !call->op_ || !registry.IsRegistered(call->op_->name_)) return;
-    const auto& entry = registry.GetEntry(call->op_->name_);
-    // Reusing an input, including a metadata view, is an existing storage
-    // contract. Do not walk that producer chain onto a fresh phi allocation.
-    if (entry.OutputMemoryInheritsInput() ||
+    const auto* base = CurrentBase(var);
+    if (!base || protected_branch_bases_.count(base) || storage_handle_counts_[base] != 1) return nullptr;
+    // Only synchronous, registered producers own independently movable output
+    // storage. Never recurse through an input alias or a writeback contract.
+    const auto call = As<Call>(As<AssignStmt>(def->second.assign_stmt)->value_);
+    if (!call || !call->op_ || !OpRegistry::GetInstance().IsRegistered(call->op_->name_) ||
+        op_predicates::OutputInheritsSourceBuffer(call->op_->name_) ||
         op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size()).has_value()) {
-      return;
+      return nullptr;
     }
+    return &def->second;
+  }
+
+  void RetargetBranchProducer(const VarPtr& var, const StmtPtr& branch, const MemRefPtr& target,
+                              std::optional<MemorySpace> memory) {
     // The target is freshly allocated and the producer is branch-local, so it
     // has no pre-existing live contents. Retain every operation-legality check.
-    RetargetAssign(var, def->second, target, memory, /*check_liveness=*/false);
+    if (const auto* def = FreshBranchProducer(var, branch)) {
+      RetargetAssign(var, *def, target, memory, /*check_liveness=*/false);
+    }
+  }
+
+  MemRefPtr SingleVecWindow(const VarPtr& var) {
+    const auto tile = var ? CurrentTileType(var) : nullptr;
+    if (!tile || tile->GetMemorySpace() != MemorySpace::Vec) return nullptr;
+    const auto memory = GetDefinedMemRef(tile);
+    const auto offset = As<ConstInt>(memory->byte_offset_);
+    if (memory->slot_count_ != 1 || memory->slot_index_ || !offset || offset->value_ != 0) return nullptr;
+    return memory;
+  }
+
+  bool IsLocalBeforeIf(const VarPtr& keep, const VarPtr& result, const IfStmtPtr& branch) const {
+    const auto input = defs_.find(keep);
+    const auto output = defs_.find(result);
+    if (input == defs_.end() || output == defs_.end()) return false;
+    const auto& def = input->second;
+    // A loop-invariant value or carry can be needed again on a backedge.
+    if (def.kind == VarDef::kIterArg || def.nearest_loop != output->second.nearest_loop ||
+        def.order >= stmt_order_.at(branch.get())) {
+      return false;
+    }
+    // Control-flow results become available only at the end of their body.
+    const auto& reverse = def.control_stmt ? reverse_stmt_end_order_ : reverse_stmt_order_;
+    return reverse.at(def.definition_stmt.get()) < reverse_stmt_order_.at(branch.get());
+  }
+
+  bool CanOverwriteWindow(const IfStmtPtr& branch, const VarDef& producer, const MemRefPtr& memory,
+                          bool check_post_if_reads) {
+    if (!IsTargetDeadAfterDefinition(producer, memory, branch.get())) return false;
+    if (!check_post_if_reads) return true;
+    // An unrelated handle can cover the same bytes without sharing an SSA
+    // alias root. Include forwarding uses, but ignore the new phi version.
+    const auto component = memref_component_.find(memory.get());
+    if (component == memref_component_.end()) return false;
+    const auto reads = physical_read_index_.find(component->second);
+    return reads != physical_read_index_.end() && !reads->second.ObservedAfter(stmt_order_.at(branch.get()));
+  }
+
+  void CoalesceOverwriteSlots(const FunctionPtr& func, const IfStmtPtr& branch,
+                              std::optional<SelectionConstraints>& constraints) {
+    std::set<const Var*> claimed;
+    std::set<const Var*> attempted;
+    const auto& then_body = branch->then_body_;
+    const auto& else_body = branch->else_body_;
+    const auto slots = std::min(
+        {branch->return_vars_.size(), then_body->yield_values_.size(), else_body->yield_values_.size()});
+    for (size_t i = 0; i < slots; ++i) {
+      const auto& result = branch->return_vars_[i];
+      const auto then_var = AsVarLike(then_body->yield_values_[i]);
+      const auto else_var = AsVarLike(else_body->yield_values_[i]);
+      const auto then_ref = SingleVecWindow(then_var);
+      const auto else_ref = SingleVecWindow(else_var);
+      const auto result_ref = SingleVecWindow(result);
+      if (!then_ref || !else_ref || !result_ref || then_ref->size_ != else_ref->size_ ||
+          result_ref->size_ != then_ref->size_) {
+        continue;
+      }
+      if (SamePhysicalWindow(then_ref, else_ref)) {
+        // An inner rewrite may have resolved the outer join. Forward its new
+        // window now so later joins and allocation cleanup see the same base.
+        if ((rewrites_.count(then_var) || rewrites_.count(else_var)) &&
+            !SamePhysicalWindow(result_ref, then_ref)) {
+          PlanRewrite(result, then_ref, MemorySpace::Vec);
+        }
+        continue;
+      }
+      const auto* then_def = FreshBranchProducer(then_var, then_body->stmts_);
+      const auto* else_def = FreshBranchProducer(else_var, else_body->stmts_);
+      if ((then_def != nullptr) == (else_def != nullptr)) continue;
+      const auto& producer = then_def ? *then_def : *else_def;
+      const auto& overwrite = then_def ? then_var : else_var;
+      const auto& keep = then_def ? else_var : then_var;
+      if (!IsLocalBeforeIf(keep, result, branch)) continue;
+
+      // Access and no-alias indexes describe the original IR. A preceding
+      // coalesced phi may already have moved the kept value to another base,
+      // having already proved that base unread after the earlier join. Check
+      // post-If reads on the kept value's original component and branch-local
+      // liveness on both identities before committing either rewrite.
+      const auto& target = then_def ? else_ref : then_ref;
+      const auto original = GetDefinedMemRef(GetTileTypeWithMemRef(keep->GetType()));
+      const auto* base = target->base_.get();
+      const auto* old_base = original->base_.get();
+      const bool chained = !SamePhysicalWindow(original, target);
+      if (claimed.count(base) || protected_branch_bases_.count(base) ||
+          protected_branch_bases_.count(old_base) || HasIndependentExternalUseAfterIf(branch, result, keep) ||
+          !CanOverwriteWindow(branch, producer, original, /*check_post_if_reads=*/true) ||
+          (chained && !CanOverwriteWindow(branch, producer, target, /*check_post_if_reads=*/false))) {
+        continue;
+      }
+      if (!constraints) constraints.emplace(func);
+      const auto* writer = CurrentBase(overwrite);
+      // A producer yielded in several slots has only one destination. Bound
+      // operand inspection to one attempt even when RetargetAssign declines.
+      if (!constraints->CanOverwrite(writer, base, old_base) || !attempted.insert(writer).second) continue;
+      RewriteTransaction transaction(*this);
+      if (!RetargetAssign(overwrite, producer, target, MemorySpace::Vec, /*check_liveness=*/false,
+                          old_base)) {
+        continue;
+      }
+      PlanRewrite(result, target, MemorySpace::Vec);
+      claimed.insert(base);
+      // Carry target hazards forward even across a chain of more than two joins.
+      if (constraints->load_bases.count(writer) || constraints->load_bases.count(old_base)) {
+        constraints->load_bases.insert(base);
+      }
+      if (constraints->tpop_bases.count(writer) || constraints->tpop_bases.count(old_base)) {
+        constraints->tpop_bases.insert(base);
+      }
+      transaction.Commit();
+    }
   }
 
   /// Keep required aliases current between successive phi decisions. Waiting
@@ -2104,10 +2281,12 @@ class TopDownRetargeter {
   }
 
   void BuildAccessIndexes(const std::map<const IRNode*, std::set<VarPtr>>& reads,
-                          const std::map<const IRNode*, std::set<VarPtr>>& writes) {
+                          const std::map<const IRNode*, std::set<VarPtr>>& writes,
+                          bool index_branch_storage) {
     memref_component_.clear();
     physical_access_index_.clear();
     alias_read_index_.clear();
+    physical_read_index_.clear();
 
     std::map<const MemRef*, MemRefPtr> unique_memrefs;
     auto register_var = [&](const VarPtr& var) {
@@ -2188,24 +2367,25 @@ class TopDownRetargeter {
     }
 
     std::map<size_t, std::vector<std::pair<size_t, size_t>>> physical_events;
-    std::map<const Var*, std::vector<VersionedReachableEventIndex::Event>> alias_events;
+    using ReadEvents = std::vector<VersionedReachableEventIndex::Event>;
+    std::map<const Var*, ReadEvents> alias_events;
+    std::map<size_t, ReadEvents> physical_read_events;
     auto record = [&](const IRNode* stmt, const VarPtr& var, bool is_read) {
       auto primary = stmt_order_.find(stmt);
       auto reverse = reverse_stmt_order_.find(stmt);
       if (primary == stmt_order_.end() || reverse == reverse_stmt_order_.end()) return;
+      VersionedReachableEventIndex::Event event{primary->second, reverse->second, 0};
+      if (is_read) {
+        // External handles predate every statement in the analysed body.
+        if (auto def = defs_.find(var); def != defs_.end()) event.definition = def->second.order;
+        alias_events[ResolveAliasRoot(var).get()].push_back(event);
+      }
       if (auto tile = GetTileTypeWithMemRef(var->GetType())) {
         auto component = memref_component_.find(GetDefinedMemRef(tile).get());
         if (component != memref_component_.end()) {
           physical_events[component->second].emplace_back(primary->second, reverse->second);
+          if (is_read && index_branch_storage) physical_read_events[component->second].push_back(event);
         }
-      }
-      if (is_read) {
-        auto def = defs_.find(var);
-        // Function inputs and other externally defined handles predate every
-        // statement in the analysed body.
-        const size_t definition = def == defs_.end() ? 0 : def->second.order;
-        alias_events[ResolveAliasRoot(var).get()].push_back(
-            VersionedReachableEventIndex::Event{primary->second, reverse->second, definition});
       }
     };
     for (const auto& [stmt, vars] : reads) {
@@ -2222,16 +2402,28 @@ class TopDownRetargeter {
     for (const auto& [result, def] : defs_) {
       if (def.kind != VarDef::kIfReturn) continue;
       const auto branch = As<IfStmt>(def.control_stmt);
+      const size_t begin = stmt_order_.at(branch.get());
+      const size_t reverse_end = reverse_stmt_end_order_.at(branch.get());
       for (const auto& arm : {branch->then_body_, branch->else_body_}) {
         if (!arm || def.return_idx >= arm->yield_values_.size()) continue;
         const auto input = AsVarLike(arm->yield_values_[def.return_idx]);
         if (!input) continue;
         const auto* root = ResolveAliasRoot(input).get();
-        alias_read_index_[root].AddQuery(stmt_order_.at(branch.get()), def.order,
-                                         reverse_stmt_end_order_.at(branch.get()));
+        alias_read_index_[root].AddQuery(begin, def.order, reverse_end);
+        if (index_branch_storage) {
+          if (const auto tile = GetTileTypeWithMemRef(input->GetType())) {
+            if (const auto comp = memref_component_.find(GetDefinedMemRef(tile).get());
+                comp != memref_component_.end()) {
+              physical_read_index_[comp->second].AddQuery(begin, def.order, reverse_end);
+            }
+          }
+        }
       }
     }
     for (auto& [root, index] : alias_read_index_) index.Build(std::move(alias_events[root]));
+    for (auto& [component, index] : physical_read_index_) {
+      index.Build(std::move(physical_read_events[component]));
+    }
   }
 
   /// A read of an older handle can repeat after an IfStmt through an enclosing
@@ -2769,13 +2961,11 @@ class TopDownRetargeter {
   /// Retype a Var defined by an AssignStmt.
   ///
   /// `check_liveness` gates the general dead-at-assign check (IsTargetDeadAtAssign).
-  /// It is true for the normal loop-carry retarget path.  It is set false only by
-  /// CoalesceAccumulatorIfPhis: coalescing an IfStmt phi's two branch yields onto one
-  /// buffer is always safe (the phi is redefined by exactly one branch at runtime, so
-  /// the branches are mutually exclusive and the target's downstream liveness cannot be
-  /// violated by a branch-local producer).  The op-legality checks below still apply.
+  /// Branch rewrites can supply a fresh target or a narrower liveness proof.
+  /// A chained overwrite also checks operands against the pre-rewrite base.
   bool RetargetAssign(const VarPtr& var, const VarDef& def, const MemRefPtr& target,
-                      std::optional<MemorySpace> target_memory, bool check_liveness = true) {
+                      std::optional<MemorySpace> target_memory, bool check_liveness = true,
+                      const Var* original_base = nullptr) {
     auto assign = As<AssignStmt>(def.assign_stmt);
     INTERNAL_CHECK_SPAN(assign, var->span_) << "Internal error: kAssign VarDef must carry an AssignStmt";
     auto call = As<Call>(assign->value_);
@@ -2872,7 +3062,9 @@ class TopDownRetargeter {
     } else if (!entry.IsInplaceSafe()) {
       for (const auto& arg : call->args_) reads.VisitExpr(arg);
     }
-    if (reads.bases.count(target->base_.get())) return false;
+    if (reads.bases.count(target->base_.get()) || (original_base && reads.bases.count(original_base))) {
+      return false;
+    }
 
     // Unconstrained: check liveness, then plan retype.  (Skipped for if-phi
     // branch coalescing, where branch exclusivity is a stronger guarantee.)
@@ -3397,6 +3589,17 @@ StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_vec_join) {
   return RetypeApplier(std::move(rewrites)).VisitStmt(body);
 }
 
+static StmtPtr CoalesceConditionalOverwriteIfPhis(const FunctionPtr& func, const StmtPtr& body) {
+  auto current = MutableCopy(func);
+  current->body_ = body;
+  auto rewrites = TopDownRetargeter().CoalesceConditionalOverwriteIfPhis(current, body);
+  if (rewrites.empty()) return body;
+  auto rewritten = RetypeApplier(std::move(rewrites)).VisitStmt(body);
+  rewritten = NormalizeIdentityCopyBuffersBeforeYieldFixup(rewritten);
+  // The alternative planners skip MemoryReuse and its allocation cleanup.
+  return RemoveUnusedAllocStatements(rewritten, memref_collectors::CollectUsedBasePtrs(rewritten));
+}
+
 // Semantic must-alias materialization — the "Step 0" formerly at the head of
 // MemoryReuse. Propagates each loop iter_arg/initValue's canonical MemRef
 // down the yield/producer chain so accumulator producers (and other loop-carry
@@ -3511,6 +3714,9 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     auto plan = BuildStorageSelectionPlan(selection_function);
     new_body = MaterializeStorageSelections(new_body, func->params_, std::move(plan));
   }
+  // Loop-local selections and Buffer IR still have tile-valued joins here.
+  // Retarget before canonicalization or yield repair introduces transfers.
+  new_body = CoalesceConditionalOverwriteIfPhis(func, new_body);
   if (ctx != nullptr && ctx->GetEnableBufferIR()) {
     // The Buffer path cannot rely on codegen to repair branch producers or
     // invent copies. Establish independent phi destinations while storage can

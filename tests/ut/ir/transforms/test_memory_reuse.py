@@ -17,12 +17,14 @@ DefFields always alpha-map; open references retain their identity by default.
 
 import re
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
 from pypto import DataType, InternalError, backend, codegen, ir, passes, testing
 from pypto.arith import Analyzer
-from pypto.backend import BackendType
+from pypto.backend import BackendType, pto_backend
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.op import tile
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
@@ -9540,6 +9542,305 @@ class TestConditionalResetCapacity:
         after = _run_pipeline(passes.convert_to_ssa()(Before))
         with pytest.raises(ValueError, match="exceeds"):
             passes.allocate_memory_addr()(after)
+
+
+class TestConditionalOverwriteIfPhiCoalescing:
+    """A row-local default and its conditional replacement can share one Vec tile (#4058)."""
+
+    @staticmethod
+    def _assert_single_buffer(after: ir.Program) -> None:
+        printed = ir.python_print(after)
+        assert "tile.move" not in printed, printed
+        assert printed.count("pl.tile.alloc(") == 1, printed
+        _assert_if_phi_arms_write_the_phi_buffer(after)
+
+    @pytest.mark.parametrize(
+        "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+    )
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    @pytest.mark.parametrize("case", ["then", "else", "before", "chain", "nested"])
+    def test_select_rows(
+        self, case, planner, buffer_ir, pass_verification_instruments, ascend_backend
+    ) -> None:
+        # Exercise both explicit yields and the implicit pass-through inserted by ConvertToSSA.
+        load = "pl.load(hidden, [row, 0], [1, 128], target_memory=pl.Mem.Vec)"
+        update = {
+            "then": f"""if row < limit:
+                selected = {load}""",
+            "else": f"""if row < limit:
+                result = pl.yield_(selected)
+            else:
+                replacement = {load}
+                result = pl.yield_(replacement)""",
+            "before": """if row < limit:
+                prior = pl.store(selected, [row + 8, 0], out)
+                selected = pl.tile.full([1, 128], dtype=pl.BF16, value=1.0)""",
+            "chain": f"""if row < limit:
+                selected = {load}
+            if row > 2:
+                selected = pl.load(hidden, [0, 0], [1, 128], target_memory=pl.Mem.Vec)""",
+            "nested": f"""if row < limit:
+                if row > 2:
+                    selected = {load}""",
+        }[case]
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, hidden: pl.Tensor[[8, 128], pl.BF16], limit: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[16, 128], pl.BF16]]) -> pl.Tensor[[16, 128], pl.BF16]:
+        for row in pl.range(8):
+            selected = pl.tile.full([1, 128], dtype=pl.BF16, value=0.0)
+            {update}
+            saved = pl.store({"result" if case == "else" else "selected"}, [row, 0], out)
+        return out
+""")
+        with passes.PassContext(
+            pass_verification_instruments, memory_planner=planner, enable_buffer_ir=buffer_ir
+        ):
+            if case != "else":
+                before = passes.convert_to_ssa()(before)
+            after = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
+            if planner == passes.MemoryPlanner.PYPTO:
+                after = passes.memory_reuse()(after)
+            self._assert_single_buffer(after)
+            if planner != passes.MemoryPlanner.PTOAS:
+                passes.allocate_memory_addr()(after)
+
+    def test_buffer_ir_outside_loop(self, pass_verification_instruments, ascend_backend) -> None:
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                hidden: pl.Tensor[[1, 128], pl.BF16],
+                flag: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[1, 128], pl.BF16]],
+            ) -> pl.Tensor[[1, 128], pl.BF16]:
+                selected = pl.tile.full([1, 128], dtype=pl.BF16, value=0.0)
+                if flag > 0:
+                    selected = pl.load(hidden, [0, 0], [1, 128], target_memory=pl.Mem.Vec)
+                return pl.store(selected, [0, 0], out)
+
+        with passes.PassContext(pass_verification_instruments, enable_buffer_ir=True):
+            after = _run_pipeline(passes.convert_to_ssa()(Before))
+        self._assert_single_buffer(after)
+
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "invariant",
+            "tail",
+            "after",
+            "early",
+            "late",
+            "view",
+            "forward",
+            "recip",
+            "pinned",
+            "pipeline",
+            "workspace",
+        ],
+    )
+    def test_preserve_old_storage(
+        self, case, buffer_ir, pass_verification_instruments, ascend_backend
+    ) -> None:
+        # Inspect the semantic rewrite before optional lifetime packing. A late
+        # rename and a later yield must count even though neither reads payload.
+        annotation = (
+            ': pl.Tile[[1, 128], pl.FP32, pl.MemRef("fixed"), pl.Mem.Vec]' if case == "pinned" else ""
+        )
+        old_attrs = ', attrs={"pipeline_membership": "0:0"}' if case == "pipeline" else ""
+        new_attrs = ', attrs={"pipeline_membership": "0:1"}' if case == "pipeline" else ""
+        init = f"old{annotation} = pl.tile.full([1, 128], dtype=pl.FP32, value=1.0{old_attrs})"
+        load = f"pl.tile.load(x, [row, 0], [1, 128], target_memory=pl.Mem.Vec{new_attrs})"
+        use = "prior = pl.store(old, [row + 8, 0], out)"
+        alias_use = "prior = pl.store(alias, [row + 8, 0], out)"
+        early = {
+            "early": "alias = old",
+            "view": "alias = pl.tile.reshape(old, [1, 128])",
+            # sels writes its workspace even when there is no later observer.
+            "workspace": """src = pl.tile.full([1, 128], dtype=pl.FP32, value=1.0)
+            mask = pl.tile.cmps(src, 0.0, cmp_type=4)
+            chosen = pl.tile.sels(mask, src, old, -1.0)
+            prior = pl.store(chosen, [row + 8, 0], out)""",
+        }.get(case, "")
+        later = {
+            "after": use,
+            "early": alias_use,
+            "late": f"alias = old\n            {alias_use}",
+            "view": alias_use,
+            "forward": """if row > 2:
+                forwarded = pl.yield_(old)
+            else:
+                forwarded = pl.yield_(selected)
+            prior = pl.store(forwarded, [row + 8, 0], out)""",
+        }.get(case, "")
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[8, 128], pl.FP32], limit: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+        {init if case == "invariant" else ""}
+        for row in pl.range(8):
+            {init if case != "invariant" else ""}
+            {early}
+            if row < limit:
+                replacement = {"pl.tile.recip(old)" if case == "recip" else load}
+                {use if case == "tail" else ""}
+                selected = pl.yield_(replacement)
+            else:
+                selected = pl.yield_(old)
+            {later}
+            saved = pl.store(selected, [row, 0], out)
+        return out
+""")
+        with passes.PassContext(pass_verification_instruments, enable_buffer_ir=buffer_ir):
+            after = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
+        refs = _collect_named_tile_memrefs(after, {"old", "replacement"})
+        assert not ir.MemRef.same_allocation(refs["old"], refs["replacement"])
+
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    def test_split_aiv_load_tpop(self, buffer_ir, pass_verification_instruments, ascend_backend) -> None:
+        """On Ascend910 the split-AIV separation applies even to an otherwise legal in-place add."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, x: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+                pl.func_attr({"split": pl.SplitMode.UP_DOWN})
+                for row in pl.range(2):
+                    old = pl.tile.load(x, [row * 8, 0], [8, 128], target_memory=pl.Mem.Vec)
+                    if row > 0:
+                        chunk: pl.Tile[[8, 128], pl.FP32, pl.Mem.Vec] = pl.tile.tpop_from_aic(split=1)
+                        replacement = pl.tile.add(old, chunk)
+                        result = pl.yield_(replacement)
+                    else:
+                        result = pl.yield_(old)
+                    _saved = pl.store(result, [row * 8, 0], x)
+                return x
+
+        with passes.PassContext(pass_verification_instruments, enable_buffer_ir=buffer_ir):
+            after = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+        refs = _collect_named_tile_memrefs(after, {"old", "replacement"})
+        assert not ir.MemRef.same_allocation(refs["old"], refs["replacement"])
+
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    @pytest.mark.parametrize("case", ["two_results", "read_first", "recip_first"])
+    def test_independent_results(
+        self, case, buffer_ir, pass_verification_instruments, ascend_backend
+    ) -> None:
+        # The first update changes first's base. A second write must still
+        # respect reads and forbidden operands indexed under the original base.
+        second = (
+            "pl.tile.recip(first)"
+            if case == "recip_first"
+            else "pl.tile.full([1, 128], dtype=pl.FP32, value=2.0)"
+        )
+        if case == "two_results":
+            joins = f"""other = {second}
+                first, last = pl.yield_(replacement, other)
+            else:
+                first, last = pl.yield_(old, old)"""
+        else:
+            joins = f"""first = pl.yield_(replacement)
+            else:
+                first = pl.yield_(old)
+            if row > 2:
+                other = {second}
+                last = pl.yield_(other)
+            else:
+                last = pl.yield_(first)"""
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[8, 128], pl.FP32], limit: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+        for row in pl.range(8):
+            old = pl.tile.full([1, 128], dtype=pl.FP32, value=1.0)
+            if row < limit:
+                replacement = pl.tile.load(x, [row, 0], [1, 128], target_memory=pl.Mem.Vec)
+                {joins}
+            {"prior = pl.store(first, [row + 8, 0], out)" if case != "recip_first" else ""}
+            saved = pl.store(last, [row, 0], out)
+        return out
+""")
+        with passes.PassContext(pass_verification_instruments, enable_buffer_ir=buffer_ir):
+            after = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
+        refs = _collect_named_tile_memrefs(after, {"old", "replacement", "other"})
+        results: dict[str, ir.MemRef] = {}
+
+        class Collector(ir.IRVisitor):
+            def visit_if_stmt(self, op: ir.IfStmt) -> None:
+                for result in op.return_vars:
+                    assert isinstance(result.type, ir.TileType) and result.type.memref is not None
+                    results[result.name_hint] = result.type.memref
+                super().visit_if_stmt(op)
+
+        Collector().visit_stmt(next(iter(after.functions.values())).body)
+        assert not ir.MemRef.same_allocation(results["first"], results["last"])
+        assert not ir.MemRef.same_allocation(refs["replacement"], refs["other"])
+        if case != "two_results":
+            assert ir.MemRef.same_allocation(refs["old"], refs["replacement"])
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    @pytest.mark.parametrize(
+        "ascend_backend,arch",
+        [(BackendType.Ascend950, "a5"), (BackendType.Ascend910, "a3")],
+        indirect=["ascend_backend"],
+    )
+    def test_select_rows_sync(
+        self, planner, buffer_ir, ascend_backend, arch, pass_verification_instruments, tmp_path: Path
+    ) -> None:
+        # Compile the tensor spelling too, including the implicit else yield
+        # and the runtime-selected source row from _lm_head_select_rows.
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                hidden: pl.Tensor[[8, 128], pl.BF16],
+                indices: pl.Tensor[[8], pl.INT32],
+                out: pl.Out[pl.Tensor[[8, 128], pl.BF16]],
+            ) -> pl.Tensor[[8, 128], pl.BF16]:
+                for row in pl.range(8):
+                    source_raw = pl.read(indices, [row])
+                    selected = pl.full([1, 128], dtype=pl.BF16, value=0.0)
+                    if source_raw >= 0:
+                        source = pl.cast(source_raw, pl.INDEX)
+                        selected = hidden[source : source + 1, :]
+                    out[row : row + 1, :] = selected
+                return out
+
+        addressed = planner == passes.MemoryPlanner.PYPTO
+        with passes.PassContext(
+            pass_verification_instruments, memory_planner=planner, enable_buffer_ir=buffer_ir
+        ):
+            after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+            mlir = codegen.PTOCodegen().generate(after, emit_tile_addr=addressed)
+        assert "pto.tmov" not in mlir, mlir
+        assert all(op in mlir for op in ("pto.texpands", "pto.tload", "pto.tstore")), mlir
+        if find_ptoas_binary() is not None:
+            source = tmp_path / "select_rows.pto"
+            source.write_text(mlir)
+            target = f"--pto-arch={arch}"
+            if not addressed:
+                # Level 3 requires explicit addresses. Let PTOAS plan the
+                # address-free module first, preserving its own storage choice.
+                planned = tmp_path / "planned.pto"
+                pto_backend._run_ptoas(
+                    str(source), str(planned), ["--pto-level=level2", target, "--emit-pto-ir"]
+                )
+                planned_ir = planned.read_text()
+                assert planned_ir.count("pto.alloc_tile") == 1 and "pto.tmov" not in planned_ir
+                source = planned
+            flags = ["--pto-level=level3", target, "--enable-insert-sync", "--check-sync-self-coverage"]
+            pto_backend._run_ptoas(str(source), str(tmp_path / "select_rows.cpp"), flags)
 
 
 class TestChainedInPlaceIfPhis:
