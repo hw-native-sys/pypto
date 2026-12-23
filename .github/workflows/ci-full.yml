@@ -740,8 +740,8 @@ jobs:
   st-a2a3-shard-a:
     # Unified two-phase A2/A3 onboard system tests (Shard A + isolated-process):
     #   - st-a2a3-shard-a  : examples + harness + runtime (excluding ops/cross_core/
-    #                        kernel/vpto), combining card-free 16-worker Stage 1
-    #                        preparation with a persistent Stage 2 device worker
+    #                        kernel/vpto), combining 16 preparation workers
+    #                        with two single-card device workers
     #                        (covering @st.cases, direct @pl.jit, and @pytest.mark.dfx).
     #   - st-a2a3-isolated : process-isolated runtime suites (--forked: graph
     #                        execution, cross-process persistent cache, multi-orch L2,
@@ -765,9 +765,8 @@ jobs:
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
-    # TEST MODE: keep the device runner so DEVICE_ID/DEVICE_ID exist and pin
-    # task-submit to that card (validates the new compile-card-free + task-submit
-    # execute flow deterministically). FLIP TO PROD: change this to
+    # TEST MODE: use the runner's DEVICE_ID selector for both two-card steps.
+    # FLIP TO PROD: change this to
     # `[self-hosted, linux, cpu]` and drop --task-submit-device below so
     # cases borrow any free card via `--device auto`.
     #
@@ -875,8 +874,8 @@ jobs:
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
-    # TEST MODE: keep the device runner so DEVICE_ID exists and pin task-submit
-    # to that card. FLIP TO PROD: change this to
+    # TEST MODE: use the runner's DEVICE_ID selector for the single-card primary
+    # suite and the two-card Torch-NPU and SHMEM steps. FLIP TO PROD: change this to
     # `[self-hosted, linux, cpu]` and drop --task-submit-device / the
     # explicit --device below so cases borrow any free card via `--device auto`.
     #

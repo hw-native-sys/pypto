@@ -42,7 +42,9 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
         for selector in (*spec.targets, *spec.exclude_targets, *spec.deselect_targets):
             rel_path = selector.split("::", 1)[0]
             assert (ROOT / rel_path).exists(), f"Suite {spec.name!r} references missing path {rel_path!r}"
-    assert SUITES["st-a2a3-shard-a"].forked is False and SUITES["st-a2a3-shard-b"].forked is False
+    for shard, workers in (("st-a2a3-shard-a", 2), ("st-a2a3-shard-b", 1)):
+        spec = SUITES[shard]
+        assert not spec.forked and (spec.device_workers, spec.cards_per_worker) == (workers, 1)
     assert SUITES["st-a5-onboard"].forked is False and SUITES["st-a5-daily"].forked is False
     assert SUITES["st-sim"].forked is True and SUITES["st-a5sim"].forked is True
     isolated = SUITES["st-a2a3-isolated"]
@@ -50,7 +52,8 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
     assert kernels.exclude_targets == ("tests/st/runtime/kernel/test_torch_interop.py",)
     assert kernels.exclude_targets[0] in isolated.targets
     for group in (isolated, kernels):
-        assert group.forked and group.requires_torch_npu and group.device_workers == 1
+        assert group.forked and group.requires_torch_npu
+        assert (group.device_workers, group.cards_per_worker) == (2, 1)
     assert isolated.extra_env == kernels.extra_env and isolated.marker_expr == kernels.marker_expr
     assert dict(SUITES["st-a2a3-torch-npu"].extra_env)["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
     assert SUITES["ut-ptoas-sim"].prebuild_hooks == ("verify_sim_toolchain",)

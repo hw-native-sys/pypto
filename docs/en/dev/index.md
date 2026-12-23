@@ -53,9 +53,9 @@ The two A2/A3 jobs run different groups (`shard-a` and `shard-b`) in parallel wh
 | `test-sim` | PTOAS unit tests and simulator tests for A2/A3 and A5 |
 | `st-a5-daily` | A5 hardware tests in Daily CI |
 
-Shard A runs Torch-NPU interop in the same single-card request as the other
-`st-a2a3-isolated` tests. Each test runs in its own process with `--forked`. Both this suite
-and `st-a2a3-torch-npu` require `torch_npu`.
+Shard A runs Torch-NPU interop with the other `st-a2a3-isolated` tests.
+That suite and Shard B's `st-a2a3-torch-npu` each use two workers with one card per worker.
+Both require `torch_npu` and run each test in its own process with `--forked`.
 
 ## One system-test worker per device
 
@@ -74,7 +74,7 @@ oldest ready key reaches the wait limit or preparation ends.
 
 | Suite | Device workers | Cards per worker | Partial batch wait |
 | ----- | -------------: | ---------------: | -----------------: |
-| `st-a2a3-shard-a` | 1 | 1 | 60 s |
+| `st-a2a3-shard-a` | 2 | 1 | 60 s |
 | `st-a2a3-shard-b` | 1 | 1 | 10 s |
 | `st-a2a3-dist` | 2 | 2 | 45 s |
 | `st-a5-onboard` | 4 | 1 | 20 s |

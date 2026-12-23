@@ -51,8 +51,9 @@ A2/A3 的两个任务分别运行 A 组（`shard-a`）和 B 组（`shard-b`）�
 | `test-sim` | PTOAS 单元测试，以及 A2/A3 和 A5 模拟器测试 |
 | `st-a5-daily` | Daily CI 中的 A5 真机测试 |
 
-分片 A 把 Torch-NPU 互操作测试和其他 `st-a2a3-isolated` 测试放在同一次单卡申请中，
-每个用例通过 `--forked` 在独立进程中运行。该套件和 `st-a2a3-torch-npu` 均需安装 `torch_npu`。
+分片 A 将 Torch-NPU 互操作测试与其他 `st-a2a3-isolated` 用例一起运行。
+该套件和分片 B 的 `st-a2a3-torch-npu` 各使用两个 worker，每个 worker 独占一张卡。
+两个套件均需安装 `torch_npu`，每个用例通过 `--forked` 在独立进程中运行。
 
 ## 每张卡运行一个系统测试 worker
 
@@ -69,7 +70,7 @@ CI Full 的四个套件都使用 16 个准备线程，每批最多包含 64 个�
 
 | 套件 | 设备 worker 数 | 每个 worker 的卡数 | 未满批次等待上限 |
 | ---- | -------------: | -----------------: | ---------------: |
-| `st-a2a3-shard-a` | 1 | 1 | 60 秒 |
+| `st-a2a3-shard-a` | 2 | 1 | 60 秒 |
 | `st-a2a3-shard-b` | 1 | 1 | 10 秒 |
 | `st-a2a3-dist` | 2 | 2 | 45 秒 |
 | `st-a5-onboard` | 4 | 1 | 20 秒 |
