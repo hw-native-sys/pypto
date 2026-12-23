@@ -73,7 +73,7 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
 // redundant make_session calls that share an engine and an originating window within the
 // anchor-visibility rules documented on the pass itself. Removes calls only, never moves or
 // adds one, so merging needs nothing CommDomainScopesMaterialized didn't already establish.
-// It then stamps each tile submission's completion mode, which classifies the submission by
+// It then stamps each submission's completion mode, which classifies the submission by
 // the consumer of its event -- hence AsyncHandleProvenance, produced by the same earlier
 // pass, which is what guarantees that consumer is unique and statically traceable.
 //

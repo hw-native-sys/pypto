@@ -31,14 +31,20 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 
 ## Explicit-session Scatter GET and Gather PUT on A5 TMR
 
-`pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
+Build the session from the remote endpoint (GET source or PUT destination). Each submission returns
+a destination alias and one event. Both endpoints must be dense row-major ND views with matching
+shapes and dtypes. Lowering uses their offsets directly. Explicit strides must be static and dense
+on non-singleton axes. A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`. A `[2, 32]` view
+rejects the latter because it leaves a gap between rows.
+
+`pld.tensor.get_async_event(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The ISA session belongs to the issuing AIV and the source window's communication domain. The pinned ISA's contiguous GET takes the local and remote addresses directly. Lowering fills in the submitting session for `wait_event(event)`, so the native wait has explicit event and session operands.
 
 For native GET and Gather PUT submission, select `cqe_policy` (`pld.UrmaCqePolicy.OneCqe`, `NoCqe`, or `Final`), `submit_mode` (`pld.AsyncSubmitMode.Immediate`, `Defer`, or `DeferAndSubmit`), and an optional integer `batch_size` in `[0, INT32_MAX]` (positive for deferred submission). Omitting the controls uses OneCqe, Immediate and the backend threshold UINT32_MAX. Defer tests the current call's threshold against the accumulated count for each affected queue. A wait never publishes deferred work. Leave NoCqe events unconsumed and wait on a covering Final before reading the data. The caller owns publication and final completion. Using `defer_wait_event` requires omitting all three controls.
 
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
 
-`pld.tile.put_async(dst, peer, src, session)` submits one Gather PUT and accepts the same per-call
+`pld.tensor.put_async_event(dst, peer, src, session)` submits one Gather PUT and accepts the same per-call
 `cqe_policy`, `submit_mode`, and `batch_size` controls as GET on the native wait path.
 Both adapters map the controls with conditional expressions because A5 ships only the
 `.text` section (see #3808).
@@ -65,7 +71,7 @@ Both PUT paths write the source descriptor into a task-owned GM cache line reser
 
 Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. Before submission, the adapter checks that the computed byte count is in the range 1 byte through 256 MiB and that the full destination range fits within the communication window. Invalid requests report a task error. The caller must ensure that the source range fits its local allocation and that the destination stays within its own tensor view inside the window.
 
-## Supported tensor async transfers
+## Task-owned Tensor PUT and GET
 
 | Dimension | Current support | Not yet supported |
 | --------- | --------------- | ----------------- |
@@ -133,7 +139,10 @@ failures are loud; there is no silent SDMA/RDMA fallback.
 Capacity validation adds no generated-kernel ABI change; symbolic view/slot
 sizes are checked in host orchestration. Static window declarations are now
 validated at compile time, so an existing program whose window view exceeds its
-backing allocation is rejected instead of compiling. The explicit-session PUT and GET paths are described above. Tensor-level explicit completion and multi-SGE transfers are future work.
+backing allocation is rejected instead of compiling. The task owns completion for
+`pld.tensor.put_async` and `pld.tensor.get_async`. The explicit-session operations
+`pld.tensor.put_async_event` and `pld.tensor.get_async_event` return an event that the issuing
+AIV can wait on or hand off to the task. Multi-SGE transfers remain future work.
 
 ## URMA session reuse
 
@@ -141,18 +150,17 @@ The compiler may reuse a `pld.system.make_session` result for later calls with t
 
 ## A3 RDMA sessions and events
 
-This release exposes explicit `make_session`, Tile PUT/GET, and `defer_wait_event` only.
-Tensor RDMA, implicit session creation/reuse and RDMA native `wait_event` are follow-up work.
+This release exposes explicit `make_session`, Tensor PUT/GET, and `defer_wait_event` only.
+V1 Tensor RDMA, implicit session creation/reuse and RDMA native `wait_event` are follow-up work.
 Existing URMA Tensor APIs and the default URMA engine are preserved.
 
 ```python
-scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-pair = pld.tile.get_async(dst, peer, src, s)
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+pair = pld.tensor.get_async_event(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
 
-PUT uses `pld.tile.put_async(dst, peer, src, s)`. Both directions return
+PUT uses `pld.tensor.put_async_event(dst, peer, src, s)`. Both directions return
 `(dst_alias, event)`. Tuple unpacking, direct `pair[1]` and omitted completion
 sessions are supported. Each event must be deferred exactly once; an explicit
 completion session must match its producer. The submission helper reuses that
@@ -172,7 +180,7 @@ If the queue is busy, the adapter calls `fail_request` because the generated
 kernel cannot retry the unsent request.
 
 The constructor bridge obtains the task's deferred `AsyncCtx`, validates its
-communication domain/workspace and rank, adapts the explicit UB tile, and calls
+communication domain/workspace and rank, adapts the planned UB tile, and calls
 ISA `BuildAsyncSession<RDMA>`. A false constructor result fails the task even
 when no transfer follows. It does not post WQEs, poll or reclaim a CQ. PTOAS
 0.80's native builders lower to SDMA and URMA; the current URMA builder does not
@@ -182,19 +190,21 @@ Submission still owns defer registration; AICPU owns completion progress.
 
 Both endpoints must be contiguous, same-dtype registered windows in one RDMA-only
 DEVICE domain. QP 0 is used; positive byte counts must be 64-byte aligned and at
-most INT32_MAX. The caller creates a row-major UINT8 Vec tile of static shape `[1, 512]` and passes it
-once to `make_session`. Missing scratch or an incompatible dtype, shape, layout or
-memory space is rejected at construction. Every PUT/GET reuses this allocation; the
-compiler keeps it live through the last submission and does not create tiles or
-sessions. `rdma_config` still flows
+most INT32_MAX. `ConvertTensorToTileOps` creates a row-major UINT8 Vec tile of static shape
+`[1, 512]` immediately before each RDMA constructor that omits scratch. Explicit
+scratch must be the direct result of `pl.tile.create` with the same dtype, shape,
+layout and memory space. `MaterializeAsyncSessions` rejects slices, extracts and
+aliases before merging sessions. Each lowered `pld.tile.put_async`
+or `pld.tile.get_async` references the constructor's tile, keeping it live through
+the last submission. Tensor event calls have no scratch argument. RDMA sessions
+remain distinct even when they share a window. `rdma_config` still flows
 through prepare/create_comm_domain to the SDK. Host code prepares resources and
 schedules tasks.
 
 Transfer length uses the full `shape`. A `[1,64]` FP32 view with
 `valid_shape=[1,16]` still transfers 256 B. Dense symbolic single-row views
 `[1,n]` are supported. Views with gaps between rows are rejected.
-Existing URMA `pld.tensor.get_async_event`,
-`pld.tensor.put_async` and `pld.system.wait_event` contracts are not extended here.
+The V1 Tensor operations and native `wait_event` remain URMA-only.
 
 Binary cache entries and generated sidecars distinguish the effective SDK compile
 options. Switching RDMA ON to OFF therefore recompiles and rejects unsupported
@@ -204,11 +214,11 @@ Regenerate older artifacts. The A3 SDK supplies the IN_DIE backend flags.
 Set `SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` to opt into the dedicated hardware
 tests. This test setting does not switch the SDK backend on or off.
 
-Dedicated acceptance covers Tile PUT/GET × defer × 256 B, 4 KiB and 64 KiB: reused
+Dedicated acceptance covers Tensor PUT/GET × defer × 256 B, 4 KiB and 64 KiB: reused
 explicit sessions, dependent GET consumers, remote PUT targets, unchanged sources,
 both canaries and failure blocking successors. Prepare device binaries outside
 the queue with `tests/scripts/prepare_rdma_onboard.py`, then submit each
-`test_registered_rdma_tile_events` case separately through task-submit. The GET
+`test_registered_rdma_tensor_events` case separately through task-submit. The GET
 preparation also creates `failure-get-defer-256/{fill_all,transfer_all,readback_all}`
 for `test_failed_rdma_blocks_successor`. Dedicated JUnit must have zero skips.
 CQ wraparound, concurrent tasks sharing a CQ and A5

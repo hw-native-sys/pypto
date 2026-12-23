@@ -541,6 +541,18 @@ Every case this pass declines still reaches a PyPTO-level error rather than a
 ptoas one: [PTO codegen](../codegen/00-pto_codegen.md#boxed-tile-extents)
 validates the box grid of every `pto.alloc_tile` it emits.
 
+## Session-bound async transfers
+
+`pld.tensor.put_async_event` and `pld.tensor.get_async_event` lower to the internal
+`pld.tile.put_async` and `pld.tile.get_async` ops. The endpoints stay in GM. The
+destination alias, event, session and submission controls are preserved.
+
+For RDMA, the pass inserts a `tile.create` for a `[1, 512]` UINT8 Vec tile at
+`make_session` if scratch is omitted. Each submission through that session or an
+SSA alias uses the same tile as its fifth operand. Both memory planners see the
+workspace lifetime before allocating UB. URMA keeps four operands. The later
+`MaterializeAsyncSessions` pass still handles session merging and event completion.
+
 ## Transpose Lowering
 
 `tensor.transpose` lowers to a plain 3-arg **`tile.transpose(input, axis1, axis2)`**. The PTO `pto.ttrans` instruction needs a scratch workspace tile (same shape/dtype as the source), but that scratch is a pure codegen detail — not a semantic operand. [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) is the **sole owner** of scratch materialization: it emits the codegen-ready 4-arg form (`tile.create` + `tile.transpose(..., tmp)`) for both 2D and per-page >2D transposes, still before the memory allocator runs (so the scratch gets a real UB address). Keeping scratch out of the high-level op means `tensor.transpose` and the DSL `pl.tile.transpose(tile, axis1, axis2)` stay 1:1 with the semantic operation.

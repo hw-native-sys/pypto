@@ -1309,7 +1309,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto tile_name = MakeTileValueName(op->var_->name_hint_);
     auto tile_var = std::make_shared<Var>(tile_name, new_result->GetType(), op->var_->span_);
     if (consumer_collector_.FeedsRowCoefficient(op->var_.get())) RecordColumnView(tile_var, new_result);
-    RecordPackedTile(tile_var, new_result);
+    RecordConversionFacts(tile_var, new_result);
     InheritCachePolicy(tile_var, new_result);
     stmts.push_back(std::make_shared<AssignStmt>(tile_var, new_result, op->span_));
     var_remap_[op->var_.get()] = tile_var;
@@ -1450,6 +1450,21 @@ class TensorToTileMutator : public TypePropagatingMutator {
     }
   }
 
+  // Record facts on the lowered SSA value so later conversions can use them
+  // without walking back through definitions or aliases.
+  void RecordConversionFacts(const VarPtr& var, const ExprPtr& value) {
+    if (!IsA<AsyncSessionType>(var->GetType())) {
+      RecordPackedTile(var, value);
+      return;
+    }
+    auto& scratch = conversion_context_.session_scratch;
+    if (auto builder = As<Call>(value); IsOp(builder, "pld.system.make_session")) {
+      if (builder->args_.size() == 2) scratch.emplace(var, builder->args_[1]);
+    } else if (auto alias = scratch.find(value); alias != scratch.end()) {
+      scratch.emplace(var, alias->second);
+    }
+  }
+
   /// Track packed storage in O(N); views can inherit pitch absent from TileView.
   void RecordPackedTile(const VarPtr& var, const ExprPtr& value) {
     auto type = As<TileType>(var->GetType());
@@ -1480,7 +1495,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (consumer_collector_.FeedsRowCoefficient(op->var_.get())) {
       RecordColumnView(assign->var_, assign->value_);
     }
-    RecordPackedTile(assign->var_, assign->value_);
+    RecordConversionFacts(assign->var_, assign->value_);
     InheritCachePolicy(assign->var_, assign->value_);
     return result;
   }

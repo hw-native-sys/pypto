@@ -11,7 +11,7 @@
 
 /**
  * @file get_async.cpp
- * @brief Cross-rank URMA GET with either task-owned or explicit event completion.
+ * @brief Cross-rank URMA GET with task-owned completion.
  *
  * V1 of task 25.3 exposes an asynchronous URMA read. The op is the async
  * sibling of ``pld.tensor.get`` with the following contract:
@@ -30,9 +30,7 @@
  *     pld.tensor.get_async(dst, peer, src, dst_offsets, src_offsets, shape,
  *                          *, engine: int) -> dst
  *
- * The op is deliberately **not** lowered in this slice: ``ConvertTensorToTileOps``
- * learns the async form in the following pass PR. Until then, tests exercise the
- * IR contract only.
+ * See async_session.cpp for GET with explicit event completion.
  *
  * Verifier:
  *
@@ -49,14 +47,11 @@
  */
 
 #include <any>
-#include <cstddef>
-#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "pypto/core/logging.h"
-#include "pypto/ir/comm.h"
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -71,29 +66,6 @@ namespace {
 
 constexpr const char* kOpName = "pld.tensor.get_async";
 
-// All async GET forms have the same local and remote GM endpoint contract.
-void ValidateGetEndpoints(const std::vector<ExprPtr>& args, const std::string& op_name,
-                          bool require_same_shape) {
-  for (size_t i = 0; i < args.size(); ++i) {
-    CHECK(args[i]) << op_name << " positional argument #" << i << " must not be null";
-  }
-  auto dst_type = AsTensorTypeLike(args[0]->GetType());
-  CHECK(dst_type) << op_name << " dst must be a Tensor, got " << args[0]->GetType()->TypeName();
-  comm_op::ValidateAsyncPeer(args[1], op_name);
-  auto src_type = As<DistributedTensorType>(args[2]->GetType());
-  CHECK(src_type) << op_name << " src must be a DistributedTensor (window-bound), got "
-                  << args[2]->GetType()->TypeName();
-  CHECK(dst_type->dtype_ == src_type->dtype_)
-      << op_name << " dst and src must have the same element type, got dst " << args[0]->GetType()->TypeName()
-      << " vs src " << args[2]->GetType()->TypeName();
-
-  // No packing or staging is provided, so both physical views must be dense row-major.
-  comm_op::ValidateAsyncEndpointView(dst_type, op_name, "dst");
-  comm_op::ValidateAsyncEndpointView(src_type, op_name, "src");
-
-  comm_op::ValidateTransferShapeContract(dst_type->shape_, src_type->shape_, op_name, require_same_shape);
-}
-
 TypePtr DeduceGetAsyncType(const std::vector<ExprPtr>& args,
                            const std::vector<std::pair<std::string, std::any>>& kwargs) {
   CHECK(args.size() == 3 || args.size() == 6) << kOpName
@@ -101,7 +73,7 @@ TypePtr DeduceGetAsyncType(const std::vector<ExprPtr>& args,
                                                  "(dst, peer, src, dst_offsets, src_offsets, shape), but got "
                                               << args.size();
 
-  ValidateGetEndpoints(args, kOpName, args.size() == 3);
+  comm_op::ValidateGetEndpoints(args, kOpName, args.size() == 3);
   if (args.size() == 6) {
     auto dst_type = AsTensorTypeLike(args[0]->GetType());
     auto src_type = As<DistributedTensorType>(args[2]->GetType());
@@ -160,70 +132,6 @@ REGISTER_OP("pld.tensor.get_async")
     .set_output_reuses_input(0)
     .set_write_channel(WriteChannel::Dma)
     .f_deduce_type(DeduceGetAsyncType);
-
-REGISTER_OP("pld.tensor.get_async_event")
-    .set_description("Submit a single-peer URMA GET and return (destination, completion event).")
-    .set_op_category("DistributedOp")
-    .add_argument("dst", "Local GM destination tensor")
-    .add_argument("peer", "Remote rank")
-    .add_argument("src", "Remote window-bound source tensor")
-    .set_attr<int>("engine")
-    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
-    .no_memory_spec()
-    .set_output_arity(2)
-    .set_tuple_result_alias(0, 0)
-    .set_arg_effect(0, ArgEffect::ReadWrite)
-    .set_arg_effect(1, ArgEffect::Read)
-    .set_arg_effect(2, ArgEffect::Read)
-    .set_write_channel(WriteChannel::Dma)
-    .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
-      const std::string name = "pld.tensor.get_async_event";
-      CHECK(args.size() == 3) << name << " requires (dst, peer, src)";
-      ValidateGetEndpoints(args, name, true);
-      comm_op::ValidateAsyncEngine(kwargs, name);
-      return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});
-    });
-
-REGISTER_OP("pld.tile.get_async")
-    .set_description(
-        "Submit a single-peer GET using an existing session and return (destination, completion event). "
-        "The source must be in the session's remote window. The destination may be any dense local GM view.")
-    .set_op_category("DistributedOp")
-    .add_argument("dst", "Local GM destination tensor")
-    .add_argument("peer", "Remote rank")
-    .add_argument("src", "Remote window-bound source tensor")
-    .add_argument("session", "Async session for the source communication domain")
-    .add_argument("scratch", "Optional compiler-owned RDMA UB scratch, absent from the public API")
-    .set_attr<int>("cqe_policy")
-    .set_attr<int>("submit_mode")
-    .set_attr<int>("batch_size")
-    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
-    .no_memory_spec()
-    .set_output_arity(2)
-    .set_tuple_result_alias(0, 0)
-    .set_arg_effect(0, ArgEffect::ReadWrite)
-    .set_arg_effect(1, ArgEffect::Read)
-    .set_arg_effect(2, ArgEffect::Read)
-    .set_mutable_session_arg(3)
-    .set_arg_effect(4, ArgEffect::ReadWrite)
-    .set_workspace_arg(4)
-    .set_write_channel(WriteChannel::Dma)
-    .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
-      const std::string name = "pld.tile.get_async";
-      CHECK(args.size() == 4 || args.size() == 5) << name << " requires (dst, peer, src, session)";
-      int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
-      int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
-      CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << "invalid cqe_policy";
-      CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit)) << "invalid submit_mode";
-      // An omitted threshold uses the backend default, which is positive in every mode.
-      int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
-      CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
-          << "batch_size must be nonnegative and nonzero for deferred submission";
-      ValidateGetEndpoints(args, name, true);
-      CHECK(IsA<AsyncSessionType>(args[3]->GetType())) << name << " expects an AsyncSession";
-      if (args.size() == 5) CHECK(IsA<TileType>(args[4]->GetType())) << name << " expects UB scratch";
-      return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});
-    });
 
 }  // namespace ir
 }  // namespace pypto

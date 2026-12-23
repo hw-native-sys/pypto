@@ -11,8 +11,8 @@ a `TupleType`.
 Every output is an element of the `TupleType` that `f_deduce_type` returns.
 A fresh tile output is allocated by the compiler. An operation that updates
 an existing GM tensor declares the corresponding tuple element and input with
-`set_tuple_result_alias(result, arg)`. For example, element 0 of
-`pld.tensor.get_async_event` aliases its destination and element 1 is a fresh event.
+`set_tuple_result_alias(result, arg)`. For both `pld.tensor.get_async_event` and
+`pld.tensor.put_async_event`, element 0 aliases the destination and element 1 is a fresh event.
 
 See [Operator System](05-operators.md) for the general registration API and
 [Types and Examples](02-types.md#tupletype) for `TupleType` itself.
@@ -91,7 +91,7 @@ Declare the role of each written argument.
 | **Workspace** — hardware scratch, no result the caller reads | `tile.gather_compare`'s `tmp`, synthesized by `ConvertTensorToTileOps` | `set_arg_effect(i, ArgEffect::Write)` + `set_workspace_arg(i)` |
 | **Fresh destination** | Gathered indices and row counts | Return each as a tuple element |
 | **Existing destination** | Local GET destination or remote PUT window | Declare the effect and use `set_tuple_result_alias(result, arg)` |
-| **Mutable session** | The issue queue shared by tile PUT and GET | `set_mutable_session_arg(i)` declares a read-write `AsyncSession` operand |
+| **Mutable session** | The issue queue shared by Tensor PUT and GET | `set_mutable_session_arg(i)` declares a read-write `AsyncSession` operand |
 
 The distinction is not cosmetic. A workspace is allocated by the pass that
 synthesizes it and is never read, so it needs no SSA result; a destination is a

@@ -126,21 +126,12 @@ def test_qualified_pld_includes_short_form_aliases(tmp_path: Path) -> None:
     }
 
 
-def test_deferred_symbols_are_namespace_qualified() -> None:
-    """A deferred pld symbol must not exempt a same-named API in another namespace.
-
-    ``is_deferred`` matches the fully qualified name only, so an entry never
-    exempts the same bare name elsewhere. Destination-only tensor GET is the
-    remaining deferred operator; the documented Tile GET with the same bare
-    name must not inherit that deferral.
-
-    ``pld.get_async`` is deliberately *not* deferred: ``distributed.__all__``
-    exports no such short alias, and a deferral for a name nothing exports would
-    sit ready to suppress a real gap if the alias were added later.
-    """
+def test_deferred_symbols_are_namespace_qualified(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deferred pld symbol must not exempt a same-named API in another namespace."""
+    monkeypatch.setitem(coverage.DEFERRED, "pld.tensor.get_async", "test deferral")
     assert coverage.is_deferred("pld.tensor.get_async")
-    assert not coverage.is_deferred("pld.tile.put_async")
-    assert not coverage.is_deferred("pld.tile.get_async")
+    assert not coverage.is_deferred("pld.tensor.put_async_event")
+    assert not coverage.is_deferred("pld.tensor.get_async_event")
     assert not coverage.is_deferred("pld.get_async")
     assert not coverage.is_deferred("pl.get_async")
     assert not coverage.is_deferred("pld.tensor.get")

@@ -40,7 +40,8 @@ def make_session(
     Args:
         comm_ctx: Communication context identifying the workspace.
         engine: URMA on A5, or RDMA on A3.
-        scratch: Required UINT8 Vec tile of shape [1, 512] for RDMA; omit for URMA.
+        scratch: Optional UINT8 Vec tile of shape [1, 512] for RDMA. Pass the direct result of
+            ``tile.create`` or omit it to let the compiler allocate one per session. Omit for URMA.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -63,7 +64,7 @@ def wait_event(event: Expr, session: Expr | None = None, *, span: Span | None = 
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -80,7 +81,7 @@ def defer_wait_event(event: Expr, session: Expr | None = None, *, span: Span | N
 
     Args:
         event: Completion event returned by the transfer.
-        session: Optional originating session for a tile transfer. Omit for tensor GET events.
+        session: Optional originating session. If omitted, infer it from the event producer.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:

@@ -13,22 +13,17 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+from pypto.jit import JITFunction
 
-def test_prepare_from_empty_directory_includes_failure_artifacts(tmp_path, monkeypatch):
+
+def test_prepare_from_empty_directory_includes_failure_artifacts(tmp_path, monkeypatch, pytestconfig):
+    pytestconfig.addinivalue_line("markers", "platforms(*names): supported system-test platforms")
     script = Path(__file__).resolve().parents[2] / "scripts/prepare_rdma_onboard.py"
     main = runpy.run_path(str(script))["main"]
-    calls = []
 
-    class Entry:
-        def __init__(self, name):
-            self.__name__ = name
-
-        def compile(self, *, config):
-            return SimpleNamespace(output_dir=config.save_kernels_dir)
-
-    def programs(nbytes, completion, operation, layer, failure=False):
-        calls.append((operation, nbytes, completion, layer, failure))
-        return [Entry(name) for name in ("fill_all", "transfer_all", "readback_all")]
+    def fake_compile(self, *, config):
+        assert Path(config.save_kernels_dir).name == self.__name__
+        return SimpleNamespace(output_dir=config.save_kernels_dir)
 
     def prebuild(directory, platform, kind):
         assert platform == "a2a3"
@@ -39,26 +34,31 @@ def test_prepare_from_empty_directory_includes_failure_artifacts(tmp_path, monke
 
     env = main.__globals__
     monkeypatch.setitem(sys.modules, "_rdma_onboard_case", SimpleNamespace())
+    real_programs = env["_load_programs"]()
+    calls = []
+
+    def programs(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_programs(*args, **kwargs)
+
+    monkeypatch.setitem(env, "_load_programs", lambda: programs)
     monkeypatch.setitem(env, "prepare_prebuilt", prebuild)
-    monkeypatch.setattr(
-        env["importlib"].util,
-        "spec_from_file_location",
-        lambda *args: SimpleNamespace(
-            name="_rdma_onboard_case", loader=SimpleNamespace(exec_module=lambda module: None)
-        ),
-    )
-    monkeypatch.setattr(
-        env["importlib"].util, "module_from_spec", lambda spec: SimpleNamespace(_programs=programs)
-    )
+    # Exercise the actual case factory so signature changes break this test.
+    monkeypatch.setattr(JITFunction, "compile", fake_compile)
     for operation in ("get", "put"):
         monkeypatch.setattr(sys, "argv", [str(script), str(tmp_path), f"--operation={operation}"])
         main()
     assert len(calls) == 7
-    assert [call for call in calls if call[-1]] == [("get", 256, "defer", "tile", True)]
+    assert [args for args, kwargs in calls if kwargs.get("failure")] == [(256, "defer", "get")]
     expected = {f"tile-{op}-defer-{size}" for op in ("get", "put") for size in (256, 4096, 65536)}
     expected.add("failure-get-defer-256")
     assert {path.name for path in tmp_path.iterdir()} == expected
-    assert len(list(tmp_path.rglob("binary_manifest.json"))) == 21
+    manifests = {path.relative_to(tmp_path) for path in tmp_path.rglob("binary_manifest.json")}
+    assert manifests == {
+        Path(case) / entry / "binary_manifest.json"
+        for case in expected
+        for entry in ("fill_all", "transfer_all", "readback_all")
+    }
 
 
 if __name__ == "__main__":

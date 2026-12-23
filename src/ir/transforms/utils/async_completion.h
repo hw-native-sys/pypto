@@ -13,6 +13,7 @@
 #define SRC_IR_TRANSFORMS_UTILS_ASYNC_COMPLETION_H_
 
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -54,6 +55,18 @@ class AsyncHandleDefinitions {
     return definition;
   }
 
+  // Diagnostics point through aliases to the constructor, even when two
+  // handles have identical contexts. The use site is the diagnostic span.
+  std::string DescribeSession(const ExprPtr& operand) {
+    const auto session = Resolve(operand);
+    auto var = AsVarLike(session.identity);
+    std::string description = var ? "'" + var->name_hint_ + "'" : "session";
+    if (session.value && session.value->span_.is_valid()) {
+      description += " created at " + session.value->span_.to_string();
+    }
+    return description;
+  }
+
   Definition EventProducer(const ExprPtr& event) {
     auto field = As<TupleGetItemExpr>(Resolve(event).value);
     return field && field->index_ == 1 ? Resolve(field->tuple_) : Definition{};
@@ -65,27 +78,27 @@ class AsyncHandleDefinitions {
   std::unordered_map<const Var*, Definition> definitions_;
 };
 
-/// Which tile submissions have their event consumed by `defer_wait_event`, plus whether the
+/// Which submissions have their event consumed by `defer_wait_event`, plus whether the
 /// body satisfies `AsyncHandleProvenance` at all.
 ///
 /// `provenance_ok == false` means the walk hit a handle defect -- an unconsumed transfer, an
 /// event with no traceable producer, a wait naming another submission's session. Those are
 /// `AsyncHandleProvenance`'s to report, and the classification is not meaningful once one is
 /// present, so a caller must not build further diagnostics on `deferred`.
-struct TileTransferClassification {
+struct EventTransferClassification {
   std::unordered_set<const Var*> deferred;
   bool provenance_ok = true;
 };
 
 // Use the verifier's SSA provenance walk so aliases and nested regions select the same producer in lowering.
-TileTransferClassification ClassifyTileTransfers(const StmtPtr& body);
+EventTransferClassification ClassifyEventTransfers(const StmtPtr& body);
 
-/// As `ClassifyTileTransfers`, but raises on a handle defect.
+/// As `ClassifyEventTransfers`, but raises on a handle defect.
 ///
-/// For callers that run *after* `AsyncHandleProvenance` has been verified, where such a defect
-/// is a compiler bug rather than input. A verifier must use `ClassifyTileTransfers` instead:
+/// The materializer calls this on the original session definitions before any substitution.
+/// A verifier must use `ClassifyEventTransfers` instead:
 /// raising from one property verifier would hide every diagnostic another one meant to report.
-std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body);
+std::unordered_set<const Var*> CollectDeferredEventTransfers(const StmtPtr& body);
 }  // namespace pypto::ir
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_ASYNC_COMPLETION_H_

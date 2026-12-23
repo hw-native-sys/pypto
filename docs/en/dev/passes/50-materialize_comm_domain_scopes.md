@@ -39,8 +39,9 @@ its context, even when the session issues no transfers. For external HOST window
 codegen traces the materialized context parameter back to its paired window. An
 external window that also needs MTE is rejected even if HOST allocates other windows.
 
-Tensor `put_async`/`get_async` and A5 Scatter `pld.tile.get_async` require URMA on
-the remote operand. A5 Gather `pld.tile.put_async` requires URMA on the destination window. A local source window can belong to any domain. Its other uses determine its engine requirements. The Gather session is tied to the destination window. `remote_load`/
+A3 RDMA event transfers require both endpoint windows in the same RDMA domain.
+On A5, Tensor `put_async`/`get_async` and Scatter `pld.tensor.get_async_event` require URMA on
+the remote operand. A5 Gather `pld.tensor.put_async_event` requires URMA on the destination window. A local source window can belong to any domain. Its other uses determine its engine requirements. The Gather session is tied to the destination window. `remote_load`/
 `remote_store` and `put`/`get` require MTE on their remote operand, including
 lowered tile forms. An allocation requiring both is rejected, regardless of
 peer rank; two views of one allocation cannot be separated into different domains.

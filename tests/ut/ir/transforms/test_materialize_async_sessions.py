@@ -93,6 +93,31 @@ def test_explicit_rdma_sessions_keep_their_scratch_and_construction_sites():
     ir.assert_structural_equal(after, Expected)
 
 
+@pytest.mark.parametrize(
+    "scratch",
+    [
+        "alias",
+        "pl.tile.slice(buf, [1, 512], [0, 0])",
+        "pl.tile.extract(buf, 0, 0, [1, 512], target_memory=pl.Mem.Vec)",
+    ],
+)
+def test_discarded_session_requires_direct_tile_create_scratch(scratch):
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[1, 64], pl.FP32]):
+        ctx = pld.get_comm_ctx(window)
+        buf = pl.tile.create([1, 512], pl.UINT8)
+        alias = buf
+        pld.system.make_session(ctx, {scratch}, engine=pld.CommEngine.RDMA)
+""")
+    with passes.PassContext([], passes.VerificationLevel.NONE):
+        before = _lower_prefix(program)
+        with pytest.raises(ValueError, match=r"make_session scratch.*directly.*tile\.create"):
+            passes.materialize_async_sessions()(before)
+
+
 def test_does_not_merge_sessions_from_different_context_vars():
     @pl.program
     class Before:
@@ -390,9 +415,9 @@ def test_merges_sessions_whose_consumers_carry_no_submission_controls():
             ctx = pld.system.get_comm_ctx(src)
             first = pld.system.make_session(ctx)
             second = pld.system.make_session(ctx)
-            after, e1 = pld.tile.get_async(dst, 1, src, first)
+            after, e1 = pld.tensor.get_async_event(dst, 1, src, first)
             pld.system.wait_event(e1)
-            _later, e2 = pld.tile.get_async(after, 1, src, second)
+            _later, e2 = pld.tensor.get_async_event(after, 1, src, second)
             pld.system.wait_event(e2)
 
     @pl.program
@@ -401,9 +426,9 @@ def test_merges_sessions_whose_consumers_carry_no_submission_controls():
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             ctx = pld.system.get_comm_ctx(src)
             first = pld.system.make_session(ctx)
-            after, e1 = pld.tile.get_async(dst, 1, src, first)
+            after, e1 = pld.tensor.get_async_event(dst, 1, src, first)
             pld.system.wait_event(e1)
-            _later, e2 = pld.tile.get_async(after, 1, src, first)
+            _later, e2 = pld.tensor.get_async_event(after, 1, src, first)
             pld.system.wait_event(e2)
 
     after = passes.materialize_async_sessions()(passes.convert_to_ssa()(Before))
@@ -431,7 +456,7 @@ def test_does_not_merge_a_session_read_by_a_controlled_transfer():
             ctx = pld.system.get_comm_ctx(src)
             first = pld.system.make_session(ctx)
             second = pld.system.make_session(ctx)
-            after, e1 = pld.tile.get_async(
+            after, e1 = pld.tensor.get_async_event(
                 dst,
                 1,
                 src,
@@ -441,7 +466,7 @@ def test_does_not_merge_a_session_read_by_a_controlled_transfer():
             )
             # Controls force the native path, so the event must take wait_event.
             pld.system.wait_event(e1, first)
-            _later, e2 = pld.tile.get_async(after, 1, src, second)
+            _later, e2 = pld.tensor.get_async_event(after, 1, src, second)
             pld.system.wait_event(e2, second)
 
     ssa = passes.convert_to_ssa()(Before)
@@ -461,7 +486,7 @@ def test_does_not_merge_a_session_read_by_a_controlled_put_transfer():
             ctx = pld.system.get_comm_ctx(dst)
             first = pld.system.make_session(ctx)
             second = pld.system.make_session(ctx)
-            after, e1 = pld.tile.put_async(
+            after, e1 = pld.tensor.put_async_event(
                 dst,
                 1,
                 src,
@@ -470,7 +495,7 @@ def test_does_not_merge_a_session_read_by_a_controlled_put_transfer():
                 batch_size=4,
             )
             pld.system.wait_event(e1, first)
-            _later, e2 = pld.tile.put_async(after, 1, src, second)
+            _later, e2 = pld.tensor.put_async_event(after, 1, src, second)
             pld.system.wait_event(e2, second)
 
     ssa = passes.convert_to_ssa()(Before)
@@ -503,8 +528,10 @@ def test_does_not_merge_a_session_whose_transfer_sets_only_a_cqe_policy():
             second = pld.system.make_session(ctx)
             # A NoCqe submission publishes no completion, so it is deliberately left
             # unconsumed and the verifier does not expect a wait for it.
-            _a, _unconsumed = pld.tile.get_async(dst, 1, src, first, cqe_policy=pld.UrmaCqePolicy.NoCqe)
-            _b, e = pld.tile.get_async(dst, 1, src, second)
+            _a, _unconsumed = pld.tensor.get_async_event(
+                dst, 1, src, first, cqe_policy=pld.UrmaCqePolicy.NoCqe
+            )
+            _b, e = pld.tensor.get_async_event(dst, 1, src, second)
             pld.system.wait_event(e, second)
 
     ssa = passes.convert_to_ssa()(Before)
@@ -529,7 +556,7 @@ def test_does_not_merge_a_controlled_session_reached_through_an_alias():
             first = pld.system.make_session(ctx)
             second = pld.system.make_session(ctx)
             alias = first
-            after, e1 = pld.tile.get_async(
+            after, e1 = pld.tensor.get_async_event(
                 dst,
                 1,
                 src,
@@ -538,7 +565,7 @@ def test_does_not_merge_a_controlled_session_reached_through_an_alias():
                 batch_size=4,
             )
             pld.system.wait_event(e1, alias)
-            _later, e2 = pld.tile.get_async(after, 1, src, second)
+            _later, e2 = pld.tensor.get_async_event(after, 1, src, second)
             pld.system.wait_event(e2, second)
 
     ssa = passes.convert_to_ssa()(Before)
@@ -596,8 +623,8 @@ def test_inline_session_is_named_and_then_merged():
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            first = pld.tile.get_async(dst, 1, src, session)
-            second = pld.tile.get_async(dst, 1, src, pld.system.make_session(ctx))
+            first = pld.tensor.get_async_event(dst, 1, src, session)
+            second = pld.tensor.get_async_event(dst, 1, src, pld.system.make_session(ctx))
             pair_alias = first
             event = pair_alias[1]
             alias = event
@@ -614,8 +641,8 @@ def test_inline_session_is_named_and_then_merged():
             # consistently, so a single `session` here cannot match two distinct sessions
             # in the output -- the sharing is asserted, not just the count.
             session = pld.system.make_session(ctx)
-            first = pld.tile.get_async(dst, 1, src, session)
-            second = pld.tile.get_async(dst, 1, src, session)
+            first = pld.tensor.get_async_event(dst, 1, src, session)
+            second = pld.tensor.get_async_event(dst, 1, src, session)
             pair_alias = first
             event = pair_alias[1]
             alias = event
@@ -650,31 +677,76 @@ def test_a_wait_on_the_wrong_same_key_session_is_reported_before_the_merge():
             ctx = pld.system.get_comm_ctx(src)
             first = pld.system.make_session(ctx)
             second = pld.system.make_session(ctx)
-            _a, event = pld.tile.get_async(dst, 1, src, first)
+            _a, event = pld.tensor.get_async_event(dst, 1, src, first)
             pld.system.wait_event(event, second)
 
     with pytest.raises(pypto.Error, match="same session that submitted the transfer"):
         _lower(Before)
 
 
-def test_tensor_wait_keeps_its_implicit_session():
-    """A tensor-level GET owns its session internally, so its wait stays single-operand.
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_tensor_wait_checks_ownership_before_deduplication(direction):
+    # Distinct handles on the same window would otherwise collapse and hide the error.
+    dst, src = ("window", "local") if direction == "put" else ("local", "window")
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, local: pl.Tensor[[32], pl.FP32], window: pld.DistributedTensor[[32], pl.FP32]):
+        ctx = pld.get_comm_ctx(window)
+        first = pld.system.make_session(ctx)
+        second = pld.system.make_session(ctx)
+        _, event = pld.tensor.{direction}_async_event({dst}, 1, {src}, session=first)
+        pld.system.wait_event(event, second)
+""")
+    with pytest.raises(pypto.Error, match="same session that submitted the transfer"):
+        _lower(program)
 
-    Only a tile transfer takes an explicit session, so only its wait can be given one. The
-    binding keys on the event's producer rather than on the wait's arity for this reason.
-    """
 
+def test_tensor_wait_infers_submitting_session():
     @pl.program
-    class P:
+    class Before:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            _, event = pld.tensor.get_async_event(dst, 1, src)
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            _, event = pld.tensor.get_async_event(dst, 1, src, session=session)
             pld.system.wait_event(event)
 
-    # The pass must leave this body alone: comparing the whole program against its own
-    # input is the oracle, since any binding it wrongly added would show up here.
-    ssa = passes.materialize_comm_domain_scopes()(passes.convert_to_ssa()(P))
-    ir.assert_structural_equal(_unstamped(passes.materialize_async_sessions()(ssa)), _unstamped(ssa))
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            _, event = pld.tensor.get_async_event(dst, 1, src, session=session)
+            pld.system.wait_event(event, session)
+
+    ir.assert_structural_equal(_unstamped(_lower(Before)), _unstamped(_lower_prefix(Expected)))
+
+
+@pytest.mark.parametrize("completion", ["wait_event", "defer_wait_event"])
+def test_rejects_wrong_session_alias_without_optional_verification(completion):
+    # With automatic property checks disabled, the materializer is the last
+    # place that can still distinguish these two same-window constructors.
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32]):
+        ctx = pld.get_comm_ctx(window)
+        first = pld.system.make_session(ctx)
+        second = pld.system.make_session(ctx)
+        alias = second
+        _, event = pld.tensor.put_async_event(window, 1, src, session=first)
+        pending = event
+        pld.system.{completion}(pending, alias)
+""")
+    with passes.PassContext([], passes.VerificationLevel.NONE):
+        before = _lower_prefix(program)
+        with pytest.raises(ValueError, match="same session that submitted the transfer") as exc:
+            passes.materialize_async_sessions()(before)
+    # The completion names an alias. Both original constructors should be identifiable.
+    assert "first" in str(exc.value) and "second" in str(exc.value)
+    assert str(exc.value).count("created at") == 2
 
 
 if __name__ == "__main__":

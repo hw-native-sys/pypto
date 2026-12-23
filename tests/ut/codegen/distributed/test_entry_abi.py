@@ -118,7 +118,7 @@ def test_rdma_config_reaches_generated_domain_acquisition(persistent):
         ):
             scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
             session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-            out, event = pld.tile.get_async(dst, 1, src, session)
+            out, event = pld.tensor.get_async_event(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
         @pl.function(type=pl.FunctionType.Orchestration)

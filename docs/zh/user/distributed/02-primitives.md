@@ -214,27 +214,61 @@ Python future、host callback 或等待信号的 host thread。需要在同一�
 因此该值以单次远程写抵达对端，中间不经过全局内存往返。短形式 `pld.remote_store`
 会按传入的操作数在两者之间分派。
 
-### A5 异步 GET 和 PUT
+## A5 异步 GET 和 PUT
 
-使用远端源窗口的上下文调用 `pld.system.make_session` 创建 ISA session。`pld.tile.get_async` 的本地目的可以是普通 GM 或任意域的窗口。每次调用可通过 `pld.UrmaCqePolicy` 和 `pld.AsyncSubmitMode` 设置 CQE 和提交策略。
+原 Tile 异步提交调用请迁移到 `pld.tensor.put_async_event` 或 `pld.tensor.get_async_event`，保留 session、peer 和逐次提交控制参数。由任务负责完成的 `pld.tensor.put_async` 和 `pld.tensor.get_async` 接口保持不变。
+
+用**远端窗口**创建 session。对于 GET，将原来的 `engine=` 参数移到
+`make_session`，即使使用默认的 URMA 引擎，也要显式传入 `session=s`。
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(window), engine=pld.CommEngine.URMA)
+dst, fetched = pld.tensor.get_async_event(dst, peer, window, session=s)
+ok = pld.system.wait_event(fetched)
+```
+
+PUT 使用 `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`，由发起传输的 AIV 处理 `sent`。
+每次调用返回目标的别名和一个待完成的事件。两端视图必须连续，形状和数据类型相同。
+非单例维度的显式步长必须为行优先 ND 紧密排列的静态步长。
+形状为 `[1, 32]` 的视图允许步长 `[32, 1]` 或 `[64, 1]`。
+本地端可以是普通 GM。在同一 AIV 上，可以为该窗口的不同 peer 和视图复用 session。
+
+每个可等待事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
+检查 `pld.system.wait_event(event)` 返回的布尔值。也可以通过
+`pld.system.defer_wait_event(event)` 将完成责任移交给任务，此时缓冲区必须保持有效直至任务退役。
+接收方读取 PUT 结果前仍需跨 rank 同步。
+
+使用远端源窗口的上下文调用 `pld.system.make_session` 创建 ISA session。`pld.tensor.get_async_event` 的本地目的可以是普通 GM 或任意域的窗口。每次调用可通过 `pld.UrmaCqePolicy` 和 `pld.AsyncSubmitMode` 设置 CQE 和提交策略。
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tile.get_async(left, peer, window, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
-right, final = pld.tile.get_async(right, peer, window, session, cqe_policy=pld.UrmaCqePolicy.Final,
-                                  submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+pld.tensor.get_async_event(
+    left, peer, window, session,
+    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+    submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
+)
+right, final = pld.tensor.get_async_event(
+    right, peer, window, session,
+    cqe_policy=pld.UrmaCqePolicy.Final,
+    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+)
 ready = pld.system.wait_event(final)
 ```
 
-`pld.tile.put_async` 在原生等待路径上接受相同的三个控制参数。使用远端目标窗口的上下文创建 session：
+`pld.tensor.put_async_event` 在原生等待路径上接受相同的三个控制参数。使用远端目标窗口的上下文创建 session：
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
-_, final = pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.UrmaCqePolicy.Final,
-                              submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+pld.tensor.put_async_event(
+    window, peer, local_src, session,
+    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+    submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
+)
+_, final = pld.tensor.put_async_event(
+    window, peer, local_src, session,
+    cqe_policy=pld.UrmaCqePolicy.Final,
+    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+)
 ready = pld.system.wait_event(final)
 ```
 
@@ -406,16 +440,17 @@ for peer in pl.range(nranks):
 - [03-execution](03-execution.md) — DistributedWorker 生命周期
 - [04-debugging](04-debugging.md) — 常见故障模式
 
-## A3 RDMA 显式 Tile 与 defer
+## A3 RDMA 显式 Tensor 事件与 defer
 
-显式创建 scratch tile，在构造 session 时传入一次：
+创建一个 session 后可多次提交。编译器默认为每个 RDMA session 分配 512 字节 UB。
+也可以将 `pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)` 的直接结果
+作为 `make_session` 的第二个参数传入。不支持切片、`tile.extract` 的结果或别名。
 
 ```python
-scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-pair = pld.tile.get_async(dst, peer, src, s)
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+pair = pld.tensor.get_async_event(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
 
-PUT 使用 `pld.tile.put_async`。窗口约束、scratch 生命周期、完成语义及专项验收流程见
-[RDMA 异步接口](../../dev/distributed_async.md#a3-rdma-显式-tile-与-defer)。
+PUT 使用 `pld.tensor.put_async_event`。窗口约束、scratch 生命周期、完成语义及专项验收流程见
+[RDMA 异步接口](../../dev/distributed_async.md#a3-rdma-显式-tensor-事件与-defer)。

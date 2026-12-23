@@ -18,30 +18,28 @@ from pypto.runtime import ExecutionMode, RunConfig
 from pypto.runtime._prebuilt import BuildKind, prepare_prebuilt
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--operation", choices=("get", "put"), default="get")
-    parser.add_argument("--layer", choices=("tile",), default="tile")
-    args = parser.parse_args()
+def _load_programs():
     path = Path(__file__).resolve().parents[1] / "st/distributed/test_l3_rdma_events.py"
     spec = importlib.util.spec_from_file_location("_rdma_onboard_case", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    return module._programs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--operation", choices=("get", "put"), default="get")
+    args = parser.parse_args()
+    programs = _load_programs()
     for failure in (False, True) if args.operation == "get" else (False,):
         completion = "defer"
+        prefix = "failure-get-" if failure else f"tile-{args.operation}-"
         for nbytes in (256,) if failure else (256, 4096, 65536):
-            prefix = (
-                f"tile-{args.operation}-"
-                if args.layer == "tile"
-                else ("put-" if args.operation == "put" else "")
-            )
-            if failure:
-                prefix = "failure-get-"
             root = args.output.resolve() / f"{prefix}{completion}-{nbytes}"
-            for entry in module._programs(nbytes, completion, args.operation, args.layer, failure=failure):
+            for entry in programs(nbytes, completion, args.operation, failure=failure):
                 compiled = entry.compile(
                     config=RunConfig(
                         backend_type=BackendType.Ascend910,

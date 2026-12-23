@@ -14,8 +14,8 @@ The property has two kinds of condition, and the tests are split accordingly:
 
 * **Operand resolution** -- every session operand names a `make_session` result from this
   function. True of any IR after SSA conversion, so it is checked on the authored program.
-* **Postconditions** -- every tile submission carries a completion mode that agrees with its
-  event's consumer, and a tile `wait_event` names the session it was submitted on. These only
+* **Postconditions** -- every submission carries a completion mode that agrees with its
+  event's consumer, and a `wait_event` names the session it was submitted on. These only
   become true once `MaterializeAsyncSessions` has run, which is why the property is **not** in
   `GetDefaultVerifyProperties()`: an explicit pre-lowering `run_verifier()` must keep accepting
   the authored one-operand `pld.system.wait_event(e)`.
@@ -38,7 +38,7 @@ def _authored(program: ir.Program) -> ir.Program:
     """SSA conversion and nothing else.
 
     Deliberately stops before `MaterializeAsyncSessions`: that pass runs
-    `CollectDeferredTileTransfers`, which *raises* on an `AsyncHandleProvenance` defect, so
+    `CollectDeferredEventTransfers`, which *raises* on an `AsyncHandleProvenance` defect, so
     the shapes several cases below are built to exercise would never reach this verifier.
     (`flatten_call_expr` would not hide these shapes either: `tests/ut/conftest.py`'s autouse
     `pass_verification_context` does install a `PassContext`, so a bare `Pass` call checks that
@@ -70,7 +70,7 @@ def _messages(diagnostics: list[passes.Diagnostic]) -> str:
     return "\n".join(d.message for d in diagnostics)
 
 
-def test_accepts_a_lowered_tile_transfer_and_its_wait():
+def test_accepts_a_lowered_tensor_transfer_and_its_wait():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -81,7 +81,7 @@ def test_accepts_a_lowered_tile_transfer_and_its_wait():
         ):
             ctx = pld.system.get_comm_ctx(dst)
             session = pld.system.make_session(ctx)
-            _after, event = pld.tile.put_async(dst, 0, src, session)
+            _after, event = pld.tensor.put_async_event(dst, 0, src, session)
             pld.system.wait_event(event)
 
     assert _verify_lowered(Before) == []
@@ -107,7 +107,7 @@ def test_accepts_a_session_reached_through_a_chain_of_aliases():
             session = pld.system.make_session(ctx)
             first = session
             second = first
-            _after, event = pld.tile.put_async(dst, 0, src, second)
+            _after, event = pld.tensor.put_async_event(dst, 0, src, second)
             pld.system.defer_wait_event(event, second)
 
     assert _verify_lowered(Before) == []
@@ -137,7 +137,7 @@ def test_accepts_a_wait_naming_the_submitting_session_through_an_alias():
             session = pld.system.make_session(ctx)
             first = session
             second = first
-            _after, event = pld.tile.put_async(dst, 0, src, first)
+            _after, event = pld.tensor.put_async_event(dst, 0, src, first)
             pld.system.wait_event(event, second)
 
     assert _verify_lowered(Before) == []
@@ -161,7 +161,9 @@ def test_accepts_a_nocqe_submission_with_no_consumer():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            _a, _unconsumed = pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe)
+            _a, _unconsumed = pld.tensor.get_async_event(
+                dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe
+            )
 
     assert _verify_lowered(Before) == []
 
@@ -170,7 +172,7 @@ def test_reports_the_postconditions_only_after_the_pass_has_run():
     """The authored form is legal input and becomes valid IR only through the pass.
 
     This is the case Codex raised against an earlier revision: a one-operand `wait_event` on a
-    tile GET is what a user writes, and the session plus the completion mode are supplied by
+    Tensor GET is what a user writes, and the session plus the completion mode are supplied by
     `MaterializeAsyncSessions`. Verifying before the pass must therefore report both, and
     verifying after it must report neither -- which is exactly why the property is kept out of
     `GetDefaultVerifyProperties()` and left in `GetVerifiedProperties()`.
@@ -186,7 +188,7 @@ def test_reports_the_postconditions_only_after_the_pass_has_run():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            _a, event = pld.tile.get_async(dst, 1, src, session)
+            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
             pld.system.wait_event(event)
 
     authored = _verify(Before)
@@ -201,7 +203,7 @@ def test_reports_a_completion_mode_that_disagrees_with_the_consumer():
     """A deferred transfer stamped `"wait"` would take the native PTOAS route in codegen.
 
     Built by hand rather than by running the pass: the pass and this check share
-    `CollectDeferredTileTransfers`, so the only way the two can disagree is if the attribute is
+    `CollectDeferredEventTransfers`, so the only way the two can disagree is if the attribute is
     wrong, which is what this pins.
     """
 
@@ -215,7 +217,7 @@ def test_reports_a_completion_mode_that_disagrees_with_the_consumer():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            _a, event = pld.tile.get_async(dst, 1, src, session)
+            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
     class _MisStamp(ir.IRMutator):
@@ -256,7 +258,7 @@ def test_reports_a_wait_bound_to_the_wrong_session():
             session = pld.system.make_session(ctx)
             other_ctx = pld.system.get_comm_ctx(other)
             other_session = pld.system.make_session(other_ctx)
-            _a, event = pld.tile.get_async(dst, 1, src, session)
+            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
             pld.system.wait_event(event, other_session)
 
     diagnostics = _verify(Before)
@@ -286,7 +288,7 @@ def test_accepts_a_remote_endpoint_reached_through_a_view():
             # A reshaping view: same storage, same window, different rank -- so the endpoint
             # check has to reach through `tensor.view` rather than compare the operand itself.
             window_view = pl.tensor.view(src, [4, 4])
-            _a, event = pld.tile.get_async(dst, 1, window_view, session)
+            _a, event = pld.tensor.get_async_event(dst, 1, window_view, session)
             pld.system.wait_event(event)
 
     assert _verify_lowered(Before) == []
@@ -318,7 +320,7 @@ def test_reports_a_view_of_another_window_as_a_remote_source():
             session = pld.system.make_session(ctx)
             # Same view as the accepting case, but the session comes from `other`.
             window_view = pl.tensor.view(src, [4, 4])
-            _a, event = pld.tile.get_async(dst, 1, window_view, session)
+            _a, event = pld.tensor.get_async_event(dst, 1, window_view, session)
             pld.system.wait_event(event)
 
     with pytest.raises(pypto.Error, match="reads a remote source"):
@@ -345,7 +347,7 @@ def test_accepts_a_nocqe_submission_written_as_a_bare_statement():
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe)
+            pld.tensor.get_async_event(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe)
 
     assert _verify_lowered(Before) == []
 
@@ -378,7 +380,7 @@ def test_reports_a_get_whose_remote_source_is_another_window():
         ):
             ctx = pld.system.get_comm_ctx(other)
             session = pld.system.make_session(ctx)
-            _a, event = pld.tile.get_async(dst, 1, src, session)
+            _a, event = pld.tensor.get_async_event(dst, 1, src, session)
             pld.system.wait_event(event)
 
     # The pass's own post-verification rejects it, which is the point: the check is reached on
@@ -404,7 +406,7 @@ def test_reports_a_put_whose_remote_destination_is_another_window():
         ):
             ctx = pld.system.get_comm_ctx(other)
             session = pld.system.make_session(ctx)
-            _after, event = pld.tile.put_async(dst, 0, src, session)
+            _after, event = pld.tensor.put_async_event(dst, 0, src, session)
             pld.system.wait_event(event)
 
     with pytest.raises(pypto.Error, match="writes a remote destination"):
@@ -428,11 +430,11 @@ def test_rejects_async_transfer_using_a_session_parameter():
             src: pl.Tensor[[16], pl.FP32],
             session: pl.AsyncSession,
         ):
-            _after, _event = pld.tile.put_async(dst, 0, src, session)
+            _after, _event = pld.tensor.put_async_event(dst, 0, src, session)
 
     diagnostics = _verify(Before)
     assert any(d.rule_name == "AsyncSessionsMaterialized" for d in diagnostics)
-    assert "pld.tile.put_async" in _messages(diagnostics)
+    assert "pld.tensor.put_async_event" in _messages(diagnostics)
     assert "does not resolve to a pld.system.make_session result" in _messages(diagnostics)
 
 
@@ -449,7 +451,7 @@ def test_rejects_an_alias_of_a_session_parameter():
             session: pl.AsyncSession,
         ):
             alias = session
-            _after, _event = pld.tile.put_async(dst, 0, src, alias)
+            _after, _event = pld.tensor.put_async_event(dst, 0, src, alias)
 
     diagnostics = _verify(Before)
     assert "does not resolve to a pld.system.make_session result" in _messages(diagnostics)

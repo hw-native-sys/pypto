@@ -40,15 +40,16 @@ interception still funnels through this wrapper to keep the IR-construction
 site singular.
 """
 
-from collections.abc import Sequence
-from typing import overload
+from collections.abc import Callable, Sequence
+from functools import wraps
+from typing import ParamSpec, TypeVar, overload
 
 from pypto.ir.op.distributed import tensor_ops as _ir_tensor
-from pypto.language.typing import AsyncEvent, IntLike, Ptr
+from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Ptr
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AtomicType, Call, CommEngine, Expr, ReduceOp
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, CommEngine, Expr, ReduceOp, UrmaCqePolicy
 
 from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
@@ -677,26 +678,116 @@ def put_async(
     return DistributedTensor(expr=call)
 
 
-def get_async_event(
-    dst: TensorT, peer: IntLike, src: DistributedTensor, *, engine: CommEngine = CommEngine.URMA
-) -> tuple[TensorT, AsyncEvent]:
-    """Build a single-peer GET of dense GM views and expose its completion event.
+def put_async_event(
+    dst: DistributedTensor,
+    peer: IntLike,
+    src: Tensor,
+    session: AsyncSession,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+) -> tuple[DistributedTensor, AsyncEvent]:
+    """Build a single-peer PUT from a dense local GM view to a remote window.
 
-    Use ``pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`` to query
-    availability of the event-returning transfer.
+    On A5, use ``pld.system.wait_event(event)`` to wait in the issuing kernel. A successful
+    wait allows reuse of ``src``. With ``pld.system.defer_wait_event(event)``, keep ``src``
+    unchanged until the task retires. Both operations accept the submitting session
+    as an optional second argument.
+
+    With URMA, src may be ordinary device GM or a locally readable window in any
+    communication domain. With RDMA, both endpoints must be registered
+    DistributedTensor windows in the same RDMA-only DEVICE domain.
+    Create the session from the destination window's communication context.
+
+    Args:
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the transfer.
+        src: Local GM source with the same shape and dtype as dst.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+        cqe_policy: URMA-only native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: URMA-only queue publication policy. Wait does not publish deferred work.
+        batch_size: URMA-only threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
+
+    Returns:
+        The destination alias and its completion event. Complete each waitable event exactly
+        once. RDMA requires defer_wait_event. Synchronize ranks before reading the peer window.
+    """
+    (dst_expr,) = _unwrap_distributed_tensors("pld.tensor.put_async_event", dst=dst)
+    call = _ir_tensor.put_async_event(
+        dst_expr,
+        _unwrap(peer),
+        _unwrap(src),
+        _unwrap(session),
+        cqe_policy=cqe_policy,
+        submit_mode=submit_mode,
+        batch_size=batch_size,
+    )
+    return _wrap_async_transfer_result(dst, call)
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _migrate_get_session(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    # Explain the old implicit form without making session optional in the typed API.
+    @wraps(fn)
+    def checked(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if (len(args) < 4 and "session" not in kwargs) or "engine" in kwargs:
+            raise TypeError(
+                "pld.tensor.get_async_event requires session=s. Create "
+                "s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.URMA) "
+                "and call pld.tensor.get_async_event(dst, peer, src, session=s)."
+            )
+        return fn(*args, **kwargs)
+
+    return checked
+
+
+@_migrate_get_session
+def get_async_event(
+    dst: TensorT,
+    peer: IntLike,
+    src: DistributedTensor,
+    session: AsyncSession,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+) -> tuple[TensorT, AsyncEvent]:
+    """Submit a single-peer GET from a remote window into a dense local GM view.
+
+    With URMA, dst may be ordinary device memory or a window in any communication
+    domain. With RDMA, both endpoints must be registered DistributedTensor windows
+    in the same RDMA-only DEVICE domain.
+    Create the session from the remote source window. Check wait_event before reading
+    dst in this kernel, or defer completion and let a dependent task read it.
+    The full src range must lie in the peer's registered memory region for this session.
 
     Args:
         dst: Local GM destination with the same shape and dtype as src.
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
-        engine: Communication engine. Currently only URMA is supported.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+        cqe_policy: URMA-only native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: URMA-only queue publication policy. Wait does not publish deferred work.
+        batch_size: URMA-only threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
 
     Returns:
-        A pair containing an alias of dst and the pending AsyncEvent. Wait for the event before
-        reading dst in this kernel, or defer it to the task.
+        The destination alias and event. RDMA requires defer_wait_event; for URMA,
+        wait on a covering Final before using NoCqe results.
     """
     (src_expr,) = _unwrap_distributed_tensors("pld.tensor.get_async_event", src=src)
-    call = _ir_tensor.get_async_event(_unwrap(dst), _unwrap(peer), src_expr, engine=engine)
+    call = _ir_tensor.get_async_event(
+        _unwrap(dst),
+        _unwrap(peer),
+        src_expr,
+        _unwrap(session),
+        cqe_policy=cqe_policy,
+        submit_mode=submit_mode,
+        batch_size=batch_size,
+    )
     return _wrap_async_transfer_result(dst, call)
 
 
@@ -1376,6 +1467,7 @@ __all__ = [
     "get_async_event",
     "put",
     "put_async",
+    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",

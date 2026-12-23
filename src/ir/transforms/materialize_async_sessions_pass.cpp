@@ -72,7 +72,7 @@
  * so these module-level ``Op`` references cannot be a target in the first place
  * — true, but not the property this code leans on.)
  *
- * ``ControlledSessionCollector`` does route ``Submit`` as well, deliberately: it
+ * ``SessionMergeAnalysis`` does route ``Submit`` as well, deliberately: it
  * is the one place where silently skipping a call-like node would *widen* a
  * merge rather than decline one, so it is defensive there and nowhere else.
  * See ``pass-submit-awareness.md``.
@@ -81,7 +81,8 @@
  *
  * The pass owns the whole session lifetime, in this order:
  *
- *  1. ``SessionMaterializer`` merges equal-keyed constructions.
+ *  1. Classify completion on the original definitions, then let ``SessionMaterializer``
+ *     merge equal-keyed constructions. The classification is keyed by transfer result.
  *  2. ``SessionConsumerBinder`` stamps each submission's completion mode and gives an
  *     event-only ``wait_event`` the session its transfer was issued on. It runs last so a
  *     binding names the session that survived stage 1, never one just dropped.
@@ -130,7 +131,7 @@
  *   takes, while the carve-out is about the state the controls leave behind on the session
  *   the next submission reuses. The carve-out is computed over the same body the merge
  *   walks, so every candidate's consumer is seen before any construction is dropped.
- *   See ``ControlledSessionCollector`` for why.
+ *   See ``SessionMergeAnalysis`` for why.
  */
 
 #include <algorithm>
@@ -204,7 +205,8 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
   return SessionCall{assign->var_, call};
 }
 
-/// Session Vars read by a submission that carries explicit controls.
+/// Validate the scratch binding of every constructor, including discarded
+/// sessions, and collect sessions whose submission controls prevent merging.
 ///
 /// The controls are *session state*, not per-call arguments: PTOAS writes them onto the
 /// session (`ptoas_urma_prepare`) and never restores them, and codegen binds that session
@@ -223,25 +225,27 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
 ///
 /// Both halves of the test come from the operator registry rather than a hard-coded name:
 ///   - `GetMutableSessionArg()` names the operand whose session state a submission may
-///     change — declared today by `pld.tile.get_async` and `pld.tile.put_async`.
-///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tile.get_async`
-///     and `pld.tile.put_async` register exactly `cqe_policy`, `submit_mode` and
+///     change for both PUT and GET.
+///   - a non-empty `kwargs_` is what makes that state non-default. Both Tensor and Tile
+///     event transfers register exactly `cqe_policy`, `submit_mode` and
 ///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
 ///     uses to force `wait_event` (`type_check_pass.cpp`), and the two cannot drift apart.
 ///     Testing a hand-picked subset of the three would miss `cqe_policy`, which alone is
 ///     enough to make `can_submit` reject the session.
 /// A submission op added later is covered without editing this pass, and an op carrying an
 /// unrelated kwarg is merely excluded — declining to merge is always correct.
-class ControlledSessionCollector : public IRVisitor {
+class SessionMergeAnalysis : public IRVisitor {
  public:
   void VisitStmt_(const AssignStmtPtr& op) override {
+    if (IsOp(As<Call>(op->value_), "tile.create")) tile_creates_.insert(op->var_.get());
+
     // A session operand may be an alias rather than the construction's own result:
     // inlining a helper that returns `make_session` splices `s = s_inline`, and a plain
     // `alias = s` survives ConvertToSSA and Simplify (which folds only scalars).
     //
     // Var-to-Var links are enough here, although the rest of the pass resolves sessions
     // through AsyncHandleDefinitions, which also models if-joins and IterArg carries.
-    // AsyncHandleChecker::CheckAsyncOperands rejects a tile submission whose session does not
+    // AsyncHandleChecker::CheckAsyncOperands rejects a submission whose session does not
     // resolve to a single-valued make_session chain, and AsyncHandleProvenance is verified one
     // pipeline slot earlier -- so a multi-valued chain never reaches this collector. Relaxing
     // that property would make this walk miss a controlled session and widen a merge; switch
@@ -253,6 +257,15 @@ class ControlledSessionCollector : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& op) override {
+    if (IsOp(op, "pld.system.make_session") && op->args_.size() == 2) {
+      // CanonicalizeTileSlice can turn one slice into a separate extract at
+      // each use. Only a direct allocation keeps the constructor's UB live
+      // through the last submission. Do not follow scratch aliases here.
+      const auto scratch = AsVarLike(op->args_[1]);
+      CHECK_SPAN(scratch && tile_creates_.count(scratch.get()), op->span_)
+          << "pld.system.make_session scratch must come directly from pl.tile.create. "
+             "Omit scratch to let the compiler allocate it.";
+    }
     Record(op->op_, op->args_, !op->kwargs_.empty());
     IRVisitor::VisitExpr_(op);
   }
@@ -293,13 +306,14 @@ class ControlledSessionCollector : public IRVisitor {
     if (auto session = AsVarLike(args[*index])) operands_.push_back(session.get());
   }
 
+  std::unordered_set<const Var*> tile_creates_;
   std::vector<const Var*> operands_;
   std::unordered_map<const Var*, const Var*> alias_of_;
 };
 
 std::optional<SessionKey> KeyOf(const SessionCall& sc, const std::unordered_set<const Var*>& controlled,
                                 SessionOrigins* origins) {
-  // RDMA constructors bind caller-owned UB scratch. Each explicit session retains
+  // RDMA constructors bind a per-session UB tile. Each explicit session retains
   // that storage and its own construction site, even for the same window.
   const int engine = sc.call->GetKwarg<int>("engine", -1);
   if (engine == static_cast<int>(CommEngine::kRDMA) || sc.call->args_.empty()) return std::nullopt;
@@ -500,8 +514,8 @@ class SessionMaterializer : public IRMutator {
  * must see the session that *survived* the merge:
  *
  *  - **Completion mode.** `pto_ops_distributed.cpp` picks the native PTOAS route or the Simpler
- *    adapter route from `kAttrTileTransferCompletionMode` and `INTERNAL_CHECK`s when it is
- *    absent, so every `pld.tile.{get,put}_async` an InCore body issues must carry it. The mode
+ *    adapter route from `kAttrAsyncTransferCompletionMode` and `INTERNAL_CHECK`s when it is
+ *    absent, so every event-returning transfer in an InCore body must carry it. The mode
  *    records whether the event is consumed by `defer_wait_event` — the adapter accumulates and
  *    registers on the shared `pto::comm::AsyncSession&` — or by `wait_event`, where PTOAS
  *    submits natively and the per-call controls apply.
@@ -512,14 +526,14 @@ class SessionMaterializer : public IRMutator {
  * Both are session state, which is why they belong here rather than in
  * `MaterializeDistTensorCtx`, where they first landed alongside the context-identity check.
  *
- * The classification comes from `CollectDeferredTileTransfers`, which runs the verifier's own
+ * The classification comes from `CollectDeferredEventTransfers`, which runs the verifier's own
  * `AsyncHandleChecker` — so this pass and `AsyncHandleProvenance` cannot disagree about which
  * consumer owns an event. That property is declared `required` for the same reason.
  */
 class SessionConsumerBinder : public IRMutator {
  public:
-  explicit SessionConsumerBinder(const StmtPtr& body)
-      : definitions_(body), deferred_(CollectDeferredTileTransfers(body)) {}
+  SessionConsumerBinder(const StmtPtr& body, const std::unordered_set<const Var*>& deferred)
+      : definitions_(body), deferred_(deferred) {}
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -542,7 +556,7 @@ class SessionConsumerBinder : public IRMutator {
 
   // A Submit's callee is a GlobalVar, which LookupOpEntry rejects on kind, so neither Stamp nor
   // BindWait could apply and the base mutator already descends into args_ and deps_. Routed
-  // explicitly all the same: ControlledSessionCollector carries the mirror arm, and a future
+  // explicitly all the same: SessionMergeAnalysis carries the mirror arm, and a future
   // submission op launchable through Submit must fail loudly here rather than be left
   // unstamped -- an absent completion mode surfaces as an INTERNAL_CHECK in the emitter, two
   // layers away (.claude/rules/pass-submit-awareness.md, rule 1).
@@ -559,12 +573,13 @@ class SessionConsumerBinder : public IRMutator {
     // and a null `current_lhs_` classifies as "wait" by the same lookup.
     const std::string mode = deferred_.count(current_lhs_) != 0 ? kCompletionModeDefer : kCompletionModeWait;
     auto attrs = call->attrs_;
-    auto entry = std::find_if(attrs.begin(), attrs.end(),
-                              [](const auto& attr) { return attr.first == kAttrTileTransferCompletionMode; });
+    auto entry = std::find_if(attrs.begin(), attrs.end(), [](const auto& attr) {
+      return attr.first == kAttrAsyncTransferCompletionMode;
+    });
     if (entry != attrs.end()) {
       entry->second = mode;
     } else {
-      attrs.emplace_back(kAttrTileTransferCompletionMode, mode);
+      attrs.emplace_back(kAttrAsyncTransferCompletionMode, mode);
     }
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
                                   call->span_);
@@ -574,8 +589,6 @@ class SessionConsumerBinder : public IRMutator {
   ///
   /// `original` is the pre-rewrite node on purpose: `definitions_` indexes the body this
   /// mutator was constructed over, so the event operand must be looked up as it appears there.
-  /// A tensor-level `get_async_event` keeps the one-operand form — its session is implicit and
-  /// never appears in the IR — so an unresolved producer leaves the call untouched.
   ExprPtr BindWait(const CallPtr& original, const CallPtr& call) {
     if (!IsOp(call, "pld.system.wait_event") || call->args_.size() != 1) return call;
     auto producer = definitions_.EventProducer(original->args_[0]);
@@ -590,7 +603,7 @@ class SessionConsumerBinder : public IRMutator {
   const Var* current_lhs_ = nullptr;
   AsyncHandleDefinitions definitions_;
   std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
-  std::unordered_set<const Var*> deferred_;
+  const std::unordered_set<const Var*>& deferred_;
 };
 
 }  // namespace
@@ -610,15 +623,22 @@ Pass MaterializeAsyncSessions() {
     const auto plans = BuildWindowIdentityPlans(result);
     for (auto& [gvar, func] : result->functions_) {
       if (!func || !func->body_) continue;
-      // Only an InCore body issues tile submissions. An orchestration function can still hold
+      // Only an InCore body issues explicit-session transfers. An orchestration function can still hold
       // make_session calls to merge, so stage 2 -- which exists for submissions -- is skipped
       // there rather than the whole pass.
       const bool has_submissions = IsInCoreType(func->func_type_);
 
+      // Classify on the authored handles even when pass verification is disabled.
+      // Substitution could otherwise turn wait_event(e, wrong) into a valid pair.
+      // Only session Vars are replaced, so the result tuple Vars that identify
+      // deferred submissions remain valid keys for the binder after the merge.
+      std::unordered_set<const Var*> deferred;
+      if (has_submissions) deferred = CollectDeferredEventTransfers(func->body_);
+
       // Stage 1: collapse equal-keyed constructions. The carve-out is computed on the same
       // body, because a session is excluded from merging by what its consumer carries.
       auto body = func->body_;
-      ControlledSessionCollector collector;
+      SessionMergeAnalysis collector;
       collector.VisitStmt(body);
       const auto controlled = collector.Resolve();
 
@@ -640,7 +660,7 @@ Pass MaterializeAsyncSessions() {
 
       // Stage 2: bind consumers to the sessions that survived stage 1.
       if (has_submissions) {
-        SessionConsumerBinder consumers(body);
+        SessionConsumerBinder consumers(body, deferred);
         body = consumers.VisitStmt(body);
       }
 

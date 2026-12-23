@@ -248,7 +248,7 @@ class PTOCodegen : public CodegenBase {
    */
   std::string NewTemp();
 
-  /// Resolve a Tile transfer's session through its unique SSA constructor.
+  /// Resolve an async transfer's session through its unique SSA constructor.
   ir::CallPtr ResolveAsyncSession(const ir::ExprPtr& session);
 
   /**

@@ -23,9 +23,19 @@ from typing import overload
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AtomicType, Call, CommEngine, Expr, ReduceOp, Span
+from pypto.pypto_core.ir import (
+    AsyncSubmitMode,
+    AtomicType,
+    Call,
+    CommEngine,
+    Expr,
+    ReduceOp,
+    Span,
+    UrmaCqePolicy,
+)
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
+from ..system_ops import _check_enum
 
 _ALLREDUCE_SIGNAL_MISSING = object()
 
@@ -335,28 +345,98 @@ def put_async(
     return _ir_core.create_op_call("pld.tensor.put_async", args, {"engine": engine_value}, actual_span)
 
 
-def get_async_event(
-    dst: Expr, peer: int | Expr, src: Expr, *, engine: CommEngine = CommEngine.URMA, span: Span | None = None
+def _async_submission_controls(
+    op_name: str,
+    cqe_policy: UrmaCqePolicy | None,
+    submit_mode: AsyncSubmitMode | None,
+    batch_size: int | None,
+) -> dict[str, int]:
+    """Validate and encode the per-submission URMA CQE/submission controls."""
+    controls: dict[str, int] = {}
+    if cqe_policy is not None:
+        controls["cqe_policy"] = int(_check_enum(cqe_policy, UrmaCqePolicy, "cqe_policy", op_name))
+    if submit_mode is not None:
+        controls["submit_mode"] = int(_check_enum(submit_mode, AsyncSubmitMode, "submit_mode", op_name))
+    if batch_size is not None:
+        if type(batch_size) is not int or not 0 <= batch_size < (1 << 31):
+            raise ValueError("batch_size must be an integer in [0, INT32_MAX]")
+        controls["batch_size"] = batch_size
+    return controls
+
+
+def put_async_event(
+    dst: Expr,
+    peer: int | Expr,
+    src: Expr,
+    session: Expr,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+    span: Span | None = None,
 ) -> Call:
-    """Submit a single-peer GET of dense GM views and expose its completion event.
+    """Submit a single-peer PUT from a dense local GM view to a remote window.
+
+    With URMA, src may be ordinary GM or a readable window in any domain. RDMA
+    requires both endpoints to be registered DistributedTensor windows in the
+    same RDMA-only DEVICE domain. Build the session from the destination context.
+
+    Args:
+        dst: Window-bound destination on the remote rank.
+        peer: Rank receiving the transfer.
+        src: Local GM source with the same shape and dtype as dst.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+        cqe_policy: URMA-only native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: URMA-only queue publication policy. Wait does not publish deferred work.
+        batch_size: URMA-only threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
+        span: Source location for the call. Captured from the caller when omitted.
+
+    Returns:
+        A tuple-valued call returning the destination alias and completion event.
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
+    args = [dst, peer_expr, src, session]
+    controls = _async_submission_controls("pld.tensor.put_async_event", cqe_policy, submit_mode, batch_size)
+    return _ir_core.create_op_call("pld.tensor.put_async_event", args, controls, actual_span)
+
+
+def get_async_event(
+    dst: Expr,
+    peer: int | Expr,
+    src: Expr,
+    session: Expr,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+    span: Span | None = None,
+) -> Call:
+    """Submit a single-peer GET from a remote window into a dense local GM view.
+
+    With URMA, dst may be ordinary device memory or a window in any communication
+    domain. RDMA requires both endpoints to be registered DistributedTensor windows
+    in the same RDMA-only DEVICE domain.
+    The full src range must lie in the peer's registered memory region for this session.
 
     Args:
         dst: Local GM destination with the same shape and dtype as src.
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
-        engine: Communication engine. Currently only URMA is supported.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+        cqe_policy: URMA-only native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: URMA-only queue publication policy. Wait does not publish deferred work.
+        batch_size: URMA-only threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
-        A tuple-valued call. Element 0 aliases dst and element 1 is its pending AsyncEventType
-        handle.
+        A tuple-valued call returning the destination alias and completion event.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    engine_value = _normalize_async_engine(engine, "pld.tensor.get_async_event")
-    return _ir_core.create_op_call(
-        "pld.tensor.get_async_event", [dst, peer_expr, src], {"engine": engine_value}, actual_span
-    )
+    args = [dst, peer_expr, src, session]
+    controls = _async_submission_controls("pld.tensor.get_async_event", cqe_policy, submit_mode, batch_size)
+    return _ir_core.create_op_call("pld.tensor.get_async_event", args, controls, actual_span)
 
 
 def get_async(
@@ -763,6 +843,7 @@ __all__ = [
     "get_async_event",
     "put",
     "put_async",
+    "put_async_event",
     "remote_store",
     "reduce_scatter",
     "window",

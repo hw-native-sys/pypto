@@ -36,6 +36,7 @@ diagnostics = ir.check_backend_support(program, target)
 ```
 
 分布式接口 `pld.tensor.indexed_all_to_all_v` 依赖 URMA。
+`pld.tensor.put_async_event` 和 `pld.tensor.get_async_event` 需要显式 session，支持 A5 URMA 或 A3 RDMA（仅支持 defer）。
 
 | 能力 ID | Ascend910 | Ascend950 |
 | ------- | --------- | --------- |

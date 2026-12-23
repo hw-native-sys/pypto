@@ -255,27 +255,64 @@ to name). It lowers 1:1 to the tile form, so the value reaches the peer as a sin
 remote write with no global-memory round-trip. The short form `pld.remote_store`
 dispatches between the two on the operand you pass.
 
-### Asynchronous GET and PUT on A5
+## Asynchronous GET and PUT on A5
 
-Create an ISA session with `pld.system.make_session` on the remote source window. `pld.tile.get_async` accepts an ordinary GM destination or a window from any domain. Select the per-call CQE and submission policies with `pld.UrmaCqePolicy` and `pld.AsyncSubmitMode`.
+Migrate explicit Tile submissions to `pld.tensor.put_async_event` or `pld.tensor.get_async_event`. Keep the session, peer and any per-call controls. The task-owned `pld.tensor.put_async` and `pld.tensor.get_async` APIs are unchanged.
+
+Use a session from the **remote window**. For GET, move the old `engine=` argument to
+`make_session` and pass `session=s` explicitly, even for the default URMA engine.
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(window), engine=pld.CommEngine.URMA)
+dst, fetched = pld.tensor.get_async_event(dst, peer, window, session=s)
+ok = pld.system.wait_event(fetched)
+```
+
+For PUT, use `window, sent = pld.tensor.put_async_event(window, peer, src, session=s)`
+and complete `sent` on the issuing AIV.
+Each call returns an alias of the destination and a pending event. Both views must be dense
+with the same shape and dtype. Explicit strides must be static and dense on non-singleton axes.
+A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`.
+The local endpoint can be ordinary GM. Reuse the session
+on the same AIV for other peers and views of this window.
+
+Complete each waitable event once in the same branch and loop iteration. Check the boolean from
+`pld.system.wait_event(event)` before using the GET result or reusing the PUT source.
+Alternatively, `pld.system.defer_wait_event(event)` assigns completion to the task.
+In that case, keep the buffers live until task retirement. Synchronize ranks before
+the receiver reads a PUT.
+
+Create an ISA session with `pld.system.make_session` on the remote source window. `pld.tensor.get_async_event` accepts an ordinary GM destination or a window from any domain. Select the per-call CQE and submission policies with `pld.UrmaCqePolicy` and `pld.AsyncSubmitMode`.
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tile.get_async(left, peer, window, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
-right, final = pld.tile.get_async(right, peer, window, session, cqe_policy=pld.UrmaCqePolicy.Final,
-                                  submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+pld.tensor.get_async_event(
+    left, peer, window, session,
+    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+    submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
+)
+right, final = pld.tensor.get_async_event(
+    right, peer, window, session,
+    cqe_policy=pld.UrmaCqePolicy.Final,
+    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+)
 ready = pld.system.wait_event(final)
 ```
 
-`pld.tile.put_async` takes the same three controls on its native wait path. Build the session from the remote destination window:
+`pld.tensor.put_async_event` takes the same three controls on its native wait path. Build the session from the remote destination window:
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
-_, final = pld.tile.put_async(window, peer, local_src, session, cqe_policy=pld.UrmaCqePolicy.Final,
-                              submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+pld.tensor.put_async_event(
+    window, peer, local_src, session,
+    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+    submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4,
+)
+_, final = pld.tensor.put_async_event(
+    window, peer, local_src, session,
+    cqe_policy=pld.UrmaCqePolicy.Final,
+    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+)
 ready = pld.system.wait_event(final)
 ```
 
@@ -454,14 +491,16 @@ any builtin is revealed (all steps 03–16 ship):
 
 ## A3 RDMA sessions and events
 
-Create the scratch tile explicitly and pass it once when constructing the session:
+Create a session and reuse it for each submission. The compiler allocates 512 bytes of UB per RDMA session.
+To supply your own workspace, pass the direct result of
+`pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)` as the second argument to `make_session`.
+Slices, extracted tiles and aliases are unsupported.
 
 ```python
-scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-pair = pld.tile.get_async(dst, peer, src, s)
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+pair = pld.tensor.get_async_event(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
 
-Use `pld.tile.put_async` for PUT. See [RDMA semantics and setup](../../dev/distributed_async.md#a3-rdma-sessions-and-events)
+Use `pld.tensor.put_async_event` for PUT. See [RDMA semantics and setup](../../dev/distributed_async.md#a3-rdma-sessions-and-events)
 for endpoint requirements, scratch lifetime, supported completion and hardware acceptance.

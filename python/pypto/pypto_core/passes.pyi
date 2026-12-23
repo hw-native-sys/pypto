@@ -862,7 +862,7 @@ def materialize_async_sessions() -> Pass:
     its enclosing block allows. Never hoists or moves a call across a loop,
     branch, or ``ScopeStmt`` boundary.
 
-    Also stamps each tile submission's completion mode and gives an event-only
+    Also stamps each submission's completion mode and gives an event-only
     ``pld.system.wait_event`` the session its transfer was issued on.
 
     Runs after :func:`materialize_comm_domain_scopes` and before

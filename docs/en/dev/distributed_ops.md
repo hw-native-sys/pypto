@@ -55,14 +55,13 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 
 | Operation | Result |
 | --------- | ------ |
-| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA requires a `[1, 512]` UINT8 Vec scratch tile; A5 URMA uses the default engine. |
-| `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`; tuple element 0 aliases the local destination |
-| `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
-| `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA allocates a `[1, 512]` UINT8 Vec tile when scratch is omitted. A5 URMA uses the default engine. |
+| `pld.tensor.get_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
+| `pld.tensor.put_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement handing completion to the issuing task |
 
-RDMA supports these explicit Tile operations with `defer_wait_event` only;
+RDMA supports these explicit Tensor event operations with `defer_wait_event` only;
 in-kernel `wait_event` and URMA-specific submission controls are not supported.
 
 PUT and GET submit dense GM views of matching shape and dtype. Each submission selects
@@ -74,7 +73,7 @@ The compiler may remove duplicate `make_session` calls for the same engine and
 originating window; this does not change the one-event-per-submission
 completion contract.
 
-On A5 TMR, complete each waitable tile PUT or GET event exactly once in the same
+On A5 TMR, complete each waitable Tensor PUT or GET event exactly once in the same
 branch and loop iteration. Both completion operations accept an optional second
 argument naming the submitting session.
 
@@ -83,14 +82,14 @@ argument naming the submitting session.
 - `defer_wait_event(event)` lets Simpler register completion with the issuing task.
   Dependent tasks can use the result after that task retires.
 
-For tensor GET, both completion operations take just the event. Support is limited to the frontend and IR.
+A5 URMA accepts per-call controls. Omit all three controls for `defer_wait_event`.
 
 One session can fetch from different peers. In the example below, both GET events are consumed by `defer_wait_event`, so Simpler registers their completion with the issuing task. Dependent tasks can consume both destinations after that task retires.
 
 ```python
 session = pld.system.make_session(pld.system.get_comm_ctx(window))
-left, first = pld.tile.get_async(left, first_peer, window, session)
-right, second = pld.tile.get_async(right, second_peer, window, session)
+left, first = pld.tensor.get_async_event(left, first_peer, window, session)
+right, second = pld.tensor.get_async_event(right, second_peer, window, session)
 pld.system.defer_wait_event(first)
 pld.system.defer_wait_event(second, session)
 ```
@@ -994,6 +993,6 @@ dispatches before the final `Simplify`.
 
 ## A3 RDMA sessions and events
 
-Use an explicit RDMA session with caller-owned scratch for Tile PUT/GET, and
+Use an explicit RDMA session with optional scratch for Tensor PUT/GET, and
 `defer_wait_event` for task completion. See
 [RDMA session semantics, scratch requirements and limitations](distributed_async.md#a3-rdma-sessions-and-events).

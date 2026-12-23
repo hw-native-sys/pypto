@@ -23,6 +23,9 @@ codegen 负责：双向 `dir_mask=3` pipe 按一个共享双向工作区计量�
 返回工作区参数本身。调用者只提取原先使用的结果。例如，`Submit` 的结果从 `(out, tid)` 变为
 `(out, scratch, tid)`，调用者读取第 0 和第 2 项。void 函数保持原状。
 
+对于 A3 RDMA，本 Pass 检查 session 是否在 InCore 函数中构造，以及
+`ConvertTensorToTileOps` 已绑定的 UB tile 是否最终分配在 Vec 空间。
+
 **前置要求**：
 
 - 输入 IR 已完成 AIC/AIV 拆分并带有跨核 pipe setup（先运行 `ExpandMixedKernel`）。

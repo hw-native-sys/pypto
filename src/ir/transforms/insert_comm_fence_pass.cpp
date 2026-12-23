@@ -104,6 +104,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/scalar_stale_read.h"
 #include "src/ir/transforms/utils/async_completion.h"
 
@@ -121,7 +122,7 @@ bool EventNeedsLocalAcquire(const CallPtr& call, AsyncHandleDefinitions& definit
   if (!IsOp(call, "pld.system.wait_event")) return false;
   if (call->args_.empty()) return true;
   const auto producer = As<Call>(definitions.EventProducer(call->args_.front()).value);
-  return !producer || As<GlobalVar>(producer->op_) || !IsOp(producer, "pld.tile.put_async");
+  return !producer || As<GlobalVar>(producer->op_) || !IsAsyncTransferPut(producer);
 }
 
 class OperandVisitor : public IRVisitor {
@@ -374,7 +375,7 @@ class KernelCacheAccess : public OperandVisitor {
     if (!entry) {
       has_other_cached_access |= !ResolveVFCall(call, program_);
     } else {
-      has_gather_put |= IsOp(call, "pld.tile.put_async");
+      has_gather_put |= IsAsyncTransferPut(call);
       has_acquire_wait |= IsOp(call, "pld.system.wait") || EventNeedsLocalAcquire(call, definitions_);
       has_syncall |= IsOp(call, "system.syncall");
       if (IsOp(call, "tensor.read")) {
@@ -1108,8 +1109,7 @@ class GmWrites : public OperandVisitor {
     }
     // syncall's private counter is maintained by the barrier itself.
     // Async distributed transfers complete at wait_event, not at a GM fence.
-    if (IsOp(call, "system.syncall") || IsOp(call, "pld.tile.get_async") ||
-        IsOp(call, "pld.tensor.get_async") || IsOp(call, "pld.tile.put_async") ||
+    if (IsOp(call, "system.syncall") || IsAsyncEventTransfer(call) || IsOp(call, "pld.tensor.get_async") ||
         IsOp(call, "pld.tensor.put_async")) {
       return;
     }
@@ -1538,9 +1538,9 @@ class InsertGatherPayloadFences : public IRMutator {
     // whole-cache invalidate that also masks that later acquire.
     if (IsOp(call, "tile.load") || IsOp(call, "pld.system.rank") || IsOp(call, "pld.system.get_comm_ctx") ||
         IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.defer_wait_event") ||
-        IsOp(call, "pld.system.wait_event") || IsOp(call, "pld.tile.get_async") ||
+        IsOp(call, "pld.system.wait_event") || IsAsyncEventTransfer(call) ||
         IsOp(call, "pld.tensor.get_async") || IsOp(call, "system.cacheinvalid") ||
-        IsOp(call, "pld.tile.put_async") || IsOp(call, "tensor.read")) {
+        IsOp(call, "tensor.read")) {
       return false;
     }
     // `tensor.read` declares no argument effects, so the undeclared-Tensor-arg
@@ -1574,7 +1574,7 @@ class InsertGatherPayloadFences : public IRMutator {
 
   static void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
     auto call = GetCallFromStmt(stmt);
-    if (call && IsOp(call, "pld.tile.put_async")) {
+    if (call && IsAsyncTransferPut(call)) {
       if (state.pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
         output.push_back(MakeCacheInvalidAll(stmt->span_));
       }

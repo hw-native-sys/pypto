@@ -77,6 +77,8 @@ using ConversionFunc = std::function<ConversionResult(
 /// Keep owning references so replaced SSA values cannot leave recycled pointer keys.
 struct ConversionContext {
   std::unordered_set<ExprPtr> packed_tiles;
+  /// Session SSA definitions and aliases map to the same UB workspace.
+  std::unordered_map<ExprPtr, ExprPtr> session_scratch;
 };
 
 using ContextualConversionFunc = std::function<ConversionResult(

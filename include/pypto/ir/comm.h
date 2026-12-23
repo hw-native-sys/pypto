@@ -86,8 +86,8 @@ inline bool IsCcuEngine(CommEngine engine) {
 enum class UrmaCqePolicy { OneCqe, NoCqe, Final };
 enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
 
-// Lowering records the unique completion mode of each tile transfer after SSA verification.
-inline constexpr char kAttrTileTransferCompletionMode[] = "completion_mode";
+// Lowering records the unique completion mode of each event-returning transfer after SSA verification.
+inline constexpr char kAttrAsyncTransferCompletionMode[] = "completion_mode";
 // Its only two values. Named because the attribute is written by MaterializeAsyncSessions,
 // re-derived by the AsyncSessionsMaterialized verifier and read by the Ascend emitter to pick
 // the native versus adapter route: a typo in any one of them is a silent `false` that sends a
