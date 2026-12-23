@@ -159,9 +159,8 @@ def remote_load(
            data, peer=peer, offsets=[0, 0], shape=[1, SIZE]
        )
 
-    All arguments are positional-or-keyword (mirroring :func:`pl.tile.load`),
-    so the printed IR — which emits them positionally — round-trips through
-    the parser. Callers may still pass them by keyword for readability.
+    The first five arguments accept positional or keyword syntax. The printed
+    IR keeps them positional and preserves the keyword-only ``cache`` attribute.
 
     Args:
         target: A window-bound :class:`pld.DistributedTensor` (any rank, any
@@ -178,8 +177,10 @@ def remote_load(
             inference must be runtime-bound by a kernel scalar, loop variable,
             or physical tensor-shape parameter; a type-metadata-only symbol is
             rejected during PTO codegen.
-        cache: Optional load cache policy. A5 supports `CachePolicy.NOT_ALLOC_KEEP`
-            for streaming from a peer window without allocating L2 lines.
+        cache: On A2/A3, omit this argument or use ``CachePolicy.DEFAULT``.
+            On A5, ``CachePolicy.NOT_ALLOC_KEEP`` streams peer data without
+            allocating L2 lines. ``CachePolicy.BYPASS`` selects the same A5 mode.
+
     Returns:
         A local :class:`pl.Tile` of the requested shape, dtype equal to
         ``target.dtype``.

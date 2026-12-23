@@ -16,8 +16,9 @@ A5 标量读写用 `cache=pl.CachePolicy.DCACHE_BYPASS` 绕过本核 DCache。�
 
 两种架构统一使用 `pl.CachePolicy`。枚举包含九个成员，其值为语义 ID，不能直接用作 ISA 编码。
 
-A2/A3 只支持 `DEFAULT=0` 和 `BYPASS=1`。BYPASS 将运行时取得的 nocache offset
-加到 load 地址上，不选择 A5 指令模式；store 只支持 DEFAULT。
+A2/A3 的本地 Tile 加载支持 `DEFAULT=0` 和 `BYPASS=1`。BYPASS 将运行时取得的
+无缓存别名偏移（nocache offset）加到本地加载地址上。对端窗口没有该偏移，
+因此 `pld.tile.remote_load` 只支持 DEFAULT。存储操作也只支持 DEFAULT。
 
 A5 支持以下六种模式，由后端按 load/store 方向转换成 PTO-ISA 编码。
 A2/A3 拒绝这六种模式。为兼容已有调用，`CachePolicy.BYPASS` 读取在 A5 上仍映射到
@@ -88,6 +89,7 @@ store 的 phase、atomic、ReLU 和量化参数保持不变。单独调用 PTOAS
 | ------ | ---- | ---- | -------- |
 | `pl.set_cache_policy(t, policy)` | 所在作用域（scope）内从 `t` 读取 tile 的操作 | `pl.at(...)` / `pl.spmd(...)` body 顶层的一条独立语句 | 张量编程 —— GM 读取是隐式的（`pl.matmul`、`pl.assemble`、切片），没有 load 调用可供标注 |
 | `pl.load(..., cache=policy)` | 单次读取 | load 上的一个 kwarg | Tile 编程 —— 该次访问本来就由你显式写出 |
+| `pld.tile.remote_load(..., cache=policy)` | 单次对端读取 | 仅限关键字 | 为对端窗口选择 A5 加载策略。A2/A3 只支持 DEFAULT。 |
 | `pl.gather_row(..., cache=policy)` | 单次窗口读取 | 仅限关键字参数 | 直接写入 UB 或 L1 子窗口，为各次 GM 读取选择策略 |
 | `pl.store(..., cache=policy)` | 单次写入 | store 上的一个 kwarg | 显式配置 A5 store 缓存策略 |
 | `pl.tensor.read/write(..., cache=policy)` | 单个 GM 元素 | 标量访问上的关键字参数 | 在 A5 上用 `DEFAULT` 经过标量 DCache，用 `DCACHE_BYPASS` 绕过它 |

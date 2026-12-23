@@ -129,6 +129,7 @@ def _register_contracts() -> None:
     _register("pl.read", "tensor.read", "tile.read", params=scalar_cache, aliases=("pl.tensor.read",))
     _register("pl.write", "tensor.write", "tile.write", params=scalar_cache, aliases=("pl.tensor.write",))
     _register("pl.load", "tile.load", params=cache)
+    _register("pld.tile.remote_load", "pld.tile.remote_load", params=cache, aliases=("pld.remote_load",))
     _register("pl.store", "tile.store", params=cache)
     _register("pl.set_cache_policy", params=cache)
     _register("pl.gather_row", "tile.gather_row", params={"MX_A_ND": "ir.mx_quant"})

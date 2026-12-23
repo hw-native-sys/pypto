@@ -311,13 +311,12 @@ PeerViewInfo EmitCommRemoteView(const DistTensorBinding& target, const ExprPtr& 
 
 }  // namespace
 
-// pld.tile.remote_load(target, peer, offsets, shape[, valid_shape]) — load a peer's slice of
-// a window-bound DistributedTensor into a local tile. Lowers to:
+// pld.tile.remote_load reads a peer's window into a local tile. Lowers to:
 //   delems = <inline CommContext peer-offset arithmetic> : index
 //   peer_ptr = pto.addptr local_ptr, delems
 //   peer_view = pto.make_tensor_view peer_ptr, shape=..., strides=...
 //   pto.partition_view peer_view, offsets=..., sizes=<valid_shape-or-shape>
-//   pto.tload ins(<pview>) outs(<tile>)
+//   pto.tload ins(<pview>) outs(<tile>) with an optional A5 L2 hint
 static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 4 || op->args_.size() == 5, op->span_)
@@ -325,6 +324,8 @@ static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenB
          "(target, peer, offsets, shape[, valid_shape]), got "
       << op->args_.size();
 
+  const auto support = codegen.GetBackend().CheckOpSupport(op);
+  CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
   auto binding = ResolveDistTensorBinding(op->args_[0], codegen, "pld.tile.remote_load");
   auto offsets_tuple = As<ir::MakeTuple>(op->args_[2]);
   INTERNAL_CHECK_SPAN(offsets_tuple, op->span_) << "pld.tile.remote_load offsets must be MakeTuple";
@@ -362,9 +363,6 @@ static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenB
         << tile_buf_type << ")";
   if (auto hint = pto_ops_detail::GetPtoL2Hint(op, codegen.GetBackend(), false)) {
     tload << " {l2_hint = #pto.load_l2_hint<" << *hint << ">}";
-  } else {
-    CHECK_SPAN(op->GetKwarg<int>("cache", 0) == static_cast<int>(ir::CachePolicy::kDefault), op->span_)
-        << "pld.tile.remote_load cache policy is only supported on A5";
   }
   codegen.Emit(tload.str());
   return "";
@@ -1715,9 +1713,22 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   // in the caller satisfies PTOAS memory-consistency and addptr-consumer
   // checks. Byte-offset literals are pinned to ``comm_layout::k*`` constants
   // (PyPTO compile-time static_asserts catch any CommContext ABI drift).
-  reg("pld.tile.remote_load", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeRemoteLoadCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "pld.tile.remote_load")) {
+    backend.RegisterOp("pld.tile.remote_load")
+        .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
+          const auto policy = static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0));
+          // A2/A3 implements local BYPASS with a no-cache alias offset. The peer
+          // window path has no such offset and requires native L2 hints instead.
+          if (policy != ir::CachePolicy::kDefault &&
+              !backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
+            return {OpSupportStatus::Unsupported,
+                    "pld.tile.remote_load with a non-default cache policy is only supported on A5. "
+                    "A2/A3 supports only DEFAULT for peer loads. Omit the cache argument."};
+          }
+          return CheckAscendCachePolicySupport(backend, policy, false);
+        })
+        .f_codegen(MakeRemoteLoadCodegenPTO);
+  }
   if (ShouldRegister(exclude_ops, "pld.tile.remote_store")) {
     backend.RegisterOp("pld.tile.remote_store")
         .f_check_support(

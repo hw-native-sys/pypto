@@ -86,7 +86,7 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | 54 | [LegalizeGraphBoundary](54-legalize_graph_boundary.md) | 把 `Graph` 函数体内派生的边界标量外提到调用点，并拒绝 `host_build_graph` runtime 无法录制的边界 |
 | 55 | [MaterializeRuntimeScopes](55-materialize_runtime_scopes.md) | 插入 AUTO `RuntimeScopeStmt` 使编排 codegen 能 1:1 发射 `SIMPLER_SCOPE` |
 | 56 | [ClassifyIterArgCarry](56-classify_iter_arg_carry.md) | 把编排层 `ForStmt` 的每个 iter_arg 分类为平凡别名或需物化的重绑定携带 |
-| 57 | [InsertCommFence](57-insert_comm_fence.md) | 为每个发布性写入打标记（本地：region `system.cacheinvalid` + `system.fence`；远端写：仅 fence；opaque 写：whole-GM），并为每个 wait 插入 whole-GM `system.cacheinvalid`；notify 本身不加任何标记 |
+| 57 | [InsertCommFence](57-insert_comm_fence.md) | 发布窗口写入，并在 `syncall` 前发布尚未完成的 GM 写入。A5 HBG 内核入口、信号等待、GET 完成和 `syncall` 触发的全 GM 缓存失效推迟到首次经缓存访问载荷之前。仅通过 DMA 读取载荷时，消费侧无需执行失效。 |
 | 58 | [MaterializeValidShapeSymbols](58-materialize_valid_shape_symbols.md) | 将设备 kernel 中无法绑定的 `valid_shape` 符号转换为前置的 `Scalar[INDEX]` 参数，并传入调用方的实际有效范围 |
 | 59 | [LowerTileToBuffer](59-lower_tile_to_buffer.md) | 默认将选中 kernel 的已规划 Tile 存储转换为显式 Buffer 操作，其余 kernel 保留 Tile |
 

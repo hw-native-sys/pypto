@@ -133,7 +133,7 @@ def remote_load(
     cache: CachePolicy | int | None = None,
     span: Span | None = None,
 ) -> Call:
-    """Build a ``pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])`` Call.
+    """Build a ``pld.tile.remote_load`` call with an optional cache policy.
 
     Args:
         target: A :class:`ir.Expr` with type :class:`ir.DistributedTensorType`
@@ -148,8 +148,8 @@ def remote_load(
             must be runtime-bound by a kernel scalar, loop variable, or physical
             tensor-shape parameter; a type-metadata-only symbol is rejected
             during PTO codegen.
-        cache: Optional GM load cache policy. A5 supports `CachePolicy.NOT_ALLOC_KEEP`
-            for streaming a peer window without allocating L2 cache lines.
+        cache: Optional tile load policy. A2/A3 accepts only the default for
+            peer loads. A5 maps ``CachePolicy.BYPASS`` to ``CachePolicy.NOT_ALLOC_KEEP``.
         span: Optional source span (auto-captured if absent).
 
     Returns:

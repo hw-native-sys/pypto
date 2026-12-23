@@ -1026,9 +1026,11 @@ def test_remote_load_uses_comm_layout_constants():
     assert any("%c2_i64" in line for line in divsi_lines), kernel
 
 
-@pytest.mark.parametrize("cache", [pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.BYPASS])
-def test_remote_load_applies_a5_streaming_cache_policy(cache):
-    """The attached A5 cache hint must reach the peer-view load."""
+@pytest.mark.parametrize(
+    "cache", [None, pl.CachePolicy.DEFAULT, pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.BYPASS]
+)
+def test_remote_load_cache_policy_support_matches_codegen(cache):
+    """A2/A3's local BYPASS offset cannot be applied to a peer window."""
 
     @pl.program
     class P:
@@ -1048,11 +1050,23 @@ def test_remote_load_applies_a5_streaming_cache_policy(cache):
             )
             return pl.store(tile, [0, 0], out)
 
+    assert not ir.check_backend_support(P, BackendType.Ascend950)
     kernel = _split_module(_generate_mlir_a5(P))["kernel"]
     peer_loads = [line for line in kernel.splitlines() if "pto.tload" in line and "_peer_pview" in line]
     assert len(peer_loads) == 1, kernel
+    diagnostics = ir.check_backend_support(P, BackendType.Ascend910)
+    if cache in (None, pl.CachePolicy.DEFAULT):
+        assert not diagnostics
+        assert "l2_hint" not in peer_loads[0]
+        assert "l2_hint" not in _generate_mlir(P)
+        return
+
     assert "l2_hint = #pto.load_l2_hint<not_alloc_keep>" in peer_loads[0]
-    with pytest.raises(ValueError, match="only supported on A5"):
+    assert len(diagnostics) == 1
+    assert diagnostics[0].rule_name == "BackendCapabilitiesValid"
+    assert "pld.tile.remote_load" in diagnostics[0].message
+    assert "A2/A3 supports only DEFAULT" in diagnostics[0].message
+    with pytest.raises(ValueError, match="A2/A3 supports only DEFAULT"):
         _generate_mlir(P)
 
 
