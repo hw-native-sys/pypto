@@ -2290,8 +2290,10 @@ class TestVariableRebinding:
         assert namespace["f"](0, 1) == 30
         assert namespace["f"](0, 3) == 30
 
-    @pytest.mark.parametrize("jump", ["break", "continue"])
-    def test_repeated_selected_write_before_loop_exit(self, jump: str):
+    @pytest.mark.parametrize(
+        ("jump", "tail"), [("break", ""), ("continue", ""), ("break", "else: "), ("continue", "else: ")]
+    )
+    def test_repeated_selected_write_before_loop_exit(self, jump: str, tail: str):
         source = f"""
             def f(mode, trips):
                 for k in range(1):
@@ -2302,8 +2304,7 @@ class TestVariableRebinding:
                         result = 30
                     if mode == 0:
                         {jump}
-                    else:
-                        result = 40
+                    {tail}result = 40
                 return result
         """
         namespace: dict[str, Any] = {}
@@ -2311,6 +2312,25 @@ class TestVariableRebinding:
         assert namespace["f"](0, 0) == 10
         assert namespace["f"](0, 1) == 30
         assert namespace["f"](1, 1) == 40
+
+    def test_empty_third_loop_retains_pending_output(self):
+        source = """
+            def f(mode, m, n):
+                for i in range(1):
+                    result = 10
+                for j in range(m):
+                    if True or mode == 2:
+                        result = 20
+                        result = 30
+                for k in range(n):
+                    result = 40
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0, 0, 0) == 10
+        assert namespace["f"](0, 1, 0) == 30
+        assert namespace["f"](0, 1, 1) == 40
 
     def test_empty_loop_retains_last_version_of_sibling(self):
         source = """

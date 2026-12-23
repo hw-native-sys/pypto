@@ -181,7 +181,8 @@ class BodyTransformer(ast.NodeTransformer):
         self._branch_joins: dict[str, tuple[ast.If, str | int, str | int]] = {}
         # Publish renamed loop locals only if read outside the loop. Until
         # then, sibling loops may reuse a scratch name with different types.
-        self._loop_outputs: dict[str, list[tuple[ast.For | ast.While, str]]] = {}
+        self._loop_outputs: dict[str, list[tuple[ast.For | ast.While, set[str]]]] = {}
+        self._loop_exits: list[dict[str, str]] = []
         self._loop_inputs: dict[tuple[str, int], bool] = {}
         # Reverse map: generated alias → original user variable name.
         # Used to rewrite error messages so users see their original names.
@@ -881,6 +882,14 @@ class BodyTransformer(ast.NodeTransformer):
                 # Expr / Return / Assert / ... — pure reads.
                 exposed.update(self._names_by_ctx(stmt, ast.Load) - written)
 
+    def visit_Break(self, node: ast.Break) -> ast.Break:
+        self._loop_exits.append(self._var_renames.copy())
+        return node
+
+    def visit_Continue(self, node: ast.Continue) -> ast.Continue:
+        self._loop_exits.append(self._var_renames.copy())
+        return node
+
     def _visit_loop_body(self, node: ast.For | ast.While, scoped: set[str], fresh: list[str]) -> None:
         """Keep the incoming binding on zero trips without merging unrelated scratch locals."""
         previous = self._loop_inputs
@@ -892,29 +901,34 @@ class BodyTransformer(ast.NodeTransformer):
         for name in fresh:
             # A renamed predecessor is the only up-to-date binding when the
             # new loop is empty. A bare name can simply be declared afresh.
-            if incoming.get(name, name) != name:
+            if name in incoming and name in self._var_renames:
                 continue
             self._forget_rename_bookkeeping(name)
             self._shape_inlined.pop(name, None)
         self._loop_inputs = {
             (name, self._assign_count[name]): False for name in incoming if name in self._assign_count
         }
+        # Nested loops own their own exits. A jump may precede a later
+        # straight-line write, so the final binding alone is insufficient.
+        previous_exits, self._loop_exits = self._loop_exits, []
         try:
             if isinstance(node, ast.While):
                 node.test = self.visit(node.test)
             node.body = self._visit_scoped_body(node.body)
+            exits = [*self._loop_exits, self._var_renames]
         finally:
             self._loop_inputs = previous
+            self._loop_exits = previous_exits
         # A zero-trip loop still returns the incoming version. Defer linking
         # the body result to it until a consumer actually needs that result.
         for name, target in incoming.items():
-            source = self._var_renames.get(name, name)
-            if (
-                source != target
-                and source in self._alias_to_original
-                and self._active_shape_fold(name) is None
-            ):
-                self._loop_outputs.setdefault(target, []).append((node, source))
+            sources = {
+                path[name]
+                for path in exits
+                if name in path and path[name] != target and path[name] in self._alias_to_original
+            }
+            if sources and self._active_shape_fold(name) is None:
+                self._loop_outputs.setdefault(target, []).append((node, sources))
                 self._var_renames[name] = target
 
     def _classify_loop_locals(self, statements: list[ast.stmt]) -> tuple[list[str], list[str]]:
@@ -1257,12 +1271,13 @@ class BodyTransformer(ast.NodeTransformer):
 
     def _read_alias(self, name: str) -> ast.Name:
         """On first use, publish the reaching values under the incoming alias."""
-        for loop, source in self._loop_outputs.pop(name, []):
+        for loop, sources in self._loop_outputs.pop(name, []):
             # Generated aliases are unique. Link their definitions and uses
             # in place: a copy at the back edge would miss break/continue.
-            self._read_alias(source)
+            for source in sorted(sources):
+                self._read_alias(source)
             for ref in ast.walk(loop):
-                if isinstance(ref, ast.Name) and ref.id == source:
+                if isinstance(ref, ast.Name) and ref.id in sources:
                     ref.id = name
         join = self._branch_joins.pop(name, None)
         if join is not None:
