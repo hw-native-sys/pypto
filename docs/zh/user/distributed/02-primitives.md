@@ -443,7 +443,8 @@ for peer in pl.range(nranks):
 ## A3 RDMA 显式 Tensor 事件与 defer
 
 创建一个 session 后可多次提交。编译器默认为每个 RDMA session 分配 512 字节 UB。
-也可以将行主序 `[1, 512]` UINT8 Vec tile 作为 `make_session` 的第二个参数传入。
+也可以将 `pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)` 的直接结果
+作为 `make_session` 的第二个参数传入。不支持切片、`tile.extract` 的结果或别名。
 
 ```python
 s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)

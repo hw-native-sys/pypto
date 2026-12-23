@@ -191,9 +191,10 @@ Submission still owns defer registration; AICPU owns completion progress.
 Both endpoints must be contiguous, same-dtype registered windows in one RDMA-only
 DEVICE domain. QP 0 is used; positive byte counts must be 64-byte aligned and at
 most INT32_MAX. `ConvertTensorToTileOps` creates a row-major UINT8 Vec tile of static shape
-`[1, 512]` immediately before each RDMA constructor that omits scratch. To reuse
-an existing tile, pass it as the second argument to `make_session`. The compiler
-checks its dtype, shape, layout and memory space. Each lowered `pld.tile.put_async`
+`[1, 512]` immediately before each RDMA constructor that omits scratch. Explicit
+scratch must be the direct result of `pl.tile.create` with the same dtype, shape,
+layout and memory space. `MaterializeAsyncSessions` rejects slices, extracts and
+aliases before merging sessions. Each lowered `pld.tile.put_async`
 or `pld.tile.get_async` references the constructor's tile, keeping it live through
 the last submission. Tensor event calls have no scratch argument. RDMA sessions
 remain distinct even when they share a window. `rdma_config` still flows

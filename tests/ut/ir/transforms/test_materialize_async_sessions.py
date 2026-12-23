@@ -93,6 +93,31 @@ def test_explicit_rdma_sessions_keep_their_scratch_and_construction_sites():
     ir.assert_structural_equal(after, Expected)
 
 
+@pytest.mark.parametrize(
+    "scratch",
+    [
+        "alias",
+        "pl.tile.slice(buf, [1, 512], [0, 0])",
+        "pl.tile.extract(buf, 0, 0, [1, 512], target_memory=pl.Mem.Vec)",
+    ],
+)
+def test_discarded_session_requires_direct_tile_create_scratch(scratch):
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[1, 64], pl.FP32]):
+        ctx = pld.get_comm_ctx(window)
+        buf = pl.tile.create([1, 512], pl.UINT8)
+        alias = buf
+        pld.system.make_session(ctx, {scratch}, engine=pld.CommEngine.RDMA)
+""")
+    with passes.PassContext([], passes.VerificationLevel.NONE):
+        before = _lower_prefix(program)
+        with pytest.raises(ValueError, match=r"make_session scratch.*directly.*tile\.create"):
+            passes.materialize_async_sessions()(before)
+
+
 def test_does_not_merge_sessions_from_different_context_vars():
     @pl.program
     class Before:

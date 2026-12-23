@@ -53,8 +53,8 @@ def make_session(
     Args:
         comm_ctx: Communication context identifying the workspace.
         engine: URMA on A5, or RDMA on A3.
-        scratch: Optional UINT8 Vec tile of shape [1, 512] for RDMA. If omitted, the compiler
-            creates one per session and reuses it for every submission. Omit for URMA.
+        scratch: Optional UINT8 Vec tile of shape [1, 512] for RDMA. Pass the direct result of
+            ``pl.tile.create`` or omit it to let the compiler allocate one per session. Omit for URMA.
 
     Returns:
         An async session shared by submissions from this AIV.

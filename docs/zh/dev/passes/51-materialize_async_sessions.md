@@ -13,7 +13,9 @@
 | 1. 去重（Deduplicate） | 合并 key 相同的构造，把后续重复项的使用改为最早且支配它的构造 | — |
 | 2. 绑定（Bind） | 为每个提交标记完成模式，并为仅带事件的 `wait_event` 补上提交该传输的 session | 放在最后，绑定才会指向阶段 1 之后存活的 session，而不是刚被删除的那个。 |
 
-RDMA session 保留各自的 UB 工作区和构造点。无论 scratch 由编译器创建还是由用户传入，都保持独立。仅 URMA session 参与合并。
+合并前，Pass 检查 `pld.system.make_session` 的 scratch 操作数是否由 `tile.create` 直接定义。
+切片可能在每个使用点分别转换为 `tile.extract`，导致内存规划器过早复用构造时绑定的 UB。
+即使构造结果被丢弃，也会执行该检查。RDMA session 保持独立，仅 URMA session 参与合并。
 
 候选项按 `(engine, 来源 window)` 建立 key——即 session 的 context 是从哪个 distributed tensor 查询而来，而不是 context 值本身。`FlattenCallExpr` 为每个被提取的调用生成新的临时变量且不做 CSE，因此在 `ctx = get_comm_ctx(w)` 的前提下，`make_session(ctx)` 与 `make_session(get_comm_ctx(w))` 会落在两个不同的 context `Var` 上，尽管二者指向同一个通信域；在 Ascend950 上，这就是生成一个还是两个 `pto.comm.build_urma_session` 的区别。session 与 peer 无关，也不携带与单次查询相关的状态，因此同一 window 上的两个 session 在构造上即可互换。
 

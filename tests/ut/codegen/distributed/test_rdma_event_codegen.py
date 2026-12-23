@@ -86,6 +86,22 @@ def test_rdma_requires_compatible_explicit_scratch_at_construction(scratch):
         PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(source))
 
 
+@pytest.mark.parametrize("direction", ["get", "put"])
+@pytest.mark.parametrize("offset", [1, 32])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+def test_rdma_rejects_slice_scratch_before_codegen(direction, offset, planner):
+    # CanonicalizeTileSlice materializes the unaligned slice separately at each use.
+    # The aligned slice remains a view. Neither is a stable session allocation.
+    source = _program_source(direction).replace(
+        "scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)",
+        "buf = pl.tile.create([1, 1024], pl.UINT8)\n"
+        f"        scratch = pl.tile.slice(buf, [1, 512], [0, {offset}])",
+    )
+    with passes.PassContext([], memory_planner=planner):
+        with pytest.raises(ValueError, match=r"make_session scratch.*directly.*tile\.create"):
+            PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(source))
+
+
 def test_urma_rejects_explicit_ub_scratch():
     source = _program_source().replace("pld.CommEngine.RDMA", "pld.CommEngine.URMA")
     with pytest.raises(InvalidOperationError, match="URMA"):

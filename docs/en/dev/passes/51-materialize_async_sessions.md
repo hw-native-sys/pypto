@@ -14,7 +14,11 @@ The two rewriting stages then run in order.
 | 1. Deduplicate | Collapses constructions that share a key, redirecting uses of a later duplicate to the earliest dominating one | — |
 | 2. Bind | Stamps each submission's completion mode, and gives an event-only `wait_event` the session that submitted its transfer | Runs last so a binding names the session that survived stage 1, never one just removed. |
 
-RDMA sessions keep their own UB workspace and construction site. This holds for both compiler-created and caller-supplied scratch. Only URMA sessions are eligible for merging.
+Before merging, the pass checks that each scratch operand of `pld.system.make_session`
+is defined directly by `tile.create`. A slice can turn into a separate `tile.extract`
+at each use, allowing the memory planner to reuse the constructor's UB too early.
+This check also covers discarded constructors. RDMA sessions remain distinct.
+Only URMA sessions are eligible for merging.
 
 Candidates are keyed by `(engine, originating window)` — the distributed tensor the session's context was queried from, not the context value itself. `FlattenCallExpr` mints a fresh temporary per extracted call and does no CSE, so `make_session(ctx)` and `make_session(get_comm_ctx(w))` with `ctx = get_comm_ctx(w)` arrive on two distinct context `Var`s although both name one domain; on Ascend950 that was the difference between one `pto.comm.build_urma_session` and two. A session is peer-independent and carries no per-query state, so two sessions on one window are interchangeable by construction.
 

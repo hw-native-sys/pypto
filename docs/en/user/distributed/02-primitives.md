@@ -492,7 +492,9 @@ any builtin is revealed (all steps 03–16 ship):
 ## A3 RDMA sessions and events
 
 Create a session and reuse it for each submission. The compiler allocates 512 bytes of UB per RDMA session.
-To supply your own workspace, pass a row-major `[1, 512]` UINT8 Vec tile as the second argument to `make_session`.
+To supply your own workspace, pass the direct result of
+`pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)` as the second argument to `make_session`.
+Slices, extracted tiles and aliases are unsupported.
 
 ```python
 s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)

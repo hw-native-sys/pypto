@@ -72,7 +72,7 @@
  * so these module-level ``Op`` references cannot be a target in the first place
  * — true, but not the property this code leans on.)
  *
- * ``ControlledSessionCollector`` does route ``Submit`` as well, deliberately: it
+ * ``SessionMergeAnalysis`` does route ``Submit`` as well, deliberately: it
  * is the one place where silently skipping a call-like node would *widen* a
  * merge rather than decline one, so it is defensive there and nowhere else.
  * See ``pass-submit-awareness.md``.
@@ -131,7 +131,7 @@
  *   takes, while the carve-out is about the state the controls leave behind on the session
  *   the next submission reuses. The carve-out is computed over the same body the merge
  *   walks, so every candidate's consumer is seen before any construction is dropped.
- *   See ``ControlledSessionCollector`` for why.
+ *   See ``SessionMergeAnalysis`` for why.
  */
 
 #include <algorithm>
@@ -205,7 +205,8 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
   return SessionCall{assign->var_, call};
 }
 
-/// Session Vars read by a submission that carries explicit controls.
+/// Validate the scratch binding of every constructor, including discarded
+/// sessions, and collect sessions whose submission controls prevent merging.
 ///
 /// The controls are *session state*, not per-call arguments: PTOAS writes them onto the
 /// session (`ptoas_urma_prepare`) and never restores them, and codegen binds that session
@@ -233,9 +234,11 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
 ///     enough to make `can_submit` reject the session.
 /// A submission op added later is covered without editing this pass, and an op carrying an
 /// unrelated kwarg is merely excluded — declining to merge is always correct.
-class ControlledSessionCollector : public IRVisitor {
+class SessionMergeAnalysis : public IRVisitor {
  public:
   void VisitStmt_(const AssignStmtPtr& op) override {
+    if (IsOp(As<Call>(op->value_), "tile.create")) tile_creates_.insert(op->var_.get());
+
     // A session operand may be an alias rather than the construction's own result:
     // inlining a helper that returns `make_session` splices `s = s_inline`, and a plain
     // `alias = s` survives ConvertToSSA and Simplify (which folds only scalars).
@@ -254,6 +257,15 @@ class ControlledSessionCollector : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& op) override {
+    if (IsOp(op, "pld.system.make_session") && op->args_.size() == 2) {
+      // CanonicalizeTileSlice can turn one slice into a separate extract at
+      // each use. Only a direct allocation keeps the constructor's UB live
+      // through the last submission. Do not follow scratch aliases here.
+      const auto scratch = AsVarLike(op->args_[1]);
+      CHECK_SPAN(scratch && tile_creates_.count(scratch.get()), op->span_)
+          << "pld.system.make_session scratch must come directly from pl.tile.create. "
+             "Omit scratch to let the compiler allocate it.";
+    }
     Record(op->op_, op->args_, !op->kwargs_.empty());
     IRVisitor::VisitExpr_(op);
   }
@@ -294,6 +306,7 @@ class ControlledSessionCollector : public IRVisitor {
     if (auto session = AsVarLike(args[*index])) operands_.push_back(session.get());
   }
 
+  std::unordered_set<const Var*> tile_creates_;
   std::vector<const Var*> operands_;
   std::unordered_map<const Var*, const Var*> alias_of_;
 };
@@ -543,7 +556,7 @@ class SessionConsumerBinder : public IRMutator {
 
   // A Submit's callee is a GlobalVar, which LookupOpEntry rejects on kind, so neither Stamp nor
   // BindWait could apply and the base mutator already descends into args_ and deps_. Routed
-  // explicitly all the same: ControlledSessionCollector carries the mirror arm, and a future
+  // explicitly all the same: SessionMergeAnalysis carries the mirror arm, and a future
   // submission op launchable through Submit must fail loudly here rather than be left
   // unstamped -- an absent completion mode surfaces as an INTERNAL_CHECK in the emitter, two
   // layers away (.claude/rules/pass-submit-awareness.md, rule 1).
@@ -625,7 +638,7 @@ Pass MaterializeAsyncSessions() {
       // Stage 1: collapse equal-keyed constructions. The carve-out is computed on the same
       // body, because a session is excluded from merging by what its consumer carries.
       auto body = func->body_;
-      ControlledSessionCollector collector;
+      SessionMergeAnalysis collector;
       collector.VisitStmt(body);
       const auto controlled = collector.Resolve();
 
