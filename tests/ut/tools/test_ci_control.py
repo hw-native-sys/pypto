@@ -3942,7 +3942,8 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
             assert cfg["suite"] in SUITES
             assert cfg.get("task-submit-device") == expected_dev, label
             assert "kill-orphaned-tasks" not in cfg, label
-            assert cfg.get("stream-batch-size") == ("64" if cfg["suite"] == "st-a2a3-shard-b" else None)
+            streaming = {"st-a2a3-shard-a", "st-a2a3-shard-b", "st-a2a3-dist", "st-a5-onboard"}
+            assert cfg.get("stream-batch-size") == ("64" if cfg["suite"] in streaming else None)
         kill_steps = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
         if expect_kill:
             assert len(kill_steps) == 1, label

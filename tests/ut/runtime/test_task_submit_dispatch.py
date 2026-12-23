@@ -41,7 +41,7 @@ from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact
 from pypto.runtime.runner import DfxOptions, RunConfig
 
-from tests.ci import progress, run_suite, streaming
+from tests.ci import native_stream, progress, run_suite, streaming
 from tests.ci.suites import SUITES
 from tests.st import execute_ready
 
@@ -721,6 +721,78 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     assert failure is not None and "injected register failure" in failure.attrib["message"]
 
 
+@pytest.mark.parametrize(("workers", "width", "queued"), [(4, 1, True), (2, 2, False), (1, 1, False)])
+def test_native_stream_preserves_card_slices_and_isolation(
+    tmp_path, monkeypatch, fake_device_queue, workers, width, queued
+):
+    """Run real pytest/xdist on a synthetic queue with an early and an isolated selection."""
+    devices = ["7", "2", "5", "0"][: workers * width]
+    monkeypatch.setenv("TASK_DEVICE", "")
+    monkeypatch.setenv("IDS", ",".join(devices))
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-p st.conftest")
+    monkeypatch.setenv(
+        "PATH",
+        str(tmp_path) + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+    )
+    (tmp_path / "test_native.py").write_text(
+        "import os, pytest\nfrom pathlib import Path\n"
+        "parent = os.getpid()\n"
+        "@pytest.mark.parametrize('i', range(8))\n"
+        "def test_ready(i, device_ids, worker_id):\n"
+        "    assert os.getpid() == parent\n"
+        "    assert device_ids == [int(x) for x in os.environ['TASK_DEVICE'].split(',')]\n"
+        "    Path(f'ran-{i}').open('x').write(worker_id)\n"
+        "    Path(worker_id).write_text(os.environ['TASK_DEVICE'])\n"
+        "def test_late(): assert Path('out/prepared_cases/prepared.json').exists()\n"
+        "@pytest.mark.isolated_process(reason='must fork')\n"
+        "def test_iso(): assert os.getpid() != parent\n"
+    )
+    suite = dataclasses.replace(
+        SUITES["st-a2a3-shard-a"],
+        targets=("test_native.py",),
+        exclude_targets=(),
+        deselect_targets=(),
+        device_workers=workers,
+        cards_per_worker=width,
+    )
+    out = tmp_path / "out"
+    directory = out / "prepared_cases"
+    ids = [f"test_native.py::test_ready[{i}]" for i in range(8)]
+    all_ids = [*ids, "test_native.py::test_late", "test_native.py::test_iso"]
+
+    def produce(*args, **kwargs):
+        directory.mkdir(parents=True)
+        (directory / "stream-items.json").write_text(json.dumps(all_ids))
+        (directory / "native-items.json").write_text(json.dumps([all_ids[-1]]))
+        (directory / "key").mkdir()
+        test_runner.ReadyBatches(directory, 1, {"key": ids}, native=True).publish(("a2a3", "tmr"), ["key"])
+        if not queued:
+            # Release Stage 1 only after the first allocation has returned. Neither
+            # worker may wait for prepared.json, and no case can run twice.
+            for _ in range(1200):
+                if (directory / "allocation-0.json").exists() or (directory / "stop").exists():
+                    break
+                threading.Event().wait(0.05)
+            assert (directory / "allocation-0.json").exists()
+        (directory / "prepared.json").write_text('["key"]')
+        return 0, "", 1.0
+
+    monkeypatch.setattr(run_suite, "_prepare_stream", produce)
+    status = run_suite.execute_suite(suite, out, task_submit_device="0-7", cwd=tmp_path, stream_batch_size=1)
+    assert status == 0, (out / "junit.xml").read_text()
+    submissions = fake_device_queue.read_text().splitlines()
+    assert len(submissions) == (1 if queued else 2)
+    assert all(f"--device 0-7 --device-num {workers * width} " in line for line in submissions)
+    for i in range(workers):
+        assert (tmp_path / f"gw{i}").read_text().split(",") == devices[i * width : (i + 1) * width]
+    assert len(list(ET.parse(out / "junit.xml").iter("testcase"))) == len(all_ids)
+    assert progress.read_cases(out / "stream-logs") == dict.fromkeys(all_ids, "pass")
+    metrics = json.loads((out / "timings.json").read_text())["streaming"]
+    assert metrics["keys_executed_before_manifest"] == int(not queued)
+    assert metrics["batch_allocations"] == len(submissions)
+    assert metrics["device_workers"] == workers and metrics["cards_per_worker"] == width
+
+
 @pytest.mark.parametrize("compile_error", [None, "bad kernel"])
 @pytest.mark.parametrize("streaming", [False, True])
 def test_prepare_only_publishes_complete_cases_without_device(
@@ -985,6 +1057,58 @@ def test_batch_submitter_groups_ordinary_and_prefetch_artifacts(tmp_path):
     assert test_runner._batches_ready.is_set()
     assert len(submitted) == 1
     assert {path.name for path, _ in submitted[0]} == {"plain@a2a3", "prefetch@a2a3"}
+
+
+def test_native_batches_publish_distributed_handles_without_using_the_l2_executor(tmp_path):
+    futures = {key: Future() for key in ("ranks", "handle", "codegen")}
+    for key, future in futures.items():
+        future.set_result(
+            test_runner.CompileArtifact(
+                tmp_path / key,
+                "a2a3",
+                is_distributed=key == "ranks",
+                stage1_only=True,
+                runtime_name="tmr" if key == "handle" else None,
+                codegen_only=key == "codegen",
+            )
+        )
+    items = {key: [f"test_{key}"] for key in futures}
+    test_runner.ReadyBatches(tmp_path, 64, items).drain(futures, set())
+    assert not list(tmp_path.glob("ready-*.json"))
+    test_runner.ReadyBatches(tmp_path, 64, items, native=True).drain(futures, set())
+    ready = [streaming.ReadyBatch.read(tmp_path, i, 64) for i in range(2)]
+    assert {b.runtime: b.keys for b in ready} == {"distributed": ["ranks"], "tmr": ["handle"]}
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "isolated", "aborted", "test_failed", "missing_device"])
+def test_native_allocation_rejects_invalid_work_before_dispatch(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv("TASK_DEVICE", "" if failure == "missing_device" else "5,7")
+    previous = ["k"] if failure == "duplicate" else []
+    (tmp_path / "request-1.json").write_text(
+        json.dumps(
+            {
+                "size": 1,
+                "pending": ["case"],
+                "previous_keys": previous,
+                "limit": 4,
+                "targets": 1,
+            }
+        )
+    )
+    (tmp_path / "native-items.json").write_text('["case"]' if failure == "isolated" else "[]")
+    test_runner.ReadyBatches(tmp_path, 1, {"k": ["case"]}, native=True).publish(("a2a3", "tmr"), ["k"])
+    (tmp_path / "ready-0.json").rename(tmp_path / "ready-1.json")
+    if failure == "aborted":
+        (tmp_path / "stream-aborted").touch()
+    with patch.object(native_stream, "_run_pass", return_value=1) as run_pass:
+        if failure == "test_failed":
+            assert native_stream._execute(tmp_path, 1, []) == 1
+            run_pass.assert_called_once()
+        else:
+            with pytest.raises((RuntimeError, ValueError)):
+                native_stream._execute(tmp_path, 1, [])
+            run_pass.assert_not_called()
+    assert not (tmp_path / "allocation-1.json").exists()
 
 
 def test_ready_batches_stream_before_last_compile_and_separate_runtimes(tmp_path):

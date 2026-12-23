@@ -124,6 +124,8 @@ class _CIProgressPlugin:
             self._last_emit = now
         elif (now - self._last_emit) >= HEARTBEAT_SEC and tot_done < self._total:
             agg = sum((g.counts() for g in self._groups.values()), Counter[str]())
+            if self._config.getoption("stream_window", default=None):
+                self._emit(f"PYPTO_WINDOW_COUNTS={json.dumps(agg)}")
             self._emit(layout.line(None, tot_done, "running...", counts_str(agg), now - self._start))
             self._last_emit = now
 

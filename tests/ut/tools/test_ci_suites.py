@@ -288,7 +288,7 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     (tmp_path / "activate.sh").write_text(
         'echo setup\npython() { printf "%s\\n" "$@" > args; }\n', encoding="utf-8"
     )
-    for size in ("", "64"):
+    for size, wait in (("", ""), ("64", ""), ("64", "20")):
         result = subprocess.run(
             ["bash", "-c", exec_script],
             cwd=tmp_path,
@@ -301,6 +301,7 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
                 "PLACEHOLDER_IF_MISSING": "",
                 "DEVICE_ID": "6",
                 "STREAM_BATCH_SIZE": size,
+                "STREAM_MAX_WAIT": wait,
             },
             check=True,
             capture_output=True,
@@ -309,9 +310,10 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
         assert (tmp_path / "build/ci/st-a2a3-shard-b/activate.log").read_text() == "setup\n"
         args = (tmp_path / "args").read_text(encoding="utf-8").splitlines()
         assert args[-2:] == ["--task-submit-device", "6"]
-        assert [arg for arg in args if arg.startswith("--stream")] == (
-            ["--stream-batch-size=64"] if size else []
-        )
+        expected = ["--stream-batch-size=64"] if size else []
+        if wait:
+            expected.append("--stream-max-wait=20")
+        assert [arg for arg in args if arg.startswith("--stream")] == expected
 
 
 @pytest.mark.parametrize("failure,status", [("false", 1), ("exit 17", 17), ("return 9", 9)])
@@ -513,7 +515,15 @@ def test_ready_batch_cli_is_opt_in_and_scoped_to_shard_b(tmp_path, capsys):
     for arg in ("-n2", "--numprocesses=2", "--device-group-size=2", "--task-max-time=30"):
         with pytest.raises(SystemExit, match="2"):
             plan("--suite", "st-a2a3-shard-b", "--stream-batch-size=64", f"--extra-pytest-arg={arg}")
-    for name, size in (("st-a2a3-dist", "16"), ("st-a5-onboard", "32"), ("st-a2a3-shard-b", "-1")):
+    for name in ("st-a2a3-shard-a", "st-a2a3-dist", "st-a5-onboard"):
+        prep, device = plan("--suite", name, "--stream-batch-size", "32")
+        spec = get_suite(name)
+        assert device["stream"]["size"] == 32
+        assert f"--device-workers={spec.device_workers}" in device["cmd"]
+        assert f"--cards-per-worker={spec.cards_per_worker}" in device["cmd"]
+        if spec.device_workers > 1:
+            assert f"--stream-native={spec.cards_per_worker}" in prep["cmd"]
+    for name, size in (("st-a5-dist-optin", "16"), ("st-a2a3-isolated", "32"), ("st-a2a3-shard-b", "-1")):
         with pytest.raises(SystemExit, match="2"):
             plan("--suite", name, "--stream-batch-size", size)
     with pytest.raises(SystemExit, match="2"):
@@ -540,7 +550,16 @@ def test_stream_console_keeps_full_transcript_out_of_progress(tmp_path, capsys, 
 
 
 @pytest.mark.parametrize(
-    "name", ["st-a2a3-shard-a", "st-a2a3-shard-b", "st-a2a3-torch-npu", "st-a2a3-isolated"]
+    "name",
+    [
+        "st-a2a3-shard-a",
+        "st-a2a3-shard-b",
+        "st-a2a3-torch-npu",
+        "st-a2a3-isolated",
+        "st-a5-onboard",
+        "st-a2a3-dist",
+        "st-a2a3-multicard",
+    ],
 )
 def test_native_grouped_progress_includes_one_folded_test_list(tmp_path, monkeypatch, capsys, name):
     """Exercise the real plugin with class and parameter IDs and an xdist controller."""
@@ -556,7 +575,14 @@ def test_native_grouped_progress_includes_one_folded_test_list(tmp_path, monkeyp
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     out = tmp_path / "out"
     # Run a host-only selection without changing which suites opt into grouped output.
-    suite = SuiteSpec(name=name, tier="pr", targets=(test,), platform="host", host_workers=1)
+    suite = SuiteSpec(
+        name=name,
+        tier="pr",
+        targets=(test,),
+        platform="host",
+        host_workers=1,
+        supports_streaming=SUITES[name].supports_streaming,
+    )
     assert run_suite.execute_suite(suite, out, cwd=tmp_path) == 0
     console = capsys.readouterr()
     assert not console.err
@@ -709,6 +735,62 @@ def test_streaming_suite_starts_one_consumer_and_reports_late_compile_error(
     assert (tmp_path / "junit.xml").read_text().count('name="test_a"') == 1
     if fail_prepare:
         assert "late compile failure" in (tmp_path / "junit.xml").read_text()
+
+
+@pytest.mark.parametrize(
+    "failure,code",
+    [("allocation", 23), ("receipt", 127), ("pytest", 1), ("truncated", 23), ("empty", 1), ("utf8", 23)],
+)
+def test_native_stream_keeps_completed_windows_and_reports_late_failure(
+    tmp_path, monkeypatch, capsys, failure, code
+):
+    prepared = tmp_path / "prepared_cases"
+    logs = tmp_path / "stream-logs"
+
+    def prepare(*args, **kwargs):
+        _write(prepared / "native-items.json", "[]")
+        _write(prepared / "prepared.json", '["a", "b"]')
+        _write(logs / "prepare.cases.json", '{"test_a": null, "test_b": null}')
+        return 0, "", 0.1
+
+    def dispatch(stream, cmd, env, cwd, reporter):
+        reporter.begin(["test_a", "test_b"], stream.suite)
+        _write(prepared / "native-ready-0.xml", '<testsuite><testcase name="test_a"/></testsuite>')
+        _write(logs / "native-ready-0.cases.json", '{"test_a": "pass"}')
+        if failure == "receipt":
+            raise RuntimeError("missing receipt")
+        if failure in ("truncated", "empty", "utf8"):
+            data = {"truncated": b"<testsuite><testcase", "empty": b"", "utf8": b"<testsuite>\xe2"}
+            (prepared / "native-main.xml").write_bytes(data[failure])
+            return (0 if failure == "empty" else code), "interrupted"
+        if failure == "pytest":
+            _write(
+                prepared / "native-main.xml",
+                '<testsuite><testcase name="test_b"><failure>assertion</failure></testcase></testsuite>',
+            )
+            _write(logs / "native-main.cases.json", '{"test_b": "fail"}')
+        return code, "allocation failed"
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(run_suite, "_run_logged_phase", prepare)
+    monkeypatch.setattr(run_suite.native_stream, "dispatch", dispatch)
+    assert run_suite.execute_suite(SUITES["st-a2a3-shard-a"], tmp_path, stream_batch_size=64) == code
+    report = ET.parse(tmp_path / "junit.xml").getroot().find("testsuite")
+    assert report is not None and report.get("tests") == "2"
+    timings = json.loads((tmp_path / "timings.json").read_text())
+    assert timings["exit_code"] == code and timings["failed_stage"] == "execute"
+    assert len(report.findall("testcase[@name='test_a']")) == 1
+    console = capsys.readouterr().out
+    if failure == "pytest":
+        assert report.get("failures") == "1" and report.get("errors") == "0"
+        assert "1 failed, 1 passed" in console and "0 missing" in console
+    else:
+        assert report.get("failures") == "0" and report.get("errors") == "1"
+        error = report.find("testcase[@name='execute']/error")
+        expected = "native-main.xml" if failure in ("truncated", "empty", "utf8") else failure
+        assert error is not None and error.text and expected in error.text
+        assert "1 missing" in console and "1 passed in" not in console
+        assert f"Execution failed (exit {code})" in console
 
 
 @pytest.mark.parametrize("failure", [False, True])

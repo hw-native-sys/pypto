@@ -306,6 +306,8 @@ def pytest_addoption(parser):
     )
     parser.addoption("--stream-validation", default=None, help=argparse.SUPPRESS)
     parser.addoption("--stream-deferred", default=None, help=argparse.SUPPRESS)
+    parser.addoption("--stream-native", type=int, default=0, help=argparse.SUPPRESS)
+    parser.addoption("--stream-window", type=Path, default=None, help=argparse.SUPPRESS)
     parser.addoption(
         "--execute-via-task-submit",
         action="store_true",
@@ -1005,6 +1007,14 @@ def pytest_cmdline_main(config: pytest.Config) -> int | None:
             raise pytest.UsageError("Streaming requires 1..64 keys per batch and a positive finite wait")
         if not config.option.collectonly or not config.getoption("--prepared-cases"):
             raise pytest.UsageError("--stream-batch-size requires --collect-only and --prepared-cases")
+    if config.getoption("--stream-window") is not None and (
+        config.option.collectonly
+        or not config.getoption("--prepared-cases")
+        or not config.getoption("--device-workers")
+        or config.getoption("--stream-validation") is not None
+        or config.getoption("--stream-deferred") is not None
+    ):
+        raise pytest.UsageError("A streaming window requires a prepared device worker pass")
     if config.getoption("--stream-deferred") is not None and (
         config.option.collectonly
         or not config.getoption("--prepared-cases")
@@ -1030,18 +1040,22 @@ def pytest_select_stream_items(config: pytest.Config, items: list[pytest.Item]) 
     """Enforce disjoint host and device collections, including extra positional selectors."""
     validation = config.getoption("--stream-validation")
     native = config.getoption("--stream-deferred")
-    if validation is None and native is None:
+    window = config.getoption("--stream-window")
+    if window is not None:
+        assigned = set(json.loads(window.read_text(encoding="utf-8"))["nodeids"])
+    elif validation is None and native is None:
         return
-    directory = config.getoption("--prepared-cases")
-    results = json.loads((directory / "stream-results.json").read_text(encoding="utf-8"))
-    if results["session"] != (validation or native):
-        raise pytest.UsageError("Streaming session does not match the device results")
-    assigned = set(results["deferred"])
-    if validation is not None:
-        expected = json.loads((directory / "stream-items.json").read_text(encoding="utf-8"))
-        if [item.nodeid for item in items] != expected:
-            raise pytest.UsageError("Streaming preparation and validation collections differ")
-        assigned = set(expected) - assigned
+    else:
+        directory = config.getoption("--prepared-cases")
+        results = json.loads((directory / "stream-results.json").read_text(encoding="utf-8"))
+        if results["session"] != (validation or native):
+            raise pytest.UsageError("Streaming session does not match the device results")
+        assigned = set(results["deferred"])
+        if validation is not None:
+            expected = json.loads((directory / "stream-items.json").read_text(encoding="utf-8"))
+            if [item.nodeid for item in items] != expected:
+                raise pytest.UsageError("Streaming preparation and validation collections differ")
+            assigned = set(expected) - assigned
 
     selected, skipped = [], []
     for item in items:
@@ -2407,6 +2421,7 @@ def _discover_cases(  # noqa: PLR0913
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] | None = None,
     xfail_only_keys: set[str] | None = None,
     ready_items: dict[str, list[str]] | None = None,
+    native_cards: int = 0,
 ) -> None:
     """Fill *seen* from every collected item, and record the ones that miss.
 
@@ -2484,6 +2499,9 @@ def _discover_cases(  # noqa: PLR0913
                     and not _resolve_case_dfx(item_cases[0], item_dfx).any()
                 )
         if ready_items is not None:
+            # Native pytest runs compile handles and distributed setup. Multi-program
+            # items and any other users of their keys wait for the final manifest.
+            publish = _native_candidate(item, keys, native_cards) if native_cards else publish
             if publish:
                 ready_items.setdefault(keys[0], []).append(item.nodeid)
             else:
@@ -2585,20 +2603,27 @@ def _write_prepared_collection_meta(cache_dir: Path, items: list[pytest.Item]) -
     (cache_dir / "collection_meta.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
 
 
+def _requires_separate_pass(item: pytest.Item) -> bool:
+    return any(item.get_closest_marker(m) is not None for m in ("isolated_process", "forked", "dfx"))
+
+
+def _native_candidate(item: pytest.Item, keys: list[str], cards: int) -> bool:
+    return (
+        len(keys) == 1
+        and not _requires_separate_pass(item)
+        and not _item_expects_failure(item)
+        and (_parse_multi_card_marker(item) or 1) <= cards
+    )
+
+
 def _stream_items(session: pytest.Session) -> dict[str, list[str]] | None:
-    """Keep selections requiring separate execution passes behind the original barrier."""
+    """Only stream selections that can be partitioned by unique pytest IDs."""
     if not _get_opt(session.config, "--stream-batch-size", 0) or not session.config.option.collectonly:
         return None
     if session.testsfailed:
         return None
     if _get_opt(session.config, "--forked", False) or len({i.nodeid for i in session.items}) != len(
         session.items
-    ):
-        return None
-    if any(
-        item.get_closest_marker(marker) is not None
-        for item in session.items
-        for marker in ("isolated_process", "forked", "dfx", "multi_card")
     ):
         return None
     return {}
@@ -2618,12 +2643,14 @@ def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[s
         return False
     if workers is not None:
         raise pytest.UsageError("Pass --precompile-workers only when preparing cases")
+    window = _get_opt(config, "--stream-window", None)
     configure_prepared_cases(
         directory,
         _parse_memory_planner(config.getoption("--memory-planner")),
         session_id=os.environ.get("PYPTO_PREPARED_SESSION_ID"),
         device_ids=_worker_device_ids(config),
         stream_validation=_get_opt(config, "--stream-validation", None),
+        ready_keys=json.loads(window.read_text(encoding="utf-8"))["keys"] if window is not None else None,
     )
     return True
 
@@ -2660,6 +2687,13 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     xfail_only_keys: set[str] = set()
 
     ready_items = _stream_items(session)
+    native_cards = 0
+    isolated = []
+    if ready_items is not None:
+        isolated = [item.nodeid for item in session.items if _requires_separate_pass(item)]
+        native_cards = session.config.getoption("--stream-native")
+        if isolated or any(item.get_closest_marker("multi_card") is not None for item in session.items):
+            native_cards = native_cards or 1
     _discover_cases(
         session,
         seen,
@@ -2668,6 +2702,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         exec_runs,
         xfail_only_keys,
         ready_items,
+        native_cards,
     )
 
     # Read the task-submit / pipeline options *before* the empty-discovery guard:
@@ -2721,8 +2756,10 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 
     cache_dir = _precompile_directory(session.config, prepared_dir, execute_via_task_submit)
     ready_batches = None
-    if ready_items and prepared_dir is not None:
+    if ready_items is not None and prepared_dir is not None:
         _write_prepared_collection_meta(cache_dir, session.items)
+        if native_cards:
+            (cache_dir / "native-items.json").write_text(json.dumps(isolated), encoding="utf-8")
         (cache_dir / "stream-items.json").write_text(
             json.dumps([item.nodeid for item in session.items]), encoding="utf-8"
         )
@@ -2731,6 +2768,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             session.config.getoption("--stream-batch-size"),
             ready_items,
             max_wait=session.config.getoption("--stream-max-wait"),
+            native=bool(native_cards),
         )
 
     # Build the device pool from --device.  N parallel executes max.

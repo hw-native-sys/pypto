@@ -27,11 +27,20 @@ if TYPE_CHECKING:
 class ReadyBatches:
     """Publish independent cases in completion order, with a separate deadline per worker binding."""
 
-    def __init__(self, directory: Path, batch_size: int, items: dict[str, list[str]], max_wait: float = 10.0):
+    def __init__(
+        self,
+        directory: Path,
+        batch_size: int,
+        items: dict[str, list[str]],
+        max_wait: float = 10.0,
+        *,
+        native: bool = False,
+    ):
         self.directory = directory
         self.batch_size = batch_size
         self.items = items
         self.max_wait = max_wait
+        self.native = native
         self.count = 0
         self._timing_lock = threading.Lock()
         self._times = {"compile_worker_sec": 0.0, "golden_worker_sec": 0.0}
@@ -82,16 +91,15 @@ class ReadyBatches:
                 if key not in allowed_error_keys:
                     raise pytest.UsageError(f"Failed to prepare {key}: {artifact.error}")
                 continue
-            if (
-                key not in self.items
-                or artifact.stage1_only
-                or artifact.codegen_only
-                or artifact.is_distributed
-                or artifact.resolved_platform.endswith("sim")
-                or not artifact.runtime_name
+            if key not in self.items or artifact.codegen_only or artifact.resolved_platform.endswith("sim"):
+                continue
+            # Distributed and compile-handle cases need their own pytest body to
+            # bind ranks, prepare inputs and validate. Never send them to the L2 executor.
+            if not self.native and (
+                artifact.stage1_only or artifact.is_distributed or not artifact.runtime_name
             ):
                 continue
-            binding = (artifact.resolved_platform, artifact.runtime_name)
+            binding = (artifact.resolved_platform, artifact.runtime_name or "distributed")
             pending.setdefault(binding, []).append(key)
             deadlines.setdefault(binding, time.monotonic() + self.max_wait)
         (self.directory / "prepare-times.json").write_text(json.dumps(self._times), encoding="utf-8")

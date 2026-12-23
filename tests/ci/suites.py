@@ -112,6 +112,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
     ),
     SuiteSpec(
         name="st-a2a3-shard-a",
+        supports_streaming=True,
         tier="pr",
         platform="a2a3",
         targets=("tests/st/examples", "tests/st/harness", "tests/st/runtime"),
@@ -162,6 +163,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
     ),
     SuiteSpec(
         name="st-a2a3-dist",
+        supports_streaming=True,
         tier="pr",
         platform="a2a3",
         targets=("tests/st/distributed",),
@@ -184,6 +186,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
     ),
     SuiteSpec(
         name="st-a5-onboard",
+        supports_streaming=True,
         tier="pr",
         platform="a5",
         targets=(

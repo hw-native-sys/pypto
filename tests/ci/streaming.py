@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Run published single-card batches through the queue, then hand verified outputs to pytest."""
+"""Queue published batches for the suite's workers and track progress across allocations."""
 
 import json
 import shlex
@@ -61,7 +61,7 @@ def check_producer(directory: Path) -> None:
         raise RuntimeError("Streaming case preparation failed")
 
 
-def _wait_for_batch(directory: Path, index: int, timeout: int) -> bool:
+def wait_for_batch(directory: Path, index: int, timeout: int) -> bool:
     """Only the host waits. Read the final manifest first to avoid losing a concurrent last publish."""
     deadline = time.monotonic() + timeout
     while True:
@@ -86,7 +86,10 @@ class StreamProgress:
 
     def begin(self, items: list[str], suite: SuiteSpec) -> None:
         totals = Counter(group_name(item) for item in items)
-        workers = f"{suite.precompile_workers} preparation workers, {suite.device_workers} device worker"
+        label = "worker" if suite.device_workers == 1 else "workers"
+        workers = f"{suite.precompile_workers} preparation workers, {suite.device_workers} device {label}"
+        if suite.cards_per_worker > 1:
+            workers += f" × {suite.cards_per_worker} cards"
         self.session = GroupedSession(totals, workers, self.start)
 
     def record(self, items: list[str], started: float) -> None:
@@ -100,7 +103,12 @@ class StreamProgress:
         done = self.session.executed.total()
         self.session.running(done, f"executed={done}/{self.session.layout.total}")
 
-    def finish(self, cases: dict[str, str | None], report: Path, elapsed: float) -> None:
+    def finish(
+        self, cases: dict[str, str | None], report: Path, elapsed: float, *, exit_code: int = 0
+    ) -> None:
+        if exit_code and not {"fail", "err"}.intersection(cases.values()):
+            print(f"Execution failed (exit {exit_code}), see {report}", flush=True)
+            return
         session = self.session
         if session is None or not report.is_file():
             return
@@ -123,26 +131,22 @@ class Stream:
     size: int
     max_batches: int
 
-    def _submit(self, index: int, session: str, env: dict[str, str]) -> dict:
-        """Block until task-submit releases the card. Never resubmit partially executed batches."""
-        command = shlex.join(
-            [
-                sys.executable,
-                "-m",
-                "tests.st.execute_ready",
-                str(self.directory),
-                str(index),
-                str(self.size),
-                str(self.max_batches),
-                session,
-            ]
-        )
-        argv = task_command(
-            activated_shell_command(_ROOT, f"exec {command}"),
+    def task(self, module: str, args: list[str], *, cwd: Path = _ROOT) -> list[str]:
+        """Request disjoint card groups for all workers in one queue operation."""
+        command = shlex.join([sys.executable, "-m", module, *args])
+        return task_command(
+            activated_shell_command(_ROOT, f"cd {shlex.quote(str(cwd))} && exec {command}"),
             device=self.device,
-            cards=1,
+            cards=self.suite.device_workers * self.suite.cards_per_worker,
             queue_timeout=self.suite.queue_timeout_sec,
             max_time=self.suite.max_time_sec,
+        )
+
+    def _submit(self, index: int, session: str, env: dict[str, str]) -> dict:
+        """Run a single-card artifact batch. Native pytest owns other topologies."""
+        argv = self.task(
+            "tests.st.execute_ready",
+            [str(self.directory), str(index), str(self.size), str(self.max_batches), session],
         )
         log = self.directory.parent / "stream-logs" / f"allocation-{index}.log"
         log.parent.mkdir(exist_ok=True)
@@ -208,7 +212,7 @@ class Stream:
         early_keys = 0
         devices: dict[str, int] = {}
         folded = 0
-        while _wait_for_batch(directory, index, self.suite.max_time_sec):
+        while wait_for_batch(directory, index, self.suite.max_time_sec):
             folded = self._native_tail(index, pending, devices)
             if folded:
                 break

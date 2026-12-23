@@ -62,31 +62,41 @@ A2/A3 的两个任务分别运行 A 组（`shard-a`）和 B 组（`shard-b`）�
 `--task-queue-timeout` 和 `--task-max-time` 分别设置排队和执行的秒数。
 此模式适用于各自只需一张卡的测试。只收集用例或只生成代码时不申请卡。
 
-## 流水执行已准备好的 A2/A3 用例
+## 流水执行已准备好的上板测试
 
-CI Full 为 `st-a2a3-shard-b` 设置了 `stream-batch-size: '64'`。在能访问设备队列的已激活工作树中，
-可用以下命令运行相同策略。
+CI Full 的四个套件都使用 16 个准备线程，每批最多包含 64 个不同的编译键。
+当最早就绪的键达到等待上限或准备结束时，主机也会发布未满的批次。
+
+| 套件 | 设备 worker 数 | 每个 worker 的卡数 | 未满批次等待上限 |
+| ---- | -------------: | -----------------: | ---------------: |
+| `st-a2a3-shard-a` | 1 | 1 | 60 秒 |
+| `st-a2a3-shard-b` | 1 | 1 | 10 秒 |
+| `st-a2a3-dist` | 2 | 2 | 45 秒 |
+| `st-a5-onboard` | 4 | 1 | 20 秒 |
+
+例如，在能访问设备队列的已激活工作树中运行分布式套件。
 
 ```bash
-python -m tests.ci.run_suite --suite st-a2a3-shard-b --stream-batch-size 64
+python -m tests.ci.run_suite --suite st-a2a3-dist --stream-batch-size 64 --stream-max-wait 45
 ```
 
-省略该选项或设为 0 时，等全部准备完成后再申请设备。16 个准备线程负责编译和计算 golden。
-主机按平台和运行时分别组批。同组凑齐 64 个不同的编译键、最早就绪的键已等待 10 秒
-（`--stream-max-wait`）或准备结束时，主机发布该批次。
+省略 `--stream-batch-size` 或设为 0 时，等全部准备完成后再申请设备。
+默认等待上限为 10 秒。主机按平台和运行时组批。每次申请最多连续处理 4 个就绪批次
+（`--stream-max-batches`，范围 1–4），设为 1 即每批单独申请。没有就绪任务时立即还卡。
 
-每次向队列申请一张卡。每批结束后，只有下一批已经就绪且平台和运行时相同，才继续用这张卡执行。
-否则立即还卡。每次申请最多连续执行 4 批（`--stream-max-batches`，范围 1–4），设为 1 即每批单独申请。
-等待新批次期间不占卡。
+普通单卡用例由一个 worker 执行兼容批次的编译产物。主机上的 pytest 校验已保存的输出，
+同时由单独的设备进程处理剩余用例。批次上限大于 1 时，最后几个小批次可以与剩余用例共用一次申请。
 
-主机上的 pytest 校验已保存的输出，同时由单独的单卡 pytest 进程处理预期失败、自定义执行等剩余用例。
-准备结束后，如果已有剩余用例需要上板，最后几个待执行批次可以与它们共用一次申请。
-合并条件为批次上限大于 1、待执行批次数未超过该上限，且全部待执行用例数不超过
-`stream-batch-size × stream-max-batches`。
-合并的 JUnit 报告保留原测试 ID。申请失败或输出缺失时，套件直接报错，不重复上板。
-需要单独执行 DFX 或进程隔离测试的用例集沿用原来的两阶段流程。
+多 worker、多卡或混合用例使用 pytest 执行。调度器按套件配置申请卡，拿到卡时重新检查就绪批次。
+例如，两个双卡 worker 分到两组互不重叠的卡。每个 worker 运行原来的测试函数，分布式测试仍由
+原有 fixture 负责 rank 初始化和结果校验。依赖多个程序的测试和隔离测试等到准备完成再执行。
+和这些测试共用编译键的用例也留到最后处理。
 
-A2/A3 两个分片都显示 pytest 会话信息、分组进度、结果计数和耗时。
+准备结束后，默认策略在同一次设备申请内执行剩余测试，普通测试和隔离测试使用独立的 pytest 进程。
+如果排队期间已准备完毕，整个套件只需申请一次。设备申请失败或结果缺失时直接报错，不重复上板。
+合并的 JUnit 报告保留原始 ID。
+
+A2/A3 和 A5 上板套件都显示 pytest 会话信息、分组进度、结果计数和耗时。
 在 GitHub Actions 中展开套件末尾的 `Test cases`，可以查看带类名和参数的完整 pytest 用例 ID。
 标题列出选中、跳过和缺失结果的数量。缺失结果指 pytest 已选中该用例，但未报告完成。
 清单只覆盖本次选中的用例，无法发现收集前就被排除的测试。
@@ -98,7 +108,8 @@ A2/A3 两个分片都显示 pytest 会话信息、分组进度、结果计数和
 
 对比不同运行时，请核对 `total_sec` 和 JUnit 测试 ID。`timings.json` 的 `streaming` 字段中，
 `keys_executed_before_manifest` 统计准备结束前已完成整批执行的编译键数。
-`batch_allocations` 统计成功的流水申请次数，不含剩余用例。
+`batch_allocations` 统计成功申请次数，包含 xdist 的最后一轮申请。单卡直接执行产物时，
+单独处理剩余用例的申请不计入此值。
 `batches_in_native_pass` 统计与剩余用例合并执行的批次数。
 `batch_submit_sec` 包含排队和启动时间，`batch_execute_sec` 只统计分配到设备后的批次循环时间。
 `prepare_execute_overlap_sec` 包含排队时间，这些时间均不能直接表示设备利用率。
@@ -106,9 +117,9 @@ A2/A3 两个分片都显示 pytest 会话信息、分组进度、结果计数和
 
 ## A5 真机 CI
 
-`st-a5-onboard` 在申请卡之前用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`
+`st-a5-onboard` 用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`
 并行准备能由测试框架发现的 mixed-kernel、GEMV 和 MX 用例，将编译产物、输入和 golden 输出写入
-当前工作树的新目录。随后通过 `--prepared-cases=DIR` 和 `--device-workers=4` 让四个 worker
+当前工作树的新目录。准备期间通过 `--prepared-cases=DIR` 和 `--device-workers=4` 让四个 worker
 执行已准备的测试。标记为需要进程隔离的用例由另一次 pytest 调用执行。
 HF32 用例在测试体内修改编译器行为并编译。
 

@@ -2332,13 +2332,23 @@ def configure_prepared_cases(
     session_id: str | None = None,
     device_ids: list[int] | None = None,
     stream_validation: str | None = None,
+    ready_keys: list[str] | None = None,
 ) -> None:
-    """Load a completed preparation, restricting host validation to this run's device outputs."""
+    """Load the final manifest or an immutable subset published before preparation finishes."""
     directory = directory.resolve()
     manifest = directory / "prepared.json"
-    if not manifest.is_file():
+    if ready_keys is not None:
+        if (
+            stream_validation is not None
+            or not ready_keys
+            or any(Path(k).name != k or (directory / k).resolve().parent != directory for k in ready_keys)
+        ):
+            raise pytest.UsageError(f"Invalid prepared key selection for {directory}")
+        keys = ready_keys
+    elif not manifest.is_file():
         raise pytest.UsageError(f"Missing {manifest}. Prepare the cases successfully before running them")
-    keys = json.loads(manifest.read_text(encoding="utf-8"))
+    else:
+        keys = json.loads(manifest.read_text(encoding="utf-8"))
     _pipeline_ctx.pop("validation_devices", None)
     if stream_validation is not None:
         results = json.loads((directory / "stream-results.json").read_text(encoding="utf-8"))

@@ -837,6 +837,8 @@ jobs:
           checkout-path: st-checkout
           suite: st-a2a3-shard-a
           task-submit-device: runner
+          stream-batch-size: '64'
+          stream-max-wait: '60'
 
       - name: Run A2/A3 isolated-process and Torch-NPU interop tests
         timeout-minutes: 30
@@ -1124,6 +1126,8 @@ jobs:
           checkout-path: dist-checkout
           suite: st-a2a3-dist
           task-submit-device: runner
+          stream-batch-size: '64'
+          stream-max-wait: '45'
 
       - name: Run A2/A3 multi-card system tests
         timeout-minutes: 30
@@ -1544,6 +1548,8 @@ jobs:
           checkout-path: a5-checkout
           suite: st-a5-onboard
           task-submit-device: auto
+          stream-batch-size: '64'
+          stream-max-wait: '20'
           retention-days: '14'
 
       - name: Kill orphaned task-submit tasks

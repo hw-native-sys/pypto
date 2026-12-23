@@ -31,7 +31,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.ci import progress, streaming  # noqa: E402
+from tests.ci import native_stream, progress, streaming  # noqa: E402
 from tests.ci.bundle import (  # noqa: E402
     clear_report_bundle,
     run_streaming_command,
@@ -159,11 +159,11 @@ def _check_streaming(suite: SuiteSpec, size: int, extra: Sequence[str], wait: fl
         }
         for arg in extra
     ):
-        raise ValueError("The streaming runner manages preparation and single-card allocation")
+        raise ValueError("The streaming runner manages preparation and device allocation")
     if size and (
         not suite.supports_streaming
-        or suite.device_workers != 1
-        or suite.cards_per_worker != 1
+        or suite.device_workers < 1
+        or suite.cards_per_worker < 1
         or suite.forked
         or suite.precompile_workers < 1
     ):
@@ -208,6 +208,8 @@ def build_suite_plan(
         prep_flags = [f"--prepared-cases={prepared_dir}", f"--precompile-workers={suite.precompile_workers}"]
         if stream_batch_size:
             prep_flags += [f"--stream-batch-size={stream_batch_size}", f"--stream-max-wait={stream_max_wait}"]
+            if suite.device_workers * suite.cards_per_worker > 1:
+                prep_flags.append(f"--stream-native={suite.cards_per_worker}")
         prep_cmd = [
             *pytest_base,
             "--collect-only",
@@ -298,17 +300,30 @@ def _ensure_artifacts_after_run(
     tail_output: str,
     stage_elapsed: float,
 ) -> None:
-    """Guarantee ``junit.xml`` exists on disk even when an early stage fails before pytest finishes."""
+    """Keep completed results and record any stage failure that pytest could not report."""
+    if not exit_code:
+        return
     junit_path = out_dir / "junit.xml"
-    pre_exec_fail = failed_stage in ("prebuild", "prepare")
-    if failed_stage == "prepare" and junit_path.is_file():
-        # A late producer failure must not erase device results already reported by pytest.
-        error_path = out_dir / "junit_prepare.xml"
-        _write_fallback_junit(error_path, suite.name, failed_stage, tail_output, stage_elapsed)
-        _merge_junit_xml_files([junit_path, error_path], junit_path, suite.name)
-        error_path.unlink()
-    elif (pre_exec_fail or not junit_path.is_file()) and exit_code != 0:
-        _write_fallback_junit(junit_path, suite.name, failed_stage or "execute", tail_output, stage_elapsed)
+    stage = failed_stage or "execute"
+    if stage == "prebuild" or not junit_path.is_file():
+        _write_fallback_junit(junit_path, suite.name, stage, tail_output, stage_elapsed)
+        return
+    if stage == "execute":
+        # A later allocation can fail before writing XML. Earlier windows may
+        # still have produced a valid, entirely passing merged report.
+        try:
+            report = ET.parse(junit_path).getroot()
+        except ET.ParseError:
+            _write_fallback_junit(junit_path, suite.name, stage, tail_output, stage_elapsed)
+            return
+        if report.find(".//failure") is not None or report.find(".//error") is not None:
+            return
+        # Completed windows already account for their own execution time.
+        stage_elapsed = 0.0
+    error_path = out_dir / f"junit_{stage}.xml"
+    _write_fallback_junit(error_path, suite.name, stage, tail_output, stage_elapsed)
+    _merge_junit_xml_files([junit_path, error_path], junit_path, suite.name)
+    error_path.unlink()
 
 
 def format_suites_table() -> str:
@@ -432,16 +447,39 @@ def _probe_opaque_pointer_clang_path(
         working_path = ":".join(dict.fromkeys(p for p in parts if p))
 
 
-def _merge_junit_xml_files(sources: Sequence[Path], dest: Path, suite_name: str) -> None:
-    """Merge per-pass pytest JUnit XML files into *dest*."""
+def _read_junit_suites(path: Path, *, require_suite: bool) -> list[ET.Element]:
+    root = ET.fromstring(sanitize_xml_text(path.read_text(encoding="utf-8")))
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    if require_suite and not suites:
+        raise ValueError("no testsuite in report")
+    return suites
+
+
+def _merge_junit_xml_files(
+    sources: Sequence[Path], dest: Path, suite_name: str, *, recover_invalid: bool = False
+) -> bool:
+    """Merge pytest reports and return whether every input was readable."""
     suites: list[ET.Element] = []
+    intact = True
     for src in sources:
-        if not src.is_file():
+        if not recover_invalid and not src.is_file():
             continue
-        root = ET.fromstring(sanitize_xml_text(src.read_text(encoding="utf-8")))
-        suites.extend([root] if root.tag == "testsuite" else root.findall("testsuite"))
+        try:
+            suites.extend(_read_junit_suites(src, require_suite=recover_invalid))
+        except (ET.ParseError, OSError, ValueError) as exc:
+            if not recover_invalid:
+                raise
+            # A worker killed during XML output must not discard other windows.
+            # Keep the damaged file intact for diagnosis and fail even on exit 0.
+            intact = False
+            message = f"Invalid JUnit report {src.name} ({exc})"
+            print(message, file=sys.stderr, flush=True)
+            failed = ET.Element("testsuite", name=suite_name)
+            case = ET.SubElement(failed, "testcase", classname=f"ci.{suite_name}", name="execute", time="0")
+            ET.SubElement(case, "error", message="Invalid JUnit report").text = sanitize_xml_text(message)
+            suites.append(failed)
     if not suites:
-        return
+        return False
 
     testcases: list[ET.Element] = []
     totals = {"tests": 0, "errors": 0, "failures": 0, "skipped": 0}
@@ -481,6 +519,7 @@ def _merge_junit_xml_files(sources: Sequence[Path], dest: Path, suite_name: str)
         '<?xml version="1.0" encoding="utf-8"?>' + ET.tostring(wrapper, encoding="unicode") + "\n",
         encoding="utf-8",
     )
+    return intact
 
 
 def _probe_execute_pass_counts(  # noqa: PLR0913
@@ -551,6 +590,9 @@ def _resolve_execute_steps(  # noqa: PLR0913
     cwd: Path,
 ) -> tuple[list[dict[str, Any]], list[Path]]:
     """Split unforked single-card device execution when ``isolated_process`` or ``dfx`` items exist."""
+    if "stream" in default_step and (resolved_out / "prepared_cases" / "native-items.json").is_file():
+        # The streaming runner handles both isolated and ordinary passes inside the allocation.
+        return [default_step], []
     merged_extra = [*suite.extra_pytest_args, *extra_pytest_args]
     has_custom_m = any(a == "-m" or (a.startswith("-m") and not a.startswith("--")) for a in merged_extra)
     if suite.forked or suite.device_workers <= 0 or suite.cards_per_worker != 1 or has_custom_m:
@@ -714,8 +756,20 @@ def _run_stage_step(
         if "log" in step:
             return _run_logged_phase(step["log"], cmd, resolved_out, stage_env, cwd)
         prepared = resolved_out / "prepared_cases"
+        if "stream" in step and (prepared / "native-items.json").is_file():
+            stream = streaming.Stream(prepared, step["suite_spec"], **step["stream"])
+            try:
+                code, output = native_stream.dispatch(stream, cmd, stage_env, cwd, step["progress"])
+            finally:
+                parts = sorted(prepared.glob("native-*.xml"))
+                intact = _merge_junit_xml_files(
+                    parts, resolved_out / "junit.xml", suite_name, recover_invalid=True
+                )
+            if not intact:
+                code = code or 1
+            return code, output, round(time.monotonic() - stage_t0, 3)
         if "stream" in step and (prepared / "ready-0.json").is_file():
-            stream = streaming.Stream(prepared, get_suite(suite_name), **step["stream"])
+            stream = streaming.Stream(prepared, step["suite_spec"], **step["stream"])
             session, tail = stream.dispatch(stage_env, step["progress"])
             code, output = _run_stream_checks(stream, cmd, session, tail, stage_env, cwd)
             return code, output, round(time.monotonic() - stage_t0, 3)
@@ -730,7 +784,11 @@ def _run_stage_step(
 
 
 def _grouped_output(suite: SuiteSpec) -> bool:
-    return suite.name in {"st-a2a3-shard-a", "st-a2a3-shard-b", "st-a2a3-isolated", "st-a2a3-torch-npu"}
+    return suite.supports_streaming or suite.name in {
+        "st-a2a3-isolated",
+        "st-a2a3-torch-npu",
+        "st-a2a3-multicard",
+    }
 
 
 def _setup_suite(
@@ -914,6 +972,7 @@ def execute_suite(
                     break
                 continue
 
+            step["suite_spec"] = suite
             exec_steps, part_xmls = _resolve_execute_steps(
                 suite,
                 resolved_out,
@@ -970,7 +1029,7 @@ def execute_suite(
     if _grouped_output(suite):
         cases = progress.read_cases(resolved_out / "stream-logs")
         if reporter is not None and failed_stage != "prepare":
-            reporter.finish(cases, resolved_out / "junit.xml", total_sec)
+            reporter.finish(cases, resolved_out / "junit.xml", total_sec, exit_code=exit_code)
         progress.show_cases(cases)
     return exit_code
 

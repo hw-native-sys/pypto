@@ -66,35 +66,47 @@ Inside an existing allocation the same command reuses its cards if the count mat
 `--task-queue-timeout` and `--task-max-time` set the queue and execution limits in seconds.
 Use this mode for independent single-card tests. Collection and codegen-only runs do not reserve cards.
 
-## Stream prepared A2/A3 cases
+## Stream prepared hardware tests
 
-CI Full sets `stream-batch-size: '64'` for `st-a2a3-shard-b`. To run the same policy from an
-activated checkout with access to the device queue, use
+CI Full overlaps preparation with device work for four suites. All use 16 preparation workers
+and a batch size of 64 distinct compile keys. The host publishes a partial batch when the
+oldest ready key reaches the wait limit or preparation ends.
+
+| Suite | Device workers | Cards per worker | Partial batch wait |
+| ----- | -------------: | ---------------: | -----------------: |
+| `st-a2a3-shard-a` | 1 | 1 | 60 s |
+| `st-a2a3-shard-b` | 1 | 1 | 10 s |
+| `st-a2a3-dist` | 2 | 2 | 45 s |
+| `st-a5-onboard` | 4 | 1 | 20 s |
+
+For example, run the distributed suite from an activated checkout with access to the queue.
 
 ```bash
-python -m tests.ci.run_suite --suite st-a2a3-shard-b --stream-batch-size 64
+python -m tests.ci.run_suite --suite st-a2a3-dist --stream-batch-size 64 --stream-max-wait 45
 ```
 
-Omit the flag or set it to zero to wait for all preparation before requesting a device.
-The 16 preparation workers compile cases and calculate golden data. Each platform and runtime
-combination has its own batch. The host publishes a batch when it reaches 64 distinct compile keys,
-the oldest ready key has waited 10 seconds (`--stream-max-wait`), or preparation finishes.
+Omit `--stream-batch-size` or set it to zero to wait for the full preparation manifest.
+The default wait is 10 seconds. The host groups keys by platform and runtime. Each allocation
+can consume up to four ready batches (`--stream-max-batches`, range 1–4). Set the limit to
+one to release after each batch. Workers return their cards when no more work is ready.
 
-Each queue request borrows one card. After each batch, the worker takes the next batch only if it is
-already available and uses the same platform and runtime. The worker releases the card as soon as
-either condition fails or it reaches four batches (`--stream-max-batches`, range 1–4). Set the limit
-to one for a separate allocation per batch. Only the host waits for more work.
+For ordinary single-card selections, a worker runs compatible batches of prepared artifacts.
+Pytest validates the recorded outputs on the host while a separate device pass handles deferred
+items. A short final group can share that request when the batch limit exceeds one.
 
-Pytest validates the recorded outputs on the host while a separate single-card pytest pass handles
-deferred items, including expected failures and cases with custom execution. Once preparation
-finishes, a short group of remaining batches can share that request if there is already deferred
-work. This requires a batch limit above one, at most that many batches and at most
-`stream-batch-size × stream-max-batches` pending test IDs. The runner preserves
-test IDs in the merged JUnit report. A failed allocation or missing output fails the suite without
-replaying the device work. Selections requiring separate DFX or isolated passes keep the existing
-two-stage plan.
+Multi-worker, multi-card and mixed selections run prepared tests through pytest. The runner
+requests the suite's full worker topology, then checks which batches are ready at allocation
+time. For example, two workers on four cards receive disjoint pairs. Each worker runs the
+original test body, so distributed fixtures still control rank setup and validation. Multi-program
+tests and isolated tests wait for all their inputs. If they share a compile key with other
+tests, all users of that key stay together for final processing.
 
-Both A2/A3 shards show the pytest session header, grouped progress, outcome counts and elapsed
+After preparation finishes, the default policy runs all remaining IDs in the ordinary pytest
+pass and a separate isolated process on the same allocation. A blocked queue can therefore
+turn the whole selection into a single request. A failed allocation or missing result fails the
+suite without replaying device work. The merged JUnit report preserves the original test IDs.
+
+The A2/A3 and A5 onboard suites show pytest headers, grouped progress, outcome counts and elapsed
 times. Expand `Test cases` at the end of a suite in GitHub Actions to see the full pytest IDs,
 including class names and parameters. The heading counts selected, skipped and missing results.
 A missing result means pytest selected the case but did not report its completion. The list
@@ -108,7 +120,8 @@ preparation and device logs and per-rank JUnit reports in `st-a2a3-shmem-reports
 
 Compare `total_sec` and the JUnit test IDs across runs. In the `streaming` section of `timings.json`,
 `keys_executed_before_manifest` counts keys in batches completed before preparation finished.
-`batch_allocations` counts successful streaming requests, excluding the deferred pass.
+`batch_allocations` counts successful requests, including the final native request when using xdist.
+The separate deferred request for single-card artifact execution is excluded.
 `batches_in_native_pass` counts batches combined with deferred items.
 `batch_submit_sec` includes queue wait and startup, while `batch_execute_sec` measures the batch loop
 inside the allocation. `prepare_execute_overlap_sec` includes queue wait. Neither interval measures
@@ -116,8 +129,8 @@ device utilization. Compile and golden worker seconds are summed over parallel w
 
 ## A5 onboard CI
 
-`st-a5-onboard` prepares the discovered mixed-kernel, GEMV and MX cases using
-`--collect-only --precompile-workers=16 --prepared-cases=DIR` before requesting cards.
+`st-a5-onboard` prepares mixed-kernel, GEMV and MX cases using
+`--collect-only --precompile-workers=16 --prepared-cases=DIR` while ready cases run.
 This writes the compiled programs, inputs and golden outputs to a fresh directory in the checkout.
 Four workers run the prepared tests with `--prepared-cases=DIR` and `--device-workers=4`.
 Tests marked for process isolation run in a separate pytest invocation.
