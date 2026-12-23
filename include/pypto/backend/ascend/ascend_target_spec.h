@@ -72,7 +72,11 @@ struct AscendMemorySpec {
   bool supports_extended_nz_dma_types = false;
   /// Host-backed domains need an SDMA workspace to map other ranks' windows.
   bool requires_sdma_for_host_peers = false;
+  /// A2/A3 Vec-to-Vec `pto.textract` supports only i8, f16, bf16, and f32;
+  /// A5 additionally supports i16/i32 and other extended Vec element types.
+  bool supports_extended_vec_textract_types = false;
   [[nodiscard]] bool SupportsNzDmaDataType(DataType dtype) const;
+  [[nodiscard]] bool SupportsVecTextractDataType(DataType dtype) const;
 };
 
 struct AscendTargetSpec {
