@@ -3116,6 +3116,8 @@ def _generate_pto_bundle(
         if is_group and any(h.kind == "simt" for h in bundle.helpers):
             raise ValueError("SIMT execution does not yet support grouped functions")
         if any(h.kind == "vf" for h in bundle.helpers):
+            # VFEmitter checks Tile addresses and FIFO borrows, then records the AIV owner.
+            # Only the packaging mode depends on the caller's is_group flag.
             if is_group and (
                 len(entries) != 2
                 or {f.func_type for f in entries}
@@ -3127,8 +3129,6 @@ def _generate_pto_bundle(
                 raise ValueError("Grouped VF execution requires exactly one AIC and one AIV function")
             if not is_group and len(entries) != 1:
                 raise ValueError("VF execution does not yet support ungrouped peer functions")
-            if memory_planner != _passes.MemoryPlanner.PYPTO:
-                raise ValueError("VF execution requires the PyPTO Tile memory planner")
     return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers
 
 

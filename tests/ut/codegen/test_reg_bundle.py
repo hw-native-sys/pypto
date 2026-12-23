@@ -807,10 +807,11 @@ def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     assert len(generator.generate_bundle(build_kernel()).helpers) == 1
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PTOAS, passes.MemoryPlanner.DSA_RP])
-def test_execution_driver_rejects_unsupported_planners(planner):
-    with pytest.raises(ValueError, match="PyPTO Tile memory planner"):
-        _generate_pto_bundle(build_kernel(), skip_ptoas=False, memory_planner=planner, emit_source_loc=False)
+def test_execution_driver_rejects_vf_without_physical_addresses():
+    with pytest.raises(ValueError, match="physical addresses"):
+        _generate_pto_bundle(
+            build_kernel(), skip_ptoas=False, memory_planner=passes.MemoryPlanner.PTOAS, emit_source_loc=False
+        )
 
 
 def test_execution_driver_rejects_group_without_aic():
@@ -1119,7 +1120,15 @@ def test_fifo_writeback_and_reshape_pass_the_same_receive_to_both_adapters():
         assert helper.parameter_effects == ["readwrite"]
 
 
-def _compile_fifo_vf(tmp_path, instruments, strategy, *, buffer_id_sync=False, manual_tokens=False):
+def _compile_fifo_vf(
+    tmp_path,
+    instruments,
+    strategy,
+    *,
+    planner=passes.MemoryPlanner.PYPTO,
+    buffer_id_sync=False,
+    manual_tokens=False,
+):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is required to verify FIFO release ordering")
 
@@ -1156,7 +1165,7 @@ def _compile_fifo_vf(tmp_path, instruments, strategy, *, buffer_id_sync=False, m
             pl.store(pl.reshape(written, [16, 16]), [0, 0], out)
             pl.tfree_to_aic(received)
 
-    with passes.PassContext(instruments, sync_strategy=strategy):
+    with passes.PassContext(instruments, sync_strategy=strategy, memory_planner=planner):
         ir.compile(
             WithTokens,
             output_dir=str(tmp_path),
@@ -1164,6 +1173,21 @@ def _compile_fifo_vf(tmp_path, instruments, strategy, *, buffer_id_sync=False, m
             execution_mode=ExecutionMode.ONBOARD,
             dump_passes=False,
         )
+
+
+@pytest.mark.ptoas_compile
+def test_dsa_rp_mixed_vf_borrows_fifo_storage_on_aiv(tmp_path, pass_verification_instruments):
+    _compile_fifo_vf(
+        tmp_path,
+        pass_verification_instruments,
+        passes.AutoSyncStrategy.EVENT,
+        planner=passes.MemoryPlanner.DSA_RP,
+    )
+    (path,) = (tmp_path / "vpto").glob("*/manifest.json")
+    manifest = json.loads(path.read_text())
+    (helper,) = manifest["helpers"]
+    assert manifest["entry_helpers"] == {"transfer_aic": [], "transfer_aiv": [helper["symbol"]]}
+    assert helper["parameter_effects"] == ["readwrite"]
 
 
 @pytest.mark.ptoas_compile
@@ -1500,24 +1524,30 @@ def test_bundle_rejects_nested_tile_expression_as_memory_capture():
         codegen.PTOCodegen().generate_bundle(ir.Program([function], "NestedTile", SPAN))
 
 
-def test_unsupported_planner_is_explicit_and_generator_recovers():
+def test_missing_tile_addresses_are_diagnosed_and_generator_recovers():
     generator = codegen.PTOCodegen()
-    with pytest.raises(ValueError, match="memory planner"):
+    with pytest.raises(ValueError, match="physical addresses"):
         generator.generate_bundle(build_kernel(), emit_tile_addr=False)
     assert len(generator.generate_bundle(build_kernel()).helpers) == 1
 
 
-def test_register_bundle_after_tile_flattening_and_address_assignment():
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_register_bundle_after_tile_flattening_and_address_assignment(planner):
     # The standard pipeline used to drop RegScope in flattening and retain the
     # old reg.store result MemRef after assigning a nonzero destination address.
-    with passes.PassContext([]):
+    with passes.PassContext([], memory_planner=planner):
         program = build_kernel()
         program = passes.flatten_tile_nd_to_2d()(program)
-        program = passes.memory_reuse()(program)
+        if planner == passes.MemoryPlanner.PYPTO:
+            program = passes.memory_reuse()(program)
         program = passes.allocate_memory_addr()(program)
-    bundle = codegen.PTOCodegen().generate_bundle(program)
-    assert bundle.helpers
-    assert "pto.vmi.vstore" in bundle.helpers[0].source
+    _, (helper,), owners = _generate_pto_bundle(
+        program, skip_ptoas=False, memory_planner=planner, emit_source_loc=False
+    )
+    assert owners == {"register_kernel": [helper.symbol]}
+    assert helper.parameter_effects == ["read", "readwrite"]
+    assert len(set(helper.capture_byte_offsets)) == 2
+    assert "pto.vmi.vstore" in helper.source
 
 
 @pytest.mark.ptoas_compile

@@ -116,7 +116,8 @@ PyPTO 会通过可重定位链接补上逻辑名。例如，调用方可用 `hel
 
 | 属性 | 当前支持 |
 | ---- | -------- |
-| 目标 | A5、AIV、ONBOARD、PyPTO Tile 内存规划器 |
+| 目标 | A5、AIV、ONBOARD |
+| Tile 存储 | `MemoryPlanner.PYPTO` 和 `MemoryPlanner.DSA_RP` 都在生成 VF 代码前确定物理地址。VF 不支持将地址分配交给 PTOAS。 |
 | 分组 | 独立 AIV，或包含一个 AIC 函数和一个 AIV 函数的 mixed Group；同一个 AIV 函数可以在一个或两个 vector lane 上执行 |
 | 作用域 | 寄存器操作、有符号标量递推、标量分支和最多四层嵌套的硬件循环 |
 | 内存 | 前端与 PTOAS 支持的寄存器读写和索引访存；支持不同 dtype 及 FIFO 与局部 UB 混合捕获 |
