@@ -1406,6 +1406,29 @@ class TestOutlineSpmdScopeTaskId:
         # Two distinct Spmd wrapper functions were synthesised.
         assert len(_funcs_by_type(After, ir.FunctionType.Spmd)) == 2
 
+    def test_resource_deps_alone_force_submit(self):
+        """The for form has no task capture and no completion predecessor."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, a: pl.Tensor[[4, 32], pl.FP32], out: pl.Out[pl.Tensor[[4, 32], pl.FP32]]
+            ) -> pl.Tensor[[4, 32], pl.FP32]:
+                with pl.spmd(2) as previous:
+                    i = pl.tile.get_block_idx()
+                    pl.store(pl.load(a, [i, 0], [1, 32]), [i, 0], out)
+                for j in pl.spmd(2, resource_deps=[previous]):
+                    pl.store(pl.load(a, [j, 0], [1, 32]), [j + 2, 0], out)
+                return out
+
+        after = self._run(Before)
+        orch = _funcs_by_type(after, ir.FunctionType.Orchestration)[0]
+        first, second = self._submit_values(orch)
+        assert not first.resource_deps and not second.deps
+        assert len(second.resource_deps) == 1
+        assert second.resource_deps[0].name_hint.startswith("previous")
+
     def test_allow_early_resolve_threads_onto_submit(self):
         """``pl.spmd(..., allow_early_resolve=True) as tid`` sets the Submit's flag."""
 

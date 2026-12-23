@@ -102,6 +102,8 @@ bool RequiresDualAivDispatch(const FunctionPtr& aiv_func) {
   return aiv_func->HasAttr(kAttrDualAivDispatch) && aiv_func->GetAttr<bool>(kAttrDualAivDispatch, false);
 }
 
+std::string MixedKernelsName(int task_index) { return "mixed_" + std::to_string(task_index); }
+
 // Returns the opening of a rt_submit_{aic,aiv}_task call.
 // Caller appends: func_id << ", " << params << ");".
 std::string CoreTypeToSubmitPrefix(CoreType core_type) {
@@ -168,6 +170,20 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
   // including settings supplied by explicit submissions and wrapper functions.
   for (const auto& line : pre_lines) {
     cg.EmitIndentedLine(line);
+  }
+  if (call->HasAttr(kAttrResourceDeps)) {
+    std::vector<DepEdge> resources;
+    for (const auto& var : call->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps)) {
+      resources.push_back({var, DepKind::Resource});
+    }
+    const std::string array = task_var + "_resource_deps";
+    if (cg.EmitDependencyArray(call, resources, array)) {
+      // An optional loop-carried TaskId can be invalid at iteration zero.
+      // No empty resource list or invalid placeholder crosses the ABI.
+      const std::string mixed = MixedKernelsName(cg.task_counter_);
+      submit_expr = array + "_count ? rt_submit_task_with_resource_deps(" + mixed + ", " + task_var + ", " +
+                    array + ", " + array + "_count) : " + submit_expr;
+    }
   }
   cg.EmitTaskSubmitAndBind(submit_expr, capture_outputs);
 }
@@ -958,6 +974,15 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
   plan.call = call;
   plan.launch_core_num = launch_core_num;
   plan.launch_sync_start = launch_sync_start;
+  if (call->HasAttr(kAttrResourceDeps)) {
+    const auto* target = backend::BackendConfig::IsConfigured()
+                             ? backend::GetBackend()->GetExtension<backend::AscendTargetSpec>()
+                             : nullptr;
+    CHECK_SPAN(ir::IsHostBuildGraph(runtime_) && target && target->toolchain.supports_resource_deps,
+               call->span_)
+        << "resource_deps requires an A5 target with the host_build_graph runtime";
+    CHECK_SPAN(!graph_tensor_slots_, call->span_) << "resource_deps cannot be used inside a recorded Graph";
+  }
   // All lanes share one launch spec. A synchronous publisher needs an anchor
   // even when no lane defers completion. A5 Calendar uses it to avoid ordering
   // independent branches across a peer wait, including inside recorded Graphs.
@@ -989,24 +1014,30 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
 /// Emit an explicit `MixedKernels{INVALID, id, id}` instead: two active AIV slots
 /// make it a MIX-shape task, so the scheduler places both lanes of one cluster
 /// under the same block_idx and gives them sub_block_id 0 and 1. The cluster's AIC
-/// core is simply unused. Non-dual-AIV kernels keep `rt_submit_{aic,aiv}_task`,
-/// which dispatches across independent cores.
+/// core is simply unused. Resource edges use the same MixedKernels ABI even
+/// for a single lane. The unused kernel IDs keep their original invalid values.
 OrchestrationStmtCodegen::SubmitEmission OrchestrationStmtCodegen::BuildSingleKernelSubmit(
-    CoreType core_type, const FunctionPtr& kernel_func, int func_id, const std::string& task_var) {
-  if (core_type == CoreType::VECTOR && RequiresDualAivDispatch(kernel_func)) {
-    const std::string mixed_var = "mixed_" + std::to_string(task_counter_);
-    const std::string id = std::to_string(func_id);
-    return {"rt_submit_task(" + mixed_var + ", " + task_var + ")",
-            {"MixedKernels " + mixed_var + " = {INVALID_KERNEL_ID, " + id + ", " + id + "};"}};
-  }
-  return {CoreTypeToSubmitPrefix(core_type) + std::to_string(func_id) + ", " + task_var + ")", {}};
+    const CallPtr& call, CoreType core_type, const FunctionPtr& kernel_func, int func_id,
+    const std::string& task_var) {
+  const bool dual = core_type == CoreType::VECTOR && RequiresDualAivDispatch(kernel_func);
+  const std::string id = std::to_string(func_id);
+  const std::string single = CoreTypeToSubmitPrefix(core_type) + id + ", " + task_var + ")";
+  if (!dual && !call->HasAttr(kAttrResourceDeps)) return {single, {}};
+
+  const std::string mixed_var = MixedKernelsName(task_counter_);
+  const std::string lanes = core_type == CoreType::CUBE
+                                ? id + ", INVALID_KERNEL_ID, INVALID_KERNEL_ID"
+                                : "INVALID_KERNEL_ID, " + id + ", " + (dual ? id : "INVALID_KERNEL_ID");
+  // Preserve the ordinary dispatch path if all optional predecessors are invalid.
+  return {dual ? "rt_submit_task(" + mixed_var + ", " + task_var + ")" : single,
+          {"MixedKernels " + mixed_var + " = {" + lanes + "};"}};
 }
 
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildDirectCallDispatchPlan(
     const CallPtr& call, const FunctionPtr& callee_func, const std::string& callee_name, CoreType core_type,
     int func_id, std::vector<ParamEntry>&& params, bool capture_plain_task_id) {
   std::string task_var = CurrentTaskVarName();
-  auto submit = BuildSingleKernelSubmit(core_type, callee_func, func_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, core_type, callee_func, func_id, task_var);
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, callee_func);
   TaskDispatchPlan plan = BuildTaskDispatchPlan(
       "// Task " + std::to_string(task_counter_) + ": " + callee_name, call, std::move(params),
@@ -1085,7 +1116,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildSpmdCa
   CheckWrapperNeedsNoContiguityGuard(kernel_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, spmd_func);
-  auto submit = BuildSingleKernelSubmit(core_type, kernel_func, func_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, core_type, kernel_func, func_id, task_var);
   return BuildTaskDispatchPlan("// Spmd " + spmd_func->name_ + ": " + callee_name, call, std::move(params),
                                launch_core_num, launch_sync_start, submit.expr,
                                ShouldCaptureTaskOutputs(call, capture_plain_task_id),
@@ -1098,7 +1129,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildAivOnl
   CheckWrapperNeedsNoContiguityGuard(aiv_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, launch_func);
-  auto submit = BuildSingleKernelSubmit(CoreType::VECTOR, aiv_func, aiv_id, task_var);
+  auto submit = BuildSingleKernelSubmit(call, CoreType::VECTOR, aiv_func, aiv_id, task_var);
   return BuildTaskDispatchPlan("// Group " + group_name + ": AIV-only SPMD", call, std::move(params),
                                launch_core_num, launch_sync_start, submit.expr,
                                ShouldCaptureTaskOutputs(call, capture_plain_task_id),
@@ -1112,12 +1143,12 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildMixedG
   CheckWrapperNeedsNoContiguityGuard(aiv_func, call);
   std::string task_var = CurrentTaskVarName();
   auto [launch_core_num, launch_sync_start] = EffectiveLaunchSpec(call, launch_func);
-  std::string submit_expr = "rt_submit_task(mixed_" + std::to_string(task_counter_) + ", " + task_var + ")";
+  const auto mixed_var = MixedKernelsName(task_counter_);
+  std::string submit_expr = "rt_submit_task(" + mixed_var + ", " + task_var + ")";
   // Split AIV groups dispatch the same kernel on both vector lanes.
   std::string third_id = RequiresDualAivDispatch(aiv_func) ? std::to_string(aiv_id) : "INVALID_KERNEL_ID";
-  std::vector<std::string> pre_lines{"MixedKernels mixed_" + std::to_string(task_counter_) + " = {" +
-                                     std::to_string(aic_id) + ", " + std::to_string(aiv_id) + ", " +
-                                     third_id + "};"};
+  std::vector<std::string> pre_lines{"MixedKernels " + mixed_var + " = {" + std::to_string(aic_id) + ", " +
+                                     std::to_string(aiv_id) + ", " + third_id + "};"};
   return BuildTaskDispatchPlan("// Group " + group_name + ": MixedKernels (AIC + AIV lanes)", call,
                                std::move(params), launch_core_num, launch_sync_start, submit_expr,
                                ShouldCaptureTaskOutputs(call, capture_plain_task_id), std::move(pre_lines),
@@ -1178,6 +1209,8 @@ void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, con
 /// TaskId escapes. The Graph itself is never registered as an AICore kernel.
 void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const FunctionPtr& callee_func,
                                                      bool capture_plain_task_id) {
+  CHECK_SPAN(!call->HasAttr(kAttrResourceDeps), call->span_)
+      << "resource_deps cannot be used on a Graph submission";
   auto params = BuildTaskParams(call, callee_func);
   const std::string task_var = CurrentTaskVarName();
 
@@ -1251,6 +1284,9 @@ void OrchestrationStmtCodegen::GenerateSpmdCallCode(const CallPtr& call, const F
   auto info = FindWrapperInnerCall(spmd_func);
   INTERNAL_CHECK(info.inner_call != nullptr && info.inner_callee != nullptr)
       << "Internal error: no inner call found in Spmd function '" << spmd_func->name_ << "'";
+
+  CHECK_SPAN(!info.inner_call->HasAttr(kAttrResourceDeps), info.inner_call->span_)
+      << "resource_deps must be attached to the Spmd dispatch, not an inner call";
 
   if (info.inner_callee->func_type_ == FunctionType::Group) {
     // The Group is dispatched THROUGH this Spmd wrapper: ``call`` invokes

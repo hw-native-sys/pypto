@@ -975,6 +975,7 @@ def spmd(
     name_hint: str = "",
     optimizations: list[Optimization] | None = None,
     deps: list[Any] | None = None,
+    resource_deps: list[Any] | None = None,
     allow_early_resolve: bool = False,
     predicate: Any = None,
     dumps: list[Any] | None = None,
@@ -1061,6 +1062,8 @@ def spmd(
             the (unused) producer TaskId Var that shape needs. Rejected on a
             ``pl.cluster()``-nested ``pl.spmd``, which is unwrapped into the Group
             function and never produces a Submit.
+        resource_deps: Optional placement-only TaskIds. The A5 Host Calendar protects
+            these tasks from core starvation. This does not wait for completion.
         allow_early_resolve: Opt the grid dispatch in as a speculative
             early-dispatch producer (simpler#1065). Same hint as
             ``pl.submit(..., allow_early_resolve=True)`` / ``pl.at(...,

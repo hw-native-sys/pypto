@@ -2615,6 +2615,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   //     as ``pl.no_dep(t)`` wrappers at explicit kernel call sites.
   VarPtr scope_task_id_var = op->GetAttr<VarPtr>(kAttrTaskIdVar);
   std::vector<VarPtr> scope_dep_edges = op->GetAttr<std::vector<VarPtr>>(kAttrManualDepEdges);
+  auto resource_deps = op->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps);
   std::vector<VarPtr> scope_no_dep_vars = op->GetAttr<std::vector<VarPtr>>(kAttrArgDirOverrideVars);
   // Scope-level selective-dump carrier (from ``pl.dump_tag`` at parse, an
   // explicit / round-trip ``dumps=`` list, or the inline-call ``dump_vars``
@@ -2668,7 +2669,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // without ``as tid`` gets a synthetic (unused) TaskId Var; DCE keeps the
   // Submit itself alive (task launches are effectful) and codegen skips the
   // unconsumed trailing tuple element.
-  if ((!scope_dep_edges.empty() || scope_allow_early_resolve || scope_predicate) && !scope_task_id_var) {
+  if ((!scope_dep_edges.empty() || !resource_deps.empty() || scope_allow_early_resolve || scope_predicate) &&
+      !scope_task_id_var) {
     scope_task_id_var = std::make_shared<Var>(GenerateFreshSSAName("tid"),
                                               std::make_shared<ScalarType>(DataType::TASK_ID), op->span_);
     var_types_[scope_task_id_var.get()] = scope_task_id_var->GetType();
@@ -2767,6 +2769,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // Explicit task IDs and dependencies require Submit. Otherwise emit a plain Call.
   ExprPtr synthesised_call_expr;
   if (scope_task_id_var) {
+    if (!resource_deps.empty()) call_attrs.emplace_back(kAttrResourceDeps, std::move(resource_deps));
     std::vector<ExprPtr> submit_deps(scope_dep_edges.begin(), scope_dep_edges.end());
     // Launch spec in the first-class Submit fields — the same shape
     // ``pl.spmd_submit(..., core_num=N)`` produces, so printing / codegen /

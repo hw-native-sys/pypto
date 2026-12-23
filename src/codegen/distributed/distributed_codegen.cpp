@@ -1145,6 +1145,9 @@ bool DistributedCodegen::TryEmitHierarchyCall(const ir::ExprPtr& expr) {
   auto callee = program_->GetFunction(gv->name_);
   if (!callee) return false;
 
+  CHECK_SPAN(!call->HasAttr(ir::kAttrResourceDeps), call->span_)
+      << "resource_deps requires a local A5 Host Build Graph task, outside HOST orchestration";
+
   if (ir::IsHostSpmd(callee)) {
     EmitHostSpmd(call, callee, submit);
     return true;

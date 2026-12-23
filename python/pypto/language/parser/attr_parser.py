@@ -117,6 +117,16 @@ class AttrParser:
             )
         return self.services.expr_evaluator.eval_expr(node)
 
+    def _validate_attr_key(self, method_name: str, key: str, value_node: ast.expr) -> None:
+        # Reserve this key across calls and builtins, including dependency-only
+        # dummy tasks. Generic attrs would bypass TaskId and placement checks.
+        if key == "resource_deps":
+            raise ParserTypeError(
+                f"'{method_name}' cannot set resource_deps through attrs",
+                span=self.services.span_tracker.get_span(value_node),
+                hint="Use resource_deps= on pl.submit, pl.spmd_submit or pl.spmd.",
+            )
+
     def parse_attr_value(self, method_name: str, key: str, value_node: ast.expr) -> Any:
         """Reconstruct one generic ``attrs={...}`` value from its Python AST node.
 
@@ -277,6 +287,7 @@ class AttrParser:
             key = key_node.value
             if key in bespoke:
                 continue
+            self._validate_attr_key(method_name, key, value_node)
             result[key] = self.parse_dispatch_attr_value(method_name, key, value_node)
         return result
 
@@ -325,6 +336,7 @@ class AttrParser:
                     span=self.services.span_tracker.get_span(key_node) if key_node else None,
                 )
             key = key_node.value
+            self._validate_attr_key(method_name, key, value_node)
             if key in TASK_DUMMY_ONLY_ATTRS:
                 # The printer never emits these into ``attrs={...}``: on
                 # ``system.task_dummy`` they ride the bespoke ``deps=`` surface

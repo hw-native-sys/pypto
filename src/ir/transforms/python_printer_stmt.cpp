@@ -377,7 +377,9 @@ bool IRPythonPrinter::PrintScopeNoDepsAttr(const ScopeStmtPtr& op) {
 }
 
 bool IRPythonPrinter::PrintScopeDepsAttr(const ScopeStmtPtr& op) {
-  return PrintScopeVarListKwarg(op, kAttrManualDepEdges, "deps");
+  bool printed = PrintScopeVarListKwarg(op, kAttrManualDepEdges, "deps");
+  if (PrintScopeVarListKwarg(op, kAttrResourceDeps, "resource_deps")) printed = true;
+  return printed;
 }
 
 // One ``<indent>pl.set_cache_policy(<tensor>, pl.CachePolicy.<NAME>)`` line per

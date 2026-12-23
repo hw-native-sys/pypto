@@ -351,7 +351,7 @@ std::vector<OrchestrationStmtCodegen::DepEdge> OrchestrationStmtCodegen::GetDepe
     const CallPtr& call) const {
   std::vector<DepEdge> merged;
   std::unordered_set<uint64_t> seen;
-  auto append_edges = [&](const char* key, bool user_written) {
+  auto append_edges = [&](const char* key, DepKind kind) {
     for (const auto& [k, v] : call->attrs_) {
       if (k != key) continue;
       const auto* edges = std::any_cast<std::vector<VarPtr>>(&v);
@@ -359,7 +359,7 @@ std::vector<OrchestrationStmtCodegen::DepEdge> OrchestrationStmtCodegen::GetDepe
       for (const auto& edge : *edges) {
         if (!edge) continue;
         if (!seen.insert(edge->UniqueId()).second) continue;
-        merged.push_back(DepEdge{edge, user_written});
+        merged.push_back(DepEdge{edge, kind});
       }
       return;
     }
@@ -375,8 +375,8 @@ std::vector<OrchestrationStmtCodegen::DepEdge> OrchestrationStmtCodegen::GetDepe
   // it only ever names a TaskId live in the same manual scope it rewrites, so
   // those always resolve. Were one not to, raising is still the right answer —
   // a dropped fanin there is a genuinely lost ordering edge.
-  append_edges(kAttrManualDepEdges, /*user_written=*/true);
-  append_edges(kAttrCompilerManualDepEdges, /*user_written=*/false);
+  append_edges(kAttrManualDepEdges, DepKind::Completion);
+  append_edges(kAttrCompilerManualDepEdges, DepKind::Compiler);
   return merged;
 }
 
@@ -399,11 +399,14 @@ const OrchestrationStmtCodegen::ManualTaskIdBinding* OrchestrationStmtCodegen::R
   if (!edge.var) return nullptr;
   const auto* binding = ResolveManualTaskIdBinding(edge.var.get());
   if (binding == nullptr) {
-    if (edge.user_written) {
+    if (edge.kind != DepKind::Compiler) {
       // ``GetSSABaseName`` can itself strip to "" (see the loop-var note
       // below), so fall back on the stripped result, not the raw hint.
       std::string name = GetSSABaseName(edge.var->name_hint_);
       if (name.empty()) name = "<anonymous>";
+      CHECK_SPAN(edge.kind != DepKind::Resource, call->span_)
+          << "resource_deps=[" << name << "] has no visible TaskId binding. Keep the producer and consumer "
+          << "in the same scope or carry the TaskId out of the loop.";
       CHECK_SPAN(false, call->span_)
           << "Task dependency deps=[" << name << "] cannot be honored: its TaskId is produced inside a "
           << "scope that has already closed at this point, so the ordering edge would be lost and the "
@@ -568,11 +571,19 @@ void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const
 // is no codegen-time cap on per-task explicit dependencies.
 
 void OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::string& task_var) {
-  const auto edges = GetDependencyEdges(call);
-  const size_t dep_capacity = CountManualDeps(edges, call);
-  if (dep_capacity == 0) return;
   const std::string deps_arr = task_var + "_deps";
-  const std::string deps_cnt = task_var + "_deps_count";
+  if (EmitDependencyArray(call, GetDependencyEdges(call), deps_arr)) {
+    EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_arr + "_count);");
+  }
+}
+
+// Both edge kinds support scalar ids, array carries and invalid optional slots.
+// Keep the emitted-name set local to one array: an id may occur in both.
+bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, const std::vector<DepEdge>& edges,
+                                                   const std::string& deps_arr) {
+  const size_t dep_capacity = CountManualDeps(edges, call);
+  if (dep_capacity == 0) return false;
+  const std::string deps_cnt = deps_arr + "_count";
   EmitIndentedLine("TaskId " + deps_arr + "[" + std::to_string(dep_capacity) + "];");
   EmitIndentedLine("uint32_t " + deps_cnt + " = 0;");
   std::unordered_set<std::string> emitted_names;
@@ -604,10 +615,12 @@ void OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::st
       emit_one_dep(name);
     }
   }
-  EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_cnt + ");");
+  return true;
 }
 
 void OrchestrationStmtCodegen::EmitDummyTask(const CallPtr& call, const std::string& tid_name) {
+  CHECK_SPAN(!call->HasAttr(kAttrResourceDeps), call->span_)
+      << "resource_deps requires an ordinary task and cannot be attached to a dummy barrier";
   const int barrier_idx = phase_fence_barrier_counter_++;
   const std::string task_var = "params_phase_fence_barrier_" + std::to_string(barrier_idx);
   const std::string deps_cnt = task_var + "_deps_count";

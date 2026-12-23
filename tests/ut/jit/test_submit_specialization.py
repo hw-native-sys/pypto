@@ -135,11 +135,14 @@ def test_submit_keeps_keyword_constexpr_with_explicit_output():
     @pl.jit
     def entry(x: pl.Tensor, out: pl.Out[pl.Tensor]):
         seeded, first = pl.submit(kernel, x, out, width=32)
-        result, done = pl.submit(kernel, x, seeded, width=32, deps=[first])
+        result, done = pl.submit(kernel, x, seeded, width=32, deps=[first], resource_deps=[first])
         return result
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(16, 32))
-    assert len(_submissions(program)) == 2
+    # Only width specializes the kernel. Both dependency lists belong to the launch.
+    first, second = _submissions(program)
+    assert first.op.name == second.op.name
+    assert second.resource_deps[0].same_as(second.deps[0])
 
 
 @pytest.mark.parametrize("named", [False, True])

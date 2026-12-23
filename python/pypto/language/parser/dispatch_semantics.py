@@ -394,7 +394,7 @@ class DispatchSemantics:
         return cast(ast.expr, _Substituter().visit(copied))
 
     def unroll_deps_comprehension(
-        self, comp: ast.ListComp, method_name: str, span: ir.Span
+        self, comp: ast.ListComp, method_name: str, span: ir.Span, key: str
     ) -> list[ast.expr]:
         """Form 2: unroll ``[<body> for x in <iter> if <filter>]`` to a flat
         list of ``ast.expr`` per kept element. The body is returned as AST
@@ -408,19 +408,19 @@ class DispatchSemantics:
         """
         if len(comp.generators) != 1:
             raise ParserSyntaxError(
-                f"'{method_name}' deps= comprehension supports a single `for` clause (v1)",
+                f"'{method_name}' {key}= comprehension supports a single `for` clause (v1)",
                 span=span,
                 hint="Inline the inner generator(s) or write a single flat `for ... in ...`.",
             )
         gen = comp.generators[0]
         if gen.is_async:
             raise ParserSyntaxError(
-                f"'{method_name}' deps= comprehension cannot be `async for` (v1)",
+                f"'{method_name}' {key}= comprehension cannot be `async for` (v1)",
                 span=span,
             )
         if not isinstance(gen.target, ast.Name):
             raise ParserSyntaxError(
-                f"'{method_name}' deps= comprehension target must be a single name (v1)",
+                f"'{method_name}' {key}= comprehension target must be a single name (v1)",
                 span=span,
                 hint="Use `for i in ...`, not `for i, j in ...`.",
             )
@@ -428,7 +428,7 @@ class DispatchSemantics:
 
         if not self.is_python_resolvable_ast(gen.iter):
             raise ParserTypeError(
-                f"'{method_name}' deps= comprehension iterable depends on an IR variable; "
+                f"'{method_name}' {key}= comprehension iterable depends on an IR variable; "
                 f"cannot unroll at parse time",
                 span=span,
                 hint="Use a Python `range(...)`, a tuple of const ints, or a module-level list. "
@@ -437,7 +437,7 @@ class DispatchSemantics:
         for if_ in gen.ifs:
             if not self.is_python_resolvable_ast(if_, extra_python_names=frozenset([loop_name])):
                 raise ParserTypeError(
-                    f"'{method_name}' deps= comprehension filter depends on an IR variable; "
+                    f"'{method_name}' {key}= comprehension filter depends on an IR variable; "
                     f"cannot unroll at parse time",
                     span=span,
                     hint="Filter clauses may reference only Python-level constants "
@@ -451,7 +451,7 @@ class DispatchSemantics:
         # construct.
         if isinstance(iterable, _DslRangeIterator):
             raise ParserTypeError(
-                f"'{method_name}' deps= comprehension iterable is a DSL loop "
+                f"'{method_name}' {key}= comprehension iterable is a DSL loop "
                 f"(`pl.range` / `pl.parallel` / `pl.pipeline`); cannot unroll at parse time",
                 span=span,
                 hint="Use a Python `range(...)` for a parse-time-unrolled list, or write "
@@ -461,7 +461,7 @@ class DispatchSemantics:
             iter_values = list(iterable)
         except TypeError as e:
             raise ParserTypeError(
-                f"'{method_name}' deps= comprehension iterable did not produce a sequence: {e}",
+                f"'{method_name}' {key}= comprehension iterable did not produce a sequence: {e}",
                 span=span,
                 hint="The iterable must be a Python `range`, list, or tuple.",
             ) from e
@@ -470,7 +470,7 @@ class DispatchSemantics:
             # ``True``/``False`` does not silently index slot 0/1.
             if isinstance(v, bool) or not isinstance(v, int):
                 raise ParserTypeError(
-                    f"'{method_name}' deps= comprehension iterable yielded a non-integer "
+                    f"'{method_name}' {key}= comprehension iterable yielded a non-integer "
                     f"value ({type(v).__name__}); only integer indices are supported",
                     span=span,
                 )
@@ -488,7 +488,7 @@ class DispatchSemantics:
             self.services.expr_evaluator.closure_vars = saved_closure
         return result
 
-    def synthesize_deps_array(self, entries: list[ir.Expr], span: ir.Span) -> ir.Var:
+    def synthesize_deps_array(self, entries: list[ir.Expr], span: ir.Span, key: str) -> ir.Var:
         """Emit ``_submit_deps_buf = pl.array.create(N, pl.TASK_ID)`` followed
         by N ``array.update_element`` rebinds, returning the final array Var.
 
@@ -499,20 +499,35 @@ class DispatchSemantics:
         DCE machinery treat it as any other locally-bound ``pl.array.create``
         followed by writes.
         """
+        # Keep the two arrays distinct when both lists use indexed TaskIds.
+        name = f"_submit_{key}_buf"
         n = len(entries)
         size_expr = ir.ConstInt(n, DataType.INDEX, span)
         create_call = ir.create_op_call("array.create", [size_expr], {"dtype": DataType.TASK_ID}, span)
-        buf_var = self.services.builder.let("_submit_deps_buf", create_call, span=span)
+        buf_var = self.services.builder.let(name, create_call, span=span)
         for i, entry in enumerate(entries):
             idx_expr = ir.ConstInt(i, DataType.INDEX, span)
             upd_call = ir.create_op_call("array.update_element", [buf_var, idx_expr, entry], {}, span)
-            buf_var = self.services.builder.let("_submit_deps_buf", upd_call, span=span)
+            buf_var = self.services.builder.let(name, upd_call, span=span)
         return buf_var
 
-    def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
+    def parse_resource_attrs(
         self, method_name: str, keywords: list[ast.keyword], span: ir.Span
+    ) -> dict[str, list[ir.Var]]:
+        """Keep placement references independent from readiness and predicate validation."""
+        resources = self.parse_submit_deps_kwarg(method_name, keywords, span, key="resource_deps")
+        if resources and self.regions.is_inside_scope(ir.ScopeKind.Cluster):
+            raise ParserSyntaxError(
+                "A task inside pl.cluster() cannot carry per-task dispatch metadata (resource_deps)",
+                span=span,
+                hint="Declare resource_deps on a standalone dispatch.",
+            )
+        return {"resource_deps": resources} if resources else {}
+
+    def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
+        self, method_name: str, keywords: list[ast.keyword], span: ir.Span, *, key: str = "deps"
     ) -> list[ir.Var]:
-        """Extract the optional ``deps=[tid1, tid2]`` kwarg on a ``pl.submit(...)`` call.
+        """Extract ``deps`` or ``resource_deps`` using the same TaskId syntax.
 
         Accepted entry shapes:
 
@@ -534,9 +549,9 @@ class DispatchSemantics:
         When every entry is a bare TaskId / Array Var, the direct path is
         kept verbatim so existing codegen golden output is byte-identical.
 
-        Returns an empty list when ``deps=`` is absent.
+        Returns an empty list when the selected keyword is absent.
         """
-        deps_kw = next((kw for kw in keywords if kw.arg == "deps"), None)
+        deps_kw = next((kw for kw in keywords if kw.arg == key), None)
         if deps_kw is None:
             return []
 
@@ -547,19 +562,21 @@ class DispatchSemantics:
         #     (Form 2). The comprehension is unrolled into a flat list of
         #     ast.expr entries which are then processed like a list literal.
         if isinstance(deps_kw.value, ast.ListComp):
-            ast_entries: list[ast.expr] = self.unroll_deps_comprehension(deps_kw.value, method_name, span)
+            ast_entries: list[ast.expr] = self.unroll_deps_comprehension(
+                deps_kw.value, method_name, span, key
+            )
         elif isinstance(deps_kw.value, (ast.List, ast.Tuple)):
             ast_entries = []
             for elt in deps_kw.value.elts:
                 if isinstance(elt, ast.ListComp):
-                    ast_entries.extend(self.unroll_deps_comprehension(elt, method_name, span))
+                    ast_entries.extend(self.unroll_deps_comprehension(elt, method_name, span, key))
                 else:
                     ast_entries.append(elt)
         else:
             raise ParserTypeError(
-                f"'{method_name}' deps= must be a list / tuple / comprehension of TaskId values",
+                f"'{method_name}' {key}= must be a list / tuple / comprehension of TaskId values",
                 span=self.services.span_tracker.get_span(deps_kw.value),
-                hint="Use deps=[tid] where tid is a TaskId from a prior "
+                hint=f"Use {key}=[tid] where tid is a TaskId from a prior "
                 "`_, tid = pl.submit(...)`, a loop iter_arg, `arr[i]` on a TASK_ID array, "
                 "or `None`.",
             )
@@ -584,12 +601,12 @@ class DispatchSemantics:
                 # form rather than silently re-shaping the user's intent.
                 if is_array_var and needs_desugar:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got array entry "
                         f"'{ast.unparse(elt)}' after a per-element / comprehension entry)",
                         span=elt_span,
-                        hint="Pass the array alone (`deps=[arr]`) for a whole-array "
-                        "fence, or index it slot-by-slot (`deps=[arr[i], arr[j], ...]`).",
+                        hint=f"Pass the array alone (`{key}=[arr]`) for a whole-array "
+                        f"fence, or index it slot-by-slot (`{key}=[arr[i], arr[j], ...]`).",
                     )
                 if is_array_var:
                     saw_whole_array = True
@@ -598,18 +615,18 @@ class DispatchSemantics:
             if is_per_element_task_id_read(expr):
                 if saw_whole_array:
                     raise ParserTypeError(
-                        f"'{method_name}' deps= cannot mix a whole TASK_ID array "
+                        f"'{method_name}' {key}= cannot mix a whole TASK_ID array "
                         f"with per-element entries (got per-element entry "
                         f"'{ast.unparse(elt)}' after a whole-array entry)",
                         span=elt_span,
-                        hint="Pass the array alone (`deps=[arr]`) for a whole-array "
-                        "fence, or index it slot-by-slot (`deps=[arr[i], arr[j], ...]`).",
+                        hint=f"Pass the array alone (`{key}=[arr]`) for a whole-array "
+                        f"fence, or index it slot-by-slot (`{key}=[arr[i], arr[j], ...]`).",
                     )
                 direct_entries.append(expr)
                 needs_desugar = True
                 continue
             raise ParserTypeError(
-                f"'{method_name}' deps= entries must be a TaskId variable, "
+                f"'{method_name}' {key}= entries must be a TaskId variable, "
                 f"a TASK_ID array element (e.g. `arr[i]`), or None — "
                 f"got '{ast.unparse(elt)}'",
                 span=elt_span,
@@ -629,7 +646,7 @@ class DispatchSemantics:
             return cast(list[ir.Var], direct_entries)
         if not direct_entries:
             return []
-        synth = self.synthesize_deps_array(direct_entries, span)
+        synth = self.synthesize_deps_array(direct_entries, span, key)
         return [synth]
 
     def parse_submit_dumps_kwarg(

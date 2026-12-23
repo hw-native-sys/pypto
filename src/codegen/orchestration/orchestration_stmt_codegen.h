@@ -78,15 +78,11 @@ class OrchestrationStmtCodegen : public CodegenBase {
  public:
   using ManualTaskIdBinding = std::variant<int, std::string, std::vector<std::string>>;
 
-  /// One task dependency edge plus its provenance. ``user_written`` marks an
-  /// edge the user spelled as ``deps=[...]`` (``kAttrManualDepEdges``, or the
-  /// typed ``Submit::deps_`` projected through ``SubmitToCallView``) as opposed
-  /// to a compiler-derived hazard patch (``kAttrCompilerManualDepEdges``).
-  /// Only the former is an error when it fails to resolve — see
-  /// ``ResolveDepEdgeBinding``.
+  /// User-written completion and resource edges must resolve to a visible TaskId.
+  enum class DepKind { Completion, Compiler, Resource };
   struct DepEdge {
     ir::VarPtr var;
-    bool user_written;
+    DepKind kind;
   };
 
   /// Backing storage of one TaskId array carry — see ``array_carry_vars_``.
@@ -386,8 +382,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
     std::vector<std::string> pre_lines;
   };
 
-  SubmitEmission BuildSingleKernelSubmit(ir::CoreType core_type, const ir::FunctionPtr& kernel_func,
-                                         int func_id, const std::string& task_var);
+  SubmitEmission BuildSingleKernelSubmit(const ir::CallPtr& call, ir::CoreType core_type,
+                                         const ir::FunctionPtr& kernel_func, int func_id,
+                                         const std::string& task_var);
 
   TaskDispatchPlan BuildDirectCallDispatchPlan(const ir::CallPtr& call, const ir::FunctionPtr& callee_func,
                                                const std::string& callee_name, ir::CoreType core_type,
@@ -417,6 +414,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
   void CheckWrapperNeedsNoContiguityGuard(const ir::FunctionPtr& kernel_func, const ir::CallPtr& call);
 
   void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt);
+  bool EmitDependencyArray(const ir::CallPtr& call, const std::vector<DepEdge>& edges,
+                           const std::string& name);
   void EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
 
   void EmitDummyTask(const ir::CallPtr& call, const std::string& tid_name);

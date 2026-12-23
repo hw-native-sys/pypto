@@ -14,9 +14,10 @@
 | ---- | ------ | -------- |
 | `with pl.at(level=..., deps=[...]) as tid:` | `@pl.jit` 与 `@pl.function` | 一个内联区域 |
 | `with pl.spmd(n, deps=[...]) as tid:` | `@pl.jit` 与 `@pl.function` | 一个内联的多 block 区域 |
-| `result, tid = pl.submit(self.kernel, ...)` | 仅 `@pl.program` 类 | 一个预先声明的 kernel |
+| `result, tid = pl.submit(kernel, ...)` | `@pl.jit` 与 `@pl.program` | 一个预先声明的 kernel |
 
-两种作用域写法用 `as` 绑定 TaskId；`pl.submit` 则是返回它。`pl.submit` 要求被调方写成 `self.<kernel>` —— 外层 `@pl.program` 类的一个方法 —— 所以在 `@pl.jit` 函数里够不着它，因为那里的 kernel 是普通的模块级函数。三者喂给的是同一套 `deps=` 机制。
+作用域通过 `as` 绑定 TaskId，`pl.submit` 和 `pl.spmd_submit` 则返回 TaskId。
+在 `@pl.jit` 中直接传内核名，在 `@pl.program` 类中传 `self.kernel`。
 
 **显式边与手动作用域无关。** `deps=` 与自动跟踪是叠加的 —— 最终等待集合是两者的并集 —— 所以显式边待在普通的 auto 作用域里完全正常。在那里把它当作精修工具，补上推导够不着的那一条边；只有当你想要整张图时才动用 [`pl.manual_scope`](01-scopes.md)。
 
@@ -71,20 +72,39 @@ with pl.spmd(4, name_hint="stage2", deps=[first]) as second:
     ...
 ```
 
-它接受 `deps=`、`predicate=` 与 `allow_early_resolve=`，这使它成为唯一带派发谓词的内联写法。
+`pl.spmd` 的三种形式都接受 `deps=`、`resource_deps=`、`predicate=` 和 `allow_early_resolve=`。
+后续任务需要引用本次派发时，用 `as tid` 绑定 TaskId。
 
-**三种形式都接受 `deps=`。** 用 `as` 绑定拿到的是*本次*派发的 TaskId，只有当后续任务需要等待它时才需要；裸 `with pl.spmd(4, deps=[...]):` 与 `for i in pl.spmd(4, deps=[...]):` 同样可以声明依赖边，只是不给自己命名。
+### A5 资源依赖（`resource_deps`）
+
+在 A5 上使用 `runtime="host_build_graph"` 时，如果任务可能占核等待对端，
+可以在独立的 `pl.spmd`、`pl.submit` 或 `pl.spmd_submit` 上声明资源依赖。
+
+```python
+with pl.spmd(TP_SIZE, name_hint="engram_allgather",
+             deps=[published], resource_deps=[comm_ready]):
+    ...
+```
+
+Gather 通过 `deps=[published]` 等待本卡分片发布完成，可以与 `comm_ready` 指向的上一轮 Mesh 重叠执行。
+即使 Gather 占核等待，调度器也会确保 Mesh 及其前驱能够继续执行。
+资源边不增加设备等待，不保证数据可见性，也不延长张量生命周期。
+谓词数据的生产者仍须放入 `deps=`。`sync_start` 仍然控制所有 block 是否同时启动。
+
+资源边两端必须是同卡、同一 Calendar 调度阶段的普通内核任务，且前驱须先提交。
+Graph 调用、录制的 Graph 内部任务、空任务屏障和 L3 HOST 派发不支持资源边。
+空列表、列表中的 `None` 和循环初始的无效句柄都不会产生资源边。没有有效资源前驱时，走普通提交路径。
+同一 [`outer_calendar_hash`](../execution/01-run.md) 下的资源边集合须保持一致。
+模型侧须保证跨卡收发匹配，并在复用信号前将其复位。
 
 ### `pl.submit`
 
-用于写成 `@pl.program` 类、kernel 预先声明的程序：
+在 `@pl.jit` 函数中按名称提交内核，并可指定派发参数。
 
 ```text
-result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], dumps=[...],
-                        allow_early_resolve=False, timing_slot=N, predicate=(...))
+result, tid = pl.submit(kernel, *kernel_args, deps=[...], resource_deps=[...],
+                        dumps=[...], allow_early_resolve=False, timing_slot=N, predicate=(...))
 ```
-
-被调方之后的位置槽是 kernel 自己的实参；其余都是可选关键字。被调方**必须**写成 `self.<kernel>`，其他任何表达式都是解析错误。
 
 显式传入被调函数的所有参数，包括 `Out` 张量。需要临时输出时用 `pl.create_tensor(...)` 分配。
 省略尾部 `Out` 参数会在解析时触发实参数量错误。
@@ -96,7 +116,7 @@ a, tid = pl.submit(self.k1, x, out)          # 结果与 TaskId
 res    = pl.submit(self.k1, x, out)          # 整个扁平元组绑到一个名字
 ```
 
-对那个扁平元组做下标取到的 TaskId **不能**喂给 `deps=` —— 依赖必须是 TaskId 变量或 TASK_ID 数组元素，所以要按名字绑定。
+对那个扁平元组做下标取到的 TaskId **不能**喂给 `deps=` 或 `resource_deps=` —— 依赖必须是 TaskId 变量或 TASK_ID 数组元素，所以要按名字绑定。
 
 ### `pl.spmd_submit`
 
@@ -108,7 +128,7 @@ a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 
 `pl.spmd_submit` 同样要求显式传入输出，省略时会触发实参数量错误。
 
-`core_num` 是**必需的关键字** —— 位置槽属于 kernel。`sync_start`（默认 `False`）要求所有 block 原子启动。`deps=`、`allow_early_resolve=`、`timing_slot=` 与 `predicate=` 的行为与 `pl.submit` 完全一致。
+`core_num` 是**必需的关键字** —— 位置槽属于 kernel。`sync_start`（默认 `False`）要求所有 block 原子启动。`deps=`、`resource_deps=`、`allow_early_resolve=`、`timing_slot=` 与 `predicate=` 的行为与 `pl.submit` 完全一致。
 
 ### Device timing slot
 
@@ -161,7 +181,7 @@ out, _ = pl.submit(self.consumer, data, out, deps=[tids])
 
 | 症状 | 可能原因 | 修复 |
 | ---- | -------- | ---- |
-| **`pl.submit(...) first argument must be a self.<kernel> method reference`** | 在 `@pl.jit` 函数里用了 `pl.submit` | 改用 `with pl.at(..., deps=[...]) as tid:` —— 多 block 派发则用 `with pl.spmd(n, deps=[...]) as tid:` |
+| **不支持资源依赖** | 派发目标并非 A5 或未使用 HBG | 使用 A5 Host Build Graph 普通内核任务 |
 | **`pl.submit is a DSL parser construct and cannot be called directly`** | 在被装饰函数体外使用 | 移进被装饰的函数体内 |
 | **`unpacks 1 result value(s) but kernel returns 0`** | kernel 写的是 `Out` 参数且没声明返回类型 | 只解包 kernel 真正返回的东西，或给它加上返回类型 |
 | **`deps= entries must be a TaskId variable`** | TaskId 是对扁平 submit 结果做下标得到的 | 把 TaskId 绑定到独立的名字再传 |

@@ -21,6 +21,7 @@ SUBMIT_DISPATCH_KEYWORDS = frozenset(
         "deps",
         "dumps",
         "allow_early_resolve",
+        "resource_deps",
         "predicate",
         "timing_slot",
         "core_num",

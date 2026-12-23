@@ -190,6 +190,7 @@ class TestManualScopeParsing:
         ("submit_expr", "metadata_field"),
         [
             ("pl.submit(self.k2, x, deps=[a_tid])", "deps"),
+            ("pl.submit(self.k2, x, resource_deps=[a_tid])", "resource_deps"),
             ("pl.submit(self.k2, x, allow_early_resolve=True)", "allow_early_resolve"),
             ("pl.submit(self.k2, a, deps=[a_tid], predicate=(a[0] > 0))", "predicate"),
             ("pl.spmd_submit(self.k2, x, core_num=2)", "core_num"),
@@ -261,6 +262,30 @@ class Prog:
                         a = self.k1(x)
                         b = self.k1(x, deps=[a])
                     return b
+
+    @pytest.mark.parametrize(
+        "dispatch",
+        [
+            'pl.submit(self.k, x, attrs={"resource_deps": [tid]})',
+            'pl.system.task_dummy(deps=[], attrs={"resource_deps": [tid]})',
+            "self.k(x, resource_deps=[tid])",
+        ],
+    )
+    def test_resource_deps_require_a_dispatch_keyword(self, dispatch):
+        """Generic attrs cannot bypass dispatch validation."""
+        with pytest.raises(ParserTypeError, match="resource_deps"):
+            pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def k(self, x: pl.Tensor[[64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32]):
+        (), tid = pl.submit(self.k, x)
+        _ = {dispatch}
+""")
 
     def test_call_rejects_manual_dep_edges_in_attrs(self):
         """``attrs={'manual_dep_edges': ...}`` is rejected on any call — deps live

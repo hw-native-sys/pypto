@@ -249,7 +249,7 @@ class CallParser:
         """Reject unknown keyword arguments on a cross-function kernel call.
 
         ``attrs=`` surfaces call-site directions and is always allowed.
-        ``deps=`` / ``dumps=`` / ``timing_slot=`` are accepted only on
+        ``deps=`` / ``resource_deps=`` / ``dumps=`` / ``timing_slot=`` are accepted only on
         ``pl.submit(...)``;
         ``core_num=`` / ``sync_start=`` only on ``pl.spmd_submit(...)``;
         ``worker=`` (or deprecated ``device=``) only for an Orchestrator callee;
@@ -260,7 +260,7 @@ class CallParser:
         allowed_kwargs = {"attrs"}
         is_graph_callee = func_obj is None or func_obj.func_type == ir.FunctionType.Graph
         if as_submit:
-            allowed_kwargs.add("deps")
+            allowed_kwargs.update({"deps", "resource_deps"})
             allowed_kwargs.add("dumps")
             allowed_kwargs.add("allow_early_resolve")
             allowed_kwargs.add("predicate")
@@ -285,11 +285,11 @@ class CallParser:
             if kw.arg in allowed_kwargs:
                 continue
             hint = f"Allowed keyword arguments: {sorted(allowed_kwargs)}"
-            if kw.arg == "deps" and not as_submit:
+            if kw.arg in ("deps", "resource_deps") and not as_submit:
                 hint = (
                     "Plain self.kernel(...) is fire-and-forget. To attach "
                     "dependency edges, submit it: "
-                    "`out, tid = pl.submit(self.kernel, ..., deps=[...])`."
+                    f"`out, tid = pl.submit(self.kernel, ..., {kw.arg}=[...])`."
                 )
             elif kw.arg in ("core_num", "sync_start") and not as_spmd:
                 hint = (
@@ -422,6 +422,7 @@ class CallParser:
         explicit_dump_vars: list[ir.Var] = []
         if as_submit:
             user_dep_vars = self.dispatch.parse_submit_deps_kwarg(method_name, keywords, span)
+            extra_attrs.update(self.dispatch.parse_resource_attrs(method_name, keywords, span))
             explicit_dump_vars = self.dispatch.parse_submit_dumps_kwarg(method_name, args, keywords, span)
         else:
             explicit_dump_vars = self.extract_dump_vars_from_attrs(method_name, args, keywords, span)
