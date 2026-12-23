@@ -10,9 +10,7 @@
  */
 
 #include <algorithm>
-#include <any>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -35,6 +33,7 @@
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/tensor_to_tile/internal.h"
 #include "src/ir/transforms/tensor_to_tile/type_propagation.h"
+#include "src/ir/transforms/utils/call_argument_attrs.h"
 
 namespace pypto {
 namespace ir {
@@ -186,38 +185,6 @@ class OutputParameterRewriter : public TypePropagatingMutator {
     return var;
   }
 
-  std::vector<std::pair<std::string, std::any>> RewriteAttrs(
-      const std::vector<std::pair<std::string, std::any>>& source, size_t prefix_size, size_t old_size,
-      size_t new_size, const Span& span) const {
-    auto attrs = source;
-    const size_t inserted = new_size - old_size;
-    for (auto it = attrs.begin(); it != attrs.end();) {
-      auto& [key, value] = *it;
-      if (key == kAttrArgDirections) {
-        auto* dirs = std::any_cast<std::vector<ArgDirection>>(&value);
-        if (dirs && dirs->empty()) {
-          it = attrs.erase(it);  // Infer the directions for the final signature.
-          continue;
-        }
-        INTERNAL_CHECK_SPAN(dirs != nullptr && dirs->size() == old_size, span)
-            << "Internal error: malformed arg_directions while materializing kernel outputs";
-        dirs->insert(dirs->begin() + static_cast<std::ptrdiff_t>(prefix_size), inserted,
-                     ArgDirection::OutputExisting);
-      } else if (key == kAttrArgDirectionOverrides) {
-        auto* indices = std::any_cast<std::vector<int32_t>>(&value);
-        INTERNAL_CHECK_SPAN(indices != nullptr, span)
-            << "Internal error: malformed arg_direction_overrides while materializing kernel outputs";
-        for (auto& index : *indices) {
-          INTERNAL_CHECK_SPAN(index >= 0 && static_cast<size_t>(index) < old_size, span)
-              << "Internal error: output argument override is out of range";
-          if (static_cast<size_t>(index) >= prefix_size) index += static_cast<int32_t>(inserted);
-        }
-      }
-      ++it;
-    }
-    return attrs;
-  }
-
   ExprPtr RewriteCall(const ExprPtr& value, const FunctionPtr& callee, std::vector<StmtPtr>& prefix) {
     auto call = As<Call>(value);
     auto submit = As<Submit>(value);
@@ -265,8 +232,9 @@ class OutputParameterRewriter : public TypePropagatingMutator {
     }
     args.insert(args.end(), old_args.begin() + static_cast<std::ptrdiff_t>(original_nonctx_count),
                 old_args.end());
-    const auto& attrs = call ? call->attrs_ : submit->attrs_;
-    auto new_attrs = RewriteAttrs(attrs, original_nonctx_count, old_args.size(), args.size(), span);
+    auto new_attrs = call ? call->attrs_ : submit->attrs_;
+    call_attrs::InsertArguments(new_attrs, old_args.size(), original_nonctx_count, bindings.size(),
+                                ArgDirection::OutputExisting, span);
     // Return types, like newly allocated outputs, belong to this caller's
     // shape variables rather than the callee's scalar parameter identities.
     std::vector<TypePtr> types;

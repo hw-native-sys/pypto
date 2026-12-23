@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <cstddef>
 #include <map>
 #include <memory>
 #include <string>
@@ -27,9 +26,11 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/signature_symbols.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/call_argument_attrs.h"
 
 namespace pypto {
 namespace ir {
@@ -97,14 +98,6 @@ struct FunctionValidShapePlan {
                                     func->attrs_, func->requires_runtime_binding_, func->ir_stage_);
 }
 
-/// Mirror ExtendFunctionSignature's leading insertion on the call's directions.
-[[nodiscard]] std::vector<ArgDirection> PrependScalarArgDirections(const std::vector<ArgDirection>& old_dirs,
-                                                                   size_t count) {
-  std::vector<ArgDirection> dirs(count, ArgDirection::Scalar);
-  dirs.insert(dirs.end(), old_dirs.begin(), old_dirs.end());
-  return dirs;
-}
-
 /// Rewrites every call/submit of a planned kernel to pass the actual extents.
 class MaterializeValidShapeSymbolsMutator : public IRMutator {
  public:
@@ -113,44 +106,24 @@ class MaterializeValidShapeSymbolsMutator : public IRMutator {
       : program_(std::move(program)), plans_(plans) {}
 
  protected:
-  ExprPtr VisitExpr_(const CallPtr& op) override {
-    auto base = IRMutator::VisitExpr_(op);
-    auto call = As<Call>(base);
-    if (!call) return base;
-    const auto* plan = LookupPlan(call->op_);
-    if (plan == nullptr) return call;
-
-    auto new_args = PrependValidShapeArgs(*plan, call->op_->name_, call->args_, call->span_);
-    auto attrs = call->attrs_;
-    if (call->HasArgDirections()) {
-      attrs = WithArgDirectionsAttr(
-          std::move(attrs), PrependScalarArgDirections(call->GetArgDirections(), plan->symbols.size()));
-    }
-    return std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, std::move(attrs),
-                                  call->GetType(), call->span_);
-  }
-
-  // Submit is a sibling call-like kind (pl.submit inside pl.manual_scope); a
-  // kernel launched there needs the same trailing extents.
-  ExprPtr VisitExpr_(const SubmitPtr& op) override {
-    auto base = IRMutator::VisitExpr_(op);
-    auto submit = As<Submit>(base);
-    if (!submit) return base;
-    const auto* plan = LookupPlan(submit->op_);
-    if (plan == nullptr) return submit;
-
-    auto new_args = PrependValidShapeArgs(*plan, submit->op_->name_, submit->args_, submit->span_);
-    auto attrs = submit->attrs_;
-    if (submit->HasArgDirections()) {
-      attrs = WithArgDirectionsAttr(
-          std::move(attrs), PrependScalarArgDirections(submit->GetArgDirections(), plan->symbols.size()));
-    }
-    return std::make_shared<Submit>(submit->op_, std::move(new_args), submit->deps_, submit->kwargs_,
-                                    std::move(attrs), submit->GetType(), submit->span_, submit->core_num_,
-                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
-  }
+  ExprPtr VisitExpr_(const CallPtr& op) override { return Extend<Call>(IRMutator::VisitExpr_(op)); }
+  ExprPtr VisitExpr_(const SubmitPtr& op) override { return Extend<Submit>(IRMutator::VisitExpr_(op)); }
 
  private:
+  template <typename T>
+  ExprPtr Extend(const ExprPtr& base) const {
+    auto call = As<T>(base);
+    if (!call) return base;
+    const auto* plan = LookupPlan(call->op_);
+    if (!plan) return base;
+
+    auto updated = MutableCopy(call);
+    updated->args_ = PrependValidShapeArgs(*plan, call->op_->name_, call->args_, call->span_);
+    call_attrs::InsertArguments(updated->attrs_, call->args_.size(), 0, plan->symbols.size(),
+                                ArgDirection::Scalar, call->span_);
+    return updated;
+  }
+
   [[nodiscard]] const FunctionValidShapePlan* LookupPlan(const OpPtr& op) const {
     auto gvar = As<GlobalVar>(op);
     if (!gvar || !program_) return nullptr;

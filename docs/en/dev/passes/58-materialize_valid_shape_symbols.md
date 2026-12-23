@@ -40,8 +40,10 @@ value end to end:
    it, so every occurrence binds at once with no type rewrite.
 3. For every `Call` / `Submit` of such a kernel, read each symbol's value out of
    the actual argument's `valid_shape` at the declared position and prepend it.
-4. When call-site `arg_directions` are already resolved, prepend matching
-   `ArgDirection::Scalar` entries.
+4. Shift each `pl.no_dep` index by the number of new extents so it still
+   refers to the same tensor. If `arg_directions` are already resolved,
+   prepend matching `ArgDirection::Scalar` entries. Keep `Submit` task
+   dependencies unchanged.
 
 It runs last in the `Default` strategy: it only extends signatures and call
 argument lists, and by that point both are final, so no later pass has to account
