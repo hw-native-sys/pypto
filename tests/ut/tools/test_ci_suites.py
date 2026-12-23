@@ -38,6 +38,7 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
     for spec in SUITES.values():
         assert get_suite(spec.name) == spec
         assert spec.active_platforms
+        assert run_suite._grouped_output(spec) == (spec.tier == "pr" and spec.device_workers > 0)
         for selector in (*spec.targets, *spec.exclude_targets, *spec.deselect_targets):
             rel_path = selector.split("::", 1)[0]
             assert (ROOT / rel_path).exists(), f"Suite {spec.name!r} references missing path {rel_path!r}"
@@ -480,7 +481,7 @@ def test_unforked_device_suite_splits_isolated_and_dfx_pass_only_when_needed(
     assert len(recorded_only_iso) == 2 and "--forked" in recorded_only_iso[1]
 
 
-def test_ready_batch_cli_is_opt_in_and_scoped_to_shard_b(tmp_path, capsys):
+def test_ready_batch_cli_preserves_each_suite_worker_layout(tmp_path, capsys):
     def plan(*args):
         assert run_suite.main(["--dry-run", "--output-dir", str(tmp_path), *args]) == 0
         return json.loads(capsys.readouterr().out)["commands"]
@@ -549,20 +550,8 @@ def test_stream_console_keeps_full_transcript_out_of_progress(tmp_path, capsys, 
     assert ("prepare.log" in console.err) == bool(exit_code)
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "st-a2a3-shard-a",
-        "st-a2a3-shard-b",
-        "st-a2a3-torch-npu",
-        "st-a2a3-isolated",
-        "st-a5-onboard",
-        "st-a2a3-dist",
-        "st-a2a3-multicard",
-    ],
-)
-def test_native_grouped_progress_includes_one_folded_test_list(tmp_path, monkeypatch, capsys, name):
-    """Exercise the real plugin with class and parameter IDs and an xdist controller."""
+def test_native_grouped_progress_includes_one_folded_test_list(tmp_path, monkeypatch, capsys):
+    """Collect three IDs, then run just two through xdist to expose a missing result."""
     test = "tests/st/examples/02_intermediate/test_activation.py"
     _write(
         tmp_path / test,
@@ -570,25 +559,32 @@ def test_native_grouped_progress_includes_one_folded_test_list(tmp_path, monkeyp
         "class TestActivation:\n"
         "    @pytest.mark.parametrize('kind', ['swiglu', 'geglu'])\n"
         "    def test_activation(self, kind):\n"
-        "        if kind == 'geglu': pytest.skip('unavailable')\n",
+        "        if kind == 'geglu': pytest.skip('unavailable')\n"
+        "def test_missing(): pass\n",
     )
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     out = tmp_path / "out"
-    # Run a host-only selection without changing which suites opt into grouped output.
-    suite = SuiteSpec(
-        name=name,
-        tier="pr",
-        targets=(test,),
-        platform="host",
-        host_workers=1,
-        supports_streaming=SUITES[name].supports_streaming,
-    )
-    assert run_suite.execute_suite(suite, out, cwd=tmp_path) == 0
+    steps = run_suite.build_suite_plan(SUITES["st-a2a3-shard-a"], out)["commands"]
+    for step in steps:
+        execute = step["stage"] == "execute"
+        args = [arg for arg in step["cmd"] if arg.startswith(("--ci-case-dir=", "--junitxml="))]
+        extra = ["-n1", "-k", "not missing"] if execute else ["--collect-only", "-q"]
+        code, output, _ = run_suite._run_logged_phase(
+            step["stage"],
+            [sys.executable, "-m", "pytest", test, "-p", "pytest_ci_progress", *args, *extra],
+            out,
+            run_suite._build_subprocess_env({}),
+            tmp_path,
+            native=execute,
+        )
+        assert code == 0, output
+    progress.show_cases(progress.read_cases(out / "stream-logs"))
     console = capsys.readouterr()
     assert not console.err
     visible, group = console.out.split("::group::")
     assert group.count("::endgroup::") == 1 and group.endswith("::endgroup::\n")
-    assert "2 selected, 1 skipped, 0 missing" in group
+    assert "3 selected, 1 skipped, 1 missing" in group
+    assert f"Missing results (1)\n{test}::test_missing" in group
     for kind in ("swiglu", "geglu"):
         nodeid = f"{test}::TestActivation::test_activation[{kind}]"
         assert group.count(nodeid) == 1 and nodeid not in visible
@@ -597,37 +593,6 @@ def test_native_grouped_progress_includes_one_folded_test_list(tmp_path, monkeyp
     assert "[1/1]" in visible and "st/examples/02_intermediate" in visible
     assert "TOTAL" in visible and "pass=1 fail=0 skip=1" in visible
     assert "generated xml file:" in visible and "1 passed, 1 skipped" in visible
-
-
-def test_collection_listing_preserves_unreported_cases_in_a_split_suite(tmp_path, monkeypatch, capsys):
-    """The collection pass includes a case that the execution pass deselects."""
-    monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    test = "tests/st/harness/test_sample.py"
-    _write(tmp_path / test, "def test_first(): pass\ndef test_missing(): pass\n")
-    suite = SUITES["st-a2a3-shard-a"]
-    out = tmp_path / "out"
-    steps = run_suite.build_suite_plan(suite, out)["commands"]
-    env = run_suite._build_subprocess_env({})
-    for step in steps:
-        cmd = step["cmd"]
-        args = [arg for arg in cmd if arg.startswith(("--ci-case-dir=", "--junitxml="))]
-        # Use the same plugin and reporting paths as the real suite without requesting hardware.
-        extra = ["--collect-only", "-q"] if step["stage"] == "prepare" else ["-k", "first"]
-        code, output, _ = run_suite._run_logged_phase(
-            step["stage"],
-            [sys.executable, "-m", "pytest", test, "-p", "pytest_ci_progress", *args, *extra],
-            out,
-            env,
-            tmp_path,
-            native=step["stage"] == "execute",
-        )
-        assert code == 0, output
-    progress.show_cases(progress.read_cases(out / "stream-logs"))
-    visible, group = capsys.readouterr().out.split("::group::")
-    assert "2 selected, 0 skipped, 1 missing" in group
-    assert f"Missing results (1)\n{test}::test_missing" in group
-    assert f"Reported (1)\n{test}::test_first" in group
-    assert test not in visible
 
 
 def test_progress_keeps_raw_noise_and_commands_out_of_the_console(monkeypatch, capsys):

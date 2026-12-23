@@ -1145,7 +1145,7 @@ class TestOptionObjects:
 
 
 # ``_execute_on_device`` lives in ``device_runner`` which eagerly imports the
-# ``simpler`` package (via ``task_interface``). ut-host CI runs without
+# ``simpler`` package (via ``task_interface``). Unit-tests CI runs without
 # ``simpler`` installed, so the import fails at collection time. Mirror the
 # skip pattern from ``test_worker_reuse.py``.
 try:

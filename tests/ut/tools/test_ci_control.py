@@ -995,9 +995,14 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
     }
     env.pop("TASK_DEVICE", None)
     env.pop("USER", None)
-    result = subprocess.run(
-        ["bash", "-ec", command], cwd=checkout, env=env, check=True, capture_output=True, text=True
-    )
+
+    def run_step():
+        return subprocess.run(
+            ["bash", "-ec", command], cwd=checkout, env=env, capture_output=True, text=True, check=False
+        )
+
+    result = run_step()
+    assert result.returncode == 0, result.stderr
     assert result.stdout.count("test session starts") == 1
     assert "[1/2]" in result.stdout and "[2/2]" in result.stdout
     assert result.stdout.count("grouped test progress summary") == 1
@@ -1026,9 +1031,7 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
 
     # Preserve the task-submit exit status even if previous XML files exist.
     (tmp_path / "task-submit").write_text("#!/bin/bash\necho 'missing rank report' >&2\nexit 17\n")
-    result = subprocess.run(
-        ["bash", "-ec", command], check=False, cwd=checkout, env=env, capture_output=True, text=True
-    )
+    result = run_step()
     assert result.returncode != 0 and "missing rank report" in result.stderr
     assert "100%" not in result.stdout and "missing rank report" in log.read_text()
 
@@ -1040,17 +1043,13 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
         "for i in {1..80}; do echo '[TIMING] detail'; done\n"
         "exit 1\n"
     )
-    result = subprocess.run(
-        ["bash", "-ec", command], check=False, cwd=checkout, env=env, capture_output=True, text=True
-    )
+    result = run_step()
     assert result.returncode != 0 and result.stderr.count("RuntimeError: SHMEM init failed") == 1
     assert "st-a2a3-shmem-reports" in result.stderr and "[TIMING]" not in result.stderr
     assert log.read_text().count("[TIMING] detail") == 80
 
     (tmp_path / "cmake").write_text("#!/bin/bash\necho 'build failed' >&2\nexit 1\n")
-    result = subprocess.run(
-        ["bash", "-ec", command], check=False, cwd=checkout, env=env, capture_output=True, text=True
-    )
+    result = run_step()
     assert result.returncode != 0 and "build failed" in result.stderr and "100%" not in result.stdout
 
 
@@ -3849,18 +3848,18 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     assert ut_suites == [{"checkout-path": "ut-checkout", "suite": "ut-host"}]
     assert SUITES["ut-host"].host_workers == 32
 
-    sim = jobs["test-sim"]
-    assert sim["runs-on"] == ["self-hosted", "linux", "cpu"]
-    assert sim["needs"] == ["changes", "toolchain", "lint-gate"]
-    assert sim["permissions"] == {"contents": "read"}
-    assert sim["defaults"]["run"]["working-directory"] == "a5sim-checkout"
-    sim_setup = next(s for s in sim["steps"] if s.get("uses") == "./.github/actions/setup-ci-job")["with"]
-    assert sim_setup["needs-device"] == "false"
-    assert sim_setup["toolchain"] == "bundle"
-    assert sim_setup["runtime-targets"] == "build_package_sim"
-    sim_suites = [s["with"] for s in sim["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
-    assert [s["suite"] for s in sim_suites] == ["ut-ptoas", "ut-ptoas-sim", "st-sim", "st-a5sim"]
-    for cfg in sim_suites:
+    a5sim = jobs["test-sim"]
+    assert a5sim["runs-on"] == ["self-hosted", "linux", "cpu"]
+    assert a5sim["needs"] == ["changes", "toolchain", "lint-gate"]
+    assert a5sim["permissions"] == {"contents": "read"}
+    assert a5sim["defaults"]["run"]["working-directory"] == "a5sim-checkout"
+    a5sim_setup = next(s for s in a5sim["steps"] if s.get("uses") == "./.github/actions/setup-ci-job")["with"]
+    assert a5sim_setup["needs-device"] == "false"
+    assert a5sim_setup["toolchain"] == "bundle"
+    assert a5sim_setup["runtime-targets"] == "build_package_sim"
+    a5sim_suites = [s["with"] for s in a5sim["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
+    assert [s["suite"] for s in a5sim_suites] == ["ut-ptoas", "ut-ptoas-sim", "st-sim", "st-a5sim"]
+    for cfg in a5sim_suites:
         assert cfg["checkout-path"] == "a5sim-checkout"
         spec = SUITES[cfg["suite"]]
         assert spec.host_workers == 16
@@ -3942,8 +3941,7 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
             assert cfg["suite"] in SUITES
             assert cfg.get("task-submit-device") == expected_dev, label
             assert "kill-orphaned-tasks" not in cfg, label
-            streaming = {"st-a2a3-shard-a", "st-a2a3-shard-b", "st-a2a3-dist", "st-a5-onboard"}
-            assert cfg.get("stream-batch-size") == ("64" if cfg["suite"] in streaming else None)
+            assert cfg.get("stream-batch-size") == ("64" if SUITES[cfg["suite"]].supports_streaming else None)
         kill_steps = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
         if expect_kill:
             assert len(kill_steps) == 1, label
@@ -3952,14 +3950,9 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
         else:
             assert not kill_steps, label
 
-    shard_b_setup = next(
-        s for s in full_jobs["st-a2a3-shard-b"]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job"
-    )["with"]
-    assert shard_b_setup["with-torch-npu"] == "true"
-    shard_a_setup = next(
-        s for s in full_jobs["st-a2a3-shard-a"]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job"
-    )["with"]
-    assert shard_a_setup["with-torch-npu"] == "true"
+    for name in ("st-a2a3-shard-a", "st-a2a3-shard-b"):
+        setup = next(s for s in full_jobs[name]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job")
+        assert setup["with"]["with-torch-npu"] == "true"
 
     lib_model_runs = [s.get("run", "") for s in full_jobs["pypto-lib-model"]["steps"] if "run" in s]
     assert any("python -m tests.ci.run_pypto_lib_models" in r for r in lib_model_runs)

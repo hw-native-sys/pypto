@@ -567,9 +567,8 @@ def test_stream_validation_and_native_deferred_pass(tmp_path, monkeypatch, fake_
     reporter = streaming.StreamProgress(time.monotonic())
     reporter.begin(ids, suite)
     capsys.readouterr()
-    code, output = run_suite._run_stream_checks(
-        stream, plan["commands"][-1]["cmd"], "current", deferred, env, tmp_path, reporter
-    )
+    checks = (stream, plan["commands"][-1]["cmd"], "current", deferred, env, tmp_path, reporter)
+    code, output = run_suite._run_stream_checks(*checks)
     assert code == 0, output
     assert len(fake_device_queue.read_text().splitlines()) == 1
     report = ET.parse(tmp_path / "junit.xml")
@@ -588,6 +587,19 @@ def test_stream_validation_and_native_deferred_pass(tmp_path, monkeypatch, fake_
     assert "pass=3 fail=0 skip=1 xfail=1" in summary and "(pytest=" in summary
     for phase in ("validation", "deferred"):
         assert "test session starts" in (tmp_path / "stream-logs" / f"{phase}.log").read_text()
+
+    # Replay the same reports without another queue request. Keep the host results
+    # and fail even if the interrupted device process returned success.
+    def replay(phase, *args, **kwargs):
+        return (status if phase == "deferred" else 0), "", 0.0
+
+    (directory / "deferred.xml").write_bytes(b"<testsuite><testcase")
+    for status in (23, 0):
+        with patch.object(run_suite, "_run_logged_phase", replay):
+            assert run_suite._run_stream_checks(*checks)[0] == (status or 1)
+        merged = ET.parse(tmp_path / "junit.xml")
+        assert len(list(merged.iter("testcase"))) == 4
+        assert "deferred.xml" in (merged.findtext(".//error") or "")
 
 
 def test_device_workers_cards_per_worker_and_task_submit_device(tmp_path, monkeypatch, fake_device_queue):

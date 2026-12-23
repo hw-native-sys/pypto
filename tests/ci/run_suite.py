@@ -703,42 +703,38 @@ def _run_stream_checks(
     deferred: list[str],
     env: dict[str, str],
     cwd: Path,
-    reporter: streaming.StreamProgress | None = None,
+    reporter: streaming.StreamProgress,
 ) -> tuple[int, str]:
     """Validate once on the host while the native device pass handles only the remaining IDs."""
     out = stream.directory.parent
     device_flags = ("--device-workers=", "--cards-per-worker=", "--task-submit-device=")
     host = [arg for arg in cmd if not arg.startswith(device_flags)]
     host.append(f"--stream-validation={session}")
-    if not deferred:
-        code, output, _ = _run_logged_phase("validation", host, out, env, cwd, reporter=reporter)
-        return code, output
+    phases = {"validation": host}
+    if deferred:
+        # Collect module-level skips once. The worker also enforces the exact assignment
+        # in case extra positional selectors would include a host validation item.
+        device = [*cmd, f"--stream-deferred={session}"]
+        device[3 : 3 + len(stream.suite.targets)] = deferred
+        phases["deferred"] = device
 
-    # Use explicit native selectors for the small deferred set. Collecting the full suite
-    # twice would also duplicate module-level collection skips in the merged JUnit report.
-    device = cmd.copy()
-    device[3 : 3 + len(stream.suite.targets)] = deferred
-    # Positional selectors in extra pytest arguments may collect additional items.
-    # Enforce the exact assignment in the worker before any device fixtures run.
-    device.append(f"--stream-deferred={session}")
-    parts = [stream.directory / "validation.xml", stream.directory / "deferred.xml"]
-    for args, path in zip((host, device), parts, strict=True):
-        args[args.index(f"--junitxml={out / 'junit.xml'}")] = f"--junitxml={path}"
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = [
-            pool.submit(_run_logged_phase, part.stem, args, out, env, cwd, reporter=reporter)
-            for part, args in zip(parts, (host, device), strict=True)
-        ]
+    junit = out / "junit.xml"
+    results = {}
+    with ThreadPoolExecutor(max_workers=len(phases)) as pool:
+        for phase, args in phases.items():
+            path = stream.directory / f"{phase}.xml"
+            args[args.index(f"--junitxml={junit}")] = f"--junitxml={path}"
+            results[path] = pool.submit(_run_logged_phase, phase, args, out, env, cwd, reporter=reporter)
     status, error = 0, ""
-    for path, future in zip(parts, results, strict=True):
+    for path, future in results.items():
         code, output, elapsed = future.result()
         if not path.is_file():
             code = code or 1
             _write_fallback_junit(path, stream.suite.name, path.stem, output, elapsed)
         if code and not status:
             status, error = code, output
-    _merge_junit_xml_files(parts, out / "junit.xml", stream.suite.name)
-    return status, error
+    intact = _merge_junit_xml_files(list(results), junit, stream.suite.name, recover_invalid=True)
+    return status or int(not intact), error
 
 
 def _run_stage_step(
