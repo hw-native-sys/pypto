@@ -130,13 +130,16 @@ class TestQuantMxCodegen:
         [
             (pl.BF16, 3, 1, 1, 128, 16, "ocp"),
             (pl.BF16, 16, 1, 1, 128, 32, "ocp"),
+            (pl.BF16, 16, 1, 1, 128, 128, "ocp"),
             (pl.BF16, 16, 1, 1, 64, 128, "nv"),
             (pl.FP16, 16, 1, 1, 64, 128, "nv"),
             (pl.FP32, 32, 1, 1, 64, 128, "ocp"),
             (pl.BF16, 64, 0, 3, 64, 64, "ocp"),
+            (pl.BF16, 64, 0, 2, 96, 96, "ocp"),
             (pl.BF16, 64, 0, 1, 192, 224, "ocp"),
             (pl.BF16, 64, 0, 1, 224, 224, "ocp"),
             (pl.BF16, 16, 1, 2, 64, 32, "ocp"),
+            (pl.BF16, 16, 1, 2, 64, 64, "ocp"),
         ],
     )
     def test_raw_workspace_geometry_assembles(
@@ -159,6 +162,27 @@ class TestQuantMxCodegen:
         cpp = _assemble_a5(_generate_mlir(Program), tmp_path)
         enum = {"ocp": "OcpMxFp8E4M3", "nv": "NvMxFp8E4M3"}[algorithm]
         assert f"TQUANT<{axis}, pto::MxQuantAlg::{enum}>" in cpp
+
+    @pytest.mark.ptoas_compile
+    def test_axis0_covers_partial_last_vector_at_source_pitch(self, tmp_path):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self, src: pl.Tensor[[96, 64], pl.BF16], out: pl.Tensor[[64, 96], pl.FP8E4M3FN]):
+                values = pl.load(src, [0, 0], [96, 64])
+                quant, _ = pl.quant_mx(values, group_axis=0)
+                pl.store(quant, [0, 0], out)
+
+        # After transpose the second group starts at element 96. A full
+        # vector ends at 224, so the descriptor needs a third row of pitch 96.
+        mlir = _generate_mlir(Program)
+        for name in ("tq_max", "tq_scaling"):
+            start, end = _allocation_range(mlir, name)
+            assert end - start == 3 * 96 * 2
+        quant = next(line for line in mlir.splitlines() if "pto.tquant.mx" in line)
+        assert quant.count("dtype=bf16, rows=3, cols=96, v_row=2, v_col=96") == 2
+        assert "dtype=ui8, rows=2, cols=96, v_row=2, v_col=96" in quant
+        assert "TQUANT<0, pto::MxQuantAlg::OcpMxFp8E4M3>" in _assemble_a5(mlir, tmp_path)
 
     @pytest.mark.parametrize(
         "rows,cols,message",
@@ -546,18 +570,25 @@ class TestQuantMxCodegen:
         assert "quant_type MXFP8" in tquant
         assert f"grpAxis = #pto<mx_group_axis axis{group_axis}>" in tquant
         assert ("quant_scale_alg nv" in tquant) == (algorithm == "nv")
+        # Check actual reservations as well as the emitted workspace descriptors.
+        # Axis0 sees [64, 32] after transpose, so its last vector starts at 32.
+        if source == pl.FP32:
+            expected = (64, 64) if group_axis == 1 else (96, 96)
+        elif algorithm == "nv":
+            expected = (64, 128) if group_axis == 1 else (96, 160)
+        else:
+            expected = (128, 32) if group_axis == 1 else (160, 160)
+        for name, capacity in zip(("tq_max", "tq_scaling"), expected, strict=True):
+            start, end = _allocation_range(mlir, name)
+            assert end - start == capacity * (4 if source == pl.FP32 else 2)
         dtype_str = {pl.FP32: "f32", pl.FP16: "f16", pl.BF16: "bf16"}[source]
-        maxima = next(line for line in mlir.splitlines() if "tq_max" in line and "alloc_tile" in line)
-        scaling = next(line for line in mlir.splitlines() if "tq_scaling" in line and "alloc_tile" in line)
-        assert f"dtype={dtype_str}" in maxima
-        assert f"dtype={dtype_str}" in scaling
-        if group_axis == 1:
-            # The 32 groups fit in one load. B16 NV halves the max load and
-            # reserves a full vector for scaling, while OCP reads eight scales at a time.
-            b16_sizes = (64, 128) if algorithm == "nv" else (128, 32)
-            max_cols, scale_cols = (64, 64) if source == pl.FP32 else b16_sizes
-            assert f"rows=1, cols={max_cols}," in maxima
-            assert f"rows=1, cols={scale_cols}," in scaling
+        assert tquant.count(f"dtype={dtype_str},") == 3  # source and both workspaces
+        descriptors = re.findall(r"rows=(\d+), cols=(\d+), v_row=(\d+), v_col=(\d+)", tquant)
+        assert len(descriptors) == 5
+        for descriptor, capacity in zip(descriptors[-2:], expected, strict=True):
+            rows, cols, valid_rows, valid_cols = map(int, descriptor)
+            assert rows * cols == capacity
+            assert (valid_rows, valid_cols) == ((1, 32) if group_axis == 1 else (2, 32))
 
     def test_tensor_source_larger_than_ub_is_rejected(self):
         """A whole-tensor quantization is not tiled — it has to fail loudly.
@@ -566,7 +597,7 @@ class TestQuantMxCodegen:
         so a GM tensor larger than UB has no lowering. There is no automatic
         tiling, and the useful property is that the memory planner says so with
         the actual and permitted byte counts rather than emitting a kernel that
-        overruns the buffer: a 256x512 BF16 source needs 413,696 bytes of Vec
+        overruns the buffer. The source alone requires 262,144 bytes of Vec
         against A5's 245,760. Callers tile the source themselves (load a block
         per SPMD block, as the device tests do).
         """

@@ -28,7 +28,8 @@ struct MxWorkspaceShape {
   int64_t valid_rows;
   int64_t valid_cols;
 
-  [[nodiscard]] int64_t Elements() const { return rows * cols; }
+  // Raw buffers can end after the last load, before the end of the padded row.
+  int64_t required_elements;
 };
 
 struct MxQuantGeometry {

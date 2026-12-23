@@ -56,6 +56,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/ir/op/quant_mx_workspace.h"
 
 namespace pypto {
 namespace backend {
@@ -1434,16 +1435,20 @@ static int64_t GetBoxedMxAddress(codegen::PTOCodegen& codegen, const ir::TileTyp
 // TQUANT addresses its write-only scratch by a flat group index (axis1) or
 // by the source row pitch (axis0). Describe those same bytes to PTOAS.
 static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, const ir::ExprPtr& operand,
-                                               int64_t pitch, int64_t valid_rows, int64_t valid_cols,
-                                               const std::string& name) {
+                                               const ir::MxWorkspaceShape& shape, const std::string& name) {
   const auto tile = As<ir::TileType>(operand->GetType());
   // A singleton vector can have a padded physical pitch. The reshape must
   // describe all bytes of the emitted allocation, including this padding.
   const auto physical = codegen::ExtractTileTypeInfo(*tile);
   const int64_t elements = physical.rows * physical.cols;
+  INTERNAL_CHECK_SPAN(elements >= shape.required_elements, operand->span_)
+      << "Internal error: TQUANT workspace descriptor exceeds its backing tile";
+  int64_t pitch = shape.cols;
+  int64_t valid_rows = shape.valid_rows;
+  int64_t valid_cols = shape.valid_cols;
   // A partial final pitch may contain the tail of the last vector load.
   // TQUANT derives its pitch from the source, so expose all available bytes.
-  if (pitch == 0 || elements % pitch != 0) {
+  if (shape.rows == 1 || elements % pitch != 0) {
     pitch = elements;
     valid_cols *= valid_rows;
     valid_rows = 1;
@@ -1546,16 +1551,11 @@ static std::string MakeTQuantMxCodegenPTO(const CallPtr& op, codegen::CodegenBas
   auto src_view = EmitStaticValidTileView(codegen, op->args_[0], "tquant_src_static");
   const int group_axis = op->GetKwarg<int>("group_axis", 1);
   const auto source = As<ir::TileType>(op->args_[0]->GetType());
-  const auto valid = ir::GetValidShape(source);
-  const int64_t rows = As<ir::ConstInt>(valid[0])->value_;
-  const int64_t cols = As<ir::ConstInt>(valid[1])->value_;
-  const int64_t pitch = group_axis == 0 ? As<ir::ConstInt>(source->shape_[1])->value_ : 0;
-  const int64_t scratch_rows = group_axis == 0 ? rows / 32 : 1;
-  const int64_t scratch_cols = group_axis == 0 ? cols : rows * (cols / 32);
-  auto max_view =
-      EmitMxWorkspaceView(codegen, op->args_[1], pitch, scratch_rows, scratch_cols, "tquant_max_static");
-  auto scaling_view =
-      EmitMxWorkspaceView(codegen, op->args_[2], pitch, scratch_rows, scratch_cols, "tquant_scaling_static");
+  const auto algorithm = op->GetKwarg<std::string>("quant_scale_alg", "ocp");
+  const auto geometry = ir::GetMxQuantGeometry(source, group_axis, algorithm,
+                                               op->GetKwarg<bool>("canonical_axis1", false), op->span_);
+  auto max_view = EmitMxWorkspaceView(codegen, op->args_[1], geometry.amax, "tquant_max_static");
+  auto scaling_view = EmitMxWorkspaceView(codegen, op->args_[2], geometry.scaling, "tquant_scaling_static");
   auto dst_view = EmitStaticValidTileView(codegen, outs[0].var, "tquant_dst_static");
   auto scale_view = EmitStaticValidTileView(codegen, outs[1].var, "tquant_exp_static");
 
@@ -1568,7 +1568,7 @@ static std::string MakeTQuantMxCodegenPTO(const CallPtr& op, codegen::CodegenBas
       << ", " << scaling_view.type << ") {quant_type = #pto<quant_type "
       << (dtype == DataType::FP4E2M1X2 ? "MXFP4_E2M1" : "MXFP8") << ">, grpAxis = #pto<mx_group_axis axis"
       << group_axis << ">";
-  if (op->GetKwarg<std::string>("quant_scale_alg", "ocp") == "nv") {
+  if (algorithm == "nv") {
     oss << ", quantScaleAlg = #pto<quant_scale_alg nv>";
   }
   if (op->GetKwarg<bool>("interleave", false)) oss << ", interleave = true";

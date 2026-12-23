@@ -34,7 +34,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/type.h"
-#include "src/ir/op/quant_mx_utils.h"
+#include "src/ir/op/quant_mx_workspace.h"
 #include "src/ir/transforms/lower_composite/lower_composite_builder.h"
 #include "src/ir/transforms/lower_composite/lower_composite_rules.h"
 
@@ -285,53 +285,23 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
       << "Internal error: tile.tquant_mx lowering requires positive source dimensions";
   INTERNAL_CHECK_SPAN((group_axis == 1 && cols % 32 == 0) || (group_axis == 0 && rows % 32 == 0), span)
       << "Internal error: tile.tquant_mx source is not divisible by its group axis";
-  const int64_t group_rows = group_axis == 0 ? rows / 32 : rows;
-  const int64_t group_cols = group_axis == 0 ? cols : cols / 32;
-  INTERNAL_CHECK_SPAN(group_rows <= std::numeric_limits<int64_t>::max() / group_cols, span)
-      << "Internal error: tile.tquant_mx scale-group count overflows int64";
-  const int64_t groups = group_rows * group_cols;
-
-  auto make_dim = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
-  auto make_shape = [&](int64_t dim0, int64_t dim1) {
-    return std::make_shared<MakeTuple>(std::vector<ExprPtr>{make_dim(dim0), make_dim(dim1)}, span);
-  };
-  auto bind_typed_create = [&](const std::string& name, int64_t physical_rows, int64_t physical_cols,
-                               int64_t valid_rows, int64_t valid_cols, DataType dtype, TileLayout slayout,
-                               int64_t fractal = 512, TileLayout blayout = TileLayout::row_major) {
-    auto shape = make_shape(physical_rows, physical_cols);
-    std::vector<std::pair<std::string, std::any>> create_kwargs = {{"dtype", dtype},
-                                                                   {"target_memory", MemorySpace::Vec}};
-    auto created = As<Call>(reg.Create("tile.create", {shape}, create_kwargs, span));
+  const auto algorithm = call->GetKwarg<std::string>("quant_scale_alg", "ocp");
+  const auto geometry = GetMxQuantGeometry(src_tile, group_axis, algorithm, /*canonical_axis1=*/false, span);
+  auto create_workspace = [&](const std::string& name, const MxWorkspaceShape& shape) {
+    auto created =
+        As<Call>(reg.Create("tile.create", {MxShape(shape.rows, shape.cols, span)},
+                            {{"dtype", src_tile->dtype_}, {"target_memory", MemorySpace::Vec}}, span));
     INTERNAL_CHECK_SPAN(created, span) << "Internal error: tile.create did not produce a Call";
     TileView view;
-    view.valid_shape = {make_dim(valid_rows), make_dim(valid_cols)};
-    view.blayout = blayout;
-    view.slayout = slayout;
-    view.fractal = fractal;
-    auto type =
-        std::make_shared<TileType>(std::vector<ExprPtr>{make_dim(physical_rows), make_dim(physical_cols)},
-                                   dtype, std::nullopt, view, MemorySpace::Vec);
+    view.valid_shape = {MxDimension(shape.valid_rows, span), MxDimension(shape.valid_cols, span)};
+    auto type = std::make_shared<TileType>(As<TileType>(created->GetType())->shape_, src_tile->dtype_,
+                                           std::nullopt, view, MemorySpace::Vec);
     auto typed_create =
         std::make_shared<Call>(created->op_, created->args_, created->kwargs_, created->attrs_, type, span);
     return b.Bind(name, typed_create, span);
   };
-
-  // Axis1 uses the legacy-flat exponent branch so FP32, FP16, and BF16 all
-  // remain supported by the pinned PTO-ISA. Axis0 uses canonical [M/32,N].
-  const int64_t aux_rows = group_axis == 0 ? group_rows : 1;
-  const int64_t aux_cols = group_axis == 0 ? group_cols : groups;
-  const std::string algorithm = call->GetKwarg<std::string>("quant_scale_alg", "ocp");
-  const auto workspace = GetMxWorkspaceElements(src_tile->dtype_, group_axis, rows, cols, rows, cols,
-                                                /*canonical=*/false, algorithm == "nv", span);
-  auto allocate_workspace = [&](const std::string& name, int64_t elements) {
-    // Keep the axis0 source pitch. Extra physical rows back the final vector load.
-    const int64_t physical_cols = group_axis == 0 ? aux_cols : elements;
-    const int64_t physical_rows = 1 + (elements - 1) / physical_cols;
-    return bind_typed_create(name, physical_rows, physical_cols, aux_rows, aux_cols, src_tile->dtype_,
-                             TileLayout::none_box);
-  };
-  auto max_tile = allocate_workspace("tq_max", workspace.maxima);
-  auto scaling_tile = allocate_workspace("tq_scaling", workspace.scaling);
+  auto max_tile = create_workspace("tq_max", geometry.amax);
+  auto scaling_tile = create_workspace("tq_scaling", geometry.scaling);
 
   INTERNAL_CHECK_SPAN(
       public_dst_type->dtype_ == DataType::FP8E4M3FN || public_dst_type->dtype_ == DataType::FP4E2M1X2, span)
@@ -361,7 +331,7 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
         b.Bind("tq_quant", reg.Create("tile.reinterpret_view", {raw_dst}, {{"dtype", dtype}}, span), span);
   }
 
-  auto exp_tile = PackMxExponent(raw_exp, group_rows, group_cols, group_axis, packed_b,
+  auto exp_tile = PackMxExponent(raw_exp, geometry.group_rows, geometry.group_cols, group_axis, packed_b,
                                  public_scale_type->memref_, b, span);
   return std::make_shared<MakeTuple>(std::vector<ExprPtr>{dst_tile, exp_tile}, span);
 }
