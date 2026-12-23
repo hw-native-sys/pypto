@@ -119,7 +119,7 @@ def _require_device_tensor_owner(worker: Any, arg: Any) -> None:
 
 @cache
 def _modules() -> tuple[Any, Any, Any]:
-    """Import and cache runtime modules on first ``make_tensor_arg`` call.
+    """Import and cache runtime modules on first use.
 
     The imports stay inside this function so importing pypto never requires
     simpler (only available in the runtime environment). ``functools.cache``
