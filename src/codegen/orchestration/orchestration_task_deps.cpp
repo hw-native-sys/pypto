@@ -72,7 +72,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
     void VisitStmt_(const AssignStmtPtr& assign) override {
       RecordDefinition(assign->var_.get());
-      if (cg_.has_resource_deps_) definitions_[assign->var_.get()] = assign->value_;
+      if (cg_.has_resource_deps_) definitions_[assign->var_.get()] = {assign->value_};
       auto tuple_key_it = cg_.tuple_var_to_key_.find(assign->var_.get());
       if (tuple_key_it != cg_.tuple_var_to_key_.end()) {
         auto elements_it = cg_.tuple_var_to_elements_.find(tuple_key_it->second);
@@ -87,13 +87,14 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
     void VisitStmt_(const ForStmtPtr& loop) override {
       IRVisitor::VisitStmt_(loop);
-      if (!cg_.has_resource_deps_ || transform_utils::EvalConstTripCount(loop).value_or(0) <= 0) return;
+      if (!cg_.has_resource_deps_) return;
+      const auto trips = transform_utils::EvalConstTripCount(loop).value_or(0);
+      if (trips <= 0) return;
       for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
         const auto& arg = loop->iter_args_[i];
-        definitions_[loop->return_vars_[i].get()] = loop->body_->yield_values_[i];
-        // Only after the loop can untouched array slots be read from the seed.
-        // A scalar carry inside the body may have a different producer on every iteration.
-        if (As<ArrayType>(arg->GetType())) definitions_[arg.get()] = arg->initValue_;
+        const auto* array_arg = As<ArrayType>(arg->GetType()) ? arg.get() : nullptr;
+        definitions_[loop->return_vars_[i].get()] = {loop->body_->yield_values_[i], array_arg};
+        if (trips == 1 && array_arg) definitions_[arg.get()] = {arg->initValue_};
       }
     }
 
@@ -112,25 +113,38 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
     }
 
    private:
-    ExprPtr Source(ExprPtr value) const {
-      while (auto var = AsVarLike(value)) {
-        auto it = definitions_.find(var.get());
-        if (it == definitions_.end()) return nullptr;
-        value = it->second;
-      }
-      return value;
-    }
+    struct Definition {
+      ExprPtr value;
+      const IterArg* array_arg = nullptr;
+    };
 
     // Reject only definite non-kernel endpoints. Simpler checks the actual TaskId
     // at control-flow joins and when a dynamic write may have replaced a slot.
     void CheckResource(const ExprPtr& dep) {
-      auto value = Source(dep);
+      // Only an untouched slot of this loop result can be traced to its seed.
+      // A value written from another slot may come from a previous iteration.
+      const IterArg* array_arg = nullptr;
+      auto source = [&](ExprPtr value) -> ExprPtr {
+        while (auto var = AsVarLike(value)) {
+          if (var.get() == array_arg) {
+            value = array_arg->initValue_;
+            array_arg = nullptr;
+            continue;
+          }
+          auto it = definitions_.find(var.get());
+          if (it == definitions_.end()) return nullptr;
+          if (it->second.array_arg) array_arg = it->second.array_arg;
+          value = it->second.value;
+        }
+        return value;
+      };
+      auto value = source(dep);
       ExprPtr index;
       std::unordered_set<int64_t> overwritten;
       while (value) {
         if (auto item = As<TupleGetItemExpr>(value)) {
-          value = Source(item->tuple_);
-          if (auto tuple = As<MakeTuple>(value)) value = Source(tuple->elements_.at(item->index_));
+          value = source(item->tuple_);
+          if (auto tuple = As<MakeTuple>(value)) value = source(tuple->elements_.at(item->index_));
           continue;
         }
         if (auto submit = As<Submit>(value)) {
@@ -164,7 +178,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
         } else {
           return;
         }
-        value = Source(call->args_[0]);
+        value = source(call->args_[0]);
       }
       needs_resource_filter = true;
     }
@@ -198,7 +212,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
     }
 
     const OrchestrationStmtCodegen& cg_;
-    std::unordered_map<const Var*, ExprPtr> definitions_;
+    std::unordered_map<const Var*, Definition> definitions_;
     std::vector<const RuntimeScopeStmt*> scope_stack_;
   };
 

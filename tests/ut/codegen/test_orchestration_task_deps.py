@@ -1857,6 +1857,34 @@ def test_empty_spmd_completion_is_filtered_only_for_resources(tmp_path, ascend_b
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("seed", ["task_invalid()", "task_dummy(deps=[])"])
+def test_resource_dep_shifted_across_iterations(ascend_backend, seed):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            slots[0] = pl.system.{seed}
+            for _i in pl.range(2):
+                (), tid = pl.spmd_submit(self.kernel, x, core_num=n)
+                slots[1] = slots[0]
+                slots[0] = tid
+            _ = pl.submit(self.kernel, x, resource_deps=[slots[1]])
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        code = _generate_orch_code(result)
+    assert "empty_spmd_task_ids" in code
+    assert "rt_submit_task_with_resource_deps(" in code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_resource_deps_ignore_unrelated_empty_launch(ascend_backend):
     @pl.program
     class Program:
