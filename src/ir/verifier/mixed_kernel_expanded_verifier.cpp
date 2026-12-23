@@ -394,9 +394,10 @@ void VerifyCrossCorePipeSetup(const FunctionPtr& func, std::vector<Diagnostic>& 
   const std::string prefix = (aic ? "AIC function '" : "AIV function '") + func->name_ + "' ";
   const std::string init = aic ? "system.aic_initialize_pipe" : "system.aiv_initialize_pipe";
   for (const auto& [id, pipe] : pipes) {
+    const auto suffix = " for pipe id " + std::to_string(id);
     auto error = [&](const std::string& message) {
-      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                               prefix + message + " for pipe id " + std::to_string(id), func->span_);
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0, prefix + message + suffix,
+                               func->span_);
     };
     if (pipe.has_gm_initializer && (pipe.has_tile_initializer || pipe.HasCrossCoreOps())) {
       error("cannot share a GM FIFO with a Tile pipe");

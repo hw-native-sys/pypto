@@ -269,7 +269,7 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 - `slot_num`：环形缓冲深度——每个方向默认均为 `2`，且始终显式发射；可按 scope 覆盖（见下文）
 - `local_slot_num`：可选的 A2/A3 本地消费者深度；省略时使用 `slot_num`
 - `buffer_size`：指定本地深度时为 `slot_size * local_slot_num`，否则为 `slot_size * slot_num`
-- buffer 名称：`<func>_c2v_slot_buffer` / `<func>_v2c_slot_buffer`
+- 自动缓冲区使用 `<func>_c2v_slot_buffer` 或 `<func>_v2c_slot_buffer`。如果消费端已预留同名缓冲区，编译器会为自动预留和对端导入的名称添加相同的首个可用后缀（`_1`、`_2` 等）。
 - reserve-buffer 的 `base`：插入时统一使用 `AUTO`，随后由 `AllocateMemoryAddr` 解析成显式地址
 
 当默认管道两个方向的 tile 大小不同时，两个方向共用较大的 `slot_size`。较小的 tile 会在槽位中留出未用空间。

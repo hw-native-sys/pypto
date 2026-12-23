@@ -501,6 +501,16 @@ struct PipeMetadataCollector {
   CrossCorePipes& pipes;
   bool has_reserve = false;
   bool has_import = false;
+  std::set<std::string> reserved_names{};
+
+  // A peer import identifies its reservation by consumer function and name, independently of the pipe ID.
+  [[nodiscard]] std::string UniqueBufferName(const std::string& preferred) const {
+    auto name = preferred;
+    for (int suffix = 1; reserved_names.count(name); ++suffix) {
+      name = preferred + "_" + std::to_string(suffix);
+    }
+    return name;
+  }
 
   void Visit(const std::vector<StmtPtr>& stmts, bool top_level) {
     for (const auto& stmt : stmts) {
@@ -510,8 +520,9 @@ struct PipeMetadataCollector {
       }
       const auto call = transform_utils::GetCallFromStmt(stmt);
       if (!call) continue;
-      if (top_level && IsOp(call, "system.reserve_buffer")) {
-        has_reserve = true;
+      if (IsOp(call, "system.reserve_buffer")) {
+        reserved_names.insert(call->GetKwarg<std::string>("name", ""));
+        has_reserve |= top_level;
       } else if (top_level && IsOp(call, "system.import_peer_buffer")) {
         has_import = true;
       } else if (op_predicates::IsInitializePipe(call)) {
@@ -610,8 +621,10 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
                                            std::optional<int> local_slot_num_override,
                                            bool explicit_c2v_layout, const Span& span) {
   CrossCorePipes pipes;
-  CollectCrossCorePipeMetadata(aic_stmts, pipes);
-  CollectCrossCorePipeMetadata(aiv_stmts, pipes);
+  PipeMetadataCollector aic{pipes};
+  PipeMetadataCollector aiv{pipes};
+  aic.Visit(aic_stmts, true);
+  aiv.Visit(aiv_stmts, true);
   const auto& combined = pipes[kAutoPipeId];
   if (!combined.HasCrossCoreOps()) return {};
   CHECK_SPAN(!combined.has_gm_initializer, span)
@@ -700,7 +713,8 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   };
 
   if (dir_mask & core_affinity::kDirMaskV2C) {
-    const auto v2c_name = BuildPipeBufferName(func_name, core_affinity::PipeDirection::V2C);
+    const auto v2c_name =
+        aic.UniqueBufferName(BuildPipeBufferName(func_name, core_affinity::PipeDirection::V2C));
     auto v2c_reserve = CreateReserveBuffer(v2c_name, buffer_size, span);
     aic_v2c_reserve_var = std::make_shared<Var>(v2c_name, v2c_reserve->GetType(), span);
     setup.aic_stmts.push_back(std::make_shared<AssignStmt>(aic_v2c_reserve_var, v2c_reserve, span));
@@ -710,7 +724,8 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   }
 
   if (dir_mask & core_affinity::kDirMaskC2V) {
-    const auto c2v_name = BuildPipeBufferName(func_name, core_affinity::PipeDirection::C2V);
+    const auto c2v_name =
+        aiv.UniqueBufferName(BuildPipeBufferName(func_name, core_affinity::PipeDirection::C2V));
     auto c2v_reserve = CreateReserveBuffer(c2v_name, buffer_size, span);
     aiv_c2v_reserve_var = std::make_shared<Var>(c2v_name, c2v_reserve->GetType(), span);
     setup.aiv_stmts.push_back(std::make_shared<AssignStmt>(aiv_c2v_reserve_var, c2v_reserve, span));

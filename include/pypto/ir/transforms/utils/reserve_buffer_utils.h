@@ -13,10 +13,9 @@
 #define PYPTO_IR_TRANSFORMS_UTILS_RESERVE_BUFFER_UTILS_H_
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
-#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -100,50 +99,47 @@ inline ReserveBufferResolution ResolveReserveBufferBases(const FunctionPtr& func
 
   const MemorySpace reserve_space = GetReserveBufferMemorySpace(func);
 
-  std::unordered_map<MemorySpace, uint64_t> next_base_by_space;
-  std::unordered_map<MemorySpace, std::map<uint64_t, uint64_t>> reserved_ranges_by_space;
+  // A generated AUTO reservation may precede a user-specified fixed range. Collect all fixed
+  // ranges first so placement can skip them without moving any explicit base.
+  std::vector<std::pair<uint64_t, uint64_t>> fixed_ranges;
   for (const auto& reserve : collector.GetReserveBuffers()) {
-    uint64_t resolved_base = 0;
-    auto& next_base = next_base_by_space[reserve_space];
-    if (reserve.base >= 0) {
-      resolved_base = static_cast<uint64_t>(reserve.base);
-    } else {
-      resolved_base = next_base;
-    }
-
-    INTERNAL_CHECK_SPAN(resolved_base <= static_cast<uint64_t>(std::numeric_limits<int>::max()), func->span_)
-        << "resolved reserve_buffer base out of int range in function '" << func->name_
-        << "': " << resolved_base;
-    resolution.resolved_bases[reserve.call] = static_cast<int64_t>(resolved_base);
-
-    const uint64_t buffer_end =
-        policy.AlignAddress(resolved_base + static_cast<uint64_t>(reserve.size), reserve_space);
-    auto& reserved_ranges = reserved_ranges_by_space[reserve_space];
-    auto next_it = reserved_ranges.lower_bound(resolved_base);
-    auto overlaps = [&](const std::pair<const uint64_t, uint64_t>& range) {
-      return resolved_base < range.second && range.first < buffer_end;
-    };
-    INTERNAL_CHECK_SPAN(next_it == reserved_ranges.end() || !overlaps(*next_it), func->span_)
-        << "overlapping reserve_buffer ranges in function '" << func->name_ << "': [" << resolved_base << ", "
-        << buffer_end << ") overlaps with [" << next_it->first << ", " << next_it->second << ")";
-    if (next_it != reserved_ranges.begin()) {
-      auto prev_it = std::prev(next_it);
-      INTERNAL_CHECK_SPAN(!overlaps(*prev_it), func->span_)
-          << "overlapping reserve_buffer ranges in function '" << func->name_ << "': [" << resolved_base
-          << ", " << buffer_end << ") overlaps with [" << prev_it->first << ", " << prev_it->second << ")";
-    }
-    reserved_ranges.emplace(resolved_base, buffer_end);
-
-    next_base = std::max(next_base, buffer_end);
-
-    // `reserved_end` is a max-END, not a free list: a reserve buffer placed high (e.g. base = 40 KB in a
-    // 64 KB space) makes reused buffers start above its end, even though [0, 40 KB) is free. This matches
-    // AllocateMemoryAddr's own placement (parity), so it is not a regression — but the capacity gate now
-    // makes it observable as a merge decision under pressure. A packed free-list would be a separate change
-    // to BOTH passes.
-    auto& reserved_end = resolution.reserved_end_by_space[reserve_space];
-    reserved_end = std::max(reserved_end, buffer_end);
+    if (reserve.base < 0) continue;
+    const auto base = static_cast<uint64_t>(reserve.base);
+    fixed_ranges.emplace_back(base,
+                              policy.AlignAddress(base + static_cast<uint64_t>(reserve.size), reserve_space));
   }
+  std::sort(fixed_ranges.begin(), fixed_ranges.end());
+  for (std::size_t i = 1; i < fixed_ranges.size(); ++i) {
+    const auto& prev = fixed_ranges[i - 1];
+    const auto& curr = fixed_ranges[i];
+    INTERNAL_CHECK_SPAN(prev.second <= curr.first, func->span_)
+        << "overlapping reserve_buffer ranges in function '" << func->name_ << "': [" << prev.first << ", "
+        << prev.second << ") overlaps with [" << curr.first << ", " << curr.second << ")";
+  }
+
+  // Keep the declaration-order cursor so existing placements (including gaps before later fixed
+  // ranges) stay unchanged. Each fixed range can be passed at most once as the cursor advances.
+  uint64_t next_base = 0;
+  auto fixed = fixed_ranges.begin();
+  for (const auto& reserve : collector.GetReserveBuffers()) {
+    uint64_t base = reserve.base < 0 ? next_base : static_cast<uint64_t>(reserve.base);
+    const auto size = static_cast<uint64_t>(reserve.size);
+    uint64_t end = policy.AlignAddress(base + size, reserve_space);
+    if (reserve.base < 0) {
+      while (fixed != fixed_ranges.end() && fixed->first < end) {
+        base = std::max(base, fixed->second);
+        end = policy.AlignAddress(base + size, reserve_space);
+        ++fixed;
+      }
+    }
+    INTERNAL_CHECK_SPAN(base <= static_cast<uint64_t>(std::numeric_limits<int>::max()), func->span_)
+        << "resolved reserve_buffer base out of int range in function '" << func->name_ << "': " << base;
+    resolution.resolved_bases[reserve.call] = static_cast<int64_t>(base);
+    next_base = std::max(next_base, end);
+  }
+
+  // MemoryReuse and AllocateMemoryAddr both start normal allocations above the highest reserved end.
+  resolution.reserved_end_by_space[reserve_space] = next_base;
 
   return resolution;
 }

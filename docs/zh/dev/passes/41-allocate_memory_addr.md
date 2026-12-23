@@ -59,8 +59,9 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 ## 算法
 
 1. **收集 MemRef**：遍历函数，收集唯一分配身份及其 view。
-2. **解析 reserve_buffer**：为 AUTO 预留区分配显式 base，并把这些范围从普通
-   放置中排除。
+2. **解析 reserve_buffer** 时先检查固定地址区间是否重叠。按声明顺序处理预留区，
+   将每个 `AUTO` 缓冲区放到下一个可用的对齐地址，并避开所有固定地址区间，
+   包括后面声明的区间。普通分配从所有预留区的最大结束地址开始。
 3. **选择放置**：
    - `PYPTO`：按名称排序 MemRef，并顺序分配对齐地址。
    - `DSA_RP`：构建下述进程内问题并运行 canonical greedy。

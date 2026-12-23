@@ -107,6 +107,7 @@ class CrossCoreSplitCollector : public IRVisitor {
   [[nodiscard]] std::optional<SplitMode> GetInferredMode() const { return inferred_mode_; }
   [[nodiscard]] bool HasFixpipe() const { return has_fixpipe_; }
   [[nodiscard]] bool HasRowSplitGmEntry() const { return has_row_split_gm_entry_; }
+  [[nodiscard]] bool HasUnsplitTileTransfer() const { return has_unsplit_tile_transfer_; }
 
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
@@ -123,6 +124,7 @@ class CrossCoreSplitCollector : public IRVisitor {
   std::optional<SplitMode> inferred_mode_;
   bool has_fixpipe_ = false;
   bool has_row_split_gm_entry_ = false;
+  bool has_unsplit_tile_transfer_ = false;
 
   void ConsiderCall(const CallPtr& call) {
     has_fixpipe_ |= call && call->HasKwarg("acc_push_epilogue");
@@ -133,7 +135,10 @@ class CrossCoreSplitCollector : public IRVisitor {
     if (!call || !call->op_ || !IsCrossCoreSplitOp(call->op_)) return;
 
     auto mode = SplitModeFromInt(call->GetKwarg<int>("split", 0));
-    if (!mode.has_value()) return;
+    if (!mode.has_value()) {
+      has_unsplit_tile_transfer_ = true;
+      return;
+    }
 
     if (!inferred_mode_.has_value()) {
       inferred_mode_ = mode;
@@ -855,6 +860,10 @@ Pass SplitVectorKernel() {
           continue;
         }
         if (func->func_type_ == FunctionType::AIV && collector.HasRowSplitGmEntry()) {
+          // This path bypasses both the native C2V lane guard and the GM-backed empty-lane replay.
+          CHECK_SPAN(!collector.HasUnsplitTileTransfer(), func->span_)
+              << "Row-split GM FIFO entries dispatch both AIV lanes, but only one lane should send or "
+                 "consume an unsplit Tile. Use explicit pl.split_aiv regions for the two transfers.";
           // Both lanes execute the authored body; the FIFO already offsets each lane's GM view.
           auto dual = MutableCopy(func);
           dual->attrs_ = WithSplitAttrs(func, SplitMode::None, false);

@@ -65,8 +65,10 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 
 1. **Collect MemRefs**: Traverse the function and collect unique allocation
    identities and their views.
-2. **Resolve reserve buffers**: Assign explicit bases to AUTO reservations and
-   exclude their ranges from ordinary placement.
+2. **Resolve reserve buffers** by checking fixed ranges for overlap first.
+   Walk reservations in declaration order and place each `AUTO` buffer at the
+   next aligned address that avoids all fixed ranges, including those declared
+   later. Ordinary allocations start above the highest reserved end.
 3. **Select placement**:
    - `PYPTO`: sort MemRefs by name and allocate sequential aligned addresses.
    - `DSA_RP`: build the in-memory problem described below and run canonical

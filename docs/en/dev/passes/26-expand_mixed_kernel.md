@@ -329,7 +329,7 @@ Explicit Tile pipes require matching initialization on both peers. The pass pres
 - `slot_num`: ring depth — `2` by default, in every direction; always emitted explicitly; overridable per scope (see below)
 - `local_slot_num`: optional A2/A3 local consumer depth; omission uses `slot_num`
 - `buffer_size`: `slot_size * local_slot_num` when supplied, otherwise `slot_size * slot_num`
-- buffer names: `<func>_c2v_slot_buffer` / `<func>_v2c_slot_buffer`
+- Automatic buffers use `<func>_c2v_slot_buffer` or `<func>_v2c_slot_buffer`. If the consumer already reserves that name, the pass appends the first available suffix (`_1`, `_2`, …) to both the reservation and its peer import.
 - reserve-buffer base: `AUTO` on insertion, then resolved to an explicit address by `AllocateMemoryAddr`
 
 When the two directions of the default pipe use different tile sizes, both use the larger `slot_size`. Smaller tiles leave unused bytes in each slot.

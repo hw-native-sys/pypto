@@ -158,6 +158,33 @@ def test_allocate_memory_addr_resolves_auto_reserve_buffer_before_tiles():
     ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
 
 
+def test_allocate_memory_addr_auto_buffers_skip_fixed_ranges():
+    """Keep available space before a later fixed buffer and skip conflicts in address order."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self):
+            _first = pl.reserve_buffer(name="first", size=512)
+            _second = pl.reserve_buffer(name="second", size=1024)
+            _upper = pl.reserve_buffer(name="upper", size=512, base=1536)
+            _lower = pl.reserve_buffer(name="lower", size=512, base=512)
+            _last = pl.reserve_buffer(name="last", size=512)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self):
+            _first = pl.reserve_buffer(name="first", size=512, base=0)
+            _second = pl.reserve_buffer(name="second", size=1024, base=2048)
+            _upper = pl.reserve_buffer(name="upper", size=512, base=1536)
+            _lower = pl.reserve_buffer(name="lower", size=512, base=512)
+            _last = pl.reserve_buffer(name="last", size=512, base=3072)
+
+    After = passes.allocate_memory_addr()(passes.init_mem_ref()(Before))
+    ir.assert_structural_equal(After, Expected)
+
+
 def test_allocate_memory_addr_rejects_overlapping_reserve_buffer_ranges():
     """Explicit reserve_buffer bases must not overlap previously reserved ranges."""
 
@@ -165,7 +192,7 @@ def test_allocate_memory_addr_rejects_overlapping_reserve_buffer_ranges():
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
         def main(self):
-            _first_buf = pl.reserve_buffer(name="first_slot_buffer", size=4096)
+            _first_buf = pl.reserve_buffer(name="first_slot_buffer", size=4096, base=0)
             _overlap_buf = pl.reserve_buffer(name="overlap_slot_buffer", size=1024, base=2048)
 
     with pytest.raises(

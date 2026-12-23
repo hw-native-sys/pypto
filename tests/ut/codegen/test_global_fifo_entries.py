@@ -163,6 +163,108 @@ def test_gm_fifo_cannot_share_automatic_tile_pipe_id():
 
 
 @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+def test_row_split_gm_fifo_rejects_unsplit_c2v_pop(arch):
+    """The automatic C2V payload must stay on AIV0 while both lanes write the GM entry."""
+
+    @pl.program
+    class Transfer:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            fifo: pl.Tensor[[64, 512], pl.BF16],
+            q: pl.Tensor[[32, 512], pl.BF16],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        ):
+            pl.aiv_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+            pl.aic_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+            entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+            data = pl.tile.full([16, 512], dtype=pl.BF16, value=1.0)
+            written = pl.tile.store(data, [0, 0], entry)
+            pl.tpush_gm_entry_to_aic(written, split=1, id=2)
+            recv = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+            kv = pl.tile.create([32, 512], pl.BF16, target_memory=pl.Mem.Mat)
+            kv = pl.tile.gather_row(kv, recv, [0, 0], [0, 0], [32, 512])
+            pl.tfree_gm_entry_to_aiv(recv)
+            qt = pl.tile.load(q, [0, 0], [32, 512], target_memory=pl.Mem.Mat)
+            raw = pl.matmul(qt, pl.tile.transpose_view(kv))
+            vec = pl.tile.move(raw, target_memory=pl.Mem.Vec)
+            pl.tile.store(vec, [0, 0], out)
+
+    with pytest.raises(ValueError, match="Row-split GM FIFO.*unsplit Tile.*split_aiv"):
+        _generate(Transfer, arch)
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+def test_row_split_gm_fifo_rejects_unsplit_v2c_push(arch):
+    """Even a manually initialized Tile pipe cannot carry a full payload from both lanes."""
+
+    @pl.program
+    class Transfer:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            fifo: pl.Tensor[[64, 512], pl.BF16],
+            q: pl.Tensor[[32, 512], pl.BF16],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        ):
+            pl.aiv_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+            pl.aic_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+            local = pl.reserve_buffer(name="manual", size=65536, base=pl.AUTO)
+            peer = pl.import_peer_buffer(name="manual", peer_func="")
+            pl.aic_initialize_pipe(pl.const(0, pl.INT32), local, dir_mask=2, slot_size=32768, slot_num=2)
+            pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=32768, slot_num=2)
+            lane = pl.tile.get_subblock_idx()
+            entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+            data = pl.tile.load(q, [lane * 16, 0], [16, 512], target_memory=pl.Mem.Vec)
+            written = pl.tile.store(data, [0, 0], entry)
+            pl.tpush_gm_entry_to_aic(written, split=1, id=2)
+            recv = pl.tpop_gm_entry_from_aiv(shape=[32, 512], dtype=pl.BF16, split=1, id=2)
+            kv = pl.tile.create([32, 512], pl.BF16, target_memory=pl.Mem.Mat)
+            kv = pl.tile.gather_row(kv, recv, [0, 0], [0, 0], [32, 512])
+            pl.tfree_gm_entry_to_aiv(recv)
+            vec = pl.tile.load(q, [0, 0], [32, 512], target_memory=pl.Mem.Vec)
+            pl.tpush_to_aic(vec, split=0)
+            qt: pl.Tile[[32, 512], pl.BF16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
+            raw = pl.matmul(qt, pl.tile.transpose_view(kv))
+            pl.tfree_to_aiv(qt)
+            pl.tile.store(raw, [0, 0], out)
+
+    with pytest.raises(ValueError, match="Row-split GM FIFO.*unsplit Tile.*split_aiv"):
+        _generate(Transfer, arch)
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.ptoas_compile
+def test_automatic_tile_pipe_preserves_manual_buffer_name_and_base(arch, tmp_path):
+    """Pipe 4 owns both the default buffer name and the first 4096 bytes of L1."""
+
+    @pl.program
+    class Transfer:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self):
+            pl.func_attr({"slot_num": 1})
+            local = pl.reserve_buffer(name="main_v2c_slot_buffer", size=4096, base=0)
+            peer = pl.import_peer_buffer(name="main_v2c_slot_buffer", peer_func="")
+            pl.aic_initialize_pipe(pl.const(0, pl.INT32), local, dir_mask=2, slot_size=2048, slot_num=2, id=4)
+            pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=2048, slot_num=2, id=4)
+            large = pl.tile.full([32, 32], dtype=pl.FP16, value=1.0)
+            small = pl.tile.full([16, 16], dtype=pl.FP16, value=1.0)
+            pl.tpush_to_aic(large, split=0, id=4)
+            pl.tpush_to_aic(small, split=0)
+            manual: pl.Tile[[32, 32], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=4)
+            auto: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
+            pl.tfree_to_aiv(auto)
+            pl.tfree_to_aiv(manual)
+
+    mlir = _generate(Transfer, arch)
+    for name, size, base in (("main_v2c_slot_buffer", 4096, 0), ("main_v2c_slot_buffer_1", 512, 4096)):
+        assert re.search(rf'pto.reserve_buffer {{name = "{name}", size = {size}, [^\n]*base = {base}}}', mlir)
+        assert f'pto.import_reserved_buffer {{name = "{name}", peer_func = @main_aic}}' in mlir
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "manual_and_auto", str(tmp_path))
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
 @pytest.mark.ptoas_compile
 def test_c2v_global_entry(arch, tmp_path):
     @pl.program
