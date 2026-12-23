@@ -20,12 +20,14 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
+#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/analyzer.h"
@@ -396,7 +398,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     const std::vector<MemRefWithSpace>& memrefs, const ReserveBufferResolution& reserve_resolution,
     const MemoryAllocatorPolicy& policy, const std::map<const Var*, uint64_t>& reserved_alloc_sizes,
     const RelativeMemRefOffsets& relative_offsets, const std::set<const Var*>& mx_bases,
-    const std::string& func_name) {
+    const std::string& func_name, std::unordered_map<MemorySpace, uint64_t>& high_water_by_space) {
   const ReservedEndBySpace& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
   // Group MemRefs by memory space
   std::unordered_map<MemorySpace, std::vector<MemRefPtr>> space_to_memrefs;
@@ -494,6 +496,8 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     // being constant. Reconstructing it downstream from the addressed tiles cannot
     // do either: a slot nobody binds leaves no MemRef to see, and a runtime slot
     // index leaves no constant to add up.
+    high_water_by_space[space] = footprint.HighWater();
+
     if (backend::BackendConfig::IsConfigured()) {
       const uint64_t limit = backend::GetBackend()->GetMemSize(space);
       const uint64_t used = footprint.HighWater();
@@ -535,7 +539,8 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
     const ReservedEndBySpace& reserved_end_by_space, const std::vector<MemRefWithSpace>& memrefs,
-    const RelativeMemRefOffsets& relative_offsets) {
+    const RelativeMemRefOffsets& relative_offsets,
+    std::unordered_map<MemorySpace, uint64_t>& high_water_by_space) {
   const dsa_adapter::AllocationPlan allocation_plan = dsa_adapter::BuildDsaAllocationPlan(func);
   if (allocation_plan.intervals.empty()) return {};
 
@@ -594,7 +599,93 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
                     "AllocateMemoryAddr");
   }
 
+  std::unordered_map<dsa::BufferId, uint64_t> buffer_sizes;
+  buffer_sizes.reserve(solved_problem.buffers.size());
+  for (const auto& buffer : solved_problem.buffers) {
+    buffer_sizes.emplace(buffer.id, buffer.size);
+  }
+  for (const auto& [old_memref, memory_space] : memrefs) {
+    if (memory_space == MemorySpace::DDR || !policy.ShouldAllocate(memory_space)) continue;
+    const auto buf_it = prepared.buffer_id_by_base.find(old_memref->base_.get());
+    if (buf_it == prepared.buffer_id_by_base.end()) continue;
+    const uint64_t* offset = result.solution->Find(buf_it->second);
+    const auto size_it = buffer_sizes.find(buf_it->second);
+    if (offset == nullptr || size_it == buffer_sizes.end()) continue;
+    uint64_t& hw = high_water_by_space[memory_space];
+    hw = std::max(hw, *offset + size_it->second);
+  }
+
   return dsa_adapter::BuildMemRefReplacements(prepared, *result.solution, memrefs, policy, relative_offsets);
+}
+
+ExprPtr ShiftByteOffsetExpr(const ExprPtr& offset, uint64_t shift) {
+  if (shift == 0 || !offset) return offset;
+  const int64_t signed_shift = static_cast<int64_t>(shift);
+  if (auto c = As<ConstInt>(offset)) {
+    const auto scalar = As<ScalarType>(c->GetType());
+    const DataType dtype = scalar ? scalar->dtype_ : DataType::INT64;
+    return std::make_shared<ConstInt>(c->value_ + signed_shift, dtype, c->span_);
+  }
+  if (auto add = As<Add>(offset)) {
+    if (auto lhs = As<ConstInt>(add->left_)) {
+      const auto scalar = As<ScalarType>(lhs->GetType());
+      const DataType dtype = scalar ? scalar->dtype_ : DataType::INDEX;
+      auto new_lhs = std::make_shared<ConstInt>(lhs->value_ + signed_shift, dtype, lhs->span_);
+      return std::make_shared<Add>(new_lhs, add->right_, DataType::INDEX, add->span_);
+    }
+  }
+  auto base = std::make_shared<ConstInt>(signed_shift, DataType::INDEX, Span::unknown());
+  return std::make_shared<Add>(base, offset, DataType::INDEX, Span::unknown());
+}
+
+/// Place L0A (MemorySpace::Left) allocations top-down when a function uses both
+/// MX LeftScale and RightScale. Hardware derives scale addresses as data_addr >> 4,
+/// while PTOAS models both ScaleLeft and ScaleRight in one SCALING address space;
+/// keeping L0A at the top of its 64 KB SRAM makes LeftScale disjoint from
+/// bottom-up RightScale without sacrificing any L0B capacity or adding syncs.
+void ShiftLeftTopDownForDisjointMxScale(const std::vector<MemRefWithSpace>& memrefs,
+                                        const ReserveBufferResolution& reserve_resolution,
+                                        const MemoryAllocatorPolicy& policy,
+                                        const std::unordered_map<MemorySpace, uint64_t>& high_water_by_space,
+                                        std::vector<std::pair<const MemRef*, MemRefPtr>>& memref_pairs) {
+  if (!backend::BackendConfig::IsConfigured()) return;
+  const auto* be = backend::GetBackend();
+  const uint64_t left_limit = be->GetMemSize(MemorySpace::Left);
+  if (left_limit == 0) return;
+
+  bool has_left_scale = false;
+  bool has_right_scale = false;
+  std::unordered_set<const MemRef*> left_old_memrefs;
+  for (const auto& [memref, space] : memrefs) {
+    if (space == MemorySpace::LeftScale) has_left_scale = true;
+    if (space == MemorySpace::RightScale) has_right_scale = true;
+    if (space == MemorySpace::Left) left_old_memrefs.insert(memref.get());
+  }
+  if (!has_left_scale || !has_right_scale || left_old_memrefs.empty()) return;
+
+  auto reserved_it = reserve_resolution.reserved_end_by_space.find(MemorySpace::Left);
+  if (reserved_it != reserve_resolution.reserved_end_by_space.end() && reserved_it->second > 0) return;
+
+  auto left_hw_it = high_water_by_space.find(MemorySpace::Left);
+  auto right_hw_it = high_water_by_space.find(MemorySpace::Right);
+  if (left_hw_it == high_water_by_space.end() || right_hw_it == high_water_by_space.end()) return;
+  const uint64_t left_hw = left_hw_it->second;
+  const uint64_t right_hw = right_hw_it->second;
+  if (left_hw == 0 || right_hw == 0 || left_hw >= left_limit) return;
+
+  const uint64_t align = std::max<uint64_t>({kMxFp8OperandAlignment, be->GetMemAlignment(MemorySpace::Left),
+                                             policy.AlignAddress(1, MemorySpace::Left)});
+  if (align == 0) return;
+  const uint64_t shift = ((left_limit - left_hw) / align) * align;
+  if (shift == 0) return;
+
+  for (auto& [old_ptr, new_memref] : memref_pairs) {
+    if (left_old_memrefs.count(old_ptr) == 0) continue;
+    new_memref = std::make_shared<MemRef>(new_memref->name_hint_, new_memref->base_,
+                                          ShiftByteOffsetExpr(new_memref->byte_offset_, shift),
+                                          new_memref->size_, new_memref->span_, new_memref->is_pinned_,
+                                          new_memref->slot_count_, new_memref->slot_index_);
+  }
 }
 
 /**
@@ -629,9 +720,10 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 
   // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
   std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
+  std::unordered_map<MemorySpace, uint64_t> high_water_by_space;
   if (planner == MemoryPlanner::DsaRP) {
-    memref_pairs =
-        PlanWithDsaRP(func, *policy, reserve_resolution.reserved_end_by_space, memrefs, relative_offsets);
+    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution.reserved_end_by_space, memrefs,
+                                 relative_offsets, high_water_by_space);
   } else {
     // Multi-slot compiler pools also reserve more than a single member window;
     // their full capacity survives reuse without acquiring pinned ownership.
@@ -645,10 +737,12 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
       const auto capacity = allocation_sizes.find(memory->base_.get());
       if (capacity != allocation_sizes.end()) reserved_sizes[memory->base_.get()] = capacity->second;
     }
-    memref_pairs =
-        AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
-                                memref_collectors::CollectMxFp8Bases(func->body_), func->name_);
+    memref_pairs = AllocateMemoryAddresses(
+        memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
+        memref_collectors::CollectMxFp8Bases(func->body_), func->name_, high_water_by_space);
   }
+
+  ShiftLeftTopDownForDisjointMxScale(memrefs, reserve_resolution, *policy, high_water_by_space, memref_pairs);
 
   if (memref_pairs.empty() && reserve_resolution.resolved_bases.empty()) {
     return func;

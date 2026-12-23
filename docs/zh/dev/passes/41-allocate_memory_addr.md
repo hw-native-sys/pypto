@@ -264,6 +264,14 @@ class MyBackend : public Backend {
 
 当未配置后端时（例如在单元测试中），Pass 会自动回退到 `DefaultMemoryAllocatorPolicy`。
 
+## MX Scale 地址分离
+
+当 A5 函数同时使用两侧 MX Scale 空间时，内置分配器可将左操作数的分配移至
+L0A 高地址端，同时保持 MX 和后端的对齐要求。移动使两侧 Scale 的派生范围在
+PTOAS 统一建模的 Scale 地址空间中分离时，PTOAS 可调度两侧写入而无需插入
+MTE1 屏障。PTOAS 仍为重叠范围保留屏障。如果 L0A 有预留前缀或缺少对齐移动
+所需的空间，则保留原有布局。
+
 ## 容量校验
 
 容量检查存在于两处：`AllocateMemoryAddresses` 自身的 in-pass `CHECK`（它掌握唯一精确的 footprint——会计入已声明分配中未绑定的 slot，且不依赖每个 tile 地址都是常量），以及 `AllocatedMemoryAddr` 属性校验器（按内存空间跟踪高水位 `addr + size`）。两者都与 `Backend::GetMemSize(space)` 比较，且都会输出下面这段说明——具体命中哪一个取决于配置，因此该措辞是共享的（`ReservedBytesNote`），而非只写在其中一处。
