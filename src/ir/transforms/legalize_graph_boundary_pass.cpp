@@ -301,23 +301,48 @@ class DerivedScalarCollector : public IRVisitor {
   }
 
  private:
-  // A hoisted argument is evaluated on both paths. Without a range proof,
-  // the divisor must be a literal other than zero or minus one.
-  [[nodiscard]] static bool MayTrapWhenSpeculated(const ExprPtr& expr) {
+  // The lower bound must hold even before the original guard. Use the literal
+  // in the actual max, never a branch predicate or a bound before a cast.
+  [[nodiscard]] bool IsPositiveClamp(const ExprPtr& expr, DataType dtype) const {
+    const auto type = As<ScalarType>(expr->GetType());
+    if (!type || type->dtype_ != dtype || !(dtype.IsInt() || dtype == DataType::INDEX)) return false;
+    if (auto var = AsVarLike(expr)) return positive_clamps_.count(var.get()) != 0;
+    auto clamp = As<Max>(expr);
+    if (!clamp) return false;
+    // Host std::max<T> converts both operands to T before comparing.
+    const auto positive = [dtype](const ExprPtr& operand) {
+      auto bound = As<ConstInt>(operand);
+      return bound && bound->value_ > 0 && arith::detail::ConstIntFitsDtype(bound->value_, bound->dtype()) &&
+             arith::detail::ConstIntFitsDtype(bound->value_, dtype);
+    };
+    return positive(clamp->left_) || positive(clamp->right_);
+  }
+
+  [[nodiscard]] bool MayTrapWhenSpeculated(const ExprPtr& expr) const {
     if (auto binary = std::dynamic_pointer_cast<const BinaryExpr>(expr)) {
       if (As<FloorDiv>(expr) || As<FloorMod>(expr)) {
         auto divisor = As<ConstInt>(binary->right_);
-        if (!divisor || divisor->value_ == 0 || divisor->value_ == -1) return true;
+        if (divisor) {
+          if (divisor->value_ == 0 || divisor->value_ == -1) return true;
+        } else if (!IsPositiveClamp(binary->right_, GetScalarDtype(expr))) {
+          return true;
+        }
       }
+      // A positive max can still contain a trapping operand, e.g. max(1, n // d).
       return MayTrapWhenSpeculated(binary->left_) || MayTrapWhenSpeculated(binary->right_);
     }
     if (auto unary = std::dynamic_pointer_cast<const UnaryExpr>(expr)) {
       return MayTrapWhenSpeculated(unary->operand_);
     }
     if (auto tuple = As<MakeTuple>(expr)) {
-      return std::any_of(tuple->elements_.begin(), tuple->elements_.end(), MayTrapWhenSpeculated);
+      return AnyMayTrapWhenSpeculated(tuple->elements_);
     }
     return false;
+  }
+
+  [[nodiscard]] bool AnyMayTrapWhenSpeculated(const std::vector<ExprPtr>& values) const {
+    return std::any_of(values.begin(), values.end(),
+                       [this](const ExprPtr& value) { return MayTrapWhenSpeculated(value); });
   }
 
   void CheckConditionalHoist(bool may_trap, const Span& span) const {
@@ -452,6 +477,9 @@ class DerivedScalarCollector : public IRVisitor {
 
     if (IsBoundaryScalarType(var->GetType())) {
       if (!IsDerivable(op->value_)) return;
+      if (auto type = As<ScalarType>(var->GetType()); type && IsPositiveClamp(op->value_, type->dtype_)) {
+        positive_clamps_.insert(var.get());
+      }
       if (width_locals_.count(var.get()) != 0 && KeepConstantLocal(var, op->value_)) return;
       // A bare parameter reference is already a pass-through; only a *computed*
       // value needs hoisting.
@@ -673,8 +701,7 @@ class DerivedScalarCollector : public IRVisitor {
       return;
     }
     if (in_conditional_) {
-      CheckConditionalHoist(std::any_of(call->args_.begin(), call->args_.end(), MayTrapWhenSpeculated),
-                            call->span_);
+      CheckConditionalHoist(AnyMayTrapWhenSpeculated(call->args_), call->span_);
     }
     slice_vars_.insert(var.get());
     tensor_root_[var.get()] = root;
@@ -850,6 +877,9 @@ class DerivedScalarCollector : public IRVisitor {
   std::unordered_set<const Var*> scalar_params_;
   std::unordered_set<const Var*> tensor_params_;
   std::unordered_set<const Var*> derived_vars_;
+  // SSA definitions precede uses. Record unconditional bounds once per Graph
+  // so repeated divisors and aliases need only a set lookup.
+  std::unordered_set<const Var*> positive_clamps_;
   std::unordered_set<const Var*> local_invariant_vars_;
   std::vector<std::pair<VarPtr, ExprPtr>> local_invariants_;
   std::vector<IfStmtPtr> hoisted_scalar_ifs_;
