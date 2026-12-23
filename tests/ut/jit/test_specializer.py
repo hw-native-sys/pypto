@@ -2168,6 +2168,30 @@ class TestVariableRebinding:
         for arm in (branch.body, branch.orelse):
             assert len(arm) == 1 and isinstance(arm[0], ast.With)
 
+    @pytest.mark.parametrize("wrapper", ["scope", "manual_scope"])
+    def test_pending_join_escapes_transparent_scope(self, wrapper: str):
+        source = f"""
+            def f(flag, cond, mode):
+                if flag:
+                    with pl.{wrapper}():
+                        if cond:
+                            n = 1
+                            if False and mode == 2:
+                                n = 99
+                            else:
+                                n = 2
+                        else:
+                            n = 3
+                else:
+                    n = 4
+                return n
+        """
+        namespace: dict[str, Any] = {"pl": SimpleNamespace(scope=nullcontext, manual_scope=nullcontext)}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](True, True, 0) == 2
+        assert namespace["f"](True, False, 0) == 3
+        assert namespace["f"](False, True, 0) == 4
+
     def test_selected_result_escapes_manual_scope(self):
         source = """
             def f(mode):
@@ -2245,6 +2269,89 @@ class TestVariableRebinding:
         exec(self._transform(source), namespace)
         assert namespace["f"](0) == 1
         assert namespace["f"](1) == 3
+
+    @pytest.mark.parametrize(
+        "second_write", ["    result = 30", "result = 30", "if mode == 3 or True: result = 30"]
+    )
+    def test_repeated_selected_writes_preserve_sibling_input(self, second_write: str):
+        source = f"""
+            def f(mode, trips):
+                for k in range(1):
+                    result = 10
+                for j in range(trips):
+                    if True or mode == 2:
+                        result = 20
+                    {second_write}
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0, 0) == 10
+        assert namespace["f"](0, 1) == 30
+        assert namespace["f"](0, 3) == 30
+
+    @pytest.mark.parametrize("jump", ["break", "continue"])
+    def test_repeated_selected_write_before_loop_exit(self, jump: str):
+        source = f"""
+            def f(mode, trips):
+                for k in range(1):
+                    result = 10
+                for j in range(trips):
+                    if True or mode == 2:
+                        result = 20
+                        result = 30
+                    if mode == 0:
+                        {jump}
+                    else:
+                        result = 40
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0, 0) == 10
+        assert namespace["f"](0, 1) == 30
+        assert namespace["f"](1, 1) == 40
+
+    def test_empty_loop_retains_last_version_of_sibling(self):
+        source = """
+            def f(trips):
+                for k in range(1):
+                    result = 10
+                    result = 11
+                for j in range(trips):
+                    result = 20
+                return result
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](0) == 11
+        assert namespace["f"](1) == 20
+
+    def test_sibling_loop_scratch_rebind_stays_local(self):
+        source = """
+            def f(x, mode):
+                for i in range(0):
+                    tile = load(x)
+                    tile = cast(tile)
+                    store(tile)
+                for j in range(1):
+                    if True or mode == 2:
+                        tile = load(x)
+                        tile = cast(tile)
+                    store(tile)
+                for k in range(1):
+                    tile = load(x)
+                    tile = cast(tile)
+                    store(tile)
+        """
+        tree = ast.parse(self._transform(source))
+        for loop in (node for node in ast.walk(tree) if isinstance(node, ast.For)):
+            stores = [
+                node.id
+                for node in ast.walk(loop)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            ]
+            assert len(stores) == len(set(stores)) == 3  # Induction variable, load and cast.
 
     def test_dead_guard_does_not_read_empty_sibling_loop_local(self):
         source = """
@@ -4338,6 +4445,50 @@ def test_selected_guard_replaces_branch_local_shape_after_rhs(body: str):
     exec(compile(ast.unparse(tree), "<specialized>", "exec"), namespace)
     assert namespace["select"](True, None, 3, 17) == 81
     assert namespace["select"](False, None, 3, 17) == 0
+
+
+def test_mixed_guard_keeps_nested_scope_result_in_ssa():
+    @pl.jit(auto_scope=False)
+    def select(
+        flag: pl.Scalar[pl.BOOL],
+        cond: pl.Scalar[pl.BOOL],
+        mode: pl.Scalar[pl.INT32],
+        partitions: pl.constexpr,
+    ):
+        if flag:
+            with pl.manual_scope():
+                if cond:
+                    n = 1
+                    if partitions == 1 and mode == 2:
+                        n = 99
+                    else:
+                        n = 2
+                else:
+                    n = 3
+        else:
+            n = 4
+        return n
+
+    program = passes.simplify()(passes.convert_to_ssa()(select.specialize(partitions=2)))
+    printed = python_print(program, format=False)
+    assert "pl.yield_(2)" in printed, printed
+    assert "__FREE_VAR" not in printed, printed
+
+
+def test_mixed_guard_keeps_zero_trip_loop_input_in_ssa():
+    @pl.jit
+    def update(mode: pl.Scalar[pl.INT32], trips: pl.Scalar[pl.INT32]):
+        for k in pl.range(1):
+            result = 10
+        for j in pl.range(trips):
+            if True or mode == 2:
+                result = 20
+                result = 30
+        return result
+
+    program = passes.simplify()(passes.convert_to_ssa()(update.specialize()))
+    printed = python_print(program, format=False)
+    assert "__FREE_VAR" not in printed, printed
 
 
 def test_mixed_guard_preserves_enclosing_branch_result():
