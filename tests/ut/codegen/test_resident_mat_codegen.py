@@ -16,6 +16,7 @@ import pypto.language as pl
 import pytest
 from pypto import ir
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.driver import PartialCodegenError
 from pypto.pypto_core import passes
 
@@ -320,6 +321,24 @@ def _w13_panel(width, scratch_cols, draft, startup=30):
     return W13
 
 
+def _compile_reserved(tmp_path, planner, program):
+    """Keep checking emitted PTO on hosts without the optional assembler."""
+    with passes.PassContext([], memory_planner=planner):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            backend_type=BackendType.Ascend950,
+            dump_passes=False,
+            skip_ptoas=find_ptoas_binary() is None,
+        )
+
+
+def _read_cpp(tmp_path, name):
+    if find_ptoas_binary() is None:
+        pytest.skip("C++ assertions require PTOAS")
+    return (tmp_path / "ptoas" / f"{name}.cpp").read_text()
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
     ("width", "draft"), [(64, True), (128, True), (256, True), (320, True), (256, False), (320, False)]
@@ -327,14 +346,7 @@ def _w13_panel(width, scratch_cols, draft, startup=30):
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("scratch_cols", [64, 2112])
 def test_w13_panel(tmp_path, width, draft, planner, scratch_cols):
-    with passes.PassContext([], memory_planner=planner):
-        ir.compile(
-            _w13_panel(width, scratch_cols, draft),
-            output_dir=str(tmp_path),
-            backend_type=BackendType.Ascend950,
-            dump_passes=False,
-            skip_ptoas=False,
-        )
+    _compile_reserved(tmp_path, planner, _w13_panel(width, scratch_cols, draft))
     text = next(tmp_path.rglob("pair.pto")).read_text()
     assert text.count('pto.reserve_buffer {name = "weights"') == 1
     assert text.count('pto.import_reserved_buffer {name = "weights"') == 1
@@ -354,7 +366,7 @@ def test_w13_panel(tmp_path, width, draft, planner, scratch_cols):
     assert [(int(r), int(c)) for r, c in reads] == [
         (row, col + lane) for col in (0, 320, 640, 960) for row in (0, 64) for lane in (0, 1280)
     ]
-    cpp = (tmp_path / "ptoas" / "pair.cpp").read_text()
+    cpp = _read_cpp(tmp_path, "pair")
     cube, vec = cpp.split("#if defined(__DAV_VEC__)", 1)
     base = _mat_address(cube, 128, 2560)
     assert base == _mat_address(vec, 128, 1280)
@@ -429,6 +441,7 @@ def test_w13_requires_address_planning(tmp_path):
 
 
 @pytest.mark.ptoas_compile
+@pytest.mark.skipif(find_ptoas_binary() is None, reason="FIFO event validation requires PTOAS output")
 def test_w13_reject_fifo_alias(tmp_path):
     with pytest.raises(RuntimeError, match="event 16 conflicts with TPipe"):
         ir.compile(
@@ -462,21 +475,14 @@ def test_cross_view_writes_survive_optimization(tmp_path, planner, inner):
             right = pl.tile.extract(a, 0, 0, [inner, 64], target_memory=pl.Mem.Right)
             return pl.tile.store(pl.tile.matmul(left, right), [0, 0], out)
 
-    with passes.PassContext([], memory_planner=planner):
-        ir.compile(
-            Shared,
-            output_dir=str(tmp_path),
-            backend_type=BackendType.Ascend950,
-            dump_passes=False,
-            skip_ptoas=False,
-        )
+    _compile_reserved(tmp_path, planner, Shared)
     text = next(tmp_path.rglob("*.pto")).read_text()
     assert text.count("pto.reserve_buffer") == 1
     assert text.count("pto.tload ") == 2
     assert re.findall(r"pto\.(tload|tmov|textract) ", text) == ["tload", "tmov", "tload", "textract"]
     addresses = re.findall(r"arith.extui (%\w+) : i32 to i64", text)
     assert len(addresses) == 2 and len(set(addresses)) == 1
-    cpp = (tmp_path / "ptoas" / "kernel.cpp").read_text()
+    cpp = _read_cpp(tmp_path, "kernel")
     intervals = re.split(r"(?:TLOAD|TMOV|TEXTRACT)\(", cpp)[1:-1]
     for interval, (src, dst) in zip(intervals, [(2, 1), (1, 2), (2, 1)], strict=True):
         pair = rf"PIPE_MTE{src}, PIPE_MTE{dst}, (EVENT_ID\d+)"
@@ -511,15 +517,8 @@ class Shared:
         right = pl.tile.extract(y, 0, 0, [32,32], target_memory=pl.Mem.Right)
         return pl.tile.store(pl.tile.matmul(left, right), [0,0], out)
 """)
-    with passes.PassContext([], memory_planner=planner):
-        ir.compile(
-            program,
-            output_dir=str(tmp_path),
-            backend_type=BackendType.Ascend950,
-            dump_passes=False,
-            skip_ptoas=False,
-        )
-    text = (tmp_path / "ptoas" / "kernel.pto").read_text()
+    _compile_reserved(tmp_path, planner, program)
+    text = next(tmp_path.rglob("kernel.pto")).read_text()
     assert text.count("pto.reserve_buffer") == 1
     assert "pto.tinsert " in text if op == "assemble" else "pto.treshape " in text
 
@@ -543,15 +542,8 @@ def test_reserved_mat_slice_move(tmp_path, planner):
             right = pl.tile.extract(w, 0, 0, [32, 64], target_memory=pl.Mem.Right)
             return pl.tile.store(pl.tile.matmul(left, right), [0, 0], out)
 
-    with passes.PassContext([], memory_planner=planner):
-        ir.compile(
-            Shared,
-            output_dir=str(tmp_path),
-            backend_type=BackendType.Ascend950,
-            dump_passes=False,
-            skip_ptoas=False,
-        )
-    text = (tmp_path / "ptoas" / "kernel.pto").read_text()
+    _compile_reserved(tmp_path, planner, Shared)
+    text = next(tmp_path.rglob("kernel.pto")).read_text()
     window = re.search(r"(%\w+) = pto\.subview .* sizes \[64, 32\]", text)
     assert window and f"pto.tmov ins({window[1]} " in text
 
@@ -575,15 +567,8 @@ def test_adjacent_mat_reservations_stay_distinct(tmp_path, planner):
             right = pl.tile.move(rhs, target_memory=pl.Mem.Right)
             return pl.tile.store(pl.tile.matmul(left, right), [0, 0], out)
 
-    with passes.PassContext([], memory_planner=planner):
-        ir.compile(
-            Adjacent,
-            output_dir=str(tmp_path),
-            backend_type=BackendType.Ascend950,
-            dump_passes=False,
-            skip_ptoas=False,
-        )
-    cpp = (tmp_path / "ptoas" / "kernel.cpp").read_text()
+    _compile_reserved(tmp_path, planner, Adjacent)
+    cpp = _read_cpp(tmp_path, "kernel")
     assert _mat_address(cpp, 64, 32) == 0
     assert _mat_address(cpp, 32, 64) == 4096
 
@@ -636,19 +621,12 @@ def test_group_mat_offset(tmp_path, planner):
             self.cube(x)
             self.vector(x)
 
-    with passes.PassContext([], memory_planner=planner):
-        ir.compile(
-            Offset,
-            output_dir=str(tmp_path),
-            backend_type=BackendType.Ascend950,
-            dump_passes=False,
-            skip_ptoas=False,
-        )
+    _compile_reserved(tmp_path, planner, Offset)
     text = next(tmp_path.rglob("pair.pto")).read_text()
     assert text.count('pto.reserve_buffer {name = "weights"') == 1
     assert text.count('pto.import_reserved_buffer {name = "weights"') == 1
     assert text.count("pto.tinsert ") == 2
-    cpp = (tmp_path / "ptoas" / "pair.cpp").read_text()
+    cpp = _read_cpp(tmp_path, "pair")
     cube, vec = cpp.split("#if defined(__DAV_VEC__)", 1)
     assert _mat_address(cube, 64, 32) == _mat_address(vec, 64, 32) == 12288
     assert _mat_address(cube, 32, 32) >= 16384
