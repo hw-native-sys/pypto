@@ -287,6 +287,26 @@ class Program:
         _ = {dispatch}
 """)
 
+    @pytest.mark.parametrize("form", ["with", "for i in"])
+    def test_cluster_rejects_spmd_resource_deps(self, form):
+        with pytest.raises(ParserSyntaxError, match="resource_deps.*cannot be nested"):
+            pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, tid: pl.Scalar[pl.TASK_ID]):
+        with pl.cluster():
+            {form} pl.spmd(2, resource_deps=[tid]):
+                pass
+""")
+
+    def test_resource_deps_cannot_mark_user_dummy_as_empty_launch(self):
+        with pytest.raises(ParserTypeError, match="empty_spmd_launch"):
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main():
+                _ = pl.system.task_dummy(deps=[], attrs={"empty_spmd_launch": True})
+
     def test_call_rejects_manual_dep_edges_in_attrs(self):
         """``attrs={'manual_dep_edges': ...}`` is rejected on any call — deps live
         on ``Submit::deps_`` only (ManualDepsOnSubmitOnly invariant)."""

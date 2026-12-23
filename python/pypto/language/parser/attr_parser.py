@@ -118,8 +118,11 @@ class AttrParser:
         return self.services.expr_evaluator.eval_expr(node)
 
     def _validate_attr_key(self, method_name: str, key: str, value_node: ast.expr) -> None:
-        # Reserve this key across calls and builtins, including dependency-only
-        # dummy tasks. Generic attrs would bypass TaskId and placement checks.
+        if key == "empty_spmd_launch":
+            raise ParserTypeError(
+                "empty_spmd_launch is reserved for compiler-generated SPMD completions",
+                span=self.services.span_tracker.get_span(value_node),
+            )
         if key == "resource_deps":
             raise ParserTypeError(
                 f"'{method_name}' cannot set resource_deps through attrs",

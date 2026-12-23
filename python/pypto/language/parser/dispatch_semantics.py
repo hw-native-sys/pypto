@@ -206,14 +206,15 @@ class DispatchSemantics:
     def reject_spmd_submit_only_kwargs_in_cluster(
         self,
         dep_vars: "list[ir.Var]",
+        resource_deps: "list[ir.Var]",
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
         span: "ir.Span",
     ) -> None:
         """Reject Submit-only ``pl.spmd()`` kwargs on a ``pl.cluster()``-nested scope.
 
-        Covers ``deps=[...]``, ``allow_early_resolve=True`` and
-        ``predicate=(...)``: each is carried by a ``Submit`` field (``deps_`` /
+        Covers ``deps=[...]``, ``resource_deps=[...]``, ``allow_early_resolve=True`` and
+        ``predicate=(...)``: each is carried by a ``Submit`` field (``deps_`` / ``resource_deps_`` /
         ``allow_early_resolve_`` / ``predicate_``) with no plain-``Call``
         equivalent. A cluster-nested Spmd scope is unwrapped into the Group
         function by ``OutlineClusterScopes`` (``UnwrapNestedSpmd``) and never
@@ -227,6 +228,8 @@ class DispatchSemantics:
         # Report the kwarg the user actually wrote, so the message names it.
         if dep_vars:
             kwarg, lost = "deps=[...]", "the dependency edges"
+        elif resource_deps:
+            kwarg, lost = "resource_deps=[...]", "the resource dependencies"
         elif allow_early_resolve:
             kwarg, lost = "allow_early_resolve=True", "the early-dispatch hint"
         elif predicate is not None:
@@ -245,6 +248,7 @@ class DispatchSemantics:
         self,
         *,
         user_dep_vars: list["ir.Var"],
+        resource_deps: list["ir.Var"],
         core_num: "ir.Expr | None",
         sync_start: bool,
         allow_early_resolve: bool,
@@ -266,6 +270,8 @@ class DispatchSemantics:
         metadata_fields: list[str] = []
         if user_dep_vars:
             metadata_fields.append("deps")
+        if resource_deps:
+            metadata_fields.append("resource_deps")
         if core_num is not None:
             metadata_fields.append("core_num")
         if sync_start:
@@ -489,16 +495,7 @@ class DispatchSemantics:
         return result
 
     def synthesize_deps_array(self, entries: list[ir.Expr], span: ir.Span, key: str) -> ir.Var:
-        """Emit ``_submit_deps_buf = pl.array.create(N, pl.TASK_ID)`` followed
-        by N ``array.update_element`` rebinds, returning the final array Var.
-
-        Triggered when any ``deps=`` entry needs Form 1 / Form 2 desugaring.
-        The synthesized array is single-use (referenced only as the produced
-        Call's ``manual_dep_edges`` source) and is locally scoped — never
-        threaded through a loop iter_arg — so existing array-carry, SSA, and
-        DCE machinery treat it as any other locally-bound ``pl.array.create``
-        followed by writes.
-        """
+        """Build a local TASK_ID array for indexed entries in either dependency list."""
         # Keep the two arrays distinct when both lists use indexed TaskIds.
         name = f"_submit_{key}_buf"
         n = len(entries)
@@ -510,19 +507,6 @@ class DispatchSemantics:
             upd_call = ir.create_op_call("array.update_element", [buf_var, idx_expr, entry], {}, span)
             buf_var = self.services.builder.let(name, upd_call, span=span)
         return buf_var
-
-    def parse_resource_deps(
-        self, method_name: str, keywords: list[ast.keyword], span: ir.Span
-    ) -> list[ir.Var]:
-        """Keep placement references independent from readiness and predicate validation."""
-        resources = self.parse_submit_deps_kwarg(method_name, keywords, span, key="resource_deps")
-        if resources and self.regions.is_inside_scope(ir.ScopeKind.Cluster):
-            raise ParserSyntaxError(
-                "A task inside pl.cluster() cannot carry per-task dispatch metadata (resource_deps)",
-                span=span,
-                hint="Declare resource_deps on a standalone dispatch.",
-            )
-        return resources
 
     def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
         self, method_name: str, keywords: list[ast.keyword], span: ir.Span, *, key: str = "deps"

@@ -423,7 +423,9 @@ class CallParser:
         explicit_dump_vars: list[ir.Var] = []
         if as_submit:
             user_dep_vars = self.dispatch.parse_submit_deps_kwarg(method_name, keywords, span)
-            resource_deps = self.dispatch.parse_resource_deps(method_name, keywords, span)
+            resource_deps = self.dispatch.parse_submit_deps_kwarg(
+                method_name, keywords, span, key="resource_deps"
+            )
             explicit_dump_vars = self.dispatch.parse_submit_dumps_kwarg(method_name, args, keywords, span)
         else:
             explicit_dump_vars = self.extract_dump_vars_from_attrs(method_name, args, keywords, span)
@@ -473,6 +475,7 @@ class CallParser:
                 self.dispatch.validate_predicate_deps(method_name, predicate, user_dep_vars, span)
             self.dispatch.reject_submit_dispatch_metadata_in_cluster(
                 user_dep_vars=user_dep_vars,
+                resource_deps=resource_deps,
                 core_num=core_num_expr,
                 sync_start=sync_start,
                 allow_early_resolve=allow_early_resolve,

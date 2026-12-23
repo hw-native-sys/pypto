@@ -322,8 +322,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void EmitTaskSubmitAndBind(const std::string& submit_expr, bool capture_outputs);
 
-  std::vector<DepEdge> GetDependencyEdges(const ir::CallPtr& call) const;
-
   const ManualTaskIdBinding* ResolveDepEdgeBinding(const DepEdge& edge, const ir::CallPtr& call) const;
 
   void CollectCompilerDepTaskIds(const ir::ProgramPtr& program);
@@ -333,8 +331,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   bool NeedsCompilerDepTaskId(const ir::Var* var) const;
 
   std::vector<const ir::Var*> CompilerDepOutputArgs(const ir::CallPtr& call) const;
-
-  size_t CountManualDeps(const std::vector<DepEdge>& edges, const ir::CallPtr& call) const;
 
   void EmitTaskParamsDecl(const std::string& task_var, const std::string& args_type = "CoreTaskArgs");
 
@@ -419,9 +415,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt,
                           DepKind kind = DepKind::Compiler);
-  bool EmitDependencyArray(const ir::CallPtr& call, const std::vector<DepEdge>& edges,
-                           const std::string& deps_arr, const std::string& deps_cnt);
-  void EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
+  bool EmitDependencyArray(const ir::CallPtr& call, DepKind kind, const std::string& deps_arr,
+                           const std::string& deps_cnt);
+  bool EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
 
   void EmitDummyTask(const ir::CallPtr& call, const std::string& tid_name);
 
@@ -678,6 +674,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, DynamicTaskIdCollection> dynamic_task_id_collections_;
   bool needs_vector_include_ = false;
   // Empty SPMD completions are valid for deps but excluded from resource_deps.
+  bool has_resource_deps_ = false;
   std::string empty_launch_ids_;
   /// Names of mutable Tensor values declared in each generated C++ block.
   /// Tuple-output alias emission must avoid redeclaring names already declared

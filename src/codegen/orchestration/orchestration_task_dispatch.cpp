@@ -172,13 +172,9 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
     cg.EmitIndentedLine(line);
   }
   if (call->HasAttr(kAttrResourceDeps)) {
-    std::vector<DepEdge> resources;
-    for (const auto& var : call->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps)) {
-      resources.push_back({var, DepKind::Resource});
-    }
     const std::string array = cg.ReserveSyntheticEmitName(task_var + "_resource_deps");
     const std::string count = cg.ReserveSyntheticEmitName(array + "_count");
-    if (cg.EmitDependencyArray(call, resources, array, count)) {
+    if (cg.EmitDependencyArray(call, DepKind::Resource, array, count)) {
       // An optional loop-carried TaskId can be invalid at iteration zero.
       // No empty resource list or invalid placeholder crosses the ABI.
       submit_expr = count + " ? rt_submit_task_with_resource_deps(" + mixed_var + ", " + task_var + ", " +

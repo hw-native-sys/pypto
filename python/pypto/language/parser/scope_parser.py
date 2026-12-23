@@ -1074,7 +1074,9 @@ class ScopeParser:
             )
         anchor_span = self.services.span_tracker.get_span(anchor)
         dep_vars = self.dispatch.parse_submit_deps_kwarg("pl.spmd()", call.keywords, anchor_span)
-        resource_deps = self.dispatch.parse_resource_deps("pl.spmd()", call.keywords, anchor_span)
+        resource_deps = self.dispatch.parse_submit_deps_kwarg(
+            "pl.spmd()", call.keywords, anchor_span, key="resource_deps"
+        )
         # Producer-in-deps contract, checked once dep_vars is known. Same
         # best-effort spot check as pl.spmd_submit: the scheduler reads the
         # operand at the dispatch point, so its producing task must be a
@@ -1560,7 +1562,7 @@ class ScopeParser:
         # of them would be silently dropped — reject them here (mirrors the
         # ``as tid`` cluster rejection in _parse_spmd_scope_with_tid).
         self.dispatch.reject_spmd_submit_only_kwargs_in_cluster(
-            dep_vars, allow_early_resolve, predicate, span
+            dep_vars, resource_deps, allow_early_resolve, predicate, span
         )
         # No task_id_var — this form captures none; the rest of the canonical
         # order is shared with the other two forms.
@@ -1741,7 +1743,7 @@ class ScopeParser:
         # A cluster-nested pl.spmd is unwrapped into the Group and never produces
         # a Submit, so reject them there (mirrors the with-form / as-tid guards).
         self.dispatch.reject_spmd_submit_only_kwargs_in_cluster(
-            dep_vars, allow_early_resolve, predicate, span
+            dep_vars, resource_deps, allow_early_resolve, predicate, span
         )
         # No task_id_var — the for-form captures none (see the with-form).
         spmd_attrs = self.build_spmd_scope_attrs(
