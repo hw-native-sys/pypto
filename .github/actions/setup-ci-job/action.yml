@@ -1266,7 +1266,8 @@ runs:
         fi
 
         if [ "$WITH_TORCH_NPU" = "true" ]; then
-          TORCH_NPU_PIN='torch-npu==2.10.0.post2'
+          # Keep paired with SHMEM v1.6.1 in ci-full.yml. Post2 supplies an out-of-range entity ID.
+          TORCH_NPU_PIN='torch-npu==2.10.0.post8'
           TORCH_VER="$(python -c 'import importlib.metadata as m; print(m.version("torch"))')"
           if [ "${PYPTO_USE_UV:-false}" = "true" ]; then
             uv pip install \
@@ -1382,7 +1383,7 @@ runs:
             *) echo "::warning::wheel cache unusable — building _torch_npu in place"
                build_torch_npu_so "$PYPTO_PKG_DIR" "${CMAKE_BUILD_PARALLEL_LEVEL:-16}" ;;
           esac
-          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -c 'import torch, torch_npu, pypto._torch_npu; assert torch.__version__.startswith("2.10.0"), torch.__version__; assert torch_npu.__version__.startswith("2.10.0.post2"), torch_npu.__version__; print("torch_npu adapter OK:", torch.__version__, torch_npu.__version__, pypto._torch_npu.__file__)'
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -c 'import torch, torch_npu, pypto._torch_npu; assert torch.__version__.startswith("2.10.0"), torch.__version__; assert torch_npu.__version__.startswith("2.10.0.post8"), torch_npu.__version__; print("torch_npu adapter OK:", torch.__version__, torch_npu.__version__, pypto._torch_npu.__file__)'
         fi
 
 

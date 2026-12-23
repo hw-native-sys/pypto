@@ -911,7 +911,7 @@ def test_workflow_wiring_covers_every_full_job(control):
             "system-tests-direct",
             {
                 "repository": "hicann/shmem",
-                "ref": "306f56b98e36ca9fe5da9efb161ededdf3ebba4a",
+                "ref": "6aad41fd93cf17c0e0a7cc87f531ecf455d622e8",
                 "path": "shmem-checkout",
                 "persist-credentials": False,
             },
@@ -3824,6 +3824,14 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
     suite_action = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())
 
     assert setup_action["inputs"]["with-torch-npu"]["default"] == "false"
+    # SHMEM v1.6.1 needs post8's instance ID handling during two-rank initialization.
+    build = next(
+        step["run"]
+        for step in setup_action["runs"]["steps"]
+        if step.get("name") == "Build and install pypto (+ simpler)"
+    )
+    assert "TORCH_NPU_PIN='torch-npu==2.10.0.post8'" in build
+    assert 'torch_npu.__version__.startswith("2.10.0.post8")' in build
     assert "kill-orphaned-tasks" not in suite_action["inputs"]
     assert not any(
         step.get("uses") == "./.github/actions/kill-orphaned-tasks" for step in suite_action["runs"]["steps"]
