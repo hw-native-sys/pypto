@@ -92,8 +92,6 @@ def _register_async_communication() -> None:
     for name in (
         "tensor.put_async",
         "tensor.get_async",
-        "tensor.get_async_event",
-        "tensor.put_async_event",
         "system.wait_event",
         "tensor.indexed_all_to_all_v",
     ):
@@ -101,7 +99,12 @@ def _register_async_communication() -> None:
 
     # These APIs select their backend through the explicit session. A bare API
     # query means some engine is available; parameter queries select that engine.
-    for name in ("tile.get_async", "tile.put_async", "system.make_session", "system.defer_wait_event"):
+    for name in (
+        "tensor.get_async_event",
+        "tensor.put_async_event",
+        "system.make_session",
+        "system.defer_wait_event",
+    ):
         _register(
             f"pld.{name}",
             f"pld.{name}",

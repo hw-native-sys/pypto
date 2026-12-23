@@ -1021,16 +1021,10 @@ _TILE_CAST_OP = _ir_core.get_op("tile.cast").name
 _BUFFER_CAST_OP = _ir_core.get_op("buffer.cast").name
 _URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
 _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
-_URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
-_URMA_GATHER_OP = _ir_core.get_op("pld.tile.put_async").name
+_URMA_SCATTER_OP = _ir_core.get_op("pld.tensor.get_async_event").name
+_URMA_GATHER_OP = _ir_core.get_op("pld.tensor.put_async_event").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
-# Canonicalize before collecting dtype pairs. Mixed Tensor/Tile kernels must
-# emit each C++ adapter definition only once per dtype and completion path.
-_URMA_EVENT_ADAPTERS = {
-    _ir_core.get_op("pld.tensor.get_async_event").name: _URMA_SCATTER_OP,
-    _ir_core.get_op("pld.tensor.put_async_event").name: _URMA_GATHER_OP,
-}
-_URMA_TILE_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
+_URMA_EVENT_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
 
 
 def _function_uses_ops(
@@ -1131,11 +1125,11 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
         def visit_call(self, op: _ir_core.Call) -> None:
             ir_op = getattr(op, "op", None)
             if isinstance(ir_op, _ir_core.Op) and op.args:
-                name = _URMA_EVENT_ADAPTERS.get(ir_op.name, ir_op.name)
-                if name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_TILE_OPS}:
+                name = ir_op.name
+                if name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_EVENT_OPS}:
                     endpoint = op.args[0].type
                     if isinstance(endpoint, _ir_core.TensorType):
-                        native = name in _URMA_TILE_OPS and op.attrs.get("completion_mode") == "wait"
+                        native = name in _URMA_EVENT_OPS and op.attrs.get("completion_mode") == "wait"
                         self.pairs.add((name, endpoint.dtype, native))
             super().visit_call(op)
 
@@ -1164,12 +1158,12 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     gather_wrappers: list[str] = []
     for name, dtype, native in sorted(pairs, key=lambda item: (item[0], str(item[1]), item[2])):
         suffix = _codegen_core.data_type_to_mlir(dtype)
-        if name in _URMA_TILE_OPS:
+        if name in _URMA_EVENT_OPS:
             suffix = suffix.removeprefix("!pto.")
         if suffix.startswith("!pto.") or suffix in {"index", "i1"}:
             raise ValueError(f"{name} does not support element type {suffix!r}")
         cpp_type = dtype.to_c_type_string()
-        if name in _URMA_TILE_OPS:
+        if name in _URMA_EVENT_OPS:
             result = "pto::comm::AsyncEvent" if native else "void"
             options = ", uint32_t policy, uint32_t mode, uint32_t batch_size" if native else ""
             args = "args, comm, session, scratch, dst, src, bytes, peer"
@@ -2066,7 +2060,7 @@ def _get_extra_ptoas_flags() -> list[str]:
 def _get_urma_descriptor_scratch_bytes() -> int:
     spec = _backend_core.get_ascend_urma_spec()
     if spec is None:
-        raise ValueError("URMA tile transfer adapter requires an Ascend URMA specification")
+        raise ValueError("URMA event transfer adapter requires an Ascend URMA specification")
     return spec.scatter_scratch_bytes
 
 

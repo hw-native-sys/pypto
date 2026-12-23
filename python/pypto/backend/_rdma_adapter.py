@@ -155,7 +155,7 @@ def generate_rdma_adapter(*functions: ir.Function) -> str:
             self.definitions = _SessionDefinitions(func)
 
         def visit_call(self, op: ir.Call) -> None:
-            for name, put in (("pld.tile.put_async", True), ("pld.tile.get_async", False)):
+            for name, put in (("pld.tensor.put_async_event", True), ("pld.tensor.get_async_event", False)):
                 if op.op.name == ir.get_op(name).name:
                     builder = self.definitions.resolve(op.args[3])
                     if (

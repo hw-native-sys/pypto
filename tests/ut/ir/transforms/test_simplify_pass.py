@@ -2462,13 +2462,12 @@ class TestScalarDCE:
             ):
                 ctx = pld.system.get_comm_ctx(src)
                 session = pld.system.make_session(ctx)
-                next_dst, _event = pld.tile.get_async(dst, 1, src, session)
+                next_dst, _event = pld.tensor.get_async_event(dst, 1, src, session)
                 _out, _another_event = pld.tensor.get_async_event(next_dst, 2, src, session=session)
 
         # Both requests write dst even if the author drops their completion handles.
         after = str(passes.simplify()(Before))
-        assert after.count("pld.tile.get_async(") == 1
-        assert after.count("pld.tensor.get_async_event(") == 1
+        assert after.count("pld.tensor.get_async_event(") == 2
 
     def test_keeps_put_and_wait_when_success_flag_is_unused(self):
         @pl.program
@@ -2481,12 +2480,12 @@ class TestScalarDCE:
             ):
                 ctx = pld.system.get_comm_ctx(dst)
                 session = pld.system.make_session(ctx)
-                _out, sent = pld.tile.put_async(dst, 1, src, session)
+                _out, sent = pld.tensor.put_async_event(dst, 1, src, session)
                 _done = pld.system.wait_event(sent, session)
 
         # Observing completion is an effect even if the BOOL result has no SSA uses.
         after = str(passes.simplify()(Before))
-        assert after.count("pld.tile.put_async(") == 1
+        assert after.count("pld.tensor.put_async_event(") == 1
         assert after.count("pld.system.wait_event(") == 1
 
     def test_keeps_used_scalar(self):

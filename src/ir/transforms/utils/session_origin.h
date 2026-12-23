@@ -78,7 +78,7 @@ namespace pypto::ir {
  *   report a mismatch. Merging on an undetermined origin would join two sessions that are not
  *   interchangeable, and reporting one would reject a legal program. Under-merging is always
  *   correct, so silence is the safe answer for both.
- * - `MaterializeDistTensorCtx` **rejects** (`CHECK_SPAN` at the `pld.tile.{get,put}_async`
+ * - `MaterializeDistTensorCtx` **rejects** (`CHECK_SPAN` at the `pld.tensor.{get,put}_async_event`
  *   context-identity boundary). It is about to replace the window operand with an explicit
  *   CommCtx SSA value, so it must *prove* the session and the remote endpoint share a
  *   parameter; an unproven pair there would be miscompiled rather than merely left alone.

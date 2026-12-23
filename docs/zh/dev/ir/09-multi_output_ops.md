@@ -71,7 +71,7 @@ REGISTER_OP("tile.gather_compare")
 | **暂存空间 (workspace)**——硬件 scratch，不承载任何人读取的结果 | `tile.gather_compare` 的 `tmp`，由 `ConvertTensorToTileOps` 合成 | `set_arg_effect(i, ArgEffect::Write)` + `set_workspace_arg(i)` |
 | **新分配的目标** | 收集的索引和每行的计数 | 每个结果作为元组元素返回 |
 | **已有目标** | GET 的本地目标或 PUT 的远端窗口 | 声明写入效果，并用 `set_tuple_result_alias(result, arg)` 指定别名 |
-| **可变 session** | Tensor 和 Tile PUT 与 GET 共用的提交队列 | `set_mutable_session_arg(i)` 将 `AsyncSession` 参数声明为可读写 |
+| **可变 session** | Tensor PUT 与 GET 共用的提交队列 | `set_mutable_session_arg(i)` 将 `AsyncSession` 参数声明为可读写 |
 
 这个区分不是修辞。暂存空间由合成它的 pass 分配且从不被读取，因此不需要 SSA 结果；目的地则是程序后续要使用的值。
 

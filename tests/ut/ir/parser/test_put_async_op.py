@@ -8,9 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 # ruff: noqa: F722, F821
 
-"""Parser tests for ``pld.tensor.put_async`` / ``get_async``.
+"""Parser tests for task-owned and explicit-event Tensor PUT and GET.
 
-The async URMA ops return ``dst`` (the result aliases argument 0) and carry a
+The task-owned URMA ops return ``dst`` (the result aliases argument 0) and carry a
 compile-time ``engine`` kwarg. The printer restores the enum spelling
 ``pld.CommEngine.URMA`` so a printed program re-parses to the same IR without
 losing the engine or the destination alias.
@@ -59,6 +59,8 @@ def _find_async_call(program: ir.Program, op_name: str) -> ir.Call:
 def test_pld_exports_comm_engine():
     """The contract spelling ``pld.CommEngine.URMA`` resolves to the IR enum."""
     assert pld.CommEngine.URMA == ir.CommEngine.URMA
+    assert not hasattr(pld.tile, "put_async")
+    assert not hasattr(pld.tile, "get_async")
     assert {"put_async", "get_async", "put_async_event", "get_async_event"} <= set(pld.tensor.__all__)
 
 
@@ -138,8 +140,14 @@ def _verify_async_handles(program: ir.Program) -> None:
             "dst",
             "event",
         ),
-        ("pld.tile.get_async", "pl.Tensor", "dst, 1, src, session", "src", "event, session"),
-        ("pld.tile.put_async", "pld.DistributedTensor", "dst, 1, src, session", "dst", "event, session"),
+        ("pld.tensor.get_async_event", "pl.Tensor", "dst, 1, src, session", "src", "event, session"),
+        (
+            "pld.tensor.put_async_event",
+            "pld.DistributedTensor",
+            "dst, 1, src, session",
+            "dst",
+            "event, session",
+        ),
     ],
 )
 def test_async_transfer_unpacks_one_submission_and_aliases_dst(
@@ -182,23 +190,22 @@ class P:
 
 @pytest.mark.parametrize(
     "op",
-    ["pld.tensor.get_async_event", "pld.tensor.put_async_event", "pld.tile.get_async", "pld.tile.put_async"],
+    ["pld.tensor.get_async_event", "pld.tensor.put_async_event"],
 )
 def test_async_window_result_keeps_destination_context(ascend_backend, default_pass_manager, op):
-    window = "dst" if op in ("pld.tile.put_async", "pld.tensor.put_async_event") else "src"
+    window = "dst" if op == "pld.tensor.put_async_event" else "src"
     setup = f"session = pld.system.make_session(pld.system.get_comm_ctx({window}))"
-    session_arg = ", session" if op.startswith("pld.tile.") else ", session=session"
     program = pl.parse_program(f"""
 @pl.program
 class P:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, dst: pld.DistributedTensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
         {setup}
-        out, event = {op}(dst, 1, src{session_arg})
-        pld.system.wait_event(event{session_arg})
+        out, event = {op}(dst, 1, src, session=session)
+        pld.system.wait_event(event, session=session)
         result_ctx = pld.system.get_comm_ctx(out)
         next_session = pld.system.make_session(result_ctx)
-        _out, sent = pld.tile.put_async(out, 2, src, next_session)
+        _out, sent = pld.tensor.put_async_event(out, 2, src, next_session)
         pld.system.defer_wait_event(sent)
 """)
     kernel = _get_func(default_pass_manager.run_passes(program), "kernel")
@@ -213,13 +220,12 @@ class P:
 
 @pytest.mark.parametrize(
     "op",
-    ["pld.tensor.get_async_event", "pld.tensor.put_async_event", "pld.tile.get_async", "pld.tile.put_async"],
+    ["pld.tensor.get_async_event", "pld.tensor.put_async_event"],
 )
 @pytest.mark.parametrize("stage", [1, 2])
 def test_pipeline_keeps_memory_access_after_wait(ascend_backend, default_pass_manager, op, stage):
-    put = op in ("pld.tile.put_async", "pld.tensor.put_async_event")
+    put = op == "pld.tensor.put_async_event"
     dst, src = ("window", "local") if put else ("local", "window")
-    session_arg = ", session" if op.startswith("pld.tile.") else ", session=session"
     setup = "session = pld.system.make_session(pld.system.get_comm_ctx(window))"
     # GET consumes the new destination. PUT can overwrite its source buffer after completion.
     read, write = ("sink", "local") if put else ("out", "sink")
@@ -233,8 +239,8 @@ class P:
                sink: pl.Tensor[[16, 64], pl.FP32]):
         {setup}
         for i in pl.pipeline(0, 4, 1, stage={stage}):
-            out, event = {op}({dst}, i + 1, {src}{session_arg})
-            pld.system.wait_event(event{session_arg})
+            out, event = {op}({dst}, i + 1, {src}, session=session)
+            pld.system.wait_event(event, session=session)
             data = pl.tile.load({read}, [0, 0], [16, 64])
             {write} = pl.tile.store(data, [0, 0], {write})
 """)
@@ -262,16 +268,14 @@ _TRANSFER_SIGNATURES = {
 }
 
 
-def _event_submission(api: str, direction: str, dst: str, peer: str, src: str) -> str:
-    if api == "tensor":
-        return f"pld.tensor.{direction}_async_event({dst}, {peer}, {src}, session=session)"
-    return f"pld.tile.{direction}_async({dst}, {peer}, {src}, session)"
+def _event_submission(direction: str, dst: str, peer: str, src: str) -> str:
+    return f"pld.tensor.{direction}_async_event({dst}, {peer}, {src}, session=session)"
 
 
-def _transfer_kernel(direction: str, body: str, api: str) -> str:
+def _transfer_kernel(direction: str, body: str) -> str:
     """Render a kernel whose body is `body`, with SUBMIT bound to `direction`."""
     dst_type, src_type, window = _TRANSFER_SIGNATURES[direction]
-    submit = _event_submission(api, direction, "dst", "peer", "src")
+    submit = _event_submission(direction, "dst", "peer", "src")
     body = body.replace("SUBMIT", f"_, event = {submit}")
     return f"""
 @pl.program
@@ -282,6 +286,30 @@ class P:
         session = pld.system.make_session(pld.system.get_comm_ctx({window}))
 {indent(body, " " * 8)}
 """
+
+
+@pytest.mark.parametrize("direction", ["get", "put"])
+@pytest.mark.parametrize("rows", [1, 2])
+def test_event_view_ignores_only_singleton_strides(ascend_backend, default_pass_manager, direction, rows):
+    dst, src = ("window", "view") if direction == "put" else ("view", "window")
+    source = f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, window: pld.DistributedTensor[[{rows}, 32], pl.FP32],
+               local: pl.Tensor[[{rows}, 64], pl.FP32]):
+        session = pld.system.make_session(pld.get_comm_ctx(window))
+        view = pl.tensor.view(local, [{rows}, 32], offsets=[0, 0])
+        _, event = {_event_submission(direction, dst, "1", src)}
+        pld.system.defer_wait_event(event)
+"""
+    if rows == 1:
+        program = pl.parse_program(source)
+        assert "stride=[64, 1]" in str(program)
+        default_pass_manager.run_passes(program)
+    else:
+        with pytest.raises(InvalidOperationError, match="view is not dense"):
+            pl.parse_program(source)
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])
@@ -309,9 +337,8 @@ class P:
         ),
     ],
 )
-@pytest.mark.parametrize("api", ["tensor", "tile"])
 def test_verifier_pairs_transfer_in_its_branch_and_iteration(
-    ascend_backend, api, direction, completion, body, diagnostic
+    ascend_backend, direction, completion, body, diagnostic
 ):
     """Both directions carry the event at tuple index 1, so the rule is shared.
 
@@ -319,7 +346,7 @@ def test_verifier_pairs_transfer_in_its_branch_and_iteration(
     outstanding PUT owns its session slot exactly as an outstanding GET does.
     """
     body = body.replace("DONE", f"pld.system.{completion}(event)")
-    program = pl.parse_program(_transfer_kernel(direction, body, api))
+    program = pl.parse_program(_transfer_kernel(direction, body))
     if diagnostic is None:
         _verify_async_handles(program)
     else:
@@ -339,7 +366,7 @@ def test_verifier_pairs_transfer_in_its_branch_and_iteration(
         ("Final", "wait_event", None),
     ],
 )
-def test_controlled_tile_async_completion(ascend_backend, direction, policy, completion, error):
+def test_controlled_tensor_event_completion(ascend_backend, direction, policy, completion, error):
     dst_type, src_type, window = _TRANSFER_SIGNATURES[direction]
     done = f"pld.system.{completion}(event)" if completion else ""
     program = pl.parse_program(f"""
@@ -348,7 +375,7 @@ class P:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, dst: {dst_type}, src: {src_type}):
         session = pld.system.make_session(pld.system.get_comm_ctx({window}))
-        _, event = pld.tile.{direction}_async(
+        _, event = pld.tensor.{direction}_async_event(
             dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.{policy},
             submit_mode=pld.AsyncSubmitMode.DeferAndSubmit, batch_size=2147483647)
         {done}
@@ -362,10 +389,9 @@ class P:
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])
-@pytest.mark.parametrize("api", ["tensor", "tile"])
 @pytest.mark.parametrize("region", ["branch", "loop"])
 @pytest.mark.parametrize("local", [True, False])
-def test_wait_in_yield_belongs_to_its_region(ascend_backend, direction, api, region, local):
+def test_wait_in_yield_belongs_to_its_region(ascend_backend, direction, region, local):
     # FlattenCallExpr normally moves a yielded call into the body. A standalone
     # provenance check must give the same answer on SSA before flattening.
     if region == "branch":
@@ -376,7 +402,7 @@ def test_wait_in_yield_belongs_to_its_region(ascend_backend, direction, api, reg
         tail = ""
     submit = f"{header}\n    SUBMIT" if local else f"SUBMIT\n{header}"
     body = f"{submit}\n    ok = pl.yield_(pld.system.wait_event(event)){tail}"
-    program = pl.parse_program(_transfer_kernel(direction, body, api))
+    program = pl.parse_program(_transfer_kernel(direction, body))
     properties = passes.IRPropertySet()
     properties.insert(passes.IRProperty.AsyncHandleProvenance)
     diagnostics = passes.PropertyVerifierRegistry.verify(properties, passes.convert_to_ssa()(program))
@@ -409,14 +435,14 @@ class P:
         ctx = pld.system.get_comm_ctx({window})
         session = pld.system.make_session(ctx)
         other = pld.system.make_session(ctx)
-        _, event = pld.tile.{direction}_async(dst, peer, src, session)
+        _, event = pld.tensor.{direction}_async_event(dst, peer, src, session)
         pld.system.defer_wait_event(event, other)
 """)
     with pytest.raises(Error, match="(?s)after 'MaterializeCommDomainScopes'.*same session"):
         _verify_async_handles(program)
 
 
-def test_tile_get_event_reuses_session_for_dynamic_peers(ascend_backend):
+def test_tensor_get_event_reuses_session_for_dynamic_peers(ascend_backend):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -429,14 +455,14 @@ def test_tile_get_event_reuses_session_for_dynamic_peers(ascend_backend):
         ):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx, engine=pld.CommEngine.URMA)
-            next_dst, e1 = pld.tile.get_async(dst, first, src, session)
-            _dst_after, e2 = pld.tile.get_async(next_dst, second, src, session)
+            next_dst, e1 = pld.tensor.get_async_event(dst, first, src, session)
+            _dst_after, e2 = pld.tensor.get_async_event(next_dst, second, src, session)
             pld.system.defer_wait_event(e1, session)
             pld.system.defer_wait_event(e2)
 
     printed = str(P)
     assert printed.count("pld.system.make_session(") == 1
-    assert printed.count("pld.tile.get_async(") == 2
+    assert printed.count("pld.tensor.get_async_event(") == 2
     assert "pld.CommEngine.URMA" in printed
     _verify_async_handles(P)
     ir.assert_structural_equal(P, pl.parse_program(printed))
@@ -455,16 +481,16 @@ def test_put_and_get_share_session_across_peers_and_completion_paths(ascend_back
         ):
             ctx = pld.system.get_comm_ctx(window)
             session = pld.system.make_session(ctx)
-            local_after, fetched = pld.tile.get_async(local, first, window, session)
+            local_after, fetched = pld.tensor.get_async_event(local, first, window, session)
             _ok = pld.system.wait_event(fetched)
-            _dst_after, sent = pld.tile.put_async(window, second, local_after, session)
+            _dst_after, sent = pld.tensor.put_async_event(window, second, local_after, session)
             pld.system.defer_wait_event(sent, session)
 
     printed = str(P)
     assert printed.count("pld.system.make_session(") == 1
-    assert ir.get_op_arg_effect("pld.tile.put_async", 0) == ir.ArgEffect.ReadWrite
-    assert ir.get_op_arg_effect("pld.tile.put_async", 2) == ir.ArgEffect.Read
-    assert ir.get_op_arg_effect("pld.tile.put_async", 3) == ir.ArgEffect.ReadWrite
+    assert ir.get_op_arg_effect("pld.tensor.put_async_event", 0) == ir.ArgEffect.ReadWrite
+    assert ir.get_op_arg_effect("pld.tensor.put_async_event", 2) == ir.ArgEffect.Read
+    assert ir.get_op_arg_effect("pld.tensor.put_async_event", 3) == ir.ArgEffect.ReadWrite
     _verify_async_handles(P)
     ir.assert_structural_equal(P, pl.parse_program(printed))
     ir.assert_structural_equal(P, ir.deserialize(ir.serialize(P)))
@@ -472,9 +498,8 @@ def test_put_and_get_share_session_across_peers_and_completion_paths(ascend_back
 
 @pytest.mark.parametrize("direction", ["get", "put"])
 @pytest.mark.parametrize("session_window", ["a", "b"])
-@pytest.mark.parametrize("api", ["tensor", "tile"])
 def test_session_matches_remote_window_parameter(
-    ascend_backend, default_pass_manager, api, direction, session_window
+    ascend_backend, default_pass_manager, direction, session_window
 ):
     # Both endpoints are windows. Only the remote one (a, through its GM view)
     # determines the session, regardless of the local endpoint b.
@@ -486,7 +511,7 @@ class P:
     def kernel(self, a: pld.DistributedTensor[[4, 8], pl.FP32], b: pld.DistributedTensor[[32], pl.FP32]):
         view = pl.tensor.view(a, [32])
         session = pld.system.make_session(pld.system.get_comm_ctx({session_window}))
-        out, event = {_event_submission(api, direction, dst, "1", src)}
+        out, event = {_event_submission(direction, dst, "1", src)}
         pld.system.wait_event(event, session)
 """)
     if session_window == "a":
@@ -515,9 +540,9 @@ def test_get_then_put_on_distinct_remote_parameters(ascend_backend, default_pass
         ):
             read_session = pld.system.make_session(pld.system.get_comm_ctx(a))
             write_session = pld.system.make_session(pld.system.get_comm_ctx(b))
-            data, incoming = pld.tile.get_async(local, 1, a, read_session)
+            data, incoming = pld.tensor.get_async_event(local, 1, a, read_session)
             pld.system.wait_event(incoming, read_session)
-            _dst, outgoing = pld.tile.put_async(b, 1, data, write_session)
+            _dst, outgoing = pld.tensor.put_async_event(b, 1, data, write_session)
             pld.system.defer_wait_event(outgoing, write_session)
 
     assert str(default_pass_manager.run_passes(P)).count("pld.system.make_session(") == 2
@@ -536,7 +561,7 @@ class P:
             if cond:
                 ctx = pld.system.get_comm_ctx({backedge_window})
         session = pld.system.make_session(ctx)
-        out, event = pld.tile.get_async(x, 1, a, session)
+        out, event = pld.tensor.get_async_event(x, 1, a, session)
         pld.system.wait_event(event, session)
 """)
     if backedge_window == "a":
@@ -555,10 +580,10 @@ def test_reassigned_event_and_session_use_the_reaching_submission(ascend_backend
         ):
             ctx = pld.system.get_comm_ctx(window)
             session = pld.system.make_session(ctx)
-            local_after, event = pld.tile.get_async(local, 1, window, session)
+            local_after, event = pld.tensor.get_async_event(local, 1, window, session)
             pld.system.wait_event(event, session)
             session = pld.system.make_session(ctx)
-            _dst_after, event = pld.tile.put_async(window, 2, local_after, session)
+            _dst_after, event = pld.tensor.put_async_event(window, 2, local_after, session)
             pld.system.defer_wait_event(event, session)
 
     # The parser reuses each Var on reassignment. Each wait has one reaching
@@ -603,7 +628,7 @@ def test_wait_event_rejects_another_session_for_put(ascend_backend):
             ctx = pld.system.get_comm_ctx(dst)
             session = pld.system.make_session(ctx)
             other = pld.system.make_session(ctx)
-            _dst_after, event = pld.tile.put_async(dst, 1, src, session)
+            _dst_after, event = pld.tensor.put_async_event(dst, 1, src, session)
             pld.system.wait_event(event, other)
 
     with pytest.raises(Error, match="(?s)after 'MaterializeCommDomainScopes'.*same session"):
@@ -617,7 +642,7 @@ def test_defer_wait_event_rejects_a_reassigned_session(ascend_backend):
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             ctx = pld.system.get_comm_ctx(src)
             session = pld.system.make_session(ctx)
-            _dst_after, event = pld.tile.get_async(dst, 1, src, session)
+            _dst_after, event = pld.tensor.get_async_event(dst, 1, src, session)
             session = pld.system.make_session(ctx)
             pld.system.defer_wait_event(event, session)
 
@@ -633,7 +658,7 @@ def test_prefetch_handles_cannot_be_used_for_urma_get_or_defer(ascend_backend):
             ctx = pl.prefetch.make_context()
             session = pl.prefetch.session(ctx)
             event = pl.prefetch.async_prefetch(dst, ctx)
-            pld.tile.get_async(dst, 1, src, session)
+            pld.tensor.get_async_event(dst, 1, src, session)
             pld.system.defer_wait_event(event)
 
     with pytest.raises(Error, match="after 'MaterializeCommDomainScopes'") as exc:
@@ -733,7 +758,7 @@ class P:
     def kernel(self, x: pld.DistributedTensor[[32], pl.FP32], window: pld.DistributedTensor[[32], pl.FP32],
                cond: pl.Scalar[pl.BOOL]):
         submit_session = pld.system.make_session(pld.system.get_comm_ctx(window))
-        out, event = pld.tile.get_async(x, 1, window, submit_session)
+        out, event = pld.tensor.get_async_event(x, 1, window, submit_session)
         if cond:
             session = submit_session
         else:
@@ -786,7 +811,7 @@ def test_prefetch_wait_rejects_unknown_event_after_branch(ascend_backend):
             else:
                 ctx = pld.system.get_comm_ctx(src)
                 session = pld.system.make_session(ctx)
-                _dst_after, event = pld.tile.get_async(dst, 1, src, session)
+                _dst_after, event = pld.tensor.get_async_event(dst, 1, src, session)
             pl.prefetch.wait(event, ps)
 
     with pytest.raises(Error, match="prefetch.wait requires an event traceable to prefetch.async_prefetch"):

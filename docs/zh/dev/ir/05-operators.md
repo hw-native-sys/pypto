@@ -764,13 +764,13 @@ class CrossCoreExample:
 
 | 算子 | 返回值 |
 | ---- | ------ |
-| `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | 当前 AIV 的 session，可跨 peer 和传输方向复用 |
-| `pld.tensor.put_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是远端目标窗口的别名 |
-| `pld.tensor.get_async_event(dst, peer, src, *, session)` | `(dst_after, event)`，其中 `dst_after` 是本地目标张量的别名 |
-| `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
-| `pld.tile.put_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 的 session，可跨 peer 和传输方向复用 |
+| `pld.tensor.get_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
+| `pld.tensor.put_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
 | `pld.system.wait_event(event[, session])` | 发起传输的核等待完成后获得的 BOOL 成功标志 |
 | `pld.system.defer_wait_event(event[, session])` | 将事件登记到发起传输的 task，由该 task 负责完成的语句 |
+
+A5 URMA 支持上述本地 GM 视图和提交控制参数。A3 RDMA 要求两个窗口都注册在同一个仅支持 RDMA 的 DEVICE 域中，创建 session 时显式传入 scratch，并使用 `defer_wait_event`。RDMA 须省略三个提交控制参数。
 
 ## PrefetchOp：GM→L2 异步预取
 

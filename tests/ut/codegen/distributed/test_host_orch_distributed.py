@@ -2766,11 +2766,13 @@ def _primitive_engine_program(
                     _session = pld.system.make_session(ctx)
                 elif gather_put:
                     session = pld.system.make_session(ctx)
-                    _, event = pld.tile.put_async(async_window, async_peer, mte_window, session)
+                    _, event = pld.tensor.put_async_event(async_window, async_peer, mte_window, session)
                     pld.system.defer_wait_event(event, session)
                 elif scatter_get:
                     session = pld.system.make_session(ctx)
-                    mte_window, event = pld.tile.get_async(mte_window, async_peer, async_window, session)
+                    mte_window, event = pld.tensor.get_async_event(
+                        mte_window, async_peer, async_window, session
+                    )
                     pld.system.defer_wait_event(event, session)
                 elif async_get:
                     if window_local:
@@ -2900,9 +2902,9 @@ def test_scatter_get_requires_urma_only_on_source(tmp_path):
             ctx = pld.get_comm_ctx(src)
             peer = 1 - pld.rank(ctx)
             session = pld.system.make_session(ctx)
-            after, event = pld.tile.get_async(dst, peer, src, session)
+            after, event = pld.tensor.get_async_event(dst, peer, src, session)
             pld.system.defer_wait_event(event)
-            external, external_event = pld.tile.get_async(external_dst, peer, src, session)
+            external, external_event = pld.tensor.get_async_event(external_dst, peer, src, session)
             pld.system.defer_wait_event(external_event)
             pld.system.notify(signal, peer=peer, offsets=[0], value=1, op=pld.NotifyOp.Set)
             return after, external, signal

@@ -34,8 +34,8 @@ from pypto.ir.op.distributed import system_ops as dist_system_ops
 from pypto.ir.op.distributed import tensor_ops as dist_tensor_ops
 from pypto.ir.op.distributed import tile_ops as dist_tile_ops
 from pypto.language.distributed.op import system_ops as dsl_dist_system
+from pypto.language.distributed.op import tensor_ops as dsl_dist_tensor
 from pypto.language.distributed.op import tensor_ops as dsl_tensor_ops
-from pypto.language.distributed.op import tile_ops as dsl_dist_tile
 from pypto.language.distributed.op import unified_ops as dsl_unified
 from pypto.language.distributed.op.tensor_ops import _validate_chunk, _validate_pipeline
 from pypto.language.distributed.typing.distributed_tensor import DistributedTensor
@@ -3250,7 +3250,7 @@ def test_async_transfer_engine_rejection_names_sdma_rdma(op_name):
 
 @pytest.mark.parametrize(
     "name",
-    ["pld.tensor.get_async_event", "pld.tensor.put_async_event", "pld.tile.get_async", "pld.tile.put_async"],
+    ["pld.tensor.get_async_event", "pld.tensor.put_async_event"],
 )
 def test_async_transfer_result_alias_and_effects(name):
     assert _ir.get_op_output_arity(name) == 2
@@ -3273,19 +3273,17 @@ def test_explicit_get_ir_operand_contracts():
         dist_system_ops.make_session(dst)
     with pytest.raises(TypeError, match="engine must be CommEngine"):
         dist_system_ops.make_session(ctx, engine=cast(Any, 1))
-    for submit in (
-        lambda dst, peer, src: dist_tensor_ops.get_async_event(dst, peer, src, session=session),
-        lambda dst, peer, src: dist_tile_ops.get_async(dst, peer, src, session),
-    ):
-        with pytest.raises(ValueError, match="non-negative"):
-            submit(dst, -1, src)
-        with pytest.raises(ValueError, match="DistributedTensor"):
-            submit(dst, 0, dst)
-        with pytest.raises(ValueError, match="shape"):
-            submit(_make_tensor_var("short", [16], DataType.FP16, span), 0, src)
+    with pytest.raises(ValueError, match="non-negative"):
+        dist_tensor_ops.get_async_event(dst, -1, src, session=session)
+    with pytest.raises(ValueError, match="DistributedTensor"):
+        dist_tensor_ops.get_async_event(dst, 0, dst, session=session)
+    with pytest.raises(ValueError, match="shape"):
+        dist_tensor_ops.get_async_event(
+            _make_tensor_var("short", [16], DataType.FP16, span), 0, src, session=session
+        )
     with pytest.raises(ValueError, match="AsyncSession"):
-        dist_tile_ops.get_async(dst, 0, src, ctx)
-    result = dist_tile_ops.get_async(dst, 0, src, session)
+        dist_tensor_ops.get_async_event(dst, 0, src, ctx)
+    result = dist_tensor_ops.get_async_event(dst, 0, src, session)
     ir.assert_structural_equal(ir.TupleGetItemExpr(result, 0, span).type, dst.type)
     event = ir.TupleGetItemExpr(result, 1, span)
     assert isinstance(event.type, ir.AsyncEventType)
@@ -3371,7 +3369,7 @@ def test_async_transfer_rejects_unknown_atomic_kwarg(op_name):
 
 
 # ---------------------------------------------------------------------------
-# pld.system.make_session / pld.tile.put_async / pld.system.wait_event
+# pld.system.make_session / pld.tensor.put_async_event / pld.system.wait_event
 # (V2 explicit session + event surface)
 # ---------------------------------------------------------------------------
 
@@ -3420,12 +3418,12 @@ def test_make_session_rejects_the_old_peer_operand():
         )
 
 
-def test_tile_put_async_rejects_negative_peer():
+def test_tensor_put_async_event_rejects_negative_peer():
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
     with pytest.raises(ValueError, match="non-negative"):
-        dist_tile_ops.put_async(dst, -1, src, _make_session(span), span=span)
+        dist_tensor_ops.put_async_event(dst, -1, src, _make_session(span), span=span)
 
 
 def test_make_session_rejects_non_enum_engine_in_builder():
@@ -3436,13 +3434,13 @@ def test_make_session_rejects_non_enum_engine_in_builder():
         dist_system_ops.make_session(ctx, engine=cast(Any, 1), span=span)
 
 
-def test_tile_put_async_returns_dst_alias_and_event():
+def test_tensor_put_async_event_returns_dst_alias_and_event():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
 
-    call = dist_tile_ops.put_async(dst, 1, src, session, span=span)
+    call = dist_tensor_ops.put_async_event(dst, 1, src, session, span=span)
     assert isinstance(call.type, ir.TupleType)
     assert call.type.types[0] is dst.type
     assert isinstance(call.type.types[1], ir.AsyncEventType)
@@ -3450,7 +3448,7 @@ def test_tile_put_async_returns_dst_alias_and_event():
 
 @pytest.mark.parametrize(
     "operation",
-    ["pld.tile.put_async", "pld.tile.get_async", "pld.tensor.put_async_event", "pld.tensor.get_async_event"],
+    ["pld.tensor.put_async_event", "pld.tensor.get_async_event"],
 )
 def test_event_transfer_requires_session_handle(operation):
     """The session operand must be a handle even when the peer is a valid rank."""
@@ -3464,7 +3462,7 @@ def test_event_transfer_requires_session_handle(operation):
 
 @pytest.mark.parametrize(
     "operation",
-    ["pld.tile.put_async", "pld.tile.get_async", "pld.tensor.put_async_event", "pld.tensor.get_async_event"],
+    ["pld.tensor.put_async_event", "pld.tensor.get_async_event"],
 )
 def test_event_transfer_rejects_engine_kwarg(operation):
     """Engine selection belongs to make_session on both transfer paths."""
@@ -3472,15 +3470,8 @@ def test_event_transfer_rejects_engine_kwarg(operation):
     session = _make_session(span)
     remote = _make_distributed_tensor_var("remote", [16, 64], DataType.FP16, span)
     local = _make_tensor_var("local", [16, 64], DataType.FP16, span)
-    dst, src = (
-        (remote, local)
-        if operation in ("pld.tile.put_async", "pld.tensor.put_async_event")
-        else (local, remote)
-    )
-    # Tile ops declare submit controls, so their registry rejects unknown keywords.
-    # Tensor events reject all per-call controls in the type deducer.
-    error = "Unknown kwarg 'engine'" if operation.startswith("pld.tile.") else "per-transfer controls"
-    with pytest.raises(ValueError, match=error):
+    dst, src = (remote, local) if operation == "pld.tensor.put_async_event" else (local, remote)
+    with pytest.raises(ValueError, match="Unknown kwarg 'engine'"):
         ir.create_op_call(
             operation,
             [dst, ir.ConstInt(1, DataType.INT32, span), src, session],
@@ -3489,7 +3480,7 @@ def test_event_transfer_rejects_engine_kwarg(operation):
         )
 
 
-@pytest.mark.parametrize("operation", ["pld.tile.put_async", "pld.tile.get_async"])
+@pytest.mark.parametrize("operation", ["pld.tensor.put_async_event", "pld.tensor.get_async_event"])
 @pytest.mark.parametrize(
     "controls,message",
     [
@@ -3499,11 +3490,11 @@ def test_event_transfer_rejects_engine_kwarg(operation):
         ({"batch_size": -1}, "nonnegative"),
     ],
 )
-def test_tile_async_validates_raw_submission_controls(operation, controls, message):
+def test_tensor_event_validates_raw_submission_controls(operation, controls, message):
     span = ir.Span.unknown()
     remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
     local = _make_tensor_var("local", [32], DataType.FP32, span)
-    dst, src = (remote, local) if operation == "pld.tile.put_async" else (local, remote)
+    dst, src = (remote, local) if operation == "pld.tensor.put_async_event" else (local, remote)
     with pytest.raises(ValueError, match=message):
         ir.create_op_call(
             operation,
@@ -3514,12 +3505,12 @@ def test_tile_async_validates_raw_submission_controls(operation, controls, messa
 
 
 @pytest.mark.parametrize("direction", ["put", "get"])
-def test_tile_async_builder_encodes_submission_controls(direction):
+def test_tensor_event_builder_encodes_submission_controls(direction):
     span = ir.Span.unknown()
     remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
     local = _make_tensor_var("local", [32], DataType.FP32, span)
     dst, src = (remote, local) if direction == "put" else (local, remote)
-    builder = getattr(dist_tile_ops, f"{direction}_async")
+    builder = getattr(dist_tensor_ops, f"{direction}_async_event")
     call = builder(
         dst,
         1,
@@ -3538,53 +3529,53 @@ def test_tile_async_builder_encodes_submission_controls(direction):
 
 
 @pytest.mark.parametrize("direction", ["put", "get"])
-def test_tile_async_rejects_batch_size_above_int_max(direction):
+def test_tensor_event_rejects_batch_size_above_int_max(direction):
     span = ir.Span.unknown()
     remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
     local = _make_tensor_var("local", [32], DataType.FP32, span)
     dst, src = (remote, local) if direction == "put" else (local, remote)
-    builder = getattr(dist_tile_ops, f"{direction}_async")
+    builder = getattr(dist_tensor_ops, f"{direction}_async_event")
     with pytest.raises(ValueError, match="INT32_MAX"):
         builder(dst, 1, src, _make_session(span), batch_size=1 << 31, span=span)
 
 
-def test_tile_put_async_requires_peer_on_submission():
+def test_tensor_put_async_event_requires_peer_on_submission():
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
     with pytest.raises(ValueError, match="dst, peer, src, session"):
-        ir.create_op_call("pld.tile.put_async", [dst, src, _make_session(span)], {}, span)
+        ir.create_op_call("pld.tensor.put_async_event", [dst, src, _make_session(span)], {}, span)
 
 
-def test_tile_put_async_requires_distributed_destination():
+def test_tensor_put_async_event_requires_distributed_destination():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
     with pytest.raises(ValueError, match="DistributedTensor"):
         ir.create_op_call(
-            "pld.tile.put_async", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
+            "pld.tensor.put_async_event", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
         )
 
 
-def test_tile_put_async_accepts_ordinary_gm_source():
+def test_tensor_put_async_event_accepts_ordinary_gm_source():
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
-    call = dist_tile_ops.put_async(dst, 1, src, _make_session(span), span=span)
+    call = dist_tensor_ops.put_async_event(dst, 1, src, _make_session(span), span=span)
     assert call.args[2] is src
     assert isinstance(call.type, ir.TupleType)
     assert call.type.types[0] == dst.type
 
 
-def test_tile_put_async_rejects_dtype_mismatch():
+def test_tensor_put_async_event_rejects_dtype_mismatch():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP32, span)
     with pytest.raises(ValueError, match="same element type"):
         ir.create_op_call(
-            "pld.tile.put_async", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
+            "pld.tensor.put_async_event", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
         )
 
 
@@ -3593,7 +3584,7 @@ def test_wait_event_returns_bool():
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    result = dist_tile_ops.put_async(dst, 1, src, session, span=span)
+    result = dist_tensor_ops.put_async_event(dst, 1, src, session, span=span)
     event = ir.TupleGetItemExpr(result, 1, span)
 
     call = dist_system_ops.wait_event(event, session, span=span)
@@ -3607,7 +3598,7 @@ def test_wait_event_rejects_swapped_operands():
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    result = dist_tile_ops.put_async(dst, 1, src, session, span=span)
+    result = dist_tensor_ops.put_async_event(dst, 1, src, session, span=span)
     event = ir.TupleGetItemExpr(result, 1, span)
 
     with pytest.raises(ValueError, match="AsyncEvent"):
@@ -3632,12 +3623,12 @@ def test_v2_session_surface_roundtrips_through_printer():
         ):
             ctx = pld.system.get_comm_ctx(dst)
             session = pld.system.make_session(ctx)
-            _out, evt = pld.tile.put_async(dst, 1, src, session)
+            _out, evt = pld.tensor.put_async_event(dst, 1, src, session)
             pld.system.wait_event(evt, session)
 
     printed = str(Program)
     assert "pld.system.make_session" in printed
-    assert "pld.tile.put_async" in printed
+    assert "pld.tensor.put_async_event" in printed
     assert "pld.system.wait_event" in printed
 
     reparsed = pl.parse_program(printed)
@@ -3660,7 +3651,9 @@ def test_v2_dsl_wrappers_return_handle_types():
 
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
-    out, event = dsl_dist_tile.put_async(DistributedTensor(expr=dst), 1, DistributedTensor(expr=src), session)
+    out, event = dsl_dist_tensor.put_async_event(
+        DistributedTensor(expr=dst), 1, DistributedTensor(expr=src), session
+    )
     assert isinstance(event, AsyncEvent)
 
     assert isinstance(out, DistributedTensor)

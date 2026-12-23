@@ -79,7 +79,7 @@ def test_hbg_native_urma_wait_needs_async_context(ascend_backend):
         ):
             session = pld.system.make_session(pld.get_comm_ctx(window))
             destination = pl.tensor.view(window, [32], offsets=[0])
-            _, sent = pld.tile.put_async(destination, 1, src, session)
+            _, sent = pld.tensor.put_async_event(destination, 1, src, session)
             pld.system.wait_event(sent)
 
         @pl.function(type=pl.FunctionType.Orchestration)

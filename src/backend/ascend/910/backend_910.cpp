@@ -73,7 +73,8 @@ const bool registered = [] {
 std::vector<BackendCapability> Backend910::GetCapabilities() const {
   auto capabilities = GetAscendCapabilities(*this);
   capabilities.push_back({std::string(ascend_capabilities::kRdmaAsync),
-                          "A3 RDMA Tile sessions and deferred completion", "Requires the RDMA runtime SDK."});
+                          "A3 RDMA Tensor sessions and deferred completion",
+                          "Requires the RDMA runtime SDK."});
   return capabilities;
 }
 

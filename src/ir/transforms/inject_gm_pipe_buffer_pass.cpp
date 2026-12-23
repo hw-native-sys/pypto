@@ -108,7 +108,7 @@ class SessionScratchBinder : public IRMutator {
       CHECK_SPAN(scratch && scratch->GetMemorySpace() == MemorySpace::Vec, call->span_)
           << "RDMA make_session scratch must be a UINT8 Vec tile [1, 512]";
     }
-    if (!IsOp(call, "pld.tile.put_async") && !IsOp(call, "pld.tile.get_async")) return call;
+    if (!IsAsyncEventTransfer(call)) return call;
     const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
     if (!builder || builder->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA)) return call;
     INTERNAL_CHECK_SPAN(builder->args_.size() == 2, call->span_)

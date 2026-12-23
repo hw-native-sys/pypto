@@ -106,9 +106,9 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
 // Gather PUT with an explicit session
 // --------------------------------------------------------------------------
 
-TypePtr DeducePutAsyncType(const char* name, const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs,
-                           bool compiler_scratch) {
-  CheckArity(name, "dst, peer, src, session", 4, args, compiler_scratch);
+TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) {
+  constexpr const char* name = "pld.tensor.put_async_event";
+  CheckArity(name, "dst, peer, src, session", 4, args, /*compiler_scratch=*/true);
   int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
   int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
   CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
@@ -188,10 +188,10 @@ REGISTER_OP("pld.system.make_session")
     .f_deduce_type(DeduceMakeSessionType);
 
 // ============================================================================
-// pld.tile.put_async — submit one URMA write, return the destination alias and event
+// pld.tensor.put_async_event — submit one session-bound write, return the destination alias and event
 // ============================================================================
 
-REGISTER_OP("pld.tile.put_async")
+REGISTER_OP("pld.tensor.put_async_event")
     .set_description(
         "Submit one session-bound write and return (destination, completion event). "
         "URMA permits ordinary local GM sources; RDMA requires both endpoints in one registered domain.")
@@ -215,33 +215,7 @@ REGISTER_OP("pld.tile.put_async")
     .set_arg_effect(4, ArgEffect::ReadWrite)
     .set_workspace_arg(4)
     .set_write_channel(WriteChannel::Dma)
-    .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
-      return DeducePutAsyncType("pld.tile.put_async", args, kwargs, /*compiler_scratch=*/true);
-    });
-
-REGISTER_OP("pld.tensor.put_async_event")
-    .set_description(
-        "Submit one URMA write to the given peer and return (destination, completion event). "
-        "The local source may be ordinary device GM or a locally readable window in any communication "
-        "domain.")
-    .set_op_category("DistributedOp")
-    .add_argument("dst", "Remote window-bound GM destination")
-    .add_argument("peer", "Remote rank for this submission")
-    .add_argument("src", "Local GM source with the destination's shape and dtype")
-    .add_argument("session", "URMA session for the destination communication domain")
-    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
-    .no_memory_spec()
-    .set_output_arity(2)
-    .set_tuple_result_alias(0, 0)
-    .set_arg_effect(0, ArgEffect::ReadWrite)
-    .set_arg_effect(1, ArgEffect::Read)
-    .set_arg_effect(2, ArgEffect::Read)
-    .set_mutable_session_arg(3)
-    .set_write_channel(WriteChannel::Dma)
-    .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
-      CHECK(kwargs.empty()) << "pld.tensor.put_async_event takes no per-transfer controls";
-      return DeducePutAsyncType("pld.tensor.put_async_event", args, kwargs, /*compiler_scratch=*/false);
-    });
+    .f_deduce_type(DeducePutAsyncType);
 
 // ============================================================================
 // pld.system.wait_event — block until one async transfer completes

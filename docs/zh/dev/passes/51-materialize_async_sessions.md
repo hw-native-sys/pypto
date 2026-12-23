@@ -49,7 +49,7 @@ Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandlePro
 Pass 产生的 `AsyncSessionsMaterialized` 属性检查四件事：
 
 1. 每个显式 session 参数都在同一函数中引用更早的 `make_session` 结果；
-2. 每个 Tensor 或 Tile 事件提交都带有完成模式，且与其 event 的消费者一致；`NoCqe` 提交没有消费者，被归类为 `"wait"`；
+2. 每个 Tensor 事件提交都带有完成模式，且与其 event 的消费者一致；`NoCqe` 提交没有消费者，被归类为 `"wait"`；
 3. 事件的 wait 指明了提交该传输的 session；
 4. 传输的远端端点——GET 的源、PUT 的目的，包括 view——与其 session 所基于的 window 解析到同一个 distributed tensor。
 

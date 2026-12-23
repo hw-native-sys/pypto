@@ -224,9 +224,9 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
 ///
 /// Both halves of the test come from the operator registry rather than a hard-coded name:
 ///   - `GetMutableSessionArg()` names the operand whose session state a submission may
-///     change for both Tensor events and Tile transfers.
-///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tile.get_async`
-///     and `pld.tile.put_async` register exactly `cqe_policy`, `submit_mode` and
+///     change for both PUT and GET.
+///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tensor.get_async_event`
+///     and `pld.tensor.put_async_event` register exactly `cqe_policy`, `submit_mode` and
 ///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
 ///     uses to force `wait_event` (`type_check_pass.cpp`), and the two cannot drift apart.
 ///     Testing a hand-picked subset of the three would miss `cqe_policy`, which alone is
@@ -501,7 +501,7 @@ class SessionMaterializer : public IRMutator {
  * must see the session that *survived* the merge:
  *
  *  - **Completion mode.** `pto_ops_distributed.cpp` picks the native PTOAS route or the Simpler
- *    adapter route from `kAttrTileTransferCompletionMode` and `INTERNAL_CHECK`s when it is
+ *    adapter route from `kAttrAsyncTransferCompletionMode` and `INTERNAL_CHECK`s when it is
  *    absent, so every event-returning transfer in an InCore body must carry it. The mode
  *    records whether the event is consumed by `defer_wait_event` — the adapter accumulates and
  *    registers on the shared `pto::comm::AsyncSession&` — or by `wait_event`, where PTOAS
@@ -560,12 +560,13 @@ class SessionConsumerBinder : public IRMutator {
     // and a null `current_lhs_` classifies as "wait" by the same lookup.
     const std::string mode = deferred_.count(current_lhs_) != 0 ? kCompletionModeDefer : kCompletionModeWait;
     auto attrs = call->attrs_;
-    auto entry = std::find_if(attrs.begin(), attrs.end(),
-                              [](const auto& attr) { return attr.first == kAttrTileTransferCompletionMode; });
+    auto entry = std::find_if(attrs.begin(), attrs.end(), [](const auto& attr) {
+      return attr.first == kAttrAsyncTransferCompletionMode;
+    });
     if (entry != attrs.end()) {
       entry->second = mode;
     } else {
-      attrs.emplace_back(kAttrTileTransferCompletionMode, mode);
+      attrs.emplace_back(kAttrAsyncTransferCompletionMode, mode);
     }
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
                                   call->span_);

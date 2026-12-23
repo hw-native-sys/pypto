@@ -1036,8 +1036,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
       stream_ << kDirectPushKeywords[i - 1] << "=";
     }
     // Session identity is an SSA operand, exposed as a keyword in the Tensor DSL.
-    if (i == 3 && (IsOp(op, "pld.tensor.get_async_event") || IsOp(op, "pld.tensor.put_async_event"))) {
-      stream_ << "session=";
+    if (i >= 3 && (IsOp(op, "pld.tensor.get_async_event") || IsOp(op, "pld.tensor.put_async_event"))) {
+      stream_ << (i == 3 ? "session=" : "_scratch=");
     }
     if (i == 1 && IsOp(op, "reg.convert")) {
       stream_ << "mask=";

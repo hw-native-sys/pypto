@@ -16,7 +16,7 @@ are codegen responsibilities: codegen sizes bidirectional `dir_mask=3` pipes as 
 workspace, and otherwise allocates disjoint GM regions per `(pipe id, direction)` so PTO codegen can map
 each explicit frontend pipe independently.
 
-On Ascend950, `pld.tile.get_async` and `pld.tile.put_async` share one `__urma_scatter_scratch` parameter.
+On Ascend950, `pld.tensor.get_async_event` and `pld.tensor.put_async_event` share one `__urma_scatter_scratch` parameter.
 Each task reserves 64 bytes per physical AIV. Gather PUT writes its source descriptor there.
 Contiguous GET uses the same calling convention.
 

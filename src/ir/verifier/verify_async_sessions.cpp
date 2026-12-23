@@ -176,7 +176,7 @@ class AsyncSessionsChecker : public IRVisitor {
     if (!transfers_.provenance_ok) return;
 
     auto attr = std::find_if(op->attrs_.begin(), op->attrs_.end(), [](const auto& entry) {
-      return entry.first == kAttrTileTransferCompletionMode;
+      return entry.first == kAttrAsyncTransferCompletionMode;
     });
     if (attr == op->attrs_.end()) {
       Report(op,

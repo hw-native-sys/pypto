@@ -362,7 +362,7 @@ class AsyncHandleChecker : public IRVisitor {
  private:
   // An event-returning transfer and its completion must execute in the same branch and loop
   // iteration. Both directions carry the event at tuple index 1, so one pending set covers
-  // Tensor and Tile operations alike.
+  // both PUT and GET.
   struct Region {
     // Ancestor sets stay unchanged while visiting a child: completion consumes only a local
     // transfer.
@@ -469,10 +469,8 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
     if (!IsOp(builder, "pld.system.make_session")) {
       mismatch("requires a session from pld.system.make_session in this function");
     } else if (builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
-      if (IsTensorEventTransfer(op)) {
-        mismatch("Tensor events require an URMA session");
-      } else if (!op->kwargs_.empty()) {
-        mismatch("RDMA Tile transfers do not support URMA CQE or submission controls");
+      if (!op->kwargs_.empty()) {
+        mismatch("RDMA transfers do not support URMA CQE or submission controls");
       }
     }
     return;

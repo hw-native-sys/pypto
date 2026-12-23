@@ -41,7 +41,7 @@ def scatter_get_program():
             peer: pl.Scalar[pl.INT32],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _dst, event = pld.tile.get_async(dst, peer, src, session)
+            _dst, event = pld.tensor.get_async_event(dst, peer, src, session)
             pld.system.defer_wait_event(event, session)
 
     return ScatterGet
@@ -69,7 +69,7 @@ def test_urma_scatter_adapter_requires_urma_spec(scatter_get_program):
     backend.set_backend_type(backend.BackendType.Ascend910)
     func = scatter_get_program.get_function("kernel")
     assert func is not None
-    with pytest.raises(ValueError, match="URMA tile transfer adapter requires an Ascend URMA specification"):
+    with pytest.raises(ValueError, match="URMA event transfer adapter requires an Ascend URMA specification"):
         _generate_urma_transfer_adapter(func)
 
 
@@ -176,8 +176,8 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
             peer: pl.Scalar[pl.INT32],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
-            _tile, get_event = pld.tile.get_async(dst, peer, src, session)
-            _view, put_event = pld.tile.put_async(dst, peer, src, session)
+            _tile, get_event = pld.tensor.get_async_event(dst, peer, src, session)
+            _view, put_event = pld.tensor.put_async_event(dst, peer, src, session)
             pld.system.defer_wait_event(get_event, session)
             pld.system.defer_wait_event(put_event, session)
             _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)

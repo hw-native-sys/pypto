@@ -278,8 +278,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     }
     if (IsOp(call, "pld.system.wait_event")) {
       const auto producer = As<Call>(GetHandleDefinitions().EventProducer(op->args_[0]).value);
-      if ((IsOp(producer, "pld.tile.put_async") || IsOp(producer, "pld.tile.get_async")) &&
-          producer->args_.size() >= 4) {
+      if (IsAsyncEventTransfer(producer) && producer->args_.size() >= 4) {
         const auto builder = As<Call>(GetHandleDefinitions().Resolve(producer->args_[3]).value);
         CHECK_SPAN(!builder || builder->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA),
                    call->span_)
@@ -313,9 +312,8 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
       const auto builder = As<Call>(GetHandleDefinitions().Resolve(op->args_[3]).value);
       const bool rdma = builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA);
       if (rdma) {
-        CHECK_SPAN(!IsTensorEventTransfer(call), call->span_) << "Tensor events require an URMA session";
         CHECK_SPAN(call->kwargs_.empty(), call->span_)
-            << "RDMA Tile transfers do not support URMA CQE or submission controls";
+            << "RDMA transfers do not support URMA CQE or submission controls";
       }
       CHECK_SPAN(remote_ctx && session_ctx && (rdma || session_ctx == remote_ctx), call->span_)
           << call->op_->name_

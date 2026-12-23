@@ -16,20 +16,14 @@
 
 namespace pypto::ir {
 
-// Tensor events and Tile submissions use the same explicit session and GM
-// operands. V1 tensor transfers have a different ABI and task-owned completion.
 template <typename Op>
 inline bool IsAsyncTransferPut(const Op& op) {
-  return IsOp(op, "pld.tile.put_async") || IsOp(op, "pld.tensor.put_async_event");
+  return IsOp(op, "pld.tensor.put_async_event");
 }
 
 template <typename Op>
 inline bool IsAsyncTransferGet(const Op& op) {
-  return IsOp(op, "pld.tile.get_async") || IsOp(op, "pld.tensor.get_async_event");
-}
-
-inline bool IsTensorEventTransfer(const CallPtr& call) {
-  return IsOp(call, "pld.tensor.put_async_event") || IsOp(call, "pld.tensor.get_async_event");
+  return IsOp(op, "pld.tensor.get_async_event");
 }
 
 template <typename Op>

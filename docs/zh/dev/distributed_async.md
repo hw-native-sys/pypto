@@ -26,24 +26,19 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 ## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
 
-`pld.tensor.get_async_event(dst, peer, src, session=s)` 和
-`pld.tensor.put_async_event(dst, peer, src, session=s)` 与对应的 Tile 算子共用 A5 代码生成路径。
-使用远端操作数（GET 的源或 PUT 的目标）创建 `s`。两者都返回目标别名和一个事件。
-Tensor 接口使用默认提交策略，要求两端为形状和数据类型相同的连续 GM 视图。
-降低时直接使用视图偏移，每个事件仅由一个完成操作负责。
+使用远端窗口（GET 的源或 PUT 的目标）创建 session。每次提交返回目标别名和一个事件。
+两个端点必须是形状和数据类型相同的连续行优先 ND 视图。降低时直接使用视图偏移。
+显式步长在非单例维度上必须是静态的，且与紧密排列一致。对于形状为 `[1, 32]` 的视图，
+`[32, 1]` 和 `[64, 1]` 均合法。形状改为 `[2, 32]` 时，后者会产生行间空隙，因此被拒绝。
 
-两端视图都必须采用行优先的 ND 布局。显式步长必须是静态值，且与行优先的紧密排列步长一致，
-即使某一维的长度为 1 也不例外。例如，形状为 `[1, 32]` 的视图允许步长 `[32, 1]`，
-即使 `[64, 1]` 访问的是相同的字节，也会被拒绝。此检查针对端点视图，与上文的子区域规则相互独立。
-
-`pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
+`pld.tensor.get_async_event(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
 原生 GET 和 Gather PUT 提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
-`pld.tile.put_async(dst, peer, src, session)` 提交一次 Gather PUT，并在原生等待路径上接受与 GET 相同的按次
+`pld.tensor.put_async_event(dst, peer, src, session)` 提交一次 Gather PUT，并在原生等待路径上接受与 GET 相同的按次
 `cqe_policy`、`submit_mode` 和 `batch_size` 控制参数。A5 仅打包 `.text` 段，因此两个适配器均使用条件表达式
 映射这些控制项（见 #3808）。
 
@@ -130,20 +125,20 @@ ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态�
 
 编译器可以在同一函数中，为 engine 和来源 window 相同的后续调用复用 `pld.system.make_session` 结果——来源 window 即 session 的 context 查询自哪个 distributed tensor，因此在同一个 window 上分别发起的两次 `pld.system.get_comm_ctx(w)` 查询会共用一个 session。Session 与 peer 无关，因此一个 session 可服务发往多个 peer 的提交。此优化只删除重复构造，不移动构造位置：在分支或循环内创建的 session 仍限制在该区域中，且不会跨 lane 变化的 scope 或函数复用。每次异步提交仍会产生一个完成 event；用户须按显式 session API 契约完成每个 event。
 
-## A3 RDMA 显式 Tile 与 defer
+## A3 RDMA 显式 Tensor 事件与 defer
 
-本期只开放显式 `make_session`、Tile PUT/GET 与 `defer_wait_event`。
-Tensor RDMA、自动创建/复用 session 和 RDMA 核内 `wait_event` 留待后续。
+本期只开放显式 `make_session`、Tensor PUT/GET 与 `defer_wait_event`。
+V1 Tensor RDMA、自动创建/复用 session 和 RDMA 核内 `wait_event` 留待后续。
 原有 URMA Tensor API 保留，默认 engine 仍为 URMA。
 
 ```python
 scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
 s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-pair = pld.tile.get_async(dst, peer, src, s)
+pair = pld.tensor.get_async_event(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
 
-PUT 使用 `pld.tile.put_async(dst, peer, src, s)`；两方向都返回
+PUT 使用 `pld.tensor.put_async_event(dst, peer, src, s)`；两方向都返回
 `(dst_alias, event)`。支持 tuple 解包、直接取 `pair[1]` 和 defer 时省略 session。
 每个 event 必须恰好 defer 一次；显式传入的 session 必须匹配生产者。
 提交 helper 复用调用方 session，检查容量并登记一次完成条件；defer 的 codegen
@@ -177,8 +172,7 @@ PTOAS 0.80 的现有原生构造分别降低为 SDMA 和 URMA，URMA 构造尚�
 传输长度按完整 `shape` 计算。FP32 的 `[1,64]` 视图即使设置
 `valid_shape=[1,16]` 也会传输 256 B。支持物理连续的动态 `[1,n]` 单行视图，
 拒绝行间有空隙的视图。
-既有 URMA `pld.tensor.get_async_event`、`pld.tensor.put_async` 和
-`pld.system.wait_event` 的接口合同不在本期扩展。
+V1 Tensor 接口和核内 `wait_event` 仍仅支持 URMA。
 
 二进制缓存和生成源码旁的 `.o`/`.so` 按 SDK 实际编译选项区分。相同 commit、相同
 产物目录先开启再关闭 RDMA 时，仍会重新编译并拒绝不支持的内核，旧 `.o` 不能绕过。
@@ -187,10 +181,10 @@ Simpler/PTO-ISA revision 的既有失效机制覆盖 helper 更新，不保存�
 A3 SDK 自带 IN_DIE 后端编译选项。`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` 仅用于
 显式启用专项实机测试，不控制 SDK 的编译能力。
 
-专项验收为 Tile PUT/GET × defer × 256 B、4 KiB、64 KiB 六组，检查同 session
+专项验收为 Tensor PUT/GET × defer × 256 B、4 KiB、64 KiB 六组，检查同 session
 多次提交、GET 后继读取、PUT 远端数据、源不变和两侧 canary；失败不能放行后继。
 先在队列外运行 `tests/scripts/prepare_rdma_onboard.py` 构建设备产物，再将每个
-`test_registered_rdma_tile_events` 用例单独提交给 task-submit；专项 JUnit 必须零跳过。
+`test_registered_rdma_tensor_events` 用例单独提交给 task-submit；专项 JUnit 必须零跳过。
 不据此宣称 CQ 绕回、跨 task 共享 CQ 或 A5 已验证。
 
 被拒绝的请求可能使原生 run lane 进入 poisoned 状态，此时域释放和 Worker 关闭可能

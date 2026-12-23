@@ -671,12 +671,12 @@ def _build_self_peer(n_ranks: int):
     return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
 
 
-def _build_tile_self_peer(n_ranks: int, *, use_get: bool):
-    """A tile-level PUT (`pypto_urma_gather_put`) or GET (`pypto_urma_scatter_get`)
+def _build_event_self_peer(n_ranks: int, *, use_get: bool):
+    """An explicit Tensor PUT (`pypto_urma_gather_put`) or GET (`pypto_urma_scatter_get`)
     whose peer is the issuing rank.
 
     `pypto_urma_gather_put`'s guard checked `peer < 0 || peer >= rankNum` but
-    never `peer == rankId`, unlike `pypto_urma_transfer_impl` (the tensor
+    never `peer == rankId`, unlike `pypto_urma_transfer_impl` (the V1
     adapter, see `_build_self_peer` above). `pypto_urma_scatter_get` (merged
     #3572) had the identical pre-existing gap.
     """
@@ -694,16 +694,16 @@ def _build_tile_self_peer(n_ranks: int, *, use_get: bool):
         src = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
         if use_get:
-            _after, event = pld.tile.get_async(dst, my_rank, src, session)
+            _after, event = pld.tensor.get_async_event(dst, my_rank, src, session)
         else:
-            _after, event = pld.tile.put_async(dst, my_rank, src, session)
+            _after, event = pld.tensor.put_async_event(dst, my_rank, src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
     return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
 
 
-def _build_tile_session_reuse(n_ranks: int):
+def _build_event_session_reuse(n_ranks: int):
     """Gather-PUT one row to two peers with one reusable session and two deferrals."""
 
     @pl.jit.incore
@@ -721,7 +721,7 @@ def _build_tile_session_reuse(n_ranks: int):
         dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         for peer_offset in pl.range(1, 3):
             peer = (rank + peer_offset) % n_ranks
-            _after, event = pld.tile.put_async(dst, peer, src, duplicate)
+            _after, event = pld.tensor.put_async_event(dst, peer, src, duplicate)
             pld.system.defer_wait_event(event, duplicate)
         return data
 
@@ -812,7 +812,7 @@ def _build_deferred_put_after_controlled_get(n_ranks: int):
         # point, and nothing orders it against the peer's own store.
         get_dst = pl.tensor.view(data, [1, SIZE], offsets=[scratch_row, 0])
         get_src = pl.tensor.view(data, [1, SIZE], offsets=[peer, 0])
-        _fetched, fetch_event = pld.tile.get_async(
+        _fetched, fetch_event = pld.tensor.get_async_event(
             get_dst, peer, get_src, session, cqe_policy=pld.UrmaCqePolicy.Final
         )
         _fetch_ok = pld.system.wait_event(fetch_event)
@@ -820,7 +820,7 @@ def _build_deferred_put_after_controlled_get(n_ranks: int):
         # The payload under test: a deferred Gather PUT that must run on a clean session.
         src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
-        _after, event = pld.tile.put_async(dst, peer, src, session)
+        _after, event = pld.tensor.put_async_event(dst, peer, src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
@@ -1313,7 +1313,7 @@ def _compare_local_diagonal_rows(actual: dict[str, torch.Tensor], expected: dict
         )
 
 
-def _expected_tile_session_reuse(n_ranks: int) -> torch.Tensor:
+def _expected_event_session_reuse(n_ranks: int) -> torch.Tensor:
     expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
     values = torch.arange(SIZE, dtype=torch.float32)
     for receiver in range(n_ranks):
@@ -1438,17 +1438,17 @@ class TestL3UrmaAsync:
     @pytest.mark.multi_card(4)
     @st.cases(
         st.case(
-            functools.partial(_build_tile_session_reuse, 4),
+            functools.partial(_build_event_session_reuse, 4),
             inputs={
                 "inputs": st.tensor((4, 4, SIZE), pl.FP32, init=functools.partial(_rank_inputs, 4)),
                 "outputs": st.zeros((4, 4, SIZE), pl.FP32),
             },
-            golden=lambda _t: _expected_tile_session_reuse(4),
+            golden=lambda _t: _expected_event_session_reuse(4),
             compare=_compare_exact_outputs,
-            name="urma_tile_session_reuse_p4",
+            name="urma_event_session_reuse_p4",
         ),
     )
-    def test_tile_session_reuse_across_two_peers(self, case_run):
+    def test_event_session_reuse_across_two_peers(self, case_run):
         """One materialized session services two Gather PUT peers and both deferrals."""
         case_run.assert_passed()
 
@@ -1676,22 +1676,22 @@ class TestL3UrmaAsync:
     @st.cases(
         pytest.param(
             st.case(
-                functools.partial(_build_tile_self_peer, 2, use_get=False),
-                name="urma_tile_self_peer_gather_put_p2",
+                functools.partial(_build_event_self_peer, 2, use_get=False),
+                name="urma_event_self_peer_gather_put_p2",
             ),
             id="gather_put",
         ),
         pytest.param(
             st.case(
-                functools.partial(_build_tile_self_peer, 2, use_get=True),
-                name="urma_tile_self_peer_scatter_get_p2",
+                functools.partial(_build_event_self_peer, 2, use_get=True),
+                name="urma_event_self_peer_scatter_get_p2",
             ),
             id="scatter_get",
         ),
     )
-    def test_tile_self_peer_fails_loudly(self, case_run, test_config, capfd):
-        """A tile-level PUT/GET addressed to the issuing rank is rejected — see
-        `_build_tile_self_peer` for the gap this regression-tests."""
+    def test_event_self_peer_fails_loudly(self, case_run, test_config, capfd):
+        """An explicit Tensor PUT/GET addressed to the issuing rank is rejected — see
+        `_build_event_self_peer` for the gap this regression-tests."""
         _assert_invalid_compiled(case_run.compiled, test_config, capfd)
 
     @pytest.mark.multi_card(2)
@@ -2221,7 +2221,7 @@ def _build_controlled_put(*, nocqe_prefix: bool):
             for index in pl.unroll(3):
                 src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
                 dst = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + index * quarter])
-                pld.tile.put_async(
+                pld.tensor.put_async_event(
                     dst,
                     peer,
                     src,
@@ -2231,7 +2231,7 @@ def _build_controlled_put(*, nocqe_prefix: bool):
                 )
             src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
             dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + 3 * quarter])
-            _, event = pld.tile.put_async(
+            _, event = pld.tensor.put_async_event(
                 dst_final,
                 peer,
                 src_final,
@@ -2248,12 +2248,12 @@ def _build_controlled_put(*, nocqe_prefix: bool):
             # both requests. Issue both before waiting: a wait never flushes work.
             left = pl.tensor.view(flat_dst, [half], offsets=[SIZE])
             first = pl.tensor.view(flat_src, [half], offsets=[0])
-            _, e1 = pld.tile.put_async(
+            _, e1 = pld.tensor.put_async_event(
                 left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
             )
             right = pl.tensor.view(flat_dst, [half], offsets=[SIZE + half])
             second = pl.tensor.view(flat_src, [half], offsets=[half])
-            _, e2 = pld.tile.put_async(
+            _, e2 = pld.tensor.put_async_event(
                 right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
             )
             ok1 = pld.system.wait_event(e1)
@@ -2326,7 +2326,7 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
             for index in pl.unroll(3):
                 src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
                 dst = pl.tensor.view(flat_dst, [quarter], offsets=[index * quarter])
-                pld.tile.get_async(
+                pld.tensor.get_async_event(
                     dst,
                     peer,
                     src,
@@ -2336,7 +2336,7 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
                 )
             src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
             dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[3 * quarter])
-            _, event = pld.tile.get_async(
+            _, event = pld.tensor.get_async_event(
                 dst_final,
                 peer,
                 src_final,
@@ -2351,12 +2351,12 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
             # Both calls target the same peer and default single jetty. Only the second threshold publishes.
             left = pl.tensor.view(flat_dst, [half], offsets=[0])
             first = pl.tensor.view(flat_src, [half], offsets=[0])
-            _, e1 = pld.tile.get_async(
+            _, e1 = pld.tensor.get_async_event(
                 left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
             )
             right = pl.tensor.view(flat_dst, [half], offsets=[half])
             second = pl.tensor.view(flat_src, [half], offsets=[half])
-            _, e2 = pld.tile.get_async(
+            _, e2 = pld.tensor.get_async_event(
                 right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
             )
             ok1 = pld.system.wait_event(e1)
@@ -2386,8 +2386,7 @@ def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str, *, til
     repeated_put = gather_pattern == "repeat"
     readonly_put = gather_pattern == "readonly"
     alias_put = gather_pattern == "alias"
-    tensor_wait = gather_pattern == "tensor_wait"
-    wait_put = tensor_wait or gather_pattern == "wait"
+    wait_put = gather_pattern == "wait"
 
     @pl.jit.incore
     def gather_put_from_scratch(
@@ -2408,10 +2407,7 @@ def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str, *, til
             transfer_src = pl.tensor.view(src, [1, SIZE], offsets=[0, 0])
         else:
             transfer_src = src
-        if tensor_wait:
-            _, event = pld.tensor.put_async_event(dst, peer, transfer_src, session=session)
-        else:
-            _, event = pld.tile.put_async(dst, peer, transfer_src, session)
+        _, event = pld.tensor.put_async_event(dst, peer, transfer_src, session=session)
         if wait_put:
             # Reuse the source on the issuing AIV as soon as the PUT succeeds.
             # The peer must still see the original payload, never this sentinel.
@@ -2422,7 +2418,7 @@ def _build_gather_put_from_scratch(window_rows: int, gather_pattern: str, *, til
             pld.system.defer_wait_event(event, session)
         if repeated_put:
             dst_next = pl.tensor.view(data, [1, SIZE], offsets=[2, 0])
-            _, next_event = pld.tile.put_async(dst_next, peer, src, session)
+            _, next_event = pld.tensor.put_async_event(dst_next, peer, src, session)
             pld.system.defer_wait_event(next_event, session)
         return scratch, data
 
@@ -2436,7 +2432,6 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
     tensor_put = case == "tensor_put_event"
     tensor_get = case in ("tensor_get_event", "tensor_get_wait")
     native_get = case == "tensor_get_wait"
-    scatter_into_scratch = case == "scatter_get_plain_dst"
     gather_from_scratch = case == "gather_put_plain_src"
     gather = gather_from_scratch or case == "gather_put_registered_src"
     repeated_put = gather_pattern == "repeat"
@@ -2501,11 +2496,6 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
             else:
                 pld.system.defer_wait_event(event, session)
             return after
-        elif scatter_into_scratch:
-            session = pld.system.make_session(ctx)
-            after, event = pld.tile.get_async(scratch, peer, data, session)
-            pld.system.defer_wait_event(event, session)
-            return after
         else:
             return pld.tensor.get_async(scratch, peer, data)
 
@@ -2525,7 +2515,7 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         session = pld.system.make_session(ctx)
         src = pl.tensor.view(data, [1, SIZE], offsets=[0, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
-        _after, event = pld.tile.get_async(dst, 1 - pld.rank(ctx), src, session)
+        _after, event = pld.tensor.get_async_event(dst, 1 - pld.rank(ctx), src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
@@ -2543,7 +2533,7 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
         peer = 1 - pld.rank(ctx)
         src = pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], src)
-        _after, event = pld.tile.put_async(dst, peer, src, session)
+        _after, event = pld.tensor.put_async_event(dst, peer, src, session)
         pld.system.defer_wait_event(event, session)
         return data
 
@@ -2628,7 +2618,6 @@ def _build_local_async(case: str, gather_pattern: str = "store", *, tile_size: i
         "tensor_get_wait": chip_get,
         "get_plain_dst": chip_get,
         "scatter_get_registered_dst": chip_scatter_get,
-        "scatter_get_plain_dst": chip_get,
         "scatter_get_nocqe_final": chip_get,
         "scatter_get_batch_commit": chip_get,
         "gather_put_registered_src": chip_gather_put,
@@ -2694,7 +2683,7 @@ def _check_gather_put_payloads(compiled, test_config: RunConfig, *, check_source
             ),
             id=pattern,
         )
-        for pattern in ("readonly", "repeat", "alias", "wait", "tensor_wait")
+        for pattern in ("readonly", "repeat", "alias", "wait")
     ]
 )
 def test_gather_put_payload_control(case_run, test_config):
@@ -2708,7 +2697,6 @@ _SCRATCH_DST_CASES = (
     "tensor_get_event",
     "tensor_get_wait",
     "get_plain_dst",
-    "scatter_get_plain_dst",
     "scatter_get_nocqe_final",
     "scatter_get_batch_commit",
 )

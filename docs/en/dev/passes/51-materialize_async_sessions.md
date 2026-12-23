@@ -51,7 +51,7 @@ the wait and both constructors when source locations are available.
 The produced `AsyncSessionsMaterialized` property checks four things:
 
 1. every explicit session operand refers to an earlier `make_session` result in the same function;
-2. every Tensor or Tile event submission carries a completion mode that agrees with the consumer of its event, with a `NoCqe` submission — which has no consumer — classified as `"wait"`;
+2. every Tensor event submission carries a completion mode that agrees with the consumer of its event, with a `NoCqe` submission — which has no consumer — classified as `"wait"`;
 3. a wait on an event names the session that transfer was submitted on;
 4. a transfer's remote endpoint — the source of a GET, the destination of a PUT, views included — resolves to the same distributed tensor as the window its session was built from.
 

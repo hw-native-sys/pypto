@@ -358,7 +358,7 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
     });
   }
   for (const auto* name : {"pld.tensor.put_async", "pld.tensor.get_async", "pld.tensor.put_async_event",
-                           "pld.tensor.get_async_event", "pld.tile.put_async", "pld.tile.get_async"}) {
+                           "pld.tensor.get_async_event"}) {
     backend.RegisterOpSupportRule(name, [&backend, name](const auto&) {
       auto result = Unsupported(backend, name);
       if (!backend.GetExtension<AscendUrmaSpec>()) {

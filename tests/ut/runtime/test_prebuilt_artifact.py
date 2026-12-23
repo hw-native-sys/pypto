@@ -391,7 +391,7 @@ def test_rdma_persistent_jit_ready_rejects_disabled_sdk(tmp_path, fake_runtime, 
     ):
         scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
         session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tile.get_async(dst, peer, src, session)
+        pair = pld.tensor.get_async_event(dst, peer, src, session)
         pld.system.defer_wait_event(pair[1], session)
         return pair[0]
 

@@ -91,7 +91,7 @@ Declare the role of each written argument.
 | **Workspace** — hardware scratch, no result the caller reads | `tile.gather_compare`'s `tmp`, synthesized by `ConvertTensorToTileOps` | `set_arg_effect(i, ArgEffect::Write)` + `set_workspace_arg(i)` |
 | **Fresh destination** | Gathered indices and row counts | Return each as a tuple element |
 | **Existing destination** | Local GET destination or remote PUT window | Declare the effect and use `set_tuple_result_alias(result, arg)` |
-| **Mutable session** | The issue queue shared by Tensor and Tile PUT and GET | `set_mutable_session_arg(i)` declares a read-write `AsyncSession` operand |
+| **Mutable session** | The issue queue shared by Tensor PUT and GET | `set_mutable_session_arg(i)` declares a read-write `AsyncSession` operand |
 
 The distinction is not cosmetic. A workspace is allocated by the pass that
 synthesizes it and is never read, so it needs no SSA result; a destination is a

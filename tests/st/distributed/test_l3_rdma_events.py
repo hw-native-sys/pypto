@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ruff: noqa: F722, F821
-"""A3 registered-window PUT/GET: explicit Tile requests and deferred task dependency.
+"""A3 registered-window PUT/GET: explicit Tensor requests and deferred task dependency.
 
 Codegen-only preparation is distinct from hardware acceptance. Hardware runs
 require two assigned, idle A3 devices and an RDMA-enabled matching runtime.
@@ -31,7 +31,7 @@ from pypto.runtime.comm_domain import DomainState
 _RETAINED_FAILED_RUNS: list[tuple[object, object]] = []
 
 
-def _programs(nbytes, completion="defer", operation="get", layer="tile", failure=False):
+def _programs(nbytes, completion="defer", operation="get", failure=False):
     count, guard = nbytes // 4, 16
     # Each request retains its full size, with separate guards on both sides.
     stride = count + 2 * guard
@@ -78,11 +78,11 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         target = pl.tensor.view(dst, [1, count], offsets=[0, guard])
         scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
         session = pld.system.make_session(context, scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tile.get_async(target, peer, source, session)
+        pair = pld.tensor.get_async_event(target, peer, source, session)
         pld.system.defer_wait_event(pair[1], session)
         second_src = pl.tensor.view(src, [1, count], offsets=[0, stride + guard])
         second_dst = pl.tensor.view(dst, [1, count], offsets=[0, stride + guard])
-        second_dst, event = pld.tile.get_async(second_dst, peer, second_src, session)
+        second_dst, event = pld.tensor.get_async_event(second_dst, peer, second_src, session)
         pld.system.defer_wait_event(event)
         return dst
 
@@ -97,11 +97,11 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
         target = pl.tensor.view(dst, [1, count], offsets=[0, guard])
         scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
         session = pld.system.make_session(context, scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tile.put_async(target, peer, source, session)
+        pair = pld.tensor.put_async_event(target, peer, source, session)
         pld.system.defer_wait_event(pair[1], session)
         second_src = pl.tensor.view(src, [1, count], offsets=[0, stride + guard])
         second_dst = pl.tensor.view(dst, [1, count], offsets=[0, stride + guard])
-        second_dst, event = pld.tile.put_async(second_dst, peer, second_src, session)
+        second_dst, event = pld.tensor.put_async_event(second_dst, peer, second_src, session)
         pld.system.defer_wait_event(event)
         return dst
 
@@ -140,7 +140,7 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
             scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
             session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
             # The two-rank context rejects rank 2 before posting any WQE.
-            pair = pld.tile.get_async(target, 2, source, session)
+            pair = pld.tensor.get_async_event(target, 2, source, session)
             pld.system.defer_wait_event(pair[1], session)
             return dst
 
@@ -217,24 +217,20 @@ def _programs(nbytes, completion="defer", operation="get", layer="tile", failure
     return fill_all, transfer_all, readback_all
 
 
-@pytest.mark.platforms("a2a3", reason="A3 explicit Tile deferred-completion acceptance")
+@pytest.mark.platforms("a2a3", reason="A3 explicit Tensor deferred-completion acceptance")
 @pytest.mark.parametrize("nbytes", [256, 4096, 65536])
 @pytest.mark.parametrize("operation", ["get", "put"])
-def test_registered_rdma_tile_events(test_config, device_ids, tmp_path, operation, nbytes, request):
-    _run_registered_rdma_events(
-        test_config, device_ids, tmp_path, nbytes, "defer", request, operation, "tile"
-    )
+def test_registered_rdma_tensor_events(test_config, device_ids, tmp_path, operation, nbytes, request):
+    _run_registered_rdma_events(test_config, device_ids, tmp_path, nbytes, "defer", request, operation)
 
 
 @pytest.mark.platforms("a2a3", reason="A3 deferred submission failure acceptance")
 def test_failed_rdma_blocks_successor(test_config, device_ids, tmp_path, request):
-    _run_registered_rdma_events(
-        test_config, device_ids, tmp_path, 256, "defer", request, "get", "tile", failure=True
-    )
+    _run_registered_rdma_events(test_config, device_ids, tmp_path, 256, "defer", request, "get", failure=True)
 
 
 def _run_registered_rdma_events(
-    test_config, device_ids, tmp_path, nbytes, completion, request, operation, layer="tile", failure=False
+    test_config, device_ids, tmp_path, nbytes, completion, request, operation, failure=False
 ):
     # This opt-in reserves hardware execution for the dedicated two-device suite.
     # The pinned SDK supplies the A3 IN_DIE compiler flags independently.
@@ -252,7 +248,7 @@ def _run_registered_rdma_events(
             assert (artifact_root / name / "binary_manifest.json").is_file(), f"Unprepared {name}"
     else:
         artifact_root = tmp_path
-        for entry in _programs(nbytes, completion, operation, layer, failure):
+        for entry in _programs(nbytes, completion, operation, failure):
             entry.compile(
                 config=RunConfig(
                     backend_type=BackendType.Ascend910,

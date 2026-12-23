@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ruff: noqa: F722, F821
-"""Explicit A3 RDMA Tile submission and deferred completion contracts."""
+"""Explicit A3 RDMA Tensor submission and deferred completion contracts."""
 
 import re
 from pathlib import Path
@@ -30,9 +30,8 @@ def a3_backend():
     backend.set_backend_type(BackendType.Ascend910)
 
 
-def _program_source(direction="get", completion="defer", tensor=False, extra="", form="unpack"):
-    assert not tensor, "Tensor RDMA is a later phase"
-    call = f"pld.tile.{direction}_async(dst, peer, src, session)"
+def _program_source(direction="get", completion="defer", extra="", form="unpack"):
+    call = f"pld.tensor.{direction}_async_event(dst, peer, src, session)"
     if completion == "wait":
         submit = f"dst, event = {call}\n        ok = pld.system.wait_event(event, session)"
     elif form == "unpack":
@@ -57,8 +56,8 @@ class P:
 """
 
 
-def program(direction="get", completion="defer", tensor=False, extra="", form="unpack"):
-    return pl.parse_program(_program_source(direction, completion, tensor, extra, form))
+def program(direction="get", completion="defer", extra="", form="unpack"):
+    return pl.parse_program(_program_source(direction, completion, extra, form))
 
 
 def test_rdma_engine_value():
@@ -159,16 +158,16 @@ def test_rdma_wait_is_followup_scope():
 )
 def test_rdma_does_not_silently_accept_urma_submission_controls(control):
     source = _program_source().replace("src, session)", f"src, session, {control})")
-    with pytest.raises((ValueError, Error), match="RDMA Tile transfers do not support URMA"):
+    with pytest.raises((ValueError, Error), match="RDMA transfers do not support URMA"):
         PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(source))
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])
-def test_tensor_rdma_is_followup_scope(direction):
+def test_v1_tensor_rejects_rdma(direction):
     text = (
         _program_source(direction)
         .replace(
-            f"pld.tile.{direction}_async(dst, peer, src, session)",
+            f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
             f"pld.tensor.{direction}_async(dst, peer, src, engine=pld.CommEngine.RDMA)",
         )
         .replace("dst, event =", "dst =")
@@ -204,15 +203,15 @@ def test_rdma_rejects_plain_local_tensor(direction, local):
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])
-def test_tensor_event_rejects_rdma_session(direction):
+def test_tensor_event_accepts_keyword_rdma_session(direction):
     text = _program_source(direction).replace(
-        f"pld.tile.{direction}_async(dst, peer, src, session)",
+        f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
         f"pld.tensor.{direction}_async_event(dst, peer, src, session=session)",
     )
     if direction == "put":
         text = text.replace("get_comm_ctx(src)", "get_comm_ctx(dst)")
-    with pytest.raises((ValueError, Error), match="Tensor events require an URMA session"):
-        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
+    lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
+    assert f"func.call @pypto_rdma_{direction}_f32" in codegen.PTOCodegen().generate(lowered)
 
 
 def test_rdma_rejects_wrong_explicit_session():
@@ -227,7 +226,7 @@ def test_rdma_rejects_wrong_explicit_session():
 
 def test_rdma_reuses_explicit_session():
     text = _program_source(
-        extra="dst, later = pld.tile.get_async(dst, peer, src, session)\n"
+        extra="dst, later = pld.tensor.get_async_event(dst, peer, src, session)\n"
         "        pld.system.defer_wait_event(later)"
     )
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
@@ -244,7 +243,7 @@ def test_rdma_reuses_explicit_session():
     func = next(f for f in optimized.functions.values() if f.name == "kernel")
     Calls().visit_stmt(func.body)
     constructor = next(op for op in calls if op.op.name == ir.get_op("pld.system.make_session").name)
-    transfers = [op for op in calls if op.op.name == ir.get_op("pld.tile.get_async").name]
+    transfers = [op for op in calls if op.op.name == ir.get_op("pld.tensor.get_async_event").name]
     assert len(transfers) == 2
     assert all(op.args[4].same_as(constructor.args[1]) for op in transfers)
 
@@ -258,8 +257,8 @@ def test_rdma_contiguous_window_view_preserves_offset(direction):
         "        session = pld.system.make_session",
     )
     text = text.replace(
-        f"pld.tile.{direction}_async(dst, peer, src, session)",
-        f"pld.tile.{direction}_async(target, peer, source, session)",
+        f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
+        f"pld.tensor.{direction}_async_event(target, peer, source, session)",
     )
     text = text.replace("dst, event =", "target, event =")
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
@@ -282,7 +281,7 @@ def test_rdma_constructor_without_transfers_compiles(tmp_path, discard_result, p
         pytest.skip("PTOAS is required for session constructor compilation")
     text = (
         _program_source()
-        .replace("dst, event = pld.tile.get_async(dst, peer, src, session)", "")
+        .replace("dst, event = pld.tensor.get_async_event(dst, peer, src, session)", "")
         .replace("pld.system.defer_wait_event(event, session)", "")
     )
     if discard_result:
@@ -322,8 +321,8 @@ def test_rdma_dynamic_view_requires_dense_non_singleton_rows(direction, rows):
         f"        source = pl.tensor.view(src, [{rows}, count], offsets=[0, 0])\n"
         "        session = pld.system.make_session",
     ).replace(
-        f"pld.tile.{direction}_async(dst, peer, src, session)",
-        f"pld.tile.{direction}_async(target, peer, source, session)",
+        f"pld.tensor.{direction}_async_event(dst, peer, src, session)",
+        f"pld.tensor.{direction}_async_event(target, peer, source, session)",
     )
     text = text.replace("dst, event =", "target, event =")
     strategy = PassManager.get_strategy(OptimizationStrategy.Default)
@@ -349,7 +348,7 @@ def test_rdma_native_adapter_ptoas(tmp_path, direction, planner):
     extra = ""
     if len(directions) == 2:
         extra = (
-            "second = pld.tile.put_async(dst, peer, src, session)\n"
+            "second = pld.tensor.put_async_event(dst, peer, src, session)\n"
             "        pld.system.defer_wait_event(second[1])"
         )
     with passes.PassContext([], memory_planner=planner):
@@ -400,7 +399,7 @@ class Mixed:
         out[0:16, 0:16] = acc
         scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
         session = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-        pair = pld.tile.get_async(dst, 1, src, session)
+        pair = pld.tensor.get_async_event(dst, 1, src, session)
         pld.system.defer_wait_event(pair[1], session)
 """)
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source)

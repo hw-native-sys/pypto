@@ -18,6 +18,9 @@ def test_backend_inventory_is_a_snapshot_including_legacy_entries(target):
     selected = backend.get_backend_instance(target)
     names = selected.get_registered_op_names()
     assert names == sorted(set(names))
+    for removed in ("pld.tile.get_async", "pld.tile.put_async"):
+        assert not ir.is_op_registered(removed)
+        assert removed not in names
     # The backend still contains historical spellings with no current IR
     # registration. The query must report these too, so an audit can distinguish
     # unreachable legacy emitters from operations that need conversion recipes.
@@ -60,8 +63,6 @@ def test_backend_inventory_preserves_architecture_exclusions():
             "pld.system.wait_event",
             "pld.tensor.put_async",
             "pld.tensor.get_async",
-            "pld.tensor.get_async_event",
-            "pld.tensor.put_async_event",
             "tile.tget_scale_addr",
             "tile.tquant_mx_raw",
             "tile.tmov_x2zz",
@@ -74,8 +75,8 @@ def test_backend_inventory_preserves_architecture_exclusions():
     assert {
         "pld.system.make_session",
         "pld.system.defer_wait_event",
-        "pld.tile.get_async",
-        "pld.tile.put_async",
+        "pld.tensor.get_async_event",
+        "pld.tensor.put_async_event",
     } <= a2a3
 
 
