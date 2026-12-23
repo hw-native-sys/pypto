@@ -2453,6 +2453,21 @@ class CommEngine(enum.IntEnum):
     RDMA = 4
     """A3 RDMA single-peer transfer from InCore."""
 
+class AssertCode(enum.IntEnum):
+    """Orchestration error reported when a system.assert predicate is false."""
+
+    SCOPE_DEADLOCK = 1
+    HEAP_RING_DEADLOCK = 2
+    FLOW_CONTROL_DEADLOCK = 3
+    FANIN_CAPACITY_EXCEEDED = 4
+    INVALID_ARGS = 5
+    REQUIRE_SYNC_START_INVALID = 7
+    TENSOR_WAIT_TIMEOUT = 8
+    EXPLICIT_ORCH_FATAL = 9
+    SCOPE_TASKS_OVERFLOW = 10
+    TENSORMAP_OVERFLOW = 11
+    SUBMIT_CAPACITY_EXCEEDED = 12
+
 class AccPhase(enum.IntEnum):
     """Producer-side unit-flag phase for GEMV accumulator operations.
 

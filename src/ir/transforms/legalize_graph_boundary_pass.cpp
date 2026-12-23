@@ -428,6 +428,13 @@ class DerivedScalarCollector : public IRVisitor {
   bool in_conditional_ = false;
 
  protected:
+  void VisitStmt_(const EvalStmtPtr& op) override {
+    // A caller-side allocation would execute before any assertion in the
+    // Graph. Conservatively retain later creates even after a nested guard.
+    if (IsOp(As<Call>(op->expr_), "system.assert")) saw_assert_ = true;
+    IRVisitor::VisitStmt_(op);
+  }
+
   void VisitStmt_(const IfStmtPtr& op) override {
     if (loop_depth_ == 0 && !in_conditional_ && IsPureDerivableScalarIf(op)) {
       hoisted_scalar_ifs_.push_back(op);
@@ -579,8 +586,9 @@ class DerivedScalarCollector : public IRVisitor {
     // back onto the ordinary reclaimable heap and empties the region of
     // allocation nodes.
     //
-    // Two allocations are deliberately left where they are:
+    // These allocations are deliberately left where they are:
     //
+    // * a create after an assertion must remain guarded inside the region.
     // * `tensor.full` — orchestration codegen has no lowering for it at the call
     //   site either, so hoisting would only move the failure.
     //   `RegionAllocationChecker` has already rejected it before `BuildPlan`
@@ -590,7 +598,7 @@ class DerivedScalarCollector : public IRVisitor {
     //   cross-task edges that would have to re-serialise them were derived by
     //   `AutoDeriveTaskDependencies`, well upstream of here.
     if (IsOp(call, "tensor.create") || IsOp(call, "tensor.full")) {
-      if (loop_depth_ == 0 && IsOp(call, "tensor.create")) {
+      if (!saw_assert_ && loop_depth_ == 0 && IsOp(call, "tensor.create")) {
         const auto created_type = AsTensorTypeLike(call->GetType());
         const bool shape_hoistable =
             created_type && std::all_of(created_type->shape_.begin(), created_type->shape_.end(),
@@ -910,6 +918,7 @@ class DerivedScalarCollector : public IRVisitor {
   /// The vars in `creates_`, for the direction lookup `BuildPlan` cannot make
   /// from the original signature.
   std::unordered_set<const Var*> created_vars_;
+  bool saw_assert_ = false;
   /// How many loops enclose the statement being visited.
   size_t loop_depth_ = 0;
 };
@@ -1283,15 +1292,12 @@ class GraphNodeCounter : public IRVisitor {
   ///
   /// Exact, not an estimate. Codegen collects every eligible `tensor.create` in
   /// the list — an intervening launch does not close the batch — and packs them
-  /// `kAllocTensorsArgs` to an `alloc_tensors`, one recorded node each. Two of
-  /// its three ineligibility rules cannot fire on a Graph that reaches here: a
-  /// shape reading a local is already rejected as non-constant, and an
-  /// already-declared var cannot recur under SSA. The third is resolved through
-  /// the same helper the emitter uses — an injected GM pipe buffer leaves the
-  /// batch when its `core_num` reads a value defined earlier in this list — so
-  /// the two cannot disagree about how many nodes the region has.
+  /// `kAllocTensorsArgs` to an `alloc_tensors`, one recorded node each.
+  /// Creates after a possible assertion and those depending on local values
+  /// stay in statement order and each count as one node.
   void VisitStmt_(const SeqStmtsPtr& op) override {
     size_t batchable = 0;
+    const size_t batch_limit = allocation_barriers_.BatchLimit(op->stmts_);
     std::unordered_set<const Var*> locally_defined;
     for (size_t i = 0; i < op->stmts_.size(); ++i) {
       const auto& stmt = op->stmts_[i];
@@ -1300,7 +1306,7 @@ class GraphNodeCounter : public IRVisitor {
       if (call && IsAllocation(call)) {
         batched_.insert(stmt.get());
         const bool joins_batch =
-            !alloc_batching::CreateShapeRefsAnyOf(call, locally_defined) &&
+            i < batch_limit && !alloc_batching::CreateShapeRefsAnyOf(call, locally_defined) &&
             (!alloc_batching::IsInjectedGMPipeCreateVar(assign->var_) ||
              alloc_batching::GMPipeCreateJoinsBatch(op->stmts_, i, assign->var_, program_, locally_defined,
                                                     gm_pipe_consumers_));
@@ -1384,6 +1390,7 @@ class GraphNodeCounter : public IRVisitor {
   graph_replay::ReplayInvariantSet invariant_;
   std::pair<size_t, size_t> counts_{};
   alloc_batching::GMPipeConsumerIndex gm_pipe_consumers_;
+  alloc_batching::AllocationBarriers allocation_barriers_;
   std::unordered_set<const Stmt*> batched_;
 };
 

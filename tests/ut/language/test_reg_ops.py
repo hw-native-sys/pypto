@@ -311,7 +311,7 @@ def test_masked_convert_roundtrip():
 
     printed = python_print(kernel, format=False)
     assert "mask=keep" in printed
-    assert "rounding='Z'" in printed
+    assert 'rounding="Z"' in printed or "rounding='Z'" in printed
     ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
 
 

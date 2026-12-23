@@ -241,6 +241,9 @@ tmp__graph_arg0 = pl.tensor.create([ROWS, COLS], pl.FP32)
 acc, _ = layer(a, acc, tmp__graph_arg0)
 ```
 
+可能执行的 `system.assert` 之后的分配保留在区域内。若将其外提到调用点，分配就会先于断言的错误报告。
+在同一语句列表中，断言之后的每个 create 都单独计为一个节点。
+
 原地录制本身是**正确**的 —— codegen 把 create 降级成批量 `alloc_tensors`，runtime
 把它记成一个无 kernel 的节点（和 `submit_dummy_task` 记录的形状相同）—— 但 buffer
 来自 **graph 堆**，而 `task_allocator.h` 在整轮运行结束前从不回收它（"The whole

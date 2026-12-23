@@ -36,6 +36,7 @@
 #include "pypto/core/common.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/acc_push_epilogue.h"
+#include "pypto/ir/assert_code.h"
 #include "pypto/ir/call_tensor_shape.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
@@ -161,6 +162,8 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
     } else if (nb::isinstance<AtomicType>(item.second)) {
       // Cast enum to int for storage — pld.tensor.put reads as int
       kwargs.emplace_back(key, static_cast<int>(nb::cast<AtomicType>(item.second)));
+    } else if (nb::isinstance<AssertCode>(item.second)) {
+      kwargs.emplace_back(key, static_cast<int>(nb::cast<AssertCode>(item.second)));
     } else if (nb::isinstance<AccPhase>(item.second)) {
       // Cast enum to int for storage — tile.gemv-family ops read as int
       kwargs.emplace_back(key, static_cast<int>(nb::cast<AccPhase>(item.second)));
@@ -2015,6 +2018,10 @@ void BindIR(nb::module_& m) {
       .value("CCU_SCHED", CommEngine::kCCU_SCHED, "A5 CCU allgather with direct peer HBM writes")
       .value("CCU_MS", CommEngine::kCCU_MS, "A5 CCU allgather with CCU MS staging")
       .value("RDMA", CommEngine::kRDMA, "A3 RDMA single-peer transfer");
+
+  nb::enum_<AssertCode> assert_code(ir, "AssertCode", nb::is_arithmetic(),
+                                    "Orchestration error reported when a system.assert predicate is false");
+  for (const auto& [code, name] : kAssertCodes) assert_code.value(name, code);
 
   nb::enum_<AccPhase>(ir, "AccPhase", nb::is_arithmetic(),
                       "Producer-side unit-flag phase for GEMV accumulator operations")
