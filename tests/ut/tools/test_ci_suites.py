@@ -671,19 +671,62 @@ def test_stream_progress_merges_outcomes_and_keeps_all_case_ids(tmp_path, monkey
     start = time.monotonic() - 30
     stream = streaming.StreamProgress(start)
     stream.begin(nodeids, SUITES["st-a2a3-shard-b"])
-    stream.record([nodeids[0], nodeids[2]], start + 15)
+    stream.record([nodeids[0], nodeids[2]])
     running = capsys.readouterr().out
     assert "[./2]" in running and "50%" in running and "executed=2/4" in running
     assert "pass=" not in running and "100%" not in running
+    # Validation and the deferred pass overlap on ops and are disjoint on cross_core.
+    validation = {"st/runtime/ops": [{"pass": 1}, 2.0, 2.8]}
+    deferred = {"st/runtime/ops": [{"skip": 1}, 2.5, 3.0]}
+    stream.update("PYPTO_PROGRESS=" + json.dumps(["validation", validation]))
+    stream.update("PYPTO_PROGRESS=" + json.dumps(["deferred", deferred]))
+    validation["st/runtime/cross_core"] = [{"pass": 1}, 4.0, 6.0]
+    deferred["st/runtime/cross_core"] = [{"xfail": 1}, 9.0, 10.0]
+    stream.update("PYPTO_PROGRESS=" + json.dumps(["validation", validation]))
+    stream.update("PYPTO_PROGRESS=" + json.dumps(["deferred", deferred]))
     stream.finish(cases, report, 120)
     progress.show_cases(cases)
     output = capsys.readouterr().out
     visible, group = output.split("::group::")
-    assert "[1/2]" in visible and "[2/2]" in visible and "75%" in visible
+    assert "[1/2]" in visible and "[2/2]" in visible and "100%  complete" in visible
+    assert "(pytest=1.0s)" in visible and "(pytest=3.0s)" in visible
     assert visible.count("grouped test progress summary") == 1
     assert "TOTAL" in visible and "pass=2 fail=0 skip=1 xfail=1" in visible
     assert "2 passed, 1 skipped, 1 xfailed in 120.00s (0:02:00)" in visible
     assert all(group.count(nid) == 1 for nid in nodeids)
+
+
+def test_native_progress_keeps_global_count_when_a_group_finishes(tmp_path, monkeypatch, capsys):
+    # The A5 job used to print 99%, then replay the two harness cases as 1%.
+    now = 418.3
+    monkeypatch.setattr(progress.time, "monotonic", lambda: now)
+    suite = streaming.StreamProgress(0)
+    harness = [f"tests/st/harness/test_x.py::test_{i}" for i in range(2)]
+    ops = [f"tests/st/runtime/ops/test_x.py::test_{i}" for i in range(1094)]
+    suite.begin(harness + ops, SUITES["st-a5-onboard"])
+
+    def report(stem, snapshot):
+        suite.update("PYPTO_PROGRESS=" + json.dumps([stem, snapshot]))
+
+    report("native-ready-0", {"st/runtime/ops": [{"pass": 1091}, 1.0, 18.2]})
+    report("native-main", {"st/harness": [{"pass": 2}, 410.0, 410.2]})
+    live = capsys.readouterr().out
+    assert "99%  running..." in live and "99%  st/harness" in live and "100%" not in live
+
+    now = 426.9
+    last = {"st/harness": [{"pass": 2}, 410.0, 410.2], "st/runtime/ops": [{"skip": 3}, 420.0, 421.3]}
+    report("native-main", last)
+    report("native-main", last)
+    assert not capsys.readouterr().out
+    xml = tmp_path / "junit.xml"
+    xml.touch()
+    cases = dict.fromkeys(harness + ops[:-3], "pass") | dict.fromkeys(ops[-3:], "skip")
+    suite.finish(cases, xml, now)
+    end, summary = capsys.readouterr().out.split("grouped test progress summary")
+    assert "[2/2]" in end and "100%  complete" in end and "pass=1093 fail=0 skip=3" in end
+    assert "[1/2]" not in end and "st/harness" not in end
+    assert "(pytest=0.2s)" in summary and "(pytest=18.5s)" in summary
+    assert "1096/1096" in summary and "(426.9s)" in summary
 
 
 @pytest.mark.parametrize("fail_prepare", [False, True])

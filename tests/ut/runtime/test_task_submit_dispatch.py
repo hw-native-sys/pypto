@@ -28,6 +28,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 import weakref
 import xml.etree.ElementTree as ET
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -563,8 +564,11 @@ def test_stream_validation_and_native_deferred_pass(tmp_path, monkeypatch, fake_
     )
     env = run_suite._build_subprocess_env(plan["env"])
     stream = streaming.Stream(directory, suite, "auto", 64, 4)
+    reporter = streaming.StreamProgress(time.monotonic())
+    reporter.begin(ids, suite)
+    capsys.readouterr()
     code, output = run_suite._run_stream_checks(
-        stream, plan["commands"][-1]["cmd"], "current", deferred, env, tmp_path
+        stream, plan["commands"][-1]["cmd"], "current", deferred, env, tmp_path, reporter
     )
     assert code == 0, output
     assert len(fake_device_queue.read_text().splitlines()) == 1
@@ -575,9 +579,13 @@ def test_stream_validation_and_native_deferred_pass(tmp_path, monkeypatch, fake_
     ]
     assert len(list(report.iter("skipped"))) == 2
     assert {entry.get("type") for entry in report.iter("skipped")} == {"pytest.skip", "pytest.xfail"}
-    assert not capsys.readouterr().out
+    live = capsys.readouterr().out
+    assert "PYPTO_PROGRESS=" not in live and "100%" not in live
     cases = progress.read_cases(tmp_path / "stream-logs")
     assert cases == dict(zip(ids, ["xfail", "pass", "pass", "skip", "pass"], strict=True))
+    reporter.finish(cases, tmp_path / "junit.xml", 30)
+    summary = capsys.readouterr().out
+    assert "pass=3 fail=0 skip=1 xfail=1" in summary and "(pytest=" in summary
     for phase in ("validation", "deferred"):
         assert "test session starts" in (tmp_path / "stream-logs" / f"{phase}.log").read_text()
 
@@ -723,7 +731,7 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
 
 @pytest.mark.parametrize(("workers", "width", "queued"), [(4, 1, True), (2, 2, False), (1, 1, False)])
 def test_native_stream_preserves_card_slices_and_isolation(
-    tmp_path, monkeypatch, fake_device_queue, workers, width, queued
+    tmp_path, monkeypatch, fake_device_queue, workers, width, queued, capsys
 ):
     """Run real pytest/xdist on a synthetic queue with an early and an isolated selection."""
     devices = ["7", "2", "5", "0"][: workers * width]
@@ -787,6 +795,9 @@ def test_native_stream_preserves_card_slices_and_isolation(
         assert (tmp_path / f"gw{i}").read_text().split(",") == devices[i * width : (i + 1) * width]
     assert len(list(ET.parse(out / "junit.xml").iter("testcase"))) == len(all_ids)
     assert progress.read_cases(out / "stream-logs") == dict.fromkeys(all_ids, "pass")
+    live, summary = capsys.readouterr().out.split("grouped test progress summary")
+    assert live.count("100%") == 1 and "100%  complete" in live
+    assert "PYPTO_PROGRESS=" not in live and "(pytest=" in summary
     metrics = json.loads((out / "timings.json").read_text())["streaming"]
     assert metrics["keys_executed_before_manifest"] == int(not queued)
     assert metrics["batch_allocations"] == len(submissions)

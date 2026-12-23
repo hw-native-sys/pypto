@@ -676,6 +676,7 @@ def _run_logged_phase(
     cwd: Path,
     *,
     native: bool = False,
+    reporter: streaming.StreamProgress | None = None,
 ) -> tuple[int, str, float]:
     """Retain the full transcript and keep child processes off the progress display."""
     path = out / "stream-logs" / f"{phase}.log"
@@ -685,7 +686,7 @@ def _run_logged_phase(
         cwd=cwd,
         transcript_path=path,
         echo=False,
-        on_line=progress.pytest_line if native else None,
+        on_line=reporter.update if reporter else progress.pytest_line if native else None,
     )
     if code:
         lines = output.splitlines()
@@ -702,6 +703,7 @@ def _run_stream_checks(
     deferred: list[str],
     env: dict[str, str],
     cwd: Path,
+    reporter: streaming.StreamProgress | None = None,
 ) -> tuple[int, str]:
     """Validate once on the host while the native device pass handles only the remaining IDs."""
     out = stream.directory.parent
@@ -709,7 +711,7 @@ def _run_stream_checks(
     host = [arg for arg in cmd if not arg.startswith(device_flags)]
     host.append(f"--stream-validation={session}")
     if not deferred:
-        code, output, _ = _run_logged_phase("validation", host, out, env, cwd)
+        code, output, _ = _run_logged_phase("validation", host, out, env, cwd, reporter=reporter)
         return code, output
 
     # Use explicit native selectors for the small deferred set. Collecting the full suite
@@ -724,7 +726,7 @@ def _run_stream_checks(
         args[args.index(f"--junitxml={out / 'junit.xml'}")] = f"--junitxml={path}"
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = [
-            pool.submit(_run_logged_phase, part.stem, args, out, env, cwd)
+            pool.submit(_run_logged_phase, part.stem, args, out, env, cwd, reporter=reporter)
             for part, args in zip(parts, (host, device), strict=True)
         ]
     status, error = 0, ""
@@ -771,7 +773,7 @@ def _run_stage_step(
         if "stream" in step and (prepared / "ready-0.json").is_file():
             stream = streaming.Stream(prepared, step["suite_spec"], **step["stream"])
             session, tail = stream.dispatch(stage_env, step["progress"])
-            code, output = _run_stream_checks(stream, cmd, session, tail, stage_env, cwd)
+            code, output = _run_stream_checks(stream, cmd, session, tail, stage_env, cwd, step["progress"])
             return code, output, round(time.monotonic() - stage_t0, 3)
         if step.get("native"):
             return _run_logged_phase(stage, cmd, resolved_out, stage_env, cwd, native=True)

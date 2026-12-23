@@ -48,6 +48,10 @@ class _CIProgressPlugin:
         self._recorded = self._in_summary = False
         self._total = self._done_groups = 0
         self._start = self._last_emit = _monotonic()
+        self._streaming = config.getoption("xmlpath", default=None) and any(
+            config.getoption(option, default=None)
+            for option in ("stream_window", "stream_validation", "stream_deferred")
+        )
 
     def _emit(self, line: str, *, red: bool = False) -> None:
         tr: Any = self._config.pluginmanager.getplugin("terminalreporter")
@@ -113,6 +117,16 @@ class _CIProgressPlugin:
             grp.outcomes[nid] = state
         grp.finished.add(nid)
         grp.end, done = now, len(grp.finished)
+        if self._streaming and (done == grp.total or now - self._last_emit >= HEARTBEAT_SEC):
+            # A pass can cover just part of a suite group. Count a test only
+            # after teardown, when its final outcome is known.
+            snapshot = {
+                g.name: (Counter(g.outcomes[nid] for nid in g.finished), g.start, g.end)
+                for g in self._groups.values()
+                if g.finished
+            }
+            stem = Path(self._config.getoption("xmlpath")).stem
+            self._emit(f"PYPTO_PROGRESS={json.dumps((stem, snapshot))}")
         layout = ProgressLayout(self._groups.keys(), self._total)
         tot_done = sum(len(g.finished) for g in self._groups.values())
         if not grp.reported and grp.total > 0 and done >= grp.total:
@@ -124,8 +138,6 @@ class _CIProgressPlugin:
             self._last_emit = now
         elif (now - self._last_emit) >= HEARTBEAT_SEC and tot_done < self._total:
             agg = sum((g.counts() for g in self._groups.values()), Counter[str]())
-            if self._config.getoption("stream_window", default=None):
-                self._emit(f"PYPTO_WINDOW_COUNTS={json.dumps(agg)}")
             self._emit(layout.line(None, tot_done, "running...", counts_str(agg), now - self._start))
             self._last_emit = now
 

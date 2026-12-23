@@ -14,11 +14,9 @@ import os
 import subprocess
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 
 from .bundle import run_streaming_command
-from .progress import counts_str, group_name
 from .streaming import ReadyBatch, Stream, StreamProgress, check_producer, wait_for_batch
 
 
@@ -52,7 +50,6 @@ def _run_pass(
     outcomes = json.loads(report.read_text(encoding="utf-8"))
     if set(outcomes) != set(items) or None in outcomes.values() or not window.with_suffix(".xml").is_file():
         raise RuntimeError(f"Incomplete streaming pass {name}, expected {len(items)} results")
-    print(f"PYPTO_WINDOW_DONE={json.dumps(Counter(outcomes.values()))}", flush=True)
     return 0
 
 
@@ -143,16 +140,6 @@ def dispatch(
     index = early_keys = 0
     submitted = executed = 0.0
     keys: set[str] = set()
-    counts: Counter[str] = Counter()
-
-    def update(line: str) -> None:
-        if line.startswith(("PYPTO_WINDOW_COUNTS=", "PYPTO_WINDOW_DONE=")) and progress.session is not None:
-            part = Counter(json.loads(line.split("=", 1)[1]))
-            current = counts + part
-            progress.session.running(current.total(), counts_str(current))
-            if line.startswith("PYPTO_WINDOW_DONE="):
-                counts.update(part)
-
     while pending:
         wait_for_batch(directory, index, stream.suite.max_time_sec)
         request = {
@@ -167,9 +154,8 @@ def dispatch(
             (directory / "first-dispatch").write_text(str(time.monotonic()), encoding="utf-8")
         argv = stream.task("tests.ci.native_stream", [str(directory), str(index), *cmd], cwd=cwd)
         log = directory.parent / "stream-logs" / f"allocation-{index}.log"
-        started = time.monotonic()
         code, output, elapsed = run_streaming_command(
-            argv, env=env, cwd=cwd, transcript_path=log, echo=False, on_line=update
+            argv, env=env, cwd=cwd, transcript_path=log, echo=False, on_line=progress.update
         )
         if code:
             tail = "\n".join(output.splitlines()[-6:])[-1000:]
@@ -181,7 +167,6 @@ def dispatch(
             raise RuntimeError(f"Invalid completion receipt for streaming request {index}")
         for nid in completed:
             del pending[nid]
-            progress.first_run.setdefault(group_name(nid), started)
         if (
             keys.intersection(receipt["keys"])
             or not 0 <= receipt["count"] <= stream.max_batches

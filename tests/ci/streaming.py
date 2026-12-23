@@ -13,15 +13,17 @@ import json
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from tests.st.task_submit import activated_shell_command, task_command
 
-from .progress import GroupedSession, group_name
+from .progress import GroupedSession, counts_str, group_name
 from .suites import SuiteSpec
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -76,13 +78,24 @@ def wait_for_batch(directory: Path, index: int, timeout: int) -> bool:
         time.sleep(0.05)
 
 
+def _group_elapsed(intervals: list[tuple[float, float]]) -> float:
+    """Count overlapping pytest passes once and omit gaps between allocations."""
+    elapsed = last = 0.0
+    for start, end in sorted(intervals):
+        elapsed += max(0.0, end - max(last, start))
+        last = max(last, end)
+    return elapsed
+
+
 class StreamProgress:
     """Display device work as it completes and count each pytest result just once."""
 
     def __init__(self, start: float) -> None:
         self.start = start
         self.session: GroupedSession | None = None
-        self.first_run: dict[str, float] = {}
+        self._executed = 0
+        self._lock = threading.Lock()
+        self._passes: dict[str, dict[str, tuple[dict[str, int], float, float]]] = {}
 
     def begin(self, items: list[str], suite: SuiteSpec) -> None:
         totals = Counter(group_name(item) for item in items)
@@ -92,19 +105,42 @@ class StreamProgress:
             workers += f" × {suite.cards_per_worker} cards"
         self.session = GroupedSession(totals, workers, self.start)
 
-    def record(self, items: list[str], started: float) -> None:
+    def record(self, items: list[str]) -> None:
         if self.session is None:
             return
-        for nodeid in items:
-            name = group_name(nodeid)
-            self.first_run.setdefault(name, started)
-            self.session.executed[name] += 1
-        # Execution receipts only confirm that outputs exist. Pytest still has to validate them.
-        done = self.session.executed.total()
-        self.session.running(done, f"executed={done}/{self.session.layout.total}")
+        # Device receipts confirm outputs only. Pytest verifies these same IDs later.
+        self._executed += len(items)
+        self.session.running(self._executed, f"executed={self._executed}/{self.session.layout.total}")
+
+    def update(self, line: str) -> None:
+        """Combine cumulative snapshots from disjoint pytest passes, including concurrent validation."""
+        session = self.session
+        if session is None or not line.startswith("PYPTO_PROGRESS="):
+            return
+        stem, snapshot = json.loads(line.split("=", 1)[1])
+        with self._lock:
+            self._passes[stem] = snapshot
+            results: dict[str, Counter[str]] = defaultdict(Counter)
+            intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+            for groups in self._passes.values():
+                for name, (counts, start, end) in groups.items():
+                    results[name].update(counts)
+                    intervals[name].append((start, end))
+            total = sum(results.values(), Counter[str]())
+            done = total.total()
+            # Only the final, reconciled case list can close the suite.
+            for name, counts in results.items():
+                if counts.total() != session.totals[name]:
+                    continue
+                elapsed = _group_elapsed(intervals[name])
+                if name not in session.results and done < session.layout.total:
+                    session.complete(name, counts, elapsed, done=done)
+                else:
+                    session.elapsed[name] = elapsed
+            session.running(done, counts_str(total))
 
     def finish(
-        self, cases: dict[str, str | None], report: Path, elapsed: float, *, exit_code: int = 0
+        self, cases: Mapping[str, str | None], report: Path, elapsed: float, *, exit_code: int = 0
     ) -> None:
         if exit_code and not {"fail", "err"}.intersection(cases.values()):
             print(f"Execution failed (exit {exit_code}), see {report}", flush=True)
@@ -116,11 +152,20 @@ class StreamProgress:
         for nodeid, status in cases.items():
             if status is not None:
                 results[group_name(nodeid)][status] += 1
-        for name, counts in results.items():
-            started = self.first_run.get(name, self.start)
-            session.complete(name, counts, self.start + elapsed - started)
-        if results:
-            session.summary(report, elapsed)
+        if not results:
+            return
+        # Never replay collection order as live progress. The case files remain
+        # authoritative if a pass stopped before its last progress update.
+        total = sum(results.values(), Counter[str]())
+        if total.total() == session.layout.total:
+            print(
+                session.layout.line(
+                    session.layout.groups, total.total(), "complete", counts_str(total), elapsed
+                ),
+                flush=True,
+            )
+        session.results = results
+        session.summary(report, elapsed, streaming=True)
 
 
 @dataclass(frozen=True)
@@ -238,7 +283,7 @@ class Stream:
                         raise RuntimeError(f"Missing current execution for {key}")
                     devices[key] = device
             index += count
-            progress.record(completed, started)
+            progress.record(completed)
         prepared = json.loads((directory / "prepared.json").read_text(encoding="utf-8"))
         if (
             not devices

@@ -112,9 +112,15 @@ including class names and parameters. The heading counts selected, skipped and m
 A missing result means pytest selected the case but did not report its completion. The list
 covers the selected tests only. It cannot detect a test excluded before collection.
 
-During streaming, `executed` counts items with device outputs awaiting validation. Only pytest
-results contribute to `pass`, `fail`, `skip` and `xfail`. The host and deferred passes share one
-summary. The `stream-logs/` directory in each suite artifact retains the full transcripts and
+During streaming, the live bar tracks the entire suite. A named row marks a completed group.
+`running...` and `complete` show cumulative counts. Live times and `TOTAL` use elapsed suite time.
+For each group, `pytest=` measures the time from its first pytest report to its last teardown
+in each pass. Overlapping intervals count once. Gaps between passes, device queue waits and
+separate artifact execution are excluded.
+`executed` counts device outputs awaiting validation. Only pytest results contribute to
+`pass`, `fail`, `skip` and `xfail`. The host and deferred passes share one summary.
+
+The `stream-logs/` directory in each suite artifact retains the full transcripts and
 per-pass case lists. The two-rank SHMEM step groups rank results by runtime and stores its
 preparation and device logs and per-rank JUnit reports in `st-a2a3-shmem-reports`.
 

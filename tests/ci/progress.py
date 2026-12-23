@@ -66,13 +66,23 @@ class ProgressLayout:
             f"[{label}/{self.groups}] {bar} {pct:3d}%  {name:<{self.name_width}}  {stats}  ({elapsed:.1f}s)"
         )
 
-    def summary(self, name: str, done: int, total: int, cnt: Counter[str], elapsed: float) -> str:
+    def summary(
+        self,
+        name: str,
+        done: int,
+        total: int,
+        cnt: Counter[str],
+        elapsed: float | None,
+        *,
+        pytest_time: bool = False,
+    ) -> str:
         eff = max(total, done)
         bar, pct = _bar_pct(done, eff)
         cw = max(4, len(str(max(self.total, eff))))
+        timing = "" if elapsed is None else f"  ({'pytest=' if pytest_time else ''}{elapsed:.1f}s)"
         return (
             f"  {name:<{self.name_width}} {bar} {pct:3d}% ({done:>{cw}}/{eff:>{cw}})  "
-            f"{counts_str(cnt)}  ({elapsed:.1f}s)"
+            f"{counts_str(cnt)}{timing}"
         )
 
 
@@ -160,33 +170,45 @@ class GroupedSession:
         self.layout = ProgressLayout(totals.keys(), totals.total())
         self.results: dict[str, Counter[str]] = {}
         self.elapsed: dict[str, float] = {}
-        self.counts: Counter[str] = Counter()
-        self.executed: Counter[str] = Counter()
+        self.last_done = 0
         _header(workers, self.layout.total)
 
     def running(self, done: int, stats: str) -> None:
         now = time.monotonic()
-        if now - self.last_emit >= HEARTBEAT_SEC and done < self.layout.total:
+        if now - self.last_emit >= HEARTBEAT_SEC and self.last_done <= done < self.layout.total:
             print(self.layout.line(None, done, "running...", stats, now - self.start), flush=True)
-            self.last_emit = now
+            self.last_emit, self.last_done = now, done
 
-    def complete(self, name: str, counts: Counter[str], elapsed: float) -> None:
+    def complete(self, name: str, counts: Counter[str], elapsed: float, *, done: int | None = None) -> None:
         self.results[name] = counts
         self.elapsed[name] = elapsed
-        self.counts.update(counts)
-        self.executed[name] = counts.total()
-        done = self.executed.total()
-        if len(self.results) < self.layout.groups:
-            done = min(done, self.layout.total - 1)
-        print(self.layout.line(len(self.results), done, name, counts_str(counts), elapsed), flush=True)
+        if done is None:
+            done = sum(c.total() for c in self.results.values())
+        self.last_done = max(self.last_done, done)
         self.last_emit = time.monotonic()
+        print(
+            self.layout.line(
+                len(self.results), self.last_done, name, counts_str(counts), self.last_emit - self.start
+            ),
+            flush=True,
+        )
 
-    def summary(self, report: Path, elapsed: float) -> None:
+    def summary(self, report: Path, elapsed: float, *, streaming: bool = False) -> None:
+        total = sum(self.results.values(), Counter[str]())
         print()
         print(" grouped test progress summary ".center(80, "="))
         for name, counts in sorted(self.results.items()):
-            print(self.layout.summary(name, counts.total(), self.totals[name], counts, self.elapsed[name]))
-        print(self.layout.summary("TOTAL", self.counts.total(), self.layout.total, self.counts, elapsed))
+            print(
+                self.layout.summary(
+                    name,
+                    counts.total(),
+                    self.totals[name],
+                    counts,
+                    self.elapsed.get(name),
+                    pytest_time=streaming,
+                )
+            )
+        print(self.layout.summary("TOTAL", total.total(), self.layout.total, total, elapsed))
         label = "generated xml file" if report.is_file() else "generated xml files"
         print(f"- {label}: {report} -")
         labels = {
@@ -195,9 +217,9 @@ class GroupedSession:
             "skip": "skipped",
             "xfail": "xfailed",
             "xpass": "xpassed",
-            "err": "error" if self.counts["err"] == 1 else "errors",
+            "err": "error" if total["err"] == 1 else "errors",
         }
-        outcomes = ", ".join(f"{self.counts[k]} {v}" for k, v in labels.items() if self.counts[k])
+        outcomes = ", ".join(f"{total[k]} {v}" for k, v in labels.items() if total[k])
         minutes, seconds = divmod(int(elapsed), 60)
         hours, minutes = divmod(minutes, 60)
         duration = f" ({hours}:{minutes:02d}:{seconds:02d})" if elapsed >= 60 else ""
