@@ -152,8 +152,7 @@ class _DispatchFrame:
 
     slot_id: int
     external_domains: tuple[CommDomain, ...] = ()
-    internal_domain_prefix: str = ""
-    predecessor: DistributedRunHandle | None = None
+    creating_domain_prefix: str = ""
     in_use: bool = False
     tensors: dict[str, Any] = field(default_factory=dict[str, Any])
     keepalive: list[Any] = field(default_factory=list[Any])
@@ -162,8 +161,7 @@ class _DispatchFrame:
 
     def clear(self) -> None:
         self.external_domains = ()
-        self.internal_domain_prefix = ""
-        self.predecessor = None
+        self.creating_domain_prefix = ""
         self.tensors.clear()
         self.keepalive.clear()
         self.handle = None
@@ -285,20 +283,7 @@ class DistributedRunHandle:
 
         error: BaseException | None = None
         native_handle = self._native_handle
-        predecessor = self._frame.predecessor if self._frame is not None else None
-        waiting_on_predecessor = predecessor is not None
         try:
-            if predecessor is not None and not predecessor._terminal:
-                # Simpler consumes the original failure when cancelling a held successor.
-                # Cache it on the public handle, then fence the successor's own cleanup.
-                try:
-                    predecessor.result(
-                        timeout=None if deadline is None else max(0.0, deadline - time.monotonic())
-                    )
-                except BaseException as exc:  # noqa: BLE001 - only a published outcome permits draining
-                    if not predecessor._terminal or predecessor._error is not exc:
-                        raise
-            waiting_on_predecessor = False
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             if native_handle is None:
                 raise RuntimeError("DistributedRunHandle lost its native handle before completion")
@@ -308,8 +293,7 @@ class DistributedRunHandle:
             # interrupted waiter may still owe finalization even when that flag is true.
             native_terminal = getattr(native_handle, "_terminal", None)
             if (
-                waiting_on_predecessor
-                or isinstance(exc, TimeoutError)
+                isinstance(exc, TimeoutError)
                 or native_terminal is False
                 or (
                     isinstance(exc, (KeyboardInterrupt, SystemExit))
@@ -327,16 +311,6 @@ class DistributedRunHandle:
                     self._cv.notify_all()
                 raise
             error = exc
-            # Simpler reports held-run cancellation as a plain RuntimeError.
-            # A separately failed preparation must keep its own diagnostic.
-            if (
-                predecessor is not None
-                and predecessor._error is not None
-                and isinstance(exc, RuntimeError)
-                and exc.args in (("predecessor failed",), ("predecessor failed before launch",))
-            ):
-                logger.warning("Dependent dispatch failed after its predecessor: %s", exc)
-                error = predecessor._error
 
         worker = self._worker
         frame = self._frame
@@ -1665,7 +1639,6 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     keepalive: list[Any],
     *,
     entry_args: TaskArgs | None = None,
-    success_predecessor: Any | None = None,
     persistent: bool = False,
     domain_prefix: str = "",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
@@ -1685,10 +1658,9 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
         window_sources=window_sources,
         rdma_config=rdma_config,
     )
-    options = {"success_predecessor": success_predecessor} if success_predecessor is not None else {}
     if entry_args is not None:
-        return w.submit(orch_fn, entry_args, **options)
-    return w.submit(orch_fn, **options)
+        return w.submit(orch_fn, entry_args)
+    return w.submit(orch_fn)
 
 
 def _dispatch(
@@ -2423,8 +2395,8 @@ class DistributedWorker(Worker):
         with self._dispatch_cv:
             self._active_dispatch_handles.discard(handle)
             if frame.handle is handle:
-                if self._persistent and frame.internal_domain_prefix and error is None and not abandoned:
-                    self._ready_domain_prefixes.add(frame.internal_domain_prefix)
+                if frame.creating_domain_prefix and error is None and not abandoned:
+                    self._ready_domain_prefixes.add(frame.creating_domain_prefix)
                 if error is not None:
                     for domain in frame.external_domains:
                         if domain._state is DomainState.LIVE:
@@ -2447,35 +2419,26 @@ class DistributedWorker(Worker):
             first_error.__context__ = error
         return first_error
 
-    def _domain_predecessor(self, frame: _DispatchFrame, domain_prefix: str) -> Any | None:
-        """Order shared windows across ranks while independent runs can still overlap."""
-        frame.internal_domain_prefix = domain_prefix
-        if not (self._persistent and domain_prefix) and not frame.external_domains:
-            return None
-        # Submissions are serialized and there are two frames. Only the other
-        # frame can still own a previous run. Snapshot it before retirement.
+    def _check_dispatch_domains(self, frame: _DispatchFrame, domain_prefix: str) -> None:
+        """Confirm first allocation once. Callers order accesses to retained contents."""
+        if not frame.external_domains and not (self._persistent and domain_prefix):
+            return
         with self._dispatch_cv:
             for domain in frame.external_domains:
                 domain._require_live()
+            if not self._persistent or not domain_prefix or domain_prefix in self._ready_domain_prefixes:
+                return
+            # A failed creation run can revoke the allocation. Submission is
+            # serialized, so at most one other frame can own that run.
             for prior in self._dispatch_frames:
-                if prior is frame or prior.handle is None:
-                    continue
-                prior_prefix = prior.internal_domain_prefix
-                same_internal = self._persistent and bool(domain_prefix) and domain_prefix == prior_prefix
-                if not same_internal and not any(d in prior.external_domains for d in frame.external_domains):
-                    continue
-                prior_ready = not prior_prefix or prior_prefix in self._ready_domain_prefixes
-                if prior_ready and (not domain_prefix or same_internal):
-                    frame.predecessor = prior.handle
-                    return prior.handle._native_handle
-                # The first run can lose its newly allocated domains on failure.
-                # Confirm creation before reuse. A held callback cannot allocate.
-                previous = prior.handle
-                break
+                if prior.creating_domain_prefix == domain_prefix and prior.handle is not None:
+                    creator = prior.handle
+                    break
             else:
-                return None
-        previous.result()
-        return None
+                frame.creating_domain_prefix = domain_prefix
+                return
+        # Retirement publishes readiness under _dispatch_cv.
+        creator.result()
 
     def _submit_prepared_native(
         self,
@@ -2499,35 +2462,27 @@ class DistributedWorker(Worker):
             persistent=self._persistent,
             domain_prefix=state["domain_prefix"],
             window_sources=state["window_sources"],
-            success_predecessor=state.get("success_predecessor"),
             rdma_config=self._rdma_config,
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
 
-    def _recover_interrupted_run(self, native: Any, predecessor: Any | None) -> None:
-        """An accepted handle can predate graph construction and dependency publication."""
+    def _recover_interrupted_run(self, native: Any) -> None:
+        """A native handle can be published before graph submission closes."""
         run_id = getattr(native, "_run_id", None)
         if run_id is None or native.finalized or native._in_hierarchical_fifo:
             return
         worker = self._w
         try:
-            # The predecessor link is written only after close_run_submission.
-            # Otherwise positive acceptance also proves closure. A missing ACK
-            # is inconclusive, so cancel rather than wait on a possibly open graph.
-            if native._success_predecessor is not None or worker._orch._run_accepted(run_id):
-                if predecessor is not None:
-                    worker._attach_success_predecessor(native, predecessor)
+            # Only positive acceptance proves closure. Cancel on a missing
+            # acknowledgement instead of waiting on a possibly open graph.
+            if worker._orch._run_accepted(run_id):
                 native._in_hierarchical_fifo = True
                 return
             if worker._building_run_resources is native._resources:
                 worker._building_run_resources = None
-            if predecessor is not None:
-                # Cancel staged work under Simpler's scheduler lock.
-                worker._resolve_held_run(run_id, False)
-            else:
-                error = worker._cancel_graph_submission(run_id, "interrupted graph submission")
-                if error is not None:
-                    raise error
+            error = worker._cancel_graph_submission(run_id, "interrupted graph submission")
+            if error is not None:
+                raise error
         except BaseException as exc:  # Keep unfenced storage alive through native teardown.
             worker._abandon_unsettled_run(native, "Interrupted submission could not be settled", exc)
 
@@ -2547,7 +2502,7 @@ class DistributedWorker(Worker):
             if handle._native_handle is None:
                 handle._native_handle = self._recover_accepted_native_handle(accepted_before)
                 if handle._native_handle is not None:
-                    self._recover_interrupted_run(handle._native_handle, state.get("success_predecessor"))
+                    self._recover_interrupted_run(handle._native_handle)
             if handle._native_handle is None:
                 if self._persistent and self._persistent_error is None:
                     self._persistent_error = exc
@@ -3533,9 +3488,7 @@ class DistributedWorker(Worker):
                         continue
                     tensors[info.name] = self._bind_prepared_dispatch_arg(info, arg, frame.slot_id)
 
-                predecessor = self._domain_predecessor(frame, state["domain_prefix"])
-                if predecessor is not None:
-                    pass_state = {**pass_state, "success_predecessor": predecessor}
+                self._check_dispatch_domains(frame, state["domain_prefix"])
                 handle = DistributedRunHandle(
                     self, None, frame, dispatch_id, postprocess, capture_directory=capture_directory
                 )
@@ -3763,17 +3716,17 @@ class DistributedWorker(Worker):
 
         Args:
             compiled: A program registered when this worker was constructed.
-            *args: In-place program arguments. External domain windows may be
-                reused across submissions. Other mutable arguments must remain
-                exclusive to the dispatch until its handle completes.
+            *args: Keep inputs and copyback storage valid through completion.
+                Sharing a window adds no cross-rank ordering. Wait for the
+                earlier result before reusing storage unless the program
+                orders all conflicting accesses, including remote uses.
             config: Optional per-dispatch runtime configuration. Explicit
                 ring capacities must match those set at worker initialization.
 
         Returns:
             A handle that owns the dispatch lifetime and cached outcome.
         """
-        # Serialize publication so a shared-domain successor can find the
-        # previous native handle before Simpler starts building its graph.
+        # Frame selection and publication must be atomic with respect to other submissions.
         with self._dispatch_submit_mu:
             return self._submit_compiled(compiled, *args, config=config)
 

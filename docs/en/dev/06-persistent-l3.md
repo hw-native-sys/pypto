@@ -113,21 +113,23 @@ invocation the HOST entry resolves each distinct ref through the active
 orchestrator, materializes each member's named buffer and device context, and
 attaches one ordering buffer per distinct domain to a CHIP dispatch.
 HOST orchestration passes distributed windows from the start of their named buffer.
-Two submissions can occupy both frames while sharing a window. On A5 a chip
-can start the next run while a peer still reads the previous run's window.
-For a shared external domain or a repeated persistent internal domain, PyPTO
-passes the earlier native handle as `success_predecessor`. The next graph
-can be prepared early, but its device work waits for success on every rank.
-PyPTO waits for the first successful dispatch before treating its persistent
-domains as reusable. It also waits outside the callback when the next entry
-needs a fresh internal allocation, because a held callback cannot allocate
-device resources.
-Domain release rejects new uses and drains accepted dispatches and their
-active predecessors in submission order before freeing the ordering buffers.
-Waiting for a dependent handle observes the predecessor first and shares
-one timeout budget across both waits. A cancellation retains the original
-failure even after its predecessor's slot has been reused. Worker close drains all accepted dispatches. Cold reload requires callers to
-create the runtime resources and supply the windows again.
+Two frames can reference the same window. PyPTO validates external domain
+references at submission. For each persistent program, the first dispatch
+that creates internal domains must succeed before another dispatch can reuse
+them. Once ready, the program keeps its original domain prefix. Each dispatch
+rebuilds its HOST graph and submits it directly to Simpler.
+
+The ordering buffer in a CHIP dispatch does not impose a cross-run barrier.
+On A5 a chip can start its next run while a peer still reads the previous
+window. The caller must ensure the protocol supports overlap or wait for the
+earlier result before preparing the next request. Each handle reports its own
+result. A failed dispatch may invalidate a domain, but all accepted users must
+still finish before their resources can be released.
+
+Domain release rejects new uses and drains accepted users in submission order
+before freeing the ordering buffers. Worker close drains all accepted
+dispatches. Cold reload requires callers to create the runtime resources and
+supply the windows again.
 
 An interrupted wait keeps the dispatch arguments and its domain alive. If native cancellation cannot confirm completion, the worker retains them until native teardown succeeds.
 

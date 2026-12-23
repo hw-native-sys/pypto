@@ -208,21 +208,38 @@ with compiled.prepare() as rt:
     second.result()
 ```
 
-External `DomainTensor` windows can be shared across submissions on the same worker,
-including consecutive writes. When two runs share an external domain or reuse
-a persistent internal domain, PyPTO orders their device work across all ranks.
-Use separate domains for independent work. Keep shared input data stable until
-all readers finish, including during HOST graph construction.
-Other mutable input and output buffers must be distinct across overlapping dispatches. Do
-not modify or release those buffers before the corresponding `result()`
-returns. Read-only resident weights may be shared. Closing the worker drains
-all accepted handles in FIFO order. Diagnostic two-pass swimlane capture stays
-synchronous and returns an already-completed handle.
+Reusing an external `DomainTensor` window or a persistent internal domain does
+not make the next dispatch wait for all ranks of the previous one to succeed.
+On A5, one rank may start its next run while another rank still reads the old
+window. Overlap submissions only when the communication protocol allows that
+reuse. PyPTO checks the first dispatch that creates a persistent domain before
+reusing it.
+
+If the next request overwrites data still in use, consumes the previous host
+result, or requires the previous dispatch to succeed, wait **before** preparing
+the next request. For example, migrate consecutive writes to a shared window
+to this pattern:
+
+```python
+with compiled.prepare() as rt:
+    first = rt.submit(compiled, *args_a)
+    first.result()
+    args_b = build_next_batch()
+    rt.submit(compiled, *args_b).result()
+```
+
+Keep shared inputs stable throughout HOST graph construction and until all
+readers finish. Read-only resident weights may be shared. Give overlapping
+dispatches distinct mutable host inputs and outputs. Retain each buffer until
+its dispatch finishes, including copy-back. Check each handle's result, even
+if an earlier dispatch failed. Closing the worker drains accepted handles in
+FIFO order. Diagnostic two-pass swimlane capture stays synchronous and returns
+an already-completed handle.
 
 When an exception leaves a worker or communication domain's `with` block,
-cleanup still drains pending runs. PyPTO logs secondary errors such as a
-cancelled successor and propagates the original exception. On normal exit,
-a pending run's failure propagates to the caller.
+cleanup still drains pending runs. PyPTO logs secondary errors and propagates
+the original exception. On normal exit, a pending run's failure propagates to
+the caller.
 
 ### Resident Tensor Ownership
 
