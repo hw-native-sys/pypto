@@ -1328,25 +1328,18 @@ void IRPythonPrinter::VisitExpr_(const SubmitPtr& op) {
     VisitExpr(arg);
   }
 
-  if (!op->deps_.empty()) {
-    stream_ << ", deps=[";
-    for (size_t i = 0; i < op->deps_.size(); ++i) {
+  auto print_deps = [&](const char* name, const std::vector<ExprPtr>& deps) {
+    if (deps.empty()) return;
+    stream_ << ", " << name << "=[";
+    for (size_t i = 0; i < deps.size(); ++i) {
       if (i > 0) stream_ << ", ";
-      INTERNAL_CHECK_SPAN(op->deps_[i], op->span_) << "Submit dep at index " << i << " is null";
-      VisitExpr(op->deps_[i]);
+      INTERNAL_CHECK_SPAN(deps[i], op->span_) << "Submit dep at index " << i << " is null";
+      VisitExpr(deps[i]);
     }
     stream_ << "]";
-  }
-
-  auto resources = op->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps);
-  if (!resources.empty()) {
-    stream_ << ", resource_deps=[";
-    for (size_t i = 0; i < resources.size(); ++i) {
-      if (i > 0) stream_ << ", ";
-      VisitExpr(resources[i]);
-    }
-    stream_ << "]";
-  }
+  };
+  print_deps("deps", op->deps_);
+  print_deps("resource_deps", op->resource_deps_);
 
   // ``dumps=[...]`` — emitted in arg order so the round-trip recovers the same
   // dump_vars vector (the parser builds it in arg order too). Only emitted when

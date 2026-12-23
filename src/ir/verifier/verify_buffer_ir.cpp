@@ -364,10 +364,12 @@ class BufferIRVisitor : public IRVisitor {
     }
     CheckNoBufferValues(op->args_, "Submit arguments");
     CheckNoBufferValues(op->deps_, "Submit dependencies");
+    CheckNoBufferValues(op->resource_deps_, "Submit resource dependencies");
     if (op->core_num_) CheckNoBufferValue(*op->core_num_, "Submit core count");
     if (op->predicate_) CheckNoBufferValue(*op->predicate_, "Submit predicate");
     VisitValues(op->args_);
     VisitValues(op->deps_);
+    VisitValues(op->resource_deps_);
     if (op->core_num_) VisitExpr(*op->core_num_);
     if (op->predicate_) VisitExpr(*op->predicate_);
     CheckAttrs(op->attrs_, "Submit attribute");

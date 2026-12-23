@@ -511,9 +511,9 @@ class DispatchSemantics:
             buf_var = self.services.builder.let(name, upd_call, span=span)
         return buf_var
 
-    def parse_resource_attrs(
+    def parse_resource_deps(
         self, method_name: str, keywords: list[ast.keyword], span: ir.Span
-    ) -> dict[str, list[ir.Var]]:
+    ) -> list[ir.Var]:
         """Keep placement references independent from readiness and predicate validation."""
         resources = self.parse_submit_deps_kwarg(method_name, keywords, span, key="resource_deps")
         if resources and self.regions.is_inside_scope(ir.ScopeKind.Cluster):
@@ -522,7 +522,7 @@ class DispatchSemantics:
                 span=span,
                 hint="Declare resource_deps on a standalone dispatch.",
             )
-        return {"resource_deps": resources} if resources else {}
+        return resources
 
     def parse_submit_deps_kwarg(  # noqa: PLR0912 — single-purpose validation flow; splitting hurts readability
         self, method_name: str, keywords: list[ast.keyword], span: ir.Span, *, key: str = "deps"

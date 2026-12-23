@@ -416,8 +416,10 @@ class ParamReadCollector : public IRVisitor {
     }
     // ``deps_`` are TaskId values this launch consumes — real SSA uses, never
     // a write destination, so they are always read.
-    for (const auto& dep : op->deps_) {
-      if (dep) VisitExpr(dep);
+    for (const auto* deps : {&op->deps_, &op->resource_deps_}) {
+      for (const auto& dep : *deps) {
+        if (dep) VisitExpr(dep);
+      }
     }
     // ``core_num_`` and ``predicate_`` are first-class SSA-bearing operands, not
     // metadata, and this override replaces the base walk rather than extending
@@ -2769,7 +2771,6 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // Explicit task IDs and dependencies require Submit. Otherwise emit a plain Call.
   ExprPtr synthesised_call_expr;
   if (scope_task_id_var) {
-    if (!resource_deps.empty()) call_attrs.emplace_back(kAttrResourceDeps, std::move(resource_deps));
     std::vector<ExprPtr> submit_deps(scope_dep_edges.begin(), scope_dep_edges.end());
     // Launch spec in the first-class Submit fields — the same shape
     // ``pl.spmd_submit(..., core_num=N)`` produces, so printing / codegen /
@@ -2780,7 +2781,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
         /*core_num=*/spmd_scope && !host_spmd ? std::optional<ExprPtr>(spmd_scope->core_num_) : std::nullopt,
         /*sync_start=*/spmd_scope && spmd_scope->sync_start_,
         /*allow_early_resolve=*/scope_allow_early_resolve,
-        /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt);
+        /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt,
+        std::vector<ExprPtr>(resource_deps.begin(), resource_deps.end()));
   } else {
     // Launch spec last: the printer emits bespoke keys first and the rest in
     // ``attrs_`` order, and a reparse rebuilds them in printed order — so

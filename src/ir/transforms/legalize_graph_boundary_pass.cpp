@@ -2371,7 +2371,8 @@ class CallSiteExtender : public IRMutator {
     auto attrs = ExtendCallAttrs(submit->attrs_, *plan);
     return std::make_shared<Submit>(submit->op_, std::move(new_args), submit->deps_, submit->kwargs_,
                                     std::move(attrs), type, submit->span_, submit->core_num_,
-                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_,
+                                    submit->resource_deps_);
   }
 
   ExprPtr VisitExpr_(const TupleGetItemExprPtr& op) override {

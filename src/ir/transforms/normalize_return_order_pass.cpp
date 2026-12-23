@@ -317,9 +317,10 @@ class TupleIndexPermutationMutator : public IRMutator {
         new_value =
             std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, type, call->span_);
       } else {
-        new_value = std::make_shared<Submit>(
-            submit->op_, submit->args_, submit->deps_, submit->kwargs_, submit->attrs_, type, submit->span_,
-            submit->core_num_, submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+        new_value = std::make_shared<Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
+                                             submit->attrs_, type, submit->span_, submit->core_num_,
+                                             submit->sync_start_, submit->allow_early_resolve_,
+                                             submit->predicate_, submit->resource_deps_);
       }
       auto result = std::make_shared<Var>(op->var_->name_hint_, type, op->var_->span_);
       reordered_tuple_vars_[op->var_.get()] = {result, &permutation, nullptr};

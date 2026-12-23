@@ -224,10 +224,10 @@ class LaunchSpecStamper : public IRMutator {
     auto resolved = Resolve(submit);
     if (!resolved) return visited;
     auto attrs = WithLiftedDumpVars(submit->attrs_, submit->op_->name_, submit->args_);
-    return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
-                                          std::move(attrs), submit->GetType(), submit->span_,
-                                          std::optional<ExprPtr>(resolved->first), resolved->second,
-                                          submit->allow_early_resolve_, submit->predicate_);
+    return std::make_shared<const Submit>(
+        submit->op_, submit->args_, submit->deps_, submit->kwargs_, std::move(attrs), submit->GetType(),
+        submit->span_, std::optional<ExprPtr>(resolved->first), resolved->second,
+        submit->allow_early_resolve_, submit->predicate_, submit->resource_deps_);
   }
 
  private:
@@ -351,7 +351,7 @@ void CheckInnerDispatchMetadata(const FunctionPtr& wrapper_func) {
 
    protected:
     void VisitExpr_(const SubmitPtr& op) override {
-      CHECK_SPAN(!op->HasAttr(kAttrResourceDeps), op->span_)
+      CHECK_SPAN(op->resource_deps_.empty(), op->span_)
           << "resource_deps on a Submit inside wrapper '" << func_name_
           << "' would be ignored. Declare it on the outer dispatch.";
       CHECK_SPAN(!op->predicate_.has_value(), op->span_)

@@ -258,7 +258,8 @@ class OutputParameterRewriter : public TypePropagatingMutator {
     }
     return std::make_shared<Submit>(submit->op_, std::move(args), submit->deps_, submit->kwargs_,
                                     std::move(new_attrs), result_type, span, submit->core_num_,
-                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_,
+                                    submit->resource_deps_);
   }
 
   const Expr* direct_ = nullptr;

@@ -601,6 +601,7 @@ def apply_result_type(expr: _ir.Expr, descriptor: object) -> _ir.Expr:
             sync_start=expr.sync_start,
             allow_early_resolve=expr.allow_early_resolve,
             predicate=expr.predicate,
+            resource_deps=expr.resource_deps,
         )
     raise TypeError("apply_result_type expects a Call or Submit")
 

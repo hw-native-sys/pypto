@@ -73,7 +73,7 @@ class ResourcePredecessorChecker : public IRVisitor {
 
  protected:
   void VisitExpr_(const SubmitPtr& submit) override {
-    for (const auto& var : submit->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps)) {
+    for (const auto& var : submit->resource_deps_) {
       if (var) Follow(var);
     }
     IRVisitor::VisitExpr_(submit);
@@ -232,7 +232,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
     }
 
     void VisitExpr_(const SubmitPtr& submit) override {
-      has_resource_deps |= submit->HasAttr(kAttrResourceDeps);
+      has_resource_deps |= !submit->resource_deps_.empty();
       RecordCompilerDepRefs(submit->attrs_);
       IRVisitor::VisitExpr_(submit);
     }

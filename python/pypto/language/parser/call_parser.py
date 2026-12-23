@@ -419,10 +419,11 @@ class CallParser:
         # ``attrs={"dump_vars": [...]}`` round-trip dict (printed metadata), not
         # a user-facing kwarg.
         user_dep_vars: list[ir.Var] = []
+        resource_deps: list[ir.Var] = []
         explicit_dump_vars: list[ir.Var] = []
         if as_submit:
             user_dep_vars = self.dispatch.parse_submit_deps_kwarg(method_name, keywords, span)
-            extra_attrs.update(self.dispatch.parse_resource_attrs(method_name, keywords, span))
+            resource_deps = self.dispatch.parse_resource_deps(method_name, keywords, span)
             explicit_dump_vars = self.dispatch.parse_submit_dumps_kwarg(method_name, args, keywords, span)
         else:
             explicit_dump_vars = self.extract_dump_vars_from_attrs(method_name, args, keywords, span)
@@ -513,6 +514,7 @@ class CallParser:
             no_dep_indices=no_dep_indices,
             dump_vars=dump_vars,
             user_dep_vars=user_dep_vars,
+            resource_deps=resource_deps,
             worker_expr=worker_expr,
             augment_task_id=as_submit,
             core_num=core_num_expr,
@@ -655,6 +657,7 @@ class CallParser:
         no_dep_indices: list[int] | None = None,
         dump_vars: list[ir.Var] | None = None,
         user_dep_vars: list[ir.Var] | None = None,
+        resource_deps: list[ir.Var] | None = None,
         worker_expr: ir.Expr | None = None,
         augment_task_id: bool = False,
         core_num: ir.Expr | None = None,
@@ -695,6 +698,7 @@ class CallParser:
                 ``augment_task_id=True`` — ManualDepsOnSubmitOnly invariant);
                 codegen emits a ``set_dependencies(arr, count)`` call built
                 from the entries (array entries expand to one slot each).
+            resource_deps: Placement-only TaskId references for a Submit.
             worker_expr: Logical immediate-child selector from ``worker=``
                 (or legacy ``device=``). Stored as a typed Expr under
                 ``attrs['worker']`` for scope analysis, SSA and codegen.
@@ -780,8 +784,9 @@ class CallParser:
                     sync_start=sync_start,
                     allow_early_resolve=allow_early_resolve,
                     predicate=predicate,
+                    resource_deps=resource_deps or [],
                 )
-            return ir.Submit(gvar, args, deps_list, return_type, span)
+            return ir.Submit(gvar, args, deps_list, return_type, span, resource_deps=resource_deps or [])
 
         if attrs is not None:
             return ir.Call(gvar, args, {}, attrs, return_type, span)
@@ -1243,6 +1248,7 @@ class CallParser:
             sync_start=submit.sync_start,
             allow_early_resolve=submit.allow_early_resolve,
             predicate=submit.predicate,
+            resource_deps=submit.resource_deps,
         )
 
     def parse_recorded_call(self, call: ast.Call) -> ir.Call:

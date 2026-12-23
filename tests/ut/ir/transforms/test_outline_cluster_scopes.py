@@ -1426,7 +1426,9 @@ class TestOutlineSpmdScopeTaskId:
         orch = _funcs_by_type(after, ir.FunctionType.Orchestration)[0]
         first, second = self._submit_values(orch)
         assert not first.resource_deps and not second.deps
+        assert "resource_deps" not in second.attrs
         assert len(second.resource_deps) == 1
+        assert isinstance(second.resource_deps[0], ir.Var)
         assert second.resource_deps[0].name_hint.startswith("previous")
 
     def test_allow_early_resolve_threads_onto_submit(self):

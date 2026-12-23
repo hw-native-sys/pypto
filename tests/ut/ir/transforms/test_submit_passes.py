@@ -101,6 +101,32 @@ def test_ssa_renames_submit_args_and_deps():
     ir.assert_structural_equal(passes.convert_to_ssa()(Before), Expected)
 
 
+def test_ssa_preserves_resource_only_task_id():
+    """The mesh TaskId has no completion use and must stay live through SSA and DCE."""
+
+    @pl.program
+    class Program:
+        @pl.function
+        def kernel(self, x: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            return x
+
+        @pl.function
+        def caller(self, a: pl.Scalar[pl.INDEX], published: pl.Scalar[pl.TASK_ID]):
+            with pl.manual_scope():
+                x, mesh = pl.submit(self.kernel, a)
+                result, done = pl.submit(self.kernel, x, deps=[published], resource_deps=[mesh])
+            return result, done
+
+    after = passes.simplify()(passes.convert_to_ssa()(Program))
+    caller = after.get_function("caller")
+    assert caller is not None
+    producer, consumer = _submits(caller.body)
+    assert "resource_deps" not in consumer.attrs
+    assert len(consumer.deps) == len(consumer.resource_deps) == 1
+    assert consumer.deps[0].same_as(caller.params[1])
+    assert consumer.resource_deps[0].unique_id in _tuple_result_vars(caller.body, producer)
+
+
 def test_ssa_preserves_spmd_submit_launch_spec():
     """The SPMD launch spec (``core_num`` / ``sync_start``) survives the Submit
     reconstruction — a pass that dropped it would silently downgrade an SPMD

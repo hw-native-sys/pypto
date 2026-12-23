@@ -676,9 +676,10 @@ class GroupMemberCallRewriter : public WritebackRewriter {
     auto attrs = RemapPositionalAttrs(op->attrs_, op->args_, op->op_, op->span_, canonical_arg_indices_);
     ExprPtr launch;
     if (submit) {
-      launch = std::make_shared<Submit>(callee, std::move(args), submit->deps_, op->kwargs_, std::move(attrs),
-                                        type, op->span_, submit->core_num_, submit->sync_start_,
-                                        submit->allow_early_resolve_, submit->predicate_);
+      launch =
+          std::make_shared<Submit>(callee, std::move(args), submit->deps_, op->kwargs_, std::move(attrs),
+                                   type, op->span_, submit->core_num_, submit->sync_start_,
+                                   submit->allow_early_resolve_, submit->predicate_, submit->resource_deps_);
     } else {
       launch =
           std::make_shared<Call>(callee, std::move(args), op->kwargs_, std::move(attrs), type, op->span_);

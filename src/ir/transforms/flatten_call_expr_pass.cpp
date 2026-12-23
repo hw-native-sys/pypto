@@ -614,7 +614,7 @@ ExprPtr FlattenCallExprMutator::VisitExpr_(const SubmitPtr& op) {
     // deps_ are TaskId Vars/Arrays, never nested calls — pass through unchanged.
     return std::make_shared<Submit>(op->op_, new_args, op->deps_, op->kwargs_, std::move(attrs_to_use),
                                     op->GetType(), op->span_, std::move(core_num), op->sync_start_,
-                                    op->allow_early_resolve_, op->predicate_);
+                                    op->allow_early_resolve_, op->predicate_, op->resource_deps_);
   }
   return op;
 }

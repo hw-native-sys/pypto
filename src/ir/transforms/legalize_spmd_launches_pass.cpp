@@ -388,10 +388,11 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
       }
       TypePtr result_type = tuple ? std::make_shared<TupleType>(types) : types.front();
       if (auto launch_submit = As<Submit>(launch)) {
-        launch = std::make_shared<Submit>(
-            launch_submit->op_, launch_submit->args_, launch_submit->deps_, launch_submit->kwargs_,
-            launch_submit->attrs_, result_type, launch_submit->span_, launch_submit->core_num_,
-            launch_submit->sync_start_, launch_submit->allow_early_resolve_, launch_submit->predicate_);
+        launch = std::make_shared<Submit>(launch_submit->op_, launch_submit->args_, launch_submit->deps_,
+                                          launch_submit->kwargs_, launch_submit->attrs_, result_type,
+                                          launch_submit->span_, launch_submit->core_num_,
+                                          launch_submit->sync_start_, launch_submit->allow_early_resolve_,
+                                          launch_submit->predicate_, launch_submit->resource_deps_);
       } else {
         auto launch_call = As<Call>(launch);
         launch = std::make_shared<Call>(launch_call->op_, launch_call->args_, launch_call->kwargs_,

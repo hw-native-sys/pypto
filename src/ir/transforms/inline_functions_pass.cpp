@@ -931,7 +931,8 @@ class InlineCallsMutator : public IRMutator {
     if (!type || structural_equal(type, submit->GetType())) return submit;
     return std::make_shared<Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
                                     submit->attrs_, type, submit->span_, submit->core_num_,
-                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_,
+                                    submit->resource_deps_);
   }
 
   ExprPtr VisitExpr_(const IterArgPtr& op) override {

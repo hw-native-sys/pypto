@@ -1584,8 +1584,8 @@ class Submit(Expr):
     """Cross-task dependencies — each entry is a ``Scalar[TASK_ID]`` or
     ``Array[N, TASK_ID]`` Var."""
 
-    resource_deps: Final[Sequence[Var]]
-    """Placement-only TaskIds, stored in ``attrs["resource_deps"]`` and independent of ``deps``."""
+    resource_deps: Final[Sequence[Expr]]
+    """TaskId dependencies that constrain placement without requiring completion."""
 
     core_num: Final[Expr | None]
     """SPMD block count (``pl.spmd_submit``). ``None`` for a plain
@@ -1632,6 +1632,7 @@ class Submit(Expr):
         deps: Sequence[Expr],
         type: Type,
         span: Span,
+        resource_deps: Sequence[Expr] = ...,
     ) -> None:
         """Create a Submit expression.
 
@@ -1639,6 +1640,7 @@ class Submit(Expr):
             op: Callee (typically a :class:`GlobalVar`)
             args: List of argument expressions
             deps: TaskId dependency expressions
+            resource_deps: Placement-only TaskId dependency expressions
             type: Explicit result type (Tuple[..., Scalar[TASK_ID]])
             span: Source location
         """
@@ -1658,6 +1660,7 @@ class Submit(Expr):
         sync_start: bool = False,
         allow_early_resolve: bool = False,
         predicate: Expr | None = None,
+        resource_deps: Sequence[Expr] = ...,
     ) -> None:
         """Create a Submit expression with kwargs and explicit attrs and type.
 
@@ -1665,6 +1668,7 @@ class Submit(Expr):
             op: Callee
             args: List of argument expressions
             deps: TaskId dependency expressions
+            resource_deps: Placement-only TaskId dependency expressions
             kwargs: Keyword arguments (metadata)
             attrs: Compiler-internal node metadata. Reserved keys:
                 ``"arg_directions"`` -> ``Sequence[ArgDirection]``;

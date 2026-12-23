@@ -142,5 +142,29 @@ def test_submit_with_stray_manual_dep_edges_attr_is_rejected():
     assert "deps_" in diags[0].message
 
 
+@pytest.mark.parametrize("as_submit", [False, True])
+def test_resource_deps_attr_is_rejected(as_submit):
+    span = _span()
+    tid = ir.Var("tid", _task_id(), span)
+    a = ir.Var("a", _t64(), span)
+    callee = ir.GlobalVar("worker")
+    attrs = {"resource_deps": [tid]}
+    if as_submit:
+        launch = ir.Submit(callee, [a], [], {}, attrs, ir.TupleType([_t64(), _task_id()]), span)
+    else:
+        launch = ir.Call(callee, [a], {}, attrs, _t64(), span)
+    main = ir.Function(
+        "main",
+        [(a, ir.ParamDirection.In), (tid, ir.ParamDirection.In)],
+        [launch.type],
+        ir.ReturnStmt([launch], span),
+        span,
+        ir.FunctionType.Orchestration,
+    )
+    diagnostics = _verify(ir.Program([_build_worker(span), main], "invalid_resource_attr", span))
+    assert len(diagnostics) == 1
+    assert "resource_deps_" in diagnostics[0].message
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
