@@ -4209,10 +4209,9 @@ class TestPersistentDistributedWorker:
         first_native = _ControlledNativeHandle()
         second_native = _ControlledNativeHandle()
         natives = [_ImmediateNativeHandle(), first_native, second_native]
-        predecessors = []
 
-        def worker_submit(fn, *, success_predecessor=None):
-            predecessors.append(success_predecessor)
+        # The native API must receive the normal submit call, even on reuse.
+        def worker_submit(fn):
             orch.run(fn)
             return natives.pop(0)
 
@@ -4231,7 +4230,6 @@ class TestPersistentDistributedWorker:
         assert len(orch.allocate_calls) == 1
         assert seen_handles == [domain, domain, domain]
         assert len(orch.reuse_calls) == 3
-        assert predecessors == [None, None, first_native]
         assert not first_native.result_started.is_set()
         assert all(call["members"] == [0] for call in orch.reuse_calls)
         assert domain.owner is orch.resources[-1]
@@ -5133,7 +5131,7 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
             assert not native.result_started.is_set()
             assert first._frame is not second._frame
             assert submit.call_args_list[0].kwargs == {}
-            assert submit.call_args_list[1].kwargs == {"success_predecessor": native}
+            assert submit.call_args_list[1].kwargs == {}
             for handle in (first, second):
                 assert handle._frame is not None
                 assert (
@@ -5144,6 +5142,47 @@ def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, 
             native.complete()
     domain.release()
     assert first.done and second.done
+
+
+def test_a5_mixed_windows_wait_only_for_first_internal_creation(patched_setup):
+    """The first reuse fences creation. Both warm frames share the original domain."""
+    param = _ParamInfo("a", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)
+    compiled = _fake_compiled([param], [])
+    compiled.platform = "a5"
+    seen: list[Any] = []
+    entry = _persistent_entry(64, seen)
+    setattr(entry, "_window_requirements", {0: (True, (), None)})
+    patched_setup["load_entry"].return_value = (entry, None)
+    patched_setup["assemble"].return_value = ({"chip_orch": object()}, "host_build_graph", False)
+    patched_setup["submit_dispatch"].side_effect = _submit_dispatch
+    native = patched_setup["worker"]
+    orch = _PersistentOrch(native)
+    creator, warm = _ControlledNativeHandle(), _ControlledNativeHandle()
+    handles = [creator, warm, _ImmediateNativeHandle()]
+
+    def submit(fn, entry_args):
+        orch.run(fn)
+        return handles.pop(0)
+
+    native.submit.side_effect = submit
+    with DistributedWorker(compiled, persistent=True) as worker, ThreadPoolExecutor(max_workers=1) as pool:
+        table = _external_window_domain(worker, 10).tensor("table")
+        first = worker.submit(compiled, table)
+        try:
+            reuse = pool.submit(worker.submit, compiled, table)
+            assert creator.result_started.wait(timeout=2)
+            assert native.submit.call_count == 1
+            creator.complete()
+            second = reuse.result(timeout=2)
+            assert first.done
+            third = pool.submit(worker.submit, compiled, table).result(timeout=2)
+            assert not warm.result_started.is_set()
+            assert worker._active_dispatch_handles == {second, third}
+            assert len(orch.allocate_calls) == 1
+            assert seen == [orch.handles[0]] * 3
+        finally:
+            creator.complete()
+            warm.complete()
 
 
 def test_independent_successor_failure_survives_predecessor_error(patched_setup, external_window_worker):
@@ -5161,25 +5200,26 @@ def test_independent_successor_failure_survives_predecessor_error(patched_setup,
         first.result()
 
 
-def test_polling_successor_does_not_reraise_predecessor(patched_setup, external_window_worker):
+def test_polling_shared_window_waits_only_for_own_result(patched_setup, external_window_worker):
     worker, compiled, domain = external_window_worker
     failed, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
     patched_setup["submit_dispatch"].side_effect = [failed, successor]
     table = domain.tensor("table")
-    worker.submit(compiled, table)
+    first = worker.submit(compiled, table)
     second = worker.submit(compiled, table)
     error = RuntimeError("device error")
     failed.complete(error)
     try:
         assert not second.done
-        traceback = error.__traceback__
-        assert traceback is not None
-        assert not second.done
-        assert error.__traceback__ is traceback
+        assert not failed.result_started.is_set()
     finally:
-        successor.complete(RuntimeError("predecessor failed"))
-        with pytest.raises(RuntimeError, match="device error"):
-            second.result()
+        successor.complete()
+    second.result()
+    # An already accepted dispatch has its own result. The earlier failure
+    # must remain available on its own handle even after the later one retires.
+    with pytest.raises(RuntimeError, match="device error") as raised:
+        first.result()
+    assert raised.value is error
 
 
 def test_reverse_wait_timeout_keeps_both_shared_runs_live(patched_setup, external_window_worker):
@@ -5193,11 +5233,15 @@ def test_reverse_wait_timeout_keeps_both_shared_runs_live(patched_setup, externa
         with pytest.raises(TimeoutError):
             second.result(timeout=0)
         assert worker._active_dispatch_handles == {first, second}
-        assert not successor.result_started.is_set()
+        assert successor.result_started.is_set()
+        assert not native.result_started.is_set()
+        successor.complete()
+        second.result(timeout=2)
+        assert worker._active_dispatch_handles == {first}
     finally:
         native.complete()
         successor.complete()
-    second.result(timeout=2)
+    first.result(timeout=2)
     assert first.done and second.done
 
 
@@ -5226,7 +5270,7 @@ def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, externa
     patched_setup["worker"].release_buffer.assert_called_once()
 
 
-def test_cold_persistent_domain_failure_blocks_held_submission(patched_setup):
+def test_failed_internal_domain_creation_prevents_reuse(patched_setup):
     compiled = _fake_compiled([_param("a", [16, 16])], [])
     patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
     failed = _ControlledNativeHandle()
@@ -5243,7 +5287,7 @@ def test_cold_persistent_domain_failure_blocks_held_submission(patched_setup):
 
 
 @pytest.mark.parametrize("wait", ["release", "successor", "recycle"])
-def test_releasing_second_domain_preserves_shared_predecessor_error(patched_setup, wait):
+def test_releasing_second_domain_leaves_unrelated_error_on_first_handle(patched_setup, wait):
     params = [
         _ParamInfo(name, ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)
         for name in ("x", "y")
@@ -5252,72 +5296,58 @@ def test_releasing_second_domain_preserves_shared_predecessor_error(patched_setu
     compiled.platform = "a2a3"
     entry, _ = patched_setup["load_entry"].return_value
     entry._window_requirements = {i: (True, (), None) for i in range(2)}
-    failed, cancelled = _ControlledNativeHandle(), _ControlledNativeHandle()
-    patched_setup["submit_dispatch"].side_effect = [failed, cancelled, _ImmediateNativeHandle()]
+    failed, successor = _ControlledNativeHandle(), _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [failed, successor, _ImmediateNativeHandle()]
     with DistributedWorker(compiled) as worker:
         x = _external_window_domain(worker, 10)
         y = _external_window_domain(worker, 11)
         z = _external_window_domain(worker, 12)
+        with y:
+            first = worker.submit(compiled, x.tensor("table"), x.tensor("table"))
+            second = worker.submit(compiled, x.tensor("table"), y.tensor("table"))
+            failed.complete(RuntimeError("device error"))
+            successor.complete()
+            if wait == "successor":
+                second.result()
+            elif wait == "recycle":
+                worker.submit(compiled, z.tensor("table"), z.tensor("table")).result()
+        second.result()
+        if wait != "recycle":
+            assert not failed.result_started.is_set()
         with pytest.raises(RuntimeError, match="device error"):
-            with y:
-                worker.submit(compiled, x.tensor("table"), x.tensor("table"))
-                second = worker.submit(compiled, x.tensor("table"), y.tensor("table"))
-                failed.complete(RuntimeError("device error"))
-                cancelled.complete(RuntimeError("predecessor failed"))
-                if wait == "successor":
-                    second.result()
-                elif wait == "recycle":
-                    worker.submit(compiled, z.tensor("table"), z.tensor("table")).result()
+            first.result()
         assert not worker._active_dispatch_handles
         assert y._native.freed
         assert not x._native.freed
 
 
 @pytest.mark.parametrize("persistent", [False, True])
-def test_external_only_run_waits_for_cold_internal_predecessor(patched_setup, persistent):
+@pytest.mark.parametrize("source_internal", [False, True])
+def test_shared_window_never_implies_reuse_of_another_program_internal_domain(
+    patched_setup, persistent, source_internal
+):
     param = _ParamInfo("a", ParamDirection.InOut, (4,), DataType.FP32, "ND", is_distributed=True)
     source, target = (_fake_compiled([param], []) for _ in range(2))
     source.platform = target.platform = "a5"
-    mixed = MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=True)
-    external = MagicMock(_window_requirements={0: (True, (), None)})
-    patched_setup["load_entry"].side_effect = [(mixed, None), (external, None)]
-    failed = _ControlledNativeHandle()
+    patched_setup["load_entry"].side_effect = [
+        (MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=internal), None)
+        for internal in (source_internal, not source_internal)
+    ]
+    native = _ControlledNativeHandle()
     submit = patched_setup["submit_dispatch"]
-    submit.side_effect = [failed, _ImmediateNativeHandle()]
+    submit.side_effect = [native, _ImmediateNativeHandle()]
     with DistributedWorker([source, target], persistent=persistent) as worker:
         table = _external_window_domain(worker, 10).tensor("table")
-        worker.submit(source, table)
-        failed.complete(RuntimeError("domain creation failed"))
-        with pytest.raises(RuntimeError, match="domain creation failed"):
-            worker.submit(target, table)
-        assert submit.call_count == 1
-
-
-def test_shared_window_with_new_internal_domain_waits_before_allocation(patched_setup):
-    """A held callback cannot allocate its own device domain."""
-    param = _ParamInfo("a", ParamDirection.InOut, (4,), DataType.FP32, "ND", is_distributed=True)
-    source, target = (_fake_compiled([param], []) for _ in range(2))
-    source.platform = target.platform = "a5"
-    first_entry = MagicMock(_window_requirements={0: (True, (), None)})
-    next_entry = MagicMock(_window_requirements={0: (True, (), None)}, _has_internal_domains=True)
-    patched_setup["load_entry"].side_effect = [(first_entry, None), (next_entry, None)]
-    submit = patched_setup["submit_dispatch"]
-    native = _ControlledNativeHandle()
-    submit.side_effect = [native, _ImmediateNativeHandle()]
-    with DistributedWorker([source, target], persistent=True) as worker:
-        domain = _external_window_domain(worker, 10)
-        table = domain.tensor("table")
         first = worker.submit(source, table)
         with ThreadPoolExecutor(max_workers=1) as pool:
             try:
-                future = pool.submit(worker.submit, target, table)
-                assert native.result_started.wait(timeout=2)
-                assert submit.call_count == 1
+                second = pool.submit(worker.submit, target, table).result(timeout=2)
+                assert not native.result_started.is_set()
+                assert "success_predecessor" not in submit.call_args.kwargs
             finally:
                 native.complete()
-            future.result(timeout=2).result()
-        assert first.done
-        assert submit.call_args.kwargs.get("success_predecessor") is None
+        second.result()
+        first.result()
 
 
 @pytest.mark.parametrize("scope", ["worker", "domain"])
@@ -5326,28 +5356,28 @@ def test_shared_window_exit_preserves_first_run_error(
     patched_setup, external_window_worker, scope, observe_failure, caplog
 ):
     worker, compiled, domain = external_window_worker
-    failed, cancelled = _ControlledNativeHandle(), _ControlledNativeHandle()
+    failed, later = _ControlledNativeHandle(), _ControlledNativeHandle()
     patched_setup["submit_dispatch"].side_effect = _submit_dispatch
     submit = patched_setup["worker"].submit
-    submit.side_effect = [_ImmediateNativeHandle(), failed, cancelled]
+    submit.side_effect = [_ImmediateNativeHandle(), failed, later]
     error = RuntimeError("device failed with code -100801")
     with pytest.raises(RuntimeError) as raised:
         with worker if scope == "worker" else domain:
             table = domain.tensor("table")
             worker.submit(compiled, table)
             second = worker.submit(compiled, table)
-            # The third run reuses slot zero. Its cancellation must not win over slot one's failure.
+            # The third run reuses slot zero. Its failure must not hide slot one's earlier error.
             worker.submit(compiled, table)
             failed.complete(error)
-            cancelled.complete(RuntimeError("predecessor failed"))
+            later.complete(RuntimeError("third dispatch failed"))
             if observe_failure:
                 second.result()
 
-    assert submit.call_args_list[2].kwargs == {"success_predecessor": failed}
+    assert submit.call_args_list[2].kwargs == {}
     assert raised.value is error
-    assert cancelled.result_started.is_set()
+    assert later.result_started.is_set()
     if observe_failure:
-        assert "predecessor failed" in caplog.text
+        assert "third dispatch failed" in caplog.text
     assert not worker._active_dispatch_handles
     assert domain._native.freed
 
@@ -5379,20 +5409,20 @@ def test_exit_drains_cached_interrupt_without_masking_block_error(
     patched_setup, external_window_worker, scope, interrupt, observed
 ):
     worker, compiled, domain = external_window_worker
-    failed, cancelled = _ControlledNativeHandle(), _ControlledNativeHandle()
-    patched_setup["submit_dispatch"].side_effect = [failed, cancelled]
+    failed, later = _ControlledNativeHandle(), _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [failed, later]
     with pytest.raises(ValueError, match="block failed"):
         with worker if scope == "worker" else domain:
             table = domain.tensor("table")
             first = worker.submit(compiled, table)
             worker.submit(compiled, table)
             failed.complete(interrupt("cached interrupt"))
-            cancelled.complete(RuntimeError("predecessor failed"))
+            later.complete(RuntimeError("second dispatch failed"))
             if observed:
                 with pytest.raises(interrupt, match="cached interrupt"):
                     first.result()
             raise ValueError("block failed")
-    assert cancelled.result_started.is_set()
+    assert later.result_started.is_set()
     assert not worker._active_dispatch_handles
     assert domain._native.freed
 
@@ -5448,52 +5478,43 @@ def test_terminal_interrupt_precedes_retryable_release_failure(patched_setup, ex
     patched_setup["worker"].release_buffer.assert_called_once()
 
 
-@pytest.mark.parametrize("stage", ["building", "unlinked", "partial", "published"])
-def test_interrupted_shared_window_restores_missing_predecessor(patched_setup, external_window_worker, stage):
+@pytest.mark.parametrize("stage", ["building", "accepted", "published"])
+def test_interrupted_shared_window_recovers_submission(patched_setup, external_window_worker, stage):
     worker, compiled, domain = external_window_worker
     table = domain.tensor("table")
     native_worker = patched_setup["worker"]
-    first = _ImmediateNativeHandle()
-    patched_setup["submit_dispatch"].return_value = first
+    patched_setup["submit_dispatch"].return_value = _ImmediateNativeHandle()
     worker.submit(compiled, table)
-    held = MagicMock(
-        finalized=False,
-        _success_predecessor=None if stage == "unlinked" else first,
-        _in_hierarchical_fifo=stage == "published",
-    )
-
-    held._run_id = 12
-    native_worker._orch._run_accepted.return_value = stage == "unlinked"
+    run = MagicMock(finalized=False, _run_id=12, _in_hierarchical_fifo=stage == "published")
+    native_worker._orch._run_accepted.return_value = stage == "accepted"
     if stage == "building":
-        held._success_predecessor = None
-        native_worker._building_run_resources = held._resources
+        native_worker._building_run_resources = run._resources
+        native_worker._cancel_graph_submission.return_value = None
 
-    def interrupt(*_args, success_predecessor, **_kwargs):
-        assert success_predecessor is first
-        native_worker._accepted_run_handles.add(held)
+    def interrupt(*_args, **kwargs):
+        assert "success_predecessor" not in kwargs
+        native_worker._accepted_run_handles.add(run)
         raise KeyboardInterrupt("accepted successor")
 
     patched_setup["submit_dispatch"].side_effect = interrupt
     with pytest.raises(KeyboardInterrupt, match="accepted successor"):
         worker.submit(compiled, table)
     if stage == "building":
-        native_worker._resolve_held_run.assert_called_once_with(12, False)
-        native_worker._attach_success_predecessor.assert_not_called()
+        native_worker._cancel_graph_submission.assert_called_once_with(12, "interrupted graph submission")
         assert native_worker._building_run_resources is None
-    elif stage == "published":
-        native_worker._attach_success_predecessor.assert_not_called()
     else:
-        native_worker._attach_success_predecessor.assert_called_once_with(held, first)
-        assert held._in_hierarchical_fifo
+        native_worker._cancel_graph_submission.assert_not_called()
+        assert run._in_hierarchical_fifo
+    native_worker._abandon_unsettled_run.assert_not_called()
     domain.release()
-    held.result.assert_called_once()
+    run.result.assert_called_once()
 
 
 @pytest.mark.parametrize("unsettled", [False, True])
 def test_interrupted_open_run_cancels_before_drain(patched_setup, external_window_worker, unsettled):
     worker, compiled, domain = external_window_worker
     native_worker = patched_setup["worker"]
-    run = MagicMock(finalized=False, _run_id=21, _success_predecessor=None, _in_hierarchical_fifo=False)
+    run = MagicMock(finalized=False, _run_id=21, _in_hierarchical_fifo=False)
     native_worker._orch._run_accepted.return_value = False
     error = RuntimeError("cancel failed") if unsettled else None
     native_worker._cancel_graph_submission.return_value = error
