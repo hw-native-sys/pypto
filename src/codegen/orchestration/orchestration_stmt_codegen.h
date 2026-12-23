@@ -118,6 +118,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void SetEffectiveUses(std::unordered_set<const ir::Var*> uses);
   [[nodiscard]] bool NeedsVectorInclude() const;
+  [[nodiscard]] const std::string& EmptyLaunchIdsName() const { return empty_launch_ids_; }
 
   void PrepareCrossScopeTaskIdHoists(const ir::StmtPtr& body);
 
@@ -413,7 +414,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
                                                      const ir::FunctionPtr& callee_func);
   void CheckWrapperNeedsNoContiguityGuard(const ir::FunctionPtr& kernel_func, const ir::CallPtr& call);
 
-  void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt);
+  void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt,
+                          DepKind kind = DepKind::Compiler);
   bool EmitDependencyArray(const ir::CallPtr& call, const std::vector<DepEdge>& edges,
                            const std::string& name);
   void EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
@@ -672,6 +674,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, ArrayPhiBinding> pending_array_phis_;
   std::unordered_map<const ir::Var*, DynamicTaskIdCollection> dynamic_task_id_collections_;
   bool needs_vector_include_ = false;
+  // Name of the per-invocation set, only if an empty SPMD result reaches resource_deps.
+  std::string empty_launch_ids_;
   /// Names of mutable Tensor values declared in each generated C++ block.
   /// Tuple-output alias emission must avoid redeclaring names already declared
   /// in the same block, but must not treat outer-block declarations as aliases:

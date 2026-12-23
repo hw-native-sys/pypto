@@ -811,11 +811,14 @@ def test_graph_helper_binds_submit_task_ids():
     assert "] = t1;" in body, body
 
 
-@pytest.mark.parametrize("inside", [False, True], ids=["graph-launch", "recorded-task"])
-def test_graph_rejects_resource_deps(inside):
+@pytest.mark.parametrize("site", ["graph-launch", "recorded-task", "graph-predecessor"])
+def test_graph_rejects_resource_deps(site):
     """Neither the Graph shell nor a recorded kernel is an ordinary Calendar task."""
-    inner = "resource_deps" if inside else "deps"
-    outer = "deps" if inside else "resource_deps"
+    inner = "resource_deps" if site == "recorded-task" else "deps"
+    outer = "resource_deps" if site == "graph-launch" else "deps"
+    after = (
+        "out, _ = pl.submit(self.copy, x, out, resource_deps=[done])" if site == "graph-predecessor" else ""
+    )
     tensor = "pl.Tensor[[1, 32], pl.FP32]"
     program = pl.parse_program(f"""
 @pl.program
@@ -833,7 +836,8 @@ class Program:
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, x: {tensor}, out: pl.InOut[{tensor}]) -> {tensor}:
         out, producer = pl.submit(self.copy, x, out)
-        out, _ = pl.submit(self.layer, x, out, {outer}=[producer])
+        out, done = pl.submit(self.layer, x, out, {outer}=[producer])
+        {after}
         return out
 """)
     with pytest.raises(PartialCodegenError, match="resource_deps.*Graph"):

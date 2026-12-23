@@ -436,7 +436,8 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
           } else {
             deps = call->GetAttr<std::vector<VarPtr>>(kAttrManualDepEdges, {});
           }
-          std::vector<std::pair<std::string, std::any>> dummy_attrs{{kAttrDummyTask, true}};
+          std::vector<std::pair<std::string, std::any>> dummy_attrs{{kAttrDummyTask, true},
+                                                                    {kAttrEmptySpmdLaunch, true}};
           if (!deps.empty()) dummy_attrs = WithManualDepEdgesAttr(std::move(dummy_attrs), std::move(deps));
           auto dummy = std::make_shared<Call>(
               OpRegistry::GetInstance().GetOp("system.task_dummy"), std::vector<ExprPtr>{},

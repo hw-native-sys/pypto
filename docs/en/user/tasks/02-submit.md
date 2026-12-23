@@ -104,7 +104,10 @@ predicate producers in `deps=`. `sync_start` still controls whether all blocks l
 
 Both endpoints must be ordinary kernels in the same Calendar phase on the same device.
 Only name earlier tasks. Graph calls, recorded Graph bodies, dummy barriers and L3
-HOST submissions do not support resource edges. Empty lists, `None` entries and
+HOST submissions do not support resource edges. When an SPMD launch has zero blocks,
+its completion handle still carries the launch's dependencies. Codegen omits that
+handle from the resource list because the empty launch occupies no cores.
+Empty lists, `None` entries and
 invalid loop seeds contribute no edges. When no valid resource TaskId remains,
 the task uses ordinary submission. Keep resource edges fixed for each
 [`outer_calendar_hash`](../execution/01-run.md). The model must match sends and

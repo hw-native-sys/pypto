@@ -931,12 +931,14 @@ class SpmdContext:
         allow_early_resolve: bool = False,
         predicate: Any = None,
         dumps: list[Any] | None = None,
+        resource_deps: list[Any] | None = None,
     ) -> None:
         self.core_num = core_num
         self.sync_start = sync_start
         self.name_hint = name_hint
         self.optimizations = optimizations
         self.deps = deps
+        self.resource_deps = resource_deps
         self.dumps = dumps
         self.allow_early_resolve = allow_early_resolve
         self.predicate = predicate
@@ -994,8 +996,8 @@ def spmd(
     | `for i in pl.spmd(n):` | Loop-style; `i` = per-block index, body is auto-outlined to InCore. |
     | `with pl.spmd(n) as tid:` | Same body as form 1, plus the dispatch TaskId in `tid`. |
 
-    ``deps=[...]`` works on all three: capturing the TaskId is only needed when a
-    *later* task must wait on this one.
+    All three forms accept ``deps=[...]`` and ``resource_deps=[...]``. Capture the
+    TaskId when a later task needs to reference this dispatch.
 
     Usage forms:
 
@@ -1013,7 +1015,7 @@ def spmd(
        the ``pl.spmd(...)`` line. Captures no producer TaskId (use form 3 for
        that), but still accepts ``deps=``. Can stand alone (implicit cluster) or
        nest inside ``pl.cluster()`` — but only a scope carrying no Submit-only
-       metadata may nest: ``deps=`` / ``allow_early_resolve=`` / ``predicate=``
+       metadata may nest. ``deps=``, ``resource_deps=``, ``allow_early_resolve=`` and ``predicate=``
        require the standalone form (a cluster-nested pl.spmd is unwrapped into
        the Group function and never produces the ``Submit`` that carries them).
 
@@ -1172,6 +1174,7 @@ def spmd(
         name_hint=name_hint,
         optimizations=optimizations,
         deps=deps,
+        resource_deps=resource_deps,
         allow_early_resolve=allow_early_resolve,
         predicate=predicate,
         dumps=dumps,

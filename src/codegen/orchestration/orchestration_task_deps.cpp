@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -28,12 +30,15 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/orchestration/orchestration_stmt_codegen.h"
 
@@ -41,6 +46,114 @@ namespace pypto {
 namespace codegen {
 
 using namespace pypto::ir;  // NOLINT(build/namespaces)
+
+namespace {
+
+// A valid TaskId need not identify a kernel. In particular, LegalizeSpmdLaunches
+// yields a real dummy completion handle on the empty path. Follow SSA value flow
+// from resource uses only, never the completion dependencies of a real kernel.
+class ResourcePredecessorChecker : public IRVisitor {
+ public:
+  explicit ResourcePredecessorChecker(const ProgramPtr& program) : program_(program) {}
+
+  bool NeedsEmptyLaunchFilter(const StmtPtr& body) {
+    VisitStmt(body);
+    // Loop backedges can refer to definitions visited later in the body.
+    std::set<std::pair<uint64_t, std::optional<int64_t>>> seen;
+    while (!pending_.empty()) {
+      auto [var, slot] = pending_.back();
+      pending_.pop_back();
+      if (!seen.emplace(var->UniqueId(), slot).second) continue;
+      auto it = sources_.find(var);
+      if (it == sources_.end()) continue;
+      for (const auto& value : it->second) Follow(value, slot);
+    }
+    return has_empty_launch_;
+  }
+
+ protected:
+  void VisitExpr_(const SubmitPtr& submit) override {
+    for (const auto& var : submit->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps)) {
+      if (var) Follow(var);
+    }
+    IRVisitor::VisitExpr_(submit);
+  }
+
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    sources_[op->var_.get()].push_back(op->value_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      sources_[op->return_vars_[i].get()] = {op->then_body_->yield_values_[i],
+                                             op->else_body_->yield_values_[i]};
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto loop = As<ForStmt>(op);
+    const auto trips = loop ? transform_utils::EvalConstTripCount(loop) : std::nullopt;
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto& arg = op->iter_args_[i];
+      const auto& yielded = op->body_->yield_values_[i];
+      // A seed reaches the result directly only when the loop can be skipped.
+      auto& carry = sources_[arg.get()];
+      carry.push_back(arg->initValue_);
+      if (!trips || *trips > 1) carry.push_back(yielded);
+      auto& result = sources_[op->return_vars_[i].get()];
+      if (!trips || *trips == 0) result.push_back(arg->initValue_);
+      if (!trips || *trips > 0) result.push_back(yielded);
+    }
+    IRVisitor::VisitLoopStmt_(op);
+  }
+
+ private:
+  void Follow(const ExprPtr& value, std::optional<int64_t> slot = std::nullopt) {
+    if (auto var = AsVarLike(value)) {
+      if (auto array = As<ArrayType>(var->GetType()); array && !slot) {
+        // A whole-array dependency reads the current value of every slot.
+        // Do not include earlier writes that a later constant update replaced.
+        if (auto extent = transform_utils::EvalConstInt(array->extent())) {
+          for (int64_t i = 0; i < *extent; ++i) pending_.emplace_back(var.get(), i);
+          return;
+        }
+      }
+      pending_.emplace_back(var.get(), slot);
+    } else if (auto item = As<TupleGetItemExpr>(value)) {
+      Follow(item->tuple_, item->index_);
+    } else if (auto tuple = As<MakeTuple>(value)) {
+      if (slot) Follow(tuple->elements_.at(*slot));
+    } else if (auto call = AsCallOrSubmitView(value)) {
+      if (IsOp(call, "system.task_dummy")) {
+        CHECK_SPAN(call->GetAttr<bool>(kAttrEmptySpmdLaunch, false), call->span_)
+            << "resource_deps cannot name a dummy barrier. Use deps for completion ordering.";
+        has_empty_launch_ = true;
+        return;
+      }
+      if (IsOp(call, "array.get_element")) {
+        Follow(call->args_[0], transform_utils::EvalConstInt(call->args_[1]));
+      } else if (IsOp(call, "array.update_element")) {
+        // A constant slot read only depends on the latest matching write.
+        // A dynamic slot can refer to either the new value or the old array.
+        const auto index = transform_utils::EvalConstInt(call->args_[1]);
+        if (!slot || !index || slot == index) Follow(call->args_[2]);
+        if (!slot || !index || slot != index) Follow(call->args_[0], slot);
+      } else if (auto callee = program_->GetFunction(call->op_->name_)) {
+        CHECK_SPAN(callee->func_type_ != FunctionType::Graph, call->span_)
+            << "resource_deps cannot name a Graph completion handle";
+      }
+    }
+  }
+
+  const ProgramPtr& program_;
+  bool has_empty_launch_ = false;
+  std::unordered_map<const Var*, std::vector<ExprPtr>> sources_;
+  std::vector<std::pair<const Var*, std::optional<int64_t>>> pending_;
+};
+
+}  // namespace
 
 void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body) {
   struct ScopeInfo {
@@ -57,6 +170,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
     std::unordered_map<std::string, const RuntimeScopeStmt*> defining_scope;
     std::unordered_map<std::string, const Var*> ref_var_by_key;
     std::unordered_map<std::string, ScopeInfo> refs;
+    bool has_resource_deps = false;
 
    protected:
     void VisitStmt_(const RuntimeScopeStmtPtr& scope) override {
@@ -87,6 +201,7 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
     }
 
     void VisitExpr_(const SubmitPtr& submit) override {
+      has_resource_deps |= submit->HasAttr(kAttrResourceDeps);
       RecordCompilerDepRefs(submit->attrs_);
       IRVisitor::VisitExpr_(submit);
     }
@@ -127,6 +242,9 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
   Collector collector(&tuple_var_to_key_, &tuple_var_to_elements_);
   collector.VisitStmt(body);
+  if (collector.has_resource_deps && ResourcePredecessorChecker(program_).NeedsEmptyLaunchFilter(body)) {
+    empty_launch_ids_ = ReserveSyntheticEmitName("empty_spmd_task_ids");
+  }
 
   auto parent_of = [&](const RuntimeScopeStmt* scope) -> const RuntimeScopeStmt* {
     auto parent_it = collector.parent_scope.find(scope);
@@ -552,7 +670,7 @@ size_t OrchestrationStmtCodegen::CountManualDeps(const std::vector<DepEdge>& edg
 /// fanin = auto ∪ explicit), so this fires in both auto and manual scopes.
 /// No-op when there are no edges attached.
 void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const std::string& deps_arr,
-                                                  const std::string& deps_cnt) {
+                                                  const std::string& deps_cnt, DepKind kind) {
   const std::string assign = deps_arr + "[" + deps_cnt + "++] = " + name + ";";
   // A fresh direct-producer TaskId is statically valid (see
   // guaranteed_valid_task_ids_) so its insert skips the runtime is_valid()
@@ -561,7 +679,13 @@ void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const
   if (guaranteed_valid_task_ids_.count(name)) {
     EmitIndentedLine(assign);
   } else {
-    EmitIndentedLine("if (" + name + ".is_valid()) " + assign);
+    std::string condition = name + ".is_valid()";
+    // Empty SPMD completions can travel through loop carries and array slots.
+    // Exclude them by identity on the resource path only.
+    if (kind == DepKind::Resource && !empty_launch_ids_.empty()) {
+      condition += " && !" + empty_launch_ids_ + ".count(" + name + ")";
+    }
+    EmitIndentedLine("if (" + condition + ") " + assign);
   }
 }
 
@@ -587,9 +711,9 @@ bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, const st
   EmitIndentedLine("TaskId " + deps_arr + "[" + std::to_string(dep_capacity) + "];");
   EmitIndentedLine("uint32_t " + deps_cnt + " = 0;");
   std::unordered_set<std::string> emitted_names;
-  auto emit_one_dep = [&](const std::string& name) {
+  auto emit_one_dep = [&](const std::string& name, DepKind kind) {
     if (!emitted_names.insert(name).second) return;
-    EmitDepArrayInsert(name, deps_arr, deps_cnt);
+    EmitDepArrayInsert(name, deps_arr, deps_cnt, kind);
   };
   for (const auto& edge : edges) {
     const auto* binding = ResolveDepEdgeBinding(edge, call);
@@ -603,7 +727,7 @@ bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, const st
     if (auto* names = std::get_if<std::vector<std::string>>(binding)) {
       // Array-carry iter_arg: include every valid slot.
       for (const auto& name : *names) {
-        emit_one_dep(name);
+        emit_one_dep(name, edge.kind);
       }
     } else {
       const auto& name = std::get<std::string>(*binding);
@@ -612,7 +736,7 @@ bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, const st
       // (``system.task_invalid``) loop-carry seed. ``EmitDepArrayInsert``
       // guards those with ``is_valid()``, and elides the guard only for a
       // fresh direct-producer id proven always-valid.
-      emit_one_dep(name);
+      emit_one_dep(name, edge.kind);
     }
   }
   return true;
@@ -655,6 +779,9 @@ void OrchestrationStmtCodegen::EmitDummyTask(const CallPtr& call, const std::str
     // silently drop those edges.
     EmitIndentedLine("TaskOutputTensors " + outs_var + " = rt_submit_dummy_task(" + task_var + ");");
     EmitIndentedLine("TaskId " + tid_name + " = " + outs_var + ".task_id();");
+  }
+  if (!empty_launch_ids_.empty() && call->GetAttr<bool>(kAttrEmptySpmdLaunch, false)) {
+    EmitIndentedLine("if (" + tid_name + ".is_valid()) " + empty_launch_ids_ + ".insert(" + tid_name + ");");
   }
 }
 
