@@ -225,8 +225,8 @@ std::optional<SessionCall> AsSessionCall(const StmtPtr& stmt) {
 /// Both halves of the test come from the operator registry rather than a hard-coded name:
 ///   - `GetMutableSessionArg()` names the operand whose session state a submission may
 ///     change for both PUT and GET.
-///   - a non-empty `kwargs_` is what makes that state non-default. `pld.tensor.get_async_event`
-///     and `pld.tensor.put_async_event` register exactly `cqe_policy`, `submit_mode` and
+///   - a non-empty `kwargs_` is what makes that state non-default. Both Tensor and Tile
+///     event transfers register exactly `cqe_policy`, `submit_mode` and
 ///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
 ///     uses to force `wait_event` (`type_check_pass.cpp`), and the two cannot drift apart.
 ///     Testing a hand-picked subset of the three would miss `cqe_policy`, which alone is
@@ -300,7 +300,7 @@ class ControlledSessionCollector : public IRVisitor {
 
 std::optional<SessionKey> KeyOf(const SessionCall& sc, const std::unordered_set<const Var*>& controlled,
                                 SessionOrigins* origins) {
-  // RDMA constructors bind caller-owned UB scratch. Each explicit session retains
+  // RDMA constructors bind a per-session UB tile. Each explicit session retains
   // that storage and its own construction site, even for the same window.
   const int engine = sc.call->GetKwarg<int>("engine", -1);
   if (engine == static_cast<int>(CommEngine::kRDMA) || sc.call->args_.empty()) return std::nullopt;

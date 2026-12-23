@@ -369,7 +369,6 @@ def put_async_event(
     peer: int | Expr,
     src: Expr,
     session: Expr,
-    _scratch: Expr | None = None,
     *,
     cqe_policy: UrmaCqePolicy | None = None,
     submit_mode: AsyncSubmitMode | None = None,
@@ -398,8 +397,6 @@ def put_async_event(
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
     args = [dst, peer_expr, src, session]
-    if _scratch is not None:
-        args.append(_scratch)
     controls = _async_submission_controls("pld.tensor.put_async_event", cqe_policy, submit_mode, batch_size)
     return _ir_core.create_op_call("pld.tensor.put_async_event", args, controls, actual_span)
 
@@ -409,7 +406,6 @@ def get_async_event(
     peer: int | Expr,
     src: Expr,
     session: Expr,
-    _scratch: Expr | None = None,
     *,
     cqe_policy: UrmaCqePolicy | None = None,
     submit_mode: AsyncSubmitMode | None = None,
@@ -439,8 +435,6 @@ def get_async_event(
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
     args = [dst, peer_expr, src, session]
-    if _scratch is not None:
-        args.append(_scratch)
     controls = _async_submission_controls("pld.tensor.get_async_event", cqe_policy, submit_mode, batch_size)
     return _ir_core.create_op_call("pld.tensor.get_async_event", args, controls, actual_span)
 

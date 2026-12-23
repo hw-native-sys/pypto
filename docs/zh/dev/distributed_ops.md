@@ -51,7 +51,7 @@ SSA 值而存在。
 
 | 操作 | 结果 |
 | ---- | ---- |
-| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 必须传入 `[1, 512]` UINT8 Vec scratch tile；A5 URMA 使用默认引擎。 |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 省略 scratch 时自动分配 `[1, 512]` UINT8 Vec tile。A5 URMA 使用默认引擎。 |
 | `pld.tensor.get_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与本地目标共享存储。URMA 允许 `dst` 为普通 GM 或任意域的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用源窗口上下文创建 session。 |
 | `pld.tensor.put_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。URMA 允许 `src` 为普通本地 GM 或任意域中可读的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用目标窗口上下文创建 session。 |
 | `pld.system.wait_event(event[, session])` | 在当前核等待，返回 `BOOL` 成功标志 |
@@ -830,6 +830,6 @@ host_orch 函数体包裹进嵌套的 `CommDomainScopeStmt` 节点（按推断�
 
 ## A3 RDMA 显式 Tensor 事件与 defer
 
-使用调用方提供 scratch 的显式 RDMA session 提交 Tensor PUT/GET，并通过
+显式创建 RDMA session 时可省略 scratch。使用该 session 提交 Tensor PUT/GET，并通过
 `defer_wait_event` 登记任务完成条件。完整语义、scratch 要求和限制见
 [RDMA 异步接口](distributed_async.md#a3-rdma-显式-tensor-事件与-defer)。

@@ -1021,8 +1021,8 @@ _TILE_CAST_OP = _ir_core.get_op("tile.cast").name
 _BUFFER_CAST_OP = _ir_core.get_op("buffer.cast").name
 _URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
 _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
-_URMA_SCATTER_OP = _ir_core.get_op("pld.tensor.get_async_event").name
-_URMA_GATHER_OP = _ir_core.get_op("pld.tensor.put_async_event").name
+_URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
+_URMA_GATHER_OP = _ir_core.get_op("pld.tile.put_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
 _URMA_EVENT_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
 

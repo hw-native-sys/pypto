@@ -442,11 +442,11 @@ for peer in pl.range(nranks):
 
 ## A3 RDMA 显式 Tensor 事件与 defer
 
-显式创建 scratch tile，在构造 session 时传入一次：
+创建一个 session 后可多次提交。编译器默认为每个 RDMA session 分配 512 字节 UB。
+也可以将行主序 `[1, 512]` UINT8 Vec tile 作为 `make_session` 的第二个参数传入。
 
 ```python
-scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
 pair = pld.tensor.get_async_event(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```

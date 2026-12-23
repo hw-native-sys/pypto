@@ -155,8 +155,7 @@ V1 Tensor RDMA, implicit session creation/reuse and RDMA native `wait_event` are
 Existing URMA Tensor APIs and the default URMA engine are preserved.
 
 ```python
-scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
 pair = pld.tensor.get_async_event(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
@@ -181,7 +180,7 @@ If the queue is busy, the adapter calls `fail_request` because the generated
 kernel cannot retry the unsent request.
 
 The constructor bridge obtains the task's deferred `AsyncCtx`, validates its
-communication domain/workspace and rank, adapts the explicit UB tile, and calls
+communication domain/workspace and rank, adapts the planned UB tile, and calls
 ISA `BuildAsyncSession<RDMA>`. A false constructor result fails the task even
 when no transfer follows. It does not post WQEs, poll or reclaim a CQ. PTOAS
 0.80's native builders lower to SDMA and URMA; the current URMA builder does not
@@ -191,11 +190,13 @@ Submission still owns defer registration; AICPU owns completion progress.
 
 Both endpoints must be contiguous, same-dtype registered windows in one RDMA-only
 DEVICE domain. QP 0 is used; positive byte counts must be 64-byte aligned and at
-most INT32_MAX. The caller creates a row-major UINT8 Vec tile of static shape `[1, 512]` and passes it
-once to `make_session`. Missing scratch or an incompatible dtype, shape, layout or
-memory space is rejected at construction. Every PUT/GET reuses this allocation; the
-compiler keeps it live through the last submission and does not create tiles or
-sessions. `rdma_config` still flows
+most INT32_MAX. `ConvertTensorToTileOps` creates a row-major UINT8 Vec tile of static shape
+`[1, 512]` immediately before each RDMA constructor that omits scratch. To reuse
+an existing tile, pass it as the second argument to `make_session`. The compiler
+checks its dtype, shape, layout and memory space. Each lowered `pld.tile.put_async`
+or `pld.tile.get_async` references the constructor's tile, keeping it live through
+the last submission. Tensor event calls have no scratch argument. RDMA sessions
+remain distinct even when they share a window. `rdma_config` still flows
 through prepare/create_comm_domain to the SDK. Host code prepares resources and
 schedules tasks.
 

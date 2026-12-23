@@ -3250,7 +3250,7 @@ def test_async_transfer_engine_rejection_names_sdma_rdma(op_name):
 
 @pytest.mark.parametrize(
     "name",
-    ["pld.tensor.get_async_event", "pld.tensor.put_async_event"],
+    ["pld.tensor.get_async_event", "pld.tensor.put_async_event", "pld.tile.get_async", "pld.tile.put_async"],
 )
 def test_async_transfer_result_alias_and_effects(name):
     assert _ir.get_op_output_arity(name) == 2
@@ -3260,6 +3260,24 @@ def test_async_transfer_result_alias_and_effects(name):
     assert ir.get_op_arg_effect(name, 2) == ir.ArgEffect.Read
     assert _ir.get_op_mutable_session_arg(name) == 3
     assert ir.get_op_arg_effect(name, 3) == ir.ArgEffect.ReadWrite
+
+
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_tensor_event_has_no_scratch_operand(direction):
+    name = f"pld.tensor.{direction}_async_event"
+    assert ir.get_op_argument_count(name) == 4
+    tile = f"pld.tile.{direction}_async"
+    assert ir.get_op_argument_count(tile) == 5
+    assert ir.get_op_arg_effect(tile, 4) == ir.ArgEffect.ReadWrite
+    span = ir.Span.unknown()
+    dst = _make_distributed_tensor_var("dst", [32], DataType.FP16, span)
+    src = _make_distributed_tensor_var("src", [32], DataType.FP16, span)
+    session = _make_session(span)
+    scratch = ir.Var("scratch", ir.TileType([1, 512], DataType.UINT8), span)
+    with pytest.raises(ValueError, match="dst, peer, src, session"):
+        ir.create_op_call(name, [dst, ir.ConstInt(1, DataType.INT32, span), src, session, scratch], {}, span)
+    with pytest.raises(TypeError):
+        getattr(dist_tensor_ops, f"{direction}_async_event")(dst, 1, src, session, _scratch=scratch)
 
 
 def test_explicit_get_ir_operand_contracts():

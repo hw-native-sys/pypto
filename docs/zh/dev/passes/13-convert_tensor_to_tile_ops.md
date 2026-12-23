@@ -455,6 +455,17 @@ c_tile = pl.tile.matmul_acc(acc_tile, a_mat, b_mat)
 [PTO codegen](../codegen/00-pto_codegen.md) 会校验它发射的每一条 `pto.alloc_tile`
 的分块网格。
 
+## 带 session 的异步传输
+
+`pld.tensor.put_async_event` 和 `pld.tensor.get_async_event` 分别转换为内部算子
+`pld.tile.put_async` 和 `pld.tile.get_async`。两端保持在 GM，目标别名、event、
+session 和提交控制参数均保持不变。
+
+RDMA 的 `make_session` 省略 scratch 时，Pass 在构造点插入 `tile.create`，
+创建一个 `[1, 512]` UINT8 Vec tile。通过该 session 或其 SSA 别名提交时，
+第五个操作数都引用同一个 tile，两种内存规划器都能在分配 UB 前看到其生命周期。
+URMA 保留四个操作数。后续仍由 `MaterializeAsyncSessions` 处理 session 合并和事件完成。
+
 ## Transpose 下沉
 
 `tensor.transpose` 下沉为一个 3-arg 的 **`tile.transpose(input, axis1, axis2)`**。PTO 后端的 `pto.ttrans` 指令需要一个 scratch 工作 tile（与源 tile 同 shape/同 dtype），但该 scratch 纯属 codegen 细节，并非语义操作数。[`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) 是 scratch 物化的**唯一归属**：它为 2D 以及逐页 >2D 的 transpose 统一产出 codegen-ready 的 4-arg 形态（`tile.create` + `tile.transpose(..., tmp)`），且仍在内存分配器之前（scratch 仍能拿到真实 UB 地址）。把 scratch 从高层 op 中移除后，`tensor.transpose` 与 DSL `pl.tile.transpose(tile, axis1, axis2)` 都与语义操作保持 1:1。

@@ -12,18 +12,32 @@
 #ifndef SRC_IR_OP_DISTRIBUTED_ASYNC_TRANSFER_H_
 #define SRC_IR_OP_DISTRIBUTED_ASYNC_TRANSFER_H_
 
+#include <cstdint>
+
 #include "pypto/ir/op_registry.h"
 
 namespace pypto::ir {
 
+inline constexpr int64_t kRdmaScratchBytes = 512;
+
+template <typename Op>
+inline bool IsTensorEventTransfer(const Op& op) {
+  return IsOp(op, "pld.tensor.put_async_event") || IsOp(op, "pld.tensor.get_async_event");
+}
+
+template <typename Op>
+inline bool IsTileEventTransfer(const Op& op) {
+  return IsOp(op, "pld.tile.put_async") || IsOp(op, "pld.tile.get_async");
+}
+
 template <typename Op>
 inline bool IsAsyncTransferPut(const Op& op) {
-  return IsOp(op, "pld.tensor.put_async_event");
+  return IsOp(op, "pld.tensor.put_async_event") || IsOp(op, "pld.tile.put_async");
 }
 
 template <typename Op>
 inline bool IsAsyncTransferGet(const Op& op) {
-  return IsOp(op, "pld.tensor.get_async_event");
+  return IsOp(op, "pld.tensor.get_async_event") || IsOp(op, "pld.tile.get_async");
 }
 
 template <typename Op>

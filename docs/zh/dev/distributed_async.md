@@ -132,8 +132,7 @@ V1 Tensor RDMA、自动创建/复用 session 和 RDMA 核内 `wait_event` 留待
 原有 URMA Tensor API 保留，默认 engine 仍为 URMA。
 
 ```python
-scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
 pair = pld.tensor.get_async_event(dst, peer, src, s)
 pld.system.defer_wait_event(pair[1], s)
 ```
@@ -154,7 +153,7 @@ Session 在 QP 0 上绑定 scratch、本地 rank 和同步 ID。每次提交先�
 AICPU 在对应 AIV FIN 后确认完成；FIN 不等于 RDMA 已成功。
 
 构造桥接函数取得任务的 deferred `AsyncCtx`，校验通信域、workspace 和 rank，
-适配显式 UB tile，再调用 ISA `BuildAsyncSession<RDMA>`。即使没有后续传输，
+适配规划好的 UB tile，再调用 ISA `BuildAsyncSession<RDMA>`。即使没有后续传输，
 构造失败也会立即标记任务失败；该函数不提交 WQE、不轮询或回收 CQ。
 PTOAS 0.80 的现有原生构造分别降低为 SDMA 和 URMA，URMA 构造尚不提供 RDMA
 所需的 rank、scratch 和成功状态合同。原生 lowering 补齐之前，保留小型桥接，
@@ -163,10 +162,11 @@ PTOAS 0.80 的现有原生构造分别降低为 SDMA 和 URMA，URMA 构造尚�
 
 两端必须是同一 RDMA-only DEVICE 域中的注册窗口，dtype 相同且物理连续。
 默认 QP 0；请求正长度、64 字节对齐，且不大于 INT32_MAX。
-调用方显式创建静态形状 `[1, 512]`、UINT8、Vec 内存、行主序的 tile，
-在 `make_session` 时传入一次。缺少 scratch 或 dtype、形状、布局、内存空间不符，
-都在构造 session 处报错。后续 PUT/GET 复用该分配，编译器将其保留到最后一次提交；
-不自动创建 tile，也不自动创建/合并 session。
+省略 scratch 时，`ConvertTensorToTileOps` 在每个 RDMA 构造点前创建一个
+静态形状为 `[1, 512]` 的行主序 UINT8 Vec tile。也可将已有 tile 作为
+`make_session` 的第二个参数，编译器检查其 dtype、形状、布局和内存空间。
+Tensor 事件接口不接收 scratch。转换后的 `pld.tile.put_async` 和 `pld.tile.get_async`
+都引用构造时绑定的 tile，将其保留到最后一次提交。即使使用相同窗口，RDMA session 也各自独立。
 `rdma_config` 仍由 prepare/create_comm_domain 传给 SDK，Host 只准备资源和调度。
 
 传输长度按完整 `shape` 计算。FP32 的 `[1,64]` 视图即使设置

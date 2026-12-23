@@ -48,6 +48,7 @@
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/distributed/async_transfer.h"
 
 namespace pypto {
 namespace ir {
@@ -2981,6 +2982,41 @@ void OpConversionRegistry::RegisterDistributedOps() {
   //     consumer-driven path.
   RegisterSimple("pld.tensor.remote_store", "pld.tile.remote_store",
                  {{0, {BridgeSpaceOf({"pld.tile.remote_store"}, 0), std::nullopt}}});
+
+  // Materialize the workspace at the constructor, in its original control-flow
+  // region. Both assigned and discarded constructors take this path.
+  RegisterCustom(
+      "pld.system.make_session",
+      [](const std::vector<ExprPtr>& args, const auto& kwargs, const Span& span) -> ConversionResult {
+        auto& registry = OpRegistry::GetInstance();
+        const bool rdma = GetKwargOr<int>(kwargs, "engine", 0) == static_cast<int>(CommEngine::kRDMA);
+        if (!rdma || args.size() != 1) {
+          return ConversionResult(registry.Create("pld.system.make_session", args, kwargs, span));
+        }
+        auto dim = [&](int64_t n) { return std::make_shared<ConstInt>(n, DataType::INDEX, span); };
+        auto shape = MakeShapeTuple({dim(1), dim(kRdmaScratchBytes)}, span);
+        auto create = registry.Create(
+            "tile.create", {shape}, {{"dtype", DataType::UINT8}, {"target_memory", MemorySpace::Vec}}, span);
+        auto scratch = std::make_shared<Var>("rdma_scratch", create->GetType(), span);
+        auto session = registry.Create("pld.system.make_session", {args[0], scratch}, kwargs, span);
+        return ConversionResult({std::make_shared<AssignStmt>(scratch, create, span)}, session);
+      });
+
+  // Keep both GM endpoints and the original destination/event tuple. The
+  // explicit workspace use keeps UB live through the session's last submit.
+  auto event_transfer = [](const char* tile_op) -> ContextualConversionFunc {
+    return [tile_op](const std::vector<ExprPtr>& args, const auto& kwargs, const Span& span,
+                     const ConversionContext& context) {
+      INTERNAL_CHECK_SPAN(args.size() == 4, span)
+          << "Tensor event transfers require (dst, peer, src, session)";
+      auto operands = args;
+      auto scratch = context.session_scratch.find(args[3]);
+      if (scratch != context.session_scratch.end()) operands.push_back(scratch->second);
+      return ConversionResult(OpRegistry::GetInstance().CreateInternal(tile_op, operands, kwargs, span));
+    };
+  };
+  RegisterCustom("pld.tensor.put_async_event", event_transfer("pld.tile.put_async"));
+  RegisterCustom("pld.tensor.get_async_event", event_transfer("pld.tile.get_async"));
 
   // pld.tensor.put -> tile.create(stage) + pld.tile.put(dst, peer, src, stage).
   // Stage shape is [rows, cols] with rows = product(leading dims), cols =

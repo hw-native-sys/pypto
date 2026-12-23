@@ -2466,7 +2466,7 @@ def _comm_domain_errors(program: ir.Program) -> list:
 
 
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-def test_rdma_tile_requests_one_registered_device_domain(op_name):
+def test_rdma_event_requests_one_registered_device_domain(op_name):
     # Text keeps the operator parameterized; both programs are independently
     # authored @pl.program classes, with no expected IR derived from the result.
     Before = pl.parse_program(f"""
@@ -2475,9 +2475,8 @@ class Before:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, dst: pld.DistributedTensor[[16], pl.FP32],
                src: pld.DistributedTensor[[16], pl.FP32], peer: pl.Scalar[pl.INT32]):
-        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-        s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-        out, event = pld.tile.{op_name}(dst, peer, src, s)
+        s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+        out, event = pld.tensor.{op_name}_event(dst, peer, src, s)
         pld.system.defer_wait_event(event, s)
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -2499,9 +2498,8 @@ class Expected:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, dst: pld.DistributedTensor[[16], pl.FP32],
                src: pld.DistributedTensor[[16], pl.FP32], peer: pl.Scalar[pl.INT32]):
-        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-        s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
-        out, event = pld.tile.{op_name}(dst, peer, src, s)
+        s = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+        out, event = pld.tensor.{op_name}_event(dst, peer, src, s)
         pld.system.defer_wait_event(event, s)
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -2558,7 +2556,7 @@ def _build_async_window_program(
             "scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)\n"
             "                    s = pld.system.make_session("
             "pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)\n"
-            f"                    out, event = pld.tile.{op_name}(dst, peer, src, s)"
+            f"                    out, event = pld.tensor.{op_name}_event(dst, peer, src, s)"
         )
         completion = "pld.system.defer_wait_event(event, s)"
     elif op_name.endswith("_event"):
@@ -2995,12 +2993,13 @@ def test_invalid_window_init(init, source):
 
 
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
-def test_materialize_rejects_window_view_exceeding_slot(op_name):
+@pytest.mark.parametrize("engine", ["URMA", "RDMA"])
+def test_materialize_rejects_window_view_exceeding_slot(op_name, engine):
     """A 64-byte view in a 60-byte logical slot is rejected at materialization."""
     with pytest.raises(
         ValueError, match=r"window view .* of 64 bytes exceeds backing window slot .* of 60 bytes"
     ):
-        _apply(_build_async_window_program(op_name, 60, 64))
+        _apply(_build_async_window_program(op_name, 60, 64, engine))
 
 
 def test_materialize_accepts_exact_and_overallocated_slot():

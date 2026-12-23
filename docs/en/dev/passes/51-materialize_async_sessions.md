@@ -14,6 +14,8 @@ The two rewriting stages then run in order.
 | 1. Deduplicate | Collapses constructions that share a key, redirecting uses of a later duplicate to the earliest dominating one | — |
 | 2. Bind | Stamps each submission's completion mode, and gives an event-only `wait_event` the session that submitted its transfer | Runs last so a binding names the session that survived stage 1, never one just removed. |
 
+RDMA sessions keep their own UB workspace and construction site. This holds for both compiler-created and caller-supplied scratch. Only URMA sessions are eligible for merging.
+
 Candidates are keyed by `(engine, originating window)` — the distributed tensor the session's context was queried from, not the context value itself. `FlattenCallExpr` mints a fresh temporary per extracted call and does no CSE, so `make_session(ctx)` and `make_session(get_comm_ctx(w))` with `ctx = get_comm_ctx(w)` arrive on two distinct context `Var`s although both name one domain; on Ascend950 that was the difference between one `pto.comm.build_urma_session` and two. A session is peer-independent and carries no per-query state, so two sessions on one window are interchangeable by construction.
 
 The window behind a session is resolved by `SessionOrigins` (`src/ir/transforms/utils/session_origin.h`), shared with [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md) — only the identity differs: the window parameter here, the materialized `CommCtx` `Var` there. A null origin means *not determined* (the walk cannot see it, or two windows reach the value on different paths) and is always read as "decline to merge", never as a match.
@@ -46,14 +48,14 @@ It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProv
 When a wait names the wrong session through an alias, the diagnostic identifies
 the wait and both constructors when source locations are available.
 
-`MaterializeDistTensorCtx`, which runs later, keeps the check that a submission's session and its remote window come from the same `DistributedTensor` parameter. That check needs that pass's communication-context plan; the session itself does not, which is why the two are separated.
+`MaterializeDistTensorCtx`, which runs later, keeps the check that a URMA submission's session and its remote window come from the same `DistributedTensor` parameter. That check needs that pass's communication-context plan; the session itself does not, which is why the two are separated.
 
 The produced `AsyncSessionsMaterialized` property checks four things:
 
 1. every explicit session operand refers to an earlier `make_session` result in the same function;
-2. every Tensor event submission carries a completion mode that agrees with the consumer of its event, with a `NoCqe` submission — which has no consumer — classified as `"wait"`;
+2. every event submission carries a completion mode that agrees with the consumer of its event, with a `NoCqe` submission — which has no consumer — classified as `"wait"`;
 3. a wait on an event names the session that transfer was submitted on;
-4. a transfer's remote endpoint — the source of a GET, the destination of a PUT, views included — resolves to the same distributed tensor as the window its session was built from.
+4. a URMA transfer's remote endpoint — the source of a GET, the destination of a PUT, views included — resolves to the same distributed tensor as the window its session was built from.
 
 (2) and (3) only become true once this pass has run. The property is therefore **not** in `GetDefaultVerifyProperties()`: an explicit pre-lowering `run_verifier()` has to keep accepting the authored one-operand `pld.system.wait_event(e)`, which is precisely the form this pass completes. It stays in `GetVerifiedProperties()`, so the pipeline checks it where the pass declares it produced, and nowhere earlier.
 

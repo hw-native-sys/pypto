@@ -76,7 +76,7 @@ property verifier 再独立校验一遍——这也覆盖了「程序里没有�
 host window buffer 已由 `MaterializeCommDomainScopes` 填好，host tensor
 collective 也已降低完成，同时后续仍有一次 simplify 可清理转发别名。
 
-对于 InCore 中显式指定 session 的 PUT 和 GET，本 pass 检查 session 的上下文与远端窗口是否源自同一个分布式张量形参。PUT 检查目标，GET 检查源，视图沿用其输入形参的上下文。若 session 可能来自另一个形参，编译时报错。
+对于 InCore 中显式指定 session 的 URMA PUT 和 GET，本 pass 检查 session 的上下文与远端窗口是否源自同一个分布式张量形参。PUT 检查目标，GET 检查源，视图沿用其输入形参的上下文。若 URMA session 可能来自另一个形参，编译时报错。RDMA 允许使用同一通信域内不同的注册窗口，适配器在提交时检查两端的上下文是否与 session 的通信域匹配。
 
 ## 与 dynamic dim 的区别
 

@@ -40,7 +40,8 @@ def make_session(
     Args:
         comm_ctx: Communication context identifying the workspace.
         engine: URMA on A5, or RDMA on A3.
-        scratch: Required UINT8 Vec tile of shape [1, 512] for RDMA; omit for URMA.
+        scratch: Optional UINT8 Vec tile of shape [1, 512] for RDMA. If omitted, TensorToTile
+            creates one per RDMA session. Omit for URMA.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:

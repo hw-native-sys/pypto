@@ -3230,7 +3230,8 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
-    func = _gather_put_program().get_function("kernel")
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_gather_put_program())
+    func = optimized.get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
     assert "pypto_urma_gather_put_f32" in adapter

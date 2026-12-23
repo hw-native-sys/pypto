@@ -65,9 +65,10 @@ def test_urma_scatter_adapter_uses_target_scratch_bytes(lowered_scatter_get_prog
     assert "pypto_urma_scatter_get_f32" in adapter
 
 
-def test_urma_scatter_adapter_requires_urma_spec(scatter_get_program):
+def test_urma_scatter_adapter_requires_urma_spec(lowered_scatter_get_program):
+    backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend910)
-    func = scatter_get_program.get_function("kernel")
+    func = lowered_scatter_get_program.get_function("kernel")
     assert func is not None
     with pytest.raises(ValueError, match="URMA event transfer adapter requires an Ascend URMA specification"):
         _generate_urma_transfer_adapter(func)
@@ -177,14 +178,14 @@ def test_urma_adapter_compiles_with_a5_runtime(tmp_path, runtime_name):
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))
             _tile, get_event = pld.tensor.get_async_event(dst, peer, src, session)
-            _view, put_event = pld.tensor.put_async_event(dst, peer, src, session)
+            _view, put_event = pld.tensor.put_async_event(src, peer, dst, session)
             pld.system.defer_wait_event(get_event, session)
             pld.system.defer_wait_event(put_event, session)
             _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
             _back = pld.tensor.get_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
 
     backend.set_backend_type(backend.BackendType.Ascend950)
-    func = P.get_function("kernel")
+    func = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P).get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
     assert "pypto_urma_put_async_f32" in adapter

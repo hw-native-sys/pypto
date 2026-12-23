@@ -11,7 +11,7 @@
 
 /**
  * @file async_session.cpp
- * @brief Peer-independent URMA sessions, explicit PUT, and event completion.
+ * @brief Peer-independent URMA and RDMA sessions, event transfers and completion.
  *
  * Sessions carry mutable AIV-local state. Each submission supplies the peer
  * for its remote view and produces one event. Waiting observes completion on
@@ -34,6 +34,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/op/distributed/comm_op_utils.h"
 
 namespace pypto {
@@ -43,22 +44,6 @@ namespace {
 
 constexpr const char* kMakeSessionOp = "pld.system.make_session";
 constexpr const char* kWaitEventOp = "pld.system.wait_event";
-
-/// Validate positional arity and null operands for a V2 session/event op.
-void CheckArity(const char* op_name, const char* arg_roles, size_t expected, const std::vector<ExprPtr>& args,
-                bool compiler_scratch = false) {
-  CHECK(args.size() == expected || (compiler_scratch && args.size() == expected + 1))
-      << op_name << " requires exactly " << expected << " public positional argument(s) (" << arg_roles
-      << "), but got " << args.size();
-  for (size_t i = 0; i < args.size(); ++i) {
-    CHECK(args[i]) << op_name << " positional argument #" << i << " must not be null";
-  }
-  if (args.size() > expected) {
-    CHECK(IsA<TileType>(args.back()->GetType()))
-        << op_name << " requires exactly " << expected
-        << " public positional argument(s); only compiler-materialized UB scratch may follow";
-  }
-}
 
 /// Validate that `arg` carries the singleton handle type `HandleType`.
 template <typename HandleType>
@@ -76,23 +61,23 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs) {
   comm_op::ValidateAsyncEngine(kwargs, kMakeSessionOp, /*allow_rdma=*/true);
   const bool rdma = GetKwargOr<int>(kwargs, "engine", 0) == static_cast<int>(CommEngine::kRDMA);
-  CHECK(args.size() == (rdma ? 2 : 1))
+  CHECK(args.size() == 1 || (rdma && args.size() == 2))
       << kMakeSessionOp
-      << (rdma ? " RDMA requires explicit scratch: UINT8 Vec tile [1, 512]"
+      << (rdma ? " RDMA requires (comm_ctx[, scratch])"
                : " requires exactly 1 public positional argument (comm_ctx) for URMA");
   CHECK(args[0]) << kMakeSessionOp << " requires a communication context";
-  if (rdma) {
+  if (args.size() == 2) {
     const auto scratch = args[1] ? As<TileType>(args[1]->GetType()) : nullptr;
     CHECK(scratch && scratch->dtype_ == DataType::UINT8 && scratch->shape_.size() == 2 &&
           (!scratch->GetMemorySpace() || scratch->GetMemorySpace() == MemorySpace::Vec))
         << kMakeSessionOp << " RDMA scratch must be a UINT8 Vec tile [1, 512]";
     for (size_t i = 0; i < 2; ++i) {
       const auto dim = As<ConstInt>(scratch->shape_[i]);
-      CHECK(dim && dim->value_ == (i == 0 ? 1 : 512))
+      CHECK(dim && dim->value_ == (i == 0 ? 1 : kRdmaScratchBytes))
           << kMakeSessionOp << " RDMA scratch must have static shape [1, 512]";
     }
-    // A parsed tile.create may still have unresolved memory space; the scratch
-    // binder rechecks its Vec placement after InferTileMemorySpace.
+    // A parsed tile.create may still have unresolved memory space; InjectGMPipeBuffer
+    // rechecks its Vec placement after InferTileMemorySpace.
     CHECK(!scratch->tile_view_ || (scratch->tile_view_->blayout == TileLayout::row_major &&
                                    scratch->tile_view_->slayout == TileLayout::none_box &&
                                    scratch->tile_view_->compact == CompactMode::null))
@@ -102,22 +87,7 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
   return GetAsyncSessionType();
 }
 
-// --------------------------------------------------------------------------
-// Gather PUT with an explicit session
-// --------------------------------------------------------------------------
-
-TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) {
-  constexpr const char* name = "pld.tensor.put_async_event";
-  CheckArity(name, "dst, peer, src, session", 4, args, /*compiler_scratch=*/true);
-  int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
-  int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
-  CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
-  CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))
-      << name << " invalid submit_mode";
-  // An omitted threshold uses the backend default, which is positive in every mode.
-  int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
-  CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
-      << name << " batch_size must be nonnegative and nonzero for deferred submission";
+void ValidatePutEndpoints(const std::vector<ExprPtr>& args, const std::string& name) {
   comm_op::ValidateAsyncPeer(args[1], name);
   auto dst_type = As<DistributedTensorType>(args[0]->GetType());
   CHECK_SPAN(dst_type, args[0]->span_)
@@ -129,8 +99,6 @@ TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args, const comm_op::Kwar
       << name << " dst and src must have the same element type, got dst " << args[0]->GetType()->TypeName()
       << " vs src " << args[2]->GetType()->TypeName();
 
-  CheckHandle<AsyncSessionType>(name, "session to be an AsyncSession", args[3], "pld.system.make_session");
-
   // No packing or staging is provided, so both physical views must be dense
   // row-major - the Gather descriptor describes one contiguous byte range per
   // segment.
@@ -138,11 +106,74 @@ TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args, const comm_op::Kwar
   comm_op::ValidateAsyncEndpointView(src_type, name, "src");
   comm_op::ValidateTransferShapeContract(dst_type->shape_, src_type->shape_, name,
                                          /*require_same_shape=*/true);
+}
 
-  // One submission yields exactly one event covering the whole logical
-  // transfer; PyPTO never splits or aggregates.
+TypePtr DeduceEventTransferType(const char* name, bool put, bool tile, const std::vector<ExprPtr>& args,
+                                const comm_op::Kwargs& kwargs) {
+  CHECK(args.size() == 4 || (tile && args.size() == 5))
+      << name << " requires (dst, peer, src, session" << (tile ? "[, scratch])" : ")");
+  for (size_t i = 0; i < args.size(); ++i) {
+    CHECK(args[i]) << name << " positional argument #" << i << " must not be null";
+  }
+  if (args.size() == 5) CHECK(IsA<TileType>(args[4]->GetType())) << name << " expects UB scratch";
+  const int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
+  const int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
+  CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
+  CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))
+      << name << " invalid submit_mode";
+  // An omitted threshold uses the backend default, which is positive in every mode.
+  const int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
+  CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
+      << name << " batch_size must be nonnegative and nonzero for deferred submission";
+  if (put) {
+    ValidatePutEndpoints(args, name);
+  } else {
+    comm_op::ValidateGetEndpoints(args, name, true);
+  }
+  CheckHandle<AsyncSessionType>(name, "session to be an AsyncSession", args[3], "pld.system.make_session");
   return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});
 }
+
+// Both layers use GM endpoints and the same destination/event tuple. Only the
+// physical Tile op may carry the session's UB workspace as an additional use.
+OpRegistryEntry& RegisterEventTransfer(const char* name, bool put, bool tile) {
+  auto& entry = OpRegistry::GetInstance().Register(name);
+  entry
+      .set_description(put ? "Submit a session-bound PUT and return (destination, event)."
+                           : "Submit a session-bound GET and return (destination, event).")
+      .set_op_category("DistributedOp")
+      .add_argument("dst", put ? "Remote window-bound destination" : "Local GM destination")
+      .add_argument("peer", "Remote rank")
+      .add_argument("src", put ? "Local GM source" : "Remote window-bound source")
+      .add_argument("session", "Async session for the remote window");
+  if (tile) {
+    entry.set_internal_only()
+        .add_argument("scratch", "Session UB workspace when required by the engine")
+        .set_arg_effect(4, ArgEffect::ReadWrite)
+        .set_workspace_arg(4);
+  }
+  return entry.set_attr<int>("cqe_policy")
+      .set_attr<int>("submit_mode")
+      .set_attr<int>("batch_size")
+      .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+      .no_memory_spec()
+      .set_output_arity(2)
+      .set_tuple_result_alias(0, 0)
+      .set_arg_effect(0, ArgEffect::ReadWrite)
+      .set_arg_effect(1, ArgEffect::Read)
+      .set_arg_effect(2, ArgEffect::Read)
+      .set_mutable_session_arg(3)
+      .set_write_channel(WriteChannel::Dma)
+      .f_deduce_type(
+          [name, put, tile](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
+            return DeduceEventTransferType(name, put, tile, args, kwargs);
+          });
+}
+
+const auto& tensor_put = RegisterEventTransfer("pld.tensor.put_async_event", /*put=*/true, /*tile=*/false);
+const auto& tensor_get = RegisterEventTransfer("pld.tensor.get_async_event", /*put=*/false, /*tile=*/false);
+const auto& tile_put = RegisterEventTransfer("pld.tile.put_async", /*put=*/true, /*tile=*/true);
+const auto& tile_get = RegisterEventTransfer("pld.tile.get_async", /*put=*/false, /*tile=*/true);
 
 // --------------------------------------------------------------------------
 // pld.system.wait_event
@@ -176,7 +207,7 @@ REGISTER_OP("pld.system.make_session")
     .set_description("Construct a mutable AIV-local URMA or RDMA session for a communication workspace.")
     .set_op_category("DistributedOp")
     .add_argument("comm_ctx", "Communication domain context from pld.system.get_comm_ctx")
-    .add_argument("scratch", "Required explicit UINT8 Vec tile [1, 512] for RDMA; absent for URMA")
+    .add_argument("scratch", "Optional UINT8 Vec tile [1, 512] for RDMA, omitted for URMA")
     .set_attr<int>("engine")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .set_no_duplicate()
@@ -186,36 +217,6 @@ REGISTER_OP("pld.system.make_session")
     .set_arg_effect(1, ArgEffect::ReadWrite)
     .set_workspace_arg(1)
     .f_deduce_type(DeduceMakeSessionType);
-
-// ============================================================================
-// pld.tensor.put_async_event — submit one session-bound write, return the destination alias and event
-// ============================================================================
-
-REGISTER_OP("pld.tensor.put_async_event")
-    .set_description(
-        "Submit one session-bound write and return (destination, completion event). "
-        "URMA permits ordinary local GM sources; RDMA requires both endpoints in one registered domain.")
-    .set_op_category("DistributedOp")
-    .add_argument("dst", "Remote window-bound GM destination")
-    .add_argument("peer", "Remote rank for this submission")
-    .add_argument("src", "Local GM source with the destination's shape and dtype")
-    .add_argument("session", "Async session for the destination communication domain")
-    .add_argument("scratch", "Optional compiler-owned RDMA UB scratch, absent from the public API")
-    .set_attr<int>("cqe_policy")
-    .set_attr<int>("submit_mode")
-    .set_attr<int>("batch_size")
-    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
-    .no_memory_spec()
-    .set_output_arity(2)
-    .set_tuple_result_alias(0, 0)
-    .set_arg_effect(0, ArgEffect::ReadWrite)
-    .set_arg_effect(1, ArgEffect::Read)
-    .set_arg_effect(2, ArgEffect::Read)
-    .set_mutable_session_arg(3)
-    .set_arg_effect(4, ArgEffect::ReadWrite)
-    .set_workspace_arg(4)
-    .set_write_channel(WriteChannel::Dma)
-    .f_deduce_type(DeducePutAsyncType);
 
 // ============================================================================
 // pld.system.wait_event — block until one async transfer completes

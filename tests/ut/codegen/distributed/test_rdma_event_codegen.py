@@ -30,7 +30,11 @@ def a3_backend():
     backend.set_backend_type(BackendType.Ascend910)
 
 
-def _program_source(direction="get", completion="defer", extra="", form="unpack"):
+def _program_source(direction="get", completion="defer", extra="", form="unpack", *, explicit_scratch=True):
+    allocation = (
+        "scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)" if explicit_scratch else ""
+    )
+    operand = "scratch, " if explicit_scratch else ""
     call = f"pld.tensor.{direction}_async_event(dst, peer, src, session)"
     if completion == "wait":
         submit = f"dst, event = {call}\n        ok = pld.system.wait_event(event, session)"
@@ -49,8 +53,8 @@ class P:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, dst: pld.DistributedTensor[[1, 64], pl.FP32],
                src: pld.DistributedTensor[[1, 64], pl.FP32], peer: pl.Scalar[pl.INT32]):
-        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
-        session = pld.system.make_session(pld.system.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+        {allocation}
+        session = pld.system.make_session(pld.system.get_comm_ctx(src), {operand}engine=pld.CommEngine.RDMA)
         {submit}
         {extra}
 """
@@ -68,7 +72,6 @@ def test_rdma_engine_value():
 @pytest.mark.parametrize(
     "scratch",
     [
-        None,
         "pl.tile.create([1, 256], pl.UINT8, target_memory=pl.Mem.Vec)",
         "pl.tile.create([2, 256], pl.UINT8, target_memory=pl.Mem.Vec)",
         "pl.tile.create([1, 512], pl.FP32, target_memory=pl.Mem.Vec)",
@@ -76,39 +79,121 @@ def test_rdma_engine_value():
     ],
 )
 def test_rdma_requires_compatible_explicit_scratch_at_construction(scratch):
-    source = _program_source()
-    if scratch is None:
-        source = source.replace(", scratch, engine=", ", engine=")
-    else:
-        source = source.replace("pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)", scratch)
+    source = _program_source().replace(
+        "pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)", scratch
+    )
     with pytest.raises((ValueError, InvalidOperationError), match="scratch"):
         PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(source))
 
 
-@pytest.mark.parametrize("engine", ["RDMA", "URMA"])
-@pytest.mark.parametrize("with_transfer_scratch", [False, True])
-def test_rdma_adapter_uses_session_engine_not_transfer_arity(engine, with_transfer_scratch):
-    text = _program_source().replace(
-        "src, session)", "src, session, scratch)" if with_transfer_scratch else "src, session)"
+def test_urma_rejects_explicit_ub_scratch():
+    source = _program_source().replace("pld.CommEngine.RDMA", "pld.CommEngine.URMA")
+    with pytest.raises(InvalidOperationError, match="URMA"):
+        pl.parse_program(source)
+
+
+def _calls(program, name):
+    calls = []
+    op_name = ir.get_op(name).name
+
+    class Calls(ir.IRVisitor):
+        def visit_call(self, op):
+            if op.op.name == op_name:
+                calls.append(op)
+            super().visit_call(op)
+
+    kernel = program.get_function("kernel")
+    assert kernel is not None
+    Calls().visit_stmt(kernel.body)
+    return calls
+
+
+@pytest.mark.parametrize("explicit_scratch", [False, True])
+def test_tensor_to_tile_binds_session_scratch_before_memory_planning(explicit_scratch):
+    text = _program_source(
+        explicit_scratch=explicit_scratch,
+        extra="alias = session\n"
+        "        pair = pld.tensor.put_async_event(dst, peer, src, session=alias)\n"
+        "        pld.system.defer_wait_event(pair[1], session)",
     )
-    if engine == "URMA":
-        text = text.replace(", scratch, engine=pld.CommEngine.RDMA", ", engine=pld.CommEngine.URMA")
-    func = next(iter(pl.parse_program(text).functions.values()))
-    adapter = generate_rdma_adapter(func)
-    assert ("pypto_rdma_get_f32" in adapter) == (engine == "RDMA")
+    before = passes.flatten_call_expr()(passes.convert_to_ssa()(pl.parse_program(text)))
+    assert len(_calls(before, "pld.system.make_session")[0].args) == (2 if explicit_scratch else 1)
+    for direction in ("get", "put"):
+        assert len(_calls(before, f"pld.tensor.{direction}_async_event")[0].args) == 4
+    after = passes.convert_tensor_to_tile_ops()(before)
+    assert len(_calls(after, "tile.create")) == 1
+    scratch = _calls(after, "pld.system.make_session")[0].args[1]
+    assert scratch.type.dtype == pl.UINT8
+    assert [dim.value for dim in scratch.type.shape] == [1, 512]
+    for direction in ("get", "put"):
+        assert not _calls(after, f"pld.tensor.{direction}_async_event")
+        (transfer,) = _calls(after, f"pld.tile.{direction}_async")
+        assert transfer.args[4].same_as(scratch)
+    ir.assert_structural_equal(after, pl.parse_program(str(after)))
 
 
-def test_urma_codegen_and_gm_scratch_follow_session_with_fifth_operand():
-    backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend950)
-    text = (
-        _program_source()
-        .replace(", scratch, engine=pld.CommEngine.RDMA", ", engine=pld.CommEngine.URMA")
-        .replace("src, session)", "src, session, scratch)")
+def test_rdma_independent_sessions_get_distinct_scratch():
+    text = _program_source(
+        explicit_scratch=False,
+        extra="other = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)\n"
+        "        later = pld.tensor.get_async_event(dst, peer, src, other)\n"
+        "        pld.system.defer_wait_event(later[1])",
     )
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
+    first, second = _calls(optimized, "pld.system.make_session")
+    assert not first.args[1].same_as(second.args[1])
+    get, later = _calls(optimized, "pld.tile.get_async")
+    assert get.args[4].same_as(first.args[1])
+    assert later.args[4].same_as(second.args[1])
+
+
+def test_rdma_branch_local_session_keeps_workspace_in_branch():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[1, 64], pl.FP32],
+            src: pld.DistributedTensor[[1, 64], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            if peer > 0:
+                session = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.RDMA)
+                pair = pld.tensor.get_async_event(dst, peer, src, session)
+                pld.system.defer_wait_event(pair[1])
+
+    before = passes.flatten_call_expr()(passes.convert_to_ssa()(P))
+    after = passes.convert_tensor_to_tile_ops()(before)
+    (constructor,) = _calls(after, "pld.system.make_session")
+    (transfer,) = _calls(after, "pld.tile.get_async")
+    assert transfer.args[4].same_as(constructor.args[1])
+    kernel = after.get_function("kernel")
+    assert kernel is not None and isinstance(kernel.body, ir.SeqStmts)
+    (branch,) = (stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.IfStmt))
+    (create,) = _calls(after, "tile.create")
+    assert any(
+        isinstance(stmt, ir.AssignStmt) and stmt.value.same_as(create) for stmt in branch.then_body.stmts
+    )
+    ir.assert_structural_equal(after, pl.parse_program(str(after)))
+
+
+def test_urma_codegen_and_gm_scratch_follow_session_without_ub():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    text = _program_source(
+        explicit_scratch=False,
+        extra="other = pld.system.make_session(pld.get_comm_ctx(src), engine=pld.CommEngine.URMA)\n"
+        "        later = pld.tensor.get_async_event(dst, peer, src, other)\n"
+        "        pld.system.defer_wait_event(later[1])",
+    ).replace("pld.CommEngine.RDMA", "pld.CommEngine.URMA")
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(text))
     mlir = codegen.PTOCodegen().generate(optimized)
-    assert "pto.comm.build_urma_session" in mlir
+    (constructor,) = _calls(optimized, "pld.system.make_session")
+    assert len(constructor.args) == 1
+    first, second = _calls(optimized, "pld.tile.get_async")
+    assert len(first.args) == len(second.args) == 4
+    assert first.args[3].same_as(second.args[3])
+    assert mlir.count("pto.comm.build_urma_session") == 1
     assert "pypto_urma_scatter_get" in mlir
     assert "pypto_rdma_get" not in mlir
 
@@ -233,17 +318,8 @@ def test_rdma_reuses_explicit_session():
     mlir = codegen.PTOCodegen().generate(optimized)
     assert mlir.count("= func.call @pypto_rdma_make_session(") == 1
     assert mlir.count("func.call @pypto_rdma_get_f32(") == 2
-    calls = []
-
-    class Calls(ir.IRVisitor):
-        def visit_call(self, op):
-            calls.append(op)
-            super().visit_call(op)
-
-    func = next(f for f in optimized.functions.values() if f.name == "kernel")
-    Calls().visit_stmt(func.body)
-    constructor = next(op for op in calls if op.op.name == ir.get_op("pld.system.make_session").name)
-    transfers = [op for op in calls if op.op.name == ir.get_op("pld.tensor.get_async_event").name]
+    (constructor,) = _calls(optimized, "pld.system.make_session")
+    transfers = _calls(optimized, "pld.tile.get_async")
     assert len(transfers) == 2
     assert all(op.args[4].same_as(constructor.args[1]) for op in transfers)
 
@@ -280,7 +356,7 @@ def test_rdma_constructor_without_transfers_compiles(tmp_path, discard_result, p
     if not find_ptoas_binary():
         pytest.skip("PTOAS is required for session constructor compilation")
     text = (
-        _program_source()
+        _program_source(explicit_scratch=False)
         .replace("dst, event = pld.tensor.get_async_event(dst, peer, src, session)", "")
         .replace("pld.system.defer_wait_event(event, session)", "")
     )
@@ -341,7 +417,8 @@ def test_rdma_dynamic_view_requires_dense_non_singleton_rows(direction, rows):
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("direction", ["get", "put", "get_then_put"])
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
-def test_rdma_native_adapter_ptoas(tmp_path, direction, planner):
+@pytest.mark.parametrize("explicit_scratch", [False, True])
+def test_rdma_native_adapter_ptoas(tmp_path, direction, planner, explicit_scratch):
     if not find_ptoas_binary():
         pytest.skip("PTOAS is required for native adapter compilation")
     directions = direction.split("_then_")
@@ -353,7 +430,9 @@ def test_rdma_native_adapter_ptoas(tmp_path, direction, planner):
         )
     with passes.PassContext([], memory_planner=planner):
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
-            program(directions[0], extra=extra, form="direct")
+            pl.parse_program(
+                _program_source(directions[0], extra=extra, form="direct", explicit_scratch=explicit_scratch)
+            )
         )
     source, output = tmp_path / "rdma.pto", tmp_path / "rdma.cpp"
     addressed = planner == passes.MemoryPlanner.PYPTO

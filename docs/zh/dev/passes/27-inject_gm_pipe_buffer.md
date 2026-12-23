@@ -16,12 +16,15 @@ codegen 负责：双向 `dir_mask=3` pipe 按一个共享双向工作区计量�
 按 `(pipe id, direction)` 分配互不重叠的 GM 区域，从而让 PTO codegen 可以独立映射
 每条 frontend pipe。
 
-在 Ascend950 上，`pld.tensor.get_async_event` 和 `pld.tensor.put_async_event` 共用一个 `__urma_scatter_scratch` 参数。
+在 Ascend950 上，`pld.tile.get_async` 和 `pld.tile.put_async` 共用一个 `__urma_scatter_scratch` 参数。
 每个任务为每个物理 AIV 预留 64 字节。Gather PUT 在此写入源描述符。连续 GET 沿用相同的调用约定。
 
 两种工作区都作为最后一个 `Out` 参数插入，位于末尾的通信上下文之前。非 void 函数在原有返回值之后
 返回工作区参数本身。调用者只提取原先使用的结果。例如，`Submit` 的结果从 `(out, tid)` 变为
 `(out, scratch, tid)`，调用者读取第 0 和第 2 项。void 函数保持原状。
+
+对于 A3 RDMA，本 Pass 检查 session 是否在 InCore 函数中构造，以及
+`ConvertTensorToTileOps` 已绑定的 UB tile 是否最终分配在 Vec 空间。
 
 **前置要求**：
 

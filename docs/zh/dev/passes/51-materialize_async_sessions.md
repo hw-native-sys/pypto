@@ -13,6 +13,8 @@
 | 1. 去重（Deduplicate） | 合并 key 相同的构造，把后续重复项的使用改为最早且支配它的构造 | — |
 | 2. 绑定（Bind） | 为每个提交标记完成模式，并为仅带事件的 `wait_event` 补上提交该传输的 session | 放在最后，绑定才会指向阶段 1 之后存活的 session，而不是刚被删除的那个。 |
 
+RDMA session 保留各自的 UB 工作区和构造点。无论 scratch 由编译器创建还是由用户传入，都保持独立。仅 URMA session 参与合并。
+
 候选项按 `(engine, 来源 window)` 建立 key——即 session 的 context 是从哪个 distributed tensor 查询而来，而不是 context 值本身。`FlattenCallExpr` 为每个被提取的调用生成新的临时变量且不做 CSE，因此在 `ctx = get_comm_ctx(w)` 的前提下，`make_session(ctx)` 与 `make_session(get_comm_ctx(w))` 会落在两个不同的 context `Var` 上，尽管二者指向同一个通信域；在 Ascend950 上，这就是生成一个还是两个 `pto.comm.build_urma_session` 的区别。session 与 peer 无关，也不携带与单次查询相关的状态，因此同一 window 上的两个 session 在构造上即可互换。
 
 session 背后的 window 由 `SessionOrigins`（`src/ir/transforms/utils/session_origin.h`）解析，并与 [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md) 共用——只有身份不同：这里是 window 参数，那里是物化出的 `CommCtx` `Var`。返回空表示*无法确定*（遍历看不到，或不同路径上有两个 window 到达该值），并且总是被解读为"拒绝合并"，而绝不是"匹配"。
@@ -44,14 +46,14 @@ Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandlePro
 单独调用 `MaterializeAsyncSessions` 时也会检查原始定义。
 如果等待操作通过别名引用了错误的 session，且源码位置信息可用，诊断会标明等待操作与两个构造点的位置。
 
-在其之后运行的 `MaterializeDistTensorCtx` 仍然负责检查提交的 session 与其远端 window 是否来自同一个 `DistributedTensor` 参数。该检查需要那个 Pass 的通信上下文计划，而 session 本身不需要——这正是两者分离的原因。
+在其之后运行的 `MaterializeDistTensorCtx` 仍然负责检查 URMA 提交的 session 与其远端 window 是否来自同一个 `DistributedTensor` 参数。该检查需要那个 Pass 的通信上下文计划，而 session 本身不需要——这正是两者分离的原因。
 
 Pass 产生的 `AsyncSessionsMaterialized` 属性检查四件事：
 
 1. 每个显式 session 参数都在同一函数中引用更早的 `make_session` 结果；
-2. 每个 Tensor 事件提交都带有完成模式，且与其 event 的消费者一致；`NoCqe` 提交没有消费者，被归类为 `"wait"`；
+2. 每个事件提交都带有完成模式，且与其 event 的消费者一致；`NoCqe` 提交没有消费者，被归类为 `"wait"`；
 3. 事件的 wait 指明了提交该传输的 session；
-4. 传输的远端端点——GET 的源、PUT 的目的，包括 view——与其 session 所基于的 window 解析到同一个 distributed tensor。
+4. URMA 传输的远端端点——GET 的源、PUT 的目的，包括 view——与其 session 所基于的 window 解析到同一个 distributed tensor。
 
 其中 (2) 与 (3) 只有在本 Pass 运行之后才成立。因此该属性**不**在 `GetDefaultVerifyProperties()` 中：显式的降低前 `run_verifier()` 必须继续接受用户书写的单参数 `pld.system.wait_event(e)`，而补全该形式的正是本 Pass。它仍保留在 `GetVerifiedProperties()` 中，因此流水线只在 Pass 声明产生该属性的位置检查它，而不会更早。
 

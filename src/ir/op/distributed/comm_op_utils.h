@@ -494,6 +494,29 @@ inline void ValidateAtomicAddDtype(int atomic_value, const DataType& dtype, cons
       << dtype.ToString();
 }
 
+// All async GET forms have the same local and remote GM endpoint contract.
+inline void ValidateGetEndpoints(const std::vector<ExprPtr>& args, const std::string& op_name,
+                                 bool require_same_shape) {
+  for (size_t i = 0; i < args.size(); ++i) {
+    CHECK(args[i]) << op_name << " positional argument #" << i << " must not be null";
+  }
+  auto dst_type = AsTensorTypeLike(args[0]->GetType());
+  CHECK(dst_type) << op_name << " dst must be a Tensor, got " << args[0]->GetType()->TypeName();
+  ValidateAsyncPeer(args[1], op_name);
+  auto src_type = As<DistributedTensorType>(args[2]->GetType());
+  CHECK(src_type) << op_name << " src must be a DistributedTensor (window-bound), got "
+                  << args[2]->GetType()->TypeName();
+  CHECK(dst_type->dtype_ == src_type->dtype_)
+      << op_name << " dst and src must have the same element type, got dst " << args[0]->GetType()->TypeName()
+      << " vs src " << args[2]->GetType()->TypeName();
+
+  // No packing or staging is provided, so both physical views must be dense row-major.
+  ValidateAsyncEndpointView(dst_type, op_name, "dst");
+  ValidateAsyncEndpointView(src_type, op_name, "src");
+
+  ValidateTransferShapeContract(dst_type->shape_, src_type->shape_, op_name, require_same_shape);
+}
+
 }  // namespace comm_op
 }  // namespace ir
 }  // namespace pypto

@@ -1843,8 +1843,8 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
         })
         .f_codegen(MakeUrmaSessionCodegenPTO);
   }
-  reg("pld.tensor.put_async_event", MakeEventTransferCodegenPTO);
-  reg("pld.tensor.get_async_event", MakeEventTransferCodegenPTO);
+  reg("pld.tile.put_async", MakeEventTransferCodegenPTO);
+  reg("pld.tile.get_async", MakeEventTransferCodegenPTO);
   reg("pld.system.wait_event", MakeWaitEventCodegenPTO);
   // Deferred transfers register their completion when submitted.
   reg("pld.system.defer_wait_event", [](const ir::CallPtr&, codegen::CodegenBase&) { return std::string{}; });

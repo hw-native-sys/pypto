@@ -45,7 +45,7 @@ from functools import wraps
 from typing import ParamSpec, TypeVar, overload
 
 from pypto.ir.op.distributed import tensor_ops as _ir_tensor
-from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Ptr, Tile
+from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Ptr
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
@@ -683,7 +683,6 @@ def put_async_event(
     peer: IntLike,
     src: Tensor,
     session: AsyncSession,
-    _scratch: Tile | None = None,
     *,
     cqe_policy: UrmaCqePolicy | None = None,
     submit_mode: AsyncSubmitMode | None = None,
@@ -720,7 +719,6 @@ def put_async_event(
         _unwrap(peer),
         _unwrap(src),
         _unwrap(session),
-        _unwrap(_scratch),
         cqe_policy=cqe_policy,
         submit_mode=submit_mode,
         batch_size=batch_size,
@@ -753,7 +751,6 @@ def get_async_event(
     peer: IntLike,
     src: DistributedTensor,
     session: AsyncSession,
-    _scratch: Tile | None = None,
     *,
     cqe_policy: UrmaCqePolicy | None = None,
     submit_mode: AsyncSubmitMode | None = None,
@@ -787,7 +784,6 @@ def get_async_event(
         _unwrap(peer),
         src_expr,
         _unwrap(session),
-        _unwrap(_scratch),
         cqe_policy=cqe_policy,
         submit_mode=submit_mode,
         batch_size=batch_size,

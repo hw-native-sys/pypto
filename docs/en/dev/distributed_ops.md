@@ -55,7 +55,7 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 
 | Operation | Result |
 | --------- | ------ |
-| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA requires a `[1, 512]` UINT8 Vec scratch tile; A5 URMA uses the default engine. |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA allocates a `[1, 512]` UINT8 Vec tile when scratch is omitted. A5 URMA uses the default engine. |
 | `pld.tensor.get_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
 | `pld.tensor.put_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
@@ -993,6 +993,6 @@ dispatches before the final `Simplify`.
 
 ## A3 RDMA sessions and events
 
-Use an explicit RDMA session with caller-owned scratch for Tensor PUT/GET, and
+Use an explicit RDMA session with optional scratch for Tensor PUT/GET, and
 `defer_wait_event` for task completion. See
 [RDMA session semantics, scratch requirements and limitations](distributed_async.md#a3-rdma-sessions-and-events).

@@ -245,8 +245,9 @@ class P:
             {write} = pl.tile.store(data, [0, 0], {write})
 """)
     kernel = _get_func(default_pass_manager.run_passes(program), "kernel")
-    wait = "pld.system.wait_event"
-    access = "tile.store" if put else "tile.load"
+    transfer = ir.get_op("pld.tile.put_async" if put else "pld.tile.get_async").name
+    wait = ir.get_op("pld.system.wait_event").name
+    access = ir.get_op("tile.store" if put else "tile.load").name
     ordered = []
     for stmt in _iter_stmts(kernel.body):
         if isinstance(stmt, ir.AssignStmt):
@@ -255,9 +256,9 @@ class P:
             expr = stmt.expr
         else:
             continue
-        if isinstance(expr, ir.Call) and expr.op.name in (op, wait, access):
+        if isinstance(expr, ir.Call) and expr.op.name in (transfer, wait, access):
             ordered.append(expr.op.name)
-    assert ordered == [op, wait, access] * stage
+    assert ordered == [transfer, wait, access] * stage
 
 
 # The remote window supplies the session. The local GM endpoint may be

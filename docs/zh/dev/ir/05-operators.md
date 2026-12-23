@@ -770,7 +770,7 @@ class CrossCoreExample:
 | `pld.system.wait_event(event[, session])` | 发起传输的核等待完成后获得的 BOOL 成功标志 |
 | `pld.system.defer_wait_event(event[, session])` | 将事件登记到发起传输的 task，由该 task 负责完成的语句 |
 
-A5 URMA 支持上述本地 GM 视图和提交控制参数。A3 RDMA 要求两个窗口都注册在同一个仅支持 RDMA 的 DEVICE 域中，创建 session 时显式传入 scratch，并使用 `defer_wait_event`。RDMA 须省略三个提交控制参数。
+A5 URMA 支持上述本地 GM 视图和提交控制参数。A3 RDMA 要求两个窗口都注册在同一个仅支持 RDMA 的 DEVICE 域中，并使用 `defer_wait_event`。调用 `make_session` 时可显式传入 scratch，省略时编译器为每个 RDMA session 分配 512 字节 UB。RDMA 须省略三个提交控制参数。
 
 ## PrefetchOp：GM→L2 异步预取
 
