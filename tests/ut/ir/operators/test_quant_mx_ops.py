@@ -337,6 +337,21 @@ class TestQuantMxTypes:
                 canonical_axis1=True,
             )
 
+    @pytest.mark.parametrize("source", [pl.FP16, pl.BF16])
+    def test_canonical_axis1_padded_rows_must_fill_final_vector(self, source):
+        def quantize(rows):
+            return ir.op.tile.tquant_mx_raw(
+                _tile("src", (4, 64), source, valid_shape=[rows, 32]),
+                _tile("max", (1, 16), source),
+                _tile("scaling", (1, 16), source),
+                group_axis=1,
+                canonical_axis1=True,
+            )
+
+        with pytest.raises(ValueError, match="valid rows divisible by 2"):
+            quantize(3)
+        quantize(4)
+
     def test_raw_requires_doubled_scaling_for_unrolled_fp32(self):
         """A large FP32 source takes the unrolled path, which doubles the scaling buffer."""
         # 64x256 FP32: 16,384 physical elements (> 1024 and a multiple of 256),

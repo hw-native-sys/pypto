@@ -1761,38 +1761,82 @@ def test_squeeze_store_fused_by_ptoas(dtype, lanes, tmp_path):
     assert '"POST_UPDATE"' in lowered
 
 
-@pytest.mark.ptoas_compile
-def test_squeeze_store_with_intervening_register_squeeze(tmp_path):
-    # A standalone squeeze lowers to a separate VSQZ. Leaving it between
-    # dynamic appends would prevent PTOAS from fusing the two stores.
-    function = pl.parse("""
+def mixed_stream_source(operation, active, *, barrier=False):
+    offset = 65 if operation == "unaligned_load" else 64
+    store = "_stored = pl.reg.store(scratch, 1, first)" if operation == "unaligned_store" else ""
+    split = "even, _odd = pl.reg.dintlv(second, second)" if operation == "tuple_squeeze" else ""
+    value = "even" if split else "second"
+    squeeze = f"packed = pl.reg.squeeze({value}, seven)" if operation.endswith("squeeze") else ""
+    function = pl.parse(f"""
 @pl.function(type=pl.FunctionType.AIV)
 def mixed_stream(count: pl.Scalar[pl.INDEX]):
-    src = pl.tile.full([128], pl.UINT32, 17)
+    src = pl.tile.full([192], pl.UINT32, 17)
     dst = pl.tile.full([192], pl.UINT32, 123)
+    scratch = pl.tile.create([128], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         initial = pl.reg.squeeze_store_init(dst, offset=7)
         first = pl.reg.load(src, lanes=64)
-        keep = pl.reg.active_mask(count, lanes=64)
+        keep = pl.reg.active_mask({active}, lanes=64)
         current = pl.reg.squeeze_store_step(initial, dst, first, keep)
-        second = pl.reg.load(src, offset=64, lanes=64)
+        {'pl.reg.mem_bar("VST_VLD")' if barrier else ""}
+        {store}
+        second = pl.reg.load(src, offset={offset}, lanes=64)
+        {split}
         seven = pl.reg.active_mask(7, lanes=64)
-        packed = pl.reg.squeeze(second, seven)
+        {squeeze}
         three = pl.reg.active_mask(3, lanes=64)
-        final = pl.reg.squeeze_store_step(current, dst, packed, three)
+        final = pl.reg.squeeze_store_step(current, dst, {"packed" if squeeze else "second"}, three)
         written = pl.reg.squeeze_store_flush(final, dst)
+        _bytes = pl.reg.squeeze_store_status(written, status)
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
         program = passes.convert_to_ssa()(ir.Program([function], "MixedStream", SPAN))
         program = passes.outline_reg_scopes()(program)
         program = passes.init_mem_ref()(program)
-    source = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
+    return codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
+
+
+@pytest.mark.parametrize("operation", ["squeeze", "unaligned_load", "unaligned_store"])
+def test_squeeze_store_rejects_interference_after_barrier(operation):
+    with pytest.raises(ValueError, match="reg.mem_bar prevents reordering"):
+        mixed_stream_source(operation, "4", barrier=True)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("active", ["4", "count"], ids=["static", "dynamic"])
+@pytest.mark.parametrize(
+    "operation", ["squeeze", "tuple_squeeze", "unaligned_load", "unaligned_store", "aligned_after_barrier"]
+)
+def test_squeeze_store_with_intervening_register_ops(operation, active, tmp_path):
+    barrier = operation == "aligned_after_barrier"
+    source = mixed_stream_source(operation, active, barrier=barrier)
     assert "pto.assume_divisible " in source
-    assert source.index("pto.vmi.compress ") < source.index("pto.vmi.compress_store ")
+    if barrier:
+        assert (
+            source.index("pto.vmi.compress_store ")
+            < source.index('pto.mem_bar "VST_VLD"')
+            < source.rindex("pto.vmi.vload ")
+        )
+    if operation.endswith("squeeze"):
+        assert source.index("pto.vmi.compress ") < source.index("pto.vmi.compress_store ")
     lowered = compile_review_pto(source, tmp_path).read_text()
+    if operation == "unaligned_load":
+        assert "pto.vldus " in lowered
+    if operation == "unaligned_store":
+        assert "pto.vstus " in lowered
     assert lowered.count("pto.vstur ") == 2
-    assert lowered.count("pto.vstar ") == 1
+    assert lowered.count('pto.sprclr "AR"') == lowered.count("pto.vstar ") == 1
+    assert (
+        lowered.index('pto.sprclr "AR"')
+        < lowered.index("pto.vstur ")
+        < lowered.rindex("pto.vstur ")
+        < lowered.index("pto.vstar ")
+        < lowered.index('pto.sprsts "AR"')
+    )
+    if active == "count":
+        compile_review_pto(source, tmp_path, emit=LLVM_IR_FLAG)
 
 
 @pytest.mark.ptoas_compile
@@ -2283,6 +2327,43 @@ def empty_squeeze():
     assert "pto.vmi.compress_store " not in source
     assert source.index('pto.sprclr "AR"') < source.index('pto.sprsts "AR"')
     compile_review_pto(source, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_squeeze_store_status_after_ptoas_folds_empty_loop(tmp_path):
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def empty_after_write(count: pl.Scalar[pl.INDEX]):
+    src = pl.tile.full([128], pl.UINT32, 17)
+    dst = pl.tile.full([128], pl.UINT32, 123)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst)
+        first = pl.reg.load(src, lanes=64)
+        keep = pl.reg.active_mask(3, lanes=64)
+        current = pl.reg.squeeze_store_step(initial, dst, first, keep)
+        written = pl.reg.squeeze_store_flush(current, dst)
+        later = pl.reg.squeeze_store_init(written, offset=8)
+        end = count + 1
+        remaining = end - count
+        bound = remaining - 1
+        for i, (carry,) in pl.range(0, bound, init_values=(later,)):
+            second = pl.reg.load(src, offset=64, lanes=64)
+            updated = pl.reg.squeeze_store_step(carry, written, second, keep)
+            final = pl.yield_(updated)
+        complete = pl.reg.squeeze_store_flush(final, written)
+        _bytes = pl.reg.squeeze_store_status(complete, status)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "EmptyAfterWrite", SPAN))
+        program = passes.outline_reg_scopes()(program)
+        program = passes.init_mem_ref()(program)
+    source = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
+    assert "scf.for" in source and source.count("pto.vmi.compress_store ") == 2
+    lowered = compile_review_pto(source, tmp_path, level="level3").read_text()
+    assert "scf.for" not in lowered and lowered.count("pto.vstar ") == 1
+    assert lowered.index("pto.vstar ") < lowered.rindex('pto.sprclr "AR"') < lowered.index('pto.sprsts "AR"')
 
 
 @pytest.mark.ptoas_compile

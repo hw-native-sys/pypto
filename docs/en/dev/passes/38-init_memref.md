@@ -8,7 +8,7 @@ This pass performs five tasks:
 
 1. **Normalizes scalar constants** using the shared [Simplify](06-simplify.md) helper in constant-only mode
 2. **Normalizes statement structure** (calls NormalizeStmtStructure internally)
-3. **Materializes compiler-owned level3 scratch** for the A2/A3 `tile.ci` and narrowing `tile.cast` ABIs, plus required `tile.sort32` forms on A2/A3 and A5
+3. **Materializes compiler-owned scratch** for the A2/A3 level3 `tile.ci` and narrowing `tile.cast` ABIs, plus required `tile.sort32` forms on A2/A3 and A5. With any planner, `tile.tquant_mx_raw` gets a private Vec copy of column-padded FP16/BF16 input because TQUANT clears the padding in place.
 4. **Initializes MemRef** for TileType and TensorType variables
 5. **Creates `tile.alloc` operations** for each non-DDR MemRef with `addr=-1` (unallocated)
 

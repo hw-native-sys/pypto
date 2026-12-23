@@ -1420,15 +1420,19 @@ static int64_t GetBoxedMxAddress(codegen::PTOCodegen& codegen, const ir::TileTyp
   const auto rows = window->source_rows;
   const auto cols = window->source_cols;
   const auto bytes = static_cast<int64_t>(parent->dtype_.GetByte());
+  const int64_t panel_padding = layout.compact == ir::CompactMode::row_plus_one ? 1 : 0;
   CHECK_SPAN(box && rows > 0 && cols > 0 && rows % box->rows == 0 && cols % box->cols == 0 && row >= 0 &&
                  row % box->rows == 0 && col >= 0 && col % box->cols == 0 &&
                  window->view_rows <= rows - row && window->view_cols <= cols - col &&
                  window->view_rows % box->rows == 0 && window->view_cols % box->cols == 0 && bytes > 0 &&
-                 rows <= (std::numeric_limits<int64_t>::max() - base->value_) / bytes / cols,
+                 rows <= (std::numeric_limits<int64_t>::max() - base->value_) / bytes / cols - panel_padding,
              span)
       << "Boxed TQUANT scratch must cover whole boxes within a static parent";
-  const int64_t elements = layout.blayout == ir::TileLayout::col_major ? col * rows + row * box->cols
-                                                                       : row * cols + col * box->rows;
+  CHECK_SPAN(!panel_padding || window->view_cols == box->cols, span)
+      << "RowPlusOne TQUANT scratch subviews must stay within one NZ panel";
+  const int64_t elements = layout.blayout == ir::TileLayout::col_major
+                               ? col * (rows + panel_padding) + row * box->cols
+                               : row * cols + col * box->rows;
   return base->value_ + elements * bytes;
 }
 

@@ -54,6 +54,7 @@ class RegScopeEmitter {
   [[nodiscard]] bool InsideRegScope() const { return inside_reg_scope_; }
   void EnterHelperScope(bool micro);
   void BindAddress(const ir::Var* target, std::string address);
+  void EnsureSqueezeCounter();
 
   void EmitScope(const ir::RegScopeStmtPtr& scope);
   /// Emit a RegOp or a scalar read of a squeeze status result in its owning RegScope.
@@ -87,7 +88,7 @@ class RegScopeEmitter {
   bool micro_reg_scope_ = false;
   /// One linear UReg carries the next UB pointer for the open append stream.
   ir::ExprPtr squeeze_destination_;
-  bool squeeze_has_step_ = false;
+  bool squeeze_counter_initialized_ = false;
 };
 
 }  // namespace pypto::codegen

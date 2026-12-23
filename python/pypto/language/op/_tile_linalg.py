@@ -129,11 +129,14 @@ def quant_mx_raw(
     the last row through its final 256-byte vector (128 bytes for B16 NV max).
     Workspace valid shapes do not reduce these capacities. Boxed workspaces
     require a static local address under the PYPTO or DSA_RP planner.
+    A RowPlusOne subview must fit in one NZ panel.
     FP4E2M1X2 returns native carriers and MXFP8 returns INT8 carrier bytes.
     Exponents are flat by default on axis1 and grouped on axis0.
     Set ``canonical_axis1=True`` for padded input columns and a UINT8
     exponent tile with valid shape ``[valid_rows, valid_cols/32]`` and a
     32-byte aligned row stride. This 2D mode requires at least two valid rows.
+    Column-padded FP16/BF16 input uses a private Vec copy. When the physical
+    width P divides 128, ``valid_rows * P`` must be a multiple of 128.
     Both buffers hold one element per group. For FP16 and BF16 with at most
     256 valid columns, round the max count up to a multiple of 16. For FP32
     with an odd number of groups per row, add one element to each buffer.

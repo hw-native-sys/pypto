@@ -794,6 +794,12 @@ static std::string MakeDeferWaitCodegenPTO(const CallPtr& op, codegen::CodegenBa
   return "";
 }
 
+static void EmitTransferBarrier(codegen::PTOCodegen& codegen) {
+  // BUFID forbids manual pipe barriers. A GM fence still drains the transfer pipes.
+  codegen.Emit(codegen.UsesBufferIdSync() ? "pto.fence.barrier_all #pto.fence_scope<gm>"
+                                          : "pto.barrier <PIPE_ALL>");
+}
+
 // pld.tile.put(dst, peer, src, stage[, dst_offsets, src_offsets, shape],
 //              *, atomic) - synchronous cross-rank bulk write of the local
 // slice `src` into the peer rank's slice of `dst`. `stage` is a VEC scratch
@@ -932,7 +938,7 @@ static std::string MakePutCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   // source via an immediately preceding TSTORE, order the store before TPUT's
   // source read; otherwise one rank can observe stale zeros while another wins
   // the timing race.
-  codegen.Emit("pto.barrier <PIPE_ALL>");
+  EmitTransferBarrier(codegen);
 
   std::ostringstream tput;
   tput << "pto.comm.tput(" << dst_pview << ", " << src_pview << ", buf(" << stage;
@@ -1040,7 +1046,7 @@ static std::string MakeGetCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   // Mirror TPUT's ordering guard. TGET may read a peer source that was just
   // populated from a local TSTORE before the cross-rank handshake; keep the
   // local store visible before the peer-side TGET source read.
-  codegen.Emit("pto.barrier <PIPE_ALL>");
+  EmitTransferBarrier(codegen);
 
   std::ostringstream tget;
   tget << "pto.comm.tget(" << dst_pview << ", " << src_pview << ", buf(" << stage;
@@ -1057,7 +1063,7 @@ static std::string MakeGetCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   //
   // WORKAROUND for PTOAS#872 (TGET counterpart): remove once PTOAS drains a
   // chunked tget itself.
-  codegen.Emit("pto.barrier <PIPE_ALL>");
+  EmitTransferBarrier(codegen);
   return "";
 }
 

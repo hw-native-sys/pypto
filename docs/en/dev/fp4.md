@@ -240,8 +240,13 @@ or INT8 data with UINT8 exponents. It accepts static partial valid regions.
 Packed FP4 requires physical columns divisible by 64. Both write-only workspaces
 use the source dtype and need contiguous storage with a 32-byte aligned base.
 Round the physical row width of an unboxed workspace up to a multiple of 32 bytes.
-PYPTO and DSA_RP can use statically addressed boxed workspaces. The PTOAS
-level2 planner requires unboxed workspaces.
+PYPTO and DSA_RP can use statically addressed boxed workspaces. A `row_plus_one`
+subview must fit in one NZ panel because a padding row separates panels.
+The PTOAS level2 planner requires unboxed workspaces.
+
+For FP16/BF16 with column padding, PyPTO copies the source into a private Vec
+tile so TQUANT can clear padding without modifying the parent. If the physical
+width `P` divides 128, `valid_rows * P` must also be a multiple of 128.
 
 On axis1, let `K` be the valid column count (a multiple of 32) and
 `G = valid_rows * (K / 32)`. The table gives minimum physical capacities

@@ -86,7 +86,7 @@ void BindCodegen(nb::module_& m) {
            "Supply caller and launch facts for separately emitted kernel units.")
       .def("generate_bundle", &PTOCodegen::GenerateBundle, nb::arg("program"),
            nb::arg("emit_tile_addr") = true, nb::arg("emit_source_loc") = true,
-           nb::arg("diagnostic_only") = false,
+           nb::arg("diagnostic_only") = false, nb::arg("buffer_id_sync") = false,
            "Generate all PTO modules. Diagnostic output keeps VF/SIMT regions in the combined listing.")
       .def("generate", &PTOCodegen::Generate, nb::arg("program"), nb::arg("emit_tile_addr") = true,
            nb::arg("emit_source_loc") = true,

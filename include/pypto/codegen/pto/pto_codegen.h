@@ -194,7 +194,8 @@ class PTOCodegen : public CodegenBase {
   /// Return all PTO modules. Diagnostics keep VF/SIMT regions in the combined
   /// listing, without requiring the executable helper ABI or physical Tile addresses.
   PTOCodegenBundle GenerateBundle(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                                  bool emit_source_loc = true, bool diagnostic_only = false);
+                                  bool emit_source_loc = true, bool diagnostic_only = false,
+                                  bool buffer_id_sync = false);
 
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
@@ -924,6 +925,8 @@ class PTOCodegen : public CodegenBase {
    */
   [[nodiscard]] bool EmitTileAddr() const { return emit_tile_addr_; }
 
+  [[nodiscard]] bool UsesBufferIdSync() const { return buffer_id_sync_; }
+
   /// Whether the tile is addressed through a runtime-selected pipeline slot.
   [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   /// Test MemRef-base ownership, including views derived from Tile parameters.
@@ -1101,6 +1104,7 @@ class PTOCodegen : public CodegenBase {
   /// When false, `pto.alloc_tile` omits the physical `addr` operand so the
   /// ptoas PlanMemory pass owns allocation (--pto-level=level2). Set by Generate.
   bool emit_tile_addr_ = true;
+  bool buffer_id_sync_ = false;
 
   /// When false, no operation carries a trailing `loc(...)`. Set by Generate.
   bool emit_source_loc_ = true;

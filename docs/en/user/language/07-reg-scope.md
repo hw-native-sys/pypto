@@ -672,6 +672,9 @@ The compiler carries the next UB pointer and lets PTOAS handle partial
 32-byte blocks. Flush completes the last block. Place all steps in the
 opening block or in one directly nested sequential loop. A new stream
 starts a new byte count.
+Between steps, a `reg.mem_bar` followed by `reg.squeeze` or a load or store
+without proven 32-byte alignment can break the count. Move those operations
+before the first step.
 
 Use a static, contiguous Vec Tile matching the UINT16 or UINT32 source. The
 Tile can be one-dimensional or a contiguous row-major view that can be

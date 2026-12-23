@@ -287,6 +287,76 @@ class TestQuantMxCodegen:
         assert _allocation_range(mlir, "tquant_scaling_static") == (scale_base + 1024, scale_end)
         assert "TQUANT<1, pto::MxQuantAlg::OcpMxFp8E4M3>" in _assemble_a5(mlir, tmp_path)
 
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("col,width", [(32, 16), (16, 32)])
+    def test_raw_row_plus_one_scratch_panel(self, planner, col, width):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self, src: pl.Tensor[[16, 64], pl.BF16], out: pl.Tensor[[16, 64], pl.INT8]):
+                values = pl.tile.load(src, [0, 0], [16, 64])
+                parent: pl.Tile[
+                    [32, 48],
+                    pl.BF16,
+                    pl.Mem.Vec,
+                    pl.TileView(
+                        blayout=pl.TileLayout.col_major,
+                        slayout=pl.TileLayout.row_major,
+                        compact=pl.CompactMode.row_plus_one,
+                    ),
+                ] = pl.tile.create([32, 48], pl.BF16, target_memory=pl.Mem.Vec)
+                window = pl.tile.slice(parent, [32, width], [0, col])
+                scaling = pl.tile.create([1, 32], pl.BF16)
+                quant, _ = pl.tile.quant_mx_raw(values, window, scaling, group_axis=1)
+                pl.tile.store(quant, [0, 0], out)
+
+        if width > 16:
+            with pytest.raises(ValueError, match="one NZ panel"):
+                _generate_mlir(Program, planner)
+            return
+        mlir = _generate_mlir(Program, planner)
+        base, _ = _allocation_range(mlir, "%parent")
+        start, end = _allocation_range(mlir, "tquant_max_static")
+        # Each preceding panel includes one extra 32-byte row.
+        assert start == base + col * 33 * 2
+        assert end == start + 32 * width * 2
+
+    @pytest.mark.parametrize(
+        "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+    )
+    @pytest.mark.parametrize(
+        "source,valid_cols", [(pl.BF16, 64), (pl.FP16, 64), (pl.BF16, 128), (pl.FP32, 64)]
+    )
+    def test_raw_quant_preserves_live_parent(self, planner, source, valid_cols):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                src: pl.Tensor[[2, 128], source],
+                out: pl.Tensor[[2, 128], pl.INT8],
+                copy: pl.Tensor[[2, 128], source],
+            ):
+                parent = pl.tile.load(src, [0, 0], [2, 128])
+                window = pl.tile.slice(parent, [2, 128], [0, 0], valid_shape=[2, valid_cols])
+                amax = pl.tile.create([1, 16], source)
+                scaling = pl.tile.create([1, 16], source)
+                quant, _ = pl.tile.quant_mx_raw(window, amax, scaling, group_axis=1, canonical_axis1=True)
+                pl.tile.store(quant, [0, 0], out)
+                pl.tile.store(parent, [0, 0], copy)
+
+        mlir = _generate_mlir(Program, planner)
+        if source == pl.FP32 or valid_cols == 128:
+            assert "pto.tmov " not in mlir
+            return
+        move = re.search(r"pto\.tmov ins\(.*?\) outs\((%\w+) :", mlir)
+        assert move is not None
+        assert f"tquant_src_static = pto.treshape {move[1]} :" in mlir
+        if planner != passes.MemoryPlanner.PTOAS:
+            parent, parent_end = _allocation_range(mlir, "%parent")
+            start, end = _allocation_range(mlir, move[1])
+            assert start >= parent_end or end <= parent
+
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("algorithm", ["ocp", "nv"])
     @pytest.mark.parametrize("source,element,rows", [(pl.FP32, "f32", 16), (pl.BF16, "bf16", 2)])

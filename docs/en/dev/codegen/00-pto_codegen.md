@@ -63,6 +63,10 @@ With automatic Buffer-ID synchronization, PTOAS v0.85 drains outstanding
 operations such as AIC `TPUSH` and AIV `TSTORE` at kernel exit. Leave these
 exit barriers to PTOAS. A manual `pto.barrier` conflicts with automatic
 Buffer-ID insertion. The exit barrier does not order accesses inside the kernel.
+For synchronous `put` and `get`, PyPTO uses a GM fence under BUFID to order
+the source read and to drain `get` before a local consumer reads the result.
+For consecutive transfers, PYPTO and DSA_RP keep the staging buffers separate.
+The PTOAS v0.85 planner can reuse an address and trigger a nested `get_buf` error.
 
 Under Buffer-ID synchronization, a function with an explicit `get_buf` or
 `rls_buf` owns its IDs and must supply all necessary handoffs. A group in

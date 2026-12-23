@@ -60,6 +60,10 @@ Buffer-ID 同步。生成的 PTO 会记录该选项，以便重编产物。若�
 启用自动 Buffer-ID 同步后，PTOAS v0.85 会在内核退出前等待 AIC 的 `TPUSH`、
 AIV 的 `TSTORE` 等异步操作完成。退出屏障由 PTOAS 插入，手写 `pto.barrier`
 会与自动 Buffer-ID 同步冲突。退出屏障无法保证内核内部各次访存的先后顺序。
+在 BUFID 下，PyPTO 在同步 `put` 和 `get` 之前插入 GM 栅栏，并在 `get` 之后
+再次插入，确保本地使用方读到完整结果。
+连续传输时，PYPTO 和 DSA_RP 为各次传输分配独立暂存区。
+PTOAS v0.85 自主规划时可能复用同一地址，触发 `get_buf` 嵌套错误。
 
 在 Buffer-ID 同步模式下，只要函数内出现显式 `get_buf` 或 `rls_buf`，该函数
 就对自己的 ID 负责，作者需补全所有必要的流水交接。如果组内所有内核都使用手动

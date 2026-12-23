@@ -69,6 +69,15 @@ bool IsMergingXor(const CallPtr& call) {
   return IsOp(call, "reg.bitwise_xor") && GetStringKwarg(call->kwargs_, "pmode", "zero") == "merge";
 }
 
+bool BreaksSqueezeFusion(const CallPtr& call) {
+  if (IsOp(call, "reg.squeeze")) return true;
+  if (!IsOp(call, "reg.load") && !IsOp(call, "reg.store")) return false;
+  const auto access = GetRegMemoryEffect(call);
+  const auto tile = As<TileType>(access.target->GetType());
+  const auto block = static_cast<int64_t>(32 / tile->dtype_.GetByte());
+  return !access.begin || *access.begin % block != 0;
+}
+
 // Tile storage keeps its ordinary signless element type. Register arithmetic
 // needs explicit signedness: VMI interprets a signless integer as unsigned.
 std::string RegisterElement(DataType dtype) {
@@ -161,7 +170,7 @@ void RegScopeEmitter::Reset() {
   inside_reg_scope_ = false;
   micro_reg_scope_ = false;
   squeeze_destination_.reset();
-  squeeze_has_step_ = false;
+  squeeze_counter_initialized_ = false;
 }
 
 void RegScopeEmitter::EnterHelperScope(bool micro) {
@@ -322,20 +331,26 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
 void PTOCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
   if (!reg_emitter_->InsideRegScope()) return ir::IRVisitor::VisitStmt_(op);
 
-  // PTOAS 0.85 treats a standalone compress as a writer of the same
-  // alignment state as compress_store. Keep it ahead of any pending appends.
-  // The verifier guarantees that a register read cannot alias the live
-  // destination and that only the next step or flush can consume the UReg.
-  // Never move appends across stores, barriers, state aliases or control flow.
-  const ir::Stmt* last_squeeze = nullptr;
-  for (const auto& stmt : op->stmts_) {
-    auto assign = ir::As<ir::AssignStmt>(stmt);
+  // Unaligned loads/stores and standalone squeezes break PTOAS 0.85 stream
+  // fusion. Delay appends until the last such operation before another step.
+  const ir::Stmt* last_interference = nullptr;
+  bool has_step = false;
+  for (auto it = op->stmts_.rbegin(); it != op->stmts_.rend(); ++it) {
+    auto assign = ir::As<ir::AssignStmt>(*it);
     auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
-    if (call && ir::IsOp(call, "reg.squeeze")) last_squeeze = stmt.get();
+    if (!call) continue;
+    if (ir::IsOp(call, "reg.squeeze_store_step")) has_step = true;
+    if (has_step &&
+        (ir::IsOp(call, "reg.squeeze") || ir::IsOp(call, "reg.load") || ir::IsOp(call, "reg.store"))) {
+      last_interference = it->get();
+      break;
+    }
   }
-  if (!last_squeeze) return ir::IRVisitor::VisitStmt_(op);
+  if (!last_interference) return ir::IRVisitor::VisitStmt_(op);
 
   std::vector<ir::StmtPtr> pending;
+  bool barrier_after_step = false;
+  bool interrupted = false;
   auto emit_pending = [&]() {
     for (const auto& step : pending) VisitStmt(step);
     pending.clear();
@@ -343,16 +358,33 @@ void PTOCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
   for (const auto& stmt : op->stmts_) {
     auto assign = ir::As<ir::AssignStmt>(stmt);
     auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
-    if (last_squeeze && call && ir::IsOp(call, "reg.squeeze_store_step")) {
-      pending.push_back(stmt);
-      continue;
+    if (ir::IsOp(call, "reg.squeeze_store_step")) {
+      CHECK_SPAN(!interrupted, stmt->span_)
+          << "Move reg.squeeze or unaligned accesses before the first squeeze-store step: "
+             "reg.mem_bar prevents reordering and breaks the cumulative byte count";
+      if (last_interference) {
+        pending.push_back(stmt);
+        continue;
+      }
+    } else if (ir::IsOp(call, "reg.squeeze_store_flush")) {
+      barrier_after_step = false;
+      interrupted = false;
+    } else if (auto eval = ir::As<ir::EvalStmt>(stmt);
+               eval && !pending.empty() && ir::IsOp(ir::As<ir::Call>(eval->expr_), "reg.mem_bar")) {
+      barrier_after_step = true;
+    } else if (barrier_after_step && BreaksSqueezeFusion(call)) {
+      interrupted = true;
     }
-    auto type = assign ? ir::As<ir::RegType>(assign->var_->GetType()) : nullptr;
-    if (!call || !type || type->GetRegKind() == ir::RegKind::UReg) emit_pending();
-    VisitStmt(stmt);
-    if (stmt.get() == last_squeeze) {
+    // The verifier excludes aliases of the open destination. Preserve the
+    // order of other memory accesses and never cross barriers or UReg uses.
+    auto type = assign ? assign->var_->GetType() : nullptr;
+    if (!assign || ir::IsURegType(type) || (ir::As<ir::TileType>(type) && !ir::IsOp(call, "reg.store"))) {
       emit_pending();
-      last_squeeze = nullptr;
+    }
+    VisitStmt(stmt);
+    if (stmt.get() == last_interference) {
+      emit_pending();
+      last_interference = nullptr;
     }
   }
 }
@@ -580,6 +612,12 @@ void RegScopeEmitter::EmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr
   bind();
 }
 
+void RegScopeEmitter::EnsureSqueezeCounter() {
+  if (squeeze_counter_initialized_) return;
+  cg_.Emit("pto.sprclr \"AR\"");
+  squeeze_counter_initialized_ = true;
+}
+
 void RegScopeEmitter::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result) {
   const auto& args = call->args_;
   if (ir::IsOp(call, "reg.squeeze_store_status")) {
@@ -593,7 +631,7 @@ void RegScopeEmitter::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr
   if (ir::IsOp(call, "reg.squeeze_store_init")) {
     CHECK_SPAN(!squeeze_destination_, call->span_) << "Squeeze streams cannot nest";
     squeeze_destination_ = args[0];
-    squeeze_has_step_ = false;
+    squeeze_counter_initialized_ = false;
     cg_.BindVarToMlir(result, EmitRegPointer(args[0], cg_.GetExprAsCode(args[1])));
     return;
   }
@@ -603,7 +641,7 @@ void RegScopeEmitter::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr
   if (ir::IsOp(call, "reg.squeeze_store_flush")) {
     // The final pointer must stay unused for PTOAS to fuse dynamic appends.
     // If simplification removed every append, no store remains to reset AR.
-    if (!squeeze_has_step_) cg_.Emit("pto.sprclr \"AR\"");
+    EnsureSqueezeCounter();
     cg_.BindVarToMlir(result, cg_.GetExprAsCode(args[1]));
     squeeze_destination_.reset();
     return;
@@ -620,7 +658,7 @@ void RegScopeEmitter::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr
            cg_.GetExprAsCode(args[0]) + "[" + zero + "], " + cg_.GetExprAsCode(args[3]) + " : " + data +
            ", " + position + ", index, " + mask + ", " + position);
   cg_.BindVarToMlir(result, next);
-  squeeze_has_step_ = true;
+  squeeze_counter_initialized_ = true;
 }
 
 bool RegScopeEmitter::TryEmitSqueezeStatusRead(const ir::CallPtr& call, const ir::VarPtr& result) {

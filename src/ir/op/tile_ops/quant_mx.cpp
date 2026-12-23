@@ -317,6 +317,15 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
         << "The operator " << kOpName << " requires dim0 divisible by " << kMXGroupSize
         << " for group_axis=0, but got " << valid_rows->value_;
   }
+  // A5 clears B16 padding by whole vectors when a vector holds an integral number of rows.
+  constexpr int64_t kB16VectorElements = 128;
+  if (src_type->dtype_ != DataType::FP32 && valid_cols->value_ < dim1_const->value_ &&
+      kB16VectorElements % dim1_const->value_ == 0) {
+    const int64_t rows_per_vector = kB16VectorElements / dim1_const->value_;
+    CHECK_SPAN(valid_rows->value_ % rows_per_vector == 0, span)
+        << "The operator " << kOpName << " requires valid rows divisible by " << rows_per_vector
+        << " for padded FP16/BF16 input with " << dim1_const->value_ << " physical columns";
+  }
 
   auto max_type = As<TileType>(args[1]->GetType());
   auto scaling_type = As<TileType>(args[2]->GetType());
