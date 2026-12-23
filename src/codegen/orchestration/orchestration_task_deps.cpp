@@ -98,8 +98,9 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
     }
 
     void VisitExpr_(const CallPtr& call) override {
-      if (IsOp(call, "system.task_dummy"))
+      if (IsOp(call, "system.task_dummy")) {
         has_empty_launch |= call->GetAttr<bool>(kAttrEmptySpmdLaunch, false);
+      }
       RecordCompilerDepRefs(call->attrs_);
       IRVisitor::VisitExpr_(call);
     }
