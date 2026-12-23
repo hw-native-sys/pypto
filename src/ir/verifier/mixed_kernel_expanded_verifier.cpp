@@ -204,7 +204,15 @@ void VerifyInitializePipeOperands(const FunctionPtr& func, std::vector<Diagnosti
   WalkStmtsVerifyInitializePipe(FlattenBody(func->body_), func->name_, diagnostics);
 }
 
-void TryCountReserveImportFromStmt(const StmtPtr& stmt, int& reserve_count, int& import_count) {
+struct ReserveImportCoverage {
+  int reserve_count = 0;
+  int import_count = 0;
+  int required_reserve_count = 0;
+  int required_import_count = 0;
+  std::set<const Expr*> bound_mat_addresses;
+};
+
+void TryCountReserveImportFromStmt(const StmtPtr& stmt, ReserveImportCoverage& coverage) {
   CallPtr call;
   if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
     call = std::dynamic_pointer_cast<const Call>(assign->value_);
@@ -215,18 +223,21 @@ void TryCountReserveImportFromStmt(const StmtPtr& stmt, int& reserve_count, int&
   auto op = std::dynamic_pointer_cast<const Op>(call->op_);
   if (!op) return;
   if (IsOp(op, "system.reserve_buffer")) {
-    ++reserve_count;
+    ++coverage.reserve_count;
   } else if (IsOp(op, "system.import_peer_buffer")) {
-    ++import_count;
+    ++coverage.import_count;
   }
 }
 
-void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type, int& required_reserve_count,
-                                     int& required_import_count) {
+void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type,
+                                     ReserveImportCoverage& coverage) {
   if (!call || !call->op_) return;
   if (IsOp(call, "tile.bind_reserved_mat")) {
-    if (func_type == FunctionType::AIC) ++required_reserve_count;
-    if (func_type == FunctionType::AIV) ++required_import_count;
+    // Descriptors using the same SSA address borrow one reservation.
+    if (!call->args_.empty() && coverage.bound_mat_addresses.insert(call->args_.front().get()).second) {
+      if (func_type == FunctionType::AIC) ++coverage.required_reserve_count;
+      if (func_type == FunctionType::AIV) ++coverage.required_import_count;
+    }
     return;
   }
   if (!op_predicates::IsTilePipeInitializer(call)) return;
@@ -234,30 +245,25 @@ void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type
   const bool c2v_active = (dir_mask & kDirMaskC2V) != 0;
   const bool v2c_active = (dir_mask & kDirMaskV2C) != 0;
   if (func_type == FunctionType::AIC) {
-    if (c2v_active) ++required_import_count;
-    if (v2c_active) ++required_reserve_count;
+    if (c2v_active) ++coverage.required_import_count;
+    if (v2c_active) ++coverage.required_reserve_count;
   } else if (func_type == FunctionType::AIV) {
-    if (c2v_active) ++required_reserve_count;
-    if (v2c_active) ++required_import_count;
+    if (c2v_active) ++coverage.required_reserve_count;
+    if (v2c_active) ++coverage.required_import_count;
   }
 }
 
-void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve_count, int& import_count,
-                                 int& required_reserve_count, int& required_import_count,
-                                 FunctionType func_type) {
+void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, FunctionType func_type,
+                                 ReserveImportCoverage& coverage) {
   for (const auto& stmt : stmts) {
-    TryCountReserveImportFromStmt(stmt, reserve_count, import_count);
-    AccumulateRequiredReserveImport(transform_utils::GetCallFromStmt(stmt), func_type, required_reserve_count,
-                                    required_import_count);
+    TryCountReserveImportFromStmt(stmt, coverage);
+    AccumulateRequiredReserveImport(transform_utils::GetCallFromStmt(stmt), func_type, coverage);
     if (auto loop = As<LoopStmt>(stmt)) {
-      WalkStmtsCountReserveImport(loop->body_->stmts_->stmts_, reserve_count, import_count,
-                                  required_reserve_count, required_import_count, func_type);
+      WalkStmtsCountReserveImport(loop->body_->stmts_->stmts_, func_type, coverage);
     } else if (auto branch = As<IfStmt>(stmt)) {
-      WalkStmtsCountReserveImport(branch->then_body_->stmts_->stmts_, reserve_count, import_count,
-                                  required_reserve_count, required_import_count, func_type);
+      WalkStmtsCountReserveImport(branch->then_body_->stmts_->stmts_, func_type, coverage);
       if (const auto& else_body = branch->else_body_) {
-        WalkStmtsCountReserveImport(else_body->stmts_->stmts_, reserve_count, import_count,
-                                    required_reserve_count, required_import_count, func_type);
+        WalkStmtsCountReserveImport(else_body->stmts_->stmts_, func_type, coverage);
       }
     }
   }
@@ -265,39 +271,34 @@ void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve
 
 void VerifyReserveAndImportPeerBufferCoverage(const FunctionPtr& func, std::vector<Diagnostic>& diagnostics) {
   if (!func->body_) return;
-  int reserve_count = 0;
-  int import_count = 0;
-  int required_reserve_count = 0;
-  int required_import_count = 0;
-  WalkStmtsCountReserveImport(FlattenBody(func->body_), reserve_count, import_count, required_reserve_count,
-                              required_import_count, func->func_type_);
-  if (reserve_count < required_reserve_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has fewer 'system.reserve_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
+  ReserveImportCoverage coverage;
+  WalkStmtsCountReserveImport(FlattenBody(func->body_), func->func_type_, coverage);
+  const std::string required_uses = coverage.bound_mat_addresses.empty()
+                                        ? "initialized pipe directions require"
+                                        : "initialized pipe directions and distinct Mat bindings require";
+  if (coverage.reserve_count < coverage.required_reserve_count) {
+    diagnostics.emplace_back(
+        DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+        "Function '" + func->name_ + "' has fewer 'system.reserve_buffer' calls than " + required_uses,
+        func->span_);
   }
-  if (reserve_count > required_reserve_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has more 'system.reserve_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
+  if (coverage.reserve_count > coverage.required_reserve_count) {
+    diagnostics.emplace_back(
+        DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+        "Function '" + func->name_ + "' has more 'system.reserve_buffer' calls than " + required_uses,
+        func->span_);
   }
-  if (import_count < required_import_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has fewer 'system.import_peer_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
+  if (coverage.import_count < coverage.required_import_count) {
+    diagnostics.emplace_back(
+        DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+        "Function '" + func->name_ + "' has fewer 'system.import_peer_buffer' calls than " + required_uses,
+        func->span_);
   }
-  if (import_count > required_import_count) {
-    diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                             "Function '" + func->name_ +
-                                 "' has more 'system.import_peer_buffer' calls than initialized pipe "
-                                 "directions require",
-                             func->span_);
+  if (coverage.import_count > coverage.required_import_count) {
+    diagnostics.emplace_back(
+        DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
+        "Function '" + func->name_ + "' has more 'system.import_peer_buffer' calls than " + required_uses,
+        func->span_);
   }
 }
 

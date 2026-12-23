@@ -407,6 +407,33 @@ def assemble(
     return _ir_core.create_op_call("tile.assemble", args, kwargs, actual_span)
 
 
+def bind_reserved_mat(
+    address: Expr,
+    shape: Sequence[int | Expr],
+    dtype: DataType,
+    *,
+    span: Span | None = None,
+) -> Call:
+    """Build a Mat tile descriptor that borrows an existing L1 reservation.
+
+    Descriptors can share a reservation by using the same address. The caller
+    controls the lifetime and synchronization of the backing storage.
+
+    Args:
+        address: INT32 address returned by ``reserve_buffer`` or ``import_peer_buffer``.
+        shape: Static rank-2 physical Mat shape that fits within the reservation.
+        dtype: Element type of the descriptor.
+        span: Optional source span.
+
+    Returns:
+        Call expression with a Mat tile result.
+    """
+    actual_span = _get_span_or_capture(span)
+    return _ir_core.create_op_call(
+        "tile.bind_reserved_mat", [address, _to_make_tuple(shape, actual_span)], {"dtype": dtype}, actual_span
+    )
+
+
 def mark_remote_written(tile: Expr, *, span: Span | None = None) -> Call:
     """Credit a completed peer write to a Vec view without emitting an instruction."""
     return _ir_core.create_op_call("tile.mark_remote_written", [tile], {}, _get_span_or_capture(span))
