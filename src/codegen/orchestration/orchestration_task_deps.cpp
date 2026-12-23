@@ -80,7 +80,18 @@ class ResourcePredecessorChecker : public IRVisitor {
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    sources_[op->var_.get()].push_back(op->value_);
+    auto value = op->value_;
+    if (auto call = As<Call>(value)) {
+      // Dynamic reads and loop-carried arrays can select an empty completion
+      // even when the exact slot is unknown at compile time.
+      if (IsOp(call, "system.task_dummy") && call->GetAttr<bool>(kAttrEmptySpmdLaunch, false)) {
+        has_empty_launch_ = true;
+      }
+      if (IsOp(call, "array.update_element") || IsOp(call, "array.get_element")) {
+        value = TrackArrayAccess(op->var_.get(), call);
+      }
+    }
+    if (value) sources_[op->var_.get()].push_back(value);
     IRVisitor::VisitStmt_(op);
   }
 
@@ -110,15 +121,43 @@ class ResourcePredecessorChecker : public IRVisitor {
   }
 
  private:
+  // Keep the last provable writes along a straight-line SSA update chain.
+  // A dynamic write may replace any older slot. For unresolved reads Simpler
+  // validates the actual TaskId, so a stale barrier must not reject a kernel.
+  struct Writes {
+    std::map<std::optional<int64_t>, ExprPtr> values;
+    const Expr* dynamic_index = nullptr;
+  };
+
+  ExprPtr TrackArrayAccess(const Var* result, const CallPtr& call) {
+    auto array = AsVarLike(call->args_[0]);
+    if (!array) return nullptr;
+    auto type = As<ArrayType>(array->GetType());
+    if (!type || type->dtype_ != DataType::TASK_ID) return nullptr;
+    const auto& index = call->args_[1];
+    const auto slot = transform_utils::EvalConstInt(index);
+    if (IsOp(call, "array.update_element")) {
+      auto previous = writes_.extract(array.get());
+      auto& current = writes_[result];
+      if (slot && previous) {
+        current = std::move(previous.mapped());
+        current.values.erase(std::nullopt);
+      }
+      current.values[slot] = call->args_[2];
+      current.dynamic_index = slot ? nullptr : index.get();
+      return nullptr;
+    }
+    auto it = writes_.find(array.get());
+    if (it == writes_.end() || (!slot && it->second.dynamic_index != index.get())) return nullptr;
+    auto found = it->second.values.find(slot);
+    return found == it->second.values.end() ? nullptr : found->second;
+  }
+
   void Follow(const ExprPtr& value, std::optional<int64_t> slot = std::nullopt) {
     if (auto var = AsVarLike(value)) {
-      if (auto array = As<ArrayType>(var->GetType()); array && !slot) {
-        // A whole-array dependency reads the current value of every slot.
-        // Do not include earlier writes that a later constant update replaced.
-        if (auto extent = transform_utils::EvalConstInt(array->extent())) {
-          for (int64_t i = 0; i < *extent; ++i) pending_.emplace_back(var.get(), i);
-          return;
-        }
+      // Consume each live array write at most once, including through loop yields.
+      if (auto writes = writes_.extract(var.get())) {
+        for (const auto& entry : writes.mapped().values) Follow(entry.second);
       }
       pending_.emplace_back(var.get(), slot);
     } else if (auto item = As<TupleGetItemExpr>(value)) {
@@ -129,18 +168,9 @@ class ResourcePredecessorChecker : public IRVisitor {
       if (IsOp(call, "system.task_dummy")) {
         CHECK_SPAN(call->GetAttr<bool>(kAttrEmptySpmdLaunch, false), call->span_)
             << "resource_deps cannot name a dummy barrier. Use deps for completion ordering.";
-        has_empty_launch_ = true;
         return;
       }
-      if (IsOp(call, "array.get_element")) {
-        Follow(call->args_[0], transform_utils::EvalConstInt(call->args_[1]));
-      } else if (IsOp(call, "array.update_element")) {
-        // A constant slot read only depends on the latest matching write.
-        // A dynamic slot can refer to either the new value or the old array.
-        const auto index = transform_utils::EvalConstInt(call->args_[1]);
-        if (!slot || !index || slot == index) Follow(call->args_[2]);
-        if (!slot || !index || slot != index) Follow(call->args_[0], slot);
-      } else if (auto callee = program_->GetFunction(call->op_->name_)) {
+      if (auto callee = program_->GetFunction(call->op_->name_)) {
         CHECK_SPAN(callee->func_type_ != FunctionType::Graph, call->span_)
             << "resource_deps cannot name a Graph completion handle";
       }
@@ -149,6 +179,7 @@ class ResourcePredecessorChecker : public IRVisitor {
 
   const ProgramPtr& program_;
   bool has_empty_launch_ = false;
+  std::unordered_map<const Var*, Writes> writes_;
   std::unordered_map<const Var*, std::vector<ExprPtr>> sources_;
   std::vector<std::pair<const Var*, std::optional<int64_t>>> pending_;
 };
@@ -696,18 +727,18 @@ void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const
 
 void OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::string& task_var) {
   const std::string deps_arr = task_var + "_deps";
-  if (EmitDependencyArray(call, GetDependencyEdges(call), deps_arr)) {
-    EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_arr + "_count);");
+  const std::string deps_cnt = deps_arr + "_count";
+  if (EmitDependencyArray(call, GetDependencyEdges(call), deps_arr, deps_cnt)) {
+    EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_cnt + ");");
   }
 }
 
 // Both edge kinds support scalar ids, array carries and invalid optional slots.
 // Keep the emitted-name set local to one array: an id may occur in both.
 bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, const std::vector<DepEdge>& edges,
-                                                   const std::string& deps_arr) {
+                                                   const std::string& deps_arr, const std::string& deps_cnt) {
   const size_t dep_capacity = CountManualDeps(edges, call);
   if (dep_capacity == 0) return false;
-  const std::string deps_cnt = deps_arr + "_count";
   EmitIndentedLine("TaskId " + deps_arr + "[" + std::to_string(dep_capacity) + "];");
   EmitIndentedLine("uint32_t " + deps_cnt + " = 0;");
   std::unordered_set<std::string> emitted_names;

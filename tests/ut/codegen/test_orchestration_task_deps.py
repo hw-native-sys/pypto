@@ -1765,11 +1765,15 @@ def test_resource_only_loop_carry_skips_initial_invalid_id(tmp_path, ascend_back
         "barrier = pl.system.task_dummy(deps=[])\n"
         "            tid = pl.array.create(1, pl.TASK_ID)\n"
         "            tid[0] = barrier",
+        "slots = pl.array.create(2, pl.TASK_ID)\n"
+        "            barrier = pl.system.task_dummy(deps=[])\n"
+        "            slots[n] = barrier\n"
+        "            tid = slots[n]",
         "tid = pl.system.task_invalid()\n"
         "            for _i in pl.range(2):\n"
         "                tid = pl.system.task_dummy(deps=[tid])",
     ],
-    ids=["dummy", "dummy-in-array", "loop-result"],
+    ids=["dummy", "dummy-in-array", "dynamic-read", "loop-result"],
 )
 def test_resource_deps_reject_barrier_predecessor(ascend_backend, producer):
     """A user-written dummy is never an ordinary resource predecessor."""
@@ -1781,7 +1785,7 @@ class Program:
         return
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, x: pl.Tensor[[64], pl.FP32]):
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
         with pl.manual_scope():
             {producer}
             _ = pl.submit(self.kernel, x, deps=[tid], resource_deps=[tid])
@@ -1822,28 +1826,38 @@ def test_empty_spmd_completion_is_filtered_only_for_resources(tmp_path, ascend_b
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_resource_dep_uses_only_selected_task_id_slot(ascend_backend):
-    """Only the selected producer must be a kernel. Its completion deps may include barriers."""
+@pytest.mark.parametrize(
+    ("selection", "resource"),
+    [
+        ("slots[0] = producer\n            slots[1] = barrier\n            selected = slots[0]", "selected"),
+        ("slots[0] = barrier\n            slots[n] = producer\n            selected = slots[n]", "selected"),
+        (
+            "slots[0] = barrier\n            for i in pl.range(2):\n                slots[i] = producer",
+            "slots",
+        ),
+    ],
+    ids=["constant", "dynamic-overwrite", "loop-overwrite"],
+)
+def test_resource_dep_uses_only_selected_task_id_slot(ascend_backend, selection, resource):
+    """An unrelated or overwritten barrier must not disqualify an ordinary producer."""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+        return
 
-    @pl.program
-    class Program:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
-            return
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]):
-            with pl.manual_scope():
-                slots = pl.array.create(2, pl.TASK_ID)
-                barrier = pl.system.task_dummy(deps=[])
-                (), producer = pl.submit(self.kernel, x, deps=[barrier])
-                slots[0] = producer
-                slots[1] = barrier
-                selected = slots[0]
-                _ = pl.submit(self.kernel, x, resource_deps=[selected])
-
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            barrier = pl.system.task_dummy(deps=[])
+            (), producer = pl.submit(self.kernel, x, deps=[barrier])
+            {selection}
+            _ = pl.submit(self.kernel, x, resource_deps=[{resource}])
+""")
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
         code = _generate_orch_code(result)
     assert code.count("rt_submit_task_with_resource_deps(") == 1
     assert "rt_submit_dummy_task(" in code

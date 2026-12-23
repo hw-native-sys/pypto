@@ -24,6 +24,7 @@ from _orchestration_codegen_common import _assert_orchestration_compiles
 from pypto import backend, codegen, passes
 from pypto.backend import BackendType
 from pypto.ir import compile as compile_program
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import ir
 
 
@@ -818,6 +819,36 @@ def test_calendar_resource_predecessor_is_separate_from_completion(tmp_path, asc
     main_cpp = tmp_path / "main.cpp"
     main_cpp.write_text(code)
     _assert_orchestration_compiles(main_cpp, arch="a5")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("producer", ["mixed_1", "params_t1_resource_deps", "params_t1_resource_deps_count"])
+def test_resource_dispatch_reserves_generated_names(tmp_path, ascend_backend, producer):
+    """A producer TaskId can have the same name as a consumer's generated local."""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32]):
+        with pl.manual_scope():
+            (), {producer} = pl.submit(self.kernel, x)
+            _ = pl.spmd_submit(self.kernel, x, core_num=2, resource_deps=[{producer}])
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        main = result.get_function("main")
+        assert main is not None
+        code = codegen.generate_orchestration(result, main).code
+    assert f"TaskId {producer} = task_0_outs.task_id();" in code
+    assert f"++] = {producer};" in code
+    assert "rt_submit_task_with_resource_deps(" in code
+    source = tmp_path / "names.cpp"
+    source.write_text(code)
+    _assert_orchestration_compiles(source, arch="a5")
 
 
 if __name__ == "__main__":

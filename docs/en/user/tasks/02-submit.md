@@ -90,6 +90,10 @@ All three `pl.spmd` forms accept `deps=`, `resource_deps=`, `predicate=` and
 With `runtime="host_build_graph"` on A5, use `resource_deps=` on standalone
 `pl.spmd`, `pl.submit` or `pl.spmd_submit` when a task may hold a core while waiting for a peer.
 
+`pl.submit` and `pl.spmd_submit` now reserve `resource_deps=` for dispatch.
+If a JIT kernel has a parameter named `resource_deps`, pass it positionally.
+For example, change `pl.submit(kernel, x, out, resource_deps=32)` to `pl.submit(kernel, x, out, 32)`.
+
 ```python
 with pl.spmd(TP_SIZE, name_hint="engram_allgather",
              deps=[published], resource_deps=[comm_ready]):

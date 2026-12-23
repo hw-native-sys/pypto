@@ -348,6 +348,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
     bool launch_may_defer{false};
     bool launch_phase_anchor{false};
     std::string submit_expr;
+    std::string mixed_var;
     bool capture_outputs{false};
     /// Direct kernel calls emit ``set_dependencies`` *before* the launch spec;
     /// wrapper paths (Spmd/Group/Mixed) emit it *after*. This mirrors the
@@ -370,18 +371,19 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void AppendExternalPreflight(TaskDispatchPlan& plan, const ir::FunctionPtr& kernel_func);
 
-  TaskDispatchPlan BuildTaskDispatchPlan(const std::string& comment, const ir::CallPtr& call,
-                                         std::vector<ParamEntry>&& params, const ir::ExprPtr& launch_core_num,
-                                         bool launch_sync_start, const std::string& submit_expr,
-                                         bool capture_outputs, std::vector<std::string>&& pre_lines,
-                                         std::initializer_list<ir::FunctionPtr> kernels);
-
   /// A submit expression plus the lines that must precede it (emitted by
   /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).
   struct SubmitEmission {
     std::string expr;
     std::vector<std::string> pre_lines;
+    std::string mixed_var;
   };
+
+  TaskDispatchPlan BuildTaskDispatchPlan(const std::string& comment, const ir::CallPtr& call,
+                                         std::vector<ParamEntry>&& params, const ir::ExprPtr& launch_core_num,
+                                         bool launch_sync_start, SubmitEmission&& submit,
+                                         bool capture_outputs,
+                                         std::initializer_list<ir::FunctionPtr> kernels);
 
   SubmitEmission BuildSingleKernelSubmit(const ir::CallPtr& call, ir::CoreType core_type,
                                          const ir::FunctionPtr& kernel_func, int func_id,
@@ -417,7 +419,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt,
                           DepKind kind = DepKind::Compiler);
   bool EmitDependencyArray(const ir::CallPtr& call, const std::vector<DepEdge>& edges,
-                           const std::string& name);
+                           const std::string& deps_arr, const std::string& deps_cnt);
   void EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
 
   void EmitDummyTask(const ir::CallPtr& call, const std::string& tid_name);

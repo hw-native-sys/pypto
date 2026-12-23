@@ -80,6 +80,10 @@ with pl.spmd(4, name_hint="stage2", deps=[first]) as second:
 在 A5 上使用 `runtime="host_build_graph"` 时，如果任务可能占核等待对端，
 可以在独立的 `pl.spmd`、`pl.submit` 或 `pl.spmd_submit` 上声明资源依赖。
 
+`pl.submit` 和 `pl.spmd_submit` 现将 `resource_deps=` 保留为派发关键字。
+若 JIT 内核有同名形参，请按位置传入。例如，将 `pl.submit(kernel, x, out, resource_deps=32)`
+改为 `pl.submit(kernel, x, out, 32)`。
+
 ```python
 with pl.spmd(TP_SIZE, name_hint="engram_allgather",
              deps=[published], resource_deps=[comm_ready]):
