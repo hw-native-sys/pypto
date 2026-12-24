@@ -3162,6 +3162,39 @@ class TestPropertyVerification:
         ):
             passes.verify_properties(prop_set, BadProgram, "test")
 
+    @pytest.mark.parametrize(("init_id", "pop_id"), [(4, 0), (0, 4)])
+    def test_verifier_rejects_setup_for_another_pipe_id(self, init_id, pop_id):
+        """A correctly sized V2C ring cannot initialize a different pipe."""
+
+        @pl.program
+        class BadProgram:
+            @pl.function(type=pl.FunctionType.AIC)
+            def bad_aic(self):
+                v2c = pl.reserve_buffer(name="v2c", size=4096, base=0)
+                pl.aic_initialize_pipe(pl.const(0, pl.INT32), v2c, dir_mask=2, slot_size=512, id=init_id)
+                popped: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=pop_id)
+                pl.tfree_to_aiv(popped)
+
+        prop_set = passes.IRPropertySet()
+        prop_set.insert(passes.IRProperty.MixedKernelExpanded)
+        with pytest.raises(pypto.Error, match=rf"aic_initialize_pipe.*pipe id {pop_id}"):
+            passes.verify_properties(prop_set, BadProgram, "test")
+
+    def test_verifier_rejects_wrong_pipe_direction(self):
+        @pl.program
+        class BadProgram:
+            @pl.function(type=pl.FunctionType.AIC)
+            def bad_aic(self):
+                c2v = pl.import_peer_buffer(name="c2v", peer_func="peer")
+                pl.aic_initialize_pipe(c2v, dir_mask=1, slot_size=512)
+                popped: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
+                pl.tfree_to_aiv(popped)
+
+        prop_set = passes.IRPropertySet()
+        prop_set.insert(passes.IRProperty.MixedKernelExpanded)
+        with pytest.raises(pypto.Error, match="aic_initialize_pipe.*direction.*pipe id 0"):
+            passes.verify_properties(prop_set, BadProgram, "test")
+
     def test_verifier_rejects_missing_tfree_for_tpop(self):
         """Cross-core tpop chains must release their slot with a matching tfree."""
 
@@ -3343,6 +3376,41 @@ class TestPropertyVerification:
 
 class TestAutoPipeSetup:
     """Test auto-generated reserve/import/initialize_pipe setup."""
+
+    @pytest.mark.parametrize(("init_id", "transfer_id"), [(4, 0), (0, 4)])
+    def test_explicit_tile_setup_requires_every_pipe(self, init_id, transfer_id):
+        """A manual Tile ring disables automatic setup even when its ID differs."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self):
+                local = pl.reserve_buffer(name="manual", size=1024, base=0)
+                peer = pl.import_peer_buffer(name="manual", peer_func="")
+                pl.aic_initialize_pipe(0, local, dir_mask=2, slot_size=512, slot_num=2, id=init_id)
+                pl.aiv_initialize_pipe(0, peer, dir_mask=2, slot_size=512, slot_num=2, id=init_id)
+                tile = pl.tile.full([16, 16], dtype=pl.FP16, value=1.0)
+                pl.tpush_to_aic(tile, split=0, id=transfer_id)
+                recv: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=transfer_id)
+                pl.tfree_to_aiv(recv)
+
+        with pytest.raises(ValueError, match=rf"Tile pipe id={transfer_id} is not initialized"):
+            _expand_raw(Before)
+
+    def test_nonzero_tile_pipe_requires_explicit_initialization(self):
+        """A nonzero ID cannot use the default ring even without any manual setup."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self):
+                tile = pl.tile.full([16, 16], dtype=pl.FP16, value=1.0)
+                pl.tpush_to_aic(tile, split=0, id=4)
+                recv: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=4)
+                pl.tfree_to_aiv(recv)
+
+        with pytest.raises(ValueError, match="only supports id=0.*initialize pipe id=4"):
+            _expand_raw(Before)
 
     def test_register_writeback_alias_keeps_tfree_after_scope_consumers(self):
         """A second scope and a final Tile store still borrow the original slot."""
@@ -4151,6 +4219,20 @@ class TestAutoPipeSetup:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(self):
+                c2v = pl.reserve_buffer(name="main_incore_0_c2v_slot_buffer", size=2048, base=pl.AUTO)
+                c2v_peer = pl.import_peer_buffer(name="main_incore_0_c2v_slot_buffer", peer_func="")
+                pl.aic_initialize_pipe(
+                    c2v_peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2
+                )
+                pl.aiv_initialize_pipe(c2v, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+                local = pl.reserve_buffer(name="manual", size=1024, base=pl.AUTO)
+                peer = pl.import_peer_buffer(name="manual", peer_func="")
+                pl.aic_initialize_pipe(
+                    pl.const(0, pl.INT32), local, dir_mask=2, slot_size=512, slot_num=2, id=1
+                )
+                pl.aiv_initialize_pipe(
+                    pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, slot_num=2, id=1
+                )
                 received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(
                     split=0,
                     id=1,
@@ -4164,18 +4246,19 @@ class TestAutoPipeSetup:
         class Expected:
             @pl.function(type=pl.FunctionType.AIC)
             def main_incore_0_aic(self):
-                main_incore_0_v2c_slot_buffer: pl.Scalar[pl.INT32] = pl.reserve_buffer(
-                    name="main_incore_0_v2c_slot_buffer", size=2048, base=pl.AUTO
-                )
                 main_incore_0_c2v_slot_buffer_import: pl.Scalar[pl.INT32] = pl.import_peer_buffer(
                     name="main_incore_0_c2v_slot_buffer", peer_func="main_incore_0_aiv"
                 )
                 pl.aic_initialize_pipe(
                     main_incore_0_c2v_slot_buffer_import,
-                    main_incore_0_v2c_slot_buffer,
-                    dir_mask=3,
+                    pl.const(0, pl.INT32),
+                    dir_mask=1,
                     slot_size=1024,
                     slot_num=2,
+                )
+                local = pl.reserve_buffer(name="manual", size=1024, base=pl.AUTO)
+                pl.aic_initialize_pipe(
+                    pl.const(0, pl.INT32), local, dir_mask=2, slot_size=512, slot_num=2, id=1
                 )
                 received: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=1)
                 # The alias binding survives the split; only its tfree use is retargeted.
@@ -4185,18 +4268,19 @@ class TestAutoPipeSetup:
 
             @pl.function(type=pl.FunctionType.AIV)
             def main_incore_0_aiv(self):
-                main_incore_0_v2c_slot_buffer_import: pl.Scalar[pl.INT32] = pl.import_peer_buffer(
-                    name="main_incore_0_v2c_slot_buffer", peer_func="main_incore_0_aic"
-                )
                 main_incore_0_c2v_slot_buffer: pl.Scalar[pl.INT32] = pl.reserve_buffer(
                     name="main_incore_0_c2v_slot_buffer", size=2048, base=pl.AUTO
                 )
                 pl.aiv_initialize_pipe(
                     main_incore_0_c2v_slot_buffer,
-                    main_incore_0_v2c_slot_buffer_import,
-                    dir_mask=3,
+                    pl.const(0, pl.INT32),
+                    dir_mask=1,
                     slot_size=1024,
                     slot_num=2,
+                )
+                peer = pl.import_peer_buffer(name="manual", peer_func="main_incore_0_aic")
+                pl.aiv_initialize_pipe(
+                    pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, slot_num=2, id=1
                 )
                 vector_tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
                 pl.tfree_to_aic(vector_tile)

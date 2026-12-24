@@ -67,8 +67,7 @@ using core_affinity::CoreAffinity;
 using core_affinity::kDirMaskC2V;
 using core_affinity::kDirMaskV2C;
 using cross_core_pipe::CollectCrossCorePipeMetadata;
-using cross_core_pipe::CollectDominatingPipeSetupMetadata;
-using cross_core_pipe::CrossCorePipeMetadata;
+using cross_core_pipe::CrossCorePipes;
 using tpop_tfree::IsExpectedTpopAssignStmt;
 using tpop_tfree::IsTfreeStmt;
 
@@ -389,57 +388,43 @@ class TpopMemoryVerifier : public IRVisitor {
 };
 
 void VerifyCrossCorePipeSetup(const FunctionPtr& func, std::vector<Diagnostic>& diagnostics) {
-  CrossCorePipeMetadata metadata;
-  CollectCrossCorePipeMetadata(FlattenBody(func->body_), metadata);
-  if (!metadata.HasCrossCoreOps()) return;
-  CrossCorePipeMetadata dominating_setup = CollectDominatingPipeSetupMetadata(FlattenBody(func->body_));
-
-  if ((metadata.c2v.has_ops && !metadata.c2v.slot_size_bytes.has_value()) ||
-      (metadata.v2c.has_ops && !metadata.v2c.slot_size_bytes.has_value())) {
-    diagnostics.emplace_back(
-        DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-        "Function '" + func->name_ +
-            "' uses cross-core tile ops with non-static tile size; auto pipe setup requires "
-            "statically known tile shapes",
-        func->span_);
-  }
-  if (func->func_type_ == FunctionType::AIC) {
-    if (!dominating_setup.has_aic_initialize_pipe) {
-      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                               "AIC function '" + func->name_ +
-                                   "' uses cross-core tile ops but has no 'system.aic_initialize_pipe' call",
+  CrossCorePipes pipes;
+  CollectCrossCorePipeMetadata(FlattenBody(func->body_), pipes);
+  const bool aic = func->func_type_ == FunctionType::AIC;
+  const std::string prefix = (aic ? "AIC function '" : "AIV function '") + func->name_ + "' ";
+  const std::string init = aic ? "system.aic_initialize_pipe" : "system.aiv_initialize_pipe";
+  for (const auto& [id, pipe] : pipes) {
+    const auto suffix = " for pipe id " + std::to_string(id);
+    auto error = [&](const std::string& message) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0, prefix + message + suffix,
                                func->span_);
+    };
+    if (pipe.has_gm_initializer && (pipe.has_tile_initializer || pipe.HasCrossCoreOps())) {
+      error("cannot share a GM FIFO with a Tile pipe");
+      continue;
     }
-    if (metadata.v2c.has_ops && !dominating_setup.has_reserve_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIC function '" + func->name_ + "' uses V2C cross-core ops but has no 'system.reserve_buffer'",
-          func->span_);
+    if (!pipe.HasCrossCoreOps()) continue;
+    if (!cross_core_pipe::GetCommonSlotSizeBytes(pipe)) {
+      error(
+          "uses cross-core tile ops with non-static tile size; auto pipe setup requires "
+          "statically known tile shapes");
     }
-    if (metadata.c2v.has_ops && !dominating_setup.has_import_peer_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIC function '" + func->name_ + "' uses C2V cross-core ops but has no 'system.import_peer_buffer'",
-          func->span_);
+    const int initialized = aic ? pipe.aic_dir_mask : pipe.aiv_dir_mask;
+    const int required = cross_core_pipe::BuildDirMask(pipe);
+    if (!initialized) {
+      error("uses cross-core tile ops but has no '" + init + "' call before the first transfer");
+      continue;
     }
-  } else if (func->func_type_ == FunctionType::AIV) {
-    if (!dominating_setup.has_aiv_initialize_pipe) {
-      diagnostics.emplace_back(DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-                               "AIV function '" + func->name_ +
-                                   "' uses cross-core tile ops but has no 'system.aiv_initialize_pipe' call",
-                               func->span_);
+    if ((initialized & required) != required) {
+      error("'" + init + "' does not enable all required transfer directions");
     }
-    if (metadata.c2v.has_ops && !dominating_setup.has_reserve_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIV function '" + func->name_ + "' uses C2V cross-core ops but has no 'system.reserve_buffer'",
-          func->span_);
+    if ((aic ? pipe.v2c : pipe.c2v).has_ops && !pipe.has_reserve_buffer) {
+      error(std::string("uses ") + (aic ? "V2C" : "C2V") +
+            " cross-core ops but has no 'system.reserve_buffer'");
     }
-    if (metadata.v2c.has_ops && !dominating_setup.has_import_peer_buffer) {
-      diagnostics.emplace_back(
-          DiagnosticSeverity::Error, "MixedKernelExpanded", 0,
-          "AIV function '" + func->name_ + "' uses V2C cross-core ops but has no 'system.import_peer_buffer'",
-          func->span_);
+    if ((aic ? pipe.c2v : pipe.v2c).has_ops && !pipe.has_import_peer_buffer) {
+      error(std::string("uses ") + (aic ? "C2V" : "V2C") +
+            " cross-core ops but has no 'system.import_peer_buffer'");
     }
   }
 }

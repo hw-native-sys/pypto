@@ -59,6 +59,7 @@ namespace cross_core_pipe {
 namespace {
 
 const auto& FlattenBody = transform_utils::FlattenToStmts;
+constexpr int kAutoPipeId = 0;
 
 class PipeInitializerCollector : public IRVisitor {
  public:
@@ -100,16 +101,14 @@ int RequiredConsumerDepth(const std::vector<StmtPtr>& stmts, core_affinity::Core
     peak = std::max(peak, body_peak);
   };
   for (const auto& stmt : stmts) {
-    auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt);
-    auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt);
-    auto call = assign ? std::dynamic_pointer_cast<const Call>(assign->value_)
-                       : (eval ? std::dynamic_pointer_cast<const Call>(eval->expr_) : nullptr);
-    if (call && call->op_) {
-      if (call->op_->name_ == core_side_ops::TPopOp(side)) {
+    const auto call = transform_utils::GetCallFromStmt(stmt);
+    if (call && !op_predicates::IsGmFifoEntryOp(call)) {
+      if (IsOp(call, core_side_ops::TPopOp(side))) {
+        auto assign = As<AssignStmt>(stmt);
         INTERNAL_CHECK_SPAN(assign, stmt->span_) << "Internal error: tpop must bind a tile";
         fifo.pops.push_back(assign->var_.get());
         peak = std::max(peak, static_cast<int>(fifo.pops.size() - fifo.next_free));
-      } else if (call->op_->name_ == core_side_ops::TFreeOp(side)) {
+      } else if (IsOp(call, core_side_ops::TFreeOp(side))) {
         auto tile = call->args_.empty() ? nullptr : AsVarLike(call->args_[0]);
         CHECK_SPAN(tile && fifo.next_free < fifo.pops.size() && fifo.pops[fifo.next_free] == tile.get(),
                    stmt->span_)
@@ -199,55 +198,11 @@ std::optional<int64_t> TryGetTileSlotSizeBytes(const TypePtr& type) {
   return (element_count * bit_width + 7) / 8;
 }
 
-void RecordObservedSlotSize(PipeDirectionMetadata& metadata, int64_t slot_size) {
-  metadata.has_ops = true;
-  if (std::find(metadata.observed_slot_sizes.begin(), metadata.observed_slot_sizes.end(), slot_size) ==
-      metadata.observed_slot_sizes.end()) {
-    metadata.observed_slot_sizes.push_back(slot_size);
-  }
-  if (!metadata.slot_size_bytes.has_value()) {
-    metadata.slot_size_bytes = slot_size;
-    return;
-  }
-  if (metadata.slot_size_bytes.value() != slot_size) {
-    metadata.has_inconsistent_slot_size = true;
-    metadata.slot_size_bytes = std::max(metadata.slot_size_bytes.value(), slot_size);
-  }
-}
-
 void RecordTileSlotSize(PipeDirectionMetadata& metadata, const TypePtr& type) {
   metadata.has_ops = true;
-  auto slot_size = TryGetTileSlotSizeBytes(type);
-  if (slot_size.has_value()) {
-    RecordObservedSlotSize(metadata, slot_size.value());
+  if (auto size = TryGetTileSlotSizeBytes(type)) {
+    metadata.slot_size_bytes = std::max(metadata.slot_size_bytes.value_or(0), *size);
   }
-}
-
-void MergeDirectionMetadata(PipeDirectionMetadata& dst, const PipeDirectionMetadata& src) {
-  dst.acc_push_layouts.insert(src.acc_push_layouts.begin(), src.acc_push_layouts.end());
-  dst.has_acc_push |= src.has_acc_push;
-  if (!dst.non_fp32_acc_push) dst.non_fp32_acc_push = src.non_fp32_acc_push;
-  dst.has_non_acc_push |= src.has_non_acc_push;
-  dst.has_nonzero_split |= src.has_nonzero_split;
-  dst.has_ops = dst.has_ops || src.has_ops;
-  dst.has_inconsistent_slot_size = dst.has_inconsistent_slot_size || src.has_inconsistent_slot_size;
-  for (int64_t slot_size : src.observed_slot_sizes) {
-    RecordObservedSlotSize(dst, slot_size);
-  }
-}
-
-CrossCorePipeMetadata MergeCrossCorePipeMetadata(const CrossCorePipeMetadata& lhs,
-                                                 const CrossCorePipeMetadata& rhs) {
-  CrossCorePipeMetadata merged;
-  MergeDirectionMetadata(merged.c2v, lhs.c2v);
-  MergeDirectionMetadata(merged.c2v, rhs.c2v);
-  MergeDirectionMetadata(merged.v2c, lhs.v2c);
-  MergeDirectionMetadata(merged.v2c, rhs.v2c);
-  merged.has_reserve_buffer = lhs.has_reserve_buffer || rhs.has_reserve_buffer;
-  merged.has_import_peer_buffer = lhs.has_import_peer_buffer || rhs.has_import_peer_buffer;
-  merged.has_aic_initialize_pipe = lhs.has_aic_initialize_pipe || rhs.has_aic_initialize_pipe;
-  merged.has_aiv_initialize_pipe = lhs.has_aiv_initialize_pipe || rhs.has_aiv_initialize_pipe;
-  return merged;
 }
 
 int BuildDirMask(const CrossCorePipeMetadata& metadata) {
@@ -502,98 +457,89 @@ CallPtr CreateInitializePipe(core_affinity::CoreSide side, int dir_mask, int slo
   return CreateSystemOpCall(op_name, {c2v_consumer_buf, v2c_consumer_buf}, kwargs, span);
 }
 
-void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePipeMetadata& metadata) {
-  for (const auto& stmt : stmts) {
-    auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt);
-    auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt);
-    CallPtr call;
-    if (assign) {
-      call = std::dynamic_pointer_cast<const Call>(assign->value_);
-    } else if (eval) {
-      call = std::dynamic_pointer_cast<const Call>(eval->expr_);
-    }
-    auto op = call ? std::dynamic_pointer_cast<const Op>(call->op_) : nullptr;
-    // A GM descriptor does not carry a Tile requiring reserve/import storage.
-    // Only Tile transfers participate in automatic consumer-buffer sizing.
-    if (op_predicates::IsGmFifoEntryOp(call)) {
-      continue;
-    }
-    if (op) {
-      if (IsOp(op, "system.reserve_buffer")) {
-        metadata.has_reserve_buffer = true;
-      } else if (IsOp(op, "system.import_peer_buffer")) {
-        metadata.has_import_peer_buffer = true;
-      } else if (IsOp(op, "system.aic_initialize_pipe")) {
-        metadata.has_aic_initialize_pipe = true;
-      } else if (IsOp(op, "system.aiv_initialize_pipe")) {
-        metadata.has_aiv_initialize_pipe = true;
-      } else if (IsOp(op, "tile.tpush_to_aiv") && call->args_.size() == 1) {
-        RecordTileSlotSize(metadata.c2v, call->args_[0]->GetType());
-        auto tile = As<TileType>(call->args_[0]->GetType());
-        const bool acc = tile && tile->memory_space_ == MemorySpace::Acc;
-        metadata.c2v.has_acc_push |= acc;
-        if (acc && tile->dtype_ != DataType::FP32) metadata.c2v.non_fp32_acc_push = tile->dtype_;
-        metadata.c2v.has_non_acc_push |= !acc;
-        metadata.c2v.has_nonzero_split |= call->GetKwarg<int>("split", 0) != 0;
-      } else if (IsOp(op, "tile.tpush_to_aic") && !call->args_.empty()) {
-        RecordTileSlotSize(metadata.v2c, call->args_[0]->GetType());
-      } else if (IsOp(op, "tile.tpop_from_aiv") && assign) {
-        RecordTileSlotSize(metadata.v2c, assign->var_->GetType());
-      } else if (IsOp(op, "tile.tpop_from_aic") && assign) {
-        RecordTileSlotSize(metadata.c2v, assign->var_->GetType());
-        auto tile = As<TileType>(assign->var_->GetType());
-        if (tile) {
-          const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-          std::string layout = "unsupported";
-          if (view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box) layout = "nz2nd";
-          if (view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) layout = "nz2dn";
-          if (view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major) {
-            layout = "nz2nz";
-          }
-          metadata.c2v.acc_push_layouts.insert(layout);
-        }
-        metadata.c2v.has_nonzero_split |= call->GetKwarg<int>("split", 0) != 0;
-      }
-    }
+namespace {
 
-    if (auto control = As<ControlFlowStmt>(stmt)) {
-      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
-        CollectCrossCorePipeMetadata(body->stmts_->stmts_, metadata);
-      });
+void RecordTileTransfer(const CallPtr& call, const AssignStmtPtr& assign, CrossCorePipeMetadata& metadata) {
+  if (IsOp(call, "tile.tpush_to_aiv") && call->args_.size() == 1) {
+    RecordTileSlotSize(metadata.c2v, call->args_[0]->GetType());
+    auto tile = As<TileType>(call->args_[0]->GetType());
+    const bool acc = tile && tile->memory_space_ == MemorySpace::Acc;
+    metadata.c2v.has_acc_push |= acc;
+    if (acc && tile->dtype_ != DataType::FP32) metadata.c2v.non_fp32_acc_push = tile->dtype_;
+    metadata.c2v.has_non_acc_push |= !acc;
+    metadata.c2v.has_nonzero_split |= call->GetKwarg<int>("split", 0) != 0;
+  } else if (IsOp(call, "tile.tpush_to_aic") && !call->args_.empty()) {
+    RecordTileSlotSize(metadata.v2c, call->args_[0]->GetType());
+  } else if (IsOp(call, "tile.tpop_from_aiv") && assign) {
+    RecordTileSlotSize(metadata.v2c, assign->var_->GetType());
+  } else if (IsOp(call, "tile.tpop_from_aic") && assign) {
+    RecordTileSlotSize(metadata.c2v, assign->var_->GetType());
+    auto tile = As<TileType>(assign->var_->GetType());
+    if (tile) {
+      const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+      std::string layout = "unsupported";
+      if (view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box) layout = "nz2nd";
+      if (view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) layout = "nz2dn";
+      if (view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major) {
+        layout = "nz2nz";
+      }
+      metadata.c2v.acc_push_layouts.insert(layout);
     }
+    metadata.c2v.has_nonzero_split |= call->GetKwarg<int>("split", 0) != 0;
   }
 }
 
-CrossCorePipeMetadata CollectDominatingPipeSetupMetadata(const std::vector<StmtPtr>& stmts) {
-  CrossCorePipeMetadata metadata;
-  for (const auto& stmt : stmts) {
-    auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt);
-    auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt);
-    CallPtr call;
-    if (assign) {
-      call = std::dynamic_pointer_cast<const Call>(assign->value_);
-    } else if (eval) {
-      call = std::dynamic_pointer_cast<const Call>(eval->expr_);
-    }
-    auto op = call ? std::dynamic_pointer_cast<const Op>(call->op_) : nullptr;
-    CrossCorePipeMetadata stmt_metadata;
-    CollectCrossCorePipeMetadata({stmt}, stmt_metadata);
-    if (stmt_metadata.HasCrossCoreOps()) {
-      break;
-    }
-    if (op) {
-      if (IsOp(op, "system.reserve_buffer")) {
-        metadata.has_reserve_buffer = true;
-      } else if (IsOp(op, "system.import_peer_buffer")) {
-        metadata.has_import_peer_buffer = true;
-      } else if (IsOp(op, "system.aic_initialize_pipe")) {
-        metadata.has_aic_initialize_pipe = true;
-      } else if (IsOp(op, "system.aiv_initialize_pipe")) {
-        metadata.has_aiv_initialize_pipe = true;
+struct PipeMetadataCollector {
+  CrossCorePipes& pipes;
+  bool has_reserve = false;
+  bool has_import = false;
+  bool has_explicit_setup = false;
+
+  void Visit(const std::vector<StmtPtr>& stmts, bool top_level) {
+    for (const auto& stmt : stmts) {
+      if (auto control = As<ControlFlowStmt>(stmt)) {
+        control->ForEachBody([&](const ControlFlowBodyPtr& body) { Visit(body->stmts_->stmts_, false); });
+        continue;
+      }
+      const auto call = transform_utils::GetCallFromStmt(stmt);
+      if (!call) continue;
+      if (IsOp(call, "system.reserve_buffer")) {
+        has_explicit_setup = true;
+        has_reserve |= top_level;
+      } else if (IsOp(call, "system.import_peer_buffer")) {
+        has_explicit_setup = true;
+        has_import |= top_level;
+      } else if (op_predicates::IsInitializePipe(call)) {
+        has_explicit_setup = true;
+        auto& pipe = pipes[call->GetKwarg<int>("id", 0)];
+        if (!op_predicates::IsTilePipeInitializer(call)) {
+          pipe.has_gm_initializer = true;
+          continue;
+        }
+        pipe.has_tile_initializer = true;
+        if (top_level && !pipe.HasCrossCoreOps()) {
+          auto& mask = IsOp(call, "system.aic_initialize_pipe") ? pipe.aic_dir_mask : pipe.aiv_dir_mask;
+          mask |= call->GetKwarg<int>("dir_mask", 0);
+        }
+      } else if ((op_predicates::IsTPush(call) || op_predicates::IsTPop(call)) &&
+                 !op_predicates::IsGmFifoEntryOp(call)) {
+        auto& pipe = pipes[call->GetKwarg<int>("id", 0)];
+        // Buffer declarations have no pipe ID. Snapshot visibility at this ID's first use.
+        if (!pipe.HasCrossCoreOps()) {
+          pipe.first_transfer = call;
+          pipe.has_reserve_buffer = has_reserve;
+          pipe.has_import_peer_buffer = has_import;
+        }
+        RecordTileTransfer(call, As<AssignStmt>(stmt), pipe);
       }
     }
   }
-  return metadata;
+};
+
+}  // namespace
+
+void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePipes& pipes) {
+  PipeMetadataCollector{pipes}.Visit(stmts, true);
 }
 
 std::pair<ReturnStmtPtr, ReturnStmtPtr> TerminalPeerLaneReturns(const FunctionPtr& function) {
@@ -660,15 +606,32 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
                                            std::optional<int> slot_num_override,
                                            std::optional<int> local_slot_num_override,
                                            bool explicit_c2v_layout, const Span& span) {
-  CrossCorePipeMetadata aic_metadata;
-  CollectCrossCorePipeMetadata(aic_stmts, aic_metadata);
-  CrossCorePipeMetadata aiv_metadata;
-  CollectCrossCorePipeMetadata(aiv_stmts, aiv_metadata);
-  CrossCorePipeMetadata combined = MergeCrossCorePipeMetadata(aic_metadata, aiv_metadata);
-
-  if (!combined.HasCrossCoreOps() || aic_metadata.HasAnySetup() || aiv_metadata.HasAnySetup()) {
-    return {};
+  CrossCorePipes pipes;
+  PipeMetadataCollector aic{pipes};
+  PipeMetadataCollector aiv{pipes};
+  aic.Visit(aic_stmts, true);
+  aiv.Visit(aiv_stmts, true);
+  // Pipe setup is a kernel-wide choice. Diagnose a missing ring here, before the
+  // two split functions report separate missing reserve/import operations.
+  const bool manual = aic.has_explicit_setup || aiv.has_explicit_setup;
+  for (const auto& [id, pipe] : pipes) {
+    if (!pipe.first_transfer) continue;
+    CHECK_SPAN(!pipe.has_gm_initializer, pipe.first_transfer->span_)
+        << "GM FIFO on pipe id=" << id << " conflicts with Tile transfers. "
+        << "Use distinct IDs and explicitly initialize both pipes.";
+    if (pipe.has_tile_initializer) continue;
+    CHECK_SPAN(!manual, pipe.first_transfer->span_)
+        << "Tile pipe id=" << id << " is not initialized in kernel '" << func_name
+        << "'. Explicit pipe setup disables automatic initialization for the entire kernel. "
+        << (id == kAutoPipeId ? "pl.aiv_shard and pl.aic_gather use id=0. " : "")
+        << "Call pl.aic_initialize_pipe and pl.aiv_initialize_pipe with id=" << id
+        << " before the first transfer, or move the transfers to a separate kernel.";
+    CHECK_SPAN(id == kAutoPipeId, pipe.first_transfer->span_)
+        << "Automatic Tile pipe setup only supports id=0. Explicitly initialize pipe id=" << id
+        << " on both AIC and AIV, or use the default pipe.";
   }
+  if (manual || pipes.empty()) return {};
+  const auto& combined = pipes.at(kAutoPipeId);
 
   const int dir_mask = BuildDirMask(combined);
   std::optional<AccPushEpilogue> epilogue;
@@ -797,15 +760,6 @@ std::vector<StmtPtr> PrependPipeSetup(const std::vector<StmtPtr>& prologue,
   result.reserve(prologue.size() + body.size());
   result.insert(result.end(), prologue.begin(), prologue.end());
   result.insert(result.end(), body.begin(), body.end());
-  return result;
-}
-
-std::string FormatObservedSlotSizes(const std::vector<int64_t>& slot_sizes) {
-  std::string result;
-  for (size_t i = 0; i < slot_sizes.size(); ++i) {
-    if (i > 0) result += ", ";
-    result += std::to_string(slot_sizes[i]);
-  }
   return result;
 }
 

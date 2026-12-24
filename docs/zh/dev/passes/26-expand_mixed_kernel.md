@@ -250,7 +250,7 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 之间加入 FIFO 握手。嵌套消费者的等待提到外层循环/分支之前，保证每个生产者只执行一次等待。
 本次 A5 改写不为 A2/A3 增加多 store GM 通知，也不增加新的限制。
 
-当拆分后的内核包含跨核 `tpush`/`tpop` 时，该 Pass 还会自动在函数前缀补齐前端 pipe setup：
+内核中没有显式管道配置时，Pass 会为跨核传输初始化默认 Tile 管道（`id=0`），并在函数开头插入以下操作。
 
 - 消费侧插入 `system.reserve_buffer(...)`
 - 生产侧插入 `system.import_peer_buffer(...)`
@@ -259,7 +259,11 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 此外，Pass 还会在每条消费侧 `tpop` 链后插入
 `system.tfree_to_aic(...)` / `system.tfree_to_aiv(...)`。
 
-这些 setup 参数由拆分后的函数体自动推导：
+显式配置对整个内核生效。只要任意一端预留或导入管道缓冲区，或调用 `pl.aic_initialize_pipe` 或 `pl.aiv_initialize_pipe`，Pass 就会停止自动配置管道。每条 Tile 管道都需要在第一次传输前完成两端的初始化。GM FIFO 使用自己的 `gm_slot_tensor` 和独立的 ID。
+
+例如，内核已经在 `id=2` 上配置了 GM FIFO，调用 `pl.aiv_shard` 或 `pl.aic_gather` 时仍需使用 `id=0` 的 Tile 管道。请按传输方向预留并导入 Tile 缓冲区，在两端显式初始化 `id=0`，或将 Tile 传输移至单独的内核。如果缺少初始化，`ExpandMixedKernel` 会在首次传输处指出缺少配置的管道 ID。
+
+自动模式下，Pass 从拆分后的函数体推导以下参数。
 
 - `dir_mask`：`C2V=1`、`V2C=2`、双向=`3`
 - `id`：自动生成 setup 时省略，因此 PTOAS 使用默认 frontend pipe id `0`
@@ -267,10 +271,10 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 - `slot_num`：环形缓冲深度——每个方向默认均为 `2`，且始终显式发射；可按 scope 覆盖（见下文）
 - `local_slot_num`：可选的 A2/A3 本地消费者深度；省略时使用 `slot_num`
 - `buffer_size`：指定本地深度时为 `slot_size * local_slot_num`，否则为 `slot_size * slot_num`
-- buffer 名称：`<func>_c2v_slot_buffer` / `<func>_v2c_slot_buffer`
+- 自动缓冲区使用 `<func>_c2v_slot_buffer` 或 `<func>_v2c_slot_buffer`。
 - reserve-buffer 的 `base`：插入时统一使用 `AUTO`，随后由 `AllocateMemoryAddr` 解析成显式地址
 
-当跨核方向使用了不同大小的 tile 时，Pass 会取所有观察到的 tile 字节大小的最大值作为 `initialize_pipe` 的公共 `slot_size`。较小 tile 写入时不会填满整个槽位，但不影响硬件正确性。用户手写程序仍然可以通过给 `initialize_pipe` 以及匹配的 `tpush` / `tpop` / `tfree` 传入不同 `id` 来创建多条独立 pipe。
+当默认管道两个方向的 tile 大小不同时，两个方向共用较大的 `slot_size`。较小的 tile 会在槽位中留出未用空间。
 
 ### MX scale 的 V2C 传输
 
@@ -704,7 +708,7 @@ class After:
 - 剩余的 `FunctionType::InCore` 函数不再同时包含 Cube 和 Vector tile 操作
 - AIC 中的 `tile.tpop_from_aiv` 必须落到 `MemorySpace::Mat`
 - AIV 中的 `tile.tpop_from_aic` 必须落到 `MemorySpace::Vec`
-- 带跨核 `tpush`/`tpop` 的 AIC/AIV 函数必须同时具备所需的 pipe setup
+- AIC/AIV 中每个 Tile `tpush`/`tpop` 都必须在该核上先完成相同 ID 的管道初始化，且初始化时已启用对应的传输方向
 - 每个 AIC/AIV `tile.tpop_*` 都必须有匹配的 `system.tfree_*`
 - 跨核 tile 操作的 tile 形状必须是静态已知的（自动 pipe setup 所需）
 
@@ -730,7 +734,7 @@ class After:
 | 两阶段拆分后循环状态修复 | 先保证 loop-carried state 合法，再在 DCE 移除死共享别名后重新裁剪 iter_arg，最后再跑一次 DCE 清理暴露出的 init-value 链 |
 | 自动生成 pipe setup | tensor 级 mixed kernel 无需手写 `reserve_buffer` / `import_peer_buffer` / `initialize_pipe`；Pass 会根据跨核 tile 操作自动推导 |
 | 自动生成 tfree 链 | 消费侧拆分内核会补齐缺失的 `tfree`、将其改写为释放 canonical 的 popped tile，并在需要时把明显过早的 free 延后到同一个 block 内更靠后的位置；但不会重排彼此独立的 `tpop` 链顺序 |
-| Max-slot-size 策略 | 取所有 tile 字节大小的最大值作为单一 `initialize_pipe.slot_size`，对齐后端自动生成 setup 的假设，并保留旧有双向 `dir_mask=3` 行为 |
+| Max-slot-size 策略 | 根据默认管道上最大的 Tile 为每个启用的方向自动分配一组 reserve/import 缓冲区，支持双向 `dir_mask=3` |
 
 ## C2V Fixpipe 契约
 

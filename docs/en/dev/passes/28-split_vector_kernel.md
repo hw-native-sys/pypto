@@ -77,6 +77,12 @@ lane predicate keeps TPOP, compute, stores and TFREE on AIV0; AIV1 returns the
 output parameters after setup. Data-valued returns require explicit `split_aiv`
 control. Explicit split/dual-dispatch functions and V2C paths are preserved.
 
+A row-split GM FIFO entry (`split=1`) requires both AIV lanes on A2/A3 and A5.
+Running the whole body on both lanes bypasses the A2/A3 empty-lane replay and
+the A5 native C2V lane guard. The pass therefore rejects an unsplit C2V Tile
+pop or V2C Tile push in the same AIV body, even with manual pipe setup.
+Use explicit `pl.split_aiv` regions to control which lanes handle each payload.
+
 The backend forwards lane identity through a runtime parameter. Pinned PTOAS
 can mistake that for absent lane control and add a hardware-AIV0 prologue gate;
 the wrapper removes only that generated gate when dual dispatch and dynamic
