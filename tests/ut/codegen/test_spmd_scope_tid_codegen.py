@@ -20,9 +20,11 @@ import re
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
+from _orchestration_codegen_common import _assert_orchestration_compiles
 from pypto import backend, codegen, passes
 from pypto.backend import BackendType
 from pypto.ir import compile as compile_program
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import ir
 
 
@@ -736,6 +738,81 @@ class TestSpmdScopeTaskIdCodegen:
         with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
             hbg = self._codegen(transformed)
         assert hbg.count("params_t0.launch_spec.set_phase_anchor(true);") == 1
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_calendar_resource_predecessor_is_separate_from_completion(tmp_path, ascend_backend):
+    """A protected Mesh must not become a completion prerequisite of Gather."""
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            a: pl.Tensor[[4, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+        ) -> pl.Tensor[[4, 16], pl.FP32]:
+            with pl.spmd(4, sync_start=True) as mesh:
+                row = pl.tile.get_block_idx()
+                pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+            with pl.spmd(3) as published:
+                row = pl.tile.get_block_idx()
+                pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+            with pl.spmd(4, deps=[published], resource_deps=[mesh, None]):
+                row = pl.tile.get_block_idx()
+                pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+            return out
+
+    pipeline = TestSpmdScopeTaskIdCodegen
+    outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(P))
+    clustered = passes.outline_cluster_scopes()(outlined)
+    transformed = passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(clustered))
+    restored = ir.deserialize(ir.serialize(transformed))
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        code = pipeline._codegen(restored)
+    assert code.count("rt_submit_task_with_resource_deps(") == 1, code
+    assert "params_t0.launch_spec.set_require_sync_start(true)" in code
+    assert "params_t2.set_dependencies(params_t2_deps, params_t2_deps_count)" in code
+    for index, deps in [(0, "resource_deps"), (1, "deps")]:
+        alias = re.search(rf"TaskId (\w+) = task_{index}_outs\.task_id\(\);", code)
+        assert alias, code
+        assert f"params_t2_{deps}[params_t2_{deps}_count++] = {alias[1]};" in code
+        other = "deps" if deps == "resource_deps" else "resource_deps"
+        assert f"params_t2_{other}[params_t2_{other}_count++] = {alias[1]};" not in code
+
+    main_cpp = tmp_path / "main.cpp"
+    main_cpp.write_text(code)
+    _assert_orchestration_compiles(main_cpp, arch="a5")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("producer", ["mixed_1", "params_t1_resource_deps", "params_t1_resource_deps_count"])
+def test_resource_dispatch_reserves_generated_names(tmp_path, ascend_backend, producer):
+    """A producer TaskId can have the same name as a consumer's generated local."""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32]):
+        with pl.manual_scope():
+            (), {producer} = pl.submit(self.kernel, x)
+            _ = pl.spmd_submit(self.kernel, x, core_num=2, resource_deps=[{producer}])
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        main = result.get_function("main")
+        assert main is not None
+        code = codegen.generate_orchestration(result, main).code
+    assert f"TaskId {producer} = task_0_outs.task_id();" in code
+    assert f"++] = {producer};" in code
+    assert "rt_submit_task_with_resource_deps(" in code
+    source = tmp_path / "names.cpp"
+    source.write_text(code)
+    _assert_orchestration_compiles(source, arch="a5")
 
 
 if __name__ == "__main__":

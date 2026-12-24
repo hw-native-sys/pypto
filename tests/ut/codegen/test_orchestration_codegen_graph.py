@@ -43,6 +43,7 @@ from _orchestration_codegen_common import (
 )
 from pypto import backend
 from pypto.backend import BackendType, pto_backend
+from pypto.backend.driver import PartialCodegenError
 from pypto.ir.compile import compile as ir_compile
 from pypto.ir.compiled_program import CompiledProgram
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -808,6 +809,44 @@ def test_graph_helper_binds_submit_task_ids():
     body = _graph_body(_compile_orch(_SubmitDeps))
     assert "TaskId t1 = task_0_outs.task_id();" in body, body
     assert "] = t1;" in body, body
+
+
+@pytest.mark.parametrize("site", ["graph-launch", "recorded-task", "graph-predecessor"])
+def test_graph_resource_deps(site):
+    """Codegen checks submission paths. Simpler validates the predecessor TaskId."""
+    inner = "resource_deps" if site == "recorded-task" else "deps"
+    outer = "resource_deps" if site == "graph-launch" else "deps"
+    after = (
+        "out, _ = pl.submit(self.copy, x, out, resource_deps=[done])" if site == "graph-predecessor" else ""
+    )
+    tensor = "pl.Tensor[[1, 32], pl.FP32]"
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def copy(self, x: {tensor}, out: pl.InOut[{tensor}]) -> {tensor}:
+        return pl.store(pl.load(x, [0, 0], [1, 32]), [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, x: {tensor}, out: pl.InOut[{tensor}]) -> {tensor}:
+        out, first = pl.submit(self.copy, x, out)
+        out, _ = pl.submit(self.copy, x, out, {inner}=[first])
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: {tensor}, out: pl.InOut[{tensor}]) -> {tensor}:
+        out, producer = pl.submit(self.copy, x, out)
+        out, done = pl.submit(self.layer, x, out, {outer}=[producer])
+        {after}
+        return out
+""")
+    if site == "graph-predecessor":
+        code = _compile_orch(program, platform="a5")
+        assert re.search(r"_resource_deps\[\w+\+\+\] = done;", code)
+        assert "rt_submit_task_with_resource_deps(" in code
+    else:
+        with pytest.raises(PartialCodegenError, match="resource_deps.*Graph"):
+            _compile_orch(program, platform="a5")
 
 
 def _alloc_batch_sizes(body: str) -> list[int]:

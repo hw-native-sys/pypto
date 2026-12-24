@@ -370,7 +370,8 @@ class DirectionRewriter : public WritebackRewriter {
     if (submit) {
       return std::make_shared<Submit>(op->op_, std::move(args), submit->deps_, op->kwargs_, std::move(attrs),
                                       type, op->span_, submit->core_num_, submit->sync_start_,
-                                      submit->allow_early_resolve_, submit->predicate_);
+                                      submit->allow_early_resolve_, submit->predicate_,
+                                      submit->resource_deps_);
     }
     return std::make_shared<Call>(op->op_, std::move(args), op->kwargs_, std::move(attrs), type, op->span_);
   }

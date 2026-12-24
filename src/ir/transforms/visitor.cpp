@@ -102,13 +102,15 @@ void IRVisitor::VisitExpr_(const SubmitPtr& op) {
     INTERNAL_CHECK_SPAN(op->args_[i], op->span_) << "Submit has null argument at index " << i;
     VisitExpr(op->args_[i]);
   }
-  // deps_ is a first-class field on Submit — every entry is a Scalar[TASK_ID]
-  // or Array[N, TASK_ID] Var defined elsewhere in the IR. Visit them so
-  // analyses (unused-var detection, SSA liveness) see the cross-task uses.
-  for (size_t i = 0; i < op->deps_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->deps_[i], op->span_) << "Submit has null dep at index " << i;
-    VisitExpr(op->deps_[i]);
-  }
+  // Both dependency lists are SSA uses, even when only placement needs the TaskId.
+  auto visit_deps = [&](const std::vector<ExprPtr>& deps) {
+    for (size_t i = 0; i < deps.size(); ++i) {
+      INTERNAL_CHECK_SPAN(deps[i], op->span_) << "Submit has null dep at index " << i;
+      VisitExpr(deps[i]);
+    }
+  };
+  visit_deps(op->deps_);
+  visit_deps(op->resource_deps_);
   // core_num_ (pl.spmd_submit SPMD block count) is a first-class Expr operand —
   // a ConstInt or a closure Var defined elsewhere. Visit it so unused-var /
   // def-use / SSA-liveness analyses see the use (mirrors the deps_ rationale).

@@ -20,7 +20,7 @@ from _orchestration_codegen_common import (
     _generate_orch_from_transformed_program,
     _generate_orch_full_pipeline,
 )
-from pypto import backend, codegen, passes
+from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
@@ -1683,6 +1683,295 @@ def test_user_written_task_dummy_with_in_scope_dep_still_wires():
 
     assert "rt_submit_dummy_task(" in code, code
     assert code.count("set_dependencies(") >= 2, code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950, BackendType.Ascend910], indirect=True)
+def test_direct_resource_deps_preserve_completion_and_skip_invalid_slots(ascend_backend):
+    """Manual-scope resource and completion arrays may contain the same endpoint."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+            return
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            with pl.manual_scope():
+                slots = pl.array.create(1, pl.TASK_ID)
+                absent = pl.system.task_invalid()
+                (), protected = pl.submit(self.kernel, x, resource_deps=[None])
+                _ = pl.submit(self.kernel, x, deps=[protected], resource_deps=[protected, slots, absent])
+
+    hbg = passes.RuntimeKind.HOST_BUILD_GRAPH
+    with passes.PassContext([], runtime=hbg):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    main = program.get_function("main")
+    assert main is not None
+    if ascend_backend == BackendType.Ascend910:
+        with pytest.raises(ValueError, match="resource_deps requires an A5 target"):
+            codegen.generate_orchestration(program, main, runtime=hbg)
+        return
+    code = codegen.generate_orchestration(program, main, runtime=hbg).code
+    assert code.count("rt_submit_task_with_resource_deps(") == 1, code
+    assert code.count("set_dependencies(") == 1, code
+    assert "params_t0_resource_deps" not in code
+    assert re.search(r"if \(slots\w*\[0\].is_valid\(\)\).*resource_deps", code), code
+    assert re.search(r"if \(absent\w*\.is_valid\(\)\).*resource_deps", code), code
+    assert "params_t1_resource_deps_count ? rt_submit_task_with_resource_deps(" in code
+    with pytest.raises(ValueError, match="host_build_graph"):
+        codegen.generate_orchestration(program, main, runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_resource_only_loop_carry_skips_initial_invalid_id(tmp_path, ascend_backend):
+    """The first iteration uses ordinary submission. Later iterations protect the previous launch."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+            return
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            with pl.manual_scope():
+                previous = None
+                for _i in pl.range(3):
+                    (), previous = pl.spmd_submit(
+                        self.kernel, x, core_num=2, sync_start=True, resource_deps=[previous]
+                    )
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+        code = _generate_orch_code(program)
+    assert "TaskId::invalid()" in code
+    assert re.search(r"if \(\w+\.is_valid\(\)\) params_t0_resource_deps\[", code), code
+    assert "params_t0_resource_deps_count ? rt_submit_task_with_resource_deps(" in code
+    assert re.search(r": rt_submit_ai[cv]_task\(0, params_t0\)", code), code
+    assert "empty_spmd_task_ids" not in code
+    assert "set_require_sync_start(true)" in code
+    assert ".set_dependencies(" not in code
+    source = tmp_path / "loop.cpp"
+    source.write_text(code)
+    _assert_orchestration_compiles(source, arch="a5")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "producer",
+    [
+        "tid = pl.system.task_dummy(deps=[])",
+        "barrier = pl.system.task_dummy(deps=[])\n"
+        "            tid = pl.array.create(1, pl.TASK_ID)\n"
+        "            tid[0] = barrier",
+        "slots = pl.array.create(2, pl.TASK_ID)\n"
+        "            barrier = pl.system.task_dummy(deps=[])\n"
+        "            slots[n] = barrier\n"
+        "            tid = slots[n]",
+        "tid = pl.system.task_invalid()\n"
+        "            for _i in pl.range(2):\n"
+        "                tid = pl.system.task_dummy(deps=[tid])",
+        "tid = pl.array.create(2, pl.TASK_ID)\n"
+        "            tid[0] = pl.system.task_dummy(deps=[])\n"
+        "            for _i in pl.range(2):\n"
+        "                (), producer = pl.submit(self.kernel, x)\n"
+        "                tid[1] = producer",
+    ],
+    ids=["dummy", "dummy-in-array", "dynamic-read", "loop-result", "untouched-loop-slot"],
+)
+def test_resource_deps_reject_barrier_predecessor(ascend_backend, producer):
+    """A user-written dummy is never an ordinary resource predecessor."""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        with pl.manual_scope():
+            {producer}
+            _ = pl.submit(self.kernel, x, deps=[tid], resource_deps=[tid])
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        with pytest.raises(ValueError, match="resource_deps cannot name a dummy barrier"):
+            _generate_orch_code(result)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_resource_dep_on_guarded_loop_carry(ascend_backend):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+            return
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            with pl.manual_scope():
+                prev = pl.system.task_dummy(deps=[])
+                for i in pl.range(2):
+                    if i > 0:
+                        _ = pl.submit(self.kernel, x, resource_deps=[prev])
+                    (), prev = pl.submit(self.kernel, x)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+        code = _generate_orch_code(result)
+    assert code.count("rt_submit_task_with_resource_deps(") == 1
+    assert "empty_spmd_task_ids" not in code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_empty_spmd_completion_is_filtered_only_for_resources(tmp_path, ascend_backend):
+    """The zero branch yields a valid dummy. Only the positive branch can protect a kernel."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+            return
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+            with pl.manual_scope():
+                gate = pl.system.task_dummy(deps=[])
+                (), tid = pl.spmd_submit(self.kernel, x, core_num=n)
+                _ = pl.submit(self.kernel, x, deps=[tid, gate], resource_deps=[tid])
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+        restored = pl.parse_program(ir.python_print(result))
+        ir.assert_structural_equal(result, restored, enable_auto_mapping=True)
+        code = _generate_orch_code(restored)
+    assert "rt_submit_dummy_task(" in code
+    assert re.search(r"empty_spmd_task_ids\w*\.insert\(spmd_empty_tid\w*\)", code), code
+    deps = re.findall(r"if \((\w+)\.is_valid\(\)\) params_t1_deps\[\w+\+\+\] = \1;", code)
+    assert len(deps) == 2 and "gate" in deps, code
+    assert "empty_spmd_task_ids.insert(gate)" not in code
+    assert re.search(r"&& !empty_spmd_task_ids\w*\.count\(\w+\)\) params_t1_resource_deps\[", code), code
+    assert "params_t1_resource_deps_count ? rt_submit_task_with_resource_deps(" in code
+    source = tmp_path / "empty.cpp"
+    source.write_text(code)
+    _assert_orchestration_compiles(source, arch="a5")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("seed", ["task_invalid()", "task_dummy(deps=[])"])
+def test_resource_dep_shifted_across_iterations(ascend_backend, seed):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            slots[0] = pl.system.{seed}
+            for _i in pl.range(2):
+                (), tid = pl.spmd_submit(self.kernel, x, core_num=n)
+                slots[1] = slots[0]
+                slots[0] = tid
+            _ = pl.submit(self.kernel, x, resource_deps=[slots[1]])
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        code = _generate_orch_code(result)
+    assert "empty_spmd_task_ids" in code
+    assert "rt_submit_task_with_resource_deps(" in code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_resource_deps_ignore_unrelated_empty_launch(ascend_backend):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+            return
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+            with pl.manual_scope():
+                (), done = pl.spmd_submit(self.kernel, x, core_num=n)
+                (), mesh = pl.submit(self.kernel, x)
+                _ = pl.submit(self.kernel, x, deps=[done], resource_deps=[mesh])
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+        code = _generate_orch_code(result)
+    assert "rt_submit_dummy_task(" in code and ".set_dependencies(" in code
+    assert "rt_submit_task_with_resource_deps(" in code
+    assert "empty_spmd_task_ids" not in code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("selection", "resource"),
+    [
+        ("slots[0] = producer\n            slots[1] = barrier\n            selected = slots[0]", "selected"),
+        ("slots[0] = barrier\n            slots[n] = producer\n            selected = slots[n]", "selected"),
+        (
+            "slots[0] = barrier\n            for i in pl.range(2):\n                slots[i] = producer",
+            "slots",
+        ),
+    ],
+    ids=["constant", "dynamic-overwrite", "loop-overwrite"],
+)
+def test_resource_dep_uses_only_selected_task_id_slot(ascend_backend, selection, resource):
+    """An unrelated or overwritten barrier must not disqualify an ordinary producer."""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        with pl.manual_scope():
+            slots = pl.array.create(2, pl.TASK_ID)
+            barrier = pl.system.task_dummy(deps=[])
+            (), producer = pl.submit(self.kernel, x, deps=[barrier])
+            {selection}
+            _ = pl.submit(self.kernel, x, resource_deps=[{resource}])
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        code = _generate_orch_code(result)
+    assert code.count("rt_submit_task_with_resource_deps(") == 1
+    assert "rt_submit_dummy_task(" in code
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_out_of_scope_resource_handle_is_rejected(ascend_backend):
+    """An expired user handle cannot silently become an invalid optional predecessor."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+            return
+
+        @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            with pl.scope():
+                with pl.scope():
+                    slots = pl.array.create(1, pl.TASK_ID)
+                    (), producer = pl.submit(self.kernel, x)
+                    slots[0] = producer
+                    protected = slots[0]
+            _ = pl.submit(self.kernel, x, resource_deps=[protected])
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+        with pytest.raises(ValueError, match=r"resource_deps=\[protected\]"):
+            _generate_orch_code(program)
 
 
 if __name__ == "__main__":

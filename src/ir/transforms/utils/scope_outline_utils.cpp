@@ -416,8 +416,10 @@ class ParamReadCollector : public IRVisitor {
     }
     // ``deps_`` are TaskId values this launch consumes — real SSA uses, never
     // a write destination, so they are always read.
-    for (const auto& dep : op->deps_) {
-      if (dep) VisitExpr(dep);
+    for (const auto* deps : {&op->deps_, &op->resource_deps_}) {
+      for (const auto& dep : *deps) {
+        if (dep) VisitExpr(dep);
+      }
     }
     // ``core_num_`` and ``predicate_`` are first-class SSA-bearing operands, not
     // metadata, and this override replaces the base walk rather than extending
@@ -2615,6 +2617,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   //     as ``pl.no_dep(t)`` wrappers at explicit kernel call sites.
   VarPtr scope_task_id_var = op->GetAttr<VarPtr>(kAttrTaskIdVar);
   std::vector<VarPtr> scope_dep_edges = op->GetAttr<std::vector<VarPtr>>(kAttrManualDepEdges);
+  auto resource_deps = op->GetAttr<std::vector<VarPtr>>(kAttrResourceDeps);
   std::vector<VarPtr> scope_no_dep_vars = op->GetAttr<std::vector<VarPtr>>(kAttrArgDirOverrideVars);
   // Scope-level selective-dump carrier (from ``pl.dump_tag`` at parse, an
   // explicit / round-trip ``dumps=`` list, or the inline-call ``dump_vars``
@@ -2668,7 +2671,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // without ``as tid`` gets a synthetic (unused) TaskId Var; DCE keeps the
   // Submit itself alive (task launches are effectful) and codegen skips the
   // unconsumed trailing tuple element.
-  if ((!scope_dep_edges.empty() || scope_allow_early_resolve || scope_predicate) && !scope_task_id_var) {
+  if ((!scope_dep_edges.empty() || !resource_deps.empty() || scope_allow_early_resolve || scope_predicate) &&
+      !scope_task_id_var) {
     scope_task_id_var = std::make_shared<Var>(GenerateFreshSSAName("tid"),
                                               std::make_shared<ScalarType>(DataType::TASK_ID), op->span_);
     var_types_[scope_task_id_var.get()] = scope_task_id_var->GetType();
@@ -2777,7 +2781,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
         /*core_num=*/spmd_scope && !host_spmd ? std::optional<ExprPtr>(spmd_scope->core_num_) : std::nullopt,
         /*sync_start=*/spmd_scope && spmd_scope->sync_start_,
         /*allow_early_resolve=*/scope_allow_early_resolve,
-        /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt);
+        /*predicate=*/scope_predicate ? std::optional<ExprPtr>(scope_predicate) : std::nullopt,
+        std::vector<ExprPtr>(resource_deps.begin(), resource_deps.end()));
   } else {
     // Launch spec last: the printer emits bespoke keys first and the rest in
     // ``attrs_`` order, and a reparse rebuilds them in printed order — so

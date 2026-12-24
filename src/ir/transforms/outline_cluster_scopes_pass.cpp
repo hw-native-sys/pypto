@@ -154,12 +154,13 @@ FunctionPtr UnwrapNestedSpmd(const FunctionPtr& group_func, SpmdLaunchSpec* spec
       // ASTParser._reject_spmd_submit_only_kwargs_in_cluster); guard here for
       // hand-built / deserialized IR so the invalid case fails loudly instead of
       // miscompiling.
-      INTERNAL_CHECK_SPAN(
-          op->GetAttr<VarPtr>(kAttrTaskIdVar) == nullptr && !op->HasAttr(kAttrManualDepEdges) &&
-              !op->GetAttr<bool>("allow_early_resolve", false) && !op->HasAttr(kAttrPredicate),
-          op->span_)
+      INTERNAL_CHECK_SPAN(op->GetAttr<VarPtr>(kAttrTaskIdVar) == nullptr &&
+                              !op->HasAttr(kAttrManualDepEdges) && !op->HasAttr(kAttrResourceDeps) &&
+                              !op->GetAttr<bool>("allow_early_resolve", false) &&
+                              !op->HasAttr(kAttrPredicate),
+                          op->span_)
           << "Internal error: a pl.spmd() nested inside pl.cluster() cannot carry a producer "
-             "TASK_ID (kAttrTaskIdVar), dependency edges (kAttrManualDepEdges), an "
+             "TASK_ID (kAttrTaskIdVar), completion or resource dependencies, an "
              "allow_early_resolve hint, or a dispatch predicate (kAttrPredicate); it is unwrapped "
              "into the Group function and never outlined to a Submit. The parser must reject this "
              "at parse time.";
@@ -223,10 +224,10 @@ class LaunchSpecStamper : public IRMutator {
     auto resolved = Resolve(submit);
     if (!resolved) return visited;
     auto attrs = WithLiftedDumpVars(submit->attrs_, submit->op_->name_, submit->args_);
-    return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
-                                          std::move(attrs), submit->GetType(), submit->span_,
-                                          std::optional<ExprPtr>(resolved->first), resolved->second,
-                                          submit->allow_early_resolve_, submit->predicate_);
+    return std::make_shared<const Submit>(
+        submit->op_, submit->args_, submit->deps_, submit->kwargs_, std::move(attrs), submit->GetType(),
+        submit->span_, std::optional<ExprPtr>(resolved->first), resolved->second,
+        submit->allow_early_resolve_, submit->predicate_, submit->resource_deps_);
   }
 
  private:
@@ -327,7 +328,7 @@ class LaunchSpecStamper : public IRMutator {
 };
 
 /// Assert no ``Submit`` inside a Group / Spmd wrapper body carries a dispatch
-/// predicate. Applied to every wrapper in the resulting program — freshly
+/// predicate or resource dependencies. Applied to every wrapper in the resulting program — freshly
 /// outlined here, or already declared by the input program.
 ///
 /// A ``with pl.at(level=pl.Level.CORE_GROUP, predicate=...):`` nested inside
@@ -343,13 +344,16 @@ class LaunchSpecStamper : public IRMutator {
 /// parses on its own, and only ``InlineFunctions`` (pass 1) reveals which call
 /// site it lands in. So this fires on user input as readily as on hand-built or
 /// deserialized IR, and reports as ``CHECK`` rather than ``INTERNAL_CHECK``.
-void AssertNoInnerDispatchPredicate(const FunctionPtr& wrapper_func) {
-  class PredicateFinder : public IRVisitor {
+void CheckInnerDispatchMetadata(const FunctionPtr& wrapper_func) {
+  class DispatchMetadataChecker : public IRVisitor {
    public:
-    explicit PredicateFinder(std::string func_name) : func_name_(std::move(func_name)) {}
+    explicit DispatchMetadataChecker(std::string func_name) : func_name_(std::move(func_name)) {}
 
    protected:
     void VisitExpr_(const SubmitPtr& op) override {
+      CHECK_SPAN(op->resource_deps_.empty(), op->span_)
+          << "resource_deps on a Submit inside wrapper '" << func_name_
+          << "' would be ignored. Declare it on the outer dispatch.";
       CHECK_SPAN(!op->predicate_.has_value(), op->span_)
           << "pl.at(..., predicate=(...)) is not supported inside pl.cluster() / pl.spmd(). It "
              "ended up in the wrapper function '"
@@ -366,7 +370,7 @@ void AssertNoInnerDispatchPredicate(const FunctionPtr& wrapper_func) {
     std::string func_name_;
   };
 
-  PredicateFinder finder(wrapper_func->name_);
+  DispatchMetadataChecker finder(wrapper_func->name_);
   finder.VisitStmt(wrapper_func->body_);
 }
 
@@ -506,7 +510,7 @@ Pass OutlineClusterScopes() {
     for (const auto& wrapper : all_outlined_functions) {
       if (wrapper && wrapper->body_ &&
           (wrapper->func_type_ == FunctionType::Group || wrapper->func_type_ == FunctionType::Spmd)) {
-        AssertNoInnerDispatchPredicate(wrapper);
+        CheckInnerDispatchMetadata(wrapper);
         if (IsHostSpmd(wrapper)) (void)InspectHostSpmd(wrapper, program);
       }
     }

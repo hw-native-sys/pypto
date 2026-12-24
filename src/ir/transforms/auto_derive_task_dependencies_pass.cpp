@@ -1609,10 +1609,10 @@ class AutoDepMutator : public IRMutator {
                             !HasCompilerAutoManualScopeCandidateAttr(rewritten_call->attrs_))) {
       return submit;
     }
-    return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
-                                          rewritten_call->attrs_, submit->GetType(), submit->span_,
-                                          submit->core_num_, submit->sync_start_,
-                                          submit->allow_early_resolve_, submit->predicate_);
+    return std::make_shared<const Submit>(
+        submit->op_, submit->args_, submit->deps_, submit->kwargs_, rewritten_call->attrs_, submit->GetType(),
+        submit->span_, submit->core_num_, submit->sync_start_, submit->allow_early_resolve_,
+        submit->predicate_, submit->resource_deps_);
   }
 
   /// Derive compiler dependency edges and NoDep / OutputExisting candidates
@@ -1904,10 +1904,10 @@ class AutoDepMutator : public IRMutator {
 
       auto stripped_attrs = StripCompilerManualDepEdges(submit->attrs_);
       if (stripped_attrs.size() == submit->attrs_.size()) return submit;
-      return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
-                                            std::move(stripped_attrs), submit->GetType(), submit->span_,
-                                            submit->core_num_, submit->sync_start_,
-                                            submit->allow_early_resolve_, submit->predicate_);
+      return std::make_shared<const Submit>(
+          submit->op_, submit->args_, submit->deps_, submit->kwargs_, std::move(stripped_attrs),
+          submit->GetType(), submit->span_, submit->core_num_, submit->sync_start_,
+          submit->allow_early_resolve_, submit->predicate_, submit->resource_deps_);
     }
   };
 
@@ -1936,10 +1936,10 @@ class AutoDepMutator : public IRMutator {
 
       auto stripped_attrs = StripAutoDirectionCandidateAttrs(submit->attrs_);
       if (stripped_attrs.size() == submit->attrs_.size()) return submit;
-      return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
-                                            std::move(stripped_attrs), submit->GetType(), submit->span_,
-                                            submit->core_num_, submit->sync_start_,
-                                            submit->allow_early_resolve_, submit->predicate_);
+      return std::make_shared<const Submit>(
+          submit->op_, submit->args_, submit->deps_, submit->kwargs_, std::move(stripped_attrs),
+          submit->GetType(), submit->span_, submit->core_num_, submit->sync_start_,
+          submit->allow_early_resolve_, submit->predicate_, submit->resource_deps_);
     }
   };
 
@@ -1968,10 +1968,10 @@ class AutoDepMutator : public IRMutator {
 
       auto attrs = ApplyToAttrs(submit->attrs_, submit->GetArgDirections());
       if (!attrs.has_value()) return submit;
-      return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
-                                            std::move(*attrs), submit->GetType(), submit->span_,
-                                            submit->core_num_, submit->sync_start_,
-                                            submit->allow_early_resolve_, submit->predicate_);
+      return std::make_shared<const Submit>(
+          submit->op_, submit->args_, submit->deps_, submit->kwargs_, std::move(*attrs), submit->GetType(),
+          submit->span_, submit->core_num_, submit->sync_start_, submit->allow_early_resolve_,
+          submit->predicate_, submit->resource_deps_);
     }
 
    private:

@@ -160,6 +160,16 @@ def test_predicate_populates_submit_fields():
     assert len(expert_sub.deps) == 1
 
 
+def test_spmd_submit_preserves_resource_and_completion_references():
+    """One producer may protect progress and separately provide predicate data."""
+    program = _program("rc[0, 0] > 0", deps_src="[g_tid], resource_deps=[g_tid]")
+    gate, expert = _main_submits(program)
+    assert not gate.resource_deps
+    assert len(expert.resource_deps) == len(expert.deps) == 1
+    assert expert.resource_deps[0] is expert.deps[0]
+    ir.assert_structural_equal(pl.parse_program(python_print(program)), program)
+
+
 @pytest.mark.parametrize(
     "spelling,expected",
     [
@@ -529,10 +539,16 @@ def test_scope_predicate_for_form():
     assert _pred_const(predicate).value == 0
 
 
-def test_scope_predicate_operand_producer_must_be_in_deps():
+@pytest.mark.parametrize("deps_src", ["", "resource_deps=[g_tid], "])
+def test_scope_predicate_operand_producer_must_be_in_deps(deps_src):
     """Same contract as the call form: omitting deps= is caught."""
     with pytest.raises(ParserSyntaxError, match="produced by the task"):
-        _scope_program("rc[0, 0] > 0", deps_src="")
+        _scope_program("rc[0, 0] > 0", deps_src=deps_src)
+
+
+def test_resource_deps_reject_tensor():
+    with pytest.raises(ParserTypeError, match="resource_deps="):
+        _scope_program(deps_src="deps=[g_tid], resource_deps=[rc], ")
 
 
 def test_scope_predicate_rejected_inside_cluster():

@@ -612,15 +612,20 @@ static IRNodePtr DeserializeSubmit(const msgpack::object& fields_obj, msgpack::z
     }
   }
 
-  // deps_ is a first-class field (Scalar[TASK_ID] / Array[N, TASK_ID] Vars),
-  // serialized as an array of nodes.
-  std::vector<ExprPtr> deps;
-  auto deps_obj = GET_FIELD_OBJ("deps");
-  if (deps_obj.type == msgpack::type::ARRAY) {
-    for (uint32_t i = 0; i < deps_obj.via.array.size; ++i) {
-      deps.push_back(
-          std::static_pointer_cast<const Expr>(ctx.DeserializeNode(deps_obj.via.array.ptr[i], zone)));
+  auto read_deps = [&](const msgpack::object& nodes) {
+    std::vector<ExprPtr> result;
+    CHECK_SPAN(nodes.type == msgpack::type::ARRAY, span) << "Submit dependencies must be an array";
+    result.reserve(nodes.via.array.size);
+    for (uint32_t i = 0; i < nodes.via.array.size; ++i) {
+      result.push_back(
+          std::static_pointer_cast<const Expr>(ctx.DeserializeNode(nodes.via.array.ptr[i], zone)));
     }
+    return result;
+  };
+  auto deps = read_deps(GET_FIELD_OBJ("deps"));
+  std::vector<ExprPtr> resource_deps;
+  if (auto nodes = GetOptionalFieldObj(fields_obj, "resource_deps", ctx)) {
+    resource_deps = read_deps(*nodes);
   }
 
   // SPMD launch spec (pl.spmd_submit). core_num is an optional Expr node —
@@ -675,7 +680,8 @@ static IRNodePtr DeserializeSubmit(const msgpack::object& fields_obj, msgpack::z
   // Reuse the node-table pointers so arguments and placement share Var identity.
   NormalizeWorkerPlacementAttrs(attrs, span);
   return std::make_shared<Submit>(op, args, deps, std::move(kwargs), std::move(attrs), type, span,
-                                  std::move(core_num), sync_start, allow_early_resolve, std::move(predicate));
+                                  std::move(core_num), sync_start, allow_early_resolve, std::move(predicate),
+                                  std::move(resource_deps));
 }
 
 // Macro for binary expressions

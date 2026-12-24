@@ -1819,6 +1819,16 @@ class TestSpmdInlineWithForm:
         assert not reads(ast.parse("x = foo.get_subblock_idx()").body)
 
 
+def test_spmd_context_preserves_resource_deps() -> None:
+    """Direct DSL calls bypass AST parsing and must retain both dependency lists."""
+    deps = [object()]
+    resource_deps = [object()]
+    ctx = pl.spmd(4, deps=deps, resource_deps=resource_deps)
+    assert ctx.deps is deps
+    assert ctx.resource_deps is resource_deps
+    assert pl.spmd(4).resource_deps is None
+
+
 class TestSpmdAllowEarlyResolve:
     """``pl.spmd(..., allow_early_resolve=True)`` — speculative early-dispatch hint.
 

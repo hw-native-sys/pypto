@@ -22,6 +22,9 @@
 
 namespace pypto::ir {
 
+/// An empty SPMD launch still needs a completion handle, but owns no kernel lanes.
+inline constexpr const char* kAttrEmptySpmdLaunch = "empty_spmd_launch";
+
 /// Collects every Call and Submit within one function body, recursing through
 /// nested statements but never into other functions.
 class CallSubmitCollector : public IRVisitor {

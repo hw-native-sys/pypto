@@ -196,6 +196,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       //   - kSimtBlockDimsAttr            -> vector<int32_t> (derived helper metadata)
       //   - kAttrManualDepEdges /
       //     kAttrCompilerManualDepEdges /
+      //     kAttrResourceDeps /
       //     kAttrArgDirOverrideVars /
       //     kAttrDumpVars                  -> vector<VarPtr>
       // Inferring from the first element would silently accept mismatched
@@ -217,7 +218,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
         }
         kwargs.emplace_back(key, std::move(idxs));
       } else if (key == kAttrManualDepEdges || key == kAttrCompilerManualDepEdges ||
-                 key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
+                 key == kAttrResourceDeps || key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
         std::vector<VarPtr> vars;
         for (auto elem : seq) {
           if (!nb::isinstance<Var>(elem)) {
@@ -1513,24 +1514,25 @@ void BindIR(nb::module_& m) {
   auto submit_class = nb::class_<Submit, Expr>(ir, "Submit", "Task-launch expression (pl.submit)");
 
   submit_class.def(nb::init<const OpPtr&, const std::vector<ExprPtr>&, const std::vector<ExprPtr>&,
-                            const TypePtr&, const Span&>(),
+                            const TypePtr&, const Span&, const std::vector<ExprPtr>&>(),
                    nb::arg("op"), nb::arg("args"), nb::arg("deps"), nb::arg("type"), nb::arg("span"),
-                   "Create a Submit expression");
+                   nb::arg("resource_deps") = std::vector<ExprPtr>{}, "Create a Submit expression");
 
   submit_class.def(
       "__init__",
       [](Submit* self, const OpPtr& op, const std::vector<ExprPtr>& args, const std::vector<ExprPtr>& deps,
          const nb::dict& kwargs_dict, const nb::object& attrs_or_none, const TypePtr& type, const Span& span,
          const std::optional<ExprPtr>& core_num, bool sync_start, bool allow_early_resolve,
-         const std::optional<ExprPtr>& predicate) {
+         const std::optional<ExprPtr>& predicate, const std::vector<ExprPtr>& resource_deps) {
         auto kwargs = ConvertKwargsDict(kwargs_dict);
         auto attrs = ConvertAttrsFromPython(attrs_or_none);
         new (self) Submit(op, args, deps, std::move(kwargs), std::move(attrs), type, span, core_num,
-                          sync_start, allow_early_resolve, predicate);
+                          sync_start, allow_early_resolve, predicate, resource_deps);
       },
       nb::arg("op"), nb::arg("args"), nb::arg("deps"), nb::arg("kwargs"), nb::arg("attrs").none(),
       nb::arg("type"), nb::arg("span"), nb::arg("core_num") = nb::none(), nb::arg("sync_start") = false,
       nb::arg("allow_early_resolve") = false, nb::arg("predicate") = nb::none(),
+      nb::arg("resource_deps") = std::vector<ExprPtr>{},
       "Create a Submit expression with kwargs and explicit attrs map and type. "
       "The optional core_num (an INDEX/INT Expr) and sync_start carry the SPMD launch spec "
       "for pl.spmd_submit; omit them for a plain pl.submit. "

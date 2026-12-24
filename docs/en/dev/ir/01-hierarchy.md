@@ -72,7 +72,7 @@ is present, `memory_space` must also be present on the `TileType`.
 | **ConstBool** | `value_` | Boolean constant (always BOOL dtype) |
 | **ConstFloat** | `value_`, `dtype_` | Floating-point constant |
 | **Call** | `op_`, `args_`, `kwargs_`, `attrs_` | Function/operator call (see [Call attrs vs kwargs](#call-attrs-vs-kwargs)) |
-| **Submit** | `op_`, `args_`, `deps_`, `core_num_`, `sync_start_`, `allow_early_resolve_`, `kwargs_`, `attrs_` | Task-launch (`pl.submit(...)` / `pl.spmd_submit(...)`). `core_num_`/`sync_start_` carry the SPMD launch spec; `allow_early_resolve_` is the speculative early-dispatch opt-in (lowers to `Arg::set_allow_early_resolve(true)`). See [Submit vs Call](#submit-vs-call). |
+| **Submit** | `op_`, `args_`, `deps_`, `resource_deps_`, `core_num_`, `sync_start_`, `allow_early_resolve_`, `predicate_`, `kwargs_`, `attrs_` | Task-launch (`pl.submit(...)` / `pl.spmd_submit(...)`). `core_num_`/`sync_start_` carry the SPMD launch spec; `allow_early_resolve_` is the speculative early-dispatch opt-in (lowers to `Arg::set_allow_early_resolve(true)`). See [Submit vs Call](#submit-vs-call). |
 | **TupleGetItemExpr** | `tuple_`, `index_` | Tuple element access |
 
 ### Var Identity
@@ -166,9 +166,9 @@ for the dispatch rule.
 | Where it appears | Anywhere | Inside `manual_scope` bodies (parser-produced) and as the outlined dispatch of a `pl.at(..., deps=[...])` scope (a missing `as tid` binding gets a synthetic unused TaskId Var); preserved through the whole pipeline |
 | Return type | Callee's declared return | `Tuple[<callee return>..., Scalar[TASK_ID]]` |
 | `args_` vs callee `params_` | Full positional coverage, `args_.size() == params_.size()` | Same as `Call`, including writable tensors and trailing communication contexts |
-| Has `deps` | No — a plain `Call` never carries dep edges (`attrs["manual_dep_edges"]` appears only on `ScopeStmt` from `pl.at`, consumed at scope outlining; ManualDepsOnSubmitOnly verifies this) | First-class `deps_` field — `Scalar[TASK_ID]` Vars / `Array[N, TASK_ID]` Vars |
+| Task dependencies | None on a plain `Call` | `deps_` waits for predecessor completion. `resource_deps_` constrains placement without adding a wait. Both hold `Scalar[TASK_ID]` or `Array[N, TASK_ID]` Vars. |
 | SPMD launch spec | none | `core_num_` (`optional<ExprPtr>` block count) + `sync_start_` (bool), set only by `pl.spmd_submit`; `sync_start_` is meaningful only when `core_num_` is present (the constructor enforces `sync_start ⇒ core_num`); `nullopt` ⇒ plain single-block submit |
-| Use-def chain | `args_` only | `args_`, `deps_`, **and** `core_num_` |
+| Use-def chain | `args_` only | `args_`, `deps_`, `resource_deps_`, and any `core_num_` and `predicate_` operands |
 | Python syntax | `out = self.foo(...)` | `out, tid = pl.submit(self.foo, ...)` (or `pl.spmd_submit(self.foo, ..., core_num=N)`) |
 
 The parser emits `Submit`; printer / structural-equal / structural-hash /
@@ -176,11 +176,13 @@ visitor / mutator (Python hooks `visit_submit`) / DCE / SSA all dispatch on
 the `Submit` kind directly, and the `Submit` survives the whole pipeline —
 no pass lowers it to a plain `Call`. Call-shaped consumers
 (`DeriveCallDirections`, `ExpandManualPhaseFence`, orchestration codegen)
-inspect a `Submit` through the transient `SubmitToCallView`, which folds
-`Submit::deps_` into a synthesised `attrs["manual_dep_edges"]` entry. That
-attrs encoding is **view-only**: it never lands on an IR `Call` node, and
-the ManualDepsOnSubmitOnly structural property verifies this before/after
-every pass.
+inspect a `Submit` through the transient `SubmitToCallView`. The view maps
+nonempty `Submit::deps_` to `attrs["manual_dep_edges"]` and nonempty
+`Submit::resource_deps_` to `attrs["resource_deps"]`. For a task launch, these
+entries are **view-only**. `ManualDepsOnSubmitOnly` rejects both attributes on
+`Submit` and on plain cross-function `Call` nodes.
+Passes must visit and rewrite both lists independently, even when a TaskId
+appears only in `resource_deps_`.
 
 ### IterArg - Loop-Carried Values
 

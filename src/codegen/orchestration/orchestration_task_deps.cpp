@@ -34,6 +34,8 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/orchestration/orchestration_stmt_codegen.h"
 
@@ -49,14 +51,14 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
   class Collector : public IRVisitor {
    public:
-    Collector(const std::map<const Var*, std::string>* tuple_var_to_key,
-              const std::map<std::string, std::vector<TupleElement>>* tuple_var_to_elements)
-        : tuple_var_to_key_(tuple_var_to_key), tuple_var_to_elements_(tuple_var_to_elements) {}
+    explicit Collector(const OrchestrationStmtCodegen& cg) : cg_(cg) {}
 
     std::unordered_map<const RuntimeScopeStmt*, const RuntimeScopeStmt*> parent_scope;
     std::unordered_map<std::string, const RuntimeScopeStmt*> defining_scope;
     std::unordered_map<std::string, const Var*> ref_var_by_key;
     std::unordered_map<std::string, ScopeInfo> refs;
+    bool has_empty_launch = false;
+    bool needs_resource_filter = false;
 
    protected:
     void VisitStmt_(const RuntimeScopeStmtPtr& scope) override {
@@ -69,10 +71,11 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
 
     void VisitStmt_(const AssignStmtPtr& assign) override {
       RecordDefinition(assign->var_.get());
-      auto tuple_key_it = tuple_var_to_key_->find(assign->var_.get());
-      if (tuple_key_it != tuple_var_to_key_->end()) {
-        auto elements_it = tuple_var_to_elements_->find(tuple_key_it->second);
-        if (elements_it != tuple_var_to_elements_->end()) {
+      if (cg_.check_resource_dummies_) definitions_[assign->var_.get()] = {assign->value_};
+      auto tuple_key_it = cg_.tuple_var_to_key_.find(assign->var_.get());
+      if (tuple_key_it != cg_.tuple_var_to_key_.end()) {
+        auto elements_it = cg_.tuple_var_to_elements_.find(tuple_key_it->second);
+        if (elements_it != cg_.tuple_var_to_elements_.end()) {
           for (const auto& elem : elements_it->second) {
             RecordDefinition(elem.var);
           }
@@ -81,17 +84,99 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
       IRVisitor::VisitStmt_(assign);
     }
 
+    void VisitStmt_(const ForStmtPtr& loop) override {
+      IRVisitor::VisitStmt_(loop);
+      if (!cg_.check_resource_dummies_) return;
+      const auto trips = transform_utils::EvalConstTripCount(loop).value_or(0);
+      if (trips <= 0) return;
+      for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+        const auto& arg = loop->iter_args_[i];
+        const auto* array_arg = As<ArrayType>(arg->GetType()) ? arg.get() : nullptr;
+        definitions_[loop->return_vars_[i].get()] = {loop->body_->yield_values_[i], array_arg};
+        if (trips == 1 && array_arg) definitions_[arg.get()] = {arg->initValue_};
+      }
+    }
+
     void VisitExpr_(const CallPtr& call) override {
+      if (IsOp(call, "system.task_dummy")) {
+        has_empty_launch |= call->GetAttr<bool>(kAttrEmptySpmdLaunch, false);
+      }
       RecordCompilerDepRefs(call->attrs_);
       IRVisitor::VisitExpr_(call);
     }
 
     void VisitExpr_(const SubmitPtr& submit) override {
+      if (cg_.check_resource_dummies_) {
+        for (const auto& dep : submit->resource_deps_) CheckResourceDummy(dep);
+      }
       RecordCompilerDepRefs(submit->attrs_);
       IRVisitor::VisitExpr_(submit);
     }
 
    private:
+    struct Definition {
+      ExprPtr value;
+      const IterArg* array_arg = nullptr;
+    };
+
+    void CheckResourceDummy(const ExprPtr& dep) {
+      // Only an untouched slot of this loop result can be traced to its seed.
+      // A value written from another slot may come from a previous iteration.
+      const IterArg* array_arg = nullptr;
+      auto source = [&](ExprPtr value) -> ExprPtr {
+        while (auto var = AsVarLike(value)) {
+          if (var.get() == array_arg) {
+            value = array_arg->initValue_;
+            array_arg = nullptr;
+            continue;
+          }
+          auto it = definitions_.find(var.get());
+          if (it == definitions_.end()) return nullptr;
+          if (it->second.array_arg) array_arg = it->second.array_arg;
+          value = it->second.value;
+        }
+        return value;
+      };
+      auto value = source(dep);
+      ExprPtr index;
+      std::unordered_set<int64_t> overwritten;
+      while (value) {
+        if (auto item = As<TupleGetItemExpr>(value)) {
+          value = source(item->tuple_);
+          if (auto tuple = As<MakeTuple>(value)) value = source(tuple->elements_.at(item->index_));
+          continue;
+        }
+        if (As<Submit>(value)) return;
+        auto call = As<Call>(value);
+        if (!call) break;
+        if (IsOp(call, "system.task_dummy")) {
+          CHECK_SPAN(call->GetAttr<bool>(kAttrEmptySpmdLaunch, false), call->span_)
+              << "resource_deps cannot name a dummy barrier. Use deps for completion ordering.";
+          break;
+        }
+        if (IsOp(call, "array.get_element")) {
+          index = call->args_[1];
+        } else if (IsOp(call, "array.update_element")) {
+          const auto slot = transform_utils::EvalConstInt(call->args_[1]);
+          if (index) {
+            const auto selected = transform_utils::EvalConstInt(index);
+            if (index == call->args_[1] || (slot && slot == selected)) {
+              CheckResourceDummy(call->args_[2]);
+              return;
+            }
+            if (!slot || !selected) break;
+          } else {
+            if (!slot) break;
+            if (overwritten.insert(*slot).second) CheckResourceDummy(call->args_[2]);
+          }
+        } else {
+          return;
+        }
+        value = source(call->args_[0]);
+      }
+      needs_resource_filter = true;
+    }
+
     const RuntimeScopeStmt* CurrentScope() const {
       return scope_stack_.empty() ? nullptr : scope_stack_.back();
     }
@@ -120,13 +205,16 @@ void OrchestrationStmtCodegen::PrepareCrossScopeTaskIdHoists(const StmtPtr& body
       return std::to_string(var->UniqueId());
     }
 
-    const std::map<const Var*, std::string>* tuple_var_to_key_;
-    const std::map<std::string, std::vector<TupleElement>>* tuple_var_to_elements_;
+    const OrchestrationStmtCodegen& cg_;
+    std::unordered_map<const Var*, Definition> definitions_;
     std::vector<const RuntimeScopeStmt*> scope_stack_;
   };
 
-  Collector collector(&tuple_var_to_key_, &tuple_var_to_elements_);
+  Collector collector(*this);
   collector.VisitStmt(body);
+  if (collector.has_empty_launch && collector.needs_resource_filter) {
+    empty_launch_ids_ = ReserveSyntheticEmitName("empty_spmd_task_ids");
+  }
 
   auto parent_of = [&](const RuntimeScopeStmt* scope) -> const RuntimeScopeStmt* {
     auto parent_it = collector.parent_scope.find(scope);
@@ -341,45 +429,6 @@ std::string OrchestrationStmtCodegen::EmitDynamicCompilerDepBarrier(
   return tid_name;
 }
 
-/// Upper bound on the number of dependency entries ``EmitManualDeps`` could
-/// fill for ``call``. Used to size the per-task ``TaskId <task>_deps[K]``
-/// stack array. ``manual_dep_edges`` is orthogonal to scope mode: the
-/// runtime adds these on top of any auto-tracked deps in auto scope (final
-/// fanin = auto ∪ explicit), so this count fires whenever the parser
-/// attached ``deps=[...]`` to the Call.
-std::vector<OrchestrationStmtCodegen::DepEdge> OrchestrationStmtCodegen::GetDependencyEdges(
-    const CallPtr& call) const {
-  std::vector<DepEdge> merged;
-  std::unordered_set<uint64_t> seen;
-  auto append_edges = [&](const char* key, bool user_written) {
-    for (const auto& [k, v] : call->attrs_) {
-      if (k != key) continue;
-      const auto* edges = std::any_cast<std::vector<VarPtr>>(&v);
-      if (edges == nullptr) return;
-      for (const auto& edge : *edges) {
-        if (!edge) continue;
-        if (!seen.insert(edge->UniqueId()).second) continue;
-        merged.push_back(DepEdge{edge, user_written});
-      }
-      return;
-    }
-  };
-  // Every ``manual_dep_edges`` carrier is treated as user-authored. The two
-  // shapes that reach here are a ``pl.submit(..., deps=[...])`` (via
-  // ``SubmitToCallView``) and a ``system.task_dummy`` barrier — and the
-  // barrier is NOT reliably compiler-authored: the parser stamps the same
-  // ``dummy_task`` attr on a user-written ``pl.system.task_dummy(deps=[...])``,
-  // whose edges must be enforced like any other user edge.
-  //
-  // ``ExpandManualPhaseFence`` also synthesises barriers under this key, but
-  // it only ever names a TaskId live in the same manual scope it rewrites, so
-  // those always resolve. Were one not to, raising is still the right answer —
-  // a dropped fanin there is a genuinely lost ordering edge.
-  append_edges(kAttrManualDepEdges, /*user_written=*/true);
-  append_edges(kAttrCompilerManualDepEdges, /*user_written=*/false);
-  return merged;
-}
-
 /// Resolve ``edge`` to the live ``TaskId`` binding of its producer, or
 /// ``nullptr`` when no binding is visible here — the producer sits in a
 /// scope that has already closed, so its C++ local is gone and the edge is
@@ -390,20 +439,19 @@ std::vector<OrchestrationStmtCodegen::DepEdge> OrchestrationStmtCodegen::GetDepe
 /// scope. For a *user-written* ``deps=[...]`` edge it is not — the consumer
 /// would be left unordered against its producer, which surfaces at runtime
 /// as a silent stale read — so fail loudly instead of emitting wrong code.
-///
-/// ``CountManualDeps`` and ``EmitManualDeps`` both resolve through here, so
-/// the dep-array sizing and the dep-array fill never disagree on which edges
-/// survive.
 const OrchestrationStmtCodegen::ManualTaskIdBinding* OrchestrationStmtCodegen::ResolveDepEdgeBinding(
-    const DepEdge& edge, const CallPtr& call) const {
-  if (!edge.var) return nullptr;
-  const auto* binding = ResolveManualTaskIdBinding(edge.var.get());
+    const VarPtr& edge, DepKind kind, const CallPtr& call) const {
+  if (!edge) return nullptr;
+  const auto* binding = ResolveManualTaskIdBinding(edge.get());
   if (binding == nullptr) {
-    if (edge.user_written) {
+    if (kind != DepKind::Compiler) {
       // ``GetSSABaseName`` can itself strip to "" (see the loop-var note
       // below), so fall back on the stripped result, not the raw hint.
-      std::string name = GetSSABaseName(edge.var->name_hint_);
+      std::string name = GetSSABaseName(edge->name_hint_);
       if (name.empty()) name = "<anonymous>";
+      CHECK_SPAN(kind != DepKind::Resource, call->span_)
+          << "resource_deps=[" << name << "] has no visible TaskId binding. Keep the producer and consumer "
+          << "in the same scope or carry the TaskId out of the loop.";
       CHECK_SPAN(false, call->span_)
           << "Task dependency deps=[" << name << "] cannot be honored: its TaskId is produced inside a "
           << "scope that has already closed at this point, so the ordering edge would be lost and the "
@@ -421,7 +469,7 @@ const OrchestrationStmtCodegen::ManualTaskIdBinding* OrchestrationStmtCodegen::R
   // accepts ``Scalar[TASK_ID]`` Vars, so an edge always resolves to a TaskId
   // binding (string variant) or a TaskId iter_arg array (vector variant).
   INTERNAL_CHECK_SPAN(std::get_if<int>(binding) == nullptr, call->span_)
-      << "Internal error: manual_dep_edge var '" << edge.var->name_hint_
+      << "Internal error: manual_dep_edge var '" << edge->name_hint_
       << "' resolves to a kernel-Call LHS (int variant). Expected "
       << "a Scalar[TASK_ID] Var (string variant).";
   return binding;
@@ -432,6 +480,8 @@ void OrchestrationStmtCodegen::CollectCompilerDepTaskIds(const ProgramPtr& progr
    public:
     std::unordered_set<const Var*> vars;
     std::unordered_set<std::string> loop_return_task_id_keys;
+    bool has_resource_deps = false;
+    bool has_dummy = false;
 
    protected:
     void VisitStmt_(const ForStmtPtr& for_stmt) override {
@@ -444,11 +494,13 @@ void OrchestrationStmtCodegen::CollectCompilerDepTaskIds(const ProgramPtr& progr
     }
 
     void VisitExpr_(const CallPtr& call) override {
+      has_dummy |= IsOp(call, "system.task_dummy");
       CollectFromAttrs(call->attrs_);
       IRVisitor::VisitExpr_(call);
     }
 
     void VisitExpr_(const SubmitPtr& submit) override {
+      has_resource_deps |= !submit->resource_deps_.empty();
       CollectFromAttrs(submit->attrs_);
       IRVisitor::VisitExpr_(submit);
     }
@@ -473,6 +525,7 @@ void OrchestrationStmtCodegen::CollectCompilerDepTaskIds(const ProgramPtr& progr
 
   Collector collector;
   collector.VisitProgram(program);
+  check_resource_dummies_ = collector.has_resource_deps && collector.has_dummy;
   compiler_dep_task_id_vars_ = std::move(collector.vars);
   compiler_dep_loop_return_task_id_keys_ = std::move(collector.loop_return_task_id_keys);
   compiler_dep_task_id_keys_.clear();
@@ -506,29 +559,6 @@ std::vector<const Var*> OrchestrationStmtCodegen::CompilerDepOutputArgs(const Ca
   return vars;
 }
 
-size_t OrchestrationStmtCodegen::CountManualDeps(const std::vector<DepEdge>& edges,
-                                                 const CallPtr& call) const {
-  size_t total = 0;
-  std::unordered_set<std::string> seen_names;
-  for (const auto& edge : edges) {
-    const auto* binding = ResolveDepEdgeBinding(edge, call);
-    if (!binding) continue;
-    if (auto* names = std::get_if<std::vector<std::string>>(binding)) {
-      for (const auto& name : *names) {
-        if (seen_names.insert(name).second) {
-          total += 1;
-        }
-      }
-    } else {
-      const auto& name = std::get<std::string>(*binding);
-      if (seen_names.insert(name).second) {
-        total += 1;
-      }
-    }
-  }
-  return total;
-}
-
 /// Emit explicit dependency wiring for a kernel ``Call``: a fixed-size
 /// ``TaskId <task>_deps[K]`` stack array filled with the valid producer
 /// TaskIds from ``Call.attrs["manual_dep_edges"]``, followed by a single
@@ -549,7 +579,7 @@ size_t OrchestrationStmtCodegen::CountManualDeps(const std::vector<DepEdge>& edg
 /// fanin = auto ∪ explicit), so this fires in both auto and manual scopes.
 /// No-op when there are no edges attached.
 void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const std::string& deps_arr,
-                                                  const std::string& deps_cnt) {
+                                                  const std::string& deps_cnt, DepKind kind) {
   const std::string assign = deps_arr + "[" + deps_cnt + "++] = " + name + ";";
   // A fresh direct-producer TaskId is statically valid (see
   // guaranteed_valid_task_ids_) so its insert skips the runtime is_valid()
@@ -558,7 +588,13 @@ void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const
   if (guaranteed_valid_task_ids_.count(name)) {
     EmitIndentedLine(assign);
   } else {
-    EmitIndentedLine("if (" + name + ".is_valid()) " + assign);
+    std::string condition = name + ".is_valid()";
+    // Empty SPMD completions can travel through loop carries and array slots.
+    // Exclude them by identity on the resource path only.
+    if (kind == DepKind::Resource && !empty_launch_ids_.empty()) {
+      condition += " && !" + empty_launch_ids_ + ".count(" + name + ")";
+    }
+    EmitIndentedLine("if (" + condition + ") " + assign);
   }
 }
 
@@ -567,62 +603,62 @@ void OrchestrationStmtCodegen::EmitDepArrayInsert(const std::string& name, const
 // ``TaskId <task>_deps[K]`` stack array to its exact edge count, so there
 // is no codegen-time cap on per-task explicit dependencies.
 
-void OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::string& task_var) {
-  const auto edges = GetDependencyEdges(call);
-  const size_t dep_capacity = CountManualDeps(edges, call);
-  if (dep_capacity == 0) return;
+bool OrchestrationStmtCodegen::EmitManualDeps(const CallPtr& call, const std::string& task_var) {
   const std::string deps_arr = task_var + "_deps";
   const std::string deps_cnt = task_var + "_deps_count";
-  EmitIndentedLine("TaskId " + deps_arr + "[" + std::to_string(dep_capacity) + "];");
-  EmitIndentedLine("uint32_t " + deps_cnt + " = 0;");
-  std::unordered_set<std::string> emitted_names;
-  auto emit_one_dep = [&](const std::string& name) {
-    if (!emitted_names.insert(name).second) return;
-    EmitDepArrayInsert(name, deps_arr, deps_cnt);
-  };
-  for (const auto& edge : edges) {
-    const auto* binding = ResolveDepEdgeBinding(edge, call);
-    if (!binding) {
-      // A compiler-derived edge may name a TaskId produced inside a closed
-      // ``pl.scope()`` that is no longer visible here. ``CountManualDeps``
-      // already skips it when sizing the array, so emit must be consistent
-      // and silently drop it too. (A *user* edge in this state threw above.)
-      continue;
-    }
-    if (auto* names = std::get_if<std::vector<std::string>>(binding)) {
-      // Array-carry iter_arg: include every valid slot.
-      for (const auto& name : *names) {
-        emit_one_dep(name);
-      }
-    } else {
-      const auto& name = std::get<std::string>(*binding);
-      // A scalar TaskId may hold the ``TaskId::invalid()`` sentinel — an
-      // iter_arg carry on the first loop iteration, or a ``None``
-      // (``system.task_invalid``) loop-carry seed. ``EmitDepArrayInsert``
-      // guards those with ``is_valid()``, and elides the guard only for a
-      // fresh direct-producer id proven always-valid.
-      emit_one_dep(name);
-    }
-  }
+  if (!EmitDependencyArray(call, DepKind::Completion, deps_arr, deps_cnt)) return false;
   EmitIndentedLine(task_var + ".set_dependencies(" + deps_arr + ", " + deps_cnt + ");");
+  return true;
+}
+
+// Keep the two lists independent: a TaskId can be used for both completion and placement.
+bool OrchestrationStmtCodegen::EmitDependencyArray(const CallPtr& call, DepKind kind,
+                                                   const std::string& deps_arr, const std::string& deps_cnt) {
+  std::vector<std::string> names;
+  std::unordered_set<std::string> seen;
+  auto append = [&](const std::string& name) {
+    if (seen.insert(name).second) names.push_back(name);
+  };
+  auto collect = [&](const char* key, DepKind source) {
+    for (const auto& var : call->GetAttr<std::vector<VarPtr>>(key)) {
+      const auto* binding = ResolveDepEdgeBinding(var, source, call);
+      if (!binding) continue;
+      if (auto* slots = std::get_if<std::vector<std::string>>(binding)) {
+        for (const auto& slot : *slots) append(slot);
+      } else {
+        append(std::get<std::string>(*binding));
+      }
+    }
+  };
+  if (kind == DepKind::Resource) {
+    collect(kAttrResourceDeps, kind);
+  } else {
+    collect(kAttrManualDepEdges, kind);
+    collect(kAttrCompilerManualDepEdges, DepKind::Compiler);
+  }
+  if (names.empty()) return false;
+  EmitIndentedLine("TaskId " + deps_arr + "[" + std::to_string(names.size()) + "];");
+  EmitIndentedLine("uint32_t " + deps_cnt + " = 0;");
+  for (const auto& name : names) EmitDepArrayInsert(name, deps_arr, deps_cnt, kind);
+  return true;
 }
 
 void OrchestrationStmtCodegen::EmitDummyTask(const CallPtr& call, const std::string& tid_name) {
+  CHECK_SPAN(!call->HasAttr(kAttrResourceDeps), call->span_)
+      << "resource_deps requires an ordinary task and cannot be attached to a dummy barrier";
   const int barrier_idx = phase_fence_barrier_counter_++;
   const std::string task_var = "params_phase_fence_barrier_" + std::to_string(barrier_idx);
   const std::string deps_cnt = task_var + "_deps_count";
   const std::string outs_var = "phase_fence_barrier_" + std::to_string(barrier_idx) + "_outs";
-  const size_t dep_capacity = CountManualDeps(GetDependencyEdges(call), call);
   EmitBlankLine();
   EmitIndentedLine("// Phase-fence barrier " + std::to_string(barrier_idx) + ": dependency-only dummy task");
 
   EmitTaskParamsDecl(task_var);
-  if (dep_capacity > 0) {
+  if (EmitManualDeps(call, task_var)) {
     // Dep-carrying barrier: deps are appended under per-edge is_valid()
     // guards, so the effective count is only known at runtime. Skip the
     // submit only when the barrier ends up fencing nothing (every dep
     // resolved to an invalid sentinel).
-    EmitManualDeps(call, task_var);
     EmitIndentedLine("TaskId " + tid_name + " = TaskId::invalid();");
     EmitIndentedLine("if (" + deps_cnt + " > 0) {");
     {
@@ -642,6 +678,9 @@ void OrchestrationStmtCodegen::EmitDummyTask(const CallPtr& call, const std::str
     // silently drop those edges.
     EmitIndentedLine("TaskOutputTensors " + outs_var + " = rt_submit_dummy_task(" + task_var + ");");
     EmitIndentedLine("TaskId " + tid_name + " = " + outs_var + ".task_id();");
+  }
+  if (!empty_launch_ids_.empty() && call->GetAttr<bool>(kAttrEmptySpmdLaunch, false)) {
+    EmitIndentedLine("if (" + tid_name + ".is_valid()) " + empty_launch_ids_ + ".insert(" + tid_name + ");");
   }
 }
 

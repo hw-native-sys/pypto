@@ -219,7 +219,9 @@ def test_call_and_submit_are_different():
     equal(lhs, rhs, False)
 
 
-@pytest.mark.parametrize("option", ["deps", "core_num", "sync_start", "allow_early_resolve", "predicate"])
+@pytest.mark.parametrize(
+    "option", ["deps", "resource_deps", "core_num", "sync_start", "allow_early_resolve", "predicate"]
+)
 def test_submit_semantics_are_preserved(option):
     result = ir.TupleType([ir.ScalarType(D.TASK_ID)])
     dep = var("task", D.TASK_ID)
@@ -238,6 +240,7 @@ def test_submit_semantics_are_preserved(option):
             None,
             result,
             SPAN,
+            resource_deps=[dep] if changed and option == "resource_deps" else [],
             core_num=core_num,
             sync_start=changed and option == "sync_start",
             allow_early_resolve=changed and option == "allow_early_resolve",

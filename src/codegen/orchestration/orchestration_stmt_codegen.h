@@ -78,16 +78,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
  public:
   using ManualTaskIdBinding = std::variant<int, std::string, std::vector<std::string>>;
 
-  /// One task dependency edge plus its provenance. ``user_written`` marks an
-  /// edge the user spelled as ``deps=[...]`` (``kAttrManualDepEdges``, or the
-  /// typed ``Submit::deps_`` projected through ``SubmitToCallView``) as opposed
-  /// to a compiler-derived hazard patch (``kAttrCompilerManualDepEdges``).
-  /// Only the former is an error when it fails to resolve — see
-  /// ``ResolveDepEdgeBinding``.
-  struct DepEdge {
-    ir::VarPtr var;
-    bool user_written;
-  };
+  /// Only compiler-derived edges may be dropped when a TaskId is out of scope.
+  /// See ``ResolveDepEdgeBinding``.
+  enum class DepKind { Completion, Compiler, Resource };
 
   /// Backing storage of one TaskId array carry — see ``array_carry_vars_``.
   struct ArrayCarryEntry {
@@ -122,6 +115,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void SetEffectiveUses(std::unordered_set<const ir::Var*> uses);
   [[nodiscard]] bool NeedsVectorInclude() const;
+  [[nodiscard]] const std::string& EmptyLaunchIdsName() const { return empty_launch_ids_; }
 
   void PrepareCrossScopeTaskIdHoists(const ir::StmtPtr& body);
 
@@ -324,9 +318,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void EmitTaskSubmitAndBind(const std::string& submit_expr, bool capture_outputs);
 
-  std::vector<DepEdge> GetDependencyEdges(const ir::CallPtr& call) const;
-
-  const ManualTaskIdBinding* ResolveDepEdgeBinding(const DepEdge& edge, const ir::CallPtr& call) const;
+  const ManualTaskIdBinding* ResolveDepEdgeBinding(const ir::VarPtr& edge, DepKind kind,
+                                                   const ir::CallPtr& call) const;
 
   void CollectCompilerDepTaskIds(const ir::ProgramPtr& program);
 
@@ -336,21 +329,26 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   std::vector<const ir::Var*> CompilerDepOutputArgs(const ir::CallPtr& call) const;
 
-  size_t CountManualDeps(const std::vector<DepEdge>& edges, const ir::CallPtr& call) const;
-
   void EmitTaskParamsDecl(const std::string& task_var, const std::string& args_type = "CoreTaskArgs");
+
+  /// A submit expression plus the lines that must precede it (emitted by
+  /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).
+  struct SubmitEmission {
+    std::string expr;
+    std::vector<std::string> pre_lines;
+    std::string mixed_var;
+  };
 
   struct TaskDispatchPlan {
     std::string comment;
     std::string task_var;
-    std::vector<std::string> pre_lines;
+    SubmitEmission submit;
     std::vector<ParamEntry> params;
     ir::CallPtr call;
     ir::ExprPtr launch_core_num;
     bool launch_sync_start{false};
     bool launch_may_defer{false};
     bool launch_phase_anchor{false};
-    std::string submit_expr;
     bool capture_outputs{false};
     /// Direct kernel calls emit ``set_dependencies`` *before* the launch spec;
     /// wrapper paths (Spmd/Group/Mixed) emit it *after*. This mirrors the
@@ -375,19 +373,13 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   TaskDispatchPlan BuildTaskDispatchPlan(const std::string& comment, const ir::CallPtr& call,
                                          std::vector<ParamEntry>&& params, const ir::ExprPtr& launch_core_num,
-                                         bool launch_sync_start, const std::string& submit_expr,
-                                         bool capture_outputs, std::vector<std::string>&& pre_lines,
+                                         bool launch_sync_start, SubmitEmission&& submit,
+                                         bool capture_outputs,
                                          std::initializer_list<ir::FunctionPtr> kernels);
 
-  /// A submit expression plus the lines that must precede it (emitted by
-  /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).
-  struct SubmitEmission {
-    std::string expr;
-    std::vector<std::string> pre_lines;
-  };
-
-  SubmitEmission BuildSingleKernelSubmit(ir::CoreType core_type, const ir::FunctionPtr& kernel_func,
-                                         int func_id, const std::string& task_var);
+  SubmitEmission BuildSingleKernelSubmit(const ir::CallPtr& call, ir::CoreType core_type,
+                                         const ir::FunctionPtr& kernel_func, int func_id,
+                                         const std::string& task_var);
 
   TaskDispatchPlan BuildDirectCallDispatchPlan(const ir::CallPtr& call, const ir::FunctionPtr& callee_func,
                                                const std::string& callee_name, ir::CoreType core_type,
@@ -416,8 +408,11 @@ class OrchestrationStmtCodegen : public CodegenBase {
                                                      const ir::FunctionPtr& callee_func);
   void CheckWrapperNeedsNoContiguityGuard(const ir::FunctionPtr& kernel_func, const ir::CallPtr& call);
 
-  void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt);
-  void EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
+  void EmitDepArrayInsert(const std::string& name, const std::string& deps_arr, const std::string& deps_cnt,
+                          DepKind kind = DepKind::Compiler);
+  bool EmitDependencyArray(const ir::CallPtr& call, DepKind kind, const std::string& deps_arr,
+                           const std::string& deps_cnt);
+  bool EmitManualDeps(const ir::CallPtr& call, const std::string& task_var);
 
   void EmitDummyTask(const ir::CallPtr& call, const std::string& tid_name);
 
@@ -673,6 +668,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, ArrayPhiBinding> pending_array_phis_;
   std::unordered_map<const ir::Var*, DynamicTaskIdCollection> dynamic_task_id_collections_;
   bool needs_vector_include_ = false;
+  // Empty SPMD completions are valid for deps but excluded from resource_deps.
+  bool check_resource_dummies_ = false;
+  std::string empty_launch_ids_;
   /// Names of mutable Tensor values declared in each generated C++ block.
   /// Tuple-output alias emission must avoid redeclaring names already declared
   /// in the same block, but must not treat outer-block declarations as aliases:

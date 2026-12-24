@@ -367,7 +367,8 @@ class BlockNzMutator : public IRMutator {
     if (new_type.get() == visited->GetType().get()) return visited;
     return std::make_shared<Submit>(visited->op_, visited->args_, visited->deps_, visited->kwargs_,
                                     visited->attrs_, std::move(new_type), visited->span_, visited->core_num_,
-                                    visited->sync_start_, visited->allow_early_resolve_, visited->predicate_);
+                                    visited->sync_start_, visited->allow_early_resolve_, visited->predicate_,
+                                    visited->resource_deps_);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {

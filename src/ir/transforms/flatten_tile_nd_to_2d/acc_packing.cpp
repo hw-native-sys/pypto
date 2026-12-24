@@ -356,6 +356,7 @@ class ChainCollector {
       // `deps_` are part of a Submit's use-def chain, not metadata.
       for (const auto& arg : submit->args_) RecordOtherUses(arg);
       for (const auto& dep : submit->deps_) RecordOtherUses(dep);
+      for (const auto& dep : submit->resource_deps_) RecordOtherUses(dep);
       return;
     }
     if (auto get_item = As<TupleGetItemExpr>(expr)) {

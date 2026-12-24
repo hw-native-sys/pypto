@@ -1584,6 +1584,9 @@ class Submit(Expr):
     """Cross-task dependencies — each entry is a ``Scalar[TASK_ID]`` or
     ``Array[N, TASK_ID]`` Var."""
 
+    resource_deps: Final[Sequence[Expr]]
+    """TaskId dependencies that constrain placement without requiring completion."""
+
     core_num: Final[Expr | None]
     """SPMD block count (``pl.spmd_submit``). ``None`` for a plain
     ``pl.submit`` (single-block launch)."""
@@ -1629,6 +1632,7 @@ class Submit(Expr):
         deps: Sequence[Expr],
         type: Type,
         span: Span,
+        resource_deps: Sequence[Expr] = ...,
     ) -> None:
         """Create a Submit expression.
 
@@ -1636,6 +1640,7 @@ class Submit(Expr):
             op: Callee (typically a :class:`GlobalVar`)
             args: List of argument expressions
             deps: TaskId dependency expressions
+            resource_deps: Placement-only TaskId dependency expressions
             type: Explicit result type (Tuple[..., Scalar[TASK_ID]])
             span: Source location
         """
@@ -1655,6 +1660,7 @@ class Submit(Expr):
         sync_start: bool = False,
         allow_early_resolve: bool = False,
         predicate: Expr | None = None,
+        resource_deps: Sequence[Expr] = ...,
     ) -> None:
         """Create a Submit expression with kwargs and explicit attrs and type.
 
@@ -1662,6 +1668,7 @@ class Submit(Expr):
             op: Callee
             args: List of argument expressions
             deps: TaskId dependency expressions
+            resource_deps: Placement-only TaskId dependency expressions
             kwargs: Keyword arguments (metadata)
             attrs: Compiler-internal node metadata. Reserved keys:
                 ``"arg_directions"`` -> ``Sequence[ArgDirection]``;
@@ -2528,7 +2535,8 @@ class ScopeStmt(Stmt):
     attrs: Final[Mapping[str, Any]]
     """Scope-level attributes. Reserved keys: ``task_id_var`` (a ``Var`` of dtype
     ``TASK_ID`` populated by ``with pl.at(...) as tid:``) and ``manual_dep_edges``
-    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``)."""
+    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``).
+    SPMD scopes also support ``resource_deps`` (placement-only TaskIds)."""
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         """ScopeStmt is abstract — construct an InCoreScopeStmt, ClusterScopeStmt,

@@ -159,6 +159,10 @@ def submit(*args: Any, **kwargs: Any) -> Any:
     ``deps=[...]`` as a precision tool to patch edges the runtime cannot
     infer; in ``pl.manual_scope()``, use it to declare every edge.
 
+    On A5 Host Build Graph, ``resource_deps=[...]`` protects earlier tasks
+    from being starved of execution resources by this task. It neither
+    waits for their completion nor extends their tensor lifetimes.
+
     In a distributed HOST orchestrator, the returned TaskId is backed by the
     L3 runtime's opaque ``TaskHandle``. Each explicit ``deps=[producer]`` entry
     lowers to ``TaskArgs.add_dep_wait(producer)`` and therefore adds ordering
@@ -254,7 +258,7 @@ def spmd_submit(*args: Any, **kwargs: Any) -> Any:
     ``core_num`` is a **required keyword argument** (a positive integer
     expression) — the positional slots are the kernel's own arguments.
     ``sync_start`` (default ``False``) requires all blocks to launch atomically.
-    ``deps=[...]``, ``allow_early_resolve=True``, ``timing_slot=N`` and
+    ``deps=[...]``, ``resource_deps=[...]``, ``allow_early_resolve=True``, ``timing_slot=N`` and
     ``predicate=(...)`` work exactly as on [`submit`][pypto.language.submit]
     (note: a ``sync_start`` task cannot itself be
     block-by-block pre-staged, but it can still be flagged to let its consumers
