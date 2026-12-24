@@ -61,10 +61,10 @@ RDMA 仅支持这些显式 Tensor 事件操作与 `defer_wait_event` 配对，�
 `wait_event` 及 URMA 专用提交控制参数。
 
 PUT 和 GET 均接受形状及数据类型匹配的连续 GM 视图，每次提交指定一个 peer。
-PUT 的目标与 GET 的源分别位于远端窗口。对同一 InCore `DistributedTensor` 形参及其视图，PUT 和 GET 可跨 peer 复用 session。
-不同的远端窗口形参分别创建 session，即使 HOST 将它们放在同一通信域。
-对于 engine 和来源 window 相同的重复 `make_session` 调用，编译器可以将其合并；
-每次提交仍遵守一个提交对应一个 event 的完成契约。
+在同一 AIV 上，L3 会合并同一 URMA 域的远端窗口（PUT 目标或 GET 源）所用的 session。
+已知不同域的窗口共享 session 时编译报错。外部 HOST 形参的域关系未知时，编译器给出警告并保留原有句柄。
+每次 InCore 调用中，每个 AIV 对每个实际外部域只调用一次 `make_session`。
+[独立 InCore IR](passes/51-materialize_async_sessions.md) 仍要求来源窗口相同。每笔提交保留自己的地址、偏移和事件。
 
 在 A5 TMR 上，每个可等待的 Tensor PUT 或 GET 事件都必须在同一分支、同一次循环迭代中完成一次配对。
 两种完成操作都可以将发起传输的 session 作为第二个参数传入。

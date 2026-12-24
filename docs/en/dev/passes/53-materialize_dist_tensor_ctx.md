@@ -91,7 +91,7 @@ The pass runs after `LowerHostTensorCollectives` and before the final
 there is still time for the final simplify pass to clean up any forwarding
 aliases.
 
-For InCore URMA PUT and GET with explicit sessions, the pass resolves the session context and the remote window to the same distributed-tensor parameter. PUT uses the destination, GET uses the source, and views inherit their input parameter’s context. A URMA session that may come from a different parameter is rejected. RDMA allows separate registered windows in one domain. Its adapter checks the endpoint contexts against the session domain at submission.
+For each InCore PUT or GET the pass keeps the remote window's own context (PUT destination or GET source). Views inherit their input's context. The pass checks URMA sessions using the [same domain analysis](51-materialize_async_sessions.md) as the verifier. It accepts different parameters in the same domain and rejects sharing across proven distinct domains. The prior pass already warns about ambiguous external L3 bindings, so this pass accepts those without another warning. Without HOST bindings, the session and remote window must still come from the same parameter. RDMA allows separate registered windows in one domain. Its adapter checks the endpoint contexts against the session domain at submission.
 
 ## Why CommCtx Is Different From Dynamic Dims
 

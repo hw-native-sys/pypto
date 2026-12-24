@@ -17,6 +17,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/program.h"
@@ -24,7 +25,40 @@
 
 namespace pypto::ir {
 
-/// Must-share classes for URMA workspaces, scoped to one immutable program.
+/// Each partition is local to one function. The exact partition distinguishes
+/// external HOST parameters. The possible partition treats all external domains
+/// as one, but never identifies them with a program-owned domain.
+struct UrmaDomain {
+  size_t exact = 0;
+  size_t possible = 0;
+  bool internal = false;
+};
+using UrmaClasses = std::unordered_map<const Var*, UrmaDomain>;
+
+struct UrmaBinding {
+  const Var* formal;
+  const Var* actual;
+};
+
+struct UrmaCallSite {
+  const Expr* expr;
+  std::string callee;
+  std::vector<UrmaBinding> bindings;
+};
+
+struct UrmaNode {
+  size_t pending = 0;
+  UrmaClasses classes;
+  std::vector<UrmaCallSite> calls;
+  std::vector<const Var*> constructors;
+  std::vector<const Var*> endpoints;
+};
+using UrmaGraph = std::unordered_map<std::string, UrmaNode>;
+
+/// A missing origin (e.g. standalone InCore IR) is not an external L3 argument.
+enum class UrmaRelation { Same, Different, External, Unresolved };
+
+/// URMA workspace relationships, scoped to one immutable program.
 /// Identities come from the consumer's plans (window parameters or their
 /// corresponding CommCtx variables). Class numbers are local to a function
 /// and never replace a transfer's own context, address or offset.
@@ -35,17 +69,23 @@ class UrmaWorkspaces {
   /// The plans must outlive this analysis. Query before rewriting the program.
   UrmaWorkspaces(ProgramPtr program, const Plans& plans) : program_(std::move(program)), plans_(plans) {}
 
-  /// Zero means unproven. Two zeroes never establish equivalence.
+  /// Split incompatible internal layouts before rewriting session uses.
+  [[nodiscard]] ProgramPtr Specialize();
+  void WarnExternalBindings();
+
+  /// Zero means no L3 origin. Two zeroes never establish equivalence.
   [[nodiscard]] size_t ClassOf(const std::string& function, const Var* window);
-  [[nodiscard]] std::string DescribeMismatch(const std::string& function, const VarPtr& session,
-                                             const VarPtr& endpoint);
+  [[nodiscard]] bool IsInternal(const std::string& function, const Var* window);
+  [[nodiscard]] UrmaRelation Compare(const std::string& function, const Var* session, const Var* endpoint);
 
  private:
   ProgramPtr program_;
   const Plans& plans_;
-  // Only diagnostics and optimizer traces need the proof while cross-window
-  // sharing is disabled. Don't walk the graph on the normal compilation path.
-  std::optional<std::unordered_map<std::string, std::unordered_map<const Var*, size_t>>> classes_;
+  [[nodiscard]] UrmaDomain DomainOf(const std::string& function, const Var* window);
+  UrmaGraph& Graph();
+  const UrmaGraph& Resolve();
+  std::optional<UrmaGraph> graph_;
+  bool resolved_ = false;
 };
 
 }  // namespace pypto::ir

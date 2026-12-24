@@ -273,8 +273,10 @@ and complete `sent` on the issuing AIV.
 Each call returns an alias of the destination and a pending event. Both views must be dense
 with the same shape and dtype. Explicit strides must be static and dense on non-singleton axes.
 A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`.
-The local endpoint can be ordinary GM. Reuse the session
-on the same AIV for other peers and views of this window.
+The local endpoint can be ordinary GM. On one AIV, reuse the session across
+peers and views. In L3, windows in the same URMA domain share one session even
+when they arrive as separate InCore parameters. For [external domains](03-execution.md),
+check the actual bindings at each `worker.submit`.
 
 Complete each waitable event once in the same branch and loop iteration. Check the boolean from
 `pld.system.wait_event(event)` before using the GET result or reusing the PUT source.

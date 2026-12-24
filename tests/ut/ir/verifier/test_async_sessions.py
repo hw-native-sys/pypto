@@ -21,10 +21,14 @@ The property has two kinds of condition, and the tests are split accordingly:
   the authored one-operand `pld.system.wait_event(e)`.
 """
 
+import textwrap
+
 import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
+from pypto import codegen
+from pypto.backend import BackendType
 from pypto.pypto_core import ir, passes
 
 
@@ -457,15 +461,17 @@ def test_rejects_an_alias_of_a_session_parameter():
     assert "does not resolve to a pld.system.make_session result" in _messages(diagnostics)
 
 
-def _workspace_program(calls: tuple[str, ...], submit: bool, shared: bool) -> ir.Program:
-    """Two allocations per source. The external window has no local workspace binding."""
+def _workspace_program(
+    calls: tuple[str, ...], submit: bool, shared: bool = False, *, transfers: str | None = None
+) -> ir.Program:
+    """a,b,g and c,d,h are two internal domains. e and f are bound at HOST entry."""
     host = []
-    for name in sorted(set("".join(calls)) - {"e"}):
-        source = "device" if name in "ab" else "host"
+    for name in sorted(set("".join(calls)) - {"e", "f"}):
+        source = "device" if name in "abg" else "host"
         host.append(f'buf_{name} = pld.alloc_window_buffer(128, memory_source="{source}")')
         host.append(f"{name} = pld.window(buf_{name}, [32], dtype=pl.FP32)")
     for first, second in calls:
-        host.append(f"self.chip({first}, {second}, src, worker=0)")
+        host.append(f"self.chip(src, {first}, {second}, worker=0)")
     dispatches = "\n        ".join(host)
     launch = (
         """with pl.manual_scope():
@@ -475,6 +481,15 @@ def _workspace_program(calls: tuple[str, ...], submit: bool, shared: bool) -> ir
         else """returned = self.forward(y)
         self.kernel(x, returned, src)"""
     )
+    if transfers is None:
+        transfers = f"""
+        s = pld.system.make_session(pld.get_comm_ctx(first))
+        _a, sent_a = pld.tensor.put_async_event(left, 1, src, session=s)
+        {"" if shared else "t = pld.system.make_session(pld.get_comm_ctx(second))"}
+        _b, sent_b = pld.tensor.put_async_event(right, 1, src, session={"s" if shared else "t"})
+        pld.system.wait_event(sent_a)
+        pld.system.wait_event(sent_b)
+        """
     return pl.parse_program(f"""
 @pl.program
 class Before:
@@ -488,71 +503,168 @@ class Before:
                second: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[16], pl.FP32]):
         left = pl.tensor.view(first, [16], offsets=[0])
         right = pl.tensor.view(second, [16], offsets=[16])
-        s = pld.system.make_session(pld.get_comm_ctx(first))
-        _a, event = pld.tensor.put_async_event(left, 1, src, session=s)
-        pld.system.wait_event(event)
-        t = {"s" if shared else "pld.system.make_session(pld.get_comm_ctx(second))"}
-        _b, event = pld.tensor.put_async_event(right, 1, src, session=t)
-        pld.system.wait_event(event)
+{textwrap.indent(textwrap.dedent(transfers), "        ")}
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def chip(self, x: pld.DistributedTensor[[32], pl.FP32],
-             y: pl.InOut[pld.DistributedTensor[[32], pl.FP32]], src: pl.Tensor[[16], pl.FP32]):
+    def chip(self, src: pl.Tensor[[16], pl.FP32], x: pld.DistributedTensor[[32], pl.FP32],
+             y: pl.InOut[pld.DistributedTensor[[32], pl.FP32]]):
         {launch}
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-    def host_orch(self, src: pl.Tensor[[16], pl.FP32], e: pld.DistributedTensor[[32], pl.FP32]):
+    def host_orch(self, src: pl.Tensor[[16], pl.FP32], e: pld.DistributedTensor[[32], pl.FP32],
+                  f: pld.DistributedTensor[[32], pl.FP32]):
         {dispatches}
 """)
 
 
+def _calls_in(program: ir.Program, name: str) -> list[ir.Call | ir.Submit]:
+    calls: list[ir.Call | ir.Submit] = []
+
+    class Collect(ir.IRVisitor):
+        def visit_call(self, op: ir.Call) -> None:
+            calls.append(op)
+            super().visit_call(op)
+
+        def visit_submit(self, op: ir.Submit) -> None:
+            calls.append(op)
+            super().visit_submit(op)
+
+    func = program.get_function(name)
+    assert func is not None
+    Collect().visit_function(func)
+    return calls
+
+
+def _check_workspace_transfers(
+    program: ir.Program, one_session: bool, name: str = "kernel", *, lowered: bool = False
+) -> None:
+    """Both posts must still precede both waits, with the right views and owners."""
+    constructor = ir.get_op("pld.system.make_session").name
+    post = ir.get_op("pld.tile.put_async" if lowered else "pld.tensor.put_async_event").name
+    wait = ir.get_op("pld.system.wait_event").name
+    calls = [call for call in _calls_in(program, name) if call.op.name in (constructor, post, wait)]
+    assert sum(call.op.name == constructor for call in calls) == (1 if one_session else 2)
+    transfers = [call for call in calls if call.op.name != constructor]
+    assert [call.op.name for call in transfers] == [post, post, wait, wait]
+    first, second, wait_a, wait_b = transfers
+    assert not first.args[0].same_as(second.args[0])
+    assert first.args[3].same_as(second.args[3]) == one_session
+    assert not wait_a.args[0].same_as(wait_b.args[0])
+    assert wait_a.args[1].same_as(first.args[3])
+    assert wait_b.args[1].same_as(second.args[3])
+
+
 @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+@pytest.mark.parametrize("shared", [True, False], ids=["explicit", "independent"])
 @pytest.mark.parametrize(
-    "calls, proven",
+    "calls, relation",
     [
-        (("ab",), True),
-        (("ac",), False),
-        (("ab", "cd"), True),  # Different domains per call, one workspace within each pair.
-        (("ab", "ac"), False),
-        (("ac", "ab"), False),  # A later match cannot undo a split.
-        (("ab", "ae"), False),  # A missing binding must participate in the intersection.
-        (("ee",), False),  # Two unknowns cannot establish a workspace.
+        (("ab",), "same"),
+        (("ab", "cd"), "same"),  # Each pair shares a domain, even when the domain varies by call.
+        (("ee",), "same"),  # The second argument aliases the first through forward().
+        (("ac",), "different"),
+        (("ae",), "different"),  # Internal and external allocations are distinct.
+        (("ea",), "different"),
+        (("ab", "ac"), "different"),
+        (("ac", "ab"), "different"),
+        (("ab", "ae"), "different"),
+        (("ef",), "unknown"),
+        (("ab", "ef"), "unknown"),
+        (("ef", "ac"), "different"),  # A proven mismatch takes precedence in either order.
+        (("ac", "ef"), "different"),
     ],
 )
-def test_workspace_proof_across_callers(calls, proven, submit, capfd):
+def test_workspace_proof_across_callers(calls, relation, shared, submit, capfd):
     """All three consumers must agree, even through a returned window and a view."""
     previous = pypto.get_log_level()
     try:
-        pypto.set_log_level(pypto.LogLevel.DEBUG)
-        # Inspect both consumers independently, before post-verification can raise.
+        pypto.set_log_level(pypto.LogLevel.WARN)
+        # Check materialization, verification and context binding independently.
         with passes.PassContext([], passes.VerificationLevel.NONE):
-            program = _lowered(_workspace_program(calls, submit, shared=True))
+            program = _lowered(_workspace_program(calls, submit, shared))
+        warnings = capfd.readouterr().err.count("cannot determine")
+        diagnostics = passes.PropertyVerifierRegistry.verify(_properties(), program)
+        if shared and relation == "different":
+            (diagnostic,) = diagnostics
+            assert "writes a remote destination" in diagnostic.message
+            assert "created at" in diagnostic.message
+            assert diagnostic.span.begin_line > 0
+            assert "different URMA domains" in diagnostic.message
+            with pytest.raises(ValueError, match="different URMA domains"):
+                passes.materialize_dist_tensor_ctx()(program)
+        else:
+            assert not diagnostics
+            passes.materialize_dist_tensor_ctx()(program)
+            if len(calls) == 1 or relation == "same":
+                _check_workspace_transfers(program, one_session=shared or relation == "same")
+        assert warnings == (1 if relation == "unknown" else 0)
+        assert "cannot determine" not in capfd.readouterr().err
     finally:
         pypto.set_log_level(previous)
-    trace = capfd.readouterr().err
-    groups = [
-        int(line.split()[-1])
-        for line in trace.splitlines()
-        if "MaterializeAsyncSessions: kernel." in line and "URMA workspace class" in line
-    ]
-    assert len(groups) == 2
-    assert (groups[0] != 0 and groups[0] == groups[1]) == proven
 
-    # Even a positive proof does not yet authorize sharing. Both checks
-    # retain the construction site and the conflicting transfer's span.
-    reason = "share a proven URMA workspace" if proven else "not proven across all callers"
-    (diagnostic,) = passes.PropertyVerifierRegistry.verify(_properties(), program)
-    assert "writes a remote destination" in diagnostic.message
-    assert "created at" in diagnostic.message
-    assert diagnostic.span.begin_line > 0
-    assert reason in diagnostic.message
-    with pytest.raises(ValueError, match=reason):
-        passes.materialize_dist_tensor_ctx()(program)
 
-    # A legal pair of independent sessions must survive the optimizer.
-    independent = _lowered(_workspace_program(calls, submit, shared=False))
-    assert not passes.PropertyVerifierRegistry.verify(_properties(), independent)
-    passes.materialize_dist_tensor_ctx()(independent)
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_workspace_layout_follows_dispatch(submit, ascend_backend, default_pass_manager):
+    """The same CHIP dispatcher needs two kernel layouts. The third call reuses the second."""
+    program = default_pass_manager.run_passes(_workspace_program(("ac", "bg", "dh"), submit))
+    chips = [call.op.name for call in _calls_in(program, "host_orch") if isinstance(call.op, ir.GlobalVar)]
+    assert len(chips) == 3 and chips[0] != chips[1] == chips[2]
+    for chip, shared in zip(chips, (False, True, True), strict=True):
+        forward, kernel = [call for call in _calls_in(program, chip) if isinstance(call.op, ir.GlobalVar)]
+        assert forward.op.name == "forward"
+        assert isinstance(kernel, ir.Submit) == submit
+        if isinstance(kernel, ir.Submit):
+            assert len(kernel.deps) == 1
+        _check_workspace_transfers(program, shared, kernel.op.name, lowered=True)
+        func = program.get_function(kernel.op.name)
+        assert func is not None
+        mlir = codegen.PTOCodegen().generate(ir.Program([func], func.name, program.span))
+        assert mlir.count("pto.comm.build_urma_session") == (1 if shared else 2)
+        assert mlir.count("func.call @pypto_urma_wait_event") == 2
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_workspace_preserves_per_post_controls(ascend_backend, default_pass_manager):
+    """Keep each PUT's controls when a single physical session serves both windows."""
+    transfers = """
+        s = pld.system.make_session(pld.get_comm_ctx(left))
+        t = pld.system.make_session(pld.get_comm_ctx(right))
+        pld.tensor.put_async_event(
+            left, 1, src, session=s, cqe_policy=pld.UrmaCqePolicy.NoCqe,
+            submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2,
+        )
+        _b, done = pld.tensor.put_async_event(
+            right, 1, src, session=t, cqe_policy=pld.UrmaCqePolicy.Final,
+            submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+        )
+        pld.system.wait_event(done)
+    """
+    program = default_pass_manager.run_passes(_workspace_program(("ab",), False, transfers=transfers))
+    calls = _calls_in(program, "kernel")
+    assert sum(c.op.name == ir.get_op("pld.system.make_session").name for c in calls) == 1
+    first, last = [c for c in calls if c.op.name == ir.get_op("pld.tile.put_async").name]
+    assert first.args[3].same_as(last.args[3])
+    assert first.kwargs["cqe_policy"] == int(pld.UrmaCqePolicy.NoCqe)
+    assert first.kwargs["submit_mode"] == int(pld.AsyncSubmitMode.Defer)
+    assert first.kwargs["batch_size"] == 2
+    assert last.kwargs["cqe_policy"] == int(pld.UrmaCqePolicy.Final)
+    assert last.kwargs["submit_mode"] == int(pld.AsyncSubmitMode.DeferAndSubmit)
+    assert sum(c.op.name == ir.get_op("pld.system.wait_event").name for c in calls) == 1
+
+
+@pytest.mark.parametrize("calls", [("ab",), ("ef",)], ids=["internal", "external"])
+def test_workspace_get_uses_remote_source(calls):
+    transfers = """
+        s = pld.system.make_session(pld.get_comm_ctx(first))
+        dst, received = pld.tensor.get_async_event(src, 1, right, session=s)
+        pld.system.wait_event(received)
+    """
+    program = _lowered(_workspace_program(calls, False, transfers=transfers))
+    assert not passes.PropertyVerifierRegistry.verify(_properties(), program)
+    passes.materialize_dist_tensor_ctx()(program)
+    with pytest.raises(pypto.Error, match="different URMA domains"):
+        _lowered(_workspace_program(("ae",), False, transfers=transfers))
 
 
 if __name__ == "__main__":

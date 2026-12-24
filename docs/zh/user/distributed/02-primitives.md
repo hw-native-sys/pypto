@@ -231,7 +231,9 @@ PUT 使用 `window, sent = pld.tensor.put_async_event(window, peer, src, session
 每次调用返回目标的别名和一个待完成的事件。两端视图必须连续，形状和数据类型相同。
 非单例维度的显式步长必须为行优先 ND 紧密排列的静态步长。
 形状为 `[1, 32]` 的视图允许步长 `[32, 1]` 或 `[64, 1]`。
-本地端可以是普通 GM。在同一 AIV 上，可以为该窗口的不同 peer 和视图复用 session。
+本地端可以是普通 GM。在同一 AIV 上，可以跨 peer 和视图复用 session。
+在 L3 中，同一 URMA 域的窗口即使通过不同 InCore 形参传入，也共用一个 session。
+使用[外部域](03-execution.md)时，请在每次 `worker.submit` 时核对实际绑定。
 
 每个可等待事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
 检查 `pld.system.wait_event(event)` 返回的布尔值。也可以通过

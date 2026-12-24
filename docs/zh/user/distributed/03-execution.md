@@ -475,3 +475,19 @@ with DistributedWorker([prefill, decode]) as worker:
 
 A5 Host 域的异步远端 GET 需要指定 `workspace_engines=("urma",)`，底层运行时要求
 成员从 worker 0 开始连续排列。
+
+### 外部域的 URMA 会话
+
+**在一次 InCore 调用内，每个 AIV 对每个外部 URMA 域只能调用一次 `make_session`，该域的所有远端窗口必须共用这个会话（session）。** 在同一队列组上再次创建 session 可能导致之前的等待失败，即使数据已经到达。
+
+例如，`worker.submit` 传入同一外部设备域中的 `domain.tensor("act")` 和 `domain.tensor("scale")`。在 InCore 函数体内，用同一个 session 提交两笔 PUT，复用源数据前分别检查两次等待结果。
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(act))
+_, sent_act = pld.tensor.put_async_event(act, peer, local_act, session=s)
+_, sent_scale = pld.tensor.put_async_event(scale, peer, local_scale, session=s)
+ok_act = pld.system.wait_event(sent_act)
+ok_scale = pld.system.wait_event(sent_scale)
+```
+
+若两个窗口属于不同域，则分别创建 session。外部域与程序内部分配的域一定不同。编译器无法判定两个外部 HOST 形参是否共域时会给出警告，保留代码中指定的 session 关系。请在每次 `worker.submit` 时核对实际绑定的域。

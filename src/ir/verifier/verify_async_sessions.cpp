@@ -203,21 +203,9 @@ class AsyncSessionsChecker : public IRVisitor {
     }
   }
 
-  /// A URMA transfer's remote endpoint and its session must come from the same window.
-  ///
-  /// GET reads its remote *source* (arg 2); PUT writes its remote *destination* (arg 0). Either
-  /// is addressed through the window's communication domain, so a session built from another
-  /// window would describe the wrong peers. Views, writebacks, tuple elements and callee
-  /// returns all resolve through the same alias walk, so `pl.tensor.view(w, ...)` agrees with
-  /// `w`.
-  ///
-  /// This is the guard on the reuse key `MaterializeAsyncSessions` now uses. The pass merges
-  /// exactly when two sessions resolve to one window, so a merge cannot create a mismatch --
-  /// and if it ever did, this reports it immediately, in window terms, instead of surfacing two
-  /// passes later as a context-identity failure inside `MaterializeDistTensorCtx`.
-  ///
-  /// Weaker than that later check by design: an origin this walk cannot determine is skipped
-  /// rather than rejected, the same "decline, never assert" rule the key follows.
+  /// Compare the PUT destination or GET source with the original session
+  /// window. L3 domain identity can cover multiple window parameters. Missing
+  /// local lineage is checked later when explicit contexts are available.
   void CheckRemoteEndpointMatchesSession(const CallPtr& op) {
     if (!windows_resolved_) return;  // the alias walk bailed; see Verify
     const bool is_put = IsAsyncTransferPut(op);
@@ -241,11 +229,14 @@ class AsyncSessionsChecker : public IRVisitor {
           builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
         return;
       }
+      const auto relation = workspaces_->Compare(func_name_, session.get(), endpoint.get());
+      if (relation == UrmaRelation::Same || relation == UrmaRelation::External) return;
       Report(op, std::string(is_put ? "writes a remote destination " : "reads a remote source ") +
                      Describe(op->args_[is_put ? 0 : 2]) + ", which belongs to distributed tensor " +
                      Describe(endpoint) + ", but its session was built from " + Describe(session) + " (" +
                      definitions_.DescribeSession(op->args_[*session_index]) + ")" +
-                     workspaces_->DescribeMismatch(func_name_, session, endpoint));
+                     (relation == UrmaRelation::Different ? ". The windows belong to different URMA domains"
+                                                          : ""));
     }
   }
 

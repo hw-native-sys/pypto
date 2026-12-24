@@ -16,10 +16,13 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "pypto/core/error.h"
+#include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -28,65 +31,86 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/dist_tensor_alias_utils.h"
+#include "pypto/ir/type.h"
+#include "src/ir/op/distributed/async_transfer.h"
+#include "src/ir/transforms/utils/async_completion.h"
+#include "src/ir/transforms/utils/session_origin.h"
+#include "src/ir/transforms/utils/specialize_urma_layouts.h"
 
 namespace pypto::ir {
 namespace {
 
-using Classes = std::unordered_map<const Var*, size_t>;
-using ProgramClasses = std::unordered_map<std::string, Classes>;
-
-size_t Lookup(const Classes& classes, const Var* identity) {
+UrmaDomain Lookup(const UrmaClasses& classes, const Var* identity) {
   auto it = classes.find(identity);
-  return it == classes.end() ? 0 : it->second;
+  return it == classes.end() ? UrmaDomain{} : it->second;
 }
 
-struct Node;
+class Partition {
+ public:
+  size_t Refine(size_t previous, size_t incoming) {
+    if (!previous || !incoming) return 0;
+    return groups_.try_emplace(std::make_pair(previous, incoming), groups_.size() + 1).first->second;
+  }
 
-struct CallSite {
-  Node* callee;
-  // One entry per distributed formal, including unresolved actuals.
-  std::vector<std::pair<const Var*, const Var*>> bindings;
+ private:
+  std::map<std::pair<size_t, size_t>, size_t> groups_;
 };
 
-struct Node {
-  size_t pending = 0;
-  Classes classes;
-  std::vector<CallSite> calls;
-};
-
-// Refine the callee partition by the caller partition, never by comparing
-// domain IDs across different calls. (a,b) and (c,d) can each share a
-// workspace even if the two calls use different domains. Linear storage,
-// O(N log N) time over actual arguments, without enumerating formal pairs.
-void Intersect(const Classes& caller, const CallSite& call) {
-  auto& classes = call.callee->classes;
+// Compare the arguments *within* each call, then intersect the partitions.
+// One known mismatch splits even the possible partition and stays split
+// through later calls. External uncertainty splits only the exact partition.
+// This takes O(N log N) time without enumerating pairs of parameters.
+void Intersect(const UrmaClasses& caller, const UrmaCallSite& call, UrmaClasses& classes) {
   const bool first = classes.empty();
-  std::map<std::pair<size_t, size_t>, size_t> groups;
+  Partition exact;
+  Partition possible;
   for (const auto& [formal, actual] : call.bindings) {
-    const size_t previous = first ? 1 : Lookup(classes, formal);
-    const size_t incoming = Lookup(caller, actual);
-    if (!previous || !incoming) {
-      classes[formal] = 0;
-      continue;
-    }
-    auto group = groups.try_emplace({previous, incoming}, groups.size() + 1).first;
-    classes[formal] = group->second;
+    const auto previous = first ? UrmaDomain{1, 1, true} : Lookup(classes, formal);
+    const auto incoming = Lookup(caller, actual);
+    classes[formal] = {exact.Refine(previous.exact, incoming.exact),
+                       possible.Refine(previous.possible, incoming.possible),
+                       previous.internal && incoming.internal};
   }
 }
-
-using Graph = std::unordered_map<std::string, Node>;
 
 class CollectCalls : public dist_tensor_alias::DistParamAliasCollector {
  public:
   CollectCalls(const ProgramPtr& program, const UrmaWorkspaces::Plans& plans, const FunctionPtr& func,
-               Graph* graph)
+               UrmaGraph* graph)
       : DistParamAliasCollector(program, &plans, plans.count(func->name_) ? &plans.at(func->name_) : nullptr),
         program_(program),
         plans_(plans),
         graph_(graph),
         caller_((*graph)[func->name_]),
         host_(func->level_ == Level::HOST &&
-              (func->func_type_ == FunctionType::Orchestration || func->role_ == Role::Orchestrator)) {}
+              (func->func_type_ == FunctionType::Orchestration || func->role_ == Role::Orchestrator)),
+        definitions_(func->body_) {
+    if (!host_ || !plans.count(func->name_)) return;
+    const auto& plan = plans.at(func->name_);
+    // Repeated uses of one external parameter are aliases. Distinct external
+    // parameters can be bound to the same worker domain at submission time.
+    for (size_t index : plan.dist_param_indices) {
+      const auto& key = plan.param_to_ctx.at(func->params_[index].get());
+      caller_.classes[key.get()] = {++domain_, 1, false};
+    }
+  }
+
+  void Collect(const StmtPtr& body) {
+    VisitStmt(body);
+    // SessionOrigins caches the origins of all definitions on its first
+    // query. Populate even the later window aliases before making that query.
+    SessionOrigins origins(&definitions_, [this](const ExprPtr& arg) { return ResolveCtx(arg); });
+    for (const auto& ctor : constructors_) {
+      if (auto origin = origins.Of(ctor)) caller_.constructors.push_back(origin.get());
+    }
+    if (!unstable_.empty()) {
+      for (auto& call : caller_.calls) {
+        for (auto& binding : call.bindings) {
+          if (unstable_.count(binding.actual)) binding.actual = nullptr;
+        }
+      }
+    }
+  }
 
  protected:
   void VisitStmt_(const CommDomainScopeStmtPtr& op) override {
@@ -95,8 +119,8 @@ class CollectCalls : public dist_tensor_alias::DistParamAliasCollector {
       const size_t group = urma ? ++domain_ : 0;
       for (const auto& slot : op->slots_) {
         if (!slot || !slot->base_) continue;
-        auto [it, unique] = caller_.classes.emplace(slot->base_.get(), group);
-        if (!unique) it->second = 0;  // Ambiguous allocation ownership.
+        auto [it, unique] = caller_.classes.emplace(slot->base_.get(), UrmaDomain{group, group, urma});
+        if (!unique) it->second = {};  // Ambiguous allocation ownership.
       }
     }
     IRVisitor::VisitStmt_(op);
@@ -108,27 +132,52 @@ class CollectCalls : public dist_tensor_alias::DistParamAliasCollector {
     auto call = As<Call>(op->value_);
     if (host_ && IsOp(call, "pld.tensor.window") && !call->args_.empty() && op->var_) {
       auto base = AsVarLike(call->args_.front());
-      if (base && Lookup(caller_.classes, base.get())) alias_to_ctx[op->var_.get()] = base;
+      if (base && Lookup(caller_.classes, base.get()).exact) alias_to_ctx[op->var_.get()] = base;
+    }
+    if (IsOp(call, "pld.system.make_session") &&
+        call->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA)) {
+      constructors_.push_back(call);
     }
     DistParamAliasCollector::VisitStmt_(op);
   }
 
-  // The ordinary alias walk optimistically retains a carry's initial value
-  // when the backedge is unknown. Walk the loop without seeding those aliases.
-  void VisitStmt_(const ForStmtPtr& op) override { VisitLoopStmt_(op); }
-  void VisitStmt_(const WhileStmtPtr& op) override { VisitLoopStmt_(op); }
+  void VisitStmt_(const ForStmtPtr& op) override { VisitLoop(op); }
+  void VisitStmt_(const WhileStmtPtr& op) override { VisitLoop(op); }
 
   void VisitExpr_(const CallPtr& op) override {
-    Record(op->op_, op->args_);
+    if (IsAsyncEventTransfer(op) && op->args_.size() >= 4) {
+      const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
+      if (IsOp(builder, "pld.system.make_session") &&
+          builder->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA)) {
+        if (auto endpoint = ResolveCtx(op->args_[IsAsyncTransferPut(op) ? 0 : 2])) {
+          caller_.endpoints.push_back(endpoint.get());
+        }
+      }
+    }
+    Record(op.get(), op->op_, op->args_);
     IRVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const SubmitPtr& op) override {
-    Record(op->op_, op->args_);
+    Record(op.get(), op->op_, op->args_);
     IRVisitor::VisitExpr_(op);
   }
 
  private:
-  void Record(const OpPtr& op, const std::vector<ExprPtr>& args) {
+  template <typename Loop>
+  void VisitLoop(const Loop& loop) {
+    // The alias collector rejects different backedges, but permits unknown
+    // yields. Do not let an unresolved yield justify later-iteration sharing.
+    DistParamAliasCollector::VisitStmt_(loop);
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      const auto& arg = loop->iter_args_[i];
+      if (!arg || !IsA<DistributedTensorType>(arg->GetType())) continue;
+      if (auto seed = ResolveCtx(arg); seed && !ResolveCtx(loop->body_->yield_values_[i])) {
+        unstable_.insert(seed.get());
+      }
+    }
+  }
+
+  void Record(const Expr* expr, const OpPtr& op, const std::vector<ExprPtr>& args) {
     auto global = As<GlobalVar>(op);
     if (!global) return;
     auto it = plans_.find(global->name_);
@@ -141,39 +190,64 @@ class CollectCalls : public dist_tensor_alias::DistParamAliasCollector {
     // A missing argument blocks the callee just like a recursive dependency.
     // Never infer a class from only the complete subset of its callers.
     if (plan.dist_param_indices.back() >= args.size()) return;
-    CallSite call{&target, {}};
+    UrmaCallSite call{expr, global->name_, {}};
     for (size_t i : plan.dist_param_indices) {
       const auto& formal = plan.param_to_ctx.at(callee->params_[i].get());
-      call.bindings.emplace_back(formal.get(), ResolveCtx(args[i]).get());
+      call.bindings.push_back({formal.get(), ResolveCtx(args[i]).get()});
     }
     caller_.calls.push_back(std::move(call));
   }
 
   const ProgramPtr& program_;
   const UrmaWorkspaces::Plans& plans_;
-  Graph* graph_;
-  Node& caller_;
+  UrmaGraph* graph_;
+  UrmaNode& caller_;
   bool host_;
-  size_t domain_ = 0;
+  size_t domain_ = 1;  // The possible partition reserves 1 for external domains.
+  AsyncHandleDefinitions definitions_;
+  std::vector<CallPtr> constructors_;
+  std::unordered_set<const Var*> unstable_;
 };
 
-ProgramClasses Analyze(const ProgramPtr& program, const UrmaWorkspaces::Plans& plans) {
-  Graph graph;
+}  // namespace
+
+UrmaGraph& UrmaWorkspaces::Graph() {
+  if (graph_) return *graph_;
+  auto& graph = graph_.emplace();
+  // Standalone kernels have no L3 bindings. Their window identity checks
+  // require neither a whole-program alias walk nor layout specialization.
+  if (std::none_of(program_->functions_.begin(), program_->functions_.end(),
+                   [](const auto& entry) { return entry.second && entry.second->level_ == Level::HOST; })) {
+    return graph;
+  }
   try {
-    for (const auto& [gv, func] : program->functions_) {
+    for (const auto& [gv, func] : program_->functions_) {
       if (!func || !func->body_) continue;
-      CollectCalls collector(program, plans, func, &graph);
-      collector.VisitStmt(func->body_);
+      CollectCalls collector(program_, plans_, func, &graph);
+      collector.Collect(func->body_);
     }
   } catch (const pypto::ValueError&) {
-    // Unsupported alias joins are diagnosed by the owning pass. In particular,
-    // never propagate a partial graph or throw from the property verifier.
-    return {};
+    // The owning pass diagnoses unsupported alias joins. Never use a partial graph.
+    graph.clear();
   }
+  return graph;
+}
 
-  // Process each call once. External roots have no seed. A cycle (and
-  // anything depending on it) never reaches zero and exports no proof.
-  std::vector<Node*> ready;
+ProgramPtr UrmaWorkspaces::Specialize() {
+  auto specialized = SpecializeUrmaLayouts(program_, Graph());
+  if (specialized != program_) {
+    // The caller refreshes the plans for cloned parameters before querying us.
+    graph_.reset();
+    resolved_ = false;
+    program_ = specialized;
+  }
+  return specialized;
+}
+
+const UrmaGraph& UrmaWorkspaces::Resolve() {
+  auto& graph = Graph();
+  if (resolved_) return graph;
+  std::vector<UrmaNode*> ready;
   for (auto& [name, node] : graph) {
     if (!node.pending) ready.push_back(&node);
   }
@@ -181,33 +255,69 @@ ProgramClasses Analyze(const ProgramPtr& program, const UrmaWorkspaces::Plans& p
     const auto* caller = ready.back();
     ready.pop_back();
     for (const auto& call : caller->calls) {
-      Intersect(caller->classes, call);
-      if (--call.callee->pending == 0) ready.push_back(call.callee);
+      auto& callee = graph.at(call.callee);
+      Intersect(caller->classes, call, callee.classes);
+      if (--callee.pending == 0) ready.push_back(&callee);
     }
   }
-  ProgramClasses result;
+  // A missing argument or cycle leaves the class incomplete.
   for (auto& [name, node] : graph) {
-    if (!node.pending) result.emplace(name, std::move(node.classes));
+    if (node.pending) node.classes.clear();
   }
-  return result;
+  resolved_ = true;
+  return graph;
 }
 
-}  // namespace
+UrmaDomain UrmaWorkspaces::DomainOf(const std::string& function, const Var* window) {
+  const auto& graph = Resolve();
+  auto it = graph.find(function);
+  return it == graph.end() ? UrmaDomain{} : Lookup(it->second.classes, window);
+}
 
 size_t UrmaWorkspaces::ClassOf(const std::string& function, const Var* window) {
-  if (!classes_) classes_ = Analyze(program_, plans_);
-  auto it = classes_->find(function);
-  return it == classes_->end() ? 0 : Lookup(it->second, window);
+  return DomainOf(function, window).exact;
 }
 
-std::string UrmaWorkspaces::DescribeMismatch(const std::string& function, const VarPtr& session,
-                                             const VarPtr& endpoint) {
-  if (!session || !endpoint) return {};
-  const size_t group = ClassOf(function, session.get());
-  if (group && group == ClassOf(function, endpoint.get())) {
-    return ". These windows share a proven URMA workspace, but cross-window session reuse is disabled";
+bool UrmaWorkspaces::IsInternal(const std::string& function, const Var* window) {
+  return DomainOf(function, window).internal;
+}
+
+UrmaRelation UrmaWorkspaces::Compare(const std::string& function, const Var* session, const Var* endpoint) {
+  if (!session || !endpoint) return UrmaRelation::Unresolved;
+  if (session == endpoint) return UrmaRelation::Same;
+  const auto a = DomainOf(function, session);
+  const auto b = DomainOf(function, endpoint);
+  if (!a.exact || !b.exact) return UrmaRelation::Unresolved;
+  if (a.exact == b.exact) return UrmaRelation::Same;
+  return a.possible == b.possible ? UrmaRelation::External : UrmaRelation::Different;
+}
+
+void UrmaWorkspaces::WarnExternalBindings() {
+  const auto& graph = Resolve();
+  // Emit once per ambiguous group during materialization. Both the verifier
+  // and the context pass can then apply the rule silently, even on replay.
+  if (graph.empty()) return;
+  for (const auto& [gv, func] : program_->functions_) {
+    if (!func) continue;
+    const auto& name = func->name_;
+    auto entry = graph.find(name);
+    if (entry == graph.end() || entry->second.constructors.empty()) continue;
+    const auto& node = entry->second;
+    std::unordered_map<size_t, const Var*> first;
+    auto inspect = [&](const Var* window) {
+      const auto domain = Lookup(node.classes, window);
+      if (!domain.possible || domain.internal) return;
+      auto [it, inserted] = first.emplace(domain.possible, window);
+      if (inserted || !it->second || Lookup(node.classes, it->second).exact == domain.exact) return;
+      LOG_WARN << "MaterializeAsyncSessions: cannot determine whether external L3 windows '"
+               << it->second->name_hint_ << "' and '" << window->name_hint_ << "' in '" << name
+               << "' share a URMA domain. For each InCore invocation use one make_session per "
+                  "external domain on each AIV. Check the bindings at worker.submit.";
+      it->second = nullptr;
+    };
+    for (auto* window : node.constructors) inspect(window);
+    for (auto* window : node.endpoints) inspect(window);
   }
-  return ". A shared URMA workspace is not proven across all callers";
 }
 
 }  // namespace pypto::ir
