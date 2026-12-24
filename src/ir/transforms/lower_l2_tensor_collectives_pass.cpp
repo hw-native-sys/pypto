@@ -400,7 +400,10 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
     const auto& package = OpRegistry::GetInstance().GetEntry(builtin).GetTemplateDir();
     INTERNAL_CHECK_SPAN(package.has_value(), call->span_) << builtin << " declares no template_dir";
     std::vector<std::pair<std::string, std::string>> vars{{"dtype_cpp", element.ToCTypeString()}};
-    if (!ring) vars.emplace_back("reduce_inst", op.instruction);
+    if (!ring) {
+      vars.emplace_back("reduce_inst", op.instruction);
+      vars.emplace_back("tile_elements", std::to_string(kDefaultCollectiveTileElements));
+    }
     BuiltinKernelSpec spec{
         std::string(ring ? "__builtin_allreduce_ring__" : "__builtin_allreduce__") + op.suffix + "__" +
             element.ToString(),

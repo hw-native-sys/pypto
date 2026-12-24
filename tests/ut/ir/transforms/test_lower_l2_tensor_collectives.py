@@ -836,7 +836,7 @@ def test_chip_allreduce_reuses_kernel_across_launch_widths():
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.collectives.allreduce",
-                    "builtin_template_vars": "dtype_cpp=half,reduce_inst=TMAX",
+                    "builtin_template_vars": "dtype_cpp=half,reduce_inst=TMAX,tile_elements=256",
                     "require_contiguous_operands": True,
                 }
             )

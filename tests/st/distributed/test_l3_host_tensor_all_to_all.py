@@ -54,11 +54,11 @@ def _expected_all_to_all(inputs: torch.Tensor) -> torch.Tensor:
     return inputs.permute(1, 0, 2)
 
 
-def _make_rank_inputs(n_ranks: int, round_offset: float = 0.0) -> torch.Tensor:
+def _make_rank_inputs(n_ranks: int, round_offset: float = 0.0, *, size: int = SIZE) -> torch.Tensor:
     """Each rank r fills input[r, d, j] = r * 1000 + d * 100 + j (+ round_offset)."""
     r = torch.arange(n_ranks, dtype=torch.float32).view(-1, 1, 1)
     d = torch.arange(n_ranks, dtype=torch.float32).view(1, -1, 1)
-    j = torch.arange(SIZE, dtype=torch.float32).view(1, 1, -1)
+    j = torch.arange(size, dtype=torch.float32).view(1, 1, -1)
     return round_offset + r * 1000 + d * 100 + j
 
 
@@ -128,7 +128,7 @@ class HostTensorAllToAll:
         return outputs
 
 
-def _build_host_all_to_all_signal_reuse_program():
+def _build_host_all_to_all_signal_reuse_program(size: int):
     """Host all_to_all reusing ONE signal buffer across 2 back-to-back calls.
 
     The self-clearing epilogue restores the AtomicAdd(+1) cells to 0 after each
@@ -136,75 +136,77 @@ def _build_host_all_to_all_signal_reuse_program():
     satisfied cell.
     """
     ROUNDS = 2
+    # Align local staging to 32 bytes while keeping the transferred row exact.
+    stage_cols = (size + 7) // 8 * 8
 
     @pl.program
     class HostTensorAllToAllSignalReuse:
         @pl.function(type=pl.FunctionType.InCore)
         def stage_step(
             self,
-            inp: pl.Tensor[[NR, SIZE], pl.FP32],
-            stage: pl.Out[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
+            inp: pl.Tensor[[NR, size], pl.FP32],
+            stage: pl.Out[pld.DistributedTensor[[NR, size], pl.FP32]],
         ):
             for dest in pl.range(NR):
-                chunk = pl.load(inp, [dest, 0], [1, SIZE])
+                chunk = pl.load(inp, [dest, 0], [1, stage_cols], valid_shape=[1, size])
                 stage = pl.store(chunk, [dest, 0], stage)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def stage_orch(
             self,
-            inp: pl.Tensor[[NR, SIZE], pl.FP32],
-            stage: pl.Out[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
+            inp: pl.Tensor[[NR, size], pl.FP32],
+            stage: pl.Out[pld.DistributedTensor[[NR, size], pl.FP32]],
         ):
             self.stage_step(inp, stage)
 
         @pl.function(type=pl.FunctionType.InCore)
         def consume_step(
             self,
-            data: pld.DistributedTensor[[NR, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
-        ) -> pl.Tensor[[NR, SIZE], pl.FP32]:
+            data: pld.DistributedTensor[[NR, size], pl.FP32],
+            out: pl.Out[pl.Tensor[[NR, size], pl.FP32]],
+        ) -> pl.Tensor[[NR, size], pl.FP32]:
             for src in pl.range(NR):
-                row = pl.load(data, [src, 0], [1, SIZE])
+                row = pl.load(data, [src, 0], [1, stage_cols], valid_shape=[1, size])
                 out = pl.store(row, [src, 0], out)
             return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def consume_orch(
             self,
-            data: pld.DistributedTensor[[NR, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
-        ) -> pl.Tensor[[NR, SIZE], pl.FP32]:
+            data: pld.DistributedTensor[[NR, size], pl.FP32],
+            out: pl.Out[pl.Tensor[[NR, size], pl.FP32]],
+        ) -> pl.Tensor[[NR, size], pl.FP32]:
             return self.consume_step(data, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
             self,
-            inputs: pl.Tensor[[ROUNDS, NR, NR, SIZE], pl.FP32],
-            outputs: pl.Out[pl.Tensor[[ROUNDS, NR, NR, SIZE], pl.FP32]],
-        ) -> pl.Tensor[[ROUNDS, NR, NR, SIZE], pl.FP32]:
-            stage_buf_1 = pld.alloc_window_buffer(pld.world_size() * SIZE * pl.FP32.get_byte())
-            stage_buf_2 = pld.alloc_window_buffer(pld.world_size() * SIZE * pl.FP32.get_byte())
-            data_buf_1 = pld.alloc_window_buffer(pld.world_size() * SIZE * pl.FP32.get_byte())
-            data_buf_2 = pld.alloc_window_buffer(pld.world_size() * SIZE * pl.FP32.get_byte())
+            inputs: pl.Tensor[[ROUNDS, NR, NR, size], pl.FP32],
+            outputs: pl.Out[pl.Tensor[[ROUNDS, NR, NR, size], pl.FP32]],
+        ) -> pl.Tensor[[ROUNDS, NR, NR, size], pl.FP32]:
+            stage_buf_1 = pld.alloc_window_buffer(pld.world_size() * size * pl.FP32.get_byte())
+            stage_buf_2 = pld.alloc_window_buffer(pld.world_size() * size * pl.FP32.get_byte())
+            data_buf_1 = pld.alloc_window_buffer(pld.world_size() * size * pl.FP32.get_byte())
+            data_buf_2 = pld.alloc_window_buffer(pld.world_size() * size * pl.FP32.get_byte())
             signal_buf = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
             signal = pld.window(signal_buf, [pld.world_size()], dtype=pl.INT32)
 
             # Round 1 — distinct stage/data windows per round, ONE shared signal.
             for r in pl.range(pld.world_size()):
-                stage = pld.window(stage_buf_1, [pld.world_size(), SIZE], dtype=pl.FP32)
+                stage = pld.window(stage_buf_1, [pld.world_size(), size], dtype=pl.FP32)
                 self.stage_orch(inputs[0, r], stage, device=r)
-            stage = pld.window(stage_buf_1, [pld.world_size(), SIZE], dtype=pl.FP32)
-            data = pld.window(data_buf_1, [pld.world_size(), SIZE], dtype=pl.FP32)
+            stage = pld.window(stage_buf_1, [pld.world_size(), size], dtype=pl.FP32)
+            data = pld.window(data_buf_1, [pld.world_size(), size], dtype=pl.FP32)
             data = pld.tensor.all_to_all(stage, data, signal)
             for r in pl.range(pld.world_size()):
                 self.consume_orch(data, outputs[0, r], device=r)
 
             # Round 2 — reuse the same signal.
             for r in pl.range(pld.world_size()):
-                stage = pld.window(stage_buf_2, [pld.world_size(), SIZE], dtype=pl.FP32)
+                stage = pld.window(stage_buf_2, [pld.world_size(), size], dtype=pl.FP32)
                 self.stage_orch(inputs[1, r], stage, device=r)
-            stage = pld.window(stage_buf_2, [pld.world_size(), SIZE], dtype=pl.FP32)
-            data = pld.window(data_buf_2, [pld.world_size(), SIZE], dtype=pl.FP32)
+            stage = pld.window(stage_buf_2, [pld.world_size(), size], dtype=pl.FP32)
+            data = pld.window(data_buf_2, [pld.world_size(), size], dtype=pl.FP32)
             data = pld.tensor.all_to_all(stage, data, signal)
             for r in pl.range(pld.world_size()):
                 self.consume_orch(data, outputs[1, r], device=r)
@@ -234,21 +236,25 @@ def _make_all_to_all_param(n_ranks: int) -> Any:
     )
 
 
-def _make_all_to_all_reuse_param(n_ranks: int) -> Any:
+def _make_all_to_all_reuse_param(n_ranks: int, size: int = SIZE) -> Any:
     rounds = 2
+    suffix = "" if size == SIZE else f"_width_{size}"
     return pytest.param(
         st.case(
-            _build_host_all_to_all_signal_reuse_program,
-            name=f"l3_host_all_to_all_signal_reuse_p{n_ranks}",
+            lambda: _build_host_all_to_all_signal_reuse_program(size),
+            name=f"l3_host_all_to_all_signal_reuse_p{n_ranks}{suffix}",
             inputs={
                 "inputs": st.tensor(
-                    (rounds, n_ranks, n_ranks, SIZE),
+                    (rounds, n_ranks, n_ranks, size),
                     pl.FP32,
                     init=lambda: torch.stack(
-                        [_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)]
+                        [
+                            _make_rank_inputs(n_ranks, round_offset=rd * 10000.0, size=size)
+                            for rd in range(rounds)
+                        ]
                     ),
                 ),
-                "outputs": st.zeros((rounds, n_ranks, n_ranks, SIZE), pl.FP32),
+                "outputs": st.zeros((rounds, n_ranks, n_ranks, size), pl.FP32),
             },
             golden=lambda t: torch.stack(
                 [_expected_all_to_all(t["inputs"][rd]) for rd in range(t["inputs"].shape[0])]
@@ -256,7 +262,7 @@ def _make_all_to_all_reuse_param(n_ranks: int) -> Any:
             atol=1e-8,
         ),
         marks=pytest.mark.multi_card(n_ranks),
-        id=str(n_ranks),
+        id=f"{n_ranks}{suffix}",
     )
 
 
@@ -281,6 +287,15 @@ class TestL3HostTensorAllToAll:
 
         variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.all_to_all__fp32"
         assert variant_dir.is_dir()
+
+    @st.cases(
+        _make_all_to_all_reuse_param(2, 16383),
+        _make_all_to_all_reuse_param(4, 16384),
+        _make_all_to_all_reuse_param(2, 16385),
+    )
+    def test_host_tensor_all_to_all_transfer_boundary(self, case_run):
+        """Reuse the signal below, at and one element past two 8,192-element transfers."""
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":
