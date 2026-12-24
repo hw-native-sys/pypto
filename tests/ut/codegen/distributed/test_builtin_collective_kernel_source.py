@@ -326,6 +326,16 @@ def _chip_orchestration_sources(output_dir) -> str:
     return "\n".join(s.read_text() for s in orchestration)
 
 
+def _assert_mesh_read_done_order(source: str) -> None:
+    # MTE2/V flags cannot delay the scalar notification that lets peers overwrite the chunk.
+    load = source.index("TLOAD(recv_tile, remote_g);")
+    reduced = source.index("wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);", load)
+    wait = source.index("TWAIT(sig, read_done_expected,", reduced)
+    before_notify, notify = source[reduced:wait].split("for (int peer = 0;", 1)
+    assert "pipe_barrier(PIPE_ALL);" in [line.strip() for line in before_notify.splitlines()]
+    assert "pto::comm::TNOTIFY(sig, static_cast<int32_t>(1), pto::comm::NotifyOp::AtomicAdd);" in notify
+
+
 @pytest.mark.parametrize(
     ("mode", "dtype", "op", "suffix", "instruction"),
     [
@@ -377,6 +387,8 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
     source = chip.read_text()
     assert source == _sole_file(host / "kernels" / "aiv", "*.cpp").read_text()
     assert f"{instruction}(" in source
+    if mode == "mesh":
+        _assert_mesh_read_done_order(source)
     assert "comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[2])" in source
     assert "signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[3])" in source
     assert "static_cast<int>(comm_ctx->rankNum)" in source
