@@ -66,7 +66,7 @@ comm-domain scope 带有显式 device 列表，则生成 `SeqStmts`；否则生�
 
 每个生成的 builtin call 携带来源 `pld.tensor.*` 调用中 collective 特定的
 参数和 kwarg 属性。窗口绑定的 INOUT tensor 原样传递；标量 kwarg 值
-（`op`、`root`、`dtype`，以及 allreduce、broadcast、reduce_scatter 的 `core_num`）转发给 builtin。
+（`op`、`root`、`dtype`，以及 allreduce、broadcast、reduce_scatter、allgather、all_to_all 的 `core_num`）转发给 builtin。
 `all_to_all_v` 的 `MAX_RECV` 不是 lowering 时的属性：HOST 内核在入口把它推导为
 `target.shape[0] / nranks`（运行时通信域大小），因此不再需要按 `MAX_RECV`
 进行代码生成的 variant 混入，块布局也始终与实际运行的设备数一致。
@@ -132,6 +132,18 @@ block-indexed 多核 launch。它们的 `core_num` 同样被转发：rank-1 sign
 拒绝，而不是挂死。InCore 调用必须保持 `core_num == 1`；位于多 block `pl.spmd`
 launch 中的 InCore collective 会被 `LowerCompositeOps` 在编译期拒绝。多核请使用
 HOST `core_num` 路径或 managed CHIP/L2 rail。
+
+`pld.tensor.allgather` 与 `pld.tensor.all_to_all`同样引入 `core_num`
+HOST builtin 开关，但**分区轴不同**。broadcast / reduce_scatter 的 block 按
+data-row 的 tile 范围分区，而 allgather / all_to_all 的 block 按**目的端 peer 范围**
+分区：`active_blocks = min(block_num, signal_stride)` 中的 block `b` 拥有
+peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)`，仅向其切片内
+的对端推送。当 `NR % active_blocks != 0` 时切片大小可以不等，self-push 由含有
+`my_rank` 的切片所对应的 block 处理。barrier 采用对称 per-block 拓扑：block `b`
+在每个对端的 lane `[r, b]` 发布，并在本地 `[peer, b]` 上等待；跨 blocks
+`0..active_blocks-1` 的聚合证明"每个 rank 的每个 block 均已完成"，所以每个
+对端都已收到每个 rank 的分块。signal 形状与 InCore 约束与其他多核 host
+collective 相同。
 
 Ring allreduce 使用形状为 `[2*NR-1, NR*S]` 的二维 INT32 信号。每个 block 独占
 `NR` 列，因此 `S >= core_num`。原有单核形状 `[2*NR-1, NR]` 仍有效。
@@ -204,3 +216,13 @@ signal 可复用（对自清理的 host builtin 而言）：这些 kernel 会在
 
 `pld.tensor.indexed_all_to_all_v` 仅支持 L2 编排，直接在 HOST 编排器中调用
 会在窗口解析之前被拒绝。
+
+## HOST 多核 allgather 分区
+
+`core_num` 选择 HOST allgather builtin 使用的 AIV block 数。与 broadcast / reduce_scatter 的 block 按 data-row 的 tile 范围分区不同，allgather 的 block 按**目的端 peer 范围**分区：`active_blocks = min(block_num, signal_stride)` 中的 block `b` 拥有 peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)`，仅向其切片内的对端推送本 rank 的分块。当 `NR % active_blocks != 0` 时切片大小可以不等，"包含自身（HCCL identity）" 的 push 自然归属于含有 `my_rank` 的切片所对应的 block。barrier 采用对称 per-block 拓扑：block `b` 在每个对端的 lane `[r, b]` 发布，并在本地 `[peer, b]` 上等待每个对端；跨 blocks `0..active_blocks-1` 的聚合证明"每个 rank 的每个 block 均已完成"。`core_num` 必须是正的编译期 int，且不超过所配置 backend 的 AIV 核数。InCore 调用必须保持 `core_num == 1`；位于多 block `pl.spmd` launch 中的 InCore collective 会被 `LowerCompositeOps` 在编译期拒绝。
+
+InCore 下降在一点上比推导器更严格：其屏障按 rank 索引一格，因此要求 `signal`
+为二维 `[NR, 1]`（`ValidateMeshSignalShape`）。所以 `[NR, 1]` 同时满足两条路径，
+而一维 `[NR]` 仅适用于 HOST。Ring `allreduce` 要求信号形状为 `[2*NR-1, NR*S]`，其中包含最后的返回屏障行。
+对于所有支持的 `NR >= 2`，该行数都超过 HOST 和 InCore 两条路径上 allgather 要求的 `NR` 行。
+即使只有两个 rank，单 block 的 ring 也需要 `[3, 2]`，因此必须使用独立的信号。

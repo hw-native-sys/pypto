@@ -72,8 +72,8 @@ pld.system.world_size()` loop.
 Each generated builtin call carries the collective-specific args and kwarg
 attributes from the source `pld.tensor.*` call.  Window-bound INOUT tensors
 are threaded through as-is; scalar kwarg values (`op`, `root`, `dtype`, and the
-`core_num` of allreduce, broadcast, and reduce_scatter) are forwarded to the
-builtin. `all_to_all_v`'s
+`core_num` of allreduce, broadcast, reduce_scatter, allgather, and all_to_all)
+are forwarded to the builtin. `all_to_all_v`'s
 `MAX_RECV` is not a lowering-time attribute: the HOST kernel derives it at
 entry as `target.shape[0] / nranks` (the runtime comm-domain size), so no
 per-`MAX_RECV` codegen variant mangling is needed and the block layout stays
@@ -148,6 +148,20 @@ allreduce: an over-subscribed launch is rejected before it can be admitted and
 hang. InCore calls must keep `core_num == 1`; an InCore collective inside a
 multi-block `pl.spmd` launch is rejected by `LowerCompositeOps` at compile time.
 Use the HOST `core_num` path or the managed CHIP/L2 rail for multi-core.
+
+`pld.tensor.allgather` and `pld.tensor.all_to_all` add the same
+`core_num` HOST-builtin knob with a different **partition axis**. Where
+broadcast / reduce_scatter blocks partition the data-row tile range, allgather /
+all_to_all blocks partition the **destination peer range**: block `b` of
+`active_blocks = min(block_num, signal_stride)` owns peers
+`[b * NR / active_blocks, (b + 1) * NR / active_blocks)` and pushes to only
+those peers. Slices may be of unequal size when `NR % active_blocks != 0`, with
+self-push owned by whichever slice contains `my_rank`. The barrier is
+symmetric per-block: block `b` publishes on every peer's lane
+`[r, b]` and waits on local `[peer, b]`; the aggregate across blocks
+`0..active_blocks-1` proves every rank's every block has completed, so
+every peer has received every rank's chunk. Signal-shape and InCore
+restrictions are the same as the other multicore host collectives.
 
 Ring allreduce uses a rank-2 INT32 signal shaped `[2*NR-1, NR*S]`.
 Each block owns `NR` columns, so `S >= core_num`. The one-block shape
@@ -238,3 +252,31 @@ shape.
 
 `pld.tensor.indexed_all_to_all_v` supports L2 orchestration only. Calls directly
 from a HOST orchestrator are rejected before window resolution.
+
+## HOST multi-core allgather partition
+
+`core_num` selects the number of AIV blocks the HOST allgather builtin uses.
+Unlike the broadcast / reduce_scatter builtins — whose blocks partition the
+data-row tile range — allgather's blocks partition the **destination peer
+range**: block `b` of `active_blocks = min(block_num, signal_stride)` owns
+peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)` and pushes this
+rank's chunk into those peers' `target[my_rank, :]`. Slices may be of unequal
+size when `NR % active_blocks != 0`, with the "include self (HCCL identity)"
+push naturally owned by whichever slice contains `my_rank`.
+
+The barrier is symmetric per-block: block `b` publishes on every peer's lane
+`[r, b]` and waits on local `[peer, b]` for every peer; the aggregate across
+blocks `0..active_blocks-1` is "every rank's every block has completed".
+
+`core_num` must be a positive compile-time int no larger than the configured
+backend's AIV core count. InCore calls must keep `core_num == 1`; an InCore
+collective inside a multi-block `pl.spmd` launch is rejected by
+`LowerCompositeOps` at compile time.
+
+The InCore lowering is stricter than the deducer on one point: its barrier
+indexes one cell per rank, so it requires `signal` to be 2D `[NR, 1]`
+(`ValidateMeshSignalShape`). A `[NR, 1]` signal therefore satisfies both paths,
+while a rank-one `[NR]` signal is HOST-only. Ring `allreduce` requires
+`[2*NR-1, NR*S]`, including the final return-barrier row. For every supported
+`NR >= 2`, this exceeds the `NR` rows required by allgather on both paths.
+Use separate signals even for two ranks, where the one-block ring needs `[3, 2]`.

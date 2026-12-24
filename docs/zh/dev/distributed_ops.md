@@ -222,7 +222,7 @@ cell 上 —— set 可能会覆盖已经被推高的计数器。
 
 | 约束 | 原因 |
 | ---- | ---- |
-| 同一个 signal 不能在 mesh（`[NR, 1]`）和 ring（`[2*(NR-1), NR]`）allreduce 之间共享 | mesh 寻址 `[rank, 0]`；ring 寻址 `[row, rank]` —— 形状不匹配，在降级时检查 |
+| 同一个 signal 不能在 mesh（`[NR, 1]`）和 ring（`[2*NR-1, NR*S]`）allreduce 之间共享 | mesh 寻址 `[rank, 0]`；ring 寻址 `[row, rank]` —— 形状不匹配，在降级时检查 |
 | 调用在中途被中止（错误/超时）会留下 signal 为非零 | 确认未完成的任务已停止后，重新建域再复用信号 |
 
 由于协议是调用局部的，InCore 集合通信支持 rank 间一致执行的 `for` / `while` /
@@ -671,20 +671,37 @@ target_sched = pld.tensor.allgather(x_sched, target_sched, signal_sched, engine=
 target_ms = pld.tensor.allgather(x_ms, target_ms, signal_ms, engine=pld.CommEngine.CCU_MS)
 ```
 
+HOST 路径同时接受 `core_num` 关键字（默认 `1`）；见下方 **HOST 多核** 语义，介绍其激活的按目的端 peer 切片分区协议。
+
+```text
+pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default,
+                     core_num: int = 1) -> DistributedTensorType(target)
+```
+
 每个 rank 提供一行 `[1, SIZE]`。调用返回绑定到窗口的 `DistributedTensor` 目标张量，其中按 rank 顺序存放全部 `NR` 行。输入和目标使用独立缓冲区可避免跨 rank 数据竞争。
 
 | 引擎与执行层级 | 输入 | 必传 INT32 信号窗口 | 搬运方式 |
 | -------------- | ---- | ------------------- | -------- |
-| `Default`，HOST | DistributedTensor 暂存窗口 | `[NR]` 或 `[NR, 1]` | 内建算子将本地行推送到各对端 |
+| `Default`，HOST | DistributedTensor 暂存窗口 | `core_num == 1` 时为 `[NR]`，否则为 `[NR, signal_stride]` 且 `signal_stride >= core_num` | 内建算子将本地行推送到各对端；`core_num > 1` 时按目的端 peer 范围分区 |
 | `Default`，InCore | 本地 Tensor | `[NR, 1]` | `pld.tile.put` 写入各对端的第 `my_rank` 行，随后执行屏障并清理信号 |
 | `CCU_SCHED`，CHIP | BF16 DistributedTensor 窗口 | `[NR, 1]` | CCU 直接写入对端 HBM |
 | `CCU_MS`，CHIP | BF16 DistributedTensor 窗口 | `[NR, 1]` | CCU 经 MS 暂存后写入对端 HBM |
 
 **CCU 通信域。** Ascend950（`a5`）通过 Simpler 的域绑定 ABI v2 支持 2–64 个 rank 上的 CHIP 直线调用。输入、目标和信号必须是同域、形状为静态正整数的完整连续 ND 窗口。信号窗口参与任务依赖，跨 rank 握手由 CCU 通道完成。在同一组 worker 上使用两种 CCU 模式时，每种模式各用一组独立的三个窗口。详见 [CCU 降低与执行](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
 
+**HOST 多核（`core_num > 1`）。** allgather 的 block 按**目的端 peer 范围**分区，而非 broadcast / reduce_scatter 所用的 data-row tile 范围。`core_num` 必须是正的编译期 int，且不超过 backend 的 AIV 核数；InCore 调用必须保持 `core_num == 1`。每个 block 的切片算术与 barrier 聚合见[pass 参考](passes/52-lower_host_tensor_collectives.md#host-多核-allgather-分区)。
+
 **默认路径的形状约定。** 目标形状为 `[NR, SIZE]`。目标末维与输入末维必须结构相等，可以是两者共用的运行时分块宽度。输入行宽为 `width * D` 时使用 `[TP, width * D]`。`[TP * width, D]` 会在 IR 构造时报 *“target SIZE must equal input SIZE”*。
 
-**默认 InCore 降低（lowering）。** `pld.tile.put` 使用最多 16 KiB 的中转缓冲区，对静态和运行时宽度执行分块搬运。符号维度须绑定到内核标量、循环变量或实际张量的形状参数，供 PTO 代码生成使用。屏障为每个 rank 索引一个信号槽。ring allreduce 的 `[2*(NR-1), NR]` 信号应使用独立窗口。详见 [allreduce 的分块规则](#pldtensorallreduce)。
+**类型约定。** 推导器由两条执行路径共用，因此接受两者所需的形式：`local_data`
+可以是普通 `Tensor` **或** `DistributedTensor`（HOST builtin 经 `[1, SIZE]` 的
+`DistributedTensor` 暂存窗口提交；InCore 传入普通分块）；`target` 必须是窗口绑定的
+`DistributedTensor`，形状 `[NR, SIZE]`；`signal` 必须是 INT32，形状为 **`[NR]`**
+或 **`[NR, signal_stride]`**（`signal_stride` 为正整型常量）——上文所述的路径限制仍然生效
+（HOST 的 rank-2 形状需 `signal_stride >= core_num`；InCore 固定要求 `[NR, 1]`）；
+且 `local_data` 与 `target` 必须是不同缓冲区——让二者别名会造成跨进程数据竞争。
+
+**默认 InCore 降低（lowering）。** `pld.tile.put` 使用最多 16 KiB 的中转缓冲区，对静态和运行时宽度执行分块搬运。符号维度须绑定到内核标量、循环变量或实际张量的形状参数，供 PTO 代码生成使用。屏障为每个 rank 索引一个信号槽。ring allreduce 的 `[2*NR-1, NR*S]` 信号应使用独立窗口。详见 [allreduce 的分块规则](#pldtensorallreduce)。
 
 ### `pld.tensor.reduce_scatter`
 
