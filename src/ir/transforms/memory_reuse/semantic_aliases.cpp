@@ -21,6 +21,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1144,11 +1145,18 @@ class ReverseBranchOrderVisitor : public IRVisitor {
 /// IRVisitor traversal, so new stmt types are covered automatically.
 class ExprReadBaseCollector : public IRVisitor {
  public:
+  explicit ExprReadBaseCollector(const std::map<VarPtr, TypePtr>* rewrites = nullptr) : rewrites_(rewrites) {}
+
   std::set<const Var*> bases;
 
   void VisitVarLike_(const VarPtr& var) override {
-    if (auto tile = GetTileTypeWithMemRef(var->GetType())) {
-      bases.insert(GetDefinedMemRef(tile)->base_.get());
+    // The access indexes still name the original allocation, but a pending
+    // retype can make this operand alias the proposed destination as well.
+    RecordBase(var->GetType());
+    if (rewrites_) {
+      if (auto it = rewrites_->find(var); it != rewrites_->end()) {
+        RecordBase(it->second);
+      }
     }
     IRVisitor::VisitVarLike_(var);
   }
@@ -1166,6 +1174,13 @@ class ExprReadBaseCollector : public IRVisitor {
     // Skip op->var_ — the LHS is a definition, not a read.
     if (op->value_) VisitExpr(op->value_);
   }
+
+ private:
+  void RecordBase(const TypePtr& type) {
+    if (auto tile = GetTileTypeWithMemRef(type)) bases.insert(GetDefinedMemRef(tile)->base_.get());
+  }
+
+  const std::map<VarPtr, TypePtr>* rewrites_;
 };
 
 /// Range-maximum index over events (primary lexical order, reverse-branch
@@ -1819,12 +1834,11 @@ class TopDownRetargeter {
     return std::move(rewrites_);
   }
 
-  // Collect storage contracts and postorder together. Index once against the
-  // unchanged body, then consult CurrentTileType for earlier decisions in a
-  // chain. Each slot makes a bounded number of logarithmic queries.
+  // Collect storage contracts first. Index once against the unchanged body,
+  // then consult CurrentTileType for earlier decisions in a chain.
   std::map<VarPtr, TypePtr> CoalesceConditionalOverwriteIfPhis(const FunctionPtr& func, const StmtPtr& body) {
     struct Candidates : IRVisitor {
-      std::vector<IfStmtPtr> branches;
+      bool has_vec_join = false;
       std::set<const Var*> protected_bases;
 
       void VisitExpr(const ExprPtr&) override {}
@@ -1837,27 +1851,25 @@ class TopDownRetargeter {
       }
       void VisitStmt_(const IfStmtPtr& branch) override {
         IRVisitor::VisitStmt_(branch);
-        if (!branch->HasElse()) return;
+        if (has_vec_join || !branch->HasElse()) return;
         for (const auto& result : branch->return_vars_) {
           const auto tile = GetTileTypeWithMemRef(result->GetType());
           if (tile && tile->GetMemorySpace() == MemorySpace::Vec) {
-            branches.push_back(branch);
+            has_vec_join = true;
             break;
           }
         }
       }
     } candidates;
     candidates.VisitStmt(body);
-    if (candidates.branches.empty()) return {};
+    if (!candidates.has_vec_join) return {};
     protected_branch_bases_ = std::move(candidates.protected_bases);
     for (const auto& param : func->params_) {
       if (const auto* base = SelectionConstraints::BaseOf(param.get())) protected_branch_bases_.insert(base);
     }
     BuildAnalysis(body, /*index_branch_storage=*/true);
     std::optional<SelectionConstraints> constraints;
-    for (const auto& branch : candidates.branches) {
-      CoalesceOverwriteSlots(func, branch, constraints);
-    }
+    VisitConditionalOverwrites(func, body, constraints);
     return std::move(rewrites_);
   }
 
@@ -1879,12 +1891,23 @@ class TopDownRetargeter {
   }
 
   std::map<const IfStmt*, BranchPlan::Positions> ProtectObservedVecTargets(
-      const StmtPtr& body, const std::vector<VarPtr>& parameters) {
+      const StmtPtr& body, const std::vector<VarPtr>& parameters, bool repeated_then_only = false) {
     BranchGatherStorageIndex index;
     index.Run(body);
     std::vector<VecJoin> joins;
     for (const auto& [result, def] : index.defs) {
       if (auto join = FindVecJoin(def)) joins.push_back(std::move(*join));
+    }
+    if (repeated_then_only) {
+      // InitMemRef gives both results of (x, x) the same provisional window.
+      // Limit PTOAS repair to that fanout and let codegen handle ordinary joins.
+      std::map<std::pair<const IfStmt*, const Var*>, size_t> counts;
+      for (const auto& join : joins) ++counts[{join.branch.get(), join.then_value.get()}];
+      joins.erase(std::remove_if(joins.begin(), joins.end(),
+                                 [&](const VecJoin& join) {
+                                   return counts.at({join.branch.get(), join.then_value.get()}) == 1;
+                                 }),
+                  joins.end());
     }
     if (joins.empty()) return {};
     index.IndexStorage(body, parameters);
@@ -2076,13 +2099,14 @@ class TopDownRetargeter {
   MemRefPtr SingleVecWindow(const VarPtr& var) {
     const auto tile = var ? CurrentTileType(var) : nullptr;
     if (!tile || tile->GetMemorySpace() != MemorySpace::Vec) return nullptr;
-    const auto memory = GetDefinedMemRef(tile);
+    auto memory = GetDefinedMemRef(tile);
     const auto offset = As<ConstInt>(memory->byte_offset_);
     if (memory->slot_count_ != 1 || memory->slot_index_ || !offset || offset->value_ != 0) return nullptr;
     return memory;
   }
 
-  bool IsLocalBeforeIf(const VarPtr& keep, const VarPtr& result, const IfStmtPtr& branch) const {
+  [[nodiscard]] bool IsLocalBeforeIf(const VarPtr& keep, const VarPtr& result,
+                                     const IfStmtPtr& branch) const {
     const auto input = defs_.find(keep);
     const auto output = defs_.find(result);
     if (input == defs_.end() || output == defs_.end()) return false;
@@ -2109,12 +2133,64 @@ class TopDownRetargeter {
     return reads != physical_read_index_.end() && !reads->second.ObservedAfter(stmt_order_.at(branch.get()));
   }
 
+  using RewrittenBases = std::unordered_set<const Var*>;
+
+  static void MergeRewrittenBases(RewrittenBases& bases, RewrittenBases child) {
+    // Move only the smaller set so deeply nested joins never copy their entire subtree.
+    if (bases.size() < child.size()) bases.swap(child);
+    bases.merge(child);
+  }
+
+  // Each subtree reports its targets only to its ancestors. Sibling statements
+  // can chain through rewrites_, but must never inherit one another's exclusions.
+  RewrittenBases VisitConditionalOverwrites(const FunctionPtr& func, const StmtPtr& stmt,
+                                            std::optional<SelectionConstraints>& constraints) {
+    RewrittenBases bases;
+    if (auto seq = As<SeqStmts>(stmt)) {
+      for (const auto& child : seq->stmts_) {
+        MergeRewrittenBases(bases, VisitConditionalOverwrites(func, child, constraints));
+      }
+    } else if (auto loop = As<LoopStmt>(stmt)) {
+      return VisitConditionalOverwrites(func, loop->body_->stmts_, constraints);
+    } else if (auto scope = As<ScopeStmt>(stmt)) {
+      return VisitConditionalOverwrites(func, scope->body_, constraints);
+    } else if (auto branch = As<IfStmt>(stmt)) {
+      bases = VisitConditionalOverwrites(func, branch->then_body_->stmts_, constraints);
+      if (branch->HasElse()) {
+        MergeRewrittenBases(bases, VisitConditionalOverwrites(func, branch->else_body_->stmts_, constraints));
+        CoalesceOverwriteSlots(func, branch, constraints, bases);
+      }
+    }
+    return bases;
+  }
+
   void CoalesceOverwriteSlots(const FunctionPtr& func, const IfStmtPtr& branch,
-                              std::optional<SelectionConstraints>& constraints) {
-    std::set<const Var*> claimed;
-    std::set<const Var*> attempted;
+                              std::optional<SelectionConstraints>& constraints,
+                              RewrittenBases& nested_rewritten_bases) {
+    struct Slot {
+      VarPtr result;
+      VarPtr then_var;
+      VarPtr else_var;
+      MemRefPtr then_ref;
+      MemRefPtr else_ref;
+    };
+    std::vector<Slot> candidates;
+    std::unordered_set<const Var*> claimed;
+    RewrittenBases rewritten;
+    std::unordered_map<const Var*, size_t> then_counts;
+    std::unordered_map<const Var*, size_t> else_counts;
     const auto& then_body = branch->then_body_;
     const auto& else_body = branch->else_body_;
+    // Count every yield, even if the corresponding result cannot be retargeted.
+    for (const auto& value : then_body->yield_values_) {
+      if (auto var = AsVarLike(value)) ++then_counts[var.get()];
+    }
+    for (const auto& value : else_body->yield_values_) {
+      if (auto var = AsVarLike(value)) ++else_counts[var.get()];
+    }
+
+    // Reserve all forwarded windows before considering any writes. Otherwise
+    // (replacement, forwarded) can clobber the second result in the first slot.
     const auto slots = std::min(
         {branch->return_vars_.size(), then_body->yield_values_.size(), else_body->yield_values_.size()});
     for (size_t i = 0; i < slots; ++i) {
@@ -2128,22 +2204,30 @@ class TopDownRetargeter {
           result_ref->size_ != then_ref->size_) {
         continue;
       }
-      if (SamePhysicalWindow(then_ref, else_ref)) {
-        // An inner rewrite may have resolved the outer join. Forward its new
-        // window now so later joins and allocation cleanup see the same base.
-        if ((rewrites_.count(then_var) || rewrites_.count(else_var)) &&
-            !SamePhysicalWindow(result_ref, then_ref)) {
-          PlanRewrite(result, then_ref, MemorySpace::Vec);
-        }
+      if (!SamePhysicalWindow(then_ref, else_ref)) {
+        candidates.push_back({result, then_var, else_var, then_ref, else_ref});
         continue;
       }
+      const auto* base = then_ref->base_.get();
+      claimed.insert(base);
+      // Forwarding introduces no write, even if a nested join changed the base.
+      if ((rewrites_.count(then_var) || rewrites_.count(else_var)) &&
+          !SamePhysicalWindow(result_ref, then_ref)) {
+        PlanRewrite(result, then_ref, MemorySpace::Vec);
+        rewritten.insert(base);
+      }
+    }
+
+    for (const auto& [result, then_var, else_var, then_ref, else_ref] : candidates) {
       const auto* then_def = FreshBranchProducer(then_var, then_body->stmts_);
       const auto* else_def = FreshBranchProducer(else_var, else_body->stmts_);
       if ((then_def != nullptr) == (else_def != nullptr)) continue;
       const auto& producer = then_def ? *then_def : *else_def;
       const auto& overwrite = then_def ? then_var : else_var;
       const auto& keep = then_def ? else_var : then_var;
-      if (!IsLocalBeforeIf(keep, result, branch)) continue;
+      // One producer cannot independently satisfy multiple destinations.
+      const auto& counts = then_def ? then_counts : else_counts;
+      if (counts.at(overwrite.get()) > 1 || !IsLocalBeforeIf(keep, result, branch)) continue;
 
       // Access and no-alias indexes describe the original IR. A preceding
       // coalesced phi may already have moved the kept value to another base,
@@ -2155,6 +2239,9 @@ class TopDownRetargeter {
       const auto* base = target->base_.get();
       const auto* old_base = original->base_.get();
       const bool chained = !SamePhysicalWindow(original, target);
+      // Tail reads of nested results are indexed under their pre-rewrite
+      // windows. Neither identity is sufficient to prove a new write safe.
+      if (nested_rewritten_bases.count(base) || nested_rewritten_bases.count(old_base)) continue;
       if (claimed.count(base) || protected_branch_bases_.count(base) ||
           protected_branch_bases_.count(old_base) || HasIndependentExternalUseAfterIf(branch, result, keep) ||
           !CanOverwriteWindow(branch, producer, original, /*check_post_if_reads=*/true) ||
@@ -2163,9 +2250,7 @@ class TopDownRetargeter {
       }
       if (!constraints) constraints.emplace(func);
       const auto* writer = CurrentBase(overwrite);
-      // A producer yielded in several slots has only one destination. Bound
-      // operand inspection to one attempt even when RetargetAssign declines.
-      if (!constraints->CanOverwrite(writer, base, old_base) || !attempted.insert(writer).second) continue;
+      if (!constraints->CanOverwrite(writer, base, old_base)) continue;
       RewriteTransaction transaction(*this);
       if (!RetargetAssign(overwrite, producer, target, MemorySpace::Vec, /*check_liveness=*/false,
                           old_base)) {
@@ -2173,6 +2258,7 @@ class TopDownRetargeter {
       }
       PlanRewrite(result, target, MemorySpace::Vec);
       claimed.insert(base);
+      rewritten.insert(base);
       // Carry target hazards forward even across a chain of more than two joins.
       if (constraints->load_bases.count(writer) || constraints->load_bases.count(old_base)) {
         constraints->load_bases.insert(base);
@@ -2182,6 +2268,7 @@ class TopDownRetargeter {
       }
       transaction.Commit();
     }
+    MergeRewrittenBases(nested_rewritten_bases, std::move(rewritten));
   }
 
   /// Keep required aliases current between successive phi decisions. Waiting
@@ -2377,7 +2464,9 @@ class TopDownRetargeter {
       VersionedReachableEventIndex::Event event{primary->second, reverse->second, 0};
       if (is_read) {
         // External handles predate every statement in the analysed body.
-        if (auto def = defs_.find(var); def != defs_.end()) event.definition = def->second.order;
+        if (auto def = defs_.find(var); def != defs_.end()) {
+          event.definition = def->second.order;
+        }
         alias_events[ResolveAliasRoot(var).get()].push_back(event);
       }
       if (auto tile = GetTileTypeWithMemRef(var->GetType())) {
@@ -3054,7 +3143,7 @@ class TopDownRetargeter {
     }
     if (FixedOutputMemoryConflicts(entry, *call, target_memory)) return false;
     const auto rule = GetOutputAliasRule(call);
-    ExprReadBaseCollector reads;
+    ExprReadBaseCollector reads(&rewrites_);
     if (rule && rule->forbidden_output_alias_args) {
       for (size_t index : *rule->forbidden_output_alias_args) {
         if (index < call->args_.size()) reads.VisitExpr(call->args_[index]);
@@ -3639,10 +3728,9 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     new_body = RetypeApplier({}).VisitStmt(new_body);
   }
   const auto planner = GetFunctionMemoryPlanner(func);
-  const bool protect_vec_joins =
-      (ctx == nullptr || !ctx->GetEnableBufferIR()) && planner != MemoryPlanner::PtoAS;
+  const bool buffer_ir = ctx != nullptr && ctx->GetEnableBufferIR();
+  const bool protect_vec_joins = !buffer_ir && planner != MemoryPlanner::PtoAS;
   {
-    const bool buffer_ir = ctx != nullptr && ctx->GetEnableBufferIR();
     LoopInputIsolation isolation;
     // SIMT output seeds preserve partial updates, but yield fixup can still
     // copy them back into a loop's initializer. Isolate live old initializers
@@ -3673,7 +3761,7 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   bool has_vec_join = false;
   // Detect candidates from the existing accumulator analysis. Only their
   // functions need a fresh observation index after storage selection.
-  new_body = CoalesceAccumulatorIfPhis(new_body, protect_vec_joins ? &has_vec_join : nullptr);
+  new_body = CoalesceAccumulatorIfPhis(new_body, buffer_ir ? nullptr : &has_vec_join);
   // Accumulator-phi retargeting can expose bare SSA aliases or in-place outputs
   // whose types still name the pre-retarget allocation. Those are semantic
   // aliases too, so normalize them before any planner observes lifetimes or
@@ -3736,6 +3824,16 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     // Retargeted producers no longer use their original allocations. Removing
     // those now is also necessary for PTOAS, which skips MemoryReuse entirely.
     new_body = RemoveUnusedAllocStatements(new_body, memref_collectors::CollectUsedBasePtrs(new_body));
+  } else if (planner == MemoryPlanner::PtoAS) {
+    // A single producer cannot be re-pointed to two independent outputs.
+    // Separate conflicting siblings while leaving ordinary If copies to PTOAS.
+    BranchPlan branch_plan;
+    if (has_vec_join) {
+      branch_plan.protected_joins =
+          TopDownRetargeter().ProtectObservedVecTargets(new_body, func->params_, /*repeated_then_only=*/true);
+    }
+    new_body = FixupYields(new_body, func->params_, /*fixup_if_stmts=*/false,
+                           /*canonical_branch_storage=*/false, &branch_plan);
   } else if (planner == MemoryPlanner::DsaRP || has_vec_join) {
     // Identity-copy normalization brackets YieldFixup on both sides; see the
     // matching step in TransformMemoryReuse for why each side is needed.
@@ -3761,8 +3859,6 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
         new_body = FoldBranchGatherMoves(branch_plan.branch_moves, index).VisitStmt(new_body);
       }
     }
-  } else if (GetFunctionMemoryPlanner(func) == MemoryPlanner::PtoAS) {
-    new_body = FixupYields(new_body, func->params_, /*fixup_if_stmts=*/false);
   }
 
   if (new_body == func->body_) return func;
