@@ -8,12 +8,12 @@ Pass 按需根据 URMA 通信域布局特化函数。在每个 InCore 函数体�
 
 | 阶段 | 作用 | 顺序的意义 |
 | ---- | ---- | ---------- |
-| 1. 去重（Deduplicate） | 在同一 AIV 作用域中，对已确认共享 URMA 工作区的窗口复用支配后续调用的 session | 保留每笔提交的策略、远端上下文、地址与偏移。 |
+| 1. 去重（Deduplicate） | 在同一 AIV 作用域中，对已确认共享 URMA 工作区的窗口复用支配后续调用的 session | 保留每笔提交的远端上下文、地址与偏移。 |
 | 2. 绑定（Bind） | 为每个提交标记完成模式，并为仅带事件的 `wait_event` 补上提交该传输的 session | 放在最后，绑定才会指向阶段 1 之后存活的 session，而不是刚被删除的那个。 |
 
 合并前，Pass 检查 `pld.system.make_session` 的 scratch 操作数是否由 `tile.create` 直接定义。
 切片可能在每个使用点分别转换为 `tile.extract`，导致内存规划器过早复用构造时绑定的 UB。
-即使构造结果被丢弃，也会执行该检查。RDMA session 保持独立，仅 URMA session 参与合并。
+即使构造结果被丢弃，也会执行该检查。RDMA session 保持独立，配置不影响 URMA session 的合并资格。
 
 [SessionOrigins](../../../../src/ir/transforms/utils/session_origin.h) 追溯 session 的来源窗口。Pass 按 URMA 工作区对窗口分组。`FlattenCallExpr` 可能为同一窗口的两次查询生成不同的临时变量，因此仅凭上下文变量不同无法判定工作区不同。
 
@@ -26,8 +26,11 @@ Pass 按需根据 URMA 通信域布局特化函数。在每个 InCore 函数体�
 - 每次提交可以更换 peer、方向、传输大小和地址。Session 仅在当前函数和发起传输的 AIV 内复用。
 - 构造点必须支配复用点，且此前的 session 在所有到达路径（包括循环回边）上都仍持有队列。L3 中来源不明或结果被丢弃的构造可能接管队列，因此会中断复用。
 - 在循环或分支内创建的 session 仅在该区域内有效。作用域边界（包括 SIMT 作用域）可能改变执行的 lane，因此会清除可复用的句柄。
-- 在 L3 中，每笔提交保留自己的 `cqe_policy`、`submit_mode` 和 `batch_size` 参数。合并后的 session 共享队列游标和待提交请求。等待操作不会发布延迟提交的批次。
-- 不含 HOST 绑定的独立 IR 仅允许同一来源窗口复用 session。显式指定提交控制参数时，该 session 不参与这种合并。无法追溯来源的上下文及丢弃结果的构造都不能提供可复用句柄。
+- 只要任一 session 或其别名调用过 `set_session_config`（包括显式重置），Pass 就在合并时对保留的 session 告警一次。仅合并未配置的 session 时无需告警。
+- Pass 保留一次物理 `make_session` 构造，在原构造点通过内部操作 `pld.system.session_view` 绑定各逻辑句柄的配置。循环内创建的句柄每次迭代都从默认配置开始。别名共享同一份配置。
+- 合并队列前，若同一逻辑句柄的配置在提交使用前已被后续配置覆盖，Pass 会删除先前的写入。等待操作只消费已有事件，不读取新策略。条件写入不能删除其他路径仍需使用的配置。保留的写入顺序不变。
+- 合并后，A5 在提交前选择发起传输的逻辑句柄所指定的 CQE 策略、提交模式和阈值，保留队列游标和已暂存的请求。等待使用共享队列，校验器仍按原逻辑句柄匹配事件并判断能否移交给任务。
+- 不含 HOST 绑定的独立 IR 仅允许同一来源窗口复用 session。无法追溯来源的上下文及丢弃结果的构造都不能提供可复用句柄。
 
 ## URMA 工作区诊断
 
@@ -37,7 +40,7 @@ Pass 在每次调用内部比较实参，再分别对两套分组取所有调用
 
 | L3 域关系 | 显式共用一个 session | 同一 AIV 上独立构造的 session |
 | --------- | -------------------- | ----------------------------- |
-| 精确分组相同 | 允许共享 | 此前的 session 仍持有队列时必须合并 |
+| 精确分组相同 | 允许共享 | 此前的 session 仍持有队列时合并 |
 | 任一调用点的可能共域分组不同，包括内部域与外部域的组合 | 编译报错，指出冲突的传输 | 对该布局保留独立构造 |
 | 可能共域分组相同，精确分组不同 | 警告，保留共享句柄 | 警告，保留独立句柄 |
 
@@ -51,7 +54,7 @@ Pass 在每次调用内部比较实参，再分别对两套分组取所有调用
 
 紧跟 [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)，并在 [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 之前运行。此时内部通信域和 HOST 分发点均已可见，外部通信域在运行时绑定。
 
-Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandleProvenance`。第一个由公共 tensor 前缀中的 `FlattenCallExpr` 产生，保证每个 session 参数已经是 `Var`；后两个由 `MaterializeCommDomainScopes` 产生，其中 `AsyncHandleProvenance` 保证每个 event 都有唯一且可静态追溯的消费者，阶段 2 据此标记完成模式。
+Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandleProvenance`。第一个由公共 tensor 前缀中的 `FlattenCallExpr` 产生，保证每个 session 参数已经是 `Var`；后两个由 `MaterializeCommDomainScopes` 产生，其中 `AsyncHandleProvenance` 保证每个可等待 event 都有唯一且可静态追溯的消费者，阶段 2 据此标记完成模式。
 
 `AsyncHandleProvenance` 的 event/session 配对检查必须在本 Pass 去重**之前**运行。在 `s1` 上提交的 GET 后跟 `wait_event(e, s2)`，即使 `s1` 与 `s2` 的复用 key 相同也必须被报告；若先合并，`s2` 会被改写为 `s1`，这一不匹配就被抹掉了。流水线通常在 `MaterializeCommDomainScopes` 之后检查这一属性。
 单独调用 `MaterializeAsyncSessions` 时也会检查原始定义。

@@ -20,6 +20,7 @@
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/stmt.h"
 #include "src/ir/transforms/utils/var_value_collector.h"
 
@@ -53,6 +54,16 @@ class AsyncHandleDefinitions {
     const auto& rhs = found->second.front();
     definition = AsVarLike(rhs) ? Resolve(rhs) : Definition{var, rhs};
     return definition;
+  }
+
+  // Policy and event ownership use the logical identity. Only engine and
+  // workspace queries look through a view to its physical constructor.
+  CallPtr SessionBuilder(const ExprPtr& operand) {
+    auto call = As<Call>(Resolve(operand).value);
+    if (IsOp(call, "pld.system.session_view") && !call->args_.empty()) {
+      return As<Call>(Resolve(call->args_[0]).value);
+    }
+    return call;
   }
 
   // Diagnostics point through aliases to the constructor, even when two

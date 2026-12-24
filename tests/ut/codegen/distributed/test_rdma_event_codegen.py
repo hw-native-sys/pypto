@@ -255,12 +255,24 @@ def test_rdma_wait_is_followup_scope():
 
 @pytest.mark.parametrize(
     "control",
+    ["", "cqe_policy=pld.UrmaCqePolicy.OneCqe", "submit_mode=pld.AsyncSubmitMode.Immediate", "batch_size=8"],
+)
+def test_rdma_rejects_urma_session_config_through_alias(control):
+    # Even an empty setter writes policy. An alias retains its original engine.
+    source = program(extra=f"alias = session\n        alias.set_config({control})")
+    with pytest.raises((ValueError, Error), match="set_session_config requires an URMA session"):
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(source)
+
+
+@pytest.mark.parametrize("direction", ["get", "put"])
+@pytest.mark.parametrize(
+    "control",
     ["cqe_policy=pld.UrmaCqePolicy.OneCqe", "submit_mode=pld.AsyncSubmitMode.Immediate", "batch_size=1"],
 )
-def test_rdma_does_not_silently_accept_urma_submission_controls(control):
-    source = _program_source().replace("src, session)", f"src, session, {control})")
-    with pytest.raises((ValueError, Error), match="RDMA transfers do not support URMA"):
-        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(pl.parse_program(source))
+def test_tensor_transfer_rejects_per_call_controls(direction, control):
+    source = _program_source(direction).replace("src, session)", f"src, session, {control})")
+    with pytest.raises(InvalidOperationError, match=control.split("=")[0]):
+        pl.parse_program(source)
 
 
 @pytest.mark.parametrize("direction", ["get", "put"])

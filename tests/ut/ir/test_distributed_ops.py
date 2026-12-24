@@ -3498,7 +3498,6 @@ def test_event_transfer_rejects_engine_kwarg(operation):
         )
 
 
-@pytest.mark.parametrize("operation", ["pld.tensor.put_async_event", "pld.tensor.get_async_event"])
 @pytest.mark.parametrize(
     "controls,message",
     [
@@ -3508,31 +3507,15 @@ def test_event_transfer_rejects_engine_kwarg(operation):
         ({"batch_size": -1}, "nonnegative"),
     ],
 )
-def test_tensor_event_validates_raw_submission_controls(operation, controls, message):
+def test_session_validates_raw_submission_controls(controls, message):
     span = ir.Span.unknown()
-    remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
-    local = _make_tensor_var("local", [32], DataType.FP32, span)
-    dst, src = (remote, local) if operation == "pld.tensor.put_async_event" else (local, remote)
     with pytest.raises(ValueError, match=message):
-        ir.create_op_call(
-            operation,
-            [dst, ir.ConstInt(1, DataType.INT32, span), src, _make_session(span)],
-            controls,
-            span,
-        )
+        ir.create_op_call("pld.system.set_session_config", [_make_session(span)], controls, span)
 
 
-@pytest.mark.parametrize("direction", ["put", "get"])
-def test_tensor_event_builder_encodes_submission_controls(direction):
+def test_session_builder_encodes_submission_controls():
     span = ir.Span.unknown()
-    remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
-    local = _make_tensor_var("local", [32], DataType.FP32, span)
-    dst, src = (remote, local) if direction == "put" else (local, remote)
-    builder = getattr(dist_tensor_ops, f"{direction}_async_event")
-    call = builder(
-        dst,
-        1,
-        src,
+    call = dist_system_ops.set_session_config(
         _make_session(span),
         cqe_policy=ir.UrmaCqePolicy.NoCqe,
         submit_mode=ir.AsyncSubmitMode.Defer,
@@ -3546,15 +3529,26 @@ def test_tensor_event_builder_encodes_submission_controls(direction):
     }
 
 
+def test_session_rejects_batch_size_above_int_max():
+    span = ir.Span.unknown()
+    with pytest.raises(ValueError, match="INT32_MAX"):
+        dist_system_ops.set_session_config(_make_session(span), batch_size=1 << 31, span=span)
+
+
 @pytest.mark.parametrize("direction", ["put", "get"])
-def test_tensor_event_rejects_batch_size_above_int_max(direction):
+@pytest.mark.parametrize("control", ["cqe_policy", "submit_mode", "batch_size"])
+def test_tensor_event_rejects_raw_submission_controls(direction, control):
     span = ir.Span.unknown()
     remote = _make_distributed_tensor_var("remote", [32], DataType.FP32, span)
     local = _make_tensor_var("local", [32], DataType.FP32, span)
     dst, src = (remote, local) if direction == "put" else (local, remote)
-    builder = getattr(dist_tensor_ops, f"{direction}_async_event")
-    with pytest.raises(ValueError, match="INT32_MAX"):
-        builder(dst, 1, src, _make_session(span), batch_size=1 << 31, span=span)
+    with pytest.raises(ValueError, match=f"Unknown kwarg '{control}'"):
+        ir.create_op_call(
+            f"pld.tensor.{direction}_async_event",
+            [dst, ir.ConstInt(1, DataType.INT32, span), src, _make_session(span)],
+            {control: 1},
+            span,
+        )
 
 
 def test_tensor_put_async_event_requires_peer_on_submission():

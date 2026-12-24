@@ -1537,7 +1537,8 @@ class InsertGatherPayloadFences : public IRMutator {
     // release's -- treating them as writers here inserts a spurious
     // whole-cache invalidate that also masks that later acquire.
     if (IsOp(call, "tile.load") || IsOp(call, "pld.system.rank") || IsOp(call, "pld.system.get_comm_ctx") ||
-        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.defer_wait_event") ||
+        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.session_view") ||
+        IsOp(call, "pld.system.set_session_config") || IsOp(call, "pld.system.defer_wait_event") ||
         IsOp(call, "pld.system.wait_event") || IsAsyncEventTransfer(call) ||
         IsOp(call, "pld.tensor.get_async") || IsOp(call, "system.cacheinvalid") ||
         IsOp(call, "tensor.read")) {

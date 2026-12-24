@@ -56,8 +56,9 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 | Operation | Result |
 | --------- | ------ |
 | `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA allocates a `[1, 512]` UINT8 Vec tile when scratch is omitted. A5 URMA uses the default engine. |
-| `pld.tensor.get_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
-| `pld.tensor.put_async_event(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Equivalent to `s.set_config(...)`. Replaces URMA policy in place without publishing requests. |
+| `pld.tensor.get_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
+| `pld.tensor.put_async_event(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement handing completion to the issuing task |
 
@@ -66,9 +67,9 @@ in-kernel `wait_event` and URMA-specific submission controls are not supported.
 
 PUT and GET require dense GM views of matching shape and dtype. Each post selects one peer.
 L3 checks the URMA domain of the remote window (PUT destination or GET source).
-[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) merges proven same-domain
-constructors on one AIV only when the earlier constructor dominates the later one and still
-owns the queue. A scope boundary or a change of queue ownership ends reuse. Each post keeps
+[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) merges URMA sessions
+on one AIV only when they provably share a domain and the earlier constructor dominates the
+later one and still owns the queue. A scope boundary or a change of queue ownership ends reuse. Each post keeps
 its own address, offset and event. Standalone InCore IR requires the same originating window.
 
 Sharing a session across known distinct domains is a compile error. When the relationship
@@ -86,7 +87,11 @@ argument naming the submitting session.
 - `defer_wait_event(event)` lets Simpler register completion with the issuing task.
   Dependent tasks can use the result after that task retires.
 
-A5 URMA accepts per-call controls. Omit all three controls for `defer_wait_event`.
+Configure subsequent A5 PUTs and GETs with `s.set_config(...)`. Only implicit default
+submissions allow `defer_wait_event`. Configured sessions merge with a warning. They share
+queue progress and staged requests while keeping independent policies. A reset affects only
+the logical handle and its aliases. Leave `NoCqe` events unconsumed and use `wait_event` for a covering
+`Final` on the same queue. See [session policy](distributed_async.md#session-policy).
 
 One session can fetch from different peers. In the example below, both GET events are consumed by `defer_wait_event`, so Simpler registers their completion with the issuing task. Dependent tasks can consume both destinations after that task retires.
 

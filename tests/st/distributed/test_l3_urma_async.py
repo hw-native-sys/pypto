@@ -770,21 +770,10 @@ def _build_event_session_reuse(n_ranks: int):
 
 
 def _build_deferred_put_after_controlled_get(n_ranks: int):
-    """A deferred Gather PUT on the very session a native controlled GET has just dirtied.
+    """A native GET and a deferred PUT share one queue with independent policies.
 
-    PTOAS writes a native submission's controls onto the
-    session and never restores them (``ptoas_urma_prepare``), and the adapter's
-    ``can_submit`` admits a session only while ``cqePolicy``, ``submitMode`` and
-    ``rt.urma.batchWqeCount`` hold their defaults. What makes the combination work is that
-    ``pypto_urma_gather_put`` calls ``pypto_urma_set_deferred_defaults`` first, which resets
-    ``cqePolicy``, ``submitMode`` and ``batchSize`` -- note that is *not* the same three:
-    the pending-batch counter ``rt.urma.batchWqeCount`` is deliberately left alone, since
-    dropping it would lose submissions. That reset is a PyPTO implementation detail, not a
-    contract, so this case fails loudly if it is ever dropped.
-
-    Both submissions therefore share **one** session on purpose. Separate sessions would
-    leave the PUT on a clean one and exercise nothing -- the merge carve-out keeps them
-    apart, so the PUT would never meet the GET's modified state.
+    Only the GET is configured. Sharing its Final policy with the PUT would
+    invalidate task-owned completion.
     """
     window_rows = n_ranks + 1
     scratch_row = n_ranks
@@ -800,24 +789,16 @@ def _build_deferred_put_after_controlled_get(n_ranks: int):
         row = pl.load(inp, [rank, 0], [1, SIZE])
         data = pl.store(row, [rank, 0], data)
 
-        # One session for both submissions, deliberately. Two sessions would leave the PUT
-        # on a clean one and exercise nothing.
+        # The transfer under test is the PUT. The GET lands in a separate scratch row.
+        native = pld.system.make_session(data_ctx)
         session = pld.system.make_session(data_ctx)
-
-        # A self-completing controlled GET. `cqe_policy` is the *only* control it carries,
-        # on purpose: that is the one a merge rule keyed on submit_mode/batch_size alone
-        # would miss, and Final alone is enough to leave the session outside the defaults
-        # `can_submit` requires. Immediate submission plus wait_event lets the run finalize.
-        # The payload lands in a scratch row no assertion reads: its arrival is not the
-        # point, and nothing orders it against the peer's own store.
+        native.set_config(cqe_policy=pld.UrmaCqePolicy.Final)
         get_dst = pl.tensor.view(data, [1, SIZE], offsets=[scratch_row, 0])
         get_src = pl.tensor.view(data, [1, SIZE], offsets=[peer, 0])
-        _fetched, fetch_event = pld.tensor.get_async_event(
-            get_dst, peer, get_src, session, cqe_policy=pld.UrmaCqePolicy.Final
-        )
+        _fetched, fetch_event = pld.tensor.get_async_event(get_dst, peer, get_src, native)
         _fetch_ok = pld.system.wait_event(fetch_event)
 
-        # The payload under test: a deferred Gather PUT that must run on a clean session.
+        # The payload under test: a deferred Gather PUT with the untouched default policy.
         src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
         _after, event = pld.tensor.put_async_event(dst, peer, src, session)
@@ -1465,13 +1446,8 @@ class TestL3UrmaAsync:
             name="urma_deferred_put_after_controlled_get_p2",
         ),
     )
-    def test_deferred_put_runs_on_a_session_a_controlled_get_dirtied(self, case_run):
-        """The deferred adapter normalises a session a native submission left non-default.
-
-        Coverage the suite lacked: every other case keeps to one route. The payload
-        assertions are on the PUT, which must land correctly even though the session it
-        runs on carries ``cqePolicy = Final`` from the GET immediately before it.
-        """
+    def test_deferred_put_after_controlled_get(self, case_run):
+        """Configuring the GET must preserve default completion on the other session."""
         case_run.assert_passed()
 
     @pytest.mark.multi_card(2)
@@ -2178,7 +2154,8 @@ class TestL3UrmaAsyncChunking:
         case_run.assert_passed()
 
 
-def _build_controlled_put(*, nocqe_prefix: bool):
+def _build_controlled_put(*, nocqe_prefix: bool, row_loop: bool = False, merged_batch: bool = False):
+    row = SIZE // 16
     quarter = SIZE // 4
     half = SIZE // 2
 
@@ -2214,48 +2191,59 @@ def _build_controlled_put(*, nocqe_prefix: bool):
         session = pld.system.make_session(ctx)
         flat_src = pl.tensor.view(inp, [SIZE])
         flat_dst = pl.tensor.view(data, [2 * SIZE])
-        if nocqe_prefix:
+        if row_loop:
+            # Publish the entire batch with the last payload-bearing PUT.
+            session.set_config(
+                cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=16
+            )
+            for index in pl.range(15):
+                src = pl.tensor.view(flat_src, [row], offsets=[index * row])
+                dst = pl.tensor.view(flat_dst, [row], offsets=[SIZE + index * row])
+                pld.tensor.put_async_event(dst, peer, src, session)
+            src_final = pl.tensor.view(flat_src, [row], offsets=[15 * row])
+            dst_final = pl.tensor.view(flat_dst, [row], offsets=[SIZE + 15 * row])
+            session.set_config(
+                cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
+            )
+            _, event = pld.tensor.put_async_event(dst_final, peer, src_final, session)
+            ok = pld.system.wait_event(event)
+            if not ok:
+                scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        elif nocqe_prefix:
             # Keep the prefix and Final on the same session and peer so the Final
             # covers this queue's NoCqe writes. With batch_size omitted, the prefix
             # stays staged until DeferAndSubmit publishes it with the last quarter.
+            session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer)
             for index in pl.unroll(3):
                 src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
                 dst = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + index * quarter])
-                pld.tensor.put_async_event(
-                    dst,
-                    peer,
-                    src,
-                    session,
-                    cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                    submit_mode=pld.AsyncSubmitMode.Defer,
-                )
+                pld.tensor.put_async_event(dst, peer, src, session)
             src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
             dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[SIZE + 3 * quarter])
-            _, event = pld.tensor.put_async_event(
-                dst_final,
-                peer,
-                src_final,
-                session,
-                cqe_policy=pld.UrmaCqePolicy.Final,
-                submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+            session.set_config(
+                cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
+            _, event = pld.tensor.put_async_event(dst_final, peer, src_final, session)
             ok = pld.system.wait_event(event)
             if not ok:
                 scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
         else:
-            # The first PUT stages one request below 8. The second call compares
-            # its threshold of 2 with the queue's accumulated count and publishes
-            # both requests. Issue both before waiting: a wait never flushes work.
+            # Configure both logical handles before posting. The second threshold
+            # must see the first post's pending count on the shared physical queue.
             left = pl.tensor.view(flat_dst, [half], offsets=[SIZE])
             first = pl.tensor.view(flat_src, [half], offsets=[0])
-            _, e1 = pld.tensor.put_async_event(
-                left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
-            )
             right = pl.tensor.view(flat_dst, [half], offsets=[SIZE + half])
             second = pl.tensor.view(flat_src, [half], offsets=[half])
-            _, e2 = pld.tensor.put_async_event(
-                right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
-            )
+            session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8)
+            if merged_batch:
+                other = pld.system.make_session(ctx)
+                other.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
+                _, e1 = pld.tensor.put_async_event(left, peer, first, session)
+                _, e2 = pld.tensor.put_async_event(right, peer, second, other)
+            else:
+                _, e1 = pld.tensor.put_async_event(left, peer, first, session)
+                session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
+                _, e2 = pld.tensor.put_async_event(right, peer, second, session)
             ok1 = pld.system.wait_event(e1)
             ok2 = pld.system.wait_event(e2)
             if (not ok1) or (not ok2):
@@ -2323,27 +2311,17 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
         flat_src = pl.tensor.view(data, [SIZE])
         flat_dst = pl.tensor.view(scratch, [SIZE])
         if nocqe_prefix:
+            session.set_config(cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer)
             for index in pl.unroll(3):
                 src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
                 dst = pl.tensor.view(flat_dst, [quarter], offsets=[index * quarter])
-                pld.tensor.get_async_event(
-                    dst,
-                    peer,
-                    src,
-                    session,
-                    cqe_policy=pld.UrmaCqePolicy.NoCqe,
-                    submit_mode=pld.AsyncSubmitMode.Defer,
-                )
+                pld.tensor.get_async_event(dst, peer, src, session)
             src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
             dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[3 * quarter])
-            _, event = pld.tensor.get_async_event(
-                dst_final,
-                peer,
-                src_final,
-                session,
-                cqe_policy=pld.UrmaCqePolicy.Final,
-                submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+            session.set_config(
+                cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
             )
+            _, event = pld.tensor.get_async_event(dst_final, peer, src_final, session)
             ok = pld.system.wait_event(event)
             if not ok:
                 pl.store(pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
@@ -2351,14 +2329,12 @@ def _build_controlled_get(*, nocqe_prefix: bool, tile_size: int = SIZE):
             # Both calls target the same peer and default single jetty. Only the second threshold publishes.
             left = pl.tensor.view(flat_dst, [half], offsets=[0])
             first = pl.tensor.view(flat_src, [half], offsets=[0])
-            _, e1 = pld.tensor.get_async_event(
-                left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
-            )
+            session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8)
+            _, e1 = pld.tensor.get_async_event(left, peer, first, session)
             right = pl.tensor.view(flat_dst, [half], offsets=[half])
             second = pl.tensor.view(flat_src, [half], offsets=[half])
-            _, e2 = pld.tensor.get_async_event(
-                right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
-            )
+            session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
+            _, e2 = pld.tensor.get_async_event(right, peer, second, session)
             ok1 = pld.system.wait_event(e1)
             ok2 = pld.system.wait_event(e2)
             if not ok1:
@@ -2749,12 +2725,22 @@ def test_plain_local_async_endpoint(case_run, test_config):
     *[
         pytest.param(
             st.case(
-                functools.partial(_build_controlled_put, nocqe_prefix=case == "gather_put_nocqe_final"),
+                functools.partial(
+                    _build_controlled_put,
+                    nocqe_prefix=case == "gather_put_nocqe_final",
+                    row_loop=case == "session_put_rows",
+                    merged_batch=case == "merged_session_batch",
+                ),
                 name=f"urma_{case}",
             ),
             id=case,
         )
-        for case in ("gather_put_nocqe_final", "gather_put_batch_commit")
+        for case in (
+            "gather_put_nocqe_final",
+            "gather_put_batch_commit",
+            "session_put_rows",
+            "merged_session_batch",
+        )
     ]
 )
 def test_controlled_gather_put(case_run, test_config):

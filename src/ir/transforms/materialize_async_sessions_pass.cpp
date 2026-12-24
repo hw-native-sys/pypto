@@ -16,7 +16,7 @@
  *        proven workspace.
  *
  * L3 dispatches identify which remote windows share a workspace. Each
- * submission keeps its own address, peer, direction and completion controls.
+ * submission keeps its own address, peer, direction and event.
  * This pass redirects uses of a dominated duplicate to the first constructor
  * (the "anchor") while that constructor still owns the physical queue.
  *
@@ -27,7 +27,9 @@
  * sites stay in place, including inside loops. A second URMA construction
  * on the same AIV and workspace can take ownership of the physical queue
  * and invalidate earlier waits. A duplicate is removed only when the
- * earlier owner dominates it and remains valid along all paths.
+ * earlier owner dominates it and remains valid along all paths. An explicit
+ * policy write triggers a warning and keeps each logical configuration
+ * separate from the shared queue cursor and pending batch.
  *
  * ## Where an anchor's visibility ends: the ScopeStmt boundary
  *
@@ -62,17 +64,17 @@
  * so these module-level ``Op`` references cannot be a target in the first place
  * — true, but not the property this code leans on.)
  *
- * ``SessionMergeAnalysis`` does route ``Submit`` as well, deliberately: it
- * is the one place where silently skipping a call-like node would *widen* a
- * merge rather than decline one, so it is defensive there and nowhere else.
- * See ``pass-submit-awareness.md``.
+ * A setter is a standalone intrinsic Call. Coalesce overwritten writes
+ * before merging queues. Both a function Call and a Submit can pass an
+ * opaque handle to a callee, so neither permits eliminating across it.
  *
  * ## The two stages
  *
  * The pass owns the whole session lifetime, in this order:
  *
  *  1. Classify completion on the original definitions, then let ``SessionMaterializer``
- *     merge equal-keyed constructions. The classification is keyed by transfer result.
+ *     merge equal-keyed constructions. A configured group has one physical constructor
+ *     and a policy view at each original site that needs independent settings.
  *  2. ``SessionConsumerBinder`` stamps each submission's completion mode and gives an
  *     event-only ``wait_event`` the session its transfer was issued on. It runs last so a
  *     binding names the session that survived stage 1, never one just dropped.
@@ -168,67 +170,89 @@ struct SessionSite {
   size_t group;
 };
 
-/// Validate the scratch binding of every constructor, including discarded
-/// sessions. For a standalone InCore body, keep the existing rule that
-/// excludes controlled sessions from window-based merging. In L3, merge
-/// sessions in a proven common domain even when individual posts have
-/// controls. Each post retains its own controls and shares queue progress.
-///
-/// Both halves of the test come from the operator registry rather than a hard-coded name:
-///   - `GetMutableSessionArg()` names the operand whose session state a submission may
-///     change for both PUT and GET.
-///   - a non-empty `kwargs_` is what makes that state non-default. Both Tensor and Tile
-///     event transfers register exactly `cqe_policy`, `submit_mode` and
-///     `batch_size`, so this is the same notion of "controlled" the async-handle verifier
-///     uses to force `wait_event` (`type_check_pass.cpp`), and the two cannot drift apart.
-///     Testing a hand-picked subset of the three would miss `cqe_policy`, which alone is
-///     enough to make `can_submit` reject the session.
+/// Validate constructor scratch and record where a new owner can take the queue.
 class SessionMergeAnalysis : public IRVisitor {
  public:
-  SessionMergeAnalysis(SessionOrigins& origins, UrmaWorkspaces& workspaces, const std::string& function)
-      : origins_(origins), workspaces_(workspaces), function_(function) {}
+  SessionMergeAnalysis(SessionOrigins& origins, UrmaWorkspaces& workspaces, const std::string& function,
+                       AsyncHandleDefinitions& definitions)
+      : origins_(origins), workspaces_(workspaces), function_(function), definitions_(definitions) {}
 
   std::unordered_map<const Stmt*, SessionSite> sites;
   std::unordered_set<const Stmt*> loops_with_barriers;
+  std::unordered_set<const Stmt*> overwritten_configs;
   bool has_domains = false;
+
+  bool IsConfigured(const VarPtr& session) const { return configured_.count(session.get()) != 0; }
+  const std::string& FunctionName() const { return function_; }
 
   void VisitStmt(const StmtPtr& stmt) override {
     // A barrier late in a loop can invalidate the first use on its next
     // iteration. Count it once and mark every enclosing loop on return.
     const auto before = barriers_;
-    if (IsA<ScopeStmt>(stmt) || IsA<SimtScopeStmt>(stmt)) ++barriers_;
+    const bool scope = IsA<ScopeStmt>(stmt) || IsA<SimtScopeStmt>(stmt);
+    if (scope) ++barriers_;
+
+    // An early exit can bypass the next setter. A loop's last write may
+    // also feed a submission at the top of its next iteration.
+    const auto reads = policy_reads_;
+    if (scope || IsA<BreakStmt>(stmt) || IsA<ContinueStmt>(stmt) || IsA<ReturnStmt>(stmt)) {
+      config_barrier_ = next_write_;
+    }
     IRVisitor::VisitStmt(stmt);
+    if (scope || (IsA<LoopStmt>(stmt) && reads != policy_reads_)) config_barrier_ = next_write_;
     if (barriers_ != before && IsA<LoopStmt>(stmt)) loops_with_barriers.insert(stmt.get());
+  }
+
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    // A conditional write cannot supersede an incoming one. After the
+    // join, an unconditional write can supersede both if neither was read.
+    const auto outer = std::exchange(region_start_, next_write_);
+    IRVisitor::VisitControlFlowBody(body);
+    region_start_ = outer;
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     auto call = As<Call>(op->value_);
     RecordConstruction(op.get(), op->var_, call);
     if (IsOp(call, "tile.create")) tile_creates_.insert(op->var_.get());
-
-    // A session operand may be an alias rather than the construction's own result:
-    // inlining a helper that returns `make_session` splices `s = s_inline`, and a plain
-    // `alias = s` survives ConvertToSSA and Simplify (which folds only scalars).
-    //
-    // Var-to-Var links are enough here, although the rest of the pass resolves sessions
-    // through AsyncHandleDefinitions, which also models if-joins and IterArg carries.
-    // AsyncHandleChecker::CheckAsyncOperands rejects a submission whose session does not
-    // resolve to a single-valued make_session chain, and AsyncHandleProvenance is verified one
-    // pipeline slot earlier -- so a multi-valued chain never reaches this collector. Relaxing
-    // that property would make this walk miss a controlled session and widen a merge; switch
-    // to AsyncHandleDefinitions::Resolve(...).identity if it ever is relaxed.
-    if (op->var_) {
-      if (auto rhs = AsVarLike(op->value_)) alias_of_[op->var_.get()] = rhs.get();
-    }
     IRVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const EvalStmtPtr& op) override {
-    RecordConstruction(op.get(), nullptr, As<Call>(op->expr_));
+    const auto call = As<Call>(op->expr_);
+    RecordConstruction(op.get(), nullptr, call);
+    if (IsOp(call, "pld.system.set_session_config") && !call->args_.empty()) {
+      // Every setter replaces all fields. Resolve the original logical handle
+      // before queue sharing so aliases coalesce but separate policies never do.
+      if (auto handle = AsVarLike(definitions_.Resolve(call->args_[0]).identity)) {
+        configured_.insert(handle.get());
+        auto& writes = pending_[handle.get()];
+        const auto start = std::max(region_start_, config_barrier_);
+        // Each write is pushed and removed at most once, even with nested branches.
+        while (!writes.empty() && writes.back().index >= start) {
+          overwritten_configs.insert(writes.back().stmt);
+          writes.pop_back();
+        }
+        writes.push_back({next_write_++, op.get()});
+      }
+    }
     IRVisitor::VisitStmt_(op);
   }
 
+  void VisitExpr_(const SubmitPtr& op) override {
+    ObserveOpaqueCall();
+    IRVisitor::VisitExpr_(op);
+  }
+
   void VisitExpr_(const CallPtr& op) override {
+    if (IsA<GlobalVar>(op->op_)) ObserveOpaqueCall();
+    if (auto index = SubmissionSessionIndex(op->op_, op->args_.size())) {
+      ++policy_reads_;
+      // Only a post reads the policy. Waits consume already-issued events.
+      if (auto handle = AsVarLike(definitions_.Resolve(op->args_[*index]).identity)) {
+        pending_.erase(handle.get());
+      }
+    }
     if (IsOp(op, "pld.system.make_session") && op->args_.size() == 2) {
       // CanonicalizeTileSlice can turn one slice into a separate extract at
       // each use. Only a direct allocation keeps the constructor's UB live
@@ -238,43 +262,14 @@ class SessionMergeAnalysis : public IRVisitor {
           << "pld.system.make_session scratch must come directly from pl.tile.create. "
              "Omit scratch to let the compiler allocate it.";
     }
-    Record(op->op_, op->args_, !op->kwargs_.empty());
     IRVisitor::VisitExpr_(op);
-  }
-
-  // A Submit calls a function, whose GlobalVar `LookupOpEntry` rejects, so `Record` finds
-  // no mutable session arg on one today. It is routed here anyway so this pass does not
-  // silently skip a call-like node if a submission op ever becomes launchable
-  // (`.claude/rules/pass-submit-awareness.md`).
-  void VisitExpr_(const SubmitPtr& op) override {
-    Record(op->op_, op->args_, !op->kwargs_.empty());
-    IRVisitor::VisitExpr_(op);
-  }
-
-  /// Every `Var` on an alias chain from a controlled operand back to its definition.
-  ///
-  /// The standalone fallback tests the constructor's result, so the
-  /// controlled set must include aliases as well as direct operands.
-  [[nodiscard]] std::unordered_set<const Var*> Resolve() const {
-    std::unordered_set<const Var*> excluded;
-    for (const auto* operand : operands_) {
-      // `excluded` doubles as the visited set, so a loop-carried alias cycle terminates
-      // and a shared chain prefix is walked once.
-      for (const auto* var = operand; var != nullptr && excluded.insert(var).second;) {
-        auto next = alias_of_.find(var);
-        var = next == alias_of_.end() ? nullptr : next->second;
-      }
-    }
-    return excluded;
   }
 
  private:
-  /// Note the session operand of `op` when it is a submission carrying explicit controls.
-  void Record(const OpPtr& op, const std::vector<ExprPtr>& args, bool has_controls) {
-    if (!has_controls) return;
-    const auto index = SubmissionSessionIndex(op, args.size());
-    if (!index) return;
-    if (auto session = AsVarLike(args[*index])) operands_.push_back(session.get());
+  void ObserveOpaqueCall() {
+    // An unknown callee may read the handle, including on the next iteration.
+    ++policy_reads_;
+    config_barrier_ = next_write_;
   }
 
   void RecordConstruction(const Stmt* stmt, const VarPtr& result, const CallPtr& call) {
@@ -293,10 +288,56 @@ class SessionMergeAnalysis : public IRVisitor {
   SessionOrigins& origins_;
   UrmaWorkspaces& workspaces_;
   const std::string& function_;
+  AsyncHandleDefinitions& definitions_;
+  struct PendingConfig {
+    size_t index;
+    const EvalStmt* stmt;
+  };
+  size_t next_write_ = 0;
+  size_t region_start_ = 0;
+  size_t config_barrier_ = 0;
+  size_t policy_reads_ = 0;
+  std::unordered_map<const Var*, std::vector<PendingConfig>> pending_;
+  std::unordered_set<const Var*> configured_;
   size_t barriers_ = 0;
   std::unordered_set<const Var*> tile_creates_;
-  std::vector<const Var*> operands_;
-  std::unordered_map<const Var*, const Var*> alias_of_;
+};
+
+/// Split the first construction into one queue and a logical policy. Later
+/// constructors initialize their own policy at their original control-flow
+/// position. A loop-local view therefore starts fresh on each iteration.
+class SessionViews : public IRMutator {
+ public:
+  void Share(const VarPtr& owner, const VarPtr& duplicate, const std::string& function) {
+    auto [it, inserted] = queues_.try_emplace(owner.get());
+    if (inserted) {
+      it->second = std::make_shared<Var>(owner->name_hint_ + "_queue", owner->GetType(), owner->span_);
+      LOG_WARN << "MaterializeAsyncSessions: merging configured URMA sessions '" << duplicate->name_hint_
+               << "' and '" << owner->name_hint_ << "' in '" << function
+               << "'. Each handle keeps its own configuration, but the queue cursor and pending batch "
+                  "are shared.";
+    }
+    duplicates_.emplace(duplicate.get(), it->second);
+  }
+
+  StmtPtr Apply(const StmtPtr& body) { return queues_.empty() ? body : VisitStmt(body); }
+
+ protected:
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    auto owner = queues_.find(op->var_.get());
+    auto duplicate = duplicates_.find(op->var_.get());
+    if (owner == queues_.end() && duplicate == duplicates_.end()) return op;
+    const auto& queue = owner != queues_.end() ? owner->second : duplicate->second;
+    auto view = OpRegistry::GetInstance().CreateInternal("pld.system.session_view", {queue}, op->span_);
+    auto bind = std::make_shared<AssignStmt>(op->var_, view, op->span_, op->leading_comments_);
+    if (owner == queues_.end()) return bind;
+    auto build = std::make_shared<AssignStmt>(queue, op->value_, op->span_);
+    return SeqStmts::Flatten({build, bind}, op->span_);
+  }
+
+ private:
+  std::unordered_map<const Var*, VarPtr> queues_;
+  std::unordered_map<const Var*, VarPtr> duplicates_;
 };
 
 /**
@@ -322,9 +363,10 @@ class SessionMergeAnalysis : public IRVisitor {
  */
 class SessionMaterializer : public IRMutator {
  public:
-  SessionMaterializer(std::unordered_map<const Var*, VarPtr>* subst,
-                      const std::unordered_set<const Var*>* controlled, const SessionMergeAnalysis& analysis)
-      : subst_(subst), controlled_(controlled), analysis_(analysis) {}
+  SessionMaterializer(std::unordered_map<const Var*, VarPtr>* subst, const SessionMergeAnalysis& analysis)
+      : subst_(subst), analysis_(analysis) {}
+
+  StmtPtr Materialize(const StmtPtr& body) { return views_.Apply(VisitStmt(body)); }
 
  protected:
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
@@ -332,6 +374,10 @@ class SessionMaterializer : public IRMutator {
     out.reserve(op->stmts_.size());
     bool changed = false;
     for (const auto& child : op->stmts_) {
+      if (analysis_.overwritten_configs.count(child.get())) {
+        changed = true;
+        continue;
+      }
       auto site = analysis_.sites.find(child.get());
       if (site != analysis_.sites.end() && Merge(site->second)) {
         changed = true;
@@ -437,22 +483,26 @@ class SessionMaterializer : public IRMutator {
       if (analysis_.has_domains) ++epoch_;
       return false;
     }
-    if (!site.group && controlled_->count(site.result.get())) return false;
     SessionKey key{epoch_, site.group, site.group ? nullptr : site.window};
     auto [anchor, inserted] = anchors_.emplace(key, site.result);
     if (inserted) {
       added_keys_.push_back(key);
       return false;
     }
-    subst_->emplace(site.result.get(), anchor->second);
+    const auto& owner = anchor->second;
+    if (analysis_.IsConfigured(owner) || analysis_.IsConfigured(site.result)) {
+      views_.Share(owner, site.result, analysis_.FunctionName());
+      return false;  // Replace both sites with policy views after the full walk.
+    }
+    subst_->emplace(site.result.get(), owner);
     return true;
   }
 
   size_t epoch_ = 0;
   std::unordered_map<SessionKey, VarPtr, SessionKeyHash> anchors_;
   std::vector<SessionKey> added_keys_;
+  SessionViews views_;
   std::unordered_map<const Var*, VarPtr>* subst_;
-  const std::unordered_set<const Var*>* controlled_;
   const SessionMergeAnalysis& analysis_;
 };
 
@@ -586,10 +636,8 @@ Pass MaterializeAsyncSessions() {
       // there rather than the whole pass.
       const bool has_submissions = IsInCoreType(func->func_type_);
 
-      // Classify on the authored handles even when pass verification is disabled.
+      // Check the authored handles first, even without pass verification.
       // Substitution could otherwise turn wait_event(e, wrong) into a valid pair.
-      // Only session Vars are replaced, so the result tuple Vars that identify
-      // deferred submissions remain valid keys for the binder after the merge.
       std::unordered_set<const Var*> deferred;
       if (has_submissions) deferred = CollectDeferredEventTransfers(func->body_);
 
@@ -605,12 +653,11 @@ Pass MaterializeAsyncSessions() {
       SessionOrigins origins(&definitions,
                              [&aliases](const ExprPtr& arg) { return aliases.ResolveCtx(arg); });
 
-      SessionMergeAnalysis collector(origins, workspaces, func->name_);
+      SessionMergeAnalysis collector(origins, workspaces, func->name_, definitions);
       collector.VisitStmt(body);
-      const auto controlled = collector.Resolve();
       std::unordered_map<const Var*, VarPtr> subst;
-      SessionMaterializer materializer(&subst, &controlled, collector);
-      body = materializer.VisitStmt(body);
+      SessionMaterializer materializer(&subst, collector);
+      body = materializer.Materialize(body);
       if (!subst.empty()) body = transform_utils::Substitute(body, subst);
 
       // Stage 2: bind consumers to the sessions that survived stage 1.

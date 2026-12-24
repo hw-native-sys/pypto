@@ -348,12 +348,194 @@ void TypeChecker::CollectVarValues() {
   var_values_built_ = true;
 }
 
+// Only event consumption depends on the reaching policy here. OneCqe and
+// Final both require a wait. The session handles publication and batching.
+struct SubmissionPolicy {
+  bool waitable = true;
+  bool controlled = false;  // Any explicit setter, including a reset, rules out deferred ownership.
+  bool known = true;
+
+  static SubmissionPolicy Explicit(const CallPtr& op) {
+    const auto cqe = static_cast<UrmaCqePolicy>(op->GetKwarg<int>("cqe_policy", 0));
+    return {cqe != UrmaCqePolicy::NoCqe, true, true};
+  }
+
+  [[nodiscard]] bool SameWaitability(const SubmissionPolicy& other) const {
+    return known && other.known && waitable == other.waitable;
+  }
+};
+
+// Project control flow onto accesses of each session. Joining every changed
+// session at every ancestor would be quadratic for deeply nested programs.
+//
+// In source order, the innermost region shared by adjacent accesses is the
+// last active region entered before the earlier access. These regions contain
+// every fork between accesses. On a chain with a single active child, joining
+// against the unchanged input once suffices (join is idempotent). Keep the
+// immediate parent for that join and the enclosing loop for its backedge.
+// This records a bounded number of keys per access with one binary search.
+class SessionPolicyRegions : public IRVisitor {
+ public:
+  explicit SessionPolicyRegions(AsyncHandleDefinitions& definitions) : definitions_(definitions) {}
+  std::unordered_map<const Stmt*, std::unordered_set<const Expr*>> keys;
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!IsA<IfStmt>(stmt) && !IsA<LoopStmt>(stmt)) return IRVisitor::VisitStmt(stmt);
+    const Stmt* loop = active_.empty() ? nullptr : active_.back().loop;
+    active_.push_back({++position_, stmt.get(), IsA<LoopStmt>(stmt) ? stmt.get() : loop});
+    IRVisitor::VisitStmt(stmt);
+    active_.pop_back();
+  }
+
+ protected:
+  void VisitExpr_(const CallPtr& op) override {
+    const bool setter = IsOp(op, "pld.system.set_session_config");
+    if ((setter && !op->args_.empty()) || (IsAsyncEventTransfer(op) && op->args_.size() >= 4)) {
+      auto key = definitions_.Resolve(op->args_[setter ? 0 : 3]).identity.get();
+      auto& previous = previous_[key];
+      const auto shared = std::upper_bound(active_.begin(), active_.end(), previous,
+                                           [](size_t pos, const Frame& frame) { return pos < frame.start; });
+      Mark(active_.size(), key);
+      const auto depth = static_cast<size_t>(shared - active_.begin());
+      if (depth) {
+        Mark(depth, key);
+        Mark(depth - 1, key);
+      }
+      previous = ++position_;
+    }
+    IRVisitor::VisitExpr_(op);
+  }
+
+ private:
+  struct Frame {
+    size_t start;
+    const Stmt* stmt;
+    const Stmt* loop;
+  };
+  void Mark(size_t depth, const Expr* key) {
+    if (!depth) return;
+    const auto& frame = active_[depth - 1];
+    keys[frame.stmt].insert(key);
+    if (frame.loop) keys[frame.loop].insert(key);
+  }
+
+  AsyncHandleDefinitions& definitions_;
+  std::vector<Frame> active_;
+  std::unordered_map<const Expr*, size_t> previous_;
+  size_t position_ = 0;
+};
+
+// Each read stamps its reaching definition. This identifies loop-carried
+// reads even through nested branches and aliases.
+class SessionPolicies {
+ public:
+  using Key = const Expr*;
+  struct State {
+    SubmissionPolicy policy;
+    size_t origin;
+  };
+  using Snapshot = std::unordered_map<Key, State>;
+
+  void Write(Key key, SubmissionPolicy policy) {
+    current_[key] = {policy, NewOrigin()};
+    last_write_[key] = ++clock_;
+  }
+
+  SubmissionPolicy Read(Key key, const Var* event) {
+    const auto state = Current(key);
+    uses_[state.origin].read = ++clock_;
+    if (event && !state.policy.controlled) implicit_events_[event] = state.origin;
+    return state.policy;
+  }
+
+  void Defer(const Var* event) {
+    auto it = implicit_events_.find(event);
+    if (it != implicit_events_.end()) uses_[it->second].defer = ++clock_;
+  }
+
+  size_t Clock() const { return clock_; }
+
+  Snapshot Save(const StmtPtr& stmt, const StmtPtr& body, AsyncHandleDefinitions& definitions) {
+    Snapshot before;
+    // A session created entirely inside this region cannot escape it.
+    if (current_.empty()) return before;
+    if (!regions_) regions_.emplace(definitions).VisitStmt(body);
+    auto found = regions_->keys.find(stmt.get());
+    if (found != regions_->keys.end()) {
+      for (auto key : found->second) before.emplace(key, Current(key));
+    }
+    return before;
+  }
+
+  Snapshot Restore(const Snapshot& before) {
+    Snapshot left;
+    for (const auto& [key, initial] : before) {
+      left.emplace(key, std::exchange(current_.at(key), initial));
+    }
+    return left;
+  }
+
+  void Join(const Snapshot& before, const Snapshot& left) {
+    for (const auto& [key, a] : left) {
+      auto& b = current_.at(key);
+      const auto entry = before.at(key).origin;
+      b.policy.known = a.policy.SameWaitability(b.policy);
+      b.policy.controlled |= a.policy.controlled;
+      if (a.origin == entry) b.origin = entry;
+    }
+  }
+
+  // The loop can run zero times. A break or continue can also bypass
+  // a later write, so conservatively require a fresh setter in that case.
+  bool JoinLoop(const Snapshot& initial, size_t entry, bool early_exit) {
+    bool stable = true;
+    for (const auto& [key, before] : initial) {
+      auto& after = current_.at(key);
+      // A conditional reset on the normal path can hide an earlier write
+      // that reaches a break or continue. Check all writes in the loop.
+      if (early_exit && last_write_[key] > entry) after.policy.known = false;
+      // Native waits need stable waitability. Deferred waits also need
+      // an implicit default session on every iteration.
+      const auto& use = uses_[before.origin];
+      if ((use.read > entry && !before.policy.SameWaitability(after.policy)) ||
+          (use.defer > entry && after.policy.controlled)) {
+        stable = false;
+      }
+    }
+    Join(initial, initial);
+    return stable;
+  }
+
+ private:
+  size_t NewOrigin() {
+    uses_.push_back({});
+    return uses_.size() - 1;
+  }
+
+  State Current(Key key) {
+    auto it = current_.find(key);
+    if (it != current_.end()) return it->second;
+    return current_.emplace(key, State{{}, NewOrigin()}).first->second;
+  }
+
+  std::optional<SessionPolicyRegions> regions_;
+  Snapshot current_;
+  std::unordered_map<Key, size_t> last_write_;
+  struct Use {
+    size_t read = 0;
+    size_t defer = 0;
+  };
+  std::vector<Use> uses_;
+  std::unordered_map<const Var*, size_t> implicit_events_;
+  size_t clock_ = 0;
+};
+
 // A source-level variable can be rebound. Only ConvertToSSA's output gives each
 // use a unique defining Var pointer. Keep the provenance walk local to its function.
 class AsyncHandleChecker : public IRVisitor {
  public:
   AsyncHandleChecker(StmtPtr body, std::vector<Diagnostic>& diagnostics)
-      : definitions_(std::move(body)), diagnostics_(diagnostics) {}
+      : body_(std::move(body)), definitions_(body_), diagnostics_(diagnostics) {}
 
   std::unordered_set<const Var*> deferred_transfers;
   void VisitStmt(const StmtPtr& stmt) override;
@@ -388,6 +570,32 @@ class AsyncHandleChecker : public IRVisitor {
   }
   void VisitStmt_(const BreakStmtPtr& stmt) override { CheckExit(stmt); }
   void VisitStmt_(const ContinueStmtPtr& stmt) override { CheckExit(stmt); }
+  void VisitStmt_(const IfStmtPtr& stmt) override {
+    VisitExpr(stmt->condition_);
+    const auto before = policies_.Save(stmt, body_, definitions_);
+    VisitControlFlowBody(stmt->then_body_);
+    const auto left = policies_.Restore(before);
+    VisitControlFlowBody(stmt->else_body_);
+    policies_.Join(before, left);
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
+    const auto before = policies_.Save(stmt, body_, definitions_);
+    const auto entry = policies_.Clock();
+    const bool outer = std::exchange(early_loop_exit_, false);
+    IRVisitor::VisitLoopStmt_(stmt);
+    if (!policies_.JoinLoop(before, entry, early_loop_exit_)) {
+      Report(stmt->span_,
+             "URMA event consumption can change across loop iterations, set_config before submission");
+    }
+    early_loop_exit_ = outer;
+  }
+
+  SessionPolicies policies_;
+  bool early_loop_exit_ = false;
+  std::unordered_set<const Var*> no_cqe_;
+  std::unordered_set<const Var*> controlled_;
+  StmtPtr body_;
   AsyncHandleDefinitions definitions_;
   std::vector<Diagnostic>& diagnostics_;
   std::optional<std::unordered_map<const Var*, bool>> prefetch_handles_;
@@ -428,6 +636,7 @@ void AsyncHandleChecker::CheckPending(const Span& span) {
 }
 
 void AsyncHandleChecker::CheckExit(const StmtPtr& stmt) {
+  if (!IsA<ReturnStmt>(stmt)) early_loop_exit_ = true;
   if (IsA<ReturnStmt>(stmt) ? region_.PendingOnReturn() : region_.PendingOnLoopExit()) {
     Report(stmt->span_,
            "control flow can exit before the wait_event or defer_wait_event for an async "
@@ -455,23 +664,42 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
   const auto mismatch = [&](const std::string& message) {
     Report(op->span_, op->op_->name_ + " " + message);
   };
-  if (IsAsyncEventTransfer(op) &&
-      op->GetKwarg<int>("cqe_policy", 0) != static_cast<int>(UrmaCqePolicy::NoCqe)) {
+  const bool setter = IsOp(op, "pld.system.set_session_config");
+  if (setter || IsAsyncEventTransfer(op)) {
     auto assign = As<AssignStmt>(statement_);
-    if (assign && assign->value_ == op) {
-      region_.pending_transfers.insert(assign->var_.get());
-    } else {
-      mismatch("requires a bound event for wait_event or defer_wait_event");
-    }
-  }
-  if (IsAsyncEventTransfer(op) && op->args_.size() >= 4) {
-    const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
+    const Var* event = assign && assign->value_ == op ? assign->var_.get() : nullptr;
+    if (op->args_.size() < (setter ? 1U : 4U)) return;
+    const auto session = definitions_.Resolve(op->args_[setter ? 0 : 3]);
+    const auto builder = definitions_.SessionBuilder(op->args_[setter ? 0 : 3]);
     if (!IsOp(builder, "pld.system.make_session")) {
       mismatch("requires a session from pld.system.make_session in this function");
-    } else if (builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
-      if (!op->kwargs_.empty()) {
-        mismatch("RDMA transfers do not support URMA CQE or submission controls");
+      return;
+    }
+    if (setter) {
+      // RDMA uses the same opaque handle, but does not expose URMA queue policy.
+      if (builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+        mismatch("requires an URMA session");
+        return;
       }
+      auto eval = As<EvalStmt>(statement_);
+      if (!eval || eval->expr_ != op) mismatch("must be a standalone statement");
+      policies_.Write(session.identity.get(), SubmissionPolicy::Explicit(op));
+      return;
+    }
+    const auto policy = policies_.Read(session.identity.get(), event);
+    if (!policy.known) {
+      mismatch("has ambiguous URMA event waitability, set_config before submission");
+      return;
+    }
+    if (event) {
+      if (policy.controlled) controlled_.insert(event);
+      if (!policy.waitable) {
+        no_cqe_.insert(event);
+      } else {
+        region_.pending_transfers.insert(event);
+      }
+    } else if (policy.waitable) {
+      mismatch("requires a bound event for wait_event or defer_wait_event");
     }
     return;
   }
@@ -496,27 +724,29 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
     return;
   }
   if (submit->args_.size() >= 4 && IsOp(op, "pld.system.wait_event")) {
-    const auto builder = As<Call>(definitions_.Resolve(submit->args_[3]).value);
+    const auto builder = definitions_.SessionBuilder(submit->args_[3]);
     if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
       mismatch("RDMA wait_event is not supported in this phase; use defer_wait_event");
     }
   }
-  if (submit->GetKwarg<int>("cqe_policy", 0) == static_cast<int>(UrmaCqePolicy::NoCqe)) {
+  const auto* event = AsVarLike(producer.identity).get();
+  if (no_cqe_.count(event)) {
     mismatch("cannot consume a NoCqe event");
     return;
   }
-  if (!region_.pending_transfers.erase(AsVarLike(producer.identity).get())) {
+  if (!region_.pending_transfers.erase(event)) {
     mismatch("requires a preceding, unconsumed async transfer event in the same branch and loop iteration");
   }
   if (IsOp(op, "pld.system.defer_wait_event")) {
-    if (!submit->kwargs_.empty()) {
+    if (controlled_.count(event)) {
       mismatch("requires wait_event when submission controls are specified");
     }
-    deferred_transfers.insert(AsVarLike(producer.identity).get());
+    policies_.Defer(event);
+    deferred_transfers.insert(event);
   }
   if (op->args_.size() == 2) {
     const auto session = definitions_.Resolve(op->args_[1]);
-    if (!IsOp(As<Call>(session.value), "pld.system.make_session")) {
+    if (!IsOp(definitions_.SessionBuilder(op->args_[1]), "pld.system.make_session")) {
       mismatch("requires an explicit session from pld.system.make_session");
     } else if (submit->args_.size() >= 4 &&
                definitions_.Resolve(submit->args_[3]).identity != session.identity) {
@@ -528,7 +758,20 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
 }
 
 void AsyncHandleChecker::VisitExpr_(const CallPtr& op) {
-  if (IsAsyncEventTransfer(op) ||
+  const bool view = IsOp(op, "pld.system.session_view");
+  if (view) {
+    const auto owner = op->args_.empty() ? nullptr : As<Call>(definitions_.Resolve(op->args_[0]).value);
+    if (!IsOp(owner, "pld.system.make_session") ||
+        owner->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+      Report(op->span_, "pld.system.session_view requires a physical URMA session");
+    }
+  }
+  if (view || IsOp(op, "pld.system.make_session")) {
+    // A loop-local logical session starts with a fresh policy on every iteration.
+    auto assign = As<AssignStmt>(statement_);
+    if (assign && assign->value_ == op) policies_.Write(assign->var_.get(), {});
+  }
+  if (IsAsyncEventTransfer(op) || IsOp(op, "pld.system.set_session_config") ||
       (!op->args_.empty() && op->args_.front() && As<AsyncEventType>(op->args_.front()->GetType()))) {
     CheckAsyncOperands(op);
   }

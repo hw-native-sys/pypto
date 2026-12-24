@@ -8,14 +8,14 @@ The pass specializes functions by URMA domain layout when necessary. In each InC
 
 | Stage | What it does | Why the order matters |
 | ----- | ------------ | --------------------- |
-| 1. Deduplicate | Reuse the dominating session for each proven URMA workspace in the same AIV scope | Preserve each post's policy, remote context, address and offset. |
+| 1. Deduplicate | Reuse the dominating session for each proven URMA workspace in the same AIV scope | Preserve each post's remote context, address and offset. |
 | 2. Bind | Stamps each submission's completion mode, and gives an event-only `wait_event` the session that submitted its transfer | Runs last so a binding names the session that survived stage 1, never one just removed. |
 
 Before merging, the pass checks that each scratch operand of `pld.system.make_session`
 is defined directly by `tile.create`. A slice can turn into a separate `tile.extract`
 at each use, allowing the memory planner to reuse the constructor's UB too early.
 This check also covers discarded constructors. RDMA sessions remain distinct.
-Only URMA sessions are eligible for merging.
+Configuration never disqualifies an otherwise eligible URMA session.
 
 [SessionOrigins](../../../../src/ir/transforms/utils/session_origin.h) traces a session to its source window. The pass groups windows by their URMA workspace. `FlattenCallExpr` may introduce separate temporaries for two queries of the same window, so a fresh context variable alone does not imply a new workspace.
 
@@ -28,8 +28,11 @@ Stage 2's completion mode (`"wait"` or `"defer"`) records whether a transfer's e
 - The peer, direction, transfer size and address can vary between submissions. The session stays local to the function and issuing AIV.
 - Reuse requires a dominating constructor that still owns its queue on every incoming path, including loop backedges. An unresolved or discarded L3 constructor can take over a queue and stops reuse.
 - A constructor inside a loop or branch stays local to that region. Scope boundaries, including SIMT scopes, reset reuse because the executing lane may change.
-- In L3, each post keeps its own `cqe_policy`, `submit_mode` and `batch_size`. A merged session shares the queue cursor and pending work. A wait does not publish a deferred batch.
-- Without HOST bindings, reuse requires the same originating window. Explicit submission controls exclude a session from this standalone optimization. An unresolved context or a discarded constructor cannot supply a reusable handle.
+- When either constructor has a `set_session_config` through any alias, including an empty reset, the pass merges as usual and warns once per surviving session. Default-only merges are silent.
+- The pass keeps one physical `make_session` and creates internal `pld.system.session_view` bindings for the logical policies at their original construction sites. A loop-local handle starts with defaults on every iteration. Aliases resolve to the same policy.
+- Before sharing queues, the pass removes a setter when a later write to the same logical handle supersedes it before any submission can observe it. A wait consumes an existing event and does not read the new policy. Conditional writes cannot erase an incoming policy needed on another path. Surviving setters stay in program order.
+- For merged handles, A5 selects the submitting handle's CQE policy, submission mode and threshold before posting. It leaves the queue cursor and staged requests intact. Waits use the shared queue, while the verifier matches events and determines deferred ownership using the original logical handles.
+- Without HOST bindings, reuse requires the same originating window. An unresolved context or a discarded constructor cannot supply a reusable handle.
 
 ## URMA workspace diagnostics
 
@@ -53,7 +56,7 @@ For example, calls with `(a, b)` in domain A and `(c, d)` in domain B both use o
 
 Runs immediately after [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md) and before [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md). The internal domains and HOST dispatch sites are available at this point. External domain bindings arrive at runtime.
 
-It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProvenance`. The first is produced by `FlattenCallExpr` in the common tensor prefix and is what guarantees every session operand is already a `Var`; the other two are produced by `MaterializeCommDomainScopes`, and `AsyncHandleProvenance` is what guarantees each event has a unique, statically traceable consumer, whose completion mode is stamped in stage 2.
+It requires `NoNestedCalls`, `CommDomainScopesMaterialized` and `AsyncHandleProvenance`. The first is produced by `FlattenCallExpr` in the common tensor prefix and is what guarantees every session operand is already a `Var`; the other two are produced by `MaterializeCommDomainScopes`, and `AsyncHandleProvenance` is what guarantees each waitable event has a unique, statically traceable consumer, whose completion mode is stamped in stage 2.
 
 `AsyncHandleProvenance`'s event/session pairing check must run **before** this pass deduplicates. A GET submitted on `s1` followed by `wait_event(e, s2)` has to be reported even when `s1` and `s2` share a reuse key; merging first would rewrite `s2` to `s1` and erase the mismatch. The pipeline normally checks this after `MaterializeCommDomainScopes`. A standalone
 `MaterializeAsyncSessions` invocation checks the original definitions too.

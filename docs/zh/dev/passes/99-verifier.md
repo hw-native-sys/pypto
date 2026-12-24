@@ -66,8 +66,8 @@
 | **SimtOutputsMaterialized** | SimtOutputsMaterialized | 每个可写 Tile 使用独立的已初始化 SIMT 输出副本。 |
 | **SimtSpecialized** | SimtSpecialized | 每个 launch 的辅助函数资源与块维度及目标匹配。 |
 | **TypeCheck** | TypeChecked | 类型种类/数据类型/形状/大小一致性；调用边界 layout 一致性 |
-| **AsyncHandleProvenance** | AsyncHandleProvenance | 在 `MaterializeCommDomainScopes` 后追溯事件的提交来源，按 SSA 身份匹配显式 session。每次可等待的 Tensor GET 或 PUT 在降级后的分支与循环迭代内必须恰好等待或移交一次，提前退出也须满足该条件。即使在 `FlattenCallExpr` 之前，yield 表达式中的等待也属于当前分支或当前迭代。完成操作可以显式指定发起传输的 session。Prefetch 等待要求每条到达路径的事件与 session 均来自 prefetch。 |
-| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | 显式异步传输/完成操作的 session 参数解析为同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，每个提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](51-materialize_async_sessions.md)。仅作为产出属性——不在 `GetDefaultVerifyProperties()` 中，因此降低前的校验仍接受用户书写的单参数 `wait_event`。 |
+| **AsyncHandleProvenance** | AsyncHandleProvenance | 在 `MaterializeCommDomainScopes` 后追溯事件的提交来源，按 SSA 身份匹配显式 session。沿别名、分支和循环追踪 session 策略，以提交时的状态判断能否等待。每次可等待的 Tensor GET 或 PUT 在降级后的分支与循环迭代内必须恰好等待或移交一次，提前退出也须满足该条件。即使在 `FlattenCallExpr` 之前，yield 表达式中的等待也属于当前分支或当前迭代。完成操作可以显式指定发起传输的 session。Prefetch 等待要求每条到达路径的事件与 session 均来自 prefetch。 |
+| **AsyncSessionsMaterialized** | AsyncSessionsMaterialized | 显式配置、异步传输和完成操作的 session 参数解析为同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，每个提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](51-materialize_async_sessions.md)。仅作为产出属性——不在 `GetDefaultVerifyProperties()` 中，因此降低前的校验仍接受用户书写的单参数 `wait_event`。 |
 | **NoNestedCall** | NoNestedCalls | 参数、条件、范围中无嵌套调用表达式 |
 | **BreakContinueCheck** | BreakContinueValid | break/continue 仅在顺序/while 循环中 |
 | **UseAfterDefCheck** | UseAfterDef | 每个 Var 使用均由定义支配（参数、AssignStmt、循环变量、iter_arg、return_var） |

@@ -116,15 +116,9 @@ TypePtr DeduceEventTransferType(const char* name, bool put, bool tile, const std
     CHECK(args[i]) << name << " positional argument #" << i << " must not be null";
   }
   if (args.size() == 5) CHECK(IsA<TileType>(args[4]->GetType())) << name << " expects UB scratch";
-  const int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
-  const int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
-  CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
-  CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))
-      << name << " invalid submit_mode";
-  // An omitted threshold uses the backend default, which is positive in every mode.
-  const int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
-  CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
-      << name << " batch_size must be nonnegative and nonzero for deferred submission";
+  // The registry skips validation for ops without declared attributes. Reject
+  // old per-transfer controls here so a caller cannot silently lose batching.
+  if (!kwargs.empty()) ValidateKwargs(kwargs, {}, name);
   if (put) {
     ValidatePutEndpoints(args, name);
   } else {
@@ -152,10 +146,7 @@ OpRegistryEntry& RegisterEventTransfer(const char* name, bool put, bool tile) {
         .set_arg_effect(4, ArgEffect::ReadWrite)
         .set_workspace_arg(4);
   }
-  return entry.set_attr<int>("cqe_policy")
-      .set_attr<int>("submit_mode")
-      .set_attr<int>("batch_size")
-      .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+  return entry.set_core_affinity(core_affinity::CoreAffinity::VECTOR)
       .no_memory_spec()
       .set_output_arity(2)
       .set_tuple_result_alias(0, 0)
@@ -217,6 +208,50 @@ REGISTER_OP("pld.system.make_session")
     .set_arg_effect(1, ArgEffect::ReadWrite)
     .set_workspace_arg(1)
     .f_deduce_type(DeduceMakeSessionType);
+
+// Internal to MaterializeAsyncSessions. A view owns a mutable policy and
+// references an existing URMA queue. It never constructs another queue.
+REGISTER_OP("pld.system.session_view")
+    .set_internal_only()
+    .set_description("Initialize a logical policy for a shared URMA queue.")
+    .set_op_category("DistributedOp")
+    .add_argument("queue", "Physical URMA session")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .set_no_duplicate()
+    .no_memory_spec()
+    .set_arg_effect(0, ArgEffect::Read)
+    .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
+      CHECK(args.size() == 1 && args[0] && kwargs.empty()) << "pld.system.session_view requires one session";
+      CheckHandle<AsyncSessionType>("pld.system.session_view", "a queue", args[0], kMakeSessionOp);
+      return GetAsyncSessionType();
+    });
+
+REGISTER_OP("pld.system.set_session_config")
+    .set_description("Replace the persistent URMA submission policy without posting or flushing work.")
+    .set_op_category("DistributedOp")
+    .add_argument("session", "AIV-local URMA session")
+    .set_attr<int>("cqe_policy")
+    .set_attr<int>("submit_mode")
+    .set_attr<int>("batch_size")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .set_no_duplicate()
+    .no_memory_spec()
+    .set_mutable_session_arg(0)
+    .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
+      constexpr const char* name = "pld.system.set_session_config";
+      CHECK(args.size() == 1 && args[0]) << name << " requires (session)";
+      CheckHandle<AsyncSessionType>(name, "an AsyncSession", args[0], kMakeSessionOp);
+      const int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
+      const int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
+      CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << name << " invalid cqe_policy";
+      CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit))
+          << name << " invalid submit_mode";
+      // An omitted threshold uses the backend default, which is positive in every mode.
+      const int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
+      CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
+          << name << " batch_size must be nonnegative and nonzero for deferred submission";
+      return GetUnknownType();
+    });
 
 // ============================================================================
 // pld.system.wait_event — block until one async transfer completes
