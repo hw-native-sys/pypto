@@ -7,7 +7,7 @@ rewrites a `pld.tensor.*` collective written in a **CHIP orchestration body**
 into a call to a compiler-synthesized AIV kernel, so the collective becomes one
 ordinary task inside the caller's own pipeline.
 
-It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 AllGather.
+It handles mesh and ring AllReduce, AllToAll, AllToAllV, indexed AllToAllV and CCU BF16 AllGather.
 
 For `pld.tensor.all_to_all_v`, `core_num` can be a compile-time or runtime limit.
 In a recorded Graph, a runtime limit must be available at the Graph boundary. The caller
@@ -128,6 +128,24 @@ width. A rank-1 mesh signal has one lane. The pass rejects a constant width
 that exceeds `S` or the configured AIV capacity. Runtime launches use the
 normal synchronized SPMD admission checks. If an admitted launch exceeds
 `S`, only the first `S` blocks participate and they stride over all tiles.
+
+## AllToAll
+
+In CHIP orchestration, `target = pld.tensor.all_to_all(input, target, signal)`
+launches one AIV block of `__builtin_all_to_all__fp32`. Its parameter directions
+are `In, InOut, InOut`. The kernel returns `(target, signal)`. The public
+result is the target window, and the next use of the signal consumes its
+writeback. The kernel reads the input locally through a plain `Tensor`
+parameter even when the caller supplies a window.
+
+HOST and CHIP pass `input, target, signal` in `args[0..2]` followed by the
+target and signal contexts in `args[3..4]`. The kernel reads the rank count
+from the target context.
+
+Input and target must have shape `[NR, SIZE]` with positive `SIZE`. The INT32
+signal window accepts `[NR]` or `[NR, 1]`. Use distinct, full, packed ND buffers.
+The pass checks known rank counts for consistency and the kernel limit of 1–16.
+Callers must ensure `NR` matches the target domain size, including for dynamic shapes.
 
 ## AllToAllV
 
@@ -334,6 +352,8 @@ passes earlier, so re-reporting them here would blame the wrong pass.
   window-aliasing rejection as a **HOST-rail** guarantee
   (`CheckPairwiseDistinctWindows`), which is the contrast the *Current
   limitations* note above is defined against.
+- `tests/st/distributed/collectives/test_l2_tensor_all_to_all.py` checks the
+  stage, exchange and consume tasks in one pipeline over 2 and 4 ranks.
 - `tests/st/distributed/collectives/test_l2_tensor_all_to_all_v.py` — hardware
   correctness for P=2/4; the 0 / 1 / capacity / over-capacity / negative count
   matrix the InCore and HOST rails also run, which holds all three rails to one

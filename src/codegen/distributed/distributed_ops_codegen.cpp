@@ -400,7 +400,8 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_all_to_all, "builtin.tensor.all_to_all") 
   if (dist_codegen->MarkBuiltinEmitted(variant)) {
     dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(dtype)}});
   }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant);
+  // Both CHIP and HOST kernels read the domain size from the target context.
+  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, std::nullopt, /*emit_rank_count=*/false);
   return "";
 }
 

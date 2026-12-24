@@ -38,7 +38,7 @@ There are **seventeen ops** and **five ABI enums**:
 | `pld.tensor.broadcast` | replicate root rank's data to all ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.reduce_scatter` | reduce and scatter chunks across ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.allgather` | gather data from all ranks via window | `DistributedTensorType` (same as src) | builtin collective |
-| `pld.tensor.all_to_all` | push-based symmetric personalized exchange — every rank pushes its per-destination chunks to every peer's window via `pld.tensor.put` (TPUT), returns window as result | `DistributedTensorType` (same as src) | composite / HOST builtin |
+| `pld.tensor.all_to_all` | push-based symmetric personalized exchange — every rank pushes its per-destination chunks to every peer's window via `pld.tensor.put` (TPUT), returns window as result | `DistributedTensorType` (same as target) | composite / HOST builtin / CHIP builtin |
 | `pld.tensor.all_to_all_v` | variable-size all-to-all (MPI_Alltoallv) — pushes `clamp(send_counts[dest], 0, MAX_RECV)` rows per destination into a flat 2D staging window (transfer size is the runtime row count, so padding never crosses the wire), and fills `recv_counts[src, 0]` so the receiver knows which rows are valid — the builtin kernel pulls ONE word per peer from that peer's own `send_counts` window (scalar read; no fixed-width requirement) and clamps reader-side, gated by a two-round credit barrier; the composite rail atomically resets local counts, announces readiness to all peers, then waits for each destination before publishing nonzero counts via `pld.system.notify` (AtomicAdd) and pushing payload; a final barrier completes the exchange; returns window as result (same window-as-result pattern as symmetric `all_to_all`) | `DistributedTensorType` (same as target) | composite / HOST builtin / CHIP builtin |
 | `pld.system.notify` | signal a peer's slot | `Unknown` (side effect) | TNOTIFY |
 | `pld.system.wait` | block on own slot | `Unknown` (side effect) | TWAIT |
@@ -210,8 +210,8 @@ The DSL exposes all five enums under `pld`. The C++ type deducer validates the s
 Every `pld.tensor.*` collective (`allreduce`, `barrier`, `broadcast`,
 `reduce_scatter`, `allgather`, `all_to_all`, `all_to_all_v`) synchronises through one shared,
 **self-clearing credit barrier** built from `pld.system.notify` /
-`pld.system.wait`. `all_to_all_v` uses the
-**two-round** variant described at the end of this section:
+`pld.system.wait`. The HOST and CHIP AllToAll builtins and all variants
+of `all_to_all_v` use two rounds.
 
 ```text
 Body:      barrier(1); barrier(2); ...; barrier(N)   # g counted within this
@@ -243,6 +243,13 @@ advanced counter.
 `N` (the credit total the epilogue subtracts) may be a **runtime scalar** —
 `pld.system.notify`'s `value` only requires `ScalarType` — so a mesh
 allreduce's per-chunk credit count does not need to be known at compile time.
+
+For fixed-size `all_to_all` on HOST and CHIP, each rank enters the first
+barrier after its local consumers finish reading the previous target.
+Waiting for `Ge(1)` before the first push protects that target from faster
+peers. The second barrier waits for `Ge(2)` after the pushes. Each rank then
+subtracts both credits with `AtomicAdd(-2)`, preserving early arrivals for
+the next call. The InCore composite uses only the completion barrier.
 
 `all_to_all_v` uses a **two-round** variant on both builtin and InCore
 composite rails. The builtin protects the counts lifetime and receive-window
@@ -987,7 +994,7 @@ dispatches before the final `Simplify`.
   `test_l3_ep_dispatch_combine.py`, `test_l3_notify_wait.py`,
   `test_l3_tensor_all_to_all_v_intrinsic.py` (InCore composite),
   `test_l3_host_tensor_all_to_all_v.py` (HOST builtin),
-  `test_l2_tensor_all_to_all_v.py` (CHIP builtin),
+  `collectives/test_l2_tensor_all_to_all.py`, `collectives/test_l2_tensor_all_to_all_v.py` (CHIP builtin),
   and related L3 STs
   under `tests/st/distributed/`. **Put/get canonical e2e contracts** are now
   enabled: `test_l3_put.py` (ring overwrite, row-offset put, atomic-add put, and

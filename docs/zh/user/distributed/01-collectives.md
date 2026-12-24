@@ -185,7 +185,30 @@ data = pld.tensor.all_to_all(stage, data, sig)
 # data[src, :] 持有从 rank src 收到的分片。
 ```
 
-`input` 和 `target` 必须是**不同的** window buffer。
+### 在 CHIP 编排中调用
+
+可以在 `@pl.jit` 中直接调用 `pld.tensor.all_to_all`。HOST 为每个 rank 提交一次 CHIP 编排，
+其中交换占一个 AIV 任务。下面的 `stage_step` 和 `consume_step` 是 `@pl.jit.incore` 函数。
+
+```python
+@pl.jit
+def chip_pipeline(
+    inp: pl.Tensor[[NR, SIZE], pl.FP32],
+    stage: pl.InOut[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
+    target: pl.InOut[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
+    signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+    out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
+) -> None:
+    stage = stage_step(inp, stage)
+    target = pld.tensor.all_to_all(stage, target, signal)
+    consume_step(target, out)
+```
+
+input、target 和 signal 必须使用相互独立的缓冲区。CHIP 的输入可以是本地张量或窗口，
+HOST 则要求输入为窗口。两条通路均使用形状为 `[NR, SIZE]` 的连续 FP32 输入和同形状的
+目标窗口，INT32 信号窗口形状为 `[NR]` 或 `[NR, 1]`。通信域应包含 `NR` 个参与者（1–16），
+target 和 signal 的 rank 顺序须一致。完整编排见
+`tests/st/distributed/collectives/test_l2_tensor_all_to_all.py`。
 
 ## 选择 AllReduce 调用位置
 
