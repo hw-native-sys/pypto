@@ -1301,6 +1301,7 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     assert helper.capture_base_indices == [0, 0, 1]
     assert helper.capture_byte_offsets == [512, 0, 0]
     assert helper.parameter_effects == ["read", "readwrite", "readwrite"]
+    assert "pto.assume_divisible" not in helper.source
     (operands,) = re.findall(rf"func.call @{helper.adapter_symbol}\(([^)]+)\)", bundle.caller_source)
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
@@ -1577,8 +1578,9 @@ def test_load_store_load_aliases_share_one_readwrite_capture(tmp_path):
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
     assert helper.parameter_effects == ["readwrite"]
     assert bundle.caller_source.count("pto.tile_buf_addr") == 1
-    assert helper.source.count("pto.vmi.vload %arg0[") == 2
-    assert "pto.vmi.vstore" in helper.source
+    (aligned,) = re.findall(r"(%\w+) = pto.assume_divisible %arg0, 32 : !pto.ptr<f32, ub>", helper.source)
+    assert helper.source.count(f"pto.vmi.vload {aligned}[") == 2
+    assert f"pto.vmi.vstore %first, {aligned}[" in helper.source
 
 
 def test_bundle_rejects_dynamic_register_offset():
@@ -1588,7 +1590,7 @@ def test_bundle_rejects_dynamic_register_offset():
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("origin", [None, 32])
+@pytest.mark.parametrize("origin", [None, 4, 32])
 def test_capture_offsets_exclude_tile_view_origin(origin, tmp_path):
     """The adapter extracts MemRef bases; VMI adds each view origin once."""
     builder = IRBuilder()
@@ -1626,8 +1628,15 @@ def test_capture_offsets_exclude_tile_view_origin(origin, tmp_path):
     assert helper.capture_byte_offsets == [0, 640]
     assert helper.parameter_indices == [0]
     assert "arith.constant 160 : index" in helper.source
-    assert ("arith.constant 32 : index" in helper.source) == (origin is not None)
+    if origin is not None:
+        assert f"arith.constant {origin} : index" in helper.source
     assert helper.source.count("arith.addi") == (origin is not None)
+    # The two capture pointers are aligned. A view origin of four FP32
+    # elements shifts only the load by 16 bytes.
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    assert ("pto.vldus " in vpto) == (origin == 4)
+    assert ("pto.vlds " in vpto) == (origin != 4)
+    assert "pto.vsts " in vpto
 
 
 @pytest.mark.ptoas_compile
@@ -1832,6 +1841,43 @@ def test_mixed_element_memory_captures_preserve_signed_pointer_types():
     assert "pto.castptr %arg0 : !pto.ptr<f32, ub> -> !pto.ptr<si32, ub>" in helper.source
     assert "!pto.vmi.vreg<64xsi32>" in helper.source
     assert helper.parameter_effects == ["read", "read"]
+
+
+@pytest.mark.ptoas_compile
+def test_vmi_alignment_uses_absolute_capture_address(tmp_path):
+    # The shared pointer starts at byte 4. Only the destination, 284 bytes
+    # beyond it, satisfies the masked store's 32-byte alignment requirement.
+    builder = IRBuilder()
+    with builder.function("capture_alignment", span=SPAN, type=ir.FunctionType.AIV) as f:
+        src = builder.let(
+            "src",
+            tile.full([64], dtype=DataType.FP32, value=1),
+            type=ir.TileType([64], DataType.FP32, ir.MemRef("src", 4, 256), memory_space=ir.MemorySpace.Vec),
+        )
+        dst = builder.let(
+            "dst",
+            tile.full([64], dtype=DataType.FP32, value=0),
+            type=ir.TileType(
+                [64], DataType.FP32, ir.MemRef("dst", 288, 256), memory_space=ir.MemorySpace.Vec
+            ),
+        )
+        with builder.reg_scope(SPAN):
+            value = builder.emit_reg(
+                "loaded", "reg.load", [src, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            mask = builder.emit_reg(
+                "mask", "reg.active_mask", [ir.ConstInt(32, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            builder.emit_reg_store("updated", dst, value, mask=mask, span=SPAN)
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "CaptureAlignment", SPAN))
+    (helper,) = bundle.helpers
+    assert helper.capture_byte_offsets == [0, 284]
+    (adjusted,) = re.findall(r"(%\w+) = pto.addptr %arg0,", helper.source)
+    ((aligned, operand),) = re.findall(r"(%\w+) = pto.assume_divisible (%\w+), 32", helper.source)
+    assert operand == adjusted
+    assert "pto.vmi.vload %arg0[" in helper.source
+    assert f"pto.vmi.vstore %loaded, {aligned}[" in helper.source
+    compile_review_pto(helper.source, tmp_path, level="level3")
 
 
 def test_dynamic_physical_capture_address_is_explicitly_rejected():
