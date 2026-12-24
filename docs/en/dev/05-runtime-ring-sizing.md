@@ -29,7 +29,7 @@ these settings for every submission.
 | `RunConfig` field | Unit per ring | Valid nonzero values |
 | ----------------- | ------------- | -------------------- |
 | `ring_task_window` | In-flight task slots | Power of two in `[4, INT32_MAX]` |
-| `ring_heap` | Output heap bytes | Power of two, at least 1024 |
+| `ring_heap` | Output heap bytes | `[1024, UINT64_MAX]` |
 | `ring_dep_pool` | Dependency-edge entries | `[4, INT32_MAX]` |
 
 A scalar applies to all four scope depths. A list or tuple must contain four

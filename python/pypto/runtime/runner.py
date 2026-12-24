@@ -374,7 +374,7 @@ class RunConfig:
             ring separately. Each size must be a power of two in ``[4, INT32_MAX]``.
             A zero entry selects the runtime default for that ring.
         ring_heap: Worker output heap in bytes per ring. Each size must be
-            a power of two of at least 1024. Accepts the same scalar or
+            an integer in ``[1024, UINT64_MAX]``. Accepts the same scalar or
             four-entry form as ``ring_task_window``.
         ring_dep_pool: Worker dependency-edge capacity per ring in
             ``[4, INT32_MAX]``. Accepts the same forms as ``ring_task_window``.
@@ -584,8 +584,8 @@ class RunConfig:
             ),
             (
                 "ring_heap",
-                "be a power of 2 >= 1024 (bytes per ring)",
-                lambda v: _is_int(v) and _is_pow2(v) and v >= 1024,
+                "be >= 1024 and <= UINT64_MAX (bytes per ring)",
+                lambda v: _is_int(v) and 1024 <= v <= 2**64 - 1,
             ),
             ("ring_dep_pool", "be in [4, INT32_MAX]", lambda v: _is_int(v) and 4 <= v <= 2**31 - 1),
         )
