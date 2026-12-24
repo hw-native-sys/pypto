@@ -119,7 +119,7 @@ def needs(control):
     return result
 
 
-@pytest.mark.parametrize("job", ["system-tests", "onboard-tests-a5"])
+@pytest.mark.parametrize("job", ["st-a2a3-shard-a", "st-a5-onboard"])
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
 def test_required_core_results_block_merge(control, needs, job, result):
     # A skipped required job must still block the aggregate merge check.
@@ -177,7 +177,7 @@ def test_unknown_classification_blocks_merge(control, needs):
 
 
 def test_missing_dependency_cannot_silently_reduce_coverage(control, needs):
-    del needs["unit-tests"]
+    del needs["ut-host"]
     with pytest.raises(ValueError, match="dependency set"):
         control.aggregate(needs)
 
@@ -908,7 +908,7 @@ def test_workflow_wiring_covers_every_full_job(control):
                 assert step["with"]["checkout-ref"] == "${{ needs.changes.outputs.checkout_sha }}"
     assert dependency_checkouts == [
         (
-            "system-tests-direct",
+            "st-a2a3-shard-b",
             {
                 "repository": "hicann/shmem",
                 "ref": "6aad41fd93cf17c0e0a7cc87f531ecf455d622e8",
@@ -939,12 +939,14 @@ def test_workflow_wiring_covers_every_full_job(control):
 
 def test_shmem_ci_phases_share_compilation_environment(tmp_path):
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())
-    steps = workflow["jobs"]["system-tests-direct"]["steps"]
+    steps = workflow["jobs"]["st-a2a3-shard-b"]["steps"]
     command = next(step["run"] for step in steps if step["name"].startswith("Test two-rank KERNEL SHMEM"))
     checkout = tmp_path / "checkout with spaces"
     suite = Path("tests/st/runtime/kernel")
     (checkout / suite).mkdir(parents=True)
     (checkout / suite / "ci_gloo_shmem.sh").symlink_to(ROOT / suite / "ci_gloo_shmem.sh")
+    (checkout / "tests/ci").symlink_to(ROOT / "tests/ci", target_is_directory=True)
+    (checkout / "venv").symlink_to(Path(sys.executable).parents[1], target_is_directory=True)
     (checkout / "activate.sh").write_text(
         'export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"\n'
         'export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
@@ -953,6 +955,19 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
     (checkout / suite / "run_gloo_shmem_st.sh").write_text(
         'printf "%s\\n" "$2" "$PTOAS_ROOT" "$PYTHONPATH" "$LD_LIBRARY_PATH" '
         '"$USER" "${TASK_DEVICE:-}" > "$1.log"\n'
+        'echo "noise in $1"\n'
+        "if [[ $1 == run ]]; then\n"
+        "  for runtime in tensormap_and_ringbuffer host_build_graph; do\n"
+        "    for mode in eager-q1 capture-q0 capture-q1; do\n"
+        '      echo "Running two-rank SHMEM ST ($runtime, $mode)"\n'
+        "      for rank in 0 1; do\n"
+        '        echo \'<testsuite><testcase classname="tests.st.kernel" name="test_mode"/></testsuite>\' '
+        '          > "$2/reports/$runtime-$mode-rank-$rank.xml"\n'
+        "      done\n"
+        "    done\n"
+        "  done\n"
+        '  echo "[TIMING] noise"\n'
+        "fi\n"
     )
     for name, body in {
         "cmake": "exit 0",
@@ -971,6 +986,7 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
         "GITHUB_WORKSPACE": str(tmp_path),
         "GITHUB_RUN_ID": "41",
         "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_ACTIONS": "true",
         "CMAKE_BUILD_PARALLEL_LEVEL": "2",
         "DEVICE_ID": "3",
         "PTOAS_ROOT": str(checkout / "ptoas-bin"),
@@ -979,7 +995,27 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
     }
     env.pop("TASK_DEVICE", None)
     env.pop("USER", None)
-    subprocess.run(["bash", "-ec", command], cwd=checkout, env=env, check=True)
+
+    def run_step():
+        return subprocess.run(
+            ["bash", "-ec", command], cwd=checkout, env=env, capture_output=True, text=True, check=False
+        )
+
+    result = run_step()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("test session starts") == 1
+    assert "[1/2]" in result.stdout and "[2/2]" in result.stdout
+    assert result.stdout.count("grouped test progress summary") == 1
+    assert "TOTAL" in result.stdout and "pass=12 fail=0 skip=0" in result.stdout
+    assert "[TIMING]" not in result.stdout and "noise in" not in result.stdout
+    assert not result.stderr
+    log = checkout / "build/shmem-st-41-2/reports/shmem.log"
+    assert result.stdout.count("::group::Test cases") == result.stdout.count("::endgroup::") == 1
+    assert result.stdout.count("tests/st/kernel.py::test_mode") == 12
+    assert "noise in prepare" in (log.parent / "prepare.log").read_text()
+    assert "[TIMING] noise" in log.read_text()
+    upload = next(step for step in steps if step["name"] == "Upload two-rank SHMEM reports")
+    assert upload["if"] == "always()" and upload["with"]["path"].endswith("/reports/")
     prepare = (checkout / "prepare.log").read_text().splitlines()
     run = (checkout / "run.log").read_text().splitlines()
     assert prepare[:-1] == run[:-1]
@@ -992,6 +1028,29 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
     ]
     assert prepare[-1] == ""
     assert run[-1] == "3,5"
+
+    # Preserve the task-submit exit status even if previous XML files exist.
+    (tmp_path / "task-submit").write_text("#!/bin/bash\necho 'missing rank report' >&2\nexit 17\n")
+    result = run_step()
+    assert result.returncode != 0 and "missing rank report" in result.stderr
+    assert "100%" not in result.stdout and "missing rank report" in log.read_text()
+
+    # Both ranks may report the same root cause before a long torchrun traceback.
+    (tmp_path / "task-submit").write_text(
+        "#!/bin/bash\n"
+        "echo 'RuntimeError: SHMEM init failed' >&2\n"
+        "echo 'RuntimeError: SHMEM init failed' >&2\n"
+        "for i in {1..80}; do echo '[TIMING] detail'; done\n"
+        "exit 1\n"
+    )
+    result = run_step()
+    assert result.returncode != 0 and result.stderr.count("RuntimeError: SHMEM init failed") == 1
+    assert "st-a2a3-shmem-reports" in result.stderr and "[TIMING]" not in result.stderr
+    assert log.read_text().count("[TIMING] detail") == 80
+
+    (tmp_path / "cmake").write_text("#!/bin/bash\necho 'build failed' >&2\nexit 1\n")
+    result = run_step()
+    assert result.returncode != 0 and "build failed" in result.stderr and "100%" not in result.stdout
 
 
 def test_composite_checkout_retries_keep_the_pinned_revision():
@@ -2679,7 +2738,7 @@ def test_full_workflow_reuses_lint_without_running_it():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
     assert "reuse_lint != 'true'" in jobs["pre-commit"]["if"]
     assert "reuse_lint != 'true'" in jobs["clang-tidy"]["if"]
-    for name in ("unit-tests", "system-tests", "system-tests-direct", "system-tests-a5sim"):
+    for name in ("ut-host", "st-a2a3-shard-a", "st-a2a3-shard-b", "test-sim"):
         assert "lint-gate" in jobs[name]["needs"]
         assert "pre-commit" not in jobs[name]["needs"]
         assert "clang-tidy" not in jobs[name]["needs"]
@@ -3773,7 +3832,7 @@ printf '%s\\n' "$CMAKE_BUILD_PARALLEL_LEVEL" > "{tmp_path / "after_parallel"}"
 def test_self_hosted_cpu_migrations_and_parallelism():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
 
-    ut = jobs["unit-tests"]
+    ut = jobs["ut-host"]
     assert ut["runs-on"] == ["self-hosted", "linux", "cpu"]
     assert ut["needs"] == ["changes", "lint-gate"]
     assert ut["permissions"] == {"contents": "read"}
@@ -3789,7 +3848,7 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     assert ut_suites == [{"checkout-path": "ut-checkout", "suite": "ut-host"}]
     assert SUITES["ut-host"].host_workers == 32
 
-    a5sim = jobs["system-tests-a5sim"]
+    a5sim = jobs["test-sim"]
     assert a5sim["runs-on"] == ["self-hosted", "linux", "cpu"]
     assert a5sim["needs"] == ["changes", "toolchain", "lint-gate"]
     assert a5sim["permissions"] == {"contents": "read"}
@@ -3814,6 +3873,19 @@ def test_self_hosted_cpu_migrations_and_parallelism():
 
     compile_step = next(s for s in jobs["pypto-lib-compile"]["steps"] if s.get("id") == "compile")
     assert "--jobs 16" in compile_step["run"]
+
+
+def test_daily_failure_notification_tracks_a5_job():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/daily_ci.yml").read_text())["jobs"]
+    notify = jobs["notify-on-failure"]
+    # A stale job ID here can silently suppress the nightly failure report.
+    assert "st-a5-daily" in notify["needs"]
+    assert "needs.st-a5-daily.result == 'failure'" in notify["if"]
+    report = next(
+        step for step in notify["steps"] if step.get("uses", "").startswith("actions/github-script@")
+    )
+    assert report["env"]["A5_RESULT"] == "${{ needs.st-a5-daily.result }}"
+    assert "failedJobs.push('st-a5-daily')" in report["with"]["script"]
 
 
 def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
@@ -3841,37 +3913,26 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
             assert "${{" not in step["run"], f"Untrusted expression interpolation in {step.get('name')}"
 
     expected_job_suites = {
-        "unit-tests": (full_jobs["unit-tests"], ["ut-host"], None, False),
-        "codegen-tests": (full_jobs["codegen-tests"], ["st-codegen"], None, False),
-        "system-tests": (full_jobs["system-tests"], ["st-a2a3-shard-a", "st-a2a3-isolated"], "runner", True),
-        "system-tests-direct": (
-            full_jobs["system-tests-direct"],
-            ["st-a2a3-shard-b", "st-a2a3-torch-npu"],
+        "ut-host": (full_jobs, ["ut-host"], None, False),
+        "st-codegen": (full_jobs, ["st-codegen"], None, False),
+        "st-a2a3-shard-a": (
+            full_jobs,
+            ["st-a2a3-shard-a", "st-a2a3-isolated"],
             "runner",
             True,
         ),
-        "dist-system-tests": (
-            full_jobs["dist-system-tests"],
-            ["st-a2a3-dist", "st-a2a3-multicard"],
-            "runner",
-            True,
-        ),
-        "onboard-tests-a5": (full_jobs["onboard-tests-a5"], ["st-a5-onboard"], "auto", True),
-        "system-tests-a5sim": (
-            full_jobs["system-tests-a5sim"],
-            ["ut-ptoas", "ut-ptoas-sim", "st-sim", "st-a5sim"],
-            None,
-            False,
-        ),
-        "daily:a5-system-tests": (daily_jobs["a5-system-tests"], ["st-a5-daily"], "runner", True),
-        "optin:onboard-tests-a5-distributed": (
-            a5_dist_jobs["onboard-tests-a5-distributed"],
-            ["st-a5-dist-optin"],
-            "auto",
-            True,
-        ),
+        "st-a2a3-shard-b": (full_jobs, ["st-a2a3-shard-b", "st-a2a3-torch-npu"], "runner", True),
+        "st-a2a3-dist": (full_jobs, ["st-a2a3-dist", "st-a2a3-multicard"], "runner", True),
+        "st-a5-onboard": (full_jobs, ["st-a5-onboard"], "auto", True),
+        "test-sim": (full_jobs, ["ut-ptoas", "ut-ptoas-sim", "st-sim", "st-a5sim"], None, False),
+        "st-a5-daily": (daily_jobs, ["st-a5-daily"], "runner", True),
+        "onboard-tests-a5-distributed": (a5_dist_jobs, ["st-a5-dist-optin"], "auto", True),
     }
-    for label, (job, suites, expected_dev, expect_kill) in expected_job_suites.items():
+    for label, (jobs, suites, expected_dev, expect_kill) in expected_job_suites.items():
+        job = jobs[label]
+        # The opt-in workflow embeds a per-run check ID in its display name.
+        if jobs is not a5_dist_jobs:
+            assert job.get("name", label) == label
         suite_steps = [s["with"] for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
         assert [s["suite"] for s in suite_steps] == suites, label
         checkout_paths = {cfg["checkout-path"] for cfg in suite_steps}
@@ -3880,6 +3941,7 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
             assert cfg["suite"] in SUITES
             assert cfg.get("task-submit-device") == expected_dev, label
             assert "kill-orphaned-tasks" not in cfg, label
+            assert cfg.get("stream-batch-size") == ("64" if SUITES[cfg["suite"]].supports_streaming else None)
         kill_steps = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
         if expect_kill:
             assert len(kill_steps) == 1, label
@@ -3888,16 +3950,9 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
         else:
             assert not kill_steps, label
 
-    st_direct_setup = next(
-        s
-        for s in full_jobs["system-tests-direct"]["steps"]
-        if s.get("uses") == "./.github/actions/setup-ci-job"
-    )["with"]
-    assert st_direct_setup["with-torch-npu"] == "true"
-    st_setup = next(
-        s for s in full_jobs["system-tests"]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job"
-    )["with"]
-    assert st_setup.get("with-torch-npu", "false") == "false"
+    for name in ("st-a2a3-shard-a", "st-a2a3-shard-b"):
+        setup = next(s for s in full_jobs[name]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job")
+        assert setup["with"]["with-torch-npu"] == "true"
 
     lib_model_runs = [s.get("run", "") for s in full_jobs["pypto-lib-model"]["steps"] if "run" in s]
     assert any("python -m tests.ci.run_pypto_lib_models" in r for r in lib_model_runs)

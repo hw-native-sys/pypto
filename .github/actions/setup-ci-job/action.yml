@@ -1,12 +1,9 @@
 name: Setup CI job
 description: >-
-  Shared setup for every self-hosted pypto job — the CPU ones (ci.yml
-  `codegen-tests`) and the on-device ones (ci.yml `system-tests`,
-  `system-tests-direct`, `dist-system-tests`, `pypto-lib-model`; daily_ci.yml
-  `qwen3-perf`). All of them run directly on the host, as the same user, through
-  this one action: resilient submodule checkout into a per-job dir, a ptoas
-  install, a per-job conda venv + activate.sh, and a from-source
-  build/install of pypto (+ simpler). No container: the CPU jobs used to run in
+  Shared setup for self-hosted CPU and NPU jobs in CI Full and Daily CI.
+  The action checks out submodules in a per-job directory, prepares the Python
+  environment and activate.sh, and installs PyPTO and the requested toolchain.
+  All jobs run directly on the host as the same user. The CPU jobs used to run in
   `localhost:5000/ci-py310` as root, which forced a root/ci-runner umask split on
   the shared ccache — running them on the host as ci-runner retires that.
 

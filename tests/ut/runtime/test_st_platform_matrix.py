@@ -455,8 +455,33 @@ def test_discover_cases_tracks_xfail_only_keys():
     )
     seen: dict[str, Any] = {}
     xfail_only: set[str] = set()
-    conftest._discover_cases(session, seen, None, "a2a3", None, xfail_only)
+    ready: dict[str, list[str]] = {}
+    custom = _mk_item("test_handle", shared_case, ())
+    custom.fixturenames = ("case_handle", "case_run", "test_runner")
+    session.items.append(custom)
+    conftest._discover_cases(session, seen, None, "a2a3", [], xfail_only, ready)
     assert xfail_only == {f"{xfail_case.name}@a2a3@default@buffer_ir"}
+    assert not ready
+    session.items = [session.items[2]]
+    conftest._discover_cases(session, {}, None, "a2a3", [], set(), ready)
+    assert list(ready.values()) == [["tests/st/test_dummy.py::test_shared_required"]]
+    session.items.append(custom)
+    conftest._discover_cases(session, {}, None, "a2a3", [], set(), ready)
+    assert not ready
+    # Native pytest can run the handle itself. An isolated user of the same
+    # key still defers every user until the complete preparation is available.
+    conftest._discover_cases(session, {}, None, "a2a3", [], set(), ready, native_cards=2)
+    assert list(ready.values()) == [[i.nodeid for i in session.items]]
+    isolated = SimpleNamespace(name="isolated_process", args=(), kwargs={"reason": "requires a child"})
+    session.items.append(_mk_item("test_isolated", shared_case, (isolated,)))
+    ready.clear()
+    conftest._discover_cases(session, {}, None, "a2a3", [], set(), ready, native_cards=2)
+    assert not ready
+    rank = SimpleNamespace(name="multi_card", args=(2,), kwargs={})
+    item = _mk_item("test_two_ranks", shared_case, (rank,))
+    assert conftest._native_candidate(item, ["key"], 2)
+    assert not conftest._native_candidate(item, ["key"], 1)
+    assert not conftest._native_candidate(item, ["first", "second"], 2)
 
 
 if __name__ == "__main__":

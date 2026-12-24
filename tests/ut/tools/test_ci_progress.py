@@ -66,7 +66,7 @@ def harness(progress, monkeypatch, event):
         "head": {"sha": HEAD, "repo": {"id": 2}},
         "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}},
     }
-    jobs = [{"id": 101, "name": "system-tests", "status": "queued", "conclusion": None}]
+    jobs = [{"id": 101, "name": "st-a2a3-shard-a", "status": "queued", "conclusion": None}]
     writes = []
     checks = []
 
@@ -127,7 +127,7 @@ def test_progress_follows_jobs_without_reposting_unchanged_statuses(progress, mo
     ]
     assert {path for path, _, _ in writes} == {f"repos/{REPO}/statuses/{HEAD}"}
     assert all(not kwargs for _, _, kwargs in writes)
-    assert writes[0][1]["context"] == "full / system-tests"
+    assert writes[0][1]["context"] == "full / st-a2a3-shard-a"
     assert writes[-1][1]["target_url"] == f"https://github.com/{REPO}/actions/runs/50/job/101"
 
 
@@ -151,7 +151,7 @@ def test_completion_describes_actual_job_result(progress, event, harness, conclu
     jobs.append(
         {
             "id": 102,
-            "name": "unit-tests (ubuntu-latest, 3.10)",
+            "name": "ut-host (ubuntu-latest, 3.10)",
             "status": "completed",
             "conclusion": "success",
         }
@@ -159,7 +159,7 @@ def test_completion_describes_actual_job_result(progress, event, harness, conclu
     progress.monitor(REPO, event)
     assert writes[0][1]["state"] == state
     assert writes[0][1]["description"].endswith(f": {label}")
-    assert writes[1][1]["context"] == "full / unit-tests (ubuntu-latest, 3.10)"
+    assert writes[1][1]["context"] == "full / ut-host (ubuntu-latest, 3.10)"
 
 
 def test_completed_event_reconciles_existing_status_context(progress, event, harness):
@@ -169,7 +169,7 @@ def test_completed_event_reconciles_existing_status_context(progress, event, har
     checks.append(
         {
             "id": 999,
-            "context": "full / system-tests",
+            "context": "full / st-a2a3-shard-a",
             "creator": {"login": "github-actions[bot]"},
             "state": "pending",
             "description": "Full CI 50 attempt 1: Running",
@@ -218,7 +218,7 @@ def test_stale_pr_base_does_not_hide_full_job_results(progress, event, harness):
     progress.monitor(REPO, event)
     assert len(writes) == 1
     assert writes[0][1]["state"] == "success"
-    assert writes[0][1]["context"] == "full / system-tests"
+    assert writes[0][1]["context"] == "full / st-a2a3-shard-a"
 
 
 @pytest.mark.parametrize(
@@ -317,10 +317,10 @@ def test_rerun_progress_includes_retained_successful_jobs(progress, monkeypatch,
     run.update(run_attempt=2, status="completed")
     event["workflow_run"].update(run_attempt=2)
     old_jobs = [
-        {"id": 100, "name": "unit-tests", "status": "completed", "conclusion": "success"},
-        {"id": 101, "name": "system-tests", "status": "completed", "conclusion": "failure"},
+        {"id": 100, "name": "ut-host", "status": "completed", "conclusion": "success"},
+        {"id": 101, "name": "st-a2a3-shard-a", "status": "completed", "conclusion": "failure"},
     ]
-    new_jobs = [{"id": 102, "name": "system-tests", "status": "completed", "conclusion": "success"}]
+    new_jobs = [{"id": 102, "name": "st-a2a3-shard-a", "status": "completed", "conclusion": "success"}]
     existing = [
         {
             "id": 900 + index,
@@ -328,7 +328,7 @@ def test_rerun_progress_includes_retained_successful_jobs(progress, monkeypatch,
             "description": "Full CI 50 attempt 1: Failure",
             "creator": {"login": "github-actions[bot]"},
         }
-        for index, name in enumerate(["unit-tests", "system-tests"])
+        for index, name in enumerate(["ut-host", "st-a2a3-shard-a"])
     ]
 
     def pages(path, key):
@@ -342,7 +342,7 @@ def test_rerun_progress_includes_retained_successful_jobs(progress, monkeypatch,
 
     monkeypatch.setattr(progress.control, "pages", pages)
     progress.monitor(REPO, event)
-    assert {payload["context"] for _, payload, _ in writes} == {"full / unit-tests", "full / system-tests"}
+    assert {payload["context"] for _, payload, _ in writes} == {"full / ut-host", "full / st-a2a3-shard-a"}
     assert all(payload["state"] == "success" for _, payload, _ in writes)
     assert all(payload["description"] == "Full CI 50 attempt 2: Success" for _, payload, _ in writes)
     assert {path for path, _, _ in writes} == {f"repos/{REPO}/statuses/{HEAD}"}
@@ -374,7 +374,7 @@ def test_repeated_reruns_keep_one_context_through_running_and_completed_states(
         jobs[0].update(id=101 + attempt, status="in_progress", conclusion=None)
 
         def complete(seconds):
-            latest = progress.latest_statuses(checks)["full / system-tests"]
+            latest = progress.latest_statuses(checks)["full / st-a2a3-shard-a"]
             assert latest["state"] == "pending"
             assert latest["description"].endswith(": Running")
             run["status"] = "completed"
@@ -384,7 +384,7 @@ def test_repeated_reruns_keep_one_context_through_running_and_completed_states(
         progress.monitor(REPO, event)
         visible = progress.latest_statuses(checks)
         assert len(visible) == 1
-        latest = visible["full / system-tests"]
+        latest = visible["full / st-a2a3-shard-a"]
         assert latest["description"] == f"Full CI 50 attempt {attempt}: Success"
         assert latest["state"] == "success"
         assert latest["target_url"].endswith(f"/job/{101 + attempt}")
@@ -419,7 +419,7 @@ def test_status_cache_ignores_other_contexts(progress, context):
 def test_status_cache_reads_combined_api_without_creator(progress):
     record = {
         "id": 900,
-        "context": "full / system-tests",
+        "context": "full / st-a2a3-shard-a",
         "state": "success",
         "description": "Full CI 50 attempt 1: Success",
         "target_url": f"https://github.com/{REPO}/actions/runs/50/job/101",
@@ -433,7 +433,7 @@ def test_future_status_attempt_prevents_stale_projection(progress, event, harnes
     checks.append(
         {
             "id": 900,
-            "context": "full / system-tests",
+            "context": "full / st-a2a3-shard-a",
             "description": "Full CI 50 attempt 2: Success",
             "creator": {"login": "github-actions[bot]"},
         }
@@ -594,7 +594,7 @@ def test_completion_reconciles_jobs_across_write_budget(progress, monkeypatch, e
     run, _, jobs, writes, _ = harness
     run["status"] = "completed"
     jobs[0].update(status="completed", conclusion="success")
-    jobs.append({"id": 102, "name": "unit-tests", "status": "completed", "conclusion": "success"})
+    jobs.append({"id": 102, "name": "ut-host", "status": "completed", "conclusion": "success"})
     monkeypatch.setattr(progress, "poll_budget", lambda *args: (60, 1))
     waits = []
     monkeypatch.setattr(progress.time, "sleep", waits.append)
@@ -680,18 +680,18 @@ def test_serving_call_publishes_only_the_selected_platform_status(progress, harn
 
 
 def test_long_matrix_names_do_not_collide(progress):
-    prefix = "unit-tests (" + "a" * 120
+    prefix = "ut-host (" + "a" * 120
     first = progress.job_context(prefix + ", python3.10)")
     second = progress.job_context(prefix + ", python3.11)")
     assert len(first) == len(second) == 100
     assert first != second
     assert "python3.10)" in first
     assert "python3.11)" in second
-    assert progress.job_context("unit-tests (ubuntu, 3.10)") == "full / unit-tests (ubuntu, 3.10)"
+    assert progress.job_context("ut-host (ubuntu, 3.10)") == "full / ut-host (ubuntu, 3.10)"
 
 
 def test_long_matrix_names_with_same_visible_parts_remain_distinct(progress):
-    prefix = "unit-tests (" + "a" * 80
+    prefix = "ut-host (" + "a" * 80
     suffix = "b" * 80 + ", python3.10)"
     first = progress.job_context(prefix + ", linux, " + suffix)
     second = progress.job_context(prefix + ", macos, " + suffix)
@@ -701,7 +701,7 @@ def test_long_matrix_names_with_same_visible_parts_remain_distinct(progress):
 
 
 def test_new_full_run_reuses_context_and_replaces_log_link(progress, monkeypatch):
-    jobs = [{"id": 101, "name": "system-tests", "status": "completed", "conclusion": "success"}]
+    jobs = [{"id": 101, "name": "st-a2a3-shard-a", "status": "completed", "conclusion": "success"}]
     monkeypatch.setattr(progress.control, "effective_jobs", lambda *args: jobs)
     writes = []
 
@@ -714,8 +714,8 @@ def test_new_full_run_reuses_context_and_replaces_log_link(progress, monkeypatch
     for run_id in (50, 51):
         progress.sync_jobs(REPO, HEAD, {"id": run_id, "run_attempt": 1}, statuses)
     assert len(statuses) == 1
-    assert {p["context"] for _, p in writes} == {"full / system-tests"}
-    assert statuses["full / system-tests"]["target_url"].endswith("/runs/51/job/101")
+    assert {p["context"] for _, p in writes} == {"full / st-a2a3-shard-a"}
+    assert statuses["full / st-a2a3-shard-a"]["target_url"].endswith("/runs/51/job/101")
 
 
 def test_publisher_detects_server_rewriting_log_link(progress, monkeypatch, event, harness):

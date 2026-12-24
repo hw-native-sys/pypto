@@ -71,6 +71,7 @@ from harness.core.environment import activated_shell_command
 from harness.core.harness import PTOTestCase, platform_to_backend
 from harness.core.kernel_source import TensorDescriptor
 from harness.core.kernel_source import program_build_lock as _get_program_lock
+from harness.ready_batches import ReadyBatches
 
 # tests/st/harness/core/test_runner.py -> tests/st/ -> project root
 _ST_DIR = Path(__file__).parent.parent.parent
@@ -963,6 +964,12 @@ def _atomic_save_data_files(tensors: dict[str, Any], directory: Path) -> None:
         tmp_pt.replace(directory / f"{name}.pt")
 
 
+def _record_prepare_time(name: str, start: float) -> None:
+    batches = _pipeline_ctx.get("ready_batches")
+    if batches is not None:
+        batches.record_time(name, time.monotonic() - start)
+
+
 def _write_golden_for_test_case(
     test_case: PTOTestCase,
     output_path: Path,
@@ -1016,7 +1023,9 @@ def _write_golden_for_test_case(
 
             if should_compute:
                 # Compute golden outputs in memory and save to data/out/
+                started = time.monotonic()
                 test_case.compute_expected(data)
+                _record_prepare_time("golden_worker_sec", started)
                 no_golden_marker.unlink(missing_ok=True)
             else:
                 canonical_data_dir.mkdir(parents=True, exist_ok=True)
@@ -1100,6 +1109,7 @@ def _compile_for_cache(  # noqa: PLR0913
         )
     effective_codegen_only = bool(codegen_only or _case_is_codegen_only(test_case))
     effective_dump_passes = bool(dump_passes or _case_dumps_passes(test_case))
+    started = time.monotonic()
     _compile_case_program(
         test_case,
         program,
@@ -1113,6 +1123,7 @@ def _compile_for_cache(  # noqa: PLR0913
         enable_pypto_l0c_double_buffer=_resolve_case_l0c_double_buffer(test_case),
         codegen_only=effective_codegen_only,
     )
+    _record_prepare_time("compile_worker_sec", started)
     is_dist = _is_distributed_artifact_dir(work_dir) or _is_distributed_program(program)
     _verify_compiled_artifacts(
         work_dir,
@@ -1205,7 +1216,9 @@ def _fused_compile_task(  # noqa: PLR0913
             )
         from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
+        started = time.monotonic()
         chip_callable, runtime_name, runtime_config = _compile_and_assemble(work_dir, resolved)
+        _record_prepare_time("compile_worker_sec", started)
         enable_sdma = bool(runtime_config.get("enable_sdma", False))
         return CompileArtifact(
             work_dir=work_dir,
@@ -1948,9 +1961,12 @@ def _publish_prepared_manifest(
     cache_dir: Path,
     pool_cases: "dict[str, PTOTestCase]",
     xfail_only_keys: "set[str] | frozenset[str] | None" = None,
+    ready_batches: ReadyBatches | None = None,
 ) -> None:
     """Drain Stage 1 compiles and publish ``prepared.json`` for ``prepare-only`` mode."""
     allowed_error_keys = xfail_only_keys or frozenset()
+    if ready_batches is not None:
+        ready_batches.drain({key: _compile_futures[key] for key in pool_cases}, allowed_error_keys)
     for key in pool_cases:
         artifact = _compile_futures[key].result()
         err_file = artifact.work_dir / _PREPARED_COMPILE_ERROR_FILE
@@ -1992,6 +2008,7 @@ def start_pipeline(  # noqa: PLR0913
     exec_runs: "list[tuple[PTOTestCase, DfxOptions]] | None" = None,
     fork_mode: bool = False,
     xfail_only_keys: "set[str] | frozenset[str] | None" = None,
+    ready_batches: ReadyBatches | None = None,
 ) -> None:
     """Spin up the compile pipeline and populate :data:`_compile_futures`.
 
@@ -2043,6 +2060,7 @@ def start_pipeline(  # noqa: PLR0913
             enable_scope_stats=enable_scope_stats,
         ),
         "execute_mode": execute_mode,
+        "ready_batches": ready_batches,
         "task_max_time": task_max_time,
         "task_queue_timeout": task_queue_timeout,
         "task_submit_device": task_submit_device,
@@ -2149,7 +2167,13 @@ def start_pipeline(  # noqa: PLR0913
         reset_for_testing()
 
     if execute_mode == "prepare-only":
-        _publish_prepared_manifest(cache_dir, pool_cases, xfail_only_keys)
+        try:
+            _publish_prepared_manifest(cache_dir, pool_cases, xfail_only_keys, ready_batches)
+        except BaseException:
+            # Wake the scheduler before pytest starts draining the remaining compile threads.
+            if ready_batches is not None:
+                (cache_dir / "stream-aborted").touch()
+            raise
         return
 
     if fork_mode:
@@ -2307,13 +2331,33 @@ def configure_prepared_cases(
     *,
     session_id: str | None = None,
     device_ids: list[int] | None = None,
+    stream_validation: str | None = None,
+    ready_keys: list[str] | None = None,
 ) -> None:
-    """Load the manifest published by a completed, card-free preparation."""
+    """Load the final manifest or an immutable subset published before preparation finishes."""
     directory = directory.resolve()
     manifest = directory / "prepared.json"
-    if not manifest.is_file():
+    if ready_keys is not None:
+        if (
+            stream_validation is not None
+            or not ready_keys
+            or any(Path(k).name != k or (directory / k).resolve().parent != directory for k in ready_keys)
+        ):
+            raise pytest.UsageError(f"Invalid prepared key selection for {directory}")
+        keys = ready_keys
+    elif not manifest.is_file():
         raise pytest.UsageError(f"Missing {manifest}. Prepare the cases successfully before running them")
-    keys = json.loads(manifest.read_text(encoding="utf-8"))
+    else:
+        keys = json.loads(manifest.read_text(encoding="utf-8"))
+    _pipeline_ctx.pop("validation_devices", None)
+    if stream_validation is not None:
+        results = json.loads((directory / "stream-results.json").read_text(encoding="utf-8"))
+        devices = results["devices"]
+        if not stream_validation or results["session"] != stream_validation or not set(devices) <= set(keys):
+            raise pytest.UsageError("Invalid device results for streaming validation")
+        keys = devices.keys()
+        _pipeline_ctx["validation_devices"] = devices
+        session_id = stream_validation
     _pipeline_ctx["prepared_cases"] = {key: directory / key for key in keys}
     _pipeline_ctx["memory_planner"] = memory_planner
     _pipeline_ctx["prepared_session_id"] = session_id or uuid.uuid4().hex
@@ -2378,6 +2422,8 @@ def shutdown_pipeline() -> None:
     _submitter_thread = None
     _case_to_batch.clear()
     _pipeline_ctx.pop("prepared_cases", None)
+    _pipeline_ctx.pop("ready_batches", None)
+    _pipeline_ctx.pop("validation_devices", None)
     _pipeline_ctx.pop("prepared_session_id", None)
     _pipeline_ctx.pop("runs_by_key", None)
     _prepared_executed.clear()
@@ -3343,6 +3389,11 @@ class TestRunner:
                     ),
                     compiled_dir,
                 )
+            validation_devices = _pipeline_ctx.get("validation_devices")
+            if validation_devices is not None:
+                _last_device["value"] = validation_devices[key]
+                if eff_dfx.any() or _is_distributed_artifact_dir(compiled_dir):
+                    raise ValueError(f"Unexpected device-only case in streaming validation: {key}")
             if _is_distributed_artifact_dir(compiled_dir):
                 return self._run_prepared_distributed(
                     case, key, compiled_dir, platform, eff_dfx, ovr, validate=validate
@@ -3361,6 +3412,12 @@ class TestRunner:
                 done_marker = exec_dir / ".executed.session"
                 recorded_id = done_marker.read_text(encoding="utf-8").strip() if done_marker.is_file() else ""
                 already_ran = exec_k in _prepared_executed or (bool(session_id) and recorded_id == session_id)
+                if validation_devices is not None and (
+                    recorded_id != session_id or not any((exec_dir / "data/actual").iterdir())
+                ):
+                    # This pytest process has no card. A missing result must never fall through
+                    # to the local executor, even for a second item sharing this compile key.
+                    raise ValueError(f"Missing current streaming output for {key}")
                 if not already_ran:
                     # Keep previous recordings out of CaseRun's lookup, but preserve
                     # their sidecars together for offline analysis across sessions.

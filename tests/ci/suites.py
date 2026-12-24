@@ -42,6 +42,7 @@ class SuiteSpec:
     queue_timeout_sec: int = 3600
     max_time_sec: int = 1800
     is_supplementary: bool = False
+    supports_streaming: bool = False
 
     def __post_init__(self) -> None:
         if self.tier not in VALID_TIERS:
@@ -56,6 +57,7 @@ class SuiteSpec:
         return tuple(part.strip() for part in self.platform.split(",") if part.strip())
 
 
+_TORCH_INTEROP = "tests/st/runtime/kernel/test_torch_interop.py"
 _PAGED_ATTN = "tests/st/codegen/torch/test_torch_codegen_paged_attention.py"
 _GRAPH_EXEC = "tests/st/runtime/framework_and_models/test_graph_execution.py"
 _JIT_CACHE_XPROC = (
@@ -110,6 +112,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
     ),
     SuiteSpec(
         name="st-a2a3-shard-a",
+        supports_streaming=True,
         tier="pr",
         platform="a2a3",
         targets=("tests/st/examples", "tests/st/harness", "tests/st/runtime"),
@@ -123,12 +126,13 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         deselect_targets=(_JIT_CACHE_XPROC,),
         marker_expr="not multi_card",
         precompile_workers=16,
-        device_workers=1,
+        device_workers=2,
     ),
     SuiteSpec(
         name="st-a2a3-shard-b",
         tier="pr",
         platform="a2a3",
+        supports_streaming=True,
         targets=("tests/st/runtime/ops", "tests/st/runtime/cross_core", _PAGED_ATTN),
         marker_expr="not multi_card",
         precompile_workers=16,
@@ -138,24 +142,28 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         name="st-a2a3-isolated",
         tier="pr",
         platform="a2a3",
-        targets=(_GRAPH_EXEC, _JIT_CACHE_XPROC, "tests/st/distributed/test_l2_multi_orch.py"),
+        targets=(_GRAPH_EXEC, _JIT_CACHE_XPROC, "tests/st/distributed/test_l2_multi_orch.py", _TORCH_INTEROP),
         marker_expr="not multi_card",
         forked=True,
-        device_workers=1,
+        device_workers=2,
+        requires_torch_npu=True,
+        extra_env=(("TORCH_DEVICE_BACKEND_AUTOLOAD", "0"),),
     ),
     SuiteSpec(
         name="st-a2a3-torch-npu",
         tier="pr",
         platform="a2a3",
         targets=("tests/st/runtime/kernel",),
+        exclude_targets=(_TORCH_INTEROP,),
         marker_expr="not multi_card",
         forked=True,
-        device_workers=1,
+        device_workers=2,
         requires_torch_npu=True,
         extra_env=(("TORCH_DEVICE_BACKEND_AUTOLOAD", "0"),),
     ),
     SuiteSpec(
         name="st-a2a3-dist",
+        supports_streaming=True,
         tier="pr",
         platform="a2a3",
         targets=("tests/st/distributed",),
@@ -178,6 +186,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
     ),
     SuiteSpec(
         name="st-a5-onboard",
+        supports_streaming=True,
         tier="pr",
         platform="a5",
         targets=(

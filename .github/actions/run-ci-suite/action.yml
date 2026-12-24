@@ -27,6 +27,14 @@ inputs:
       unset), `'auto'` for dynamic pool allocation, or leave empty to omit.
     required: false
     default: ''
+  stream-batch-size:
+    description: Maximum number of ready compile keys per batch. Empty keeps the ordinary suite plan.
+    required: false
+    default: ''
+  stream-max-wait:
+    description: Seconds before publishing a partial batch. Empty uses the runner default.
+    required: false
+    default: ''
   artifact-name:
     description: >-
       Uploaded artifact name override. Defaults to `ci-suite-<suite>` when
@@ -82,6 +90,8 @@ runs:
         SUITE_NAME: ${{ inputs.suite }}
         OUTPUT_DIR: ${{ steps.meta.outputs.output_dir }}
         TASK_SUBMIT_DEVICE_IN: ${{ inputs.task-submit-device }}
+        STREAM_BATCH_SIZE: ${{ inputs.stream-batch-size }}
+        STREAM_MAX_WAIT: ${{ inputs.stream-max-wait }}
         PLACEHOLDER_IF_MISSING: ${{ inputs.placeholder-if-missing }}
       run: |
         set -euo pipefail
@@ -93,8 +103,31 @@ runs:
           "$OUTPUT_DIR/ledger.json" \
           "$OUTPUT_DIR/vf" \
           "$OUTPUT_DIR/reg" \
+          "$OUTPUT_DIR/activate.log" \
+          "$OUTPUT_DIR/stream-logs" \
           "$OUTPUT_DIR/ascend"
-        source activate.sh
+        grouped=false
+        case "$SUITE_NAME" in
+          st-a2a3-shard-a|st-a2a3-shard-b|st-a2a3-isolated|st-a2a3-torch-npu|st-a2a3-dist|st-a2a3-multicard|st-a5-onboard) grouped=true ;;
+        esac
+        if [[ "$grouped" == true ]]; then
+          mkdir -p "$OUTPUT_DIR"
+          # A failure inside a sourced script can exit with stderr still redirected.
+          # Keep the original stream and publish the transcript even on an explicit exit.
+          activation_failed() {
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then
+              echo "report_ready=true" >> "$GITHUB_OUTPUT"
+            fi
+            tail -n 5 "$OUTPUT_DIR/activate.log" >&3
+          }
+          exec 3>&2
+          trap activation_failed EXIT
+          source activate.sh >"$OUTPUT_DIR/activate.log" 2>&1
+          trap - EXIT
+          exec 3>&-
+        else
+          source activate.sh
+        fi
         if [ -n "$PLACEHOLDER_IF_MISSING" ] && [ ! -f "$PLACEHOLDER_IF_MISSING" ]; then
           mkdir -p "$OUTPUT_DIR"
           if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -105,8 +138,16 @@ runs:
           exit 0
         fi
         extra_args=()
+        if [ -n "${STREAM_BATCH_SIZE:-}" ]; then
+          extra_args+=("--stream-batch-size=$STREAM_BATCH_SIZE")
+          if [ -n "${STREAM_MAX_WAIT:-}" ]; then
+            extra_args+=("--stream-max-wait=$STREAM_MAX_WAIT")
+          fi
+        fi
         if [ "$TASK_SUBMIT_DEVICE_IN" = "runner" ]; then
-          echo "[device] DEVICE_ID=${DEVICE_ID:-}"
+          if [[ "$grouped" != true ]]; then
+            echo "[device] DEVICE_ID=${DEVICE_ID:-}"
+          fi
           if [ -z "${DEVICE_ID:-}" ]; then
             echo "::error::DEVICE_ID is empty in the runner env"
             exit 1
@@ -140,4 +181,7 @@ runs:
           ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/vf/**/*.log
           ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/reg/**/*.json
           ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/reg/**/*.log
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/activate.log
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/stream-logs/*.log
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/stream-logs/*.cases.json
           ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/ascend/**
