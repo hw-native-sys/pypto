@@ -80,7 +80,7 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | 48 | [ExpandManualPhaseFence](48-expand_manual_phase_fence.md) | 压缩 manual scope 中收益明确的全数组 `TaskId` 依赖 |
 | 49 | [SynthesizeAllReduceSignals](49-synthesize_allreduce_signals.md) | 把 host allreduce 的可选 signal 转为显式的内部 signal IR |
 | 50 | [MaterializeCommDomainScopes](50-materialize_comm_domain_scopes.md) | 在每个 host 编排函数体内装配 `WindowBuffer` 与 `CommDomainScopeStmt` 包装 |
-| 51 | [MaterializeAsyncSessions](51-materialize_async_sessions.md) | 复用支配区域中 engine 与来源 window 相同的 `make_session` 结果，包括复用到 `if` 分支和循环体内 |
+| 51 | [MaterializeAsyncSessions](51-materialize_async_sessions.md) | 在同一 AIV 上合并共享 URMA 工作区的 session，检查通信域兼容性并绑定事件等待操作 |
 | 52 | [LowerHostTensorCollectives](52-lower_host_tensor_collectives.md) | 把 host 级 tensor 集合通信改写为内部 builtin chip 派发 |
 | 53 | [MaterializeDistTensorCtx](53-materialize_dist_tensor_ctx.md) | 为每个 `DistributedTensor` 物化显式的 `CommCtx` 参数与实参 |
 | 54 | [LegalizeGraphBoundary](54-legalize_graph_boundary.md) | 把 `Graph` 函数体内派生的边界标量外提到调用点，并拒绝 `host_build_graph` runtime 无法录制的边界 |

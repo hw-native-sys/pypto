@@ -86,7 +86,7 @@ Keep the English and Chinese documentation synchronized.
 | 48 | [ExpandManualPhaseFence](48-expand_manual_phase_fence.md) | Compresses profitable full-array `TaskId` dependencies in manual scopes |
 | 49 | [SynthesizeAllReduceSignals](49-synthesize_allreduce_signals.md) | Turns a host allreduce's optional signal into explicit internal signal IR |
 | 50 | [MaterializeCommDomainScopes](50-materialize_comm_domain_scopes.md) | Assembles `WindowBuffer` and `CommDomainScopeStmt` wrappers in each host orchestration body |
-| 51 | [MaterializeAsyncSessions](51-materialize_async_sessions.md) | Reuses `make_session` results built from the same engine and the same originating window from a dominating region, including into `if` arms and loop bodies |
+| 51 | [MaterializeAsyncSessions](51-materialize_async_sessions.md) | Merges sessions for a shared URMA workspace on one AIV, checks domain compatibility and binds event waits |
 | 52 | [LowerHostTensorCollectives](52-lower_host_tensor_collectives.md) | Rewrites host-level tensor collectives into internal builtin chip dispatches |
 | 53 | [MaterializeDistTensorCtx](53-materialize_dist_tensor_ctx.md) | Materializes an explicit `CommCtx` parameter and argument per `DistributedTensor` |
 | 54 | [LegalizeGraphBoundary](54-legalize_graph_boundary.md) | Hoists the boundary scalars a `Graph` body derives out to its call sites, and rejects boundaries the `host_build_graph` runtime could not record |

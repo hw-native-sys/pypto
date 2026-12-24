@@ -559,3 +559,25 @@ with `pl.load` need neither setting.
 On A5, asynchronous peer GET from a Host window requires
 `workspace_engines=("urma",)` and the native runtime's dense member order
 starting at worker zero.
+
+### URMA sessions for external domains
+
+**Within one InCore invocation, each AIV must call `make_session` once per external URMA domain and use that handle for all its remote windows.** A second session on the same queue group can cause an earlier wait to fail even if the data arrived.
+
+Suppose `worker.submit` passes `domain.tensor("act")` and `domain.tensor("scale")` from the same external device domain. The InCore code below submits both PUTs on one session. Each issuing AIV writes to its own local `status` buffer of type `pl.InOut[pl.Tensor[[1], pl.INT32]]`.
+
+```python
+s = pld.system.make_session(pld.get_comm_ctx(act))
+sent_act = pld.tensor.put_async_event(act, peer, local_act, session=s)[1]
+sent_scale = pld.tensor.put_async_event(scale, peer, local_scale, session=s)[1]
+ok_act = pld.system.wait_event(sent_act)
+ok_scale = pld.system.wait_event(sent_scale)
+if ok_act and ok_scale:
+    pl.write(status, [0], 1)
+else:
+    pl.write(status, [0], 0)
+```
+
+Run both waits before testing the results so a failed first wait cannot skip the second. Reuse the two source buffers only when `status[0]` is `1`. Treat `0` as a transfer failure. The local flag does not notify the receiver. If the peer is waiting, [signal success or failure](02-primitives.md#asynchronous-get-and-put-on-a5).
+
+Check the actual bindings at each `worker.submit`. Use separate sessions for different domains. An external domain is always distinct from a domain allocated inside the program. If the compiler cannot tell whether two external HOST parameters share a domain, it warns and keeps your session choices. Two separate handles can still conflict at runtime if the parameters share a domain.

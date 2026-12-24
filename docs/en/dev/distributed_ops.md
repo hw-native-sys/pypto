@@ -64,14 +64,18 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 RDMA supports these explicit Tensor event operations with `defer_wait_event` only;
 in-kernel `wait_event` and URMA-specific submission controls are not supported.
 
-PUT and GET submit dense GM views of matching shape and dtype. Each submission selects
-one peer. PUT takes a remote destination window and GET takes a remote source window.
-Both directions can reuse a session across peers and views of the same InCore
-`DistributedTensor` parameter. Build a separate session for each distinct remote
-window parameter, even when the host places both windows in the same domain.
-The compiler may remove duplicate `make_session` calls for the same engine and
-originating window; this does not change the one-event-per-submission
-completion contract.
+PUT and GET require dense GM views of matching shape and dtype. Each post selects one peer.
+L3 checks the URMA domain of the remote window (PUT destination or GET source).
+[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) merges proven same-domain
+constructors on one AIV only when the earlier constructor dominates the later one and still
+owns the queue. A scope boundary or a change of queue ownership ends reuse. Each post keeps
+its own address, offset and event. Standalone InCore IR requires the same originating window.
+
+Sharing a session across known distinct domains is a compile error. When the relationship
+between external HOST parameters is unknown, the compiler warns and keeps the session choices
+in the source. If two constructors target the same queue group at runtime, the second can
+invalidate the first handle. Check the bindings at each `worker.submit` and use one
+`make_session` per actual external URMA domain per AIV in each InCore invocation.
 
 On A5 TMR, complete each waitable Tensor PUT or GET event exactly once in the same
 branch and loop iteration. Both completion operations accept an optional second

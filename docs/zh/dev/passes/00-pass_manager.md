@@ -64,7 +64,7 @@ VF 辅助函数使用同步调用以及现有参数和返回契约。
 | `TensorViewCanonical` | TensorView 规范性已验证（弱模式：允许空 stride；严格模式：要求已材料化，RFC #1300 §2.2） |
 | `ArrayNotEscaped` | ArrayType 不会出现在函数参数或返回类型中 |
 | `CommDomainScopesMaterialized` | host_orch 函数体已被 CommDomainScopeStmt 包裹，`pld.tensor.window` 结果类型带有 `DistributedTensorType::window_buffer_` 反向引用 |
-| `AsyncSessionsMaterialized` | 显式异步传输与完成操作的 session 参数引用同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点与其 session 的 window 一致 |
+| `AsyncSessionsMaterialized` | 显式异步传输与完成操作的 session 参数引用同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](51-materialize_async_sessions.md) |
 | `DistTensorCtxMaterialized` | host orchestration 之外不再残留 `pld.system.get_comm_ctx`；每个 chip-orchestration / device 通信上下文都是可追溯到参数的显式 CommCtxType SSA 值 |
 | `RuntimeScopesMaterialized` | Orchestration 函数带有显式的 RuntimeScopeStmt 节点，codegen 不再隐式生成 `SIMPLER_SCOPE()` 包裹 |
 | `AssignTypeSymmetry` | 每个只被定义一次的 Var，在其定义所在的 AssignStmt 上满足 `structural_equal(var->GetType(), value->GetType())`（memref 作为分配细节被排除；pre-SSA 的重绑定没有唯一定义值） |

@@ -26,7 +26,7 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 ## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
 
-使用远端窗口（GET 的源或 PUT 的目标）创建 session。每次提交返回目标别名和一个事件。
+使用远端窗口（GET 的源或 PUT 的目标）所在 URMA 域的 session。每次提交返回目标别名和一个事件。
 两个端点必须是形状和数据类型相同的连续行优先 ND 视图。降低时直接使用视图偏移。
 显式步长在非单例维度上必须是静态的，且与紧密排列一致。对于形状为 `[1, 32]` 的视图，
 `[32, 1]` 和 `[64, 1]` 均合法。形状改为 `[2, 32]` 时，后者会产生行间空隙，因此被拒绝。
@@ -123,7 +123,11 @@ ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态�
 
 ## URMA session 复用
 
-编译器可以在同一函数中，为 engine 和来源 window 相同的后续调用复用 `pld.system.make_session` 结果——来源 window 即 session 的 context 查询自哪个 distributed tensor，因此在同一个 window 上分别发起的两次 `pld.system.get_comm_ctx(w)` 查询会共用一个 session。Session 与 peer 无关，因此一个 session 可服务发往多个 peer 的提交。此优化只删除重复构造，不移动构造位置：在分支或循环内创建的 session 仍限制在该区域中，且不会跨 lane 变化的 scope 或函数复用。每次异步提交仍会产生一个完成 event；用户须按显式 session API 契约完成每个 event。
+一次 InCore 调用中，每个 AIV 对同一 URMA 域的所有 peer 和远端窗口共用一个 `pld.system.make_session` 结果。新的原生 session 可能接管同一队列组，使尚未完成的等待返回 false。即使数据正确，也要单独检查每次等待的状态。
+
+在 L3 中，[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) 先判断两个窗口是否共享工作区。即使已证明共域，也只有在到达第二个构造点的每条路径上都已执行第一次构造，且第一个 session 仍持有当前 AIV 的队列时，才能复用它。跨越作用域边界或其他 session 接管队列后，编译器不再复用原 session。每笔提交保留自己的策略和事件。
+
+已知不同域的窗口共享 session 时编译报错。若两个外部形参是否共域取决于 `worker.submit`，Pass 会给出警告并保留代码中指定的 session 关系。请在每次提交时核对实际绑定。独立 InCore IR 仅允许同一来源窗口复用 session，且显式指定提交控制参数的 session 不参与合并。
 
 ## A3 RDMA 显式 Tensor 事件与 defer
 

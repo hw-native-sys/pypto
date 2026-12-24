@@ -38,7 +38,7 @@ HOST SPMD 从外层调用取得 Worker 集合。调用点保留原有顺序，
 A3 RDMA 事件传输要求两个端点窗口处于同一个 RDMA 域。
 在 A5 上，Tensor 层的 `put_async`、`get_async` 和 Scatter `pld.tensor.get_async_event` 要求远端操作数使用 URMA。
 A5 Gather `pld.tensor.put_async_event` 要求目标窗口使用 URMA。本地源窗口可属于任意通信域，其引擎需求取决于该窗口参与的其他操作。
-Gather session 绑定到目标窗口。`remote_load`/`remote_store` 和
+Gather session 使用目标窗口所属的通信域。`remote_load`/`remote_store` 和
 `put`/`get` 的远端操作数需要 MTE，包括 lowering 后的 tile 形式。同一分配同时需要两者
 时直接报错，不分析 peer rank；同一分配的两个 view 不能靠拆域解决冲突。
 MTE 只是编译器内部分类，不是运行时 workspace engine 名称。
@@ -70,10 +70,7 @@ signal 和 send counts 使用 MTE。本地 input、receive counts 和 index 不�
 本 pass 跑在默认 pipeline 的末尾阶段，位于
 [`MaterializeAsyncSessions`](51-materialize_async_sessions.md)、
 [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 和最后一次
-`Simplify` 之前。`MaterializeAsyncSessions` 紧随其后，是因为它需要本 pass 物化出的
-comm domain 已经就位；它的键是 engine 与来源 window——即 session 的 context 是从哪个
-distributed tensor 查询而来，而不是 context 值本身——因此指向同一 domain 的两个不同
-context `Var` 会被合并。
+`Simplify` 之前。`MaterializeAsyncSessions` 根据这些 HOST 作用域识别共享 URMA 工作区的远端窗口。合并 session 后，各窗口及其上下文值保持独立。
 从 `InlineFunctions` 到这里之间的所有 pass 都不会触碰
 host_orch 的 alloc / window / dispatch 链：host_orch 本身不会被 tile lower，
 L2（chip 级）orchestration 也永远不会被 inline 进 L3，所以本 pass 需要的

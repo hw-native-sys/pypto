@@ -31,7 +31,7 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 
 ## Explicit-session Scatter GET and Gather PUT on A5 TMR
 
-Build the session from the remote endpoint (GET source or PUT destination). Each submission returns
+Use the URMA domain of the GET source or PUT destination. Each submission returns
 a destination alias and one event. Both endpoints must be dense row-major ND views with matching
 shapes and dtypes. Lowering uses their offsets directly. Explicit strides must be static and dense
 on non-singleton axes. A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`. A `[2, 32]` view
@@ -67,7 +67,7 @@ to work around [PTOAS #1817](https://github.com/hw-native-sys/PTOAS/issues/1817)
 This preserves the order of submissions and waits even when the kernel only reads the success flag
 inside a loop that may run zero or more times.
 
-Both PUT paths write the source descriptor into a task-owned GM cache line reserved for the issuing AIV's PTO-ISA queue group. Both use the AIV's native session by reference. The session takes its URMA workspace and remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a locally readable window in any communication domain. For either source type, the compiler orders potentially aliasing writes before submission. A pending MTE3 Tile store requires a GM fence. The compiler retains whole-cache maintenance and a fence when it cannot establish the write effects. Descriptor publication has separate synchronization.
+Both PUT paths write the source descriptor into a task-owned GM cache line reserved for the issuing AIV's PTO-ISA queue group. Both use the AIV's native session by reference. The session uses the destination domain's URMA workspace. Each PUT takes its remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a locally readable window in any communication domain. For either source type, the compiler orders potentially aliasing writes before submission. A pending MTE3 Tile store requires a GM fence. The compiler retains whole-cache maintenance and a fence when it cannot establish the write effects. Descriptor publication has separate synchronization.
 
 Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. Before submission, the adapter checks that the computed byte count is in the range 1 byte through 256 MiB and that the full destination range fits within the communication window. Invalid requests report a task error. The caller must ensure that the source range fits its local allocation and that the destination stays within its own tensor view inside the window.
 
@@ -146,7 +146,11 @@ AIV can wait on or hand off to the task. Multi-SGE transfers remain future work.
 
 ## URMA session reuse
 
-The compiler may reuse a `pld.system.make_session` result for later calls with the same engine and the same originating window in one function — the distributed tensor the session's context was queried from, so two separate `pld.system.get_comm_ctx(w)` queries on one window share a session. A session is peer-independent, so one session can serve submissions to multiple peers. This optimization removes duplicate constructions without moving a construction site: a session created in a branch or loop remains local to that region, and sessions are not reused across lane-changing scopes or functions. The user still gets one completion event per async submission and must complete each event according to the explicit-session API contract.
+On one AIV in an InCore invocation, use one `pld.system.make_session` result across all peers and remote windows of each URMA domain. A new native session can claim the same queue group and cause a pending wait to return false. Check the status of each wait independently of the data.
+
+In L3, [MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) reuses a session for a proven shared workspace only if its constructor runs on every path to the later construction and the session still owns the queue on that AIV. A scope boundary or a change of queue ownership ends reuse. Each submission keeps its policy and event.
+
+Sharing across known different domains fails compilation. If only `worker.submit` can establish whether two external parameters share a domain, the pass warns and preserves the session choices in the source. Check the actual bindings at each submission. In standalone InCore IR, reuse requires the same originating window and excludes sessions with explicit per-post controls.
 
 ## A3 RDMA sessions and events
 

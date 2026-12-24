@@ -61,10 +61,15 @@ RDMA 仅支持这些显式 Tensor 事件操作与 `defer_wait_event` 配对，�
 `wait_event` 及 URMA 专用提交控制参数。
 
 PUT 和 GET 均接受形状及数据类型匹配的连续 GM 视图，每次提交指定一个 peer。
-PUT 的目标与 GET 的源分别位于远端窗口。对同一 InCore `DistributedTensor` 形参及其视图，PUT 和 GET 可跨 peer 复用 session。
-不同的远端窗口形参分别创建 session，即使 HOST 将它们放在同一通信域。
-对于 engine 和来源 window 相同的重复 `make_session` 调用，编译器可以将其合并；
-每次提交仍遵守一个提交对应一个 event 的完成契约。
+L3 检查远端窗口（PUT 目标或 GET 源）所属的 URMA 通信域。
+在同一 AIV 上，[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md)
+仅在已证明共域、前一个构造点支配后一个构造点且前一个 session 仍持有队列时，才合并两次构造。
+跨越作用域边界或其他 session 接管队列后，编译器不再复用原 session。每笔提交保留自己的地址、偏移和事件。
+独立 InCore IR 仍要求来源窗口相同。
+
+已知不同域的窗口共享 session 时编译报错。外部 HOST 形参的域关系未知时，编译器给出警告，
+保留代码中指定的 session 关系。若运行时两次构造使用同一队列组，第二次构造可能使第一个句柄失效。
+请在每次 `worker.submit` 时核对实际绑定，确保每次 InCore 调用中每个 AIV 对每个实际外部 URMA 域只调用一次 `make_session`。
 
 在 A5 TMR 上，每个可等待的 Tensor PUT 或 GET 事件都必须在同一分支、同一次循环迭代中完成一次配对。
 两种完成操作都可以将发起传输的 session 作为第二个参数传入。
@@ -759,7 +764,7 @@ resolve，避免 consumer 在 readiness 之前被取得。
 Codegen 把经过检查、展平的 offset 与原始 dispatch arguments 传给 wrapper adapter；
 adapter 取得 `AsyncCtx`、注册 counter `CompletionToken`，并 flush 注册或错误状态。旧的
 `pld.system.wait` / `pto.comm.twait` 路径保持不变。完整编程契约与示例见
-[分布式原语指南](../user/distributed/02-primitives.md#延迟完成释放物理核保留逻辑任务)。
+[分布式原语指南](../user/distributed/02-primitives.md#deferred-completion)。
 
 ## 共享 codegen 基础设施
 
@@ -832,4 +837,4 @@ host_orch 函数体包裹进嵌套的 `CommDomainScopeStmt` 节点（按推断�
 
 显式创建 RDMA session 时可省略 scratch。使用该 session 提交 Tensor PUT/GET，并通过
 `defer_wait_event` 登记任务完成条件。完整语义、scratch 要求和限制见
-[RDMA 异步接口](distributed_async.md#a3-rdma-显式-tensor-事件与-defer)。
+[RDMA 异步接口](distributed_async.md#a3-rdma-tensor-defer)。

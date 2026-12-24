@@ -41,7 +41,7 @@ external window that also needs MTE is rejected even if HOST allocates other win
 
 A3 RDMA event transfers require both endpoint windows in the same RDMA domain.
 On A5, Tensor `put_async`/`get_async` and Scatter `pld.tensor.get_async_event` require URMA on
-the remote operand. A5 Gather `pld.tensor.put_async_event` requires URMA on the destination window. A local source window can belong to any domain. Its other uses determine its engine requirements. The Gather session is tied to the destination window. `remote_load`/
+the remote operand. A5 Gather `pld.tensor.put_async_event` requires URMA on the destination window. A local source window can belong to any domain. Its other uses determine its engine requirements. The Gather session uses the destination window's domain. `remote_load`/
 `remote_store` and `put`/`get` require MTE on their remote operand, including
 lowered tile forms. An allocation requiring both is rejected, regardless of
 peer rank; two views of one allocation cannot be separated into different domains.
@@ -80,11 +80,7 @@ round trips preserve the field.
 The pass runs near the end of the default pipeline, before
 [`MaterializeAsyncSessions`](51-materialize_async_sessions.md),
 [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) and the final
-`Simplify`. `MaterializeAsyncSessions` follows immediately because it needs the
-comm domains this pass materializes to be in place; it keys on the engine and the
-originating window — the distributed tensor the session's context was queried
-from, not the context value itself — so two distinct context `Var`s denoting one
-domain are merged.
+`Simplify`. `MaterializeAsyncSessions` uses these HOST scopes to identify remote windows that share a URMA workspace. Merging sessions preserves the individual windows and their context values.
 None of the intervening passes between `InlineFunctions` and here
 touches the host_orch alloc/window/dispatch chain: host_orch is never
 tile-lowered, and L2 (chip-level) orchestrations are never inlined into L3, so

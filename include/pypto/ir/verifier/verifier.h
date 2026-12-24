@@ -97,12 +97,12 @@ PropertyVerifierPtr CreateTypeCheckPropertyVerifier();
 /// Verify async handle provenance and transfer completion on the domain-materialized program.
 PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier();
 
-/// Verify the four guarantees `MaterializeAsyncSessions` establishes: every submission and
-/// completion resolves its session operand to an earlier `pld.system.make_session` result; every
-/// submission carries a completion mode agreeing with its event's consumer; a wait
-/// names the session its transfer was submitted on; and a transfer's remote endpoint resolves to
-/// the same window as its session. "Submission" means any op declaring `set_mutable_session_arg`,
-/// read from the registry, so an op added later is covered without editing this list.
+/// Verify that session operands trace to earlier `pld.system.make_session` results, completion
+/// modes match event consumers and waits name the submitting session. The registry identifies
+/// submissions through `set_mutable_session_arg`.
+/// For URMA, the PUT destination or GET source may use another window in the same domain.
+/// The verifier accepts ambiguous external bindings and rejects proven domain conflicts.
+/// RDMA skips this check and validates the endpoint domain at submission.
 PropertyVerifierPtr CreateAsyncSessionsMaterializedPropertyVerifier();
 
 /**
