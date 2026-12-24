@@ -68,6 +68,7 @@
 #include "pypto/ir/type.h"
 #include "src/ir/op/distributed/async_transfer.h"
 #include "src/ir/transforms/utils/async_completion.h"
+#include "src/ir/transforms/utils/call_argument_attrs.h"
 #include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
@@ -291,27 +292,9 @@ class ScratchRewriter : public WritebackRewriter {
     }
     auto args = call ? call->args_ : submit->args_;
     auto attrs = call ? call->attrs_ : submit->attrs_;
-    INTERNAL_CHECK_SPAN(binding.position <= static_cast<std::ptrdiff_t>(args.size()), span)
-        << "Missing arguments for workspace injection into " << gv->name_;
+    call_attrs::InsertArguments(attrs, args.size(), static_cast<size_t>(binding.position), 1,
+                                ArgDirection::OutputExisting, span);
     args.insert(args.begin() + binding.position, workspace);
-    for (auto iter = attrs.begin(); iter != attrs.end();) {
-      auto& [key, attr] = *iter;
-      if (key == kAttrArgDirections) {
-        auto& dirs = std::any_cast<std::vector<ArgDirection>&>(attr);
-        // An explicit empty list requests inference. DeriveCallDirections
-        // only infers directions when the attribute is absent.
-        if (dirs.empty()) {
-          iter = attrs.erase(iter);
-          continue;
-        }
-        dirs.insert(dirs.begin() + binding.position, ArgDirection::OutputExisting);
-      } else if (key == kAttrArgDirectionOverrides) {
-        for (auto& index : std::any_cast<std::vector<int32_t>&>(attr)) {
-          if (index >= binding.position) ++index;
-        }
-      }
-      ++iter;
-    }
 
     auto type = value->GetType();
     if (binding.writeback) {

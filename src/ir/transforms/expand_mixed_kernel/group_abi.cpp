@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/call_shape_binding.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
@@ -48,6 +49,7 @@
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/call_argument_attrs.h"
 #include "src/ir/transforms/utils/writeback_rewriter.h"
 
 namespace pypto {
@@ -730,41 +732,20 @@ class GroupMemberCallRewriter : public WritebackRewriter {
     return MakeCallResultType(types, submit);
   }
 
-  static std::vector<std::pair<std::string, std::any>> RemapPositionalAttrs(
-      const std::vector<std::pair<std::string, std::any>>& source_attrs,
-      const std::vector<ExprPtr>& source_args, const OpPtr& source_op, const Span& source_span,
-      const GroupAbiArgIndices& canonical_arg_indices) {
-    std::vector<std::pair<std::string, std::any>> attrs;
-    attrs.reserve(source_attrs.size());
-    for (const auto& [key, value] : source_attrs) {
-      // These directions describe the old member argument list. The standard
-      // pipeline derives them again after ExpandMixedKernel, so retaining the
-      // vector would make the widened Call/Submit fail constructor validation.
-      if (key == kAttrArgDirections) continue;
-      if (key != kAttrArgDirectionOverrides) {
-        attrs.emplace_back(key, value);
-        continue;
-      }
-
-      const auto* old_indices = std::any_cast<std::vector<int32_t>>(&value);
-      INTERNAL_CHECK_SPAN(old_indices != nullptr, source_span)
-          << "Internal error: " << kAttrArgDirectionOverrides << " attr must hold std::vector<int32_t>";
-      std::vector<int32_t> remapped_indices;
-      remapped_indices.reserve(old_indices->size());
-      for (int32_t old_index : *old_indices) {
-        INTERNAL_CHECK_SPAN(old_index >= 0 && static_cast<size_t>(old_index) < source_args.size(),
-                            source_span)
-            << "Internal error: " << kAttrArgDirectionOverrides << " index " << old_index
-            << " is out of range for Group member call to '" << source_op->name_ << "'";
-        const auto& old_arg = source_args[static_cast<size_t>(old_index)];
-        auto canonical_it = canonical_arg_indices.find(old_arg.get());
-        CHECK_SPAN(canonical_it != canonical_arg_indices.end(), source_span)
-            << "Cannot map pl.no_dep argument " << old_index << " of Group member '" << source_op->name_
-            << "' to a canonical Group parameter";
-        remapped_indices.push_back(canonical_it->second);
-      }
-      attrs.emplace_back(key, std::move(remapped_indices));
-    }
+  static call_attrs::Attributes RemapPositionalAttrs(const call_attrs::Attributes& source_attrs,
+                                                     const std::vector<ExprPtr>& source_args,
+                                                     const OpPtr& source_op, const Span& source_span,
+                                                     const GroupAbiArgIndices& canonical_arg_indices) {
+    // The widened signature needs fresh directions from DeriveCallDirections.
+    // Explicit overrides survive only through their canonical Group argument.
+    auto attrs = StripAttr(source_attrs, kAttrArgDirections);
+    call_attrs::RemapOverrides(attrs, source_args.size(), source_span, [&](size_t old_index) {
+      const auto it = canonical_arg_indices.find(source_args[old_index].get());
+      CHECK_SPAN(it != canonical_arg_indices.end(), source_span)
+          << "Cannot map pl.no_dep argument " << old_index << " of Group member '" << source_op->name_
+          << "' to a canonical Group parameter";
+      return it->second;
+    });
     return attrs;
   }
 

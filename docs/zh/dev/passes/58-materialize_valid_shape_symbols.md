@@ -36,7 +36,9 @@ pass 出现之前，PTO codegen 会打印 `Variable VALID not found in MLIR mapp
    因此一次插入即可绑定全部出现位置，无需重写类型。
 3. 对该 kernel 的每个 `Call` / `Submit`，从实参在对应声明位置的 `valid_shape` 中读取
    取值并前置到参数列表。
-4. 若调用点的 `arg_directions` 已解析，则同步前置对应的 `ArgDirection::Scalar`。
+4. 按前置标量的数量后移每个 `pl.no_dep` 标记，确保标记仍指向原张量。
+   若调用点的 `arg_directions` 已解析，则同步前置对应的 `ArgDirection::Scalar`。
+   `Submit` 的任务依赖保持不变。
 
 该 pass 在 `Default` 策略中最后运行：它只扩展签名与调用实参列表，而此时两者均已定型，
 因此后续 pass 无需感知新增参数。
