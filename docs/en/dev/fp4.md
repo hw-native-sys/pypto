@@ -67,8 +67,8 @@ below. Native MXFP4 quantization supports E2M1 only.
 | `fillpad`, `fillpad_expand`, `fillpad_inplace` | Both formats, ND Vec; zero/min/max padding preserves the valid carrier rectangle |
 | DN numerical casts | Full static dense 2D BF16↔packed or packed↔packed; PYPTO/DSA_RP static addresses; partial, padded, and boxed cases are rejected |
 | Direct packed `reshape` or `transpose` | Unsupported; reshape a byte alias where the existing alias contract permits it |
-| Native packed FP4 `matmul_mx` | Tensor and Tile APIs: both formats and mixed E2M1/E1M2 pairs, FP32 accumulator; requires PTOAS v0.80 or a compatible newer build |
-| MXFP4 `quant_mx` | E2M1 only, FP16/BF16 source, OCP or supported axis0 NV; PYPTO/DSA_RP static allocation |
+| Native packed FP4 `matmul_mx` | Tensor and Tile APIs: both formats and mixed E2M1/E1M2 pairs, FP32 accumulator; requires PTOAS v0.85 or a compatible newer build |
+| MXFP4 `quant_mx` | E2M1 only, FP16/BF16 source, OCP or NV on either axis, PYPTO/DSA_RP static allocation |
 | `pl.tile.quant_mx_raw` | Native E2M1 payload (INT8 for MXFP8) and raw UINT8 exponents with explicit workspaces; static partial validity and axis0 interleaving |
 | Ascend910/A2A3 packed FP4 execution | Unsupported |
 
@@ -90,7 +90,7 @@ PyPTO keeps the carrier ABI above and expands the packed axis of Mat/Left/Right
 physical and valid dimensions when emitting PTO. GM and Vec descriptors retain
 carrier dimensions; allocation byte sizes are unchanged. Executable generation
 probes the selected assembler's logical operand, accumulator, and scale geometry
-before enabling native FP4 MX. Select PTOAS v0.80 or a compatible newer build
+before enabling native FP4 MX. Select PTOAS v0.85 or a compatible newer build
 via `PTOAS_ROOT`. IR-only generation (`skip_ptoas=True`) remains available.
 
 ## Numerical cast constraints
@@ -119,7 +119,7 @@ addressed direct path. The result keeps logical
 `[M, 2*K]` dimensions while its NZ descriptor controls physical storage.
 NZ physical rows must be divisible by 16; use `valid_shape` for row tails.
 The layout option is Tile-only. E1M2 and FP8E5M2 do not have this direct path.
-This path requires PTOAS v0.80 or newer and the matching pinned A5 ISA.
+This path requires PTOAS v0.85 or newer and the matching pinned A5 ISA.
 
 For a direct NZ cast, the source `tile.slice` retains its parent row pitch and runtime row offset.
 Its UB address must be provably 32-byte aligned: use static packed column
@@ -230,38 +230,50 @@ axis0 maps `[N,K]` to payload `[K,N/2]` and scales `[K/32,N]`. Payload shapes
 count byte carriers. Public quantization requires full valid tiles, `K%64==0`,
 axis1 `M%16==0`, and FP4 axis0 `N%64==0` for its 32-byte carrier stride.
 
-`quant_scale_alg="ocp"` is the default. `"nv"` supports the FP16/BF16 axis0
-path; axis1 FP16/BF16 NV and E1M2 quantization are unsupported by PTOAS.
+`quant_scale_alg="ocp"` is the default. Both axes also support `"nv"` for
+FP16/BF16 input. E1M2 quantization remains unsupported.
 Packed quantization needs PYPTO or DSA_RP with static addresses because PTOAS
 cannot reshape its custom FP4 type into the required static-valid descriptor.
 
-`pl.tile.quant_mx_raw` keeps source orientation and returns native packed data
-plus UINT8 exponent codes without composite scale boxing. Both workspaces use
-the source dtype and contiguous storage. PyPTO checks their physical capacity
-independently of their valid shapes. A vector holds 128 FP16/BF16 or 64 FP32
-elements. For FP16/BF16 NV, the maximum workspace uses half that width.
+`pl.tile.quant_mx_raw` preserves the source orientation and returns packed FP4
+or INT8 data with UINT8 exponents. It accepts static partial valid regions.
+Packed FP4 requires physical columns divisible by 64. Both write-only workspaces
+use the source dtype and need contiguous storage with a 32-byte aligned base.
+Round the physical row width of an unboxed workspace up to a multiple of 32 bytes.
+PYPTO and DSA_RP can use statically addressed boxed workspaces. A `row_plus_one`
+subview must fit in one NZ panel because a padding row separates panels.
+The PTOAS level2 planner requires unboxed workspaces.
 
-- **Axis0** groups 32 valid rows. Let `P` be the physical source columns and
-  `R` the number of group rows. The last group starts at `(R - 1) * P`.
-  Add the valid column count rounded up to the workspace's vector width, then
-  round the total up to a multiple of `P`. For a BF16 `[64, 64]` OCP source,
-  each workspace needs `64 + 128 = 192` elements. Its physical shape can be
-  `[3, 64]` while the valid group grid stays `[2, 64]`.
-- **Flat axis1** uses one element per group in each workspace. Round each
-  count up to its vector width. Double the scaling count before rounding on
-  the FP32 unrolled path, taken when the physical source has more than 1,024
-  elements and both its element count and `valid_rows * P` are multiples of 256.
-- **Canonical axis1** with multiple physical source rows rounds both capacities
-  up to a multiple of 32 bytes. Before rounding, add one element to each total
-  if FP32 has an odd number of groups per row. A single physical row uses the
-  flat rule.
+For FP16/BF16 with column padding, PyPTO copies the source into a private Vec
+tile so TQUANT can clear padding without modifying the parent. If the physical
+width `P` divides 128, `valid_rows * P` must also be a multiple of 128.
 
-Contiguous boxed workspaces are supported with PYPTO and DSA_RP. The PTOAS
-level2 planner requires unboxed workspace views.
-Static partial valid regions are supported. Flat axis1 requires equal physical
-and valid column counts. FP4 requires physical columns divisible by 64.
-On axis0, `interleave=True` requires FP16/BF16 physical and valid rows
-divisible by 64.
+On axis1, let `K` be the valid column count (a multiple of 32) and
+`G = valid_rows * (K / 32)`. The table gives minimum physical capacities
+in source elements. `up(x, n)` rounds `x` up to a multiple of `n`.
+
+| Axis1 exponents | Source | `max` | `scaling` |
+| --------------- | ------ | ----- | --------- |
+| Flat, OCP | FP16/BF16 | `up(G, 128)` | `up(G, 8)` |
+| Flat, NV | FP16/BF16 | `up(G, 64)` | `up(G, 128)` |
+| Flat, OCP or NV | FP32 | `up(G, 64)` | `up(G, 64)` or `up(2*G, 64)` when unrolled |
+| 2D, OCP or NV | FP16/BF16 | `up(G, 16)` if `K <= 256`, otherwise `G` | `G` |
+| 2D, OCP or NV | FP32 | `G + (K / 32) % 2` | `G + (K / 32) % 2` |
+
+Flat exponents require physical columns equal to `K`. FP32 unrolls when
+the physical source has more than 1,024 elements and both physical and valid
+element counts are multiples of 256. Use `canonical_axis1=True` for padded
+columns with at least two valid rows. A single physical row always uses the
+flat rules. For 2D MXFP8 with FP16/BF16 input and fewer than eight groups,
+TQUANT uses padding in the 32-byte exponent rows as scratch.
+For 2D FP32, prefer an even number of groups per row to avoid
+[incorrect exponents on adjacent rows](https://github.com/hw-native-sys/PTOAS/blob/v0.84/docs/PTO_IR_manual.md#L9258-L9265).
+
+Axis0 groups 32 valid rows. With `interleave=True`, physical and valid row
+counts must both be multiples of 64. Each workspace needs one source row
+stride per group row and space for the last vector load, which reads 256 bytes
+except for FP16/BF16 NV maxima (128 bytes).
+
 See the [operator catalog](../user/ops/01-catalog.md) for the quantization entry
 points. Native FP4 matrix multiplication is available through Tensor and Tile APIs.
 `tensor.matmul_mx` consumes static oriented 2D ND/DN data: ND carriers are

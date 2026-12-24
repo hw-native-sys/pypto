@@ -329,10 +329,9 @@ its PTO file. Recompile to change the policy or allocation level.
 
 Under BUFID, a function with hand-written `get_buf` or `rls_buf` operations
 owns all its local dependencies. If every function in a compilation unit owns
-its IDs, PyPTO omits automatic insertion. For a mixed unit, PTOAS v0.79 skips
-functions containing a static manual token and allocates IDs for their automatic
-siblings. If a manual function in that unit uses only dynamic IDs, v0.79 can
-allocate a conflicting ID. PyPTO diagnoses this combination at compile and replay.
+its IDs, PyPTO omits automatic insertion. PTOAS v0.85 requires a single policy
+per module. PyPTO rejects a mix of manual and automatic ownership at compile
+time and replay, whether the manual IDs are static or dynamic.
 To use EVENT instead, recompile with `sync_strategy=passes.AutoSyncStrategy.EVENT` and leave
 `ptoas_buffer_id_sync=False` on both peers.
 The reproducer is in [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804).

@@ -292,6 +292,29 @@ def test_repeat_block_rejects_strided_access_in_same_scope():
         codegen.PTOCodegen().generate_bundle(program)
 
 
+def test_repeat_block_rejects_squeeze_store_in_same_scope():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        src = pl.tile.full([8], pl.UINT32, 17)
+        dst = pl.tile.create([64], pl.UINT32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            initial = pl.reg.squeeze_store_init(dst)
+            value = pl.reg.load(src, 0, lanes=64, repeat_block=True)
+            keep = pl.reg.full_mask(lanes=64)
+            updated = pl.reg.squeeze_store_step(initial, dst, value, keep)
+            _out = pl.reg.squeeze_store_flush(updated, dst)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "MixedSqueezeStore", SPAN))
+    # BRC_BLK selects physical registers for the entire scope, even when the
+    # stream opens first. Neither emitter can feed those registers to VMI.
+    for emit in (codegen.PTOCodegen().generate, codegen.PTOCodegen().generate_bundle):
+        with pytest.raises(
+            ValueError, match="separate RegScopes for repeat_block loads and VMI squeeze stores"
+        ):
+            emit(program)
+
+
 @pytest.mark.ptoas_compile
 def test_repeat_block_preserves_strided_load_in_separate_scope(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
@@ -362,12 +385,19 @@ def test_bundle_masked_register_conversion(dtype, saturate, tmp_path):
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
     (helper,) = bundle.helpers
     convert = next(line for line in helper.source.splitlines() if "pto.vmi.vcvt" in line)
-    assert "pto.vmi.vcvt %value, %keep" in convert
-    assert "!pto.vmi.vreg<128xf32>, !pto.vmi.mask<128xpred>" in convert
+    if dtype == DataType.BF16:
+        assert '%keep {pmode = "zero"}' in helper.source
+        assert "pto.vmi.vcvt %convert_masked_input " in convert
+        assert "!pto.vmi.mask" not in convert
+    else:
+        assert "pto.vmi.vcvt %value, %keep" in convert
+        assert "!pto.vmi.vreg<128xf32>, !pto.vmi.mask<128xpred>" in convert
     vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
     # 128 FP32 lanes occupy two physical registers, each with a source predicate.
     predicates = re.findall(r"(%[^ ,]+), %[^ ]+ = pto\.plt_b32 ", vpto)
-    conversion_masks = re.findall(r"pto\.vcvt %[^ ,]+, (%[^ ,]+) .*? !pto\.mask<b32>", vpto)
+    assert vpto.count("pto.vcvt ") == 2
+    predicate_op = r"vor %[^ ,]+," if dtype == DataType.BF16 else "vcvt"
+    conversion_masks = re.findall(rf"pto\.{predicate_op} %[^ ,]+, (%[^ ,]+) .*? !pto\.mask<b32>", vpto)
     assert len(predicates) == 2
     assert sorted(conversion_masks) == sorted(predicates)
     compile_vf_bundle(bundle, tmp_path)
@@ -1226,12 +1256,17 @@ def test_bufid_replay_checks_manual_tokens_in_the_fifo_caller(tmp_path, pass_ver
         )
         pto.with_suffix(".cpp").unlink(missing_ok=True)
 
-    add_tokens("pto.tmatmul ", "TMATMUL")
+    pto.with_suffix(".cpp").unlink()
     (wrapper,) = (tmp_path / "kernels/aiv").glob("*.cpp")
     assert str(wrapper.relative_to(tmp_path)) in rebuild_kernel_cpp_from_pto(tmp_path)
     cpp = wrapper.read_text()
     store_to_free = cpp[cpp.index("TSTORE(") : cpp.index("TFREE<")]
     assert re.search(r"rls_buf\(PIPE_MTE3, (\d+), 0\);.*?get_buf\(PIPE_V, \1, 0\);", store_to_free, re.DOTALL)
+
+    add_tokens("pto.tmatmul ", "TMATMUL")
+    with pytest.raises(ValueError, match="manual and automatic"):
+        rebuild_kernel_cpp_from_pto(tmp_path)
+    assert wrapper.read_text() == cpp
 
     add_tokens("func.call @__pypto_vf_transfer_aiv_0_tile_adapter(", "TVEC")
     with pytest.raises(
@@ -1242,14 +1277,14 @@ def test_bufid_replay_checks_manual_tokens_in_the_fifo_caller(tmp_path, pass_ver
     assert wrapper.read_text() == cpp
 
 
-def fifo_program(body, *, slot_size=1024, reserved=2048, shape=(4, 64), dtype="FP32"):
+def fifo_program(body, *, base=0, slot_size=1024, reserved=2048, shape=(4, 64), dtype="FP32"):
     return parse_program(
         f"""
 @pl.program
 class FIFO:
     @pl.function(type=pl.FunctionType.AIV)
     def main(self, n: pl.Scalar[pl.INDEX]):
-        buffer = pl.reserve_buffer(name="c2v", size={reserved}, base=0)
+        buffer = pl.reserve_buffer(name="c2v", size={reserved}, base={base})
         pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size={slot_size}, slot_num=2)
         received = pl.tpop_from_aic(shape={list(shape)}, dtype=pl.{dtype}, split=0)
 """
@@ -1279,8 +1314,14 @@ def test_fifo_capture_checks_physical_capacity(slot_size, reserved, message):
         codegen.PTOCodegen().generate_bundle(program)
 
 
-def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
-    program = fifo_program("""
+@pytest.mark.parametrize(
+    ("base", "slot_size", "aligned"),
+    [(32, 1024, True), (4, 1024, False), (0, 1040, False)],
+    ids=["aligned", "unaligned-base", "unaligned-stride"],
+)
+def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases(base, slot_size, aligned):
+    program = fifo_program(
+        """
         second = pl.tpop_from_aic(shape=[4, 64], dtype=pl.FP32, split=0)
         window = pl.slice(received, [1, 64], [2, 0])
         tail = pl.reshape(window, [64])
@@ -1292,7 +1333,11 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
             _two = pl.reg.store(other, value=value)
         pl.tfree_to_aic(received, split=0)
         pl.tfree_to_aic(second, split=0)
-    """)
+        """,
+        base=base,
+        slot_size=slot_size,
+        reserved=2 * slot_size,
+    )
     with passes.PassContext([]):
         program = passes.init_mem_ref()(program)
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
@@ -1301,10 +1346,53 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     assert helper.capture_base_indices == [0, 0, 1]
     assert helper.capture_byte_offsets == [512, 0, 0]
     assert helper.parameter_effects == ["read", "readwrite", "readwrite"]
+    source = helper.source
+    if aligned:
+        # The first capture is a slice. Prove its raw slot once and share it with the full view.
+        proofs = re.findall(r"(%\w+) = pto\.assume_divisible (%\w+), 32", source)
+        assert [operand for _, operand in proofs] == ["%arg0", "%arg1"]
+        first, second = (result for result, _ in proofs)
+        assert first != second
+    else:
+        assert "pto.assume_divisible" not in source
+        first, second = "%arg0", "%arg1"
+    ((tail, offset),) = re.findall(rf"(%\w+) = pto\.addptr {first}, (%\w+) : <f32, ub>", source)
+    assert f"{offset} = arith.constant 128 : index" in source
+    assert f"pto.vmi.vload {tail}[" in source
+    assert f"pto.vmi.vstore %value, {first}[" in source
+    assert f"pto.vmi.vstore %value, {second}[" in source
     (operands,) = re.findall(rf"func.call @{helper.adapter_symbol}\(([^)]+)\)", bundle.caller_source)
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
     assert bundle.caller_source.count("func.call @__pypto_c2v_release_") == 2
+
+
+@pytest.mark.ptoas_compile
+def test_fifo_masked_store_keeps_slot_alignment_after_unaligned_slice_load(tmp_path):
+    program = fifo_program(
+        """
+        window = pl.slice(received, [1, 64], [0, 1])
+        head = pl.reshape(window, [64])
+        flat = pl.reshape(received, [256])
+        with pl.reg_scope():
+            value = pl.reg.load(head, lanes=64)
+            keep = pl.reg.active_mask(17, lanes=64)
+            _out = pl.reg.store(flat, 128, value, mask=keep)
+        pl.tfree_to_aic(received, split=0)
+        """,
+        shape=(1, 256),
+    )
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(program)
+    (helper,) = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers
+    assert helper.capture_byte_offsets == [4, 0]
+    ((aligned, operand),) = re.findall(r"(%\w+) = pto\.assume_divisible (%\w+), 32", helper.source)
+    assert operand == "%arg0"
+    assert f"pto.addptr {aligned}," in helper.source
+    assert re.search(rf"pto\.vmi\.vstore %value, {aligned}\[.*\], %keep\b", helper.source)
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    assert "pto.vldus " in vpto
+    assert "pto.vsts " in vpto
 
 
 @pytest.mark.parametrize("displacement", [8, 1])
@@ -1407,6 +1495,8 @@ def test_fifo_and_planned_captures_require_disjoint_storage(overlap):
         assert helper.capture_base_indices == helper.parameter_indices == [0, 1]
         assert helper.capture_byte_offsets == [0, 0]
         assert bundle.caller_source.count("pto.tile_buf_addr") == 2
+        # The planned allocation and the aligned FIFO ring have independent proofs.
+        assert re.findall(r"pto\.assume_divisible (%\w+), 32", helper.source) == ["%arg0", "%arg1"]
 
 
 def test_same_slot_branch_keeps_the_canonical_capture_and_release():
@@ -1577,8 +1667,10 @@ def test_load_store_load_aliases_share_one_readwrite_capture(tmp_path):
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
     assert helper.parameter_effects == ["readwrite"]
     assert bundle.caller_source.count("pto.tile_buf_addr") == 1
-    assert helper.source.count("pto.vmi.vload %arg0[") == 2
-    assert "pto.vmi.vstore" in helper.source
+    # The local UB alignment proof applies to both versions of this Tile.
+    (aligned,) = re.findall(r"(%\w+) = pto\.assume_divisible %arg0, 32", helper.source)
+    assert helper.source.count(f"pto.vmi.vload {aligned}[") == 2
+    assert f"pto.vmi.vstore %first, {aligned}[" in helper.source
 
 
 def test_bundle_rejects_dynamic_register_offset():
@@ -1588,7 +1680,7 @@ def test_bundle_rejects_dynamic_register_offset():
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("origin", [None, 32])
+@pytest.mark.parametrize("origin", [None, 4, 32])
 def test_capture_offsets_exclude_tile_view_origin(origin, tmp_path):
     """The adapter extracts MemRef bases; VMI adds each view origin once."""
     builder = IRBuilder()
@@ -1626,8 +1718,16 @@ def test_capture_offsets_exclude_tile_view_origin(origin, tmp_path):
     assert helper.capture_byte_offsets == [0, 640]
     assert helper.parameter_indices == [0]
     assert "arith.constant 160 : index" in helper.source
-    assert ("arith.constant 32 : index" in helper.source) == (origin is not None)
+    if origin is not None:
+        assert f"arith.constant {origin} : index" in helper.source
     assert helper.source.count("arith.addi") == (origin is not None)
+    # Four FP32 elements shift only the load by 16 bytes. The shared
+    # alignment proof must not override the access-specific view origin.
+    assert helper.source.count("pto.assume_divisible ") == 1
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    assert ("pto.vldus " in vpto) == (origin == 4)
+    assert ("pto.vlds " in vpto) == (origin != 4)
+    assert "pto.vsts " in vpto
 
 
 @pytest.mark.ptoas_compile
@@ -1740,7 +1840,10 @@ def test_distinct_captured_views_preserve_shared_base(offset, reverse, tmp_path)
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
     assert helper.capture_byte_offsets == ([offset * 4, 0] if reverse else [0, offset * 4])
     assert helper.parameter_indices == ([1] if reverse and offset else [0])
-    assert ("pto.addptr" in helper.source) == (offset != 0)
+    # The first use may be displaced from the shared pointer parameter.
+    assert helper.source.count("pto.assume_divisible ") == 1
+    (aligned,) = re.findall(r"(%\w+) = pto\.assume_divisible %arg0, 32", helper.source)
+    assert (f"pto.addptr {aligned}," in helper.source) == (offset != 0)
     assert helper.parameter_effects == ["readwrite", "read"]
 
 
@@ -1829,9 +1932,111 @@ def test_mixed_element_memory_captures_preserve_signed_pointer_types():
         program = passes.init_mem_ref()(ir.Program([f.get_result()], "Mixed", SPAN))
     helper = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0]
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
-    assert "pto.castptr %arg0 : !pto.ptr<f32, ub> -> !pto.ptr<si32, ub>" in helper.source
+    (aligned,) = re.findall(r"(%\w+) = pto\.assume_divisible %arg0, 32", helper.source)
+    assert f"pto.castptr {aligned} : !pto.ptr<f32, ub> -> !pto.ptr<si32, ub>" in helper.source
     assert "!pto.vmi.vreg<64xsi32>" in helper.source
     assert helper.parameter_effects == ["read", "read"]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("src_offset", [32, 4])
+def test_shared_ub_alignment_for_masked_bf16_stores(src_offset, tmp_path):
+    # The FP32 load and two BF16 stores share a pointer. Use the higher
+    # output first to check that the proof is independent of discovery order.
+    builder = IRBuilder()
+    with builder.function("shared_alignment", span=SPAN, type=ir.FunctionType.AIV) as f:
+        src = builder.let(
+            "src",
+            tile.full([64], dtype=DataType.FP32, value=1),
+            type=ir.TileType(
+                [64], DataType.FP32, ir.MemRef("src", src_offset, 256), memory_space=ir.MemorySpace.Vec
+            ),
+        )
+        high, low = [
+            builder.let(
+                name,
+                tile.full([128], dtype=DataType.BF16, value=0),
+                type=ir.TileType(
+                    [128], DataType.BF16, ir.MemRef(name, start, 256), memory_space=ir.MemorySpace.Vec
+                ),
+            )
+            for name, start in (("high", 544), ("low", 288))
+        ]
+        with builder.reg_scope(SPAN):
+            value = builder.emit_reg(
+                "loaded", "reg.load", [src, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            bf = builder.emit_reg(
+                "bf",
+                "reg.convert",
+                [value],
+                {"dtype": DataType.BF16, "rounding": "R", "saturate": False},
+                SPAN,
+            )
+            mask = builder.emit_reg(
+                "keep", "reg.active_mask", [ir.ConstInt(32, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            updated = builder.emit_reg_store("updated", high, bf, mask=mask, span=SPAN)
+            # Reuse the stored Tile to require VST_VLD synchronization after lowering.
+            copied = builder.emit_reg(
+                "copied", "reg.load", [updated, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            builder.emit_reg_store("out", low, copied, mask=mask, span=SPAN)
+    program = ir.Program([f.get_result()], "SharedAlignment", SPAN)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.parameter_indices == [0]
+    assert helper.capture_base_indices == [0, 0, 0]
+    assert helper.capture_byte_offsets == [0, 544 - src_offset, 288 - src_offset]
+    assert helper.parameter_effects == ["read", "readwrite", "readwrite"]
+    source = helper.source
+    ((aligned, operand),) = re.findall(r"(%\w+) = pto\.assume_divisible (%\w+), 32", source)
+    # The manifest uses bytes from the caller. addptr uses BF16 elements
+    # from its operand, which can change when the first aligned Tile is low.
+    constants = dict(re.findall(r"(%\w+) = arith\.constant (\d+) : index", source))
+    offsets = re.findall(r"pto\.addptr %\w+, (%\w+) : <bf16, ub>", source)
+    assert [int(constants[name]) for name in offsets] == ([256, 128] if src_offset == 32 else [142, 128])
+    if src_offset == 32:
+        assert operand == "%arg0"
+        assert f"pto.vmi.vload {aligned}[" in source
+        assert f"pto.castptr {aligned} : !pto.ptr<f32, ub> -> !pto.ptr<bf16, ub>" in source
+        compile_vf_bundle(bundle, tmp_path)
+    else:
+        # Explicitly addressed IR can exercise an unaligned VF parameter.
+        # Only compile the VF here since caller alloc_tile requires 32-byte alignment.
+        assert "pto.vmi.vload %arg0[" in source
+        assert f"{operand} = pto.addptr " in source
+        assert f"pto.addptr {aligned}," in source
+    assert len(re.findall(r"pto\.vmi\.vstore [^\n]*, %keep\b", source)) == 2
+    vpto = compile_review_pto(source, tmp_path, level="level3").read_text()
+    assert "pto.assume_divisible" not in vpto
+    assert ("pto.vldus " in vpto) == (src_offset == 4)
+    assert vpto.count("pto.vsts ") == 2
+    between_stores = vpto.split("pto.vsts ")[1]
+    assert between_stores.index('pto.mem_bar "VST_VLD"') < between_stores.index("pto.vlds ")
+
+
+@pytest.mark.parametrize("byte_offset", [4, 32])
+def test_vmi_alignment_uses_absolute_capture_address(byte_offset):
+    # A sole capture always has zero relative displacement. That does not
+    # imply alignment for an explicitly addressed input to generate_bundle.
+    builder = IRBuilder()
+    with builder.function("capture_alignment", span=SPAN, type=ir.FunctionType.AIV) as f:
+        value = builder.let(
+            "value",
+            tile.full([64], dtype=DataType.FP32, value=1),
+            type=ir.TileType(
+                [64], DataType.FP32, ir.MemRef("storage", byte_offset, 256), memory_space=ir.MemorySpace.Vec
+            ),
+        )
+        with builder.reg_scope(SPAN):
+            builder.emit_reg(
+                "loaded", "reg.load", [value, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "CaptureAlignment", SPAN))
+    (helper,) = bundle.helpers
+    assert helper.capture_byte_offsets == [0]
+    assert ("pto.assume_divisible %arg0, 32" in helper.source) == (byte_offset == 32)
 
 
 def test_dynamic_physical_capture_address_is_explicitly_rejected():

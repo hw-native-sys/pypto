@@ -2277,6 +2277,13 @@ def _requests_buffer_id_sync(func: _ir_core.Function) -> bool:
     return enabled
 
 
+def _group_buffer_id_sync(members: list[_ir_core.Function]) -> bool:
+    requests = [_requests_buffer_id_sync(func) for func in members]
+    if any(requests) and not all(requests):
+        raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
+    return any(requests)
+
+
 def _group_memory_planner(
     members: list[_ir_core.Function], default: _passes.MemoryPlanner
 ) -> _passes.MemoryPlanner:
@@ -2338,11 +2345,7 @@ def _emit_group_output(
 ) -> None:
     """Emit output files for one grouped MLIR module."""
     memory_planner = _group_memory_planner(members, memory_planner)
-    member_buffer_id_sync = [_requests_buffer_id_sync(func) for func in members]
-    buffer_id_sync = any(member_buffer_id_sync)
-    if buffer_id_sync and not all(member_buffer_id_sync):
-        raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
-    if buffer_id_sync:
+    if _group_buffer_id_sync(members):
         sync_strategy = _passes.AutoSyncStrategy.BUFID
         header, newline, body = pto_code.partition("\n")
         if 'pto.target_arch = "a5"' not in header or 'pto.backend = "vpto"' in header:
@@ -2485,7 +2488,7 @@ def _emit_unit(
     if helpers:
         helper_symbols = {h.symbol for h in helpers}
         uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
-            unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
+            unit.is_group and _group_buffer_id_sync(unit.funcs)
         )
         local_files[f"vpto/{unit.name}/manifest.json"] = (
             json.dumps(
@@ -3099,6 +3102,7 @@ def _generate_pto_bundle(
     memory_planner: _passes.MemoryPlanner,
     emit_source_loc: bool,
     is_group: bool = False,
+    buffer_id_sync: bool = False,
 ) -> tuple[str, tuple[_codegen_core.VFHelper, ...], dict[str, list[str]]]:
     """Retain combined diagnostic output; execution consumes structured artifacts."""
     if generator is None:
@@ -3108,7 +3112,11 @@ def _generate_pto_bundle(
     if not skip_ptoas and uses_native_fp4_mx(program):
         check_native_fp4_mx_support()
     bundle = generator.generate_bundle(
-        program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc, diagnostic_only=skip_ptoas
+        program,
+        emit_tile_addr=emit_tile_addr,
+        emit_source_loc=emit_source_loc,
+        diagnostic_only=skip_ptoas,
+        buffer_id_sync=buffer_id_sync,
     )
     if skip_ptoas:
         return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers
@@ -3291,6 +3299,8 @@ def _generate_single_chip(
                 memory_planner=_group_memory_planner(members, ptoas.memory_planner),
                 emit_source_loc=emit_source_loc,
                 is_group=True,
+                buffer_id_sync=ptoas.sync_strategy == _passes.AutoSyncStrategy.BUFID
+                or _group_buffer_id_sync(members),
             )
             ir_record.end = time.perf_counter()
             stage.children.append(ir_record)
@@ -3343,6 +3353,7 @@ def _generate_single_chip(
                 skip_ptoas=skip_ptoas,
                 memory_planner=ptoas.memory_planner,
                 emit_source_loc=emit_source_loc,
+                buffer_id_sync=ptoas.sync_strategy == _passes.AutoSyncStrategy.BUFID,
             )
             ir_record.end = time.perf_counter()
             stage.children.append(ir_record)

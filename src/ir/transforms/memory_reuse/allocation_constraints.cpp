@@ -45,6 +45,7 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -675,11 +676,12 @@ class ScratchRetirementCollector : public IRVisitor {
 /// insertion can see the WAR. The buffer therefore must not be inherited from a
 /// value that dies before the workspace is defined.
 ///
-/// Keyed on the registry rather than on operator names or a backend flag: any
-/// operator declaring a written workspace is exposed to the same hazard, and
-/// PyPTO has no way to know which pipe a given intrinsic writes from.
+/// The registry identifies written workspaces independently of the target.
+/// BUFID additionally needs distinct staging buffers for synchronous transfers.
 class WrittenWorkspaceCollector : public IRVisitor {
  public:
+  explicit WrittenWorkspaceCollector(bool buffer_id_sync) : buffer_id_sync_(buffer_id_sync) {}
+
   void VisitExpr_(const CallPtr& op) override {
     Record(op->op_, op->args_, true);
     IRVisitor::VisitExpr_(op);
@@ -719,13 +721,17 @@ class WrittenWorkspaceCollector : public IRVisitor {
     // workspace contract.
     const auto* entry = LookupOpEntry(op);
     if (entry == nullptr) return;
+    // Reusing a stage across TPUT/TGET makes PTOAS 0.85 nest acquisitions of
+    // the same physical ID. Only staging operands are tiles, including ping/pong.
+    const bool transfer = buffer_id_sync_ && (IsOp(op, "pld.tile.put") || IsOp(op, "pld.tile.get"));
     for (size_t index = 0; index < args.size(); ++index) {
       // Legacy reductions expose hidden writes through the scratch-role
       // contract. Recognize them only in an actually transformed pipeline;
       // ordinary loops retain their existing allocation policy.
       const bool pipeline_scratch =
           software_pipeline_depth_ > 0 && entry->GetLaneInvariantArgKind(index) == LaneInvariantArg::Scratch;
-      const bool explicit_workspace = entry->IsWorkspaceArg(index) && entry->MayWriteArg(index);
+      const bool explicit_workspace = (entry->IsWorkspaceArg(index) && entry->MayWriteArg(index)) ||
+                                      (transfer && As<TileType>(args[index]->GetType()));
       if (!explicit_workspace && !pipeline_scratch) continue;
       // AsVarLike, not As<Var>: a workspace can reach the op as a loop IterArg
       // when the call sits inside a loop body.
@@ -747,6 +753,7 @@ class WrittenWorkspaceCollector : public IRVisitor {
     }
   }
 
+  bool buffer_id_sync_;
   int loop_depth_ = 0;
   int software_pipeline_depth_ = 0;
   std::unordered_set<const Var*> workspaces_;
@@ -954,7 +961,10 @@ void CollectAccessConstraints(const FunctionPtr& func,
     result.target_hazard_inputs = collector.Take();
   }
 
-  WrittenWorkspaceCollector workspace_collector;
+  const auto* context = PassContext::Current();
+  WrittenWorkspaceCollector workspace_collector(
+      (context && context->GetSyncStrategy() == AutoSyncStrategy::BufId) ||
+      func->GetAttr<bool>(cross_core_pipe::kAttrPtoasBufferIdSync, false));
   workspace_collector.VisitStmt(func->body_);
   result.target_hazard_inputs.written_workspaces = workspace_collector.TakeVars();
   result.target_hazard_inputs.written_workspace_bases = workspace_collector.TakeBases();
@@ -963,7 +973,6 @@ void CollectAccessConstraints(const FunctionPtr& func,
   result.target_hazard_inputs.retirable_pipeline_scratch_bases =
       workspace_collector.TakePipelineScratchBases();
 
-  const auto* context = PassContext::Current();
   std::optional<BufferViewAnalysis> views;
   if (context && context->GetEnableBufferIR() && IsBufferIRSelected(func)) views.emplace(func->body_);
   ForbidAliasCollector forbid_collector(sharing_groups, views ? &*views : nullptr, func->body_);

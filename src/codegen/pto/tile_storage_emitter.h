@@ -106,6 +106,7 @@ class TileStorageEmitter {
   void DeclareTileBufAtHead(const std::string& ssa_name, const TileAllocSpec& spec, const ir::Span& span);
 
   std::string GetTileBufForMemRef(const ir::MemRefPtr& memref) const;
+  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   [[nodiscard]] bool IsParameterBackedTile(const std::shared_ptr<const ir::TileType>& tile_type) const;
   void RegisterTileBufType(const std::string& ssa_name, const std::string& type_string,
                            const std::shared_ptr<const ir::TileType>& tile_type = nullptr);
@@ -180,7 +181,6 @@ class TileStorageEmitter {
   [[nodiscard]] bool HasManualBufferTokens() const { return has_manual_buffer_tokens_; }
 
  private:
-  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
   std::string EmitTileByteAddress(const ir::ExprPtr& offset);
 

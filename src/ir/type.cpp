@@ -40,6 +40,10 @@ namespace ir {
 RegType::RegType(int64_t shape, DataType dtype, RegKind kind) : shape_(shape), dtype_(dtype), kind_(kind) {
   CHECK(kind != RegKind::UReg) << "Create UReg with the factory; it has no shape or dtype";
   CHECK(shape > 0) << "RegType shape must be a positive integer";
+  // Check the final shape here so inferred results and deserialized registers
+  // obey the same VMI contract as explicit vector and mask declarations.
+  CHECK(shape == 1 || shape == 2 || shape == 4 || shape == 8 || shape == 64 || shape == 128 || shape == 256)
+      << "Unsupported register lane count " << shape << ". Expected 1, 2, 4, 8, 64, 128 or 256";
   CHECK(DataTypeToString(dtype) != "UnknownType") << "RegType requires a known dtype";
   CHECK(kind == RegKind::VecReg || kind == RegKind::MaskReg) << "Unknown RegKind";
   CHECK(kind != RegKind::MaskReg || dtype == DataType::BOOL) << "MaskReg requires BOOL dtype";

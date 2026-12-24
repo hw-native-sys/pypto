@@ -134,7 +134,9 @@ Acc tile directly to `pl.NZ` GM. Unscaled stores preserve INT32 and FP32 or narr
 FP32 to FP16/BF16. FP32 NZ defaults to `c0 = 8` (Channel Split enabled for FP32 Acc sources).
 In a `@pl.program` / `@pl.function` parameter annotation,
 `pl.Tensor[[R, C], pl.FP32, pl.TensorView(layout=pl.NZ, c0=16)]` selects the 16-column layout with Channel Split disabled.
-INT32 Acc-to-INT32 NZ stores require explicit `c0=16`; Channel Split with C0=8 applies only to FP32-to-FP32. PTOAS 0.80 rejects FP32 and INT32 C0=16 GM descriptors, though the pinned ISA can compile them directly ([PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813#issuecomment-7503984642)).
+INT32 Acc-to-INT32 NZ stores require explicit `c0=16`. Channel Split with C0=8
+applies only to FP32-to-FP32. PTOAS v0.85 accepts FP32 and INT32 C0=16 GM
+descriptors on A2/A3 and A5 ([PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813)).
 The Acc tile keeps its own on-chip layout. The store performs the conversion directly in FIXPIPE.
 
 For a `64 x 16` tile and a logical `[64, 16]` destination, the store's offsets

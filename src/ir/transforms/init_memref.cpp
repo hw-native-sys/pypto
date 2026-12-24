@@ -514,13 +514,25 @@ class MaterializePtoScratchMutator : public IRMutator {
  public:
   MaterializePtoScratchMutator(const backend::Backend* target, bool requires_level3_tmp_scratch,
                                const StmtPtr& addressless_body = nullptr)
-      : backend_(target), requires_level3_tmp_scratch_(requires_level3_tmp_scratch) {
-    if (addressless_body) private_scratch_.emplace(addressless_body);
+      : backend_(target),
+        addressless_(addressless_body != nullptr),
+        requires_level3_tmp_scratch_(requires_level3_tmp_scratch) {
+    if (addressless_ && requires_level3_tmp_scratch_) private_scratch_.emplace(addressless_body);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto call = As<Call>(op->value_);
     if (!call) return IRMutator::VisitStmt_(op);
+
+    if (IsOp(call, "tile.tquant_mx_raw")) {
+      // TQUANT clears padded B16 columns in place. Those bytes may still be valid in a parent view.
+      const auto src = As<TileType>(call->args_[0]->GetType());
+      if (src->dtype_ != DataType::FP32 && !AreExprsEqual(GetValidShape(src)[1], src->shape_[1])) {
+        auto copy = OpRegistry::GetInstance().Create("tile.move", {call->args_[0]},
+                                                     {{"target_memory", MemorySpace::Vec}}, call->span_);
+        return BindScratch(op, call, copy, "mx_src", 0);
+      }
+    }
 
     auto spec = GetScratchSpec(call, op->span_);
     if (!spec.has_value()) return IRMutator::VisitStmt_(op);
@@ -530,15 +542,21 @@ class MaterializePtoScratchMutator : public IRMutator {
         {"target_memory", MemorySpace::Vec},
     };
     auto scratch_create = OpRegistry::GetInstance().Create("tile.create", {spec->shape}, kwargs, call->span_);
+    return BindScratch(op, call, scratch_create, spec->name_component, spec->replace_arg);
+  }
+
+ private:
+  StmtPtr BindScratch(const AssignStmtPtr& op, const CallPtr& call, const ExprPtr& init,
+                      const std::string& name_component, std::optional<size_t> replace_arg) {
     const std::string scratch_name =
-        auto_name::BuildName(auto_name::GetBaseName(op->var_->name_hint_), spec->name_component, "tmp",
+        auto_name::BuildName(auto_name::GetBaseName(op->var_->name_hint_), name_component, "tmp",
                              static_cast<int>(scratch_counter_++));
-    auto scratch_var = std::make_shared<Var>(scratch_name, scratch_create->GetType(), op->span_);
-    auto scratch_assign = std::make_shared<AssignStmt>(scratch_var, scratch_create, op->span_);
+    auto scratch_var = std::make_shared<Var>(scratch_name, init->GetType(), op->span_);
+    auto scratch_assign = std::make_shared<AssignStmt>(scratch_var, init, op->span_);
 
     std::vector<ExprPtr> args = call->args_;
-    if (spec->replace_arg) {
-      args[*spec->replace_arg] = scratch_var;
+    if (replace_arg) {
+      args[*replace_arg] = scratch_var;
     } else {
       args.push_back(scratch_var);
     }
@@ -549,10 +567,9 @@ class MaterializePtoScratchMutator : public IRMutator {
     return SeqStmts::Flatten({std::move(scratch_assign), std::move(new_assign)}, op->span_);
   }
 
- private:
   std::optional<PtoScratchSpec> GetScratchSpec(const CallPtr& call, const Span& span) const {
-    if (private_scratch_) {
-      if (!IsOp(call, "tile.gather_compare") || call->args_.size() != 3 ||
+    if (addressless_) {
+      if (!private_scratch_ || !IsOp(call, "tile.gather_compare") || call->args_.size() != 3 ||
           private_scratch_->IsPrivate(call->args_[2])) {
         return std::nullopt;
       }
@@ -608,6 +625,7 @@ class MaterializePtoScratchMutator : public IRMutator {
 
   const backend::Backend* backend_;
   std::optional<PrivateScratchAnalysis> private_scratch_;
+  bool addressless_;
   bool requires_level3_tmp_scratch_ = false;
   std::size_t scratch_counter_ = 0;
 };
@@ -1624,7 +1642,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   if (target != nullptr && (planner == MemoryPlanner::PyPTO || planner == MemoryPlanner::DsaRP)) {
     MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch);
     normalized_func = materializer.VisitFunction(normalized_func);
-  } else if (planner == MemoryPlanner::PtoAS && requires_level3_tmp_scratch) {
+  } else if (target != nullptr && planner == MemoryPlanner::PtoAS) {
     MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch, normalized_func->body_);
     normalized_func = materializer.VisitFunction(normalized_func);
   }

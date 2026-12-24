@@ -387,9 +387,10 @@ tensor `pl.quant_mx` 的完整有效 scale 返回值保留 GM 中的 `MX_A_ZZ` �
 FP4 结果需通过受支持的 Mat 和 Left/Right 放置路径供 tile 矩阵乘使用。量化对齐与内存规划器要求见 [FP4](../fp4.md)。
 
 `pl.tile.quant_mx_raw(..., group_axis=1, canonical_axis1=True)` 支持物理列数大于有效列数的
-FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT8 指数 tile 的有效形状为
-`[valid_rows, valid_cols/32]`，行步长按 32 字节对齐。两个 FP32 工作区均需连续存储有效元素，
-可使用无列填充的对齐多行，或对齐的单行。省略该参数时，指数仍采用 `[1, valid_rows*valid_cols/32]` 扁平形状。
+FP16、BF16 和 FP32 源 tile。二维 UINT8 指数 tile 的有效形状为 `[valid_rows, valid_cols/32]`，
+行跨度按 32 字节对齐。有效行数至少为 2，有效列数须为 32 的倍数。物理行数为 1 或使用默认的
+`canonical_axis1=False` 时，指数采用 `[1, valid_rows*valid_cols/32]` 扁平形状，源 tile 不能有列填充。
+详见 [MX 工作区容量](../fp4.md#mx-quantization)。
 
 指令维度、存储对齐与 reshape 有效范围见 [Ascend950 MX 存储要求](05-tensor-tile-ops.md#ascend950-mx-storage)。
 

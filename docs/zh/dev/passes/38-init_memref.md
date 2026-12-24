@@ -8,7 +8,7 @@
 
 1. **规范化标量常量**，以仅常量模式（constant-only mode）使用共享的 [Simplify](06-simplify.md) 辅助函数
 2. **规范化语句 (Statement) 结构**（内部调用 NormalizeStmtStructure）
-3. **物化编译器负责的 level3 scratch**：处理 A2/A3 ABI 的 `tile.ci`、窄化 `tile.cast`，以及 A2/A3 与 A5 上需要 scratch 的 `tile.sort32`；`tile.sel` / `tile.sels` / `tile.prelu` 的 caller tmp 原样保留
+3. **物化编译器负责的临时存储**，处理 A2/A3 level3 ABI 的 `tile.ci`、窄化 `tile.cast`，以及 A2/A3 与 A5 上需要 scratch 的 `tile.sort32`。`tile.sel` / `tile.sels` / `tile.prelu` 的 caller tmp 原样保留。因 TQUANT 会原地清零填充列，所有规划器都为 `tile.tquant_mx_raw` 的带列填充 FP16/BF16 输入创建独立的 Vec 副本。
 4. **为 TileType 和 TensorType 变量初始化 MemRef**
 5. **为每个非 DDR 的 MemRef 创建 `tile.alloc` 操作**，地址为 `addr=-1`（未分配）
 

@@ -346,7 +346,7 @@ class RegType(Type):
     """Register descriptor kind."""
 
     def __init__(self, shape: int, dtype: DataType, kind: RegKind) -> None:
-        """Create a register descriptor with a positive logical lane count.
+        """Create a register descriptor with 1, 2, 4, 8, 64, 128 or 256 lanes.
 
         Args:
             shape: Logical lane count.

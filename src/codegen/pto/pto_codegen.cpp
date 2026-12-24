@@ -265,12 +265,14 @@ void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const st
 // ========================================================================
 
 std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
+  buffer_id_sync_ = false;
   vf_emitter_->ConfigureBundle(false, false);
   return GenerateImpl(program, emit_tile_addr, emit_source_loc);
 }
 
 PTOCodegenBundle PTOCodegen::GenerateBundle(const ProgramPtr& program, bool emit_tile_addr,
-                                            bool emit_source_loc, bool diagnostic_only) {
+                                            bool emit_source_loc, bool diagnostic_only, bool buffer_id_sync) {
+  buffer_id_sync_ = buffer_id_sync;
   vf_emitter_->ConfigureBundle(true, !diagnostic_only);
   auto caller = GenerateImpl(program, emit_tile_addr, emit_source_loc);
   return {std::move(caller), vf_emitter_->Helpers(), vf_emitter_->EntryHelpers()};
@@ -990,6 +992,10 @@ std::string PTOCodegen::GetOrEmitConstant(double value, DataType dt) {
                               << FormatFloatConstant(value, dt) << " : " << mlir_type << "\n";
   fs_->core.emitted_numeric_constants[key] = name;
   return name;
+}
+
+bool PTOCodegen::UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const {
+  return tile_storage_emitter_->UsesSoftwarePipelineViewType(tile);
 }
 
 bool PTOCodegen::IsParameterBackedTile(const std::shared_ptr<const ir::TileType>& tile_type) const {

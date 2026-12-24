@@ -63,7 +63,7 @@ def test_fused_rejects_mismatches(name):
         call(name, [*args, mask()])
     args = [vec(), vec()] + ([vec()] if name == "mula" else [])
     with pytest.raises(ValueError, match="Mask lane"):
-        call(name, [*args, mask(32)])
+        call(name, [*args, mask(8)])
     with pytest.raises(ValueError, match="pmode"):
         call(name, [*args, mask()], pmode="merge")
 
@@ -98,7 +98,7 @@ def test_paired_types_and_shared_call(name, dtype):
     assert rhs.type.kind == (ir.RegKind.MaskReg if carry else ir.RegKind.VecReg)
     assert rhs.type.dtype == (DataType.BOOL if carry else dtype)
     with pytest.raises(ValueError, match="Mask lane"):
-        call(name, [*args[:-1], mask(32)])
+        call(name, [*args[:-1], mask(8)])
 
 
 @pytest.mark.parametrize("name", ["mull", "addc", "subc", "addcs", "subcs"])
@@ -113,9 +113,9 @@ def test_paired_lane_restrictions():
         pl.reg.mull(vec(DataType.INT32, 8), vec(DataType.INT32, 8), mask(8))
     for name in ("intlv", "dintlv"):
         with pytest.raises(ValueError, match="even"):
-            call(name, [vec(lanes=3), vec(lanes=3), mask(3)])
+            call(name, [vec(lanes=1), vec(lanes=1), mask(1)])
     with pytest.raises(ValueError, match="Mask lane"):
-        pl.reg.subcs(vec(DataType.INT32), vec(DataType.INT32), mask(32), mask())
+        pl.reg.subcs(vec(DataType.INT32), vec(DataType.INT32), mask(8), mask())
 
 
 @pytest.mark.parametrize(
@@ -163,7 +163,7 @@ def test_indexed_memory_rejects_invalid_contracts():
     with pytest.raises(ValueError, match="Scatter dtype"):
         pl.reg.scatter(tile(), vec(DataType.UINT32), vec(DataType.INT32), mask())
     with pytest.raises(ValueError, match="lane"):
-        pl.reg.scatter(tile(), vec(DataType.UINT32), vec(lanes=32), mask())
+        pl.reg.scatter(tile(), vec(DataType.UINT32), vec(lanes=8), mask())
     with pytest.raises(ValueError, match="expects"):
         call("scatter", [tile()])
     with pytest.raises(ValueError, match="expects"):
@@ -205,11 +205,35 @@ def test_interpret_cast_bit_capacity(src, dst, lanes, expected):
     assert result.type.dtype == dst and result.type.lanes == expected
 
 
+@pytest.mark.parametrize(
+    "src, dst, lanes, result_lanes",
+    [
+        (DataType.UINT8, DataType.UINT32, 64, 16),
+        (DataType.UINT16, DataType.UINT32, 64, 32),
+        (DataType.UINT32, DataType.UINT16, 8, 16),
+        (DataType.UINT16, DataType.UINT8, 256, 512),
+    ],
+)
+def test_interpret_cast_checks_inferred_width(src, dst, lanes, result_lanes):
+    value = vec(src, lanes)
+    with pytest.raises(ValueError, match=f"Unsupported register lane count {result_lanes}"):
+        pl.reg.interpret_cast(value, dtype=dst)
+
+
+def test_convert_and_group_mask_check_inferred_widths():
+    with pytest.raises(ValueError, match="Unsupported register lane count 32"):
+        pl.reg.convert(vec(DataType.BF16, 64), dtype=DataType.FP4E2M1X2, rounding="R")
+    with pytest.raises(ValueError, match="Unsupported register lane count 16"):
+        pl.reg.convert(vec(DataType.FP4E2M1X2, 8), dtype=DataType.BF16)
+    with pytest.raises(ValueError, match="Unsupported register lane count 32"):
+        pl.reg.create_group_mask(1, num_groups=16, group_size=2)
+
+
 def test_interpret_cast_rejects_invalid_contracts():
-    with pytest.raises(ValueError, match="bit count is too large"):
+    with pytest.raises(ValueError, match="Unsupported register lane count"):
         pl.reg.interpret_cast(vec(DataType.UINT32, 2**62), dtype=DataType.UINT8)
     with pytest.raises(ValueError, match="whole destination lanes"):
-        pl.reg.interpret_cast(vec(DataType.UINT8, 3), dtype=DataType.UINT32)
+        pl.reg.interpret_cast(vec(DataType.UINT8, 2), dtype=DataType.UINT32)
     for dtype in (DataType.BOOL, DataType.INDEX, DataType.INT64):
         with pytest.raises(ValueError, match="destination dtype"):
             pl.reg.interpret_cast(vec(), dtype=dtype)
@@ -219,7 +243,7 @@ def test_interpret_cast_rejects_invalid_contracts():
 
 @pytest.mark.parametrize("name", ["chist", "dhist"])
 @pytest.mark.parametrize("bins", [128, 256])
-@pytest.mark.parametrize("lanes", [1, 8, 64, 128, 256, 512])
+@pytest.mark.parametrize("lanes", [1, 2, 4, 8, 64, 128, 256])
 def test_histogram_independent_source_and_bin_counts(name, bins, lanes):
     result = getattr(pl.reg, name)(
         vec(DataType.UINT16, bins), vec(DataType.UINT8, lanes), mask(lanes)
@@ -250,12 +274,9 @@ def test_group_mask_geometry(active):
 
 def test_group_mask_dynamic_count_and_invalid_geometry():
     active = ir.Var("n", ir.ScalarType(DataType.INDEX), SPAN)
-    with pytest.raises(ValueError, match=r"create_group_mask.*power-of-two group_size.*15.*constant"):
-        pl.reg.create_group_mask(active, num_groups=4, group_size=15)
-    # The same geometry is valid when the active count is known at compile time.
-    mask_type = pl.reg.create_group_mask(7, num_groups=4, group_size=15).unwrap().type
-    assert isinstance(mask_type, ir.RegType)
-    assert mask_type.lanes == 60
+    for count in (active, 7):
+        with pytest.raises(ValueError, match="Unsupported register lane count 60"):
+            pl.reg.create_group_mask(count, num_groups=4, group_size=15)
     result = pl.reg.create_group_mask(active, num_groups=4, group_size=16).unwrap()
     assert isinstance(result, ir.Call)
     assert result.args[0] is active

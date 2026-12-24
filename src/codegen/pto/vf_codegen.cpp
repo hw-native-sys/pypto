@@ -54,9 +54,8 @@ class VFOperands : public var_collectors::VarDefUseCollector, public RegTileAlia
   bool has_branch = false;
   bool squeeze = false;
   bool block_broadcast = false;
-  // A squeeze-store stream selects physical lowering for its whole scope,
-  // even when its initializer follows the first loop.
-  ForStmtPtr needs_micro;
+  // A register-only range may belong to a squeeze stream later in the scope.
+  ForStmtPtr needs_squeeze;
 
  private:
   bool in_hardware_loop_ = false;
@@ -99,7 +98,7 @@ class VFOperands : public var_collectors::VarDefUseCollector, public RegTileAlia
           << "VF range initializer, yield and result must match the signed carry dtype";
       signed_state = true;
     }
-    if (!required && !signed_state && !needs_micro) needs_micro = loop;
+    if (!required && !signed_state && !needs_squeeze) needs_squeeze = loop;
     const bool previous = in_hardware_loop_;
     in_hardware_loop_ |= required;
     var_collectors::VarDefUseCollector::VisitStmt_(loop);
@@ -243,8 +242,8 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       << "VF execution requires the PyPTO Tile memory planner";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
-  if (operands.needs_micro) {
-    CHECK_SPAN(operands.squeeze, operands.needs_micro->span_)
+  if (operands.needs_squeeze) {
+    CHECK_SPAN(operands.squeeze, operands.needs_squeeze->span_)
         << "VF pl.range requires a signed scalar carry or a squeeze-store stream; use pl.hardware_loop "
            "for register-only loops";
   }
@@ -278,7 +277,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
 
   PTOCodegen helper(cg_.backend_);
   helper.emit_source_loc_ = cg_.emit_source_loc_;
-  helper.reg_emitter_->EnterHelperScope(operands.squeeze || operands.block_broadcast);
+  helper.reg_emitter_->EnterHelperScope(operands.block_broadcast);
   helper.fs_->core.current_function = cg_.fs_->core.current_function;
   helper.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
   helper.fs_->core.constants_indent = "    ";
@@ -289,6 +288,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   artifact.adapter_symbol = artifact.symbol + "_tile_adapter";
   std::vector<std::string> arguments;
   std::map<const ir::Var*, size_t> captures;
+  constexpr int64_t kBlockBytes = 32;
   struct Capture {
     ir::TileTypePtr tile;
     DataType base_dtype;
@@ -296,6 +296,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
     std::string received;
     int64_t offset;
     uint64_t planned_bytes = 0;
+    bool aligned_fifo = false;
   };
   std::vector<Capture> memory;
   std::map<int, std::pair<int64_t, int64_t>> reservations;
@@ -372,6 +373,10 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       if (borrowed) {
         const auto& view = *fifo;
         reservations.emplace(view.pipe, pipe->reservation);
+        // TPOP selects base + (index % slot_count) * slot_size on each AIV.
+        // Prove the canonical receive address before applying any slice offset.
+        capture.aligned_fifo =
+            pipe->reservation.first % kBlockBytes == 0 && pipe->slot_size % kBlockBytes == 0;
         capture.received = view.received;
         cg_.cross_core_emitter_->MarkVFReceivedTile(view.received);
         capture.offset = view.byte_offset;
@@ -422,46 +427,89 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   auto element_type = [&](DataType dtype) {
     return dtype.IsSignedInt() ? "si" + std::to_string(dtype.GetBit()) : cg_.GetTypeString(dtype);
   };
-  std::map<std::string, size_t> base_parameters;
+  // Keep the Tile ABI typed and reinterpret E8M0 only inside the VF.
+  auto capture_dtype = [](const Capture& capture) {
+    const auto dtype = capture.tile->dtype_;
+    return dtype == DataType::FP8E8M0 ? DataType::UINT8 : dtype;
+  };
+  auto derive_pointer = [&](std::string address, DataType from, const Capture& to, int64_t displacement,
+                            size_t index) {
+    const auto dtype = capture_dtype(to);
+    const auto target = element_type(dtype);
+    const auto bytes = static_cast<int64_t>(dtype.GetByte());
+    CHECK_SPAN(bytes > 0 && displacement >= 0 && displacement % bytes == 0, scope->span_)
+        << "VF capture displacement must align to its element size";
+    if (target != element_type(from)) {
+      auto cast = helper.NewNamedTemp("capture_typed" + std::to_string(index));
+      helper.Emit(cast + " = pto.castptr " + address + " : !pto.ptr<" + element_type(from) +
+                  ", ub> -> !pto.ptr<" + target + ", ub>");
+      address = cast;
+    }
+    if (displacement != 0) {
+      const auto offset = helper.GetOrEmitConstant(displacement / bytes, DataType::INDEX);
+      auto adjusted = helper.NewNamedTemp("capture" + std::to_string(index));
+      helper.Emit(adjusted + " = pto.addptr " + address + ", " + offset + " : <" + target +
+                  ", ub>, index -> <" + target + ", ub>");
+      address = adjusted;
+    }
+    return address;
+  };
+  // All planned Tiles share one local UB parameter. Normally it is aligned.
+  // Explicitly addressed IR may start earlier, e.g. a load at byte 4 and a
+  // masked store at byte 288. Only the latter can establish a 32-byte proof.
+  const Capture* aligned_local = nullptr;
+  for (const auto& capture : memory) {
+    if (capture.received.empty() && capture.offset % kBlockBytes == 0 &&
+        (!aligned_local || capture.offset < aligned_local->offset)) {
+      aligned_local = &capture;
+    }
+  }
+  auto assume_aligned = [&](const std::string& pointer, DataType dtype) {
+    const auto aligned = helper.NewNamedTemp("aligned_capture");
+    helper.Emit(aligned + " = pto.assume_divisible " + pointer + ", " + std::to_string(kBlockBytes) +
+                " : !pto.ptr<" + element_type(dtype) + ", ub>");
+    return aligned;
+  };
+  struct BaseParameter {
+    size_t index = 0;
+    std::string address;
+  };
+  std::string aligned_address;
+  std::map<std::string, BaseParameter> base_parameters;
   std::vector<std::string> addresses;
   for (size_t i = 0; i < memory.size(); ++i) {
     const auto& capture = memory[i];
     const size_t caller = base_operands.at(capture.received);
     const auto& base = memory[caller];
-    auto [param, fresh] = base_parameters.emplace(capture.received, artifact.parameter_types.size());
-    const auto argument = "arg" + std::to_string(param->second);
-    const auto element = element_type(base.base_dtype);
+    auto [param, fresh] = base_parameters.try_emplace(capture.received);
+    auto& parameter = param->second;
     if (fresh) {
-      artifact.parameter_types.push_back("!pto.ptr<" + element + ", ub>");
+      parameter.index = artifact.parameter_types.size();
+      const auto argument = "arg" + std::to_string(parameter.index);
+      parameter.address = "%" + argument;
+      artifact.parameter_types.push_back("!pto.ptr<" + element_type(base.base_dtype) + ", ub>");
       artifact.parameter_indices.push_back(caller);
       helper.fs_->core.used_ssa_names.insert(argument);
+      if (base.aligned_fifo) parameter.address = assume_aligned(parameter.address, base.base_dtype);
     }
     // A FIFO parameter is always the canonical receive handle, even when the
     // first use is a slice. The VMI emitter separately adds TileView.start_offset.
     const int64_t relative = capture.offset - (capture.received.empty() ? base.offset : 0);
-    artifact.capture_base_indices.push_back(static_cast<int64_t>(param->second));
+    artifact.capture_base_indices.push_back(static_cast<int64_t>(parameter.index));
     artifact.capture_byte_offsets.push_back(relative);
-    const auto dtype = capture.tile->dtype_;
-    // Keep the Tile ABI typed and reinterpret E8M0 only inside the VF.
-    const auto target = element_type(dtype == DataType::FP8E8M0 ? DataType::UINT8 : dtype);
-    const auto bytes = static_cast<int64_t>(dtype.GetByte());
-    CHECK_SPAN(bytes > 0 && relative >= 0 && relative % bytes == 0, scope->span_)
-        << "VF capture displacement must align to its element size";
-    std::string address = "%" + argument;
-    if (target != element) {
-      auto cast = helper.NewNamedTemp("capture_typed" + std::to_string(i));
-      helper.Emit(cast + " = pto.castptr " + address + " : !pto.ptr<" + element + ", ub> -> !pto.ptr<" +
-                  target + ", ub>");
-      address = cast;
+    if (!capture.received.empty() || !aligned_local || capture.offset < aligned_local->offset) {
+      addresses.push_back(derive_pointer(parameter.address, base.base_dtype, capture, relative, i));
+      continue;
     }
-    if (relative != 0) {
-      const auto offset = helper.GetOrEmitConstant(relative / bytes, DataType::INDEX);
-      auto adjusted = helper.NewNamedTemp("capture" + std::to_string(i));
-      helper.Emit(adjusted + " = pto.addptr " + address + ", " + offset + " : <" + target +
-                  ", ub>, index -> <" + target + ", ub>");
-      address = adjusted;
+    // Preserve the caller-relative manifest above. PTOAS propagates the
+    // shared proof through casts and checks each final access offset.
+    if (aligned_address.empty()) {
+      const auto pointer = derive_pointer(parameter.address, base.base_dtype, *aligned_local,
+                                          aligned_local->offset - base.offset, i);
+      aligned_address = assume_aligned(pointer, capture_dtype(*aligned_local));
     }
-    addresses.push_back(address);
+    addresses.push_back(derive_pointer(aligned_address, capture_dtype(*aligned_local), capture,
+                                       capture.offset - aligned_local->offset, i));
   }
   for (const auto& call : operands.memory) {
     const auto target = ir::AsVarLike(ir::GetRegMemoryEffect(call).target);

@@ -2,7 +2,7 @@
 
 The PTO Codegen (`PTOCodegen`) generates MLIR code in PTO-ISA dialect from PyPTO IR. It transforms high-level PyPTO programs into low-level PTO instructions suitable for accelerator execution.
 
-PyPTO requires PTOAS v0.80 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `ec5dd4f` pins PTO-ISA `45435c06` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
+PyPTO requires PTOAS v0.85 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `dc6cb31` pins PTO-ISA `0beeffdd` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
 
 On A5, transposing a boxed Vec E8M0 scale tile with positive static valid extents can use a single typed `pto.treshape`. The two layouts share the same packed scale bytes.
 
@@ -59,14 +59,21 @@ emitted PTO records the selection for artifact rebuilds. Set
 `ptoas_plan_memory=True` on both initializers to delegate on-chip memory
 planning to PTOAS at `--pto-level=level2`.
 
+With automatic Buffer-ID synchronization, PTOAS v0.85 drains outstanding
+operations such as AIC `TPUSH` and AIV `TSTORE` at kernel exit. Leave these
+exit barriers to PTOAS. A manual `pto.barrier` conflicts with automatic
+Buffer-ID insertion. The exit barrier does not order accesses inside the kernel.
+For synchronous `put` and `get`, PyPTO uses a GM fence under BUFID to order
+the source read and to drain `get` before a local consumer reads the result.
+For consecutive transfers, PYPTO and DSA_RP keep the staging buffers separate.
+The PTOAS v0.85 planner can reuse an address and trigger a nested `get_buf` error.
+
 Under Buffer-ID synchronization, a function with an explicit `get_buf` or
 `rls_buf` owns its IDs and must supply all necessary handoffs. A group in
-which every kernel owns its IDs runs without automatic insertion. When a
-sibling needs automatic Buffer-ID insertion, PTOAS must skip the functions
-with manual tokens. PTOAS 0.79 skips a function containing a static token,
-but can insert static ID 0 inside a pair of dynamic manual tokens. PyPTO
-diagnoses that combination on an affected backend. A runtime ID of 0 would
-otherwise acquire the same token twice. [Manual token contract](../../api/system.md#a5-manual-buffer-tokens)
+which every kernel owns its IDs runs without automatic insertion. PTOAS v0.85
+rejects automatic insertion when any function in the same module has manual
+tokens. PyPTO checks both static and dynamic tokens during compilation and
+when rebuilding an edited PTO file. [Manual token contract](../../api/system.md#a5-manual-buffer-tokens)
 
 ### Generation Order
 

@@ -6530,7 +6530,7 @@ class TestTileStoreAttrsCodegen:
         assert "stPhase = #pto<st_phase final>" in stores[1]
 
     @pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
-    def test_per_column_stores_preserve_partial_and_final(self, target):
+    def test_per_column_stores_preserve_partial_and_final(self, target, tmp_path):
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
@@ -6554,6 +6554,9 @@ class TestTileStoreAttrsCodegen:
         assert len(stores) == 2
         for store, phase in zip(stores, ("partial", "final"), strict=True):
             assert " fp %" in store and f"stPhase = #pto<st_phase {phase}>" in store
+        if find_ptoas_binary() is not None:
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert re.findall(r"TSTORE_FP<STPhase::(\w+)>", cpp) == ["Partial", "Final"]
 
     def test_final_store_phase_emits_st_phase(self):
         """The supported final store phase maps to the exact PTO attribute."""

@@ -889,6 +889,12 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
     for (size_t i : ssa_indices) {
       const auto& iter_arg = op->iter_args_[i];
 
+      // PTOAS can fold an empty loop before compress_store inserts its AR reset.
+      if (ir::IsURegType(iter_arg->GetType()) &&
+          ir::transform_utils::EvalConstTripCount(op).value_or(0) == 0) {
+        reg_emitter_->EnsureSqueezeCounter();
+      }
+
       VisitExpr(iter_arg->initValue_);
       init_values.push_back(fs_->core.current_expr_value);
       fs_->core.current_expr_value = "";

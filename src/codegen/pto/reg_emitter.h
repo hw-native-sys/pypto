@@ -54,6 +54,7 @@ class RegScopeEmitter {
   [[nodiscard]] bool InsideRegScope() const { return inside_reg_scope_; }
   void EnterHelperScope(bool micro);
   void BindAddress(const ir::Var* target, std::string address);
+  void EnsureSqueezeCounter();
 
   void EmitScope(const ir::RegScopeStmtPtr& scope);
   /// Emit a RegOp or a scalar read of a squeeze status result in its owning RegScope.
@@ -65,7 +66,10 @@ class RegScopeEmitter {
                                                const ir::Span& span) const;
 
  private:
-  bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  std::string EmitRegPointer(const ir::ExprPtr& target, std::string index);
+  void EmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  void EmitRegOp(const ir::CallPtr& call, const ir::VarPtr& result, const std::string& emitter);
+  void EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result);
 
   bool TryEmitSqueezeStatusRead(const ir::CallPtr& call, const ir::VarPtr& result);
 
@@ -80,11 +84,11 @@ class RegScopeEmitter {
   std::map<const ir::Var*, std::vector<std::string>> reg_tuple_values_;
   /// Lexical emission guard for RegOps and nested scopes.
   bool inside_reg_scope_ = false;
-  /// A streaming scope uses physical VPTO registers for its entire producer chain.
+  /// Only BRC_BLK loads require physical registers throughout their scope.
   bool micro_reg_scope_ = false;
+  /// One linear UReg carries the next UB pointer for the open append stream.
   ir::ExprPtr squeeze_destination_;
-  std::string squeeze_cursor_;
-  std::string squeeze_pointer_type_;
+  bool squeeze_counter_initialized_ = false;
 };
 
 }  // namespace pypto::codegen

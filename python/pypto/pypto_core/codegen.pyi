@@ -80,6 +80,7 @@ class PTOCodegen:
         emit_tile_addr: bool = True,
         emit_source_loc: bool = True,
         diagnostic_only: bool = False,
+        buffer_id_sync: bool = False,
     ) -> PTOCodegenBundle:
         """Generate all PTO modules, keeping VF/SIMT regions together for diagnostic output."""
 

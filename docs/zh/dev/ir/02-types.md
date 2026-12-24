@@ -24,8 +24,8 @@ float_type = ir.ScalarType(DataType.FP32)
 ### 寄存器 IR 描述符
 
 `RegType` 直接继承 `Type`，有 `VecReg`、`MaskReg` 和 `UReg` 三种。
-构造 VecReg 和 MaskReg 时使用 `RegType(shape, dtype, kind)`，其中 `shape` 是逻辑 lane 数的
-单个正整数，与物理向量宽度无关。`lanes` 直接返回该整数。`RegKind.VecReg` 禁止
+构造 VecReg 和 MaskReg 时使用 `RegType(shape, dtype, kind)`，其中 `shape` 表示逻辑 lane 数。
+与 VMI 类型一致，允许的值为 1、2、4、8、64、128、256。`lanes` 直接返回该整数。`RegKind.VecReg` 禁止
 `BOOL`，`RegKind.MaskReg` 必须使用 `BOOL`。非法 shape、未知 dtype 和未知 kind 在构造或
 反序列化时立即失败。
 
@@ -59,8 +59,9 @@ VF 代码生成仍由 PR3 实现。
 和元素 offset，并初始化 UReg 状态。Tile 存储最早在 `step` 或 `flush` 时写入。
 每个操作都显式关联目标 Tile，以便内存效果与别名分析识别写入；前端不暴露指针。
 step 消费当前循环携带的 UReg
-值并返回后继值；`pl.range(..., init_values=...)` 在顺序循环中携带它。该类型下沉为
-`!pto.align`，不能跨 RegScope 或函数边界、不能重复消费，必须恰好收尾一次，即使没有执行
+值并返回后继值；`pl.range(..., init_values=...)` 在顺序循环中携带它。在 VMI 中，
+`pto.vmi.compress_store` 返回下一次追加所用的带类型 UB 指针，PTOAS 管理物理对齐状态。
+UReg 不能跨 RegScope 或函数边界，不能重复消费，必须恰好收尾一次，即使没有执行
 step 或循环为空。当前基于 AR 的 lowering 同时支持一条活动链，关闭后可在同一区域开启
 下一条；这个实现限制与硬件非对齐寄存器数量不同。编译器
 消除零次循环等场景产生的线性 SSA 转发会消费旧名称，后续复用旧名称仍会报错。

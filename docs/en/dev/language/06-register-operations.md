@@ -37,6 +37,16 @@ in orchestration code and orchestration scopes inside RegScope are rejected.
 Explicit non-A5 targets are rejected; target checks wait until compilation if no
 target has been selected.
 
+PyPTO checks the VMI lane count when constructing every VecReg and MaskReg.
+The supported counts are 1, 2, 4, 8, 64, 128 and 256. This check also applies
+to inferred results. For example, reinterpreting 64 UINT16 elements as UINT32
+would produce 32 lanes, so IR construction fails. Reinterpreting 128 UINT16
+elements as UINT32 produces a supported 64-lane result.
+
+For a shorter active prefix, use a supported width and an explicit mask,
+such as `pl.reg.active_mask(32, lanes=64)`. A mask on a computation does
+not bound a preceding load. Ensure that the load is safe for the chosen width.
+
 ### Explicit UB barriers
 
 `pl.reg.mem_bar(kind: str) -> None` is a statement-only operation inside a
@@ -77,7 +87,7 @@ Tiles written by `reg.store` instead.
 `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` describes a predicate mask (`MaskReg`).
 The optional third annotation field is the register kind; its default is
 `pl.RegKind.VecReg`. Register values are normally inferred from operations.
-`lanes` is a static positive integer, not a tensor shape or a byte count.
+`lanes` specifies the static number of logical elements in a register.
 
 External Tiles and read-only Scalars are implicit inputs. Registers and local
 Scalars cannot escape their defining region through later uses, function returns,
@@ -102,7 +112,7 @@ described in [VF execution](../codegen/03-vpto-vf-integration.md#required-hardwa
 | `seed` | Required governing MaskReg for comparison; inactive seed lanes produce false result lanes. |
 | `scalar` | Scalar SSA value or numeric literal. Existing SSA dtype must match the required scalar dtype; there is no implicit cast. |
 | `dtype` | A dtype constant such as `pl.FP32`; specifies generator output or conversion destination dtype. |
-| `lanes` | Static positive logical element count, supplied by keyword for generators and loads. |
+| `lanes` | Supported static register width, supplied by keyword for generators and loads. |
 | `pmode` | The default `"zero"` clears inactive lanes. Only `bitwise_xor` also accepts `"merge"`, which requires an explicit mask and preserves `lhs` on inactive lanes. |
 
 `*` in a signature starts keyword-only parameters. Omitted optional masks mean
@@ -144,7 +154,8 @@ blocks advance the element offset by eight.
 
 A5 lowers the entire `reg_scope()` containing a repeated block to physical
 register instructions. Use full 256-byte vectors in that scope. Place operations
-that require VMI, including `block_stride` loads and stores, in a separate scope.
+that require VMI in a separate scope. These include strided loads and stores
+and `squeeze_store` streams.
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
 in **32-byte blocks**. The `offset` is in elements. Access is contiguous by
@@ -299,10 +310,12 @@ prefix.
 `step` must consume the current loop-carried UReg value and returns its
 successor; the loop carries that value through `init_values` and `pl.yield_`.
 Outside the loop, consume the result bound by `pl.yield_` (`final_ureg` above).
-Call `flush` exactly once after the loop. The
-backend lowers the chain to one alignment initialization, loop-carried
-`!pto.align` passed through `vstur "POST_UPDATE"`, and one final `vstar`.
-`flush` returns an alias of the destination Tile; it does not zero unwritten
+Call `flush` exactly once after the loop. PyPTO applies the view origin and
+initial offset once. Each `step` emits `pto.vmi.compress_store` at offset zero
+and passes the returned UB pointer to the next step. The loop carries that
+pointer. The final pointer has no further uses, allowing PTOAS 0.85 to emit one
+alignment initialization, a `vstur "POST_UPDATE"` per append and a final
+`vstar`. The `flush` result aliases the destination Tile and preserves unwritten
 capacity. The caller guarantees total output capacity and reads only the
 written prefix.
 
@@ -322,22 +335,13 @@ This keeps one init/step/flush contract for zero and nonzero runtime counts,
 without a separate user-side conditional. Proven empty loops can be removed
 while forwarding their initial state.
 
-PTOAS 0.77 treats the stored form of VSQZ as pure, although it pushes a
-SQZN count consumed by VSTUR. Until that effect is modeled in PTOAS, the verifier
-rejects loop-invariant value/mask pairs: load or derive at least one input inside
-the current loop. The input may come from a loop carry updated by such a value
-through `pl.yield_`. Reusing equivalent value/mask producers for multiple steps in
-one RegScope is also rejected to prevent commoning away a required SQZN producer.
-This includes repeated writes of one value with equivalent full or prefix masks,
-even when those masks were constructed separately.
-These are conservative backend restrictions, not a change to append semantics.
-
-With PTOAS 0.77 on A5, avoid using two loads from the same unchanged address
-with the same mask in one RegScope. PTOAS can merge their stored VSQZ producers,
-leaving a VSTUR without its SQZN count. Also avoid reopening a stream in the
-same RegScope. PTOAS can schedule the second AR reset before the first VSTAR
-flush. See [PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779) for
-the affected cases and follow-up validation.
+PyPTO retains the conservative checks introduced for
+[PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779). Each
+stored VSQZ supplies a count to VSTUR. To preserve those producers, derive
+at least one of the value and mask inside the loop, possibly through an
+updated loop carry. Avoid repeating equivalent value/mask pairs at multiple
+append sites in one RegScope, even with separately constructed full or prefix
+masks.
 
 The destination must be a static one-dimensional Vec Tile or a two-dimensional
 Vec Tile that can be flattened in row-major order without copying. UINT16/UINT32
@@ -358,38 +362,34 @@ cannot escape through a function return or container. Do not read, write or rebi
 the destination or its aliases while the chain is active. Every for loop
 enclosing a stream opening must be sequential. Carry state with `init_values` and
 `pl.yield_`, with at most four nested loop levels. Use lane masks for filtering
-while a chain is active. The active chain requires straight-line or sequential
-for-loop control flow.
+while a chain is active. Put all steps of one stream in the opening block or
+in one directly nested sequential loop. PTOAS 0.85 can reset the byte count
+between blocks, so an append after that loop requires a new stream.
 
 The current AR-based lowering supports one **active** append chain at a time.
-The IR supports sequential chains after flushing, subject to the PTOAS 0.77
-scheduling limitation above. Ascend C documents separate limits of four load
+After flushing, read the byte count before starting the next stream if you
+need it. Ascend C documents separate limits of four load
 and four store unalign registers. Squeeze-store also uses shared AR state.
 Supporting multiple live squeeze chains requires independent
 cursor/count management and backend validation; increasing a resource limit alone
 does not provide that support. See the [register limits](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/reg_vector_compute/register_data_types/UnalignRegForLoad-UnalignRegForStore.md)
 and [squeeze-store AR semantics](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910beta2/API/ascendcopapi/atlasascendc_api_07_0324.html).
 
-Squeeze-store uses physical micro instructions for its alignment state. A
-register scope containing a stream uses physical register codegen throughout.
-Supported operations include contiguous loads/stores, scalar broadcast, index
-generation, reinterpretation, comparisons, selection, squeeze, and mask
-generation, logic and prefix counts. The same scope also supports `add`,
-`adds`, `bitwise_xor`, `duplicate_highest` and `gather`, including while a
-stream is active. Each vector occupies 256 bytes and its mask has 64, 128
-or 256 lanes. The stream itself still appends only UINT16 or UINT32 values.
-For indexed reads, the scalar base and view origin shift the UB pointer once.
-Flush the stream before gathering from its destination or an alias.
+Operations in a squeeze-store scope use the same VMI lowering as other
+register scopes. For example, `add` or `index_gen` can feed a step directly
+without a temporary Tile or a store/load pair. The full 256-byte UINT16 or
+UINT32 requirement applies to each append payload. Other operations retain
+their usual lane and dtype rules. Flush the stream before gathering from its
+destination or an alias.
 
-In this path, `duplicate_highest` emits `pto.vdup` with `position = "HIGHEST"`.
-Scopes without streams use VMI, where `vbrc` repeats the last lane index and
-`vselr` reads that lane. An optional mask selects which results to keep.
+`duplicate_highest` uses `vbrc` to repeat the last lane index and `vselr` to
+read that lane. An optional mask selects which results to keep.
 
 ## Vector and mask generators
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. A squeeze-store scope requires a scalar input. | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i` for `"ascending"` or `base - i` for `"descending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
@@ -483,14 +483,13 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `mask_not(value, control_mask=None)` | Invert the mask. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | Exclusive count of true lanes before each lane of a 64-lane MaskReg | INT32 VecReg, 64 lanes | BOOL |
 
-PTOAS 0.80 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
+PTOAS 0.85 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
 emits `vxor` followed by `vsel` to recover inactive lanes from `lhs`.
 Masked `broadcast` uses `vbrc` followed by a zeroing `vor` with two identical
 operands. Floating-point values pass through same-width integer registers to
 preserve signed zero and NaN payloads. Controlled `mask_not` and `mask_or` apply
-`vand` with the control mask to the result. These sequences can lower to
-multiple instructions. In squeeze-store scopes, physical `vdup`, `pnot` and
-`por` take the governing mask directly, and merging XOR still uses `vsel`.
+`vand` with the control mask to the result. These sequences also apply in
+register scopes containing a squeeze-store stream.
 
 `mask_prefix_sum` computes a count for every lane, including false lanes. For a
 mask starting with `[true, false, true, true]`, the result starts with
@@ -642,12 +641,12 @@ Every supported conversion accepts a `mask` with one predicate per source
 lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
 both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
 governs one BF16 value before adjacent lanes are packed.
-PyPTO normally passes the source predicate directly to `pto.vmi.vcvt`.
-For integer widening and non-saturating integer narrowing, PTOAS v0.79
-uses operations without a predicate operand. PyPTO clears inactive source
-lanes with a predicated bitwise operation before converting. Packed FP4
-encoding also clears inactive BF16 lanes before pairing. Omitting `mask`
-converts all logical lanes.
+PyPTO passes the source predicate directly to `pto.vmi.vcvt` when PTOAS v0.85
+has a masked layout. For integer widening, non-saturating integer narrowing,
+INT8 to FP16, FP16 ↔ BF16, FP32 to BF16 or FP8, FP16 or FP32 to HF8, and
+packed FP4 encoding, PyPTO first clears inactive input bits with a predicated
+`vor`. This preserves active floating-point bit patterns and applies the
+predicate before pairing BF16 lanes. Omitting `mask` converts all logical lanes.
 `convert` requires different source and destination dtypes.
 FP8 and HF8 conversions preserve logical lanes as compact byte values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
@@ -799,14 +798,15 @@ accumulator with `pl.reg.store`; PTOAS determines ordering from memory and SSA
 dependencies. The A5 regression covers both histogram operations with in-place
 128/256-bin updates, including accumulator wraparound.
 
-Grouped-mask geometry consists of positive static integers. The active count
+The positive static group dimensions must multiply to a supported mask width.
+The active count
 is an INDEX scalar or integer literal in `[0, group_size]`; dynamic counts are
 supported and callers must keep them in range. Constant counts are validated.
 These four APIs have no `pmode` argument and access no UB memory themselves.
 
-On A5, dynamic grouped masks require a power-of-two `group_size` and support
-8-, 16-, and 32-bit consumers, including UINT8 histogram inputs. For other
-positive group sizes, pass a constant active count.
+On A5, dynamic grouped masks support 8-, 16-, and 32-bit consumers,
+including UINT8 histogram inputs. Above eight groups,
+PyPTO compares a repeating VMI lane index with the active count.
 
 VF helpers derive typed pointers from one shared UB base and express offsets
 in each Tile's own elements.

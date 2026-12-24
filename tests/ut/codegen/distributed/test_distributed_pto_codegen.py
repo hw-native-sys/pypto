@@ -2068,15 +2068,7 @@ def test_get_emits_comm_tget_with_staging_tile():
     assert "pto.barrier <PIPE_ALL>" in mlir
 
 
-def test_sync_put_get_keep_their_synchronous_lowering():
-    """V1 guardrail: the async URMA path must not change the sync put/get lowering.
-
-    The sync ops keep their PTOAS ``pto.comm.tput`` / ``pto.comm.tget`` calls
-    and never emit the URMA external helper. If a future change routes the sync
-    path through the async helper, or makes the async helper the default, this
-    test fails.
-    """
-
+def _sync_put_get_program():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2089,11 +2081,74 @@ def test_sync_put_get_keep_their_synchronous_lowering():
             pld.tensor.put(dst, peer=peer, src=src)
             pld.tensor.get(dst, peer=peer, src=src)
 
-    mlir = _generate_mlir_a5(P)
+    return P
+
+
+def test_sync_put_get_keep_their_synchronous_lowering():
+    """V1 guardrail: the async URMA path must not change the sync put/get lowering.
+
+    The sync ops keep their PTOAS ``pto.comm.tput`` / ``pto.comm.tget`` calls
+    and never emit the URMA external helper. If a future change routes the sync
+    path through the async helper, or makes the async helper the default, this
+    test fails.
+    """
+
+    mlir = _generate_mlir_a5(_sync_put_get_program())
     assert "pto.comm.tput(" in mlir, mlir
     assert "pto.comm.tget(" in mlir, mlir
     assert "pypto_urma_put_async" not in mlir, mlir
     assert "pypto_urma_get_async" not in mlir, mlir
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_bufid_put_get_use_distinct_stages(tmp_path, planner):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+
+    backend.reset_for_testing()
+    with passes.PassContext([], memory_planner=planner, sync_strategy=passes.AutoSyncStrategy.BUFID):
+        ir.compile(_sync_put_get_program(), output_dir=str(tmp_path), backend_type=BackendType.Ascend950)
+    source = (tmp_path / "ptoas/kernel.pto").read_text()
+    stages = re.findall(r"%t(?:put|get)_stage\w* = pto.alloc_tile addr = (%\w+)", source)
+    assert len(set(stages)) == 2
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("is_put", [True, False], ids=["put", "get"])
+@pytest.mark.parametrize("strategy", [passes.AutoSyncStrategy.BUFID, passes.AutoSyncStrategy.EVENT])
+def test_sync_transfer_preserves_order_with_auto_sync(tmp_path, is_put, strategy):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+
+    @pl.program
+    class Transfer:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[16, 64], pl.FP16],
+            src: pld.DistributedTensor[[16, 64], pl.FP16],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            if is_put:
+                pld.tensor.put(dst, peer=peer, src=src)
+            else:
+                pld.tensor.get(dst, peer=peer, src=src)
+
+    backend.reset_for_testing()
+    with passes.PassContext([], sync_strategy=strategy):
+        ir.compile(Transfer, output_dir=str(tmp_path), backend_type=BackendType.Ascend950)
+    source = (tmp_path / "ptoas/kernel.pto").read_text()
+    body = (tmp_path / "ptoas/kernel.cpp").read_text().split("void kernel(", 1)[1]
+    before, after = body.split("pto::comm::TPUT(" if is_put else "pto::comm::TGET(")
+    if strategy == passes.AutoSyncStrategy.BUFID:
+        assert "pto.barrier <PIPE_ALL>" not in source
+        assert "get_buf(" in before and "rls_buf(" in after
+    else:
+        assert "pto.barrier <PIPE_ALL>" in source
+    assert "pipe_barrier(PIPE_ALL)" in before
+    if not is_put:
+        assert "pipe_barrier(PIPE_ALL)" in after.split("PTOAS__DCCI", 1)[0]
 
 
 def test_get_subregion_uses_offset_partition_views():

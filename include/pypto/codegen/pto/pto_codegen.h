@@ -194,7 +194,8 @@ class PTOCodegen : public CodegenBase {
   /// Return all PTO modules. Diagnostics keep VF/SIMT regions in the combined
   /// listing, without requiring the executable helper ABI or physical Tile addresses.
   PTOCodegenBundle GenerateBundle(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                                  bool emit_source_loc = true, bool diagnostic_only = false);
+                                  bool emit_source_loc = true, bool diagnostic_only = false,
+                                  bool buffer_id_sync = false);
 
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
@@ -650,6 +651,8 @@ class PTOCodegen : public CodegenBase {
   struct SubviewMaterializationInfo {
     std::string source_ssa;
     std::string source_type;
+    /// The parent's layout and allocation determine a boxed window's physical address.
+    ir::TileTypePtr source_tile;
     std::string row_off_ssa;
     std::string col_off_ssa;
     /// Original pure index expressions. Equal expressions can emit different
@@ -921,6 +924,11 @@ class PTOCodegen : public CodegenBase {
    * `pto.reserve_buffer` is emitted as `auto = true` with no `base`.
    */
   [[nodiscard]] bool EmitTileAddr() const { return emit_tile_addr_; }
+
+  [[nodiscard]] bool UsesBufferIdSync() const { return buffer_id_sync_; }
+
+  /// Whether the tile is addressed through a runtime-selected pipeline slot.
+  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   /// Test MemRef-base ownership, including views derived from Tile parameters.
   /// Caller-backed storage must keep its incoming handle/address instead of
   /// receiving a new local allocation or an unrelated view handle.
@@ -958,6 +966,7 @@ class PTOCodegen : public CodegenBase {
   // Override visitor methods for code generation - Statements
   void VisitStmt_(const ir::AssignStmtPtr& op) override;
   void VisitStmt_(const ir::RegScopeStmtPtr& op) override;
+  void VisitStmt_(const ir::SeqStmtsPtr& op) override;
   void VisitStmt_(const ir::ForStmtPtr& op) override;
   void VisitStmt_(const ir::IfStmtPtr& op) override;
   void VisitStmt_(const ir::WhileStmtPtr& op) override;
@@ -1095,6 +1104,7 @@ class PTOCodegen : public CodegenBase {
   /// When false, `pto.alloc_tile` omits the physical `addr` operand so the
   /// ptoas PlanMemory pass owns allocation (--pto-level=level2). Set by Generate.
   bool emit_tile_addr_ = true;
+  bool buffer_id_sync_ = false;
 
   /// When false, no operation carries a trailing `loc(...)`. Set by Generate.
   bool emit_source_loc_ = true;

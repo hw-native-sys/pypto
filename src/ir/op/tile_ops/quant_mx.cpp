@@ -25,6 +25,7 @@
  * MemorySpace::Vec annotation so the later memory planner still gets addresses.
  */
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <cstdint>
@@ -299,6 +300,11 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
         << " requires physical columns divisible by 64 for MXFP4 carrier row alignment";
   }
   if (group_axis == 1) {
+    // PTOAS selects the flat workspace by physical exponent row count. A single
+    // physical row is always flat, even when the requested valid shapes coincide.
+    canonical_axis1 = canonical_axis1 && dim0_const->value_ > 1;
+    CHECK_SPAN(!canonical_axis1 || valid_rows->value_ > 1, span)
+        << "The operator " << kOpName << " requires at least two valid rows for 2D axis1 exponents";
     CHECK_SPAN(canonical_axis1 || valid_cols->value_ == dim1_const->value_, span)
         << "The operator " << kOpName
         << " axis1 flat exponents require physical columns equal valid columns; "
@@ -310,6 +316,15 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
     CHECK_SPAN(valid_rows->value_ % kMXGroupSize == 0, span)
         << "The operator " << kOpName << " requires dim0 divisible by " << kMXGroupSize
         << " for group_axis=0, but got " << valid_rows->value_;
+  }
+  // A5 clears B16 padding by whole vectors when a vector holds an integral number of rows.
+  constexpr int64_t kB16VectorElements = 128;
+  if (src_type->dtype_ != DataType::FP32 && valid_cols->value_ < dim1_const->value_ &&
+      kB16VectorElements % dim1_const->value_ == 0) {
+    const int64_t rows_per_vector = kB16VectorElements / dim1_const->value_;
+    CHECK_SPAN(valid_rows->value_ % rows_per_vector == 0, span)
+        << "The operator " << kOpName << " requires valid rows divisible by " << rows_per_vector
+        << " for padded FP16/BF16 input with " << dim1_const->value_ << " physical columns";
   }
 
   auto max_type = As<TileType>(args[1]->GetType());
@@ -326,8 +341,9 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(src_view.blayout == TileLayout::row_major && src_view.slayout == TileLayout::none_box, span)
       << "The operator " << kOpName << " requires a row-major unboxed src tile";
   const auto geometry = GetMxQuantGeometry(src_type, group_axis, algorithm, canonical_axis1, span);
-  CheckRawWorkspaceCapacity(max_type, "max scratch", geometry.amax.Elements(), kOpName, span);
-  CheckRawWorkspaceCapacity(scaling_type, "scaling scratch", geometry.scaling.Elements(), kOpName, span);
+  CheckRawWorkspaceCapacity(max_type, "max scratch", geometry.amax.required_elements, kOpName, span);
+  CheckRawWorkspaceCapacity(scaling_type, "scaling scratch", geometry.scaling.required_elements, kOpName,
+                            span);
   auto make_dim = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
 
   TileView dst_view;
@@ -516,27 +532,34 @@ MxQuantGeometry GetMxQuantGeometry(const TileTypePtr& src, int group_axis, const
     // Axis0 uses the source pitch for both scratch descriptors. Include the
     // last vector access, then round to whole rows without extending valid_shape.
     auto pitched = [&](int64_t load) -> MxWorkspaceShape {
-      const int64_t last_rows = (align(cols, load) + pitch - 1) / pitch;
-      return {group_rows - 1 + last_rows, pitch, group_rows, group_cols};
+      const int64_t required = (group_rows - 1) * pitch + std::max(pitch, align(cols, load));
+      return {1 + (required - 1) / pitch, pitch, group_rows, group_cols, required};
     };
     return {group_rows, group_cols, pitched(max_load), pitched(vector)};
   }
 
   auto workspace = [&](int64_t required) -> MxWorkspaceShape {
-    return {1, align(required, block), 1, groups};
+    return {1, align(required, block), 1, groups, required};
   };
   // The physical exponent row count selects the instruction variant. A
   // one-row exponent is flat even when the caller requested canonical form.
   if (canonical_axis1 && As<ConstInt>(src->shape_[0])->value_ > 1) {
-    // FP32 processes groups in pairs without padding between rows. For B16,
-    // rounding to a Vec block already covers the single-pass max write.
-    const auto scratch = workspace(groups + (fp32 ? group_cols % 2 : 0));
+    if (!fp32) {
+      // The single-pass B16 kernel pads the last max write to one block.
+      return {group_rows, group_cols, workspace(cols <= 256 ? align(groups, block) : groups),
+              workspace(groups)};
+    }
+    const auto scratch = workspace(groups + group_cols % 2);
     return {group_rows, group_cols, scratch, scratch};
   }
 
-  // Flat scaling descriptors must cover whole 256-byte vectors.
+  // Flat B16 OCP reads scales in 16-byte groups. NV reads a full vector.
+  if (!fp32) {
+    return {group_rows, group_cols, workspace(align(groups, max_load)),
+            workspace(align(groups, b16_nv ? vector : 8))};
+  }
   // The FP32 unrolled kernel stores two scales per group.
-  const bool unroll = fp32 && elements > 1024 && elements % 256 == 0 && (rows * pitch) % 256 == 0;
+  const bool unroll = elements > 1024 && elements % 256 == 0 && (rows * pitch) % 256 == 0;
   return {group_rows, group_cols, workspace(align(groups, max_load)),
           workspace(align(unroll ? 2 * groups : groups, vector))};
 }
