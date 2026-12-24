@@ -31,6 +31,7 @@
 #include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
@@ -105,7 +106,10 @@ static bool EmitTpushTransportValidShape(const char* target, const CallPtr& op, 
   if (!source_tile_type || source_tile_type->shape_.size() < 2) {
     return false;
   }
-  const bool dual_aiv_no_split = (split == 0) && codegen.IsDualAivDispatchFunction();
+  const bool dual_aiv_no_split = (split == 0) && codegen.IsDualAivDispatchFunction() &&
+                                 codegen.GetBackend()
+                                     .RequireExtension<AscendTargetSpec>()
+                                     .kernel_abi.requires_no_split_dual_aiv_dispatch;
   const bool acc_to_vec =
       std::string_view(target) == "aiv" && source_tile_type->GetMemorySpace() == ir::MemorySpace::Acc;
   const bool acc_to_vec_no_split = (split == 0) && acc_to_vec;

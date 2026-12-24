@@ -18,7 +18,7 @@ reach the barrier, so the enclosing ``pl.spmd`` must satisfy two conditions:
    may dispatch blocks in waves and the barrier deadlocks even at full occupancy.
 
 Either gap deadlocks on device (507018). The ``HardSyncallOccupancy`` verifier
-(produced by ``ExpandMixedKernel``, in ``GetVerifiedProperties()``) rejects both
+(produced by ``SplitVectorKernel``, in ``GetVerifiedProperties()``) rejects both
 at compile time.
 
 Tests drive the Default pipeline on Ascend910 (48 VECTOR / 24 CUBE) and Ascend950 (72 VECTOR / 36 CUBE).
@@ -27,7 +27,7 @@ Tests drive the Default pipeline on Ascend910 (48 VECTOR / 24 CUBE) and Ascend95
 import pypto
 import pypto.language as pl
 import pytest
-from pypto import backend
+from pypto import backend, codegen, ir
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import passes
 
@@ -578,8 +578,14 @@ def _aiv_wrong_query_program():
     return Prog
 
 
-def _mixed_query_program(width: str, *, barrier: str = "MIX"):
+def _mixed_query_program(width: str, *, barrier: str = "MIX", bidirectional: bool = False):
     """One mixed-kernel block occupies a cluster, including its AIV participants."""
+    load_a = "ta = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)"
+    if bidirectional:
+        load_a = (
+            "va = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)\n"
+            "        ta = pl.move(va, target_memory=pl.Mem.Mat)"
+        )
     return pl.parse(f"""
 import pypto.language as pl
 
@@ -593,7 +599,7 @@ class Prog:
         bias: pl.Tensor[[64, 64], pl.FP32],
         out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
     ) -> pl.Tensor[[64, 64], pl.FP32]:
-        ta = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        {load_a}
         tb = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
         tal = pl.move(ta, target_memory=pl.Mem.Left)
         tbl = pl.move(tb, target_memory=pl.Mem.Right)
@@ -827,6 +833,48 @@ class Cohort:
     def test_a5_mixed_aiv_barrier_accepts_full_cluster_width(self, width):
         _run(_mixed_query_program(width, barrier="AIV"), backend.BackendType.Ascend950)
 
+    @pytest.mark.parametrize("barrier", ["MIX", "AIV"])
+    @pytest.mark.parametrize("bidirectional", [False, True])
+    def test_a5_mixed_hard_barrier_uses_both_vector_lanes(self, barrier, bidirectional):
+        """The native FIFO has one consumer, but both AIV lanes must reach the barrier."""
+        backend.reset_for_testing()
+        backend.set_backend_type(backend.BackendType.Ascend950)
+        program = _mixed_query_program(
+            "pl.system.available_cluster_count()", barrier=barrier, bidirectional=bidirectional
+        )
+        assert isinstance(program, ir.Program)
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+        (aic,) = [f for f in lowered.functions.values() if f.func_type == ir.FunctionType.AIC]
+        (aiv,) = [f for f in lowered.functions.values() if f.func_type == ir.FunctionType.AIV]
+        assert aiv.attrs.get("dual_aiv_dispatch")
+        setup = ir.flatten_to_stmts(aiv.body)
+        (init,) = [
+            s.expr
+            for s in setup
+            if isinstance(s, ir.EvalStmt)
+            and isinstance(s.expr, ir.Call)
+            and s.expr.op.name == ir.get_op("system.aiv_initialize_pipe").name
+        ]
+        assert init.kwargs["dir_mask"] == (3 if bidirectional else 1)
+        (lanes,) = [s for s in setup if isinstance(s, ir.IfStmt)]
+        (primary,) = [
+            s.expr
+            for s in lanes.then_body.stmts.stmts
+            if isinstance(s, ir.EvalStmt)
+            and isinstance(s.expr, ir.Call)
+            and s.expr.op.name == ir.get_op("system.syncall").name
+        ]
+        secondary, exit_stmt = lanes.else_body.stmts.stmts
+        assert isinstance(secondary, ir.EvalStmt) and isinstance(exit_stmt, ir.ReturnStmt)
+        ir.assert_structural_equal(primary, secondary.expr)
+
+        orch = lowered.get_function("orchestrator")
+        assert orch is not None
+        generated = codegen.generate_orchestration(lowered, orch)
+        ids = {r.code_name: r.func_id for r in generated.kernel_registrations}
+        assert f"= {{{ids[aic.name]}, {ids[aiv.name]}, {ids[aiv.name]}}};" in generated.code
+        assert "set_require_sync_start(true)" in generated.code
+
     def test_a5_mixed_aiv_barrier_rejects_cluster_cap_below_target_maximum(self):
         width = "pl.min(32, pl.system.available_cluster_count())"
         with pytest.raises(pypto.Error, match=r"capped at 32.*target supports up to 36 clusters"):
@@ -859,6 +907,277 @@ class Cohort:
         otherwise reject a program that compiles and runs correctly.
         """
         _run(_legacy_function_attr_program(', attrs={"core_num": 48, "sync_start": True}'))
+
+    @pytest.mark.parametrize("backend_type", [backend.BackendType.Ascend950, backend.BackendType.Ascend910])
+    @pytest.mark.parametrize("standalone_style", ["spmd_scope", "spmd_submit"])
+    def test_shared_aiv_function_isolated_between_standalone_and_mixed_group(
+        self, backend_type, standalone_style
+    ):
+        """Sharing an AIV hard-barrier helper with a mixed Group must not corrupt standalone launches."""
+        if standalone_style == "spmd_scope":
+            standalone_launch = (
+                "with pl.spmd(pl.system.available_aiv_count(), sync_start=True):\n"
+                "            out_s = self.shared_vec(x, out_s)"
+            )
+        else:
+            standalone_launch = (
+                "with pl.manual_scope():\n"
+                "            out_s, _done = pl.spmd_submit(\n"
+                "                self.shared_vec, x, out_s, "
+                "core_num=pl.system.available_aiv_count(), sync_start=True\n"
+                "            )"
+            )
+        program = pl.parse(f"""
+import pypto.language as pl
+
+@pl.program
+class SharedAiv:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(
+        self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        return out
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def shared_vec(
+        self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        t = pl.tile.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        return pl.tile.store(t, [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(
+        self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        self.cube(x, out)
+        return self.shared_vec(x, out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def orchestrator(
+        self,
+        x: pl.Tensor[[16, 64], pl.FP32],
+        out_s: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        out_m: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+    ) -> pl.Tuple[pl.Tensor[[16, 64], pl.FP32], pl.Tensor[[16, 64], pl.FP32]]:
+        {standalone_launch}
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True):
+            out_m = self.paired(x, out_m)
+        return out_s, out_m
+""")
+        backend.reset_for_testing()
+        backend.set_backend_type(backend_type)
+        assert isinstance(program, ir.Program)
+        lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+
+        standalone = lowered.get_function("shared_vec")
+        assert standalone is not None
+        assert not standalone.attrs.get("dual_aiv_dispatch", False)
+        adapters = [
+            f
+            for f in lowered.functions.values()
+            if f.func_type == ir.FunctionType.AIV and f.name != "shared_vec"
+        ]
+        assert len(adapters) == 1
+        assert adapters[0].attrs.get("dual_aiv_dispatch") is True
+
+        orch = lowered.get_function("orchestrator")
+        assert orch is not None
+        generated = codegen.generate_orchestration(lowered, orch)
+        ids = {r.code_name: r.func_id for r in generated.kernel_registrations}
+        assert f"rt_submit_aiv_task({ids['shared_vec']}," in generated.code
+        assert f"= {{{ids['paired_aic_adapter']}, {ids[adapters[0].name]}, {ids[adapters[0].name]}}};" in (
+            generated.code
+        )
+
+    @pytest.mark.parametrize(
+        ("width", "sync_start", "barrier", "match"),
+        [
+            pytest.param(
+                "pl.system.available_cluster_count()", True, "AIV", None, id="cluster-width-accepted"
+            ),
+            pytest.param(
+                "pl.system.available_aiv_count()",
+                True,
+                "AIV",
+                r"available_aiv_count\(\).*available_cluster_count\(\)",
+                id="aiv-width-rejected",
+            ),
+            pytest.param(
+                "pl.system.available_cluster_count()",
+                False,
+                "AIV",
+                "sync_start=True",
+                id="missing-sync-start",
+            ),
+            pytest.param("2", False, "MIX", "can never complete", id="dual-aiv-mix-rejected"),
+        ],
+    )
+    def test_standalone_dual_aiv_syncall_checks_cluster_occupancy_and_core_type(
+        self, width, sync_start, barrier, match
+    ):
+        """Standalone dual-AIV launches (MixedKernels{INVALID, id, id}) occupy clusters with 0 AIC cores."""
+        sync_arg = ", sync_start=True" if sync_start else ""
+        program = pl.parse(f"""
+import pypto.language as pl
+
+@pl.program
+class StandaloneDualAiv:
+    @pl.function(type=pl.FunctionType.Opaque)
+    def main(
+        self, x: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+    ) -> pl.Tensor[[16, 64], pl.FP32]:
+        with pl.spmd({width}{sync_arg}):
+            _b = pl.tile.get_block_idx()
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                if lane == 0:
+                    t = pl.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
+                    out = pl.store(t, [0, 0], out)
+                pl.system.syncall(core_type=pl.KernelType.{barrier})
+        return out
+""")
+        if match is None:
+            _run(program, backend.BackendType.Ascend950)
+        else:
+            with pytest.raises(pypto.Error, match=match):
+                _run(program, backend.BackendType.Ascend950)
+
+    @pytest.mark.parametrize("barrier", ["MIX", "AIV"])
+    def test_mixed_group_rejects_explicit_dual_dispatch_false_on_hard_barrier(self, barrier):
+        """Mixed Group with explicit dual_aiv_dispatch=False cannot complete a hard MIX/AIV barrier."""
+        aic_barrier = "pl.system.syncall(core_type=pl.KernelType.MIX)\n        " if barrier == "MIX" else ""
+        program = pl.parse(f"""
+import pypto.language as pl
+
+@pl.program
+class OptOutMixed:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        {aic_barrier}return out
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        pl.func_attr({{"dual_aiv_dispatch": False}})
+        pl.system.syncall(core_type=pl.KernelType.{barrier})
+        return out
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        self.cube(out)
+        return self.vector(out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def orchestrator(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True):
+            out = self.paired(out)
+        return out
+""")
+        with pytest.raises(pypto.Error, match="not dual-AIV dispatched"):
+            _run(program, backend.BackendType.Ascend950)
+
+    @pytest.mark.parametrize("missing_side", ["aiv", "aic"])
+    def test_mixed_group_rejects_one_sided_hard_mix_barrier(self, missing_side):
+        """A hard MIX barrier in a mixed Group must appear on both AIC and AIV sub-kernels."""
+        aic_body = (
+            "pl.system.syncall(core_type=pl.KernelType.MIX)\n        return out"
+            if missing_side == "aiv"
+            else "return out"
+        )
+        aiv_body = (
+            "pl.system.syncall(core_type=pl.KernelType.MIX)\n        return out"
+            if missing_side == "aic"
+            else "return out"
+        )
+        program = pl.parse(f"""
+import pypto.language as pl
+
+@pl.program
+class OneSidedMix:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        {aic_body}
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        {aiv_body}
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        self.cube(out)
+        return self.vector(out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def orchestrator(self, out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True):
+            out = self.paired(out)
+        return out
+""")
+        expected_missing = "AIV sub-kernel" if missing_side == "aiv" else "AIC sub-kernel"
+        with pytest.raises(pypto.Error, match=f"{expected_missing}.*has no hard mix syncall"):
+            _run(program, backend.BackendType.Ascend950)
+
+    def test_a5_mixed_loop_nested_hard_barrier_lowers_with_skeleton(self):
+        """Loop-nested hard barrier in an A5 mixed kernel lowers cleanly with an AIV1 loop skeleton."""
+        program = pl.parse("""
+import pypto.language as pl
+
+@pl.program
+class LoopNestedMixedBarrier:
+    @pl.function(type=pl.FunctionType.InCore)
+    def mixed(
+        self,
+        a: pl.Tensor[[64, 64], pl.FP16],
+        b: pl.Tensor[[64, 64], pl.FP16],
+        out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        for step in pl.range(2):
+            lhs = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            rhs = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            acc = pl.matmul(pl.move(lhs, target_memory=pl.Mem.Left), pl.move(rhs, target_memory=pl.Mem.Right))
+            vec = pl.tile.move(
+                acc, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box
+            )
+            out = pl.store(pl.add(vec, 1.0), [0, 0], out)
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def orchestrator(
+        self,
+        a: pl.Tensor[[64, 64], pl.FP16],
+        b: pl.Tensor[[64, 64], pl.FP16],
+        out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True):
+            out = self.mixed(a, b, out)
+        return out
+""")
+        backend.reset_for_testing()
+        backend.set_backend_type(backend.BackendType.Ascend950)
+        assert isinstance(program, ir.Program)
+        lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        (aic,) = [f for f in lowered.functions.values() if f.func_type == ir.FunctionType.AIC]
+        (aiv,) = [f for f in lowered.functions.values() if f.func_type == ir.FunctionType.AIV]
+        assert aiv.attrs.get("dual_aiv_dispatch") is True
+
+        (lane_if,) = [s for s in ir.flatten_to_stmts(aiv.body) if isinstance(s, ir.IfStmt)]
+        else_stmts = ir.flatten_to_stmts(lane_if.else_body.stmts)
+        (else_loop,) = [s for s in else_stmts if isinstance(s, ir.ForStmt)]
+        assert else_loop.kind == ir.ForKind.Sequential
+        (else_barrier,) = [
+            s.expr
+            for s in ir.flatten_to_stmts(else_loop.body.stmts)
+            if isinstance(s, ir.EvalStmt)
+            and isinstance(s.expr, ir.Call)
+            and s.expr.op.name == ir.get_op("system.syncall").name
+        ]
+        assert else_barrier.kwargs["core_type"] == "mix"
+
+        orch = lowered.get_function("orchestrator")
+        assert orch is not None
+        generated = codegen.generate_orchestration(lowered, orch)
+        ids = {r.code_name: r.func_id for r in generated.kernel_registrations}
+        assert f"= {{{ids[aic.name]}, {ids[aiv.name]}, {ids[aiv.name]}}};" in generated.code
 
 
 if __name__ == "__main__":

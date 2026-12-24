@@ -41,14 +41,16 @@ result = passes.split_vector_kernel()(program)
 | Property | Value |
 | -------- | ----- |
 | Required | `SSAForm`, `MixedKernelExpanded` |
-| Produced | `SSAForm`, `VectorKernelSplit`, `NormalizedStmtStructure` |
+| Produced | `SSAForm`, `VectorKernelSplit`, `NormalizedStmtStructure`, `HardSyncallOccupancyValid` |
 | Invalidated | — |
 
 `MixedKernelExpanded` is the upstream contract that no `FunctionType::InCore`
 function still mixes Cube and Vector ops, and that AIC↔AIV cross-core ops are
 already in place. `VectorKernelSplit` advertises that split AIV functions are in
 per-lane form (achieved upstream by `LowerAutoVectorSplit` + `ExpandMixedKernel`;
-this pass certifies it via the attr-stamping arm). Source:
+this pass certifies it via the attr-stamping arm). `HardSyncallOccupancyValid`
+is verified once right after this pass, after final `dual_aiv_dispatch` geometry
+is settled. Source:
 `include/pypto/ir/transforms/pass_properties.h`,
 `include/pypto/ir/transforms/ir_property.h`.
 
@@ -62,20 +64,35 @@ pipe operations remain authoritative.
 ```text
 explicit split_aiv AIV/AIC -> stamp attrs, preserve body
 standalone AIV/AIC with split metadata -> lower standalone split body
-unsplit native C2V AIV -> share initialization, keep payload on AIV0
-unsplit AIV requiring dual dispatch -> build lane-1 handshake replay
+unsplit AIV requiring 910 dual-dispatch FIFO replay -> build lane-1 handshake replay
+unsplit mixed AIV with hard barriers or A5 native C2V setup -> share setup and build AIV1 barrier skeleton, keep payload on AIV0
 other functions -> unchanged
 ```
 
-## Native C2V initialization
+## Native AIV participation
 
-A native C2V-only pipe constructor synchronizes both AIV lanes even when
-`split=0` gives the payload to AIV0 only. For an unsplit AIV function with a
-leading C2V setup, no authored lane control and parameter-alias returns, this
-pass shares the buffer/pipe setup and sets `dual_aiv_dispatch=True`. A runtime
-lane predicate keeps TPOP, compute, stores and TFREE on AIV0; AIV1 returns the
-output parameters after setup. Data-valued returns require explicit `split_aiv`
-control. Explicit split/dual-dispatch functions and V2C paths are preserved.
+On A5, an unsplit FIFO payload has one consumer. AIV0 performs the transfers,
+computation and stores. Both lanes initialize a native C2V-only pipe, so the
+pass shares the leading setup and sets `dual_aiv_dispatch=True`. A V2C transfer
+on any pipe ID rules out dispatching AIV1 for initialization alone.
+
+Any unsplit mixed AIC/AIV group (including A5 bidirectional transfers and
+Ascend910 hand-written no-FIFO groups) also needs both vector lanes for a hard
+`MIX` or `AIV` `syncall`. AIV0 keeps its original body so values can span
+barriers, while AIV1 runs a stripped barrier skeleton preserving top-level
+barriers as well as uniform scalar/block-indexed `For` (demoted to `Sequential`
+without `iter_args`) and `If` control flow around them, keeping only the
+transitively needed pure scalar definitions and symmetric terminal returns.
+Soft barriers, standalone AIV launches, and functions with an explicit
+`dual_aiv_dispatch` attribute (whether `True` or `False`) are left untouched;
+an explicit `dual_aiv_dispatch=False` on a launched mixed hard-barrier group is
+diagnosed by `HardSyncallOccupancy`.
+
+Barriers inside non-uniform conditionals/loops, `while` loops, loops with
+`break`/`continue`, early returns, lane-dependent control (`get_subblock_idx`),
+or data-valued returns are rejected with a diagnostic. Move the barrier out of
+non-uniform control flow, split the payload with `pl.split_aiv`
+(`UP_DOWN`/`LEFT_RIGHT`), or author explicit dual-lane control instead.
 
 A row-split GM FIFO entry (`split=1`) requires both AIV lanes on A2/A3 and A5.
 Running the whole body on both lanes bypasses the A2/A3 empty-lane replay and
@@ -137,9 +154,9 @@ the **full column box**, or the consumer reads stale slot columns past
 `valid_shape`**: subblock 0's real push carries the full column box, while
 subblock 1's `valid_shape=[0, 0]` replay gets **no transport at all** (a
 statically 0-row push moves no data), so it stays a true 0-row no-op rather than
-racing garbage rows into subblock 0's slot. The detection lever is
-`PTOCodegen::IsDualAivDispatchFunction()`, which reads this pass's
-`dual_aiv_dispatch` attribute.
+racing garbage rows into subblock 0's slot. The detection lever is `PTOCodegen::IsDualAivDispatchFunction()` gated on
+`AscendKernelAbiSpec::requires_no_split_dual_aiv_dispatch` (Ascend910 only),
+so A5 no-split pushes in dual-AIV kernels retain their logical valid shape.
 
 ## Examples
 
@@ -231,7 +248,8 @@ Pass SplitVectorKernel();
 inline const PassProperties kSplitVectorKernelProperties{
     .required = {IRProperty::SSAForm, IRProperty::MixedKernelExpanded},
     .produced = {IRProperty::SSAForm, IRProperty::VectorKernelSplit,
-                 IRProperty::NormalizedStmtStructure}};
+                 IRProperty::NormalizedStmtStructure,
+                 IRProperty::HardSyncallOccupancyValid}};
 ```
 
 **Python binding**: `python/bindings/modules/passes.cpp`
