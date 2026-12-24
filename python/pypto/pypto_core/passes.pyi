@@ -853,14 +853,16 @@ def materialize_comm_domain_scopes() -> Pass:
     """
 
 def materialize_async_sessions() -> Pass:
-    """Collapse redundant ``pld.system.make_session`` calls onto a shared anchor.
+    """Reuse dominating URMA sessions and bind waits to their submitting sessions.
 
-    Keys a session by ``(engine, originating window)`` -- the distributed tensor
-    its communication context was queried from, not the context value. Keeps the
-    first call per key visible in a region as the anchor and redirects every
-    dominated duplicate's result onto it, dropping the duplicate statement where
-    its enclosing block allows. Never hoists or moves a call across a loop,
-    branch, or ``ScopeStmt`` boundary.
+    L3 reuse is keyed by workspace group and epoch. Distinct windows in a proven
+    group can share a visible ``pld.system.make_session`` result on the same AIV.
+    Without HOST bindings, reuse requires the same originating window and excludes
+    sessions with explicit submission controls. RDMA sessions stay separate.
+
+    Branches and loops may reuse outer sessions. Sessions created inside stay
+    local. ``ScopeStmt`` and ``SimtScopeStmt`` boundaries block reuse in both
+    directions. The pass never hoists a constructor.
 
     Also stamps each submission's completion mode and gives an event-only
     ``pld.system.wait_event`` the session its transfer was issued on.

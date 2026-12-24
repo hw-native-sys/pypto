@@ -125,7 +125,9 @@ ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态�
 
 一次 InCore 调用中，每个 AIV 对同一 URMA 域的所有 peer 和远端窗口共用一个 `pld.system.make_session` 结果。新的原生 session 可能接管同一队列组，使尚未完成的等待返回 false。即使数据正确，也要单独检查每次等待的状态。
 
-[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) 合并 L3 中已证明共享工作区的 session，保留每笔提交的生效策略及事件。已知不同域的窗口共享 session 时编译报错。不同外部形参的域关系取决于 `worker.submit` 时，Pass 给出警告并保留原有句柄。独立 InCore IR 仅允许同一来源窗口复用 session，且显式指定提交控制参数的 session 不参与合并。
+在 L3 中，[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) 先判断两个窗口是否共享工作区。即使已证明共域，也只有在到达第二个构造点的每条路径上都已执行第一次构造，且第一个 session 仍持有当前 AIV 的队列时，才能复用它。跨越作用域边界或其他 session 接管队列后，编译器不再复用原 session。每笔提交保留自己的策略和事件。
+
+已知不同域的窗口共享 session 时编译报错。若两个外部形参是否共域取决于 `worker.submit`，Pass 会给出警告并保留代码中指定的 session 关系。请在每次提交时核对实际绑定。独立 InCore IR 仅允许同一来源窗口复用 session，且显式指定提交控制参数的 session 不参与合并。
 
 ## A3 RDMA 显式 Tensor 事件与 defer
 

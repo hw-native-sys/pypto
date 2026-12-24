@@ -142,8 +142,9 @@ namespace pass {
 
 namespace {
 
-// Internal classes are disjoint after specialization. Unbound InCore functions
-// have no L3 class, so they keep their original window-specific reuse rule.
+// Keep one anchor per proven L3 group. For distinct external parameters the
+// caller must share a handle if worker.submit binds them to the same domain.
+// Standalone InCore functions keep their window-specific reuse rule.
 struct SessionKey {
   size_t epoch;
   size_t group;
@@ -165,22 +166,6 @@ struct SessionSite {
   VarPtr result;  // A discarded constructor can take ownership without producing an anchor.
   const Var* window;
   size_t group;
-  bool external;
-};
-
-// Summarize loop effects bottom-up. A late constructor can invalidate the
-// first use in the next iteration. Each nested loop contributes once.
-struct QueueEffects {
-  bool barrier = false;
-  size_t external = 0;
-  bool different_externals = false;
-
-  void Include(const QueueEffects& other) {
-    barrier = barrier || other.barrier;
-    different_externals = different_externals || other.different_externals ||
-                          (external && other.external && external != other.external);
-    if (other.external) external = other.external;
-  }
 };
 
 /// Validate the scratch binding of every constructor, including discarded
@@ -204,19 +189,16 @@ class SessionMergeAnalysis : public IRVisitor {
       : origins_(origins), workspaces_(workspaces), function_(function) {}
 
   std::unordered_map<const Stmt*, SessionSite> sites;
-  std::unordered_map<const Stmt*, QueueEffects> loops;
+  std::unordered_set<const Stmt*> loops_with_barriers;
   bool has_domains = false;
 
   void VisitStmt(const StmtPtr& stmt) override {
-    if (IsA<LoopStmt>(stmt)) {
-      auto outer = std::exchange(effects_, QueueEffects{});
-      IRVisitor::VisitStmt(stmt);
-      loops.emplace(stmt.get(), effects_);
-      effects_.Include(outer);
-      return;
-    }
-    if (IsA<ScopeStmt>(stmt) || IsA<SimtScopeStmt>(stmt)) effects_.barrier = true;
+    // A barrier late in a loop can invalidate the first use on its next
+    // iteration. Count it once and mark every enclosing loop on return.
+    const auto before = barriers_;
+    if (IsA<ScopeStmt>(stmt) || IsA<SimtScopeStmt>(stmt)) ++barriers_;
     IRVisitor::VisitStmt(stmt);
+    if (barriers_ != before && IsA<LoopStmt>(stmt)) loops_with_barriers.insert(stmt.get());
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
@@ -303,16 +285,15 @@ class SessionMergeAnalysis : public IRVisitor {
     }
     auto window = origins_.Of(call);
     const size_t group = window ? workspaces_.ClassOf(function_, window.get()) : 0;
-    const bool external = group && !workspaces_.IsInternal(function_, window.get());
     has_domains = has_domains || group != 0;
-    sites.emplace(stmt, SessionSite{result, window.get(), group, external});
-    effects_.Include({!result || !group, external ? group : 0, false});
+    sites.emplace(stmt, SessionSite{result, window.get(), group});
+    if (!result || !group) ++barriers_;
   }
 
   SessionOrigins& origins_;
   UrmaWorkspaces& workspaces_;
   const std::string& function_;
-  QueueEffects effects_;
+  size_t barriers_ = 0;
   std::unordered_set<const Var*> tile_creates_;
   std::vector<const Var*> operands_;
   std::unordered_map<const Var*, const Var*> alias_of_;
@@ -371,17 +352,13 @@ class SessionMaterializer : public IRMutator {
   // an insertion log, not a per-branch copy of the map (see
   // WithIsolatedAnchors).
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
-    const auto incoming = state_;
+    const auto incoming = epoch_;
     auto new_then = WithIsolatedAnchors([&] { return VisitControlFlowBody(op->then_body_); });
-    const auto left = std::exchange(state_, incoming);
+    const auto left = std::exchange(epoch_, incoming);
     auto new_else = WithIsolatedAnchors([&] { return VisitControlFlowBody(op->else_body_); });
     // A branch-local owner cannot escape its arm. An old owner can survive
     // the join only when neither arm may have taken the queue.
-    if (left.epoch != incoming.epoch || state_.epoch != incoming.epoch) {
-      state_.Invalidate();
-    } else if (left.handle != incoming.handle || state_.handle != incoming.handle) {
-      state_.ForgetExternal();
-    }
+    if (left != incoming || epoch_ != incoming) ++epoch_;
     const bool then_changed = new_then.get() != op->then_body_.get();
     const bool else_changed = new_else.get() != op->else_body_.get();
     if (!then_changed && !else_changed) return op;
@@ -439,50 +416,29 @@ class SessionMaterializer : public IRMutator {
   }
 
   // Rolling back insertions costs O(number of anchors), including deeply
-  // nested control flow. state_.epoch makes invalidation constant time.
+  // nested control flow. Incrementing epoch_ invalidates all anchors in constant time.
   template <typename Fn>
   auto WithResetAnchors(Fn&& fn) -> std::invoke_result_t<Fn> {
-    const auto incoming = state_;
-    state_.Invalidate();
+    const auto incoming = epoch_++;
     auto result = WithIsolatedAnchors(std::forward<Fn>(fn));
-    state_ = incoming;
     // A constructor inside the region may have run on this same AIV.
-    if (analysis_.has_domains) state_.Invalidate();
+    if (!analysis_.has_domains) epoch_ = incoming;
     return result;
   }
 
   template <typename Loop>
   StmtPtr VisitLoop(const Loop& op) {
-    const auto& effects = analysis_.loops.at(op.get());
-    if (analysis_.has_domains && effects.barrier) {
-      state_.Invalidate();
-    } else if (effects.different_externals || (effects.external && effects.external != state_.external)) {
-      state_.ForgetExternal();
-    }
-    const auto incoming = state_;
-    auto result = WithIsolatedAnchors([&] { return IRMutator::VisitStmt_(op); });
-    state_ = incoming;  // A zero-trip loop never creates its local handles.
-    return result;
+    if (analysis_.has_domains && analysis_.loops_with_barriers.count(op.get())) ++epoch_;
+    return WithIsolatedAnchors([&] { return IRMutator::VisitStmt_(op); });
   }
 
   bool Merge(const SessionSite& site) {
     if (!site.result || !site.window || (!site.group && analysis_.has_domains)) {
-      if (analysis_.has_domains) state_.Invalidate();
-      return false;
-    }
-    if (site.external) {
-      // Distinct external parameters can bind the same queue at run time.
-      // A surviving constructor for either one invalidates the earlier owner.
-      if (state_.external == site.group) {
-        subst_->emplace(site.result.get(), state_.handle);
-        return true;
-      }
-      state_.external = site.group;
-      state_.handle = site.result;
+      if (analysis_.has_domains) ++epoch_;
       return false;
     }
     if (!site.group && controlled_->count(site.result.get())) return false;
-    SessionKey key{state_.epoch, site.group, site.group ? nullptr : site.window};
+    SessionKey key{epoch_, site.group, site.group ? nullptr : site.window};
     auto [anchor, inserted] = anchors_.emplace(key, site.result);
     if (inserted) {
       added_keys_.push_back(key);
@@ -492,20 +448,7 @@ class SessionMaterializer : public IRMutator {
     return true;
   }
 
-  struct QueueState {
-    size_t epoch = 0;
-    size_t external = 0;
-    VarPtr handle;
-    void ForgetExternal() {
-      external = 0;
-      handle.reset();
-    }
-    void Invalidate() {
-      ++epoch;
-      ForgetExternal();
-    }
-  };
-  QueueState state_;
+  size_t epoch_ = 0;
   std::unordered_map<SessionKey, VarPtr, SessionKeyHash> anchors_;
   std::vector<SessionKey> added_keys_;
   std::unordered_map<const Var*, VarPtr>* subst_;

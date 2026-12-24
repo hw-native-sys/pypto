@@ -69,10 +69,11 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
     .required = {IRProperty::CommDomainScopesMaterialized},
     .produced = {IRProperty::CommDomainScopesMaterialized}};
 
-// Runs right after MaterializeCommDomainScopes, before LowerHostTensorCollectives: merges
-// redundant make_session calls that share an engine and an originating window within the
-// anchor-visibility rules documented on the pass itself. Removes calls only, never moves or
-// adds one, so merging needs nothing CommDomainScopesMaterialized didn't already establish.
+// Runs between MaterializeCommDomainScopes and LowerHostTensorCollectives while HOST
+// dispatches still identify URMA workspace groups. Within one epoch, a visible dominating
+// make_session can serve all windows in a proven group. Without HOST bindings, reuse
+// requires the same originating window and excludes sessions with explicit submission
+// controls. RDMA sessions stay separate. See MaterializeAsyncSessions for scope rules.
 // It then stamps each submission's completion mode, which classifies the submission by
 // the consumer of its event -- hence AsyncHandleProvenance, produced by the same earlier
 // pass, which is what guarantees that consumer is unique and statically traceable.

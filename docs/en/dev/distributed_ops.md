@@ -65,11 +65,17 @@ RDMA supports these explicit Tensor event operations with `defer_wait_event` onl
 in-kernel `wait_event` and URMA-specific submission controls are not supported.
 
 PUT and GET require dense GM views of matching shape and dtype. Each post selects one peer.
-On one AIV, L3 merges sessions for remote windows in the same URMA domain (PUT destination or GET source).
-Sharing across known distinct domains is an error. When external HOST bindings are unknown, the compiler
-warns and preserves the authored handles. Use one `make_session` per actual external domain per AIV
-in each InCore invocation. [Standalone InCore IR](passes/51-materialize_async_sessions.md) still requires
-the same originating window. Each post keeps its own address, offset and event.
+L3 checks the URMA domain of the remote window (PUT destination or GET source).
+[MaterializeAsyncSessions](passes/51-materialize_async_sessions.md) merges proven same-domain
+constructors on one AIV only when the earlier constructor dominates the later one and still
+owns the queue. A scope boundary or a change of queue ownership ends reuse. Each post keeps
+its own address, offset and event. Standalone InCore IR requires the same originating window.
+
+Sharing a session across known distinct domains is a compile error. When the relationship
+between external HOST parameters is unknown, the compiler warns and keeps the session choices
+in the source. If two constructors target the same queue group at runtime, the second can
+invalidate the first handle. Check the bindings at each `worker.submit` and use one
+`make_session` per actual external URMA domain per AIV in each InCore invocation.
 
 On A5 TMR, complete each waitable Tensor PUT or GET event exactly once in the same
 branch and loop iteration. Both completion operations accept an optional second

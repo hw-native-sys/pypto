@@ -75,7 +75,6 @@ class UrmaWorkspaces {
 
   /// Zero means no L3 origin. Two zeroes never establish equivalence.
   [[nodiscard]] size_t ClassOf(const std::string& function, const Var* window);
-  [[nodiscard]] bool IsInternal(const std::string& function, const Var* window);
   [[nodiscard]] UrmaRelation Compare(const std::string& function, const Var* session, const Var* endpoint);
 
  private:

@@ -77,7 +77,8 @@ constexpr SessionConsumer kCompletionConsumers[] = {
 ///  2. every event-returning submission carries a completion mode, and it agrees with the consumer of
 ///     that submission's event;
 ///  3. a wait on an async transfer names the session that transfer was submitted on;
-///  4. a transfer's remote endpoint and its session resolve to the same distributed tensor.
+///  4. the remote PUT destination or GET source satisfies the URMA session's domain rules.
+///     The RDMA submission helper checks registered windows at runtime.
 ///
 /// (2) and (3) only become true once the pass has run, which is why
 /// `AsyncSessionsMaterialized` is **not** in `GetDefaultVerifyProperties()`: an explicit

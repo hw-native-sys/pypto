@@ -464,22 +464,25 @@ def test_rejects_an_alias_of_a_session_parameter():
 def _workspace_program(
     calls: tuple[str, ...], submit: bool, shared: bool = False, *, transfers: str | None = None
 ) -> ir.Program:
-    """a,b,g and c,d,h are two internal domains. e and f are bound at HOST entry."""
+    """a,b,i and c,d,h are two internal domains. e,f,g are bound at HOST entry."""
     host = []
-    for name in sorted(set("".join(calls)) - {"e", "f"}):
-        source = "device" if name in "abg" else "host"
+    for name in sorted(set("".join(calls)) - {"e", "f", "g"}):
+        source = "device" if name in "abi" else "host"
         host.append(f'buf_{name} = pld.alloc_window_buffer(128, memory_source="{source}")')
         host.append(f"{name} = pld.window(buf_{name}, [32], dtype=pl.FP32)")
-    for first, second in calls:
-        host.append(f"self.chip(src, {first}, {second}, worker=0)")
+    for args in calls:
+        host.append(f"self.chip(src, {', '.join(args)}, worker=0)")
     dispatches = "\n        ".join(host)
+    third = len(calls[0]) == 3
+    extra_param = ", third: pld.DistributedTensor[[32], pl.FP32]" if third else ""
+    extra_arg = ", third" if third else ""
     launch = (
-        """with pl.manual_scope():
+        f"""with pl.manual_scope():
             returned, tid = pl.submit(self.forward, y)
-            _done = pl.submit(self.kernel, x, returned, src, deps=[tid])"""
+            _done = pl.submit(self.kernel, x, returned, src{extra_arg}, deps=[tid])"""
         if submit
-        else """returned = self.forward(y)
-        self.kernel(x, returned, src)"""
+        else f"""returned = self.forward(y)
+        self.kernel(x, returned, src{extra_arg})"""
     )
     if transfers is None:
         transfers = f"""
@@ -500,19 +503,19 @@ class Before:
 
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, first: pld.DistributedTensor[[32], pl.FP32],
-               second: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[16], pl.FP32]):
+               second: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[16], pl.FP32]{extra_param}):
         left = pl.tensor.view(first, [16], offsets=[0])
         right = pl.tensor.view(second, [16], offsets=[16])
 {textwrap.indent(textwrap.dedent(transfers), "        ")}
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip(self, src: pl.Tensor[[16], pl.FP32], x: pld.DistributedTensor[[32], pl.FP32],
-             y: pl.InOut[pld.DistributedTensor[[32], pl.FP32]]):
+             y: pl.InOut[pld.DistributedTensor[[32], pl.FP32]]{extra_param}):
         {launch}
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host_orch(self, src: pl.Tensor[[16], pl.FP32], e: pld.DistributedTensor[[32], pl.FP32],
-                  f: pld.DistributedTensor[[32], pl.FP32]):
+                  f: pld.DistributedTensor[[32], pl.FP32], g: pld.DistributedTensor[[32], pl.FP32]):
         {dispatches}
 """)
 
@@ -607,7 +610,7 @@ def test_workspace_proof_across_callers(calls, relation, shared, submit, capfd):
 @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
 def test_workspace_layout_follows_dispatch(submit, ascend_backend, default_pass_manager):
     """The same CHIP dispatcher needs two kernel layouts. The third call reuses the second."""
-    program = default_pass_manager.run_passes(_workspace_program(("ac", "bg", "dh"), submit))
+    program = default_pass_manager.run_passes(_workspace_program(("ac", "bi", "dh"), submit))
     chips = [call.op.name for call in _calls_in(program, "host_orch") if isinstance(call.op, ir.GlobalVar)]
     assert len(chips) == 3 and chips[0] != chips[1] == chips[2]
     for chip, shared in zip(chips, (False, True, True), strict=True):
@@ -622,6 +625,48 @@ def test_workspace_layout_follows_dispatch(submit, ascend_backend, default_pass_
         mlir = codegen.PTOCodegen().generate(ir.Program([func], func.name, program.span))
         assert mlir.count("pto.comm.build_urma_session") == (1 if shared else 2)
         assert mlir.count("func.call @pypto_urma_wait_event") == 2
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+@pytest.mark.parametrize(
+    "calls, reuse",
+    [
+        (("efe",), True),
+        (("acb", "efe"), True),
+        (("efe", "acb"), True),
+        (("efg",), False),
+    ],
+    ids=["external-alias", "internal-first", "external-first", "unproven"],
+)
+def test_workspace_nonadjacent_sessions(calls, reuse, submit):
+    """Reuse a proven alias across another constructor, including in a shared kernel body."""
+    transfers = """
+        tail = pl.tensor.view(third, [16], offsets=[16])
+        s1 = pld.system.make_session(pld.get_comm_ctx(first))
+        _, e1 = pld.tensor.put_async_event(left, 1, src, session=s1)
+        s2 = pld.system.make_session(pld.get_comm_ctx(second))
+        _, e2 = pld.tensor.put_async_event(right, 1, src, session=s2)
+        s3 = pld.system.make_session(pld.get_comm_ctx(third))
+        _, e3 = pld.tensor.put_async_event(tail, 1, src, session=s3)
+        pld.system.wait_event(e1)
+        pld.system.wait_event(e2)
+        pld.system.wait_event(e3)
+    """
+    program = _lowered(_workspace_program(calls, submit, transfers=transfers))
+    assert not passes.PropertyVerifierRegistry.verify(_properties(), program)
+    assert [f.name for f in program.functions.values() if f.name.startswith("kernel")] == ["kernel"]
+    ops = _calls_in(program, "kernel")
+    sessions = [op for op in ops if op.op.name == ir.get_op("pld.system.make_session").name]
+    posts = [op for op in ops if op.op.name == ir.get_op("pld.tensor.put_async_event").name]
+    waits = [op for op in ops if op.op.name == ir.get_op("pld.system.wait_event").name]
+    assert len(sessions) == (2 if reuse else 3)
+    assert len(posts) == len(waits) == 3
+    first, middle, last = (post.args[3] for post in posts)
+    assert first.same_as(last) == reuse
+    assert not middle.same_as(first) and not middle.same_as(last)
+    for post, wait in zip(posts, waits, strict=True):
+        assert wait.args[1].same_as(post.args[3])
+    passes.materialize_dist_tensor_ctx()(program)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

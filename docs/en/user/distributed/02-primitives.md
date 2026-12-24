@@ -273,10 +273,12 @@ and complete `sent` on the issuing AIV.
 Each call returns an alias of the destination and a pending event. Both views must be dense
 with the same shape and dtype. Explicit strides must be static and dense on non-singleton axes.
 A `[1, 32]` view accepts both `[32, 1]` and `[64, 1]`.
-The local endpoint can be ordinary GM. On one AIV, reuse the session across
-peers and views. In L3, windows in the same URMA domain share one session even
-when they arrive as separate InCore parameters. For [external domains](03-execution.md),
-check the actual bindings at each `worker.submit`.
+The local endpoint can be ordinary GM. On one AIV, reuse one session across peers
+and views in the same URMA domain. In L3, the compiler can merge sessions for
+separate InCore parameters when it proves they share a domain and the first
+session is still in scope and owns the queue on every path to the second.
+For [external domains](03-execution.md), check the bindings at each `worker.submit`
+and explicitly share one session across all remote windows of the same domain.
 
 Complete each waitable event once in the same branch and loop iteration. Check the boolean from
 `pld.system.wait_event(event)` before using the GET result or reusing the PUT source.

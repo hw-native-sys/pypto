@@ -106,7 +106,7 @@ def handshake_step(
 > 其 signal buffer 可在连续调用间复用（多数为自清理尾声；`all_to_all_v` 的
 > builtin 内核为携带信用的两轮屏障）。
 
-## 延迟完成：释放物理核，保留逻辑任务
+## 延迟完成：释放物理核，保留逻辑任务 {#deferred-completion}
 
 `pld.system.wait` 是阻塞式 `TWAIT`：AIV 留在 kernel 内，等待之后的语句继续在同一
 AIV 上执行。`pld.system.defer_wait` 的契约不同。它向 runtime 注册计数器条件后即
@@ -231,9 +231,11 @@ PUT 使用 `window, sent = pld.tensor.put_async_event(window, peer, src, session
 每次调用返回目标的别名和一个待完成的事件。两端视图必须连续，形状和数据类型相同。
 非单例维度的显式步长必须为行优先 ND 紧密排列的静态步长。
 形状为 `[1, 32]` 的视图允许步长 `[32, 1]` 或 `[64, 1]`。
-本地端可以是普通 GM。在同一 AIV 上，可以跨 peer 和视图复用 session。
-在 L3 中，同一 URMA 域的窗口即使通过不同 InCore 形参传入，也共用一个 session。
-使用[外部域](03-execution.md)时，请在每次 `worker.submit` 时核对实际绑定。
+本地端可以是普通 GM。在同一 AIV 上，同一 URMA 域的不同 peer 和视图应共用一个 session。
+对于不同的 InCore 形参，L3 编译器只有在能证明两者共域，且到达第二个构造点的每条路径上
+第一个 session 都仍在作用域内并持有队列时，才会合并两次构造。
+使用[外部域](03-execution.md)时，请在每次 `worker.submit` 时核对实际绑定，
+让同一域的所有远端窗口显式共用一个 session。
 
 每个可等待事件必须在同一分支、同一次循环迭代中完成一次。在使用 GET 结果或复用 PUT 源前，
 检查 `pld.system.wait_event(event)` 返回的布尔值。也可以通过
@@ -455,4 +457,4 @@ pld.system.defer_wait_event(pair[1], s)
 ```
 
 PUT 使用 `pld.tensor.put_async_event`。窗口约束、scratch 生命周期、完成语义及专项验收流程见
-[RDMA 异步接口](../../dev/distributed_async.md#a3-rdma-显式-tensor-事件与-defer)。
+[RDMA 异步接口](../../dev/distributed_async.md#a3-rdma-tensor-defer)。

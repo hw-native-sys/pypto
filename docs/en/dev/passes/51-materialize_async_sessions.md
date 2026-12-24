@@ -26,7 +26,7 @@ Stage 2's completion mode (`"wait"` or `"defer"`) records whether a transfer's e
 ## Contract and limits
 
 - The peer, direction, transfer size and address can vary between submissions. The session stays local to the function and issuing AIV.
-- Reuse requires a dominating constructor that still owns its queue on every incoming path, including loop backedges. An intervening external constructor can claim the same queue even if its result is discarded.
+- Reuse requires a dominating constructor that still owns its queue on every incoming path, including loop backedges. An unresolved or discarded L3 constructor can take over a queue and stops reuse.
 - A constructor inside a loop or branch stays local to that region. Scope boundaries, including SIMT scopes, reset reuse because the executing lane may change.
 - In L3, each post keeps its own `cqe_policy`, `submit_mode` and `batch_size`. A merged session shares the queue cursor and pending work. A wait does not publish a deferred batch.
 - Without HOST bindings, reuse requires the same originating window. Explicit submission controls exclude a session from this standalone optimization. An unresolved context or a discarded constructor cannot supply a reusable handle.
@@ -44,6 +44,8 @@ The pass compares arguments within each call and intersects each partition acros
 | Same possible group but different exact groups | Warn and preserve the shared handle | Warn and keep the handles separate |
 
 For ambiguous external windows, materialization warns once per group. The caller must use **one `make_session` result per actual external URMA domain on each AIV in an InCore invocation**. The verifier and context pass accept the binding without repeating the warning.
+
+If a HOST call passes `(e, f, e)`, the first and third arguments refer to the same external parameter. On one AIV, the third PUT reuses the first session even when the kernel constructs a session for `f` in between. All three events retain their own waits. If `worker.submit` binds `e` and `f` to one domain, the caller must explicitly share one session across all three PUTs.
 
 For example, calls with `(a, b)` in domain A and `(c, d)` in domain B both use one session. If another call passes `(a, c)`, a kernel with independent constructors needs two layouts. [Layout specialization](../../../../src/ir/transforms/utils/specialize_urma_layouts.cpp) directs the first two calls to a body with one constructor and the third to a body with two, specializing intermediate dispatchers as needed. An explicit request to share across `(a, c)` remains an error.
 

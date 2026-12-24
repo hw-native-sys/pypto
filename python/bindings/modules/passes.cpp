@@ -203,10 +203,10 @@ void BindPass(nb::module_& m) {
       .value("SignatureContractValid", IRProperty::SignatureContractValid,
              "Tensor parameters, return slots, and submit arguments satisfy the signature contract")
       .value("AsyncSessionsMaterialized", IRProperty::AsyncSessionsMaterialized,
-             "Every submission and completion resolves its session operand to an earlier "
-             "make_session result; every submission carries a completion mode agreeing with "
-             "its event's consumer; a wait names the session its transfer was submitted on; "
-             "and a transfer's remote endpoint resolves to the same window as its session");
+             "Session operands trace to earlier make_session results. Completion modes match "
+             "event consumers and waits name the submitting session. The verifier checks URMA "
+             "remote endpoint domains and accepts ambiguous external bindings. RDMA checks "
+             "endpoint domains at submission.");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -776,11 +776,15 @@ void BindPass(nb::module_& m) {
              "late in the default pipeline after phase-fence expansion and before\n"
              "LowerHostTensorCollectives, while the host dispatch chain is still intact.");
   passes.def("materialize_async_sessions", &pass::MaterializeAsyncSessions,
-             "Collapse redundant pld.system.make_session calls that share an engine and an\n"
-             "originating window onto one anchor, redirecting every dominated duplicate's\n"
-             "result. Never hoists or moves a call across a loop, branch, or ScopeStmt\n"
-             "boundary. Also stamps each submission's completion mode and gives an\n"
-             "event-only wait_event the session its transfer was issued on. Runs after\n"
+             "Reuse dominating URMA sessions and bind waits to their submitting sessions.\n\n"
+             "L3 reuse is keyed by workspace group and epoch. Distinct windows in a proven\n"
+             "group can share a visible make_session result on the same AIV. Without HOST\n"
+             "bindings, reuse requires the same originating window and excludes sessions\n"
+             "with explicit submission controls. RDMA sessions stay separate.\n\n"
+             "Branches and loops may reuse outer sessions. Sessions created inside stay\n"
+             "local. ScopeStmt and SimtScopeStmt boundaries block reuse in both directions.\n"
+             "The pass never hoists a constructor. It stamps each submission's completion\n"
+             "mode and supplies the submitting session to event-only waits. Runs after\n"
              "MaterializeCommDomainScopes and before LowerHostTensorCollectives.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,
              "Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths.");

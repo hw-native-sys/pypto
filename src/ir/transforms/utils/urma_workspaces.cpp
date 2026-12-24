@@ -278,10 +278,6 @@ size_t UrmaWorkspaces::ClassOf(const std::string& function, const Var* window) {
   return DomainOf(function, window).exact;
 }
 
-bool UrmaWorkspaces::IsInternal(const std::string& function, const Var* window) {
-  return DomainOf(function, window).internal;
-}
-
 UrmaRelation UrmaWorkspaces::Compare(const std::string& function, const Var* session, const Var* endpoint) {
   if (!session || !endpoint) return UrmaRelation::Unresolved;
   if (session == endpoint) return UrmaRelation::Same;
