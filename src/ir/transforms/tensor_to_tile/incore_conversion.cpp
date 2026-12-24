@@ -58,6 +58,7 @@ namespace tensor_to_tile {
 
 using tile_conversion_utils::MakeShapeTuple;
 using tile_conversion_utils::MakeZeroOffsets;
+using tile_view_semantics::TileLayoutSpec;
 using transform_utils::FlattenToStmts;
 
 namespace {
@@ -1470,8 +1471,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto type = As<TileType>(var->GetType());
     if (!type) return;
     const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-    if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
-        !view.stride.empty()) {
+    if (!TileLayoutSpec::From(view).IsND() || !view.stride.empty()) {
       return;
     }
     bool packed = conversion_context_.packed_tiles.count(value) != 0;
@@ -1559,7 +1559,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     INTERNAL_CHECK_SPAN(type, span) << "Internal error: storage expansion requires a tile";
     if (AreExprVectorsEqual(type->shape_, shape)) return source;
     const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-    if (view.slayout == TileLayout::none_box && view.blayout == TileLayout::col_major) {
+    if (TileLayoutSpec::From(view).IsDN()) {
       // TFILLPAD addresses rows. Work in the transposed flat descriptor
       // when the contiguous dimension is a column, then recover the layout.
       auto transpose = [&](const ExprPtr& value) {
@@ -1631,7 +1631,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     const auto padded_cols = GetConstantDimension(desired[1]);
     CHECK_SPAN(src_cols && src_rows && storage_cols && dst_cols && dst_rows && padded_cols && *src_cols > 0 &&
                    *src_rows > 0 && *dst_cols > 0 && *src_cols % 2 == 0 && *dst_cols % 2 == 0 &&
-                   view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box,
+                   TileLayoutSpec::From(view).IsND(),
                span)
         << "FP8 reshape with a padded pitch requires a static row-major source with complete byte "
            "pairs; use a GM tensor view for other layouts";

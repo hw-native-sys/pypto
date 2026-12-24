@@ -44,6 +44,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 namespace {
 
 bool IsPtoRowMinDtype(const DataType& dtype) {
@@ -131,7 +133,7 @@ TypePtr DeduceTileRowReductionType(const std::vector<ExprPtr>& args,
   output_valid.push_back(std::make_shared<ConstInt>(1, DataType::INDEX, Span::unknown()));
 
   TileView tile_view;
-  tile_view.blayout = TileLayout::col_major;
+  tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::DN());
   tile_view.valid_shape = std::move(output_valid);
   return std::make_shared<TileType>(std::move(output_shape), out_dtype.value_or(tile_type->dtype_),
                                     std::nullopt, std::move(tile_view));
@@ -213,7 +215,7 @@ TypePtr DeduceTileColReductionType(const std::vector<ExprPtr>& args,
   output_valid.insert(output_valid.end(), input_valid.begin() + 1, input_valid.end());
 
   TileView tile_view;
-  tile_view.blayout = TileLayout::row_major;
+  tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::ND());
   tile_view.valid_shape = std::move(output_valid);
   return std::make_shared<TileType>(std::move(output_shape), out_dtype.value_or(tile_type->dtype_),
                                     std::nullopt, std::move(tile_view));
@@ -278,8 +280,7 @@ REGISTER_OP("tile.row_min")
           << "The operator tile.row_min requires input dtype in {INT16, INT32, FP16, FP32}, but got "
           << input_type->dtype_.ToString();
       const TileView input_view = tile_view_semantics::GetEffectiveTileView(*input_type);
-      CHECK_SPAN(input_view.blayout == TileLayout::row_major && input_view.slayout == TileLayout::none_box,
-                 args[0]->span_)
+      CHECK_SPAN(TileLayoutSpec::From(input_view).IsND(), args[0]->span_)
           << "The operator tile.row_min requires an ND input layout (blayout=row_major, "
              "slayout=none_box), but got blayout="
           << TileLayoutToString(input_view.blayout) << ", slayout=" << TileLayoutToString(input_view.slayout);

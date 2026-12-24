@@ -126,7 +126,7 @@ TypePtr DeduceQuantConfigType(const std::vector<ExprPtr>& args,
     const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
     const auto error = tile_view_semantics::ValidateFixpipeControlRow(tile->shape_, view);
     CHECK(!error) << "set_quant_vector " << error;
-    CHECK(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box)
+    CHECK(tile_view_semantics::TileLayoutSpec::From(view).IsND())
         << "set_quant_vector requires unboxed row-major packed controls";
   } else {
     auto scalar = As<ScalarType>(args[0]->GetType());

@@ -25,6 +25,8 @@
 
 namespace pypto::backend {
 
+using ir::tile_view_semantics::TileLayoutSpec;
+
 const AscendCrossCoreSpec& GetAscend910CrossCoreSpec() {
   static const AscendCrossCoreSpec spec{
       /*requires_gm_pipe_buffer=*/true,
@@ -65,8 +67,7 @@ bool AscendCrossCoreSpec::SupportsAIVNZMatInsert(DataType dtype) const {
 }
 
 bool AscendCrossCoreSpec::RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const {
-  return SupportsAIVNZMatInsert(dtype) && view.blayout == ir::TileLayout::col_major &&
-         view.slayout == ir::TileLayout::row_major && view.fractal == 512 &&
+  return SupportsAIVNZMatInsert(dtype) && TileLayoutSpec::From(view) == TileLayoutSpec::NZ() &&
          (view.compact == ir::CompactMode::null || view.compact == ir::CompactMode::row_plus_one);
 }
 
@@ -93,8 +94,7 @@ ir::TileView BuildAscendCrossCoreTransferView(const AscendCrossCoreSpec& /*spec*
     case ir::MemorySpace::Mat:
       // A2/A3 GM->Mat loads require NZ. A5 V2C inserts Vec tiles into the Mat FIFO with
       // TINSERT_IMPL<TInsertMode::NZ>; Mat->Right converts to ZN later on the AIC.
-      result.blayout = ir::TileLayout::col_major;
-      result.slayout = ir::TileLayout::row_major;
+      ir::tile_view_semantics::SetTileLayout(result, TileLayoutSpec::NZ(original_view.fractal));
       return result;
     case ir::MemorySpace::Vec:
       // A2/A3 GM-backed C2V pops materialize through an ND GlobalTensor. PTO-ISA Vec loads

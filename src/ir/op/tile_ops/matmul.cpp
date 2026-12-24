@@ -315,9 +315,8 @@ TileTypePtr BuildGemvResultType(const TypePtr& inferred, const TileTypePtr& lhs_
       << "GEMV requires lhs logical row extent to be exactly 1, but got valid_shape "
       << FormatShape(lhs_valid);
   TileView tile_view;
-  tile_view.blayout = TileLayout::col_major;
-  tile_view.slayout = TileLayout::row_major;
-  tile_view.fractal = 1024;
+  tile_view_semantics::SetTileLayout(
+      tile_view, tile_view_semantics::GetImplicitTileLayout(output_shape, MemorySpace::Acc));
   tile_view.valid_shape = {lhs_valid[0], rhs_valid[1]};
   return std::make_shared<TileType>(output_shape, inferred_type->dtype_, std::nullopt, tile_view);
 }

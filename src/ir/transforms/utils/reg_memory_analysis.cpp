@@ -46,6 +46,9 @@
 #include "pypto/ir/verifier/reg_scope.h"
 
 namespace pypto::ir {
+
+using tile_view_semantics::TileLayoutSpec;
+
 namespace {
 [[nodiscard]] const Var* TileRoot(const ExprPtr& expr) {
   auto tile = As<TileType>(expr->GetType());
@@ -112,7 +115,7 @@ using Strides = std::vector<ExprPtr>;
   const TileView defaults;
   const auto& lhs = a.tile_view_ ? *a.tile_view_ : defaults;
   const auto& rhs = b.tile_view_ ? *b.tile_view_ : defaults;
-  return lhs.blayout == rhs.blayout && lhs.slayout == rhs.slayout && lhs.compact == rhs.compact;
+  return TileLayoutSpec::From(lhs).SameOrder(TileLayoutSpec::From(rhs)) && lhs.compact == rhs.compact;
 }
 
 // InitMemRef preserves slice addresses, but tile.slice leaves its element strides implicit.
@@ -149,8 +152,7 @@ class SliceGeometry {
     if (!requested || requested->elements_.size() != parent->shape_.size()) return;
     auto inherited = Find(src);
     if (!inherited && parent->tile_view_ &&
-        (parent->tile_view_->blayout != TileLayout::row_major ||
-         parent->tile_view_->slayout != TileLayout::none_box ||
+        (!TileLayoutSpec::From(*parent->tile_view_).IsND() ||
          parent->tile_view_->compact != CompactMode::null)) {
       return;
     }
@@ -201,10 +203,11 @@ class SliceGeometry {
   // Grow the valid prefix only while the entire inner suffix is gap-free.
   // Still inspect outer extents: any zero valid dimension empties the prefix.
   const bool column = rank == 2 && As<ConstInt>(tile.shape_[1]) && As<ConstInt>(tile.shape_[1])->value_ == 1;
-  const bool linear_layout =
-      !view ||
-      ((view->blayout == TileLayout::row_major || (column && view->blayout == TileLayout::col_major)) &&
-       view->slayout == TileLayout::none_box && view->compact == CompactMode::null);
+  bool linear_layout = true;
+  if (view) {
+    const auto layout = TileLayoutSpec::From(*view);
+    linear_layout = (layout.IsND() || (column && layout.IsDN())) && view->compact == CompactMode::null;
+  }
   bool dense = linear_layout;
   bool full = true;
   int64_t elements = 1, valid_prefix = (!dense && rank > 0) ? 0 : 1;
@@ -238,8 +241,7 @@ class SliceGeometry {
   // An NZ panel is a dense run of 32-byte rows. Carry physical offsets
   // through yields, but initialize only the payload of each padded panel.
   if (view && full && rank == 2 && !strides && start_bytes == 0 && elements > 0 &&
-      view->blayout == TileLayout::col_major && view->slayout == TileLayout::row_major &&
-      view->fractal == 512 &&
+      TileLayoutSpec::From(*view) == TileLayoutSpec::NZ() &&
       (view->compact == CompactMode::null || view->compact == CompactMode::row_plus_one)) {
     const auto rows = As<ConstInt>(tile.shape_[0])->value_;
     const auto cols = As<ConstInt>(tile.shape_[1])->value_;
@@ -384,8 +386,7 @@ class RegisterRoots : public RegMemoryVisitor {
         const auto tile = As<TileType>(effect.target->GetType());
         // A dynamic NZ store proves no particular row was written. Keep
         // checking static reads even when the panel offset is symbolic.
-        const bool nz = tile->tile_view_ && tile->tile_view_->blayout == TileLayout::col_major &&
-                        tile->tile_view_->slayout == TileLayout::row_major;
+        const bool nz = tile->tile_view_ && TileLayoutSpec::From(*tile->tile_view_).IsNZ();
         if ((dynamic_write && !nz) || !StaticShape(*tile)) dynamic_roots.insert(effect.root.get());
       }
     }

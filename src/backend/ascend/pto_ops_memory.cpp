@@ -819,9 +819,7 @@ static std::string MakeTileMgatherCodegenPTO(AscendPtoTarget pto_target, const C
         op->span_)
         << "tile.mgather Vec output on the 'a2a3' backend currently requires an ND source tensor";
     const auto& result_view = ir::tile_view_semantics::GetEffectiveTileView(*result_type);
-    CHECK_SPAN(
-        result_view.blayout == ir::TileLayout::row_major && result_view.slayout == ir::TileLayout::none_box,
-        op->span_)
+    CHECK_SPAN(ir::tile_view_semantics::TileLayoutSpec::From(result_view).IsND(), op->span_)
         << "tile.mgather Vec output from an ND tensor on the 'a2a3' backend requires "
            "row_major/none layout";
     auto result_cols = As<ir::ConstInt>(result_type->shape_[1]);

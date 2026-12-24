@@ -73,6 +73,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 namespace {
 
 using core_affinity::ClassifyCallAffinity;
@@ -1058,10 +1060,8 @@ std::shared_ptr<const TileType> RequireMxCallType(const CallPtr& call, const Til
 bool IsCanonicalMxCarrier(const ExprPtr& source, const TileType& consumer, const TileDefMap& definitions) {
   auto source_type = As<TileType>(source->GetType());
   if (!source_type || !IsFullValid(*source_type)) return false;
-  const TileView consumer_view = tile_view_semantics::GetEffectiveTileView(consumer);
-  const TileView source_view = tile_view_semantics::GetEffectiveTileView(*source_type);
-  if (source_view.blayout != TileLayout::row_major || source_view.slayout != TileLayout::row_major ||
-      source_view.fractal != tile_view_semantics::kMXScaleFractal) {
+  if (tile_view_semantics::GetEffectiveTileLayout(*source_type) !=
+      TileLayoutSpec::ZZ(tile_view_semantics::kMXScaleFractal)) {
     return false;
   }
 
@@ -1077,7 +1077,7 @@ bool IsCanonicalMxCarrier(const ExprPtr& source, const TileType& consumer, const
 
   ExprPtr logical_expr;
   bool widened_valid_shape = false;
-  if (consumer_view.blayout == TileLayout::row_major) {
+  if (tile_view_semantics::GetEffectiveTileLayout(consumer).IsRowMajor()) {
     std::tie(logical_expr, widened_valid_shape) = unwrap_widening(source);
   } else {
     auto carrier_var = AsVarLike(source);
@@ -1199,9 +1199,9 @@ StmtPtr AdaptMxV2CPush(const EvalStmtPtr& stmt, const CallPtr& push, const MxV2C
     auto transpose = OpRegistry::GetInstance().Create("tile.transpose_view", {carrier}, {}, stmt->span_);
     auto transpose_type = As<TileType>(transpose->GetType());
     CHECK_SPAN(transpose_type, stmt->span_) << "tile.transpose_view must produce an MX tile";
-    const TileView transpose_view = tile_view_semantics::GetEffectiveTileView(*transpose_type);
-    CHECK_SPAN(transpose_type->shape_.size() == 2 && transpose_view.blayout == TileLayout::row_major &&
-                   transpose_view.slayout == TileLayout::row_major && IsMxScaleView(*transpose_type),
+    CHECK_SPAN(transpose_type->shape_.size() == 2 && transpose_type->dtype_ == DataType::FP8E8M0 &&
+                   tile_view_semantics::GetEffectiveTileLayout(*transpose_type) ==
+                       TileLayoutSpec::ZZ(tile_view_semantics::kMXScaleFractal),
                stmt->span_)
         << "tile.transpose_view could not construct the row/row MX V2C carrier";
     auto transposed = std::make_shared<Var>(source_name + "_mx_nd", transpose_type, stmt->span_);
@@ -1275,7 +1275,7 @@ class AdaptManualVtoCPush : public IRMutator {
         backend::BuildAscendCrossCoreTransferView(cross_core, GetBoundaryTpopMemory(CoreSide::AIC), src_view);
     // Already in the boundary layout: either a second run of this pass, or an
     // author who staged the move by hand. Either way there is nothing to add.
-    if (fractal_view.blayout == src_view.blayout && fractal_view.slayout == src_view.slayout) {
+    if (TileLayoutSpec::From(fractal_view).SameOrder(TileLayoutSpec::From(src_view))) {
       return IRMutator::VisitStmt_(op);
     }
 
@@ -1732,10 +1732,11 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       // Explicit ND Vec layout is required: the Acc tile's NZ layout must not
       // leak into the consumer snapshot. The normal boundary lowering turns
       // this move into TPUSH/TPOP with the backend's transfer representation.
+      constexpr auto layout = TileLayoutSpec::ND();
       auto payload = bind("_c2v_payload", registry.Create("tile.move", {write.call->args_[0]},
                                                           {{"target_memory", MemorySpace::Vec},
-                                                           {"blayout", TileLayout::row_major},
-                                                           {"slayout", TileLayout::none_box}},
+                                                           {"blayout", layout.blayout},
+                                                           {"slayout", layout.slayout}},
                                                           span));
       snapshot =
           bind("_c2v_snapshot",
@@ -2141,7 +2142,7 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
         const bool is_mx_scale_boundary = has_mx_scale_boundary && cross_core.requires_vto_c_fractal_adapt;
         if (is_mx_scale_boundary && op_split != kSplitNone) {
           const auto consumer = As<TileType>(bm.dest_var->GetType());
-          if (tile_view_semantics::GetEffectiveTileView(*consumer).blayout == TileLayout::col_major) {
+          if (tile_view_semantics::GetEffectiveTileLayout(*consumer).blayout == TileLayout::col_major) {
             // MX_B uses a transposed row/row carrier. Both pipe endpoints must
             // name its physical axis; the Mat pop retains the logical view.
             op_split = op_split == kSplitLeftRight ? kSplitUpDown : kSplitLeftRight;
@@ -2181,13 +2182,11 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
                   tile_view_semantics::GetEffectiveTileView(*push_dest_type));
             }
 
-            const auto source_view = tile_view_semantics::GetEffectiveTileView(*src_type);
             // A fused producer can already write the boundary's NZ layout.
             // Keep its handle intact and push it directly into the Mat FIFO,
             // avoiding a redundant Vec layout conversion after decoding.
-            const bool already_fractal = source_view.blayout == fractal_view.blayout &&
-                                         source_view.slayout == fractal_view.slayout &&
-                                         source_view.fractal == fractal_view.fractal;
+            const bool already_fractal =
+                tile_view_semantics::GetEffectiveTileLayout(*src_type) == TileLayoutSpec::From(fractal_view);
             if (!already_fractal) {
               auto tmov_type = std::make_shared<TileType>(src_type->shape_, src_type->dtype_, std::nullopt,
                                                           fractal_view, MemorySpace::Vec);
@@ -2830,8 +2829,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
         if (!call || (!call->HasKwarg("blayout") && !call->HasKwarg("slayout"))) return false;
         const auto tile = As<TileType>(move.result_type);
         if (!tile) return false;
-        const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-        return view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box;
+        return !tile_view_semantics::GetEffectiveTileLayout(*tile).IsND();
       });
   auto automatic_pipe_setup =
       BuildAutomaticPipeSetup(func->name_, aic_name, aiv_name, aic_final, aiv_final, slot_num_override,

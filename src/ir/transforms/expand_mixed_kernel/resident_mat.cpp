@@ -401,16 +401,15 @@ class LowerUpdates : public IRMutator {
       auto view = tile_view_semantics::GetEffectiveTileView(*source_type);
       const auto& spec = PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
       if (!spec.RequiresAIVNZMatInsert(source_type->dtype_, view)) {
-        CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
-                       view.compact == CompactMode::null,
-                   sp)
+        CHECK_SPAN(
+            tile_view_semantics::TileLayoutSpec::From(view).IsND() && view.compact == CompactMode::null, sp)
             << "A shared Mat insert requires a row-major ND or supported NZ Vec source";
-        source = Bind(stmts, "insert_nz",
-                      reg.Create("tile.move", {source},
-                                 {{"target_memory", MemorySpace::Vec},
-                                  {"blayout", TileLayout::col_major},
-                                  {"slayout", TileLayout::row_major}},
-                                 sp));
+        const auto nz = tile_view_semantics::TileLayoutSpec::NZ();
+        source = Bind(
+            stmts, "insert_nz",
+            reg.Create(
+                "tile.move", {source},
+                {{"target_memory", MemorySpace::Vec}, {"blayout", nz.blayout}, {"slayout", nz.slayout}}, sp));
       }
       event("system.wait_intra_block", CoreSide::AIV, ready_);
       Bind(stmts, "insert_result",

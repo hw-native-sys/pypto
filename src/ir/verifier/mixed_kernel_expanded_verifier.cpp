@@ -62,6 +62,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 using core_affinity::ClassifyCallAffinity;
 using core_affinity::CoreAffinity;
 using core_affinity::kDirMaskC2V;
@@ -1045,7 +1047,7 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
             error(call, "Fixpipe vector controls do not cover the producer columns");
           }
         }
-        const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+        const auto actual = tile_view_semantics::GetEffectiveTileLayout(*tile);
         if (push) {
           if (tile->memory_space_ != MemorySpace::Acc) {
             error(call, "Fixpipe TPUSH requires an Acc source");
@@ -1057,17 +1059,17 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
               (quant != "no_convert" && tile->dtype_ != AccPushSourceDtype(quant))) {
             error(call, "Fixpipe producer dtype does not match quant mode");
           }
-          if (view.blayout != TileLayout::col_major || view.slayout != TileLayout::row_major ||
-              view.fractal != tile_view_semantics::kAccFractal) {
+          if (actual != TileLayoutSpec::NZ(tile_view_semantics::kAccFractal)) {
             error(call, "Fixpipe producer requires NZ layout with fractal=1024");
           }
         } else {
           const auto layout = e.at("layout");
-          const auto block = layout == "nz2nd" ? TileLayout::row_major : TileLayout::col_major;
-          const auto scatter = layout == "nz2nz" ? TileLayout::row_major : TileLayout::none_box;
-          if (view.blayout != block || view.slayout != scatter ||
-              (layout == "nz2nz" &&
-               view.fractal != tile_view_semantics::GetImplicitFractal(MemorySpace::Vec))) {
+          // Only NZ has a prescribed box size. Flat fixpipe consumers
+          // are constrained by the element order alone.
+          const bool matches = layout == "nz2nz"   ? actual == TileLayoutSpec::NZ()
+                               : layout == "nz2nd" ? actual.IsND()
+                                                   : actual.IsDN();
+          if (!matches) {
             error(call, "Fixpipe consumer layout does not match acc_push_epilogue.layout");
           }
           if (quant != "no_convert" && !AccPushAcceptsResult(quant, DataType::FP32, tile->dtype_)) {

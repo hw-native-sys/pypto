@@ -512,6 +512,13 @@ matmul 累加器（其 L0C pitch 由 `mad` 按 L0A 操作数的有效行数推�
 若先针对 `nullopt` 推导、再由 `OpRegistry::Create` 补盖 space，就会按两套不同的
 隐式 layout 规范化两次，结果取决于 view 是否恰好折叠（即 `valid_shape` 与 `pad`）。
 
+在 C++ 中，只需要布局时使用 `tile_view_semantics::GetEffectiveTileLayout(tile)`，
+它会解析隐式默认值，无需复制 view 的形状信息。对于已有的 view，
+`TileLayoutSpec::From(view)` 和 `SetTileLayout(view, layout)` 分别读取和写入同样的
+三个字段。`SameOrder()` 和 `IsNZ()` 等判断只比较 `blayout` 和 `slayout`。
+若还要求累加器使用 1024 字节的 box，使用 `layout == TileLayoutSpec::NZ(kAccFractal)`。
+`Transpose()` 分别在 ND/DN、NZ/ZN 和 ZZ/NN 之间互换，并保留 `fractal`。
+
 ### ArrayType
 
 片上定长同构 1-D 数组,存放于标量寄存器堆 / C 栈(memory space `ScalarLocal`)。

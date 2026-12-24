@@ -42,6 +42,9 @@
 #include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto::backend {
+
+using ir::tile_view_semantics::TileLayoutSpec;
+
 namespace {
 
 using ir::As;
@@ -294,13 +297,11 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, AscendPtoTarget target, c
     const auto dst_type = result ? As<ir::TileType>(result->GetType()) : nullptr;
     INTERNAL_CHECK_SPAN(dst_type, op->span_) << "Internal error: FP4 to FP8 cast requires a result TileType";
     const auto dst_view = ir::tile_view_semantics::GetEffectiveTileView(*dst_type);
-    const bool dst_nz = dst_view.blayout == ir::TileLayout::col_major &&
-                        dst_view.slayout == ir::TileLayout::row_major && dst_view.fractal == 512;
-    const bool dst_nd =
-        dst_view.blayout == ir::TileLayout::row_major && dst_view.slayout == ir::TileLayout::none_box;
+    const auto dst_layout = TileLayoutSpec::From(dst_view);
+    const bool dst_nz = dst_layout == TileLayoutSpec::NZ();
+    const bool dst_nd = dst_layout.IsND();
     CHECK_SPAN((src_type->shape_.size() == 1 || src_type->shape_.size() == 2) &&
-                   src_view.blayout == ir::TileLayout::row_major &&
-                   src_view.slayout == ir::TileLayout::none_box && src_view.compact == ir::CompactMode::null,
+                   TileLayoutSpec::From(src_view).IsND() && src_view.compact == ir::CompactMode::null,
                op->span_)
         << "Direct FP4E2M1X2 to FP8E4M3FN conversion requires a non-compact rank-one or rank-two ND source";
     if (!src_view.stride.empty()) {

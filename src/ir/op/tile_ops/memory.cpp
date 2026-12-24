@@ -48,6 +48,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 // Helper to get kwargs value with default (uses vector to preserve order)
 template <typename T>
 T GetKwarg(const std::vector<std::pair<std::string, std::any>>& kwargs, const std::string& key,
@@ -272,35 +274,17 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
     CHECK_SPAN(target_memory_opt.has_value() && *target_memory_opt == MemorySpace::Mat, args[0]->span_)
         << "The operator " << op_name << " of an MX-layout tensor requires target_memory=MemorySpace.Mat";
   }
-  // Nz/Zn layout: only chosen when target_memory is known. If it is absent,
-  // the default-constructed view is kept and InferTileMemorySpace rebuilds it
-  // once the memory space is resolved.
-  //
-  // Source-DN equivalence (RFC #1300 §3.3 + P6): a DN-tagged source tensor
-  // describes the same physical bytes as the canonical-pair ND view, so
-  // ``tile.load`` of a DN source produces the transposed (ZN) Mat layout.
-  // A transposed matmul operand is realised by a zero-copy ``tile.transpose_view``
-  // at the matmul site, not by the load.
-  bool source_is_dn = tensor_type->tensor_view_.value_or(TensorView{}).layout == TensorLayout::DN;
-  TileView tile_view;
+  const auto source_layout = tensor_view_semantics::GetTensorLayout(*tensor_type);
+  const bool source_is_dn = source_layout == TensorLayout::DN;
+  TileLayoutSpec layout;
   if (is_mx_load) {
-    // A5 TLoadMxCubeCheck: MX_A_* → row-major ZZ (SFractal=32); MX_B_* → col-major NN.
-    const bool is_mx_b = tensor_type->tensor_view_->layout == TensorLayout::MX_B_NN ||
-                         tensor_type->tensor_view_->layout == TensorLayout::MX_B_DN;
-    if (is_mx_b) {
-      tile_view.blayout = TileLayout::col_major;
-      tile_view.slayout = TileLayout::col_major;
-    } else {
-      tile_view.blayout = TileLayout::row_major;
-      tile_view.slayout = TileLayout::row_major;
-    }
-    tile_view.fractal = tile_view_semantics::kMXScaleFractal;
-  } else if (target_memory_opt.has_value() && *target_memory_opt == MemorySpace::Mat) {
-    tile_view.blayout = TileLayout::col_major;
-    tile_view.slayout = TileLayout::row_major;
-    if (source_is_dn) {
-      std::swap(tile_view.blayout, tile_view.slayout);
-    }
+    const bool is_mx_b = source_layout == TensorLayout::MX_B_NN || source_layout == TensorLayout::MX_B_DN;
+    layout = is_mx_b ? TileLayoutSpec::NN(tile_view_semantics::kMXScaleFractal)
+                     : TileLayoutSpec::ZZ(tile_view_semantics::kMXScaleFractal);
+  } else if (target_memory_opt == MemorySpace::Mat) {
+    // DN denotes the transposed Mat order. A matmul operand transpose is
+    // handled separately by tile.transpose_view at the use site.
+    layout = source_is_dn ? TileLayoutSpec::ZN() : TileLayoutSpec::NZ();
     // A single-row 2-D Mat operand (cube GEMV lhs / bias) is an ND row
     // vector, not the NZ fractal used by multi-row matmul operands. PTO-ISA
     // declares it as Tile<Mat, 1, K, BLayout::RowMajor, ...,
@@ -312,36 +296,18 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
     if (shape.size() == 2) {
       const ExprPtr& row_dim = source_is_dn ? shape[1] : shape[0];
       if (auto rows = As<ConstInt>(row_dim); rows && rows->value_ == 1) {
-        tile_view.blayout = TileLayout::row_major;
-        tile_view.slayout = TileLayout::none_box;
+        layout = TileLayoutSpec::ND();
       }
     }
-    // Column vector: independent of the destination, and in particular still
-    // true when `target_memory` is absent. This arm used to sit inside the
-    // `has_value()` branch, so an unset load of an [N, 1] tile kept the default
-    // row_major -- an explicit claim contradicting InferImplicitTileLayoutFromShape,
-    // which makes it col_major. Because the two disagreed the view could not
-    // canonicalize away, and a downstream row_expand_add read the wrong layout.
-    //
-    // Derive the layout from the shared helper rather than re-deriving it here.
-    // A hand-rolled `shape.back() == 1` test agrees with the helper only on a
-    // rank-2 shape whose rows exceed one, and diverges on exactly the shapes
-    // the helper excludes: a `[1, 1]` tile (the helper needs rows > 1 for a
-    // column to mean anything) and any rank != 2 shape ending in 1. On those
-    // the stamp was an explicit col_major the helper contradicts, so it could
-    // not canonicalize away and rode into codegen, where `pto.alloc_tile`
-    // rejects a col-major none_box tile whose column byte size
-    // (rows * sizeof(dtype)) is not 32-byte aligned -- 4 bytes for a one-row
-    // FP32 carrier. Routing both through one helper is what keeps them from
-    // drifting again.
   } else {
-    // FP4 pairs are packed along the declared GM contiguous axis. A carrier
-    // width of one is still two logical values and must not trigger the
-    // ordinary column-vector heuristic. DN explicitly packs the row axis.
-    tile_view.blayout = tensor_type->dtype_.IsPackedFp4()
-                            ? (source_is_dn ? TileLayout::col_major : TileLayout::row_major)
-                            : tile_view_semantics::InferImplicitTileLayoutFromShape(shapes_tuple->elements_);
+    // An unresolved load also needs the shape default until memory inference
+    // retargets it. FP4 packs pairs along the GM axis even for a single carrier.
+    layout = tensor_type->dtype_.IsPackedFp4()
+                 ? (source_is_dn ? TileLayoutSpec::DN() : TileLayoutSpec::ND())
+                 : tile_view_semantics::GetImplicitTileLayout(shapes_tuple->elements_);
   }
+  TileView tile_view;
+  tile_view_semantics::SetTileLayout(tile_view, layout);
 
   // Build tile shape from shapes tuple (always in source-tensor coordinates).
   std::vector<ExprPtr> tile_shape(shapes_tuple->elements_.begin(), shapes_tuple->elements_.end());
@@ -415,9 +381,7 @@ void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const 
       << op_name << " requires FIXPIPE scale shape [1, N] with N a multiple of 16 in [16, 512]";
   const auto view = tile_view_semantics::GetEffectiveTileView(*scale);
   const auto valid_rows = As<ConstInt>(view.valid_shape[0]);
-  CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box && valid_rows &&
-                 valid_rows->value_ == 1,
-             span)
+  CHECK_SPAN(TileLayoutSpec::From(view).IsND() && valid_rows && valid_rows->value_ == 1, span)
       << op_name << " requires a row-major FIXPIPE scale tile with one valid row";
 }
 
@@ -434,9 +398,8 @@ namespace {
 void ValidateFixpipeAcc(const TileTypePtr& acc, const Span& span, const std::string& op_name) {
   CHECK_SPAN(acc && acc->shape_.size() == 2 && acc->GetMemorySpace() == MemorySpace::Acc, span)
       << op_name << " requires a 2D Acc source tile";
-  const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
-  CHECK_SPAN(acc_view.blayout == TileLayout::col_major && acc_view.slayout == TileLayout::row_major &&
-                 acc_view.fractal == tile_view_semantics::kAccFractal,
+  CHECK_SPAN(tile_view_semantics::GetEffectiveTileLayout(*acc) ==
+                 TileLayoutSpec::NZ(tile_view_semantics::kAccFractal),
              span)
       << op_name << " requires the NZ Acc layout";
 }
@@ -506,11 +469,17 @@ void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_op
 }
 
 namespace {
+TileLayoutSpec GetMoveLayout(const std::vector<std::pair<std::string, std::any>>& kwargs,
+                             TileLayoutSpec layout) {
+  layout.blayout = GetKwarg<TileLayout>(kwargs, "blayout", layout.blayout);
+  layout.slayout = GetKwarg<TileLayout>(kwargs, "slayout", layout.slayout);
+  return layout;
+}
+
 TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
-                              TileLayout blayout, TileLayout slayout, const Span& span,
-                              const std::string& op_name) {
-  if (slayout == TileLayout::none_box) {
-    CHECK_SPAN(blayout == TileLayout::row_major || blayout == TileLayout::col_major, span)
+                              TileLayoutSpec layout, const Span& span, const std::string& op_name) {
+  if (!layout.IsBoxed()) {
+    CHECK_SPAN(layout.IsND() || layout.IsDN(), span)
         << op_name << " requires a row-major or column-major unboxed Mat layout";
     if (scale_operand) {
       ValidateFixpipeVectorWriteback(acc, As<TileType>(scale_operand->GetType()), dtype, false, span,
@@ -518,7 +487,7 @@ TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_opera
     } else {
       ValidateFixpipeAcc(acc, span, op_name);
     }
-    const auto pitch = As<ConstInt>(acc->shape_[blayout == TileLayout::row_major ? 1 : 0]);
+    const auto pitch = As<ConstInt>(acc->shape_[layout.IsRowMajor() ? 1 : 0]);
     const auto source_view = tile_view_semantics::GetEffectiveTileView(*acc);
     const bool full_rows = AreExprsEqual(source_view.valid_shape[0], acc->shape_[0]);
     CHECK_SPAN(
@@ -529,13 +498,11 @@ TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_opera
         dtype.GetBit() > 0 && pitch && pitch->value_ > 0 && pitch->value_ % (256 / dtype.GetBit()) == 0, span)
         << op_name << " requires a positive 32-byte-aligned unboxed Mat pitch";
   } else {
-    CHECK_SPAN(blayout == TileLayout::col_major && slayout == TileLayout::row_major, span)
-        << op_name << " requires NZ, ND, or DN Mat layout";
+    CHECK_SPAN(layout.IsNZ(), span) << op_name << " requires NZ, ND, or DN Mat layout";
     ValidateFixpipeMatWriteback(acc, scale_operand, dtype, span, op_name);
   }
-  auto view = tile_view_semantics::GetImplicitTileView(acc->shape_, MemorySpace::Mat);
-  view.blayout = blayout;
-  view.slayout = slayout;
+  TileView view;
+  tile_view_semantics::SetTileLayout(view, layout);
   view.valid_shape = GetValidShape(acc);
   return std::make_shared<TileType>(acc->shape_, dtype, std::nullopt, view, MemorySpace::Mat);
 }
@@ -681,9 +648,8 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
         << "The operator " << op_name << " into an MX-layout tensor requires a fractal-32 source tile";
 
     const bool is_a = destination_layout == TensorLayout::MX_A_ZZ;
-    const TileLayout required_layout = is_a ? TileLayout::row_major : TileLayout::col_major;
-    CHECK_SPAN(source_view.blayout == required_layout && source_view.slayout == required_layout,
-               args[0]->span_)
+    const auto source_layout = TileLayoutSpec::From(source_view);
+    CHECK_SPAN(is_a ? source_layout.IsZZ() : source_layout.IsNN(), args[0]->span_)
         << "The operator " << op_name << " requires source "
         << (is_a ? "row_major/row_major/32" : "col_major/col_major/32") << " for "
         << TensorLayoutToString(destination_layout) << " destination";
@@ -909,71 +875,34 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
                args[0]->span_)
         << op_name << " has no unscaled FIXPIPE conversion for this dtype pair";
     return DeduceFixpipeMoveType(tile_type, scalar ? nullptr : scale, dtype,
-                                 GetKwarg<TileLayout>(kwargs, "blayout", TileLayout::col_major),
-                                 GetKwarg<TileLayout>(kwargs, "slayout", TileLayout::row_major),
-                                 args[0]->span_, op_name);
+                                 GetMoveLayout(kwargs, TileLayoutSpec::NZ()), args[0]->span_, op_name);
   }
   const auto& input_shape = tile_type->shape_;
 
   const TileView source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
 
-  // A move retargets the tile, so where the destination has a layout of its own
-  // (Mat/Acc/L0/scale are boxed) that layout -- not the source's -- is what the
-  // result carries.  Seeding blayout/slayout from the source instead recovered
-  // the destination layout only as a side effect of canonicalizing against
-  // nullopt here and re-canonicalizing against the real space in
-  // OpRegistry::Create, which only fires when the view collapses (valid_shape ==
-  // shape and pad null) -- so the result layout silently depended on the tile's
-  // valid extent.
-  //
-  // Where the destination's layout coincides with the space-agnostic one (Vec
-  // and the other flat spaces) that double canonicalization was a no-op, so
-  // those keep the source's blayout/slayout: a Mat->Vec move deliberately
-  // carries the source's layout today.  fractal normally comes from the
-  // destination buffer's boxing granularity; the Vec-to-Vec MX-scale reorder
-  // below is the one exception because it must keep the 32-byte scale boxes.
-  // See
-  // docs/en/dev/ir/05-operators.md "Result view of tile.move".
-  const auto dst_layout = tile_view_semantics::GetImplicitTileLayout(input_shape, space);
-  const bool destination_dictates_layout =
-      dst_layout != tile_view_semantics::GetImplicitTileLayout(input_shape, std::nullopt);
-
-  TileView tile_view;
-  tile_view_semantics::SetTileLayout(tile_view, dst_layout);
-  if (!destination_dictates_layout) {
-    tile_view.blayout = source_view.blayout;
-    tile_view.slayout = source_view.slayout;
+  const auto source_layout = TileLayoutSpec::From(source_view);
+  auto dst_layout = tile_view_semantics::GetImplicitTileLayout(input_shape, space);
+  // Flat destinations inherit the source order, but use the destination's
+  // box size. L0B always requires ZN for TMATMUL, even for [N, 1].
+  if (dst_layout == tile_view_semantics::GetImplicitTileLayout(input_shape)) {
+    dst_layout = {source_layout.blayout, source_layout.slayout, dst_layout.fractal};
+  } else if (space == MemorySpace::Right) {
+    dst_layout = TileLayoutSpec::ZN();
   }
 
-  // Right is the one destination whose ISA layout is not its implicit one: L0B
-  // requires a RowMajor block layout for TMATMUL even on an [N,1] shape, whose
-  // implicit blayout is col_major.  Left and the scale spaces need no override --
-  // GetImplicitTileLayout already returns their ISA layouts.
-  if (space == MemorySpace::Right) {
-    tile_view.blayout = TileLayout::row_major;
-  }
-
-  // Ordinary destinations permit explicit layouts. Scale destinations have
-  // hardware-fixed layouts because PTOAS uses them to distinguish ScaleLeft
-  // from ScaleRight even though both lower to loc=scaling.
-  const TileLayout requested_blayout = GetKwarg<TileLayout>(kwargs, "blayout", tile_view.blayout);
-  const TileLayout requested_slayout = GetKwarg<TileLayout>(kwargs, "slayout", tile_view.slayout);
+  // ScaleLeft and ScaleRight share loc=scaling, so their order is fixed.
+  auto requested = GetMoveLayout(kwargs, dst_layout);
   if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
-    CHECK(requested_blayout == tile_view.blayout && requested_slayout == tile_view.slayout)
+    CHECK(requested == dst_layout)
         << "The operator " << op_name
         << " does not allow blayout/slayout to override the hardware-fixed layout for "
         << MemorySpaceToString(space);
   }
-  tile_view.blayout = requested_blayout;
-  tile_view.slayout = requested_slayout;
 
   // TQUANT produces its exponent bytes as row/row/32 and the MX_B_NN path
   // materializes col/col/32 with a Vec-to-Vec TMOV. Preserve that scale boxing
   // while staging a public FP8E8M0 scale through Mat for a cross-core transfer.
-  const bool source_is_complete_box =
-      source_view.blayout == source_view.slayout && source_view.blayout != TileLayout::none_box;
-  const bool destination_is_complete_box =
-      requested_blayout == requested_slayout && requested_blayout != TileLayout::none_box;
   const bool is_mx_scale_payload =
       tile_type->dtype_ == DataType::UINT8 || tile_type->dtype_ == DataType::FP8E8M0;
   const bool is_vec_move = space == MemorySpace::Vec;
@@ -982,21 +911,15 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
       (!tile_type->memory_space_.has_value() || tile_type->memory_space_ == MemorySpace::Vec);
   const bool preserves_mx_scale_boxes = (is_vec_move && is_mx_scale_payload) ||
                                         (is_vec_to_mat_staging && tile_type->dtype_ == DataType::FP8E8M0);
-  if (preserves_mx_scale_boxes && source_view.fractal == tile_view_semantics::kMXScaleFractal &&
-      source_is_complete_box && destination_is_complete_box) {
-    tile_view.fractal = tile_view_semantics::kMXScaleFractal;
+  if (preserves_mx_scale_boxes && source_layout.IsMxScale() && (requested.IsZZ() || requested.IsNN())) {
+    requested.fractal = tile_view_semantics::kMXScaleFractal;
   }
 
-  // Keep original shape
   std::vector<ExprPtr> output_shape = input_shape;
-
-  // Preserve input valid_shape (may be narrower than shape_)
-  tile_view.valid_shape = source_view.valid_shape.empty() ? input_shape : source_view.valid_shape;
-
-  // Preserve pad value from input tile
-  if (source_view.pad != PadValue::null) {
-    tile_view.pad = source_view.pad;
-  }
+  TileView tile_view;
+  tile_view_semantics::SetTileLayout(tile_view, requested);
+  tile_view.valid_shape = source_view.valid_shape;
+  tile_view.pad = source_view.pad;
 
   if (space == MemorySpace::Scaling) {
     // Fixpipe indexes packed controls as a flat channel row in 128-byte units.
@@ -1007,10 +930,8 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
         << "Fixpipe Scaling controls require packed INT64/UINT64 payloads";
     const auto error = tile_view_semantics::ValidateFixpipeControlRow(input_shape, source_view);
     CHECK(!error) << "Fixpipe Scaling control row " << error;
-    CHECK(source_view.blayout == TileLayout::row_major && source_view.slayout == TileLayout::none_box)
-        << "Fixpipe Scaling controls require a row-major unboxed Mat source";
-    CHECK(requested_blayout == TileLayout::row_major && requested_slayout == TileLayout::none_box)
-        << "Fixpipe Scaling controls require a row-major unboxed destination";
+    CHECK(source_layout.IsND()) << "Fixpipe Scaling controls require a row-major unboxed Mat source";
+    CHECK(requested.IsND()) << "Fixpipe Scaling controls require a row-major unboxed destination";
   }
 
   // MX LeftScale/RightScale must be !pto.f8E8M0 so EmitC maps loc=scaling → ScaleLeft
@@ -1026,10 +947,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
     CHECK(out_dtype == DataType::UINT8 || out_dtype == DataType::FP8E8M0)
         << "The operator " << op_name
         << " into LeftScale/RightScale requires UINT8 or FP8E8M0 dtype, but got " << out_dtype.ToString();
-    const TileLayout required_layout =
-        space == MemorySpace::LeftScale ? TileLayout::row_major : TileLayout::col_major;
-    CHECK(source_view.blayout == required_layout && source_view.slayout == required_layout &&
-          source_view.fractal == tile_view_semantics::kMXScaleFractal)
+    CHECK(source_layout == dst_layout)
         << "The operator " << op_name << " into " << MemorySpaceToString(space)
         << " requires the source Mat tile to use the matching "
         << (space == MemorySpace::LeftScale ? "row/row/32" : "col/col/32") << " layout";
@@ -1044,19 +962,16 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
   // The native ND-to-NZ kernel explicitly converts FP4 logical columns to
   // packed-byte strides. The generic Vec copy and ND-to-ZN kernel do not:
   // they address byte-sized FP4 carriers with logical element counts.
-  const bool is_packed_nd_to_nz =
-      source_view.blayout == TileLayout::row_major && source_view.slayout == TileLayout::none_box &&
-      tile_view.blayout == TileLayout::col_major && tile_view.slayout == TileLayout::row_major;
+  const bool is_packed_nd_to_nz = source_layout.IsND() && requested.IsNZ();
   CHECK_SPAN(!out_dtype.IsPackedFp4() || !source_is_vec || space != MemorySpace::Vec || is_packed_nd_to_nz,
              args[0]->span_)
       << op_name
       << ": native packed FP4 Vec-to-Vec moves support only ND-to-NZ layout conversion; "
          "the other PTO-ISA move paths address byte carriers using logical FP4 extents. "
          "Use a UINT8 carrier alias for a byte-preserving copy";
-  CHECK_SPAN(!out_dtype.IsPackedFp4() || !source_is_vec || space != MemorySpace::Mat ||
-                 (source_view.blayout == tile_view.blayout && source_view.slayout == tile_view.slayout &&
-                  source_view.fractal == tile_view.fractal),
-             args[0]->span_)
+  CHECK_SPAN(
+      !out_dtype.IsPackedFp4() || !source_is_vec || space != MemorySpace::Mat || source_layout == requested,
+      args[0]->span_)
       << op_name
       << ": packed FP4 Vec-to-Mat moves require matching source and destination layouts; "
          "the native move copies storage without ND-to-NZ conversion. Load directly to Mat or "
@@ -1230,10 +1145,9 @@ TypePtr DeduceTileCreateTileType(const std::vector<ExprPtr>& args,
     }
     creation_space = MemorySpace::Acc;
   } else if (transpose_layout) {
-    tile_view.blayout = TileLayout::row_major;
-    tile_view.slayout = TileLayout::col_major;
+    tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::ZN());
   } else {
-    tile_view.blayout = tile_view_semantics::InferImplicitTileLayoutFromShape(tile_shape);
+    tile_view_semantics::SetTileLayout(tile_view, tile_view_semantics::GetImplicitTileLayout(tile_shape));
   }
   tile_view.valid_shape = tile_shape;
   return std::make_shared<TileType>(tile_shape, dtype, std::nullopt, tile_view, creation_space);
@@ -2029,8 +1943,7 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
         output_valid_shape.push_back(valid_shape->elements_[i]);
       }
     }
-    tile_view.blayout = TileLayout::col_major;
-    tile_view.slayout = TileLayout::row_major;
+    tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::NZ());
   }
 
   tile_view.valid_shape = output_valid_shape;

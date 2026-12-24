@@ -52,6 +52,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 namespace {
 
 using tile_view_semantics::kMXGroupSize;
@@ -170,8 +172,7 @@ TypePtr DeducePublicTQuantMxType(const std::vector<ExprPtr>& args,
   if (dtype == DataType::FP8E5M2) {
     CHECK_SPAN(algorithm == "ocp", span) << "The operator " << kOpName << " requires OCP for FP8E5M2";
     const TileView source_view = tile_view_semantics::GetEffectiveTileView(*src_type);
-    CHECK_SPAN(source_view.blayout == TileLayout::row_major && source_view.slayout == TileLayout::none_box,
-               span)
+    CHECK_SPAN(TileLayoutSpec::From(source_view).IsND(), span)
         << "The operator " << kOpName << " requires a row-major flat source for FP8E5M2 output";
   }
 
@@ -203,8 +204,7 @@ TypePtr DeducePublicTQuantMxType(const std::vector<ExprPtr>& args,
   }
   TileView dst_view;
   dst_view.valid_shape = dst_shape;
-  dst_view.blayout = TileLayout::row_major;
-  dst_view.slayout = TileLayout::none_box;
+  tile_view_semantics::SetTileLayout(dst_view, TileLayoutSpec::ND());
   auto dst_type = std::make_shared<TileType>(dst_shape, dst_dtype, std::nullopt, dst_view);
 
   TileView scale_view;
@@ -218,10 +218,8 @@ TypePtr DeducePublicTQuantMxType(const std::vector<ExprPtr>& args,
         dim0};
   }
   scale_view.valid_shape = scale_shape;
-  const TileLayout scale_layout = group_axis == 0 ? TileLayout::col_major : TileLayout::row_major;
-  scale_view.blayout = scale_layout;
-  scale_view.slayout = scale_layout;
-  scale_view.fractal = kMXScaleFractal;
+  tile_view_semantics::SetTileLayout(scale_view, group_axis == 0 ? TileLayoutSpec::NN(kMXScaleFractal)
+                                                                 : TileLayoutSpec::ZZ(kMXScaleFractal));
   auto scale_type = std::make_shared<TileType>(scale_shape, DataType::FP8E8M0, std::nullopt, scale_view);
   return std::make_shared<TupleType>(std::vector<TypePtr>{dst_type, scale_type});
 }
@@ -338,7 +336,7 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
       << src_type->dtype_.ToString() << "), but got "
       << (scaling_type ? scaling_type->dtype_.ToString() : std::string("<non-tile>"));
 
-  CHECK_SPAN(src_view.blayout == TileLayout::row_major && src_view.slayout == TileLayout::none_box, span)
+  CHECK_SPAN(TileLayoutSpec::From(src_view).IsND(), span)
       << "The operator " << kOpName << " requires a row-major unboxed src tile";
   const auto geometry = GetMxQuantGeometry(src_type, group_axis, algorithm, canonical_axis1, span);
   CheckRawWorkspaceCapacity(max_type, "max scratch", geometry.amax.required_elements, kOpName, span);
@@ -355,8 +353,7 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
   if (dtype == DataType::FP4E2M1X2) {
     dst_view.valid_shape[1] = std::make_shared<ConstInt>(valid_cols->value_ / 2, DataType::INDEX, span);
   }
-  dst_view.blayout = TileLayout::row_major;
-  dst_view.slayout = TileLayout::none_box;
+  tile_view_semantics::SetTileLayout(dst_view, TileLayoutSpec::ND());
   auto raw_dst_type = std::make_shared<TileType>(dst_shape, type_info.raw_dst_dtype, std::nullopt, dst_view);
 
   const bool grouped_exponents = group_axis == 0 || canonical_axis1;
@@ -380,8 +377,7 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
     exp_shape = {make_dim(dim0_const->value_ / 64), make_dim((dim1_const->value_ * 2 + 31) / 32 * 32)};
     exp_view.valid_shape = {make_dim(valid_rows->value_ / 64), make_dim(valid_cols->value_ * 2)};
   }
-  exp_view.blayout = TileLayout::row_major;
-  exp_view.slayout = TileLayout::none_box;
+  // Raw exponent bytes are flat until tmov_x2zz packs the scale boxes.
   exp_view.fractal = kMXScaleFractal;
   auto raw_exp_type = std::make_shared<TileType>(exp_shape, DataType::UINT8, std::nullopt, exp_view);
   return std::make_shared<TupleType>(std::vector<TypePtr>{raw_dst_type, raw_exp_type});
@@ -411,9 +407,9 @@ TypePtr DeduceTileTMovX2ZzType(const std::vector<ExprPtr>& args,
   const int group_axis = ParseGroupAxis(kwargs, kOpName, span, /*required=*/true);
   const TileView src_view = tile_view_semantics::GetEffectiveTileView(*src);
   const TileView tmp_view = tile_view_semantics::GetEffectiveTileView(*tmp);
-  CHECK_SPAN(src_view.blayout == TileLayout::row_major && src_view.slayout == TileLayout::none_box, span)
+  CHECK_SPAN(TileLayoutSpec::From(src_view).IsND(), span)
       << "The operator " << kOpName << " requires src row_major/none_box";
-  CHECK_SPAN(tmp_view.blayout == TileLayout::row_major && tmp_view.slayout == TileLayout::none_box, span)
+  CHECK_SPAN(TileLayoutSpec::From(tmp_view).IsND(), span)
       << "The operator " << kOpName << " requires tmp row_major/none_box";
 
   auto src_rows = As<ConstInt>(src_view.valid_shape[0]);
@@ -500,9 +496,7 @@ TypePtr DeduceTileTMovX2ZzType(const std::vector<ExprPtr>& args,
   std::vector<ExprPtr> physical = {make_dim(zz_physical_rows), make_dim(zz_physical_cols)};
   TileView dst_view;
   dst_view.valid_shape = {make_dim(zz_rows), make_dim(zz_cols)};
-  dst_view.blayout = TileLayout::row_major;
-  dst_view.slayout = TileLayout::row_major;
-  dst_view.fractal = kMXScaleFractal;
+  tile_view_semantics::SetTileLayout(dst_view, TileLayoutSpec::ZZ(kMXScaleFractal));
   return std::make_shared<TileType>(physical, DataType::UINT8, std::nullopt, dst_view);
 }
 

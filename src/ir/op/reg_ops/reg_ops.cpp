@@ -215,8 +215,7 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   int64_t capacity = Product(t->shape_);
   const bool row_plus_one = t->tile_view_ && t->tile_view_->compact == CompactMode::row_plus_one;
   const bool nz = direct != DirectAccess::None && t->tile_view_ &&
-                  t->tile_view_->blayout == TileLayout::col_major &&
-                  t->tile_view_->slayout == TileLayout::row_major &&
+                  tile_view_semantics::TileLayoutSpec::From(*t->tile_view_).IsNZ() &&
                   (row_plus_one || t->tile_view_->compact == CompactMode::null);
   if (row_plus_one) {
     CHECK(nz) << "RowPlusOne requires a direct register load or store";
@@ -241,8 +240,7 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
     const bool linear_vector =
         direct != DirectAccess::None && v.blayout == TileLayout::col_major && IsLinearContiguousVecTile(*t);
     if (!linear_destination && !nz && !linear_vector) {
-      CHECK(v.blayout == TileLayout::row_major && v.slayout == TileLayout::none_box &&
-            v.compact == CompactMode::null)
+      CHECK(tile_view_semantics::TileLayoutSpec::From(v).IsND() && v.compact == CompactMode::null)
           << "Register memory requires a contiguous row-major View";
     }
     // Verify the full physical stride, not just the last dimension: flattening
