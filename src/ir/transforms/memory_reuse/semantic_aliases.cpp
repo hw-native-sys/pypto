@@ -3683,7 +3683,9 @@ static StmtPtr CoalesceConditionalOverwriteIfPhis(const FunctionPtr& func, const
   current->body_ = body;
   auto rewrites = TopDownRetargeter().CoalesceConditionalOverwriteIfPhis(current, body);
   if (rewrites.empty()) return body;
-  auto rewritten = RetypeApplier(std::move(rewrites)).VisitStmt(body);
+  // Refresh inherited Vec if-results so enclosing divergent joins that repeat a
+  // nested coalesced value keep their provisional window aligned for protection.
+  auto rewritten = RetypeApplier(std::move(rewrites), {}, {}, /*refresh_vec_joins=*/true).VisitStmt(body);
   rewritten = NormalizeIdentityCopyBuffersBeforeYieldFixup(rewritten);
   // The alternative planners skip MemoryReuse and its allocation cleanup.
   return RemoveUnusedAllocStatements(rewritten, memref_collectors::CollectUsedBasePtrs(rewritten));

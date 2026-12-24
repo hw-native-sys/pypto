@@ -9879,6 +9879,57 @@ class Before:
         refs = _collect_named_tile_memrefs(after, {"first", "last"})
         assert not ir.MemRef.same_allocation(refs["first"], refs["last"])
 
+    @pytest.mark.parametrize(
+        "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+    )
+    @pytest.mark.parametrize("buffer_ir", [False, True])
+    def test_nested_coalesced_result_repeated_in_outer_join(
+        self, planner, buffer_ir, pass_verification_instruments, ascend_backend
+    ) -> None:
+        # When an inner join moves p onto old and an outer join yields (p, p)
+        # against (old, other), refreshing inherited Vec join results keeps the
+        # divergent second slot eligible for protection instead of stranding it.
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                src: pl.Tensor[[8, 128], pl.FP32],
+                limit: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
+                for row in pl.range(8):
+                    old = pl.tile.full([1, 128], dtype=pl.FP32, value=1.0)
+                    other = pl.tile.full([1, 128], dtype=pl.FP32, value=2.0)
+                    if row < limit:
+                        if row > 2:
+                            x = pl.tile.load(src, [row, 0], [1, 128], target_memory=pl.Mem.Vec)
+                            p = pl.yield_(x)
+                        else:
+                            p = pl.yield_(old)
+                        first, last = pl.yield_(p, p)
+                    else:
+                        first, last = pl.yield_(old, other)
+                    prior = pl.store(first, [row, 0], out)
+                    _saved = pl.store(last, [row + 8, 0], prior)
+                return out
+
+        with passes.PassContext(
+            pass_verification_instruments, memory_planner=planner, enable_buffer_ir=buffer_ir
+        ):
+            after = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+            refs = _collect_named_tile_memrefs(after, {"old", "x", "p", "first", "last"})
+            assert ir.MemRef.same_allocation(refs["old"], refs["x"])
+            assert ir.MemRef.same_allocation(refs["old"], refs["p"])
+            assert ir.MemRef.same_allocation(refs["old"], refs["first"])
+            assert not ir.MemRef.same_allocation(refs["first"], refs["last"])
+            if planner == passes.MemoryPlanner.PYPTO:
+                after = passes.memory_reuse()(after)
+            if planner != passes.MemoryPlanner.PTOAS:
+                passes.allocate_memory_addr()(after)
+        final_refs = _collect_named_tile_memrefs(after, {"first", "last"})
+        assert not ir.MemRef.same_allocation(final_refs["first"], final_refs["last"])
+
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("buffer_ir", [False, True])
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
