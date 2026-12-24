@@ -239,7 +239,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
   CHECK_SPAN(supported_vf_entries_, scope->span_)
       << "VF execution does not support grouped/peer functions other than one AIC/AIV pair";
   CHECK_SPAN(cg_.emit_tile_addr_ && !cg_.buffer_emitter_->IsActive(), scope->span_)
-      << "VF execution requires the PyPTO Tile memory planner";
+      << "VF execution requires Tile storage with physical addresses";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
   if (operands.needs_squeeze) {

@@ -150,7 +150,8 @@ is position independent; helpers still have to obey the device-call ABI.
 
 | Property | Current support |
 | -------- | --------------- |
-| Target | A5, AIV, ONBOARD, PyPTO Tile memory planner |
+| Target | A5, AIV, ONBOARD |
+| Tile storage | VF code generation requires physical addresses from `MemoryPlanner.PYPTO` or `MemoryPlanner.DSA_RP`. Delegating address assignment to PTOAS is unsupported. |
 | Grouping | Standalone AIV or a mixed Group with one AIC function and one AIV function; the AIV may execute on one or both vector lanes |
 | Scope | Register operations, signed scalar recurrences, scalar branches and up to four nested hardware loops |
 | Memory | Register loads/stores and indexed accesses supported by the frontend and PTOAS; mixed dtypes and FIFO/local captures |
