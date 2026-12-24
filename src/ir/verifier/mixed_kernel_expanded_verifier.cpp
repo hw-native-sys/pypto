@@ -412,8 +412,10 @@ void VerifyCrossCorePipeSetup(const FunctionPtr& func, std::vector<Diagnostic>& 
     const int initialized = aic ? pipe.aic_dir_mask : pipe.aiv_dir_mask;
     const int required = cross_core_pipe::BuildDirMask(pipe);
     if (!initialized) {
-      error("uses cross-core tile ops but has no '" + init + "' call");
-    } else if ((initialized & required) != required) {
+      error("uses cross-core tile ops but has no '" + init + "' call before the first transfer");
+      continue;
+    }
+    if ((initialized & required) != required) {
       error("'" + init + "' does not enable all required transfer directions");
     }
     if ((aic ? pipe.v2c : pipe.c2v).has_ops && !pipe.has_reserve_buffer) {

@@ -68,7 +68,8 @@ struct PipeDirectionMetadata {
 struct CrossCorePipeMetadata {
   PipeDirectionMetadata c2v;
   PipeDirectionMetadata v2c;
-  // Any explicit initializer owns this ID, even if it fails the dominance check.
+  // The first Tile transfer provides the source location for missing setup.
+  CallPtr first_transfer;
   bool has_tile_initializer = false;
   bool has_gm_initializer = false;
   // Only top-level Tile setup preceding the first transfer on this ID dominates it.

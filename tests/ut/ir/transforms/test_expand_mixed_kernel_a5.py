@@ -3377,48 +3377,40 @@ class TestPropertyVerification:
 class TestAutoPipeSetup:
     """Test auto-generated reserve/import/initialize_pipe setup."""
 
-    def test_manual_tile_pipe_has_independent_size_and_depth(self):
-        """The two V2C pops overlap, but each pipe needs just one live slot."""
+    @pytest.mark.parametrize(("init_id", "transfer_id"), [(4, 0), (0, 4)])
+    def test_explicit_tile_setup_requires_every_pipe(self, init_id, transfer_id):
+        """A manual Tile ring disables automatic setup even when its ID differs."""
 
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main(self):
-                pl.func_attr({"slot_num": 1})
-                local = pl.reserve_buffer(name="manual", size=4096, base=pl.AUTO)
+                local = pl.reserve_buffer(name="manual", size=1024, base=0)
                 peer = pl.import_peer_buffer(name="manual", peer_func="")
-                pl.aic_initialize_pipe(
-                    pl.const(0, pl.INT32), local, dir_mask=2, slot_size=2048, slot_num=2, id=4
-                )
-                pl.aiv_initialize_pipe(
-                    pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=2048, slot_num=2, id=4
-                )
-                large = pl.tile.full([32, 32], dtype=pl.FP16, value=1.0)
-                small = pl.tile.full([16, 16], dtype=pl.FP16, value=1.0)
-                pl.tpush_to_aic(large, split=0, id=4)
-                pl.tpush_to_aic(small, split=0)
-                manual: pl.Tile[[32, 32], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=4)
-                auto: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
-                pl.tfree_to_aiv(auto)
-                pl.tfree_to_aiv(manual)
+                pl.aic_initialize_pipe(0, local, dir_mask=2, slot_size=512, slot_num=2, id=init_id)
+                pl.aiv_initialize_pipe(0, peer, dir_mask=2, slot_size=512, slot_num=2, id=init_id)
+                tile = pl.tile.full([16, 16], dtype=pl.FP16, value=1.0)
+                pl.tpush_to_aic(tile, split=0, id=transfer_id)
+                recv: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=transfer_id)
+                pl.tfree_to_aiv(recv)
+
+        with pytest.raises(ValueError, match=rf"Tile pipe id={transfer_id} is not initialized"):
+            _expand_raw(Before)
+
+    def test_nonzero_tile_pipe_requires_explicit_initialization(self):
+        """A nonzero ID cannot use the default ring even without any manual setup."""
 
         @pl.program
-        class Expected:
-            @pl.function(type=pl.FunctionType.AIC)
-            def main_aic(self):
-                pl.func_attr({"slot_num": 1})
-                default = pl.reserve_buffer(name="main_v2c_slot_buffer", size=512, base=pl.AUTO)
-                pl.aic_initialize_pipe(pl.const(0, pl.INT32), default, dir_mask=2, slot_size=512, slot_num=1)
-                local = pl.reserve_buffer(name="manual", size=4096, base=pl.AUTO)
-                pl.aic_initialize_pipe(
-                    pl.const(0, pl.INT32), local, dir_mask=2, slot_size=2048, slot_num=2, id=4
-                )
-                manual: pl.Tile[[32, 32], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=4)
-                auto: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
-                pl.tfree_to_aiv(auto)
-                pl.tfree_to_aiv(manual)
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(self):
+                tile = pl.tile.full([16, 16], dtype=pl.FP16, value=1.0)
+                pl.tpush_to_aic(tile, split=0, id=4)
+                recv: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=4)
+                pl.tfree_to_aiv(recv)
 
-        _assert_function_equal(_expand_raw(Before), Expected, "main_aic")
+        with pytest.raises(ValueError, match="only supports id=0.*initialize pipe id=4"):
+            _expand_raw(Before)
 
     def test_register_writeback_alias_keeps_tfree_after_scope_consumers(self):
         """A second scope and a final Tile store still borrow the original slot."""
@@ -4227,6 +4219,12 @@ class TestAutoPipeSetup:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(self):
+                c2v = pl.reserve_buffer(name="main_incore_0_c2v_slot_buffer", size=2048, base=pl.AUTO)
+                c2v_peer = pl.import_peer_buffer(name="main_incore_0_c2v_slot_buffer", peer_func="")
+                pl.aic_initialize_pipe(
+                    c2v_peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2
+                )
+                pl.aiv_initialize_pipe(c2v, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
                 local = pl.reserve_buffer(name="manual", size=1024, base=pl.AUTO)
                 peer = pl.import_peer_buffer(name="manual", peer_func="")
                 pl.aic_initialize_pipe(

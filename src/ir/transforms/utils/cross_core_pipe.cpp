@@ -23,7 +23,6 @@
 #include <set>
 #include <string>
 #include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -77,8 +76,6 @@ class PipeInitializerCollector : public IRVisitor {
 
 struct ConsumerFifo {
   std::vector<const Var*> pops;
-  // Until StampTfreeSplit, an operand-only tfree inherits its ID from the popped tile.
-  std::unordered_set<const Var*> explicit_pops;
   size_t next_free = 0;
 };
 
@@ -109,15 +106,10 @@ int RequiredConsumerDepth(const std::vector<StmtPtr>& stmts, core_affinity::Core
       if (IsOp(call, core_side_ops::TPopOp(side))) {
         auto assign = As<AssignStmt>(stmt);
         INTERNAL_CHECK_SPAN(assign, stmt->span_) << "Internal error: tpop must bind a tile";
-        if (call->GetKwarg<int>("id", 0) != kAutoPipeId) {
-          fifo.explicit_pops.insert(assign->var_.get());
-          continue;
-        }
         fifo.pops.push_back(assign->var_.get());
         peak = std::max(peak, static_cast<int>(fifo.pops.size() - fifo.next_free));
       } else if (IsOp(call, core_side_ops::TFreeOp(side))) {
         auto tile = call->args_.empty() ? nullptr : AsVarLike(call->args_[0]);
-        if (fifo.explicit_pops.count(tile.get())) continue;
         CHECK_SPAN(tile && fifo.next_free < fifo.pops.size() && fifo.pops[fifo.next_free] == tile.get(),
                    stmt->span_)
             << "Automatic cross-core pipe requires FIFO release order; a retained earlier tile "
@@ -501,16 +493,7 @@ struct PipeMetadataCollector {
   CrossCorePipes& pipes;
   bool has_reserve = false;
   bool has_import = false;
-  std::set<std::string> reserved_names{};
-
-  // A peer import identifies its reservation by consumer function and name, independently of the pipe ID.
-  [[nodiscard]] std::string UniqueBufferName(const std::string& preferred) const {
-    auto name = preferred;
-    for (int suffix = 1; reserved_names.count(name); ++suffix) {
-      name = preferred + "_" + std::to_string(suffix);
-    }
-    return name;
-  }
+  bool has_explicit_setup = false;
 
   void Visit(const std::vector<StmtPtr>& stmts, bool top_level) {
     for (const auto& stmt : stmts) {
@@ -521,11 +504,13 @@ struct PipeMetadataCollector {
       const auto call = transform_utils::GetCallFromStmt(stmt);
       if (!call) continue;
       if (IsOp(call, "system.reserve_buffer")) {
-        reserved_names.insert(call->GetKwarg<std::string>("name", ""));
+        has_explicit_setup = true;
         has_reserve |= top_level;
-      } else if (top_level && IsOp(call, "system.import_peer_buffer")) {
-        has_import = true;
+      } else if (IsOp(call, "system.import_peer_buffer")) {
+        has_explicit_setup = true;
+        has_import |= top_level;
       } else if (op_predicates::IsInitializePipe(call)) {
+        has_explicit_setup = true;
         auto& pipe = pipes[call->GetKwarg<int>("id", 0)];
         if (!op_predicates::IsTilePipeInitializer(call)) {
           pipe.has_gm_initializer = true;
@@ -541,6 +526,7 @@ struct PipeMetadataCollector {
         auto& pipe = pipes[call->GetKwarg<int>("id", 0)];
         // Buffer declarations have no pipe ID. Snapshot visibility at this ID's first use.
         if (!pipe.HasCrossCoreOps()) {
+          pipe.first_transfer = call;
           pipe.has_reserve_buffer = has_reserve;
           pipe.has_import_peer_buffer = has_import;
         }
@@ -625,11 +611,27 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   PipeMetadataCollector aiv{pipes};
   aic.Visit(aic_stmts, true);
   aiv.Visit(aiv_stmts, true);
-  const auto& combined = pipes[kAutoPipeId];
-  if (!combined.HasCrossCoreOps()) return {};
-  CHECK_SPAN(!combined.has_gm_initializer, span)
-      << "GM FIFO on pipe id 0 conflicts with default Tile transfers. Use a different id for the GM FIFO.";
-  if (combined.has_tile_initializer) return {};
+  // Pipe setup is a kernel-wide choice. Diagnose a missing ring here, before the
+  // two split functions report separate missing reserve/import operations.
+  const bool manual = aic.has_explicit_setup || aiv.has_explicit_setup;
+  for (const auto& [id, pipe] : pipes) {
+    if (!pipe.first_transfer) continue;
+    CHECK_SPAN(!pipe.has_gm_initializer, pipe.first_transfer->span_)
+        << "GM FIFO on pipe id=" << id << " conflicts with Tile transfers. "
+        << "Use distinct IDs and explicitly initialize both pipes.";
+    if (pipe.has_tile_initializer) continue;
+    CHECK_SPAN(!manual, pipe.first_transfer->span_)
+        << "Tile pipe id=" << id << " is not initialized in kernel '" << func_name
+        << "'. Explicit pipe setup disables automatic initialization for the entire kernel. "
+        << (id == kAutoPipeId ? "pl.aiv_shard and pl.aic_gather use id=0. " : "")
+        << "Call pl.aic_initialize_pipe and pl.aiv_initialize_pipe with id=" << id
+        << " before the first transfer, or move the transfers to a separate kernel.";
+    CHECK_SPAN(id == kAutoPipeId, pipe.first_transfer->span_)
+        << "Automatic Tile pipe setup only supports id=0. Explicitly initialize pipe id=" << id
+        << " on both AIC and AIV, or use the default pipe.";
+  }
+  if (manual || pipes.empty()) return {};
+  const auto& combined = pipes.at(kAutoPipeId);
 
   const int dir_mask = BuildDirMask(combined);
   std::optional<AccPushEpilogue> epilogue;
@@ -713,8 +715,7 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   };
 
   if (dir_mask & core_affinity::kDirMaskV2C) {
-    const auto v2c_name =
-        aic.UniqueBufferName(BuildPipeBufferName(func_name, core_affinity::PipeDirection::V2C));
+    const auto v2c_name = BuildPipeBufferName(func_name, core_affinity::PipeDirection::V2C);
     auto v2c_reserve = CreateReserveBuffer(v2c_name, buffer_size, span);
     aic_v2c_reserve_var = std::make_shared<Var>(v2c_name, v2c_reserve->GetType(), span);
     setup.aic_stmts.push_back(std::make_shared<AssignStmt>(aic_v2c_reserve_var, v2c_reserve, span));
@@ -724,8 +725,7 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   }
 
   if (dir_mask & core_affinity::kDirMaskC2V) {
-    const auto c2v_name =
-        aiv.UniqueBufferName(BuildPipeBufferName(func_name, core_affinity::PipeDirection::C2V));
+    const auto c2v_name = BuildPipeBufferName(func_name, core_affinity::PipeDirection::C2V);
     auto c2v_reserve = CreateReserveBuffer(c2v_name, buffer_size, span);
     aiv_c2v_reserve_var = std::make_shared<Var>(c2v_name, c2v_reserve->GetType(), span);
     setup.aiv_stmts.push_back(std::make_shared<AssignStmt>(aiv_c2v_reserve_var, c2v_reserve, span));

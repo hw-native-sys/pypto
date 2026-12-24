@@ -106,7 +106,7 @@ def test_v2c_to_resident_l1(arch, tmp_path):
             assert op in cpp
 
 
-def _gm_fifo_with_tile_transfers(gm_id):
+def _gm_fifo_with_tile_transfers(gm_id, *, init_tile=False):
     @pl.program
     class Transfer:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -120,6 +120,13 @@ def _gm_fifo_with_tile_transfers(gm_id):
                 blk = pl.tile.get_block_idx()
                 pl.aiv_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=gm_id)
                 pl.aic_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=gm_id)
+                if init_tile:
+                    v2c = pl.reserve_buffer(name="v2c", size=8192)
+                    c2v = pl.reserve_buffer(name="c2v", size=8192)
+                    v2c_peer = pl.import_peer_buffer(name="v2c", peer_func="")
+                    c2v_peer = pl.import_peer_buffer(name="c2v", peer_func="")
+                    pl.aic_initialize_pipe(c2v_peer, v2c, dir_mask=3, slot_size=4096, slot_num=2, id=0)
+                    pl.aiv_initialize_pipe(c2v, v2c_peer, dir_mask=3, slot_size=4096, slot_num=2, id=0)
                 kv = pl.tile.create([32, 512], pl.BF16, target_memory=pl.Mem.Mat)
                 for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
                     entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=gm_id)
@@ -140,31 +147,40 @@ def _gm_fifo_with_tile_transfers(gm_id):
 
 
 @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
-@pytest.mark.ptoas_compile
-def test_gm_fifo_preserves_automatic_tile_pipe(arch, tmp_path):
-    """The explicit GM ring and the implicit shard/gather pipe have independent storage."""
-    mlir = _generate(_gm_fifo_with_tile_transfers(2), arch)
-    assert mlir.count("gm_slot_tensor =") == 2
-    assert mlir.count("pto.reserve_buffer") == 2
-    assert mlir.count('slot_buffer", size = 8192') == 2
-    assert mlir.count("pto.import_reserved_buffer") == 2
-    for side in ("aic", "aiv"):
-        init = f"pto.{side}_initialize_pipe"
-        assert mlir.count(init + " {id = 2, dir_mask = 2, slot_size = 32768, slot_num = 2}") == 1
-        # Automatic initializers omit the default ID (0).
-        assert mlir.count(init + " {dir_mask = 3, slot_size = 4096, slot_num = 2}") == 1
-    if find_ptoas_binary() is not None:
-        pto_backend._compile_pto_module(mlir, "mixed_fifo", str(tmp_path))
+def test_gm_fifo_requires_explicit_setup_for_shard_and_gather(arch):
+    """Report one actionable error at the transfer instead of four missing buffers (#3994)."""
+    with pytest.raises(ValueError, match=r"Tile pipe id=0 is not initialized") as exc:
+        _generate(_gm_fifo_with_tile_transfers(2), arch)
+    message = str(exc.value)
+    assert "pl.aiv_shard" in message and "pl.aic_gather" in message
+    assert "pl.aic_initialize_pipe" in message and "pl.aiv_initialize_pipe" in message
+    assert "separate kernel" in message
 
 
-def test_gm_fifo_cannot_share_automatic_tile_pipe_id():
-    with pytest.raises(ValueError, match="GM FIFO.*id 0.*Tile"):
+def test_gm_fifo_cannot_share_tile_pipe_id():
+    with pytest.raises(ValueError, match="GM FIFO.*id=0.*Tile"):
         _generate(_gm_fifo_with_tile_transfers(0), BackendType.Ascend950)
 
 
 @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.ptoas_compile
+def test_gm_fifo_with_explicit_tile_pipe(arch, tmp_path):
+    """The same shard/gather kernel compiles when both rings are initialized."""
+    mlir = _generate(_gm_fifo_with_tile_transfers(2, init_tile=True), arch)
+    assert mlir.count("gm_slot_tensor =") == 2
+    assert mlir.count("pto.reserve_buffer") == 2
+    assert mlir.count("pto.import_reserved_buffer") == 2
+    for side in ("aic", "aiv"):
+        init = f"pto.{side}_initialize_pipe"
+        assert mlir.count(init + " {id = 2, dir_mask = 2, slot_size = 32768, slot_num = 2}") == 1
+        assert mlir.count(init + " {id = 0, dir_mask = 3, slot_size = 4096, slot_num = 2}") == 1
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(mlir, "mixed_fifo", str(tmp_path))
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
 def test_row_split_gm_fifo_rejects_unsplit_c2v_pop(arch):
-    """The automatic C2V payload must stay on AIV0 while both lanes write the GM entry."""
+    """The C2V payload must stay on AIV0 while both lanes write the GM entry."""
 
     @pl.program
     class Transfer:
@@ -177,6 +193,10 @@ def test_row_split_gm_fifo_rejects_unsplit_c2v_pop(arch):
         ):
             pl.aiv_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=2)
             pl.aic_initialize_pipe(gm_slot_tensor=fifo, dir_mask=2, slot_size=32768, slot_num=2, id=2)
+            local = pl.reserve_buffer(name="c2v", size=8192)
+            peer = pl.import_peer_buffer(name="c2v", peer_func="")
+            pl.aic_initialize_pipe(peer, dir_mask=1, slot_size=4096, slot_num=2)
+            pl.aiv_initialize_pipe(local, dir_mask=1, slot_size=4096, slot_num=2)
             entry = pl.talloc_gm_entry_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
             data = pl.tile.full([16, 512], dtype=pl.BF16, value=1.0)
             written = pl.tile.store(data, [0, 0], entry)
@@ -231,37 +251,6 @@ def test_row_split_gm_fifo_rejects_unsplit_v2c_push(arch):
 
     with pytest.raises(ValueError, match="Row-split GM FIFO.*unsplit Tile.*split_aiv"):
         _generate(Transfer, arch)
-
-
-@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
-@pytest.mark.ptoas_compile
-def test_automatic_tile_pipe_preserves_manual_buffer_name_and_base(arch, tmp_path):
-    """Pipe 4 owns both the default buffer name and the first 4096 bytes of L1."""
-
-    @pl.program
-    class Transfer:
-        @pl.function(type=pl.FunctionType.InCore)
-        def main(self):
-            pl.func_attr({"slot_num": 1})
-            local = pl.reserve_buffer(name="main_v2c_slot_buffer", size=4096, base=0)
-            peer = pl.import_peer_buffer(name="main_v2c_slot_buffer", peer_func="")
-            pl.aic_initialize_pipe(pl.const(0, pl.INT32), local, dir_mask=2, slot_size=2048, slot_num=2, id=4)
-            pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=2048, slot_num=2, id=4)
-            large = pl.tile.full([32, 32], dtype=pl.FP16, value=1.0)
-            small = pl.tile.full([16, 16], dtype=pl.FP16, value=1.0)
-            pl.tpush_to_aic(large, split=0, id=4)
-            pl.tpush_to_aic(small, split=0)
-            manual: pl.Tile[[32, 32], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0, id=4)
-            auto: pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat] = pl.tpop_from_aiv(split=0)
-            pl.tfree_to_aiv(auto)
-            pl.tfree_to_aiv(manual)
-
-    mlir = _generate(Transfer, arch)
-    for name, size, base in (("main_v2c_slot_buffer", 4096, 0), ("main_v2c_slot_buffer_1", 512, 4096)):
-        assert re.search(rf'pto.reserve_buffer {{name = "{name}", size = {size}, [^\n]*base = {base}}}', mlir)
-        assert f'pto.import_reserved_buffer {{name = "{name}", peer_func = @main_aic}}' in mlir
-    if find_ptoas_binary() is not None:
-        pto_backend._compile_pto_module(mlir, "manual_and_auto", str(tmp_path))
 
 
 @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])

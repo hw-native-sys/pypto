@@ -250,7 +250,7 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 之间加入 FIFO 握手。嵌套消费者的等待提到外层循环/分支之前，保证每个生产者只执行一次等待。
 本次 A5 改写不为 A2/A3 增加多 store GM 通知，也不增加新的限制。
 
-当拆分后的内核通过默认管道（`id=0`）跨核传输 Tile，且两端均未显式初始化该管道时，Pass 会在函数开头自动插入以下操作。
+内核中没有显式管道配置时，Pass 会为跨核传输初始化默认 Tile 管道（`id=0`），并在函数开头插入以下操作。
 
 - 消费侧插入 `system.reserve_buffer(...)`
 - 生产侧插入 `system.import_peer_buffer(...)`
@@ -259,9 +259,11 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 此外，Pass 还会在每条消费侧 `tpop` 链后插入
 `system.tfree_to_aic(...)` / `system.tfree_to_aiv(...)`。
 
-各管道 ID 相互独立。例如，调用方管理的 GM FIFO 可以使用 `id=2`，同时让 `pl.aiv_shard` 和 `pl.aic_gather` 使用默认 Tile 管道。GM FIFO 直接使用 `gm_slot_tensor`，无需 Tile 缓冲区。与默认 Tile 管道共用一个内核时，请为 GM FIFO 分配不同的 ID。只有 GM FIFO 传输的内核不会自动生成 Tile 管道。
+显式配置对整个内核生效。只要任意一端预留或导入管道缓冲区，或调用 `pl.aic_initialize_pipe` 或 `pl.aiv_initialize_pipe`，Pass 就会停止自动配置管道。每条 Tile 管道都需要在第一次传输前完成两端的初始化。GM FIFO 使用自己的 `gm_slot_tensor` 和独立的 ID。
 
-显式 Tile 管道需要在两端配置匹配的初始化操作。Pass 保留这些初始化操作，仅根据默认管道上的 Tile 传输推导其方向、布局、槽位大小和所需深度。
+例如，内核已经在 `id=2` 上配置了 GM FIFO，调用 `pl.aiv_shard` 或 `pl.aic_gather` 时仍需使用 `id=0` 的 Tile 管道。请按传输方向预留并导入 Tile 缓冲区，在两端显式初始化 `id=0`，或将 Tile 传输移至单独的内核。如果缺少初始化，`ExpandMixedKernel` 会在首次传输处指出缺少配置的管道 ID。
+
+自动模式下，Pass 从拆分后的函数体推导以下参数。
 
 - `dir_mask`：`C2V=1`、`V2C=2`、双向=`3`
 - `id`：自动生成 setup 时省略，因此 PTOAS 使用默认 frontend pipe id `0`
@@ -269,7 +271,7 @@ A2/A3 保持现有 GM-backed pipe 行为：单个生产 store 与同一或嵌套
 - `slot_num`：环形缓冲深度——每个方向默认均为 `2`，且始终显式发射；可按 scope 覆盖（见下文）
 - `local_slot_num`：可选的 A2/A3 本地消费者深度；省略时使用 `slot_num`
 - `buffer_size`：指定本地深度时为 `slot_size * local_slot_num`，否则为 `slot_size * slot_num`
-- 自动缓冲区使用 `<func>_c2v_slot_buffer` 或 `<func>_v2c_slot_buffer`。如果消费端已预留同名缓冲区，编译器会为自动预留和对端导入的名称添加相同的首个可用后缀（`_1`、`_2` 等）。
+- 自动缓冲区使用 `<func>_c2v_slot_buffer` 或 `<func>_v2c_slot_buffer`。
 - reserve-buffer 的 `base`：插入时统一使用 `AUTO`，随后由 `AllocateMemoryAddr` 解析成显式地址
 
 当默认管道两个方向的 tile 大小不同时，两个方向共用较大的 `slot_size`。较小的 tile 会在槽位中留出未用空间。
@@ -757,4 +759,4 @@ A5 FIFO 在 NZ2ND 和 NZ2DN 布局下支持以下模式
 
 `no_convert` 保持 FP32/INT32。`f32_f16` 和 `f32_bf16` 转换 FP32，无需 scale。量化前的 ReLU 可选 `no_relu` 或 `normal_relu`。使用 Acc 输入、`dir_mask=1`、`nosplit=true`，push/pop 用 `split=0`。Free 从 pop 继承 split 和 id。提供 epilogue 时 Python 默认 `nosplit=true`，其余情况保留省略。ND 简写要求 FP32 Acc 输入。`c2v_dtype` 选择 FP32、FP16 或 BF16 传输类型，pop 使用相同类型。`c2v_dtype` / `pre_relu` 与结构化 epilogue 互斥。标量控制值为 FP32。向量控制字为 packed i64/u64，从无分形行优先 Mat 移至同布局的 Scaling，与 MX 控制区独立。`[1, N]` 必须完全有效，`N > 0`、为 16 的倍数且覆盖生产者列数。Scaling 的规划预算为 4 KiB，控制字在 TPUSH 完成前不可改写，分配保持到函数结束。标量模式使用 `pl.set_quant_scalar`，按列模式使用 `pl.set_quant_vector`。生成有符号字节时，每个打包控制字需设置第 46 位。配置与同 id 的 TPUSH 在同块且先于 TPUSH。请在向量 setter 前准备 Scaling tile，或在生成 Scaling tile 的操作之后重新调用 setter。控制流、另一 id 的 setter 或 `pre_quant` 写回会使旧状态失效。含 setter 的 pipeline 及祖先（含 stage=1）降为顺序循环。 以 32×16 向量量化为例，两端 init 均传 `dir_mask=1, slot_size=1024, slot_num=2, id=0, nosplit=True, acc_push_epilogue={"layout": "nz2nd", "quant": "deqf16_vec", "relu": "no_relu"}`，A5 省略 `local_slot_num`，消费者按 `slot_size * slot_num` 保留完整环缓冲区（本例 2048 字节），push 前调用 `pl.set_quant_vector(controls, id=0)`，push/pop 均用 `split=0`。
 
-`MixedKernelExpanded` 校验类型、物理布局、转换后槽位字节数、本地环容量及两端 id。当前 PTOAS 要求同 id 使用同一消费者 tile 类型。NZ2NZ 使用 Vec 的 512 字节装箱。验证器检查直线代码和简单布尔分支的端点计数，包括跨 Group 的共享实参与每次调用的布尔字面量绑定。调度任一 Fixpipe 端点的 Group 均须包含其匹配对端。同一对端点可以一起出现在多个 Group 中。跟踪嵌套块内尚未释放的槽位，验证环深度及 FIFO 释放顺序。请在 Orchestration 中编写条件调度。Spmd wrapper 传递实参并直接调度 Group。其他手写控制流由作者保证两端消息配对。自动设置要保留显式非 ND 布局时，A5 要求仅传输 Acc→Vec、`split=0`，且未手动初始化 `id=0` 的管道。两端 init 使用同一布局，Buffer IR 同样适用。双向传输请显式分设管道，或执行行优先 move 后再做实际转置。省略布局时沿用原管道。transpose scratch 使用自身 SSA 类型。序列化、结构比较/哈希和打印保留 `ir::AccPushEpilogue`。`PipeDirectionMetadata` 记录 `acc_push_layouts`、`has_acc_push`、`has_non_acc_push` 、`has_nonzero_split` 和 `non_fp32_acc_push`。`CreateInitializePipe` 在两端写入契约。GlobalTensor FIFO 有独立契约。`test_c2v_fixpipe.py` 覆盖两端校验、往返和两种 Buffer IR 模式的真实 PTOAS 编译。JIT 系统用例以精确整数 golden 和行优先真实转置为对照，核对非方形 DN 转置视图。显式 AIC/AIV JIT 核由 `jit.incore` 声明，由 `CORE_GROUP` 调度。
+`MixedKernelExpanded` 校验类型、物理布局、转换后槽位字节数、本地环容量及两端 id。当前 PTOAS 要求同 id 使用同一消费者 tile 类型。NZ2NZ 使用 Vec 的 512 字节装箱。验证器检查直线代码和简单布尔分支的端点计数，包括跨 Group 的共享实参与每次调用的布尔字面量绑定。调度任一 Fixpipe 端点的 Group 均须包含其匹配对端。同一对端点可以一起出现在多个 Group 中。跟踪嵌套块内尚未释放的槽位，验证环深度及 FIFO 释放顺序。请在 Orchestration 中编写条件调度。Spmd wrapper 传递实参并直接调度 Group。其他手写控制流由作者保证两端消息配对。自动设置要保留显式非 ND 布局时，A5 要求仅传输 Acc→Vec、`split=0`，且无手写管道设置。两端 init 使用同一布局，Buffer IR 同样适用。双向传输请显式分设管道，或执行行优先 move 后再做实际转置。省略布局时沿用原管道。transpose scratch 使用自身 SSA 类型。序列化、结构比较/哈希和打印保留 `ir::AccPushEpilogue`。`PipeDirectionMetadata` 记录 `acc_push_layouts`、`has_acc_push`、`has_non_acc_push` 、`has_nonzero_split` 和 `non_fp32_acc_push`。`CreateInitializePipe` 在两端写入契约。GlobalTensor FIFO 有独立契约。`test_c2v_fixpipe.py` 覆盖两端校验、往返和两种 Buffer IR 模式的真实 PTOAS 编译。JIT 系统用例以精确整数 golden 和行优先真实转置为对照，核对非方形 DN 转置视图。显式 AIC/AIV JIT 核由 `jit.incore` 声明，由 `CORE_GROUP` 调度。
