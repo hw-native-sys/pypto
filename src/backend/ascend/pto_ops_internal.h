@@ -103,9 +103,9 @@ std::vector<std::string> GetSizeCodes(const std::vector<ir::ExprPtr>& exprs, cod
 // eliminate statically empty regions first and bind shared tensor views outside
 // the region. Close it after the memory operation when the return value is true.
 // When only live descriptor extents are available, pass them as index_values
-// with no IR extents so every dimension participates in the guard.
-bool BeginNonEmptyRegion(const std::vector<ir::ExprPtr>& extents, codegen::PTOCodegen& codegen,
-                         const std::vector<std::string>& index_values = {});
+// with no IR extents or access proof so every dimension participates in the guard.
+bool BeginNonEmptyRegion(const ir::CallPtr& access, const std::vector<ir::ExprPtr>& extents,
+                         codegen::PTOCodegen& codegen, const std::vector<std::string>& index_values = {});
 void EndNonEmptyRegion(bool guarded, codegen::PTOCodegen& codegen);
 /// Both tile.load and tile.gather_row lower to TLOAD. Render the L2 hint
 /// together with the layout and any A2/A3 bypass offset on this transfer.

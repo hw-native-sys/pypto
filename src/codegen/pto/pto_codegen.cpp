@@ -77,6 +77,7 @@
 #include "src/codegen/pto/tile_storage_emitter.h"
 #include "src/codegen/pto/vf_emitter.h"
 #include "src/ir/transforms/utils/async_completion.h"
+#include "src/ir/transforms/utils/valid_extent_proofs.h"
 
 namespace pypto {
 namespace codegen {
@@ -239,6 +240,16 @@ ir::scalar_offset_facts::ScalarOffsetFacts PTOCodegen::GetScalarOffsetFacts() {
 void PTOCodegen::SetScalarOffsetProgram(const ProgramPtr& program) {
   scalar_offset_program_ = program;
   scalar_offset_facts_.reset();
+}
+
+void PTOCodegen::PrepareProvenNonEmptyAccesses(const ir::FunctionPtr& func) {
+  const auto& context = scalar_offset_program_ ? scalar_offset_program_ : vf_emitter_->Program();
+  fs_->core.proven_non_empty_accesses =
+      ir::CollectProvenNonEmptyAccesses(func, context, scalar_offset_facts_);
+}
+
+bool PTOCodegen::IsProvenNonEmptyAccess(const ir::CallPtr& call) const {
+  return call && fs_->core.proven_non_empty_accesses.count(call.get()) != 0;
 }
 
 void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const std::string& pto_op_name,
@@ -538,6 +549,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_->Reset();
   fs_->core.current_function = func;
   fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
+  PrepareProvenNonEmptyAccesses(func);
 
   tile_shape_verifier_->PrepareFunction(func);
 

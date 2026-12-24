@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 
 namespace pypto::ir::scalar_offset_facts {
@@ -51,12 +52,15 @@ class ScalarOffsetFactStore {
   explicit ScalarOffsetFactStore(const ProgramPtr& program);
   // The callbacks borrow this store, which must outlive the rewrite using them.
   [[nodiscard]] ScalarOffsetFacts Facts() const;
+  // The same launch widths apply when a block query appears inline without a binding.
+  [[nodiscard]] const std::vector<ExprPtr>* BlockCounts(const CallPtr& query) const;
 
  private:
   class Collector;
   std::unordered_map<VarPtr, ExprPtr> definitions_;
   std::unordered_map<VarPtr, LoopRange> loop_bindings_;
-  std::unordered_map<VarPtr, std::vector<ExprPtr>> block_counts_;
+  std::unordered_map<const Function*, std::vector<ExprPtr>> launch_counts_;
+  std::unordered_map<CallPtr, const Function*> block_owners_;
   std::unordered_set<VarPtr> non_negative_vars_;
   std::unordered_map<VarPtr, std::vector<ExprPtr>> parameter_sources_;
   std::unordered_set<VarPtr> unknown_params_;

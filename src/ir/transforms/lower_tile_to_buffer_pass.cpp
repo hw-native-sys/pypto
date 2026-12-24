@@ -68,11 +68,13 @@
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/tile_slot_schedule.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
+#include "src/ir/transforms/utils/valid_extent_proofs.h"
 
 namespace pypto {
 namespace ir {
@@ -927,12 +929,14 @@ class LocalAccumulatorIndex : public IRVisitor {
 class TileToBufferMutator : public IRMutator {
  public:
   TileToBufferMutator(const StorageIndex& storage, bool guarded_valid,
-                      const LocalAccumulatorIndex* local_accumulators, const StmtPtr& body)
+                      const LocalAccumulatorIndex* local_accumulators, const StmtPtr& body,
+                      const std::unordered_set<const Call*>& proven_non_empty)
       : storage_(storage),
         guarded_valid_(guarded_valid),
         local_accumulators_(local_accumulators),
         indexed_(body),
-        tuples_(body) {}
+        tuples_(body),
+        proven_non_empty_(proven_non_empty) {}
 
   StmtPtr VisitStmt(const StmtPtr& stmt) override {
     auto previous_slots = std::move(slot_handles_);
@@ -1304,10 +1308,11 @@ class TileToBufferMutator : public IRMutator {
     const auto valid = Valid(value);
     ExprPtr condition;
     bool empty = false;
+    const bool proven = proven_non_empty_.count(call.get()) != 0;
     for (const auto& extent : valid->elements_) {
       if (auto constant = As<ConstInt>(extent)) {
         empty |= constant->value_ == 0;
-      } else {
+      } else if (!proven) {
         auto positive = MakeGt(extent, std::make_shared<ConstInt>(0, GetScalarDtype(extent), call->span_));
         condition = condition ? MakeAnd(condition, positive, call->span_) : positive;
       }
@@ -1913,6 +1918,7 @@ class TileToBufferMutator : public IRMutator {
   // Input SSA uses distinct identities for branch-local definitions. Retaining
   // their mappings is linear and avoids copying the outer map at each region.
   std::unordered_map<const Var*, ExprPtr> tensor_aliases_;
+  const std::unordered_set<const Call*>& proven_non_empty_;
 };
 
 ProgramPtr TransformProgram(const ProgramPtr& program) {
@@ -1931,12 +1937,14 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
   }
   std::vector<FunctionPtr> functions;
   functions.reserve(program->functions_.size());
+  std::shared_ptr<scalar_offset_facts::ScalarOffsetFactStore> facts;
   for (const auto& [global, function] : program->functions_) {
     if (!IsInCoreType(function->func_type_) || function->ir_stage_ == FunctionIRStage::Buffer ||
         !IsBufferIRSelected(function)) {
       functions.push_back(function);
       continue;
     }
+    const auto proven_non_empty = CollectProvenNonEmptyAccesses(function, program, facts);
     for (const auto& param : function->params_) {
       CHECK_SPAN(!As<TileType>(param->GetType()), param->span_)
           << "LowerTileToBuffer: device Tile parameters require the Buffer helper ABI recipe";
@@ -1951,7 +1959,8 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
       local_accumulators->VisitStmt(function->body_);
     }
     TileToBufferMutator mutator(storage, function->GetAttr<bool>(kAttrBufferIrSelected, false),
-                                local_accumulators ? &*local_accumulators : nullptr, function->body_);
+                                local_accumulators ? &*local_accumulators : nullptr, function->body_,
+                                proven_non_empty);
     auto lowered = std::make_shared<Function>(*function);
     lowered->body_ = mutator.VisitStmt(function->body_);
     lowered->ir_stage_ = FunctionIRStage::Buffer;

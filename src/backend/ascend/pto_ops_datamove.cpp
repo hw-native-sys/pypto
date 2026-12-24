@@ -449,7 +449,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
       const auto rows = codegen.NewTemp();
       const auto cols = codegen.NewTemp();
       codegen.Emit(rows + ", " + cols + " = pto.get_validshape " + src + " : " + src_type);
-      pto_ops_detail::BeginNonEmptyRegion({}, codegen, {rows, cols});
+      pto_ops_detail::BeginNonEmptyRegion(nullptr, {}, codegen, {rows, cols});
     }
     codegen.Emit(tins.str());
     pto_ops_detail::EndNonEmptyRegion(guard_nz_insert, codegen);
@@ -740,7 +740,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // Shared descriptors must dominate later uses even when this window is
   // empty at runtime. Guard both the destination subview and the source DMA.
   const auto src_view = transpose ? std::string{} : codegen.GetOrCreateTensorView(src);
-  const bool guarded = pto_ops_detail::BeginNonEmptyRegion(xfer_elems, codegen, xfer_codes);
+  const bool guarded = pto_ops_detail::BeginNonEmptyRegion(op, xfer_elems, codegen, xfer_codes);
   std::string dst_view = codegen.NewNamedTemp("gather_row_view");
   std::ostringstream sv;
   sv << dst_view << " = pto.subview " << dst << "[" << row_off << ", " << col_off << "] sizes ["
