@@ -64,8 +64,8 @@ import json
 import os
 import re
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -105,7 +105,7 @@ from pypto.runtime.jit_cache import (
     resolve_sync_strategy as _resolve_sync_strategy,
 )
 
-from . import _arguments, _ast_analysis, _call_binding, _tensor_meta
+from . import _arguments, _ast_analysis, _call_binding, _specialize_body, _tensor_meta
 from ._signature_variants import build_contexts as _build_signature_contexts
 from ._source import cache_in_snapshot, capture_namespaces
 from ._toolchain import SdkRoot, classify_include_dir, identified_sdk_roots
@@ -1880,8 +1880,6 @@ class JITFunction:
         # Walk caller-first (reverse of leaf-first order) so each variant's
         # caller metadata is already resolved when we get to it; collect
         # contexts caller-first, then reverse to restore leaf-first emit order.
-        peer_names_by_variant, ambiguous_peer_scopes = _resolve_peer_func_names(plan, gen_names)
-
         resolved: dict[
             _call_binding.VariantKey,
             tuple[
@@ -1918,8 +1916,6 @@ class JITFunction:
                         dep_names=callees_by_id[id(self)],
                         dep_func_names=dep_func_names_by_variant.get(key, {}),
                         dep_call_variants=dep_call_variants_by_variant.get(key, {}),
-                        peer_func_names=peer_names_by_variant.get(key, {}),
-                        peer_func_scope_ambiguous=key in ambiguous_peer_scopes,
                         auto_scope=self._auto_scope,
                     )
                 )
@@ -1971,8 +1967,6 @@ class JITFunction:
                     dep_names=callees_by_id[id(dep)],
                     dep_func_names=dep_func_names_by_variant.get(key, {}),
                     dep_call_variants=dep_call_variants_by_variant.get(key, {}),
-                    peer_func_names=peer_names_by_variant.get(key, {}),
-                    peer_func_scope_ambiguous=key in ambiguous_peer_scopes,
                     auto_scope=dep._auto_scope,
                     external_core_type=dep._external_core_type,
                     external_aic_source=dep._external_aic_source,
@@ -1990,7 +1984,7 @@ class JITFunction:
                 )
             )
         contexts.reverse()
-        return contexts
+        return _resolve_peer_func_names(plan, gen_names, contexts)
 
     def __repr__(self) -> str:
         return f"JITFunction({self.__name__!r}, func_type={self._func_type!r})"
@@ -2095,7 +2089,9 @@ def _generated_names_for(jit_func: JITFunction, base: str) -> tuple[str, ...]:
     return (base,)
 
 
-def _allocate_generated_names(items: Sequence[tuple[Any, JITFunction]]) -> dict[Any, str]:
+def _allocate_generated_names(
+    items: Sequence[tuple[Any, JITFunction]], *, reserved: Sequence[str] = ()
+) -> dict[Any, str]:
     """Map each caller-supplied key → the unique name its ``@pl.function`` gets.
 
     A generated ``@pl.program`` holds one method per generated function, so
@@ -2115,7 +2111,7 @@ def _allocate_generated_names(items: Sequence[tuple[Any, JITFunction]]) -> dict[
     order is derived from source order, so the same call graph always yields
     the same names.
     """
-    used: set[str] = set()
+    used = set(reserved)
     names: dict[Any, str] = {}
     # Highest suffix already handed out per base name, so N functions sharing a
     # base cost O(N) probes overall rather than rescanning from 2 each time.
@@ -2135,149 +2131,194 @@ def _allocate_generated_names(items: Sequence[tuple[Any, JITFunction]]) -> dict[
     return names
 
 
-class _PeerFunctionBindings(Mapping[str, str | None]):
-    """Resolve a symbolic name against at most two generated peer members."""
+_PeerScope = tuple[str, ...]
+_PeerBindings = dict[_PeerScope, dict[str, str | None]]
 
-    def __init__(
-        self,
-        local: Mapping[str, str | None],
-        members: tuple[tuple[frozenset[str], str], ...],
-    ) -> None:
-        self._local = local
-        self._members = members
 
-    def __getitem__(self, name: str) -> str | None:
-        matches = {generated for aliases, generated in self._members if name in aliases}
-        if name in self._local:
-            local = self._local[name]
-            if local is None:
+def _live_peer_plan(
+    plan: _call_binding.VariantPlan, contexts: list[SpecializeContext]
+) -> _call_binding.VariantPlan:
+    """Apply static branch selection to peer discovery without renumbering call sites."""
+    targets = plan.call_targets.copy()
+    # Visit callers first. A Group in an inactive entry branch is not an
+    # owner, even if the ordinary planner created contexts for its members.
+    reachable = {plan.order[-1]}
+    for key, ctx in zip(reversed(plan.order), reversed(contexts), strict=True):
+        if key not in reachable:
+            targets[key] = {}
+            continue
+        if not targets[key]:
+            continue
+        # The constexpr planner indexes both arms. Keep the original plan for
+        # metadata and call rewriting, which use ordinals from the entire body.
+        func = plan.jit_func[key]._func
+        definition = _ast_analysis.get_func_def(func)
+        if any(isinstance(node, ast.If) for node in ast.walk(definition)):
+            calls = _call_binding.calls_in_definition(definition)
+            live = _tensor_meta.live_call_nodes(func, ctx.tensor_meta, ctx.constexpr_values)
+            targets[key] = {
+                site: child for site, child in targets[key].items() if calls[site[0]][site[1]] in live
+            }
+        reachable.update(targets[key].values())
+    return replace(plan, call_targets=targets)
+
+
+def _is_peer_core(function: JITFunction) -> bool:
+    """Match the single-core kinds emitted by the specializer."""
+    return (
+        function._level in (_ir.Level.AIC, _ir.Level.AIV)
+        or function._func_type == "aiv"
+        or function._external_core_type in ("aic", "aiv")
+    )
+
+
+def _launch_edges(
+    key: _call_binding.VariantKey,
+    plan: _call_binding.VariantPlan,
+    gen_names: Mapping[_call_binding.VariantKey, str],
+    launches: Mapping[_call_binding.VariantKey, set[tuple[str, str]] | None],
+) -> set[tuple[str, str]] | None:
+    """Collect all aliases for up to two distinct core members."""
+    edges: set[tuple[str, str]] = set()
+    for (alias, _), callee in plan.call_targets[key].items():
+        if _is_peer_core(plan.jit_func[callee]):
+            edges.add((gen_names[callee], alias))
+        elif callee in launches:
+            child = launches[callee]
+            if child is None:
                 return None
-            matches.add(local)
-        if not matches:
-            raise KeyError(name)
-        return next(iter(matches)) if len(matches) == 1 else None
-
-    def __iter__(self) -> Iterator[str]:
-        seen = set(self._local)
-        yield from self._local
-        for aliases, _ in self._members:
-            for name in aliases:
-                if name not in seen:
-                    seen.add(name)
-                    yield name
-
-    def __len__(self) -> int:
-        return sum(1 for _ in self)
-
-    def __bool__(self) -> bool:
-        # Specialization checks truthiness per helper. Never enumerate aliases
-        # there; iteration and exact length are only needed by Mapping clients.
-        return bool(self._members) or bool(self._local)
+            edges.update(child)
+    return edges if len({name for name, _ in edges}) <= 2 else None
 
 
-def _reachable_peer_members(
-    plan: _call_binding.VariantPlan, gen_names: Mapping[_call_binding.VariantKey, str]
-) -> dict[_call_binding.VariantKey, frozenset[str] | None]:
-    """Summarize inline launch wrappers with at most two peers, or invalid None."""
-    summaries: dict[_call_binding.VariantKey, frozenset[str] | None] = {}
+def _peer_groups(
+    plan: _call_binding.VariantPlan,
+    gen_names: Mapping[_call_binding.VariantKey, str],
+    contexts: list[SpecializeContext],
+) -> tuple[dict[_call_binding.VariantKey, _PeerScope], _PeerBindings]:
+    """Collect member definitions and actual launch aliases in each Group."""
+    # Inline launch wrappers forward member aliases. Stop at each core,
+    # whose own calls only initialize that core.
+    launches: dict[_call_binding.VariantKey, set[tuple[str, str]] | None] = {}
+    groups: dict[_call_binding.VariantKey, _PeerScope] = {}
+    bindings: _PeerBindings = {}
+    definitions = {ctx.func_name: ctx.source_def_name for ctx in contexts}
+    for key, ctx in zip(plan.order, contexts, strict=True):
+        if ctx.func_type != "inline" and ctx.level != _ir.Level.CORE_GROUP:
+            continue
+        edges = _launch_edges(key, plan, gen_names, launches)
+        if edges is None or edges:
+            launches[key] = edges
+        if edges and ctx.level == _ir.Level.CORE_GROUP:
+            scope = tuple(sorted({name for name, _ in edges}))
+            groups[key] = scope
+            local: dict[str, str | None] = {}
+            for name, alias in edges:
+                for symbol in (alias, definitions[name]):
+                    local[symbol] = name if local.get(symbol, name) == name else None
+            # A shared pair has identical imports. It can only use symbols
+            # that resolve to the same member at every live launch.
+            if scope in bindings:
+                previous = bindings[scope]
+                local = {
+                    symbol: name if previous[symbol] == name else None
+                    for symbol, name in local.items()
+                    if symbol in previous
+                }
+            bindings[scope] = local
+    # Use the allocator's original declaration order for the unqualified
+    # symbol even when the two planners traverse their call graphs differently.
+    return {key: groups[key] for key in gen_names if key in groups}, bindings
+
+
+def _peer_scopes(
+    plan: _call_binding.VariantPlan, groups: Mapping[_call_binding.VariantKey, _PeerScope]
+) -> dict[_call_binding.VariantKey, dict[_PeerScope, None]]:
+    """Propagate distinct member pairs only along paths to symbolic imports."""
+    # A shared math helper needs one body even in a graph with many Groups.
+    # Inspect the source once per wrapper and propagate the dependency up
+    # through inline initializers, core functions and inline launch wrappers.
+    imports: dict[int, bool] = {}
+    dependent: set[_call_binding.VariantKey] = set()
     for key in plan.order:
         function = plan.jit_func[key]
-        if function._level in (_ir.Level.AIC, _ir.Level.AIV):
-            # Core bodies may call initializers; they remain terminal members.
-            summaries[key] = frozenset((gen_names[key],))
+        if function._func_type != "inline" and not _is_peer_core(function):
             continue
-        members: set[str] = set()
-        if function._func_type == "inline" or function._level == _ir.Level.CORE_GROUP:
-            for callee in plan.call_targets.get(key, {}).values():
-                target = plan.jit_func[callee]
-                if target._func_type != "inline" and target._level not in (_ir.Level.AIC, _ir.Level.AIV):
-                    continue
-                child = summaries.get(callee, frozenset())
-                if child is None:
-                    summaries[key] = None
-                    break
-                members.update(child)
-                if len(members) > 2:
-                    summaries[key] = None
-                    break
-        if key not in summaries:
-            summaries[key] = frozenset(members)
-    return summaries
+        if any(child in dependent for child in plan.call_targets[key].values()):
+            dependent.add(key)
+            continue
+        func = function._func
+        if id(func) not in imports:
+            namespace = func_name_lookup(func)
+            imports[id(func)] = any(
+                isinstance(node, ast.Call) and _specialize_body.is_peer_import(node, namespace)
+                for node in ast.walk(_ast_analysis.get_func_def(func))
+            )
+        if imports[id(func)]:
+            dependent.add(key)
 
-
-def _merge_peer_binding(bindings: dict[str, str | None], name: str, generated: str) -> None:
-    bindings[name] = generated if name not in bindings or bindings[name] == generated else None
+    # Visit each (variant, pair) once, including when multiple launch paths
+    # share an initializer. The first pair retains the original symbol.
+    scopes: dict[_call_binding.VariantKey, dict[_PeerScope, None]] = {}
+    for group, scope in groups.items():
+        pending = [group]
+        while pending:
+            caller = pending.pop()
+            owners = scopes.setdefault(caller, {})
+            if scope in owners:
+                continue
+            owners[scope] = None
+            pending.extend(child for child in plan.call_targets[caller].values() if child in dependent)
+    return scopes
 
 
 def _resolve_peer_func_names(
     plan: _call_binding.VariantPlan,
     gen_names: Mapping[_call_binding.VariantKey, str],
-) -> tuple[
-    dict[_call_binding.VariantKey, Mapping[str, str | None]],
-    set[_call_binding.VariantKey],
-]:
-    """Resolve Group peers through inline calls in O(nodes + edges) time."""
-    summaries = _reachable_peer_members(plan, gen_names)
-    variants_by_name = {name: key for key, name in gen_names.items()}
-    aliases = {
-        gen_names[key]: {function.__name__}
-        for key, function in plan.jit_func.items()
-        if function._level in (_ir.Level.AIC, _ir.Level.AIV)
-    }
-    for targets in plan.call_targets.values():
-        for (call_name, _), callee in targets.items():
-            if gen_names[callee] in aliases:
-                aliases[gen_names[callee]].add(call_name)
-    member_aliases = {name: frozenset(names) for name, names in aliases.items()}
-    bindings_by_scope: dict[tuple[str, ...], dict[str, str | None]] = {}
-    scopes: dict[_call_binding.VariantKey, tuple[str, ...] | None] = {}
+    contexts: list[SpecializeContext],
+) -> list[SpecializeContext]:
+    """Bind both ordinary calls and symbolic imports to the same Group-local variants."""
+    if not any(ctx.level == _ir.Level.CORE_GROUP for ctx in contexts):
+        return contexts
+    plan = _live_peer_plan(plan, contexts)
+    groups, bindings = _peer_groups(plan, gen_names, contexts)
+    scopes = _peer_scopes(plan, groups)
 
-    def merge_scope(key: _call_binding.VariantKey, scope: tuple[str, ...] | None) -> None:
+    # Keep the original symbol for the first pair. Reserve every existing
+    # symbol, including the implicit AIC/AIV members of external MIX kernels.
+    extra = [
+        ((key, scope), plan.jit_func[key]) for key, owners in scopes.items() for scope in list(owners)[1:]
+    ]
+    renames: dict[_PeerScope, dict[str, str]] = {}
+    if extra:
+        reserved = [
+            n for key, name in gen_names.items() for n in _generated_names_for(plan.jit_func[key], name)
+        ]
+        for (key, scope), name in _allocate_generated_names(extra, reserved=reserved).items():
+            renames.setdefault(scope, {})[gen_names[key]] = name
+
+    for scope, renamed in renames.items():
+        bindings[scope] = {
+            alias: renamed.get(name, name) if name is not None else None
+            for alias, name in bindings[scope].items()
+        }
+    result: list[SpecializeContext] = []
+    for key, ctx in zip(plan.order, contexts, strict=True):
         if key not in scopes:
-            scopes[key] = scope
-        elif scopes[key] != scope:
-            scopes[key] = None
-
-    for group_key in plan.call_targets:
-        if plan.jit_func[group_key]._level != _ir.Level.CORE_GROUP:
+            result.append(ctx)
             continue
-        members = summaries[group_key]
-        if not members:
-            # Invalid multi-peer Groups retain their downstream diagnostics.
-            continue
-        scope = tuple(sorted(members))
-        bindings = bindings_by_scope.setdefault(scope, {})
-        merge_scope(group_key, scope)
-        for name in scope:
-            member = variants_by_name[name]
-            _merge_peer_binding(bindings, plan.jit_func[member].__name__, name)
-            merge_scope(member, scope)
-
-    # The plan is leaf-first. Propagate compact scopes caller-first through
-    # launch wrappers and core initializers, visiting each call edge once.
-    for caller in reversed(plan.order):
-        if caller not in scopes:
-            continue
-        scope = scopes[caller]
-        for (call_name, _), callee in plan.call_targets.get(caller, {}).items():
-            if plan.jit_func[callee]._func_type == "inline":
-                merge_scope(callee, scope)
-            elif scope is not None and gen_names[callee] in scope:
-                _merge_peer_binding(bindings_by_scope[scope], call_name, gen_names[callee])
-
-    # Share alias sets and views instead of copying growing alias maps down
-    # shared wrapper chains. Lookup and truthiness examine at most two peers.
-    names_by_scope = {
-        scope: _PeerFunctionBindings(local, tuple((member_aliases[name], name) for name in scope))
-        for scope, local in bindings_by_scope.items()
-    }
-    peer_names_by_variant: dict[_call_binding.VariantKey, Mapping[str, str | None]] = {
-        key: names_by_scope[scope] for key, scope in scopes.items() if scope is not None
-    }
-    # Shared arithmetic helpers remain valid. An actual peer import
-    # diagnoses ambiguity after ordinary body specialization.
-    ambiguous = {key for key, scope in scopes.items() if scope is None}
-    return peer_names_by_variant, ambiguous
+        for scope in scopes[key]:
+            renamed = renames.get(scope, {})
+            result.append(
+                replace(
+                    ctx,
+                    func_name=renamed.get(ctx.func_name, ctx.func_name),
+                    dep_func_names={k: renamed.get(v, v) for k, v in ctx.dep_func_names.items()},
+                    dep_call_variants={k: renamed.get(v, v) for k, v in ctx.dep_call_variants.items()},
+                    peer_func_names=bindings[scope],
+                )
+            )
+    return result
 
 
 # ---------------------------------------------------------------------------
