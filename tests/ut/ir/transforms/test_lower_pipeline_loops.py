@@ -17,6 +17,8 @@ lower → canonicalize chain against Expected programs written as plain
 demoted by CanonicalizeIOOrder).
 """
 
+from itertools import combinations
+
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
@@ -632,6 +634,175 @@ class TestLowerPipelineMechanics:
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
+
+
+def _nested_operands(stop: str, *, imported=False, third=False, dbc=False, width=192):
+    """One Right operand and one accumulator per inner stage."""
+    attrs = ""
+    if imported:
+        attrs = (
+            ', attrs={"pipeline_membership": "0:7;1048576:1", '
+            '"pipeline_origins": \'1 3 2 1 4 5 "source file.py"\\n\'}'
+        )
+    double_buffer = ', attrs={"pipeline_double_buffer_c": True}' if dbc else ""
+    inner = (
+        f"            for j in pl.pipeline(0, 2, 1, stage=2{double_buffer}):\n"
+        f"                w = pl.tile.load(b, [0, 0], [128, {width}], target_memory=pl.Mem.Mat)\n"
+        f"                r = pl.tile.move(w, target_memory=pl.Mem.Right{attrs})\n"
+        "                c = pl.tile.matmul(lhs, r)\n"
+        "                pl.tile.store(c, [0, 0], out)\n"
+    )
+    if third:
+        inner = "            for k in pl.pipeline(0, 3, 1, stage=2):\n" + "".join(
+            "    " + line for line in inner.splitlines(keepends=True)
+        )
+    return pl.parse_program(
+        "@pl.program\nclass Nested:\n"
+        "    @pl.function(type=pl.FunctionType.AIC)\n"
+        f"    def kernel(self, a: pl.Tensor[[16, 128], pl.BF16], b: pl.Tensor[[128, {width}], pl.BF16], "
+        f"n: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[16, {width}], pl.FP32]]):\n"
+        "        x = pl.tile.load(a, [0, 0], [16, 128], target_memory=pl.Mem.Mat)\n"
+        "        lhs = pl.tile.move(x, target_memory=pl.Mem.Left)\n"
+        f"        for i in pl.pipeline(0, {stop}, 1, stage=3):\n" + inner
+    )
+
+
+def _nested_calls(program: ir.Program):
+    calls: list[ir.Call] = []
+
+    class Collector(ir.IRVisitor):
+        def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+            if isinstance(op.var.type, ir.TileType) and isinstance(op.value, ir.Call):
+                if op.var.type.memory_space in (ir.MemorySpace.Right, ir.MemorySpace.Acc):
+                    calls.append(op.value)
+            super().visit_assign_stmt(op)
+
+    Collector().visit_program(program)
+    return calls
+
+
+def _membership(call: ir.Call) -> list[tuple[int, int]]:
+    return [
+        (int(g), int(s))
+        for entry in call.attrs["pipeline_membership"].split(";")
+        for g, s in [entry.split(":")]
+    ]
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize(("stop", "sizes"), [("n", [6, 2, 4]), ("6", [6]), ("7", [6, 2]), ("8", [6, 4])])
+def test_nested_region_endpoints(planner, stop, sizes):
+    """Inner stage IDs only separate operands within their outer replication region."""
+    with passes.PassContext([], memory_planner=planner):
+        lowered = passes.lower_pipeline_loops()(_nested_operands(stop))
+        ir.assert_structural_equal(passes.lower_pipeline_loops()(lowered), lowered)
+    calls = _nested_calls(lowered)
+    right = [_membership(c) for c in calls if c.op.name == ir.get_op("tile.move").name]
+    assert len(right) == sum(sizes)
+    assert all(len(tags) == 2 for tags in right)
+    expected = set()
+    start = 0
+    for size in sizes:
+        expected.update(combinations(range(start, start + size), 2))
+        stages = right[start : start + size]
+        assert [tags[0][1] for tags in stages] == [0, 1] * (size // 2)
+        assert [tags[1][1] for tags in stages] == [i // 2 for i in range(size)]
+        assert len({tags[0][0] for tags in stages}) == len({tags[1][0] for tags in stages}) == 1
+        start += size
+    actual = {
+        (i, j)
+        for i, j in combinations(range(len(right)), 2)
+        if any(ga == gb and sa != sb for ga, sa in right[i] for gb, sb in right[j])
+    }
+    assert actual == expected
+    assert len({tags[0][0] for tags in right}) == len(sizes)
+    acc = [c for c in calls if c.op.name == ir.get_op("tile.matmul").name]
+    assert len(acc) == len(right)
+    assert all("pipeline_membership" not in c.attrs for c in acc)
+    if planner == passes.MemoryPlanner.PYPTO:
+        for tags, call in zip(right, acc, strict=True):
+            origins = call.attrs["pipeline_origins"].splitlines()
+            assert [int(line.split()[0]) for line in origins] == [g for g, _ in tags]
+            assert [int(line.split()[1]) for line in origins] == [2, 3]
+    else:
+        assert all("pipeline_origins" not in c.attrs for c in acc)
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_nested_dbc_memberships(planner):
+    """The enclosing loop skips MAD ownership, but still remaps inner dbC IDs."""
+    with passes.PassContext([], memory_planner=planner):
+        lowered = passes.lower_pipeline_loops()(_nested_operands("n", dbc=True))
+        scheduled = passes.canonicalize_io_order()(lowered)
+    for program in (lowered, scheduled):
+        calls = _nested_calls(program)
+        operands = [_membership(c)[0] for c in calls if c.op.name == ir.get_op("tile.move").name]
+        accumulators = [_membership(c) for c in calls if c.op.name == ir.get_op("tile.matmul").name]
+        assert all(len(tags) == 1 for tags in accumulators)
+        assert [tags[0] for tags in accumulators] == operands
+        assert len({g for g, _ in operands}) == 3
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_nested_region_physical_slots(ascend_backend, planner):
+    """Six 8 KiB operands fit in L0B. Each region needs only its own stages."""
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        lowered = passes.lower_pipeline_loops()(_nested_operands("n", width=32))
+        scheduled = passes.canonicalize_io_order()(lowered)
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(scheduled))
+        if planner == passes.MemoryPlanner.PYPTO:
+            prepared = passes.memory_reuse()(prepared)
+        placed = passes.allocate_memory_addr()(prepared)
+    addresses = []
+
+    class Collector(ir.IRVisitor):
+        def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+            tile = op.var.type
+            if isinstance(tile, ir.TileType) and tile.memory_space == ir.MemorySpace.Right:
+                assert tile.memref is not None
+                offset = tile.memref.byte_offset_
+                assert isinstance(offset, ir.ConstInt)
+                assert tile.memref.size_ == 8192
+                addresses.append(offset.value)
+            super().visit_assign_stmt(op)
+
+    Collector().visit_program(placed)
+    assert len(addresses) == 12
+    for region in (addresses[:6], addresses[6:8], addresses[8:]):
+        assert all(abs(a - b) >= 8192 for a, b in combinations(region, 2))
+    assert max(addresses) + 8192 <= 65536
+
+
+def test_nested_imported_groups_and_origins():
+    """Imported membership, skew IDs and origin-only IDs remain independent."""
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        lowered = passes.lower_pipeline_loops()(_nested_operands("n", imported=True))
+    for call in _nested_calls(lowered):
+        if call.op.name != ir.get_op("tile.move").name:
+            continue
+        tags = _membership(call)
+        assert tags[:2] == [(0, 7), (1 << 20, 1)]
+        assert all(1 < group < 1 << 20 for group, _ in tags[2:])
+        origins = call.attrs["pipeline_origins"].splitlines()
+        assert origins[0] == '1 3 2 1 4 5 "source file.py"'
+        assert [int(line.split()[0]) for line in origins[1:]] == [g for g, _ in tags[2:]]
+
+
+def test_three_nested_regions_keep_inner_scope():
+    """An inner group is shared across sibling clones, but not across outer tails."""
+    lowered = passes.lower_pipeline_loops()(_nested_operands("8", third=True))
+    right = [_membership(c) for c in _nested_calls(lowered) if c.op.name == ir.get_op("tile.move").name]
+    assert len(right) == 30
+    assert all(len(tags) == 3 for tags in right)
+    # Each outer clone contains the middle main (two inner pairs) and tail
+    # (one pair). The main's two pairs share the same inner ID.
+    for start in range(0, len(right), 6):
+        groups = [tags[0][0] for tags in right[start : start + 6]]
+        assert len(set(groups[:4])) == len(set(groups[4:])) == 1
+        assert groups[0] != groups[4]
+    assert len({tags[0][0] for tags in right}) == 4
+    assert len({tags[1][0] for tags in right}) == 4
+    assert len({tags[2][0] for tags in right}) == 2
 
 
 class TestAccumulatorMembership:

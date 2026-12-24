@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
@@ -65,6 +68,154 @@ using pipeline_loop::SplitBodyYield;
 int64_t GetConstIntValue(const ExprPtr& expr, const std::string& what) {
   return pipeline_loop::GetConstIntValue(expr, "LowerPipelineLoops", what);
 }
+
+// Reserve existing group IDs, including diagnostic-only origins, before
+// lowering. Skew and software-pipeline origins have separate namespaces.
+class PipelineGroupIds : public IRVisitor {
+ public:
+  void VisitExpr_(const CallPtr& call) override {
+    for (const auto& [key, value] : call->attrs_) {
+      if (key == kPipelineMembershipAttr) {
+        if (const auto* packed = std::any_cast<std::string>(&value)) {
+          for (const auto& pair : ParsePipelineMembership(*packed)) imported_.insert(pair.first);
+        }
+      } else if (key == kPipelineOriginsAttr) {
+        if (const auto* packed = std::any_cast<std::string>(&value)) {
+          for (const auto& origin : ParsePipelineOrigins(*packed)) imported_.insert(origin.group);
+        }
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+  int32_t Next() const { return next_; }
+
+  int32_t Allocate(const Span& span, std::optional<int32_t> source = std::nullopt) {
+    while (next_ < (1 << 20) && imported_.count(next_)) ++next_;
+    CHECK_SPAN(next_ < (1 << 20), span) << "LowerPipelineLoops exhausted the pipeline group namespace";
+    const int32_t group = next_++;
+    if (source) {
+      original_[group] = original_.at(*source);
+      has_replicas_ = true;
+    } else {
+      // Copies must not consume the original scheduling rank of a later
+      // sibling. This counter follows the pre-replication allocation order.
+      while (imported_.count(next_primary_)) ++next_primary_;
+      original_[group] = next_primary_++;
+    }
+    return group;
+  }
+
+  bool Imported(int32_t group) const { return imported_.count(group) != 0; }
+
+  std::unordered_map<int32_t, int32_t> SchedulingOrder() const {
+    if (!has_replicas_) return {};
+    // CanonicalizeIOOrder sorts the packed strings. The colon matters: "10:"
+    // precedes "1:". Assign the available IDs in that order to the original
+    // group ranks, keeping all copies of a group adjacent. Only generated IDs
+    // participate in this permutation, which also covers enclosing computes.
+    std::vector<int32_t> ids;
+    ids.reserve(original_.size());
+    for (const auto& entry : original_) ids.push_back(entry.first);
+    auto key = [](int32_t group) { return std::to_string(group) + ":"; };
+    std::sort(ids.begin(), ids.end(), [&](int32_t a, int32_t b) { return key(a) < key(b); });
+    auto ordered = ids;
+    std::sort(ordered.begin(), ordered.end(), [&](int32_t a, int32_t b) {
+      return std::make_pair(key(original_.at(a)), a) < std::make_pair(key(original_.at(b)), b);
+    });
+    std::unordered_map<int32_t, int32_t> result;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (ordered[i] != ids[i]) result.emplace(ordered[i], ids[i]);
+    }
+    return result;
+  }
+
+ private:
+  std::unordered_set<int32_t> imported_;
+  std::unordered_map<int32_t, int32_t> original_;
+  int32_t next_ = 0;
+  int32_t next_primary_ = 0;
+  bool has_replicas_ = false;
+};
+
+// Each replicated region owns one map for all of its sibling clones. Only
+// groups created during the nested body traversal can change identity here.
+class NestedGroupMap {
+ public:
+  NestedGroupMap(PipelineGroupIds& ids, int32_t begin, int32_t end, const Span& span)
+      : ids_(ids), begin_(begin), end_(end), span_(span) {}
+
+  bool Empty() const { return begin_ == end_; }
+
+  int32_t Remap(int32_t group) {
+    if (group < begin_ || group >= end_ || ids_.Imported(group)) return group;
+    auto [it, fresh] = mapping_.try_emplace(group);
+    if (fresh) it->second = ids_.Allocate(span_, group);
+    return it->second;
+  }
+
+ private:
+  PipelineGroupIds& ids_;
+  int32_t begin_;
+  int32_t end_;
+  const Span& span_;
+  std::unordered_map<int32_t, int32_t> mapping_;
+};
+
+template <typename Remap>
+std::string RemapMembership(const std::string& packed, Remap remap) {
+  std::string result;
+  for (const auto& [group, stage] : ParsePipelineMembership(packed)) {
+    result = AppendPipelineMembership(result, remap(group), stage);
+  }
+  return result;
+}
+
+template <typename Remap>
+std::string RemapOrigins(const std::string& packed, Remap remap) {
+  std::string result;
+  for (const auto& origin : ParsePipelineOrigins(packed)) {
+    result = AppendPipelineOrigin(result, remap(origin.group), origin.requested_stage, origin.span);
+  }
+  return result;
+}
+
+// A single permutation after all regions have been emitted preserves the
+// original ordering of sibling groups and direct enclosing computes. This
+// information is local to lowering and never becomes a new IR attribute.
+class PipelineLabelPermutation : public IRMutator {
+ public:
+  explicit PipelineLabelPermutation(const std::unordered_map<int32_t, int32_t>& mapping)
+      : mapping_(mapping) {}
+
+  ExprPtr VisitExpr_(const CallPtr& op) override {
+    auto visited = IRMutator::VisitExpr_(op);
+    auto call = std::dynamic_pointer_cast<const Call>(visited);
+    if (!call || (!call->HasAttr(kPipelineMembershipAttr) && !call->HasAttr(kPipelineOriginsAttr))) {
+      return visited;
+    }
+    bool changed = false;
+    auto remap = [&](int32_t group) {
+      const auto it = mapping_.find(group);
+      if (it == mapping_.end()) return group;
+      changed = true;
+      return it->second;
+    };
+    auto attrs = call->attrs_;
+    for (auto& [key, value] : attrs) {
+      auto* packed = std::any_cast<std::string>(&value);
+      if (!packed) continue;
+      if (key == kPipelineMembershipAttr) *packed = RemapMembership(*packed, remap);
+      if (key == kPipelineOriginsAttr) *packed = RemapOrigins(*packed, remap);
+    }
+    if (!changed) return visited;
+    return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
+                                  call->span_);
+  }
+
+ private:
+  const std::unordered_map<int32_t, int32_t>& mapping_;
+};
 
 /// Tag every tile-producing ``Call`` in a cloned pipeline-stage body with one
 /// ``(group, stage)`` pipeline-membership pair. The pair is *appended* to any
@@ -108,16 +259,18 @@ int64_t GetConstIntValue(const ExprPtr& expr, const std::string& what) {
 /// copy of this one: it keeps cube accumulators tagged and skips the cross-core
 /// `tpop` instead. Both skip sets are load-bearing — see that tagger's comment
 /// before changing either.
+
 class PipelineMembershipTagger : public IRMutator {
  public:
   PipelineMembershipTagger(int32_t group, int32_t stage, bool loop_double_buffers_c, int requested_stage,
-                           Span origin_span, bool track_origins)
+                           Span origin_span, bool track_origins, NestedGroupMap& nested)
       : group_(group),
         stage_(stage),
         loop_double_buffers_c_(loop_double_buffers_c),
         requested_stage_(requested_stage),
         origin_span_(std::move(origin_span)),
-        track_origins_(track_origins) {}
+        track_origins_(track_origins),
+        nested_(nested) {}
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     // Recurse first so nested control flow (e.g. an inner lowered pipeline) is
@@ -152,19 +305,28 @@ class PipelineMembershipTagger : public IRMutator {
     // rather than the per-loop cross-product it would shed back to one.
     const bool is_cube_matmul = call->op_ && call->op_->name_.rfind("tile.matmul", 0) == 0;
     const bool is_cube_accumulator = is_cube_matmul && tile_type->GetMemorySpace() == MemorySpace::Acc;
-    if (is_cube_accumulator && !loop_double_buffers_c_ && !track_origins_) return visited;
+    const bool tag_stage = !is_cube_accumulator || loop_double_buffers_c_;
+    if (!tag_stage && !track_origins_ && nested_.Empty()) return visited;
     auto new_attrs = call->attrs_;
-    if (!is_cube_accumulator || loop_double_buffers_c_) {
-      auto packed = call->GetAttr<std::string>(kPipelineMembershipAttr, std::string());
-      packed = AppendPipelineMembership(packed, group_, stage_);
+    // Remap inherited memberships before the accumulator skip. In particular,
+    // an inner dbC loop may own the only membership on a cube accumulator.
+    auto packed = call->GetAttr<std::string>(kPipelineMembershipAttr, std::string());
+    if (!nested_.Empty() && !packed.empty()) {
+      packed = RemapMembership(packed, [&](int32_t group) { return nested_.Remap(group); });
+    }
+    if (tag_stage) packed = AppendPipelineMembership(packed, group_, stage_);
+    if (!packed.empty()) {
       new_attrs = StripAttr(new_attrs, kPipelineMembershipAttr);
       new_attrs.emplace_back(kPipelineMembershipAttr, std::move(packed));
     }
     // Origins also cover cube accumulators excluded from membership: reporting
     // their pressure must not add a new buffer-separation constraint.
-    if (track_origins_) {
-      auto origins = GetPipelineOriginsAttr(call->attrs_);
-      origins = AppendPipelineOrigin(origins, group_, requested_stage_, origin_span_);
+    auto origins = GetPipelineOriginsAttr(call->attrs_);
+    if (!nested_.Empty() && !origins.empty()) {
+      origins = RemapOrigins(origins, [&](int32_t group) { return nested_.Remap(group); });
+    }
+    if (track_origins_) origins = AppendPipelineOrigin(origins, group_, requested_stage_, origin_span_);
+    if (!origins.empty()) {
       new_attrs = StripAttr(new_attrs, kPipelineOriginsAttr);
       new_attrs.emplace_back(kPipelineOriginsAttr, std::move(origins));
     }
@@ -180,6 +342,7 @@ class PipelineMembershipTagger : public IRMutator {
   int requested_stage_;
   Span origin_span_;
   bool track_origins_;
+  NestedGroupMap& nested_;
 };
 
 /**
@@ -217,7 +380,15 @@ class PipelineMembershipTagger : public IRMutator {
  */
 class LowerPipelineMutator : public IRMutator {
  public:
-  explicit LowerPipelineMutator(bool track_origins) : track_origins_(track_origins) {}
+  LowerPipelineMutator(bool track_origins, const StmtPtr& body) : track_origins_(track_origins) {
+    ids_.VisitStmt(body);
+  }
+
+  StmtPtr Lower(const StmtPtr& body) {
+    auto lowered = VisitStmt(body);
+    const auto ordering = ids_.SchedulingOrder();
+    return ordering.empty() ? lowered : PipelineLabelPermutation(ordering).VisitStmt(lowered);
+  }
 
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
     if (op->kind_ != ForKind::Pipeline || !op->HasAttr(kPipelineStagesAttr)) {
@@ -239,7 +410,13 @@ class LowerPipelineMutator : public IRMutator {
     }
 
     // Recurse into the body first so nested pipeline-marked loops are lowered too.
+    const int32_t first_nested = ids_.Next();
     auto inner_body = VisitControlFlowBody(op->body_);
+    // Replication below only visits clones with the tagger. No recursive
+    // lowering can replace this range until all regions have been emitted.
+    nested_begin_ = first_nested;
+    nested_end_ = ids_.Next();
+    first_region_ = true;
 
     // Step must always be static — the main loop's stride and per-clone offsets
     // both depend on `factor * step` being a compile-time integer.
@@ -262,7 +439,10 @@ class LowerPipelineMutator : public IRMutator {
   /// Monotonic id assigned per replicated region (one per ReplicateBody call).
   /// Distinct regions get distinct ids so MemoryReuse only forbids cross-stage
   /// reuse *within* a region, never between unrelated pipelines.
-  int32_t next_pipeline_group_ = 0;
+  PipelineGroupIds ids_;
+  int32_t nested_begin_ = 0;
+  int32_t nested_end_ = 0;
+  bool first_region_ = true;
   const bool track_origins_;
 
   /// Empty static trip-count path — no replication needed and nothing for
@@ -309,7 +489,11 @@ class LowerPipelineMutator : public IRMutator {
     // The main loop and each (static / dynamic-cascade) tail are separate
     // ReplicateBody calls and thus separate groups — main-loop and tail tiles
     // are temporally disjoint and may freely reuse across the group boundary.
-    const int32_t group = next_pipeline_group_++;
+    const int32_t group = ids_.Allocate(sp);
+    // Keep nested IDs in the first region. Tail regions get their own
+    // identities, even when generated in reverse order for a dynamic cascade.
+    NestedGroupMap nested(ids_, first_region_ ? nested_end_ : nested_begin_, nested_end_, sp);
+    first_region_ = false;
     const int requested_stage = op->GetAttr<int>(kPipelineStagesAttr, 1);
 
     std::vector<StmtPtr> clones;
@@ -333,7 +517,7 @@ class LowerPipelineMutator : public IRMutator {
       // Tag this clone's tile definitions with (group, stage=k) so MemoryReuse
       // keeps the F clones' buffers apart (explicit ping-pong constraint).
       PipelineMembershipTagger tagger(group, static_cast<int32_t>(k), loop_double_buffers_c, requested_stage,
-                                      sp, track_origins_);
+                                      sp, track_origins_, nested);
       cloned_stmts = tagger.VisitStmt(cloned_stmts);
       clones.push_back(cloned_stmts);
       prev_yields = std::move(cloned_yields);
@@ -582,8 +766,8 @@ FunctionPtr TransformLowerPipelineLoops(const FunctionPtr& func) {
   INTERNAL_CHECK(func) << "LowerPipelineLoops cannot run on null function";
   pipeline_loop::CheckExplicitFlagsOutsidePipeline(func->body_);
   // Other planners do not consume MemoryReuse diagnostics and may skip its cleanup.
-  LowerPipelineMutator mutator(GetFunctionMemoryPlanner(func) == MemoryPlanner::PyPTO);
-  auto new_body = mutator.VisitStmt(func->body_);
+  LowerPipelineMutator mutator(GetFunctionMemoryPlanner(func) == MemoryPlanner::PyPTO, func->body_);
+  auto new_body = mutator.Lower(func->body_);
   if (new_body.get() == func->body_.get()) return func;
   auto new_func = MutableCopy(func);
   new_func->body_ = new_body;
