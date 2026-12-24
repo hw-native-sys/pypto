@@ -1,3 +1,35 @@
+// On small screens each stage scrolls independently. Keep the controls in
+// sync after a swipe, keyboard focus change or viewport resize.
+for (const row of document.querySelectorAll(".pt-map .pt-modules")) {
+  const zh = document.documentElement.lang.startsWith("zh");
+  const label = row.previousElementSibling;
+  const controls = document.createElement("span");
+  controls.className = "pt-switch";
+  const position = document.createElement("span");
+  const unit = () => row.querySelector(".pt-group, .pt-lane").getBoundingClientRect().width;
+  function button(direction, name) {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.setAttribute("aria-label", label.querySelector("strong").textContent + " " + name);
+    control.addEventListener("click", () => row.scrollBy({ left: direction * unit() }));
+    return control;
+  }
+  const previous = button(-1, zh ? "上一组" : "Previous group");
+  const next = button(1, zh ? "下一组" : "Next group");
+  controls.append(previous, position, next);
+  label.append(controls);
+  function update() {
+    if (!row.clientWidth) return;
+    const end = row.scrollWidth - row.clientWidth;
+    const width = unit();
+    previous.disabled = row.scrollLeft < 1;
+    next.disabled = row.scrollLeft >= end - 1;
+    position.textContent = (Math.round(row.scrollLeft / width) + 1) + "/" + (Math.round(end / width) + 1);
+  }
+  row.addEventListener("scroll", update);
+  new ResizeObserver(update).observe(row);
+}
+
 // One document can contain several map topics. Keep the exact heading selected
 // when following an anchor, reloading, or traversing browser history.
 (() => {

@@ -21,7 +21,9 @@ hide:
 
 <div class="pt-stage pt-dsl" markdown="1">
 
-[**Python DSL** <small>Describe work in Python</small>](user/guide/dsl.md)
+[**Python DSL** <small>Describe the work</small>](user/guide/dsl.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-group" markdown="1">
 
@@ -62,9 +64,13 @@ hide:
 
 </div>
 
+</div>
+
 <div class="pt-stage pt-ir" markdown="1">
 
-[**IR** <small>Represent the program</small>](user/guide/ir.md)
+[**IR** <small>Model the program</small>](user/guide/ir.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-group" markdown="1">
 
@@ -101,9 +107,13 @@ hide:
 
 </div>
 
+</div>
+
 <div class="pt-stage pt-passes" markdown="1">
 
-[**Passes** <small>Transform and optimize IR</small>](user/guide/passes.md)
+[**Passes** <small>Optimize the IR</small>](user/guide/passes.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-pipeline" markdown="1">
 
@@ -156,9 +166,13 @@ hide:
 
 </div>
 
+</div>
+
 <div class="pt-stage pt-cg" markdown="1">
 
-[**CodeGen** <small>Emit two kinds of code</small>](user/guide/codegen.md)
+[**CodeGen** <small>Emit target code</small>](user/guide/codegen.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-branch" markdown="1">
 
@@ -184,9 +198,11 @@ hide:
 
 </div>
 
-<div class="pt-artifact" markdown="1">
+<div class="pt-group pt-artifact" markdown="1">
 
-[kernel_config.py](user/guide/cg-artifacts.md)
+[Artifacts](user/guide/cg-artifacts.md)
+
+[kernel_config.py](user/guide/cg-artifacts.md#kernel_configpy)
 [CompiledProgram](user/guide/cg-artifacts.md#compiledprogram)
 
 </div>
@@ -199,6 +215,8 @@ hide:
 [SIMT lowering](user/guide/cg-extensions.md#simt-lowering)
 [External C++](user/guide/cg-extensions.md#external-kernels)
 [Kernel ABI](user/guide/cg-extensions.md#kernel-abi)
+
+</div>
 
 </div>
 

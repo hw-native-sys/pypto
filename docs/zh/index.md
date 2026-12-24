@@ -21,7 +21,9 @@ hide:
 
 <div class="pt-stage pt-dsl" markdown="1">
 
-[**Python DSL** <small>用 Python 写计算和任务</small>](user/guide/dsl.md)
+[**Python DSL** <small>定义计算和任务</small>](user/guide/dsl.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-group" markdown="1">
 
@@ -62,9 +64,13 @@ hide:
 
 </div>
 
+</div>
+
 <div class="pt-stage pt-ir" markdown="1">
 
-[**IR** <small>用中间表示记录程序</small>](user/guide/ir.md)
+[**IR** <small>表示程序结构与语义</small>](user/guide/ir.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-group" markdown="1">
 
@@ -101,9 +107,13 @@ hide:
 
 </div>
 
+</div>
+
 <div class="pt-stage pt-passes" markdown="1">
 
-[**Pass 优化** <small>逐步改写 IR，适配硬件</small>](user/guide/passes.md)
+[**Pass 优化** <small>改写 IR 并适配硬件</small>](user/guide/passes.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-pipeline" markdown="1">
 
@@ -156,9 +166,13 @@ hide:
 
 </div>
 
+</div>
+
 <div class="pt-stage pt-cg" markdown="1">
 
-[**CodeGen** <small>生成编排代码和核函数</small>](user/guide/codegen.md)
+[**CodeGen** <small>生成编排与核函数</small>](user/guide/codegen.md)
+
+<div class="pt-modules" markdown="1">
 
 <div class="pt-branch" markdown="1">
 
@@ -184,9 +198,11 @@ hide:
 
 </div>
 
-<div class="pt-artifact" markdown="1">
+<div class="pt-group pt-artifact" markdown="1">
 
-[kernel_config.py](user/guide/cg-artifacts.md)
+[编译产物](user/guide/cg-artifacts.md)
+
+[kernel_config.py](user/guide/cg-artifacts.md#kernel_configpy)
 [CompiledProgram](user/guide/cg-artifacts.md#compiledprogram)
 
 </div>
@@ -199,6 +215,8 @@ hide:
 [SIMT 降级](user/guide/cg-extensions.md#simt-降级)
 [外部核函数](user/guide/cg-extensions.md#外部核函数)
 [核函数 ABI](user/guide/cg-extensions.md#核函数-abi)
+
+</div>
 
 </div>
 
