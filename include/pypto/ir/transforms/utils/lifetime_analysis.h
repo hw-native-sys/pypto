@@ -56,6 +56,23 @@ struct LifetimeAnalysisResult {
   // must keep the legacy whole-buffer layout: subdividing other groups could
   // otherwise make an unsafe program reach codegen instead of overflowing.
   std::set<const Var*> subrange_unsafe_groups;
+  // Add to a statement's definition point to obtain the order with every if's
+  // else arm visited first. Points beyond the vector have zero displacement.
+  std::vector<int> else_first_offsets;
+  // Keep the two branch orders together for each declared value. A join
+  // starts at its post-body boundary and participates only as a reader.
+  struct DeclaredRead {
+    int point;
+    int reverse;
+    VarPtr view;
+  };
+  struct DeclaredValue {
+    VarPtr writer;
+    std::pair<int, int> definition;
+    bool is_write;
+    std::vector<DeclaredRead> uses;
+  };
+  std::map<const Var*, DeclaredValue> declared_uses;
 };
 
 /**

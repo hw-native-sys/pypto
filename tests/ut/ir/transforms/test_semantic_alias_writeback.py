@@ -18,8 +18,10 @@ reuse or address placement.
 
 from math import prod
 
+import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes
+from pypto.backend import BackendType
 
 from .storage_test_utils import without_call_memrefs
 
@@ -265,6 +267,85 @@ def test_first_input_assemble_alias_retains_full_destination_window(stale_result
     _assert_writeback_result_and_views_follow_destination(
         "tile.assemble", "tile_assemble", False, stale_result
     )
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("after_write", [False, True])
+def test_declared_writeback_view_lifetime(ascend_backend, planner, after_write):
+    """A writeback creates a new value. The later view still needs its bytes."""
+    source = """
+@pl.program
+class Writeback:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, a: pl.Tensor[[8, 32], pl.FP32], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]):
+        x: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(a, [0, 0], [8, 32])
+        src = pl.load(a, [0, 0], [4, 32], target_memory=pl.Mem.Vec)
+        updated = pl.tile.assemble(x, src, [4, 0])
+        view = pl.tile.slice(updated, [4, 32], [4, 0])
+        y: pl.Tile[[8, 32], pl.FP32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(a, [0, 0], [8, 32])
+        pl.store(view, [0, 0], out)
+        pl.store(y, [0, 0], out)
+"""
+    if not after_write:
+        # Move the read before y to allow the next independent writer.
+        use = "        pl.store(view, [0, 0], out)\n"
+        source = source.replace(use, "").replace("        y: pl.Tile", use + "        y: pl.Tile")
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(pl.parse_program(source)))
+        if after_write:
+            with pytest.raises(ValueError, match=r"updated.*y.*same slot.*ping"):
+                if planner == passes.MemoryPlanner.PYPTO:
+                    passes.memory_reuse()(prepared)
+                else:
+                    passes.allocate_memory_addr()(prepared)
+            return
+        if planner == passes.MemoryPlanner.PYPTO:
+            prepared = passes.memory_reuse()(prepared)
+        placed = passes.allocate_memory_addr()(prepared)
+        function = placed.get_function("main")
+        assert function is not None
+        refs = {
+            stmt.var.name_hint: stmt.var.type.memref
+            for stmt in ir.flatten_to_stmts(function.body)
+            if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.var.type, ir.TileType)
+        }
+
+        def offset(name: str) -> int:
+            ref = refs[name]
+            assert ref is not None and isinstance(ref.byte_offset_, ir.ConstInt)
+            return ref.byte_offset_.value
+
+        assert offset("updated") == offset("y")
+        assert offset("view") == offset("updated") + 512
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_nonzero_writeback_operand_lifetime(ascend_backend, planner):
+    """squeeze_store_status writes operand 1, while operand 0 remains independent."""
+    source = """
+@pl.program
+class Status:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, a: pl.Tensor[[8], pl.UINT32]):
+        dst = pl.tile.create([64], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+        status: pl.Tile[[8], pl.UINT32, pl.MemRef("ping"), pl.Mem.Vec] = (
+            pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+        )
+        with pl.reg_scope():
+            state = pl.reg.squeeze_store_init(dst)
+            flushed = pl.reg.squeeze_store_flush(state, dst)
+            stored = pl.reg.squeeze_store_status(flushed, status)
+        y: pl.Tile[[8], pl.UINT32, pl.MemRef("ping"), pl.Mem.Vec] = pl.load(a, [0], [8])
+        word = pl.tile.read(stored, [0])
+"""
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(pl.parse_program(source)))
+        with pytest.raises(ValueError, match=r"stored.*y.*same slot.*ping"):
+            if planner == passes.MemoryPlanner.PYPTO:
+                passes.memory_reuse()(prepared)
+            else:
+                passes.allocate_memory_addr()(prepared)
 
 
 def _tensor_loop_program(

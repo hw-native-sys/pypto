@@ -25,6 +25,8 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir {
@@ -42,7 +44,9 @@ class BufferViewAnalysis : public IRVisitor {
     std::optional<std::array<int64_t, 2>> offsets = std::array<int64_t, 2>{0, 0};
   };
 
-  explicit BufferViewAnalysis(const StmtPtr& body) { VisitStmt(body); }
+  explicit BufferViewAnalysis(const StmtPtr& body, bool follow_joins = false) : follow_joins_(follow_joins) {
+    VisitStmt(body);
+  }
 
   View Get(const ExprPtr& value) const {
     const auto var = AsVarLike(value);
@@ -67,6 +71,52 @@ class BufferViewAnalysis : public IRVisitor {
  protected:
   void VisitVarLike_(const VarPtr&) override {}
   void VisitExpr_(const IterArgPtr&) override {}
+
+  // Declared alias checking needs the inherited pitch when both paths
+  // forward the same view. A join that copies into a different buffer has
+  // its own layout, so do not infer a view from just one of its inputs.
+  void VisitStmt_(const IfStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    if (!follow_joins_ || !op->then_body_ || !op->else_body_ ||
+        op->then_body_->yield_values_.size() < op->return_vars_.size() ||
+        op->else_body_->yield_values_.size() < op->return_vars_.size())
+      return;
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto& left = op->then_body_->yield_values_[i];
+      const auto& right = op->else_body_->yield_values_[i];
+      const auto& result = op->return_vars_[i];
+      if (!SameWindowStorage(left, result) || !SameWindowStorage(right, result)) continue;
+      auto a = Get(left);
+      const auto b = Get(right);
+      if (!a.window || !b.window || a.row_bytes != b.row_bytes) continue;
+      // The physical address and pitch agree even if the two arms loaded
+      // independent roots. Do not retain one arm's source provenance.
+      if (left != right && (!a.root || a.root != b.root || !a.offsets || a.offsets != b.offsets)) {
+        a.root.reset();
+        a.slice.reset();
+        a.offsets.reset();
+      }
+      views_[result.get()] = a;
+    }
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (follow_joins_ && op->body_ && op->body_->yield_values_.size() >= op->iter_args_.size() &&
+        op->return_vars_.size() >= op->iter_args_.size()) {
+      for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+        const auto& arg = op->iter_args_[i];
+        const auto& yielded = op->body_->yield_values_[i];
+        if (!arg || !arg->initValue_ || (yielded != arg && yielded != arg->initValue_) ||
+            !SameWindowStorage(arg->initValue_, arg) ||
+            !SameWindowStorage(arg->initValue_, op->return_vars_[i]) || !IsWindow(arg->initValue_))
+          continue;
+        const auto view = Get(arg->initValue_);
+        views_[arg.get()] = view;
+        views_[op->return_vars_[i].get()] = view;
+      }
+    }
+    IRVisitor::VisitLoopStmt_(op);
+  }
 
   void VisitStmt_(const AssignStmtPtr& assign) override {
     if (!As<TileType>(assign->var_->GetType())) return;
@@ -97,12 +147,28 @@ class BufferViewAnalysis : public IRVisitor {
         if (!HasDenseRowPitch(call->args_[0])) view.row_bytes = std::nullopt;
       } else if (IsOp(call, "tile.set_validshape")) {
         view = Get(call->args_[0]);
+      } else if (follow_joins_) {
+        const auto source = op_predicates::GetBufferAliasSource(call);
+        if (SameWindowStorage(source, assign->var_)) view = Get(source);
       }
     }
     views_.emplace(assign->var_.get(), view);
   }
 
  private:
+  static bool SameWindowStorage(const ExprPtr& first, const ExprPtr& second) {
+    if (!first || !second) return false;
+    const auto a = As<TileType>(first->GetType());
+    const auto b = As<TileType>(second->GetType());
+    if (!a || !b || a->dtype_ != b->dtype_ || a->shape_.size() != b->shape_.size()) return false;
+    for (size_t i = 0; i < a->shape_.size(); ++i) {
+      if (!AreExprsEqual(a->shape_[i], b->shape_[i])) return false;
+    }
+    const auto x = GetTypeMemRef(a).value_or(nullptr);
+    const auto y = GetTypeMemRef(b).value_or(nullptr);
+    return x && y && CompareBaseAddress(x, y) == AddressRelation::kSame;
+  }
+
   static std::optional<int64_t> PhysicalRowBytes(const TileTypePtr& tile) {
     if (!tile || tile->shape_.size() != 2) return std::nullopt;
     const auto cols = As<ConstInt>(tile->shape_[1]);
@@ -114,6 +180,7 @@ class BufferViewAnalysis : public IRVisitor {
     return cols->value_ * bytes;
   }
 
+  bool follow_joins_;
   std::unordered_map<const Var*, View> views_;
 };
 

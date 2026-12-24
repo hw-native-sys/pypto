@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -32,14 +33,18 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/memory_reuse/internal.h"
+#include "src/ir/transforms/memory_reuse/storage.h"
 
 namespace pypto {
 namespace ir {
@@ -50,12 +55,24 @@ namespace {
  */
 class VarUseCollector : public IRVisitor {
  public:
+  explicit VarUseCollector(bool follow_initializers = true) : follow_initializers_(follow_initializers) {}
   std::set<VarPtr> used_vars;
+
+  void VisitExpr_(const IterArgPtr& arg) override {
+    if (follow_initializers_) {
+      IRVisitor::VisitExpr_(arg);
+    } else {
+      VisitVarLike_(arg);
+    }
+  }
 
   void VisitVarLike_(const VarPtr& var) override {
     used_vars.insert(var);
     IRVisitor::VisitVarLike_(var);
   }
+
+ private:
+  bool follow_initializers_;
 };
 
 /**
@@ -83,6 +100,8 @@ class LifetimeAnalyzer : public IRVisitor {
     // var may belong to several families (e.g. a source yielded at >1 slot)
     // without those families merging, so we store a *set* of ids per var.
     std::map<const Var*, std::set<int>> phi_family_ids;
+    std::vector<int> else_first_offsets;
+    std::map<const Var*, LifetimeAnalysisResult::DeclaredValue> declared_uses;
   };
 
   Result Analyze(const StmtPtr& func_body, const std::vector<VarPtr>& entry_vars = {}) {
@@ -116,20 +135,28 @@ class LifetimeAnalyzer : public IRVisitor {
     for (const auto& [phi, sources] : phi_local_sources_) {
       const auto last_use = var_raw_last_use_.find(phi);
       if (last_use == var_raw_last_use_.end()) continue;
-      for (const auto& source : sources) RecordRawUse(source, last_use->second);
+      for (const auto& source : sources) {
+        RecordRawUse(source, last_use->second);
+      }
     }
 
     // Keep Scaling live through function completion for asynchronous TPUSH control reads.
     for (const auto& var : ordered_defs_) {
       auto tile = As<TileType>(var->GetType());
-      if (tile && tile->memory_space_ == MemorySpace::Scaling) RecordRawUse(var, current_order_);
+      if (tile && tile->memory_space_ == MemorySpace::Scaling) {
+        RecordRawUse(var, current_order_);
+        if (!declared_bases_.empty()) RecordDeclaredUse(var, current_order_);
+      }
     }
 
     // Phase 2: Apply loop-aware lifetime extension
     auto effective_last_use = ComputeEffectiveLastUse();
 
-    return {std::move(ordered_defs_), std::move(var_def_order_), std::move(effective_last_use),
-            std::move(var_def_stmt_), std::move(var_family_ids_)};
+    std::partial_sum(branch_deltas_.begin(), branch_deltas_.end(), branch_deltas_.begin());
+    auto declared_uses = FinishDeclaredUses();
+    return {std::move(ordered_defs_), std::move(var_def_order_),  std::move(effective_last_use),
+            std::move(var_def_stmt_), std::move(var_family_ids_), std::move(branch_deltas_),
+            std::move(declared_uses)};
   }
 
  protected:
@@ -148,6 +175,7 @@ class LifetimeAnalyzer : public IRVisitor {
   // Leaf statements: assign order + collect defs/uses
   void VisitStmt_(const AssignStmtPtr& op) override {
     int order = current_order_++;
+    if (auto base = GetExplicitAllocBase(op)) declared_bases_.insert(base.get());
     if (const auto tuple = tuple_results_.Get(op->var_)) {
       // Native multi-result writes happen together at the call, even when a
       // projection is delayed or unread. Never start a lifetime at projection.
@@ -165,6 +193,7 @@ class LifetimeAnalyzer : public IRVisitor {
       var_def_order_[op->var_] = order;
       var_def_stmt_[op->var_] = op;
     }
+    if (tile_type && !declared_bases_.empty()) TrackDeclaredValue(op);
 
     // Collect variable uses from value expression (for ALL AssignStmt)
     CollectUsesFromExpr(op->value_, order);
@@ -205,14 +234,26 @@ class LifetimeAnalyzer : public IRVisitor {
     // Visit then body first, else body second (sequential ordering), recording
     // each branch's order range so we can tell branch-local yield-sources apart.
     int then_start = current_order_;
+    const int initial_shift = BranchDelta(then_start);
     VisitControlFlowBody(op->then_body_);
+    ClipBranchTransferReads(op->then_body_);
     int then_end = current_order_ - 1;
     int else_start = -1;
     int else_end = -1;
     if (op->HasElse()) {
       else_start = current_order_;
       VisitControlFlowBody(op->else_body_);
+      ClipBranchTransferReads(op->else_body_);
       else_end = current_order_ - 1;
+      // Swapping the arms shifts each then point by the else length and each
+      // else point back by the then length. Range updates compose for nested
+      // branches; the prefix sum in Analyze recovers all offsets in one pass.
+      const int then_size = else_start - then_start;
+      const int else_size = current_order_ - else_start;
+      branch_deltas_.resize(current_order_ + 1);
+      branch_deltas_[then_start] += else_size;
+      branch_deltas_[else_start] -= then_size + else_size;
+      branch_deltas_[current_order_] += then_size;
     }
 
     // An scf.if return_var (phi) is NOT itself a tracked def -- it is materialized
@@ -249,6 +290,7 @@ class LifetimeAnalyzer : public IRVisitor {
       };
       auto then_carrier = yield_carrier(then_yield);
       auto else_carrier = yield_carrier(else_yield);
+      TrackDeclaredJoin(rv, then_start, initial_shift);
       if (then_carrier && then_carrier == else_carrier) {
         // Both arms forward existing storage. Preserve that owner without
         // granting the outside value a branch-local sharing exemption.
@@ -294,7 +336,8 @@ class LifetimeAnalyzer : public IRVisitor {
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
     const auto while_loop = As<WhileStmt>(op);
     ProcessLoopBody(op->iter_args_, op->return_vars_, op->body_,
-                    while_loop ? while_loop->condition_ : nullptr);
+                    while_loop ? while_loop->condition_ : nullptr,
+                    !declared_bases_.empty() && memory_reuse::LoopMayExecute(op, true));
   }
 
  private:
@@ -306,6 +349,33 @@ class LifetimeAnalyzer : public IRVisitor {
     int end_order;
   };
   std::vector<LoopBoundary> loop_scopes_;
+
+  // Keep the original value identities for declared writes only. An alias
+  // names one writer, never every value sharing that writer's allocation.
+  std::set<const Var*> declared_bases_;
+  std::map<VarPtr, VarPtr> declared_origins_;
+  // A carry observes a fresh value at each loop entry. Its use still checks
+  // later writes in that iteration, but cannot extend the initializer through
+  // the backedge as an invariant read would.
+  struct Carry {
+    VarPtr owner;
+    size_t first_inner_loop;
+  };
+  std::map<VarPtr, Carry> declared_carries_;
+  struct DeclaredUse {
+    int point;
+    std::optional<size_t> loop;
+    VarPtr view;
+  };
+  struct RepeatingLoop {
+    int start;
+    int end;
+    int local_shift;
+  };
+  std::map<VarPtr, std::vector<DeclaredUse>> declared_uses_;
+  std::map<VarPtr, RepeatingLoop> declared_joins_;
+  std::vector<RepeatingLoop> repeating_loops_;
+  std::vector<size_t> active_loops_;
 
   // Variable tracking (Phase 1)
   std::vector<VarPtr> ordered_defs_;
@@ -324,6 +394,7 @@ class LifetimeAnalyzer : public IRVisitor {
   // Per-slot phi families: var -> set of family ids (see VisitStmt_(IfStmtPtr)).
   std::map<const Var*, std::set<int>> var_family_ids_;
   int next_family_id_ = 0;
+  std::vector<int> branch_deltas_;
 
   // scf.if phi return_var -> terminal tracked tiles from its branch-local
   // yields. Phi and carry bindings themselves have no allocation interval.
@@ -336,6 +407,13 @@ class LifetimeAnalyzer : public IRVisitor {
     for (const auto& var : collector.used_vars) {
       RecordRawUse(var, use_order);
     }
+    if (!declared_bases_.empty()) {
+      // An IterArg read observes the current value. The initializer is read
+      // separately at loop entry, not again on every carried use.
+      VarUseCollector direct(false);
+      direct.VisitExpr(expr);
+      for (const auto& var : direct.used_vars) RecordDeclaredUse(var, use_order);
+    }
   }
 
   void CollectUsesFromValues(const std::vector<ExprPtr>& values) {
@@ -346,7 +424,7 @@ class LifetimeAnalyzer : public IRVisitor {
   }
 
   void ProcessLoopBody(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars,
-                       const ControlFlowBodyPtr& body, const ExprPtr& condition = nullptr) {
+                       const ControlFlowBodyPtr& body, const ExprPtr& condition, bool repeats) {
     for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
       if (iter_arg->initValue_) {
@@ -359,13 +437,186 @@ class LifetimeAnalyzer : public IRVisitor {
       }
       storage_carriers_[iter_arg] = carrier;
       if (i < return_vars.size()) storage_carriers_[return_vars[i]] = carrier;
+      if (!declared_bases_.empty()) {
+        auto owner = DeclaredOrigin(AsVarLike(iter_arg->initValue_));
+        const auto previous = declared_carries_.find(owner);
+        if (previous != declared_carries_.end()) owner = previous->second.owner;
+        // Nested loops may begin at the same statement. Distinguish their
+        // backedges by lexical scope, not the first statement number.
+        declared_carries_[iter_arg] = {owner, repeating_loops_.size() + (repeats ? 1 : 0)};
+      }
     }
     int loop_start = current_order_;
+    const int initial_shift = BranchDelta(loop_start);
+    const size_t loop_index = repeating_loops_.size();
+    if (repeats) {
+      active_loops_.push_back(loop_index);
+      repeating_loops_.push_back({loop_start, 0, 0});
+    }
     // A while condition observes the carry at the loop header on each trip.
     CollectUsesFromExpr(condition, loop_start);
     VisitControlFlowBody(body);
+    if (repeats) {
+      active_loops_.pop_back();
+      repeating_loops_[loop_index] = {loop_start, current_order_, BranchDelta(loop_start) - initial_shift};
+    }
+    if (!declared_bases_.empty()) {
+      for (const auto& result : return_vars) TrackDeclaredJoin(result, loop_start, initial_shift);
+    }
     int loop_end = current_order_ - 1;
     loop_scopes_.push_back({loop_start, loop_end});
+  }
+
+  int BranchDelta(int point) const {
+    return static_cast<size_t>(point) < branch_deltas_.size() ? branch_deltas_[point] : 0;
+  }
+
+  VarPtr DeclaredOrigin(const VarPtr& var) const {
+    const auto it = declared_origins_.find(var);
+    return it == declared_origins_.end() ? var : it->second;
+  }
+
+  // A yield may still require a transfer into the result's physical slot.
+  // Anchor uses at the join and never treat the join itself as a new write.
+  // This is independent of whether YieldFixup has already materialized it.
+  void TrackDeclaredJoin(const VarPtr& result, int start, int initial_shift) {
+    if (declared_bases_.empty()) return;
+    const auto tile = GetTileTypeWithMemRef(result->GetType());
+    if (!tile || !declared_bases_.count(GetDefinedMemRef(tile)->base_.get())) return;
+    declared_joins_[result] = {start, current_order_, BranchDelta(start) - initial_shift};
+  }
+
+  // YieldFixup may copy overlapping sibling slices separately. When all
+  // copies in a terminal run read unchanged source bytes and agree on every
+  // overlapping destination byte, the yield observes the same value as
+  // immediately after its own copy. Keep all actual writes and source reads.
+  void ClipBranchTransferReads(const ControlFlowBodyPtr& body) {
+    if (declared_bases_.empty() || body->yield_values_.empty()) return;
+    std::set<VarPtr> yielded;
+    for (const auto& value : body->yield_values_) yielded.insert(AsVarLike(value));
+    const auto& stmts = body->stmts_->stmts_;
+    using Slot = std::pair<const Var*, int64_t>;
+    const auto static_slot = [](const MemRefPtr& ref) -> std::optional<Slot> {
+      if (ref->slot_count_ == 1) return Slot{ref->base_.get(), 0};
+      const auto slot = ref->slot_index_ ? As<ConstInt>(*ref->slot_index_) : nullptr;
+      if (!slot) return std::nullopt;
+      return Slot{ref->base_.get(), slot->value_};
+    };
+    std::map<Slot, std::pair<VarPtr, VarPtr>> last_copies;
+    std::map<Slot, int> next_write;
+    for (auto it = stmts.rbegin(); it != stmts.rend(); ++it) {
+      const auto assign = As<AssignStmt>(*it);
+      if (!assign || !yielded.count(assign->var_)) break;
+      const auto call = As<Call>(assign->value_);
+      if (!call || !IsOp(call, "tile.move") || call->args_.size() != 1 || call->kwargs_.size() != 1) break;
+      const auto source = AsVarLike(call->args_[0]);
+      const auto src = source ? GetTileTypeWithMemRef(source->GetType()) : nullptr;
+      const auto dst = GetTileTypeWithMemRef(assign->var_->GetType());
+      if (!memory_reuse::SameKnownTileMemorySpace(src, dst) || src->GetMemorySpace() != MemorySpace::Vec ||
+          src->dtype_ != dst->dtype_)
+        break;
+      const auto before = tile_view_semantics::GetEffectiveTileView(*src);
+      const auto after = tile_view_semantics::GetEffectiveTileView(*dst);
+      if (before.blayout != TileLayout::row_major || before.slayout != TileLayout::none_box ||
+          before.blayout != after.blayout || before.slayout != after.slayout)
+        break;
+      const auto from = GetDefinedMemRef(src);
+      const auto to = GetDefinedMemRef(dst);
+      if (!declared_bases_.count(to->base_.get())) break;
+      const auto input = static_slot(from);
+      const auto output = static_slot(to);
+      if (!input || !output || input == output) break;
+      const auto [last, inserted] = last_copies.try_emplace(*output, source, assign->var_);
+      next_write[*output] = var_def_order_.at(assign->var_);
+      if (inserted) continue;
+      const auto& [last_source, last_target] = last->second;
+      // Another group may write the source slot after its final reader,
+      // as in a swap with one side saved in a scratch allocation.
+      const auto clobber = next_write.find(*input);
+      if (clobber != next_write.end() && clobber->second < var_def_order_.at(last_target)) break;
+      if (!memory_reuse::CopiesAgreeOnOverlap(source, assign->var_, last_source, last_target)) break;
+      const auto found = declared_uses_.find(assign->var_);
+      if (found == declared_uses_.end() || found->second.empty()) break;
+      for (auto use = found->second.rbegin(); use != found->second.rend(); ++use) {
+        if (use->point != current_order_ - 1 || use->view != assign->var_) break;
+        use->point = var_def_order_.at(assign->var_) + 1;
+      }
+    }
+  }
+
+  void TrackDeclaredValue(const AssignStmtPtr& stmt) {
+    const auto tile = GetTileTypeWithMemRef(stmt->var_->GetType());
+    if (!tile || !declared_bases_.count(GetDefinedMemRef(tile)->base_.get())) return;
+    const auto source = AsVarLike(op_predicates::GetBufferAliasSource(stmt->value_));
+    if (!source) {
+      declared_uses_.try_emplace(stmt->var_);
+      return;
+    }
+    // A writeback has the source's storage but creates a new logical value.
+    // Its subsequent users must not keep the previous write alive.
+    if (const auto call = As<Call>(stmt->value_)) {
+      const auto index = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size()).value_or(0);
+      const auto& entry = OpRegistry::GetInstance().GetEntry(call->op_->name_);
+      if (ArgEffectWrites(entry.GetArgEffect(index, call->kwargs_))) {
+        declared_uses_.try_emplace(stmt->var_);
+        return;
+      }
+    }
+    declared_origins_[stmt->var_] = DeclaredOrigin(source);
+  }
+
+  void RecordDeclaredUse(const VarPtr& var, int point) {
+    auto owner = DeclaredOrigin(var);
+    const auto carry = declared_carries_.find(owner);
+    if (carry != declared_carries_.end()) owner = carry->second.owner;
+    if (!owner) return;
+    const auto tile = GetTileTypeWithMemRef(owner->GetType());
+    if (!tile || !declared_bases_.count(GetDefinedMemRef(tile)->base_.get())) return;
+    const auto join = declared_joins_.find(owner);
+    const auto def = var_def_order_.find(owner);
+    if (def == var_def_order_.end() && join == declared_joins_.end()) return;
+    // The earliest active repeating loop starting after this write encloses
+    // every later active loop. Its post-body boundary is the largest end.
+    const int definition = join == declared_joins_.end() ? def->second : join->second.end - 1;
+    const auto loop =
+        carry == declared_carries_.end()
+            ? std::upper_bound(active_loops_.begin(), active_loops_.end(), definition,
+                               [&](int point, size_t id) { return point < repeating_loops_[id].start; })
+            : std::lower_bound(active_loops_.begin(), active_loops_.end(), carry->second.first_inner_loop);
+    const auto index = loop == active_loops_.end() ? std::nullopt : std::make_optional(*loop);
+    declared_uses_[owner].push_back({point, index, var});
+  }
+
+  std::map<const Var*, LifetimeAnalysisResult::DeclaredValue> FinishDeclaredUses() const {
+    std::map<const Var*, LifetimeAnalysisResult::DeclaredValue> result;
+    for (const auto& [writer, uses] : declared_uses_) {
+      auto& value = result[writer.get()];
+      value.writer = writer;
+      const auto join = declared_joins_.find(writer);
+      value.is_write = join == declared_joins_.end();
+      if (value.is_write) {
+        const int point = var_def_order_.at(writer);
+        const auto tile = As<TileType>(writer->GetType());
+        const int shift = tile->memory_space_ == MemorySpace::Scaling ? 0 : BranchDelta(point);
+        value.definition = {point, point + shift};
+      } else {
+        const auto& region = join->second;
+        const int last = region.end - 1;
+        value.definition = {last, last + BranchDelta(region.start) - region.local_shift};
+      }
+      auto& ends = value.uses;
+      for (const auto& use : uses) {
+        if (!use.loop) {
+          ends.push_back({use.point, use.point + BranchDelta(use.point), use.view});
+          continue;
+        }
+        // The end is exclusive. Remove shifts introduced inside the loop
+        // itself, leaving only the enclosing branches' displacement.
+        const auto& loop = repeating_loops_[*use.loop];
+        ends.push_back({loop.end, loop.end + BranchDelta(loop.start) - loop.local_shift, use.view});
+      }
+    }
+    return result;
   }
 
   [[nodiscard]] VarPtr ResolveStorageCarrier(const VarPtr& var) const {
@@ -607,7 +858,9 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
           std::move(var_liveness),
           std::move(pipeline_membership),
           std::move(pipeline_load_tiles),
-          std::move(subrange_unsafe_groups)};
+          std::move(subrange_unsafe_groups),
+          std::move(result.else_first_offsets),
+          std::move(result.declared_uses)};
 }
 
 }  // namespace
