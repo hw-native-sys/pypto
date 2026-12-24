@@ -263,7 +263,9 @@ pipeline-slot 元数据）的变量渲染成同一个 `tile_buf` handle，因此
   匹配、两个 yield 的窗口及当前绑定一致，以及句柄定义支配（dominance）当前 if。
   若先前的合并选择了新的支配句柄，后续合并使用两个 yield 当前共同绑定的句柄，
   即使身份映射仍指向此前被拒绝的兄弟分支句柄。
-  不同分支窗口沿用原有处理。
+  当 then 分支两次 yield 同一个 Vec 值时，两个结果最初都继承该值的窗口。
+  如果另一分支提供不同的值，该 pass 会在代码生成前分离冲突的目标窗口。
+  其他分支窗口不同的情况仍由代码生成阶段决定是否复制。
 - accumulator-phi 规范化会在 lifetime planning 之前对所有 memory planner 运行。
   legacy `PYPTO` 路径在机会性 reuse 之后会再运行一次，因为 reuse 可能引入新的
   carry/phi mismatch。

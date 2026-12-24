@@ -344,7 +344,10 @@ physical address for ptoas `PlanMemory`. See
   both yields' window and current binding, and scope dominance. If an earlier
   merge selected a new dominating handle, later merges use that common yielded
   binding even when the identity map still names a rejected sibling handle.
-  Distinct branch windows keep their existing handling.
+  When the then arm yields one Vec value twice, both results initially inherit
+  its window. If the other arm supplies different values, the pass separates
+  conflicting destinations before codegen. Ordinary divergent joins still
+  leave the choice of branch copies to codegen.
 - Accumulator-phi normalization runs for every memory planner before lifetime
   planning. The legacy `PYPTO` path repeats it after opportunistic reuse because
   reuse can introduce a fresh carry/phi mismatch.

@@ -740,7 +740,9 @@ class Repeated:
         for stmt in arm.stmts.stmts
         if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
     ]
-    assert sum(isinstance(stmt.value, ir.Call) and stmt.value.op.name == _MOVE for stmt in assignments) == 3
+    # Conditional-overwrite coalescing reuses a's buffer directly for one mapping,
+    # leaving 2 moves for the remaining displaced mapping across both arms.
+    assert sum(isinstance(stmt.value, ir.Call) and stmt.value.op.name == _MOVE for stmt in assignments) == 2
     for stmt in assignments:
         ref = _memref(stmt.var)
         assert isinstance(ref.byte_offset_, ir.ConstInt)
