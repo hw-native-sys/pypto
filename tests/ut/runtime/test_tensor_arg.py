@@ -32,7 +32,7 @@ from pypto.ir.param_info import ParamInfo
 from pypto.pypto_core import DataType as PyPTOType
 from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime import DeviceTensor
-from pypto.runtime.distributed_args import bind_tensor_arrays
+from pypto.runtime.distributed_args import _HostImports, bind_tensor_arrays
 from pypto.runtime.distributed_runner import DistributedWorker
 
 # ``task_interface`` eagerly imports the optional ``simpler`` runtime package;
@@ -645,7 +645,36 @@ def test_host_read_controls_dispatch_from_a_strided_descriptor(dim_name):
             assert ranks == [1 - r for r in range(count)]
 
 
-def test_host_assemble_maps_strided_aliases_without_setup():
+def test_host_imports_evict_rotated_inputs_and_reset_after_failure(prepared_host_worker):
+    info = ParamInfo("x", ParamDirection.In, [4], PyPTOType.FP32)
+    inputs = [torch.zeros(8).share_memory_() for _ in range(2)]
+    bind = prepared_host_worker._bind_prepared_dispatch_arg
+    first = bind(info, inputs[0][:4])
+    alias = bind(info, inputs[0][1::2])
+    second = bind(info, inputs[1][:4])
+    imports = _HostImports()
+    with imports:
+        mapped = imports.materialize(first.buffer)
+    with imports:
+        assert imports.materialize(alias.buffer) is mapped
+    with imports:
+        imports.materialize(second.buffer)
+    with pytest.raises(KeyError):
+        imports.require(first.buffer.identity)
+    with pytest.raises(RuntimeError, match="orch failed"), imports:
+        imports.materialize(second.buffer)
+        raise RuntimeError("orch failed")
+    with pytest.raises(KeyError):
+        imports.require(second.buffer.identity)
+    with imports:
+        imports.materialize(first.buffer)
+    imports.close()
+    with pytest.raises(KeyError):
+        imports.require(first.buffer.identity)
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_host_assemble_maps_strided_aliases_without_setup(prepared):
     import pypto.language as pl  # noqa: PLC0415
     from pypto import codegen  # noqa: PLC0415
     from simpler.buffer import (  # noqa: PLC0415
@@ -667,10 +696,13 @@ def test_host_assemble_maps_strided_aliases_without_setup():
     assert "simpler_setup" not in source and "pypto.runtime" not in source
     assert source.count("ImportRegistry(ImportContext(") == 1
 
+    imports = _HostImports() if prepared else None
+
     def run(x, out):
-        module["host"](
-            None, None, None, tensors={"x": x, "out": out}, callables={}, sub_ids={}, _keep=[], world_size=1
-        )
+        tensors = {"x": x, "out": out}
+        if imports is not None:
+            tensors[".host_imports"] = imports
+        module["host"](None, None, None, tensors=tensors, callables={}, sub_ids={}, _keep=[], world_size=1)
 
     storage = create_host_shared_buffer(8 * 8 * 4 + 1, mint_owner_instance_id(), 1)
     try:
@@ -680,6 +712,10 @@ def test_host_assemble_maps_strided_aliases_without_setup():
         with patch.dict("sys.modules", {"simpler_setup": None, "simpler_setup.torch_interop": None}):
             exec(source, module)
             run(wire[:2, 1::2], wire[3:7])
+            if imports is not None:
+                # Named storage can be unlinked independently between calls.
+                with pytest.raises(KeyError):
+                    imports.require(wire.buffer.identity)
             device = wrap_device_malloc(1, 32, mint_owner_instance_id(), 2)
             with pytest.raises(ValueError, match="requires a HOST tensor"):
                 run(device.tensor((2, 4), DataType.FLOAT32), wire[3:7])
@@ -696,6 +732,8 @@ def test_host_assemble_maps_strided_aliases_without_setup():
                 torch.frombuffer(raw, dtype=torch.float32, count=64).view(8, 8), expected
             )
     finally:
+        if imports is not None:
+            imports.close()
         storage.close()
 
 

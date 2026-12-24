@@ -3116,7 +3116,7 @@ def test_materialized_scope_splits_when_buffers_gain_distinct_engines(ascend_bac
     assert code.count('workspace_engines=("urma",)') == 1
 
 
-def _host_spmd_source(program):
+def _host_spmd_source(program, *, host_read=False):
     """Exercise the wrapper transformations before the distributed late passes."""
     program = passes.convert_to_ssa()(program)
     program = passes.flatten_call_expr()(program)
@@ -3126,8 +3126,218 @@ def _host_spmd_source(program):
     ir.assert_structural_equal(program, pl.parse(ir.python_print(program, format=False)))
     source = _lower(program)
     compile(source, "host_spmd.py", "exec")
-    assert "make_tensor_arg" not in source and "torch" not in source and "pypto.runtime" not in source
+    assert "make_tensor_arg" not in source and "pypto.runtime" not in source
+    assert ("torch" in source) == host_read
     return source
+
+
+def test_host_spmd_per_rank_scalars():
+    """Exercise actual Simpler expansion with strided metadata, aliases and non-affine arithmetic."""
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+    from pypto.runtime.distributed_args import _HostImports  # noqa: PLC0415
+
+    pytest.importorskip("simpler.task_interface")
+    from simpler.buffer import (  # noqa: PLC0415
+        AccessMode,
+        BackendKind,
+        mint_owner_instance_id,
+        wrap_fork_inherited,
+    )
+    from simpler.callable_identity import CallableHandle  # noqa: PLC0415
+    from simpler.orchestrator import Orchestrator  # noqa: PLC0415
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(
+            self,
+            n: pl.Scalar[pl.INT32],
+            blocks: pl.Scalar[pl.INT32],
+            peer: pl.Scalar[pl.INDEX],
+            offset: pl.Scalar[pl.INDEX],
+            common: pl.Scalar[pl.INT32],
+            reverse: pl.Scalar[pl.INT32],
+        ):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, counts: pl.Tensor[[3], pl.INT32], base: pl.Scalar[pl.INDEX]):
+            with pld.spmd([2, 0, 3]):
+                r = pld.rank_idx()
+                n = pl.read(counts, [r])
+                blocks = (n + 127) // 128
+                common = pl.read(counts, [0])
+                reverse = pl.read(counts, [2 - r])
+                self.chip(n, blocks, (r + 1) % 3, base + 8 * r, common, reverse)
+
+    source = _host_spmd_source(Program, host_read=True)
+    assert source.count("orch.submit_next_level_group(") == 1
+    assert source.count(" = SpmdTaskArgs()") == 1
+    assert source.count(" = __host_view(") == 1
+    assert source.count(".tolist()") == 1
+    namespace = {}
+    exec(source, namespace)
+    storage = torch.tensor([-1, 64, -1, 256, -1, 129], dtype=torch.int32).share_memory_()
+    imports = _HostImports()
+    assert namespace["host"]._uses_host_views is True
+    backing = wrap_fork_inherited(
+        storage.data_ptr(),
+        storage.nbytes,
+        mint_owner_instance_id(),
+        1,
+        access=AccessMode.READWRITE,
+        backend_kind=BackendKind.FORK_SHM,
+    )
+    try:
+        previous = None
+        for values, base, view in [([64, 256, 129], 3, storage[1::2]), ([0, 8, 512], 5, storage[:3])]:
+            view.copy_(torch.tensor(values))
+            wire = backing.tensor(
+                shapes=(3,),
+                strides=view.stride(),
+                dtype=DataType.INT32,
+                byte_offset=view.data_ptr() - storage.data_ptr(),
+            )
+            sink = Mock()
+            namespace["host"](
+                Orchestrator(sink),
+                None,
+                None,
+                tensors={"counts__ssa_v0": wire, "base__ssa_v0": base, ".host_imports": imports},
+                callables={"chip": CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")},
+                sub_ids={},
+                _keep=[],
+                world_size=4,
+            )
+            sink.submit_next_level_group.assert_called_once()
+            current = imports.require(wire.buffer.identity)
+            if previous is not None:
+                assert current is previous
+            previous = current
+            _, _, _, members, _, targets, *_ = sink.submit_next_level_group.call_args.args
+            assert targets == [2, 0, 3]
+            assert [m.tensor_count() for m in members] == [0, 0, 0]
+            assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == [
+                [v, (v + 127) // 128, (r + 1) % 3, base + 8 * r, values[0], values[2 - r]]
+                for r, v in enumerate(values)
+            ]
+    finally:
+        imports.close()
+        backing.close()
+
+
+def test_host_spmd_scalar_arithmetic_and_symbolic_slice(monkeypatch):
+    """One SSA expression can drive a view and a scalar with the same signed step."""
+    from types import SimpleNamespace  # noqa: PLC0415
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    interface = pytest.importorskip("simpler.task_interface")
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32], i: pl.Scalar[pl.INDEX], shared: pl.Scalar[pl.INDEX]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[8, 8], pl.FP32], start: pl.Scalar[pl.INDEX], step: pl.Scalar[pl.INDEX]):
+            with pld.spmd([2, 0, 1]):
+                r = pld.rank_idx()
+                i = start - r * step
+                shared = start + step
+                self.chip(x[i], i, shared)
+
+    source = _host_spmd_source(Program)
+    assert any(
+        isinstance(node, ast.FunctionDef) and node.name != "host" for node in ast.walk(ast.parse(source))
+    )
+    namespace = {}
+    exec(source, namespace)
+    plan = Mock()
+    monkeypatch.setattr(interface, "SpmdTaskArgs", lambda: plan)
+    namespace["host"](
+        Mock(),
+        None,
+        None,
+        tensors={
+            "x__ssa_v0": SimpleNamespace(shapes=(8, 8), strides=(16, 1)),
+            "start__ssa_v0": 6,
+            "step__ssa_v0": 2,
+        },
+        callables={"chip": object()},
+        sub_ids={},
+        _keep=[],
+        world_size=3,
+    )
+    assert plan.add_tensor.call_args.kwargs["offset_bytes"] == 6 * 16 * 4
+    assert plan.add_tensor.call_args.kwargs["rank_stride_bytes"] == -2 * 16 * 4
+    indices, shared = plan.add_scalar.call_args_list
+    assert tuple(indices.args[0]) == (6, 4, 2)
+    assert shared.args == (8,)
+
+
+def test_host_spmd_rejects_writable_control_input():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, n: pl.Scalar[pl.INT32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, counts: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+            with pld.spmd(2):
+                n = pl.read(counts, [pld.rank_idx()])
+                self.chip(n)
+
+    with pytest.raises(ValueError, match="read-only entry tensor"):
+        _host_spmd_source(Program)
+
+
+def test_host_spmd_read_keeps_rank_dependency():
+    """A data-dependent index cannot describe a strided view."""
+
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, x: pl.Tensor[[8], pl.FP32]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, x: pl.Tensor[[2, 8], pl.FP32], counts: pl.Tensor[[2], pl.INT32]):
+            with pld.spmd(2):
+                r = pld.rank_idx()
+                n = pl.read(counts, [r])
+                self.chip(x[n])
+
+    with pytest.raises(ValueError, match="affine rank offsets"):
+        _host_spmd_source(Program)
+
+
+def test_host_spmd_static_scalar_tuple_does_not_emit_a_rank_loop():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def chip(self, offset: pl.Scalar[pl.INDEX]):
+            return
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self):
+            with pld.spmd([3, 1, 0]):
+                r = pld.rank_idx()
+                i = 2 - r
+                self.chip(i * 128)
+
+    source = _host_spmd_source(Program)
+    assert not any(isinstance(node, (ast.For, ast.comprehension)) for node in ast.walk(ast.parse(source)))
+    code = compile(source, "host_spmd.py", "exec")
+    import types  # noqa: PLC0415
+
+    host = next(c for c in code.co_consts if isinstance(c, types.CodeType) and c.co_name == "host")
+    helper = next(c for c in host.co_consts if isinstance(c, types.CodeType))
+    assert (256, 128, 0) in helper.co_consts
 
 
 def test_host_spmd_dense_rows_use_bound_strides_and_dynamic_extents():

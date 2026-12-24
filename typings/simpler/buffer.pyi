@@ -35,6 +35,22 @@ from _task_interface import (
     TensorTransfer as TensorTransfer,
 )
 
+from .comm_endpoints import EndpointDeployment
+
+class ImportContext:
+    def __init__(self, deployment: EndpointDeployment) -> None: ...
+
+class ImportedBuffer:
+    identity: CanonicalIdentity
+    shm: object | None
+
+class ImportRegistry:
+    def __init__(self, context: ImportContext) -> None: ...
+    def materialize(self, desc: BufferDescriptor) -> ImportedBuffer: ...
+    def require(self, identity: CanonicalIdentity, need: str | None = ...) -> ImportedBuffer: ...
+    def unregister(self, identity: CanonicalIdentity) -> None: ...
+    def close(self) -> None: ...
+
 class FixedMemoryAddress:
     @property
     def base(self) -> int: ...
@@ -111,8 +127,13 @@ __all__ = [
     "AddressSpace",
     "BackendKind",
     "Buffer",
+    "BufferDescriptor",
     "BufferLocation",
+    "CanonicalIdentity",
     "FixedMemoryAddress",
+    "ImportContext",
+    "ImportedBuffer",
+    "ImportRegistry",
     "Tensor",
     "TensorTransfer",
     "create_host_shared_buffer",

@@ -49,6 +49,7 @@ from .comm_domain import (
 )
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import (
+    _HostImports,
     bind_domain_tokens,
     bind_tensor_array,
     entry_window_requirements,
@@ -3497,6 +3498,12 @@ class DistributedWorker(Worker):
                 tensors = frame.tensors
                 tensors.clear()
                 tensors.update(state["base_tensor_frames"][frame.slot_id])
+                if getattr(state["entry_fn"], "_uses_host_views", False) is True:
+                    # Dynamic programs can share scratch frames, but each entry
+                    # owns its imports until unregister or worker teardown.
+                    if "host_imports" not in state:
+                        state["host_imports"] = tuple(_HostImports() for _ in self._dispatch_frames)
+                    tensors[".host_imports"] = state["host_imports"][frame.slot_id]
                 frame.keepalive.extend((compiled, pass_config, config, *args))
                 pass_state = state
                 if state["window_requirements"]:
@@ -3715,6 +3722,9 @@ class DistributedWorker(Worker):
         with self._named_host_buffer_mu:
             self._named_host_buffers.clear()
         if self._close_complete:
+            for state in self._states.values():
+                for imports in state.get("host_imports", ()):
+                    imports.close()
             self._device_buffers.clear()
             self._validated_shards.clear()
             self._bound_host_views.clear()
@@ -4042,6 +4052,8 @@ class DistributedWorker(Worker):
 
         state = self._states[compiled]
         state["_unregistering"] = True
+        for imports in state.get("host_imports", ()):
+            imports.close()
         first_error: BaseException | None = None
 
         pending_domains = self._collect_program_domains(state, state.get("domain_prefix", ""))

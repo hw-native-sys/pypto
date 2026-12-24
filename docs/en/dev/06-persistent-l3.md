@@ -27,6 +27,20 @@ records each use against the current Run, including cache hits.
 | `compiled.prepare(persistent=True)` | Explicit opt-in | The prepared Worker retains the domain until close. |
 | `exported.bind(...)` | `persistent=True` | The caller can release the handle after its Runs finish or let Worker close reclaim it. Pass `persistent=False` for per-Run allocation. |
 
+## HOST buffer reuse
+
+For HOST tensor reads and writes, a prepared worker reuses Simpler imports of
+fork-inherited storage across calls to the same program and dispatch slot.
+This works with either setting of `persistent`. Each access checks permissions
+and uses the current offset, shape and strides. Updating a shared tensor in
+place changes the values read on the next dispatch.
+
+Each slot retains only the inherited buffers used by its last successful HOST
+call. An orchestration exception clears that slot's imports. Unregistering a
+program or closing the worker releases its caches. Named and file-backed
+attachments are scoped to one call so an owner can release them independently.
+Standalone entries without a prepared worker also release imports on return.
+
 ## Window contents
 
 A retained Host or Device window keeps its contents across Runs. Simpler runs
@@ -192,6 +206,11 @@ For a CHIP scalar argument bound to `pld.rank_idx()`, HOST emits one
 `SpmdTaskArgs.add_scalar` call with a constant tuple of logical ranks.
 For workers `[3, 1]`, the tuple `(0, 1)` sends 0 to worker 3 and 1 to
 worker 1. A shared scalar occupies one slot in each member's argument list.
+For a per-rank scalar the helper passes an ordered list or tuple to the same
+API. It maps read-only HOST inputs for `pl.read` using the current descriptor.
+A direct rank lookup in a one-dimensional input reads the group prefix once.
+Dynamic scalar calculations share a single loop over logical ranks. Tensor
+bindings and submission stay outside that loop.
 
 For a dense `pl.Tensor`, `x[r]` passes the original descriptor to
 `SpmdTaskArgs.add_tensor` with the local shape, strides and byte distance between rows, including

@@ -211,6 +211,8 @@ class DistributedCodegen : public CodegenBase {
 
   // Code structure emission
   void EmitImports();
+  std::string MappedHostView(const std::string& descriptor, const DataType& dtype, bool write);
+  std::string ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor = "");
   void EmitBody(const ir::FunctionPtr& func);
   void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                          const std::string& capacity);
@@ -316,6 +318,8 @@ class DistributedCodegen : public CodegenBase {
   std::unordered_map<const ir::Var*, ir::CommDomainScopeStmtPtr> allocation_domains_;
   ir::ProgramPtr program_;
   CodeEmitter emitter_;
+  // Nested helpers are defined once per HOST invocation, outside dispatch loops.
+  CodeEmitter spmd_helpers_;
 
   // Stack of currently-open ``CommDomainScopeStmt``s, pushed on entry to
   // ``VisitStmt_(CommDomainScopeStmtPtr)`` and popped on exit. Used by

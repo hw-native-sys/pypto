@@ -341,6 +341,11 @@ std::string DistributedCodegen::LocalImportName(std::string name) const {
 }
 
 std::string DistributedCodegen::HostTensorView(const std::string& name, const DataType& dtype, bool write) {
+  return MappedHostView("tensors[" + QuotePythonString(name) + "]", dtype, write);
+}
+
+std::string DistributedCodegen::MappedHostView(const std::string& descriptor, const DataType& dtype,
+                                               bool write) {
   if (host_view_var_.empty()) {
     host_view_var_ = "__host_view";
     while (local_names_.count(host_view_var_) || local_names_.count(host_view_var_ + "_imports")) {
@@ -349,19 +354,34 @@ std::string DistributedCodegen::HostTensorView(const std::string& name, const Da
     local_names_.insert(host_view_var_);
     local_names_.insert(host_view_var_ + "_imports");
   }
-  return host_view_var_ + "(tensors[" + QuotePythonString(name) + "], " + LocalImportName("torch") + "." +
+  return host_view_var_ + "(" + descriptor + ", " + LocalImportName("torch") + "." +
          DataTypeToPythonDType(dtype) + (write ? ", write=True)" : ")");
 }
 
+std::string DistributedCodegen::ReadOnlyHostView(const ir::ExprPtr& tensor, const std::string& descriptor) {
+  const auto& params = current_func_->params_;
+  const auto it = std::find(params.begin(), params.end(), tensor);
+  const auto type = ir::As<ir::TensorType>(tensor->GetType());
+  CHECK_SPAN(type && it != params.end() &&
+                 current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
+             tensor->span_)
+      << "HOST tensor.read requires a read-only entry tensor";
+  if (descriptor.empty()) return HostTensorView((*it)->name_hint_, type->dtype_);
+  return MappedHostView(descriptor, type->dtype_, false);
+}
+
 void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
-  if (!func->body_) return;
   host_view_var_.clear();
+  if (!func->body_) return;
   has_capacity_guard_ = false;
+  spmd_helpers_.Clear();
+  spmd_helpers_.SetIndentLevel(emitter_.GetIndentLevel());
   CodeEmitter prefix;
   std::swap(prefix, emitter_);
   emitter_.SetIndentLevel(prefix.GetIndentLevel());
   VisitStmt(func->body_);
   std::swap(prefix, emitter_);
+  emitter_.AppendRaw(spmd_helpers_.GetCode());
   // Dynamic dimensions retain their source names after SSA and can shadow
   // builtins used by window guards (min) and CPU views (sum, zip).
   auto import_as = [this](const std::string& name) {
@@ -386,9 +406,11 @@ void DistributedCodegen::EmitBody(const ir::FunctionPtr& func) {
                     import_as("BufferCapability") + ", " + import_as("ImportContext") + ", " +
                     import_as("ImportRegistry") + ", " + import_as("MappedArg"));
   emitter_.EmitLine("from simpler.comm_endpoints import " + import_as("HOST_CPU"));
-  emitter_.EmitLine("with " + LocalImportName("closing") + "(" + LocalImportName("ImportRegistry") + "(" +
-                    LocalImportName("ImportContext") + "(deployment=" + LocalImportName("HOST_CPU") +
-                    "))) as " + registry + ":");
+  // A prepared dispatch owns its import scope. Standalone callers have no
+  // worker lifetime to borrow, so release their mappings on return.
+  emitter_.EmitLine("with (tensors.get('.host_imports') or " + LocalImportName("closing") + "(" +
+                    LocalImportName("ImportRegistry") + "(" + LocalImportName("ImportContext") +
+                    "(deployment=" + LocalImportName("HOST_CPU") + ")))) as " + registry + ":");
   emitter_.EmitLine("    def " + host_view_var_ + "(t, dtype, *, write=False):");
   emitter_.EmitLine("        if t.buffer.address_space != " + LocalImportName("AddressSpace") + ".HOST:");
   emitter_.EmitLine("            raise " + builtins +
@@ -605,6 +627,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
   }
   if (has_spmd) emitter_.EmitLine(func->name_ + "._requires_spmd = True");
+  if (!host_view_var_.empty()) emitter_.EmitLine(func->name_ + "._uses_host_views = True");
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
   if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
   if (has_internal_domains_) emitter_.EmitLine(func->name_ + "._has_internal_domains = True");
@@ -1438,18 +1461,10 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   // HOST control flow may inspect caller-owned CPU input metadata before dispatch.
   // Reading a worker result here would require an explicit completion fence.
   if (ir::IsOp(op, "tensor.read")) {
-    const auto& params = current_func_->params_;
-    const auto it = std::find(params.begin(), params.end(), op->args_.at(0));
-    CHECK_SPAN(it != params.end() &&
-                   current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
-               op->span_)
-        << "HOST tensor.read requires a read-only entry tensor";
     const auto indices = ir::As<ir::MakeTuple>(op->args_.at(1));
     INTERNAL_CHECK_SPAN(indices, op->span_) << "tensor.read expects a tuple of indices";
-    const auto type = ir::As<ir::TensorType>((*it)->GetType());
-    INTERNAL_CHECK_SPAN(type, op->span_) << "tensor.read expects a plain Tensor";
-    current_expr_value_ = HostTensorView((*it)->name_hint_, type->dtype_) + "[" +
-                          FormatShapeTuple(indices->elements_) + "].item()";
+    current_expr_value_ =
+        ReadOnlyHostView(op->args_.at(0)) + "[" + FormatShapeTuple(indices->elements_) + "].item()";
     return;
   }
 
