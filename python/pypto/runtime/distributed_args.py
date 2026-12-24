@@ -16,54 +16,12 @@ from typing import TYPE_CHECKING, Any, cast
 from .comm_domain import CommDomain, DomainTensor
 
 if TYPE_CHECKING:
-    from simpler.buffer import BufferDescriptor, CanonicalIdentity, ImportedBuffer
     from simpler.comm_domain import CommDomainRef
     from simpler.task_interface import TaskArgs
 
     from pypto.ir.param_info import ParamInfo
 
     from .distributed_runner import DistributedWorker
-
-
-class _HostImports:
-    """One prepared program's CPU imports for a single reusable dispatch slot."""
-
-    def __init__(self) -> None:
-        from simpler.buffer import ImportContext, ImportRegistry  # noqa: PLC0415
-        from simpler.comm_endpoints import HOST_CPU  # noqa: PLC0415
-
-        self._registry = ImportRegistry(ImportContext(deployment=HOST_CPU))
-        self.require = self._registry.require
-        self._mapped: set[CanonicalIdentity] = set()
-        self._keep: set[CanonicalIdentity] = set()
-
-    def __enter__(self) -> "_HostImports":
-        return self
-
-    def materialize(self, descriptor: "BufferDescriptor") -> "ImportedBuffer":
-        # Simpler checks the descriptor even on a hit. An inherited address is
-        # valid for the life of its storage. Named and fd-backed attachments
-        # must be reopened on the next call to observe release by their owner.
-        backing = self._registry.materialize(descriptor)
-        self._mapped.add(backing.identity)
-        if backing.shm is None:
-            self._keep.add(backing.identity)
-        return backing
-
-    def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
-        if exc_type is not None:
-            self.close()
-            return
-        # Rotating inputs must not accumulate entries across dispatches.
-        for identity in self._mapped - self._keep:
-            self._registry.unregister(identity)
-        self._mapped, self._keep = self._keep, self._mapped
-        self._keep.clear()
-
-    def close(self) -> None:
-        self._registry.close()
-        self._mapped.clear()
-        self._keep.clear()
 
 
 def _uint64(value: int) -> int:

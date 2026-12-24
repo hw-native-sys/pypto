@@ -29,17 +29,15 @@ records each use against the current Run, including cache hits.
 
 ## HOST buffer reuse
 
-For HOST tensor reads and writes, a prepared worker reuses Simpler imports of
-fork-inherited storage across calls to the same program and dispatch slot.
-This works with either setting of `persistent`. Each access checks permissions
-and uses the current offset, shape and strides. Updating a shared tensor in
-place changes the values read on the next dispatch.
+The generated HOST entry uses Simpler's `ImportRegistry` directly. Calls on
+the same Simpler `Orchestrator` reuse the registry for fork-inherited HOST
+buffers. This also works with direct `Worker.run()` calls, independently of
+`prepare()` and `persistent`. The entry needs no `pypto.runtime` module.
 
-Each slot retains only the inherited buffers used by its last successful HOST
-call. An orchestration exception clears that slot's imports. Unregistering a
-program or closing the worker releases its caches. Named and file-backed
-attachments are scoped to one call so an owner can release them independently.
-Standalone entries without a prepared worker also release imports on return.
+Simpler checks the buffer identity and access rights on each use. The entry
+applies the current offset, shape and strides and reads the current values.
+Named and file-backed attachments are released on return so that their
+owners can release them independently.
 
 ## Window contents
 

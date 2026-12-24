@@ -3131,20 +3131,13 @@ def _host_spmd_source(program, *, host_read=False):
     return source
 
 
-def test_host_spmd_per_rank_scalars():
+def test_host_spmd_per_rank_scalars(monkeypatch):
     """Exercise actual Simpler expansion with strided metadata, aliases and non-affine arithmetic."""
     from unittest.mock import Mock  # noqa: PLC0415
 
     import torch  # noqa: PLC0415
-    from pypto.runtime.distributed_args import _HostImports  # noqa: PLC0415
 
-    pytest.importorskip("simpler.task_interface")
-    from simpler.buffer import (  # noqa: PLC0415
-        AccessMode,
-        BackendKind,
-        mint_owner_instance_id,
-        wrap_fork_inherited,
-    )
+    buffer = pytest.importorskip("simpler.buffer")
     from simpler.callable_identity import CallableHandle  # noqa: PLC0415
     from simpler.orchestrator import Orchestrator  # noqa: PLC0415
     from simpler.task_interface import DataType  # noqa: PLC0415
@@ -3178,22 +3171,36 @@ def test_host_spmd_per_rank_scalars():
     assert source.count(" = SpmdTaskArgs()") == 1
     assert source.count(" = __host_view(") == 1
     assert source.count(".tolist()") == 1
+    assert ".host_imports" not in source
+    mapped = []
+    materialize = buffer.ImportRegistry.materialize
+
+    def record_import(registry, descriptor):
+        backing = materialize(registry, descriptor)
+        mapped.append(backing)
+        return backing
+
+    monkeypatch.setattr(buffer.ImportRegistry, "materialize", record_import)
+    monkeypatch.setitem(sys.modules, "pypto.runtime", None)
     namespace = {}
     exec(source, namespace)
     storage = torch.tensor([-1, 64, -1, 256, -1, 129], dtype=torch.int32).share_memory_()
-    imports = _HostImports()
-    assert namespace["host"]._uses_host_views is True
-    backing = wrap_fork_inherited(
+    sink = Mock()
+    orch = Orchestrator(sink)
+    backing = buffer.wrap_fork_inherited(
         storage.data_ptr(),
         storage.nbytes,
-        mint_owner_instance_id(),
+        buffer.mint_owner_instance_id(),
         1,
-        access=AccessMode.READWRITE,
-        backend_kind=BackendKind.FORK_SHM,
+        access=buffer.AccessMode.READWRITE,
+        backend_kind=buffer.BackendKind.FORK_SHM,
     )
     try:
-        previous = None
-        for values, base, view in [([64, 256, 129], 3, storage[1::2]), ([0, 8, 512], 5, storage[:3])]:
+        for target, values, base, view in [
+            (orch, [64, 256, 129], 3, storage[1::2]),
+            (orch, [0, 8, 512], 5, storage[:3]),
+            (Orchestrator(sink), [32, 128, 7], 9, storage[:3]),
+        ]:
             view.copy_(torch.tensor(values))
             wire = backing.tensor(
                 shapes=(3,),
@@ -3201,22 +3208,18 @@ def test_host_spmd_per_rank_scalars():
                 dtype=DataType.INT32,
                 byte_offset=view.data_ptr() - storage.data_ptr(),
             )
-            sink = Mock()
+            sink.reset_mock()
             namespace["host"](
-                Orchestrator(sink),
+                target,
                 None,
                 None,
-                tensors={"counts__ssa_v0": wire, "base__ssa_v0": base, ".host_imports": imports},
+                tensors={"counts__ssa_v0": wire, "base__ssa_v0": base},
                 callables={"chip": CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")},
                 sub_ids={},
                 _keep=[],
                 world_size=4,
             )
             sink.submit_next_level_group.assert_called_once()
-            current = imports.require(wire.buffer.identity)
-            if previous is not None:
-                assert current is previous
-            previous = current
             _, _, _, members, _, targets, *_ = sink.submit_next_level_group.call_args.args
             assert targets == [2, 0, 3]
             assert [m.tensor_count() for m in members] == [0, 0, 0]
@@ -3224,8 +3227,10 @@ def test_host_spmd_per_rank_scalars():
                 [v, (v + 127) // 128, (r + 1) % 3, base + 8 * r, values[0], values[2 - r]]
                 for r, v in enumerate(values)
             ]
+        assert len(mapped) == 3
+        assert mapped[0] is mapped[1]
+        assert mapped[2] is not mapped[0]
     finally:
-        imports.close()
         backing.close()
 
 

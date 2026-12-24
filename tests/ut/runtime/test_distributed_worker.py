@@ -1182,37 +1182,6 @@ class TestPerCallValidation:
             assert len(rt._bound_host_views) == 2
         assert not rt._bound_host_views
 
-    def test_host_imports_follow_program_and_dispatch_slot_lifetimes(self, patched_setup):
-        patched_setup["load_entry"].return_value[0]._uses_host_views = True
-        submit = patched_setup["submit_dispatch"]
-        first, second = _fake_compiled([], []), _fake_compiled([], [])
-
-        with (
-            patch("pypto.runtime.distributed_runner._HostImports", side_effect=MagicMock),
-            DistributedWorker([first, second]) as rt,
-        ):
-
-            def dispatch(program):
-                handle = rt.submit(program)
-                return handle, submit.call_args.args[2][".host_imports"]
-
-            a, slot0 = dispatch(first)
-            b, slot1 = dispatch(first)
-            assert slot0 is not slot1
-            a.result()
-            c, reused = dispatch(first)
-            assert reused is slot0
-            b.result()
-            c.result()
-            d, other = dispatch(second)
-            assert other is not slot0 and other is not slot1
-            d.result()
-            assert rt.unregister_program(first)
-            slot0.close.assert_called_once()
-            slot1.close.assert_called_once()
-            other.close.assert_not_called()
-        other.close.assert_called_once()
-
     def test_host_views_are_local_to_each_worker(self, patched_setup):
         info = _param("x", [4])
         compiled = _fake_compiled([info], [])

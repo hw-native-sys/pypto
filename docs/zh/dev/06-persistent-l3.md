@@ -29,15 +29,14 @@ with decode.prepare(persistent=True) as worker:
 
 ## HOST 缓冲区复用
 
-HOST 读写 Tensor 时，准备好的 Worker 会在同一程序的同一调度槽位内跨调用复用
-Simpler 对 fork 继承内存的映射。该行为与 `persistent` 设置无关。每次访问都会
-检查权限，并使用当前视图的偏移、形状和步长。原地更新共享 Tensor 后，下次调用
-会读到新值。
+生成的 HOST 入口直接使用 Simpler 的 `ImportRegistry`。同一个 Simpler
+`Orchestrator` 上的多次调用会复用 fork 继承的 HOST 缓冲区映射。直接调用
+`Worker.run()` 也能复用，与 `prepare()` 和 `persistent` 无关。
+执行该入口无需导入 `pypto.runtime`。
 
-每个槽位只保留上一次成功执行 HOST 编排时用到的继承内存映射。编排抛出异常时，
-会清空该槽位的映射。注销程序或关闭 Worker 会释放相应缓存。具名共享内存和
-文件描述符对应的映射只在单次调用内有效，以便所有者独立释放它们。脱离准备好的
-Worker 单独调用 HOST 入口时，也会在返回时释放映射。
+Simpler 在每次访问时校验缓冲区身份和权限。入口使用当前视图的偏移、形状和步长，
+读取最新的值。具名共享内存和文件描述符对应的映射在调用结束时释放，方便所有者
+独立管理这些资源。
 
 ## Window 内容
 
