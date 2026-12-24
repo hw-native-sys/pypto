@@ -152,7 +152,7 @@ python runtime/simpler_setup/tools/scope_stats_plot.py \
 | 字段 | 单位 | 每项约束 |
 | ---- | ---- | -------- |
 | `ring_task_window` | 在飞任务槽 | `[4, INT32_MAX]` 范围内的 2 的幂 |
-| `ring_heap` | **字节** | `>= 1024`（不超过 `UINT64_MAX`） |
+| `ring_heap` | **字节** | `[1024, UINT64_MAX]` 范围内的 1024 倍数 |
 | `ring_dep_pool` | 依赖边条目 | 落在 `[4, INT32_MAX]` |
 
 <!-- doctest: run -->
