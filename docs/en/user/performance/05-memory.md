@@ -184,7 +184,7 @@ rings 0..3 independently, where a `0` entry leaves that ring at its default:
 | Field | Unit | Per-entry constraint |
 | ----- | ---- | -------------------- |
 | `ring_task_window` | In-flight task slots | Power of two in `[4, INT32_MAX]` |
-| `ring_heap` | **Bytes** | Power of two, `>= 1024` |
+| `ring_heap` | **Bytes** | `>= 1024` (up to `UINT64_MAX`) |
 | `ring_dep_pool` | Dependency-edge entries | In `[4, INT32_MAX]` |
 
 <!-- doctest: run -->
