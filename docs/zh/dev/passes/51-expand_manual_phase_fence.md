@@ -31,12 +31,12 @@ codegen 会把该 call lowering 为 `rt_submit_dummy_task(...)`。在 outline �
 ## Pipeline 位置
 
 ```text
-... -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> LowerHostTensorCollectives -> Simplify（最终）
+... -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ExpandManualPhaseFence -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> ...
 ```
 
 `DeriveCallDirections` 必须先运行，使 call-like 节点已经带有解析好的
 `arg_directions`，同时 parser / outline 产生的 `Submit::deps_` 依赖边已经可见。
-`ExpandManualPhaseFence` 运行在最终分布式元数据收集之前，也在 orchestration
+`ExpandManualPhaseFence` 运行在 HOST 集合通信降级之前，也在 orchestration
 codegen 观察依赖边之前（codegen 通过临时的 `SubmitToCallView` 读取它们，该
 view 把 `deps_` 合成为 `manual_dep_edges` attr）。
 

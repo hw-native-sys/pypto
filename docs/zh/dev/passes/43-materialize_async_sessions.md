@@ -52,7 +52,10 @@ Pass 在每次调用内部比较实参，再分别对两套分组取所有调用
 
 ## 流水线位置
 
-紧跟 [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)，并在 [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 之前运行。此时内部通信域和 HOST 分发点均已可见，外部通信域在运行时绑定。
+紧跟 [MaterializeCommDomainScopes](42-materialize_comm_domain_scopes.md)，
+在 [InitMemRef](44-init_memref.md) 之前运行。此时流水线循环已完成复制，HOST 分发点仍能
+标识内部通信域。内存规划会看到各特化 kernel 保留的构造点及最终的使用关系。
+外部通信域在运行时绑定。
 
 Pass 要求 `NoNestedCalls`、`CommDomainScopesMaterialized` 与 `AsyncHandleProvenance`。第一个由公共 tensor 前缀中的 `FlattenCallExpr` 产生，保证每个 session 参数已经是 `Var`；后两个由 `MaterializeCommDomainScopes` 产生，其中 `AsyncHandleProvenance` 保证每个可等待 event 都有唯一且可静态追溯的消费者，阶段 2 据此标记完成模式。
 

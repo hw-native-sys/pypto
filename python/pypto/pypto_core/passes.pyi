@@ -846,10 +846,8 @@ def materialize_comm_domain_scopes() -> Pass:
     :class:`CommDomainScopeStmt` nodes (one per inferred comm domain,
     outer = first declared, inner = last).
 
-    Runs late in the default pipeline after
-    :func:`synthesize_allreduce_signals` and before
-    :func:`lower_host_tensor_collectives`, while the host dispatch chain is
-    still intact.
+    Runs after :func:`synthesize_allreduce_signals` and before
+    :func:`materialize_async_sessions` while the HOST dispatch chain is intact.
     """
 
 def materialize_async_sessions() -> Pass:
@@ -869,7 +867,7 @@ def materialize_async_sessions() -> Pass:
     ``pld.system.wait_event`` the session its transfer was issued on.
 
     Runs after :func:`materialize_comm_domain_scopes` and before
-    :func:`lower_host_tensor_collectives`.
+    :func:`init_mem_ref` so storage planning sees the specialized kernels.
     """
 
 def lower_host_tensor_collectives() -> Pass:

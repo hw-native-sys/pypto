@@ -4,7 +4,7 @@
 `CommCtxType` 参数和实参，SIMT helper 除外。
 
 引擎需求、单 buffer 冲突检查和通信域分组由
-[MaterializeCommDomainScopes](50-materialize_comm_domain_scopes.md#异步工作区引擎) 完成。
+[MaterializeCommDomainScopes](42-materialize_comm_domain_scopes.md#异步工作区引擎) 完成。
 本 Pass 只为这些通信域物化上下文；两个 Pass 共用分布式 tensor 的别名追踪工具。
 
 CCU CHIP callable、wrapper 和 builtin 声明均遵循同一规则。
@@ -76,7 +76,7 @@ property verifier 再独立校验一遍——这也覆盖了「程序里没有�
 host window buffer 已由 `MaterializeCommDomainScopes` 填好，host tensor
 collective 也已降低完成，同时后续仍有一次 simplify 可清理转发别名。
 
-每笔 InCore PUT 或 GET 保留远端窗口自身的上下文（PUT 的目标或 GET 的源），视图继承其输入的上下文。本 Pass 与验证器使用[相同的通信域分析](51-materialize_async_sessions.md)校验 URMA session。同域的不同形参可以共享 session，已证明不同域时拒绝共享。L3 外部域关系无法确定时，前序 Pass 已给出警告，此处放行且不重复警告。缺少 HOST 绑定时，session 与远端窗口仍须来自同一形参。RDMA 允许使用同一通信域内不同的注册窗口，适配器在提交时检查两端的上下文是否与 session 的通信域匹配。
+每笔 InCore PUT 或 GET 保留远端窗口自身的上下文（PUT 的目标或 GET 的源），视图继承其输入的上下文。本 Pass 与验证器使用[相同的通信域分析](43-materialize_async_sessions.md)校验 URMA session。同域的不同形参可以共享 session，已证明不同域时拒绝共享。L3 外部域关系无法确定时，前序 Pass 已给出警告，此处放行且不重复警告。缺少 HOST 绑定时，session 与远端窗口仍须来自同一形参。RDMA 允许使用同一通信域内不同的注册窗口，适配器在提交时检查两端的上下文是否与 session 的通信域匹配。
 
 ## 与 dynamic dim 的区别
 

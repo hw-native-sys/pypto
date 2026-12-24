@@ -64,7 +64,7 @@ VF 辅助函数使用同步调用以及现有参数和返回契约。
 | `TensorViewCanonical` | TensorView 规范性已验证（弱模式：允许空 stride；严格模式：要求已材料化，RFC #1300 §2.2） |
 | `ArrayNotEscaped` | ArrayType 不会出现在函数参数或返回类型中 |
 | `CommDomainScopesMaterialized` | host_orch 函数体已被 CommDomainScopeStmt 包裹，`pld.tensor.window` 结果类型带有 `DistributedTensorType::window_buffer_` 反向引用 |
-| `AsyncSessionsMaterialized` | 显式异步传输与完成操作的 session 参数引用同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](51-materialize_async_sessions.md) |
+| `AsyncSessionsMaterialized` | 显式异步传输与完成操作的 session 参数引用同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，提交还要带有与其 event 消费者一致的完成模式，wait 要指明提交它的 session，且传输的远端端点满足 [URMA 通信域规则](43-materialize_async_sessions.md) |
 | `DistTensorCtxMaterialized` | host orchestration 之外不再残留 `pld.system.get_comm_ctx`；每个 chip-orchestration / device 通信上下文都是可追溯到参数的显式 CommCtxType SSA 值 |
 | `RuntimeScopesMaterialized` | Orchestration 函数带有显式的 RuntimeScopeStmt 节点，codegen 不再隐式生成 `SIMPLER_SCOPE()` 包裹 |
 | `AssignTypeSymmetry` | 每个只被定义一次的 Var，在其定义所在的 AssignStmt 上满足 `structural_equal(var->GetType(), value->GetType())`（memref 作为分配细节被排除；pre-SSA 的重绑定没有唯一定义值） |
@@ -150,6 +150,12 @@ struct PassProperties {
 | MaterializeTensorStrides | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, TensorViewCanonical | — |
 | MaterializeSimtOutputs | SSAForm, TileMemoryInferred | SimtOutputsMaterialized | HasMemRefs, AllocatedMemoryAddr |
 | SpecializeSimtHelpers | SSAForm | SimtSpecialized | — |
+| FuseCreateAssembleToSlice | SplitIncoreOrch | — | — |
+| LowerL2TensorCollectives | NoNestedCalls, ReturnParamsExplicit | — | — |
+| LegalizeSpmdLaunches | NoNestedCalls, ReturnParamsExplicit | NoNestedCalls, NormalizedStmtStructure | CallDirectionsResolved, RuntimeScopesMaterialized, IterArgCarryClassified |
+| SynthesizeAllReduceSignals | — | — | — |
+| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized, AsyncHandleProvenance | — |
+| MaterializeAsyncSessions | NoNestedCalls, CommDomainScopesMaterialized, AsyncHandleProvenance | AsyncSessionsMaterialized | — |
 | InitMemRef | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, SimtOutputsMaterialized | HasMemRefs, NormalizedStmtStructure | SSAForm |
 | MaterializeSemanticAliases | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
 | MemoryReuse | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
@@ -157,14 +163,9 @@ struct PassProperties {
 | AllocateMemoryAddr | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D | AllocatedMemoryAddr | — |
 | VerifyTileStorageAllocated | — | TileStorageAllocated | — |
 | FoldNoOpReshape | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D | — | — |
-| FuseCreateAssembleToSlice | SplitIncoreOrch | — | — |
-| LegalizeSpmdLaunches | SSAForm, NoNestedCalls, ReturnParamsExplicit | SSAForm, NoNestedCalls, NormalizedStmtStructure | CallDirectionsResolved, RuntimeScopesMaterialized, IterArgCarryClassified |
 | DeriveCallDirections | SplitIncoreOrch | CallDirectionsResolved | — |
 | AutoDeriveTaskDependencies | SplitIncoreOrch, CallDirectionsResolved | CallDirectionsResolved | — |
 | ExpandManualPhaseFence | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | — |
-| SynthesizeAllReduceSignals | — | — | — |
-| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized, AsyncHandleProvenance | — |
-| MaterializeAsyncSessions | NoNestedCalls, CommDomainScopesMaterialized, AsyncHandleProvenance | AsyncSessionsMaterialized | — |
 | LowerHostTensorCollectives | CommDomainScopesMaterialized | CommDomainScopesMaterialized | — |
 | MaterializeDistTensorCtx | CommDomainScopesMaterialized, ReturnParamsExplicit | CommDomainScopesMaterialized, DistTensorCtxMaterialized | — |
 | MaterializeRuntimeScopes | SplitIncoreOrch, CallDirectionsResolved | RuntimeScopesMaterialized | — |
@@ -521,20 +522,20 @@ TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给�
 21. [`MaterializeTensorStrides`](35-materialize_tensor_strides.md) —— 自 RFC #1300 P6 起接入默认 pipeline
 22. [`MaterializeSimtOutputs`](36-materialize_simt_outputs.md)
 23. [`SpecializeSimtHelpers`](37-specialize_simt_helpers.md)
-24. `InitMemRef`
-25. [`MaterializeSemanticAliases`](39-materialize_semantic_aliases.md)（语义强制别名：循环 carry / 原地；总是运行）
-26. `MemoryReuse`
-27. `AllocateMemoryAddr`
-28. [`FoldNoOpReshape`](42-fold_no_op_reshape.md)
-29. [`FuseCreateAssembleToSlice`](43-fuse_create_assemble_to_slice.md)
-30. [`LowerL2TensorCollectives`](44-lower_l2_tensor_collectives.md)（分布式：写在 CHIP orchestration 函数体里的托管集合通信 -> 一个本地 builtin AIV task；放在此处是为了让改写后的调用像任何 kernel 调用一样推导出实参方向与 TensorMap 任务依赖边）
-31. [`LegalizeSpmdLaunches`](45-legalize_spmd_launches.md)
-32. [`DeriveCallDirections`](46-derive_call_directions.md)
-33. [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md)（runtime scope 编译器依赖；AUTO-scope 分析需要显式开启）
-34. [`ExpandManualPhaseFence`](48-expand_manual_phase_fence.md)（manual-scope phase-fence TaskId 依赖压缩）
-35. [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md)（分布式：host allreduce optional signal -> explicit internal signal IR）
-36. [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)（分布式：构造 WindowBuffer 并写 CommDomainScopeStmt wrappers in each host_orch body；无通信程序为 no-op）
-37. [`MaterializeAsyncSessions`](51-materialize_async_sessions.md)（在不移动构造位置的前提下复用相同 key 的 session）
+24. [`FuseCreateAssembleToSlice`](38-fuse_create_assemble_to_slice.md)
+25. [`LowerL2TensorCollectives`](39-lower_l2_tensor_collectives.md) 生成 CHIP 集合通信包装函数，供通信域分组使用。
+26. [`LegalizeSpmdLaunches`](40-legalize_spmd_launches.md)
+27. [`SynthesizeAllReduceSignals`](41-synthesize_allreduce_signals.md)（分布式：host allreduce optional signal -> explicit internal signal IR）
+28. [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md)（分布式：构造 WindowBuffer 并写 CommDomainScopeStmt wrappers in each host_orch body；无通信程序为 no-op）
+29. [`MaterializeAsyncSessions`](43-materialize_async_sessions.md) 在内存规划前按工作区布局特化 kernel、合并 session 并绑定等待操作。
+30. [`InitMemRef`](44-init_memref.md)
+31. [`MaterializeSemanticAliases`](45-materialize_semantic_aliases.md)（语义强制别名：循环 carry / 原地；总是运行）
+32. [`MemoryReuse`](46-memory_reuse.md) 仅在 PyPTO 规划器下运行。
+33. [`AllocateMemoryAddr`](47-allocate_memory_addr.md) 在 PyPTO 和 DSA-RP 规划器下运行。
+34. [`FoldNoOpReshape`](48-fold_no_op_reshape.md)
+35. [`DeriveCallDirections`](49-derive_call_directions.md)
+36. [`AutoDeriveTaskDependencies`](50-auto_derive_task_dependencies.md)（runtime scope 编译器依赖；AUTO-scope 分析需要显式开启）
+37. [`ExpandManualPhaseFence`](51-expand_manual_phase_fence.md)（manual-scope phase-fence TaskId 依赖压缩）
 38. [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)（host-level tensor collectives -> internal builtin chip dispatches）
 39. [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md)（为 DistributedTensor 参数显式物化 CommCtx 参数/实参）
 40. `Simplify`

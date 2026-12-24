@@ -5,7 +5,7 @@
 `MaterializeCommDomainScopes` walks each host-orchestration function and assembles the
 host-side metadata that the distributed runtime needs in order to size and
 populate per-rank communication windows. It is the structural analogue of
-[`InitMemRef`](38-init_memref.md): it traces an allocation through to its
+[`InitMemRef`](44-init_memref.md): it traces an allocation through to its
 consumption points, constructs a back-reference object, and threads it onto
 the IR types so downstream codegen has O(1) access.
 
@@ -74,20 +74,16 @@ round trips preserve the field.
 ## Position in the pipeline
 
 ```text
-... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify (final)
+... -> LegalizeSpmdLaunches -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> InitMemRef -> ...
 ```
 
-The pass runs near the end of the default pipeline, before
-[`MaterializeAsyncSessions`](51-materialize_async_sessions.md),
-[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) and the final
-`Simplify`. `MaterializeAsyncSessions` uses these HOST scopes to identify remote windows that share a URMA workspace. Merging sessions preserves the individual windows and their context values.
-None of the intervening passes between `InlineFunctions` and here
-touches the host_orch alloc/window/dispatch chain: host_orch is never
-tile-lowered, and L2 (chip-level) orchestrations are never inlined into L3, so
-the alloc / view / dispatch sites this pass needs are still discoverable. Running
-late keeps the producing IR fully canonicalised before the descriptor analysis
-kicks in, and any constant folding that the trailing `Simplify` does on the
-collected sizes is applied uniformly.
+[LowerL2TensorCollectives](39-lower_l2_tensor_collectives.md) has exposed the
+CHIP collective wrappers and [SynthesizeAllReduceSignals](41-synthesize_allreduce_signals.md)
+has created any missing HOST signal windows. The HOST dispatch chain still links
+each allocation to its users. [MaterializeAsyncSessions](43-materialize_async_sessions.md)
+uses the resulting domains to prove which windows share a URMA workspace
+before [InitMemRef](44-init_memref.md) initializes storage for each specialized kernel.
+Each transfer retains the context of its own remote window.
 
 ## Algorithm
 
@@ -196,7 +192,7 @@ After the pass:
   slice/assemble accept only plain Tensor operands; view/reshape have no
   registered host lowering.
 - Every host-level `pld.tensor.allreduce` call has two positional arguments
-  after [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md) runs.
+  after [`SynthesizeAllReduceSignals`](41-synthesize_allreduce_signals.md) runs.
   For an omitted user signal, the second argument is a synthesized Var produced
   by a preceding `pld.tensor.window` assignment.
 - `pld.tensor.window` views over the same allocation share the same
@@ -377,7 +373,7 @@ The pass propagates the CCU mode to each allgather's input, target and signal
 windows. It puts independent windows that use different modes in separate domains,
 including on the same workers. All requests in a domain must agree on the mode.
 Binding materialization adds the `ccu` workspace and its mode to each used domain.
-See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather).
+See [CCU lowering](39-lower_l2_tensor_collectives.md#ccu-allgather).
 
 ### Explicit CCU bindings
 
@@ -388,5 +384,5 @@ HOST dispatch references to registration handles. A fixed worker uses `ccu_bindi
 A rank loop uses `ccu_bindings_by_worker` for a dispatch with multiple reachable workers. Each registration carries the
 dispatch device and returns a local handle. All registrations precede the first
 task submission; rank loops retain their bodies and select handles at dispatch.
-Bindings must match the consumer device. It does not merge overlapping member sets. See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather) for
+Bindings must match the consumer device. It does not merge overlapping member sets. See [CCU lowering](39-lower_l2_tensor_collectives.md#ccu-allgather) for
 provenance, caller responsibilities and runtime registration and submission.

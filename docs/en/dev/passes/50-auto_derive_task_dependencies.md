@@ -4,7 +4,7 @@
 
 `AutoDeriveTaskDependencies` derives conservative task-to-task dependency
 edges inside AUTO runtime scopes when explicitly enabled. It runs after
-[`DeriveCallDirections`](46-derive_call_directions.md), reads the resolved
+[`DeriveCallDirections`](49-derive_call_directions.md), reads the resolved
 `Call.attrs["arg_directions"]`, and writes compiler-owned producer TaskId
 edges to `Call.attrs["compiler_manual_dep_edges"]`. When a tensor slot's
 runtime dependency lookup is fully covered by explicit user or compiler edges
@@ -25,7 +25,8 @@ them immediately before emitting `Arg::set_dependencies(...)`.
 ... -> DeriveCallDirections
     -> AutoDeriveTaskDependencies
     -> ExpandManualPhaseFence
-    -> CollectCommGroups
+    -> LowerHostTensorCollectives
+    -> MaterializeDistTensorCtx
     -> Simplify (final)
 ```
 

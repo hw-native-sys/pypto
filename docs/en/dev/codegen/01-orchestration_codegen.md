@@ -623,7 +623,7 @@ names, native source path and entry symbol, plus parameter size/alignment in
 bytes. C++ derives the rendering specifications from these descriptors; Python
 serializes their runtime configuration without rediscovering entries or assigning
 IDs. See
-[CCU allgather source generation](../passes/44-lower_l2_tensor_collectives.md)
+[CCU allgather source generation](../passes/39-lower_l2_tensor_collectives.md)
 for the ABI and runtime integration boundary.
 
 `OrchestrationResult.builtin_sources` is the complete rendering contract for
@@ -668,7 +668,7 @@ carriers of `manual_dep_edges` no longer exist — the
 ManualDepsOnSubmitOnly structural property verifies that no cross-function
 `Call` carries it; only the `system.task_dummy` barrier op keeps the attr as
 its fanin contract. Compiler-derived edges come from
-[`AutoDeriveTaskDependencies`](../passes/47-auto_derive_task_dependencies.md)
+[`AutoDeriveTaskDependencies`](../passes/50-auto_derive_task_dependencies.md)
 in `Call.attrs["compiler_manual_dep_edges"]` (a separate key, allowed on plain
 calls). That pass never analyzes a user-written MANUAL scope — inside
 `pl.manual_scope()` the explicit `deps=[...]` list stays the only source of
@@ -741,7 +741,7 @@ on scope exit. Codegen's response depends on the edge's provenance:
 Provenance is the attr key. Note that `attrs["dummy_task"]` is *not* an
 authorship marker: the parser stamps it on a user-written
 `pl.system.task_dummy(deps=[...])` exactly as
-[`ExpandManualPhaseFence`](../passes/48-expand_manual_phase_fence.md) does on the
+[`ExpandManualPhaseFence`](../passes/51-expand_manual_phase_fence.md) does on the
 barriers it synthesises, so every `manual_dep_edges` carrier is enforced. The
 synthesised barrier only ever names a TaskId live in the manual scope it
 rewrites, so its fanin always resolves.

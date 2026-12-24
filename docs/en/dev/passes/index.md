@@ -5,9 +5,10 @@ manager for execution order.
 
 ## Documentation numbering
 
-The tables below are the current pass documentation index. Use the pass manager
-implementation (`python/pypto/ir/pass_manager.py`) to verify execution order and
-the conditions under which optional or backend-dependent passes run.
+The [pass manager](../../../../python/pypto/ir/pass_manager.py) builds the frontend
+and delegates backend-specific passes to the selected target. See the
+[Ascend pipeline](../../../../src/backend/ascend/ascend_lowering_passes.cpp) for
+the order and conditions of the memory and communication passes.
 
 - `00` is the pass manager overview.
 - `01`–`89` are reserved for pipeline pass pages, ordered by the default pipeline.
@@ -73,20 +74,20 @@ Keep the English and Chinese documentation synchronized.
 | 35 | [MaterializeTensorStrides](35-materialize_tensor_strides.md) | Fills in the packed canonical stride for every tensor view that carries none |
 | 36 | [MaterializeSimtOutputs](36-materialize_simt_outputs.md) | Copies writable Tile inputs into dedicated initialized storage; preserves GM references |
 | 37 | [SpecializeSimtHelpers](37-specialize_simt_helpers.md) | Specializes helpers by block dimensions, storage metadata, and target; derives resources |
-| 38 | [InitMemRef](38-init_memref.md) | Initializes MemRefs and creates alloc operations with unallocated addresses |
-| 39 | [SelectBufferIRFunctions / MaterializeSemanticAliases](39-materialize_semantic_aliases.md) | Forces buffers that program semantics require to be one allocation (loop-carry, in-place) |
-| 40 | [MemoryReuse](40-memory_reuse.md) | Reuses buffers by lifetime analysis and removes redundant allocs; skipped with `memory_planner=DSA_RP` or `PTOAS` |
-| 41 | [AllocateMemoryAddr](41-allocate_memory_addr.md) | Assigns real addresses to existing alloc operations; skipped with `memory_planner=PTOAS` |
-| 42 | [FoldNoOpReshape](42-fold_no_op_reshape.md) | Folds `tile.reshape` calls that change neither physical shape nor allocation |
-| 43 | [FuseCreateAssembleToSlice](43-fuse_create_assemble_to_slice.md) | Fuses `tensor.create` + `tensor.assemble` into one `tensor.slice` view |
-| 44 | [LowerL2TensorCollectives](44-lower_l2_tensor_collectives.md) | Rewrites a managed collective written in a CHIP orchestration body into one local builtin AIV task, with no per-device fan-out and no nested L2 dispatch |
-| 45 | [LegalizeSpmdLaunches](45-legalize_spmd_launches.md) | Guard potentially empty SPMD launches |
-| 46 | [DeriveCallDirections](46-derive_call_directions.md) | Materializes wrapper `ParamDirection`s, then derives a per-argument `ArgDirection` at every call |
-| 47 | [AutoDeriveTaskDependencies](47-auto_derive_task_dependencies.md) | Derives conservative task-to-task dependency edges |
-| 48 | [ExpandManualPhaseFence](48-expand_manual_phase_fence.md) | Compresses profitable full-array `TaskId` dependencies in manual scopes |
-| 49 | [SynthesizeAllReduceSignals](49-synthesize_allreduce_signals.md) | Turns a host allreduce's optional signal into explicit internal signal IR |
-| 50 | [MaterializeCommDomainScopes](50-materialize_comm_domain_scopes.md) | Assembles `WindowBuffer` and `CommDomainScopeStmt` wrappers in each host orchestration body |
-| 51 | [MaterializeAsyncSessions](51-materialize_async_sessions.md) | Merges sessions for a shared URMA workspace on one AIV, checks domain compatibility and binds event waits |
+| 38 | [FuseCreateAssembleToSlice](38-fuse_create_assemble_to_slice.md) | Fuses `tensor.create` + `tensor.assemble` into one `tensor.slice` view |
+| 39 | [LowerL2TensorCollectives](39-lower_l2_tensor_collectives.md) | Rewrites a managed collective written in a CHIP orchestration body into one local builtin AIV task, with no per-device fan-out and no nested L2 dispatch |
+| 40 | [LegalizeSpmdLaunches](40-legalize_spmd_launches.md) | Guard potentially empty SPMD launches |
+| 41 | [SynthesizeAllReduceSignals](41-synthesize_allreduce_signals.md) | Turns a host allreduce's optional signal into explicit internal signal IR |
+| 42 | [MaterializeCommDomainScopes](42-materialize_comm_domain_scopes.md) | Assembles `WindowBuffer` and `CommDomainScopeStmt` wrappers in each host orchestration body |
+| 43 | [MaterializeAsyncSessions](43-materialize_async_sessions.md) | Merges sessions for a shared URMA workspace on one AIV, checks domain compatibility and binds event waits |
+| 44 | [InitMemRef](44-init_memref.md) | Initializes MemRefs and creates alloc operations with unallocated addresses |
+| 45 | [SelectBufferIRFunctions / MaterializeSemanticAliases](45-materialize_semantic_aliases.md) | Forces buffers that program semantics require to be one allocation (loop-carry, in-place) |
+| 46 | [MemoryReuse](46-memory_reuse.md) | Reuses buffers by lifetime analysis and removes redundant allocs; skipped with `memory_planner=DSA_RP` or `PTOAS` |
+| 47 | [AllocateMemoryAddr](47-allocate_memory_addr.md) | Assigns real addresses to existing alloc operations; skipped with `memory_planner=PTOAS` |
+| 48 | [FoldNoOpReshape](48-fold_no_op_reshape.md) | Folds `tile.reshape` calls that change neither physical shape nor allocation |
+| 49 | [DeriveCallDirections](49-derive_call_directions.md) | Materializes wrapper `ParamDirection`s, then derives a per-argument `ArgDirection` at every call |
+| 50 | [AutoDeriveTaskDependencies](50-auto_derive_task_dependencies.md) | Derives conservative task-to-task dependency edges |
+| 51 | [ExpandManualPhaseFence](51-expand_manual_phase_fence.md) | Compresses profitable full-array `TaskId` dependencies in manual scopes |
 | 52 | [LowerHostTensorCollectives](52-lower_host_tensor_collectives.md) | Rewrites host-level tensor collectives into internal builtin chip dispatches |
 | 53 | [MaterializeDistTensorCtx](53-materialize_dist_tensor_ctx.md) | Materializes an explicit `CommCtx` parameter and argument per `DistributedTensor` |
 | 54 | [LegalizeGraphBoundary](54-legalize_graph_boundary.md) | Hoists the boundary scalars a `Graph` body derives out to its call sites, and rejects boundaries the `host_build_graph` runtime could not record |

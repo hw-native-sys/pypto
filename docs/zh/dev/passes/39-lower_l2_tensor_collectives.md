@@ -29,14 +29,15 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ## 在流水线中的位置
 
 ```text
-... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
+... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> ...
 ```
 
 在该 Pass 之前依次运行 `FlattenCallExpr` 和 `NormalizeReturnOrder`。前者将调用从返回表达式中提取出来，后者将张量写回显式表示为返回参数，分别建立 `NoNestedCalls` 和 `ReturnParamsExplicit` 属性。
 
-这个位置是必要条件而非偏好。改写后的调用必须像任何其他 kernel 调用一样经过
-[`DeriveCallDirections`](46-derive_call_directions.md) 和
-[`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md)：正是这两个
+[`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md) 根据生成的
+包装函数识别 CCU 引擎并注册相应模块。改写后的调用必须像任何其他 kernel 调用一样经过
+[`DeriveCallDirections`](49-derive_call_directions.md) 和
+[`AutoDeriveTaskDependencies`](50-auto_derive_task_dependencies.md)：正是这两个
 pass 把合成 kernel 的参数方向转换成排序 `compute -> collective -> consume` 的
 TensorMap 依赖边。放在它们之后改写，会让该 collective task 失去顺序约束。
 
@@ -96,7 +97,7 @@ CHIP 的两种模式均接受 Python `int`（默认 `1`）或运行时的 `pl.Sc
 AIV 内核的 ABI 保持不变。
 
 静态单核调用省略启动属性。其他调用与 indexed AllToAllV 一样，仅设置
-`core_num` 和 `sync_start=True`。[LegalizeSpmdLaunches](45-legalize_spmd_launches.md)
+`core_num` 和 `sync_start=True`。[LegalizeSpmdLaunches](40-legalize_spmd_launches.md)
 在无法证明运行时核数为正时生成条件判断。若核数表达式（例如 `w - w`）已折叠为
 非正常量，LowerL2TensorCollectives 会报错。若仅在运行时得到非正值，各 rank 跳过任务，
 保留原数据。所有 rank 须使用相同核数，否则部分 rank 可能一直等待屏障。
@@ -235,10 +236,8 @@ indexed 变体（`pld.tensor.indexed_all_to_all_v`）精确启动其 `L` —— 
 | `dtype != FP32 && dtype != INT8` | 拒绝 —— 支持 FP32 与 INT8（与 HOST 通路的 allowlist 一致） |
 | 集合通信残留在非 HOST 的 orchestration 函数体中 | 被本 pass 自身的后置条件检查拒绝 |
 
-残留检查覆盖除 HOST orchestrator 之外的每个 orchestration 函数体（HOST 交由自己的
-通路处理，在五个 pass 之后）。InCore 函数体不检查：它们归 composite 通路
-（[`LowerCompositeOps`](15-lower_composite_ops.md)）所有，且该 pass 早在 26 个
-pass 之前就已运行，在这里重复报告会指向错误的 pass。
+残留检查覆盖 HOST 以外的编排函数体。[LowerHostTensorCollectives](52-lower_host_tensor_collectives.md)
+负责处理 HOST 集合通信。[LowerCompositeOps](15-lower_composite_ops.md) 已处理 InCore 函数体。
 
 ## 本 pass 不做的事
 
@@ -260,7 +259,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
   向量、比 shape 更窄的 `valid_shape`，以及 `input` 与 `target` 是**同一个表达式**。
   它**不会**拒绝同一块 allocation 上的两个不同 `pld.window()` 视图 —— 类型推导在
   构造 Call 时就已运行，而 `DistributedTensorType::window_buffer_` 要到
-  [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)（pass 46）
+  [`MaterializeCommDomainScopes`](42-materialize_comm_domain_scopes.md)
   才被绑定。整块 allocation 层面的互不相同是 **HOST 通路**的保证：
   `LowerHostTensorCollectives` 能在同一个 `host_orch` 函数体内把每个操作数溯源回
   其 `WindowBuffer`，并对五个操作数运行 `CheckPairwiseDistinctWindows`。本通路

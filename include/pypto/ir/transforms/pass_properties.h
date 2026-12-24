@@ -41,24 +41,9 @@ inline const PassProperties kInlineFunctionsProperties{
                  IRProperty::ClosedTypeSymbols},
     .invalidated = {IRProperty::ClosedTypeSymbols}};
 
-// -- SynthesizeAllReduceSignals and MaterializeCommDomainScopes passes (run
-//    late in the pipeline, after phase-fence expansion and immediately before
-//    LowerHostTensorCollectives).
-//    Nothing between InlineFunctions and here removes the host_orch
-//    alloc/window/dispatch/allreduce chain (host_orch is never tile-lowered), so
-//    alloc/view/dispatch/allreduce sites are still discoverable. The synthesizer
-//    first normalizes host allreduce calls to explicit-signal IR.
-//    Traces pld.tensor.alloc_window_buffer → pld.tensor.window → dispatch(device=r),
-//    materialises WindowBuffer back-references on every DistributedTensorType view,
-//    and wraps the host_orch body in nested CommDomainScopeStmts (one per
-//    inferred comm domain).
-
-// SynthesizeAllReduceSignals assumes SSA-form input: ResolveLineageKey walks
-// each data Var's single defining AssignStmt RHS (var_defs is single-assignment,
-// def-dominates-use). IRProperty::SSAForm is deliberately NOT declared required
-// — kInitMemRefProperties invalidates it and nothing re-produces it before this
-// pass runs — so multi-assignment robustness is a tracked follow-up together
-// with MaterializeCommDomainScopes (same gap).
+// The default pipeline traces HOST window lineage in SSA form before InitMemRef.
+// LowerL2TensorCollectives has exposed the CHIP wrappers. SynthesizeAllReduceSignals
+// makes implicit HOST signals visible to the same domain analysis.
 inline const PassProperties kSynthesizeAllReduceSignalsProperties{};
 
 // Check the actual per-kernel event stream after software-pipeline lowering and domain grouping.
@@ -69,11 +54,9 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
     .required = {IRProperty::CommDomainScopesMaterialized},
     .produced = {IRProperty::CommDomainScopesMaterialized}};
 
-// Runs between MaterializeCommDomainScopes and LowerHostTensorCollectives while HOST
-// dispatches still identify URMA workspace groups. Within one epoch, a visible dominating
-// make_session can serve all windows in a proven group. Without HOST bindings, reuse
-// requires the same originating window and excludes sessions with explicit submission
-// controls. RDMA sessions stay separate. See MaterializeAsyncSessions for scope rules.
+// MaterializeAsyncSessions specializes dispatches and merges physical queues before
+// InitMemRef. Configured handles keep separate policy views of the same URMA queue.
+// Without HOST bindings, reuse requires the same originating window. RDMA stays separate.
 // It then stamps each submission's completion mode, which classifies the submission by
 // the consumer of its event -- hence AsyncHandleProvenance, produced by the same earlier
 // pass, which is what guarantees that consumer is unique and statically traceable.
@@ -118,9 +101,8 @@ inline const PassProperties kLowerL2TensorCollectivesProperties{
 
 // Rebuild control flow before direction/dependency/runtime-scope analysis.
 // ReturnParamsExplicit supplies the unambiguous return-slot -> parameter map.
-// InitMemRef has already invalidated whole-program SSAForm. This pass verifies
-// SSA locally for the Orchestration functions it rewrites, without claiming to
-// reestablish SSA for untouched device functions.
+// The pass checks SSA locally in rewritten orchestration functions even when
+// invoked outside the default pipeline.
 inline const PassProperties kLegalizeSpmdLaunchesProperties{
     .required = {IRProperty::NoNestedCalls, IRProperty::ReturnParamsExplicit},
     .produced = {IRProperty::NoNestedCalls, IRProperty::NormalizedStmtStructure},

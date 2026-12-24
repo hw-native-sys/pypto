@@ -232,11 +232,9 @@ Pass SynthesizeAllReduceSignals();
 /**
  * @brief Materialise comm-domain scope statements for distributed window-buffer allocations.
  *
- * Runs at the end of the pipeline, just before the final Simplify. None of
- * the intervening passes touches the host_orch alloc/window/dispatch chain
- * (host_orch is never tile-lowered and L2 orch is never inlined into L3),
- * so the ``host_orch → chip_orch → InCore`` dispatch chain is still
- * discoverable here.
+ * Runs after CHIP collective lowering and HOST signal synthesis, before
+ * MaterializeAsyncSessions and InitMemRef. The HOST dispatch chain identifies
+ * which windows use the same communication workspace.
  *
  * For each ``@pl.program`` host_orch function:
  *
@@ -954,7 +952,7 @@ Pass NormalizeReturnOrder();
  * This enables the orchestration codegen to emit .view() directly.
  *
  * Requirements:
- * - Must run after AllocateMemoryAddr (pipeline final position)
+ * - Runs after outlining and before LowerL2TensorCollectives in the default pipeline
  * - Only processes Orchestration functions
  */
 Pass FuseCreateAssembleToSlice();

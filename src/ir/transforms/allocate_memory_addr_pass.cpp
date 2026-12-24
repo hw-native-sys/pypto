@@ -10,7 +10,6 @@
  */
 
 #include <algorithm>
-#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -25,7 +24,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/core/any_cast.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/analyzer.h"
@@ -239,54 +237,23 @@ class MemRefUpdateMutator : public IRMutator {
   ReserveBufferBaseMap reserve_buffer_bases_;
 
   ExprPtr VisitExpr_(const CallPtr& op) override {
-    std::vector<ExprPtr> new_args;
-    bool args_changed = false;
-    new_args.reserve(op->args_.size());
-
-    for (const auto& arg : op->args_) {
-      INTERNAL_CHECK_SPAN(arg, op->span_) << "Call has null argument during AllocateMemoryAddr mutation";
-      auto new_arg = IRMutator::VisitExpr(arg);
-      INTERNAL_CHECK_SPAN(new_arg, op->span_) << "Call argument mutated to null during AllocateMemoryAddr";
-      args_changed = args_changed || new_arg.get() != arg.get();
-      new_args.push_back(new_arg);
-    }
-
-    std::vector<std::pair<std::string, std::any>> new_kwargs = op->kwargs_;
-    bool kwargs_changed = false;
+    // The shared rewriter preserves completion_mode when scratch addresses
+    // change, remaps Var-valued attributes and updates register writebacks.
+    auto call = As<Call>(IRMutator::VisitExpr_(op));
     auto base_it = reserve_buffer_bases_.find(op.get());
-    if (base_it != reserve_buffer_bases_.end()) {
-      const int resolved_base = static_cast<int>(base_it->second);
-      bool found_base = false;
-      for (auto& [key, value] : new_kwargs) {
-        if (key != "base") continue;
-        found_base = true;
-        if (AnyCast<int>(value, "kwarg key: base") != resolved_base) {
-          value = resolved_base;
-          kwargs_changed = true;
-        }
-        break;
-      }
-      if (!found_base) {
-        new_kwargs.emplace_back("base", resolved_base);
-        kwargs_changed = true;
-      }
-    }
+    if (base_it == reserve_buffer_bases_.end()) return call;
 
-    if (args_changed || kwargs_changed) {
-      // Register writebacks alias their declared destination, including its
-      // resolved MemRef. The destination is not necessarily argument zero.
-      auto result_type = op->GetType();
-      auto& registry = OpRegistry::GetInstance();
-      if (registry.IsRegistered(op->op_->name_)) {
-        const auto& entry = registry.GetEntry(op->op_->name_);
-        if (const auto reuse = entry.GetOutputReusesInputArg(); entry.GetRegSpec() && reuse) {
-          result_type = new_args[*reuse]->GetType();
-        }
+    const int resolved_base = static_cast<int>(base_it->second);
+    if (call->GetKwarg<int>("base", -1) == resolved_base) return call;
+    auto updated = MutableCopy(call);
+    for (auto& [key, value] : updated->kwargs_) {
+      if (key == "base") {
+        value = resolved_base;
+        return updated;
       }
-      return std::make_shared<Call>(op->op_, std::move(new_args), std::move(new_kwargs), result_type,
-                                    op->span_);
     }
-    return op;
+    updated->kwargs_.emplace_back("base", resolved_base);
+    return updated;
   }
 
   TypePtr UpdateTypeMemRef(const TypePtr& type) {
