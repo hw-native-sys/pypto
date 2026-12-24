@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/codegen/code_emitter.h"
 #include "pypto/codegen/distributed/distributed_codegen.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -62,8 +63,8 @@ struct ScalarInfo {
   ir::ExprPtr base;  // Null for general per-rank values.
   ir::ExprPtr step;  // Null for shared values and general per-rank values.
 
-  bool Shared() const { return base && !step; }
-  bool IsRank() const {
+  [[nodiscard]] bool Shared() const { return base && !step; }
+  [[nodiscard]] bool IsRank() const {
     auto b = ir::As<ir::ConstInt>(base);
     auto s = ir::As<ir::ConstInt>(step);
     return b && b->value_ == 0 && s && s->value_ == 1;
