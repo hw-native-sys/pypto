@@ -43,9 +43,19 @@ hide:
 [Tensor 张量](user/guide/dsl-data.md#tensor-张量)
 [Tile 数据块](user/guide/dsl-data.md#tile-数据块)
 [Reg · SIMD](user/guide/dsl-parallel.md)
-[SIMT 线程](user/guide/dsl-parallel.md#simt-线程)
 [内存与搬运](user/guide/dsl-memory.md)
 [算子目录](user/guide/dsl-memory.md#算子目录)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[SIMT 线程并行](user/guide/dsl-simt.md)
+
+[线程索引](user/guide/dsl-simt.md#线程索引)
+[条件拷贝](user/guide/dsl-parallel.md#simt-线程)
+[步长与边界](user/guide/dsl-simt.md#步长与边界)
+[编译与验证](user/guide/dsl-simt.md#编译与验证)
 
 </div>
 
@@ -56,9 +66,27 @@ hide:
 [pl.at 作用域](user/guide/dsl-tasks.md#plat-作用域)
 [任务依赖](user/guide/dsl-tasks.md#任务依赖)
 [SPMD 分片](user/guide/dsl-tasks.md#spmd-分片)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[MPMD 异构分工](user/guide/dsl-mpmd.md)
+
+[SPMD 与 MPMD](user/guide/dsl-mpmd.md#spmd-与-mpmd)
+[核间分工](user/guide/dsl-mpmd.md#核间分工)
+[数据交接](user/guide/dsl-mpmd.md#数据交接)
 [AIC / AIV 混合](user/guide/dsl-tasks.md#aic-和-aiv-混合)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
 [多卡编排](user/guide/dsl-distributed.md)
+
+[多卡分工](user/guide/dsl-distributed.md#给两张卡分配工作)
 [集合通信](user/guide/dsl-distributed.md#集合通信)
+[AllReduce 读写](user/guide/dsl-distributed.md#一次-allreduce-怎么读写)
 
 </div>
 

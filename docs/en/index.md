@@ -43,9 +43,19 @@ hide:
 [Tensor](user/guide/dsl-data.md#tensors)
 [Tile](user/guide/dsl-data.md#tiles)
 [Reg · SIMD](user/guide/dsl-parallel.md)
-[SIMT threads](user/guide/dsl-parallel.md#simt-threads)
 [Data movement](user/guide/dsl-memory.md)
 [Operator list](user/guide/dsl-memory.md#operator-catalog)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[SIMT threads](user/guide/dsl-simt.md)
+
+[Thread indexing](user/guide/dsl-simt.md#thread-indexing)
+[Conditional copy](user/guide/dsl-parallel.md#simt-threads)
+[Strides and bounds](user/guide/dsl-simt.md#strides-and-bounds)
+[Compile and verify](user/guide/dsl-simt.md#compile-and-verify)
 
 </div>
 
@@ -55,10 +65,28 @@ hide:
 
 [Scopes](user/guide/dsl-tasks.md#the-plat-scope)
 [Dependencies](user/guide/dsl-tasks.md#task-dependencies)
-[SPMD](user/guide/dsl-tasks.md#spmd-sharding)
-[Mixed kernels](user/guide/dsl-tasks.md#mixed-aic-and-aiv-kernels)
+[SPMD sharding](user/guide/dsl-tasks.md#spmd-sharding)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
+[MPMD kernels](user/guide/dsl-mpmd.md)
+
+[SPMD and MPMD](user/guide/dsl-mpmd.md#spmd-and-mpmd)
+[Core roles](user/guide/dsl-mpmd.md#core-roles)
+[Data handoff](user/guide/dsl-mpmd.md#data-handoff)
+[Mixed AIC / AIV](user/guide/dsl-tasks.md#mixed-aic-and-aiv-kernels)
+
+</div>
+
+<div class="pt-group" markdown="1">
+
 [Multi-chip](user/guide/dsl-distributed.md)
+
+[Assign work](user/guide/dsl-distributed.md#assign-work-to-two-devices)
 [Collectives](user/guide/dsl-distributed.md#collective-communication)
+[AllReduce I/O](user/guide/dsl-distributed.md#what-does-an-allreduce-read-and-write)
 
 </div>
 

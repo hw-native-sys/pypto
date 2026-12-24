@@ -135,4 +135,4 @@ The first command separates the two stages and the second uses a mixed kernel. B
 
 ---
 
-[Previous Memory and transfers](dsl-memory.md) · [Architecture](../../index.md) · [Next Multi-device orchestration](dsl-distributed.md)
+[Previous SIMT threads](dsl-simt.md) · [Architecture](../../index.md) · [Next MPMD kernels](dsl-mpmd.md)

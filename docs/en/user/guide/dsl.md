@@ -26,9 +26,11 @@ def add(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
 | --------------- | -------------- |
 | Take 64 rows now and 128 next time | [Types and shapes](dsl-basics.md) explains when dimensions become known. [Control flow](dsl-basics.md#loops-and-branches) handles blocks and tails |
 | Process half the input at a time | [Tensors and tiles](dsl-data.md) splits the addition into two iterations of 64 rows |
-| Choose active vector lanes or give each thread a job | [Reg · SIMD and SIMT](dsl-parallel.md) compares the programming models and hardware support |
+| Process several values with one vector instruction | [Registers and SIMD](dsl-parallel.md) uses a mask to select active lanes |
 | Count transfers and estimate space | [Memory and transfers](dsl-memory.md) calculates bytes per tile. [Look up operators](dsl-memory.md#operator-catalog) by operand type |
-| Split work across cores or make one task wait for another | [Tasks and parallelism](dsl-tasks.md) covers scopes, dependencies, SPMD and mixed kernels |
+| Give each thread its own index and copy just the valid tail | [SIMT threads](dsl-simt.md) derives the positions from thread coordinates |
+| Split work across cores or make one task wait for another | [Tasks and parallelism](dsl-tasks.md) covers scopes, dependencies and SPMD |
+| Multiply on a matrix core and add a bias on vector cores | [MPMD kernels](dsl-mpmd.md) follows the data from one core type to another |
 | Give two devices the combined result | [Multi-device orchestration](dsl-distributed.md) goes from local shards to collective communication |
 
 ## How can I test the offsets?

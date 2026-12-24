@@ -45,4 +45,4 @@ for start in range(0, rows, tile_rows):
 
 ---
 
-[上一页 Reg · SIMD 寄存器计算](dsl-parallel.md) · [架构图](../../index.md) · [下一页 任务编排与并行](dsl-tasks.md)
+[上一页 Reg · SIMD 寄存器计算](dsl-parallel.md) · [架构图](../../index.md) · [下一页 SIMT 线程并行](dsl-simt.md)

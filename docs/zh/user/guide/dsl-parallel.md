@@ -44,6 +44,8 @@ python examples/a5/01_register_add_mul.py --save-kernels-dir build/reg-add-mul
 
 ## SIMT 线程
 
+这个小例子用来对照 SIMD 和 SIMT。想看三维线程编号和跨行拷贝，直接打开 [SIMT 线程并行](dsl-simt.md)。
+
 换个问题。在一行 32 个位置中，只复制前 13 个，后 19 个保持原样。现在让每个线程决定“我的位置要不要复制”。这就是单指令多线程（SIMT）的一种用法。
 
 下面是 [SIMT 手册](../language/08-simt-scope.md)中的核函数。它需要显式的 `@pl.jit.aiv`，调用它的 `@pl.jit` 入口和运行代码见手册。调用方把 `valid` 限制在 0 到 32 之间。
@@ -67,15 +69,6 @@ def copy_aiv(
 ```
 
 `dims=(32, 1, 1)` 在一次 AIV 调用中定义一个有 32 个线程的线程块。线程的 X 坐标从 0 到 31。若 `src` 依次为 0 到 31，`dst` 初始全为 -1，令 `valid=13`，应检查下标 12 的结果是 12、下标 13 仍是 -1。再试 `valid=0` 和 `valid=32`，就能覆盖全不写与全写两种情况。输出保留旧值，所以这里声明为 `pl.InOut`。
-
-**线程数可以少于元素数。** [带行跨度的拷贝示例](../../../../examples/a5/04_simt_strided_copy.py)用 8 × 4 × 8 共 256 个线程处理 257 个有效元素。把三维坐标换成一维编号后，每个线程以 256 为步长向前走。线程 0 负责下标 0 和 256，后一个正好是下一行的第一列。
-
-```bash
-python examples/a5/04_simt_strided_copy.py --valid 257
-python examples/a5/04_simt_strided_copy.py --valid 257 --device 0
-```
-
-第一条命令只编译。第二条需要已经分配给你的 A5 设备 0，它会检查复制结果、线程标记以及不该被修改的区域。设备编号不同时相应改动 `--device`。
 
 若多个线程都要更新同一个计数器，普通的读取、加一、写回会丢失更新。可以看[原子直方图示例](../../../../examples/a5/05_simt_atomic_histogram.py)。若要把整份数据分给多个核，先在外层安排 [SPMD 分片](dsl-tasks.md#spmd-分片)，再决定每个核内的线程分工。`pl.simt_scope` 不能放在 `pl.reg_scope` 里，具体限制见[作用域解析代码](../../../../python/pypto/language/parser/scope_parser.py)。
 

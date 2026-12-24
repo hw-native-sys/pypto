@@ -45,4 +45,4 @@ For example, if you already have `ta` but `b` is still a Tensor, load `tb` with 
 
 ---
 
-[Previous Registers and SIMD](dsl-parallel.md) · [Architecture](../../index.md) · [Next Task orchestration and parallelism](dsl-tasks.md)
+[Previous Registers and SIMD](dsl-parallel.md) · [Architecture](../../index.md) · [Next SIMT threads](dsl-simt.md)

@@ -89,4 +89,4 @@ python examples/distributed/11_allreduce_reveal.py -p a2a3sim -d 0,1 --mode ring
 
 ---
 
-[上一页 任务编排与并行](dsl-tasks.md) · [架构图](../../index.md) · [下一页 IR · 中间表示](ir.md)
+[上一页 MPMD 异构分工](dsl-mpmd.md) · [架构图](../../index.md) · [下一页 IR · 中间表示](ir.md)

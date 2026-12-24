@@ -44,6 +44,8 @@ The script only generates code. An `OK` message confirms that step alone. Inspec
 
 ## SIMT threads
 
+Use this small example to compare SIMD with SIMT. For three-dimensional indexing and copies across rows, see [SIMT threads](dsl-simt.md).
+
 Suppose you need to copy the first 13 elements of a 32-element row and preserve the other 19. Each thread can decide whether its position needs copying. This is one use for single instruction, multiple threads (SIMT).
 
 Here is the kernel from the [SIMT guide](../language/08-simt-scope.md). It requires an explicit `@pl.jit.aiv` function. The guide includes the calling `@pl.jit` entry and the driver. The caller keeps `valid` between 0 and 32, inclusive.
@@ -67,15 +69,6 @@ def copy_aiv(
 ```
 
 `dims=(32, 1, 1)` defines one block of 32 threads in an AIV invocation. Their X coordinates run from 0 to 31. If `src` contains 0 through 31, `dst` starts at -1 everywhere and `valid=13`, check that index 12 receives 12 and index 13 still contains -1. Try `valid=0` and `valid=32` to cover no writes and a full copy. Use `pl.InOut` because the destination can retain old values.
-
-**You can have fewer threads than elements.** The [strided copy example](../../../../examples/a5/04_simt_strided_copy.py) uses 8 × 4 × 8 threads to process 257 valid elements. After flattening its coordinates, each thread advances by 256. Thread 0 handles indices 0 and 256, with the latter at the start of the next row.
-
-```bash
-python examples/a5/04_simt_strided_copy.py --valid 257
-python examples/a5/04_simt_strided_copy.py --valid 257 --device 0
-```
-
-The first command only compiles. The second requires access to A5 device 0 and checks copied values, thread tags and regions that should remain untouched. Adjust `--device` to match your assigned device.
 
 If several threads update one counter, a plain read, increment and write can lose updates. See the [atomic histogram example](../../../../examples/a5/05_simt_atomic_histogram.py). To distribute a workload across cores, arrange [SPMD sharding](dsl-tasks.md#spmd-sharding) outside the kernel before dividing up work among its threads. `pl.simt_scope` cannot nest inside `pl.reg_scope`. See the [scope parser](../../../../python/pypto/language/parser/scope_parser.py) for the checks.
 

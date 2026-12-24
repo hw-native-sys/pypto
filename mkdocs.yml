@@ -226,7 +226,9 @@ nav:
           - en/user/guide/dsl-data.md
           - en/user/guide/dsl-parallel.md
           - en/user/guide/dsl-memory.md
+          - en/user/guide/dsl-simt.md
           - en/user/guide/dsl-tasks.md
+          - en/user/guide/dsl-mpmd.md
           - en/user/guide/dsl-distributed.md
       - Entry points and syntax:
           - en/user/03-programming-model.md

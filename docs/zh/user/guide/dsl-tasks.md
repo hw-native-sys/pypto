@@ -135,4 +135,4 @@ python examples/kernels/09_mixed_kernel.py --mode mixed
 
 ---
 
-[上一页 内存与搬运](dsl-memory.md) · [架构图](../../index.md) · [下一页 多卡编排](dsl-distributed.md)
+[上一页 SIMT 线程并行](dsl-simt.md) · [架构图](../../index.md) · [下一页 MPMD 异构分工](dsl-mpmd.md)

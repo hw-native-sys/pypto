@@ -89,4 +89,4 @@ In each run, compare every rank with `x.sum(dim=0)` for that run's inputs, allow
 
 ---
 
-[Previous Task orchestration and parallelism](dsl-tasks.md) · [Architecture](../../index.md) · [Next IR · Intermediate representation](ir.md)
+[Previous MPMD kernels](dsl-mpmd.md) · [Architecture](../../index.md) · [Next IR · Intermediate representation](ir.md)
