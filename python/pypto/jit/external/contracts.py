@@ -53,6 +53,7 @@ class Completion(Enum):
 class ABIValue(Enum):
     SCALAR = "scalar_bits"
     DATA_POINTER = "tensor_data_pointer"
+    VIEW_POINTER = "tensor_first_element_pointer"
     DESCRIPTOR = "tensor_descriptor"
     DIMENSION = "tensor_dimension"
     STRIDE = "tensor_stride"
@@ -164,8 +165,9 @@ class ABIParameter:
     """One physical argument in native order; repeated logical indices are legal.
 
     SCALAR copies bits without numeric conversion. DESCRIPTOR layout is defined
-    by NativeABI's name/version. Metadata units are explicit; DATA_POINTER is
-    the allocation base, with OFFSET applied exactly once by the bridge.
+    by NativeABI's name/version. DATA_POINTER names the allocation base.
+    VIEW_POINTER names the first element of the view with OFFSET already
+    applied by the bridge, so it cannot carry a separate OFFSET field.
     """
 
     parameter: int

@@ -7,9 +7,9 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""A5 TMR bridges for ``c_pointer`` and the CANNBotDSL AIC/AIV/MIX ABI.
+"""A5 TMR bridges for ``c_pointer``, CANNBotDSL and PyPTO Pro.
 
-Physical arguments can reorder/repeat logical parameters. Metadata arguments
+In c_pointer v1, physical arguments can reorder/repeat logical parameters. Metadata arguments
 are unsigned integers; pointers name allocation bases and the native function
 applies its separately declared offset. Scalars preserve their bit patterns.
 The callable must be an inline device function, not a host launch stub.
@@ -153,6 +153,8 @@ def _validate_parameters(prepared: PreparedKernel, *, dtypes: Mapping[DataType, 
 
 def _validate_abi(prepared: PreparedKernel) -> None:
     for arg in prepared.native_abi.parameters:
+        if arg.value == ABIValue.VIEW_POINTER:
+            raise ContractError("TMR bridge: c_pointer v1 requires an allocation-base pointer")
         if arg.value == ABIValue.DESCRIPTOR:
             raise ContractError("TMR bridge: c_pointer v1 does not define descriptor layout")
         if arg.value == ABIValue.DATA_POINTER:
@@ -396,6 +398,10 @@ class TMRBridge:
     """Lower supported native functions to existing AIC/AIV/MIX task entries."""
 
     def lower(self, prepared: PreparedKernel, target: RuntimeTarget) -> ExternalTask:
+        if target.runtime == "tmr" and prepared.native_abi.name == "pypto_pro.device_callable":
+            from .pypto_pro_runtime import lower  # noqa: PLC0415
+
+            return lower(prepared, target)
         if target.runtime == "tmr" and prepared.native_abi.name == "cannbotdsl.device_callable":
             from .cannbotdsl_runtime import lower  # noqa: PLC0415
 
@@ -477,8 +483,12 @@ def publish(task: ExternalTask, output_dir: str | Path) -> MaterializedTask:
 
 def _write_materialized(task: ExternalTask, root: Path) -> MaterializedTask:
     if task.target.runtime == "host_build_graph":
-        from .cannbotdsl_runtime import lower  # noqa: PLC0415
-
+        if task.prepared.native_abi.name == "pypto_pro.device_callable":
+            from .pypto_pro_runtime import lower  # noqa: PLC0415
+        elif task.prepared.native_abi.name == "cannbotdsl.device_callable":
+            from .cannbotdsl_runtime import lower  # noqa: PLC0415
+        else:
+            raise ContractError(f"HBG bridge: unsupported native ABI {task.prepared.native_abi.name!r}")
         expected = lower(task.prepared, task.target)
     else:
         expected = TMRBridge().lower(task.prepared, task.target)

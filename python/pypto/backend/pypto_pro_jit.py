@@ -1,0 +1,76 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Content-identified PyPTO Pro bindings for ordinary JIT orchestration."""
+
+from dataclasses import dataclass
+
+from pypto.jit.external.identity import _hash
+from pypto.jit.external.providers.pypto_pro import ABI_NAME, PyPTOProProvider
+from pypto.jit.external.validation import ContractError
+from pypto.jit.specializer import SpecializeContext
+from pypto.pypto_core import passes
+
+from . import _a5_device_callable
+from .external_bridge import ExternalTask, RuntimeTarget
+from .pypto_pro_runtime import lower
+from .tmr_bridge import _CAPABILITIES
+
+
+@dataclass(frozen=True)
+class PyPTOProBinding:
+    """Strongly own the kernel until each specialization has exported its bytes.
+
+    The first JIT subset accepts static, packed ND views occupying whole cache
+    lines. These are requirements checked on every invocation, not facts inferred
+    about caller storage. Exported content identifies the resulting task.
+    """
+
+    provider: PyPTOProProvider
+    kernel: object
+
+    def prepare(
+        self, context: SpecializeContext, platform: str, runtime: passes.RuntimeKind, output_dir: str
+    ) -> None:
+        self.attach_task(context, self.prepare_task(context, platform, runtime), output_dir)
+
+    # Retain the original entry point so an adapter overriding prepare (even on
+    # this class itself) keeps its one-phase semantics.
+    _original_prepare = prepare
+
+    def supports_content_cache(self) -> bool:
+        return type(self).prepare is PyPTOProBinding._original_prepare and "prepare" not in vars(self)
+
+    @staticmethod
+    def task_identity(task: ExternalTask) -> tuple[str, ...]:
+        return _a5_device_callable.task_identity(task)
+
+    def prepare_task(
+        self, context: SpecializeContext, platform: str, runtime: passes.RuntimeKind
+    ) -> ExternalTask:
+        if platform != "a5" or not (
+            runtime == passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER or passes.is_host_build_graph(runtime)
+        ):
+            raise ContractError("PyPTO Pro JIT requires platform a5 and the TMR or host_build_graph runtime")
+        request = _a5_device_callable.static_nd_request(context, "PyPTO Pro")
+        prepared = self.provider.prepare(self.kernel, request)
+        if _hash(prepared.request) != _hash(request):
+            raise ContractError("PyPTO Pro JIT provider returned a different request")
+        host_graph = passes.is_host_build_graph(runtime)
+        target = RuntimeTarget(
+            "host_build_graph" if host_graph else "tmr",
+            "1",
+            request.target,
+            frozenset({(ABI_NAME, 1)}),
+            _CAPABILITIES,
+        )
+        return lower(prepared, target)
+
+    def attach_task(self, context: SpecializeContext, task: ExternalTask, output_dir: str) -> None:
+        _a5_device_callable.attach_single_block(context, task, output_dir, "PyPTO Pro")

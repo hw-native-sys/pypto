@@ -218,4 +218,54 @@ def pipeline(x: pl.Tensor[[64], pl.FP32], out: pl.InOut[pl.Tensor[[64], pl.FP32]
 64 的倍数。完整示例见 [QK 分数](../../../../examples/a5/cannbotdsl/qk_scores.py)
 和 [PV 上下文](../../../../examples/a5/cannbotdsl/pv_context.py)。
 
+### 在 PyPTO 中调用 PyPTO Pro
+
+使用提供 `pypto_pro.interop` v1 的 CANN wheel。两个编译器必须能在同一进程中导入。
+在 `PYTHONPATH` 中将本项目的 `python/` 目录放在 CANN 的 `site-packages` 之前，
+确保 `pypto` 解析到本项目，`pypto_pro` 解析到 CANN wheel，并保留 wheel 的依赖路径。
+如果 CANNBotDSL 包提供 `export_device`，也可以在同一流水线中调用它的 kernel。
+
+将未配置启动参数的 Pro kernel 作为独立语句调用。显式传入目标张量，在调用后直接使用它。
+即使 Pro 没有返回值，PyPTO 也会跟踪这次写入。
+
+关闭自动同步后，两次 `pro.system.bar_all()` 分别确保加载完成后再做加法、加法完成后再写回。
+
+```python
+import pypto.language as pl
+import pypto_pro.language as pro
+from pypto import passes
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+@pro.jit(auto_mutex=False)
+def increment(x: pro.Tensor[[1, 64], pro.DT_FP32], out: pro.Tensor[[1, 64], pro.DT_FP32]):
+    tt = pro.TileType(shape=[1, 64], dtype=pro.DT_FP32, target_memory=pro.MemorySpace.Vec)
+    src = pro.make_tile(tt, addr=0)
+    dst = pro.make_tile(tt, addr=256)
+    with pro.section_vector():
+        pro.load(src, x, [0, 0])
+        pro.system.bar_all()
+        pro.add(dst, src, 2.0)
+        pro.system.bar_all()
+        pro.store(out, dst, [0, 0])
+
+@pl.jit
+def pipeline(x: pl.Tensor[[1, 64], pl.FP32], out: pl.InOut[pl.Tensor[[1, 64], pl.FP32]]):
+    increment(x, out)
+    return out
+
+config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
+with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+    compiled = pipeline.compile(config=config)
+```
+
+使用 TMR 时选择 `passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER`。两种 A5 运行时均支持
+AIC、AIV 或 MIX 上的单 block。ND 张量的各维必须是正的静态整数，数据紧密连续，
+首元素地址按 64 字节对齐，总字节数为 64 的倍数。运行时标量按值传递。
+Pro 的 `int64_t` 形参可接收 `pl.Scalar[pl.INDEX]`、整数字面量、`pl.range` 循环索引或 `x.shape[d]`。
+
+PyPTO 在查询缓存前导出每个特化版本。源码、头文件、契约和运行时匹配时，JIT 可按内容标识复用产物。
+每次提交都检查实际张量视图。生产者和消费者之间的依赖见
+[A5 集成测试](../../../../tests/st/runtime/external_kernel/test_pypto_pro.py)。
+
 支持矩阵、缓存行为和 provider 接口详见[外部 kernel 契约](07-external-kernel-contract.md)。
