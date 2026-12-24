@@ -603,6 +603,10 @@ PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF，也会在�
 即使构建时没有 Git 版本标记，独立分布式导出也会执行此检查。
 这两个头文件中的任一个发生变化时，都需要重新构建相关预编译产物。
 
+对于 HBG，每个芯片清单都会记录 `orch_ops.h` 的摘要。Simpler #3660 要求编排库
+导出 `framework_check_orch_abi`，且 `OrchOps` 表与运行时匹配。即使清单使用
+schema 5，若摘要缺失或不一致，也需要从源码重新构建 HBG 产物。
+
 硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
 `.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
 仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。

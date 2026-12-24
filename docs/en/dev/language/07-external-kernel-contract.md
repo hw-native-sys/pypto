@@ -783,6 +783,11 @@ headers before constructing any callable. This protects standalone distributed
 exports even when the build has no Git stamp. Any change to either header
 requires rebuilding these prebuilt artifacts.
 
+For HBG, every chip manifest records a digest of `orch_ops.h`. Simpler #3660
+requires the orchestration library to export `framework_check_orch_abi` and
+match the runtime's `OrchOps` table. Rebuild HBG artifacts from source if the
+digest is missing or differs, even for schema 5 manifests.
+
 Hardware kernels retain their linked ELF so Simpler can recover the alignment
 of `.text` from `sh_addralign` on every load. Two kernels with identical code
 may require different alignments. Simulator kernels retain their shared
