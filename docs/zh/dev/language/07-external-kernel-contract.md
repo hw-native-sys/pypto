@@ -13,6 +13,7 @@ TMR 指 `tensormap_and_ringbuffer`，HBG 指 `host_build_graph`。只有 HBG 录
 | 接入方式 | 平台和运行时 | 核类型 | 录制 Graph | 动态形状与视图 | 缓存复用 |
 | -------- | ------------ | ------ | ---------- | -------------- | -------- |
 | 通过 `external_source` 或 `@pl.jit.extern` 接入[手写 C++](04-external-kernels.md) | A2/A3 或 A5，须有兼容的 kernel 和运行时 | AIC、AIV、MIX | 遵循普通 HBG 规则 | kernel 须处理声明的形状与视图描述符 | JIT 键包含源码及头文件。持久化复用要求依赖可打包 |
+| PyPTO Pro 普通 `@pl.jit` 自动发现 | A5/CCEC，HBG 或 TMR | AIC、AIV、MIX | 遵循 HBG 外部调用限制，TMR 内联 | 静态、紧密连续的 ND，首地址按 64 字节对齐且覆盖完整缓存行 | 按内容标识复用 JIT、GENERATED 和 BINARY_READY，各运行时键独立 |
 | CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，TMR | AIC、AIV、MIX | 内联 | 静态、紧密连续的 ND，首地址按 64 字节对齐且覆盖完整缓存行 | 进程内导出、JIT 对象、持久化 GENERATED 和 BINARY_READY |
 | CANNBotDSL 普通 `@pl.jit` 自动发现 | A5/CCEC，HBG | AIC、AIV、MIX | 无条件、单 block，操作数可从合法化后的边界取得 | 静态约束相同，每次回放都检查实际视图 | 产物阶段相同，运行时键独立 |
 | CANNBotDSL 直接桥接 | A5/CCEC，TMR 批量提交 | AIC、AIV、MIX | 不支持 | 动态长度、正步长、最内层步长为 1，检查偏移和冲突 | 导出器可复用结果。`compile_task` 每次都编译 |
@@ -125,6 +126,35 @@ parser 不一定能证明它与最初用于指定视图大小的 scalar 相等�
 `legacy_builder(ref, target, lower)` 将 context 回调适配到捕获和准备流程，再调用
 传入的 `lower(PreparedKernel)`。Provider 不接触实际 context、AST、globals 或 tensor 地址。
 仅在 registry 中注册不会启用 JIT 自动发现。
+
+## PyPTO Pro 准备阶段与桥接
+
+导入 `pypto_pro` 后即可[按名称调用 Pro kernel](04-external-kernels.md#在-pypto-中调用-pypto-pro)。
+自动发现不会加载尚未导入的包。`PyPTOProProvider` 使用 `pypto_pro.interop.inspect_kernel`
+获取位置参数签名。旧版包中的 Pro 对象需要升级。编译器内部缺少依赖时，错误会传递给调用者。
+
+对 A5/CCEC，`prepare` 调用 `export_device(kernel, shapes=shapes, arch="3510")`，
+其中 `shapes` 仅包含张量形状。v1 不接受 constexpr 参数或编译器选项。
+参数名称、顺序、C++ 类型拼写和张量形状必须完全匹配。每个 `write` 或 `read_write`
+都生成覆盖范围为 `Coverage.UNKNOWN` 的隐藏写回。访问类型本身无法证明完整覆盖，
+因此 JIT 保留传入依赖和未写入的字节。调用没有公开返回值。
+
+`pypto_pro.device_callable` v1 ABI 按逻辑顺序为每个张量传递 8 字节的 `VIEW_POINTER`，
+为每个标量传递自然对齐的值。桥接最多支持 32 个 1–5 维紧密连续的 ND 张量和 16 个标量。
+各维必须为静态正整数，首元素地址按 64 字节对齐，视图覆盖完整缓存行。
+运行时在每次提交前检查实际步长、偏移、边界、对齐和写入重叠。
+`INDEX` 保留逻辑类型，使用 `int64_t` 存储。布尔值取低字节并规范化为真或假。
+数值标量保留原始位模式。不支持 FP16 和 BF16 标量。
+
+`pypto_pro_runtime.lower` 为 HBG 或 TMR v1 生成 `pro_call.hpp`，在编译期校验函数签名，
+并从以摘要命名的命名空间内调用 `pro.hpp` 导出的符号。共享 A5 回调在任务完成前排空流水线、
+刷出写入并恢复状态。单个 block 使用一个 AIC、一个 AIV，或一个 AIC 配对两个 AIV lane。
+不支持同步启动、全核驻留和逻辑启动上下文。设备镜像必须通过 `a5-text-only` 检查。
+发布时使用选定的桥接实现重新校验任务。
+
+`PyPTOProBinding` 在每次准备时对源码和全部导出头文件做快照。输出摘要无法证明输入捕获完整，
+所以 `complete=False` 禁用 PREPARED 复用。下游复用键包括经校验的准备结果摘要、
+桥接版本、运行时名称与版本以及二进制策略。生成时发布的字节与查询缓存时使用的字节完全一致。
 
 ## CANNBotDSL 准备阶段
 
@@ -525,9 +555,10 @@ IR 声明根据可写张量参数推导返回别名。非 void 声明先返回�
 `NativeABI` 指定 bridge 理解的布局名称和版本，参数元组按**物理顺序**排列。
 每个 `ABIParameter` 包含逻辑参数索引、值种类、字节大小、字节对齐、可选 tensor 轴和元素/字节单位。
 scalar 按位复制，不做数值转换。descriptor 内部布局由 ABI 名称/版本定义；名称有效不代表 bridge 支持它。
-数据指针指向分配基址；view offset 只能应用一次。
-使用 `DATA_POINTER` 的被访问 tensor，其运行期绑定或符号 offset 必须有 `OFFSET` 字段；
-符号维度必须有对应轴的 `DIMENSION` 字段，未约束或符号 stride 必须有对应轴的 `STRIDE` 字段。
+`ABIValue.DATA_POINTER` 指向分配基址。被访问张量的运行期绑定或符号偏移需要显式 `OFFSET` 字段。
+`ABIValue.VIEW_POINTER` 指向视图首元素。桥接已应用偏移，因此始终禁止额外的 `OFFSET` 字段。
+两类指针指向的张量只要被访问，符号维度就需要对应轴的 `DIMENSION` 字段，
+未约束或符号步长需要对应轴的 `STRIDE` 字段。
 固定整数约束可在 provider 编译时使用。受支持的 descriptor ABI 在 descriptor 中携带这些信息；
 未使用的指针（`Access.NONE`）不需要 view 元数据槽位。
 
@@ -570,7 +601,7 @@ CTRL，确保恢复控制状态不会重新启用继承的 atomic 模式；并�
 上清除继承的 HF32 模式；AIV 保留该控制位。设备入口返回前排空流水线、回写缓存并执行
 DDR 屏障，然后恢复控制状态并关闭 atomic 模式。
 
-此 c_pointer 路径拒绝 descriptor ABI；专用 runtime 路径处理支持的 CANNBotDSL 子集。
+此 `c_pointer` 路径拒绝 `VIEW_POINTER` 和 descriptor ABI。PyPTO Pro 与 CANNBotDSL 各自使用专用桥接。
 其他明确拒绝的情况包括非 ND 布局、1–5 之外的 rank、FP16/BF16 scalar、其他
 架构/runtime、逻辑 launch context、同步/全驻留启动、runtime 新分配的输出槽及
 录制 Graph 的重放。输出须在提交前已有存储。CPU 测试用固定 runtime 头文件编译并
@@ -650,11 +681,16 @@ schema 5，若摘要缺失或不一致，也需要从源码重新构建 HBG 产�
 | `jit/test_external_normalization.py` | 内联别名、控制流、部分写入、视图和调用点签名 |
 | `jit/test_external_ir_semantics.py` | IR 往返转换、pass、隐藏更新和各拓扑下视图到根张量的依赖 |
 | `jit/test_external_preparation_cache.py` | PREPARED 复用、失效、并发写入、损坏与绕过 |
+| `jit/test_pypto_pro_provider.py` | 自动发现、v1 导出、视图指针、标量打包、发布与 JIT 特化 |
 | `jit/test_cannbotdsl_provider.py` | 导出校验、描述符打包、绑定检查、冲突排序和 MIX 完成协议 |
 | `jit/test_provider_jit_binding.py` | 模拟与真实 provider 的共享一致性测试、Graph 检查、GENERATED 复用和模拟 READY 晋级 |
 | `jit/test_extern_kernel.py` | C++ 声明、源码和头文件身份、返回契约及旧钩子 |
 | `codegen/test_external_runtime_bridge.py` | 使用固定版本的 TMR 头文件验证生成的 `c_pointer` wrapper 和主机检查 |
 | `runtime/test_prebuilt_artifact.py` | manifest 校验、旧 schema 拒绝和 ELF 对齐保留 |
+
+[PyPTO Pro 系统测试](../../../../tests/st/runtime/external_kernel/test_pypto_pro.py)
+需要 `pypto_pro.interop`，在 A5 HBG 上检查数值结果与 `deps.json` 依赖边。
+当 CANNBotDSL 支持导出时，还会检查三个前端组成的调用链。
 
 [A5 系统测试](../../../../tests/st/runtime/external_kernel/test_cannbotdsl_runtime.py)
 需要固定版本的 Simpler 包、CANN 工具链及 CANNBotDSL 公开导出接口。

@@ -59,6 +59,7 @@ from pypto.runtime import ExecutionMode, RunConfig, _prebuilt
 from pypto.runtime._artifact_sources import read_kernel_config
 
 from . import test_cannbotdsl_provider as cb_tests
+from .test_pypto_pro_provider import mock_pro_kernel
 
 export_compiler = cb_tests.compiler
 
@@ -564,11 +565,13 @@ class _PointerProvider(JITProvider):
         return None
 
 
-@pytest.fixture(params=["c_pointer", "cannbotdsl"])
+@pytest.fixture(params=["c_pointer", "cannbotdsl", "pypto_pro"])
 def discovered_kernel(request, monkeypatch):
     """Return a live kernel and a way to change its export without rebinding it."""
     backend.reset_for_testing()
     monkeypatch.setattr("pypto.jit.decorator._ptoas_available", lambda: False)
+    if request.param == "pypto_pro":
+        return mock_pro_kernel(monkeypatch)
     if request.param == "c_pointer":
         monkeypatch.setattr("pypto.jit.external.discovery._providers", lambda: (_PointerProvider(),))
         binding = _PointerBinding()

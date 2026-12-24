@@ -244,28 +244,36 @@ def _validate_abi(prepared: PreparedKernel) -> None:
             )
         else:
             _require(physical.axis is None, f"ABI argument {position}: unexpected axis")
-        if physical.value in (ABIValue.SCALAR, ABIValue.DATA_POINTER, ABIValue.DESCRIPTOR):
+        if physical.value in (
+            ABIValue.SCALAR,
+            ABIValue.DATA_POINTER,
+            ABIValue.VIEW_POINTER,
+            ABIValue.DESCRIPTOR,
+        ):
             _require(i not in represented, f"ABI: multiple primary representations for parameter {i}")
             represented.add(i)
     _require(
         represented == set(range(len(prepared.contract.parameters))),
-        "ABI: every logical parameter needs one scalar, data-pointer or descriptor representation",
+        "ABI: every logical parameter needs one scalar, data-pointer or descriptor representation"
+        " (a pointer may name the allocation base or first view element)",
     )
 
-    # Allocation-base pointers cannot encode runtime view metadata themselves.
-    # Static constraints are already available to provider compilation; dynamic
-    # fields need physical slots unless a descriptor carries the complete view.
+    # Both pointer kinds need explicit dynamic shape and stride metadata.
+    # Only a view pointer incorporates the runtime offset in its address.
     effects = {effect.parameter: effect.access for effect in prepared.contract.effects}
     for i, parameter in enumerate(prepared.contract.parameters):
         spec = parameter.type
+        view_pointer = (i, ABIValue.VIEW_POINTER, None) in fields_seen
+        if view_pointer and (i, ABIValue.OFFSET, None) in fields_seen:
+            raise ContractError("ABI: view pointer already includes offset")
         if (
             not isinstance(spec, TensorSpec)
-            or (i, ABIValue.DATA_POINTER, None) not in fields_seen
+            or (i, ABIValue.DESCRIPTOR, None) in fields_seen
             or effects[i] == Access.NONE
         ):
             continue
         required: list[tuple[ABIValue, int | None]] = []
-        if spec.offset is None or isinstance(spec.offset, str):
+        if not view_pointer and (spec.offset is None or isinstance(spec.offset, str)):
             required.append((ABIValue.OFFSET, None))
         for axis, extent in enumerate(spec.shape):
             if isinstance(extent, str):

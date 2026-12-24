@@ -243,5 +243,59 @@ are multiples of 64 bytes. For complete examples, see
 [QK scores](../../../../examples/a5/cannbotdsl/qk_scores.py) and
 [PV context](../../../../examples/a5/cannbotdsl/pv_context.py).
 
+### Calling PyPTO Pro from PyPTO
+
+Use a CANN wheel with `pypto_pro.interop` v1. Both compilers must be importable
+in one process. Put this project's `python/` directory ahead of CANN's
+`site-packages` on `PYTHONPATH` so `pypto` resolves to PyPTO and `pypto_pro` to
+the CANN wheel. Keep the wheel's dependencies on the path. A CANNBotDSL kernel
+can join the same pipeline when its package provides `export_device`.
+
+Call an unconfigured Pro kernel as a statement. Pass the destination explicitly
+and use it after the call. PyPTO tracks the write even though Pro returns void.
+
+With automatic synchronization disabled, the two `pro.system.bar_all()` calls
+ensure the load finishes before the add and the add finishes before the store.
+
+```python
+import pypto.language as pl
+import pypto_pro.language as pro
+from pypto import passes
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+@pro.jit(auto_mutex=False)
+def increment(x: pro.Tensor[[1, 64], pro.DT_FP32], out: pro.Tensor[[1, 64], pro.DT_FP32]):
+    tt = pro.TileType(shape=[1, 64], dtype=pro.DT_FP32, target_memory=pro.MemorySpace.Vec)
+    src = pro.make_tile(tt, addr=0)
+    dst = pro.make_tile(tt, addr=256)
+    with pro.section_vector():
+        pro.load(src, x, [0, 0])
+        pro.system.bar_all()
+        pro.add(dst, src, 2.0)
+        pro.system.bar_all()
+        pro.store(out, dst, [0, 0])
+
+@pl.jit
+def pipeline(x: pl.Tensor[[1, 64], pl.FP32], out: pl.InOut[pl.Tensor[[1, 64], pl.FP32]]):
+    increment(x, out)
+    return out
+
+config = RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)
+with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+    compiled = pipeline.compile(config=config)
+```
+
+For TMR, select `passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER`. Both A5 runtimes
+support a single block on AIC, AIV or MIX. Use positive static, packed ND
+tensors with a 64-byte-aligned first element and a byte size divisible by 64.
+Runtime scalars are passed by value. For a Pro `int64_t` argument, you can pass
+a `pl.Scalar[pl.INDEX]`, an integer literal, a `pl.range` index or `x.shape[d]`.
+
+PyPTO exports each specialization before cache lookup. Matching source, headers,
+contract and runtime allow content-identified JIT reuse. Actual tensor views
+are checked on every submission. See the [A5 integration tests](../../../../tests/st/runtime/external_kernel/test_pypto_pro.py)
+for producer and consumer dependencies.
+
 See the [external kernel contract](07-external-kernel-contract.md) for the
 support matrix, caching behavior and provider interface.

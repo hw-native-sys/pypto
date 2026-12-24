@@ -13,6 +13,7 @@ and submits the individual tasks.
 | Integration | Platform and runtime | Cores | Recorded Graph | Dynamic shapes and views | Cache reuse |
 | ----------- | -------------------- | ----- | -------------- | ------------------------ | ----------- |
 | [Hand-written C++](04-external-kernels.md) via `external_source` or `@pl.jit.extern` | A2/A3 or A5 with a compatible kernel and runtime | AIC, AIV, MIX | Ordinary HBG rules | Kernel must handle declared shapes and view descriptors | JIT keys include source and headers. Persistent reuse requires packageable dependencies |
+| PyPTO Pro automatic `@pl.jit` discovery | A5/CCEC, HBG or TMR | AIC, AIV, MIX | Ordinary HBG external-call restrictions, inlined on TMR | Static packed ND, 64-byte alignment and whole lines | Content-identified JIT, GENERATED and BINARY_READY per runtime |
 | CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, TMR | AIC, AIV, MIX | Inlined | Static packed ND, 64-byte alignment and whole lines | In-process export, JIT object, persistent GENERATED and BINARY_READY |
 | CANNBotDSL automatic `@pl.jit` discovery | A5/CCEC, HBG | AIC, AIV, MIX | Unconditional, single block, operands available at the legalized boundary | Same static constraints, actual views checked at every replay | Same artifact stages, separate runtime key |
 | Direct CANNBotDSL bridge | A5/CCEC, TMR batch submission | AIC, AIV, MIX | No | Dynamic extents and positive strides with unit inner stride, checked offsets and conflicts | Exporter may reuse work. `compile_task` compiles each time |
@@ -149,6 +150,44 @@ compilation. `legacy_builder(ref, target, lower)` adapts a context callback to
 capture and preparation, then calls the supplied `lower(PreparedKernel)`.
 The provider receives no live context, AST, globals or tensor addresses.
 Registry membership alone does not enable JIT discovery.
+
+## PyPTO Pro preparation and bridge
+
+[Call a Pro kernel](04-external-kernels.md#calling-pypto-pro-from-pypto) by name
+after importing `pypto_pro`. Discovery leaves an unloaded package alone.
+`PyPTOProProvider` uses `pypto_pro.interop.inspect_kernel` for the positional
+signature. A Pro object from an older package requires an upgrade. Errors from
+missing dependencies inside the compiler propagate to the caller.
+
+For A5/CCEC, `prepare` calls `export_device(kernel, shapes=shapes, arch="3510")`
+with tensor shapes only. Version 1 accepts no constexpr arguments or compiler
+options. Parameter names, order, C++ dtype spellings and exact tensor shapes
+must agree. Each `write` or `read_write` creates a hidden writeback with
+`Coverage.UNKNOWN`. Access alone cannot prove full coverage, so the JIT keeps
+the incoming dependency and preserves untouched bytes. There are no public results.
+
+The `pypto_pro.device_callable` v1 ABI passes an 8-byte `VIEW_POINTER` per tensor
+and a naturally aligned value per scalar in logical order. The bridge supports
+up to 32 packed ND tensors of rank 1–5 and 16 scalars. Shapes must be static and
+positive. The first element must be aligned to 64 bytes and each view must span
+whole cache lines. The runtime checks actual strides, offsets, bounds, alignment
+and write overlap before each submission. `INDEX` retains its logical identity
+and uses `int64_t` storage. Boolean values use the low byte normalized to true or
+false. Numeric scalar bits are preserved. FP16 and BF16 scalars are unsupported.
+
+`pypto_pro_runtime.lower` generates `pro_call.hpp` for HBG or TMR v1. It checks
+the function signature at compile time and calls the exported symbol in
+`pro.hpp` from a digest-scoped adapter. The shared A5 callback drains pipelines,
+flushes writes and restores state before completion. One block runs on one AIC,
+one AIV or a paired AIC and two AIV lanes. Synchronized start, full residency and
+logical launch context are unsupported. Device images must pass `a5-text-only`
+admission. Publication revalidates the task with the selected bridge.
+
+`PyPTOProBinding` snapshots the source and all exported headers on each
+preparation. The output digest cannot prove complete input capture, so
+`complete=False` disables PREPARED reuse. The content binding keys downstream
+reuse on the validated prepared digest, bridge version, runtime name and
+version, and binary policy. Generation publishes the exact bytes used for lookup.
 
 ## CANNBotDSL preparation
 
@@ -678,11 +717,13 @@ is in **physical order**. Each `ABIParameter` names a logical parameter, value k
 byte size, byte alignment, optional tensor axis, and element/byte unit. Scalar bits
 are copied without numeric conversion. Descriptor internals belong to the named
 ABI/version; validating a name is not proof that a bridge supports that layout.
-Data pointers denote allocation bases; apply view offsets exactly once.
-For an accessed tensor using `DATA_POINTER`, runtime-bound or symbolic offsets
-require an `OFFSET` field. Symbolic extents require `DIMENSION` fields, and
-unconstrained or symbolic strides require `STRIDE` fields for the corresponding
-axes. Fixed integer constraints are available during provider compilation.
+`ABIValue.DATA_POINTER` names the allocation base. An accessed tensor with a
+runtime-bound or symbolic offset needs an explicit `OFFSET` field.
+`ABIValue.VIEW_POINTER` names the first element of the view. The bridge has
+already applied the offset, so a separate `OFFSET` is always invalid.
+For either pointer kind, accessed tensors need `DIMENSION` fields for symbolic
+extents and `STRIDE` fields for unconstrained or symbolic strides on each axis.
+Fixed integer constraints are available during provider compilation.
 A supported descriptor ABI carries these values in its descriptor; unused
 (`Access.NONE`) pointers do not require view metadata slots.
 
@@ -742,7 +783,8 @@ inherited HF32 mode on AIC cores; AIV preserves that control bit. It drains pipe
 writes back caches and applies the DDR barrier before returning, then restores control
 state with atomics disabled.
 
-The `c_pointer` path rejects descriptor ABIs. CANNBotDSL uses its own bridge.
+The `c_pointer` path rejects `VIEW_POINTER` and descriptor ABIs. PyPTO Pro and
+CANNBotDSL each use a dedicated bridge.
 The `c_pointer` bridge also rejects non-ND layouts, ranks outside
 1–5, FP16/BF16 scalars, other architectures/runtimes, logical launch context,
 synchronized/full-resident launches, runtime-allocated output slots and recorded
@@ -837,11 +879,16 @@ Use [JIT cache counters](../10-jit-cache.md) to distinguish `generated_hits`,
 | `jit/test_external_normalization.py` | Inline aliases, control flow, partial writes, views and call-site signatures |
 | `jit/test_external_ir_semantics.py` | IR round trips, passes, hidden updates and view-to-root dependencies across topologies |
 | `jit/test_external_preparation_cache.py` | PREPARED reuse, invalidation, concurrent writers, corruption and bypasses |
+| `jit/test_pypto_pro_provider.py` | Discovery, v1 exports, view pointers, scalar packing, publication and JIT specialization |
 | `jit/test_cannbotdsl_provider.py` | Export validation, descriptor packing, binding checks, conflict ordering and MIX completion protocol |
 | `jit/test_provider_jit_binding.py` | Shared fake and real provider conformance, Graph checks, GENERATED reuse and simulated READY promotion |
 | `jit/test_extern_kernel.py` | C++ declarations, source and include identity, return contracts and legacy hooks |
 | `codegen/test_external_runtime_bridge.py` | Generated `c_pointer` wrappers and host checks against pinned TMR headers |
 | `runtime/test_prebuilt_artifact.py` | Manifest validation, obsolete schema rejection and ELF alignment preservation |
+
+[PyPTO Pro system tests](../../../../tests/st/runtime/external_kernel/test_pypto_pro.py)
+require `pypto_pro.interop`. On A5 HBG they check numerical results and
+`deps.json` edges, including a three-frontend chain when CANNBotDSL supports export.
 
 [The A5 system suite](../../../../tests/st/runtime/external_kernel/test_cannbotdsl_runtime.py)
 requires the pinned Simpler package, CANN toolchain and public CANNBotDSL export.
