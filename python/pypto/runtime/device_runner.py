@@ -66,6 +66,7 @@ from .task_interface import (
     ChipCallable,
     CoreCallable,
     Worker,
+    WorkerSpec,
 )
 
 if TYPE_CHECKING:
@@ -967,8 +968,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         claim_program_mode()
         with _device_init_lock:
             worker = Worker(
-                level=level,
-                device_id=device_id,
+                WorkerSpec(level, device_id=device_id),
                 platform=platform,
                 runtime=runtime_name,
             )

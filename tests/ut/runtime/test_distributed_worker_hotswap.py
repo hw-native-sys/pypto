@@ -63,11 +63,11 @@ class _DummySimplerWorker:
     def init(self, prewarm_config: Any = None, **kwargs: Any) -> None:
         del prewarm_config, kwargs
 
-    def register(self, target: Any, *, disable_pgo: bool = False) -> SimpleNamespace:
+    def register(self, target: Any, *, kind: str | None = None, disable_pgo: bool = False) -> SimpleNamespace:
         self._counter += 1
         if self.fail_on_register_index is not None and self._counter == self.fail_on_register_index:
             raise RuntimeError("simulated chip register failure")
-        handle = SimpleNamespace(id=self._counter, target=target, disable_pgo=disable_pgo)
+        handle = SimpleNamespace(id=self._counter, target=target, kind=kind, disable_pgo=disable_pgo)
         self.registered.append(handle)
         return handle
 
@@ -449,7 +449,8 @@ def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) 
 
         # Supplying required abstract callback (with no file in loaded_subs) succeeds and registers it.
         dw.register_program(p_abstract, callbacks={"sampler_cb": lambda args: None})
-        assert "sampler_cb" in dw._states[p_abstract]["sub_ids"]
+        assert dw._states[p0]["sub_ids"]["sub0"].kind == "sub"
+        assert dw._states[p_abstract]["sub_ids"]["sampler_cb"].kind == "sub"
     finally:
         dw.close()
 

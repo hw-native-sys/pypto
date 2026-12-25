@@ -111,7 +111,7 @@ def test_native_storage_lease_retains_exact_npu_allocation(npu_context, test_con
 
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 def test_native_worker_retains_torch_storage(npu_context, test_config, runtime):
-    from simpler import Worker  # noqa: PLC0415
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
     from torch.multiprocessing.reductions import StorageWeakRef  # noqa: PLC0415
 
     if test_config.platform != "a2a3":
@@ -122,7 +122,7 @@ def test_native_worker_retains_torch_storage(npu_context, test_config, runtime):
     ref = StorageWeakRef(storage)
     ptr, size = storage.data_ptr(), storage.nbytes()
     lease = native.StorageLease(storage, ptr, size, device)
-    worker = Worker(level=2, platform="a2a3", runtime=runtime, device_id=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform="a2a3", runtime=runtime)
     worker.init(borrowed_context_generation=77)
     try:
         with pytest.raises(ValueError, match="borrowed context"):

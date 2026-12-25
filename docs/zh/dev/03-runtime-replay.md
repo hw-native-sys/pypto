@@ -214,7 +214,7 @@ build_output/<jit_dir>/
 ```
 
 `replay` 会自动识别这种布局（无顶层 `kernel_config.py` 但存在
-`orchestration/host_orch.py`），并改用 simpler `Worker(level=3)` 派发，
+`orchestration/host_orch.py`），并改用 Simpler L3 Worker 派发，
 而不是单芯片路径。同样的 CLI / `debug/run.py` 流程无需改动：
 
 ```bash

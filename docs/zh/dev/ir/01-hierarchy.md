@@ -575,10 +575,9 @@ Functional 输出保持不变。分阶段迁移期间，未标记的手工 Buffe
 
 #### 抽象（运行时绑定）SubWorker
 
-HOST 层的 `SubWorker` 是运行在 fork 出来的 orchestrator 进程中的纯 Python
-回调（其函数体作为 `InlineStmt` 原样捕获，不按 DSL 解析）。有些回调无法在
-编译期写出——例如需要 live 模型状态的采样闭包。将函数体声明为 `...` 即把该
-SubWorker 标记为**抽象的运行时绑定回调点（runtime-bound callback point）**：
+HOST 层的 `SubWorker` 在子进程中执行 Python 回调。解析器将函数体原样捕获为
+`InlineStmt`。Simpler 会序列化回调，因此实时数据需要通过任务参数传递。将函数体
+声明为 `...` 即把该 SubWorker 标记为**抽象的运行时绑定回调点**。
 
 ```python
 @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)

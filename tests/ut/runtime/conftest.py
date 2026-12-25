@@ -61,6 +61,12 @@ def device_elf():
 
 
 @pytest.fixture
+def fake_simpler_worker(fake_chip_interface):
+    """Return the L2 backend instance created by the mocked Simpler constructor."""
+    return fake_chip_interface.Worker.return_value
+
+
+@pytest.fixture
 def fake_runtime_env(monkeypatch):
     """Capture the startup capacities at the optional Simpler binding boundary."""
     monkeypatch.setitem(sys.modules, "simpler.task_interface", SimpleNamespace(RuntimeEnv=SimpleNamespace))

@@ -645,6 +645,10 @@ PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF，也会在�
 导出 `framework_check_orch_abi`，且 `OrchOps` 表与运行时匹配。即使清单使用
 schema 5，若摘要缺失或不一致，也需要从源码重新构建 HBG 产物。
 
+A5 真机的 TMR 和 HBG 清单还将 `pto_isa.pin` 纳入摘要。Simpler #3949 将 SDMA
+从固定 48 通道布局改为每个 AIV 一个队列。PTO-ISA 版本变化后需重建 A5 真机
+产物，确保编译时写入的偏移与运行时工作区一致。A5 模拟器的检查规则保持不变。
+
 硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
 `.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
 仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。

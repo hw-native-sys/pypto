@@ -634,6 +634,47 @@ def test_hbg_checks_all_children_before_export(tmp_path, fake_runtime, monkeypat
     assert compiled.get_simpler_callable("left").runtime_name == "host_build_graph"
 
 
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_a5_prebuilt_validates_sdma_layout_before_export(
+    tmp_path, fake_runtime, monkeypatch, runtime, legacy
+):
+    from pypto.runtime import _device_image  # noqa: PLC0415
+
+    root = tmp_path / "program"
+    _generated(root, BuildKind.SINGLE_CHIP, "a5")
+    config = root / "kernel_config.py"
+    config.write_text(config.read_text().replace("test_runtime", runtime))
+
+    package = tmp_path / "simpler_setup"
+    _write(package / "__init__.py", "")
+    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(__file__=str(package / "__init__.py")))
+    _write(package / "_assets/src/common/host_build_graph/host/orch_ops.h", "// OrchOps")
+    pin = package / "_assets/pto_isa.pin"
+    _write(pin, "a" * 40)
+    _prebuilt.prepare_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+
+    manifest = root / _prebuilt.BINARY_MANIFEST
+    original = manifest.read_text()
+    if legacy:
+        # The previous device manifests carried only the orchestration
+        # digest for HBG and no digest for TMR, just like simulator builds.
+        old_digest = _prebuilt._dispatch_header_digest("a5sim", runtime)
+        manifest.write_text(json.dumps({**json.loads(original), "dispatch_header_digest": old_digest}))
+    else:
+        pin.write_text("b" * 40)
+
+    with pytest.raises(ValueError, match="dispatch headers.*Rebuild"):
+        _prebuilt.load_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+    manifest.write_text(original)
+    pin.write_text("a" * 40)
+    monkeypatch.setattr(_device_image, "extract_device_text", lambda image: image)
+    assert _prebuilt.load_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)["."][1] == runtime
+
+
 def test_failed_child_never_publishes_ready_and_can_retry(tmp_path, fake_runtime):
     store, handle = _publish(tmp_path, BuildKind.DISTRIBUTED)
     runtime = ArtifactRuntime(store, handle, "a2a3sim", tmp_path / "runs")

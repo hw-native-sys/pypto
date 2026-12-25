@@ -35,7 +35,7 @@ from simpler.task_interface import (
     Tensor,
     scalar_to_uint64,
 )
-from simpler.worker import Worker
+from simpler.worker import Worker, WorkerSpec
 from simpler_setup.torch_interop import (
     make_chip_tensor_arg,
     torch_dtype_to_datatype,
@@ -78,6 +78,7 @@ __all__ = [
     "TaskArgs",
     "Tensor",
     "Worker",
+    "WorkerSpec",
     "device_tensor_to_chip_tensor",
     "device_tensor_to_tensor",
     "make_chip_tensor_arg",

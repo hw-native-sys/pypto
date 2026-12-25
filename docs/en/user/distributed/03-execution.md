@@ -23,7 +23,7 @@ before Worker initialization. See `examples/runtime/distributed_callback.py`.
 Create a Simpler Worker with `runtime=exported.runtime_name`. The
 `exported.enable_sdma` field describes CHIP prefetch and HOST peer-access
 requirements. Simpler manages the SDMA workspace per device. Register the CHIP
-and SubWorker callables, then initialize the Worker. Bind the caller's tensors and
+and SubWorker callables (use `kind="sub"` for SubWorkers), then initialize the Worker. Bind the caller's tensors and
 registration handles with `callback = exported.bind(...)`. Register the root
 with `entry = worker.register(callback, kind="orch")` and call `worker.run(entry)`.
 Keep the entry registered until its runs finish. Run the optional intermediate allocator
@@ -34,7 +34,7 @@ Run the complete example with
 
 Newly generated HOST entries reuse internal communication domains across
 runs on the same Worker. For these entries, construct the local L3 Worker
-with `l2_transport="mailbox"` to expose rank-local window handles.
+with `transport="mailbox"` to expose rank-local window handles.
 Simpler checks the name, members and layout on each run. When independent
 programs share a Worker, give each program with internal domains a distinct
 nonempty `domain_prefix` in `exported.bind(...)`, e.g. `"decode:"` for
@@ -53,11 +53,12 @@ native signature. A single-chip `CompiledProgram` uses
 
 ```python
 from pypto.ir import DistributedCompiledProgram
-from simpler.worker import Worker
+from simpler.worker import Worker, WorkerSpec
 
 program = DistributedCompiledProgram.from_dir(artifact_dir)
 exported = program.get_simpler_callable("chip_entry")
-with Worker(level=3, platform="a2a3", runtime=exported.runtime_name, device_ids=[0]) as worker:
+spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+with Worker(spec, platform="a2a3", runtime=exported.runtime_name, transport="mailbox") as worker:
     handle = worker.register(exported.callable)
     worker.init()
     # Submit the caller's orchestration with this registered handle.
@@ -467,7 +468,7 @@ env vars has no effect.
 
 | Variable | Default | Effect |
 | -------- | ------- | ------ |
-| `SIMPLER_DEVICE_STRACE_ENABLE` | on (unset or non-`"0"`) | Runtime toggle for device-domain `[STRACE]` markers. Set to `0` to suppress device markers while keeping host markers. |
+| `SIMPLER_DEVICE_STRACE_ENABLE` | off | Set to `1` for device-domain `[STRACE]` markers. `benchmark()` enables them for the worker lifetime and restores the previous setting. Clock alignment also requests device timing. |
 
 ### Benchmark Env Vars
 
@@ -479,10 +480,11 @@ repo's own harness) is documented separately in the performance guide.
 
 ## Worked example
 
-`examples/runtime/distributed_callback.py` — a HOST-level `SubWorker` whose body is `...`,
-so it runs as a pure-Python callback in the forked orchestrator process. That is the shape
-to reach for when the logic cannot be written at compile time: a sampling closure over live
-model state, a host-side metric collector, a result inspector.
+`examples/runtime/distributed_callback.py` binds a Python callback to a HOST-level
+`SubWorker` with a `...` body. Simpler serializes the callback for the child
+process. A tensor captured in its closure is copied even if the parent called
+`share_memory_()`. Return results through task arguments or reopen an explicit
+shared mapping in the callback.
 
 ## See Also
 

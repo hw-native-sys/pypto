@@ -15,8 +15,6 @@ tests verify that the ABC's auto-track / auto-free path actually fires from
 the concrete subclass's ``close()``.
 """
 
-from unittest.mock import MagicMock, patch
-
 import pytest
 import torch
 from pypto.runtime import ChipWorker, RunConfig
@@ -32,20 +30,17 @@ class FakeBuffer:
 
 
 @pytest.fixture
-def fake_simpler_worker():
-    """Patch ``simpler.worker.Worker`` so ChipWorker construction does no I/O."""
-    with patch("pypto.runtime.worker._SimplerWorker") as cls:
-        instance = MagicMock()
-        # Deterministic malloc: incrementing pointer.
-        ptr_state = {"next": 0x1000}
+def fake_simpler_worker(fake_chip_interface):
+    instance = fake_chip_interface.Worker.return_value
+    # Deterministic malloc: incrementing pointer.
+    ptr_state = {"next": 0x1000}
 
-        def fake_malloc(nbytes):
-            ptr_state["next"] += 0x1000
-            return FakeBuffer(ptr_state["next"], nbytes)
+    def fake_malloc(nbytes):
+        ptr_state["next"] += 0x1000
+        return FakeBuffer(ptr_state["next"], nbytes)
 
-        instance.malloc.side_effect = fake_malloc
-        cls.return_value = instance
-        yield instance
+    instance.malloc.side_effect = fake_malloc
+    return instance
 
 
 def test_alloc_tensor_enters_owned_set(fake_simpler_worker):

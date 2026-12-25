@@ -419,7 +419,7 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
     from pypto import codegen  # noqa: PLC0415
     from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
     from simpler.task_interface import TensorTransfer  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
 
     size = pl.dynamic("size")
 
@@ -449,7 +449,8 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
         assert args.transfer(0) == TensorTransfer.H2D
         assert args.transfer(1) == TensorTransfer.NONE
 
-    with Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0]) as owner:
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+    with Worker(spec, platform="a2a3sim", runtime="tensormap_and_ringbuffer", transport="mailbox") as owner:
         for n in (2, 3):
             x = storage[8:].as_strided((2, n, 4), (16, 4, 1))
             y = storage[48:56].reshape(1, 8)
@@ -481,9 +482,10 @@ def test_bound_host_orchestration_slices_once_per_input_and_preserves_aliases():
 @pytest.fixture
 def prepared_host_worker():
     """Exercise the real Simpler registration table without starting chip workers."""
-    from simpler.worker import Worker  # noqa: PLC0415
+    from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
 
-    with Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0]) as owner:
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+    with Worker(spec, platform="a2a3sim", runtime="tensormap_and_ringbuffer", transport="mailbox") as owner:
         rt = DistributedWorker.__new__(DistributedWorker)
         rt._w = owner
         rt._closed = False

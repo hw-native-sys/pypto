@@ -13,7 +13,7 @@ Provides a callable API similar to :class:`CompiledProgram` but executes
 through simpler's distributed runtime (Worker level=3)::
 
     compiled = ir.compile(MyDistributedProgram)
-    compiled(a, b, c)   # executes via simpler Worker(level=3)
+    compiled(a, b, c)   # executes via a Simpler L3 Worker
 """
 
 import hashlib
@@ -288,7 +288,7 @@ def _distributed_config_from_dict(meta: dict[str, Any], meta_path: Path) -> Dist
 
 
 class DistributedCompiledProgram:
-    """A compiled L3+ distributed program that executes via simpler Worker(level=3).
+    """A compiled L3+ distributed program that executes via a Simpler L3 Worker.
 
     Returned by :func:`ir.compile` when the program contains HOST-level
     or higher hierarchy functions.
@@ -687,7 +687,7 @@ class DistributedCompiledProgram:
         *args: CallArg,
         config: "RunConfig | None" = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
-        """Execute the distributed program via simpler Worker(level=3).
+        """Execute the distributed program via a Simpler L3 Worker.
 
         The optional ``config`` sets the one-shot worker's ring capacities
         (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) at startup. Its
@@ -779,7 +779,7 @@ class DistributedCompiledProgram:
         """Prepare a reusable L3 execution handle (setup once, dispatch many).
 
         Runs the expensive setup (``_compile_and_assemble``, generated-module
-        loading, simpler ``Worker(level=3)`` construction + registration +
+        loading, Simpler L3 Worker construction + registration +
         ``init()``) exactly once and returns a :class:`DistributedWorker` that
         dispatches many times on the held worker. The handle also exposes
         device-memory helpers (``alloc_tensor`` / ``malloc`` / ``copy_to`` /

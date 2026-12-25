@@ -840,6 +840,11 @@ requires the orchestration library to export `framework_check_orch_abi` and
 match the runtime's `OrchOps` table. Rebuild HBG artifacts from source if the
 digest is missing or differs, even for schema 5 manifests.
 
+A5 device manifests for TMR and HBG also include `pto_isa.pin` in the digest.
+Simpler #3949 switched SDMA from a fixed 48-channel layout to a queue per AIV.
+Rebuild A5 device artifacts when the pin changes so compiled offsets match the
+runtime workspace. A5 simulator manifests keep their existing checks.
+
 Hardware kernels retain their linked ELF so Simpler can recover the alignment
 of `.text` from `sh_addralign` on every load. Two kernels with identical code
 may require different alignments. Simulator kernels retain their shared

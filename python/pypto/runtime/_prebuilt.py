@@ -82,7 +82,7 @@ def _save_bytes(root: Path, name: str, data: bytes) -> dict[str, Any]:
 
 def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
     """Identify dispatch ABIs even for unstamped wheels and off-pin checkouts."""
-    headers: tuple[str, ...]
+    headers: tuple[str, ...] = ()
     if runtime_name == "host_build_graph":
         # Simpler #3660 requires framework_check_orch_abi and a matching OrchOps
         # table on every HBG backend. Older manifests have a null digest.
@@ -94,7 +94,13 @@ def _dispatch_header_digest(platform: str, runtime_name: str) -> str | None:
             "src/common/platform/include/common/dma_workspace.h",
             "src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h",
         )
-    else:
+
+    # Simpler #3949 changed the A5 device SDMA workspace from a fixed
+    # 48-channel layout to per-AIV queues. Both runtimes embed the PTO-ISA
+    # offsets in device kernels, including standalone exports without a JIT key.
+    if platform == "a5" and runtime_name in ("tensormap_and_ringbuffer", "host_build_graph"):
+        headers += ("pto_isa.pin",)
+    if not headers:
         return None
 
     # Locate the same packaged headers as KernelCompiler without importing

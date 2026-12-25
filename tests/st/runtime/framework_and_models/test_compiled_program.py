@@ -153,7 +153,7 @@ def _manual_dispatch(compiled, *args, device_id, config=None, call_config=None):
     way to reach them. This helper calls them directly so the marshalling that
     ``ChipWorker`` delegates to stays covered on its own.
     """
-    from simpler.worker import Worker as SimplerWorker  # noqa: PLC0415 — lazy: skip on host-only CI
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415 — lazy: skip on host-only CI
 
     cc = compiled.chip_callable
     rn = compiled.runtime_name
@@ -161,7 +161,7 @@ def _manual_dispatch(compiled, *args, device_id, config=None, call_config=None):
         cfg = call_config
     else:
         cfg = compiled._build_call_config(config) if config is not None else compiled._build_call_config()
-    w = SimplerWorker(level=2, device_id=device_id, platform=compiled.platform, runtime=rn)
+    w = Worker(WorkerSpec(2, device_id=device_id), platform=compiled.platform, runtime=rn)
     w.init()
     try:
         orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=w)

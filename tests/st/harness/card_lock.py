@@ -23,7 +23,7 @@ module installs.
 **The guard sits on ``simpler.worker.Worker``, not on the PyPTO wrappers.** That
 class is where a card is actually opened, and everything reaches it:
 ``_execute_distributed``, ``DistributedWorker``, ``ChipWorker``, and a test that
-assembles ``Worker(level=3, ...)`` by hand -- ``test_l3_manual`` does exactly
+assembles an L3 Worker by hand -- ``test_l3_manual`` does exactly
 that. Guarding the wrappers instead covers the callers one thought to enumerate,
 and a test that opens a card another way drives it unlocked with no error at
 all: just two processes on one card set.

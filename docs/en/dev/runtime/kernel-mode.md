@@ -182,8 +182,8 @@ unclaimed or in PROGRAM mode. Competing PROGRAM/KERNEL claims in that child
 share one lock: one mode wins and the other raises before native Worker
 initialization. An inherited KERNEL claim is never reset.
 
-The lifecycle owner thread binds the borrowed RTS context before public
-`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`,
+The lifecycle owner thread binds the borrowed RTS context before calling
+`Worker.init(runtime_env=..., borrowed_context_generation=...)` on the L2 Worker,
 `Worker.register(callable)` and `Worker.close()`. Simpler owns runtime binaries,
 slots and native cleanup. Registration loads `CompiledArtifact` through its
 existing shared loader, requires KERNEL capability and matching platform/runtime,

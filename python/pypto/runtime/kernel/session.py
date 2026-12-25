@@ -149,6 +149,7 @@ def require_runtime() -> Any:
     interface = importlib.import_module("simpler.task_interface")
     workers = importlib.import_module("simpler.worker")
     worker = getattr(simpler, "Worker", None)
+    _require_method(simpler, "WorkerSpec", "simpler")
     for name in (
         "init",
         "register",
@@ -185,7 +186,12 @@ def require_runtime() -> Any:
             _require_method(owner, method, label)
     if not callable(getattr(interface, "Tensor", None)):
         raise NotImplementedError("Torch kernel runtime requires Tensor views")
-    return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig, RuntimeEnv=interface.RuntimeEnv)
+    return SimpleNamespace(
+        Worker=worker,
+        WorkerSpec=simpler.WorkerSpec,
+        CallConfig=interface.CallConfig,
+        RuntimeEnv=interface.RuntimeEnv,
+    )
 
 
 def make_runtime_env(config: KernelConfig, factory: Any) -> Any:
@@ -344,10 +350,9 @@ class _BorrowedWorkerSession:
         if config.workspace_budget_bytes is not None:
             options["workspace_budget_bytes"] = config.workspace_budget_bytes
         self.worker = self._api.Worker(
-            level=2,
+            self._api.WorkerSpec(2, device_id=config.device_id),
             platform=config.platform,
             runtime=config.runtime,
-            device_id=config.device_id,
             collect_across_runs=config.any_dfx_enabled(),
             **options,
         )

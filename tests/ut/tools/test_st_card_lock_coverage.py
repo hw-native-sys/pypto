@@ -35,7 +35,7 @@ _RUNTIME = _REPO / "python" / "pypto" / "runtime"
 # The runtime functions that construct a worker, and the helper each one uses.
 # `_construct_worker` and `ChipWorker._new_impl` both return a
 # `simpler.worker.Worker`, which is the class the lock guards.
-_WORKER_FACTORIES = {"_construct_worker", "_new_impl", "_get_simpler_worker_cls"}
+_WORKER_FACTORIES = {"_construct_worker", "_new_impl"}
 
 
 def _calls_in(path: Path) -> set[str]:

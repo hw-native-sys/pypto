@@ -210,7 +210,7 @@ def patched_setup():
     )
     setattr(simpler, "buffer", buffer_mod)
 
-    worker = MagicMock(name="Worker(level=3)")
+    worker = MagicMock(name="Worker(WorkerSpec(3))")
     worker.chip_contexts = []
     worker._live_domains = {}
     worker._building_run_resources = None
@@ -2197,25 +2197,26 @@ class TestOneShotRegression:
 
 
 class TestWorkerConstruction:
+    @pytest.fixture
+    def worker_cls(self, monkeypatch, fake_worker_spec):
+        factory = MagicMock(name="simpler.Worker", return_value=SimpleNamespace())
+        module = SimpleNamespace(Worker=factory, WorkerSpec=fake_worker_spec)
+        monkeypatch.setitem(sys.modules, "simpler.worker", module)
+        return factory
+
     @pytest.mark.parametrize("native_mpi", [False, True])
     @pytest.mark.parametrize("has_mpi4py", [False, True])
     @pytest.mark.parametrize("host", ["linux", "darwin"])
-    def test_selects_transport_for_installed_binding(self, monkeypatch, native_mpi, has_mpi4py, host):
-        class LocalWorker:
-            def __init__(self, *, device_ips=None, **options):
-                self.options = options
-
+    def test_selects_transport_for_installed_binding(
+        self, monkeypatch, worker_cls, native_mpi, has_mpi4py, host
+    ):
         monkeypatch.setattr(sys, "platform", host)
         binding = SimpleNamespace(_MpiDirectProgress=object()) if native_mpi else SimpleNamespace()
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=LocalWorker))
         monkeypatch.setitem(sys.modules, "_task_interface", binding)
-        monkeypatch.setattr(
-            "pypto.runtime.distributed_runner.importlib.util.find_spec",
-            lambda name: object() if has_mpi4py else None,
-        )
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if has_mpi4py else None)
         worker = _construct_worker(DistributedConfig(device_ids=[0]), "a2a3", "tensormap_and_ringbuffer", 0)
         use_mpi = host == "linux" and native_mpi and has_mpi4py
-        assert worker.options.get("l2_transport") == (None if use_mpi else "mailbox")
+        assert worker_cls.call_args.kwargs["transport"] == ("mpi" if use_mpi else "mailbox")
         assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
     @pytest.mark.parametrize("enable_sdma", [False, True])
@@ -2223,34 +2224,31 @@ class TestWorkerConstruction:
         ("platform", "runtime"), [("a2a3", "tensormap_and_ringbuffer"), ("a5", "host_build_graph")]
     )
     def test_sdma_requirement_stays_local_to_transport_selection(
-        self, monkeypatch, platform, runtime, enable_sdma
+        self, monkeypatch, worker_cls, fake_worker_spec, platform, runtime, enable_sdma
     ):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setitem(sys.modules, "_task_interface", SimpleNamespace(_MpiDirectProgress=object()))
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
         dc = DistributedConfig(device_ids=[0, 1])
 
         _construct_worker(dc, platform, runtime, 0, enable_sdma=enable_sdma)
 
+        devices = [fake_worker_spec(2, device_id=0), fake_worker_spec(2, device_id=1)]
         worker_cls.assert_called_once_with(
-            level=3,
-            device_ids=[0, 1],
-            num_sub_workers=0,
+            fake_worker_spec(3, children=devices),
+            transport="mpi" if platform == "a2a3" and not enable_sdma else "mailbox",
             platform=platform,
             runtime=runtime,
             disable_pgo=False,
         )
 
-    def test_forwards_disable_pgo_to_simpler_worker(self, monkeypatch):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
+    def test_forwards_disable_pgo_to_simpler_worker(self, worker_cls):
         _construct_worker(DistributedConfig(device_ids=[0]), "a5", "host_build_graph", 0, disable_pgo=True)
         assert worker_cls.call_args.kwargs["disable_pgo"] is True
 
-    def test_forwards_startup_timeout_to_simpler_worker(self, monkeypatch):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
-        dc = DistributedConfig(device_ids=[0, 1])
-
+    def test_forwards_startup_timeout_to_simpler_worker(self, worker_cls, fake_worker_spec):
+        # Device order determines rank assignment. Additional CPU workers follow the devices.
+        dc = DistributedConfig(device_ids=[4, 1])
         _construct_worker(
             dc,
             "a2a3",
@@ -2259,15 +2257,22 @@ class TestWorkerConstruction:
             startup_timeout_s=1800.0,
         )
 
-        assert worker_cls.call_args.kwargs["startup_timeout_s"] == 1800.0
+        devices = [fake_worker_spec(2, device_id=4), fake_worker_spec(2, device_id=1)]
+        subs = [fake_worker_spec(kind="sub") for _ in range(3)]
+        worker_cls.assert_called_once_with(
+            fake_worker_spec(3, children=[*devices, *subs]),
+            transport="mailbox",
+            platform="a2a3",
+            runtime="tensormap_and_ringbuffer",
+            disable_pgo=False,
+            startup_timeout_s=1800.0,
+        )
 
     @pytest.mark.parametrize(
         "startup_timeout_s",
         [0.0, -1.0, float("inf"), float("-inf"), float("nan")],
     )
-    def test_rejects_invalid_startup_timeout_before_worker_construction(self, monkeypatch, startup_timeout_s):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
+    def test_rejects_invalid_startup_timeout_before_worker_construction(self, worker_cls, startup_timeout_s):
         dc = DistributedConfig(device_ids=[0, 1])
 
         with pytest.raises(ValueError, match="positive finite"):
@@ -2377,7 +2382,7 @@ class TestWorkerConstruction:
         worker = MagicMock()
         callback, chip = object(), object()
         _register_callables(worker, {"f": callback}, {"f": chip}, disable_pgo_for=frozenset({"f"}))
-        assert worker.register.call_args_list == [call(callback), call(chip, disable_pgo=True)]
+        assert worker.register.call_args_list == [call(callback, kind="sub"), call(chip, disable_pgo=True)]
 
     @pytest.mark.parametrize(
         ("names", "error"), [("chip", TypeError), ([42], TypeError), (["unknown"], ValueError)]
