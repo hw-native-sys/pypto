@@ -1291,9 +1291,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto [bridged_args, bridge_stmts] = BridgeInputSpaces(
         call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0), gm_reshape);
 
-    PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    PrepareIndexedOperands(As<Call>(op->value_), bridged_args, bridge_stmts);
-    ReconcileSharedVectorOperands(op->var_, As<Call>(op->value_), bridged_args, bridge_stmts);
+    PrepareOperands(op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
     auto conv_result =
         ConvertLowPrecisionProducer(*entry, op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
     RestoreLogicalTileShape(op->var_, call, bridged_args, conv_result);
@@ -1344,8 +1342,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
 
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->expr_), 0));
-    PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    PrepareIndexedOperands(As<Call>(op->expr_), bridged_args, bridge_stmts);
+    PrepareOperands(nullptr, As<Call>(op->expr_), call, bridged_args, bridge_stmts);
     auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
 
     std::vector<StmtPtr> stmts;
@@ -1355,8 +1352,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
       stmts.push_back(VisitStmt(prologue_stmt));
     }
     auto new_result = VisitExpr(conv_result.result);
-    if (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) {
-      // The native destinations and coefficient normalization both use an SSA definition.
+    // A discarded computation still needs a destination in PTO. In-place
+    // writes already have one and must remain evaluations.
+    if (As<TileType>(new_result->GetType()) && !op_registry_.GetEntry(call->op_->name_).WritesAnyArg()) {
       auto discarded = std::make_shared<Var>("discarded", new_result->GetType(), op->span_);
       stmts.push_back(std::make_shared<AssignStmt>(discarded, new_result, op->span_));
     } else {
@@ -1905,14 +1903,46 @@ class TensorToTileMutator : public TypePropagatingMutator {
     return lowered;
   }
 
+  void PrepareOperands(const VarPtr& result, const CallPtr& original, const CallPtr& call,
+                       std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
+    PrepareColumnOperands(call, args, stmts);
+    PrepareIndexedOperands(original, args, stmts);
+    ReconcileSharedVectorOperands(result, original, args, stmts);
+    if (!original || !IsOp(original, "tensor.reshape") || args.empty()) return;
+    const auto tensor = AsTensorTypeLike(original->args_[0]->GetType());
+    const auto tile = As<TileType>(args[0]->GetType());
+    if (!tensor || !tile || tensor->shape_.size() != 2 || !IsMatrixTransferShape(tile->shape_) ||
+        tile->GetMemorySpace().value_or(MemorySpace::Vec) != MemorySpace::Vec ||
+        tile_view_semantics::GetEffectiveTileLayout(*tile).IsBoxed() || tile->dtype_.IsPackedFp4()) {
+      return;
+    }
+
+    // Reshape counts physical elements. Normalize the row order before selecting
+    // the logical rectangle, so padding between DN columns cannot become data.
+    const auto& span = call->span_;
+    args[0] = tile_conversion_utils::EnsureRowMajorMatrix(args[0], "reshape_nd", stmts, span);
+    // FP8 has its own pitch-aware packing path. For an unplaced load the
+    // extract contract requests ND once the Vec layout becomes known.
+    if ((result && IsMxFp8DataType(tile->dtype_)) || AreExprVectorsEqual(tile->shape_, tensor->shape_)) {
+      return;
+    }
+    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+    auto extract =
+        op_registry_.Create("tile.extract", {args[0], zero, zero, MakeShapeTuple(tensor->shape_, span)},
+                            {{"target_memory", MemorySpace::Vec}}, span);
+    auto window = std::make_shared<Var>("reshape_window", extract->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(window, extract, span));
+    args[0] = std::move(window);
+  }
+
   // A padded DN input or shared low-bit value can make equally shaped
   // operands differ in physical storage. Preserve logical broadcasting.
   void ReconcileSharedVectorOperands(const VarPtr& result, const CallPtr& original,
                                      std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
     if (!original || args.size() < 2) return;
-    const bool low_precision = consumer_collector_.NeedsLowPrecisionStorage(result.get());
+    const bool low_precision = result && consumer_collector_.NeedsLowPrecisionStorage(result.get());
     if (!low_precision && !UsesDefaultTileInputs(original)) return;
-    const auto logical = AsTensorTypeLike(result->GetType());
+    const auto logical = AsTensorTypeLike(result ? result->GetType() : original->GetType());
     if (!logical || logical->shape_.size() != 2) return;
     std::vector<size_t> matching;
     auto physical = logical->shape_;

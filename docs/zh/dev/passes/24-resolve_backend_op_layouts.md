@@ -158,12 +158,28 @@ class After:
 
 仅当所有签名都要求同一种非分形布局（ND 或 DN），且该要求与调用参数无关时，固定输入查询 `get_input_tile_layout(name, index)` 才返回布局顺序。对于标量、分形布局及依赖具体调用的布局，该查询返回 `None`。例如，gather 源布局取决于物理形状，索引则始终要求 ND。可在后端实例上调用 `backend.get_layout_contract(call)` 查看包含结果槽位的所有候选签名。
 
+DN 切片保留父矩阵的跨度。对于零拷贝的 `transpose_view`，Pass 同时交换父矩阵的轴、切片偏移和窗口尺寸。需要物理转换时，先从父矩阵的转置视图提取窗口，再执行 `TTRANS`。E5M2 量化按连续 32 列分组，要求在 reshape 之前把输入排成 ND。若输入已经是 ND，无需复制。
+
 布局修复由以下函数实现。
 
 - `PlanRepairs` 找出所有候选签名都要求 ND 的 Vec 输入和结果。
 - `ConvertFlatVec` —— 组合一次视图变换和一次物理转置。
 - `RepairStore` —— 使用已有的 ND 结果，或将源 tile 转换为目标布局。
 - `RewriteFunction` —— 跳过非 `InCore` 函数和未配置后端的情况，再调用 mutator。
+
+### 迁移后端扩展
+
+使用旧布局 API 的 C++ 扩展需要修改注册代码并重新编译。将一系列 `set_input_layout` 和 `set_output_layout` 调用合并为一次 `set_layout_contract` 调用。例如，输入和输出均为 ND 的一元算子可在已有的注册条目上声明以下契约。
+
+```cpp
+using namespace pypto::backend;
+const LayoutSlot input{LayoutSlot::Kind::Input, 0, pypto::ir::MemorySpace::Vec};
+const LayoutSlot output{LayoutSlot::Kind::Output, 0, pypto::ir::MemorySpace::Vec};
+const OneOf nd{{LayoutPattern::Order(TileLayoutSpec::ND())}};
+entry.set_layout_contract(LayoutContract{{{input, nd}, {output, nd}}});
+```
+
+将 `GetTileLayoutSpec(name)` 替换为 `GetLayoutContract(call, assigned_result)`，查询本次调用可用的签名。只有查询固定输入顺序时才使用 `GetInputTileLayout(name, index)`。Python 的 `get_input_tile_layout` 返回 `None` 并不表示任意布局都合法。例如，A5 的 `tile.cast` 只在特定的紧凑 FP4 转换中接受 DN。请用实际操作数构造的调用查询 `get_layout_contract(call)`。
 
 ## Pass 属性
 

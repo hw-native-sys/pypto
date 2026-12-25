@@ -553,6 +553,10 @@ SSA alias uses the same tile as its fifth operand. Both memory planners see the
 workspace lifetime before allocating UB. URMA keeps four operands. The later
 `MaterializeAsyncSessions` pass still handles session merging and event completion.
 
+## Logical shapes with aligned DN storage
+
+A DN FP32 tensor of shape `[10, 32]` loads into a Vec tile of shape `[16, 32]` with ten valid rows. Binary operations reconcile the storage shapes of equally sized operands even if the result is discarded. Before reshaping to `[5, 64]`, the compiler converts the data to ND and extracts the ten logical rows. The reshape sees exactly 320 elements.
+
 ## Transpose Lowering
 
 `tensor.transpose` lowers to `tile.transpose(input, axis1, axis2)`. [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) materializes a flat 2D DN transpose by copying its ND transpose view. For a 2D ND transpose or a page of a higher-rank transpose, it supplies a source-shaped scratch tile for `pto.ttrans` before memory allocation. The example below uses ND input.

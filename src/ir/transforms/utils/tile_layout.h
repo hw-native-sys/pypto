@@ -31,6 +31,10 @@
 
 namespace pypto::ir::tile_layout {
 
+// A compiler layout request can alias its input if placement already gave
+// it the required order. An explicit tile.move must still copy the bytes.
+inline constexpr const char* kLayoutRequest = "__compiler_layout_request";
+
 // Resolve once per function, including when a pass runs outside a pipeline.
 inline const backend::Backend* TryGetBackend() {
   if (const auto* ctx = PassContext::Current()) return ctx->TryGetBackend();

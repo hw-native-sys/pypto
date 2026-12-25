@@ -421,6 +421,28 @@ class TestQuantMxCodegen:
         assert f"TQUANT<1, pto::MxQuantAlg::{enum}>" in cpp
 
     @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("dn,explicit", [(True, True), (True, False), (False, False)])
+    def test_e5m2_groups_logical_row_elements(self, tmp_path, dn, explicit):
+        view = ", pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)" if dn else ""
+        placement = ", target_memory=pl.Mem.Vec" if explicit else ""
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(x: pl.Tensor[[64, 64], pl.FP32{view}], out: pl.Out[pl.Tensor[[64, 64], pl.FP8E5M2]]):
+        t = pl.load(x, [0, 0], [64, 64]{placement})
+        q, _scale = pl.quant_mx(t, group_axis=1, dtype=pl.FP8E5M2)
+        pl.store(q, [0, 0], out)
+""")
+        mlir = _generate_mlir(program)
+        before_max = mlir.split("pto.trowmax ", 1)[0]
+        assert before_max.count("pto.ttrans ") == int(dn)
+        assert "pto.tmov " not in before_max
+        assert "rows=128, cols=32" in before_max
+        assert "float8_e5m2_t" in _assemble_a5(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("axis", [0, 1])
     def test_e5m2_quantization_compiles_a_native_cast(self, axis, tmp_path):
         quant_shape = (32, 64) if axis == 1 else (64, 32)

@@ -159,12 +159,28 @@ An unused workspace may still have a layout requirement. PTOAS 0.85 requires an 
 
 The fixed input query `get_input_tile_layout(name, index)` returns an order only when every signature requires the same flat order (ND or DN) independently of the call. It returns `None` for scalars, boxed layouts and call-dependent orders. For example, the gather source depends on the physical shape, while the indices always require ND. Use `backend.get_layout_contract(call)` on a backend instance to inspect all alternatives, including result slots.
 
+A DN slice retains the parent pitch. For a zero-copy `transpose_view`, the pass swaps the parent axes, offsets and window extents together. A physical conversion extracts the window from that parent view before `TTRANS`. E5M2 quantization requests ND before reshaping consecutive groups of 32 columns. An input already placed in ND needs no copy.
+
 The following functions implement layout repair.
 
 - `PlanRepairs` identifies Vec inputs and results for which every alternative requires ND.
 - `ConvertFlatVec` — pairs a view with a physical transpose.
 - `RepairStore` — selects an existing ND result or converts the source to match the destination.
 - `RewriteFunction` — bypasses non-`InCore` functions and the unconfigured-backend case before invoking the mutator.
+
+### Migrating a backend extension
+
+C++ extensions using the old layout API must update their registrations and rebuild. Replace the chain of `set_input_layout` and `set_output_layout` calls with one `set_layout_contract` call. For example, a unary operator with one ND input and one ND output can register the following contract on its existing entry.
+
+```cpp
+using namespace pypto::backend;
+const LayoutSlot input{LayoutSlot::Kind::Input, 0, pypto::ir::MemorySpace::Vec};
+const LayoutSlot output{LayoutSlot::Kind::Output, 0, pypto::ir::MemorySpace::Vec};
+const OneOf nd{{LayoutPattern::Order(TileLayoutSpec::ND())}};
+entry.set_layout_contract(LayoutContract{{{input, nd}, {output, nd}}});
+```
+
+Replace `GetTileLayoutSpec(name)` with `GetLayoutContract(call, assigned_result)` to inspect the applicable signatures. Use `GetInputTileLayout(name, index)` only for unconditional input orders. In Python, `None` from `get_input_tile_layout` does not guarantee that every layout is legal. For example, A5 `tile.cast` accepts DN for specific dense FP4 conversions. Query `get_layout_contract(call)` with the actual operands to select the applicable rule.
 
 ## Pass Properties
 

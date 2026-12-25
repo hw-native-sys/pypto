@@ -127,7 +127,7 @@ target 规范化为 `target_memory=Mat`。原始 `tile.load` IR 仍必须携带�
 5. **LHS / RHS 类型同步** —— 当 `VisitExpr_(Call)` 在替换被 move 后的参数后，借由 `OpRegistry` 重建 `Call`，结果类型可能与 LHS `Var` 的原类型不同（重建的 call 会看到布局变化后的输入）。Mutator 把 LHS `Var` 的 `TileType` 同步到重建 call 的 shape / dtype / memref / view，同时保留变量重写阶段选定的 `memory_space_`，保证 roundtrip 等价。
 
    同样的同步也适用于普通 `Var` / `IterArg` 别名：别名必须描述重写后的值，不能保留生产者在 move 之前的布局。
-6. **循环布局传播（Loop layout propagation）** —— 在访问循环体之前，`ForStmt` 和 `WhileStmt` 的携带值继承重写后初始值的物理布局（`blayout`、`slayout`、`fractal`）；循环结果继承该携带值布局，包括零次迭代的情况。携带值和结果各自的 shape、dtype、分配及 valid-shape 元数据保持不变。显式的非默认布局会被继承，而不是被内存空间的默认布局替代。
+6. **循环布局传播（Loop layout propagation）** —— 在访问循环体之前，`ForStmt` 和 `WhileStmt` 的携带值继承重写后初始值的物理布局（`blayout`、`slayout`、`fractal`）；循环结果继承该携带值布局，包括零次迭代的情况。携带值和结果各自的 shape、dtype、分配及 valid-shape 元数据保持不变。显式的非默认布局会被继承，而不是被内存空间的默认布局替代。若循环体返回的非分形 Vec 矩阵与初始值的布局顺序不同，Pass 会在返回前插入指定目标布局的 `tile.move`。在下一次迭代复用缓冲区之前，`ResolveBackendOpLayouts` 将该操作下沉为物理布局转换。
 
 7. **分支结果**继承两个分支返回的非分形 Vec 矩阵的共同物理布局。未显式指定目标内存的 DN 加载可能在确定内存空间时才得到 DN 布局。如果只有一个分支返回 DN，Pass 会在该分支合流前请求转换到 ND。结果保留自身的有效范围和存储绑定。
 

@@ -945,6 +945,32 @@ def test_dense_dn_tensor_slice_cast_preserves_other_consumer_layout(tmp_path, dt
         assert cpp.is_file()
 
 
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("dn", [False, True])
+def test_fp4_cast_optional_workspace(planner, dn):
+    rows, cols, dtype = (64, 32, "BF16") if dn else (32, 64, "FP8E4M3FN")
+    src_view = ", pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN)" if dn else ""
+    dst_view = ", pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)" if dn else ""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        x: pl.Tensor[[32, 32], pl.FP4E2M1X2{src_view}],
+        out: pl.Out[pl.Tensor[[{rows}, {cols}], pl.{dtype}{dst_view}]],
+    ):
+        packed = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        tmp = pl.tile.create([32, 64], pl.UINT8, target_memory=pl.Mem.Vec)
+        decoded = pl.tile.cast(packed, pl.{dtype}, tmp=tmp)
+        pl.store(decoded, [0, 0], out)
+""")
+    mlir = _emit_incore_mlir(program, planner)
+    (cast,) = (line for line in mlir.splitlines() if "pto.tcvt " in line)
+    assert ("blayout=col_major" in cast) == dn
+    assert "pto.ttrans " not in mlir
+
+
 def _direct_fp4_to_fp8_program(layout=None, *, partial=False, carrier_cols=128):
     output_layout = pl.NZ if layout == pl.NZ else pl.ND
     source_valid = [17, carrier_cols - 8] if partial else [32, carrier_cols]

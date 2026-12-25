@@ -21,6 +21,8 @@
 #include "pypto/backend/common/layout_contract.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
+#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -250,10 +252,25 @@ class BackendLayoutRepairMutator : public IRMutator {
     auto op = As<AssignStmt>(IRMutator::VisitStmt_(original));
     auto call = As<Call>(op->value_);
     if (!call) {
+      if (auto source = AsVarLike(op->value_)) {
+        if (auto it = windows_.find(source.get()); it != windows_.end()) {
+          windows_.emplace(op->var_.get(), it->second);
+        }
+      }
       return op;
     }
 
     std::vector<StmtPtr> rewritten;
+    if (IsOp(call, "tile.slice")) RecordWindow(op->var_, call);
+    // Earlier lowering can already have requested the swapped view, for
+    // example when implementing an explicit transpose of a DN matrix.
+    if (IsOp(call, "tile.transpose_view") && windows_.count(AsVarLike(call->args_[0]).get())) {
+      auto view = TransposeView(call->args_[0], rewritten, call->span_, /*dense=*/false);
+      auto binding = BindFlatResult(op, view);
+      windows_.emplace(binding->var_.get(), view);
+      rewritten.push_back(std::move(binding));
+      return MakeSeqOrSingle(std::move(rewritten), op->span_);
+    }
     if (auto store = RepairStore(call, rewritten)) {
       auto replacement = MutableCopy(op);
       replacement->value_ = store;
@@ -263,11 +280,24 @@ class BackendLayoutRepairMutator : public IRMutator {
 
     auto result_tile_type = As<TileType>(op->var_->GetType());
     // A user-written Vec move with a layout change needs the same permutation
-    // as an implicit repair. Leave copies and cross-memory routes untouched.
+    // as an implicit repair. A copy of a transposed window must read its parent pitch.
     if (IsOp(call, "tile.move") && !call->args_.empty() && result_tile_type &&
         IsFlatVecMatrix(*result_tile_type)) {
       const auto src = As<TileType>(call->args_[0]->GetType());
       const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
+      if (src && IsFlatVecMatrix(*src) && !result_tile_type->memref_ &&
+          call->GetAttr<bool>(tile_layout::kLayoutRequest, false) &&
+          tile_view_semantics::GetEffectiveTileLayout(*src).SameOrder(target_layout)) {
+        var_remap_[op->var_.get()] = call->args_[0];
+        return MakeSeqOrSingle({}, op->span_);
+      }
+      if (src && target_layout.IsND() && tile_view_semantics::GetEffectiveTileLayout(*src).IsND()) {
+        if (auto it = windows_.find(AsVarLike(call->args_[0]).get()); it != windows_.end()) {
+          auto copy = ExtractWindow(it->second, rewritten, call->span_, result_tile_type->memref_);
+          rewritten.push_back(BindFlatResult(op, copy));
+          return MakeSeqOrSingle(std::move(rewritten), op->span_);
+        }
+      }
       if (src && IsFlatVecMatrix(*src) &&
           !tile_view_semantics::GetEffectiveTileLayout(*src).SameOrder(target_layout)) {
         auto nd = nd_results_.find(AsVarLike(call->args_[0]).get());
@@ -275,17 +305,9 @@ class BackendLayoutRepairMutator : public IRMutator {
           var_remap_[op->var_.get()] = nd->second;
           return MakeSeqOrSingle({}, op->span_);
         }
-        auto replacement = MutableCopy(op);
-        replacement->value_ = ConvertFlatVec(call->args_[0], target_layout.blayout, rewritten, call->span_,
-                                             result_tile_type->memref_);
-        // TTRANS creates a fresh tile. In particular it does not carry a
-        // fillpad descriptor through the physical write. Keep all uses of
-        // the binding in sync with the new view and retain any explicit slot.
-        auto type =
-            CloneTypeWithMemRef(replacement->value_->GetType(), result_tile_type->memref_, MemorySpace::Vec);
-        replacement->var_ = std::make_shared<Var>(op->var_->name_hint_, type, op->var_->span_);
-        var_remap_[op->var_.get()] = replacement->var_;
-        rewritten.push_back(replacement);
+        auto converted = ConvertFlatVec(call->args_[0], target_layout.blayout, rewritten, call->span_,
+                                        result_tile_type->memref_);
+        rewritten.push_back(BindFlatResult(op, converted));
         return MakeSeqOrSingle(std::move(rewritten), op->span_);
       }
     }
@@ -365,9 +387,8 @@ class BackendLayoutRepairMutator : public IRMutator {
         const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
         restore_call = MoveWithinSpace(row_major_var, result_tile_type, target_layout, call->span_);
       }
-      auto replacement = MutableCopy(op);
-      replacement->value_ = restore_call;
-      rewritten.push_back(std::move(replacement));
+      rewritten.push_back(flat ? BindFlatResult(op, restore_call)
+                               : std::make_shared<AssignStmt>(op->var_, restore_call, op->span_));
       return MakeSeqOrSingle(std::move(rewritten), op->span_);
     }
 
@@ -417,6 +438,88 @@ class BackendLayoutRepairMutator : public IRMutator {
     return var;
   }
 
+  // A physical write drops the input's fillpad guarantee. Rebind users to
+  // the actual result descriptor while preserving the declared storage.
+  AssignStmtPtr BindFlatResult(const AssignStmtPtr& op, const CallPtr& value) {
+    auto type = CloneTypeWithMemRef(value->GetType(), GetTypeMemRef(op->var_->GetType()), MemorySpace::Vec);
+    auto var = std::make_shared<Var>(op->var_->name_hint_, type, op->var_->span_);
+    var_remap_[op->var_.get()] = var;
+    if (auto nd = nd_results_.find(op->var_.get()); nd != nd_results_.end()) {
+      nd_results_.emplace(var.get(), nd->second);
+    }
+    return std::make_shared<AssignStmt>(var, value, op->span_);
+  }
+
+  // Compose nested windows once, including a full slice of a subview.
+  // The root supplies the pitch, and the leaf supplies the valid extents.
+  void RecordWindow(const VarPtr& result, const CallPtr& slice) {
+    const auto tile = As<TileType>(result->GetType());
+    const auto base = As<TileType>(slice->args_[0]->GetType());
+    if (!tile || !base || !IsFlatDnVecMatrix(*tile) || !IsFlatDnVecMatrix(*base) ||
+        tile->dtype_.IsPackedFp4()) {
+      return;
+    }
+    auto it = windows_.find(AsVarLike(slice->args_[0]).get());
+    if (it == windows_.end()) {
+      if (!PhysicalShapesEqual(tile->shape_, base->shape_)) windows_.emplace(result.get(), slice);
+      return;
+    }
+    const auto& parent = it->second->args_;
+    const auto outer = As<MakeTuple>(parent[2]);
+    const auto inner = As<MakeTuple>(slice->args_[2]);
+    INTERNAL_CHECK_SPAN(outer && inner && outer->elements_.size() == 2 && inner->elements_.size() == 2,
+                        slice->span_)
+        << "Expected two offsets for a 2-D Vec slice";
+    auto offsets = inner->elements_;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      const auto& start = outer->elements_[i];
+      auto sum = arith::TryConstFoldBinary(ObjectKind::Add, start, offsets[i]);
+      offsets[i] = sum ? sum : MakeAdd(start, offsets[i], slice->span_);
+    }
+    auto window = MutableCopy(slice);
+    window->args_[0] = parent[0];
+    window->args_[2] = tile_conversion_utils::MakeShapeTuple(offsets, slice->span_);
+    windows_.emplace(result.get(), std::move(window));
+  }
+
+  // Swap the parent's axes and the window coordinates together. A view
+  // remains an alias, while the physical transpose needs a dense source.
+  CallPtr TransposeView(const ExprPtr& input, std::vector<StmtPtr>& stmts, const Span& span, bool dense) {
+    auto& registry = OpRegistry::GetInstance();
+    auto it = windows_.find(AsVarLike(input).get());
+    if (it == windows_.end()) return registry.Create("tile.transpose_view", {input}, span);
+    const auto& slice = it->second;
+    const auto offsets = As<MakeTuple>(slice->args_[2]);
+    INTERNAL_CHECK_SPAN(offsets && offsets->elements_.size() == 2, span)
+        << "Expected two offsets for a 2-D Vec slice";
+    auto parent = Bind(registry.Create("tile.transpose_view", {slice->args_[0]}, span),
+                       NextTempName("layout", {"parent"}), stmts);
+    const auto tile = As<TileType>(input->GetType());
+    auto shape = tile_conversion_utils::MakeShapeTuple({tile->shape_[1], tile->shape_[0]}, span);
+    const auto valid = GetValidShape(tile);
+    const std::vector<ExprPtr> swapped{valid[1], valid[0]};
+    auto origin = tile_conversion_utils::MakeShapeTuple({offsets->elements_[1], offsets->elements_[0]}, span);
+    auto view = registry.Create(
+        "tile.slice", {parent, shape, origin, tile_conversion_utils::MakeShapeTuple(swapped, span)}, span);
+    return dense ? ExtractWindow(view, stmts, span) : view;
+  }
+
+  // A Vec TMOV reads a dense source. TEXTRACT can address a smaller window
+  // within the original parent and write to the requested destination.
+  CallPtr ExtractWindow(const CallPtr& view, std::vector<StmtPtr>& stmts, const Span& span,
+                        const std::optional<MemRefPtr>& destination = std::nullopt) {
+    auto& registry = OpRegistry::GetInstance();
+    const auto& args = view->args_;
+    const auto& offsets = As<MakeTuple>(args[2])->elements_;
+    auto extract = InVec(registry.Create("tile.extract", {args[0], offsets[0], offsets[1], args[1]},
+                                         {{"target_memory", MemorySpace::Vec}}, span),
+                         destination);
+    auto valid = GetValidShape(As<TileType>(view->GetType()));
+    if (ValidExtentsEqual(GetValidShape(As<TileType>(extract->GetType())), valid)) return extract;
+    auto window = Bind(extract, NextTempName("layout", {"window"}), stmts);
+    return registry.Create("tile.set_validshape", {window, valid[0], valid[1]}, span);
+  }
+
   // A same-shape Vec TMOV copies bytes in linear order. To change their
   // order while preserving logical coordinates, pair a zero-copy swap of
   // axes with a physical transpose. TTRANS requires row-major operands, so
@@ -429,8 +532,10 @@ class BackendLayoutRepairMutator : public IRMutator {
         << "Vec ND/DN conversion requires unpacked 8-, 16- or 32-bit elements, got "
         << type->dtype_.ToString();
     if (target == TileLayout::row_major) {
-      input = Bind(registry.Create("tile.transpose_view", {input}, span), NextTempName("layout", {"view"}),
-                   stmts);
+      input =
+          Bind(TransposeView(input, stmts, span, /*dense=*/true), NextTempName("layout", {"view"}), stmts);
+    } else if (auto it = windows_.find(AsVarLike(input).get()); it != windows_.end()) {
+      input = Bind(ExtractWindow(it->second, stmts, span), NextTempName("layout", {"window"}), stmts);
     }
     // PTOAS accepts TTRANS on signed bytes, but not on FP8 payloads. Alias
     // the row-major operand and result to preserve every bit, including NaNs.
@@ -533,6 +638,8 @@ class BackendLayoutRepairMutator : public IRMutator {
   const backend::Backend* target_;
   const LayoutUses& uses_;
   std::unordered_map<const Var*, VarPtr> nd_results_;
+  // Non-identity DN slices and the corresponding swapped ND views.
+  std::unordered_map<const Var*, CallPtr> windows_;
   size_t temp_var_id_ = 0;
 };
 

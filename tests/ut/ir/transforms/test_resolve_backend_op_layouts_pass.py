@@ -628,6 +628,25 @@ class Program:
         ]
         assert len(writes) == 1
 
+    def test_restored_flat_result_refreshes_padding_and_consumers(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 16], pl.FP32]]):
+                a = pl.load(x, [0, 0], [16, 32], valid_shape=[12, 32], target_memory=pl.Mem.Vec)
+                padded = pl.fillpad(a, pad_value=pl.PadValue.zero)
+                view = pl.tile.transpose_view(padded)
+                b = pl.tile.exp(view)
+                pl.store(b, [0, 0], out)
+                _other = pl.tile.abs(b)
+
+        after = _run_pass(Before)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.AssignTypeSymmetry)
+        diagnostics = passes.PropertyVerifierRegistry.verify(props, after)
+        assert not diagnostics, [d.message for d in diagnostics]
+        ir.assert_structural_equal(_run_pass(after), after)
+
     def test_layout_move_refreshes_padding_and_consumers(self):
         """The physical transpose drops the old pad descriptor on both sides of the assignment."""
 

@@ -466,6 +466,10 @@ RDMA 的 `make_session` 省略 scratch 时，Pass 在构造点插入 `tile.creat
 第五个操作数都引用同一个 tile，两种内存规划器都能在分配 UB 前看到其生命周期。
 URMA 保留四个操作数。后续仍由 `MaterializeAsyncSessions` 处理 session 合并和事件完成。
 
+## DN 存储对齐后的逻辑形状
+
+形状为 `[10, 32]` 的 DN FP32 张量加载到 `[16, 32]` 的 Vec tile 后，只有前十行有效。对逻辑形状相同的输入，二元运算会统一存储形状，即使结果被丢弃也按同一规则处理。将张量 reshape 为 `[5, 64]` 之前，编译器把数据转换为 ND 并提取十个逻辑行，使 reshape 只处理 320 个元素。
+
 ## Transpose 下沉
 
 `tensor.transpose` 下沉为 `tile.transpose(input, axis1, axis2)`。对于二维非分形 DN 矩阵，[`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) 复制其 ND 转置视图，得到独立的转置结果。对于二维 ND 矩阵或高维转置的每一页，该 Pass 在内存分配前为 `pto.ttrans` 创建与源形状相同的临时 tile。下例使用 ND 输入。

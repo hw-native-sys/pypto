@@ -1170,7 +1170,30 @@ class TileMemorySpaceMutator : public IRMutator {
       return_vars[i] = std::move(new_var);
       changed = true;
     }
-    return changed ? loop->WithLoopState(loop->iter_args_, loop->body_, std::move(return_vars)) : rewritten;
+    // The next iteration reads each yielded buffer with the initializer's order.
+    // Request a real layout conversion before memory planning aliases the carry.
+    auto body = loop->body_;
+    auto values = body->yield_values_;
+    std::vector<StmtPtr> moves;
+    for (size_t i = 0; i < values.size() && i < loop->iter_args_.size(); ++i) {
+      const auto& carry = loop->iter_args_[i];
+      const auto dst = As<TileType>(carry->GetType());
+      const auto src = As<TileType>(values[i]->GetType());
+      if (!src || !dst || !IsFlatVecMatrix(*src) || !IsFlatVecMatrix(*dst)) continue;
+      const auto order = tile_view_semantics::GetEffectiveTileLayout(*dst);
+      if (order.SameOrder(tile_view_semantics::GetEffectiveTileLayout(*src))) continue;
+      auto move = tile_layout::CreateMove(values[i], MemorySpace::Vec, body->yield_span_,
+                                          tile_layout::MoveOrder::From(order));
+      auto var = std::make_shared<Var>(auto_name::AddQualifier(carry->name_hint_, "yield"), move->GetType(),
+                                       body->yield_span_);
+      moves.push_back(std::make_shared<AssignStmt>(var, move, body->yield_span_));
+      values[i] = std::move(var);
+    }
+    if (!moves.empty()) {
+      body = transform_utils::AppendInTrailingScope(body->WithYieldValues(std::move(values)), moves);
+      changed = true;
+    }
+    return changed ? loop->WithLoopState(loop->iter_args_, body, std::move(return_vars)) : rewritten;
   }
 
   const std::map<VarPtr, MemorySpace>& var_memory_;
