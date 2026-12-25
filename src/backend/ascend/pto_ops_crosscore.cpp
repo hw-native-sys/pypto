@@ -917,6 +917,31 @@ void pto_ops_detail::EmitBufferPeerTransport(const CallPtr& op, codegen::PTOCode
   }
 }
 
+static std::string EmitCtrlPipe(const CallPtr& op, codegen::PTOCodegen& cg, AscendPtoTarget target) {
+  CHECK_SPAN(target == AscendPtoTarget::kA5 && (cg.IsAICFunction() || cg.IsAIVFunction()), op->span_)
+      << op->op_->name_ << " requires A5 and an AIC or AIV function";
+  const auto pipe = cg.ResolveCtrlPipe(op);
+  if (ir::IsOp(op, "system.initialize_ctrl_pipe")) {
+    std::ostringstream text;
+    text << pipe << " = pto.initialize_ctrl_pipe {";
+    for (const char* name : {"dir_mask", "slot_num", "flag_base", "ssbuf_base", "aiv_mask"}) {
+      text << name << " = " << op->GetKwarg<int>(name) << " : i32, ";
+    }
+    text << "merge = \"" << op->GetKwarg<std::string>("merge") << "\"} -> !pto.pipe";
+    cg.Emit(text.str());
+  } else if (ir::IsOp(op, "system.ctrl_push")) {
+    cg.Emit("pto.ctrl_push " + pipe + ", " + cg.GetExprAsCode(op->args_.front()) + " : !pto.pipe, ui32");
+  } else if (ir::IsOp(op, "system.ctrl_pop")) {
+    auto result = cg.GetCurrentResultTarget();
+    if (result.empty()) result = cg.NewNamedTemp("ctrl_word");
+    cg.Emit(result + " = pto.ctrl_pop " + pipe + " : !pto.pipe -> ui32");
+    cg.SetCurrentExprValue(result);
+  } else {
+    cg.Emit("pto.ctrl_free " + pipe + " : !pto.pipe");
+  }
+  return "";
+}
+
 void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
                           const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
@@ -924,6 +949,13 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     if (!ShouldRegister(exclude_ops, op_name)) return;
     backend.RegisterOp(op_name).f_codegen(std::move(fn));
   };
+
+  for (const auto* name :
+       {"system.initialize_ctrl_pipe", "system.ctrl_push", "system.ctrl_pop", "system.ctrl_free"}) {
+    reg(name, [pto_target](const CallPtr& op, codegen::CodegenBase& base) {
+      return EmitCtrlPipe(op, AsPto(base), pto_target);
+    });
+  }
 
   auto emit_flag = [](const ir::CallPtr& op, codegen::CodegenBase& base, const char* instruction) {
     auto& codegen = AsPto(base);
