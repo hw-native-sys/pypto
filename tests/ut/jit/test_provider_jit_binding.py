@@ -23,10 +23,11 @@ import pypto.language as pl
 import pytest
 from pypto import CacheConfig, backend, cache_stats, passes
 from pypto._identity import ToolchainIdentity
-from pypto.backend import pto_backend
+from pypto.backend import _a5_device_callable, pto_backend
 from pypto.backend.cannbotdsl_jit import CANNBotDSLBinding
 from pypto.backend.external_bridge import RuntimeTarget
-from pypto.backend.tmr_bridge import TMRBridge, publish
+from pypto.backend.pypto_pro_jit import PyPTOProBinding
+from pypto.backend.tmr_bridge import TMRBridge, _file, publish
 from pypto.jit._source import capture_namespaces
 from pypto.jit.external.compatibility import request_from_context
 from pypto.jit.external.contracts import (
@@ -52,8 +53,9 @@ from pypto.jit.external.discovery import JITDeclaration, JITProvider, discover_j
 from pypto.jit.external.identity import prepared_digest
 from pypto.jit.external.protocols import ContentIdentifiedJITBinding
 from pypto.jit.external.providers.cannbotdsl import CANNBotDSLProvider
+from pypto.jit.external.providers.pypto_pro import PyPTOProProvider
 from pypto.jit.external.validation import ContractError
-from pypto.jit.specializer import TensorMeta, build_specialize_context
+from pypto.jit.specializer import DynDim, TensorMeta, build_specialize_context
 from pypto.pypto_core import ir
 from pypto.runtime import ExecutionMode, RunConfig, _prebuilt
 from pypto.runtime._artifact_sources import read_kernel_config
@@ -764,6 +766,7 @@ def test_two_phase_jit_reuses_verified_export(
     before = cache_stats()
     first = entry.compile(config=config)
     assert len(compiler.calls) == 1
+    assert "check_cache_lines" not in _orchestration(first)
     assert entry.compile(config=config) is first
     assert len(compiler.calls) == 2
     if persistent:
@@ -824,7 +827,7 @@ def test_discovered_kernel_requires_target(native_api):
         _automatic_entry(_Native(_Binding("aiv"))).specialize()
 
 
-def _context(shape):
+def _context(shape, output_shape=None):
     def native(x: pl.Tensor, out: pl.Tensor): ...
 
     return build_specialize_context(
@@ -832,17 +835,310 @@ def _context(shape):
         "native",
         "extern",
         None,
-        {name: TensorMeta(shape, pl.FP32) for name in ("x", "out")},
+        {
+            "x": TensorMeta(shape, pl.FP32),
+            "out": TensorMeta(shape if output_shape is None else output_shape, pl.FP32),
+        },
         {},
         [],
     )
 
 
-@pytest.mark.parametrize("shape", [(3,), (0,), ("n",)])
+@pytest.mark.parametrize("shape", [(3,), (0,), (0, 32), ("n", 0), ()])
 def test_cannbot_binding_rejects_unproven_cache_line_views(tmp_path, shape):
     binding = CANNBotDSLBinding(CANNBotDSLProvider(), object())
     with pytest.raises(ContractError, match="positive static|whole 64-byte"):
         binding.prepare(_context(shape), "a5", passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, str(tmp_path))
+
+
+def test_pypto_pro_binding_still_requires_static_views():
+    binding = PyPTOProBinding(PyPTOProProvider(), object())
+    with pytest.raises(ContractError, match="positive static"):
+        binding.prepare_task(_context(("n",)), "a5", passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER)
+
+
+@pytest.mark.parametrize(
+    "shape,expected,strides",
+    [
+        (("n",), ("n",), (1,)),
+        ((DynDim("M", "M", 17), 32), ("d0", 32), ("stride_0_0", 1)),
+        (("d0", "d1"), ("d0", "d1"), ("stride_0_0", 1)),
+        ((16, 32), (16, 32), (32, 1)),
+    ],
+)
+def test_cannbot_nd_request(shape, expected, strides):
+    context = _context(shape)
+    request = _a5_device_callable.dynamic_nd_request(context, "CANNBotDSL")
+    assert request.parameters[0].type == TensorSpec(expected, pl.FP32, strides=strides, alignment=64)
+    if shape == (16, 32):
+        assert request == _a5_device_callable.static_nd_request(context, "CANNBotDSL")
+
+
+def test_cannbot_stride_symbols_avoid_later_extents():
+    context = _context(("n", 32), ("stride_0_0", "stride_0_0_"))
+    x, out = _a5_device_callable.dynamic_nd_request(context, "CANNBotDSL").parameters
+    assert isinstance(x.type, TensorSpec) and isinstance(out.type, TensorSpec)
+    assert x.type.strides[0] not in (*x.type.shape, *out.type.shape, *out.type.strides)
+    assert out.type.strides == ("stride_1_0", 1)
+
+
+def _dynamic_export(compiler, shape, *, independent_rows=False):
+    """Model a scalar followed by two tensors with independent pitches."""
+    native = cb_tests._kernel
+    cb_tests._aiv_runtime_manifest(compiler)
+    outer = tuple(f"stride_1_{axis}" for axis in range(len(shape) - 1))
+    cb_tests._prepare_binding(compiler, TensorSpec(shape, pl.FP32, strides=(*outer, 1), alignment=64))
+    # The direct-bridge fixture shares the stride expressions between x and out.
+    contract = compiler.manifest["contract"]
+    out = contract["parameters"][2]["argument"]
+    if independent_rows:
+        # Separate subscript views can carry independent descriptor extents.
+        out["shape"] = [{"kind": "dimension", "name": "d1"}, *out["shape"][1:]]
+        contract["dimensions"].append({"name": "d1", "min": 0, "max": None, "multiple_of": 1})
+    output_strides = list(out["stride"])
+    for axis in range(len(outer)):
+        name = f"stride_2_{axis}"
+        output_strides[axis] = {"kind": "dimension", "name": name}
+        contract["dimensions"].append({"name": name, "min": 1, "max": None, "multiple_of": 1})
+    out["stride"] = output_strides
+    compiler.calls.clear()
+    compiler.cb.inspect_kernel = lambda kernel: (
+        SimpleNamespace(configured=False, signature=inspect.signature(native)) if kernel is native else None
+    )
+    return native
+
+
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
+)
+@pytest.mark.parametrize("case", ["full", "pitched", "parameters", "graph"])
+def test_cannbot_dynamic_jit_views(export_compiler, monkeypatch, runtime, case):
+    """A runtime slice has its own extent even when inference retains the parent bound 17."""
+    backend.reset_for_testing()
+    monkeypatch.setattr("pypto.jit.decorator._ptoas_available", lambda: False)
+    width = 16 if case == "pitched" else 32
+    shape = ("d0", "d1" if case == "parameters" else width)
+    native = _dynamic_export(export_compiler, shape, independent_rows=case != "parameters")
+
+    if case == "parameters":
+        M, N = pl.dynamic("M"), pl.dynamic("N")
+
+        @pl.jit
+        def entry(
+            x: pl.Tensor[[M, N], pl.FP32],
+            output: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
+            scale: pl.Scalar[pl.FP32],
+        ):
+            native(scale, x, output)
+            return output
+
+    elif case == "graph":
+
+        @pl.jit.graph
+        def stage(x: pl.Tensor, out: pl.InOut[pl.Tensor], scale: pl.Scalar[pl.FP32]):
+            native(scale, x, out)
+            return out
+
+        @pl.jit
+        def entry(
+            x: pl.Tensor[[17, 32], pl.FP32],
+            output: pl.InOut[pl.Tensor[[17, 32], pl.FP32]],
+            valid: pl.Scalar[pl.INDEX],
+            scale: pl.Scalar[pl.FP32],
+        ):
+            src = x[0:valid, :]
+            view = output[0:valid, :]
+            for _ in pl.range(2):
+                view = stage(src, view, scale)
+            return output
+
+    elif case == "pitched":
+
+        @pl.jit
+        def entry(
+            x: pl.Tensor[[17, 32], pl.FP32],
+            output: pl.InOut[pl.Tensor[[17, 32], pl.FP32]],
+            valid: pl.Scalar[pl.INDEX],
+            scale: pl.Scalar[pl.FP32],
+        ):
+            src = x[0:valid, 0:16]
+            view = output[0:valid, 0:16]
+            native(scale, src, view)
+            return output
+
+    else:
+
+        @pl.jit
+        def entry(
+            x: pl.Tensor[[17, 32], pl.FP32],
+            output: pl.InOut[pl.Tensor[[17, 32], pl.FP32]],
+            valid: pl.Scalar[pl.INDEX],
+            scale: pl.Scalar[pl.FP32],
+        ):
+            src = x[0:valid, :]
+            view = output[0:valid, :]
+            native(scale, src, view)
+            return output
+
+    config = RunConfig(
+        backend_type=backend.BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(False),
+    )
+    with passes.PassContext([], runtime=runtime):
+        compiled = entry.compile(config=config)
+    ((_, (_, src, view), _),) = export_compiler.calls
+    assert src.shape[0].name == "d0"
+    assert view.shape[0].name == ("d0" if case == "parameters" else "d1")
+    assert view.shape[0].min == 0
+    assert (view.shape[1].name if case == "parameters" else view.shape[1]) == shape[1]
+    assert src.stride[0] is not view.stride[0]
+    assert view.stride[0].name == "stride_2_0" and view.stride[1] == 1
+    (external,) = _external_declarations(compiled)
+    symbol = external.attrs["external_preflight_symbol"]
+    source = _orchestration(compiled)
+    assert symbol.endswith("_jit") and "check_cache_lines" in source
+    if case == "graph" and runtime == passes.RuntimeKind.HOST_BUILD_GRAPH:
+        assert f"{symbol}(bindings);" in source
+        assert source.index(".view(") < source.index(".check_bindings(") < source.index("rt_submit_graph(")
+    else:
+        assert source.index(f"{symbol}(params_t0);") < source.index("rt_submit_aiv_task(")
+
+
+def test_live_cannbot_mixed_static_and_dynamic_descriptors(monkeypatch):
+    cb = pytest.importorskip("cannbotdsl")
+    if not callable(getattr(cb, "export_device", None)):
+        pytest.skip("installed CANNBotDSL lacks public device export")
+    backend.reset_for_testing()
+    monkeypatch.setattr("pypto.jit.decorator._ptoas_available", lambda: False)
+
+    @cb.kernel
+    def copy_rows(x, out):
+        for row in cb.range(out.shape[0]):
+            for col in cb.range(16):
+                out[row, col] = x[row, col]
+
+    @pl.jit
+    def entry(
+        x: pl.Tensor[[17, 32], pl.FP32],
+        output: pl.InOut[pl.Tensor[[17, 32], pl.FP32]],
+        valid: pl.Scalar[pl.INDEX],
+    ):
+        view = output[0:valid, 0:16]
+        copy_rows(x, view)
+        return output
+
+    compiled = _compile_tmr(entry)
+    (external,) = _external_declarations(compiled)
+    adapter = Path(external.attrs["external_source"]).with_name("call_adapter.hpp").read_text()
+    # Only the output needs metadata registers. Both views still undergo isolation checks.
+    assert "t0.shapes" not in adapter and "t0.strides" not in adapter
+    assert "t1.shapes[0]" in adapter and "t1.strides[0]" in adapter
+    assert _orchestration(compiled).count("check_cache_lines(args.tensor(") == 2
+
+
+@pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize(
+    "rank,body",
+    [
+        (
+            1,
+            """
+    x.shapes[0] = out.shapes[0] = 16;
+    x.strides[0] = out.strides[0] = 1;
+    check();
+    out.start_offset = 1;
+    if (!rejects("alignment")) return 1;
+    out.start_offset = 0;
+    args.launch_spec.set_block_num(2);
+    if (!rejects("one block required")) return 2;
+    args.launch_spec.set_block_num(1);
+    args.launch_spec.set_require_sync_start(true);
+    if (!rejects("no sync start")) return 3;
+    args.launch_spec.set_require_sync_start(false);
+    x.shapes[0] = out.shapes[0] = 17;
+    if (!rejects("whole 64-byte")) return 4;
+""",
+        ),
+        (
+            2,
+            """
+    auto bind = [&](unsigned rows, unsigned cols, unsigned pitch) {
+        x.shapes[0] = out.shapes[0] = rows;
+        x.shapes[1] = out.shapes[1] = cols;
+        x.strides[0] = out.strides[0] = pitch;
+    };
+    bind(3, 32, 32); check();
+    out.strides[0] = 33;
+    if (!rejects("outer stride")) return 1;
+    bind(0, 32, 32); check();
+    bind(3, 16, 32); check();
+    x.strides[0] = 16; check();
+    bind(4, 4, 4); check();  // One whole line across four short rows.
+    x.strides[0] = 8;
+    if (!rejects("outer stride")) return 2;
+    bind(4, 4, 16);
+    if (!rejects("whole 64-byte")) return 3;
+    bind(1, 3, 32);
+    if (!rejects("whole 64-byte")) return 4;
+    bind(1, 16, 3); check();  // Singleton axes never step to another block.
+""",
+        ),
+        (
+            3,
+            """
+    x.shapes[0] = out.shapes[0] = 2;
+    x.shapes[1] = out.shapes[1] = 3;
+    x.shapes[2] = out.shapes[2] = 16;
+    x.strides[0] = out.strides[0] = 96;
+    x.strides[1] = out.strides[1] = 32;
+    x.strides[2] = out.strides[2] = 1;
+    check();
+    out.strides[0] = 97;
+    if (!rejects("outer stride")) return 1;
+    // The physically contiguous block spans axes 2 and 0 in this permutation.
+    x.shapes[2] = out.shapes[2] = 8;
+    x.strides[0] = out.strides[0] = 8;
+    check();
+""",
+        ),
+    ],
+    ids=["vector", "matrix", "volume"],
+)
+def test_cannbot_dynamic_preflight(export_compiler, tmp_path, rank, body, runtime_name):
+    """Execute the emitted JIT checker against mutable host bindings under NDEBUG."""
+    shape = tuple(f"d{i}" for i in range(rank))
+    native = _dynamic_export(export_compiler, shape)
+    dims = tuple(DynDim(name, name, 32) for name in shape)
+    context = build_specialize_context(
+        native,
+        "_kernel",
+        "extern",
+        None,
+        {name: TensorMeta(dims, pl.FP32) for name in ("x", "out")},
+        {"alpha": pl.FP32},
+        [],
+    )
+    runtime = (
+        passes.RuntimeKind.HOST_BUILD_GRAPH
+        if runtime_name == "host_build_graph"
+        else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+    )
+    binding = CANNBotDSLBinding(CANNBotDSLProvider(), native)
+    task = binding.prepare_task(context, "a5", runtime)
+    binding.attach_task(context, task, str(tmp_path / "task"))
+    if rank == 1:
+        # The direct bridge handles conflicts separately and still accepts count=17.
+        body += f"    {task.preflight_symbol}(args);\n"
+    assert context.external_preflight_source and context.external_preflight_symbol
+    header = _file("jit_check.hpp", context.external_preflight_source.encode())
+    artifact = SourceArtifact((header,), header.path, context.external_preflight_symbol)
+    cb_tests._run_binding_checker(
+        artifact,
+        tmp_path,
+        f"x.ndims = out.ndims = {rank}; x.start_offset = out.start_offset = 0;\n{body}",
+        runtime_name=runtime_name,
+    )
 
 
 @pytest.mark.parametrize(

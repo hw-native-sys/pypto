@@ -12,6 +12,7 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from pypto.jit.external.contracts import TensorSpec
 from pypto.jit.external.identity import _hash
 from pypto.jit.external.validation import ContractError
 from pypto.jit.specializer import SpecializeContext
@@ -30,9 +31,9 @@ if TYPE_CHECKING:
 class CANNBotDSLBinding:
     """Strongly own the kernel until each specialization has exported its bytes.
 
-    The first JIT subset accepts static, packed ND views occupying whole cache
-    lines. These are requirements checked on every invocation, not facts inferred
-    about caller storage. Exported content identifies the resulting task.
+    Static ND views stay packed. Dynamic views bind extents and outer strides
+    at runtime with unit innermost stride. Each invocation checks 64-byte
+    cache-line isolation, including graph replay.
     """
 
     provider: "CANNBotDSLProvider"
@@ -61,7 +62,7 @@ class CANNBotDSLBinding:
             runtime == passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER or passes.is_host_build_graph(runtime)
         ):
             raise ContractError("CANNBotDSL JIT requires platform a5 and the TMR or host_build_graph runtime")
-        request = _a5_device_callable.static_nd_request(context, "CANNBotDSL")
+        request = _a5_device_callable.dynamic_nd_request(context, "CANNBotDSL")
         prepared = self.provider.prepare(self.kernel, request)
         if _hash(prepared.request) != _hash(request):
             raise ContractError("CANNBotDSL JIT provider returned a different request")
@@ -76,4 +77,13 @@ class CANNBotDSLBinding:
         return lower(prepared, target)
 
     def attach_task(self, context: SpecializeContext, task: ExternalTask, output_dir: str) -> None:
-        _a5_device_callable.attach_single_block(context, task, output_dir, "CANNBotDSL")
+        # The prepared digest already identifies these symbols. Static tasks
+        # keep their existing preflight and descriptor ABI.
+        dynamic = any(
+            isinstance(p.type, TensorSpec)
+            and any(isinstance(dim, str) for dim in (*p.type.shape, *p.type.strides))
+            for p in task.prepared.contract.parameters
+        )
+        _a5_device_callable.attach_single_block(
+            context, task, output_dir, "CANNBotDSL", check_cache_lines=dynamic
+        )
