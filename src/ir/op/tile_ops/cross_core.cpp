@@ -39,6 +39,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 namespace {
 
 TypePtr DeduceUnknownType(const std::vector<ExprPtr>& args,
@@ -277,10 +279,7 @@ TypePtr DeduceSplitReshape(const std::vector<ExprPtr>& args,
   // shard would disagree with its Vec consumers and print/parse deduction.
   TileView tile_view;
   if (!halve && tile_view_semantics::IsMxScaleView(*tile_type)) {
-    const auto source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
-    tile_view.blayout = source_view.blayout;
-    tile_view.slayout = source_view.slayout;
-    tile_view.fractal = source_view.fractal;
+    tile_view_semantics::SetTileLayout(tile_view, tile_view_semantics::GetEffectiveTileLayout(*tile_type));
   }
   if (split == 0) {
     // No split axis: preserve shape and valid_shape, but never alias the
@@ -513,10 +512,10 @@ void CheckPeerOffset(const MakeTuplePtr& offset, size_t axis, int64_t available,
 // FIXPIPE gets its pitch from the destination Tile template. Both peers must
 // describe the same contiguous bytes; NZ has no affine element stride.
 void CheckPeerMailboxLayout(const TileType& tile, const TileView& view) {
-  const bool dn = view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box;
-  const bool nz = view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major;
-  CHECK(dn || nz || (view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box))
-      << "Peer mailbox requires an ND, DN or NZ Vec layout";
+  const auto layout = TileLayoutSpec::From(view);
+  const bool dn = layout.IsDN();
+  const bool nz = layout.IsNZ();
+  CHECK(dn || nz || layout.IsND()) << "Peer mailbox requires an ND, DN or NZ Vec layout";
   CHECK(view.compact != CompactMode::row_plus_one) << "Peer FIXPIPE does not address padded NZ panel pitches";
   if (nz || dn) {
     CHECK(tile.shape_.size() == 2 && view.valid_shape.size() == 2 &&
@@ -566,8 +565,9 @@ TypePtr DeduceDirectAivPush(const std::vector<ExprPtr>& args,
       << "Direct tpush_to_aiv requires explicit Vec destination and Acc source";
   const auto dst_view = tile_view_semantics::GetEffectiveTileView(*dst);
   CheckPeerMailboxLayout(*dst, dst_view);
-  const bool dn = dst_view.blayout == TileLayout::col_major && dst_view.slayout == TileLayout::none_box;
-  const bool nz = dst_view.slayout == TileLayout::row_major;
+  const auto dst_layout = TileLayoutSpec::From(dst_view);
+  const bool dn = dst_layout.IsDN();
+  const bool nz = dst_layout.IsNZ();
   // The A5 channel-split converter produces 512-byte NZ from FP32. INT32
   // keeps the 16-column L0C packing even when a 512-byte view is declared.
   CHECK(!nz || dst->dtype_ != DataType::INT32 || dst_view.fractal == tile_view_semantics::kAccFractal)
@@ -615,8 +615,8 @@ TypePtr DeduceDirectAivPush(const std::vector<ExprPtr>& args,
         << dst->dtype_.ToString() << (src_offset ? " for a source window" : "");
   }
   const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
-  CHECK(acc_view.valid_shape.size() == 2 && acc_view.blayout == TileLayout::col_major &&
-        acc_view.slayout == TileLayout::row_major && acc_view.fractal == tile_view_semantics::kAccFractal)
+  CHECK(acc_view.valid_shape.size() == 2 &&
+        TileLayoutSpec::From(acc_view) == TileLayoutSpec::NZ(tile_view_semantics::kAccFractal))
       << "Direct tpush_to_aiv requires the standard Acc layout";
   const int64_t block_cols = 256 / static_cast<int64_t>(dst->dtype_.GetBit());
   const int64_t panel_cols = nz && dst_view.fractal == tile_view_semantics::kAccFractal ? 16 : block_cols;

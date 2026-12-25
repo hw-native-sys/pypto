@@ -8179,11 +8179,47 @@ class TestTileTransposeView:
         # Each layout axis flips its major-ness (none_box stays none_box). The
         # default (row_major, none_box) = ND view canonicalizes to tile_view=None,
         # so read the effective layout.
-        tv = result_type.tile_view
-        eff_blayout = tv.blayout if tv is not None else pl.TileLayout.row_major
-        eff_slayout = tv.slayout if tv is not None else pl.TileLayout.none_box
-        assert eff_blayout == getattr(pl.TileLayout, bout)
-        assert eff_slayout == getattr(pl.TileLayout, sout)
+        view = result_type.get_effective_tile_view()
+        assert view.blayout == getattr(pl.TileLayout, bout)
+        assert view.slayout == getattr(pl.TileLayout, sout)
+
+    @pytest.mark.parametrize(
+        ("space", "dtype", "block", "scatter", "fractal"),
+        [
+            (pl.Mem.Acc, pl.FP32, pl.TileLayout.row_major, pl.TileLayout.col_major, 1024),
+            (pl.Mem.LeftScale, pl.FP8E8M0, pl.TileLayout.col_major, pl.TileLayout.col_major, 32),
+            (pl.Mem.RightScale, pl.FP8E8M0, pl.TileLayout.row_major, pl.TileLayout.row_major, 32),
+        ],
+    )
+    def test_transpose_implicit_box_preserves_fractal(self, space, dtype, block, scatter, fractal):
+        # The transposed order overrides the space default. Transposing back
+        # must recover the implicit layout, including its non-default box size.
+        src = ir.Var("src", ir.TileType([32, 64], dtype, memory_space=space), ir.Span.unknown())
+        transposed = tile.transpose_view(src)
+        assert isinstance(transposed.type, ir.TileType)
+        view = transposed.type.get_effective_tile_view()
+        assert (view.blayout, view.slayout, view.fractal) == (block, scatter, fractal)
+        restored = tile.transpose_view(transposed).type
+        assert isinstance(restored, ir.TileType)
+        assert restored.memory_space == space
+        assert restored.tile_view is None
+        assert _shape_ints(restored.shape) == [32, 64]
+
+    def test_transpose_partial_box_keeps_view_metadata(self):
+        src = _partial_tile(
+            [32, 64],
+            [17, 48],
+            blayout=pl.TileLayout.col_major,
+            slayout=pl.TileLayout.row_major,
+            fractal=1024,
+            pad=ir.PadValue.zero,
+            compact=ir.CompactMode.normal,
+        )
+        result = tile.transpose_view(src).type
+        assert isinstance(result, ir.TileType)
+        view = result.get_effective_tile_view()
+        assert _shape_ints(view.valid_shape) == [48, 17]
+        assert (view.fractal, view.pad, view.compact) == (1024, ir.PadValue.zero, ir.CompactMode.normal)
 
     def test_transpose_view_rejects_1d(self):
         span = ir.Span.unknown()

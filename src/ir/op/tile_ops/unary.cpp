@@ -43,6 +43,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 TypePtr DeduceTileUnaryType(const std::vector<ExprPtr>& args,
                             const std::vector<std::pair<std::string, std::any>>& kwargs,
                             const std::string& op_name) {
@@ -255,13 +257,10 @@ TypePtr DeduceTileCastType(const std::vector<ExprPtr>& args,
         << "tile.cast layout must be ND or NZ";
     if (*requested_layout == TensorLayout::NZ) {
       CHECK_SPAN(tile_type->shape_.size() == 2 && tile_type->dtype_ == DataType::FP4E2M1X2 &&
-                     target_dtype == DataType::FP8E4M3FN && src_view.blayout == TileLayout::row_major &&
-                     src_view.slayout == TileLayout::none_box,
+                     target_dtype == DataType::FP8E4M3FN && TileLayoutSpec::From(src_view).IsND(),
                  span)
           << "tile.cast layout=NZ supports only an ND FP4E2M1X2 source and FP8E4M3FN destination on A5";
-      tile_view.blayout = TileLayout::col_major;
-      tile_view.slayout = TileLayout::row_major;
-      tile_view.fractal = 512;
+      tile_view_semantics::SetTileLayout(tile_view, TileLayoutSpec::NZ());
       tile_view.compact = requested_compact;
       // ND source element strides do not describe the destination's NZ panels.
       tile_view.stride.clear();

@@ -476,13 +476,11 @@ void RecordTileTransfer(const CallPtr& call, const AssignStmtPtr& assign, CrossC
     RecordTileSlotSize(metadata.c2v, assign->var_->GetType());
     auto tile = As<TileType>(assign->var_->GetType());
     if (tile) {
-      const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+      const auto order = tile_view_semantics::GetEffectiveTileLayout(*tile);
       std::string layout = "unsupported";
-      if (view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box) layout = "nz2nd";
-      if (view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) layout = "nz2dn";
-      if (view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major) {
-        layout = "nz2nz";
-      }
+      if (order.IsND()) layout = "nz2nd";
+      if (order.IsDN()) layout = "nz2dn";
+      if (order.IsNZ()) layout = "nz2nz";
       metadata.c2v.acc_push_layouts.insert(layout);
     }
     metadata.c2v.has_nonzero_split |= call->GetKwarg<int>("split", 0) != 0;

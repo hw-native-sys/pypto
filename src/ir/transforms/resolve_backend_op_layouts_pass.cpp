@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <any>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -42,6 +41,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 namespace {
 
 StmtPtr MakeSeqOrSingle(std::vector<StmtPtr> stmts, const Span& span) {
@@ -54,18 +55,11 @@ StmtPtr MakeSeqOrSingle(std::vector<StmtPtr> stmts, const Span& span) {
   return std::make_shared<SeqStmts>(std::move(stmts), span);
 }
 
-TileLayout GetTileLayout(const TileTypePtr& tile_type) {
-  if (!tile_type) {
-    return TileLayout::row_major;
-  }
-  return tile_view_semantics::GetEffectiveTileView(*tile_type).blayout;
-}
-
 bool IsConstOne(const ExprPtr& expr) { return IsConstValue(expr, 1); }
 
 bool IsColumnVectorColMajor(const TileTypePtr& tile_type) {
   return tile_type && tile_type->shape_.size() == 2 && IsConstOne(tile_type->shape_[1]) &&
-         GetTileLayout(tile_type) == TileLayout::col_major;
+         tile_view_semantics::GetEffectiveTileLayout(*tile_type).blayout == TileLayout::col_major;
 }
 
 bool IsColumnVector(const TileTypePtr& tile_type) {
@@ -76,7 +70,9 @@ bool RequiresRowMajor(const std::optional<TileLayout>& required_layout) {
   return required_layout.has_value() && required_layout.value() == TileLayout::row_major;
 }
 
-bool IsRowMajor(const TileTypePtr& tile_type) { return GetTileLayout(tile_type) == TileLayout::row_major; }
+bool IsRowMajor(const TileTypePtr& tile_type) {
+  return !tile_type || tile_view_semantics::GetEffectiveTileLayout(*tile_type).IsRowMajor();
+}
 
 ExprPtr MakeShapeTuple(const std::vector<ExprPtr>& dims, const Span& span) {
   return std::make_shared<MakeTuple>(dims, span);
@@ -105,19 +101,12 @@ MemorySpace GetRepairTargetMemory(const TileTypePtr& tile_type) {
   return *memory_space;
 }
 
-std::vector<std::pair<std::string, std::any>> MakeLayoutMoveKwargs(MemorySpace target_memory,
-                                                                   TileLayout blayout, TileLayout slayout) {
-  return {
-      {"target_memory", std::any(target_memory)},
-      {"blayout", std::any(blayout)},
-      {"slayout", std::any(slayout)},
-  };
-}
-
-CallPtr CreateLayoutMoveCall(const ExprPtr& input, MemorySpace target_memory, TileLayout blayout,
-                             TileLayout slayout, const Span& span) {
-  auto expr = OpRegistry::GetInstance().Create("tile.move", {input},
-                                               MakeLayoutMoveKwargs(target_memory, blayout, slayout), span);
+CallPtr CreateLayoutMoveCall(const ExprPtr& input, MemorySpace target_memory, const TileLayoutSpec& layout,
+                             const Span& span) {
+  // tile.move accepts order overrides. Its destination determines the box size.
+  auto expr = OpRegistry::GetInstance().Create(
+      "tile.move", {input},
+      {{"target_memory", target_memory}, {"blayout", layout.blayout}, {"slayout", layout.slayout}}, span);
   auto call = As<Call>(expr);
   INTERNAL_CHECK_SPAN(call, span) << "ResolveBackendOpLayouts: tile.move must produce a Call";
   return call;
@@ -241,7 +230,7 @@ class BackendLayoutRepairMutator : public IRMutator {
         }
 
         auto move_call = CreateLayoutMoveCall(call->args_[i], GetRepairTargetMemory(tile_type),
-                                              TileLayout::row_major, TileLayout::none_box, call->span_);
+                                              TileLayoutSpec::ND(), call->span_);
         auto move_var = std::make_shared<Var>(repair_var_name, move_call->GetType(), call->span_);
         rewritten.push_back(std::make_shared<AssignStmt>(move_var, move_call, op->span_));
         new_args[i] = move_var;
@@ -278,9 +267,9 @@ class BackendLayoutRepairMutator : public IRMutator {
       if (IsColumnVector(result_tile_type)) {
         restore_call = CreateReshapeCall(row_major_var, result_tile_type->shape_, call->span_);
       } else {
-        auto target_view = tile_view_semantics::GetEffectiveTileView(*result_tile_type);
+        const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
         restore_call = CreateLayoutMoveCall(row_major_var, GetRepairTargetMemory(result_tile_type),
-                                            target_view.blayout, target_view.slayout, call->span_);
+                                            target_layout, call->span_);
       }
       auto replacement = MutableCopy(op);
       replacement->value_ = restore_call;
@@ -327,7 +316,7 @@ class BackendLayoutRepairMutator : public IRMutator {
       }
 
       auto move_call = CreateLayoutMoveCall(call->args_[i], GetRepairTargetMemory(tile_type),
-                                            TileLayout::row_major, TileLayout::none_box, call->span_);
+                                            TileLayoutSpec::ND(), call->span_);
       auto move_var = std::make_shared<Var>(repair_var_name, move_call->GetType(), call->span_);
       rewritten.push_back(std::make_shared<AssignStmt>(move_var, move_call, op->span_));
       new_args[i] = move_var;

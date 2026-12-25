@@ -53,6 +53,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 using tile_conversion_utils::Fp32ColumnCapacity;
 using tile_conversion_utils::MakeShapeTuple;
 using tile_conversion_utils::MakeZeroOffsets;
@@ -183,7 +185,7 @@ ConversionResult ConvertFlatGather(const std::vector<ExprPtr>& args, const Span&
   CHECK_SPAN(!index_type->memory_space_ || *index_type->memory_space_ == MemorySpace::Vec, span)
       << "flat gather requires indices in Vec; move the index tile to Vec first";
   const auto index_view = tile_view_semantics::GetEffectiveTileView(*index_type);
-  CHECK_SPAN(index_view.blayout == TileLayout::row_major && index_view.slayout == TileLayout::none_box, span)
+  CHECK_SPAN(TileLayoutSpec::From(index_view).IsND(), span)
       << "flat gather requires indices with an unboxed row-major layout";
   if (AsTensorTypeLike(args[0]->GetType())) {
     return ConversionResult{std::move(prologue),
@@ -195,9 +197,7 @@ ConversionResult ConvertFlatGather(const std::vector<ExprPtr>& args, const Span&
   CHECK_SPAN(source->shape_.size() == 2, span) << "flat gather on-chip source must be a 2D Vec tile";
   CHECK_SPAN(!source->memory_space_ || *source->memory_space_ == MemorySpace::Vec, span)
       << "flat gather on-chip source must be in Vec; move it to Vec or gather from GM";
-  const auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
-  CHECK_SPAN(source_view.blayout == TileLayout::row_major && source_view.slayout == TileLayout::none_box,
-             span)
+  CHECK_SPAN(tile_view_semantics::GetEffectiveTileLayout(*source).IsND(), span)
       << "flat gather on-chip source must have an unboxed row-major layout";
   auto rows = As<ConstInt>(source->shape_[0]);
   auto cols = As<ConstInt>(source->shape_[1]);
@@ -1035,7 +1035,7 @@ void OpConversionRegistry::RegisterMemoryOps() {
               tile_view_semantics::ShapeExprListsEquivalent(tile->shape_, GetValidShape(tile))) {
             return ConversionResult{input};
           }
-          if (capacity && view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) {
+          if (capacity && TileLayoutSpec::From(view).IsDN()) {
             // TFILLPAD uses physical columns as its vector row stride. A contiguous column
             // has the same bytes as one row, which keeps every vector address block-aligned.
             auto transpose = op_reg.Create("tile.transpose_view", {input}, span);

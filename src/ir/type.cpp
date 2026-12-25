@@ -37,6 +37,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 RegType::RegType(int64_t shape, DataType dtype, RegKind kind) : shape_(shape), dtype_(dtype), kind_(kind) {
   CHECK(kind != RegKind::UReg) << "Create UReg with the factory; it has no shape or dtype";
   CHECK(shape > 0) << "RegType shape must be a positive integer";
@@ -147,7 +149,7 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
   const auto& view = *tile_view;
   CHECK((!memory_space || *memory_space == MemorySpace::Vec) &&
         (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16 || dtype == DataType::FP32) &&
-        view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major && view.fractal == 512)
+        TileLayoutSpec::From(view) == TileLayoutSpec::NZ())
       << "RowPlusOne requires a BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
   // The native NZ descriptor derives its padded panel pitch from the tile shape.
   CHECK(view.stride.empty()) << "RowPlusOne requires an implicit panel pitch. Omit TileView.stride";
@@ -174,8 +176,8 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
 bool operator==(const TileView& lhs, const TileView& rhs) {
   return AreExprVectorsEqual(lhs.valid_shape, rhs.valid_shape) &&
          AreExprVectorsEqual(lhs.stride, rhs.stride) && AreExprsEqual(lhs.start_offset, rhs.start_offset) &&
-         lhs.blayout == rhs.blayout && lhs.slayout == rhs.slayout && lhs.fractal == rhs.fractal &&
-         lhs.pad == rhs.pad && lhs.compact == rhs.compact;
+         TileLayoutSpec::From(lhs) == TileLayoutSpec::From(rhs) && lhs.pad == rhs.pad &&
+         lhs.compact == rhs.compact;
 }
 
 bool operator!=(const TileView& lhs, const TileView& rhs) { return !(lhs == rhs); }

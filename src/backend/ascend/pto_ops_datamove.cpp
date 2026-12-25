@@ -69,6 +69,7 @@ using ir::ExprPtr;
 using ir::ScalarType;
 using ir::TensorType;
 using ir::Var;
+using ir::tile_view_semantics::TileLayoutSpec;
 
 using pto_ops_detail::AsPto;
 using pto_ops_detail::CheckSubviewTileCompat;
@@ -142,9 +143,8 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
   const bool padded_mat_insert =
       a5_nz_mat_insert && target_tile_type->dtype_ == source_tile_type->dtype_ &&
       source_view.compact == ir::CompactMode::row_plus_one && target_view.compact == ir::CompactMode::null &&
-      target_view.blayout == source_view.blayout && target_view.slayout == source_view.slayout &&
-      target_view.fractal == source_view.fractal && target_view.pad == ir::PadValue::null &&
-      source_view.pad == ir::PadValue::null;
+      TileLayoutSpec::From(target_view) == TileLayoutSpec::From(source_view) &&
+      target_view.pad == ir::PadValue::null && source_view.pad == ir::PadValue::null;
   // TINSERT copies NZ panels with independent source/destination pitches.
   // Unlike a subview, the padded Vec source need not share Mat's compact mode.
   if (!cross_space_acc_to_mat && !padded_mat_insert) {
@@ -317,9 +317,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
     // Both architectures write the physical Acc rows and a whole number of
     // 32-byte NZ channel blocks. A partial block could overwrite neighboring
     // values in the destination even when the logical window fits.
-    CHECK_SPAN(target_view.blayout == ir::TileLayout::col_major &&
-                   target_view.slayout == ir::TileLayout::row_major &&
-                   target_view.fractal == ir::tile_view_semantics::GetImplicitFractal(ir::MemorySpace::Mat) &&
+    CHECK_SPAN(TileLayoutSpec::From(target_view) == TileLayoutSpec::NZ() &&
                    target_view.compact == ir::CompactMode::null && source_view.valid_shape.size() == 2,
                op->span_)
         << "tile.assemble with pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
@@ -407,8 +405,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
   const auto dtype = source_tile_type->dtype_;
   const bool vec_insert = source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
                           result_tile_type->memory_space_ == ir::MemorySpace::Vec &&
-                          source_view.blayout == ir::TileLayout::row_major &&
-                          source_view.slayout == ir::TileLayout::none_box &&
+                          TileLayoutSpec::From(source_view).IsND() &&
                           (dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16);
   if (vec_insert && pto_target == AscendPtoTarget::kA2A3) {
     // The A2/A3 ISA checks this at runtime. Reject a known-invalid offset here
@@ -1487,12 +1484,12 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   for (const auto* window = codegen.FindSubviewAncestor(value); window;
        window = codegen.FindSubviewAncestor(window->source_ssa)) {
     backing = window->source_tile;
-    const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*window->source_tile);
+    const auto layout = ir::tile_view_semantics::GetEffectiveTileLayout(*window->source_tile);
     const bool column_major = layout.blayout == ir::TileLayout::col_major;
     // Column-major slices advance by rows within a block. The logical MemRef
     // displacement alone cannot establish their physical address. PTOAS checks
     // symbolic offsets against the original subview chain.
-    if (unboxed && layout.slayout == ir::TileLayout::none_box) {
+    if (unboxed && !layout.IsBoxed()) {
       const auto inner = As<ir::ConstInt>(column_major ? window->row_offset : window->col_offset);
       CHECK_SPAN(!inner || (inner->value_ % kBlockBytes) * backing->dtype_.GetByte() % kBlockBytes == 0,
                  operand->span_)

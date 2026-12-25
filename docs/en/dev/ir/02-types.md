@@ -590,6 +590,15 @@ producing a tile in a known space **must pass that space** — deducing against
 twice, against two different implicit layouts, making the result depend on
 whether the view happened to collapse (i.e. on `valid_shape` and `pad`).
 
+In C++, use `tile_view_semantics::GetEffectiveTileLayout(tile)` when only the
+layout matters. It resolves implicit defaults without copying view extents.
+For an existing view, `TileLayoutSpec::From(view)` reads the same three fields
+that `SetTileLayout(view, layout)` writes. `SameOrder()` and predicates such as
+`IsNZ()` compare only `blayout` and `slayout`. Use
+`layout == TileLayoutSpec::NZ(kAccFractal)` to also require the accumulator's
+1024-byte box. `Transpose()` interchanges ND/DN, NZ/ZN and ZZ/NN while
+preserving `fractal`.
+
 ### ArrayType
 
 On-core fixed-size homogeneous 1-D array. Lives on the scalar register file /

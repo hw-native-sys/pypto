@@ -743,14 +743,13 @@ class TileMemorySpaceMutator : public IRMutator {
     std::optional<TileView> new_view = tile_type->tile_view_;
     if (tile_type->memory_space_ != mem_it->second) {
       TileView source = tile_view_semantics::GetEffectiveTileView(*tile_type);
-      TileView target_layout = tile_view_semantics::GetImplicitTileView(tile_type->shape_, mem_it->second);
+      auto target_layout = tile_view_semantics::GetImplicitTileLayout(tile_type->shape_, mem_it->second);
       // Vec FP4 layouts identify the carrier packing axis. Preserve an
       // explicit ND/DN producer view when resolving the memory space.
-      if (!tile_type->dtype_.IsPackedFp4() || mem_it->second != MemorySpace::Vec) {
-        source.blayout = target_layout.blayout;
+      if (tile_type->dtype_.IsPackedFp4() && mem_it->second == MemorySpace::Vec) {
+        target_layout.blayout = source.blayout;
       }
-      source.slayout = target_layout.slayout;
-      source.fractal = target_layout.fractal;
+      tile_view_semantics::SetTileLayout(source, target_layout);
       new_view = std::move(source);
     }
     return std::make_shared<TileType>(tile_type->shape_, tile_type->dtype_, tile_type->memref_,
@@ -1016,10 +1015,8 @@ class TileMemorySpaceMutator : public IRMutator {
               promoted_shape = probe_type->shape_;
               promoted_view = tile_view_semantics::GetEffectiveTileView(*probe_type);
             } else if (probe_describes_this_call) {
-              TileView probe_view = tile_view_semantics::GetEffectiveTileView(*probe_type);
-              promoted_view.blayout = probe_view.blayout;
-              promoted_view.slayout = probe_view.slayout;
-              promoted_view.fractal = probe_view.fractal;
+              tile_view_semantics::SetTileLayout(promoted_view,
+                                                 tile_view_semantics::GetEffectiveTileLayout(*probe_type));
             } else {
               tile_view_semantics::SetTileLayout(
                   promoted_view, tile_view_semantics::GetImplicitTileLayout(old_call_type->shape_, promoted));
@@ -1171,15 +1168,10 @@ class TileMemorySpaceMutator : public IRMutator {
     auto source = As<TileType>(source_type);
     if (!tile || !source || tile->memory_space_ != source->memory_space_) return type;
 
+    const auto layout = tile_view_semantics::GetEffectiveTileLayout(*source);
+    if (tile_view_semantics::GetEffectiveTileLayout(*tile) == layout) return type;
     auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    auto source_view = tile_view_semantics::GetEffectiveTileView(*source);
-    if (view.blayout == source_view.blayout && view.slayout == source_view.slayout &&
-        view.fractal == source_view.fractal) {
-      return type;
-    }
-    view.blayout = source_view.blayout;
-    view.slayout = source_view.slayout;
-    view.fractal = source_view.fractal;
+    tile_view_semantics::SetTileLayout(view, layout);
     return std::make_shared<TileType>(tile->shape_, tile->dtype_, tile->memref_, std::move(view),
                                       tile->memory_space_);
   }
@@ -1292,8 +1284,9 @@ class TileMemorySpaceMutator : public IRMutator {
       auto producer_mem_it = var_memory_.find(var);
       if (producer_mem_it != var_memory_.end() && producer_mem_it->second == MemorySpace::Acc &&
           key.second == MemorySpace::Vec) {
-        required_blayout = TileLayout::row_major;
-        required_slayout = TileLayout::none_box;
+        constexpr auto nd = tile_view_semantics::TileLayoutSpec::ND();
+        required_blayout = nd.blayout;
+        required_slayout = nd.slayout;
       }
 
       const bool needs_mx_scale_staging =
@@ -1319,9 +1312,8 @@ class TileMemorySpaceMutator : public IRMutator {
     MoveKey mat_key = {original_var, MemorySpace::Mat};
     auto mat_it = created_moves_.find(mat_key);
     if (mat_it == created_moves_.end()) {
-      const TileView scale_view =
-          tile_view_semantics::GetImplicitTileView(producer_type->shape_, scale_target);
-      InsertMoveStmt(stmts, original_var, MemorySpace::Mat, span, scale_view.blayout, scale_view.slayout);
+      const auto layout = tile_view_semantics::GetImplicitTileLayout(producer_type->shape_, scale_target);
+      InsertMoveStmt(stmts, original_var, MemorySpace::Mat, span, layout.blayout, layout.slayout);
       mat_it = created_moves_.find(mat_key);
     }
     INTERNAL_CHECK_SPAN(mat_it != created_moves_.end(), span)

@@ -53,6 +53,8 @@
 namespace pypto {
 namespace ir {
 
+using tile_view_semantics::TileLayoutSpec;
+
 static void CheckMxScaleGather(const std::vector<ExprPtr>& args, const TensorTypePtr& src,
                                const TensorView& src_view, const TileTypePtr& dst, bool transpose) {
   const auto& span = args[1]->span_;
@@ -61,8 +63,7 @@ static void CheckMxScaleGather(const std::vector<ExprPtr>& args, const TensorTyp
   CHECK_SPAN(dst->shape_.size() == 2 && dst->GetMemorySpace() == MemorySpace::Mat, args[0]->span_)
       << "MX_A_ND gather requires a 2D Mat destination";
   const auto view = tile_view_semantics::GetEffectiveTileView(*dst);
-  CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::row_major &&
-                 view.fractal == tile_view_semantics::kMXScaleFractal,
+  CHECK_SPAN(TileLayoutSpec::From(view) == TileLayoutSpec::ZZ(tile_view_semantics::kMXScaleFractal),
              args[0]->span_)
       << "MX_A_ND gather requires an A/ZZ (row/row/32) destination";
   CHECK_SPAN(tile_view_semantics::ShapeExprListsEquivalent(GetEffectiveTensorValidShape(*src), src->shape_) &&
