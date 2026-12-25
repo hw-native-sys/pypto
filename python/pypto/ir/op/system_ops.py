@@ -1142,6 +1142,32 @@ def task_invalid(*, span: Span | None = None) -> Call:
 # ============================================================================
 
 
+def _outer_calendar_bucket(bucket: object, span: Span) -> Expr:
+    if type(bucket) is int:
+        if not 0 <= bucket < 1 << 64:
+            raise ValueError("Calendar bucket must fit uint64")
+        # ConstInt stores a signed int64. Keep all bits for high unsigned keys.
+        if bucket >= 1 << 63:
+            return ConstInt(bucket - (1 << 64), DataType.UINT64, span)
+        return ConstInt(bucket, DataType.INDEX, span)
+    if not isinstance(bucket, Expr):
+        raise TypeError("Calendar bucket must be an integer scalar expression")
+    if isinstance(bucket, ConstInt) and bucket.dtype != DataType.UINT64 and bucket.value < 0:
+        raise ValueError("Calendar bucket must fit uint64")
+    return bucket
+
+
+def set_outer_calendar_hash(bucket: int | Expr, *, span: Span | None = None) -> Call:
+    """Select the current CHIP orchestration's outer Calendar bucket.
+
+    A bucket identifies compatible task schedules within a registration. Simpler
+    checks the declaration at bind time. Graph buckets are independent.
+    """
+    actual_span = _get_span_or_capture(span)
+    key = _outer_calendar_bucket(bucket, actual_span)
+    return _ir_core.create_op_call("system.set_outer_calendar_hash", [key], {}, actual_span)
+
+
 def available_cluster_count(*, span: Span | None = None) -> Call:
     """Query this run's MIX cluster (= AIC) count.
 

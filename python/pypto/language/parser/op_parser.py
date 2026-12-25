@@ -835,6 +835,9 @@ class OpParser:
         for index, arg in enumerate(call.args):
             if expression_args or index in expression_arg_indices:
                 args.append(self.callbacks.expression(arg))
+            elif module is _dsl_system and op_name == "set_outer_calendar_hash":
+                # Keep unsigned bucket literals in Python until the wrapper selects their IR dtype.
+                args.append(self.parse_op_value(arg, infer_dtype=True))
             elif is_tensor_gather_compare and index == 1:
                 # The source sets the dtype for Python thresholds, including captured integers.
                 # Use the same rules as kvalue= so explicitly typed IR values retain their dtype.

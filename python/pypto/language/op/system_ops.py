@@ -80,6 +80,7 @@ __all__ = [
     "tfree_to_aiv",
     "task_invalid",
     "task_dummy",
+    "set_outer_calendar_hash",
     "available_cluster_count",
     "available_aiv_count",
 ]
@@ -796,6 +797,24 @@ def task_dummy(*, deps: Sequence[Scalar | Array | None]) -> Scalar:
     raise RuntimeError(
         "pl.system.task_dummy is a DSL parser construct and cannot be called directly; "
         "use it as `barrier = pl.system.task_dummy(deps=[task_id])` inside a @pl.function body."
+    )
+
+
+def set_outer_calendar_hash(bucket: IntLike, *, span: Span | None = None) -> Call:
+    """Select the current CHIP orchestration's outer Calendar bucket.
+
+    Call once per execution in the top-level CHIP orchestration when A5 HBG
+    caching is enabled. Simpler checks the declaration at bind time. Use the
+    same key only for compatible schedules, including task counts, launch
+    widths and dependencies. Graph buckets (``calendar_hash=``) are independent.
+
+    Args:
+        bucket: Integer scalar expression for this chip. Use ``0`` explicitly for
+            a fixed schedule. All uint64 values are valid.
+        span: Optional source span.
+    """
+    return _ir_ops.set_outer_calendar_hash(
+        bucket.unwrap() if isinstance(bucket, Scalar) else bucket, span=span
     )
 
 

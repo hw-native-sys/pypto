@@ -42,6 +42,7 @@ def nz_matmul(
     w: pl.Tensor[[32, 64], pl.BF16, pl.NZ],
     out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     out = _nz_mm_core(x, w, out)
     return out
 

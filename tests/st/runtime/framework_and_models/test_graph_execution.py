@@ -126,6 +126,7 @@ def read_last_plane(
 
 @pl.jit
 def read_two_planes(a: pl.Tensor, b: pl.Tensor, c: pl.Out[pl.Tensor], d: pl.Out[pl.Tensor]):
+    pl.system.set_outer_calendar_hash(0)
     c = read_last_plane(a, c)
     d = read_last_plane(b, d)
     return c, d
@@ -148,6 +149,7 @@ def accumulate_band(w: pl.Tensor, acc: pl.InOut[pl.Tensor], layer_idx: pl.Scalar
 
 @pl.jit
 def per_layer_accumulate(w: pl.Tensor, acc: pl.InOut[pl.Tensor]):
+    pl.system.set_outer_calendar_hash(0)
     for i in pl.range(LAYERS):
         acc = accumulate_band(w, acc, i)
     return acc
@@ -161,6 +163,7 @@ def no_graph_per_layer_accumulate(w: pl.Tensor, acc: pl.InOut[pl.Tensor]):
     Orchestration. Being *callable* is what ``Graph`` adds, so the twin can only
     mirror the maths, not the structure.
     """
+    pl.system.set_outer_calendar_hash(0)
     for i in pl.range(LAYERS):
         base = i * ROWS
         with pl.at(level=pl.Level.CORE_GROUP):
@@ -187,6 +190,7 @@ def accumulate_view(w: pl.Tensor, acc: pl.InOut[pl.Tensor], layer_idx: pl.Scalar
 
 @pl.jit
 def boundary_view_accumulate(w: pl.Tensor, acc: pl.InOut[pl.Tensor]):
+    pl.system.set_outer_calendar_hash(0)
     for i in pl.range(LAYERS):
         acc = accumulate_view(w, acc, i)
     return acc
@@ -214,6 +218,7 @@ def update_via_scratch(a: pl.Tensor, acc: pl.InOut[pl.Tensor], balance: pl.InOut
 
 @pl.jit
 def region_alloc_accumulate(a: pl.Tensor, acc: pl.InOut[pl.Tensor], balance: pl.InOut[pl.Tensor]):
+    pl.system.set_outer_calendar_hash(0)
     for _ in pl.range(LAYERS):
         acc, balance = update_via_scratch(a, acc, balance)
     return acc, balance
@@ -244,6 +249,7 @@ def two_distinct_graphs(a: pl.Tensor, acc: pl.InOut[pl.Tensor]):
     must stay two recordings — sharing one would apply ``add_layer``'s topology
     to ``double_layer`` and change the result.
     """
+    pl.system.set_outer_calendar_hash(0)
     for _ in pl.range(LAYERS):
         acc = add_layer(a, acc)
         acc = double_layer(acc)
@@ -260,6 +266,7 @@ def scope_form_accumulate(w: pl.Tensor, acc: pl.InOut[pl.Tensor]):
     program — which is what ``test_scope_form_matches_the_decorator_form``
     checks, and what makes this case a real A/B rather than a second copy.
     """
+    pl.system.set_outer_calendar_hash(0)
     for i in pl.range(LAYERS):
         with pl.graph("accumulate_band_scope"):
             base = i * ROWS
@@ -280,8 +287,59 @@ def scale_once(a: pl.Tensor, out: pl.InOut[pl.Tensor]):
 
 @pl.jit
 def single_launch(a: pl.Tensor, out: pl.InOut[pl.Tensor]):
+    pl.system.set_outer_calendar_hash(0)
     out = scale_once(a, out)
     return out
+
+
+@pytest.mark.platforms("a5sim", reason="Exercise Simpler bind errors without launching device work")
+def test_outer_calendar_declarations_follow_runtime_control_flow(test_config, graph_runtime):
+    """One compiled entry can omit, set or repeat the declaration on different binds."""
+    from pypto.runtime import ChipWorker  # noqa: PLC0415
+
+    @pl.jit
+    def conditional(a: pl.Tensor, out: pl.InOut[pl.Tensor], count: pl.Scalar[pl.INDEX]):
+        for _ in pl.range(count):
+            pl.system.set_outer_calendar_hash(0)
+        return scale_once(a, out, calendar_hash=17)
+
+    x = torch.ones((ROWS, COLS))
+    out = torch.zeros_like(x)
+    compiled = conditional.compile(x, out, 1, config=test_config)
+    if test_config.codegen_only:
+        return
+    with ChipWorker(config=test_config, runtime="host_build_graph") as worker:
+        for count in (0, 2):
+            with pytest.raises(RuntimeError, match="prepare_native_run failed"):
+                worker.run(compiled, x, out, count)
+            torch.testing.assert_close(out, torch.zeros_like(out))
+        worker.run(compiled, x, out, 1)
+        torch.testing.assert_close(out, 2 * x)
+        out.zero_()
+        uncached = worker.register(compiled, disable_pgo=True)
+        uncached(x, out, 0)
+        torch.testing.assert_close(out, 2 * x)
+
+
+@pytest.mark.platforms("a5sim", reason="Simpler rejects outer declarations during Graph recording")
+def test_outer_calendar_inside_graph_is_rejected_at_bind(test_config, graph_runtime):
+    @pl.jit
+    def nested(x: pl.InOut[pl.Tensor]):
+        pl.system.set_outer_calendar_hash(0)
+        with pl.graph("invalid", calendar_hash=42):
+            pl.system.set_outer_calendar_hash(1)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                t = pl.load(x, [0, 0], [ROWS, COLS])
+                pl.store(pl.add(t, 1.0), [0, 0], x)
+        return x
+
+    x = torch.zeros((ROWS, COLS))
+    compiled = nested.compile(x, config=test_config)
+    if test_config.codegen_only:
+        return
+    with pytest.raises(RuntimeError, match="prepare_native_run failed"):
+        compiled(x, config=test_config)
+    torch.testing.assert_close(x, torch.zeros_like(x))
 
 
 # --- Device execution ---
@@ -615,6 +673,7 @@ class TestMoeGraphPredicate:
 def explicit_graph_dependency_chain(
     c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], enabled: pl.constexpr = True
 ):
+    pl.system.set_outer_calendar_hash(0)
     with pl.manual_scope():
         with pl.at(level=pl.Level.CORE_GROUP) as seed:
             seed_tile = pl.load(c, [0, 0], [128, 128])
@@ -656,6 +715,7 @@ def test_explicit_graph_dependency_chain(test_config, graph_runtime, enabled):
 
 @pl.jit
 def zero_trip_graph_capture_chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]):
+    pl.system.set_outer_calendar_hash(0)
     with pl.manual_scope():
         with pl.at(level=pl.Level.CORE_GROUP) as seed:
             pl.store(pl.add(pl.load(c, [0, 0], [128, 128]), 1.0), [0, 0], c)
@@ -685,6 +745,7 @@ def test_zero_trip_graph_capture_keeps_latest_dependency(test_config, graph_runt
 
 @pl.jit
 def branch_local_capture_chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], enabled: pl.constexpr):
+    pl.system.set_outer_calendar_hash(0)
     with pl.manual_scope():
         with pl.at(level=pl.Level.CORE_GROUP) as seed:
             pl.store(pl.add(pl.load(c, [0, 0], [128, 128]), 1.0), [0, 0], c)
@@ -713,6 +774,7 @@ def test_branch_local_capture_keeps_last_dependency(test_config, graph_runtime, 
 
 @pl.jit
 def recording_shadow_capture_chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]):
+    pl.system.set_outer_calendar_hash(0)
     with pl.manual_scope():
         with pl.graph("first") as ready:
             # These two inner IDs belong to the Definition; the outer ready
@@ -742,6 +804,7 @@ def test_recorded_local_shadow_keeps_outer_completion(test_config, graph_runtime
 
 @pl.jit
 def recording_direct_alias_chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]):
+    pl.system.set_outer_calendar_hash(0)
     with pl.manual_scope():
         with pl.at(level=pl.Level.CORE_GROUP) as ready:
             pl.store(pl.add(pl.load(c, [0, 0], [128, 128]), 1.0), [0, 0], c)
@@ -798,6 +861,7 @@ def auto_config_replay_program(
     blocks: pl.Scalar[pl.INDEX],
     bias: pl.Scalar[pl.FP32],
 ) -> pl.Tensor[[16, 16], pl.FP32]:
+    pl.system.set_outer_calendar_hash(0)
     c = _auto_config_step(c, slots, use_double, blocks, bias)
     c = _auto_config_step(c, slots, use_double, blocks, bias)
     return c

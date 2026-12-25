@@ -626,6 +626,7 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 | `system.get_buf` / `system.rls_buf` | A5 核内硬件缓冲区令牌（mode 0） | 一个值在 [0, 31] 内的静态或动态 INDEX 操作数。AIC 支持 M、FIX、MTE1、MTE2，AIV 支持 V、MTE2、MTE3。 |
 | `system.task_invalid` | `TaskId::invalid()` 哨兵——TaskId carry 的 "暂无 producer" 种子 | 无 |
 | `system.task_is_valid` | 测试某个 `TASK_ID` 值是否为有效（非哨兵）handle | 无；唯一位置参数是 TaskId Var |
+| `system.set_outer_calendar_hash` | 在 CHIP 编排内声明顶层 Calendar 桶号。带副作用的 `EvalStmt`，降级为 `rt_set_outer_calendar_hash` | 一个整数标量 |
 | `system.available_cluster_count` | 本次运行的 MIX cluster（= AIC）数，由设备读回。结果为 `Scalar[INT32]` | 无 |
 | `system.available_aiv_count` | 本次运行的独立 AIV 核数，由设备读回。结果为 `Scalar[INT32]` | 无 |
 

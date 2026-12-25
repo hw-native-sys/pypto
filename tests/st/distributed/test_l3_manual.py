@@ -68,6 +68,7 @@ class L2OnlyAddProgram:
         b: pl.Tensor[[128, 128], pl.FP32],
         f: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
+        pl.system.set_outer_calendar_hash(0)
         # NOTE: must bind the call to a local; `return self.tile_add(...)` is
         # silently dropped by OrchestrationCodegen::VisitStmt_(ReturnStmtPtr)
         # (no-op), producing an empty chip orch that traps in AICPU sync
@@ -152,7 +153,6 @@ class TestL3Manual:
 
         # 5) Simpler selects the AICPU thread count for the chip dispatch.
         call_config = CallConfig()
-        call_config.outer_calendar_hash = 0  # One fixed chip schedule.
 
         # 6) Hand-written L3 orchestrator. ``submit_next_level`` queues chip
         # work; ``submit_sub`` queues the Python SubWorker. Both calls are
@@ -173,7 +173,7 @@ class TestL3Manual:
             orch.submit_sub(verify_cid, verify_ta)
 
         try:
-            w.run(orch_fn)
+            w.run(w.register(orch_fn, kind="orch"))
         finally:
             w.close()
 

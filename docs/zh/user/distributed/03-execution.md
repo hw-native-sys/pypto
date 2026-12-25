@@ -18,20 +18,10 @@ HOST 向 CHIP 发起普通调用或 `pl.submit` 时必须显式选择逻辑 work
 在 POD 编排函数中，`worker=` 索引 HOST worker。`pld.num_workers()` 返回直属
 worker 数量。HOST 代码仍可使用 `pld.world_size()`。
 
-在 A5 HBG 上，CHIP 调用默认继承 HOST 派发时指定的
-[`RunConfig.outer_calendar_hash`](../execution/01-run.md)。同一次 HOST 调用中，如果同一个
-CHIP 程序会生成不同的任务调度，请在各次调用或 `pl.submit` 中指定 `outer_calendar_hash=`。
-例如，当 `count` 决定任务数量时，可以写成
-`chip(x, count, worker=0, outer_calendar_hash=count)`。HOST 求出的整数桶号仅对本次派发生效。
-显式传入 `0` 可以覆盖非零的 HOST 桶号。下一次省略该参数时仍会继承 HOST 的值。
-
-在 `pld.spmd` 内，可在 CHIP 调用上指定 `outer_calendar_hash=`。例如，
-`chip(x[r], count, outer_calendar_hash=count)` 为所有 worker 选择同一个桶号。
-整组共享一个 `CallConfig`，因此桶号表达式不能依赖 `pld.rank_idx()`。
-
-HOST 直接调用 CHIP 或使用 `pl.submit` 时，`worker=` 和 `outer_calendar_hash=` 都是派发专用关键字。
-同名 CHIP 形参请按位置传入。例如，`chip(x, 2, 3, worker=0, outer_calendar_hash=12)`
-将 `x`、`2`、`3` 传给 CHIP 程序，选择 worker `0` 和 `12` 号桶。
+在 A5 HBG 上，各 CHIP 编排调用 `pl.system.set_outer_calendar_hash(key)`
+[独立选择 Calendar 桶号](../execution/01-run.md)。将决定本卡调度的输入作为普通 CHIP 参数传入。
+在 `pld.spmd` 中，每个成员可以独立选桶，整组仍然只有一个完成句柄。
+对单独的 CHIP 调用，HOST 仍通过 `worker=` 选择 worker。
 
 ## 向 Simpler 导出 HOST 编排
 
@@ -52,7 +42,9 @@ HOST 直接调用 CHIP 或使用 `pl.submit` 时，`worker=` 和 `outer_calendar
 创建 Simpler Worker 时传入 `runtime=exported.runtime_name`。
 `exported.enable_sdma` 记录 CHIP 预取和 HOST 通信域的远端访问需求。
 Simpler 按设备管理 SDMA 工作区。注册 CHIP 和 SubWorker 后再初始化 Worker。
-用 `exported.bind(...)` 绑定张量和注册句柄，将返回的编排回调交给 `worker.run(...)`。
+用 `callback = exported.bind(...)` 绑定张量和注册句柄。通过
+`entry = worker.register(callback, kind="orch")` 注册根编排，调用 `worker.run(entry)`，
+并保留注册直到所有相关运行完成。
 使用由 fork 继承的共享 HOST 张量时，在初始化前调用可选的中间张量分配函数。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
 `python examples/runtime/export_host_orchestration.py`。

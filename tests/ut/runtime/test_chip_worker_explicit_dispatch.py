@@ -160,7 +160,7 @@ def test_calendar_pgo_registrations_are_independent(fake_simpler_worker):
     cc = compiled.chip_callable
     args = MagicMock()
     compiled._build_orch_args.return_value = (args, [1, 2, 3], False)
-    compiled._build_call_config.side_effect = lambda *a, **kw: SimpleNamespace(outer_calendar_hash=0)
+    compiled._build_call_config.side_effect = lambda *a, **kw: SimpleNamespace()
     fake_simpler_worker.register.side_effect = [101, 102]
     with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
         disabled = worker.register(compiled, disable_pgo=True)
@@ -172,9 +172,10 @@ def test_calendar_pgo_registrations_are_independent(fake_simpler_worker):
         worker.run(compiled, 1, 2, 3)
         alias(1, 2, 3)
         default(1, 2, 3)
-        worker._run_chip(cc, args, SimpleNamespace(outer_calendar_hash=0))
-        keys = [entry.args[2].outer_calendar_hash for entry in fake_simpler_worker.run.call_args_list]
-        assert keys == [0] * 5
+        worker._run_chip(cc, args, SimpleNamespace())
+        assert all(
+            not hasattr(e.args[2], "outer_calendar_hash") for e in fake_simpler_worker.run.call_args_list
+        )
         assert fake_simpler_worker.register.call_args_list == [call(cc, disable_pgo=True), call(cc)]
         assert [entry.args[0] for entry in fake_simpler_worker.run.call_args_list] == [
             101,
@@ -333,8 +334,8 @@ def test_host_dlopen_count_passthrough(fake_simpler_worker):
     w.close()
 
 
-def test_hbg_forwards_the_user_bucket_without_reading_arguments(fake_simpler_worker, monkeypatch):
-    """A reused registration forwards the exact bucket, even with a new scalar."""
+def test_hbg_config_leaves_bucket_selection_to_the_orchestration(fake_simpler_worker, monkeypatch):
+    """Changing scalar arguments needs no HOST access or registration change."""
     from pypto.runtime.runner import _build_call_config  # noqa: PLC0415
 
     # Exercise the real config builder without requiring Simpler in CPU-only CI.
@@ -350,11 +351,11 @@ def test_hbg_forwards_the_user_bucket_without_reading_arguments(fake_simpler_wor
     with ChipWorker(config=RunConfig(platform="a5sim"), runtime="host_build_graph") as worker:
         handle = worker.register(compiled)
         worker.run(compiled, 1, 2, 3)
-        handle(1, 2, 3, config=RunConfig(outer_calendar_hash=17))
-        handle(2, 2, 3, config=RunConfig(outer_calendar_hash=17))
-        worker.run(compiled, 2, 2, 3, config=RunConfig(outer_calendar_hash=2**64 - 1))
-    keys = [call.args[2].outer_calendar_hash for call in fake_simpler_worker.run.call_args_list]
-    assert keys == [0, 17, 17, 2**64 - 1]
+        handle(1, 2, 3, config=RunConfig(calendar_pgo_mode="disabled"))
+        handle(2, 2, 3, config=RunConfig(calendar_pgo_mode="graph_only"))
+    configs = [call.args[2] for call in fake_simpler_worker.run.call_args_list]
+    assert [config.calendar_pgo_mode for config in configs] == [0, 2, 1]
+    assert all(not hasattr(config, "outer_calendar_hash") for config in configs)
     fake_simpler_worker.register.assert_called_once_with(compiled.chip_callable)
 
 

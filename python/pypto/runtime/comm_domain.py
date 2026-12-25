@@ -311,7 +311,7 @@ def allocate_external_domain(
             domain._tokens[member] = worker._w.create_buffer(64)
         before = worker._accepted_native_handles()
         try:
-            domain._creation_run = worker._w.submit(create)
+            domain._creation_run = worker._root.submit(create)
         except BaseException:
             domain._creation_run = worker._recover_accepted_native_handle(before)
             raise

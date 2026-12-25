@@ -204,13 +204,10 @@ def make_call_config(
     factory: Any,
     *,
     output_prefix: str | Path | None = None,
-    outer_calendar_hash: int = 0,
 ) -> Any:
     """Build the per-submission diagnostics and Calendar settings."""
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
-    # Simpler requires an explicit bucket even when Calendar training is disabled.
-    cfg.outer_calendar_hash = outer_calendar_hash
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu

@@ -223,7 +223,6 @@ class DistributedCodegen:
         program: Program,
         chip_results: dict[str, OrchestrationResult] = {},
         host_tensor_indices: dict[str, list[int]] = {},
-        use_calendar: bool = False,
     ) -> str:
         """Generate distributed Python code from IR Program.
 
@@ -231,7 +230,6 @@ class DistributedCodegen:
             program: The IR Program (after OutlineHierarchyScopes)
             chip_results: Generated CHIP artifacts; required for CCU registrations
             host_tensor_indices: HOST tensor slots for each CHIP callable
-            use_calendar: Honor per-CHIP outer_calendar_hash overrides on A5 HBG
 
         Returns:
             Complete Python source code as a string

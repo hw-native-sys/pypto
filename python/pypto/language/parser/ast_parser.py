@@ -441,7 +441,6 @@ class ASTParser:
             func_type == ir.FunctionType.Spmd and (func_attrs or {}).get(DISPATCH_LEVEL_ATTR) == "HOST"
         )
         # An outlined HOST SPMD wrapper carries its dispatch level in attrs.
-        # Its CHIP calls still accept HOST keywords such as outer_calendar_hash.
         self.regions.effective_level = ir.Level.HOST if self.regions.host_spmd_wrapper else func_level
         # auto_scope rides in func_attrs; absent ⇒ default True.
         self.function.func_auto_scope = bool((func_attrs or {}).get(AUTO_SCOPE_ATTR, True))

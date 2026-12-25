@@ -218,14 +218,16 @@ for DEVICE. HOST-to-CHIP calls and submits require an explicit logical worker.
 The generated entry forwards that worker directly to Simpler. Same-level
 SubWorker calls use `orch.submit_sub` without a chip selector.
 
-On A5 `host_build_graph`, including simulation, each CHIP submission inherits
-`CallConfig.outer_calendar_hash` (default `0`). An explicit `outer_calendar_hash`
-on a call or `pl.submit` overrides the bucket for that submission. For `pld.spmd`,
-the HOST evaluates the CHIP call's rank-independent bucket once for the entire
-group. The generated HOST helper restores the original value even if submission fails. Regenerate
-older HOST modules that derive buckets from tensor layouts and scalar arguments
-to pick up this behavior. PyPTO still disables PGO when registering or exporting
-CHIP callables that read HOST control tensors.
+On A5 `host_build_graph`, including simulation, the top-level CHIP entry
+selects the outer Calendar bucket with `rt_set_outer_calendar_hash(uint64_t)`
+on each bind. Generated HOST modules submit groups directly. Rebuild older
+HOST modules and CHIP libraries together because Simpler changed both
+`CallConfig` and `OrchOps`. PyPTO still disables caching when registering or
+exporting CHIP callables that read HOST control tensors.
+
+A prepared worker reuses one registered root orchestration until teardown.
+Each `submit` builds its graph synchronously, then releases the callback for
+that dispatch. The dispatch frame keeps the buffers alive until retirement.
 
 Distributed (L3) programs — a `@pl.jit.host` orchestrator compiled to a
 `DistributedCompiledProgram` — support the same edit-`.pto`-and-rerun loop,

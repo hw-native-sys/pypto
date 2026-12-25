@@ -2829,10 +2829,10 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def entry(self, x: pl.Tensor[[4], pl.FP32], count: pl.Scalar[pl.INDEX]):
-            self.right(x, count, worker=0, outer_calendar_hash=count)
+            _tid = pl.submit(self.right, x, count, worker=0)
             self.right(x, count, worker=0)
 
-    source = codegen.DistributedCodegen().generate(Program, use_calendar=platform == "a5sim")
+    source = codegen.DistributedCodegen().generate(Program)
     assert "pypto.runtime" not in source
     fake_runtime.interface.CommBufferSpec = Mock()
     fake_runtime.interface.DataType = Mock()
@@ -2862,28 +2862,15 @@ def test_exported_hbg_chips_carry_host_control_cache_policy(tmp_path, fake_runti
     run = exported.bind(
         tensors=tensors, callables={"left": Mock(), "right": Mock()}, sub_ids={}, keepalive=[], world_size=2
     )
-    keys = []
-    orch = SimpleNamespace(
-        submit_next_level=lambda handle, args, cfg, **kwargs: keys.append(cfg.outer_calendar_hash)
-    )
-    config = SimpleNamespace(output_prefix="", outer_calendar_hash=15)
+    orch = Mock()
+    config = SimpleNamespace(output_prefix="")
     for count in (1, 0, 2):
         tensors["count"] = count
         run(orch, None, config)
-        assert config.outer_calendar_hash == 15
-    assert keys == ([1, 15, 0, 15, 2, 15] if platform == "a5sim" else [15] * 6)
-
-    # A raw Simpler CallConfig starts unset. Only A5 HBG needs an explicit default.
-    unset = SimpleNamespace(output_prefix="", outer_calendar_hash=None)
-    run(orch, None, unset)
-    assert keys[-2:] == ([2, 0] if platform == "a5sim" else [None, None])
-    assert unset.outer_calendar_hash is None
-
-    # A synchronous rejection must also leave the caller's default bucket intact.
-    orch.submit_next_level = Mock(side_effect=RuntimeError("rejected"))
-    with pytest.raises(RuntimeError, match="rejected"):
-        run(orch, None, config)
-    assert config.outer_calendar_hash == 15
+    assert orch.submit_next_level.call_count == 6
+    assert all(call.args[2] is config for call in orch.submit_next_level.call_args_list)
+    assert not hasattr(config, "outer_calendar_hash")
+    assert "outer_calendar_hash" not in source
 
 
 if __name__ == "__main__":

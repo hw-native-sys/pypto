@@ -128,7 +128,7 @@ void ValidateWindowParam(const ir::DistributedTensorType& type, const ir::VarPtr
 
 std::string DistributedCodegen::Generate(
     const ir::ProgramPtr& program, const std::map<std::string, OrchestrationResult>& chip_results,
-    const std::map<std::string, std::vector<size_t>>& host_tensor_indices, bool use_calendar) {
+    const std::map<std::string, std::vector<size_t>>& host_tensor_indices) {
   CHECK(program != nullptr) << "Cannot generate code for null program";
   VerifyDistributedCodegenPreconditions(program);
   // Share recursive HOST return maps across all CHIP entries in this immutable
@@ -136,7 +136,6 @@ std::string DistributedCodegen::Generate(
   ir::return_lineage::ScopedTraceCache return_cache(/*require_terminal_returns=*/true);
 
   program_ = program;
-  calendar_submit_var_ = use_calendar ? "_submit_chip" : "";
   host_tensor_indices_ = host_tensor_indices;
   world_size_var_ = "world_size";
   emitter_.Clear();
@@ -213,7 +212,6 @@ std::string DistributedCodegen::Generate(
     EmitEntryMarker("entry");
   }
 
-  if (!calendar_submit_var_.empty()) EmitCalendarSubmit();
   return emitter_.GetCode();
 }
 
@@ -333,30 +331,8 @@ void DistributedCodegen::EmitImports() {
 
 std::string DistributedCodegen::ChipSubmitExpr(const std::string& name, const std::string& args,
                                                const std::string& rank, const std::string& options) const {
-  const auto submit =
-      calendar_submit_var_.empty() ? "orch.submit_next_level(" : calendar_submit_var_ + "(orch, ";
-  return submit + "callables[" + QuotePythonString(name) + "], " + args + ", config, worker=" + rank +
-         options + ")";
-}
-
-// A standalone exported HOST must work with Simpler alone. Simpler snapshots
-// the config on submit, so a per-call override can be restored immediately.
-void DistributedCodegen::EmitCalendarSubmit() {
-  emitter_.EmitLine("");
-  emitter_.EmitLine("def " + calendar_submit_var_ +
-                    "(orch, chip, args, config, *, outer_calendar_hash=None, **kwargs):");
-  emitter_.AppendRaw(
-      R"(    submit = orch.submit_next_level_group if "workers" in kwargs else orch.submit_next_level
-    default_bucket = config.outer_calendar_hash
-    if outer_calendar_hash is None and default_bucket is not None:
-        return submit(chip, args, config, **kwargs)
-    # Raw Simpler callers may supply an unset CallConfig. A5 requires a bucket.
-    config.outer_calendar_hash = 0 if outer_calendar_hash is None else outer_calendar_hash
-    try:
-        return submit(chip, args, config, **kwargs)
-    finally:
-        config.outer_calendar_hash = default_bucket
-)");
+  return "orch.submit_next_level(callables[" + QuotePythonString(name) + "], " + args +
+         ", config, worker=" + rank + options + ")";
 }
 
 std::string DistributedCodegen::LocalImportName(std::string name) const {
@@ -1116,11 +1092,6 @@ void DistributedCodegen::ReserveLocalNames(const ir::FunctionPtr& func) {
       }
     }
   }
-  if (!calendar_submit_var_.empty()) {
-    while (calendar_submit_var_ == func->name_ || !local_names_.insert(calendar_submit_var_).second) {
-      calendar_submit_var_ += "_";
-    }
-  }
 }
 
 void DistributedCodegen::EmitScalarBindings(const ir::FunctionPtr& func) {
@@ -1557,7 +1528,7 @@ void DistributedCodegen::VisitExpr_(const ir::IterArgPtr& op) {
 
 void DistributedCodegen::VisitExpr_(const ir::ConstIntPtr& op) {
   INTERNAL_CHECK(op != nullptr) << "Internal error: null ConstInt";
-  // Keep the high bit of uint64 literals such as outer Calendar buckets.
+  // Keep the high bit of uint64 literals.
   current_expr_value_ = op->dtype() == DataType::UINT64 ? std::to_string(static_cast<uint64_t>(op->value_))
                                                         : std::to_string(op->value_);
 }
@@ -1581,12 +1552,6 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   bool is_sub = IsSubWorker(callee);
   std::string ta_var = "_ta_" + std::to_string(task_args_counter_++);
 
-  const auto bucket = call->GetAttr<ir::ExprPtr>(ir::kAttrOuterCalendarHash, nullptr);
-  CHECK_SPAN(!call->HasAttr(ir::kAttrOuterCalendarHash) ||
-                 (callee->level_ == ir::Level::CHIP && callee->func_type_ != ir::FunctionType::Graph &&
-                  !is_sub && ir::IsValidCalendarHashExpr(bucket)),
-             call->span_)
-      << "outer_calendar_hash requires an integer scalar expression on a HOST-to-CHIP dispatch";
   CHECK_SPAN(!submit || !is_sub, call->span_)
       << "pl.submit(...) in distributed HOST orchestration only supports next-level CHIP dispatches; "
          "submit same-level SubWorker calls directly instead";
@@ -1856,9 +1821,6 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       options = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + rank_expr + "]";
     } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
       options = ", ccu_bindings=" + FormatCcuBindings(regs);
-    }
-    if (bucket && !calendar_submit_var_.empty()) {
-      options += ", outer_calendar_hash=" + GetExprAsCode(bucket);
     }
     const auto submit_expr = ChipSubmitExpr(callee->name_, ta_var, rank_expr, options);
     if (submit) {

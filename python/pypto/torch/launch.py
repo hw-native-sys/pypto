@@ -104,7 +104,7 @@ def _submission_adapter() -> Any:
     return native
 
 
-def invoke(artifact: Any, frame: Any, config: Any, *, outer_calendar_hash: int = 0) -> Any:
+def invoke(artifact: Any, frame: Any, config: Any) -> Any:
     """Register a shared artifact, retain a ticket, then enqueue without waiting."""
     from pypto.runtime.kernel.arguments import BorrowedArguments  # noqa: PLC0415
     from pypto.runtime.kernel.capture import CaptureResources  # noqa: PLC0415
@@ -135,7 +135,6 @@ def invoke(artifact: Any, frame: Any, config: Any, *, outer_calendar_hash: int =
             config,
             session._api.CallConfig,
             output_prefix=output_prefix,
-            outer_calendar_hash=outer_calendar_hash,
         )
         tensors = [arg.tensor for arg in frame.tensors]
         arguments = BorrowedArguments(frame, session.sources, session.device_location)
@@ -187,9 +186,7 @@ def invoke(artifact: Any, frame: Any, config: Any, *, outer_calendar_hash: int =
 class BoundEager:
     """Serial A5 HBG calls with a fixed frame and a fresh native ticket for each submission."""
 
-    def __init__(
-        self, artifact: Any, frame: "CallFrame", config: "KernelConfig", *, outer_calendar_hash: int = 0
-    ) -> None:
+    def __init__(self, artifact: Any, frame: "CallFrame", config: "KernelConfig") -> None:
         from pypto.runtime.kernel.context import get_process_kernel_state  # noqa: PLC0415
         from pypto.runtime.kernel.session import make_call_config  # noqa: PLC0415
 
@@ -211,7 +208,7 @@ class BoundEager:
         self._state = get_process_kernel_state()
         self._registration = self._state.ensure_callable(artifact, config)
         session = self._state.bound_worker(config)
-        self._cfg = make_call_config(config, session._api.CallConfig, outer_calendar_hash=outer_calendar_hash)
+        self._cfg = make_call_config(config, session._api.CallConfig)
         self._tensors = [arg.tensor for arg in frame.tensors]
         self._ticket: PendingTicket | None = None
         self._lock = threading.Lock()
@@ -305,11 +302,9 @@ class BoundEager:
             self._state.release_eager_inputs(inputs, self._ticket, self._stream)
 
 
-def bind_eager(
-    artifact: Any, frame: "CallFrame", config: "KernelConfig", *, outer_calendar_hash: int = 0
-) -> BoundEager:
-    """Bind a fixed frame and Calendar bucket for serial eager submission until close()."""
-    return BoundEager(artifact, frame, config, outer_calendar_hash=outer_calendar_hash)
+def bind_eager(artifact: Any, frame: "CallFrame", config: "KernelConfig") -> BoundEager:
+    """Bind a fixed frame for serial eager submission until close()."""
+    return BoundEager(artifact, frame, config)
 
 
 __all__ = ["_load_native", "bind_eager"]

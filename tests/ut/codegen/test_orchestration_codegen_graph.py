@@ -41,14 +41,14 @@ from _orchestration_codegen_common import (
     _out_of_scope_tensor_refs,
     _runtime_include_args,
 )
-from pypto import backend
+from pypto import backend, ir
 from pypto.backend import BackendType, pto_backend
 from pypto.backend.driver import PartialCodegenError
 from pypto.ir.compile import compile as ir_compile
 from pypto.ir.compiled_program import CompiledProgram
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.ir.printer import python_print
-from pypto.language.parser.diagnostics import ParserTypeError
+from pypto.language.parser.diagnostics import InvalidOperationError, ParserTypeError
 from pypto.pypto_core import codegen, passes
 from pypto.runtime import RunConfig
 
@@ -1870,6 +1870,44 @@ def test_tmr_graph_expansion_preserves_control_flow(tmp_path, monkeypatch):
     _assert_orchestration_compiles(source, runtime_name="tensormap_and_ringbuffer")
 
 
+@pytest.mark.parametrize(
+    "literal, emitted",
+    [
+        ("0", "0"),
+        ("0x8000000000000000", "9223372036854775808ULL"),
+        ("0xffffffffffffffff", "18446744073709551615ULL"),
+    ],
+)
+def test_outer_calendar_hash_uint64_roundtrip(tmp_path, literal, emitted):
+    program = pl.parse(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]):
+        pl.system.set_outer_calendar_hash({literal})
+        with pl.at(level=pl.Level.CORE_GROUP):
+            t = pl.load(x, [0, 0], [16, 16])
+            pl.store(t, [0, 0], x)
+""")
+    ir.assert_structural_equal(program, pl.parse(ir.python_print(program, format=False)))
+    source = _compile_orch(program, platform="a5")
+    assert source.count("rt_set_outer_calendar_hash(") == 1
+    assert f"rt_set_outer_calendar_hash(static_cast<uint64_t>({emitted}));" in source
+    cpp = tmp_path / "main.cpp"
+    cpp.write_text(source)
+    _assert_orchestration_compiles(cpp, arch="a5")
+
+
+@pytest.mark.parametrize("bad", ["True", "0.5", "x", "-1", "0x10000000000000000"])
+def test_outer_calendar_hash_rejects_invalid_operands(bad):
+    with pytest.raises(InvalidOperationError, match="integer scalar|fit uint64"):
+        pl.parse(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[4], pl.FP32]):
+        pl.system.set_outer_calendar_hash({bad})
+""")
+
+
 @pytest.mark.parametrize("arch", ["a2a3", "a5"])
 def test_graph_calendar_hash_all_surfaces_emit_and_compile(tmp_path, monkeypatch, arch):
     """All Graph surfaces honor the target's Calendar submission ABI."""
@@ -1892,6 +1930,8 @@ def test_graph_calendar_hash_all_surfaces_emit_and_compile(tmp_path, monkeypatch
         def main(
             self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], seq_len: pl.Scalar[pl.INT64]
         ) -> pl.Tensor[[128, 128], pl.FP32]:
+            # Keep independent outer and subgraph keys through lowering.
+            pl.system.set_outer_calendar_hash(seq_len)
             # Bucket variable is consumed ONLY by calendar_hash — DCE must keep it alive.
             bucket = seq_len // 128
             c = self.layer(c, calendar_hash=bucket)
@@ -1923,6 +1963,8 @@ def test_graph_calendar_hash_all_surfaces_emit_and_compile(tmp_path, monkeypatch
     source = tmp_path / "orchestration" / "main.cpp"
     _assert_orchestration_compiles(source, arch=arch)
     entry = _entry_body(source.read_text())
+    assert entry.count("rt_set_outer_calendar_hash(") == 1
+    assert "rt_set_outer_calendar_hash(static_cast<uint64_t>(seq_len));" in entry
     if arch == "a5":
         assert entry.count("simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(") == 4, entry
     else:
@@ -2047,6 +2089,8 @@ def test_graph_calendar_hash_jit_surfaces_compile(tmp_path, monkeypatch):
     source = Path(compiled.output_dir) / "orchestration" / "entry.cpp"
     _assert_orchestration_compiles(source, arch="a5")
     body = _entry_body(source.read_text())
+    # Subgraph buckets alone must never synthesize a missing outer declaration.
+    assert "rt_set_outer_calendar_hash" not in body
     assert body.count("simpler::hbg::GraphSubmitOptions{static_cast<uint64_t>(") == 3, body
 
 

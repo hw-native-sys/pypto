@@ -39,13 +39,18 @@ class Worker:
         borrowed_context_generation: int | None = ...,
     ) -> None: ...
     def register(
-        self, target: object, *, workers: list[int] | None = ..., disable_pgo: bool = ...
+        self,
+        target: object,
+        *,
+        kind: str | None = ...,
+        workers: list[int] | None = ...,
+        disable_pgo: bool = ...,
     ) -> CallableHandle: ...
     def unregister(self, handle_or_slot: object) -> None: ...
-    def run(self, callable: object, args: object = ..., config: object = ...) -> None: ...
+    def run(self, callable: CallableHandle, args: object = ..., config: object = ...) -> None: ...
     def submit(
         self,
-        callable: object,
+        callable: CallableHandle,
         args: object = ...,
         config: object = ...,
         *,

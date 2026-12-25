@@ -68,12 +68,11 @@ class DistributedCodegen : public CodegenBase {
    * @param program IR Program (after OutlineHierarchyScopes)
    * @param chip_results Actual CHIP codegen results, required for CCU registrations
    * @param host_tensor_indices Tensor-pool slots consumed on the host, keyed by CHIP callable
-   * @param use_calendar Honor per-CHIP outer_calendar_hash overrides on A5 HBG
    * @return Complete Python source code as a string
    */
   [[nodiscard]] std::string Generate(
       const ir::ProgramPtr& program, const std::map<std::string, OrchestrationResult>& chip_results = {},
-      const std::map<std::string, std::vector<size_t>>& host_tensor_indices = {}, bool use_calendar = false);
+      const std::map<std::string, std::vector<size_t>>& host_tensor_indices = {});
 
   // CodegenBase interface
   [[nodiscard]] std::string GetCurrentResultTarget() const override { return current_target_var_; }
@@ -212,7 +211,6 @@ class DistributedCodegen : public CodegenBase {
 
   // Code structure emission
   void EmitImports();
-  void EmitCalendarSubmit();
   void EmitBody(const ir::FunctionPtr& func);
   void EmitCapacityGuard(const std::string& name, const ir::DistributedTensorTypePtr& type,
                          const std::string& capacity);
@@ -342,7 +340,6 @@ class DistributedCodegen : public CodegenBase {
   std::map<std::string, std::vector<size_t>> host_tensor_indices_;
   std::string host_view_var_;
   bool has_capacity_guard_ = false;
-  std::string calendar_submit_var_;
   std::unordered_set<std::string> local_names_;
   std::string current_target_var_;
   std::string current_expr_value_;

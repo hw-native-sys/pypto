@@ -50,6 +50,7 @@ def _program(size, *, mixed_modes=False):
         signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         out: pl.Out[pl.Tensor[[2, size], pl.BF16]],
     ) -> None:
+        pl.system.set_outer_calendar_hash(0)
         data = stage_in(inp, data)
         target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)
         target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)
@@ -85,6 +86,7 @@ def _program(size, *, mixed_modes=False):
         out_sched: pl.Out[pl.Tensor[[2, size], pl.BF16]],
         out_ms: pl.Out[pl.Tensor[[2, size], pl.BF16]],
     ) -> None:
+        pl.system.set_outer_calendar_hash(0)
         data_sched = stage_in(inp, data_sched)
         data_ms = stage_in(inp, data_ms)
         target_sched = pld.tensor.allgather(

@@ -218,10 +218,8 @@ def submit(*args: Any, **kwargs: Any) -> Any:
     The optional ``calendar_hash=<int-expr>`` kwarg is valid when submitting a
     ``@pl.jit.graph`` / ``FunctionType.Graph`` callee and passes an explicit
     ``uint64_t`` bucket ID to A5 Graph Calendar online PGO via
-    ``simpler::hbg::GraphSubmitOptions``. On A5 HBG, when a HOST submits a CHIP
-    orchestrator, ``outer_calendar_hash=<int-expr>`` overrides the HOST's outer
-    bucket for that submission only. Both ``worker=`` and ``outer_calendar_hash=``
-    are reserved for dispatch. Pass same-named CHIP parameters positionally.
+    ``simpler::hbg::GraphSubmitOptions``. Select the outer bucket inside the
+    CHIP orchestration with pl.system.set_outer_calendar_hash(bucket).
 
     The return annotation is ``Any`` (not ``NoReturn``) because the parser
     intercepts the call and binds a 2-tuple to the LHS — downstream code
