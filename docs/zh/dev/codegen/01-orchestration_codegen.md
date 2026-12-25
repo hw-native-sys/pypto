@@ -318,6 +318,11 @@ rt_submit_task(mixed_0, params_t0);
 | 混合核，`dual_aiv_dispatch` | `{aic_id, aiv_id, aiv_id}` |
 | 纯向量核，`dual_aiv_dispatch` | `{INVALID_KERNEL_ID, aiv_id, aiv_id}` |
 
+`pl.spmd` 内的混合核（mixed kernel）可以接收对切片进行形状变换（reshape）后的视图。
+作用域提取前，编译器将调用方可计算的切片移到作用域之前。对于仍在 `Spmd` 包装函数中的形状变换，
+编排代码在任务提交处构建描述符（descriptor），再经由 `Group` 按核函数参数顺序传递。
+请在调度作用域之前创建新张量和基于局部变量的嵌套视图。
+
 ## 操作映射
 
 | IR 操作 | C++ 代码生成 | 描述 |
