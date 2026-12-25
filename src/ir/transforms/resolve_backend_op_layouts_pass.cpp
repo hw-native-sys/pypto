@@ -11,13 +11,11 @@
 
 #include <cstddef>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -35,8 +33,10 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
+#include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/tile_layout.h"
 
 namespace pypto {
 namespace ir {
@@ -45,292 +45,152 @@ using tile_view_semantics::TileLayoutSpec;
 
 namespace {
 
-StmtPtr MakeSeqOrSingle(std::vector<StmtPtr> stmts, const Span& span) {
-  if (stmts.empty()) {
-    return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span);
-  }
-  if (stmts.size() == 1) {
-    return stmts.front();
-  }
-  return std::make_shared<SeqStmts>(std::move(stmts), span);
+bool IsColumnVector(const TileTypePtr& tile) {
+  return tile->shape_.size() == 2 && IsConstValue(tile->shape_[1], 1);
 }
 
-bool IsConstOne(const ExprPtr& expr) { return IsConstValue(expr, 1); }
-
-bool IsColumnVectorColMajor(const TileTypePtr& tile_type) {
-  return tile_type && tile_type->shape_.size() == 2 && IsConstOne(tile_type->shape_[1]) &&
-         tile_view_semantics::GetEffectiveTileLayout(*tile_type).blayout == TileLayout::col_major;
+std::vector<ExprPtr> MakeRowVectorShape(const TileTypePtr& tile) {
+  return {std::make_shared<ConstInt>(1, DataType::INDEX, Span::unknown()), tile->shape_[0]};
 }
 
-bool IsColumnVector(const TileTypePtr& tile_type) {
-  return tile_type && tile_type->shape_.size() == 2 && IsConstOne(tile_type->shape_[1]);
+CallPtr Reshape(const ExprPtr& input, const std::vector<ExprPtr>& shape, const Span& span) {
+  return OpRegistry::GetInstance().Create(
+      "tile.reshape", {input, tile_conversion_utils::MakeShapeTuple(shape, span)}, {}, span);
 }
 
-bool RequiresRowMajor(const std::optional<TileLayout>& required_layout) {
-  return required_layout.has_value() && required_layout.value() == TileLayout::row_major;
-}
-
-bool IsRowMajor(const TileTypePtr& tile_type) {
-  return !tile_type || tile_view_semantics::GetEffectiveTileLayout(*tile_type).IsRowMajor();
-}
-
-ExprPtr MakeShapeTuple(const std::vector<ExprPtr>& dims, const Span& span) {
-  return std::make_shared<MakeTuple>(dims, span);
-}
-
-CallPtr CreateReshapeCall(const ExprPtr& input, const std::vector<ExprPtr>& shape, const Span& span) {
-  auto expr =
-      OpRegistry::GetInstance().Create("tile.reshape", {input, MakeShapeTuple(shape, span)}, {}, span);
-  auto call = As<Call>(expr);
-  INTERNAL_CHECK_SPAN(call, span) << "ResolveBackendOpLayouts: tile.reshape must produce a Call";
-  return call;
-}
-
-std::vector<ExprPtr> MakeRowVectorShape(const TileTypePtr& tile_type) {
-  INTERNAL_CHECK(IsColumnVector(tile_type))
-      << "ResolveBackendOpLayouts expects a [N,1] tile for vector repair";
-  return {std::make_shared<ConstInt>(1, DataType::INDEX, Span::unknown()), tile_type->shape_[0]};
-}
-
-MemorySpace GetRepairTargetMemory(const TileTypePtr& tile_type) {
-  INTERNAL_CHECK(tile_type)
-      << "ResolveBackendOpLayouts expects synthesized tile.move repairs to use tile inputs";
-  const auto& memory_space = tile_type->memory_space_;
-  INTERNAL_CHECK(memory_space.has_value())
+CallPtr MoveWithinSpace(const ExprPtr& input, const TileTypePtr& tile, const TileLayoutSpec& layout,
+                        const Span& span) {
+  INTERNAL_CHECK_SPAN(tile->memory_space_.has_value(), span)
       << "ResolveBackendOpLayouts expects synthesized tile.move repairs to preserve memory space";
-  return *memory_space;
+  return tile_layout::CreateMove(input, *tile->memory_space_, span, tile_layout::MoveOrder::From(layout));
 }
 
-CallPtr CreateLayoutMoveCall(const ExprPtr& input, MemorySpace target_memory, const TileLayoutSpec& layout,
-                             const Span& span) {
-  // tile.move accepts order overrides. Its destination determines the box size.
-  auto expr = OpRegistry::GetInstance().Create(
-      "tile.move", {input},
-      {{"target_memory", target_memory}, {"blayout", layout.blayout}, {"slayout", layout.slayout}}, span);
-  auto call = As<Call>(expr);
-  INTERNAL_CHECK_SPAN(call, span) << "ResolveBackendOpLayouts: tile.move must produce a Call";
-  return call;
-}
+struct InputRepair {
+  size_t index;
+  TileTypePtr tile;
+  bool can_reshape;
+};
 
-bool NeedsInputRepair(const CallPtr& call, const backend::BackendTileLayoutSpec& spec) {
-  if (IsDensePackedFp4DnCast(call) ||
-      (IsDirectFp4E2M1ToFp8Cast(call) &&
-       HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType())))) {
-    return false;
+struct LayoutRepairs {
+  std::vector<InputRepair> inputs;
+  bool restore_output = false;
+
+  [[nodiscard]] bool Empty() const { return inputs.empty() && !restore_output; }
+};
+
+// Classify each constrained operand once. A direct FP4 widening cast can
+// produce NZ itself, so even its output must bypass generic repair.
+LayoutRepairs PlanRepairs(const backend::Backend* backend, const CallPtr& call, const TileTypePtr& result) {
+  const auto* spec = tile_layout::GetConsumerSpec(backend, call);
+  if (!spec || (IsDirectFp4E2M1ToFp8Cast(call) &&
+                HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType())))) {
+    return {};
   }
-  for (size_t i = 0; i < spec.input_layouts.size() && i < call->args_.size(); ++i) {
-    const auto& required_layout = spec.input_layouts[i];
-    if (!RequiresRowMajor(required_layout)) {
-      continue;
+  LayoutRepairs repairs;
+  for (size_t i = 0; i < call->args_.size() && i < spec->input_layouts.size(); ++i) {
+    if (tile_layout::InputOrder(spec, i) != TileLayout::row_major) continue;
+    auto tile = As<TileType>(call->args_[i]->GetType());
+    if (!tile) continue;
+    const auto layout = tile_view_semantics::GetEffectiveTileLayout(*tile);
+    if (!layout.IsRowMajor()) {
+      repairs.inputs.push_back({i, tile, layout.blayout == TileLayout::col_major && IsColumnVector(tile)});
     }
-    auto tile_type = As<TileType>(call->args_[i]->GetType());
-    if (!tile_type) {
-      continue;  // Non-tile inputs (scalars, shapes) are not subject to layout repair
-    }
-    if (!IsRowMajor(tile_type)) {
-      return true;
-    }
   }
-  return false;
-}
-
-bool NeedsOutputRepair(const TileTypePtr& result_tile_type, const backend::BackendTileLayoutSpec& spec) {
-  return RequiresRowMajor(spec.output_layout) && result_tile_type && !IsRowMajor(result_tile_type);
-}
-
-bool NeedsRepair(const CallPtr& call, const TileTypePtr& result_tile_type,
-                 const backend::BackendTileLayoutSpec& spec) {
-  if (IsDensePackedFp4DnCast(call) ||
-      (IsDirectFp4E2M1ToFp8Cast(call) &&
-       HasDirectFp4ToFp8SourceGeometry(As<TileType>(call->args_[0]->GetType())))) {
-    return false;
-  }
-  return NeedsInputRepair(call, spec) || NeedsOutputRepair(result_tile_type, spec);
-}
-
-/// Shape the repaired call must still produce for the restoration below to be
-/// able to hand @p result_tile_type back to the assignment target.
-///
-/// The `[M, 1]` -> `[1, M]` operand reshape is a shortcut over `tile.move`,
-/// and it silently assumes the operator's result shape is *transparent* to it:
-/// true for the elementwise families, whose result shape is their operand
-/// shape, and false for an operator that derives its result extent from the
-/// operand's column count. `tile.cmp` / `tile.cmps` are the latter -- their
-/// packed predicate mask is `[M, round_up(ceil(N/8), 32)]`, so reshaping a
-/// `[16, 1]` operand to `[1, 16]` turns a `[16, 32]` mask into a `[1, 32]` one,
-/// and neither restoration path can put that back: the reshape arm is only
-/// reached for a column-vector result, and the `tile.move` arm preserves the
-/// shape it is given. The caller compares against this and retries without the
-/// shortcut, which keeps every operand at its original extent.
-std::vector<ExprPtr> ExpectedRepairedResultShape(const TileTypePtr& result_tile_type,
-                                                 bool restoration_reshapes_result) {
-  if (restoration_reshapes_result) {
-    return MakeRowVectorShape(result_tile_type);
-  }
-  return result_tile_type->shape_;
+  repairs.restore_output = result && spec->output_layout == TileLayout::row_major &&
+                           !tile_view_semantics::GetEffectiveTileLayout(*result).IsRowMajor();
+  return repairs;
 }
 
 class BackendLayoutRepairMutator : public IRMutator {
  public:
+  explicit BackendLayoutRepairMutator(const backend::Backend* backend) : backend_(backend) {}
+
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    auto call = As<Call>(op->value_);
+    if (!call) return IRMutator::VisitStmt_(op);
+
+    auto result = As<TileType>(op->var_->GetType());
+    const auto repairs = PlanRepairs(backend_, call, result);
+    if (repairs.Empty()) return IRMutator::VisitStmt_(op);
+    INTERNAL_CHECK_SPAN(result, op->span_)
+        << "ResolveBackendOpLayouts expects constrained op assignment targets to be TileType";
+
+    const bool reshape_result = repairs.restore_output && IsColumnVector(result);
+    const auto expected_shape = reshape_result ? MakeRowVectorShape(result) : result->shape_;
+    std::vector<StmtPtr> rewritten;
+    auto repaired = RepairInputs(call, repairs.inputs, op->var_, op->span_, rewritten);
+
+    // A column reshape is cheap, but can change the result shape of a packed
+    // mask (cmp/cmps derive its width from the input column count). Retry
+    // with shape-preserving moves before restoring the declared result.
+    auto actual = As<TileType>(repaired->GetType());
+    if (actual && !tile_view_semantics::ShapeExprListsEquivalent(actual->shape_, expected_shape)) {
+      rewritten.clear();
+      repaired = RepairInputs(call, repairs.inputs, op->var_, op->span_, rewritten,
+                              /*allow_reshape=*/false);
+      actual = As<TileType>(repaired->GetType());
+      INTERNAL_CHECK_SPAN(
+          !actual || tile_view_semantics::ShapeExprListsEquivalent(actual->shape_, expected_shape),
+          call->span_)
+          << "Internal error: ResolveBackendOpLayouts repaired " << call->op_->name_
+          << " into a call whose result shape " << FormatShape(actual->shape_)
+          << " does not match the assignment target's " << FormatShape(expected_shape)
+          << " even with every operand kept at its original extent. The operator's row_major "
+             "declaration and its type deduction disagree.";
+    }
+
+    if (repairs.restore_output) {
+      auto row_major = std::make_shared<Var>(NextTempName(op->var_->name_hint_, {"row_major"}),
+                                             repaired->GetType(), call->span_);
+      rewritten.push_back(std::make_shared<AssignStmt>(row_major, repaired, op->span_));
+      repaired = reshape_result
+                     ? Reshape(row_major, result->shape_, call->span_)
+                     : MoveWithinSpace(row_major, result,
+                                       tile_view_semantics::GetEffectiveTileLayout(*result), call->span_);
+    }
+    auto replacement = MutableCopy(op);
+    replacement->value_ = repaired;
+    rewritten.push_back(std::move(replacement));
+    return std::make_shared<SeqStmts>(std::move(rewritten), op->span_);
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
+    auto call = As<Call>(op->expr_);
+    if (!call) return IRMutator::VisitStmt_(op);
+    const auto repairs = PlanRepairs(backend_, call, nullptr);
+    if (repairs.Empty()) return IRMutator::VisitStmt_(op);
+
+    std::vector<StmtPtr> rewritten;
+    auto replacement = MutableCopy(op);
+    replacement->expr_ = RepairInputs(call, repairs.inputs, nullptr, op->span_, rewritten);
+    rewritten.push_back(std::move(replacement));
+    return std::make_shared<SeqStmts>(std::move(rewritten), op->span_);
+  }
+
+ private:
   std::string NextTempName(const std::string& base, const std::vector<std::string>& qualifiers) {
     return auto_name::BuildName(auto_name::GetBaseName(base), qualifiers, "tmp",
                                 static_cast<int>(temp_var_id_++));
   }
 
-  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    auto call = As<Call>(op->value_);
-    if (!call) {
-      return IRMutator::VisitStmt_(op);
+  CallPtr RepairInputs(const CallPtr& call, const std::vector<InputRepair>& repairs, const VarPtr& result,
+                       const Span& span, std::vector<StmtPtr>& rewritten, bool allow_reshape = true) {
+    auto args = call->args_;
+    for (const auto& [i, tile, can_reshape] : repairs) {
+      auto name = result ? NextTempName(result->name_hint_,
+                                        {auto_name::RowMajorQualifier(), auto_name::ArgQualifier(i)})
+                         : NextTempName("layout_fix", {"row_major", "arg" + std::to_string(i)});
+      auto fix = allow_reshape && can_reshape
+                     ? Reshape(args[i], MakeRowVectorShape(tile), call->span_)
+                     : MoveWithinSpace(args[i], tile, TileLayoutSpec::ND(), call->span_);
+      auto var = std::make_shared<Var>(name, fix->GetType(), call->span_);
+      rewritten.push_back(std::make_shared<AssignStmt>(var, fix, span));
+      args[i] = var;
     }
-
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
-    auto result_tile_type = As<TileType>(op->var_->GetType());
-    if (!layout_spec || !NeedsRepair(call, result_tile_type, *layout_spec)) {
-      return IRMutator::VisitStmt_(op);
-    }
-
-    INTERNAL_CHECK_SPAN(result_tile_type, op->span_)
-        << "ResolveBackendOpLayouts expects constrained op assignment targets to be TileType";
-
-    const bool restoration_reshapes_result =
-        NeedsOutputRepair(result_tile_type, *layout_spec) && IsColumnVector(result_tile_type);
-    const std::vector<ExprPtr> expected_result_shape =
-        ExpectedRepairedResultShape(result_tile_type, restoration_reshapes_result);
-
-    std::vector<StmtPtr> rewritten;
-    std::vector<ExprPtr> new_args;
-    CallPtr repaired_call;
-
-    // Try the cheap column-vector reshape first, then fall back to a
-    // shape-preserving tile.move when the operator's result shape did not
-    // survive it (see ExpectedRepairedResultShape).
-    for (const bool allow_vector_reshape : {true, false}) {
-      rewritten.clear();
-      new_args = call->args_;
-
-      for (size_t i = 0; i < layout_spec->input_layouts.size() && i < call->args_.size(); ++i) {
-        const auto& required_layout = layout_spec->input_layouts[i];
-        if (!RequiresRowMajor(required_layout)) {
-          continue;
-        }
-
-        auto tile_type = As<TileType>(call->args_[i]->GetType());
-        if (!tile_type || IsRowMajor(tile_type)) {
-          continue;
-        }
-
-        auto repair_var_name =
-            NextTempName(op->var_->name_hint_, {auto_name::RowMajorQualifier(), auto_name::ArgQualifier(i)});
-        if (allow_vector_reshape && IsColumnVectorColMajor(tile_type)) {
-          auto reshape_call = CreateReshapeCall(call->args_[i], MakeRowVectorShape(tile_type), call->span_);
-          auto reshape_var = std::make_shared<Var>(repair_var_name, reshape_call->GetType(), call->span_);
-          rewritten.push_back(std::make_shared<AssignStmt>(reshape_var, reshape_call, op->span_));
-          new_args[i] = reshape_var;
-          continue;
-        }
-
-        auto move_call = CreateLayoutMoveCall(call->args_[i], GetRepairTargetMemory(tile_type),
-                                              TileLayoutSpec::ND(), call->span_);
-        auto move_var = std::make_shared<Var>(repair_var_name, move_call->GetType(), call->span_);
-        rewritten.push_back(std::make_shared<AssignStmt>(move_var, move_call, op->span_));
-        new_args[i] = move_var;
-      }
-
-      auto repaired_expr =
-          OpRegistry::GetInstance().Create(call->op_->name_, new_args, call->kwargs_, call->span_);
-      repaired_call = As<Call>(repaired_expr);
-      INTERNAL_CHECK_SPAN(repaired_call, call->span_)
-          << "ResolveBackendOpLayouts: repaired consumer must remain a Call";
-
-      auto repaired_result = As<TileType>(repaired_call->GetType());
-      if (!repaired_result ||
-          tile_view_semantics::ShapeExprListsEquivalent(repaired_result->shape_, expected_result_shape)) {
-        break;
-      }
-      // The tile.move round has no shortcut left to drop, so a mismatch there
-      // is the operator disagreeing with its own declared result -- a bug in
-      // the layout declaration, not something the pass can repair.
-      INTERNAL_CHECK_SPAN(allow_vector_reshape, call->span_)
-          << "Internal error: ResolveBackendOpLayouts repaired " << call->op_->name_
-          << " into a call whose result shape " << FormatShape(repaired_result->shape_)
-          << " does not match the assignment target's " << FormatShape(expected_result_shape)
-          << " even with every operand kept at its original extent. The operator's row_major "
-             "declaration and its type deduction disagree.";
-    }
-
-    if (NeedsOutputRepair(result_tile_type, *layout_spec)) {
-      auto row_major_var = std::make_shared<Var>(NextTempName(op->var_->name_hint_, {"row_major"}),
-                                                 repaired_call->GetType(), call->span_);
-      rewritten.push_back(std::make_shared<AssignStmt>(row_major_var, repaired_call, op->span_));
-
-      CallPtr restore_call;
-      if (IsColumnVector(result_tile_type)) {
-        restore_call = CreateReshapeCall(row_major_var, result_tile_type->shape_, call->span_);
-      } else {
-        const auto target_layout = tile_view_semantics::GetEffectiveTileLayout(*result_tile_type);
-        restore_call = CreateLayoutMoveCall(row_major_var, GetRepairTargetMemory(result_tile_type),
-                                            target_layout, call->span_);
-      }
-      auto replacement = MutableCopy(op);
-      replacement->value_ = restore_call;
-      rewritten.push_back(std::move(replacement));
-      return MakeSeqOrSingle(std::move(rewritten), op->span_);
-    }
-
-    auto replacement = MutableCopy(op);
-    replacement->value_ = repaired_call;
-    rewritten.push_back(std::move(replacement));
-    return MakeSeqOrSingle(std::move(rewritten), op->span_);
+    return OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
   }
 
-  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
-    auto call = As<Call>(op->expr_);
-    if (!call) {
-      return IRMutator::VisitStmt_(op);
-    }
-
-    auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
-    if (!layout_spec || !NeedsInputRepair(call, *layout_spec)) {
-      return IRMutator::VisitStmt_(op);
-    }
-
-    std::vector<StmtPtr> rewritten;
-    std::vector<ExprPtr> new_args = call->args_;
-
-    for (size_t i = 0; i < layout_spec->input_layouts.size() && i < call->args_.size(); ++i) {
-      const auto& required_layout = layout_spec->input_layouts[i];
-      if (!RequiresRowMajor(required_layout)) {
-        continue;
-      }
-      auto tile_type = As<TileType>(call->args_[i]->GetType());
-      if (!tile_type || IsRowMajor(tile_type)) {
-        continue;
-      }
-      auto repair_var_name = NextTempName("layout_fix", {"row_major", "arg" + std::to_string(i)});
-      if (IsColumnVectorColMajor(tile_type)) {
-        auto reshape_call = CreateReshapeCall(call->args_[i], MakeRowVectorShape(tile_type), call->span_);
-        auto reshape_var = std::make_shared<Var>(repair_var_name, reshape_call->GetType(), call->span_);
-        rewritten.push_back(std::make_shared<AssignStmt>(reshape_var, reshape_call, op->span_));
-        new_args[i] = reshape_var;
-        continue;
-      }
-
-      auto move_call = CreateLayoutMoveCall(call->args_[i], GetRepairTargetMemory(tile_type),
-                                            TileLayoutSpec::ND(), call->span_);
-      auto move_var = std::make_shared<Var>(repair_var_name, move_call->GetType(), call->span_);
-      rewritten.push_back(std::make_shared<AssignStmt>(move_var, move_call, op->span_));
-      new_args[i] = move_var;
-    }
-
-    auto repaired_expr =
-        OpRegistry::GetInstance().Create(call->op_->name_, new_args, call->kwargs_, call->span_);
-    auto replacement = MutableCopy(op);
-    replacement->expr_ = repaired_expr;
-    rewritten.push_back(std::move(replacement));
-    return MakeSeqOrSingle(std::move(rewritten), op->span_);
-  }
-
- private:
+  const backend::Backend* backend_;
   size_t temp_var_id_ = 0;
 };
 
@@ -338,11 +198,10 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
   if (!IsInCoreType(func->func_type_)) {
     return func;
   }
-  if (!backend::BackendConfig::IsConfigured()) {
-    return func;
-  }
+  const auto* backend = tile_layout::TryGetBackend();
+  if (!backend) return func;
 
-  BackendLayoutRepairMutator mutator;
+  BackendLayoutRepairMutator mutator(backend);
   auto new_body = mutator.VisitStmt(func->body_);
   if (new_body.get() == func->body_.get()) {
     return func;
@@ -350,8 +209,7 @@ FunctionPtr RewriteFunction(const FunctionPtr& func) {
 
   auto new_func = MutableCopy(func);
   new_func->body_ = new_body;
-  // Re-flatten nested SeqStmts emitted by MakeSeqOrSingle so the pass
-  // preserves NormalizedStmtStructure.
+  // Every repair introduces a sequence. Flatten it back into its parent.
   return ::pypto::ir::NormalizeStmtStructure(new_func);
 }
 
