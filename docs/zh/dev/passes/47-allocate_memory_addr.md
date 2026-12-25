@@ -30,7 +30,7 @@
 
 | C++ | Python | 级别 |
 | --- | ------ | ---- |
-| `pass::AllocateMemoryAddr()` | `passes.allocate_memory_addr()` | 函数级 |
+| `pass::AllocateMemoryAddr()` | `passes.allocate_memory_addr()` | 程序级 |
 
 **工厂函数**：
 
@@ -67,6 +67,16 @@ compile(program, memory_planner=passes.MemoryPlanner.DSA_RP)
 4. **原地更新**：使用 `MemRefUpdateMutator` 完成以下操作：
    - 将变量类型（TileType/TensorType）中的旧 MemRef 引用替换为包含实际地址的新 MemRef
    - 把 `system.reserve_buffer` 的 kwargs 改写为显式 `base`
+
+### 共享片上存储
+
+此 Pass 先在各核分配本地存储，按 `shared_id` 记录所有者的基址。`PYPTO` 和
+`DSA_RP` 都会从本地分配中排除远端代理。第二次遍历将所有者基址加上访问端各视图的
+相对偏移后回填。双向共享和访问端没有本地分配时也适用。
+
+例如，若 L1 起始处预留了 1,024 字节，则两侧看到的共享 Mat 首槽地址均不小于
+1,024 字节。预留区的类型化视图仍指向原基址。验证器核对所有者、容量、槽数以及
+可静态确定的地址边界。直接共享要求 A5 和编译器内置分配器。
 
 ### DSA-RP 策略
 

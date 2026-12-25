@@ -1269,12 +1269,11 @@ class TestSlots:
             def main(
                 self,
                 a: pl.Tensor[[256, 64], pl.FP32],
-                # `main` is not an InCore function, so InferTileMemorySpace never places
-                # this parameter; spell the DDR carry buffer the test is about.
-                seed: pl.Tile[[64, 64], pl.FP32, pl.Mem.DDR],
+                seed: pl.Tensor[[64, 64], pl.FP32],
                 output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
-                for i, (acc_i,) in pl.range(4, init_values=(seed,)):
+                initial = pl.load(seed, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
+                for i, (acc_i,) in pl.range(4, init_values=(initial,)):
                     t: pl.Tile[[64, 64], pl.FP32, l0c[i % 2], pl.Mem.Vec] = pl.load(
                         a, [i * 64, 0], [64, 64], target_memory=pl.MemorySpace.Vec
                     )

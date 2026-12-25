@@ -26,6 +26,7 @@ from typing import Any, overload
 from pypto.pypto_core.ir import (
     Expr,
     MemorySpace,
+    MemRefScope,
     Span,
     Var,
 )
@@ -124,12 +125,28 @@ class MemRef(_IrMemRef):
         return super().__getitem__(slot)  # type: ignore[arg-type]
 
     @overload
-    def __init__(self, span: Span = ..., slots: int = ...) -> None: ...
+    def __init__(
+        self,
+        span: Span = ...,
+        slots: int = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
+    ) -> None: ...
     @overload
-    def __init__(self, name: str, span: Span = ..., slots: int = ...) -> None: ...
-    # The resolved forms take ``slots`` / ``slot`` too: a MemRef stays slot k of an
-    # N-slot allocation after InitMemRef has folded the index into the offset, and
-    # `pl.MemRef(base, offset, size, slots=N)[k]` is what the printer emits for one.
+    def __init__(
+        self,
+        name: str,
+        span: Span = ...,
+        slots: int = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
+    ) -> None: ...
+    # The resolved forms take ``slots`` / ``slot`` and cross-core metadata too:
+    # a MemRef stays slot k of an N-slot allocation after InitMemRef has folded
+    # the index into the offset, and the printer emits non-default metadata so
+    # print/parse round-trips preserve structural equality.
     @overload
     def __init__(
         self,
@@ -139,6 +156,9 @@ class MemRef(_IrMemRef):
         span: Span = ...,
         slots: int = ...,
         slot: "Expr | int | Scalar | None" = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
     ) -> None: ...
     @overload
     def __init__(
@@ -149,6 +169,9 @@ class MemRef(_IrMemRef):
         span: Span = ...,
         slots: int = ...,
         slot: "Expr | int | Scalar | None" = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
     ) -> None: ...
     @overload
     def __init__(
@@ -159,6 +182,9 @@ class MemRef(_IrMemRef):
         span: Span = ...,
         slots: int = ...,
         slot: "Expr | int | Scalar | None" = ...,
+        declared_space: MemorySpace | None = ...,
+        scope: MemRefScope = ...,
+        slot_bytes: int = ...,
     ) -> None: ...
     @overload
     def __init__(self, addr: int, size: int, id: int, span: Span = ...) -> None: ...

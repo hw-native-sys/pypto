@@ -64,6 +64,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -77,7 +78,9 @@
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/simplify.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
+#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -634,16 +637,46 @@ class MaterializePtoScratchMutator : public IRMutator {
 // Author-declared allocations (`pl.Tile[..., pl.MemRef("name"), ...]`)
 // ============================================================================
 
+/// Round @p value up to a multiple of power-of-two @p alignment without wrapping.
+uint64_t AlignUp(uint64_t value, uint64_t alignment, const Span& span) {
+  INTERNAL_CHECK_SPAN(alignment > 0 && (alignment & (alignment - 1)) == 0, span)
+      << "Internal error: alignment must be a positive power of two, got " << alignment;
+  const uint64_t mask = alignment - 1;
+  CHECK_SPAN(value <= std::numeric_limits<uint64_t>::max() - mask, span)
+      << "Declared allocation size " << value << " overflows when aligned to " << alignment << " bytes";
+  return (value + mask) & ~mask;
+}
+
+/// Slot alignment required for a cross-core shared declaration in @p space.
+///
+/// Mat (L1) cross-core accesses require 512 B fractal/FIXPIPE alignment.
+/// Vec (UB) stays strictly at 32 B so tight UB budgets (e.g. o_proj) do not
+/// overflow.
+uint64_t CrossCoreSlotAlignment(const MemoryAllocatorPolicy& policy, MemorySpace space) {
+  return std::max(policy.AlignAddress(1, space), CrossCoreBaseAlignment(space));
+}
+
 /// Slot geometry derived for one declared allocation.
 struct DeclaredAlloc {
+  std::optional<MemorySpace> space;
+  MemRefScope scope = MemRefScope::kLocal;
   uint64_t slot_alignment = 1;
-  uint64_t slot_size = 0;  ///< Bytes per slot — the largest tile bound to any slot
+  uint64_t slot_bytes = 0;          ///< Explicit fixed slot capacity before alignment; 0 if auto-inferred.
+  uint64_t max_raw_slot_bytes = 0;  ///< Unaligned max(sub_offset + phys_bytes) across bindings.
+  uint64_t slot_size = 0;  ///< Bytes per slot — aligned (slot_bytes > 0 ? slot_bytes : max_raw_slot_bytes).
   /// How many slots the author declared; 0 until the first binding records it.
   /// The sentinel must be a value a real declaration can never carry — 1 would
   /// collide with an ordinary unsubscripted declaration, and a later, genuinely
   /// different count would then overwrite it instead of tripping the mismatch
   /// check. `Record` rejects anything below 1, so 0 is safe.
   uint64_t slot_count = 0;
+  std::string base_name;  ///< Author-declared base name used to link Group pairs.
+  std::optional<Span> first_span;
+  std::optional<std::string> shared_id;
+  bool is_remote = false;
+  VarPtr misaligned_view;
+
+  [[nodiscard]] Span FirstSpan() const { return first_span.value_or(Span::unknown()); }
 
   /// Total bytes to allocate: every slot is the same size and they sit contiguously,
   /// which is what makes `slot_index * slot_size` a valid offset.
@@ -791,14 +824,84 @@ class DeclaredAllocCollector : public IRVisitor {
     const VarPtr& base = binding->base_;
     auto tile_type = As<TileType>(var->GetType());
 
-    const MemorySpace space = tile_type->GetMemorySpace().value_or(MemorySpace::DDR);
+    if (binding->declared_space_.has_value() && tile_type->memory_space_.has_value()) {
+      CHECK_SPAN(*binding->declared_space_ == *tile_type->memory_space_, var->span_)
+          << "Tile '" << var->name_hint_ << "' bound to the declared allocation '" << base->name_hint_
+          << "' is in " << MemorySpaceToString(*tile_type->memory_space_)
+          << ", conflicting with the allocation's declared space "
+          << MemorySpaceToString(*binding->declared_space_);
+    }
+    const std::optional<MemorySpace> explicit_space =
+        binding->declared_space_.has_value() ? binding->declared_space_ : tile_type->memory_space_;
+    const MemorySpace space = explicit_space.value_or(MemorySpace::DDR);
     auto size = utils::StaticPhysicalAllocationBytes(As<TileType>(WithVectorPitch(tile_type, align_vectors_)),
                                                      space, backend_);
     CHECK_SPAN(size.has_value(), var->span_)
         << "Tile '" << var->name_hint_ << "' is bound to the declared allocation '" << base->name_hint_
         << "' but has a dynamic shape; a declared allocation must be sized at compile time";
 
+    CHECK_SPAN(binding->slot_count_ >= 1, var->span_)
+        << "Declared allocation '" << base->name_hint_ << "' must have at least one slot, got "
+        << binding->slot_count_;
+
     auto& alloc = buffers[base.get()];
+    if (alloc.slot_count == 0) {
+      alloc.slot_count = binding->slot_count_;
+      alloc.base_name = base->name_hint_;
+      alloc.first_span.emplace(var->span_);
+    }
+    CHECK_SPAN(alloc.slot_count == binding->slot_count_, var->span_)
+        << "References to the declared allocation '" << base->name_hint_
+        << "' disagree on how many slots it has (" << alloc.slot_count << " vs " << binding->slot_count_
+        << "); one declaration has one slot count";
+
+    if (explicit_space.has_value()) {
+      auto [it, inserted] = spaces_.emplace(base.get(), *explicit_space);
+      CHECK_SPAN(inserted || it->second == *explicit_space, var->span_)
+          << "Tiles bound to the declared allocation '" << base->name_hint_
+          << "' must all live in the same memory space, but '" << var->name_hint_ << "' is "
+          << MemorySpaceToString(*explicit_space) << " while the allocation is already "
+          << MemorySpaceToString(it->second);
+      alloc.space = explicit_space;
+    }
+
+    if (binding->scope_ == MemRefScope::kGroup) {
+      alloc.scope = MemRefScope::kGroup;
+    }
+
+    if (binding->slot_bytes_ > 0) {
+      CHECK_SPAN(alloc.slot_bytes == 0 || alloc.slot_bytes == binding->slot_bytes_, var->span_)
+          << "References to the declared allocation '" << base->name_hint_ << "' disagree on slot_bytes ("
+          << alloc.slot_bytes << " vs " << binding->slot_bytes_
+          << "); one declaration has one fixed slot capacity";
+      alloc.slot_bytes = binding->slot_bytes_;
+    }
+
+    uint64_t required = *size;
+    if (auto const_offset = As<ConstInt>(binding->byte_offset_)) {
+      CHECK_SPAN(const_offset->value_ >= 0, var->span_)
+          << "Tile '" << var->name_hint_ << "' bound to the declared allocation '" << base->name_hint_
+          << "' has a negative byte offset " << const_offset->value_;
+      const uint64_t sub_offset = static_cast<uint64_t>(const_offset->value_);
+      CHECK_SPAN(sub_offset <= std::numeric_limits<uint64_t>::max() - *size, var->span_)
+          << "Tile '" << var->name_hint_ << "' offset " << sub_offset << " plus size " << *size
+          << " overflows 64-bit bytes for declared allocation '" << base->name_hint_ << "'";
+      // A legacy declaration may acquire Group scope only after both
+      // functions are collected. Keep the first invalid offset for that check.
+      if (IsCrossCoreShareableSpace(space) && sub_offset % CrossCoreSlotAlignment(*policy_, space) != 0 &&
+          !alloc.misaligned_view) {
+        alloc.misaligned_view = var;
+      }
+      required = sub_offset + *size;
+    }
+    alloc.max_raw_slot_bytes = std::max(alloc.max_raw_slot_bytes, required);
+    if (alloc.slot_bytes > 0) {
+      CHECK_SPAN(alloc.max_raw_slot_bytes <= alloc.slot_bytes, var->span_)
+          << "Tile '" << var->name_hint_ << "' (offset + size = " << alloc.max_raw_slot_bytes
+          << " bytes) exceeds declared slot_bytes (" << alloc.slot_bytes << " bytes) for allocation '"
+          << base->name_hint_ << "'";
+    }
+
     // One slot must hold the largest tile bound to ANY slot: the slots are
     // uniform, so a per-slot size would make the stride inconsistent.
     if (binding->slot_count_ > 1 && (space == MemorySpace::Left || space == MemorySpace::Right ||
@@ -813,28 +916,15 @@ class DeclaredAllocCollector : public IRVisitor {
       }
       alloc.slot_alignment = std::max(alloc.slot_alignment, alignment);
     }
-    alloc.slot_size =
-        (std::max(alloc.slot_size, *size) + alloc.slot_alignment - 1) & ~(alloc.slot_alignment - 1);
-
-    CHECK_SPAN(binding->slot_count_ >= 1, var->span_)
-        << "Declared allocation '" << base->name_hint_ << "' must have at least one slot, got "
-        << binding->slot_count_;
-    if (alloc.slot_count == 0) {
-      alloc.slot_count = binding->slot_count_;
+    // Only bump explicit kGroup declarations here; unmatched kLocal unowned
+    // allocations in standalone kernels stay untouched, and legacy Group-linked
+    // pairs are aligned during Phase B unification.
+    if (alloc.scope == MemRefScope::kGroup && alloc.space.has_value() &&
+        IsCrossCoreShareableSpace(*alloc.space)) {
+      alloc.slot_alignment = std::max(alloc.slot_alignment, CrossCoreSlotAlignment(*policy_, *alloc.space));
     }
-    CHECK_SPAN(alloc.slot_count == binding->slot_count_, var->span_)
-        << "References to the declared allocation '" << base->name_hint_
-        << "' disagree on how many slots it has (" << alloc.slot_count << " vs " << binding->slot_count_
-        << "); one declaration has one slot count";
-
-    if (tile_type->memory_space_.has_value()) {
-      auto [it, inserted] = spaces_.emplace(base.get(), *tile_type->memory_space_);
-      CHECK_SPAN(inserted || it->second == *tile_type->memory_space_, var->span_)
-          << "Tiles bound to the declared allocation '" << base->name_hint_
-          << "' must all live in the same memory space, but '" << var->name_hint_ << "' is "
-          << MemorySpaceToString(*tile_type->memory_space_) << " while the allocation is already "
-          << MemorySpaceToString(it->second);
-    }
+    const uint64_t slot_base = alloc.slot_bytes > 0 ? alloc.slot_bytes : alloc.max_raw_slot_bytes;
+    alloc.slot_size = AlignUp(slot_base, alloc.slot_alignment, var->span_);
   }
 
   const backend::Backend* backend_ = nullptr;
@@ -889,31 +979,65 @@ class InitMemRefMutator : public IRMutator {
     // emit `pto.alloc_multi_tile` / `pto.multi_tile_get` instead of N unrelated
     // allocs. `is_pinned_` still clears here: the declaration is resolved, and the
     // flag is what confines MemRef rebuilds to the pre-InitMemRef window.
-    return std::make_shared<MemRef>(binding->base_, SlotByteOffset(*binding, it->second),
-                                    it->second.slot_size, Span::unknown(), /*is_pinned=*/false,
-                                    binding->slot_count_, binding->slot_index_);
+    uint64_t resolved_size = it->second.slot_size;
+    if (auto sub_off = As<ConstInt>(binding->byte_offset_); sub_off && sub_off->value_ > 0) {
+      const uint64_t offset_bytes = static_cast<uint64_t>(sub_off->value_);
+      INTERNAL_CHECK_SPAN(offset_bytes <= resolved_size, binding->span_)
+          << "Internal error: declared allocation sub-offset " << offset_bytes
+          << " exceeds resolved slot size " << resolved_size;
+      resolved_size -= offset_bytes;
+    }
+    return std::make_shared<MemRef>(binding->base_, SlotByteOffset(*binding, it->second), resolved_size,
+                                    Span::unknown(), /*is_pinned=*/false, binding->slot_count_,
+                                    binding->slot_index_, binding->declared_space_, it->second.scope,
+                                    it->second.slot_bytes);
   }
 
   /// The byte offset a declaration's slot index denotes, folded when constant.
   ///
   /// Returns `binding`'s own offset untouched for an unsubscripted declaration —
   /// there is no slot arithmetic to do, and slot 0 of a 1-slot allocation is the
-  /// allocation itself.
+  /// allocation itself. For a subscripted binding with a non-zero sub-offset
+  /// within the slot, preserves the sub-offset on top of `slot_index * slot_size`.
   static ExprPtr SlotByteOffset(const MemRef& binding, const DeclaredAlloc& alloc) {
     if (!binding.slot_index_.has_value() || !*binding.slot_index_) return binding.byte_offset_;
     const ExprPtr& slot_index = *binding.slot_index_;
     const auto& span = binding.span_;
-    if (auto const_index = As<ConstInt>(slot_index)) {
-      return std::make_shared<ConstInt>(
-          static_cast<int64_t>(static_cast<uint64_t>(const_index->value_) * alloc.slot_size), DataType::INT64,
-          span);
+    ExprPtr slot_offset;
+    if (auto const_index = transform_utils::EvalConstInt(slot_index)) {
+      CHECK_SPAN(*const_index >= 0, span)
+          << "Slot index for declared allocation must be non-negative, got " << *const_index;
+      const uint64_t idx = static_cast<uint64_t>(*const_index);
+      CHECK_SPAN(idx < alloc.slot_count, span)
+          << "Slot index " << idx << " is out of range for declared allocation '" << alloc.base_name
+          << "' with " << alloc.slot_count << " slot(s)";
+      CHECK_SPAN(alloc.slot_size == 0 ||
+                     idx <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / alloc.slot_size,
+                 span)
+          << "Slot byte offset overflows int64 (" << idx << " * " << alloc.slot_size << ")";
+      slot_offset =
+          std::make_shared<ConstInt>(static_cast<int64_t>(idx * alloc.slot_size), DataType::INT64, span);
+    } else {
+      // INDEX for the runtime product: the index comes from loop variables, which are
+      // INDEX-typed, and the existing dynamic-offset expressions (tile.slice views)
+      // are built the same way. Codegen widens to the i64 the PTOAS `alloc_tile` addr
+      // operand wants when it lowers the address.
+      auto stride = std::make_shared<ConstInt>(static_cast<int64_t>(alloc.slot_size), DataType::INDEX, span);
+      slot_offset = std::make_shared<Mul>(slot_index, stride, DataType::INDEX, span);
     }
-    // INDEX for the runtime product: the index comes from loop variables, which are
-    // INDEX-typed, and the existing dynamic-offset expressions (tile.slice views)
-    // are built the same way. Codegen widens to the i64 the PTOAS `alloc_tile` addr
-    // operand wants when it lowers the address.
-    auto stride = std::make_shared<ConstInt>(static_cast<int64_t>(alloc.slot_size), DataType::INDEX, span);
-    return std::make_shared<Mul>(slot_index, stride, DataType::INDEX, span);
+    if (auto sub_off = As<ConstInt>(binding.byte_offset_); sub_off && sub_off->value_ == 0) {
+      return slot_offset;
+    }
+    if (auto const_slot_off = As<ConstInt>(slot_offset)) {
+      if (auto const_sub_off = As<ConstInt>(binding.byte_offset_)) {
+        int64_t sum = 0;
+        CHECK_SPAN(!__builtin_add_overflow(const_slot_off->value_, const_sub_off->value_, &sum), span)
+            << "Slot byte offset plus sub-offset overflows int64 (" << const_slot_off->value_ << " + "
+            << const_sub_off->value_ << ")";
+        return std::make_shared<ConstInt>(sum, DataType::INT64, span);
+      }
+    }
+    return AddByteOffsets(slot_offset, binding.byte_offset_);
   }
 
   // Resolve memory space from TileType::memory_space_ field (set by InferTileMemorySpace),
@@ -1139,10 +1263,18 @@ class InitMemRefMutator : public IRMutator {
     // dense size without removing the parent's row gaps. Preserve that fact
     // through every storage-sharing view instead of inferring it at codegen
     // from only the final MemRef size.
+    //
+    // A declared/shared slot may legitimately reserve more bytes than a single
+    // dense tile bound into it (e.g. from a larger peer tile or explicit
+    // slot_bytes), so slot capacity alone does not imply row gaps; strided
+    // slices over declared slots are marked when their slice view is created.
     bool non_dense_source = non_dense_view_memrefs_.count(parent_memref) != 0;
     if (auto parent_tile = As<TileType>(source->GetType())) {
       const auto dense_bytes = utils::StaticPhysicalAllocationBytes(parent_tile, MemorySpace::Vec, backend_);
-      non_dense_source = non_dense_source || !dense_bytes || *dense_bytes != parent_memref->size_;
+      const bool from_declared_slot =
+          parent_memref->base_ && declared_allocs_.count(parent_memref->base_.get()) != 0;
+      non_dense_source =
+          non_dense_source || !dense_bytes || (!from_declared_slot && *dense_bytes != parent_memref->size_);
     }
     if (auto call = As<Call>(new_value); call && IsOp(call, "tile.reinterpret_view")) {
       auto source_tile = As<TileType>(source->GetType());
@@ -1173,6 +1305,7 @@ class InitMemRefMutator : public IRMutator {
     // is measured in the same layout model as the byte offset just computed —
     // physical strides for rectangular GM slices, NZ boxes for eligible
     // accumulator windows, and row-major elements for packed slices.
+    bool view_non_dense = non_dense_source;
     auto view_type = op->var_->GetType();
     uint64_t view_size = parent_memref->size_;  // default: same size as parent
     if (auto call = As<Call>(new_value)) {
@@ -1183,6 +1316,12 @@ class InitMemRefMutator : public IRMutator {
         view_size = StaticTensorViewSpanBytes(tensor, tensor->shape_).value_or(0);
       } else if (auto slice_span = StaticSliceViewSpanBytes(call, parent_shaped, out_shaped)) {
         view_size = *slice_span;
+        if (auto out_tile = As<TileType>(view_type)) {
+          const auto out_dense = utils::StaticPhysicalAllocationBytes(out_tile, MemorySpace::Vec, backend_);
+          if (!out_dense || *out_dense != *slice_span) {
+            view_non_dense = true;
+          }
+        }
         if (align_vectors_.enabled && !non_dense_source &&
             IsDenseVectorPrefix(call, parent_shaped, additional_offset)) {
           // Borrow only the bounded aligned prefix. Other views keep the exact touched envelope.
@@ -1194,14 +1333,24 @@ class InitMemRefMutator : public IRMutator {
                     .value_or(view_size);
           }
         }
+      } else if (IsOp(call, "tile.slice")) {
+        view_non_dense = true;
       }
     }
 
     // Full aliases share the exact MemRef; subviews retain the source's slots
     // while narrowing the window. Later reanchoring uses the same construction.
     MemRefPtr view_memref = MakeAliasingMemRef(parent_memref, additional_offset, view_size, op->span_);
+    if (view_non_dense && !non_dense_source && view_memref == parent_memref) {
+      // Keep non-dense taint scoped to this view instead of poisoning a dense
+      // parent MemRef that may still be shared with sibling views.
+      view_memref = std::make_shared<MemRef>(
+          parent_memref->base_, AddByteOffsets(parent_memref->byte_offset_, additional_offset), view_size,
+          op->span_, parent_memref->is_pinned_, parent_memref->slot_count_, parent_memref->slot_index_,
+          parent_memref->declared_space_, parent_memref->scope_, parent_memref->slot_bytes_);
+    }
     CheckAliasBinding(op, view_memref);
-    if (non_dense_source) non_dense_view_memrefs_.insert(view_memref);
+    if (view_non_dense) non_dense_view_memrefs_.insert(view_memref);
 
     std::optional<MemRefPtr> view_opt = view_memref;
     // A full dense alias can describe the same block. A sliced rectangular
@@ -1604,36 +1753,90 @@ class InitMemRefMutator : public IRMutator {
   uint64_t next_id_ = 0;
 };
 
-// Insert alloc statements at the beginning of a function body.
-/**
- * @brief Initialize MemRef for all variables in a function
- *
- * This transformation:
- * 1. Simplifies scalar constants and normalizes statement structure
- * 2. Materializes compiler-owned PTO scratch required by level3
- * 3. Initializes the MemRef field for all Var nodes
- * 4. Creates tile.alloc operations for non-DDR MemRefs (addr=-1, unallocated)
- *
- * Memory space is read from TileType::memory_space_ (set by InferTileMemorySpace).
- * Variables without memory_space default to DDR.
- */
-FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& program) {
-  // Helper storage is borrowed from each launch caller; allocating here would
-  // give the helper an unrelated UB/GM buffer instead of its supplied operand.
-  if (func->func_type_ == FunctionType::SIMT || func->func_type_ == FunctionType::VF) return func;
+struct PreparedFunction {
+  GlobalVarPtr gv;
+  FunctionPtr func;
+  MemoryPlanner planner = MemoryPlanner::PyPTO;
+  std::unique_ptr<VectorCastAlignment> align_vectors;
+  DeclaredAllocMap declared_allocs;
+  std::map<std::string, std::vector<const Var*>> allocs_by_name;
+};
+
+struct GroupMembers {
+  std::string aic_name;
+  std::string aiv_name;
+};
+
+struct ResolvedGroupContext {
+  std::string group_name;
+  std::string aic_name;
+  std::string aiv_name;
+};
+
+ResolvedGroupContext ValidateCrossCoreGroup(
+    const PreparedFunction& pf, const DeclaredAlloc& alloc, const backend::AscendCrossCoreSpec* cross_core,
+    const std::map<std::string, GroupMembers>& group_members_map,
+    const std::map<std::string, std::set<std::string>>& func_to_groups,
+    const std::map<std::string, PreparedFunction>& prepared) {
+  CHECK_SPAN(pf.func->func_type_ == FunctionType::AIC || pf.func->func_type_ == FunctionType::AIV,
+             alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name << "' (scope=MemRefScope.Group) is only valid in "
+      << "AIC/AIV kernels, got " << FunctionTypeToString(pf.func->func_type_) << " function '"
+      << pf.func->name_ << "'";
+  CHECK_SPAN(alloc.space.has_value() && IsCrossCoreShareableSpace(*alloc.space), alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name << "' (scope=MemRefScope.Group) only supports "
+      << "Mat (L1) and Vec (UB) memory spaces, got "
+      << (alloc.space.has_value() ? MemorySpaceToString(*alloc.space) : std::string("unset"));
+  CHECK_SPAN(!cross_core || !cross_core->requires_gm_pipe_buffer, alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name
+      << "' requires direct on-chip cross-core visibility (Ascend950/A5). This target requires GM pipe "
+         "buffering; use a GM TPipe or GM pl.Tensor with FFTS instead.";
+  CHECK_SPAN(pf.planner != MemoryPlanner::PtoAS, alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name
+      << "' is not supported under memory_planner=PTOAS because PTOAS owns local memory planning; "
+         "compile with memory_planner=PYPTO or DSA_RP.";
+
+  const auto groups_it = func_to_groups.find(pf.func->name_);
+  CHECK_SPAN(groups_it != func_to_groups.end() && !groups_it->second.empty(), alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name << "' in kernel '" << pf.func->name_
+      << "' is not part of any pl.group (FunctionType.Group).";
+  CHECK_SPAN(groups_it->second.size() == 1, alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name << "' in kernel '" << pf.func->name_
+      << "' belongs to multiple pl.group functions; a kernel using cross-core MemRef may only belong "
+         "to one Group.";
+
+  const std::string& group_name = *groups_it->second.begin();
+  const GroupMembers& members = group_members_map.at(group_name);
+  CHECK_SPAN(!members.aic_name.empty() && !members.aiv_name.empty() && prepared.count(members.aic_name) &&
+                 prepared.count(members.aiv_name),
+             alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name << "' in Group '" << group_name
+      << "' requires both AIC and AIV member kernels in the program.";
+
+  const std::string& peer_name =
+      (pf.func->func_type_ == FunctionType::AIC) ? members.aiv_name : members.aic_name;
+  // The named declaration can be on either side. Check both endpoints
+  // before promoting a local declaration on the physical owner.
+  CHECK_SPAN(func_to_groups.at(peer_name).size() == 1, alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name << "' in kernel '" << peer_name
+      << "' belongs to multiple pl.group functions; a kernel using cross-core MemRef may only belong "
+         "to one Group.";
+  CHECK_SPAN(prepared.at(peer_name).planner != MemoryPlanner::PtoAS, alloc.FirstSpan())
+      << "Cross-core MemRef '" << alloc.base_name << "' in Group '" << group_name
+      << "' cannot link with peer kernel '" << peer_name
+      << "' compiled with memory_planner=PTOAS; compile both kernels with memory_planner=PYPTO or DSA_RP.";
+
+  return {group_name, members.aic_name, members.aiv_name};
+}
+
+/// Phase A: normalize, materialize level3 scratch, and collect declared allocs.
+PreparedFunction PrepareFunction(const GlobalVarPtr& gv, const FunctionPtr& func,
+                                 const backend::Backend* target, bool requires_level3_tmp_scratch) {
   // Lowering may introduce constant SSA aliases after the early Simplify pass.
   // Normalize them with the shared transformation before building addresses,
   // including when InitMemRef is invoked outside the default pipeline.
   auto normalized_func =
       NormalizeStmtStructure(transform_utils::SimplifyFunction(func, /*constants_only=*/true));
-
-  const auto* ctx = PassContext::Current();
-  const backend::Backend* target = nullptr;
-  if (backend::BackendConfig::IsConfigured()) {
-    target = ctx ? ctx->GetBackend() : backend::GetBackend();
-  }
-  const auto* spec = target ? target->GetExtension<backend::AscendTargetSpec>() : nullptr;
-  const bool requires_level3_tmp_scratch = spec && spec->toolchain.requires_level3_tmp_scratch;
 
   // PTOAS level2 owns implicit-tmp materialization as part of PlanMemory. PyPTO
   // and DSA-RP instead emit fixed addresses and invoke level3. CI/TCVT scratch
@@ -1647,15 +1850,15 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
     normalized_func = materializer.VisitFunction(normalized_func);
   }
 
-  // Step 3: Resolve author-declared allocations (`pl.Tile[..., pl.MemRef("name"),
-  // ...]`), then mutate variables to initialize their MemRef. They must be
-  // collected up front: a declared allocation's size is the max over ALL tiles
-  // bound to it, which is only known after the whole function has been seen.
-  VectorCastAlignment align_vectors(normalized_func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
-  if (align_vectors.enabled) align_vectors.VisitStmt(normalized_func->body_);
-  DeclaredAllocCollector declared_alloc_collector(target, align_vectors, normalized_func->body_);
+  // Collect author-declared allocations (`pl.Tile[..., pl.MemRef("name"), ...]`)
+  // up front: a declared allocation's size is the max over ALL tiles bound to it
+  // across the function (and, for Group pairs, across both sibling kernels).
+  auto align_vectors =
+      std::make_unique<VectorCastAlignment>(normalized_func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
+  if (align_vectors->enabled) align_vectors->VisitStmt(normalized_func->body_);
+  DeclaredAllocCollector declared_alloc_collector(target, *align_vectors, normalized_func->body_);
   declared_alloc_collector.VisitStmt(normalized_func->body_);
-  const DeclaredAllocMap& declared_allocs = declared_alloc_collector.buffers;
+  DeclaredAllocMap declared_allocs = std::move(declared_alloc_collector.buffers);
 
   // The isolation guarantee is enforced by MemoryReuse under PYPTO and by the
   // allocation constraints under DSA-RP. PTOAS replaces PyPTO memory planning
@@ -1663,14 +1866,13 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   // would hand back exactly the coalescing the author declared it to prevent,
   // so reject the unsupported combination rather than degrade quietly.
   //
-  // A MULTI-SLOT declaration is the exception: it lowers to a ptoas
-  // `pto.alloc_multi_tile` region, and ptoas plans the N slots into disjoint
-  // physical segments it is explicitly forbidden to alias-merge. The separation
-  // the author asked for — slot k is not slot j — is therefore carried into ptoas
-  // rather than lost, which is the whole reason the multi-buffer form exists. A
-  // single-slot declaration has no such counterpart and stays rejected.
+  // A MULTI-SLOT local declaration is the exception: it lowers to a ptoas
+  // `pto.alloc_multi_tile` region whose slots ptoas keeps disjoint. Cross-core
+  // `kGroup` declarations are rejected separately with a dedicated message in
+  // Phase B so they never masquerade as a single-slot error.
   if (planner == MemoryPlanner::PtoAS) {
     for (const auto& [base, alloc] : declared_allocs) {
+      if (alloc.scope == MemRefScope::kGroup) continue;
       CHECK(alloc.slot_count > 1)
           << "A single-slot declared allocation (pl.MemRef(\"" << base->name_hint_
           << "\")) is not supported under memory_planner=PTOAS: ptoas owns memory planning and "
@@ -1680,21 +1882,155 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
     }
   }
 
-  InitMemRefMutator mutator(declared_allocs, target, normalized_func->func_type_, program, align_vectors);
+  std::map<std::string, std::vector<const Var*>> allocs_by_name;
+  for (const auto& [base, alloc] : declared_allocs) {
+    if (!alloc.base_name.empty()) allocs_by_name[alloc.base_name].push_back(base);
+  }
+
+  return PreparedFunction{gv,
+                          std::move(normalized_func),
+                          planner,
+                          std::move(align_vectors),
+                          std::move(declared_allocs),
+                          std::move(allocs_by_name)};
+}
+
+// A slot index must advance by the same number of bytes on both cores,
+// even when they bind tiles with different shapes or element widths.
+void BindSharedAllocation(DeclaredAlloc& owner, DeclaredAlloc& peer, const std::string& shared_id,
+                          MemorySpace space, const MemoryAllocatorPolicy& policy) {
+  const uint64_t alignment =
+      std::max({owner.slot_alignment, peer.slot_alignment, CrossCoreSlotAlignment(policy, space)});
+  const uint64_t capacity = owner.slot_bytes ? owner.slot_bytes : peer.slot_bytes;
+  const uint64_t required = std::max(owner.max_raw_slot_bytes, peer.max_raw_slot_bytes);
+  CHECK_SPAN(!capacity || required <= capacity,
+             owner.max_raw_slot_bytes >= peer.max_raw_slot_bytes ? owner.FirstSpan() : peer.FirstSpan())
+      << "Cross-core MemRef '" << shared_id << "' requires " << required
+      << " bytes per slot, exceeding slot_bytes (" << capacity << " bytes).";
+  const uint64_t stride = AlignUp(capacity ? capacity : required, alignment, peer.FirstSpan());
+  for (auto* decl : {&owner, &peer}) {
+    if (const auto& view = decl->misaligned_view) {
+      CHECK_SPAN(false, view->span_) << "Tile '" << view->name_hint_ << "' in cross-core MemRef '"
+                                     << shared_id << "' requires a byte offset aligned to " << alignment
+                                     << " bytes.";
+    }
+    decl->scope = MemRefScope::kGroup;
+    decl->shared_id = shared_id;
+    decl->slot_alignment = alignment;
+    decl->slot_size = stride;
+    decl->slot_bytes = capacity;
+  }
+  peer.is_remote = true;
+}
+
+/// Phase B: link cross-core Group declarations and unify slot geometry across
+/// each matched owner/peer pair before any MemRef is materialized.
+void ResolveCrossCorePairs(const ProgramPtr& program, const backend::AscendCrossCoreSpec* cross_core,
+                           const MemoryAllocatorPolicy& policy,
+                           std::map<std::string, PreparedFunction>& prepared) {
+  std::map<std::string, GroupMembers> group_members_map;
+  std::map<std::string, std::set<std::string>> func_to_groups;
+  for (const auto& [_, func] : program->functions_) {
+    if (!func || func->func_type_ != FunctionType::Group) continue;
+    const auto info = FindGroupCallees(func, program);
+    group_members_map[func->name_] = GroupMembers{info.aic_name, info.aiv_name};
+    if (!info.aic_name.empty()) func_to_groups[info.aic_name].insert(func->name_);
+    if (!info.aiv_name.empty()) func_to_groups[info.aiv_name].insert(func->name_);
+  }
+
+  std::vector<std::pair<std::string, const Var*>> explicit_group_owners;
+  std::set<std::string> seen_shared_ids;
+
+  for (auto& [func_name, pf] : prepared) {
+    const FunctionType func_type = pf.func->func_type_;
+    const bool in_group = func_to_groups.count(func_name) != 0;
+    for (auto& [base, alloc] : pf.declared_allocs) {
+      const bool explicit_group = (alloc.scope == MemRefScope::kGroup);
+      // A named declaration on the other core requests shared storage
+      // only inside a Group. Local names on their own remain independent.
+      const auto space = alloc.space.value_or(MemorySpace::DDR);
+      const bool remote = IsUnownedOnChipSpace(func_type, space);
+      if (!explicit_group && !(in_group && remote)) continue;
+
+      const auto group =
+          ValidateCrossCoreGroup(pf, alloc, cross_core, group_members_map, func_to_groups, prepared);
+      CHECK_SPAN(!alloc.base_name.empty(), alloc.FirstSpan())
+          << "Cross-core MemRef in kernel '" << func_name
+          << "' must have a non-empty name to match across Group kernels.";
+      if (!remote) {
+        explicit_group_owners.emplace_back(func_name, base);
+        continue;
+      }
+
+      const std::string& owner_name = (func_type == FunctionType::AIC) ? group.aiv_name : group.aic_name;
+      auto& owner_pf = prepared.at(owner_name);
+      const auto owner_it = owner_pf.allocs_by_name.find(alloc.base_name);
+      CHECK_SPAN(owner_it != owner_pf.allocs_by_name.end() && !owner_it->second.empty(), alloc.FirstSpan())
+          << "Cross-core MemRef '" << alloc.base_name << "' in peer kernel '" << func_name << "' (Group '"
+          << group.group_name << "') has no matching declaration in owner kernel '" << owner_name << "'.";
+      CHECK_SPAN(owner_it->second.size() == 1, alloc.FirstSpan())
+          << "Cross-core MemRef '" << alloc.base_name << "' in peer kernel '" << func_name << "' (Group '"
+          << group.group_name << "') matches multiple declarations in owner kernel '" << owner_name << "'.";
+
+      const Var* owner_base = owner_it->second.front();
+      auto& owner_alloc = owner_pf.declared_allocs.at(owner_base);
+      if (explicit_group) {
+        CHECK_SPAN(owner_alloc.scope == MemRefScope::kGroup, alloc.FirstSpan())
+            << "Cross-core MemRef '" << alloc.base_name << "' (scope=MemRefScope.Group) in peer kernel '"
+            << func_name << "' (Group '" << group.group_name << "') cannot link with Local declaration in "
+            << "owner kernel '" << owner_name << "'. Declare both with scope=ir.MemRefScope.Group.";
+      }
+      CHECK_SPAN(owner_alloc.space == space, alloc.FirstSpan())
+          << "Cross-core MemRef '" << alloc.base_name << "' in Group '" << group.group_name
+          << "' has mismatched memory spaces: owner '" << owner_name << "' uses "
+          << (owner_alloc.space.has_value() ? MemorySpaceToString(*owner_alloc.space) : std::string("unset"))
+          << " while peer '" << func_name << "' uses " << MemorySpaceToString(space) << ".";
+      CHECK_SPAN(owner_alloc.slot_count == alloc.slot_count, alloc.FirstSpan())
+          << "Cross-core MemRef '" << alloc.base_name << "' in Group '" << group.group_name
+          << "' has mismatched slot counts: owner '" << owner_name << "' has " << owner_alloc.slot_count
+          << " while peer '" << func_name << "' has " << alloc.slot_count << ".";
+      CHECK_SPAN(
+          owner_alloc.slot_bytes == 0 || alloc.slot_bytes == 0 || owner_alloc.slot_bytes == alloc.slot_bytes,
+          alloc.FirstSpan())
+          << "Cross-core MemRef '" << alloc.base_name << "' in Group '" << group.group_name
+          << "' has mismatched slot_bytes: owner '" << owner_name << "' has " << owner_alloc.slot_bytes
+          << " while peer '" << func_name << "' has " << alloc.slot_bytes << ".";
+
+      const std::string shared_id = BuildSharedMemRefId(group.group_name, alloc.base_name);
+      CHECK_SPAN(seen_shared_ids.insert(shared_id).second, alloc.FirstSpan())
+          << "Cross-core MemRef '" << alloc.base_name << "' in Group '" << group.group_name
+          << "' is declared more than once in peer kernel '" << func_name << "'.";
+
+      BindSharedAllocation(owner_alloc, alloc, shared_id, space, policy);
+    }
+  }
+
+  for (const auto& [owner_func_name, owner_base] : explicit_group_owners) {
+    const auto& owner_alloc = prepared.at(owner_func_name).declared_allocs.at(owner_base);
+    CHECK_SPAN(owner_alloc.shared_id.has_value(), owner_alloc.FirstSpan())
+        << "Cross-core MemRef '" << owner_alloc.base_name << "' (scope=MemRefScope.Group) in owner kernel '"
+        << owner_func_name << "' has no matching declaration in its peer Group kernel.";
+  }
+}
+
+/// Phase C: rewrite one prepared function so every Var carries a MemRef.
+void MaterializeFunctionMemRefs(PreparedFunction& pf, const backend::Backend* target,
+                                const ProgramPtr& program) {
+  InitMemRefMutator mutator(pf.declared_allocs, target, pf.func->func_type_, program, *pf.align_vectors);
 
   std::vector<VarPtr> new_params;
-  new_params.reserve(normalized_func->params_.size());
-  for (const auto& var : normalized_func->params_) {
+  new_params.reserve(pf.func->params_.size());
+  for (const auto& var : pf.func->params_) {
     auto new_param = mutator.GetNewVar(var);
     INTERNAL_CHECK_SPAN(new_param, var->span_) << "Failed to get new param";
     new_params.push_back(new_param);
   }
 
-  auto new_body = mutator.VisitStmt(normalized_func->body_);
+  auto new_body = mutator.VisitStmt(pf.func->body_);
 
-  auto result_func = MutableCopy(normalized_func);
-  result_func->params_ = new_params;
-  result_func->body_ = new_body;
+  auto result_func = MutableCopy(pf.func);
+  result_func->params_ = std::move(new_params);
+  result_func->body_ = std::move(new_body);
   // This rebuild bypasses IRMutator::VisitFunction. Return shapes such as
   // tensor.dim(x, 0) and parameter-valued attrs must refer to the fresh Vars.
   for (auto& type : result_func->return_types_) {
@@ -1706,50 +2042,116 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
       value = std::move(*remapped);
     }
   }
-  VerifyRegMemoryInitialization(result_func, program);
+  pf.func = std::move(result_func);
+}
 
-  // Step 4: Collect ALL MemRefs (DDR gets tensor.alloc, on-chip gets tile.alloc)
+/// Emit one allocation for each root, including proxies used for remote writes.
+void FinalizeFunctionAllocs(PreparedFunction& pf) {
+  // Collect ALL MemRefs (DDR gets tensor.alloc, on-chip gets tile.alloc)
   memref_collectors::MemRefWithSpaceCollector collector(/*skip_ddr=*/false);
-  for (const auto& param : new_params) {
+  std::set<const Var*> param_bases;
+  for (const auto& param : pf.func->params_) {
+    if (auto mr = GetTypeMemRef(param->GetType()); mr && *mr && (*mr)->base_) {
+      param_bases.insert((*mr)->base_.get());
+    }
     collector.VisitExpr(param);
   }
-  collector.VisitStmt(new_body);
+  collector.VisitStmt(pf.func->body_);
 
   const auto& memrefs = collector.memrefs;
-  if (memrefs.empty()) return result_func;
+  if (memrefs.empty()) return;
 
   // Deduplicate by base_ Ptr — one alloc per unique base
-  auto seen_bases = cross_core_pipe::CollectReservedMatBases(new_body);
+  auto seen_bases = cross_core_pipe::CollectReservedMatBases(pf.func->body_);
   std::vector<StmtPtr> alloc_stmts;
   alloc_stmts.reserve(memrefs.size());
   for (const auto& [memref, memory_space] : memrefs) {
     if (seen_bases.insert(memref->base_.get()).second) {
       // A declared allocation covers all its slots; the MemRef that happens to be
-      // seen first names only one of them, so take the size from the collector.
-      auto declared = declared_allocs.find(memref->base_.get());
-      const bool pinned = declared != declared_allocs.end();
+      // seen first names only one of them, so take the size and cross-core
+      // identity from the unified declaration table.
+      auto declared = pf.declared_allocs.find(memref->base_.get());
+      const bool pinned = declared != pf.declared_allocs.end();
+      const auto owner = ForeignPrivateOwner(pf.func->func_type_, memory_space);
+      if (owner && param_bases.count(memref->base_.get()) == 0) {
+        const Span err_span = pinned ? declared->second.FirstSpan() : pf.func->span_;
+        CHECK_SPAN(false, err_span) << "Kernel '" << pf.func->name_ << "' ("
+                                    << FunctionTypeToString(pf.func->func_type_)
+                                    << ") cannot allocate on-chip memory space "
+                                    << MemorySpaceToString(memory_space) << "; "
+                                    << MemorySpaceToString(memory_space) << " is private to "
+                                    << FunctionTypeToString(*owner) << " kernels.";
+      }
       auto alloc_size = pinned ? std::make_optional(declared->second.TotalSize()) : std::optional<uint64_t>{};
-      alloc_stmts.push_back(CreateAllocStatement(memref, memory_space, pinned, alloc_size));
+      const std::optional<std::string> shared_id = pinned ? declared->second.shared_id : std::nullopt;
+      const bool is_remote = pinned && declared->second.is_remote;
+      alloc_stmts.push_back(
+          CreateAllocStatement(memref, memory_space, pinned, alloc_size, shared_id, is_remote));
     }
   }
 
-  // Step 5: Insert alloc statements at the beginning of the function body
-  auto final_body = InsertAllocsIntoBody(new_body, alloc_stmts);
-
-  result_func->body_ = final_body;
-  return result_func;
+  auto result_func = MutableCopy(pf.func);
+  result_func->body_ = InsertAllocsIntoBody(pf.func->body_, alloc_stmts);
+  pf.func = std::move(result_func);
 }
 
 }  // namespace
 
 // Factory function
 namespace pass {
+/**
+ * @brief Initialize MemRef for all variables across a Program.
+ *
+ * Runs in three program-level phases so cross-core `pl.MemRef` declarations in
+ * a `pl.group` can unify their slot geometry and remote-write visibility:
+ * - Phase A: normalize, materialize level3 scratch, and collect declarations.
+ * - Phase B: resolve Group topology, link owner/peer pairs, and unify geometry.
+ * - Phase C: materialize MemRefs and allocation statements, then check
+ *   register reads against the complete program.
+ */
 Pass InitMemRef() {
   return CreateProgramPass(
       [](const ProgramPtr& program) {
         return_lineage::ScopedTraceCache lineage_cache;
+        const auto* ctx = PassContext::Current();
+        const backend::Backend* target = nullptr;
+        if (backend::BackendConfig::IsConfigured()) {
+          target = ctx ? ctx->GetBackend() : backend::GetBackend();
+        }
+        const auto* spec = target ? target->GetExtension<backend::AscendTargetSpec>() : nullptr;
+        const auto* cross_core = target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
+        const bool requires_level3_tmp_scratch = spec && spec->toolchain.requires_level3_tmp_scratch;
+        MemoryAllocatorPolicyPtr policy =
+            target ? target->CreateMemoryAllocatorPolicy() : std::make_unique<DefaultMemoryAllocatorPolicy>();
+        INTERNAL_CHECK(policy) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+
+        // Phase A: per-function normalization, scratch materialization, and declaration collection.
+        std::map<std::string, PreparedFunction> prepared;
+        for (const auto& [gv, function] : program->functions_) {
+          // Helper storage is borrowed from each launch caller; allocating here would
+          // give the helper an unrelated UB/GM buffer instead of its supplied operand.
+          if (!function || function->func_type_ == FunctionType::SIMT ||
+              function->func_type_ == FunctionType::VF) {
+            continue;
+          }
+          const bool inserted = prepared
+                                    .emplace(function->name_, PrepareFunction(gv, function, target,
+                                                                              requires_level3_tmp_scratch))
+                                    .second;
+          INTERNAL_CHECK(inserted) << "Internal error: duplicate function name '" << function->name_
+                                   << "' in Program during InitMemRef";
+        }
+
+        // Phase B: Group topology and cross-core resolution / joint geometry unification.
+        ResolveCrossCorePairs(program, cross_core, *policy, prepared);
+
         auto result = MutableCopy(program);
-        for (auto& [_, function] : result->functions_) function = TransformInitMemRef(function, program);
+        for (auto& [_, pf] : prepared) {
+          MaterializeFunctionMemRefs(pf, target, program);
+          FinalizeFunctionAllocs(pf);
+          result->functions_[pf.gv] = pf.func;
+        }
+        VerifyProgramRegMemoryInitialization(result);
         return ProgramPtr(result);
       },
       "InitMemRef", kInitMemRefProperties);

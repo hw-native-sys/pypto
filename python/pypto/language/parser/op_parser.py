@@ -1111,29 +1111,48 @@ class OpParser:
         namespace = func.value.attr  # "tile" or "tensor"
         op_name = f"{namespace}.alloc"
 
-        # `pinned=True` is the only keyword an alloc carries — it marks an
-        # allocation the author declared via a one-argument `pl.MemRef(...)`,
-        # which MemoryReuse must leave alone. Everything else stays positional.
+        # Allowed keyword args for printed `{tile,tensor}.alloc`:
+        # - `pinned`: author-declared allocation isolated from compiler packing
+        # - `shared_id`: canonical `<group>::<base>` id linking cross-core allocs
+        # - `is_remote`: proxy alloc aliasing a peer core's physical SRAM
+        span = self.services.span_tracker.get_span(call)
         kwargs: dict[str, Any] = {}
         for keyword in call.keywords:
-            if keyword.arg != "pinned":
+            if keyword.arg in ("shared_id", "is_remote") and op_name != "tile.alloc":
                 raise InvalidOperationError(
                     f"{op_name} in printed IR accepts no keyword argument '{keyword.arg}'",
-                    span=self.services.span_tracker.get_span(call),
+                    span=span,
                 )
-            if not (isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, bool)):
+            if keyword.arg in ("pinned", "is_remote"):
+                if not (isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, bool)):
+                    raise InvalidOperationError(
+                        f"{op_name} '{keyword.arg}' must be a bool literal",
+                        span=span,
+                    )
+                kwargs[keyword.arg] = keyword.value.value
+            elif keyword.arg == "shared_id":
+                if not (
+                    isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                    and keyword.value.value
+                ):
+                    raise InvalidOperationError(
+                        f"{op_name} 'shared_id' must be a non-empty string literal",
+                        span=span,
+                    )
+                kwargs["shared_id"] = keyword.value.value
+            else:
                 raise InvalidOperationError(
-                    f"{op_name} 'pinned' must be a bool literal",
-                    span=self.services.span_tracker.get_span(call),
+                    f"{op_name} in printed IR accepts no keyword argument '{keyword.arg}'",
+                    span=span,
                 )
-            kwargs["pinned"] = keyword.value.value
         args = [self.callbacks.expression(arg) for arg in call.args]
         if len(args) != 2:
             raise InvalidOperationError(
                 f"{op_name} in printed IR expects 2 positional args (memory_space, size), got {len(args)}",
-                span=self.services.span_tracker.get_span(call),
+                span=span,
             )
-        return ir.create_op_call(op_name, args, kwargs, self.services.span_tracker.get_span(call))
+        return ir.create_op_call(op_name, args, kwargs, span)
 
     def parse_system_op(self, op_name: str, call: ast.Call) -> ir.Expr:
         """Parse system operation."""

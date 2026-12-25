@@ -40,7 +40,15 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   const AllocationConstraintAnalysis constraints = AnalyzeAllocationConstraints(func, analysis, "DSA-RP");
 
   AllocationPlan plan;
-  plan.intervals = std::move(analysis.lifetimes);
+  plan.intervals.reserve(analysis.lifetimes.size());
+  for (LifetimeInterval& lifetime : analysis.lifetimes) {
+    const auto memref = GetTypeMemRef(lifetime.variable->GetType());
+    if (memref.has_value() && memref.value() &&
+        constraints.remote_allocation_bases.count(memref.value()->base_.get()) != 0) {
+      continue;
+    }
+    plan.intervals.push_back(std::move(lifetime));
+  }
   plan.declared_allocation_sizes = constraints.declared_allocation_sizes;
 
   // DSA places a physical allocation identity. Its extent must cover every

@@ -75,6 +75,10 @@ using AllocationForbidAliasMap = std::map<const Var*, std::vector<VarPtr>>;
 struct AllocationConstraintAnalysis {
   std::map<const Var*, uint64_t> declared_allocation_sizes;
   std::set<const Var*> declared_allocation_bases;
+  /// Allocation bases produced by `is_remote=True` cross-core proxy allocs.
+  /// They alias a peer core's physical SRAM and must neither be packed with nor
+  /// charged to this core's local memory space.
+  std::set<const Var*> remote_allocation_bases;
   AllocationHazardInputs target_hazard_inputs;
   AllocationForbidAliasMap forbid_alias;
   bool needs_load_tpop_hazard_guard = false;

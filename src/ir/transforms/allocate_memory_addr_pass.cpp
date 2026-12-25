@@ -49,6 +49,7 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memory_footprint.h"
@@ -59,6 +60,7 @@
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/transforms/utils/reserved_mat.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 
@@ -270,36 +272,56 @@ class MemRefUpdateMutator : public IRMutator {
   }
 };
 
-/// Author-declared (`pinned=True`) allocations in a body: base Ptr -> reserved bytes.
+/// Allocation statement metadata gathered across a function body.
 ///
-/// InitMemRef clears `is_pinned_` on the MemRefs it resolves — the declaration is
-/// resolved, and the flag is what confines MemRef rebuilds to the window before
-/// this pass. It keeps `slot_count_` / `slot_index_`, but those describe one slot,
-/// not the declaration: no resolved MemRef states the reserved size. So by this
-/// pass the only record of the allocation *as a whole* is its alloc statement.
-/// It is the one place the allocation is deliberately **larger than any single
-/// MemRef in it**. A multi-slot declaration reserves `slots x slot_size` while
-/// each slot MemRef is sized to its own slot, so sizing the buffer from the
-/// largest member — as every other base can be — would reserve one slot and let
-/// the next allocation land on top of slot 1.
-///
-/// The size therefore has to come from the alloc statement, which InitMemRef
-/// already sized to the whole slot set.
-class PinnedAllocCollector : public IRVisitor {
- public:
+/// InitMemRef clears `is_pinned_` on resolved MemRefs and may size multi-slot
+/// or cross-core shared allocations larger than any single local member MemRef.
+/// The alloc statement is therefore the single record of total capacity, memory
+/// space, cross-core `shared_id`, and `is_remote` proxy ownership.
+struct AllocMetadata {
+  std::map<const Var*, uint64_t> pinned_sizes;
   std::map<const Var*, uint64_t> alloc_sizes;
+  std::map<const Var*, MemorySpace> alloc_spaces;
+  std::map<const Var*, Span> alloc_spans;
+  std::map<const Var*, std::string> shared_ids;
+  std::set<const Var*> remote_bases;
+};
+
+class AllocMetadataCollector : public IRVisitor {
+ public:
+  AllocMetadata metadata;
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (auto base = GetPinnedAllocBase(op)) {
-      // CreateAllocStatement builds `alloc(memory_space, size)`, so the size is
-      // args_[1]. Absent or non-constant, fall back to the members (0 = no floor).
-      uint64_t size = 0;
-      if (auto call = As<Call>(op->value_); call && call->args_.size() >= 2) {
-        if (auto const_size = As<ConstInt>(call->args_[1]); const_size && const_size->value_ > 0) {
-          size = static_cast<uint64_t>(const_size->value_);
+    auto [assign, call] = MatchAllocStmt(op);
+    if (call && assign && assign->var_) {
+      const Var* base = assign->var_.get();
+      metadata.alloc_spans.emplace(base, op->span_);
+
+      // CreateAllocStatement builds `alloc(memory_space, size)`.
+      if (!call->args_.empty()) {
+        if (auto const_space = As<ConstInt>(call->args_[0]); const_space && const_space->value_ >= 0) {
+          metadata.alloc_spaces.emplace(base, static_cast<MemorySpace>(const_space->value_));
         }
       }
-      alloc_sizes.emplace(base.get(), size);
+
+      uint64_t size = 0;
+      if (call->args_.size() >= 2) {
+        if (auto const_size = As<ConstInt>(call->args_[1]); const_size && const_size->value_ > 0) {
+          size = static_cast<uint64_t>(const_size->value_);
+          metadata.alloc_sizes.emplace(base, size);
+        }
+      }
+
+      if (GetPinnedAllocBase(op)) {
+        // Absent or non-constant pinned size falls back to member sizes (0 = no floor).
+        metadata.pinned_sizes.emplace(base, size);
+      }
+      if (auto shared_id = GetSharedAllocId(op)) {
+        metadata.shared_ids.emplace(base, std::move(*shared_id));
+      }
+      if (GetRemoteAllocBase(op)) {
+        metadata.remote_bases.insert(base);
+      }
     }
     IRVisitor::VisitStmt_(op);
   }
@@ -353,6 +375,34 @@ RelativeMemRefOffsets FoldRelativeMemRefOffsets(const std::vector<MemRefWithSpac
   return relative_offsets;
 }
 
+/// Sort by byte_offset (ascending order) so alloc statements are in address order.
+///
+/// Comparing by offset only when *both* sides are constant, and by name
+/// otherwise, is not a strict weak ordering once dynamic offsets are reachable:
+/// with A=(name "z", offset 0), B=(name "a", offset 1) and C=(name "m", dynamic),
+/// A < B by offset and B < C by name, yet A < C is false — and a non-transitive
+/// comparator makes std::sort undefined behaviour. A declared allocation's
+/// runtime slot index, or a view's symbolic slice offset, makes that case reachable.
+///
+/// Ordering on one total key instead: constants first in address order, then
+/// dynamic addresses by name. `name_hint_` breaks ties among equal offsets so
+/// the result is deterministic (two MemRefs of one base group can share an
+/// offset, e.g. a view over its parent).
+void SortMemRefPairs(std::vector<std::pair<const MemRef*, MemRefPtr>>& memref_pairs) {
+  std::sort(memref_pairs.begin(), memref_pairs.end(),
+            [](const std::pair<const MemRef*, MemRefPtr>& a, const std::pair<const MemRef*, MemRefPtr>& b) {
+              auto off_a = std::dynamic_pointer_cast<const ConstInt>(a.second->byte_offset_);
+              auto off_b = std::dynamic_pointer_cast<const ConstInt>(b.second->byte_offset_);
+              if (static_cast<bool>(off_a) != static_cast<bool>(off_b)) {
+                return static_cast<bool>(off_a);  // constants before dynamic
+              }
+              if (off_a && off_b && off_a->value_ != off_b->value_) {
+                return off_a->value_ < off_b->value_;
+              }
+              return a.second->name_hint_ < b.second->name_hint_;
+            });
+}
+
 /**
  * @brief Allocate memory addresses using the given allocation policy
  *
@@ -368,12 +418,18 @@ RelativeMemRefOffsets FoldRelativeMemRefOffsets(const std::vector<MemRefWithSpac
  *
  * ``relative_offsets`` holds each MemRef's offset within its buffer; see
  * FoldRelativeMemRefOffsets.
+ *
+ * When ``out_base_addrs`` is non-null, it records the assigned physical base
+ * address for each placed ``base_`` Ptr — including buffers whose members only
+ * carry dynamic offsets and therefore have no constant ``byte_offset_`` after
+ * rebasing.
  */
 std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     const std::vector<MemRefWithSpace>& memrefs, const ReserveBufferResolution& reserve_resolution,
     const MemoryAllocatorPolicy& policy, const std::map<const Var*, uint64_t>& reserved_alloc_sizes,
     const RelativeMemRefOffsets& relative_offsets, const std::set<const Var*>& mx_bases,
-    const FunctionPtr& func) {
+    const FunctionPtr& func, std::map<const Var*, uint64_t>* out_base_addrs = nullptr,
+    const std::set<const Var*>& shared_mat_owner_bases = {}) {
   const ReservedEndBySpace& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
   // A reservation contributes to the footprint even when no private MemRef
   // follows it. In that case the initial cursor is already the high-water mark.
@@ -435,12 +491,20 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       return buffer_size;
     };
     auto allocation_key = [&](const Var* key) {
-      return std::make_pair(mx_bases.count(key) ? kMxFp8OperandAlignment : uint64_t{1}, buffer_capacity(key));
+      uint64_t align = mx_bases.count(key) ? kMxFp8OperandAlignment : uint64_t{1};
+      if (shared_mat_owner_bases.count(key) != 0) {
+        align = std::max(align, CrossCoreBaseAlignment(MemorySpace::Mat));
+      }
+      return std::make_pair(align, buffer_capacity(key));
     };
     for (const auto& placement : SpaceFootprint::OrderBuffers(base_order, allocation_key)) {
-      const auto& group = base_groups.at(base_order[placement.index]);
+      const Var* base_key = base_order[placement.index];
+      const auto& group = base_groups.at(base_key);
       // Reserve this base-group's physical buffer; base_addr is where its members land.
       const uint64_t base_addr = footprint.OpenBuffer(placement.size, placement.alignment);
+      if (out_base_addrs != nullptr) {
+        (*out_base_addrs)[base_key] = base_addr;
+      }
 
       // Bump the whole group to `current_addr`, then preserve each member's
       // own offset within the slot: new byte_offset = base_addr + old offset.
@@ -464,13 +528,14 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
         auto new_memref = std::make_shared<MemRef>(
             old_memref->name_hint_, old_memref->base_,
             MakeAbsoluteMemRefAddress(base_addr, old_memref, relative_offsets), old_memref->size_,
-            old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_);
+            old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_,
+            old_memref->declared_space_, old_memref->scope_, old_memref->slot_bytes_);
         memref_pairs.emplace_back(old_memref.get(), new_memref);
       }
     }
 
     // Capacity is checked HERE because this is the only place the number is exact.
-    // The footprint is built from each buffer'strue reserved size, so it counts a
+    // The footprint is built from each buffer's true reserved size, so it counts a
     // declared allocation's unbound slots and does not depend on any tile's address
     // being constant. Reconstructing it downstream from the addressed tiles cannot
     // do either: a slot nobody binds leaves no MemRef to see, and a runtime slot
@@ -478,39 +543,14 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     CheckSpaceCapacity(func, reserve_resolution, space, footprint.HighWater());
   }
 
-  // Sort by byte_offset (ascending order) so alloc statements are in address order.
-  //
-  // Comparing by offset only when *both* sides are constant, and by name
-  // otherwise, is not a strict weak ordering once dynamic offsets are reachable:
-  // with A=(name "z", offset 0), B=(name "a", offset 1) and C=(name "m", dynamic),
-  // A < B by offset and B < C by name, yet A < C is false — and a non-transitive
-  // comparator makes std::sort undefined behaviour. A declared allocation's
-  // runtime slot index, or a view's symbolic slice offset, makes that case reachable.
-  //
-  // Ordering on one total key instead: constants first in address order, then
-  // dynamic addresses by name. `name_hint_` breaks ties among equal offsets so
-  // the result is deterministic (two MemRefs of one base group can share an
-  // offset, e.g. a view over its parent).
-  std::sort(memref_pairs.begin(), memref_pairs.end(),
-            [](const std::pair<const MemRef*, MemRefPtr>& a, const std::pair<const MemRef*, MemRefPtr>& b) {
-              auto off_a = std::dynamic_pointer_cast<const ConstInt>(a.second->byte_offset_);
-              auto off_b = std::dynamic_pointer_cast<const ConstInt>(b.second->byte_offset_);
-              if (static_cast<bool>(off_a) != static_cast<bool>(off_b)) {
-                return static_cast<bool>(off_a);  // constants before dynamic
-              }
-              if (off_a && off_b && off_a->value_ != off_b->value_) {
-                return off_a->value_ < off_b->value_;
-              }
-              return a.second->name_hint_ < b.second->name_hint_;
-            });
-
+  SortMemRefPairs(memref_pairs);
   return memref_pairs;
 }
 
 std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
     const FunctionPtr& func, const MemoryAllocatorPolicy& policy,
     const ReserveBufferResolution& reserve_resolution, const std::vector<MemRefWithSpace>& memrefs,
-    const RelativeMemRefOffsets& relative_offsets) {
+    const RelativeMemRefOffsets& relative_offsets, std::map<const Var*, uint64_t>* out_base_addrs) {
   // DSA-RP requires valid reserved ranges as input and only builds pools for
   // live intervals. Validate every reservation before the empty-plan return.
   const auto& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
@@ -575,96 +615,294 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> PlanWithDsaRP(
                     "AllocateMemoryAddr");
   }
 
-  return dsa_adapter::BuildMemRefReplacements(prepared, *result.solution, memrefs, policy, relative_offsets);
+  return dsa_adapter::BuildMemRefReplacements(prepared, *result.solution, memrefs, policy, relative_offsets,
+                                              out_base_addrs);
+}
+
+std::map<const Var*, uint64_t> BuildReservedSizes(const std::vector<MemRefWithSpace>& memrefs,
+                                                  const AllocMetadata& alloc_meta) {
+  auto reserved_sizes = alloc_meta.pinned_sizes;
+  // Multi-slot compiler pools also reserve more than a single member window;
+  // their full capacity survives reuse without acquiring pinned ownership.
+  for (const auto& [memory, space] : memrefs) {
+    static_cast<void>(space);
+    if (memory->slot_count_ <= 1) continue;
+    const auto capacity = alloc_meta.alloc_sizes.find(memory->base_.get());
+    if (capacity != alloc_meta.alloc_sizes.end()) {
+      reserved_sizes[memory->base_.get()] = capacity->second;
+    }
+  }
+  // Single-slot cross-core owner allocations may be sized larger than any
+  // local member (e.g. from a peer kernel or slot_bytes), so honor their
+  // alloc statement capacity even if pinned metadata were absent.
+  for (const auto& [base, shared_id] : alloc_meta.shared_ids) {
+    static_cast<void>(shared_id);
+    if (alloc_meta.remote_bases.count(base) > 0) continue;
+    const auto capacity = alloc_meta.alloc_sizes.find(base);
+    if (capacity != alloc_meta.alloc_sizes.end()) {
+      auto& reserved = reserved_sizes[base];
+      reserved = std::max(reserved, capacity->second);
+    }
+  }
+  return reserved_sizes;
+}
+
+struct SharedOwnerInfo {
+  uint64_t base_addr = 0;
+  uint64_t total_size = 0;
+  uint64_t slot_size = 0;
+  uint64_t slot_count = 1;
+  MemorySpace space = MemorySpace::DDR;
+  std::string owner_func;
+};
+
+struct PreparedFunctionAllocation {
+  GlobalVarPtr gv;
+  FunctionPtr func;
+  MemoryPlanner planner = MemoryPlanner::PyPTO;
+  ReserveBufferResolution reserve_resolution;
+  RelativeMemRefOffsets relative_offsets;
+  AllocMetadata alloc_meta;
+  std::vector<std::pair<const MemRef*, MemRefPtr>> local_memref_pairs;
+  std::vector<MemRefWithSpace> remote_memrefs;
+};
+
+Span AllocSpanOr(const AllocMetadata& alloc_meta, const Var* base, const Span& fallback) {
+  auto it = alloc_meta.alloc_spans.find(base);
+  return it != alloc_meta.alloc_spans.end() ? it->second : fallback;
 }
 
 /**
- * @brief Allocate real memory addresses for existing alloc operations
+ * @brief Allocate real memory addresses across the program in two phases.
  *
- * Alloc statements already exist (created by InitMemRef with addr=-1).
- * This pass assigns real addresses and updates both variable MemRef references
- * and the alloc statement arguments in place.
+ * Phase 1 (independent owner solving): solve each eligible InCore-variant
+ * function's local allocations in isolation — excluding `is_remote=True` proxy
+ * MemRefs so they are neither placed in nor charged to the remote core's SRAM —
+ * and publish every non-remote `shared_id` owner's physical base address.
+ *
+ * Phase 2 (one-way group backfill): rebase each remote proxy MemRef onto its
+ * resolved owner's physical base address plus its own relative offset, mutate
+ * every modified function once, and preserve deterministic address ordering.
  */
-FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
-  BufferIRFunctionScope buffer_scope(func);
-  // Only InCore-variant functions use reserve_buffer / tile memory allocation.
-  // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
-  if (!IsInCoreType(func->func_type_)) {
-    return func;
-  }
+ProgramPtr TransformAllocateMemoryAddrProgram(const ProgramPtr& program) {
+  if (!program) return program;
 
-  const auto planner = GetFunctionMemoryPlanner(func);
-  if (planner == MemoryPlanner::PtoAS) return func;
+  std::map<std::string, SharedOwnerInfo> resolved_shared;
+  std::vector<PreparedFunctionAllocation> prepared;
+  prepared.reserve(program->functions_.size());
 
-  // Obtain the allocation policy from the backend (or fall back to the default).
-  auto policy = backend::BackendConfig::IsConfigured() ? backend::GetBackend()->CreateMemoryAllocatorPolicy()
-                                                       : std::make_unique<DefaultMemoryAllocatorPolicy>();
-  INTERNAL_CHECK_SPAN(policy, func->span_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+  // Phase 1: independent per-function placement and owner publication.
+  // `program->functions_` is ordered by GlobalVar name for determinism.
+  for (const auto& [gv, func] : program->functions_) {
+    // Only InCore-variant functions use reserve_buffer / tile memory allocation.
+    // Spmd, Group, Orchestration, and Opaque functions do not have on-chip tile buffers.
+    if (!func || !IsInCoreType(func->func_type_)) continue;
 
-  // Step 1: Resolve reserve_buffer bases before assigning tile addresses.
-  auto reserve_resolution = ResolveReserveBufferBases(func, *policy);
+    BufferIRFunctionScope buffer_scope(func);
+    const auto planner = GetFunctionMemoryPlanner(func);
+    if (planner == MemoryPlanner::PtoAS) continue;
 
-  // Step 2: Collect all unique MemRef objects from TileType variables
-  auto memrefs = memref_collectors::CollectMemRefsWithSpace(func->body_);
-  const auto reserved = cross_core_pipe::CollectReservedMatBases(func->body_);
-  memrefs.erase(std::remove_if(memrefs.begin(), memrefs.end(),
-                               [&](const auto& entry) { return reserved.count(entry.first->base_.get()); }),
-                memrefs.end());
-  const RelativeMemRefOffsets relative_offsets = FoldRelativeMemRefOffsets(memrefs, func->body_);
+    // Obtain the allocation policy from the backend (or fall back to the default).
+    auto policy = backend::BackendConfig::IsConfigured()
+                      ? backend::GetBackend()->CreateMemoryAllocatorPolicy()
+                      : std::make_unique<DefaultMemoryAllocatorPolicy>();
+    INTERNAL_CHECK_SPAN(policy, func->span_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
 
-  // Step 3: use the selected in-tree allocator. PTOAS never reaches this pass.
-  std::vector<std::pair<const MemRef*, MemRefPtr>> memref_pairs;
-  if (planner == MemoryPlanner::DsaRP) {
-    memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, memrefs, relative_offsets);
-  } else {
-    // Multi-slot compiler pools also reserve more than a single member window;
-    // their full capacity survives reuse without acquiring pinned ownership.
-    PinnedAllocCollector pinned_collector;
-    pinned_collector.VisitStmt(func->body_);
-    auto reserved_sizes = std::move(pinned_collector.alloc_sizes);
-    const auto allocation_sizes = memref_collectors::CollectAllocSizes(func->body_);
+    auto reserve_resolution = ResolveReserveBufferBases(func, *policy);
+    auto memrefs = memref_collectors::CollectMemRefsWithSpace(func->body_);
+    const auto reserved = cross_core_pipe::CollectReservedMatBases(func->body_);
+    memrefs.erase(std::remove_if(memrefs.begin(), memrefs.end(),
+                                 [&](const auto& entry) { return reserved.count(entry.first->base_.get()); }),
+                  memrefs.end());
+    RelativeMemRefOffsets relative_offsets = FoldRelativeMemRefOffsets(memrefs, func->body_);
+
+    AllocMetadataCollector meta_collector;
+    meta_collector.VisitStmt(func->body_);
+    AllocMetadata alloc_meta = std::move(meta_collector.metadata);
+
+    std::vector<MemRefWithSpace> local_memrefs;
+    std::vector<MemRefWithSpace> remote_memrefs;
+    local_memrefs.reserve(memrefs.size());
     for (const auto& entry : memrefs) {
-      const auto& memory = entry.first;
-      if (memory->slot_count_ <= 1) continue;
-      const auto capacity = allocation_sizes.find(memory->base_.get());
-      if (capacity != allocation_sizes.end()) reserved_sizes[memory->base_.get()] = capacity->second;
+      if (alloc_meta.remote_bases.count(entry.first->base_.get()) > 0) {
+        remote_memrefs.push_back(entry);
+      } else {
+        local_memrefs.push_back(entry);
+      }
     }
-    memref_pairs =
-        AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
-                                memref_collectors::CollectMxFp8Bases(func->body_), func);
+
+    std::vector<std::pair<const MemRef*, MemRefPtr>> local_memref_pairs;
+    std::map<const Var*, uint64_t> owner_base_addrs;
+    if (planner == MemoryPlanner::DsaRP) {
+      local_memref_pairs = PlanWithDsaRP(func, *policy, reserve_resolution, local_memrefs, relative_offsets,
+                                         &owner_base_addrs);
+    } else {
+      const auto shared_mat_owner_bases = CollectSharedMatOwnerBases(func->body_);
+      const auto reserved_sizes = BuildReservedSizes(local_memrefs, alloc_meta);
+      local_memref_pairs = AllocateMemoryAddresses(
+          local_memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
+          memref_collectors::CollectMxFp8Bases(func->body_), func, &owner_base_addrs, shared_mat_owner_bases);
+    }
+
+    // Index local member slot counts by base only when this function owns shared allocs.
+    std::map<const Var*, std::pair<uint64_t, MemorySpace>> owner_member_info;
+    if (!alloc_meta.shared_ids.empty()) {
+      for (const auto& [memref, space] : local_memrefs) {
+        const Var* base = memref->base_.get();
+        if (alloc_meta.shared_ids.count(base) == 0 || alloc_meta.remote_bases.count(base) > 0) continue;
+        auto [it, inserted] = owner_member_info.emplace(base, std::make_pair(memref->slot_count_, space));
+        if (!inserted) {
+          INTERNAL_CHECK_SPAN(it->second.first == memref->slot_count_, memref->span_)
+              << "Internal error: inconsistent slot_count across owner MemRefs for '" << memref->name_hint_
+              << "' in function '" << func->name_ << "'";
+          INTERNAL_CHECK_SPAN(it->second.second == space, memref->span_)
+              << "Internal error: inconsistent memory space across owner MemRefs for '" << memref->name_hint_
+              << "' in function '" << func->name_ << "'";
+        }
+      }
+    }
+
+    for (const auto& [base, shared_id] : alloc_meta.shared_ids) {
+      if (alloc_meta.remote_bases.count(base) > 0) continue;
+      const Span alloc_span = AllocSpanOr(alloc_meta, base, func->span_);
+
+      const auto addr_it = owner_base_addrs.find(base);
+      CHECK_SPAN(addr_it != owner_base_addrs.end(), alloc_span)
+          << "Shared owner allocation for shared_id '" << shared_id << "' in function '" << func->name_
+          << "' has no local MemRef references and was not assigned a physical base address";
+
+      const auto size_it = alloc_meta.alloc_sizes.find(base);
+      INTERNAL_CHECK_SPAN(size_it != alloc_meta.alloc_sizes.end() && size_it->second > 0, alloc_span)
+          << "Internal error: shared owner allocation for shared_id '" << shared_id << "' in function '"
+          << func->name_ << "' is missing a positive constant byte size";
+
+      const auto space_it = alloc_meta.alloc_spaces.find(base);
+      INTERNAL_CHECK_SPAN(space_it != alloc_meta.alloc_spaces.end(), alloc_span)
+          << "Internal error: shared owner allocation for shared_id '" << shared_id << "' in function '"
+          << func->name_ << "' is missing a constant memory space";
+
+      uint64_t slot_count = 1;
+      auto member_it = owner_member_info.find(base);
+      if (member_it != owner_member_info.end()) {
+        slot_count = member_it->second.first;
+        INTERNAL_CHECK_SPAN(member_it->second.second == space_it->second, alloc_span)
+            << "Internal error: shared owner allocation for shared_id '" << shared_id << "' in function '"
+            << func->name_ << "' has conflicting alloc and MemRef memory spaces";
+      }
+      INTERNAL_CHECK_SPAN(slot_count > 0 && size_it->second % slot_count == 0, alloc_span)
+          << "Internal error: shared owner allocation for shared_id '" << shared_id << "' in function '"
+          << func->name_ << "' has total_size " << size_it->second << " not evenly divisible by slot_count "
+          << slot_count;
+
+      SharedOwnerInfo info;
+      info.base_addr = addr_it->second;
+      info.total_size = size_it->second;
+      info.slot_count = slot_count;
+      info.slot_size = size_it->second / slot_count;
+      info.space = space_it->second;
+      info.owner_func = func->name_;
+
+      auto [inserted_it, inserted] = resolved_shared.emplace(shared_id, std::move(info));
+      INTERNAL_CHECK_SPAN(inserted, alloc_span)
+          << "Internal error: duplicate owner allocations for shared_id '" << shared_id << "' in functions '"
+          << inserted_it->second.owner_func << "' and '" << func->name_ << "'";
+    }
+
+    prepared.push_back(PreparedFunctionAllocation{gv, func, planner, std::move(reserve_resolution),
+                                                  std::move(relative_offsets), std::move(alloc_meta),
+                                                  std::move(local_memref_pairs), std::move(remote_memrefs)});
   }
 
-  if (memref_pairs.empty() && reserve_resolution.resolved_bases.empty()) {
-    return func;
+  // Phase 2: backfill remote proxy MemRefs from resolved owner base addresses.
+  auto result = MutableCopy(program);
+  bool program_changed = false;
+  for (auto& state : prepared) {
+    auto memref_pairs = std::move(state.local_memref_pairs);
+
+    for (const auto& [old_memref, space] : state.remote_memrefs) {
+      const Var* base = old_memref->base_.get();
+      const Span alloc_span = AllocSpanOr(state.alloc_meta, base, old_memref->span_);
+
+      const auto id_it = state.alloc_meta.shared_ids.find(base);
+      INTERNAL_CHECK_SPAN(id_it != state.alloc_meta.shared_ids.end() && !id_it->second.empty(), alloc_span)
+          << "Internal error: remote MemRef '" << old_memref->name_hint_ << "' in function '"
+          << state.func->name_ << "' is missing a non-empty shared_id";
+
+      const auto owner_it = resolved_shared.find(id_it->second);
+      INTERNAL_CHECK_SPAN(owner_it != resolved_shared.end(), alloc_span)
+          << "Internal error: remote MemRef '" << old_memref->name_hint_ << "' in function '"
+          << state.func->name_ << "' references unresolved shared_id '" << id_it->second
+          << "' (missing owner or mixed memory planner)";
+      const SharedOwnerInfo& owner = owner_it->second;
+
+      INTERNAL_CHECK_SPAN(owner.space == space, old_memref->span_)
+          << "Internal error: remote MemRef '" << old_memref->name_hint_ << "' (shared_id='" << id_it->second
+          << "') has space " << MemorySpaceToString(space) << " but owner in '" << owner.owner_func
+          << "' has space " << MemorySpaceToString(owner.space);
+
+      const auto size_it = state.alloc_meta.alloc_sizes.find(base);
+      INTERNAL_CHECK_SPAN(
+          size_it != state.alloc_meta.alloc_sizes.end() && size_it->second == owner.total_size,
+          old_memref->span_)
+          << "Internal error: remote alloc for shared_id '" << id_it->second << "' in function '"
+          << state.func->name_ << "' has total_size mismatch with owner in '" << owner.owner_func << "'";
+
+      INTERNAL_CHECK_SPAN(old_memref->slot_count_ == owner.slot_count, old_memref->span_)
+          << "Internal error: remote MemRef '" << old_memref->name_hint_ << "' (shared_id='" << id_it->second
+          << "') has slot_count " << old_memref->slot_count_ << " but owner in '" << owner.owner_func
+          << "' has slot_count " << owner.slot_count;
+
+      INTERNAL_CHECK_SPAN(old_memref->size_ <= owner.slot_size, old_memref->span_)
+          << "Internal error: remote MemRef '" << old_memref->name_hint_ << "' (shared_id='" << id_it->second
+          << "') size " << old_memref->size_ << " exceeds owner slot_size " << owner.slot_size;
+
+      auto new_memref = std::make_shared<MemRef>(
+          old_memref->name_hint_, old_memref->base_,
+          MakeAbsoluteMemRefAddress(owner.base_addr, old_memref, state.relative_offsets), old_memref->size_,
+          old_memref->span_, old_memref->is_pinned_, old_memref->slot_count_, old_memref->slot_index_,
+          old_memref->declared_space_, old_memref->scope_, old_memref->slot_bytes_);
+      memref_pairs.emplace_back(old_memref.get(), std::move(new_memref));
+    }
+
+    if (!state.remote_memrefs.empty()) {
+      SortMemRefPairs(memref_pairs);
+    }
+
+    if (memref_pairs.empty() && state.reserve_resolution.resolved_bases.empty()) {
+      continue;
+    }
+
+    // Update all MemRef references, alloc statements, and reserve_buffer bases in the IR.
+    MemRefUpdateMutator mutator(memref_pairs, std::move(state.reserve_resolution.resolved_bases));
+
+    std::vector<VarPtr> new_params;
+    for (const auto& param : state.func->params_) {
+      auto new_param_expr = mutator.VisitExpr(param);
+      auto new_param = std::dynamic_pointer_cast<const Var>(new_param_expr);
+      INTERNAL_CHECK_SPAN(new_param, param->span_) << "Failed to cast mutated param to Var";
+      new_params.push_back(new_param);
+    }
+
+    auto new_body = mutator.VisitStmt(state.func->body_);
+    if (state.planner == MemoryPlanner::DsaRP) {
+      // DSA-RP consumed the transient stage provenance while constructing its
+      // strict pipeline separations. The legacy planner strips the same
+      // attribute at the end of MemoryReuse.
+      new_body = StripPipelineMembershipMutator().VisitStmt(new_body);
+      // MaterializeSemanticAliases can make the producer's original allocation
+      // unreachable. MemoryReuse normally removes those declarations, but
+      // DSA-RP deliberately skips that pass.
+      new_body = RemoveUnusedAllocStatements(new_body);
+    }
+
+    auto new_func = MutableCopy(state.func);
+    new_func->params_ = std::move(new_params);
+    new_func->body_ = std::move(new_body);
+    result->functions_[state.gv] = std::move(new_func);
+    program_changed = true;
   }
 
-  // Step 4: Update all MemRef references, alloc statements, and reserve_buffer bases in the IR.
-  MemRefUpdateMutator mutator(memref_pairs, std::move(reserve_resolution.resolved_bases));
-
-  std::vector<VarPtr> new_params;
-  for (const auto& param : func->params_) {
-    auto new_param_expr = mutator.VisitExpr(param);
-    auto new_param = std::dynamic_pointer_cast<const Var>(new_param_expr);
-    INTERNAL_CHECK_SPAN(new_param, param->span_) << "Failed to cast mutated param to Var";
-    new_params.push_back(new_param);
-  }
-
-  auto new_body = mutator.VisitStmt(func->body_);
-  if (planner == MemoryPlanner::DsaRP) {
-    // DSA-RP consumed the transient stage provenance while constructing its
-    // strict pipeline separations. The legacy planner strips the same
-    // attribute at the end of MemoryReuse.
-    new_body = StripPipelineMembershipMutator().VisitStmt(new_body);
-    // MaterializeSemanticAliases can make the producer's original allocation
-    // unreachable. MemoryReuse normally removes those declarations, but
-    // DSA-RP deliberately skips that pass.
-    new_body = RemoveUnusedAllocStatements(new_body);
-  }
-
-  auto new_func = MutableCopy(func);
-  new_func->params_ = new_params;
-  new_func->body_ = new_body;
-  return new_func;
+  return program_changed ? result : program;
 }
 
 }  // namespace
@@ -672,7 +910,8 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
 // Factory function
 namespace pass {
 Pass AllocateMemoryAddr() {
-  return CreateFunctionPass(TransformAllocateMemoryAddr, "AllocateMemoryAddr", kAllocateMemoryAddrProperties);
+  return CreateProgramPass(TransformAllocateMemoryAddrProgram, "AllocateMemoryAddr",
+                           kAllocateMemoryAddrProperties);
 }
 }  // namespace pass
 
@@ -691,8 +930,11 @@ namespace {
  */
 class AllocatedMemoryAddrVerifier : public IRVisitor {
  public:
-  AllocatedMemoryAddrVerifier(std::vector<Diagnostic>& diagnostics, const StmtPtr& body)
-      : diagnostics_(diagnostics), reserved_(cross_core_pipe::CollectReservedMatBases(body)) {}
+  AllocatedMemoryAddrVerifier(std::vector<Diagnostic>& diagnostics, const StmtPtr& body,
+                              const std::set<const Var*>& remote_bases)
+      : diagnostics_(diagnostics),
+        reserved_(cross_core_pipe::CollectReservedMatBases(body)),
+        remote_bases_(remote_bases) {}
 
   void VisitVarLike_(const VarPtr& op) override {
     if (!op || !op->GetType()) return;
@@ -713,6 +955,7 @@ class AllocatedMemoryAddrVerifier : public IRVisitor {
  private:
   std::vector<Diagnostic>& diagnostics_;
   std::set<const Var*> reserved_;
+  const std::set<const Var*>& remote_bases_;
   std::set<const MemRef*> seen_;
   std::unordered_map<MemorySpace, uint64_t> high_water_;
 
@@ -742,17 +985,420 @@ class AllocatedMemoryAddrVerifier : public IRVisitor {
                                 span);
       return;
     }
+    if (memref->slot_index_.has_value() && *memref->slot_index_) {
+      if (auto const_idx = transform_utils::EvalConstInt(*memref->slot_index_)) {
+        if (*const_idx < 0 || static_cast<uint64_t>(*const_idx) >= memref->slot_count_) {
+          diagnostics_.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 0,
+                                    "MemRef for variable '" + var_name + "' has out-of-range slot index " +
+                                        std::to_string(*const_idx) + " for " +
+                                        std::to_string(memref->slot_count_) + " slot(s)",
+                                    span);
+          return;
+        }
+      }
+    }
     // High-water tracking needs a concrete address. A dynamic one is bounded by
     // the whole allocation it points into — a declared allocation, or the parent a
     // view slices — which its own root MemRef already accounts for, so skipping it
     // here cannot under-report the space's footprint.
     if (!const_offset) return;
+    // Remote cross-core proxy MemRefs alias the peer core's physical SRAM; still
+    // validate that they received a non-negative address above, but do not charge
+    // them against this core's local space limit.
+    if (memref->base_ && remote_bases_.count(memref->base_.get()) > 0) return;
 
     uint64_t end = static_cast<uint64_t>(const_offset->value_) + memref->size_;
     auto& hw = high_water_[memory_space];
     if (end > hw) hw = end;
   }
 };
+
+struct CrossCoreAllocEntry {
+  FunctionPtr func;
+  const Var* base = nullptr;
+  MemorySpace space = MemorySpace::DDR;
+  bool has_space = false;
+  uint64_t total_size = 0;
+  bool has_size = false;
+  Span span = Span::unknown();
+};
+
+struct BaseMemRefRecord {
+  MemRefPtr memref;
+  Span span;
+};
+
+/// Collect unique MemRefs bound to a targeted set of allocation bases.
+/// Invoked only when the program actually contains cross-core alloc metadata.
+class SharedMemRefCollector : public IRVisitor {
+ public:
+  explicit SharedMemRefCollector(const std::set<const Var*>& target_bases) : target_bases_(target_bases) {}
+
+  std::map<const Var*, std::vector<BaseMemRefRecord>> by_base;
+
+  void VisitVarLike_(const VarPtr& op) override {
+    if (!op || !op->GetType()) return;
+    auto tile_type = As<TileType>(op->GetType());
+    if (!tile_type || !tile_type->memref_.has_value() || !*tile_type->memref_) return;
+    const MemRefPtr& memref = *tile_type->memref_;
+    if (!memref->base_ || target_bases_.count(memref->base_.get()) == 0) return;
+    if (!seen_.insert(memref.get()).second) return;
+    by_base[memref->base_.get()].push_back({memref, op->span_});
+  }
+
+ private:
+  const std::set<const Var*>& target_bases_;
+  std::set<const MemRef*> seen_;
+};
+
+/// Recover a buffer's exact physical base address from a resolved MemRef only
+/// when no unknown sub-offset can be folded into `byte_offset_`:
+///   - `Add(ConstInt(base), rel)` produced by MakeAbsoluteMemRefAddress.
+///   - `ConstInt(addr)` covering a whole single-slot allocation.
+///   - `ConstInt(addr)` covering a whole static slot `k` (`addr - k * slot_size`).
+/// Partial views return nullopt with an empty error string so callers never emit
+/// false positives on valid sub-slot slices.
+std::optional<uint64_t> TryRecoverExactBaseAddr(const MemRefPtr& memref, uint64_t total_size,
+                                                std::string* out_error = nullptr) {
+  if (!memref || !memref->byte_offset_) return std::nullopt;
+  if (auto add = As<Add>(memref->byte_offset_)) {
+    if (auto lhs = As<ConstInt>(add->left_); lhs && lhs->value_ >= 0) {
+      return static_cast<uint64_t>(lhs->value_);
+    }
+    return std::nullopt;
+  }
+  auto const_addr = As<ConstInt>(memref->byte_offset_);
+  if (!const_addr || const_addr->value_ < 0) return std::nullopt;
+  const uint64_t addr = static_cast<uint64_t>(const_addr->value_);
+  if (memref->slot_count_ == 1 && memref->size_ == total_size) {
+    return addr;
+  }
+  if (memref->slot_count_ == 0 || total_size % memref->slot_count_ != 0) {
+    return std::nullopt;
+  }
+  const uint64_t slot_size = total_size / memref->slot_count_;
+  if (memref->size_ != slot_size || !memref->slot_index_.has_value()) {
+    return std::nullopt;
+  }
+  auto const_idx = transform_utils::EvalConstInt(*memref->slot_index_);
+  if (!const_idx) return std::nullopt;
+  if (*const_idx < 0 || static_cast<uint64_t>(*const_idx) >= memref->slot_count_) {
+    if (out_error != nullptr) {
+      *out_error = "slot index " + std::to_string(*const_idx) + " is out of range for " +
+                   std::to_string(memref->slot_count_) + " slot(s)";
+    }
+    return std::nullopt;
+  }
+  const uint64_t slot_offset = static_cast<uint64_t>(*const_idx) * slot_size;
+  if (addr < slot_offset) {
+    if (out_error != nullptr) {
+      *out_error = "resolved address " + std::to_string(addr) + " is smaller than slot " +
+                   std::to_string(*const_idx) + " offset " + std::to_string(slot_offset);
+    }
+    return std::nullopt;
+  }
+  return addr - slot_offset;
+}
+
+void CheckMemRefWithinBounds(const MemRefPtr& memref, const Span& span, uint64_t owner_base,
+                             uint64_t total_size, const std::string& shared_id, const std::string& role,
+                             std::vector<Diagnostic>& diagnostics) {
+  auto const_addr = As<ConstInt>(memref->byte_offset_);
+  if (!const_addr || const_addr->value_ < 0) return;
+  const uint64_t addr = static_cast<uint64_t>(const_addr->value_);
+  const bool in_whole = addr >= owner_base && (addr - owner_base) <= total_size &&
+                        memref->size_ <= total_size - (addr - owner_base);
+  if (!in_whole) {
+    diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                             "Cross-core " + role + " MemRef '" + memref->name_hint_ + "' (shared_id='" +
+                                 shared_id + "') range [" + std::to_string(addr) + ", " +
+                                 std::to_string(addr) + "+" + std::to_string(memref->size_) +
+                                 ") escapes owner allocation [" + std::to_string(owner_base) + ", " +
+                                 std::to_string(owner_base) + "+" + std::to_string(total_size) + ")",
+                             span);
+    return;
+  }
+  if (!memref->slot_index_.has_value() || memref->slot_count_ == 0 || total_size % memref->slot_count_ != 0) {
+    return;
+  }
+  auto const_idx = transform_utils::EvalConstInt(*memref->slot_index_);
+  if (!const_idx || *const_idx < 0 || static_cast<uint64_t>(*const_idx) >= memref->slot_count_) return;
+  const uint64_t slot_size = total_size / memref->slot_count_;
+  const uint64_t slot_offset = static_cast<uint64_t>(*const_idx) * slot_size;
+  const uint64_t rel = addr - owner_base;
+  const bool in_slot = rel >= slot_offset && (rel - slot_offset) <= slot_size &&
+                       memref->size_ <= slot_size - (rel - slot_offset);
+  if (!in_slot) {
+    diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                             "Cross-core " + role + " MemRef '" + memref->name_hint_ + "' (shared_id='" +
+                                 shared_id + "') escapes slot " + std::to_string(*const_idx) +
+                                 " relative bounds [" + std::to_string(slot_offset) + ", " +
+                                 std::to_string(slot_offset) + "+" + std::to_string(slot_size) +
+                                 ") from owner base " + std::to_string(owner_base),
+                             span);
+  }
+}
+
+// Both planners start after the highest aligned reservation, including gaps.
+// Use the same boundary for verification and resolve it once per owner kernel.
+using ReserveEndCache = std::unordered_map<const Function*, ReservedEndBySpace>;
+
+void CheckOwnerReservation(const CrossCoreAllocEntry& owner, const std::string& shared_id, uint64_t base,
+                           const backend::Backend* backend, ReserveEndCache& cache,
+                           std::vector<Diagnostic>& diagnostics) {
+  if (!IsInCoreType(owner.func->func_type_)) return;
+  auto [it, inserted] = cache.try_emplace(owner.func.get());
+  if (inserted) {
+    auto policy =
+        backend ? backend->CreateMemoryAllocatorPolicy() : std::make_unique<DefaultMemoryAllocatorPolicy>();
+    INTERNAL_CHECK_SPAN(policy, owner.func->span_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+    it->second = ResolveReserveBufferBases(owner.func, *policy).reserved_end_by_space;
+  }
+  auto end = it->second.find(owner.space);
+  if (end != it->second.end() && base < end->second) {
+    diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                             "Cross-core owner allocation '" + shared_id + "' in '" + owner.func->name_ +
+                                 "' starts at " + std::to_string(base) + " before the reserved end " +
+                                 std::to_string(end->second),
+                             owner.span);
+  }
+}
+
+void VerifyCrossCoreAllocations(const ProgramPtr& program,
+                                const std::unordered_map<const Function*, AllocMetadata>& func_alloc_meta,
+                                const backend::Backend* be, std::vector<Diagnostic>& diagnostics) {
+  std::map<std::string, std::vector<CrossCoreAllocEntry>> owners_by_id;
+  std::map<std::string, std::vector<CrossCoreAllocEntry>> remotes_by_id;
+  std::set<std::string> all_shared_ids;
+  std::unordered_map<const Function*, std::map<const Var*, std::vector<BaseMemRefRecord>>>
+      func_shared_memrefs;
+
+  for (const auto& [gv, func] : program->functions_) {
+    static_cast<void>(gv);
+    if (!func || !func->body_) continue;
+    auto meta_it = func_alloc_meta.find(func.get());
+    if (meta_it == func_alloc_meta.end()) continue;
+    const AllocMetadata& meta = meta_it->second;
+
+    std::set<const Var*> target_bases;
+    for (const Var* base : meta.remote_bases) {
+      if (meta.shared_ids.count(base) == 0) {
+        diagnostics.emplace_back(
+            DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+            "Function '" + func->name_ + "': remote allocation is missing a non-empty shared_id",
+            AllocSpanOr(meta, base, func->span_));
+      }
+    }
+    for (const auto& [base, shared_id] : meta.shared_ids) {
+      target_bases.insert(base);
+      all_shared_ids.insert(shared_id);
+
+      auto space_it = meta.alloc_spaces.find(base);
+      auto size_it = meta.alloc_sizes.find(base);
+      CrossCoreAllocEntry entry{
+          func,
+          base,
+          space_it != meta.alloc_spaces.end() ? space_it->second : MemorySpace::DDR,
+          space_it != meta.alloc_spaces.end(),
+          size_it != meta.alloc_sizes.end() ? size_it->second : 0,
+          size_it != meta.alloc_sizes.end(),
+          AllocSpanOr(meta, base, func->span_),
+      };
+      if (meta.remote_bases.count(base) > 0) {
+        remotes_by_id[shared_id].push_back(std::move(entry));
+      } else {
+        owners_by_id[shared_id].push_back(std::move(entry));
+      }
+    }
+
+    if (!target_bases.empty()) {
+      SharedMemRefCollector collector(target_bases);
+      collector.VisitStmt(func->body_);
+      func_shared_memrefs.emplace(func.get(), std::move(collector.by_base));
+    }
+  }
+
+  ReserveEndCache reserve_cache;
+  const std::vector<BaseMemRefRecord> empty_records;
+  auto records_for = [&](const CrossCoreAllocEntry& entry) -> const std::vector<BaseMemRefRecord>& {
+    auto fit = func_shared_memrefs.find(entry.func.get());
+    if (fit == func_shared_memrefs.end()) return empty_records;
+    auto bit = fit->second.find(entry.base);
+    return bit == fit->second.end() ? empty_records : bit->second;
+  };
+
+  for (const std::string& shared_id : all_shared_ids) {
+    const auto owners_it = owners_by_id.find(shared_id);
+    const auto remotes_it = remotes_by_id.find(shared_id);
+    const size_t owner_count = owners_it != owners_by_id.end() ? owners_it->second.size() : 0;
+    if (owner_count == 0) {
+      const Span span = (remotes_it != remotes_by_id.end() && !remotes_it->second.empty())
+                            ? remotes_it->second.front().span
+                            : Span::unknown();
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                               "Cross-core shared_id '" + shared_id + "' has no owner allocation", span);
+      continue;
+    }
+    if (owner_count > 1) {
+      std::string funcs;
+      for (size_t i = 0; i < owners_it->second.size(); ++i) {
+        if (i > 0) funcs += ", ";
+        funcs += "'" + owners_it->second[i].func->name_ + "'";
+      }
+      diagnostics.emplace_back(
+          DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+          "Cross-core shared_id '" + shared_id + "' has multiple owner allocations in " + funcs,
+          owners_it->second.front().span);
+      continue;
+    }
+
+    const CrossCoreAllocEntry& owner = owners_it->second.front();
+    if (!owner.has_space || !owner.has_size) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                               "Cross-core owner allocation (shared_id='" + shared_id + "') in '" +
+                                   owner.func->name_ + "' is missing constant space or positive size",
+                               owner.span);
+      continue;
+    }
+
+    const auto& owner_records = records_for(owner);
+    std::optional<uint64_t> owner_base;
+    bool owner_base_ambiguous = false;
+    std::optional<uint64_t> owner_slot_count;
+    for (const auto& rec : owner_records) {
+      if (!owner_slot_count.has_value()) owner_slot_count = rec.memref->slot_count_;
+      std::string err;
+      auto recovered = TryRecoverExactBaseAddr(rec.memref, owner.total_size, &err);
+      if (!err.empty()) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                 "Cross-core owner MemRef '" + rec.memref->name_hint_ + "' (shared_id='" +
+                                     shared_id + "') has invalid offset: " + err,
+                                 rec.span);
+        owner_base_ambiguous = true;
+        continue;
+      }
+      if (!recovered.has_value()) continue;
+      if (!owner_base.has_value()) {
+        owner_base = recovered;
+      } else if (*owner_base != *recovered) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                 "Cross-core owner MemRefs for shared_id '" + shared_id +
+                                     "' disagree on base address (" + std::to_string(*owner_base) + " vs " +
+                                     std::to_string(*recovered) + ")",
+                                 rec.span);
+        owner_base_ambiguous = true;
+      }
+    }
+
+    if (owner_base.has_value() && !owner_base_ambiguous) {
+      if (owner.space == MemorySpace::Mat && *owner_base % CrossCoreBaseAlignment(MemorySpace::Mat) != 0) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                 "Cross-core Mat owner allocation (shared_id='" + shared_id + "') in '" +
+                                     owner.func->name_ + "' has base address " + std::to_string(*owner_base) +
+                                     ", which is not aligned to " +
+                                     std::to_string(CrossCoreBaseAlignment(MemorySpace::Mat)) + " bytes",
+                                 owner.span);
+      }
+      for (const auto& rec : owner_records) {
+        CheckMemRefWithinBounds(rec.memref, rec.span, *owner_base, owner.total_size, shared_id, "owner",
+                                diagnostics);
+      }
+      CheckOwnerReservation(owner, shared_id, *owner_base, be, reserve_cache, diagnostics);
+    }
+    // Note: when every owner MemRef is a partial sub-offset view, owner_base
+    // cannot be recovered without original relative offsets, so owner/peer
+    // base-equality and reserve-overlap checks are conservatively skipped.
+
+    if (remotes_it == remotes_by_id.end() || remotes_it->second.empty()) {
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                               "Cross-core shared_id '" + shared_id + "' in owner '" + owner.func->name_ +
+                                   "' has no matching remote allocation",
+                               owner.span);
+      continue;
+    }
+    for (const CrossCoreAllocEntry& remote : remotes_it->second) {
+      bool metadata_ok = true;
+      if (!remote.has_space || remote.space != owner.space) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                 "Cross-core remote allocation (shared_id='" + shared_id + "') in '" +
+                                     remote.func->name_ + "' has memory space mismatch with owner in '" +
+                                     owner.func->name_ + "'",
+                                 remote.span);
+        metadata_ok = false;
+      }
+      if (!remote.has_size || remote.total_size != owner.total_size) {
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                 "Cross-core remote allocation (shared_id='" + shared_id + "') in '" +
+                                     remote.func->name_ + "' has total_size mismatch with owner in '" +
+                                     owner.func->name_ + "'",
+                                 remote.span);
+        metadata_ok = false;
+      }
+      if (!metadata_ok) continue;
+
+      for (const auto& rec : records_for(remote)) {
+        if (owner_slot_count.has_value() && rec.memref->slot_count_ != *owner_slot_count) {
+          diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                   "Cross-core remote MemRef '" + rec.memref->name_hint_ + "' (shared_id='" +
+                                       shared_id + "') has slot_count " +
+                                       std::to_string(rec.memref->slot_count_) + " but owner has " +
+                                       std::to_string(*owner_slot_count),
+                                   rec.span);
+          continue;
+        }
+        if (!owner_base.has_value() || owner_base_ambiguous) continue;
+        std::string err;
+        auto remote_base = TryRecoverExactBaseAddr(rec.memref, owner.total_size, &err);
+        if (!err.empty()) {
+          diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                   "Cross-core remote MemRef '" + rec.memref->name_hint_ + "' (shared_id='" +
+                                       shared_id + "') has invalid offset: " + err,
+                                   rec.span);
+          continue;
+        }
+        if (remote_base.has_value() && *remote_base != *owner_base) {
+          diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                   "Cross-core remote MemRef '" + rec.memref->name_hint_ + "' (shared_id='" +
+                                       shared_id + "') resolved base " + std::to_string(*remote_base) +
+                                       " does not match owner base " + std::to_string(*owner_base),
+                                   rec.span);
+        }
+        CheckMemRefWithinBounds(rec.memref, rec.span, *owner_base, owner.total_size, shared_id, "remote",
+                                diagnostics);
+      }
+    }
+  }
+}
+
+void VerifyGroupUnownedSpaces(const ProgramPtr& program,
+                              const std::unordered_map<const Function*, AllocMetadata>& func_alloc_meta,
+                              std::vector<Diagnostic>& diagnostics) {
+  auto check_callee = [&](const FunctionPtr& group_func, const std::string& callee_name) {
+    const FunctionPtr callee = program->GetFunction(callee_name);
+    if (!callee) return;
+    auto meta_it = func_alloc_meta.find(callee.get());
+    if (meta_it == func_alloc_meta.end()) return;
+    const AllocMetadata& meta = meta_it->second;
+    for (const auto& [base, space] : meta.alloc_spaces) {
+      if (!IsUnownedOnChipSpace(callee->func_type_, space) || meta.remote_bases.count(base) > 0) continue;
+      diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                               "Group '" + group_func->name_ + "' callee '" + callee->name_ + "' (" +
+                                   FunctionTypeToString(callee->func_type_) + ") contains non-remote " +
+                                   MemorySpaceToString(space) +
+                                   " tile.alloc; unowned SRAM must be marked is_remote=True",
+                               AllocSpanOr(meta, base, callee->span_));
+    }
+  };
+
+  for (const auto& [gv, func] : program->functions_) {
+    static_cast<void>(gv);
+    if (!func || func->func_type_ != FunctionType::Group || !func->body_) continue;
+    const GroupCalleeInfo callees = FindGroupCallees(func, program);
+    if (callees.aic_name.empty() || callees.aiv_name.empty()) continue;
+    check_callee(func, callees.aic_name);
+    check_callee(func, callees.aiv_name);
+  }
+}
 
 }  // namespace
 
@@ -764,12 +1410,39 @@ class AllocatedMemoryAddrPropertyVerifierImpl : public PropertyVerifier {
     if (!program) return;
 
     const backend::Backend* be = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
+    std::unordered_map<const Function*, AllocMetadata> func_alloc_meta;
+    bool has_cross_core_alloc = false;
 
     for (const auto& [gv, func] : program->functions_) {
+      static_cast<void>(gv);
       if (!func || !func->body_) continue;
 
-      AllocatedMemoryAddrVerifier verifier(diagnostics, func->body_);
+      AllocMetadataCollector meta_collector;
+      meta_collector.VisitStmt(func->body_);
+      if (!meta_collector.metadata.shared_ids.empty() || !meta_collector.metadata.remote_bases.empty()) {
+        has_cross_core_alloc = true;
+      }
+
+      std::set<const Var*> param_bases;
+      for (const auto& param : func->params_) {
+        if (auto mr = GetTypeMemRef(param->GetType()); mr && *mr && (*mr)->base_) {
+          param_bases.insert((*mr)->base_.get());
+        }
+      }
+      for (const auto& [base, space] : meta_collector.metadata.alloc_spaces) {
+        const auto owner = ForeignPrivateOwner(func->func_type_, space);
+        if (param_bases.count(base) > 0 || !owner) continue;
+        diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 2,
+                                 "Kernel '" + func->name_ + "' (" + FunctionTypeToString(func->func_type_) +
+                                     ") contains " + MemorySpaceToString(space) + " tile.alloc; " +
+                                     MemorySpaceToString(space) + " is private to " +
+                                     FunctionTypeToString(*owner) + " kernels",
+                                 AllocSpanOr(meta_collector.metadata, base, func->span_));
+      }
+
+      AllocatedMemoryAddrVerifier verifier(diagnostics, func->body_, meta_collector.metadata.remote_bases);
       verifier.VisitStmt(func->body_);
+      func_alloc_meta.emplace(func.get(), std::move(meta_collector.metadata));
 
       if (!be) continue;
 
@@ -801,6 +1474,11 @@ class AllocatedMemoryAddrPropertyVerifierImpl : public PropertyVerifier {
         diagnostics.emplace_back(DiagnosticSeverity::Error, "AllocatedMemoryAddr", 1, message, func->span_);
       }
     }
+
+    if (has_cross_core_alloc) {
+      VerifyCrossCoreAllocations(program, func_alloc_meta, be, diagnostics);
+    }
+    VerifyGroupUnownedSpaces(program, func_alloc_meta, diagnostics);
   }
 };
 

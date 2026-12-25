@@ -1464,7 +1464,7 @@ def test_acc_store_cache_policy_preserves_results(case_run, policy):
     case_run.assert_passed()
 
 
-def _direct_push(final: bool, *, bf16: bool):
+def _direct_push(final: bool, *, bf16: bool, with_bias: bool):
     dtype = pl.BF16 if bf16 else pl.FP32
 
     @pl.jit.incore(level=pl.Level.AIC)
@@ -1506,9 +1506,19 @@ def _direct_push(final: bool, *, bf16: bool):
         mailbox: pl.Tile[[32, 128], dtype, pl.MemRef("ub"), pl.Mem.Vec] = pl.tile.create(
             [32, 128], dtype, target_memory=pl.Mem.Vec
         )
-        pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3)
-        pl.tile.mark_remote_written(mailbox)
-        return pl.tile.store(mailbox, [pl.tile.get_subblock_idx() * 32, 0], out)
+        if with_bias:
+            # Only the owner has this larger private allocation. FIX must follow the owner's UB layout.
+            bias: pl.Tile[[32, 128], dtype, pl.MemRef("bias", slots=2)[0], pl.Mem.Vec] = pl.tile.full(
+                [32, 128], dtype=dtype, value=1.0
+            )
+            pl.system.wait_intra_block(4, pipe=pl.PipeType.V)
+            pl.tile.mark_remote_written(mailbox)
+            result = pl.tile.add(mailbox, bias)
+        else:
+            pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3)
+            pl.tile.mark_remote_written(mailbox)
+            result = mailbox
+        return pl.tile.store(result, [pl.tile.get_subblock_idx() * 32, 0], out)
 
     @pl.jit.incore(level=pl.Level.CORE_GROUP)
     def group(
@@ -1532,7 +1542,7 @@ def _direct_push(final: bool, *, bf16: bool):
     return main
 
 
-def _direct_push_case(final: bool, *, bf16: bool = False):
+def _direct_push_case(final: bool, *, bf16: bool = False, planner: MemoryPlanner | None = None):
     def build_inputs():
         a = torch.arange(1, 65, dtype=torch.bfloat16).reshape(64, 1).expand(64, 64).contiguous()
         b = torch.arange(1, 129, dtype=torch.bfloat16).expand(64, 128).contiguous()
@@ -1544,22 +1554,169 @@ def _direct_push_case(final: bool, *, bf16: bool = False):
         if bf16:
             # The two 32-row products differ, so swapping or broadcasting either lane fails.
             return product.bfloat16()
-        return product * 2 if final else product
+        result = product * 2 if final else product
+        return result + 1 if planner is not None else result
 
     name = "direct_bf16_selected_lane" if bf16 else ("direct_final" if final else "direct_column_fragments")
-    return st.case(
-        _direct_push(final, bf16=bf16),
+    case = st.case(
+        _direct_push(final, bf16=bf16, with_bias=planner is not None),
         inputs=build_inputs,
-        name=name,
+        name=f"{name}_bias_{planner.name}" if planner is not None else name,
         golden=golden,
         rtol=0,
         atol=0,
     )
+    if planner is None:
+        return case
+    return pytest.param(case, marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=False))
 
 
 @pytest.mark.platforms("a5")
-@st.cases(_direct_push_case(False), _direct_push_case(True), _direct_push_case(False, bf16=True))
+@st.cases(
+    _direct_push_case(False),
+    _direct_push_case(True),
+    _direct_push_case(False, bf16=True),
+    _direct_push_case(False, planner=MemoryPlanner.PYPTO),
+    _direct_push_case(False, planner=MemoryPlanner.DSA_RP),
+)
 def test_direct_tpush_to_aiv(case_run):
+    case_run.assert_passed()
+
+
+def _loop_carry_shared_ub():
+    @pl.jit.incore(level=pl.Level.AIC)
+    def produce(
+        a: pl.Tensor[[192, 64], pl.BF16],
+        b: pl.Tensor[[64, 128], pl.BF16],
+    ):
+        mailbox: pl.Tile[[32, 128], pl.FP32, pl.MemRef("loop_ub", slots=2)[0], pl.Mem.Vec] = pl.tile.create(
+            [32, 128], pl.FP32, target_memory=pl.Mem.Vec
+        )
+        right = pl.tile.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+        for step in pl.range(3):
+            left = pl.tile.load(a, [step * 64, 0], [64, 64], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(left, right)
+            if step > 0:
+                # Wait for both AIV lanes to finish the backedge copy out of loop_ub[0].
+                pl.system.wait_intra_block(5, pipe=pl.PipeType.FIX)
+                pl.system.wait_intra_block(21, pipe=pl.PipeType.FIX)
+            pl.tpush_to_aiv(acc, split=1, dst=mailbox)
+            pl.system.set_intra_block(4, pipe=pl.PipeType.FIX)
+            pl.system.set_intra_block(20, pipe=pl.PipeType.FIX)
+
+    @pl.jit.incore(level=pl.Level.AIV)
+    def consume(
+        seed_in: pl.Tensor[[64, 128], pl.FP32],
+        keep_in: pl.Tensor[[64, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[256, 128], pl.FP32]],
+    ):
+        pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
+        lane = pl.tile.get_subblock_idx()
+        # Larger private buffer (48 KiB > 32 KiB loop_ub) forces loop_ub to a non-zero UB base.
+        bias: pl.Tile[[32, 128], pl.FP32, pl.MemRef("bias", slots=3)[0], pl.Mem.Vec] = pl.tile.full(
+            [32, 128], dtype=pl.FP32, value=1.0
+        )
+        keep: pl.Tile[[32, 128], pl.FP32, pl.MemRef("loop_ub", slots=2)[1], pl.Mem.Vec] = pl.tile.load(
+            keep_in, [lane * 32, 0], [32, 128], target_memory=pl.Mem.Vec
+        )
+        seed = pl.tile.load(seed_in, [lane * 32, 0], [32, 128], target_memory=pl.Mem.Vec)
+        for step, (carry,) in pl.range(3, init_values=(seed,)):
+            pl.tile.store(pl.tile.add(carry, bias), [step * 64 + lane * 32, 0], out)
+            if step > 0:
+                pl.system.set_intra_block(5, pipe=pl.PipeType.V)
+            pl.system.wait_intra_block(4, pipe=pl.PipeType.V)
+            msg: pl.Tile[[32, 128], pl.FP32, pl.MemRef("loop_ub", slots=2)[0], pl.Mem.Vec] = pl.tile.create(
+                [32, 128], pl.FP32, target_memory=pl.Mem.Vec
+            )
+            pl.tile.mark_remote_written(msg)
+            final = pl.yield_(msg)
+        return pl.tile.store(pl.tile.add(final, keep), [192 + lane * 32, 0], out)
+
+    @pl.jit.incore(level=pl.Level.CORE_GROUP)
+    def group(
+        a: pl.Tensor[[192, 64], pl.BF16],
+        b: pl.Tensor[[64, 128], pl.BF16],
+        seed_in: pl.Tensor[[64, 128], pl.FP32],
+        keep_in: pl.Tensor[[64, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[256, 128], pl.FP32]],
+    ):
+        produce(a, b)
+        return consume(seed_in, keep_in, out)
+
+    @pl.jit(auto_scope=False)
+    def main(
+        a: pl.Tensor[[192, 64], pl.BF16],
+        b: pl.Tensor[[64, 128], pl.BF16],
+        seed_in: pl.Tensor[[64, 128], pl.FP32],
+        keep_in: pl.Tensor[[64, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[256, 128], pl.FP32]],
+    ):
+        with pl.spmd(1):
+            out = group(a, b, seed_in, keep_in, out)
+        return out
+
+    return main
+
+
+def _loop_carry_shared_ub_case(planner: MemoryPlanner):
+    def build_inputs():
+        # Distinct values per step, seed, and keep catch misbound slots, lost carries, or clobbered slot 1.
+        a = torch.cat(
+            [
+                ((torch.arange(1, 65, dtype=torch.float32) + step * 3) % 13 - 6)
+                .reshape(64, 1)
+                .expand(64, 64)
+                .to(torch.bfloat16)
+                for step in range(3)
+            ]
+        ).contiguous()
+        b = (
+            (torch.arange(1, 129, dtype=torch.float32) % 9 - 4)
+            .expand(64, 128)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
+        seed_in = (torch.arange(64 * 128, dtype=torch.float32).reshape(64, 128) % 17 - 8).contiguous()
+        keep_in = (torch.arange(64 * 128, dtype=torch.float32).reshape(64, 128) % 11 + 5).contiguous()
+        return {
+            "a": a,
+            "b": b,
+            "seed_in": seed_in,
+            "keep_in": keep_in,
+            "out": torch.zeros(256, 128, dtype=torch.float32),
+        }
+
+    def golden(tensors):
+        a = tensors["a"].float()
+        b = tensors["b"].float()
+        products = [a[step * 64 : (step + 1) * 64] @ b for step in range(3)]
+        return torch.cat(
+            [
+                tensors["seed_in"] + 1.0,
+                products[0] + 1.0,
+                products[1] + 1.0,
+                products[2] + tensors["keep_in"],
+            ]
+        )
+
+    case = st.case(
+        _loop_carry_shared_ub(),
+        inputs=build_inputs,
+        name=f"loop_carry_shared_ub_{planner.name}",
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
+    return pytest.param(case, marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=False))
+
+
+@pytest.mark.platforms("a5")
+@st.cases(
+    _loop_carry_shared_ub_case(MemoryPlanner.PYPTO),
+    _loop_carry_shared_ub_case(MemoryPlanner.DSA_RP),
+)
+def test_direct_tpush_loop_carry_shared_ub(case_run):
+    """Loop-carried reads of a 2-slot shared UB keep slot 0 aligned with AIC and slot 1 intact."""
     case_run.assert_passed()
 
 

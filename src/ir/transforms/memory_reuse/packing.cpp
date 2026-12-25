@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_valid_analysis.h"
+#include "pypto/ir/transforms/utils/cross_core_memref_utils.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memory_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
@@ -239,7 +240,7 @@ ReuseMap IdentifyReuseOpportunities(
     const std::map<const Var*, std::vector<std::pair<int32_t, int32_t>>>& pipeline_membership,
     const std::set<const Var*>& pipeline_load_tiles, const std::set<const Var*>& subrange_unsafe_groups,
     const std::map<MemorySpace, uint64_t>& reserved_end_by_space, const std::set<const Var*>& pinned_bases,
-    const FunctionPtr& func, std::vector<Diagnostic>* out_hints) {
+    const FunctionPtr& func, std::vector<Diagnostic>* out_hints, const std::set<const Var*>& remote_bases) {
   ReuseMap reuse_map;
   // Green builds need no provenance walk. A diagnostic constructs this index
   // once for the function and reuses it across spaces/groups: O(N log N).
@@ -272,6 +273,15 @@ ReuseMap IdentifyReuseOpportunities(
       if (!lifetimes[i].variable) continue;
       auto memref = GetTypeMemRef(lifetimes[i].variable->GetType());
       is_pinned[i] = memref.has_value() && (*memref)->base_ && pinned_bases.count((*memref)->base_.get()) > 0;
+    }
+  }
+  // Remote cross-core proxy buffers alias the peer core's physical SRAM; resolve
+  // once so both pipeline-depth accounting and local packing skip them.
+  std::vector<bool> is_remote(lifetimes.size(), false);
+  if (!remote_bases.empty()) {
+    for (size_t i = 0; i < lifetimes.size(); ++i) {
+      const Var* base = TileMemRefBase(lifetimes[i].variable);
+      is_remote[i] = base != nullptr && remote_bases.count(base) > 0;
     }
   }
 
@@ -493,7 +503,9 @@ ReuseMap IdentifyReuseOpportunities(
   {
     const backend::Backend* be = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
     std::map<std::pair<MemorySpace, int32_t>, std::set<int32_t>> group_stages;
-    for (const auto& iv : lifetimes) {
+    for (size_t i = 0; i < lifetimes.size(); ++i) {
+      if (is_remote[i]) continue;
+      const auto& iv = lifetimes[i];
       auto it = pipeline_membership.find(iv.variable.get());
       if (it == pipeline_membership.end()) continue;
       for (const auto& [g, st] : it->second) {
@@ -590,8 +602,11 @@ ReuseMap IdentifyReuseOpportunities(
   };
 
   // Group interval indices by memory space — reuse only happens within a space.
+  // Skip remote cross-core proxy buffers so they are neither packed with nor
+  // charged to this core's local SRAM capacity.
   std::map<MemorySpace, std::vector<size_t>> by_space;
   for (size_t i = 0; i < lifetimes.size(); ++i) {
+    if (is_remote[i]) continue;
     by_space[lifetimes[i].memory_space].push_back(i);
   }
 
@@ -600,6 +615,14 @@ ReuseMap IdentifyReuseOpportunities(
   auto alloc_policy = pack_be ? pack_be->CreateMemoryAllocatorPolicy() : nullptr;
 
   const auto mx_bases = func ? memref_collectors::CollectMxFp8Bases(func->body_) : std::set<const Var*>{};
+  const auto shared_mat_owner_bases = func ? CollectSharedMatOwnerBases(func->body_) : std::set<const Var*>{};
+  auto base_alignment = [&](const Var* base) {
+    uint64_t align = mx_bases.count(base) ? kMxFp8OperandAlignment : uint64_t{1};
+    if (shared_mat_owner_bases.count(base) != 0) {
+      align = std::max(align, CrossCoreBaseAlignment(MemorySpace::Mat));
+    }
+    return align;
+  };
   for (auto& [space_binding, indices_binding] : by_space) {
     // Each space starts with the original predicate, independently of whether
     // an earlier space needed and accepted the retired-scratch retry.
@@ -689,7 +712,7 @@ ReuseMap IdentifyReuseOpportunities(
           continue;
         }
         const auto& cand = lifetimes[idx];
-        const uint64_t alignment = mx_bases.count(base) ? kMxFp8OperandAlignment : 1;
+        const uint64_t alignment = base_alignment(base);
         auto align_offset = [&](uint64_t offset) {
           return alloc_policy->AlignAddress((offset + alignment - 1) & ~(alignment - 1), space);
         };
@@ -782,11 +805,12 @@ ReuseMap IdentifyReuseOpportunities(
       auto footprint = [&](const std::vector<PackedBuffer>& bufs) {
         SpaceFootprint fp(space, *alloc_policy, reserved_start);
         auto key = [&](const PackedBuffer& buf) {
-          const bool mx_fp8 =
-              std::any_of(buf.members.begin(), buf.members.end(), [&](const PackedMember& member) {
-                return mx_bases.count(TileMemRefBase(lifetimes[member.interval_index].variable)) != 0;
-              });
-          return std::make_pair(mx_fp8 ? kMxFp8OperandAlignment : uint64_t{1}, buf.capacity);
+          uint64_t align = 1;
+          for (const PackedMember& member : buf.members) {
+            align =
+                std::max(align, base_alignment(TileMemRefBase(lifetimes[member.interval_index].variable)));
+          }
+          return std::make_pair(align, buf.capacity);
         };
         for (const auto& placement : SpaceFootprint::OrderBuffers(bufs, key)) {
           (void)fp.OpenBuffer(placement.size, placement.alignment);
@@ -1060,7 +1084,8 @@ StmtPtr ApplyMemRefSharing(const StmtPtr& stmt, const ReuseMap& reuse_map,
             auto target_offset = AddByteOffsets(source_memref->byte_offset_, placement_expr);
             auto rebased_offset = AddByteOffsets(target_offset, relative);
             return std::make_shared<MemRef>(source_memref->base_, rebased_offset, old->size_, old->span_,
-                                            slot->is_pinned_, slot->slot_count_, slot->slot_index_);
+                                            slot->is_pinned_, slot->slot_count_, slot->slot_index_,
+                                            slot->declared_space_, slot->scope_, slot->slot_bytes_);
           }
           const __int128 wide_rel = static_cast<__int128>(old_off->value_) - curr_off->value_;
           const __int128 wide_placement = placement.byte_offset;
@@ -1079,7 +1104,8 @@ StmtPtr ApplyMemRefSharing(const StmtPtr& stmt, const ReuseMap& reuse_map,
           auto rel_expr = std::make_shared<ConstInt>(placed_rel, DataType::INDEX, Span::unknown());
           return std::make_shared<MemRef>(source_memref->base_,
                                           AddByteOffsets(source_memref->byte_offset_, rel_expr), old->size_,
-                                          old->span_, slot->is_pinned_, slot->slot_count_, slot->slot_index_);
+                                          old->span_, slot->is_pinned_, slot->slot_count_, slot->slot_index_,
+                                          slot->declared_space_, slot->scope_, slot->slot_bytes_);
         };
 
         // Rebase the representative through the same path as every member of

@@ -39,6 +39,8 @@ def alloc(
     size: int,
     *,
     pinned: bool = False,
+    shared_id: str | None = None,
+    is_remote: bool = False,
 ) -> Ptr:
     """Stub for the internal ``tile.alloc`` IR operation.
 
@@ -57,6 +59,12 @@ def alloc(
         pinned: True when the author declared this allocation via a
             one-argument ``pl.MemRef(...)``. PyPTO memory planners then keep
             its membership isolated from other allocations.
+        shared_id: Cross-core allocation identifier (``"<group>::<base>"``)
+            linking an owner's ``tile.alloc`` with peer cores' remote proxy
+            allocs inside a ``pl.group``. ``None`` for ordinary allocations.
+        is_remote: True when this alloc is a proxy aliasing a peer core's
+            physical SRAM (matched via ``shared_id``) rather than reserving
+            local memory.
 
     Returns:
         Opaque ``Ptr`` sentinel (unused at runtime — the parser intercepts the

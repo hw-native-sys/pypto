@@ -1319,6 +1319,10 @@ void BindIR(nb::module_& m) {
                     "Create an iteration argument with initial value");
   BindFields<IterArg>(iterarg_class);
 
+  nb::enum_<MemRefScope>(ir, "MemRefScope", "Ownership scope of a declared MemRef allocation")
+      .value("Local", MemRefScope::kLocal, "Private to a single kernel (default)")
+      .value("Group", MemRefScope::kGroup, "Shared across sibling kernels inside a pl.group");
+
   // MemRef - now inherits from Var (first-class expression)
   auto memref_class =
       nb::class_<MemRef, Var>(ir, "MemRef", "Memory reference variable for shaped types (inherits from Var)");
@@ -1326,24 +1330,31 @@ void BindIR(nb::module_& m) {
       .def(
           "__init__",
           [](MemRef* self, const VarPtr& base, int64_t byte_offset, uint64_t size, const Span& span,
-             bool is_pinned, uint64_t slots, const std::optional<ExprPtr>& slot) {
+             bool is_pinned, uint64_t slots, const std::optional<ExprPtr>& slot,
+             const std::optional<MemorySpace>& declared_space, MemRefScope scope, uint64_t slot_bytes) {
             CheckSlotCount(slots);
-            new (self) MemRef(base, byte_offset, size, span, is_pinned, slots, slot);
+            new (self) MemRef(base, byte_offset, size, span, is_pinned, slots, slot, declared_space, scope,
+                              slot_bytes);
           },
           nb::arg("base"), nb::arg("byte_offset"), nb::arg("size"), nb::arg("span") = Span::unknown(),
           nb::arg("is_pinned") = false, nb::arg("slots") = 1, nb::arg("slot") = nb::none(),
+          nb::arg("declared_space") = nb::none(), nb::arg("scope") = MemRefScope::kLocal,
+          nb::arg("slot_bytes") = 0,
           "Create a memory reference with base Ptr, integer byte_offset, and size. Set is_pinned for an "
           "author-declared allocation whose size the parser leaves for InitMemRef to derive; slots/slot "
           "select one slot of a multi-slot declaration")
       .def(
           "__init__",
           [](MemRef* self, const VarPtr& base, const ExprPtr& byte_offset, uint64_t size, const Span& span,
-             uint64_t slots, const std::optional<ExprPtr>& slot) {
+             uint64_t slots, const std::optional<ExprPtr>& slot,
+             const std::optional<MemorySpace>& declared_space, MemRefScope scope, uint64_t slot_bytes) {
             CheckSlotCount(slots);
-            new (self) MemRef(base, byte_offset, size, span, /*is_pinned=*/false, slots, slot);
+            new (self) MemRef(base, byte_offset, size, span, /*is_pinned=*/false, slots, slot, declared_space,
+                              scope, slot_bytes);
           },
           nb::arg("base"), nb::arg("byte_offset"), nb::arg("size"), nb::arg("span") = Span::unknown(),
-          nb::arg("slots") = 1, nb::arg("slot") = nb::none(),
+          nb::arg("slots") = 1, nb::arg("slot") = nb::none(), nb::arg("declared_space") = nb::none(),
+          nb::arg("scope") = MemRefScope::kLocal, nb::arg("slot_bytes") = 0,
           "Create a memory reference with base Ptr, byte_offset expression, and size. slots/slot record "
           "which slot of a multi-slot allocation this is, which outlives InitMemRef resolving the index "
           "into the offset")
@@ -1354,6 +1365,13 @@ void BindIR(nb::module_& m) {
       .def_ro("slot_index_", &MemRef::slot_index_,
               "Which slot of the declared allocation this MemRef denotes, as an Expr (None when "
               "unsubscripted); may be a runtime value")
+      .def_ro("declared_space_", &MemRef::declared_space_,
+              "Optional explicit on-chip MemorySpace declared on pl.MemRef (None when inferred)")
+      .def_ro("scope_", &MemRef::scope_,
+              "Ownership scope of this allocation (MemRefScope.Local or MemRefScope.Group)")
+      .def_ro(
+          "slot_bytes_", &MemRef::slot_bytes_,
+          "Optional explicit fixed slot capacity in bytes before alignment rounding (0 means auto-inferred)")
       // Declaration forms. Both leave size and address for InitMemRef to derive
       // and are distinguished from the three-argument form purely by arity.
       //
@@ -1363,28 +1381,33 @@ void BindIR(nb::module_& m) {
       // named forms can produce, since the parser rejects an empty literal.
       .def(
           "__init__",
-          [](MemRef* self, const Span& span, uint64_t slots) {
+          [](MemRef* self, const Span& span, uint64_t slots, const std::optional<MemorySpace>& declared_space,
+             MemRefScope scope, uint64_t slot_bytes) {
             CheckSlotCount(slots);
             auto base = std::make_shared<Var>("", GetPtrType(), Span::unknown());
             new (self) MemRef(base, static_cast<int64_t>(0), static_cast<uint64_t>(0), span,
-                              /*is_pinned=*/true, slots);
+                              /*is_pinned=*/true, slots, std::nullopt, declared_space, scope, slot_bytes);
           },
           // `slots` goes AFTER `span`: `span` was the first positional parameter
           // before slots existed, so putting slots first would break
           // `pl.MemRef(span)`. `slots` is written as a keyword either way.
-          nb::arg("span") = Span::unknown(), nb::arg("slots") = 1,
+          nb::arg("span") = Span::unknown(), nb::arg("slots") = 1, nb::arg("declared_space") = nb::none(),
+          nb::arg("scope") = MemRefScope::kLocal, nb::arg("slot_bytes") = 0,
           "Declare an allocation of your own, named after the variable it is bound to. Size and "
           "address are left for InitMemRef to derive, and nothing else is ever packed into it. Pass "
           "slots=N for N equally-sized slots, selected by subscript in the tile annotation")
       .def(
           "__init__",
-          [](MemRef* self, const std::string& name, const Span& span, uint64_t slots) {
+          [](MemRef* self, const std::string& name, const Span& span, uint64_t slots,
+             const std::optional<MemorySpace>& declared_space, MemRefScope scope, uint64_t slot_bytes) {
             CheckSlotCount(slots);
             auto base = std::make_shared<Var>(name, GetPtrType(), Span::unknown());
             new (self) MemRef(base, static_cast<int64_t>(0), static_cast<uint64_t>(0), span,
-                              /*is_pinned=*/true, slots);
+                              /*is_pinned=*/true, slots, std::nullopt, declared_space, scope, slot_bytes);
           },
           nb::arg("name"), nb::arg("span") = Span::unknown(), nb::arg("slots") = 1,
+          nb::arg("declared_space") = nb::none(), nb::arg("scope") = MemRefScope::kLocal,
+          nb::arg("slot_bytes") = 0,
           "Declare an allocation of your own under an explicit name, overriding the variable name")
       // `decl[k]` selects one slot. The result is the same declaration — same base
       // Ptr, so the slots share one allocation — differing only in slot_index_.
@@ -1399,19 +1422,25 @@ void BindIR(nb::module_& m) {
             auto index =
                 std::make_shared<ConstInt>(static_cast<int64_t>(slot), DataType::INDEX, Span::unknown());
             return std::make_shared<MemRef>(self.base_, self.byte_offset_, self.size_, self.span_,
-                                            self.is_pinned_, self.slot_count_, std::move(index));
+                                            self.is_pinned_, self.slot_count_, std::move(index),
+                                            self.declared_space_, self.scope_, self.slot_bytes_);
           },
           nb::arg("slot"), "Select one slot of a multi-slot declared allocation by constant index")
       // String base constructor: MemRef("base_name", byte_offset, size) — for forward references
       // in printed IR where the base Ptr variable appears in annotations before its alloc statement
       .def(
           "__init__",
-          [](MemRef* self, const std::string& base_name, int64_t byte_offset, uint64_t size,
-             const Span& span) {
+          [](MemRef* self, const std::string& base_name, int64_t byte_offset, uint64_t size, const Span& span,
+             uint64_t slots, const std::optional<ExprPtr>& slot,
+             const std::optional<MemorySpace>& declared_space, MemRefScope scope, uint64_t slot_bytes) {
+            CheckSlotCount(slots);
             auto base = std::make_shared<Var>(base_name, GetPtrType(), Span::unknown());
-            new (self) MemRef(base, byte_offset, size, span);
+            new (self) MemRef(base, byte_offset, size, span, /*is_pinned=*/false, slots, slot, declared_space,
+                              scope, slot_bytes);
           },
           nb::arg("base"), nb::arg("byte_offset"), nb::arg("size"), nb::arg("span") = Span::unknown(),
+          nb::arg("slots") = 1, nb::arg("slot") = nb::none(), nb::arg("declared_space") = nb::none(),
+          nb::arg("scope") = MemRefScope::kLocal, nb::arg("slot_bytes") = 0,
           "Create a memory reference from base name string, integer byte_offset, and size")
       // Legacy constructor: MemRef(MemorySpace, addr_expr, size, id) → auto-creates base Ptr
       .def(

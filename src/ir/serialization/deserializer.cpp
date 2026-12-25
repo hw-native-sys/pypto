@@ -237,6 +237,9 @@ class IRDeserializer::Impl : public detail::DeserializerContext {
     // declaration and every compiler allocation mean.
     uint64_t slot_count = 1;
     std::optional<ExprPtr> slot_index = std::nullopt;
+    std::optional<MemorySpace> declared_space = std::nullopt;
+    MemRefScope scope = MemRefScope::kLocal;
+    uint64_t slot_bytes = 0;
     bool has_base = false;
     bool has_byte_offset = false;
     bool has_size = false;
@@ -267,6 +270,20 @@ class IRDeserializer::Impl : public detail::DeserializerContext {
         if (!p->val.is_nil()) {
           slot_index = std::static_pointer_cast<const Expr>(DeserializeNode(p->val, zone));
         }
+      } else if (key == "declared_space") {
+        if (!p->val.is_nil()) {
+          std::string space_str;
+          p->val.convert(space_str);
+          declared_space = StringToMemorySpace(space_str);
+        }
+      } else if (key == "scope") {
+        if (!p->val.is_nil()) {
+          std::string scope_str;
+          p->val.convert(scope_str);
+          scope = StringToMemRefScope(scope_str);
+        }
+      } else if (key == "slot_bytes") {
+        p->val.convert(slot_bytes);
       }
     }
 
@@ -292,7 +309,7 @@ class IRDeserializer::Impl : public detail::DeserializerContext {
       base = interned;
     }
     return std::make_shared<MemRef>(base, byte_offset, size, Span::unknown(), is_pinned, slot_count,
-                                    std::move(slot_index));
+                                    std::move(slot_index), declared_space, scope, slot_bytes);
   }
 
   std::optional<TileView> DeserializeTileView(const msgpack::object& obj, msgpack::zone& zone) {

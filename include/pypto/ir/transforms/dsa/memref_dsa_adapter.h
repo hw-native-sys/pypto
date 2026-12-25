@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_DSA_MEMREF_DSA_ADAPTER_H_
 
 #include <cstdint>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -72,7 +73,7 @@ struct PreparedProblem {
 [[nodiscard]] std::vector<std::pair<const MemRef*, MemRefPtr>> BuildMemRefReplacements(
     const PreparedProblem& prepared, const dsa::DsaSolution& solution,
     const std::vector<MemRefWithSpace>& memrefs, const MemoryAllocatorPolicy& policy,
-    const RelativeMemRefOffsets& relative_offsets);
+    const RelativeMemRefOffsets& relative_offsets, std::map<const Var*, uint64_t>* out_base_addrs = nullptr);
 
 }  // namespace dsa_adapter
 }  // namespace ir

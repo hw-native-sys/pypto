@@ -1948,6 +1948,14 @@ REGISTER_OP("tile.alloc")
     // author wrote it: they neither pack other tiles into it nor move its
     // tiles elsewhere.
     .set_attr<bool>("pinned")
+    // `shared_id` links an owner's `tile.alloc` and peer cores' remote proxy
+    // `tile.alloc` for the same group-scoped MemRef (`<group>::<base>`).
+    // Omitted on ordinary allocations.
+    .set_attr<std::string>("shared_id")
+    // `is_remote` marks a proxy `tile.alloc` that aliases a peer core's physical
+    // SRAM (resolved via `shared_id`) rather than allocating local memory.
+    // Omitted on ordinary allocations.
+    .set_attr<bool>("is_remote")
     .no_memory_spec()
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
