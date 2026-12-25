@@ -29,7 +29,9 @@ from pypto.ir.op.system_ops import (
     aic_initialize_pipe,
     aiv_initialize_pipe,
     barrier,
+    ctrl_free,
     fence,
+    initialize_ctrl_pipe,
     sync_dst,
     sync_src,
 )
@@ -74,6 +76,10 @@ __all__ = [
     "tpop_from_aiv",
     "aic_initialize_pipe",
     "aiv_initialize_pipe",
+    "initialize_ctrl_pipe",
+    "ctrl_push",
+    "ctrl_pop",
+    "ctrl_free",
     "reserve_buffer",
     "import_peer_buffer",
     "tfree_to_aic",
@@ -212,6 +218,16 @@ def sync_wait(
     event_expr = event_id.unwrap() if isinstance(event_id, Scalar) else event_id
     kernel = _kernel_or_none(core_type, "sync_wait")
     return _ir_ops.sync_wait(event_expr, pipe=pipe, core_type=kernel, span=span)
+
+
+def ctrl_push(value: Scalar | Expr, *, id: int = 0, span: Span | None = None) -> Call:
+    """Publish one UINT32 to the A5 SSBUF control FIFO."""
+    return _ir_ops.ctrl_push(value.unwrap() if isinstance(value, Scalar) else value, id=id, span=span)
+
+
+def ctrl_pop(*, id: int = 0, span: Span | None = None) -> Scalar:
+    """Read one UINT32 from SSBUF. Call ctrl_free once after consuming it."""
+    return Scalar(DataType.UINT32, _ir_ops.ctrl_pop(id=id, span=span))
 
 
 def set_intra_block(

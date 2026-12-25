@@ -29,6 +29,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
@@ -53,6 +54,7 @@ void CrossCoreEmitter::Reset() {
   gm_slot_buffer_region_by_pipe_.clear();
   fifo_entries_.clear();
   global_entry_pipes_.clear();
+  ctrl_pipes_.clear();
   c2v_payload_dtypes_.clear();
   c2v_byte_quant_pipes_.clear();
 }
@@ -194,6 +196,21 @@ bool CrossCoreEmitter::IsFifoEntryView(const std::string& view) const {
 }
 
 bool CrossCoreEmitter::HasFifoEntries() const { return !fifo_entries_.empty(); }
+
+std::string CrossCoreEmitter::ResolveCtrlPipe(const ir::CallPtr& op) {
+  const int id = op->GetKwarg<int>("id", 0);
+  if (ir::IsOp(op, "system.initialize_ctrl_pipe")) {
+    CtrlPipe pipe{cg_.NewNamedTemp("ctrl_pipe"), op->GetKwarg<int>("dir_mask") == 8};
+    CHECK_SPAN(ctrl_pipes_.emplace(id, pipe).second, op->span_) << "Duplicate control pipe id " << id;
+    return pipe.ssa;
+  }
+  const auto it = ctrl_pipes_.find(id);
+  CHECK_SPAN(it != ctrl_pipes_.end(), op->span_) << "Missing initialize_ctrl_pipe for id " << id;
+  const bool requires_cube = ir::IsOp(op, "system.ctrl_push") == it->second.cube_producer;
+  CHECK_SPAN(requires_cube ? cg_.IsAICFunction() : cg_.IsAIVFunction(), op->span_)
+      << op->op_->name_ << " requires the " << (requires_cube ? "AIC" : "AIV") << " endpoint";
+  return it->second.ssa;
+}
 
 void CrossCoreEmitter::RegisterGlobalEntryPipe(int id, const ir::CallPtr& init) {
   global_entry_pipes_[id] = init;

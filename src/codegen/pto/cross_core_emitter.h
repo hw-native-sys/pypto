@@ -44,6 +44,7 @@ class CrossCoreEmitter {
   void CheckFifoEntry(const ir::CallPtr& op, const std::string& ssa, bool producer) const;
   [[nodiscard]] bool IsFifoEntryView(const std::string& view) const;
   [[nodiscard]] bool HasFifoEntries() const;
+  [[nodiscard]] std::string ResolveCtrlPipe(const ir::CallPtr& op);
   void RegisterGlobalEntryPipe(int id, const ir::CallPtr& init);
   [[nodiscard]] ir::CallPtr GetGlobalEntryPipe(int id) const;
 
@@ -99,6 +100,11 @@ class CrossCoreEmitter {
     bool producer;
   };
   std::map<std::string, FifoEntry> fifo_entries_;
+  struct CtrlPipe {
+    std::string ssa;
+    bool cube_producer;
+  };
+  std::map<int, CtrlPipe> ctrl_pipes_;
   std::map<int, ir::CallPtr> global_entry_pipes_;
   std::map<int, DataType> c2v_payload_dtypes_;
   std::set<int> c2v_byte_quant_pipes_;

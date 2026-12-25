@@ -1846,6 +1846,10 @@ bool PTOCodegen::IsFifoEntry(const VarPtr& var) const {
   return cross_core_emitter_->IsFifoEntryView(TryGetTensorView(var));
 }
 
+std::string PTOCodegen::ResolveCtrlPipe(const ir::CallPtr& op) {
+  return cross_core_emitter_->ResolveCtrlPipe(op);
+}
+
 void PTOCodegen::RegisterGlobalEntryPipe(int id, const ir::CallPtr& init) {
   cross_core_emitter_->RegisterGlobalEntryPipe(id, init);
 }

@@ -389,6 +389,8 @@ class PTOCodegen : public CodegenBase {
                          bool producer);
   void CheckFifoEntry(const ir::CallPtr& op, const std::string& ssa, bool producer) const;
   [[nodiscard]] bool IsFifoEntry(const ir::VarPtr& var) const;
+  // Bind an SSBUF initializer or resolve a control transfer in this function.
+  [[nodiscard]] std::string ResolveCtrlPipe(const ir::CallPtr& op);
   void RegisterGlobalEntryPipe(int id, const ir::CallPtr& init);
   [[nodiscard]] ir::CallPtr GetGlobalEntryPipe(int id) const;
   /// Record the base pointer SSA for a tensor var (keyed by Var, like tensor_to_view).

@@ -113,6 +113,26 @@ TypePtr DeduceInitializePipeType(const std::vector<ExprPtr>& args,
   return GetUnknownType();
 }
 
+TypePtr DeduceCtrlPipeType(const std::vector<ExprPtr>& args,
+                           const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  CHECK(args.empty()) << "initialize_ctrl_pipe takes only static attributes";
+  CHECK(GetIntKwarg(kwargs, "id", 0) >= 0) << "control pipe id must be non-negative";
+  const int dir = GetIntKwarg(kwargs, "dir_mask", 0);
+  const int mask = GetIntKwarg(kwargs, "aiv_mask", 0);
+  const int base = GetIntKwarg(kwargs, "ssbuf_base", -1);
+  const int flag = GetIntKwarg(kwargs, "flag_base", -1);
+  const auto merge = GetKwargOr<std::string>(kwargs, "merge", "");
+  CHECK(dir == 4 || dir == 8) << "control dir_mask must be 4 (V2C) or 8 (C2V)";
+  CHECK(mask >= 1 && mask <= 3) << "aiv_mask must select AIV0, AIV1 or both";
+  CHECK(base >= 0 && base % 4 == 0) << "ssbuf_base must be non-negative and 4-byte aligned";
+  CHECK(flag >= 0 && flag <= 14) << "flag_base must reserve two events in [0, 15]";
+  CHECK(GetIntKwarg(kwargs, "slot_num", 0) > 0) << "slot_num must be positive";
+  CHECK(merge == "none" || merge == "or" || merge == "and") << "invalid control merge mode";
+  CHECK(dir != 4 || mask != 3 || merge != "none") << "raw V2C requires exactly one active AIV";
+  CHECK(dir != 8 || merge == "none") << "C2V broadcasts require merge=none";
+  return GetUnknownType();
+}
+
 TypePtr DeduceQuantConfigType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs, bool vector) {
   CHECK(args.size() == 1) << "set_quant requires exactly one operand";
@@ -277,6 +297,49 @@ REGISTER_OP("system.sync_wait")
     .f_deduce_type([](const auto& args, const auto& kwargs) {
       return DeduceCrossCoreSyncType(args, kwargs, "system.sync_wait", false);
     });
+
+REGISTER_OP("system.initialize_ctrl_pipe")
+    .set_description("Initialize an A5 SSBUF control FIFO")
+    .set_op_category("CrossCoreOp")
+    .no_argument()
+    .set_attr<int>("id")
+    .set_attr<int>("dir_mask")
+    .set_attr<int>("slot_num")
+    .set_attr<int>("flag_base")
+    .set_attr<int>("ssbuf_base")
+    .set_attr<int>("aiv_mask")
+    .set_attr<std::string>("merge")
+    .f_deduce_type(DeduceCtrlPipeType);
+
+REGISTER_OP("system.ctrl_push")
+    .set_description("Publish a UINT32 control message")
+    .set_op_category("CrossCoreOp")
+    .add_argument("value", "UINT32 scalar")
+    .set_attr<int>("id")
+    .f_deduce_type([](const auto& args, const auto& kwargs) {
+      CHECK(args.size() == 1) << "ctrl_push requires one scalar";
+      const auto scalar = As<ScalarType>(args[0]->GetType());
+      CHECK_SPAN(scalar && scalar->dtype_ == DataType::UINT32, args[0]->span_)
+          << "ctrl_push requires a UINT32 scalar";
+      return GetUnknownType();
+    });
+
+REGISTER_OP("system.ctrl_pop")
+    .set_description("Acquire a UINT32 control message")
+    .set_op_category("CrossCoreOp")
+    .no_argument()
+    .set_attr<int>("id")
+    .f_deduce_type([](const auto& args, const auto& kwargs) {
+      CHECK(args.empty()) << "ctrl_pop takes no operands";
+      return std::make_shared<ScalarType>(DataType::UINT32);
+    });
+
+REGISTER_OP("system.ctrl_free")
+    .set_description("Release the oldest acquired control slot")
+    .set_op_category("CrossCoreOp")
+    .no_argument()
+    .set_attr<int>("id")
+    .f_deduce_type(DeduceUnknownType);
 
 REGISTER_OP("system.set_intra_block")
     .set_description("Set a named intra-block synchronization event")

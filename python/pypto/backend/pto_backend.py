@@ -2301,11 +2301,36 @@ def _group_memory_planner(
     return default
 
 
+def _check_ctrl_pipe_peers(members: list[_ir_core.Function]) -> None:
+    """Require matching control protocols on the two sides of a mixed group."""
+    init = frozenset({_ir_core.get_op("system.initialize_ctrl_pipe").name})
+    peers: dict[int, dict[_ir_core.FunctionType, dict]] = {}
+
+    def collect(op: _ir_core.Call) -> bool:
+        config = dict(op.kwargs)
+        pipe_id = config.pop("id", 0)
+        sides = peers.setdefault(pipe_id, {})
+        if member.func_type in sides:
+            raise ValueError(f"Duplicate control pipe id {pipe_id} at {op.span}")
+        sides[member.func_type] = config
+        return False
+
+    for member in members:
+        _function_uses_ops(member, init, collect)
+    for pipe_id, sides in peers.items():
+        if set(sides) != {_ir_core.FunctionType.AIC, _ir_core.FunctionType.AIV}:
+            raise ValueError(f"Control pipe {pipe_id} requires both AIC and AIV endpoints")
+        if sides[_ir_core.FunctionType.AIC] != sides[_ir_core.FunctionType.AIV]:
+            raise ValueError(f"Control pipe {pipe_id} has mismatched AIC and AIV settings")
+
+
 def _check_reserved_mat_events(members: list[_ir_core.Function], cpp: str) -> None:
     """Check static intra-block events against the flag bases assigned by PTOAS."""
     if "TPipe<" not in cpp:
         return
-    bindings = frozenset({_ir_core.get_op("tile.bind_reserved_mat").name})
+    bindings = frozenset(
+        _ir_core.get_op(name).name for name in ("tile.bind_reserved_mat", "system.initialize_ctrl_pipe")
+    )
     if not any(_function_uses_ops(func, bindings) for func in members):
         return
 
@@ -2313,7 +2338,7 @@ def _check_reserved_mat_events(members: list[_ir_core.Function], cpp: str) -> No
     # and ordinary intra-core set_flag/wait_flag, which have a separate namespace.
     flags: dict[int, int] = {}
     for base, direction in re.findall(
-        r"^\s*auto \w+ = TPipe<(\d+),\s*Direction::DIR_(C2V|V2C|BOTH),", cpp, re.MULTILINE
+        r"^\s*auto \w+ = TPipe<(\d+),\s*Direction::DIR_(C2V|V2C|BOTH|C2V_CTRL|V2C_CTRL),", cpp, re.MULTILINE
     ):
         start = int(base)
         for event in range(start, start + (4 if direction == "BOTH" else 2)):
@@ -2350,6 +2375,7 @@ def _emit_group_output(
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Emit output files for one grouped MLIR module."""
+    _check_ctrl_pipe_peers(members)
     memory_planner = _group_memory_planner(members, memory_planner)
     if _group_buffer_id_sync(members):
         sync_strategy = _passes.AutoSyncStrategy.BUFID
